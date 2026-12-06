@@ -232,22 +232,23 @@ class FatSlice:
         return arch_name(self.cpu_type, self.cpu_subtype)
 
 
-def read_fat_slices(path: Path) -> list[FatSlice] | None:
-    """胖二进制的切片表；不是胖二进制（含 Java class 文件）返回 None。"""
+Reader = Callable[[int, int], bytes]
 
-    with path.open("rb") as stream:
-        head = stream.read(8)
-        if len(head) < 8:
-            return None
-        magic, count = struct.unpack(">II", head)
-        if magic not in {_FAT_MAGIC, _FAT_MAGIC_64} or not 1 <= count <= _MAX_FAT_ARCHS:
-            return None
-        wide = magic == _FAT_MAGIC_64
-        layout = struct.Struct(">iiQQII" if wide else ">iiIII")
-        table = stream.read(layout.size * count)
-        if len(table) < layout.size * count:
-            return None
-        size = stream.seek(0, 2)
+
+def parse_fat_table(read: Reader, size: int) -> list[FatSlice] | None:
+    """胖二进制的切片表；`read(offset, n)` 读取文件字节，`size` 为文件总长。非胖二进制返回 None。"""
+
+    head = read(0, 8)
+    if len(head) < 8:
+        return None
+    magic, count = struct.unpack(">II", head)
+    if magic not in {_FAT_MAGIC, _FAT_MAGIC_64} or not 1 <= count <= _MAX_FAT_ARCHS:
+        return None
+    wide = magic == _FAT_MAGIC_64
+    layout = struct.Struct(">iiQQII" if wide else ">iiIII")
+    table = read(8, layout.size * count)
+    if len(table) < layout.size * count:
+        return None
     slices: list[FatSlice] = []
     for index in range(count):
         fields = layout.unpack_from(table, index * layout.size)
@@ -258,6 +259,19 @@ def read_fat_slices(path: Path) -> list[FatSlice] | None:
     return slices
 
 
+def read_fat_slices(path: Path) -> list[FatSlice] | None:
+    """胖二进制的切片表；不是胖二进制（含 Java class 文件）返回 None。"""
+
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+
+        def read(offset: int, length: int) -> bytes:
+            stream.seek(offset)
+            return stream.read(length)
+
+        return parse_fat_table(read, size)
+
+
 def select_slice(slices: list[FatSlice], requested: str) -> FatSlice:
     wanted = requested.strip().lower()
     for candidate in slices:
@@ -265,9 +279,6 @@ def select_slice(slices: list[FatSlice], requested: str) -> FatSlice:
             return candidate
     available = ", ".join(candidate.arch for candidate in slices)
     raise MachoError(f"胖二进制没有 {requested!r} 切片；可用切片：{available}")
-
-
-Reader = Callable[[int, int], bytes]
 
 
 def read_code_signature(
@@ -333,3 +344,58 @@ def read_code_signature(
             )
     result["blobs"] = blobs
     return result
+
+
+_MH_MAGIC = 0xFEEDFACE
+_MH_MAGIC_64 = 0xFEEDFACF
+_MAX_LOAD_COMMAND_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class MachoImage:
+    """一个小端 Mach-O 切片的头部摘要；`base` 是切片在文件内的起点。"""
+
+    base: int
+    arch: str
+    file_type: int
+    cryptid: int | None
+    signature: tuple[int, int] | None
+
+    @property
+    def encrypted(self) -> bool:
+        return bool(self.cryptid)
+
+
+def read_macho_image(read: Reader, base: int, limit: int) -> MachoImage | None:
+    """解析 `base` 处的小端 Mach-O 头与加载命令；不是 Mach-O 或结构畸形返回 None，绝不抛出。
+
+    `signature` 的偏移相对切片起点。
+    """
+
+    header = read(base, 32)
+    if len(header) < 28:
+        return None
+    magic, cpu, sub, file_type, count, command_bytes = struct.unpack_from("<IiiIII", header)
+    if magic not in {_MH_MAGIC, _MH_MAGIC_64}:
+        return None
+    start = 32 if magic == _MH_MAGIC_64 else 28
+    if not 0 <= command_bytes <= min(limit - start, _MAX_LOAD_COMMAND_BYTES):
+        return None
+    commands = read(base + start, command_bytes)
+    if len(commands) < command_bytes:
+        return None
+    cryptid: int | None = None
+    signature: tuple[int, int] | None = None
+    position = 0
+    for _ in range(count):
+        if position + 8 > len(commands):
+            break
+        command, length = struct.unpack_from("<II", commands, position)
+        if length < 8 or position + length > len(commands):
+            break
+        if command in {LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64} and length >= 20:
+            cryptid = struct.unpack_from("<I", commands, position + 16)[0]
+        elif command == LC_CODE_SIGNATURE and length >= 16:
+            signature = struct.unpack_from("<II", commands, position + 8)
+        position += length
+    return MachoImage(base, arch_name(cpu, sub), file_type, cryptid, signature)

@@ -6,6 +6,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from .. import ipa
 from ..files import FileStoreError, FileTransfer, Ticket, parse_file_id, parse_sha256, sanitize_name
 from ..registry import ToolDefinition, ToolRegistry
 from .navigation import ToolInputError
@@ -98,6 +99,28 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             raise ToolInputError(str(error)) from error
         return {"deleted": parsed}
 
+    def _ipa_blob(file_id: str) -> Any:
+        try:
+            parsed = parse_file_id(file_id)
+            store.get(parsed)
+            return store.blob_path(parsed)
+        except FileStoreError as error:
+            raise ToolInputError(str(error)) from error
+
+    def ipa_inspect(file_id: str) -> dict[str, Any]:
+        try:
+            return ipa.inspect_ipa(_ipa_blob(file_id))
+        except ipa.IpaError as error:
+            raise ToolInputError(str(error)) from error
+
+    def ipa_extract(file_id: str, paths: list[str]) -> list[dict[str, Any]]:
+        try:
+            return ipa.extract_members(
+                _ipa_blob(file_id), paths, store, max_bytes=transfer.max_upload_bytes
+            )
+        except ipa.IpaError as error:
+            raise ToolInputError(str(error)) from error
+
     definitions = (
         ToolDefinition(
             "file_upload_create",
@@ -162,6 +185,40 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             annotations=ToolAnnotations(
                 readOnlyHint=False,
                 destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "ipa_inspect",
+            """检查已上传的解密 IPA：应用配置、安全相关设置与全部 Mach-O 组件。
+
+输入输出与副作用：输入 file_id（IPA 上传所得）；返回 app（bundle_id、名称、版本、构建号、主可执行文件、最低系统、设备族、app_path）、security（URL scheme、LSApplicationQueriesSchemes、ATS 及 allows_arbitrary_loads、后台模式、各 UsageDescription、主可执行文件签名里的 entitlements、associated domains、embedded.mobileprovision 的 team id/过期时间/get-task-allow/entitlements，不校验签名）、components（按魔数识别的每个 Mach-O：zip 内路径、main/framework/dylib/app_extension/watch_app/other、所属 bundle_id、大小、架构、各架构是否 FairPlay 加密）、顶层 encrypted 与警告；只读，不启动 Ghidra，不写盘；不是 zip、没有 Payload/*.app/ 或成员超限时报错。
+
+何时使用：拿到 IPA 后的第一步，先确认是否已解密、有哪些框架与扩展、暴露了哪些 scheme 与权限；随后用 ipa_extract 取出要分析的组件。
+""",
+            ipa_inspect,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "ipa_extract",
+            """把 IPA 内的组件提取为独立的存储文件，以便 program_open。
+
+输入输出与副作用：输入 IPA 的 file_id 与 1 到 32 个 zip 成员路径（须与 ipa_inspect 返回的 path 完全一致，总解压大小不得超过上传上限）；为每个成员新建一个类别为 extracted 的存储文件并返回 path、file_id、名称、大小与 sha256；写入盘上存储，任一成员失败则回收本次已写入的文件；成员内容超过声明大小时中止。
+
+何时使用：ipa_inspect 之后，对要反汇编的主可执行文件、框架或扩展调用；返回的 file_id 可交给 program_open（胖二进制需 fat_arch）、file_download_create 或 file_delete。
+""",
+            ipa_extract,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
                 idempotentHint=False,
                 openWorldHint=False,
             ),

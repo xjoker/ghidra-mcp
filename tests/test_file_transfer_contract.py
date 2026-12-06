@@ -321,6 +321,8 @@ def test_upload_tool_issues_ticket_with_curl_example(tmp_path: Path) -> None:
         "file_download_create",
         "file_list",
         "file_delete",
+        "ipa_inspect",
+        "ipa_extract",
     ]
     assert all(tool.execution_lane == "control" for tool in tools.values())
     assert tools["file_delete"].annotations.destructiveHint is True

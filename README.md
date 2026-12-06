@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 50 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 52 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -86,6 +86,17 @@ Tickets last `GHIDRA_MCP_TRANSFER_TTL_SECONDS` (default 900), can be retried unt
 | `program_export` | Export `c`, `header`, or the original `binary` with patches applied (`<name>.patched.<ext>`) into file storage; fetch it with `file_download_create`. C export decompiles every function and can be slow; `timeout_seconds` bounds it. |
 
 Every write runs in one Ghidra transaction, is saved, and reports the old and new values.
+
+## IPA import
+
+Upload a decrypted `.ipa` with the normal file transfer flow, then:
+
+| Tool | Purpose |
+| --- | --- |
+| `ipa_inspect` | Read-only, no Ghidra. Returns app configuration (bundle id, version, minimum OS, URL schemes, queried schemes, ATS, background modes, usage descriptions, entitlements and associated domains from the code signature and `embedded.mobileprovision`) and every Mach-O in the bundle (main executable, frameworks, dylibs, app extensions, watch app) with architectures and per-architecture FairPlay encryption. A top-level `encrypted` flag and warning appear when any component is still encrypted. |
+| `ipa_extract` | Copy up to 32 members (paths from `ipa_inspect`) into file storage as new `extracted` files. Each `file_id` works with `program_open` (plus `fat_arch`), `file_download_create` and `file_delete`. |
+
+`program_open` on the `.ipa` itself fails fast and names the main executable. Members larger than `GHIDRA_MCP_MAX_UPLOAD_BYTES` are refused, as are archives with more than 200,000 entries.
 
 ## iOS and Mach-O analysis
 

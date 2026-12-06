@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, Literal, NewType
 from uuid import uuid4
 
 FileId = NewType("FileId", str)
-FileKind = Literal["upload", "export"]
+FileKind = Literal["upload", "export", "extracted"]
 TicketScope = Literal["upload", "download"]
 
 _FILE_ID = re.compile(r"[0-9a-f]{32}")
@@ -294,7 +294,9 @@ class FileStore:
         _write_json_atomically(directory / "meta.json", stored.to_json())
         (directory / "pending.json").unlink(missing_ok=True)
 
-    def add_export(self, name: str, writer: Callable[[BinaryIO], None]) -> StoredFile:
+    def add_export(
+        self, name: str, writer: Callable[[BinaryIO], None], *, kind: FileKind = "export"
+    ) -> StoredFile:
         file_id = FileId(uuid4().hex)
         directory = self.root / file_id
         directory.mkdir(mode=0o700)
@@ -309,7 +311,7 @@ class FileStore:
             stored = StoredFile(
                 file_id=file_id,
                 name=sanitize_name(name),
-                kind="export",
+                kind=kind,
                 size_bytes=size,
                 sha256=digest.hexdigest(),
                 created_at=_now_iso(),

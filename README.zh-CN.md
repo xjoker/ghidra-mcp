@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 50 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 52 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -87,6 +87,17 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 | `program_export` | 导出 `c`、`header`，或带补丁的原始 `binary`（`<name>.patched.<ext>`）到文件存储，再用 `file_download_create` 取回。C 导出会反编译全部函数，可能很慢，由 `timeout_seconds` 限制。 |
 
 每次写入都在单个 Ghidra 事务中完成并保存，同时返回修改前后的值。
+
+## IPA 导入
+
+用常规文件传输流程上传已解密的 `.ipa`，然后：
+
+| 工具 | 用途 |
+| --- | --- |
+| `ipa_inspect` | 只读，不启动 Ghidra。返回应用配置（bundle id、版本、最低系统、URL scheme、queried schemes、ATS、后台模式、权限用途描述，以及来自代码签名与 `embedded.mobileprovision` 的 entitlements 与 associated domains），以及包内每个 Mach-O（主可执行文件、框架、dylib、App 扩展、Watch 应用）的架构与各架构的 FairPlay 加密状态；任一组件仍被加密时顶层给出 `encrypted` 与警告。 |
+| `ipa_extract` | 把最多 32 个成员（路径取自 `ipa_inspect`）复制为存储中的 `extracted` 新文件。每个 `file_id` 都可用于 `program_open`（配合 `fat_arch`）、`file_download_create` 与 `file_delete`。 |
+
+对 `.ipa` 本身调用 `program_open` 会立即失败并指出主可执行文件。大于 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 的成员与超过 20 万个条目的压缩包会被拒绝。
 
 ## iOS 与 Mach-O 分析
 

@@ -69,6 +69,25 @@ def _load_objc_metadata(workspace: ProgramWorkspace, program: Any) -> Any:
     return Objc2TypeMetadata(program, workspace.runtime.pyghidra.task_monitor(), MessageLog())
 
 
+def _own_image_ranges(program: Any) -> list[tuple[int, int]] | None:
+    """主 Mach-O 自己的段在程序里的地址范围；读不到文件头时返回 None（不做范围过滤）。"""
+    from ghidra.app.util.bin.format.macho.commands import SegmentCommand
+
+    try:
+        with _open_macho_header(program) as header:
+            ranges = [
+                (
+                    int(command.getVMaddress()),
+                    int(command.getVMaddress()) + int(command.getVMsize()),
+                )
+                for command in header.getLoadCommands()
+                if isinstance(command, SegmentCommand) and int(command.getVMsize()) > 0
+            ]
+    except Exception:  # noqa: BLE001 - 没有原始文件字节或文件头损坏时放弃过滤
+        return None
+    return ranges or None
+
+
 # ---- 共用校验 ---------------------------------------------------------------------------------
 
 
@@ -300,6 +319,7 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         max_methods: int = 200,
         offset: int = 0,
         limit: int = 50,
+        include_added_components: bool = False,
     ) -> list[dict[str, object]]:
         if kind not in {"classes", "protocols", "categories"}:
             raise ToolInputError("kind 必须是 classes、protocols 或 categories")
@@ -315,6 +335,11 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 "categories": metadata.getCategories,
             }[kind]()
             wanted = None if contains is None else contains.lower()
+            if (
+                not include_added_components
+                and str(program.getExecutableFormat()) == _DYLD_COMPONENT_FORMAT
+            ):
+                entries = _own_image_entries(entries, _own_image_ranges(program))
             api = workspace.get(program_id)
             builders = {
                 "classes": partial(_class_json, superclass_name=partial(_superclass_name, api)),
@@ -361,9 +386,9 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             "objc_classes",
             """分页列出 Mach-O 程序中的 Objective-C 类、协议与分类及其方法。
 
-输入输出与副作用：输入程序会话标识与 kind（classes、protocols 或 categories，默认 classes），可按名称片段 contains 过滤（忽略大小写），用 offset 与 limit（1 到 1000）分页，并用 include_methods 与 max_methods（每个列表的上限，默认 200）控制方法输出；类返回父类名、实例方法与类方法（选择子、实现地址与类型编码）和协议，分类返回所属类，协议返回必选与可选方法；只读，只解析元数据而不修改程序；父类为外部类（如 NSObject）时按其类符号给出名称，无法解析时为 null；程序不是 Mach-O 或没有 Objective-C 元数据时分别报错或返回空列表。
+输入输出与副作用：输入程序会话标识与 kind（classes、protocols 或 categories，默认 classes），可按名称片段 contains 过滤（忽略大小写），用 offset 与 limit（1 到 1000）分页，并用 include_methods 与 max_methods（每个列表的上限，默认 200）控制方法输出；对 dyld_shared_cache 镜像默认只列元数据位于本镜像内的条目，include_added_components=true 时连同一并导入的 libobjc 等组件一起列出；类返回父类名、实例方法与类方法（选择子、实现地址与类型编码）和协议，分类返回所属类，协议返回必选与可选方法；只读，只解析元数据而不修改程序；父类为外部类（如 NSObject）时按其类符号给出名称，无法解析时为 null；程序不是 Mach-O 或没有 Objective-C 元数据时分别报错或返回空列表。
 
-何时使用：逆向 iOS 应用时按类名或选择子定位业务入口、再用 function_get 与 decompile_function 查看实现地址；需要 Swift 或 C 函数时改用 functions_list。
+何时使用：逆向 iOS 应用时按类名或选择子定位业务入口、再用 function_get 与 decompile_function 查看实现地址；需要 Swift 类型时改用 swift_types，需要找谁调用某个选择子时改用 objc_xrefs，需要 C 函数时改用 functions_list；被链接器合并进类的分类没有独立条目，其方法直接出现在类的方法列表里。
 """,
             objc_classes,
             annotations=_READ_ONLY,
@@ -371,6 +396,18 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
     )
     for definition in definitions:
         registry.register(definition)
+
+
+def _own_image_entries(entries: Any, ranges: list[tuple[int, int]] | None) -> Iterator[Any]:
+    """dyld 缓存组件的程序里还混着 libobjc 等被一并导入的镜像；只保留元数据落在本镜像段内的条目。"""
+    for entry in entries:
+        if ranges is None:
+            yield entry
+            continue
+        getter = getattr(entry, "getIndex", None)
+        address = int(getter() if getter is not None else entry.getBase())
+        if any(start <= address < end for start, end in ranges):
+            yield entry
 
 
 # ---- Objective-C 元数据到 JSON ----------------------------------------------------------------

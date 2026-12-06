@@ -135,7 +135,10 @@ def write_ghidra_version(install_dir: Path) -> None:
     properties.write_text("application.version=12.2\n", encoding="utf-8")
 
 
-def test_program_tools_cover_open_list_info_and_close(tmp_path: Path, transfer) -> None:
+def test_program_tools_cover_open_list_info_and_close(
+    tmp_path: Path, transfer, monkeypatch
+) -> None:
+    monkeypatch.setenv("GHIDRA_SWIFT_DEMANGLER", str(tmp_path / "missing-demangler"))
     from ghidra_mcp.tools.programs import register_program_tools
 
     install_dir = tmp_path / "ghidra"
@@ -178,6 +181,7 @@ def test_program_tools_cover_open_list_info_and_close(tmp_path: Path, transfer) 
         "min_address": "00400000",
         "max_address": "00401fff",
         "source_languages": ["Objective-C", "Swift"],
+        "swift_demangler_available": False,
         "created_with_ghidra_version": "12.2",
         "reanalysis_recommended": False,
         "program_options": {

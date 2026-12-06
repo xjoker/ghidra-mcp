@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 53 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 56 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -101,13 +101,13 @@ Upload a decrypted `.ipa` with the normal file transfer flow, then:
 
 ## iOS and Mach-O analysis
 
-`macho_info` summarizes a Mach-O program (CPU type and subtype, platform and minimum OS, dylibs, rpaths, UUID, code-signature entitlements, and whether the binary is still FairPlay-encrypted, `cryptid != 0`). `objc_classes` lists Objective-C classes, protocols and categories with selectors and implementation addresses. `imports_exports_list` pages external libraries, imported symbols and export entry points. `program_info` also reports source languages, the Ghidra version that created the project, and `reanalysis_recommended` for projects created before 12.2.
+`macho_info` summarizes a Mach-O program (CPU type and subtype, platform and minimum OS, dylibs, rpaths, UUID, code-signature entitlements, and whether the binary is still FairPlay-encrypted, `cryptid != 0`). `objc_classes` lists Objective-C classes, protocols and categories with selectors and implementation addresses (on dyld cache images it lists only the image's own classes unless `include_added_components` is set). `objc_xrefs` finds the code that sends a selector, through `__objc_selrefs` and arm64 `objc_msgSend$<selector>` stubs, and the classes and categories that implement it. `swift_types` lists Swift classes, structs, enums, protocols and conformances from Ghidra's Swift metadata parser, with fields, vtable methods and overrides; Ghidra keys types by name, so same-named types from different modules collapse into one. `swift_demangle` demangles a batch of mangled names. `imports_exports_list` pages external libraries, imported symbols and export entry points. `program_info` also reports source languages, whether the Swift demangler is available (`swift_demangler_available`), the Ghidra version that created the project, and `reanalysis_recommended` for projects created before 12.2.
 
 `program_open` accepts optional `language_id`, `compiler_spec_id` and `loader` overrides. A universal (fat) Mach-O must be opened with `fat_arch` (for example `arm64`, `arm64e`, `x86_64`; chosen by CPU subtype); without it the call fails and lists the available slices. Each slice and each override combination gets its own project.
 
 System frameworks (UIKit, Security, libobjc, ...) exist only inside `dyld_shared_cache`. Upload the base file and every subcache listed by `dyld_cache_images` (about 2-5 GB in total; each file is a separate `file_upload_create` ticket), pass the subcache `file_id`s to `dyld_cache_images` until `ready` is true, then `program_open(file_id=<base>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`. The image is imported through Ghidra 12.2's `DyldCacheExtractLoader` with libobjc, constant data, read-only data and text stubs added for better analysis; the project is named `<cache>@<image>`. `dyld_image` is exclusive with `fat_arch`, and a missing subcache or unknown image fails before Ghidra starts. A cache base inside `GHIDRA_MCP_INPUT_ROOT` works with `binary_path` when its subcaches sit beside it.
 
-Swift demangling is not available in the container: Ghidra needs the `swift-demangle` executable from a Swift toolchain, and no small, reproducibly pinned standalone build exists, so the image does not ship one. The analysis log tail returned by `analysis_status` (`log_tail`) shows when Ghidra reports it missing.
+The image ships the native `swift-demangle` from the pinned Swift 6.4.3 toolchain (about 12 MB: the binary plus `libswiftCore.so`) and sets `GHIDRA_SWIFT_DEMANGLER`, so Ghidra 12.2 demangles Swift symbols during analysis. Outside the image, set `GHIDRA_SWIFT_DEMANGLER` to a `swift-demangle` path; without it Swift names stay mangled and `swift_demangle` reports the missing variable.
 
 ## Asynchronous analysis workflow
 

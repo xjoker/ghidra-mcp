@@ -14,7 +14,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
-from . import dyld
+from . import dyld, swift_demangler
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
 
 
@@ -521,6 +521,7 @@ class ProgramWorkspace:
             "source_languages": sorted(
                 str(language.getIdAsString()) for language in program.getSourceLanguageIDs()
             ),
+            "swift_demangler_available": swift_demangler.demangler_available(),
             "created_with_ghidra_version": created_with,
             "reanalysis_recommended": (
                 created_version is not None and created_version < _MINIMUM_GHIDRA_VERSION

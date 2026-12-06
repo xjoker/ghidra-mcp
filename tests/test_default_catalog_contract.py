@@ -54,6 +54,9 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "macho_info",
         "imports_exports_list",
         "objc_classes",
+        "objc_xrefs",
+        "swift_types",
+        "swift_demangle",
         "function_signature_set",
         "variable_update",
         "data_type_define",
@@ -84,6 +87,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "ipa_inspect": "control",
         "ipa_extract": "control",
         "dyld_cache_images": "control",
+        "swift_demangle": "control",
     }
     app = create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer)
     exposed = asyncio.run(app.list_tools())

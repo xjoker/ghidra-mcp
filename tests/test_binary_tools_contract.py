@@ -613,3 +613,68 @@ def test_objc_classes_names_external_superclass_from_its_class_symbol(monkeypatc
     result = tools["objc_classes"].handler("p1")
 
     assert result[0]["superclass"] == "NSObject"
+
+
+class Placed:
+    """带地址的 ObjC 条目：dyld 缓存组件里 libobjc 的条目落在本镜像段之外。"""
+
+    def __init__(self, entry, address: int) -> None:
+        self.entry, self.address = entry, address
+
+    def getIndex(self) -> int:
+        return self.address
+
+    def __getattr__(self, name: str):
+        return getattr(self.entry, name)
+
+
+def dyld_objc_tools(monkeypatch: pytest.MonkeyPatch):
+    import ghidra_mcp.tools.binary as binary
+
+    metadata = Metadata()
+    metadata.classes = [
+        Placed(ObjcClass("OwnClass"), 0x1800),
+        Placed(ObjcClass("NSObject"), 0x9000),
+    ]
+    metadata.protocols = [Placed(Protocol("OwnProto"), 0x1900), Placed(Protocol("OSProto"), 0x9100)]
+    metadata.categories = [
+        Placed(Category("OwnCat", None), 0x1A00),
+        Placed(Category("Sys", None), 0x9200),
+    ]
+    monkeypatch.setattr(binary, "_load_objc_metadata", lambda _workspace, _program: metadata)
+    monkeypatch.setattr(binary, "_own_image_ranges", lambda _program: [(0x1000, 0x2000)])
+    return tools_for(FakeProgram("Extracted DYLD Component"))["objc_classes"].handler
+
+
+def test_objc_classes_on_dyld_components_lists_only_the_programs_own_image(monkeypatch) -> None:
+    handler = dyld_objc_tools(monkeypatch)
+
+    assert [item["name"] for item in handler("p1")] == ["OwnClass"]
+    assert [item["name"] for item in handler("p1", kind="protocols")] == ["OwnProto"]
+    assert [item["name"] for item in handler("p1", kind="categories")] == ["OwnCat"]
+
+
+def test_objc_classes_can_include_added_dyld_components(monkeypatch) -> None:
+    handler = dyld_objc_tools(monkeypatch)
+
+    names = [item["name"] for item in handler("p1", include_added_components=True)]
+
+    assert names == ["OwnClass", "NSObject"]
+
+
+def test_objc_classes_scoping_is_skipped_when_the_image_ranges_are_unknown(monkeypatch) -> None:
+    import ghidra_mcp.tools.binary as binary
+
+    handler = dyld_objc_tools(monkeypatch)
+    monkeypatch.setattr(binary, "_own_image_ranges", lambda _program: None)
+
+    assert len(handler("p1")) == 2
+
+
+def test_objc_classes_on_plain_macho_programs_is_never_scoped(monkeypatch) -> None:
+    tools, _ = objc_tools(monkeypatch)
+
+    assert [item["name"] for item in tools["objc_classes"].handler("p1")] == [
+        "AppDelegate",
+        "Helper",
+    ]

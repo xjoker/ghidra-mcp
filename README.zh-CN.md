@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 53 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 56 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -102,13 +102,13 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 
 ## iOS 与 Mach-O 分析
 
-`macho_info` 汇总 Mach-O 程序的 CPU 类型与子类型、平台与最低系统版本、依赖库、rpath、UUID、代码签名中的 entitlements，以及二进制是否仍被 FairPlay 加密（`cryptid != 0`）。`objc_classes` 列出 Objective-C 类、协议与分类及其选择子和实现地址。`imports_exports_list` 分页列出外部库、导入符号与导出入口。`program_info` 还会返回源语言、创建项目的 Ghidra 版本，以及对 12.2 之前创建的项目给出 `reanalysis_recommended`。
+`macho_info` 汇总 Mach-O 程序的 CPU 类型与子类型、平台与最低系统版本、依赖库、rpath、UUID、代码签名中的 entitlements，以及二进制是否仍被 FairPlay 加密（`cryptid != 0`）。`objc_classes` 列出 Objective-C 类、协议与分类及其选择子和实现地址（dyld 缓存镜像默认只列本镜像自己的类，设置 `include_added_components` 才包含一并导入的组件）。`objc_xrefs` 通过 `__objc_selrefs` 与 arm64 的 `objc_msgSend$<selector>` 桩找出发送某个选择子的代码，以及实现它的类与分类。`swift_types` 基于 Ghidra 的 Swift 元数据解析列出 Swift 的 class、struct、enum、协议与协议遵循，含字段、vtable 方法与重写；Ghidra 以类型名为键，不同模块的同名类型会合并为一个。`swift_demangle` 批量还原重整名。`imports_exports_list` 分页列出外部库、导入符号与导出入口。`program_info` 还会返回源语言、Swift demangler 是否可用（`swift_demangler_available`）、创建项目的 Ghidra 版本，以及对 12.2 之前创建的项目给出 `reanalysis_recommended`。
 
 `program_open` 支持可选的 `language_id`、`compiler_spec_id` 和 `loader` 覆盖。通用（胖）Mach-O 必须用 `fat_arch`（如 `arm64`、`arm64e`、`x86_64`，按 CPU 子类型区分）打开；未指定时调用失败并列出可用切片。每个切片和每种覆盖组合各有独立项目。
 
 系统框架（UIKit、Security、libobjc 等）只存在于 `dyld_shared_cache` 中。上传基础文件和 `dyld_cache_images` 列出的全部子缓存（合计约 2 到 5 GB，每个文件各用一张 `file_upload_create` 票据），把子缓存的 `file_id` 传给 `dyld_cache_images` 直到 `ready` 为 true，再调用 `program_open(file_id=<基础文件>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`。镜像经 Ghidra 12.2 的 `DyldCacheExtractLoader` 导入，并带入 libobjc、常量数据、只读数据与文本桩以改善分析；项目名为 `<缓存名>@<镜像名>`。`dyld_image` 与 `fat_arch` 互斥，子缓存缺失或镜像不存在会在启动 Ghidra 前报错。基础文件位于 `GHIDRA_MCP_INPUT_ROOT` 内且子缓存在其旁边时，也可用 `binary_path`。
 
-容器内暂不支持 Swift 反混淆：Ghidra 需要 Swift 工具链中的 `swift-demangle` 可执行文件，而没有体积小且可复现固定的独立构建，所以镜像不附带。`analysis_status` 返回的分析日志尾部（`log_tail`）会显示 Ghidra 报告缺失的提示。
+镜像内置固定版本 Swift 6.4.3 工具链中的原生 `swift-demangle`（约 12 MB：可执行文件加 `libswiftCore.so`）并设置 `GHIDRA_SWIFT_DEMANGLER`，因此 Ghidra 12.2 分析时会还原 Swift 符号。镜像之外请把 `GHIDRA_SWIFT_DEMANGLER` 设为 `swift-demangle` 的路径；未设置时 Swift 名称保持重整状态，`swift_demangle` 会报告缺少该变量。
 
 ## 异步分析流程
 

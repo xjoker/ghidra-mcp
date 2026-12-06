@@ -7,9 +7,9 @@ ROOT = Path(__file__).parents[1]
 def test_container_is_pinned_multi_stage_non_root_and_health_checked() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
-    assert dockerfile.count("FROM ") >= 3
-    assert dockerfile.count("FROM ubuntu:24.04@sha256:") == 3
-    assert dockerfile.count("DEBIAN_FRONTEND=noninteractive") == 3
+    assert dockerfile.count("FROM ") >= 4
+    assert dockerfile.count("FROM ubuntu:24.04@sha256:") == 4
+    assert dockerfile.count("DEBIAN_FRONTEND=noninteractive") == 4
     assert "python3 -m venv /opt/build-venv" in dockerfile
     assert "apt-get install -y --no-install-recommends" in dockerfile and "python3" in dockerfile
     assert "GHIDRA_SHA256=" in dockerfile
@@ -25,6 +25,17 @@ def test_container_is_pinned_multi_stage_non_root_and_health_checked() -> None:
     assert "VOLUME" in dockerfile and "/data/projects" in dockerfile
     assert "COPY --from=" in dockerfile
     assert "COPY LICENSE NOTICE /app/" in dockerfile
+
+
+def test_container_ships_pinned_native_swift_demangler_only() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+    assert "SWIFT_SHA256=" in dockerfile and "download.swift.org/swift-" in dockerfile
+    assert "ADD --checksum=sha256:${SWIFT_SHA256} ${SWIFT_URL}" in dockerfile
+    assert "usr/bin/swift-demangle" in dockerfile
+    assert "usr/lib/swift/linux/libswiftCore.so" in dockerfile
+    assert "COPY --from=swift /opt/swift /opt/swift" in dockerfile
+    assert "GHIDRA_SWIFT_DEMANGLER=/opt/swift/usr/bin/swift-demangle" in dockerfile
 
 
 def test_container_context_excludes_repository_and_local_secrets() -> None:

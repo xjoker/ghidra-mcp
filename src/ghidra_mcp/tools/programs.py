@@ -142,7 +142,7 @@ def register_program_tools(
             "program_info",
             """读取一个程序的格式、语言、地址范围与项目来源信息。
 
-输入输出与副作用：输入程序会话标识；返回名称、语言、编译器、格式、地址边界、源语言列表（如 Swift、Objective-C）、可执行文件格式与 MD5/SHA256、创建该项目的 Ghidra 版本与创建时间，以及项目由 12.2 之前版本创建时的 reanalysis_recommended 提示；只读。
+输入输出与副作用：输入程序会话标识；返回名称、语言、编译器、格式、地址边界、源语言列表（如 Swift、Objective-C）、服务是否内置可用的 Swift demangler（swift_demangler_available，为 false 时 Swift 符号会保持重整状态）、可执行文件格式与 MD5/SHA256、创建该项目的 Ghidra 版本与创建时间，以及项目由 12.2 之前版本创建时的 reanalysis_recommended 提示；只读。
 
 何时使用：开始分析时建立程序级上下文，或确认复用的旧项目是否需要 analysis_start 重新分析；只需寻找现有会话时改用 program_list。
 """,

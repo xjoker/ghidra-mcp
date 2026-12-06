@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 44 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 50 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -73,6 +73,19 @@ curl -fsS -OJ -H 'Authorization: Bearer <ticket>' https://mcp.example/files/<fil
 ```
 
 Tickets last `GHIDRA_MCP_TRANSFER_TTL_SECONDS` (default 900), can be retried until they expire, and an upload slot can be filled once (a second upload returns 409). Uploads are capped by `GHIDRA_MCP_MAX_UPLOAD_BYTES`, verified against the declared size and SHA-256, and published atomically. Files live in `files/` under the storage root, so they persist with the projects volume. Stored files keep their sanitized original name (`files/<file_id>/data/<name>`), so Ghidra projects get meaningful names; `file_list` enumerates completed files. There is no automatic cleanup; use `file_delete` (refused while a session is open on the file).
+
+## Improving output, patching and export
+
+| Tool | Purpose |
+| --- | --- |
+| `function_signature_set` | Apply a C prototype such as `int checkPin(NSString *pin)`; renames the function when the name differs. Unknown type names are rejected by name. |
+| `variable_update` | Rename or retype a variable by the name the decompiler shows (`local_18`, `param_1`, `uVar3`). |
+| `data_type_define` | Parse C `struct`, `union`, `enum`, `typedef` and function typedef declarations into a category (default `/mcp`); same-name types are replaced. |
+| `equate_set` | Name a constant operand (`kSecAttrAccessible...`, errno, ioctl codes). |
+| `memory_patch` | Overwrite bytes (`bytes_hex`) or assemble instructions (`assembly`, e.g. `mov w0,#0; ret`), then re-disassemble. Destructive; the result returns `old_bytes` so the patch can be undone. |
+| `program_export` | Export `c`, `header`, or the original `binary` with patches applied (`<name>.patched.<ext>`) into file storage; fetch it with `file_download_create`. C export decompiles every function and can be slow; `timeout_seconds` bounds it. |
+
+Every write runs in one Ghidra transaction, is saved, and reports the old and new values.
 
 ## iOS and Mach-O analysis
 

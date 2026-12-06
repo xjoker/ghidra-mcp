@@ -1,0 +1,487 @@
+"""逆向写入与导出工具：函数原型、变量、类型、等价符号、补丁和导出。"""
+
+from pathlib import Path, PurePath
+import re
+import shutil
+import tempfile
+from typing import Any, BinaryIO, Literal
+
+from mcp.types import ToolAnnotations
+
+from ..files import FileTransfer
+from ..registry import ToolDefinition, ToolRegistry
+from ..runtime import ProgramWorkspace
+from ..transaction import program_transaction
+from .analysis import decompiled
+from .navigation import ToolInputError
+from .operations import _data_type
+from .writes import _address, _address_set, _name, _user_defined_source
+
+_MAX_PATCH_BYTES = 4096
+_MAX_ASSEMBLY_LINES = 256
+
+
+def _dummy_monitor() -> Any:
+    from ghidra.util.task import TaskMonitor
+
+    return TaskMonitor.DUMMY
+
+
+def _timeout_monitor(seconds: int) -> Any:
+    from java.util.concurrent import TimeUnit
+    from ghidra.util.task import TimeoutTaskMonitor
+
+    return TimeoutTaskMonitor.timeoutIn(seconds, TimeUnit.SECONDS)
+
+
+def _function_at(api: Any, address: str) -> Any:
+    function = api.getFunctionContaining(_address(api, address))
+    if function is None:
+        raise ToolInputError(f"地址未包含在函数中：{address}")
+    return function
+
+
+def _prototype(function: Any) -> str:
+    return str(function.getPrototypeString(False, False))
+
+
+def _parse_signature(program: Any, function: Any, text: str) -> Any:
+    from ghidra.app.util.cparser.C import ParseException
+    from ghidra.app.util.parser import FunctionSignatureParser
+
+    parser = FunctionSignatureParser(program.getDataTypeManager(), None)
+    try:
+        return parser.parse(function.getSignature(), text)
+    except ParseException as error:
+        raise ToolInputError(f"无法解析函数签名 {text!r}：{error}") from error
+
+
+def _apply_signature(program: Any, entry: Any, definition: Any) -> None:
+    from ghidra.app.cmd.function import ApplyFunctionSignatureCmd, FunctionRenameOption
+
+    command = ApplyFunctionSignatureCmd(
+        entry, definition, _user_defined_source(), True, FunctionRenameOption.RENAME
+    )
+    if not command.applyTo(program, _dummy_monitor()):
+        raise RuntimeError(f"应用函数签名失败：{command.getStatusMsg()}")
+
+
+def _commit_params(high: Any) -> None:
+    from ghidra.program.model.pcode import HighFunctionDBUtil
+
+    HighFunctionDBUtil.commitParamsToDatabase(
+        high, True, HighFunctionDBUtil.ReturnCommitOption.NO_COMMIT, _user_defined_source()
+    )
+
+
+def _update_variable(symbol: Any, new_name: str | None, data_type: Any) -> None:
+    from ghidra.program.model.pcode import HighFunctionDBUtil
+
+    HighFunctionDBUtil.updateDBVariable(symbol, new_name, data_type, _user_defined_source())
+
+
+def _variable_view(symbol: Any) -> dict[str, str]:
+    return {
+        "name": str(symbol.getName()),
+        "data_type": str(symbol.getDataType()),
+        "storage": str(symbol.getStorage()),
+    }
+
+
+_KINDS = (
+    ("structure", "struct"),
+    ("union", "union"),
+    ("enum", "enum"),
+    ("typedef", "typedef"),
+    ("functiondefinition", "function"),
+)
+
+
+def _type_kind(value: Any) -> str:
+    simple = str(value.getClass().getSimpleName()).lower()
+    return next((kind for prefix, kind in _KINDS if simple.startswith(prefix)), "other")
+
+
+def _define_types(program: Any, c_source: str, category: str) -> list[Any]:
+    from java.io import ByteArrayInputStream
+    from ghidra.app.util.cparser.C import CParser, ParseException
+    from ghidra.program.model.data import CategoryPath, DataTypeConflictHandler
+
+    manager = program.getDataTypeManager()
+    parser = CParser(manager)
+    try:
+        parser.parse(ByteArrayInputStream(c_source.encode("utf-8")))
+    except ParseException as error:
+        raise ToolInputError(f"C 声明解析失败：{error}") from error
+    if not parser.didParseSucceed():
+        raise ToolInputError(f"C 声明解析失败：{parser.getParseMessages()}")
+    parsed: dict[str, Any] = {}
+    for mapping in (
+        parser.getComposites(),
+        parser.getEnums(),
+        parser.getTypes(),
+        parser.getFunctions(),
+    ):
+        for value in mapping.values():
+            parsed[str(value.getName())] = value
+    target = CategoryPath(category)
+    resolved = []
+    for value in parsed.values():
+        value.setCategoryPath(target)
+        resolved.append(manager.resolve(value, DataTypeConflictHandler.REPLACE_HANDLER))
+    return resolved
+
+
+def _operand_scalars(instruction: Any, operand_index: int) -> list[Any]:
+    return [
+        item
+        for item in instruction.getOpObjects(operand_index)
+        if hasattr(item, "getSignedValue") and hasattr(item, "getUnsignedValue")
+    ]
+
+
+def _assemble(program: Any, start: Any, lines: list[str]) -> bytes:
+    from ghidra.app.plugin.assembler import (
+        Assemblers,
+        AssemblySemanticException,
+        AssemblySyntaxException,
+    )
+
+    assembler = Assemblers.getAssembler(program)
+    output = bytearray()
+    for line in lines:
+        try:
+            encoded = assembler.assembleLine(start.add(len(output)), line)
+        except (AssemblySyntaxException, AssemblySemanticException) as error:
+            raise ToolInputError(f"汇编失败 {line!r}：{error}") from error
+        output += bytes(item & 0xFF for item in encoded)
+    return bytes(output)
+
+
+def _redisassemble(program: Any, start: Any, end: Any) -> list[dict[str, str]]:
+    from ghidra.app.cmd.disassemble import DisassembleCommand
+
+    patched = _address_set(start, end)
+    DisassembleCommand(patched, None, False).applyTo(program, _dummy_monitor())
+    return [
+        {"address": str(item.getAddress()), "text": str(item)}
+        for item in program.getListing().getInstructions(patched, True)
+    ]
+
+
+def _export_c(program: Any, destination: Path, monitor: Any, *, header: bool) -> Path:
+    from ghidra.app.util.exporter import CppExporter
+
+    exporter = CppExporter()
+    options = exporter.getOptions(None)
+    for option in options:
+        if option.getName() == CppExporter.CREATE_C_FILE:
+            option.setValue(not header)
+        elif option.getName() == CppExporter.CREATE_HEADER_FILE:
+            option.setValue(header)
+    exporter.setOptions(options)
+    if not exporter.export(_java_file(destination), program, None, monitor):
+        raise RuntimeError(f"CppExporter 导出失败：{exporter.getMessageLog()}")
+    return destination.with_suffix(".h") if header else destination
+
+
+def _export_original(program: Any, destination: Path, monitor: Any) -> Path:
+    from ghidra.app.util.exporter import OriginalFileExporter
+
+    exporter = OriginalFileExporter()
+    if not exporter.export(_java_file(destination), program, None, monitor):
+        raise RuntimeError(f"OriginalFileExporter 导出失败：{exporter.getMessageLog()}")
+    return destination
+
+
+def _java_file(path: Path) -> Any:
+    from java.io import File
+
+    return File(str(path))
+
+
+def _export_name(program_name: str, kind: str) -> str:
+    if kind == "binary":
+        original = PurePath(program_name)
+        return f"{original.stem}.patched{original.suffix}"
+    return f"{program_name}.{'h' if kind == 'header' else 'c'}"
+
+
+def register_reverse_tools(
+    registry: ToolRegistry, workspace: ProgramWorkspace, transfer: FileTransfer
+) -> None:
+    def function_signature_set(program_id: str, address: str, signature: str) -> dict[str, str]:
+        text = signature.strip()
+        if not text:
+            raise ToolInputError("signature 不得为空")
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        function = _function_at(api, address)
+        old_signature = _prototype(function)
+        definition = _parse_signature(program, function, text)
+        with program_transaction(
+            program, "Set function signature", persist=lambda: workspace.save(program_id)
+        ):
+            _apply_signature(program, function.getEntryPoint(), definition)
+        return {
+            "entry_point": str(function.getEntryPoint()),
+            "old_signature": old_signature,
+            "signature": _prototype(function),
+        }
+
+    def variable_update(
+        program_id: str,
+        function_address: str,
+        name: str,
+        new_name: str | None = None,
+        data_type: str | None = None,
+    ) -> dict[str, Any]:
+        if new_name is None and data_type is None:
+            raise ToolInputError("new_name 与 data_type 至少提供一个")
+        renamed = _name(new_name) if new_name is not None else None
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        function = _function_at(api, function_address)
+        retyped = _data_type(program, data_type.strip()) if data_type is not None else None
+        with decompiled(program, function, 60) as results:
+            high = results.getHighFunction()
+            if high is None:
+                raise RuntimeError("反编译结果没有高层函数，无法定位变量")
+            symbols = {str(item.getName()): item for item in high.getLocalSymbolMap().getSymbols()}
+            symbol = symbols.get(name)
+            if symbol is None:
+                known = ", ".join(sorted(symbols)[:40])
+                raise ToolInputError(f"反编译器未显示变量 {name}；可用变量：{known}")
+            old = _variable_view(symbol)
+            with program_transaction(
+                program, "Update variable", persist=lambda: workspace.save(program_id)
+            ):
+                if symbol.isParameter():
+                    _commit_params(high)
+                _update_variable(symbol, renamed, retyped)
+        return {
+            "function": {
+                "name": str(function.getName()),
+                "entry_point": str(function.getEntryPoint()),
+            },
+            "old": old,
+            "new": {
+                "name": renamed or old["name"],
+                "data_type": str(retyped) if retyped is not None else old["data_type"],
+                "storage": old["storage"],
+            },
+        }
+
+    def data_type_define(
+        program_id: str, c_source: str, category: str = "/mcp"
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not c_source.strip():
+            raise ToolInputError("c_source 不得为空")
+        if not category.startswith("/"):
+            raise ToolInputError("category 必须以 / 开头")
+        program = workspace.get(program_id).getCurrentProgram()
+        with program_transaction(
+            program, "Define data types", persist=lambda: workspace.save(program_id)
+        ):
+            defined = _define_types(program, c_source, category)
+        return {
+            "types": [
+                {
+                    "name": str(item.getName()),
+                    "path": str(item.getPathName()),
+                    "kind": _type_kind(item),
+                    "size": int(item.getLength()),
+                }
+                for item in defined
+            ]
+        }
+
+    def equate_set(
+        program_id: str, address: str, operand_index: int, name: str, value: int | None = None
+    ) -> dict[str, Any]:
+        equate_name = _name(name)
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        resolved = _address(api, address)
+        instruction = program.getListing().getInstructionAt(resolved)
+        if instruction is None:
+            raise ToolInputError(f"地址不是指令起点：{address}")
+        if not 0 <= operand_index < int(instruction.getNumOperands()):
+            raise ToolInputError(f"operand_index 超出范围 0 到 {instruction.getNumOperands() - 1}")
+        if value is None:
+            scalars = _operand_scalars(instruction, operand_index)
+            if len(scalars) != 1:
+                raise ToolInputError(
+                    f"操作数 {operand_index} 含 {len(scalars)} 个标量，需显式提供 value"
+                )
+            value = int(scalars[0].getValue())
+        table = program.getEquateTable()
+        existing = table.getEquate(equate_name)
+        if existing is not None and int(existing.getValue()) != value:
+            raise ToolInputError(f"等价符号 {equate_name} 已存在且值为 {int(existing.getValue())}")
+        previous = table.getEquate(resolved, operand_index, value)
+        previous_name = str(previous.getName()) if previous is not None else None
+        with program_transaction(program, "Set equate", persist=lambda: workspace.save(program_id)):
+            if previous is not None and previous_name != equate_name:
+                previous.removeReference(resolved, operand_index)
+                if int(previous.getReferenceCount()) == 0:
+                    table.removeEquate(previous_name)
+            equate = existing if existing is not None else table.createEquate(equate_name, value)
+            equate.addReference(resolved, operand_index)
+        return {
+            "address": str(resolved),
+            "operand_index": operand_index,
+            "name": equate_name,
+            "value": value,
+            "previous_name": previous_name,
+        }
+
+    def memory_patch(
+        program_id: str,
+        address: str,
+        bytes_hex: str | None = None,
+        assembly: str | None = None,
+    ) -> dict[str, Any]:
+        if (bytes_hex is None) == (assembly is None):
+            raise ToolInputError("bytes_hex 与 assembly 必须且只能提供一个")
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        start = _address(api, address)
+        if bytes_hex is not None:
+            try:
+                data = bytes.fromhex(re.sub(r"\s+", "", bytes_hex))
+            except ValueError as error:
+                raise ToolInputError("bytes_hex 必须是偶数位十六进制字节") from error
+        else:
+            lines = [item.strip() for item in re.split(r"[;\n]", assembly or "") if item.strip()]
+            if not 1 <= len(lines) <= _MAX_ASSEMBLY_LINES:
+                raise ToolInputError(f"assembly 指令数必须在 1 到 {_MAX_ASSEMBLY_LINES} 之间")
+            data = _assemble(program, start, lines)
+        if not 1 <= len(data) <= _MAX_PATCH_BYTES:
+            raise ToolInputError(f"补丁长度必须在 1 到 {_MAX_PATCH_BYTES} 字节之间")
+        end = start.add(len(data) - 1)
+        block = program.getMemory().getBlock(start)
+        if block is None or not block.isInitialized() or not block.contains(end):
+            raise ToolInputError("补丁必须完整落在同一个已初始化内存块内")
+        old = bytes((int(item) & 0xFF) for item in api.getBytes(start, len(data)))
+        listing = program.getListing()
+        with program_transaction(
+            program, "Patch memory", persist=lambda: workspace.save(program_id)
+        ):
+            first = listing.getCodeUnitContaining(start)
+            last = listing.getCodeUnitContaining(end)
+            listing.clearCodeUnits(
+                first.getMinAddress() if first is not None else start,
+                last.getMaxAddress() if last is not None else end,
+                False,
+            )
+            program.getMemory().setBytes(start, data)
+            instructions = _redisassemble(program, start, end)
+        return {
+            "address": str(start),
+            "old_bytes": old.hex(),
+            "new_bytes": data.hex(),
+            "instructions": instructions,
+        }
+
+    def program_export(
+        program_id: str,
+        format: Literal["c", "header", "binary"],
+        timeout_seconds: int = 300,
+    ) -> dict[str, object]:
+        if format not in {"c", "header", "binary"}:
+            raise ToolInputError("format 必须是 c、header 或 binary")
+        if not 1 <= timeout_seconds <= 3600:
+            raise ToolInputError("timeout_seconds 必须在 1 到 3600 之间")
+        program = workspace.get(program_id).getCurrentProgram()
+        monitor = _timeout_monitor(timeout_seconds)
+
+        def write(stream: BinaryIO) -> None:
+            with tempfile.TemporaryDirectory(prefix="ghidra-mcp-export-") as scratch:
+                target = Path(scratch) / "export.c"
+                if format == "binary":
+                    produced = _export_original(program, target, monitor)
+                else:
+                    produced = _export_c(program, target, monitor, header=format == "header")
+                if monitor.isCancelled():
+                    raise RuntimeError(f"导出超过 {timeout_seconds} 秒被取消")
+                with produced.open("rb") as source:
+                    shutil.copyfileobj(source, stream)
+
+        stored = transfer.store.add_export(_export_name(str(program.getName()), format), write)
+        return stored.to_json()
+
+    patch_annotations = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+    )
+    definitions = (
+        ToolDefinition(
+            "function_signature_set",
+            """用 C 原型设置函数的返回类型、参数和名称。
+
+输入输出与副作用：输入程序会话、函数内地址和如 "int checkPin(NSString *pin)" 的 C 原型，类型按程序数据类型管理器解析，未知类型报错并点名；原型里的函数名与当前名不同时一并重命名；返回入口、旧原型和新原型；在单个事务中修改并保存，失败回滚，再次调用旧原型即可撤销。
+
+何时使用：已确认函数真实签名、希望反编译输出使用正确参数与类型时调用；仅改单个变量时改用 variable_update，只改函数名时改用 function_rename。
+""",
+            function_signature_set,
+        ),
+        ToolDefinition(
+            "variable_update",
+            """重命名或重新指定反编译器所显示变量的类型。
+
+输入输出与副作用：输入程序会话、函数内地址、反编译输出中的变量名（如 local_18、param_1、uVar3）、可选新名称和可选数据类型（完整路径或 int、char * 等类型表达式，至少给一个）；返回函数及变量修改前后的名称、类型和存储位置；先反编译定位变量，再在单个事务中写回数据库并保存，失败回滚。
+
+何时使用：已看懂某个局部变量或参数的用途后调用；要改整个函数原型时改用 function_signature_set，要定义新结构体时先用 data_type_define。
+""",
+            variable_update,
+        ),
+        ToolDefinition(
+            "data_type_define",
+            """解析 C 声明并写入程序数据类型管理器。
+
+输入输出与副作用：输入程序会话、含 struct、union、enum、typedef 或函数 typedef 的 C 源码和目录路径（默认 /mcp）；已有类型可被引用，同名类型被替换；返回每个类型的名称、路径、种类和大小；解析错误以消息和行号报告；单个事务内写入并保存，失败回滚。
+
+何时使用：需要为 Objective-C 对象、协议头或自定义结构建立类型时调用；随后用 variable_update 或 data_type_apply 应用它们。
+""",
+            data_type_define,
+        ),
+        ToolDefinition(
+            "equate_set",
+            """给指令操作数中的常量命名（等价符号）。
+
+输入输出与副作用：输入程序会话、指令起点地址、操作数序号、名称和可选常量值；省略值时操作数必须恰好含一个标量；返回地址、操作数、名称、值及被替换的旧名称；在单个事务中修改并保存，失败回滚，换名再次调用即可替换。
+
+何时使用：已识别 kSecAttrAccessible、errno、ioctl 编号等常量含义时调用；给地址或变量命名时改用 symbol_rename 或 variable_update。
+""",
+            equate_set,
+        ),
+        ToolDefinition(
+            "memory_patch",
+            """用字节或汇编改写已初始化内存，并重新反汇编。
+
+输入输出与副作用：输入程序会话、起始地址，以及 bytes_hex 与 assembly 之一（assembly 可用 ; 或换行分隔多条指令，如 "mov w0,#0; ret"）；补丁必须整体落在同一个已初始化内存块内；返回旧字节、新字节和重新反汇编后的指令；破坏性修改，在单个事务中清除并重建该范围的代码单元后保存，失败回滚，用返回的 old_bytes 再次调用即可还原。
+
+何时使用：把越狱检测等分支改成 NOP 或固定返回值时调用；补丁后用 program_export 的 binary 格式取出修改后的文件，仅查看字节时改用 memory_read。
+""",
+            memory_patch,
+            annotations=patch_annotations,
+        ),
+        ToolDefinition(
+            "program_export",
+            """把程序导出为 C 源码、C 头文件或带补丁的原始二进制文件。
+
+输入输出与副作用：输入程序会话、格式（c、header、binary）和 1 到 3600 秒超时；c 与 header 经 Ghidra CppExporter 反编译全部函数，大程序耗时较长，超时被取消；binary 以原始文件字节叠加 memory_patch 的修改，文件名为原名加 .patched；通用（fat）Mach-O 只导出打开的那个切片，补丁会使代码签名失效，在设备上运行前需重新签名；结果写入文件存储并返回 file_id、名称、大小和 sha256，不修改程序。
+
+何时使用：需要把反编译结果或补丁后的二进制取出时调用，随后用 file_download_create 换取下载票据；只看单个函数时改用 decompile_function。
+""",
+            program_export,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+        ),
+    )
+    for definition in definitions:
+        registry.register(definition)

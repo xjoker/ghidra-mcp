@@ -15,8 +15,22 @@ def _address(api: Any, value: str) -> Any:
     return resolved
 
 
+def _parse_data_type(manager: Any, text: str) -> Any:
+    from ghidra.util.data import DataTypeParser
+    from ghidra.util.data.DataTypeParser import AllowedDataTypes
+
+    try:
+        return DataTypeParser(manager, manager, None, AllowedDataTypes.ALL).parse(text)
+    except Exception as error:
+        raise ToolInputError(f"数据类型不存在或无法解析：{text}") from error
+
+
 def _data_type(program: Any, path: str) -> Any:
-    value = program.getDataTypeManager().getDataType(path)
+    """按完整路径解析，否则按 `int`、`char *`、`MyStruct[4]` 这类类型表达式解析。"""
+    manager = program.getDataTypeManager()
+    value = manager.getDataType(path)
+    if value is None:
+        value = _parse_data_type(manager, path)
     if value is None:
         raise ToolInputError(f"数据类型不存在：{path}")
     return value

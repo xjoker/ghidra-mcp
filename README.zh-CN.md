@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 44 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 50 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -74,6 +74,19 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 ```
 
 票据有效期为 `GHIDRA_MCP_TRANSFER_TTL_SECONDS`（默认 900 秒），期内可重试；上传槽位只能成功填充一次（再次上传返回 409）。上传受 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 限制，并按声明的大小与 SHA-256 校验，原子发布。文件保存在存储根目录下的 `files/`，随项目卷持久化。存储的文件保留净化后的原文件名（`files/<file_id>/data/<name>`），因此 Ghidra 项目名有意义；`file_list` 列出已完成的文件。没有自动清理，请用 `file_delete`（有程序会话打开该文件时会拒绝）。
+
+## 改进输出、补丁与导出
+
+| 工具 | 用途 |
+| --- | --- |
+| `function_signature_set` | 应用 C 原型，如 `int checkPin(NSString *pin)`；名称不同时一并重命名。未知类型名会被点名拒绝。 |
+| `variable_update` | 按反编译器显示的名称（`local_18`、`param_1`、`uVar3`）重命名或重设变量类型。 |
+| `data_type_define` | 把 C 的 `struct`、`union`、`enum`、`typedef` 和函数 typedef 声明解析进指定目录（默认 `/mcp`），同名类型被替换。 |
+| `equate_set` | 给常量操作数命名（`kSecAttrAccessible...`、errno、ioctl 编号）。 |
+| `memory_patch` | 用字节（`bytes_hex`）或汇编（`assembly`，如 `mov w0,#0; ret`）改写内存并重新反汇编。破坏性操作，返回 `old_bytes` 以便还原。 |
+| `program_export` | 导出 `c`、`header`，或带补丁的原始 `binary`（`<name>.patched.<ext>`）到文件存储，再用 `file_download_create` 取回。C 导出会反编译全部函数，可能很慢，由 `timeout_seconds` 限制。 |
+
+每次写入都在单个 Ghidra 事务中完成并保存，同时返回修改前后的值。
 
 ## iOS 与 Mach-O 分析
 

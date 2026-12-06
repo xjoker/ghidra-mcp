@@ -1,5 +1,7 @@
 """反编译与函数图分析工具。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from itertools import islice
 from typing import Any
 
@@ -24,6 +26,21 @@ def _function(api: Any, address: str) -> Any:
     return function
 
 
+@contextmanager
+def decompiled(program: Any, function: Any, timeout_seconds: int) -> Iterator[Any]:
+    """打开反编译器并产出完成的结果；离开时释放反编译器。"""
+    decompiler = _new_decompiler()
+    try:
+        if not decompiler.openProgram(program):
+            raise RuntimeError(f"反编译器无法打开程序：{decompiler.getLastMessage()}")
+        results = decompiler.decompileFunction(function, timeout_seconds, None)
+        if not results.decompileCompleted():
+            raise RuntimeError(f"反编译失败：{decompiler.getLastMessage()}")
+        yield results
+    finally:
+        decompiler.dispose()
+
+
 def _identity(function: Any) -> dict[str, str]:
     return {"name": str(function.getName()), "entry_point": str(function.getEntryPoint())}
 
@@ -42,24 +59,16 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         function = _function(api, address)
-        decompiler = _new_decompiler()
-        try:
-            if not decompiler.openProgram(program):
-                raise RuntimeError(f"反编译器无法打开程序：{decompiler.getLastMessage()}")
-            results = decompiler.decompileFunction(function, timeout_seconds, None)
-            if not results.decompileCompleted():
-                raise RuntimeError(f"反编译失败：{decompiler.getLastMessage()}")
-            decompiled = results.getDecompiledFunction()
-            if decompiled is None:
+        with decompiled(program, function, timeout_seconds) as results:
+            decompiled_function = results.getDecompiledFunction()
+            if decompiled_function is None:
                 raise RuntimeError("反编译完成但没有生成 C 文本")
-            text = str(decompiled.getC())
+            text = str(decompiled_function.getC())
             return {
                 **_identity(function),
                 "c": text[:max_chars],
                 "truncated": len(text) > max_chars,
             }
-        finally:
-            decompiler.dispose()
 
     def call_graph(program_id: str, address: str, limit: int = 100) -> dict[str, object]:
         if not 1 <= limit <= 1000:

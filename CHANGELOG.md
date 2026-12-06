@@ -19,7 +19,8 @@ Analysis and iOS
 - Added `macho_info` (header, platform and SDK, dylibs, rpaths, UUID, FairPlay `cryptid` warning, entitlements), `imports_exports_list`, and `objc_classes` (classes with superclass, including external ones such as `NSObject`, methods with implementation addresses, protocols, categories).
 - `program_info` (contract version 2) reports source languages detected by Ghidra 12.2, selected program options, the creating Ghidra version, and `reanalysis_recommended`.
 - `analysis_status`, `analysis_start`, and `analysis_cancel` (contract version 2) return a bounded `log_tail` of the Ghidra analysis log.
-- Raised the default tool cap from 40 to 64; the default catalog has 44 tools.
+- Added write-side reverse-engineering tools: `function_signature_set` (C prototype, renames when the name differs), `variable_update` (rename/retype by decompiler variable name), `data_type_define` (C declarations into a category), `equate_set`, `memory_patch` (bytes or assembly, re-disassembles; destructive), and `program_export` (`c`, `header`, or the original `binary` with patches, via file storage). Data type arguments of `data_type_apply` and `variable_update` now also accept type expressions such as `int` or `char *`.
+- Raised the default tool cap from 40 to 64; the default catalog has 50 tools.
 - Swift demangling is not available in the container: no small, reproducibly pinned `swift-demangle` exists outside the multi-gigabyte Swift toolchain.
 
 CI

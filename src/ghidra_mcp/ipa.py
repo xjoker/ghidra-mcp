@@ -11,7 +11,13 @@ import zipfile
 
 from . import macho
 from .ipa_facts import ats_facts, entitlement_facts, identify_sdks
-from .archives import MAX_ZIP_MEMBERS, ArchiveError, enclosing_bundle, open_zip, read_member
+from .archives import (
+    MEMBER_READ_ERRORS,
+    ArchiveError,
+    enclosing_bundle,
+    open_zip,
+    read_member,
+)
 
 _MAX_COMPONENTS = 2000
 _MAX_PLIST_BYTES = 8 * 1024 * 1024
@@ -29,6 +35,12 @@ _BUNDLE_SUFFIX_KINDS = {
     ".xpc": "xpc_service",
 }
 _MAX_BUNDLES = 500
+# 二进制 plist 允许多处共享同一个对象：几百字节就能描述 2^60 个节点的树。转成 JSON 结构时
+# 节点数、字符数与深度都有上限，超出的部分换成 _TRUNCATED。
+_PLIST_MAX_NODES = 50_000
+_PLIST_MAX_CHARS = 4 * 1024 * 1024
+_PLIST_MAX_DEPTH = 64
+_TRUNCATED = "<truncated>"
 
 
 class IpaError(ArchiveError):
@@ -48,38 +60,74 @@ def _app_dir(names: list[str]) -> str:
 
 
 def _plist(archive: zipfile.ZipFile, name: str, limit: int) -> dict[str, Any]:
-    try:
-        value = plistlib.loads(read_member(archive, name, limit))
-    except (plistlib.InvalidFileException, ValueError, OverflowError) as error:
-        raise IpaError(f"{name} 不是有效的 plist") from error
+    """读成员并解析为有界的 JSON 安全字典（见 _PlainWalk）；不是字典时返回空字典。"""
+
+    value = _load_plist(read_member(archive, name, limit))
+    if value is None:
+        raise IpaError(f"{name} 不是有效的 plist")
     return value if isinstance(value, dict) else {}
 
 
-def _plain(value: Any) -> Any:
-    """plist 值转 JSON 安全结构。"""
+def _load_plist(blob: bytes) -> Any:
+    """plist 的唯一入口：解析失败返回 None，成功时经 _PlainWalk 变成有界的 JSON 安全结构。"""
 
-    if isinstance(value, dict):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if isinstance(value, (bytes, bytearray)):
-        return f"<{len(value)} bytes>"
-    return value
+    try:
+        value = plistlib.loads(blob)
+    except (plistlib.InvalidFileException, ValueError, OverflowError, TypeError, RecursionError):
+        return None
+    return _PlainWalk().walk(value, 0)
+
+
+class _PlainWalk:
+    """plist 值转 JSON 安全结构：键一律为字符串，日期为 ISO 文本，字节只报长度；有上限。"""
+
+    def __init__(self) -> None:
+        self.nodes = _PLIST_MAX_NODES
+        self.chars = _PLIST_MAX_CHARS
+
+    def walk(self, value: Any, depth: int) -> Any:
+        self.nodes -= 1
+        if self.nodes < 0 or depth > _PLIST_MAX_DEPTH:
+            return _TRUNCATED
+        if isinstance(value, dict):
+            mapping: dict[str, Any] = {}
+            for key, item in value.items():
+                if self.nodes <= 0:
+                    mapping[_TRUNCATED] = _TRUNCATED
+                    break
+                mapping[self.text(str(key))] = self.walk(item, depth + 1)
+            return mapping
+        if isinstance(value, (list, tuple)):
+            items: list[Any] = []
+            for item in value:
+                if self.nodes <= 0:
+                    items.append(_TRUNCATED)
+                    break
+                items.append(self.walk(item, depth + 1))
+            return items
+        if isinstance(value, str):
+            return self.text(value)
+        if isinstance(value, (datetime, date)):
+            return value.isoformat()
+        if isinstance(value, (bytes, bytearray)):
+            return f"<{len(value)} bytes>"
+        return value
+
+    def text(self, value: str) -> str:
+        self.chars -= len(value)
+        return value if self.chars >= 0 else _TRUNCATED
 
 
 def main_executable(path: Path) -> str | None:
     """IPA 主可执行文件在 zip 内的路径；不是 IPA 返回 None。供 program_open 快速提示用。"""
 
     try:
-        with zipfile.ZipFile(path) as archive:
-            names = [info.filename for info in archive.infolist()[:MAX_ZIP_MEMBERS]]
-            app = _app_dir(names)
+        with open_zip(path) as archive:
+            app = _app_dir(archive.namelist())
             executable = _plist(archive, f"{app}/Info.plist", _MAX_PLIST_BYTES).get(
                 "CFBundleExecutable"
             )
-    except (ArchiveError, zipfile.BadZipFile, OSError):
+    except ArchiveError:
         return None
     return f"{app}/{executable}" if isinstance(executable, str) else app
 
@@ -91,18 +139,22 @@ def _strings(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _app_summary(info: dict[str, Any], app: str) -> dict[str, Any]:
     family = info.get("UIDeviceFamily")
     families = (
         [item for item in family if isinstance(item, int)] if isinstance(family, list) else []
     )
     return {
-        "bundle_id": info.get("CFBundleIdentifier"),
-        "name": info.get("CFBundleDisplayName") or info.get("CFBundleName"),
-        "version": info.get("CFBundleShortVersionString"),
-        "build": info.get("CFBundleVersion"),
-        "executable": info.get("CFBundleExecutable"),
-        "minimum_os": info.get("MinimumOSVersion"),
+        "bundle_id": _text(info.get("CFBundleIdentifier")),
+        "name": _text(info.get("CFBundleDisplayName")) or _text(info.get("CFBundleName")),
+        "version": _text(info.get("CFBundleShortVersionString")),
+        "build": _text(info.get("CFBundleVersion")),
+        "executable": _text(info.get("CFBundleExecutable")),
+        "minimum_os": _text(info.get("MinimumOSVersion")),
         "supported_platforms": _strings(info.get("CFBundleSupportedPlatforms")),
         "device_family": [_DEVICE_FAMILIES.get(item, str(item)) for item in families],
         "app_path": app,
@@ -133,23 +185,22 @@ def _provisioning(archive: zipfile.ZipFile, app: str) -> dict[str, Any] | None:
     start, end = blob.find(b"<?xml"), blob.rfind(b"</plist>")
     if start < 0 or end < start:
         return {"error": "embedded.mobileprovision 中没有找到 plist"}
-    try:
-        profile = plistlib.loads(blob[start : end + len(b"</plist>")])
-    except (plistlib.InvalidFileException, ValueError):
+    profile = _load_plist(blob[start : end + len(b"</plist>")])
+    if not isinstance(profile, dict):
         return {"error": "embedded.mobileprovision 的 plist 无法解析"}
-    entitlements = profile.get("Entitlements") if isinstance(profile, dict) else None
+    entitlements = profile.get("Entitlements")
     entitlements = entitlements if isinstance(entitlements, dict) else {}
     teams = _strings(profile.get("TeamIdentifier"))
     devices = profile.get("ProvisionedDevices")
     return {
-        "name": profile.get("Name"),
+        "name": _text(profile.get("Name")),
         "team_id": teams[0] if teams else entitlements.get("com.apple.developer.team-identifier"),
-        "creation_date": _plain(profile.get("CreationDate")),
-        "expiration_date": _plain(profile.get("ExpirationDate")),
+        "creation_date": _text(profile.get("CreationDate")),
+        "expiration_date": _text(profile.get("ExpirationDate")),
         "get_task_allow": entitlements.get("get-task-allow"),
         "provisions_all_devices": bool(profile.get("ProvisionsAllDevices")),
         "provisioned_devices": len(devices) if isinstance(devices, list) else 0,
-        "entitlements": _plain(entitlements),
+        "entitlements": entitlements,
     }
 
 
@@ -157,11 +208,10 @@ def _binary_entitlements(signature: dict[str, Any] | None) -> dict[str, Any] | N
     text = signature.get("entitlements") if signature else None
     if not isinstance(text, str):
         return None
-    try:
-        value = plistlib.loads(text.encode("utf-8"))
-    except (plistlib.InvalidFileException, ValueError):
+    value = _load_plist(text.encode("utf-8"))
+    if value is None:
         return {"raw": text}
-    return _plain(value) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else None
 
 
 # ---- Mach-O 组件 --------------------------------------------------------------------------------
@@ -254,7 +304,7 @@ def _component(
             signature = None
             if kind in _SIGNED_KINDS:
                 signature = _main_signature(read, images)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
+    except MEMBER_READ_ERRORS:
         return None
     encrypted_archs = [image.arch for image in images if image.encrypted]
     component = {
@@ -319,11 +369,11 @@ def _bundle_row(
         "kind": kind,
         "path": directory,
         "name_on_disk": stem,
-        "bundle_id": info.get("CFBundleIdentifier"),
-        "name": info.get("CFBundleDisplayName") or info.get("CFBundleName"),
-        "version": info.get("CFBundleShortVersionString"),
-        "build": info.get("CFBundleVersion"),
-        "minimum_os": info.get("MinimumOSVersion"),
+        "bundle_id": _text(info.get("CFBundleIdentifier")),
+        "name": _text(info.get("CFBundleDisplayName")) or _text(info.get("CFBundleName")),
+        "version": _text(info.get("CFBundleShortVersionString")),
+        "build": _text(info.get("CFBundleVersion")),
+        "minimum_os": _text(info.get("MinimumOSVersion")),
         "executable": executable,
         "executable_path": member if member in names else None,
         "binary": None
@@ -427,9 +477,9 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
         "security": {
             "url_schemes": _url_schemes(info),
             "queried_schemes": _strings(info.get("LSApplicationQueriesSchemes")),
-            "ats": {"config": _plain(ats), **facts},
+            "ats": {"config": ats, **facts},
             "background_modes": _strings(info.get("UIBackgroundModes")),
-            "usage_descriptions": _plain(usage),
+            "usage_descriptions": usage,
             "entitlements": entitlements,
             "entitlement_facts": entitlement_facts(entitlements or provisioning_entitlements),
             "associated_domains": domains,

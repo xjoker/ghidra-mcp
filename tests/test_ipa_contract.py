@@ -1,5 +1,6 @@
 from hashlib import sha256
 import io
+import json
 from pathlib import Path
 import plistlib
 import struct
@@ -260,3 +261,65 @@ def test_program_open_on_an_ipa_names_the_main_executable(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match=r"file_inspect.*member.*Payload/Probe\.app/Probe"):
         tools["program_open"].handler(file_id=stored.file_id, analyze=False)
     assert fake.opened == []
+
+
+def info_only_ipa(path: Path, info: bytes, extra: dict[str, bytes] | None = None) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Payload/App.app/Info.plist", info)
+        for name, data in (extra or {}).items():
+            archive.writestr(name, data)
+    return path
+
+
+def retype_key(blob: bytes, key: bytes, replacement: bytes) -> bytes:
+    """Overwrite a short ASCII key object in a binary plist with another object of the same size."""
+
+    marker = bytes([0x50 | len(key)]) + key
+    assert blob.count(marker) == 1
+    return blob.replace(marker, replacement.ljust(len(marker), b"\0"))
+
+
+def test_shared_objects_in_a_binary_plist_are_walked_with_a_budget(tmp_path: Path) -> None:
+    from ghidra_mcp import ipa
+
+    shared: list = ["leaf"]
+    for _ in range(60):  # 2^60 个节点，二进制 plist 里只占几百字节
+        shared = [shared, shared]
+    info = {"CFBundleExecutable": "App", "NSAppTransportSecurity": {"NSExceptionDomains": {
+        "a.com": {"NSExceptionAllowsInsecureHTTPLoads": True, "k": shared}}}}  # fmt: skip
+    blob = plistlib.dumps(info, fmt=plistlib.FMT_BINARY)
+    assert len(blob) < 1024
+
+    report = ipa.inspect_ipa(info_only_ipa(tmp_path / "dag.ipa", blob))
+
+    ats = report["security"]["ats"]
+    assert ats["exception_domains"][0]["allows_insecure_http"] is True
+    assert "<truncated>" in json.dumps(ats["config"])
+    assert len(json.dumps(report)) < 4_000_000
+
+
+def test_info_plist_values_of_the_wrong_type_are_skipped(tmp_path: Path) -> None:
+    from ghidra_mcp import ipa
+
+    base = {"CFBundleExecutable": "App", "CFBundleIdentifier": "com.x", "zz": 1}
+    base["NSAppTransportSecurity"] = {"NSExceptionDomains": {"a.com": {}, "yy": {}}}
+    blob = plistlib.dumps(base, fmt=plistlib.FMT_BINARY)
+    blob = retype_key(retype_key(blob, b"zz", b"\x10\x05"), b"yy", b"\x10\x05")  # 两个整数键
+    kit = plistlib.dumps({"CFBundleExecutable": "Kit", "CFBundleIdentifier": 7})
+    report = ipa.inspect_ipa(info_only_ipa(tmp_path / "types.ipa", blob, {
+        "Payload/App.app/Frameworks/Kit.framework/Info.plist": kit}))  # fmt: skip
+
+    assert [row["domain"] for row in report["security"]["ats"]["exception_domains"]] == [
+        "5",
+        "a.com",
+    ]
+    assert next(row for row in report["bundles"] if row["kind"] == "framework")["bundle_id"] is None
+
+    depth = 5000
+    deep = (
+        b'<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key>'
+        b"<string>App</string><key>NSAppTransportSecurity</key><dict><key>x</key>"
+        + b"<array>" * depth + b"</array>" * depth + b"</dict></dict></plist>"
+    )  # fmt: skip
+    report = ipa.inspect_ipa(info_only_ipa(tmp_path / "deep.ipa", deep))
+    assert "<truncated>" in json.dumps(report["security"]["ats"]["config"])

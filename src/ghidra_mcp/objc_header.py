@@ -46,6 +46,8 @@ _QUALIFIERS = {
     "j": "_Complex",
 }
 _MAX_DEPTH = 8
+# 拆分只需走过编码；比显示深度宽松，过深的编码才整串归为一项。
+_MAX_SKIP_DEPTH = 64
 
 
 class _Cursor:
@@ -157,25 +159,29 @@ def split_encodings(text: str) -> list[str]:
         start = cursor.pos
         while cursor.peek() in _QUALIFIERS:
             cursor.take()
-        _skip_one(cursor)
+        _skip_one(cursor, 0)
         items.append(text[start : cursor.pos])
         cursor.number()
     return items
 
 
-def _skip_one(cursor: _Cursor) -> None:
+def _skip_one(cursor: _Cursor, depth: int) -> None:
+    if depth > _MAX_SKIP_DEPTH:
+        # 嵌套过深：余下整串归入这一项，decode_type 会把它显示为 nested too deeply。
+        cursor.pos = len(cursor.text)
+        return
     kind = cursor.take()
     if kind in "{(":
         cursor.until("}" if kind == "{" else ")")
     elif kind == "[":
         cursor.number()
         while cursor.peek() not in ("]", ""):
-            _skip_one(cursor)
+            _skip_one(cursor, depth + 1)
         cursor.take()
     elif kind == "^":
         while cursor.peek() in _QUALIFIERS:
             cursor.take()
-        _skip_one(cursor)
+        _skip_one(cursor, depth + 1)
     elif kind == "b":
         cursor.number()
     elif kind == "@":

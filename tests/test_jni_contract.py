@@ -436,6 +436,19 @@ def test_a_gap_splits_the_run_into_two_tables() -> None:
     assert [m.name for m in second.methods] == ["verify", "wipe"]
 
 
+def test_registered_names_and_signatures_are_modified_utf8() -> None:
+    entries = [
+        ("secret", "(I)V", 0x1100),
+        ("verify", "(Lcom/ex/\u00dcber;)V", 0x1200),  # 非 ASCII 类名
+        ("$jacocoInit", "()[Z", 0x1300),  # javac 生成的名字以 $ 开头
+    ]
+    memory, _, _ = image(entries)
+
+    (table,) = jni.find_native_tables(memory)
+
+    assert [(m.name, m.signature) for m in table.methods] == [(n, s) for n, s, _ in entries]
+
+
 def replace_block(memory: jni.MemoryImage, name: str, data: bytes) -> jni.MemoryImage:
     blocks = tuple(
         jni.Block(b.name, b.start, data, b.executable) if b.name == name else b

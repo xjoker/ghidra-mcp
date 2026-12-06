@@ -14,7 +14,7 @@ import struct
 from typing import Any
 import zipfile
 
-from .archives import MAX_ZIP_MEMBERS, ArchiveError, open_zip, read_member
+from .archives import MEMBER_READ_ERRORS, ArchiveError, open_zip, read_member
 
 _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 _MAX_STRINGS = 500_000
@@ -22,6 +22,8 @@ _MAX_NODES = 200_000
 _MAX_DEPTH = 256
 _MAX_ATTRIBUTES = 4096
 _MAX_STRING_CHARS = 1 << 20
+# 整个清单里所有字符串引用的总字符数：同一个长字符串被几万个属性引用时，解码树与输出都按引用计。
+_MAX_REFERENCED_CHARS = 8 * 1024 * 1024
 _MAX_COMPONENTS = 1000
 _MAX_PERMISSIONS = 1000
 _MAX_META_DATA = 200
@@ -150,10 +152,23 @@ class _StringPool:
         if self._base > end:
             raise AxmlError("字符串区起点超出块范围")
         self._offsets = struct.unpack_from(f"<{count}I", data, offsets_at) if count else ()
+        self._decoded: dict[int, str] = {}
+        self._referenced_chars = 0
 
     def get(self, index: int) -> str | None:
+        """第 index 个字符串；每个下标只解码一次，所有引用的总字符数有上限。"""
+
         if index == NO_INDEX:
             return None
+        text = self._decoded.get(index)
+        if text is None:
+            text = self._decoded[index] = self._decode(index)
+        self._referenced_chars += len(text)
+        if self._referenced_chars > _MAX_REFERENCED_CHARS:
+            raise AxmlError("清单引用的字符串总量超过上限")
+        return text
+
+    def _decode(self, index: int) -> str:
         if not 0 <= index < len(self._offsets):
             raise AxmlError("字符串索引越界")
         position = self._base + self._offsets[index]
@@ -525,7 +540,7 @@ def _hash_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str | None:
         with archive.open(info) as stream:
             while chunk := stream.read(_HASH_CHUNK):
                 digest.update(chunk)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
+    except MEMBER_READ_ERRORS:
         return None
     return digest.hexdigest()[:_HASH_PREFIX]
 
@@ -571,7 +586,7 @@ def _dex_files(archive: zipfile.ZipFile) -> list[dict[str, Any]]:
         try:
             with archive.open(info) as stream:
                 head = stream.read(0x70)
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
+        except MEMBER_READ_ERRORS:
             head = b""
         if len(head) >= 0x70 and head[:4] == b"dex\n":
             row["version"] = head[4:7].decode("ascii", errors="replace")
@@ -685,6 +700,6 @@ def inspect_apk(path: Path) -> dict[str, Any]:
             "signing": _signing(archive, path),
             "split_hints": _split_hints(archive, manifest),
             "has_resources_arsc": "resources.arsc" in archive.namelist(),
-            "member_count": min(len(archive.infolist()), MAX_ZIP_MEMBERS),
+            "member_count": len(archive.infolist()),
         }
     return report

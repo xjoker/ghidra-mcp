@@ -535,8 +535,9 @@ STRING_RULES: tuple[StringRule, ...] = (
 
 # 与 URL/IP 规则一起用的白名单：这些主机几乎总是系统或框架自带，不值得报告。
 BENIGN_URL_HOSTS = re.compile(
-    r"^(https?|wss?)://(www\.apple\.com|apple\.com|ns\.adobe\.com|www\.w3\.org|w3\.org|schemas\.[a-z.]+|"
-    r"purl\.org|xmlpull\.org|java\.sun\.com|xml\.apache\.org|www\.opengis\.net|localhost|127\.0\.0\.1)(?=[/:?#]|$)",
+    r"^(https?|wss?)://(www\.apple\.com|apple\.com|ns\.adobe\.com|www\.w3\.org|w3\.org|"
+    r"schemas\.android\.com|schemas\.xmlsoap\.org|schemas\.microsoft\.com|"
+    r"schemas\.openxmlformats\.org|purl\.org|xmlpull\.org|java\.sun\.com|xml\.apache\.org|www\.opengis\.net|localhost|127\.0\.0\.1)(?=[/:?#]|$)",
     re.IGNORECASE,
 )
 

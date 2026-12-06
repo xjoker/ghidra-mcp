@@ -290,6 +290,46 @@ def test_oversized_dynamic_symbol_table_is_bounded(monkeypatch: pytest.MonkeyPat
     assert parse(build_elf(imports=("a", "b", "c", "d"))).info["symbols"]["dynamic_total"] == 1
 
 
+def gnu_hash_only_elf(program_headers: int, chain_words: int) -> bytes:
+    """No section headers, a DT_GNU_HASH whose chain ends after `chain_words` words, and
+    `program_headers` program headers that every vaddr lookup has to scan."""
+
+    ph_off, entry = 64, 56
+    dyn_off = ph_off + entry * program_headers
+    hash_off = dyn_off + 48
+    chain = bytes(4 * (chain_words - 1)) + struct.pack("<I", 1)
+    gnu = struct.pack("<IIIII", 1, 0, 0, 0, 0) + chain
+    size = hash_off + len(gnu)
+    dyn = struct.pack("<qQqQqQ", elf.DT_SYMTAB, 0, elf.DT_GNU_HASH, hash_off, 0, 0)
+    phdr = struct.Struct("<IIQQQQQQ")
+    headers = phdr.pack(elf.PT_DYNAMIC, 6, dyn_off, dyn_off, dyn_off, 48, 48, 8)
+    headers += phdr.pack(0, 0, 0, 0, 0, 0, 0, 0) * (program_headers - 2)
+    headers += phdr.pack(elf.PT_LOAD, 5, 0, 0, 0, size, size, 0x1000)
+    header = (
+        b"\x7fELF\x02\x01\x01"
+        + bytes(9)
+        + struct.pack(
+            "<HHIQQQIHHHHHH", 3, 183, 1, 0, ph_off, 0, 0, 64, entry, program_headers, 64, 0, 0
+        )
+    )
+    return header + headers + dyn + gnu
+
+
+def test_a_long_gnu_hash_chain_is_read_in_bulk() -> None:
+    data = gnu_hash_only_elf(program_headers=2000, chain_words=300_000)
+    reads = 0
+
+    def read(offset: int, length: int) -> bytes:
+        nonlocal reads
+        reads += 1
+        return data[offset : offset + length]
+
+    info = elf.parse_elf(read, len(data)).info
+
+    assert info["symbols"]["dynamic_total"] > 0
+    assert reads < 2000 + 100  # 每个程序头读一次，链只读几块；逐字读要 30 万次
+
+
 # ---- 工具 ---------------------------------------------------------------------------------------
 
 

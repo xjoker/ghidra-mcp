@@ -9,17 +9,33 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import difflib
 import logging
+import lzma
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any
 import zipfile
+import zlib
 
 from . import formats
 from .files import FileStore, StoredFile, sanitize_name
 
 _LOGGER = logging.getLogger(__name__)
 
-MAX_ZIP_MEMBERS = 200_000
+MAX_ZIP_MEMBERS = formats.MAX_ZIP_MEMBERS
+MAX_ZIP_DIRECTORY_BYTES = formats.MAX_ZIP_DIRECTORY_BYTES
+
+# 读一个成员时 zipfile 可能抛出的全部异常：本地头损坏、解压流损坏（zlib/lzma）、流提前结束、
+# 加密或不支持的压缩方式、本地头里的文件名不是合法 UTF-8。一个坏成员不能让整个调用失败。
+MEMBER_READ_ERRORS: tuple[type[Exception], ...] = (
+    zipfile.BadZipFile,
+    zlib.error,
+    lzma.LZMAError,
+    EOFError,
+    NotImplementedError,
+    RuntimeError,
+    OSError,
+    UnicodeDecodeError,
+)
 MAX_EXTRACT_PATHS = 32
 _COPY_CHUNK = 1024 * 1024
 _MIN_SNIFF_BYTES = 4
@@ -44,6 +60,10 @@ class ArchiveMember:
 
 
 def open_zip(path: Path) -> zipfile.ZipFile:
+    if formats.zip_directory_too_large(path):
+        raise ArchiveError(
+            f"压缩包成员数超过上限 {MAX_ZIP_MEMBERS}，或中央目录超过 {MAX_ZIP_DIRECTORY_BYTES} 字节"
+        )
     try:
         archive = zipfile.ZipFile(path)
     except OSError as error:
@@ -52,9 +72,6 @@ def open_zip(path: Path) -> zipfile.ZipFile:
         raise ArchiveError(f"无法读取文件：{error.strerror or type(error).__name__}") from error
     except (zipfile.BadZipFile, ValueError, EOFError) as error:
         raise ArchiveError("文件不是有效的 zip 压缩包（IPA、APK、AAR、JAR 都是 zip）") from error
-    if len(archive.infolist()) > MAX_ZIP_MEMBERS:
-        archive.close()
-        raise ArchiveError(f"压缩包成员数超过上限 {MAX_ZIP_MEMBERS}")
     return archive
 
 
@@ -67,7 +84,7 @@ def read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
     try:
         with archive.open(info) as stream:
             data = stream.read(limit + 1)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
+    except MEMBER_READ_ERRORS as error:
         raise ArchiveError(f"无法读取 {name}：{type(error).__name__}") from error
     if len(data) > limit:
         raise ArchiveError(f"{name} 实际内容超过读取上限 {limit}")
@@ -92,7 +109,7 @@ def sniff(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> formats.DetectedFo
     try:
         with archive.open(info) as stream:
             head = stream.read(formats.MEMBER_HEAD_BYTES)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
+    except MEMBER_READ_ERRORS:
         return formats.UNKNOWN
     return formats.detect_bytes(head, info.file_size)
 
@@ -224,7 +241,7 @@ def _copier(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Callable[[Any], 
                             f"{info.filename} 的实际内容超过声明大小 {info.file_size}"
                         )
                     stream.write(chunk)
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
+        except MEMBER_READ_ERRORS as error:
             raise ArchiveError(f"无法读取 {info.filename}：{type(error).__name__}") from error
         if written != info.file_size:
             raise ArchiveError(f"{info.filename} 的实际内容短于声明大小")

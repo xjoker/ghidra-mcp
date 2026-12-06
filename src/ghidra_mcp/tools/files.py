@@ -165,6 +165,11 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         return _page(matched, offset, limit, "files")
 
     def file_delete(file_id: str, include_children: bool = False) -> dict[str, Any]:
+        # 与 archive_extract 互斥：否则提取可能在列出子文件之后、删掉压缩包之前写入新的子文件。
+        with store.extract_lock:
+            return _delete(file_id, include_children)
+
+    def _delete(file_id: str, include_children: bool) -> dict[str, Any]:
         target = _stored(file_id)
         children = [item for item in store.list() if item.parent_file_id == target.file_id]
         doomed = [target, *(children if include_children else [])]

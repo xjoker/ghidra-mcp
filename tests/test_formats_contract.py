@@ -200,3 +200,55 @@ def test_store_records_the_format_and_detects_old_files_lazily(tmp_path: Path) -
     assert reloaded.format.format == "elf" and reloaded.format.arch == "aarch64"
     assert reloaded.parent_file_id is None and reloaded.member is None
     assert meta.read_bytes() == before
+
+
+def central_directory_zip(path: Path, entries: int, declared: int) -> Path:
+    """A zip of empty stored members whose end record claims `declared` members."""
+
+    local = struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, 1, 0) + b"a"
+    directory = b"".join(
+        struct.pack("<4s6H3I5H2I", b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0)
+        + b"%08d" % index
+        for index in range(entries)
+    )
+    end = struct.pack(
+        "<4s4H2IH", b"PK\x05\x06", 0, 0, declared, declared, len(directory), len(local), 0
+    )
+    path.write_bytes(local + directory + end)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("entries", "declared"),
+    [(11, 1), (3, 11)],
+    ids=["end-record-understates-the-count", "end-record-declares-too-many"],
+)
+def test_oversized_zip_directories_are_refused_before_zipfile_parses_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries: int, declared: int
+) -> None:
+    from ghidra_mcp import archives
+
+    monkeypatch.setattr(formats, "MAX_ZIP_MEMBERS", 10)
+    path = central_directory_zip(tmp_path / "many.zip", entries, declared)
+
+    def never(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("zipfile parsed a directory over the limit")
+
+    monkeypatch.setattr(zipfile, "ZipFile", never)
+    assert detect_path(path) == DetectedFormat("zip")  # 不按成员名细分
+    with pytest.raises(archives.ArchiveError, match="成员数超过上限"):
+        archives.open_zip(path)
+
+
+def test_zip_directories_at_the_limit_still_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import archives
+
+    monkeypatch.setattr(formats, "MAX_ZIP_MEMBERS", 10)
+    with archives.open_zip(central_directory_zip(tmp_path / "ten.zip", 10, 10)) as archive:
+        assert len(archive.infolist()) == 10
+
+    monkeypatch.setattr(formats, "MAX_ZIP_DIRECTORY_BYTES", 100)
+    with pytest.raises(archives.ArchiveError, match="中央目录超过"):
+        archives.open_zip(central_directory_zip(tmp_path / "big.zip", 3, 3))

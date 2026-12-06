@@ -226,7 +226,7 @@ def decode_export(symbol: str) -> DecodedExport | None:
 
 # ---- JNINativeMethod 表 -------------------------------------------------------------------------
 
-_IDENTIFIER = re.compile(r"[^\W\d][\w$]*")
+_IDENTIFIER = re.compile(r"(?:[^\W\d]|\$)[\w$]*")  # javac 生成的名字可以以 $ 开头
 _MAX_NAME_BYTES = 256
 _MAX_SIGNATURE_BYTES = _MAX_DESCRIPTOR_CHARS
 _MAX_TABLES = 256
@@ -341,14 +341,23 @@ def _entry(lookup: _Lookup, name_pointer: int, signature_pointer: int, code_poin
     raw_name = lookup.c_string(name_pointer, _MAX_NAME_BYTES)
     if not raw_name:
         return None
-    try:
-        name, signature = raw_name.decode("utf-8"), raw_signature.decode("ascii")
-    except UnicodeDecodeError:
+    name, signature = _modified_utf8(raw_name), _modified_utf8(raw_signature)
+    if name is None or signature is None:
         return None
     descriptor = parse_method_descriptor(signature)
     if descriptor is None or not _IDENTIFIER.fullmatch(name):
         return None
     return name, signature, descriptor
+
+
+def _modified_utf8(raw: bytes) -> str | None:
+    """JNI 的字符串是 modified UTF-8：补充平面字符写成两个各 3 字节的代理项，这里合成一个字符。"""
+
+    try:
+        text = raw.decode("utf-8", "surrogatepass")
+        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    except UnicodeError:
+        return None
 
 
 def find_native_tables(image: MemoryImage) -> list[NativeTable]:

@@ -172,6 +172,18 @@ def test_method_declarations_pair_arguments_with_selector_parts() -> None:
     )
 
 
+def test_deeply_nested_type_encodings_render_instead_of_crashing() -> None:
+    deep_pointer = "^" * 3000 + "v"
+    assert objc_header.split_encodings(deep_pointer + "16@0:8") == [deep_pointer + "16@0:8"]
+    deep_array = objc_header.method_declaration(
+        "x:", "v24@0:8" + "[1" * 3000 + "i" + "]" * 3000 + "16", is_class=False
+    )
+    assert deep_array.startswith("- (void)x:(void /* nested too deeply */")
+    assert objc_header.split_encodings("v24@0:8" + "^" * 60 + "v16") == [
+        "v", "@", ":", "^" * 60 + "v"
+    ]  # fmt: skip
+
+
 def test_property_declaration_decodes_attribute_strings() -> None:
     prop = objc_header.property_declaration
     assert prop("name", 'T@"NSString",C,N,V_name') == "@property (copy, nonatomic) NSString *name;"
@@ -342,6 +354,9 @@ def test_each_string_rule_matches_a_sample(rule_id: str, text: str) -> None:
 def test_string_rules_skip_benign_hosts_bad_ips_and_plain_words() -> None:
     texts = ["http://www.w3.org/2000/svg", "999.1.2.3", "127.0.0.1", "1.2.3", "hello world"]
     assert not list(security.match_strings(strings_of(*texts)))
+    lookalikes = ["http://schemas.evilcdn.cn/beacon", "http://www.apple.com.evil.cn/x"]
+    assert [hit.evidence for hit in security.match_strings(strings_of(*lookalikes))] == lookalikes
+    assert not list(security.match_strings(strings_of("http://schemas.xmlsoap.org/soap/")))
 
 
 def test_high_entropy_strings_are_flagged_but_identifiers_are_not() -> None:
@@ -489,15 +504,45 @@ def test_elf_group_resolves_by_soname_and_unknown_library_still_matches() -> Non
     assert needed.matches[0].library_matched is True  # DT_NEEDED names the sibling
 
 
+def test_an_import_resolves_only_into_siblings_of_the_same_architecture() -> None:
+    arm32, arm64 = crossbinary.arch_key("ARM", 4), crossbinary.arch_key("AARCH64", 8)
+    v7 = crossbinary.Sibling(
+        "v7", "lib/armeabi-v7a/libcrypto.so", frozenset({"libcrypto.so"}), arm32
+    )
+    v8 = crossbinary.Sibling("v8", "lib/arm64-v8a/libcrypto.so", frozenset({"libcrypto.so"}), arm64)
+    lookup = _exports({"v7": {"EVP_EncryptInit": ("00010abc", "EVP_EncryptInit")},
+                       "v8": {"EVP_EncryptInit": ("00104f00", "EVP_EncryptInit")}})  # fmt: skip
+    entry = crossbinary.ImportEntry("EVP_EncryptInit", "<EXTERNAL>")
+
+    (resolved,) = crossbinary.resolve_imports([entry], [v7, v8], lookup, arch=arm64)
+
+    assert [match.program_id for match in resolved.matches] == ["v8"]
+    (unknown,) = crossbinary.resolve_imports([entry], [v7, v8], lookup)  # 架构未知时不排除
+    assert [match.program_id for match in unknown.matches] == ["v7", "v8"]
+
+
 # ---- tools with fakes ------------------------------------------------------------------------
 
 
 class FakeProgram:
-    def __init__(self, fmt: str, names: dict[str, tuple[str, str | None]] | None = None) -> None:
+    def __init__(
+        self,
+        fmt: str,
+        names: dict[str, tuple[str, str | None]] | None = None,
+        processor: str = "AARCH64",
+        pointer_size: int = 8,
+    ) -> None:
         self.fmt, self.names = fmt, names or {}
+        self.processor, self.pointer_size = processor, pointer_size
 
     def getExecutableFormat(self) -> str:
         return self.fmt
+
+    def getLanguage(self):
+        return SimpleNamespace(getProcessor=lambda: self.processor)
+
+    def getDefaultPointerSize(self) -> int:
+        return self.pointer_size
 
     def getSymbolTable(self):
         names = self.names
@@ -671,6 +716,61 @@ def test_imports_resolve_tool_groups_by_parent_file_and_reports_unopened_librari
         tools["imports_resolve"]("solo")
     with pytest.raises(ValueError, match="limit"):
         tools["imports_resolve"]("app", limit=0)
+
+
+def test_imports_resolve_tool_skips_siblings_built_for_another_abi(monkeypatch) -> None:
+    from ghidra_mcp.tools import triage
+
+    def library(processor: str, pointer_size: int, address: str) -> FakeProgram:
+        program = FakeProgram("Executable and Linking Format (ELF)", processor=processor,
+                              pointer_size=pointer_size)  # fmt: skip
+
+        class Address(str):
+            def isMemoryAddress(self) -> bool:
+                return True
+
+        symbol = SimpleNamespace(
+            isExternal=lambda: False,
+            isExternalEntryPoint=lambda: True,
+            getName=lambda: "EVP_EncryptInit",
+            getAddress=lambda: Address(address),
+        )
+        program.getSymbolTable = lambda: SimpleNamespace(
+            getGlobalSymbols=lambda n: [symbol] if n == "EVP_EncryptInit" else []
+        )
+        program.getFunctionManager = lambda: SimpleNamespace(getFunctionAt=lambda a: None)
+        return program
+
+    programs = {
+        "main": (FakeProgram("Executable and Linking Format (ELF)"),
+                 {"file_id": "A", "member": "lib/arm64-v8a/libmain.so"}),
+        "v7": (library("ARM", 4, "00010abc"),
+               {"file_id": "A", "member": "lib/armeabi-v7a/libcrypto.so"}),
+        "v8": (library("AARCH64", 8, "00104f00"),
+               {"file_id": "A", "member": "lib/arm64-v8a/libcrypto.so"}),
+    }  # fmt: skip
+    tools, _ = make_triage(programs)
+    external = SimpleNamespace(
+        getLabel=lambda: "EVP_EncryptInit",
+        getLibraryName=lambda: "<EXTERNAL>",
+        getAddress=lambda: None,
+        getExternalSpaceAddress=lambda: "EXTERNAL:00000001",
+        getOriginalImportedName=lambda: None,
+        isFunction=lambda: True,
+    )
+    monkeypatch.setattr(triage, "_imports", lambda program: iter([external]))
+    monkeypatch.setattr(triage, "_linked_libraries", lambda program, fmt: ["libcrypto.so"])
+    monkeypatch.setattr(triage, "_soname", lambda program: None)
+
+    report = tools["imports_resolve"]("main")
+
+    assert {s["program_id"]: s["same_arch"] for s in report["siblings"]} == {
+        "v7": False,
+        "v8": True,
+    }
+    (row,) = report["resolved"]
+    assert [(m["program_id"], m["address"]) for m in row["resolved"]] == [("v8", "00104f00")]
+    assert row["resolved"][0]["library_matched"] is True
 
 
 def test_security_scan_tool_pages_findings_and_validates_input(monkeypatch) -> None:

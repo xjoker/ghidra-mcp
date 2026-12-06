@@ -78,6 +78,14 @@ Deeper iOS analysis
 - **Contract change:** `program_open`, `program_list` and `program_info` no longer return the server-side store path (`path`); clients get `source` (`{file_id, member}` or `{binary_path}`) only.
 - Fixed `DyldCacheExtractLoader` options: Ghidra 12.2 matches loader arguments by `Option.getArg()` (`-loader-libobjc`, `-loader-constData`, `-loader-textStubs`, `-loader-readOnlyData`), not by display name, so the display names were ignored with a warning.
 
+Hardening
+- Zip uploads are measured before Python's `zipfile` reads them: more than 200,000 members (counted from the central directory, so a lying end record does not help) or a central directory over 64 MiB is refused with an archive error, and upload detection reports such a file as plain `zip`.
+- A corrupt member (bad deflate or LZMA stream, truncated data, undecodable local name) no longer fails the whole call: it is left out of `file_inspect` and `ipa_inspect`, has no hash in `apk_inspect`, a corrupt `AndroidManifest.xml` lands in `manifest_error`, and `archive_extract` reports an archive error.
+- `apk_inspect` decodes each manifest string once and caps the characters all references add up to (8 Mi), so one long string referenced by thousands of elements becomes a `manifest_error` instead of exhausting memory.
+- `ipa_inspect` walks Info.plist, provisioning and entitlement plists with node, character and depth budgets (shared objects in a binary plist no longer expand exponentially; the excess shows as `"<truncated>"`), turns non-string keys into strings, and returns `null` for bundle fields of the wrong type instead of failing.
+- `imports_resolve` only matches siblings with the importer's processor and pointer size (an arm64 `.so` no longer resolves into `armeabi-v7a`); `siblings` rows add `same_arch`. `file_delete` waits for a running `archive_extract`, so no extracted file outlives its archive.
+- Smaller fixes: the ELF `DT_GNU_HASH` chain is read in blocks, JNI method tables accept modified UTF-8 signatures and `$`-prefixed names, deep Objective-C type encodings render as nested-too-deeply instead of crashing the header export, and only known `schemas.*` hosts are treated as benign URLs.
+
 ## 20261019.2
 
 - **Breaking change for self-hosted installations:** raised the minimum supported Ghidra version from 12.1.2 to 12.1.3. `ghidra-mcp` now refuses to start the JVM against Ghidra 12.1.2 or older and reports the detected version, the installation directory, the minimum version, and the reason. Ghidra 12.1.3 fixed a potential path-traversal vulnerability when importing XML `*.bytes` files (GP-7064) and an ELF importer regression introduced in 12.1.2 that could fail when processing the dynamic GNU hash table and symbol table (GP-7061). Upgrade Ghidra and point `GHIDRA_INSTALL_DIR` at the new installation before upgrading `ghidra-mcp`.

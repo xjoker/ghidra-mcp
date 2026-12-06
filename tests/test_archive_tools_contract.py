@@ -443,3 +443,89 @@ def test_delete_with_children_is_all_or_nothing_while_a_child_is_open(tmp_path: 
 
     assert set(outcome["deleted"]) == before and outcome["children_kept"] == []
     assert env.transfer.store.list() == []
+
+
+def corrupt_member(path: Path, members: dict[str, bytes], target: str) -> Path:
+    """Deflate every member, then overwrite the start of `target`'s compressed stream."""
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    raw = bytearray(path.read_bytes())
+    start = raw.find(target.encode()) + len(target)  # 第一次出现是本地文件头里的名字
+    raw[start : start + 8] = b"\xff" * 8
+    path.write_bytes(bytes(raw))
+    return path
+
+
+def test_a_corrupt_member_never_escapes_the_archive_error_contract(tmp_path: Path) -> None:
+    from ghidra_mcp import apk, archives, ipa
+
+    env = make_tools(tmp_path)
+    library = "lib/arm64-v8a/libprobe.so"
+    broken_so = corrupt_member(tmp_path / "so.apk", APK_MEMBERS, library)
+    assert library not in {item.path for item in archives.loadable_members(broken_so, None)}
+    with archives.open_zip(broken_so) as archive, pytest.raises(archives.ArchiveError):
+        archives.read_member(archive, library, 1 << 20)
+    stored = upload(env, "so.apk", broken_so.read_bytes())
+    with pytest.raises(ValueError, match=f"无法读取 {library}"):
+        env.tools["archive_extract"](stored.file_id, [library])
+    assert extracted(env) == []
+    report = apk.inspect_apk(broken_so)
+    assert report["native_libraries"]["by_abi"]["arm64-v8a"][0]["sha256_prefix"] is None
+
+    manifest = corrupt_member(tmp_path / "manifest.apk", APK_MEMBERS, "AndroidManifest.xml")
+    report = apk.inspect_apk(manifest)
+    assert report["manifest"] is None and "AndroidManifest.xml" in report["manifest_error"]
+
+    framework = "Payload/Probe.app/Frameworks/Kit.framework/KitBin"
+    ipa_path = build_plain_ipa(tmp_path / "plain.ipa")
+    with zipfile.ZipFile(ipa_path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    broken_ipa = corrupt_member(tmp_path / "kit.ipa", members, framework)
+    assert framework not in {item["path"] for item in ipa.inspect_ipa(broken_ipa)["components"]}
+    assert framework not in {item.path for item in archives.loadable_members(broken_ipa, None)}
+
+
+def test_delete_waits_for_a_running_extract_so_no_child_is_orphaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from ghidra_mcp import archives
+
+    env = make_tools(tmp_path)
+    apk = upload_zip(env, tmp_path, "probe.apk", APK_MEMBERS)
+    copying, release = threading.Event(), threading.Event()
+    real_copier = archives._copier
+
+    def slow_copier(archive, info):
+        copy = real_copier(archive, info)
+
+        def blocked(stream):
+            copying.set()
+            assert release.wait(5)
+            copy(stream)
+
+        return blocked
+
+    monkeypatch.setattr(archives, "_copier", slow_copier)
+    extract = threading.Thread(
+        target=env.tools["archive_extract"], args=(apk.file_id, ["classes.dex"])
+    )
+    extract.start()
+    assert copying.wait(5)
+    outcome: dict = {}
+    delete = threading.Thread(
+        target=lambda: outcome.update(env.tools["file_delete"](apk.file_id, include_children=True))
+    )
+    delete.start()
+    delete.join(0.2)
+    assert delete.is_alive()  # 提取还没写完，删除在等
+
+    release.set()
+    extract.join(5)
+    delete.join(5)
+
+    assert len(outcome["deleted"]) == 2 and outcome["children_kept"] == []
+    assert env.transfer.store.list() == []

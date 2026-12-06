@@ -220,6 +220,22 @@ def test_deep_nesting_is_bounded() -> None:
         apk.parse_axml(build_axml(root))
 
 
+def test_one_long_string_referenced_by_many_elements_is_bounded(tmp_path: Path) -> None:
+    # 32K 字符的字符串被 300 个元素引用：总引用量约 980 万字符，超过清单的上限。
+    long = "\u0100" * 0x7FFF
+    bomb = Node("manifest", children=[Node("x", {"android:name": ("s", long)})] * 300)
+    with pytest.raises(apk.AxmlError, match="字符串总量"):
+        apk.parse_axml(build_axml(bomb))
+
+    report = apk.inspect_apk(build_apk(tmp_path / "bomb.apk", manifest=build_axml(bomb)))
+    assert report["manifest"] is None and "字符串总量" in report["manifest_error"]
+
+    fine = Node("manifest", children=[Node("x", {"android:name": ("s", long)})] * 200)
+    assert [child.attributes["name"] for child in apk.parse_axml(build_axml(fine)).children] == [
+        long
+    ] * 200
+
+
 def test_every_truncation_of_a_valid_manifest_fails_cleanly() -> None:
     data = build_axml(manifest_tree())
     for length in range(0, len(data), 3):

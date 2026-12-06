@@ -38,6 +38,12 @@ ARCHIVES: frozenset[str] = frozenset({"apk", "ipa", "aar", "jar", "zip"})
 FILE_HEAD_BYTES = 64 * 1024
 MEMBER_HEAD_BYTES = 4096
 
+# zipfile 打开压缩包时把整个中央目录读进内存并为每个成员建 ZipInfo（约 500 字节/个）。
+# 上传的压缩包由客户端控制：交给 zipfile 之前先看目录规模，超限的不打开。
+MAX_ZIP_MEMBERS = 200_000
+MAX_ZIP_DIRECTORY_BYTES = 64 * 1024 * 1024
+_CENTRAL_HEADER = struct.Struct("<4s24xHHH12x")  # 46 字节：签名 … 名称/扩展/注释长度 …
+
 _APP_DIR = re.compile(r"Payload/[^/]+\.app/")
 _MACHO_THIN = {
     b"\xce\xfa\xed\xfe": ("<", 32),
@@ -211,13 +217,57 @@ def detect_path(path: Path) -> DetectedFormat:
         _LOGGER.warning("无法读取文件以识别格式 %s：%s", path, error)
         return UNKNOWN
     found = detect_bytes(head, size)
-    if found.format != "zip":
+    if found.format != "zip" or zip_directory_too_large(path):
         return found
     try:
         with zipfile.ZipFile(path) as archive:
             return classify_zip(archive.namelist())
     except (zipfile.BadZipFile, OSError, ValueError, EOFError):
         return UNKNOWN
+
+
+def zip_directory_too_large(path: Path) -> bool:
+    """中央目录的成员数或字节数是否超过上限；在 zipfile 解析目录之前调用。
+
+    与 zipfile 用同一个 EOCD（含 zip64）定位目录。声明的成员数可以造假：zipfile 按目录字节数
+    逐项解析，所以目录大到可能超限时按 zipfile 的方式逐项数一遍。读不了或不是 zip 时返回 False，
+    让 zipfile 自己报错。
+    """
+
+    try:
+        with path.open("rb") as stream:
+            # 私有函数：只有它保证与 zipfile 找到同一条目录记录。
+            record = zipfile._EndRecData(stream)  # noqa: SLF001
+            if not record:
+                return False
+            declared, size = record[zipfile._ECD_ENTRIES_TOTAL], record[zipfile._ECD_SIZE]  # noqa: SLF001
+            if declared > MAX_ZIP_MEMBERS or size > MAX_ZIP_DIRECTORY_BYTES:
+                return True
+            if size < _CENTRAL_HEADER.size * (MAX_ZIP_MEMBERS + 1):
+                return False  # 每项至少 46 字节，装不下超限的成员数
+            start = record[zipfile._ECD_LOCATION] - size  # noqa: SLF001
+            if start < 0:
+                return False
+            stream.seek(start)
+            directory = stream.read(size)
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return _count_entries(directory) > MAX_ZIP_MEMBERS
+
+
+def _count_entries(directory: bytes) -> int:
+    """按 zipfile 的方式逐项走中央目录，数到超过上限为止。"""
+
+    count = position = 0
+    while position < len(directory) and count <= MAX_ZIP_MEMBERS:
+        if position + _CENTRAL_HEADER.size > len(directory):
+            break
+        signature, name, extra, comment = _CENTRAL_HEADER.unpack_from(directory, position)
+        if signature != b"PK\x01\x02":
+            break
+        position += _CENTRAL_HEADER.size + name + extra + comment
+        count += 1
+    return count
 
 
 def _macho(head: bytes, order: str, bits: int) -> DetectedFormat:

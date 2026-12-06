@@ -222,9 +222,16 @@ def _siblings(
                 item["program_id"],
                 member,
                 crossbinary.sibling_identifiers(member, _soname(program)),
+                _arch(program),
             )
         )
     return source, ready, busy
+
+
+def _arch(program: Any) -> str:
+    return crossbinary.arch_key(
+        str(program.getLanguage().getProcessor()), int(program.getDefaultPointerSize())
+    )
 
 
 def _soname(program: Any) -> str | None:
@@ -275,23 +282,32 @@ def register_triage_tools(
                 )
             )
         linked = _linked_libraries(program, format_name)
+        arch = _arch(program)
         resolutions = crossbinary.resolve_imports(
             entries,
             siblings,
             _export_lookup(workspace),
             frozenset(filter(None, map(crossbinary.library_key, linked))),
+            arch,
         )
         resolved = [item for item in resolutions if item.matches]
         unresolved = [item.name for item in resolutions if not item.matches]
         known = {name for entry in entries for name in crossbinary.name_variants(entry.name)}
-        covered = set().union(*(item.identifiers for item in siblings)) if siblings else set()
+        covered = set().union(
+            *(item.identifiers for item in siblings if crossbinary.same_arch(item, arch))
+        )
         end = offset + limit
         return {
             "program_id": program_id,
             "format": format_name,
             "group": {"parent_file_id": source["file_id"], "member": source["member"]},
             "siblings": [
-                {"program_id": item.program_id, "member": item.member, "busy": False}
+                {
+                    "program_id": item.program_id,
+                    "member": item.member,
+                    "busy": False,
+                    "same_arch": crossbinary.same_arch(item, arch),
+                }
                 for item in siblings
             ]
             + [{**item, "busy": True} for item in busy],
@@ -419,7 +435,7 @@ def register_triage_tools(
             "imports_resolve",
             """把程序导入的符号对到同一个压缩包里已打开的兄弟程序的导出，用来从应用的调用跳进框架或 .so 的实现。
 
-输入输出与副作用：输入程序会话（必须是用 program_open(file_id=<IPA 或 APK>, member=...) 打开的）、可选 names（符号名列表，Mach-O 带或不带前导下划线均可，缺省处理全部导入，最多 20000 个）、limit（1 到 1000，默认 200）与 offset；兄弟程序是以同一个压缩包 file_id 与不同 member 打开的其余会话（IPA 的主程序与 Frameworks 里的框架，APK 的各个 lib/<abi>/*.so），正在分析的兄弟被跳过并标 busy；对每个导入在兄弟的全局符号里按名字（含 Mach-O 下划线写法）查找导出，Objective-C 类导入 _OBJC_CLASS_$_X 同样解析（kind=objc_class，给出类对象符号地址）；返回 siblings、导入与已解析数量、resolved（每个导入的名字、所属库、导入地址、kind 与命中列表：program_id、member、地址、符号、函数名，库名与兄弟文件名相符的 library_matched 排在前面）、未解析名字（缺省只给前 50 个）、names 里不是导入的 names_not_imported，以及依赖库（Mach-O 的 LC_LOAD_DYLIB、ELF 的 DT_NEEDED）里还没有打开的 linked_libraries_not_open（系统库不列），提示该先打开哪些成员；只读，不修改任何程序，只在名字查找时读取兄弟的符号表。
+输入输出与副作用：输入程序会话（必须是用 program_open(file_id=<IPA 或 APK>, member=...) 打开的）、可选 names（符号名列表，Mach-O 带或不带前导下划线均可，缺省处理全部导入，最多 20000 个）、limit（1 到 1000，默认 200）与 offset；兄弟程序是以同一个压缩包 file_id 与不同 member 打开的其余会话（IPA 的主程序与 Frameworks 里的框架，APK 的各个 lib/<abi>/*.so），正在分析的兄弟被跳过并标 busy；只在与本程序同架构（处理器与指针宽度相同，APK 不跨 ABI）的兄弟里查找，其余标 same_arch=false；对每个导入在兄弟的全局符号里按名字（含 Mach-O 下划线写法）查找导出，Objective-C 类导入 _OBJC_CLASS_$_X 同样解析（kind=objc_class，给出类对象符号地址）；返回 siblings、导入与已解析数量、resolved（每个导入的名字、所属库、导入地址、kind 与命中列表：program_id、member、地址、符号、函数名，库名与兄弟文件名相符的 library_matched 排在前面）、未解析名字（缺省只给前 50 个）、names 里不是导入的 names_not_imported，以及依赖库（Mach-O 的 LC_LOAD_DYLIB、ELF 的 DT_NEEDED）里还没有打开的 linked_libraries_not_open（系统库不列），提示该先打开哪些成员；只读，不修改任何程序，只在名字查找时读取兄弟的符号表。
 
 何时使用：在应用里看到对 _ProbeAdd、某个 Objective-C 类或某个 JNI 依赖库函数的调用、想跳到框架或 .so 里的实现时调用，拿到 program_id 与地址后用 decompile_function 阅读；先用 program_list 的 parent_file_id 确认同组成员都已打开，还没打开的按 linked_libraries_not_open 提示补开；只想列导入表时改用 imports_exports_list。
 """,

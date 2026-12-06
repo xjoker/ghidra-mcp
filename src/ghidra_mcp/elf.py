@@ -20,6 +20,7 @@ Reader = Callable[[int, int], bytes]
 _MAX_TABLE_BYTES = 4 * 1024 * 1024
 _MAX_STRING_TABLE_BYTES = 32 * 1024 * 1024
 _MAX_SYMBOLS = 1_000_000
+_CHAIN_WORDS_PER_READ = 64 * 1024
 _MAX_NEEDED = 1024
 _MAX_NOTE_BYTES = 64 * 1024
 _MAX_ENTROPY_BYTES = 8 * 1024 * 1024
@@ -286,13 +287,17 @@ def _gnu_hash_symbol_count(layout: Layout, address: int) -> int:
         return symoffset
     chain = address + 16 + bloom_size * word + buckets * 4
     index = highest
+    # 链按块读：逐个 4 字节读时，每次都要在全部程序头里找所在段。
     while index - symoffset < _MAX_SYMBOLS:
-        entry = layout.read_vaddr(chain + (index - symoffset) * 4, 4)
-        if len(entry) != 4:
+        words = min(_CHAIN_WORDS_PER_READ, _MAX_SYMBOLS - (index - symoffset))
+        data = layout.read_vaddr(chain + (index - symoffset) * 4, words * 4)
+        values = struct.unpack(layout.endian + f"{len(data) // 4}I", data[: len(data) // 4 * 4])
+        for value in values:
+            index += 1
+            if value & 1:
+                return index
+        if len(values) < words:
             return 0
-        index += 1
-        if struct.unpack(layout.endian + "I", entry)[0] & 1:
-            return index
     return 0
 
 

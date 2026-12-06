@@ -1128,6 +1128,7 @@ AUDITED_INTERPOLATIONS = {
     "TIMEOUT_SECONDS": "a constant",
     "ENVIRONMENT_VARIABLE": "an environment variable name constant",
     "MAX_ZIP_MEMBERS": "a constant",
+    "MAX_ZIP_DIRECTORY_BYTES": "a constant",
     "MAX_EXTRACT_PATHS": "a constant",
     "_MAX_LISTED": "a constant",
     "what": "a constant name of an ELF table",

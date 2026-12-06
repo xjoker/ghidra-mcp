@@ -21,6 +21,7 @@ class Sibling:
     program_id: str
     member: str | None
     identifiers: frozenset[str]
+    arch: str | None = None  # 见 arch_key；APK 的 lib/<abi>/ 下同名库各有一份
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +96,18 @@ def sibling_identifiers(member: str | None, *extra: str | None) -> frozenset[str
     return frozenset(key for key in keys if key)
 
 
+def arch_key(processor: str, pointer_size: int) -> str:
+    """架构比较键：处理器加指针宽度，如 `AARCH64/8` 与 `ARM/4`。不同架构的库不能互相链接。"""
+
+    return f"{processor}/{pointer_size}"
+
+
+def same_arch(sibling: Sibling, arch: str | None) -> bool:
+    """任一方架构未知时不排除。"""
+
+    return arch is None or sibling.arch is None or sibling.arch == arch
+
+
 def name_variants(name: str) -> tuple[str, ...]:
     """同一符号可能的写法：Mach-O 在 C 名字前加下划线，ELF 不加。"""
 
@@ -115,8 +128,9 @@ def resolve_imports(
     siblings: list[Sibling],
     lookup: Lookup,
     linked: frozenset[str] = frozenset(),
+    arch: str | None = None,
 ) -> list[Resolution]:
-    """逐个导入向每个兄弟查询导出。
+    """逐个导入向每个与 arch 同架构的兄弟查询导出。
 
     lookup(sibling, 名字写法) 返回 (地址, 函数名或 None, 命中的符号名) 或 None。
     库名与兄弟匹配的排在前面；库名未知或不匹配时仍然收下命中，用 library_matched 标明。
@@ -130,6 +144,8 @@ def resolve_imports(
         resolution = Resolution(entry.name, entry.library, entry.address, import_kind(entry.name))
         variants = name_variants(entry.name)
         for sibling in siblings:
+            if not same_arch(sibling, arch):
+                continue
             found = lookup(sibling, variants)
             if found is None:
                 continue

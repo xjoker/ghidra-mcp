@@ -1,26 +1,106 @@
 """程序会话生命周期工具。"""
 
 from pathlib import Path
+from typing import Any, Callable
 
 from mcp.types import ToolAnnotations
 
+from ..files import FileStoreError, FileTransfer, parse_file_id
+from ..macho import MachoError
 from ..registry import ToolDefinition, ToolRegistry
-from ..runtime import ProgramWorkspace
+from ..runtime import ImportOptions, ProgramWorkspace
+from .navigation import ToolInputError
 
 
-def register_program_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
-    def program_open(binary_path: str, analyze: bool = True) -> dict[str, str]:
-        program_id = workspace.open(Path(binary_path), analyze=analyze)
-        return {"program_id": program_id, "path": str(Path(binary_path).resolve())}
+def register_program_tools(
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    submit_analysis: Callable[[str], object],
+    transfer: FileTransfer,
+) -> None:
+    def program_open(
+        binary_path: str | None = None,
+        file_id: str | None = None,
+        analyze: bool = True,
+        language_id: str | None = None,
+        compiler_spec_id: str | None = None,
+        loader: str | None = None,
+        fat_arch: str | None = None,
+    ) -> dict[str, str]:
+        if (binary_path is None) == (file_id is None):
+            raise ToolInputError("必须且只能提供 binary_path 或 file_id 之一")
+        for label, value in (
+            ("language_id", language_id),
+            ("compiler_spec_id", compiler_spec_id),
+            ("loader", loader),
+            ("fat_arch", fat_arch),
+        ):
+            if value is not None and not value.strip():
+                raise ToolInputError(f"{label} 不能为空字符串")
+        requested = ImportOptions(
+            language_id=language_id,
+            compiler_spec_id=compiler_spec_id,
+            loader=loader,
+            fat_arch=fat_arch,
+        )
+        try:
+            return _open(binary_path, file_id, analyze, requested)
+        except MachoError as error:
+            raise ToolInputError(str(error)) from error
+
+    def _open(
+        binary_path: str | None, file_id: str | None, analyze: bool, requested: ImportOptions
+    ) -> dict[str, str]:
+        if file_id is not None:
+            try:
+                stored = transfer.store.get(parse_file_id(file_id))
+            except FileStoreError as error:
+                raise ToolInputError(str(error)) from error
+            blob = transfer.store.blob_path(stored.file_id)
+            program_id = workspace.open(
+                blob, analyze=False, extra_root=transfer.store.root, import_options=requested
+            )
+            result = {
+                "program_id": program_id,
+                "path": str(blob.resolve()),
+                "file_id": stored.file_id,
+            }
+        else:
+            assert binary_path is not None
+            if workspace.input_root is None:
+                raise ToolInputError("binary_path 需要配置 GHIDRA_MCP_INPUT_ROOT；请改用 file_id")
+            program_id = workspace.open(Path(binary_path), analyze=False, import_options=requested)
+            result = {"program_id": program_id, "path": str(Path(binary_path).resolve())}
+        selected = next(
+            (
+                item.get("fat_arch")
+                for item in workspace.list_open()
+                if item["program_id"] == program_id
+            ),
+            None,
+        )
+        if selected is not None:
+            result["fat_arch"] = selected
+        if not analyze:
+            return result
+        try:
+            job = analysis_jobs.create_and_submit(program_id, submit_analysis)
+        except BaseException:
+            workspace.close(program_id)
+            raise
+        job_id = str(job["analysis_job_id"])
+        return {**result, "analysis_job_id": job_id, "status": str(job["status"])}
 
     def program_list() -> list[dict[str, str]]:
         return workspace.list_open()
 
-    def program_info(program_id: str) -> dict[str, str]:
+    def program_info(program_id: str) -> dict[str, object]:
         return workspace.describe(program_id)
 
     def program_close(program_id: str) -> dict[str, str]:
-        workspace.close(program_id)
+        with analysis_jobs.reserve_close(program_id):
+            workspace.close(program_id)
         return {"closed": program_id}
 
     definitions = (
@@ -28,11 +108,12 @@ def register_program_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "program_open",
             """打开二进制并建立独立程序会话。
 
-输入输出与副作用：输入本地二进制路径和是否分析；返回程序会话标识与规范路径；会创建或打开 Ghidra 项目数据。
+输入输出与副作用：输入 file_id（上传所得）或输入根目录内的 binary_path，二者必须且只能给一个，以及是否分析；可选 language_id、compiler_spec_id、loader 覆盖 Ghidra 的自动识别（不同组合各自建立独立项目）；输入是通用（胖）Mach-O 时必须用 fat_arch（如 arm64、arm64e、x86_64，按 CPU 子类型区分）选择切片，未指定时报错并列出可用切片，不会静默选第一个；同步建立并持久化基础项目；analyze=true 时额外返回异步任务标识与 queued 状态。
 
-何时使用：分析任何二进制前首先调用；已有会话时改用 program_list，不要重复打开。
+何时使用：分析任何二进制前首先调用；上传的文件用 file_upload_create 取得 file_id，预置在输入根目录的文件用 binary_path；iOS 通用二进制先不带 fat_arch 调用一次即可读到切片列表；analyze=true 后用 analysis_status 轮询，已有会话时改用 program_list。
 """,
             program_open,
+            contract_version=3,
         ),
         ToolDefinition(
             "program_list",
@@ -46,21 +127,22 @@ def register_program_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         ),
         ToolDefinition(
             "program_info",
-            """读取一个程序的格式、语言和地址范围。
+            """读取一个程序的格式、语言、地址范围与项目来源信息。
 
-输入输出与副作用：输入程序会话标识；返回名称、语言、编译器、格式和地址边界；只读。
+输入输出与副作用：输入程序会话标识；返回名称、语言、编译器、格式、地址边界、源语言列表（如 Swift、Objective-C）、可执行文件格式与 MD5/SHA256、创建该项目的 Ghidra 版本与创建时间，以及项目由 12.2 之前版本创建时的 reanalysis_recommended 提示；只读。
 
-何时使用：开始分析时建立程序级上下文；只需寻找现有会话时改用 program_list。
+何时使用：开始分析时建立程序级上下文，或确认复用的旧项目是否需要 analysis_start 重新分析；只需寻找现有会话时改用 program_list。
 """,
             program_info,
+            contract_version=2,
         ),
         ToolDefinition(
             "program_close",
             """关闭程序会话并释放对应 Ghidra 上下文。
 
-输入输出与副作用：输入程序会话标识；返回已关闭标识；先保存项目，保存成功后才关闭并释放资源；保存失败时保留会话并返回错误。
+输入输出与副作用：输入程序会话标识；返回已关闭标识；保存成功后关闭并释放资源；活跃分析期间快速拒绝。
 
-何时使用：完成该程序的全部操作后调用；仍需继续读取或修改时不要关闭。
+何时使用：完成该程序的全部操作后调用；有活跃分析时先 analysis_cancel 并等待终态。
 """,
             program_close,
             annotations=ToolAnnotations(

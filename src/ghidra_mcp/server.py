@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial, wraps
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import wraps
 from hashlib import sha256
 import hmac
 from importlib.metadata import PackageNotFoundError, version as package_version
@@ -21,7 +21,10 @@ from mcp.server.auth.settings import AuthSettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .registry import ToolRegistry
+from .analysis_jobs import AnalysisWorkspaceBusyError
+from .files import FileTransfer
+from .registry import ToolDefinition, ToolRegistry
+from .transfer_routes import register_transfer_routes
 
 
 class GhidraToolExecutor:
@@ -30,9 +33,11 @@ class GhidraToolExecutor:
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ghidra-mcp")
 
+    def submit(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+        return self._executor.submit(function, *args, **kwargs)
+
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, partial(function, *args, **kwargs))
+        return await asyncio.wrap_future(self.submit(function, *args, **kwargs))
 
     def run_sync(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         return self._executor.submit(function, *args, **kwargs).result()
@@ -41,10 +46,46 @@ class GhidraToolExecutor:
         self._executor.shutdown(wait=True)
 
 
-def _async_handler(function: Any, executor: GhidraToolExecutor) -> Any:
-    @wraps(function)
+class ControlToolExecutor:
+    """隔离短控制操作，避免同步处理阻塞 MCP 事件循环。"""
+
+    def __init__(self, *, max_workers: int = 4) -> None:
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="ghidra-mcp-control",
+        )
+
+    async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+        future = self._executor.submit(function, *args, **kwargs)
+        return await asyncio.wrap_future(future)
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=True)
+
+
+def _async_handler(
+    tool: ToolDefinition,
+    executor: GhidraToolExecutor,
+    control_executor: ControlToolExecutor,
+    workspace_busy: Any | None,
+) -> Any:
+    @wraps(tool.handler)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
-        return await executor.run(function, *args, **kwargs)
+        if tool.execution_lane == "control":
+            return await control_executor.run(tool.handler, *args, **kwargs)
+        if workspace_busy is not None and workspace_busy():
+            raise AnalysisWorkspaceBusyError(
+                "workspace_busy：自动分析正在运行；请使用 analysis_status 或 analysis_cancel"
+            )
+
+        def invoke() -> Any:
+            if workspace_busy is not None and workspace_busy():
+                raise AnalysisWorkspaceBusyError(
+                    "workspace_busy：自动分析正在运行；请使用 analysis_status 或 analysis_cancel"
+                )
+            return tool.handler(*args, **kwargs)
+
+        return await executor.run(invoke)
 
     return wrapped
 
@@ -73,6 +114,7 @@ def _schema_version(registry: ToolRegistry) -> str:
             "description": tool.description,
             "signature": str(inspect.signature(tool.handler)),
             "contract_version": tool.contract_version,
+            "execution_lane": tool.execution_lane,
             "annotations": (
                 tool.annotations.model_dump(exclude_none=True)
                 if tool.annotations is not None
@@ -119,6 +161,9 @@ def create_mcp_app(
     version: str | None = None,
     git_commit: str | None = None,
     tool_executor: GhidraToolExecutor | None = None,
+    control_executor: ControlToolExecutor | None = None,
+    workspace_busy: Any | None = None,
+    transfer: FileTransfer,
 ) -> FastMCP:
     auth = None
     verifier = None
@@ -130,6 +175,8 @@ def create_mcp_app(
             issuer_url=base_url,
             resource_server_url=f"{base_url}/mcp",
             required_scopes=["mcp"],
+            # 单一静态 Bearer token 不携带 RFC 8707 resource；StaticTokenVerifier 即受众校验点。
+            validate_token_resource=False,
         )
         verifier = StaticTokenVerifier(auth_token)
     app = FastMCP(
@@ -140,12 +187,13 @@ def create_mcp_app(
         token_verifier=verifier,
     )
     executor = tool_executor or GhidraToolExecutor()
+    controls = control_executor or ControlToolExecutor()
     for tool in registry.enabled_tools():
         app.tool(
             name=tool.name,
             description=tool.description,
             annotations=tool.annotations,
-        )(_async_handler(tool.handler, executor))
+        )(_async_handler(tool, executor, controls, workspace_busy))
 
     health_payload = {
         "status": "ok",
@@ -157,5 +205,7 @@ def create_mcp_app(
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(_request: Request) -> Response:
         return JSONResponse(health_payload)
+
+    register_transfer_routes(app, transfer)
 
     return app

@@ -1,6 +1,6 @@
 """搜索、分析和分类写入工具。"""
 
-from typing import Any
+from typing import Any, Callable
 
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
@@ -31,7 +31,12 @@ def _data_type_json(value: Any) -> dict[str, object]:
     }
 
 
-def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
+def register_operation_tools(
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    submit_analysis: Callable[[str], object],
+) -> None:
     def memory_search(program_id: str, hex_pattern: str, max_results: int = 100) -> list[str]:
         try:
             pattern = bytes.fromhex(hex_pattern)
@@ -71,16 +76,14 @@ def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace
                 scanned += length
         return results
 
-    def analysis_run(program_id: str) -> dict[str, int]:
-        api = workspace.get(program_id)
-        program = api.getCurrentProgram()
-        manager = program.getFunctionManager()
-        before = int(manager.getFunctionCount())
-        with program_transaction(
-            program, "Run analysis", persist=lambda: workspace.save(program_id)
-        ):
-            workspace.analyze(program_id)
-        return {"functions_before": before, "functions_after": int(manager.getFunctionCount())}
+    def analysis_start(program_id: str) -> dict[str, str | None]:
+        return analysis_jobs.create_and_submit(program_id, submit_analysis)
+
+    def analysis_status(analysis_job_id: str) -> dict[str, str | None]:
+        return analysis_jobs.get(analysis_job_id)
+
+    def analysis_cancel(analysis_job_id: str) -> dict[str, str | None]:
+        return analysis_jobs.cancel(analysis_job_id)
 
     def data_type_get(program_id: str, path: str) -> dict[str, object]:
         program = workspace.get(program_id).getCurrentProgram()
@@ -151,9 +154,25 @@ def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace
             memory_search,
         ),
         ToolDefinition(
-            "analysis_run",
-            """对已打开程序同步运行 Ghidra 自动分析。\n\n输入输出与副作用：输入程序会话；返回分析前后函数数；按配置期限执行，超时或持久化失败时回滚本次分析。\n\n何时使用：以 analyze=false 打开后补分析或修改定义后重分析；首次打开通常直接让 program_open 执行分析。\n""",
-            analysis_run,
+            "analysis_start",
+            """为已打开程序启动持久化异步自动分析。\n\n输入输出与副作用：输入程序会话；快速返回共享任务的固定状态字段（含 log_tail，初始为 null），并把分析提交到唯一 Ghidra worker；全局仅允许一个活跃任务。\n\n何时使用：以 analyze=false 打开后补分析或需要重分析时调用；随后使用 analysis_status 轮询。\n""",
+            analysis_start,
+            contract_version=2,
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "analysis_status",
+            """读取持久化异步分析任务状态。\n\n输入输出与副作用：输入分析任务标识；返回固定安全状态字段，其中 log_tail 是分析完成后 Ghidra 分析日志的有界尾部（如 Swift 反混淆器缺失的提示），未完成或失败时为 null；只读且不进入 Ghidra worker，同一服务 token 下的客户端共享任务视图。\n\n何时使用：program_open(analyze=true) 或 analysis_start 后轮询；客户端请求超时不代表任务停止，本工具是状态真相源。\n""",
+            analysis_status,
+            contract_version=2,
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "analysis_cancel",
+            """协作式取消持久化异步分析任务。\n\n输入输出与副作用：输入分析任务标识；queued 任务立即取消，running 任务转 cancelling 并仅调用 monitor.cancel；返回固定安全状态字段（含 log_tail）。\n\n何时使用：不再需要分析或准备关闭程序时调用；取消后继续用 analysis_status 等待终态。\n""",
+            analysis_cancel,
+            contract_version=2,
+            execution_lane="control",
         ),
         ToolDefinition(
             "data_type_get",

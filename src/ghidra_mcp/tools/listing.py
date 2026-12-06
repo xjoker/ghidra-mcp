@@ -1,7 +1,7 @@
 """指令、符号、引用与字符串只读工具。"""
 
 from itertools import chain, islice
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
@@ -125,7 +125,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     def references_list(
         program_id: str,
         address: str,
-        direction: str = "both",
+        direction: Literal["from", "to", "both"] = "both",
         limit: int = 100,
         scan_start: str | None = None,
         scan_end: str | None = None,
@@ -287,7 +287,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "references_list",
             """读取指定地址的入向、出向或双向引用。
 
-输入输出与副作用：输入程序会话、地址、方向、数量上限及可选伪反汇编扫描范围；返回引用、来源/置信度、覆盖范围、不完整与截断状态；只读，不修改 Listing。
+输入输出与副作用：输入程序会话、地址、方向（from=出向、to=入向、both=双向）、数量上限及可选伪反汇编扫描范围；scan_start 与 scan_end 必须成对提供、位于同一地址空间并满足指令对齐，最多扫描 4096 个候选地址。返回引用、来源/置信度、覆盖范围、不完整与截断状态；只读，不修改 Listing。
 
 何时使用：追踪调用者、被调用者或数据交叉引用时调用；需要完整函数集合时改用 functions_list。
 """,

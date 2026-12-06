@@ -18,7 +18,7 @@ class ConfigurationError(ValueError):
 
 def validate_http_auth_token(token: str | None) -> None:
     if token is None or not token.strip():
-        raise ConfigurationError("streamable-http 必须设置 GHIDRA_MCP_AUTH_TOKEN")
+        raise ConfigurationError("必须设置 GHIDRA_MCP_AUTH_TOKEN")
     if token != token.strip():
         raise ConfigurationError("GHIDRA_MCP_AUTH_TOKEN 不允许包含首尾空白")
     if len(token.encode("utf-8")) < 32:
@@ -29,20 +29,24 @@ def validate_http_auth_token(token: str | None) -> None:
 class Settings:
     install_dir: Path | None = None
     analysis_timeout_seconds: int = 300
-    transport: str = "stdio"
     host: str = "127.0.0.1"
     port: int = 8765
     storage_root: Path = Path("data/projects")
     input_root: Path | None = None
     public_url: str | None = None
     auth_token: str | None = field(default=None, repr=False)
+    transfer_ttl_seconds: int = 900
+    max_upload_bytes: int = 4 * 1024**3
 
 
 _ALLOWED_KEYS = {
     "ghidra": {"install_dir", "analysis_timeout_seconds"},
-    "server": {"transport", "host", "port", "public_url"},
+    "server": {"host", "port", "public_url"},
     "storage": {"root", "input_root"},
+    "transfer": {"ttl_seconds", "max_upload_bytes"},
 }
+
+_STDIO_REMOVED = "stdio 模式已移除，服务只运行 streamable-http；请删除{where}"
 
 
 def _read_toml(path: Path | None) -> dict[str, object]:
@@ -56,6 +60,10 @@ def _read_toml(path: Path | None) -> dict[str, object]:
         if not isinstance(values, dict):
             raise ConfigurationError(f"配置节 {section} 必须是表，来源 {path.name}")
         for key in values:
+            if section == "server" and key == "transport":
+                raise ConfigurationError(
+                    _STDIO_REMOVED.format(where=f"配置键 server.transport，来源 {path.name}")
+                )
             if key not in _ALLOWED_KEYS[section]:
                 raise ConfigurationError(f"未知配置键 {section}.{key}，来源 {path.name}")
     return document
@@ -95,7 +103,7 @@ def _integer(value: object, *, key: str) -> int:
 
 def normalize_http_public_url(value: str | None) -> str:
     if value is None or not value.strip():
-        raise ConfigurationError("streamable-http 必须设置 GHIDRA_MCP_PUBLIC_URL")
+        raise ConfigurationError("必须设置 GHIDRA_MCP_PUBLIC_URL")
     try:
         parsed = urlsplit(value.strip())
         port = parsed.port
@@ -106,6 +114,7 @@ def normalize_http_public_url(value: str | None) -> str:
         parsed.scheme not in {"http", "https"}
         or hostname is None
         or _is_unspecified_host(hostname)
+        or (parsed.scheme == "http" and not _is_loopback_host(hostname))
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path not in {"", "/"}
@@ -113,7 +122,9 @@ def normalize_http_public_url(value: str | None) -> str:
         or parsed.fragment
         or any(character.isspace() for character in parsed.netloc)
     ):
-        raise ConfigurationError("GHIDRA_MCP_PUBLIC_URL 必须是有效的 HTTP(S) 根 URL")
+        raise ConfigurationError(
+            "GHIDRA_MCP_PUBLIC_URL 必须是有效的 HTTP(S) 根 URL；非 loopback 主机必须使用 HTTPS"
+        )
     normalized = f"{parsed.scheme}://{parsed.hostname}"
     if ":" in parsed.hostname:
         normalized = f"{parsed.scheme}://[{parsed.hostname}]"
@@ -137,6 +148,17 @@ def _is_unspecified_host(hostname: str) -> bool:
             return False
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        address = ip_address(hostname)
+        mapped_address = getattr(address, "ipv4_mapped", None)
+        return address.is_loopback or (mapped_address is not None and mapped_address.is_loopback)
+    except ValueError:
+        return False
+
+
 def load_settings(
     *,
     config_path: Path | None = Path("data/config/default.toml"),
@@ -149,27 +171,31 @@ def load_settings(
     dotenv = _read_dotenv(dotenv_path)
     environment = os.environ if environ is None else environ
 
+    for source in (environment, dotenv):
+        if "GHIDRA_MCP_TRANSPORT" in source:
+            raise ConfigurationError(_STDIO_REMOVED.format(where="环境变量 GHIDRA_MCP_TRANSPORT"))
+
     server = document.get("server", {})
     ghidra = document.get("ghidra", {})
     storage = document.get("storage", {})
-    assert isinstance(server, dict) and isinstance(ghidra, dict) and isinstance(storage, dict)
+    transfer = document.get("transfer", {})
+    assert (
+        isinstance(server, dict)
+        and isinstance(ghidra, dict)
+        and isinstance(storage, dict)
+        and isinstance(transfer, dict)
+    )
 
     def value(
         env_key: str, toml_values: dict[str, object], toml_key: str, default: object
     ) -> object:
         return environment.get(env_key, dotenv.get(env_key, toml_values.get(toml_key, default)))
 
-    transport = str(value("GHIDRA_MCP_TRANSPORT", server, "transport", "stdio"))
-    if transport not in {"stdio", "streamable-http"}:
-        raise ConfigurationError("server.transport 必须是 stdio 或 streamable-http")
     auth_token = environment.get("GHIDRA_MCP_AUTH_TOKEN", dotenv.get("GHIDRA_MCP_AUTH_TOKEN", ""))
     auth_token = auth_token or None
-    if transport == "streamable-http":
-        validate_http_auth_token(auth_token)
+    validate_http_auth_token(auth_token)
     input_value = value("GHIDRA_MCP_INPUT_ROOT", storage, "input_root", "")
     input_root = Path(str(input_value)).resolve() if input_value else None
-    if transport == "streamable-http" and input_root is None:
-        raise ConfigurationError("streamable-http 必须设置 GHIDRA_MCP_INPUT_ROOT")
     install_value = value("GHIDRA_INSTALL_DIR", ghidra, "install_dir", "")
     install_dir = Path(str(install_value)).resolve() if install_value else None
     analysis_timeout_seconds = _integer(
@@ -187,18 +213,29 @@ def load_settings(
     if not 1 <= port <= 65535:
         raise ConfigurationError("server.port 必须在 1 到 65535 之间")
     public_url_value = str(value("GHIDRA_MCP_PUBLIC_URL", server, "public_url", "")).strip()
-    public_url = (
-        normalize_http_public_url(public_url_value) if transport == "streamable-http" else None
+    public_url = normalize_http_public_url(public_url_value)
+    transfer_ttl_seconds = _integer(
+        value("GHIDRA_MCP_TRANSFER_TTL_SECONDS", transfer, "ttl_seconds", 900),
+        key="transfer.ttl_seconds",
     )
+    if not 60 <= transfer_ttl_seconds <= 86400:
+        raise ConfigurationError("transfer.ttl_seconds 必须在 60 到 86400 之间")
+    max_upload_bytes = _integer(
+        value("GHIDRA_MCP_MAX_UPLOAD_BYTES", transfer, "max_upload_bytes", 4 * 1024**3),
+        key="transfer.max_upload_bytes",
+    )
+    if not 1 <= max_upload_bytes <= 64 * 1024**3:
+        raise ConfigurationError("transfer.max_upload_bytes 必须在 1 到 64 GiB 之间")
 
     return Settings(
         install_dir=install_dir,
         analysis_timeout_seconds=analysis_timeout_seconds,
-        transport=transport,
         host=str(value("GHIDRA_MCP_HOST", server, "host", "127.0.0.1")),
         port=port,
         storage_root=Path(str(value("GHIDRA_MCP_STORAGE_ROOT", storage, "root", "data/projects"))),
         input_root=input_root,
         public_url=public_url,
         auth_token=auth_token,
+        transfer_ttl_seconds=transfer_ttl_seconds,
+        max_upload_bytes=max_upload_bytes,
     )

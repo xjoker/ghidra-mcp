@@ -1,6 +1,8 @@
 from contextlib import contextmanager
 from pathlib import Path
 
+import pytest
+
 from ghidra_mcp.registry import ToolRegistry
 from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
 
@@ -10,7 +12,44 @@ class FakeCompilerSpec:
         return "default"
 
 
+class FakeSourceLanguage:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def getIdAsString(self) -> str:
+        return self.value
+
+
+class FakeOptions:
+    def __init__(self, values: dict[str, str]) -> None:
+        self.values = values
+
+    def contains(self, name: str) -> bool:
+        return name in self.values
+
+    def getValueAsString(self, name: str) -> str:
+        return self.values[name]
+
+
 class FakeProgram:
+    created_with = "12.2"
+
+    def getSourceLanguageIDs(self) -> set[FakeSourceLanguage]:
+        return {FakeSourceLanguage("Swift"), FakeSourceLanguage("Objective-C")}
+
+    def getOptions(self, name: str) -> FakeOptions:
+        assert name == "Program Information"
+        values = {
+            "Executable Format": "Mach-O",
+            "Executable MD5": "m" * 32,
+            "Executable SHA256": "s" * 64,
+            "Date Created": "Mon Dec 01 00:00:00 UTC 2026",
+            "Unrelated Option": "ignored",
+        }
+        if self.created_with is not None:
+            values["Created With Ghidra Version"] = self.created_with
+        return FakeOptions(values)
+
     def save(self, _: str, __: object) -> None:
         pass
 
@@ -45,6 +84,9 @@ class FakeAPI:
 
 
 class FakePyGhidra:
+    def __init__(self) -> None:
+        self.open_options: list[dict[str, object]] = []
+
     def start(self, *, install_dir: Path) -> object:
         return install_dir
 
@@ -52,17 +94,48 @@ class FakePyGhidra:
         return object()
 
     @contextmanager
-    def _program_context_factory(self, binary_path: Path, **_: object):
+    def _program_context_factory(self, binary_path: Path, **options: object):
+        self.open_options.append(options)
         yield FakeAPI(binary_path)
+
+
+class FakeJobs:
+    def __init__(self) -> None:
+        self.created: list[str] = []
+        self.active_programs: set[str] = set()
+
+    def create_and_submit(self, program_id: str, submit) -> dict[str, str | None]:
+        self.created.append(program_id)
+        job = {
+            "analysis_job_id": "job-1",
+            "program_id": program_id,
+            "status": "queued",
+            "created_at": "now",
+            "started_at": None,
+            "finished_at": None,
+            "cancel_reason": None,
+            "error": None,
+        }
+        submit("job-1")
+        return job
+
+    def has_active_for(self, program_id: str) -> bool:
+        return program_id in self.active_programs
+
+    @contextmanager
+    def reserve_close(self, program_id: str):
+        if program_id in self.active_programs:
+            raise RuntimeError("workspace_busy：程序仍有活跃分析任务")
+        yield
 
 
 def write_ghidra_version(install_dir: Path) -> None:
     properties = install_dir / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True)
-    properties.write_text("application.version=12.1.2\n", encoding="utf-8")
+    properties.write_text("application.version=12.2\n", encoding="utf-8")
 
 
-def test_program_tools_cover_open_list_info_and_close(tmp_path: Path) -> None:
+def test_program_tools_cover_open_list_info_and_close(tmp_path: Path, transfer) -> None:
     from ghidra_mcp.tools.programs import register_program_tools
 
     install_dir = tmp_path / "ghidra"
@@ -70,12 +143,15 @@ def test_program_tools_cover_open_list_info_and_close(tmp_path: Path) -> None:
     write_ghidra_version(install_dir)
     binary = tmp_path / "sample.bin"
     binary.write_bytes(b"sample")
+    fake = FakePyGhidra()
     workspace = ProgramWorkspace(
-        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra())
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=fake), input_root=tmp_path
     )
     registry = ToolRegistry()
+    jobs = FakeJobs()
+    submitted: list[str] = []
 
-    register_program_tools(registry, workspace)
+    register_program_tools(registry, workspace, jobs, submitted.append, transfer)
     tools = {tool.name: tool for tool in registry.enabled_tools()}
 
     assert list(tools) == ["program_open", "program_list", "program_info", "program_close"]
@@ -101,6 +177,112 @@ def test_program_tools_cover_open_list_info_and_close(tmp_path: Path) -> None:
         "format": "Executable and Linking Format (ELF)",
         "min_address": "00400000",
         "max_address": "00401fff",
+        "source_languages": ["Objective-C", "Swift"],
+        "created_with_ghidra_version": "12.2",
+        "reanalysis_recommended": False,
+        "program_options": {
+            "Executable Format": "Mach-O",
+            "Executable MD5": "m" * 32,
+            "Executable SHA256": "s" * 64,
+            "Created With Ghidra Version": "12.2",
+            "Date Created": "Mon Dec 01 00:00:00 UTC 2026",
+        },
     }
     assert tools["program_close"].handler(program_id) == {"closed": program_id}
     assert tools["program_list"].handler() == []
+
+    analyzing = tools["program_open"].handler(str(binary), analyze=True)
+    analyzing_id = analyzing["program_id"]
+    assert analyzing == {
+        "program_id": analyzing_id,
+        "path": str(binary.resolve()),
+        "analysis_job_id": "job-1",
+        "status": "queued",
+    }
+    assert len(fake.open_options) == 2
+    assert all(options["analyze"] is False for options in fake.open_options)
+    assert jobs.created == [analyzing_id]
+    assert submitted == ["job-1"]
+
+    jobs.active_programs.add(analyzing_id)
+    with pytest.raises(RuntimeError, match="workspace_busy"):
+        tools["program_close"].handler(analyzing_id)
+    jobs.active_programs.clear()
+    assert tools["program_close"].handler(analyzing_id) == {"closed": analyzing_id}
+
+
+def test_program_open_closes_new_context_when_job_scheduling_fails(tmp_path: Path, transfer) -> None:
+    from ghidra_mcp.tools.programs import register_program_tools
+
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    write_ghidra_version(install_dir)
+    binary = tmp_path / "sample.bin"
+    binary.write_bytes(b"sample")
+    workspace = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra()),
+        input_root=tmp_path,
+    )
+
+    class FailingJobs(FakeJobs):
+        def create_and_submit(self, program_id: str, submit):
+            raise RuntimeError("executor unavailable")
+
+    registry = ToolRegistry()
+    register_program_tools(registry, workspace, FailingJobs(), lambda _job_id: None, transfer)
+    program_open = registry.enabled_tools()[0].handler
+
+    with pytest.raises(RuntimeError, match="executor unavailable"):
+        program_open(str(binary), analyze=True)
+
+    assert workspace.list_open() == []
+
+
+@pytest.mark.parametrize(
+    ("created_with", "expected"),
+    [("12.1", True), ("11.3.2", True), ("12.2", False), ("12.2.1", False), ("13.0", False)],
+)
+def test_program_info_recommends_reanalysis_for_projects_from_older_ghidra(
+    tmp_path: Path, created_with: str | None, expected: bool
+) -> None:
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    write_ghidra_version(install_dir)
+    binary = tmp_path / "sample.bin"
+    binary.write_bytes(b"sample")
+    workspace = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra()),
+        input_root=tmp_path,
+    )
+    program_id = workspace.open(binary, analyze=False)
+    FakeProgram.created_with = created_with
+    try:
+        info = workspace.describe(program_id)
+    finally:
+        FakeProgram.created_with = "12.2"
+
+    assert info["reanalysis_recommended"] is expected
+    assert info["created_with_ghidra_version"] == created_with
+
+
+def test_program_info_reports_unknown_creation_version_without_recommending_reanalysis(
+    tmp_path: Path,
+) -> None:
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    write_ghidra_version(install_dir)
+    binary = tmp_path / "sample.bin"
+    binary.write_bytes(b"sample")
+    workspace = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra())
+    )
+    program_id = workspace.open(binary, analyze=False)
+    FakeProgram.created_with = None
+    try:
+        info = workspace.describe(program_id)
+    finally:
+        FakeProgram.created_with = "12.2"
+
+    assert info["created_with_ghidra_version"] is None
+    assert info["reanalysis_recommended"] is False
+    assert "Created With Ghidra Version" not in info["program_options"]

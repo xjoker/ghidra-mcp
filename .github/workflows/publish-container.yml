@@ -39,7 +39,7 @@ jobs:
           .ci-venv/bin/uv sync --locked --extra dev
           .ci-venv/bin/uv run pytest -m 'not integration'
           .ci-venv/bin/uv run ruff check .
-          EXPECTED_SCHEMA="$(.ci-venv/bin/uv run python -c 'from pathlib import Path; from ghidra_mcp.catalog import build_default_registry; from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace; from ghidra_mcp.server import _schema_version; print(_schema_version(build_default_registry(ProgramWorkspace(GhidraRuntime(Path("/tmp/unused-ghidra"))))))')"
+          EXPECTED_SCHEMA="$(.ci-venv/bin/uv run python -c 'import tempfile; from pathlib import Path; from ghidra_mcp.catalog import build_default_registry; from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets; from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace; from ghidra_mcp.server import _schema_version; transfer = FileTransfer(store=FileStore(Path(tempfile.mkdtemp())), tickets=TransferTickets(ttl_seconds=900), public_url="https://unused.example", max_upload_bytes=1); print(_schema_version(build_default_registry(ProgramWorkspace(GhidraRuntime(Path("/tmp/unused-ghidra"))), None, lambda job_id: None, transfer)))')"
           [[ "$EXPECTED_SCHEMA" =~ ^[0-9a-f]{16}$ ]]
           echo "schema=$EXPECTED_SCHEMA" >> "$GITHUB_OUTPUT"
           mkdir .ci-fixtures
@@ -117,6 +117,7 @@ jobs:
           fi
           GHIDRA_MCP_CONTAINER_URL=http://127.0.0.1:8765/mcp \
             GHIDRA_MCP_CONTAINER_TOKEN="$TOKEN" \
+            GHIDRA_MCP_CONTAINER_UPLOAD_FIXTURE=.ci-fixtures/libsymbolic.so \
             .ci-venv/bin/uv run pytest tests/integration/test_container_mcp.py
 
       - name: Promote verified digest

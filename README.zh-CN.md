@@ -2,15 +2,15 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 35 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 44 个任务导向工具。
 
-> 安全支持基线是 Ghidra 12.1.2+。Streamable HTTP 必须配置 Bearer token；跨主机部署还必须在可信反向代理终止 TLS。
+> 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
 ## 项目状态
 
 项目原创代码采用 Apache License 2.0。Ghidra、PyGhidra、MCP SDK 及其他第三方组件继续适用各自许可证。
 
-本服务适合受控环境中的 headless 静态分析，不是多租户沙箱。Ghidra 会解析不受信任二进制，HTTP token 持有者可以调用分析和写入工具。部署时应使用隔离容器、只读输入挂载、独立持久卷和最小网络权限。
+本服务适合受控环境中的 headless 静态分析，不是多租户沙箱。Ghidra 会解析不受信任二进制，HTTP token 持有者可以调用分析和写入工具。部署时应使用隔离容器、独立持久卷（可选只读输入挂载）和最小网络权限。
 
 ## 容器镜像
 
@@ -58,36 +58,38 @@ docker buildx build \
   -t ghidra-mcp:<VERSION> .
 ```
 
-## 本地 stdio
+不同客户端的字段名和配置位置可能不同：配置 `/mcp` URL 和 Bearer header 即可。本项目不暴露 Ghidra GUI 自动化。服务只以 Streamable HTTP 运行，没有 stdio 模式。
 
-前置条件：Python 3.11+、Ghidra 12.1.2+、`uv` 和可写的项目目录。
+## 文件传输
+
+文件字节不经过 MCP：客户端先调用 MCP 工具获取短期票据，再用 `curl` 通过普通 HTTP 传输。票据不是 MCP token，`/files/*` 也不接受 MCP token。
 
 ```bash
-uv sync --locked
-cp .env.example .env
-GHIDRA_INSTALL_DIR=/absolute/path/to/ghidra \
-  GHIDRA_MCP_TRANSPORT=stdio \
-  uv run ghidra-mcp
+# 1. MCP：file_upload_create(filename="app.bin", size_bytes=1234, sha256="<hex>")
+#    返回 file_id、url、headers 和示例命令，例如：
+curl -fsS -T ./app.bin -H 'Authorization: Bearer <票据>' https://mcp.example/files/<file_id>
+# 2. MCP：program_open(file_id="<file_id>")
+# 3. 下载：file_download_create(file_id) 返回 GET 票据，然后
+curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<file_id>
 ```
 
-MCP 客户端应自行拉起 stdio 进程。等价通用配置如下：
+票据有效期为 `GHIDRA_MCP_TRANSFER_TTL_SECONDS`（默认 900 秒），期内可重试；上传槽位只能成功填充一次（再次上传返回 409）。上传受 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 限制，并按声明的大小与 SHA-256 校验，原子发布。文件保存在存储根目录下的 `files/`，随项目卷持久化。存储的文件保留净化后的原文件名（`files/<file_id>/data/<name>`），因此 Ghidra 项目名有意义；`file_list` 列出已完成的文件。没有自动清理，请用 `file_delete`（有程序会话打开该文件时会拒绝）。
 
-```json
-{
-  "mcpServers": {
-    "ghidra": {
-      "command": "uv",
-      "args": ["--directory", "/absolute/path/to/ghidra-mcp", "run", "ghidra-mcp"],
-      "env": {
-        "GHIDRA_INSTALL_DIR": "/absolute/path/to/ghidra",
-        "GHIDRA_MCP_TRANSPORT": "stdio"
-      }
-    }
-  }
-}
-```
+## iOS 与 Mach-O 分析
 
-不同客户端的字段名和配置位置可能不同。Streamable HTTP 客户端需要配置 `/mcp` URL 和 Bearer header。本项目不暴露 Ghidra GUI 自动化。
+`macho_info` 汇总 Mach-O 程序的 CPU 类型与子类型、平台与最低系统版本、依赖库、rpath、UUID、代码签名中的 entitlements，以及二进制是否仍被 FairPlay 加密（`cryptid != 0`）。`objc_classes` 列出 Objective-C 类、协议与分类及其选择子和实现地址。`imports_exports_list` 分页列出外部库、导入符号与导出入口。`program_info` 还会返回源语言、创建项目的 Ghidra 版本，以及对 12.2 之前创建的项目给出 `reanalysis_recommended`。
+
+`program_open` 支持可选的 `language_id`、`compiler_spec_id` 和 `loader` 覆盖。通用（胖）Mach-O 必须用 `fat_arch`（如 `arm64`、`arm64e`、`x86_64`，按 CPU 子类型区分）打开；未指定时调用失败并列出可用切片。每个切片和每种覆盖组合各有独立项目。
+
+容器内暂不支持 Swift 反混淆：Ghidra 需要 Swift 工具链中的 `swift-demangle` 可执行文件，而没有体积小且可复现固定的独立构建，所以镜像不附带。`analysis_status` 返回的分析日志尾部（`log_tail`）会显示 Ghidra 报告缺失的提示。
+
+## 异步分析流程
+
+`program_open(file_id | binary_path, analyze=true)` 会先同步建立并持久化基础项目，然后快速返回 `program_id`、`analysis_job_id` 和 `queued` 状态。之后轮询 `analysis_status(analysis_job_id)`，直到状态进入 `completed`、`failed`、`cancelled` 或 `interrupted`。以 `analyze=false` 打开时只返回程序信息；也可稍后调用 `analysis_start(program_id)`。
+
+客户端请求超时或断线不代表分析停止，持久化的 `analysis_status` 才是状态真相源。`analysis_cancel` 是协作式取消：排队任务会立即取消，运行中的任务先进入 `cancelling`，待 Ghidra monitor 响应后进入终态。分析占用唯一 Ghidra worker 时，其他 Ghidra 工具会快速返回 `workspace_busy`，不会静默排队到客户端超时；`analysis_status`、`analysis_cancel` 和 `/health` 仍可用。
+
+活跃分析期间不能关闭对应程序。需要关闭时，先调用 `analysis_cancel`，轮询到终态，再调用 `program_close`。Streamable HTTP 当前是单 token、单租户服务；使用同一 token 的连接共享分析任务和状态。
 
 ## 配置
 
@@ -97,15 +99,18 @@ MCP 客户端应自行拉起 stdio 进程。等价通用配置如下：
 |---|---:|---|
 | `GHIDRA_INSTALL_DIR` | 无 | Ghidra 安装目录；必填 |
 | `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `300` | 自动分析期限，范围 1–3600 秒 |
-| `GHIDRA_MCP_TRANSPORT` | `stdio` | `stdio` 或 `streamable-http` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP 监听地址 |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP 端口，范围 1–65535 |
-| `GHIDRA_MCP_PUBLIC_URL` | 无 | HTTP 模式必填，客户端实际访问的 HTTP(S) 根 URL |
+| `GHIDRA_MCP_PUBLIC_URL` | 无 | 必填，客户端实际访问的根 URL，也用于生成传输 URL；`http://` 仅限 `localhost` 和 loopback IP，其余主机必须使用 `https://` |
 | `GHIDRA_MCP_STORAGE_ROOT` | `data/projects` | Ghidra 项目持久化目录 |
-| `GHIDRA_MCP_INPUT_ROOT` | 无 | HTTP 模式输入边界，符号链接不能越界 |
-| `GHIDRA_MCP_AUTH_TOKEN` | 无 | HTTP 模式必填，至少 32 个 UTF-8 字节 |
+| `GHIDRA_MCP_INPUT_ROOT` | 无 | 可选，预置二进制的只读目录，供 `program_open(binary_path)` 使用，符号链接不能越界 |
+| `GHIDRA_MCP_AUTH_TOKEN` | 无 | 必填，MCP token，至少 32 个 UTF-8 字节 |
+| `GHIDRA_MCP_TRANSFER_TTL_SECONDS` | `900` | 文件传输票据有效期，范围 60–86400 秒（TOML `[transfer] ttl_seconds`） |
+| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | 单文件上传上限，范围 1 字节–64 GiB（TOML `[transfer] max_upload_bytes`） |
 
-公开 URL 不能包含 wildcard host、用户信息、查询参数或路径前缀。敏感值只从环境变量或未跟踪 `.env` 读取；不要把真实 token 写入 TOML、日志、命令历史或 Git。
+`GHIDRA_MCP_TRANSPORT` 已移除；设置它（或 TOML 的 `server.transport`）会导致启动失败。
+
+公开 URL 不能包含 wildcard host、用户信息、查询参数或路径前缀。`https://` public URL 只声明并校验客户端看到的地址，不会为后端监听器启用原生 TLS。后端端口必须只允许可信反向代理网络访问，禁止直接暴露到公网。敏感值只从环境变量或未跟踪 `.env` 读取；不要把真实 token 写入 TOML、日志、命令历史或 Git。
 
 ## 文档
 

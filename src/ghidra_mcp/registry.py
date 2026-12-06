@@ -24,10 +24,13 @@ class ToolDefinition:
     group: str = "default"
     contract_version: int = 1
     annotations: ToolAnnotations | None = None
+    execution_lane: str = "ghidra"
 
     def __post_init__(self) -> None:
         if self.contract_version < 1:
             raise RegistryError("contract_version 必须大于或等于 1")
+        if self.execution_lane not in {"ghidra", "control"}:
+            raise RegistryError("execution_lane 必须是 ghidra 或 control")
         for required in ("输入输出与副作用：", "何时使用："):
             if required not in self.description:
                 raise DescriptionError(f"工具 {self.name} 的说明缺少“{required.rstrip('：')}”段")
@@ -45,9 +48,9 @@ class ToolRegistry:
         if tool.name in self._tools:
             raise RegistryError(f"tool {tool.name!r} already registered")
         self._tools[tool.name] = tool
-        if len(self.enabled_tools()) > 40 and tool.group == "default":
+        if len(self.enabled_tools()) > 64 and tool.group == "default":
             del self._tools[tool.name]
-            raise RegistryError("默认工具不得超过 40 个")
+            raise RegistryError("默认工具不得超过 64 个")
 
     def enabled_tools(self) -> tuple[ToolDefinition, ...]:
         return tuple(tool for tool in self._tools.values() if tool.group in self._enabled_groups)

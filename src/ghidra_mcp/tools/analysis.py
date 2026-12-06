@@ -92,13 +92,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if len(instructions) > 10_000:
             raise RuntimeError("函数指令超过 10000 条，拒绝生成过大的控制流图")
         nodes = [str(instruction.getAddress()) for instruction in instructions]
+        node_addresses = set(nodes)
         edges: list[dict[str, str]] = []
         has_computed_flow = False
         has_inferred_flow = False
         for instruction in instructions:
             source = str(instruction.getAddress())
             fallthrough = instruction.getFallThrough()
-            if fallthrough is not None:
+            if fallthrough is not None and str(fallthrough) in node_addresses:
                 edges.append(
                     {
                         "from": source,
@@ -109,10 +110,15 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     }
                 )
             default_flows = {str(target) for target in instruction.getDefaultFlows() or ()}
-            computed = bool(instruction.getFlowType().isComputed())
+            flow_type = instruction.getFlowType()
+            if flow_type.isCall():
+                continue
+            computed = bool(flow_type.isComputed())
             has_computed_flow = has_computed_flow or computed
             for target in instruction.getFlows() or ():
                 target_text = str(target)
+                if target_text not in node_addresses:
+                    continue
                 inferred = target_text not in default_flows
                 has_inferred_flow = has_inferred_flow or inferred
                 edges.append(

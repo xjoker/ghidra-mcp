@@ -1,0 +1,172 @@
+"""文件传输票据工具：字节只走普通 HTTP，MCP 只签发票据。"""
+
+from datetime import datetime, timezone
+import shlex
+from typing import Any
+
+from mcp.types import ToolAnnotations
+
+from ..files import FileStoreError, FileTransfer, Ticket, parse_file_id, parse_sha256, sanitize_name
+from ..registry import ToolDefinition, ToolRegistry
+from .navigation import ToolInputError
+
+
+def _iso(epoch: float) -> str:
+    return (
+        datetime.fromtimestamp(epoch, timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTransfer) -> None:
+    store, tickets = transfer.store, transfer.tickets
+
+    def _url(file_id: str) -> str:
+        return f"{transfer.public_url.rstrip('/')}/files/{file_id}"
+
+    def _ticket_view(token: str, ticket: Ticket, *, method: str) -> dict[str, Any]:
+        url = _url(ticket.file_id)
+        header = f"Authorization: Bearer {token}"
+        return {
+            "method": method,
+            "url": url,
+            "headers": {"Authorization": f"Bearer {token}"},
+            "expires_at": _iso(ticket.expires_at),
+            "example_header": header,
+        }
+
+    def file_upload_create(
+        filename: str, size_bytes: int | None = None, sha256: str | None = None
+    ) -> dict[str, Any]:
+        if size_bytes is not None and not 1 <= size_bytes <= transfer.max_upload_bytes:
+            raise ToolInputError(f"size_bytes 必须在 1 到 {transfer.max_upload_bytes} 之间")
+        try:
+            digest = parse_sha256(sha256) if sha256 is not None else None
+        except FileStoreError as error:
+            raise ToolInputError(str(error)) from error
+        max_bytes = size_bytes if size_bytes is not None else transfer.max_upload_bytes
+        file_id = store.reserve_upload(sanitize_name(filename))
+        token, ticket = tickets.issue(
+            "upload",
+            file_id,
+            max_bytes=max_bytes,
+            expected_sha256=digest,
+            expected_size=size_bytes,
+        )
+        view = _ticket_view(token, ticket, method="PUT")
+        example = (
+            f"curl -fsS -T <local file> -H {shlex.quote(view.pop('example_header'))} "
+            f"{shlex.quote(view['url'])}"
+        )
+        return {"file_id": file_id, **view, "max_bytes": max_bytes, "example": example}
+
+    def file_download_create(file_id: str) -> dict[str, Any]:
+        try:
+            stored = store.get(parse_file_id(file_id))
+        except FileStoreError as error:
+            raise ToolInputError(str(error)) from error
+        token, ticket = tickets.issue("download", stored.file_id)
+        view = _ticket_view(token, ticket, method="GET")
+        example = (
+            f"curl -fsS -OJ -H {shlex.quote(view.pop('example_header'))} {shlex.quote(view['url'])}"
+        )
+        return {
+            "file_id": stored.file_id,
+            "name": stored.name,
+            "size_bytes": stored.size_bytes,
+            "sha256": stored.sha256,
+            **view,
+            "example": example,
+        }
+
+    def file_list(offset: int = 0, limit: int = 100) -> list[dict[str, object]]:
+        if offset < 0:
+            raise ToolInputError("offset 不得小于 0")
+        if not 1 <= limit <= 1000:
+            raise ToolInputError("limit 必须在 1 到 1000 之间")
+        return [item.to_json() for item in store.list()[offset : offset + limit]]
+
+    def file_delete(file_id: str) -> dict[str, str]:
+        try:
+            parsed = parse_file_id(file_id)
+            blob = store.blob_path(parsed).resolve()
+            if any(item["path"] == str(blob) for item in workspace.list_open()):
+                raise ToolInputError("该文件仍有打开的程序会话；请先 program_close")
+            store.delete(parsed)
+        except FileStoreError as error:
+            raise ToolInputError(str(error)) from error
+        return {"deleted": parsed}
+
+    definitions = (
+        ToolDefinition(
+            "file_upload_create",
+            """签发一次文件上传票据；文件字节不经过 MCP。
+
+输入输出与副作用：输入文件名，可选声明大小与 sha256；创建待填充的上传槽位并返回 file_id、HTTP PUT 地址、Authorization 头、过期时间、大小上限与 curl 示例；票据短期有效，槽位只能成功上传一次。
+
+何时使用：需要把本地二进制交给服务分析前调用，随后用返回的 curl 命令上传，再把 file_id 交给 program_open；已有 file_id 时无需重复调用。
+""",
+            file_upload_create,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "file_download_create",
+            """为已存储文件签发一次下载票据；文件字节不经过 MCP。
+
+输入输出与副作用：输入 file_id；返回文件名、大小、sha256、HTTP GET 地址、Authorization 头、过期时间与 curl 示例；只创建内存票据，不修改文件。
+
+何时使用：需要取回已上传或服务生成的文件时调用；文件尚未上传完成或已删除时会报错。
+""",
+            file_download_create,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "file_list",
+            """列出已完成存储的文件。
+
+输入输出与副作用：输入偏移与数量上限（1 到 1000）；返回 file_id、文件名、来源、大小、sha256 与创建时间，按创建时间从新到旧；只读，不含尚未上传完成的槽位。
+
+何时使用：忘记 file_id、核对上传是否完成或清理前盘点时调用；已知 file_id 时直接用 file_download_create 或 program_open。
+""",
+            file_list,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "file_delete",
+            """删除已存储文件及其上传槽位。
+
+输入输出与副作用：输入 file_id；永久删除文件字节与元数据并返回已删除标识；不删除已生成的 Ghidra 项目；仍有程序会话打开该文件时拒绝。
+
+何时使用：确认不再需要该文件、需要回收磁盘空间时调用；仍在分析时先 program_close。
+""",
+            file_delete,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+    )
+    for definition in definitions:
+        registry.register(definition)

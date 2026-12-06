@@ -1,0 +1,664 @@
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sqlite3
+from threading import Event
+from time import monotonic
+
+import pytest
+
+
+class FakeMonitor:
+    def __init__(self) -> None:
+        self.cancelled = Event()
+        self.cancel_calls = 0
+
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+        self.cancelled.set()
+
+    def isCancelled(self) -> bool:
+        return self.cancelled.is_set()
+
+
+class BlockingPyGhidra:
+    def __init__(self) -> None:
+        self.monitor = FakeMonitor()
+        self.monitor_created = Event()
+        self.release_analysis = Event()
+
+    def start(self, *, install_dir: Path) -> object:
+        return object()
+
+    def task_monitor(self, timeout: int | None = None) -> FakeMonitor:
+        self.monitor_created.set()
+        return self.monitor
+
+    def analyze(self, program: object, *, monitor: FakeMonitor) -> str:
+        self.release_analysis.wait()
+        return "Swift demangler not found\n"
+
+
+class FakeProgram:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, object]] = []
+        self.undo_name: str | None = None
+
+    def startTransaction(self, description: str) -> int:
+        self.events.append(("start", description))
+        return 1
+
+    def endTransaction(self, transaction_id: int, commit: bool) -> None:
+        self.events.append(("end", commit))
+        if commit:
+            self.undo_name = str(self.events[-2][1])
+
+    def canUndo(self) -> bool:
+        return self.undo_name is not None
+
+    def getUndoName(self) -> str:
+        return self.undo_name or ""
+
+    def undo(self) -> None:
+        self.events.append(("undo", self.undo_name))
+        self.undo_name = None
+
+
+class FakeAPI:
+    def __init__(self, program: FakeProgram) -> None:
+        self.program = program
+
+    def getCurrentProgram(self) -> FakeProgram:
+        return self.program
+
+
+class FakeRuntime:
+    def __init__(self, outcome: str = "success") -> None:
+        self.outcome = outcome
+        self.monitor = FakeMonitor()
+        self.published = Event()
+        self.release = Event()
+        self.log: str | None = None
+
+    def analyze(self, program, *, publish_monitor, cancel_requested) -> str | None:
+        publish_monitor(self.monitor)
+        self.published.set()
+        if self.outcome == "blocking":
+            self.release.wait()
+        if cancel_requested():
+            from ghidra_mcp.runtime import AnalysisCancelled
+
+            raise AnalysisCancelled("cancelled")
+        if self.outcome == "timeout":
+            raise TimeoutError("sensitive timeout detail")
+        if self.outcome == "error":
+            raise RuntimeError("/secret/input/customer.bin")
+        return self.log
+
+
+class FakeWorkspace:
+    def __init__(
+        self,
+        outcome: str = "success",
+        *,
+        fail_save: bool = False,
+        block_save: bool = False,
+    ) -> None:
+        self.program = FakeProgram()
+        self.api = FakeAPI(self.program)
+        self.runtime = FakeRuntime(outcome)
+        self.fail_save = fail_save
+        self.block_save = block_save
+        self.save_started = Event()
+        self.release_save = Event()
+        self.save_calls = 0
+        self.program_ids = {"program-1"}
+
+    def contains(self, program_id: str) -> bool:
+        return program_id in self.program_ids
+
+    def get(self, program_id: str) -> FakeAPI:
+        assert program_id == "program-1"
+        return self.api
+
+    def save(self, program_id: str) -> None:
+        assert program_id == "program-1"
+        self.save_calls += 1
+        self.save_started.set()
+        if self.block_save:
+            self.release_save.wait()
+        if self.fail_save:
+            raise RuntimeError("/secret/storage/project.gpr")
+
+
+def _manager(tmp_path: Path, workspace: FakeWorkspace | None = None):
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager
+
+    journal = AnalysisJobJournal(tmp_path / "analysis-jobs.sqlite3")
+    return AnalysisJobManager(journal, workspace or FakeWorkspace()), journal
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "cancelling"])
+def test_journal_requires_explicit_path_and_recovers_nonterminal_jobs(
+    tmp_path: Path, status: str
+) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal
+
+    with pytest.raises(TypeError, match="Path"):
+        AnalysisJobJournal(str(tmp_path / "wrong.sqlite3"))  # type: ignore[arg-type]
+
+    path = tmp_path / f"{status}.sqlite3"
+    journal = AnalysisJobJournal(path)
+    job = journal.create("program-1")
+    if status in {"running", "cancelling"}:
+        journal.transition(job["analysis_job_id"], "running")
+    if status == "cancelling":
+        journal.transition(job["analysis_job_id"], "cancelling", cancel_reason="client_requested")
+
+    recovered = AnalysisJobJournal(path).get(job["analysis_job_id"])
+
+    assert recovered["status"] == "interrupted"
+    assert recovered["finished_at"] is not None
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert connection.execute("PRAGMA busy_timeout").fetchone()[0] >= 5000
+
+
+def test_journal_enforces_single_active_job_and_terminal_irreversibility(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import (
+        AnalysisJobBusyError,
+        AnalysisJobJournal,
+        InvalidJobTransition,
+    )
+
+    journal = AnalysisJobJournal(tmp_path / "jobs.sqlite3")
+    first = journal.create("program-1")
+    with pytest.raises(AnalysisJobBusyError):
+        journal.create("program-2")
+
+    running = journal.transition(first["analysis_job_id"], "running")
+    assert running["started_at"] is not None
+    completed = journal.transition(first["analysis_job_id"], "completed")
+    assert completed["finished_at"] is not None
+    with pytest.raises(InvalidJobTransition):
+        journal.transition(first["analysis_job_id"], "running")
+    assert journal.create("program-2")["status"] == "queued"
+
+
+def test_cancel_queued_job_is_immediately_terminal(tmp_path: Path) -> None:
+    manager, _ = _manager(tmp_path)
+    created = manager.create("program-1")
+
+    cancelled = manager.cancel(created["analysis_job_id"])
+
+    assert set(cancelled) == {
+        "analysis_job_id",
+        "program_id",
+        "status",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "cancel_reason",
+        "error",
+        "log_tail",
+    }
+    assert cancelled["log_tail"] is None
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["cancel_reason"] == "client_requested"
+    assert cancelled["finished_at"] is not None
+
+
+def test_journal_retains_only_the_latest_one_hundred_terminal_jobs(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobNotFoundError
+
+    journal = AnalysisJobJournal(tmp_path / "jobs.sqlite3")
+    job_ids = []
+    for index in range(101):
+        job = journal.create(f"program-{index}")
+        job_ids.append(job["analysis_job_id"])
+        journal.transition(job["analysis_job_id"], "cancelled")
+
+    with pytest.raises(AnalysisJobNotFoundError):
+        journal.get(job_ids[0])
+    assert journal.get(job_ids[-1])["status"] == "cancelled"
+
+
+def test_cancel_running_job_only_calls_published_monitor_cancel(tmp_path: Path) -> None:
+    workspace = FakeWorkspace("blocking")
+    manager, _ = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(manager.run, created["analysis_job_id"])
+        assert workspace.runtime.published.wait(1)
+
+        cancelled = manager.cancel(created["analysis_job_id"])
+        workspace.runtime.release.set()
+        future.result(timeout=1)
+
+    assert cancelled["status"] == "cancelling"
+    assert workspace.runtime.monitor.cancel_calls == 1
+    assert manager.get(created["analysis_job_id"])["status"] == "cancelled"
+    assert workspace.save_calls == 0
+    assert workspace.program.events[-1] == ("end", False)
+
+
+def test_cancel_before_monitor_publication_is_delivered_when_published(tmp_path: Path) -> None:
+    workspace = FakeWorkspace()
+    manager, journal = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+    job_id = created["analysis_job_id"]
+    journal.transition(job_id, "running")
+
+    cancelling = manager.cancel(job_id)
+    manager.publish_monitor(job_id, workspace.runtime.monitor)
+
+    assert cancelling["status"] == "cancelling"
+    assert workspace.runtime.monitor.cancel_calls == 1
+
+
+def test_get_and_cancel_remain_fast_while_worker_is_blocked(tmp_path: Path) -> None:
+    workspace = FakeWorkspace("blocking")
+    manager, _ = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(manager.run, created["analysis_job_id"])
+        assert workspace.runtime.published.wait(1)
+
+        started = monotonic()
+        assert manager.get(created["analysis_job_id"])["status"] == "running"
+        manager.cancel(created["analysis_job_id"])
+        elapsed = monotonic() - started
+
+        workspace.runtime.release.set()
+        future.result(timeout=1)
+
+    assert elapsed < 0.2
+
+
+def test_cancel_racing_with_final_save_never_leaves_job_nonterminal(tmp_path: Path) -> None:
+    workspace = FakeWorkspace(block_save=True)
+    manager, _ = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        worker = executor.submit(manager.run, created["analysis_job_id"])
+        assert workspace.save_started.wait(1)
+        cancel_started = Event()
+
+        def cancel():
+            cancel_started.set()
+            return manager.cancel(created["analysis_job_id"])
+
+        cancellation = executor.submit(cancel)
+        assert cancel_started.wait(1)
+        try:
+            cancellation_result = cancellation.result(timeout=0.2)
+            assert cancellation_result["status"] == "running"
+            status_started = monotonic()
+            assert manager.get(created["analysis_job_id"])["status"] == "running"
+            assert monotonic() - status_started < 0.2
+        finally:
+            workspace.release_save.set()
+            worker.result(timeout=1)
+
+    assert manager.get(created["analysis_job_id"])["status"] == "completed"
+
+
+def test_create_and_submit_compensates_scheduling_failure(tmp_path: Path) -> None:
+    manager, journal = _manager(tmp_path)
+
+    def fail_submit(_job_id: str) -> None:
+        raise RuntimeError("executor unavailable")
+
+    with pytest.raises(RuntimeError, match="executor unavailable"):
+        manager.create_and_submit("program-1", fail_submit)
+
+    assert journal.active() is None
+    with sqlite3.connect(journal.path) as connection:
+        row = connection.execute(
+            "SELECT status, error FROM analysis_jobs ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    assert row == ("failed", "scheduling_failed")
+
+
+def test_create_and_submit_does_not_schedule_after_busy_or_journal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobBusyError
+
+    manager, journal = _manager(tmp_path)
+    submitted: list[str] = []
+    first = manager.create_and_submit("program-1", submitted.append)
+
+    with pytest.raises(AnalysisJobBusyError):
+        manager.create_and_submit("program-1", submitted.append)
+    assert submitted == [first["analysis_job_id"]]
+
+    manager.cancel(str(first["analysis_job_id"]))
+
+    def fail_create(_program_id: str):
+        raise sqlite3.OperationalError("journal unavailable")
+
+    monkeypatch.setattr(journal, "create", fail_create)
+    with pytest.raises(sqlite3.OperationalError, match="journal unavailable"):
+        manager.create_and_submit("program-1", submitted.append)
+    assert submitted == [first["analysis_job_id"]]
+    assert journal.active() is None
+
+
+def test_create_and_submit_rejects_missing_or_closing_program_without_job(
+    tmp_path: Path,
+) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobBusyError
+    from ghidra_mcp.runtime import WorkspaceError
+
+    workspace = FakeWorkspace()
+    manager, journal = _manager(tmp_path, workspace)
+    submitted: list[str] = []
+
+    with pytest.raises(WorkspaceError, match="不存在"):
+        manager.create_and_submit("missing", submitted.append)
+    assert journal.active() is None
+
+    reserved = Event()
+    release = Event()
+
+    def reserve_close() -> None:
+        with manager.reserve_close("program-1"):
+            reserved.set()
+            release.wait()
+            workspace.program_ids.remove("program-1")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        close = executor.submit(reserve_close)
+        assert reserved.wait(1)
+        try:
+            with pytest.raises(AnalysisJobBusyError, match="关闭"):
+                manager.create_and_submit("program-1", submitted.append)
+        finally:
+            release.set()
+            close.result(timeout=1)
+
+    assert submitted == []
+    assert journal.active() is None
+
+
+def test_active_job_wins_race_against_close_reservation(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisWorkspaceBusyError
+
+    manager, journal = _manager(tmp_path)
+    submitted: list[str] = []
+    created = manager.create_and_submit("program-1", submitted.append)
+
+    with pytest.raises(AnalysisWorkspaceBusyError, match="workspace_busy"):
+        with manager.reserve_close("program-1"):
+            pytest.fail("活跃任务存在时不得取得关闭保留")
+
+    assert submitted == [created["analysis_job_id"]]
+    assert journal.active() == created
+
+
+def test_runtime_distinguishes_normal_self_cancel_timeout_and_explicit_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ghidra_mcp.runtime as runtime_module
+
+    install_dir = tmp_path / "ghidra"
+    (install_dir / "Ghidra").mkdir(parents=True)
+    (install_dir / "Ghidra" / "application.properties").write_text(
+        "application.version=12.2\n", encoding="utf-8"
+    )
+    fake = BlockingPyGhidra()
+    runtime = runtime_module.GhidraRuntime(
+        install_dir, pyghidra_module=fake, analysis_timeout_seconds=10
+    )
+
+    fake.release_analysis.set()
+    fake.monitor.cancel()
+    assert runtime.analyze(object()) == "Swift demangler not found\n"
+
+    clock = iter([0, 10])
+    monkeypatch.setattr(runtime_module, "monotonic", lambda: next(clock))
+    with pytest.raises(TimeoutError, match="10"):
+        runtime.analyze(object())
+
+    monkeypatch.undo()
+    with pytest.raises(runtime_module.AnalysisCancelled):
+        runtime.analyze(object(), cancel_requested=lambda: True)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "fail_save", "status", "error", "save_calls", "last_event"),
+    [
+        ("success", False, "completed", None, 1, ("end", True)),
+        ("timeout", False, "failed", "analysis_timeout", 0, ("end", False)),
+        ("error", False, "failed", "analysis_failed", 0, ("end", False)),
+        ("success", True, "failed", "persistence_failed", 1, ("undo", "Run analysis")),
+    ],
+)
+def test_worker_commits_once_or_rolls_back_without_extra_save(
+    tmp_path: Path,
+    outcome: str,
+    fail_save: bool,
+    status: str,
+    error: str | None,
+    save_calls: int,
+    last_event: tuple[str, object],
+) -> None:
+    workspace = FakeWorkspace(outcome, fail_save=fail_save)
+    manager, _ = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+
+    manager.run(created["analysis_job_id"])
+    result = manager.get(created["analysis_job_id"])
+
+    assert result["status"] == status
+    assert result["error"] == error
+    assert workspace.save_calls == save_calls
+    assert workspace.program.events[-1] == last_event
+    assert "/secret/" not in str(result)
+
+
+def test_request_shutdown_marks_active_job_interrupted_and_cancels_monitor(tmp_path: Path) -> None:
+    workspace = FakeWorkspace()
+    manager, journal = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+    journal.transition(created["analysis_job_id"], "running")
+    manager.publish_monitor(created["analysis_job_id"], workspace.runtime.monitor)
+
+    manager.request_shutdown()
+
+    assert manager.get(created["analysis_job_id"])["status"] == "interrupted"
+    assert workspace.runtime.monitor.cancel_calls == 1
+
+
+def test_mcp_control_lane_stays_responsive_during_blocking_analysis(tmp_path: Path, transfer) -> None:
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+    from ghidra_mcp.server import GhidraToolExecutor, create_mcp_app
+
+    description = """读取分析状态。
+
+输入输出与副作用：返回持久化任务状态；只读。
+
+何时使用：轮询异步分析任务时调用。
+"""
+    workspace = FakeWorkspace("blocking")
+    manager, _ = _manager(tmp_path, workspace)
+    executor = GhidraToolExecutor()
+    created = manager.create("program-1")
+    future = executor.submit(manager.run, created["analysis_job_id"])
+    assert workspace.runtime.published.wait(1)
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            "analysis_status",
+            description,
+            manager.get,
+            execution_lane="control",
+        )
+    )
+    registry.register(
+        ToolDefinition(
+            "analysis_cancel",
+            description,
+            manager.cancel,
+            execution_lane="control",
+        )
+    )
+    registry.register(ToolDefinition("program_info", description, lambda: "unexpected"))
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=executor,
+        workspace_busy=manager.has_active,
+    )
+
+    async def poll_and_cancel() -> None:
+        status_tool = app._tool_manager._tools["analysis_status"]
+        cancel_tool = app._tool_manager._tools["analysis_cancel"]
+        ghidra_tool = app._tool_manager._tools["program_info"]
+        latencies = []
+        for _ in range(100):
+            started = monotonic()
+            payload = await status_tool.run({"job_id": created["analysis_job_id"]})
+            latencies.append(monotonic() - started)
+            assert payload["status"] == "running"
+        started = monotonic()
+        assert (await cancel_tool.run({"job_id": created["analysis_job_id"]}))["status"] == (
+            "cancelling"
+        )
+        assert monotonic() - started < 0.2
+        with pytest.raises(ToolError, match="workspace_busy"):
+            await ghidra_tool.run({})
+        assert sorted(latencies)[94] < 0.2
+
+    try:
+        asyncio.run(poll_and_cancel())
+        workspace.runtime.release.set()
+        future.result(timeout=1)
+    finally:
+        workspace.runtime.release.set()
+        executor.shutdown()
+
+    assert manager.get(created["analysis_job_id"])["status"] == "cancelled"
+
+
+def test_new_mcp_client_session_can_query_existing_job(tmp_path: Path, transfer) -> None:
+    import anyio
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+    from ghidra_mcp.server import GhidraToolExecutor, create_mcp_app
+
+    description = """读取分析状态。
+
+输入输出与副作用：返回持久化任务状态；只读。
+
+何时使用：轮询异步分析任务时调用。
+"""
+    manager, _ = _manager(tmp_path)
+    created = manager.create("program-1")
+    registry = ToolRegistry()
+
+    def analysis_status(analysis_job_id: str):
+        return manager.get(analysis_job_id)
+
+    registry.register(
+        ToolDefinition("analysis_status", description, analysis_status, execution_lane="control")
+    )
+    executor = GhidraToolExecutor()
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=executor,
+        workspace_busy=manager.has_active,
+    )
+
+    async def query_from_new_session():
+        async with create_connected_server_and_client_session(app) as session:
+            result = await session.call_tool(
+                "analysis_status", {"analysis_job_id": created["analysis_job_id"]}
+            )
+            assert not result.isError
+            assert result.content and result.content[0].type == "text"
+            return json.loads(result.content[0].text)
+
+    try:
+        first = anyio.run(query_from_new_session)
+        second = anyio.run(query_from_new_session)
+    finally:
+        executor.shutdown()
+
+    assert first == second
+    assert second["analysis_job_id"] == created["analysis_job_id"]
+
+
+def test_completed_job_keeps_a_bounded_sanitized_tail_of_the_analysis_log(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import MAX_LOG_TAIL_CHARS
+
+    workspace = FakeWorkspace()
+    workspace.runtime.log = "HEAD-DROPPED\n" + "x" * MAX_LOG_TAIL_CHARS + "\x1b[31mswift demangler not found\x00\n"
+    manager, _ = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+
+    manager.run(created["analysis_job_id"])
+    tail = manager.get(created["analysis_job_id"])["log_tail"]
+
+    assert tail is not None
+    assert len(tail) <= MAX_LOG_TAIL_CHARS
+    assert "HEAD-DROPPED" not in tail
+    assert tail.endswith("swift demangler not found\n")
+    assert "\x1b" not in tail and "\x00" not in tail
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "error"])
+def test_failed_job_has_no_log_tail(tmp_path: Path, outcome: str) -> None:
+    workspace = FakeWorkspace(outcome)
+    workspace.runtime.log = "never returned"
+    manager, _ = _manager(tmp_path, workspace)
+    created = manager.create("program-1")
+
+    manager.run(created["analysis_job_id"])
+
+    assert manager.get(created["analysis_job_id"])["log_tail"] is None
+
+
+def test_journal_upgrades_a_database_created_before_log_tail_existed(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal
+
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            CREATE TABLE analysis_jobs (
+                analysis_job_id TEXT PRIMARY KEY,
+                program_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                cancel_reason TEXT,
+                error TEXT
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO analysis_jobs VALUES ('old', 'p', 'completed', 't', NULL, 't', NULL, NULL)"
+        )
+
+    journal = AnalysisJobJournal(path)
+
+    assert journal.get("old")["log_tail"] is None
+    job = journal.create("program-1")
+    journal.transition(job["analysis_job_id"], "running")
+    done = journal.transition(job["analysis_job_id"], "completed", log_tail="ok")
+    assert done["log_tail"] == "ok"

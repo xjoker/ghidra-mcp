@@ -34,6 +34,7 @@ class FakeInstruction:
     flows: tuple[str, ...]
     fallthrough: str | None
     computed: bool = False
+    call: bool = False
 
     def getAddress(self) -> str:
         return self.address
@@ -48,7 +49,14 @@ class FakeInstruction:
         return () if self.computed else self.flows
 
     def getFlowType(self) -> object:
-        return type("FlowType", (), {"isComputed": lambda _self: self.computed})()
+        return type(
+            "FlowType",
+            (),
+            {
+                "isCall": lambda _self: self.call,
+                "isComputed": lambda _self: self.computed,
+            },
+        )()
 
 
 class FakeListing:
@@ -56,7 +64,7 @@ class FakeListing:
         assert forward is True
         assert body == {"00400010", "00400012"}
         return [
-            FakeInstruction("00400010", ("00400030",), "00400012", computed=True),
+            FakeInstruction("00400010", (), "00400012"),
             FakeInstruction("00400012", (), None),
         ]
 
@@ -176,21 +184,10 @@ def test_analysis_outputs_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
                 "provenance": "instruction_fallthrough",
                 "confidence": "high",
             },
-            {
-                "from": "00400010",
-                "to": "00400030",
-                "kind": "computed_flow",
-                "provenance": "ghidra_non_default_flow",
-                "confidence": "inferred",
-            },
         ],
         "coverage": {"scope": "ghidra_function_body", "defined_instructions": 2},
         "incomplete": True,
-        "incomplete_reasons": [
-            "ghidra_function_body_only",
-            "non_default_flow_targets_are_inferred",
-            "computed_flow_targets_are_inferred",
-        ],
+        "incomplete_reasons": ["ghidra_function_body_only"],
     }
 
 
@@ -235,16 +232,20 @@ def test_control_flow_graph_marks_non_default_flow_as_inferred(
 ) -> None:
     from ghidra_mcp.tools import analysis
 
-    instruction = FakeInstruction("00400010", ("00400030", "00400040"), None)
+    instruction = FakeInstruction("00400010", ("00400012", "00400014"), None)
     monkeypatch.setattr(
         instruction,
         "getDefaultFlows",
-        lambda: ("00400030",),
+        lambda: ("00400012",),
     )
     monkeypatch.setattr(
         FakeListing,
         "getInstructions",
-        lambda _self, _body, _forward: [instruction],
+        lambda _self, _body, _forward: [
+            instruction,
+            FakeInstruction("00400012", (), None),
+            FakeInstruction("00400014", (), None),
+        ],
     )
     registry = ToolRegistry()
     analysis.register_analysis_tools(registry, FakeWorkspace())
@@ -255,16 +256,49 @@ def test_control_flow_graph_marks_non_default_flow_as_inferred(
     assert graph["edges"] == [
         {
             "from": "00400010",
-            "to": "00400030",
+            "to": "00400012",
             "kind": "direct_flow",
             "provenance": "instruction_default_flow",
             "confidence": "high",
         },
         {
             "from": "00400010",
-            "to": "00400040",
+            "to": "00400014",
             "kind": "inferred_flow",
             "provenance": "ghidra_non_default_flow",
             "confidence": "inferred",
         },
     ]
+
+
+def test_control_flow_graph_excludes_calls_and_closes_edges_within_function_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    instructions = [
+        FakeInstruction("00400010", ("00400030", "00400012"), None, call=True),
+        FakeInstruction("00400012", ("00400014",), None),
+        FakeInstruction("00400014", (), None),
+    ]
+    monkeypatch.setattr(
+        FakeListing,
+        "getInstructions",
+        lambda _self, _body, _forward: instructions,
+    )
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, FakeWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["control_flow_graph"]
+
+    graph = tool("program-1", "00400010")
+
+    assert graph["edges"] == [
+        {
+            "from": "00400012",
+            "to": "00400014",
+            "kind": "direct_flow",
+            "provenance": "instruction_default_flow",
+            "confidence": "high",
+        }
+    ]
+    assert all(edge["to"] in graph["nodes"] for edge in graph["edges"])

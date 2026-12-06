@@ -185,24 +185,75 @@ class FakeWorkspace:
             raise TimeoutError("analysis timed out")
 
 
-def test_operation_tools_search_analyze_and_commit_mutations():
+class FakeJobs:
+    def __init__(self):
+        self.created = []
+
+    def create_and_submit(self, program_id, submit):
+        self.created.append(program_id)
+        job = self._payload(program_id)
+        submit("job-1")
+        return job
+
+    @staticmethod
+    def _payload(program_id):
+        return {
+            "analysis_job_id": "job-1",
+            "program_id": program_id,
+            "status": "queued",
+            "created_at": "now",
+            "started_at": None,
+            "finished_at": None,
+            "cancel_reason": None,
+            "error": None,
+            "log_tail": None,
+        }
+
+    def get(self, job_id):
+        payload = self._payload("p")
+        payload["analysis_job_id"] = job_id
+        payload["status"] = "running"
+        return payload
+
+    def cancel(self, job_id):
+        payload = self.get(job_id)
+        payload["status"] = "cancelling"
+        payload["cancel_reason"] = "client_requested"
+        return payload
+
+
+def _register(registry, workspace, jobs=None, submitted=None):
     from ghidra_mcp.tools.operations import register_operation_tools
 
+    jobs = jobs or FakeJobs()
+    submitted = submitted if submitted is not None else []
+    register_operation_tools(registry, workspace, jobs, submitted.append)
+    return jobs, submitted
+
+
+def test_operation_tools_search_analyze_and_commit_mutations():
     workspace = FakeWorkspace()
     registry = ToolRegistry()
-    register_operation_tools(registry, workspace)
+    jobs, submitted = _register(registry, workspace)
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
     assert list(tools) == [
         "memory_search",
-        "analysis_run",
+        "analysis_start",
+        "analysis_status",
+        "analysis_cancel",
         "data_type_get",
         "data_type_apply",
         "function_tag_update",
         "bookmark_set",
     ]
     assert tools["memory_search"]("p", "4242") == ["00400002"]
-    assert tools["analysis_run"]("p")["functions_after"] == 3
+    started = tools["analysis_start"]("p")
+    assert started["analysis_job_id"] == "job-1"
+    assert tools["analysis_status"]("job-1")["status"] == "running"
+    assert tools["analysis_cancel"]("job-1")["status"] == "cancelling"
+    assert jobs.created[0] == "p"
+    assert submitted == ["job-1"]
     assert tools["data_type_get"]("p", "/dword")["length"] == 4
     assert tools["data_type_apply"]("p", "00400000", "/dword")["data_type"] == "dword"
     assert (
@@ -216,14 +267,12 @@ def test_operation_tools_search_analyze_and_commit_mutations():
     assert all(
         event == ("end", True) for event in workspace.api.program.events if event[0] == "end"
     )
-    assert workspace.saved == ["p"] * 4
+    assert workspace.saved == ["p"] * 3
 
 
 def test_operation_tools_reject_unbounded_or_ambiguous_inputs():
-    from ghidra_mcp.tools.operations import register_operation_tools
-
     registry = ToolRegistry()
-    register_operation_tools(registry, FakeWorkspace())
+    _register(registry, FakeWorkspace())
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
     with pytest.raises(ValueError, match="十六进制"):
         tools["memory_search"]("p", "xyz")
@@ -232,11 +281,9 @@ def test_operation_tools_reject_unbounded_or_ambiguous_inputs():
 
 
 def test_operation_write_rolls_back_when_persistence_fails():
-    from ghidra_mcp.tools.operations import register_operation_tools
-
     workspace = FakeWorkspace(fail_save=True)
     registry = ToolRegistry()
-    register_operation_tools(registry, workspace)
+    _register(registry, workspace)
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
     with pytest.raises(RuntimeError, match="disk unavailable"):
@@ -244,35 +291,3 @@ def test_operation_write_rolls_back_when_persistence_fails():
 
     assert workspace.api.program.events[-1] == ("undo", "Apply data type")
     assert workspace.saved == ["p"]
-
-
-def test_analysis_run_rolls_back_when_persistence_fails():
-    from ghidra_mcp.tools.operations import register_operation_tools
-
-    workspace = FakeWorkspace(fail_save=True)
-    registry = ToolRegistry()
-    register_operation_tools(registry, workspace)
-    tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
-
-    with pytest.raises(RuntimeError, match="disk unavailable"):
-        tools["analysis_run"]("p")
-
-    assert workspace.api.program.analyzed is False
-    assert workspace.api.program.events[-1] == ("undo", "Run analysis")
-    assert workspace.saved == ["p"]
-
-
-def test_analysis_run_rolls_back_when_analysis_times_out():
-    from ghidra_mcp.tools.operations import register_operation_tools
-
-    workspace = FakeWorkspace(fail_analysis=True)
-    registry = ToolRegistry()
-    register_operation_tools(registry, workspace)
-    tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
-
-    with pytest.raises(TimeoutError, match="timed out"):
-        tools["analysis_run"]("p")
-
-    assert workspace.api.program.analyzed is False
-    assert workspace.api.program.events[-1] == ("end", False)
-    assert workspace.saved == []

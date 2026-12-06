@@ -3,8 +3,8 @@ FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebff
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC
 
-ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.2_build/ghidra_12.1.2_PUBLIC_20260605.zip
-ARG GHIDRA_SHA256=b62e81a0390618466c019c60d8c2f796ced2509c4c1aea4a37644a77272cf99d
+ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+ARG GHIDRA_SHA256=2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
@@ -40,9 +40,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC \
     PYTHONUNBUFFERED=1 \
     GHIDRA_INSTALL_DIR=/opt/ghidra \
-    JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
-    JAVA_HOME_OVERRIDE=/usr/lib/jvm/java-21-openjdk-amd64 \
-    GHIDRA_MCP_TRANSPORT=streamable-http \
+    JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 \
+    JAVA_HOME_OVERRIDE=/usr/lib/jvm/java-25-openjdk-amd64 \
     GHIDRA_MCP_HOST=0.0.0.0 \
     GHIDRA_MCP_PORT=8765 \
     GHIDRA_MCP_STORAGE_ROOT=/data/projects \
@@ -50,7 +49,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/opt/venv/bin:$PATH
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openjdk-21-jre-headless python3 python3-venv \
+    && apt-get install -y --no-install-recommends ca-certificates openjdk-25-jre-headless python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ghidra-mcp \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin ghidra-mcp \
@@ -80,6 +79,6 @@ USER ghidra-mcp
 VOLUME ["/data/projects", "/data/input"]
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3).read()"]
+    CMD ["python3", "-c", "import os, urllib.request; port = os.environ.get(\"GHIDRA_MCP_PORT\", \"8765\"); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3).read()"]
 
 ENTRYPOINT ["ghidra-mcp"]

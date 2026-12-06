@@ -1,6 +1,6 @@
 """Ghidra 写操作的原子事务边界。"""
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -11,6 +11,7 @@ def program_transaction(
     description: str,
     *,
     persist: Callable[[], None] | None = None,
+    finalize: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> Iterator[None]:
     transaction_id = program.startTransaction(description)
     try:
@@ -18,13 +19,20 @@ def program_transaction(
     except BaseException:
         program.endTransaction(transaction_id, False)
         raise
-    program.endTransaction(transaction_id, True)
-    if persist is None:
-        return
+    committed = False
     try:
-        persist()
+        with finalize() if finalize is not None else nullcontext():
+            program.endTransaction(transaction_id, True)
+            committed = True
+            if persist is not None:
+                persist()
     except BaseException:
-        if not program.canUndo() or str(program.getUndoName()) != description:
+        if not committed:
+            program.endTransaction(transaction_id, False)
+        elif persist is not None and (
+            not program.canUndo() or str(program.getUndoName()) != description
+        ):
             raise RuntimeError(f"持久化失败，且无法安全撤销事务：{description}") from None
-        program.undo()
+        elif persist is not None:
+            program.undo()
         raise

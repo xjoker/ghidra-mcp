@@ -1,10 +1,16 @@
 import os
 from pathlib import Path
+from threading import Event
+from time import monotonic
 
 import pytest
 
+from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager
 from ghidra_mcp.catalog import build_default_registry
+from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets
 from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
+from ghidra_mcp.server import GhidraToolExecutor
+from ghidra_mcp.tools.navigation import ToolInputError
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "generated"
@@ -26,14 +32,39 @@ def test_real_elf_shared_libraries_cover_read_decompile_write_and_reopen(
         pytest.skip("先运行 scripts/build_fixtures.py")
 
     workspace = ProgramWorkspace(
-        GhidraRuntime(Path(install_value)), project_location=tmp_path / "projects"
+        GhidraRuntime(Path(install_value)),
+        project_location=tmp_path / "projects",
+        input_root=FIXTURES,
     )
-    registry = build_default_registry(workspace)
+    executor = GhidraToolExecutor()
+    jobs = AnalysisJobManager(
+        AnalysisJobJournal(tmp_path / "projects" / "analysis_jobs.sqlite3"), workspace
+    )
+    transfer = FileTransfer(
+        store=FileStore(tmp_path / "projects" / "files"),
+        tickets=TransferTickets(ttl_seconds=900),
+        public_url="https://mcp.example",
+        max_upload_bytes=1024 * 1024 * 1024,
+    )
+    registry = build_default_registry(
+        workspace, jobs, lambda job_id: executor.submit(jobs.run, job_id), transfer
+    )
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
+
+    def wait_for_analysis(job_id: str) -> dict[str, str | None]:
+        deadline = monotonic() + 360
+        pause = Event()
+        while monotonic() < deadline:
+            status = tools["analysis_status"](job_id)
+            if status["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+                return status
+            pause.wait(0.05)
+        pytest.fail(f"异步分析未在期限内结束：{job_id}")
 
     for sample, expected_name in samples:
         opened = tools["program_open"](str(sample), analyze=True)
         program_id = opened["program_id"]
+        assert wait_for_analysis(opened["analysis_job_id"])["status"] == "completed"
         info = tools["program_info"](program_id)
         assert "ELF" in info["format"]
 
@@ -84,7 +115,8 @@ def test_real_elf_shared_libraries_cover_read_decompile_write_and_reopen(
         assert tools["data_type_get"](program_id, first_type["path"])["path"] == first_type["path"]
         tools["function_tags"](program_id, entry)
         tools["bookmarks_list"](program_id, limit=20)
-        assert tools["analysis_run"](program_id)["functions_after"] >= 1
+        restarted = tools["analysis_start"](program_id)
+        assert wait_for_analysis(restarted["analysis_job_id"])["status"] == "completed"
 
         suffix = sample.stem.removeprefix("lib")
         if sample == samples[0][0]:
@@ -139,4 +171,76 @@ def test_real_elf_shared_libraries_cover_read_decompile_write_and_reopen(
         assert tools["data_get"](reopened_id, undefined_address)["address"] == undefined_address
         tools["program_close"](reopened_id)
 
-    workspace.close_all()
+    jobs.request_shutdown()
+    executor.run_sync(workspace.close_all)
+    executor.shutdown()
+
+
+@pytest.mark.integration
+def test_real_elf_metadata_tools_and_macho_guards(tmp_path: Path) -> None:
+    install_value = os.environ.get("GHIDRA_INSTALL_DIR")
+    if not install_value:
+        pytest.skip("GHIDRA_INSTALL_DIR 未配置")
+    sample = FIXTURES / "libsymbolic.so"
+    if not sample.is_file():
+        pytest.skip("先运行 scripts/build_fixtures.py")
+
+    workspace = ProgramWorkspace(
+        GhidraRuntime(Path(install_value)),
+        project_location=tmp_path / "projects",
+        input_root=FIXTURES,
+    )
+    executor = GhidraToolExecutor()
+    jobs = AnalysisJobManager(
+        AnalysisJobJournal(tmp_path / "projects" / "analysis_jobs.sqlite3"), workspace
+    )
+    transfer = FileTransfer(
+        store=FileStore(tmp_path / "projects" / "files"),
+        tickets=TransferTickets(ttl_seconds=900),
+        public_url="https://mcp.example",
+        max_upload_bytes=1024 * 1024 * 1024,
+    )
+    registry = build_default_registry(
+        workspace, jobs, lambda job_id: executor.submit(jobs.run, job_id), transfer
+    )
+    tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
+
+    opened = tools["program_open"](str(sample), analyze=True)
+    program_id = opened["program_id"]
+    deadline = monotonic() + 360
+    pause = Event()
+    while True:
+        status = tools["analysis_status"](opened["analysis_job_id"])
+        if status["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            break
+        if monotonic() > deadline:
+            pytest.fail("异步分析未在期限内结束")
+        pause.wait(0.05)
+    assert status["status"] == "completed"
+    assert status["log_tail"] is None or isinstance(status["log_tail"], str)
+
+    info = tools["program_info"](program_id)
+    assert isinstance(info["source_languages"], list)
+    assert info["program_options"]["Executable Format"]
+    assert info["created_with_ghidra_version"].startswith("12.")
+    assert info["reanalysis_recommended"] is False
+
+    libraries = tools["imports_exports_list"](program_id, kind="libraries", limit=50)
+    assert all({"name", "path", "ordinal"} <= set(item) for item in libraries)
+    imports = tools["imports_exports_list"](program_id, kind="imports", limit=50)
+    assert all({"library", "name", "address"} <= set(item) for item in imports)
+    assert tools["imports_exports_list"](program_id, kind="imports", limit=1) == imports[:1]
+    exports = tools["imports_exports_list"](program_id, kind="exports", limit=50)
+    assert all({"address", "name"} <= set(item) for item in exports)
+
+    with pytest.raises(ToolInputError, match="不是 Mach-O"):
+        tools["macho_info"](program_id)
+    with pytest.raises(ToolInputError, match="不是 Mach-O"):
+        tools["objc_classes"](program_id)
+    with pytest.raises(ToolInputError, match="不是胖二进制"):
+        tools["program_open"](str(sample), analyze=False, fat_arch="arm64")
+
+    tools["program_close"](program_id)
+    jobs.request_shutdown()
+    executor.run_sync(workspace.close_all)
+    executor.shutdown()

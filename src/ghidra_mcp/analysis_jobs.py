@@ -1,0 +1,559 @@
+"""持久化异步分析任务状态，不跨线程持有 Ghidra 对象。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+import re
+import sqlite3
+from threading import Event, RLock
+from typing import Any, Iterator, Protocol
+from uuid import uuid4
+
+from .runtime import AnalysisCancelled, WorkspaceError
+from .transaction import program_transaction
+
+
+ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
+TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+ALL_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
+CLIENT_CANCEL_REASON = "client_requested"
+MAX_LOG_TAIL_CHARS = 8000
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _log_tail(log: object) -> str | None:
+    """分析日志的有界、去控制字符尾部；无日志返回 None。"""
+
+    if not isinstance(log, str) or not log:
+        return None
+    return _CONTROL_CHARACTERS.sub("", log)[-MAX_LOG_TAIL_CHARS:]
+
+_TRANSITIONS = {
+    "queued": frozenset({"running", "failed", "cancelled", "interrupted"}),
+    "running": frozenset({"cancelling", "completed", "failed", "cancelled", "interrupted"}),
+    "cancelling": frozenset({"cancelled", "failed", "interrupted"}),
+    "completed": frozenset(),
+    "failed": frozenset(),
+    "cancelled": frozenset(),
+    "interrupted": frozenset(),
+}
+
+
+class AnalysisJobError(RuntimeError):
+    """分析任务控制或持久化操作失败。"""
+
+
+class AnalysisJobBusyError(AnalysisJobError):
+    """已有一个非终态分析任务。"""
+
+
+class AnalysisJobNotFoundError(AnalysisJobError):
+    """分析任务不存在。"""
+
+
+class InvalidJobTransition(AnalysisJobError):
+    """请求的状态转换不在状态机中。"""
+
+
+class AnalysisJobShutdownError(AnalysisJobError):
+    """任务管理器已进入关闭流程。"""
+
+
+class AnalysisWorkspaceBusyError(AnalysisJobError):
+    """自动分析占用唯一 Ghidra worker。"""
+
+
+class _Workspace(Protocol):
+    runtime: Any
+
+    def contains(self, program_id: str) -> bool: ...
+
+    def get(self, program_id: str) -> Any: ...
+
+    def save(self, program_id: str) -> None: ...
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+class AnalysisJobJournal:
+    """用短连接 SQLite 事务保存任务元数据。"""
+
+    def __init__(self, path: Path, *, clock: Callable[[], str] = _now) -> None:
+        if not isinstance(path, Path):
+            raise TypeError("analysis job journal 必须显式传入 pathlib.Path")
+        self.path = path
+        self._clock = clock
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 5000")
+        return connection
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _initialize(self) -> None:
+        with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+        with self._transaction() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS analysis_jobs (
+                    analysis_job_id TEXT PRIMARY KEY,
+                    program_id TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN (
+                            'queued', 'running', 'cancelling', 'completed',
+                            'failed', 'cancelled', 'interrupted'
+                        )
+                    ),
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    cancel_reason TEXT,
+                    error TEXT,
+                    log_tail TEXT
+                )
+                """
+            )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(analysis_jobs)")}
+            if "log_tail" not in columns:
+                connection.execute("ALTER TABLE analysis_jobs ADD COLUMN log_tail TEXT")
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS analysis_jobs_one_active
+                ON analysis_jobs ((1))
+                WHERE status IN ('queued', 'running', 'cancelling')
+                """
+            )
+            connection.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = 'interrupted', finished_at = ?
+                WHERE status IN ('queued', 'running', 'cancelling')
+                """,
+                (self._clock(),),
+            )
+            self._prune(connection)
+
+    @staticmethod
+    def _payload(row: sqlite3.Row) -> dict[str, str | None]:
+        return {
+            "analysis_job_id": row["analysis_job_id"],
+            "program_id": row["program_id"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "cancel_reason": row["cancel_reason"],
+            "error": row["error"],
+            "log_tail": row["log_tail"],
+        }
+
+    @staticmethod
+    def _fetch(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row:
+        row = connection.execute(
+            "SELECT * FROM analysis_jobs WHERE analysis_job_id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            raise AnalysisJobNotFoundError(f"分析任务不存在：{job_id}")
+        return row
+
+    def create(self, program_id: str) -> dict[str, str | None]:
+        job_id = uuid4().hex
+        created_at = self._clock()
+        try:
+            with self._transaction() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO analysis_jobs (
+                        analysis_job_id, program_id, status, created_at
+                    ) VALUES (?, ?, 'queued', ?)
+                    """,
+                    (job_id, program_id, created_at),
+                )
+                row = self._fetch(connection, job_id)
+        except sqlite3.IntegrityError as error:
+            raise AnalysisJobBusyError("已有分析任务正在排队或运行") from error
+        return self._payload(row)
+
+    def get(self, job_id: str) -> dict[str, str | None]:
+        connection = self._connect()
+        try:
+            return self._payload(self._fetch(connection, job_id))
+        finally:
+            connection.close()
+
+    def active(self) -> dict[str, str | None] | None:
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                """
+                SELECT * FROM analysis_jobs
+                WHERE status IN ('queued', 'running', 'cancelling')
+                LIMIT 1
+                """
+            ).fetchone()
+            return None if row is None else self._payload(row)
+        finally:
+            connection.close()
+
+    def transition(
+        self,
+        job_id: str,
+        target: str,
+        *,
+        cancel_reason: str | None = None,
+        error: str | None = None,
+        log_tail: str | None = None,
+    ) -> dict[str, str | None]:
+        with self._transaction() as connection:
+            row = self._fetch(connection, job_id)
+            current = str(row["status"])
+            self._validate_transition(current, target)
+            row = self._update(
+                connection,
+                job_id,
+                target,
+                cancel_reason=cancel_reason,
+                error=error,
+                log_tail=log_tail,
+            )
+            if target in TERMINAL_STATUSES:
+                self._prune(connection)
+        return self._payload(row)
+
+    def try_transition(
+        self,
+        job_id: str,
+        expected: Iterable[str],
+        target: str,
+        *,
+        cancel_reason: str | None = None,
+        error: str | None = None,
+        log_tail: str | None = None,
+    ) -> dict[str, str | None]:
+        expected_statuses = frozenset(expected)
+        for status in expected_statuses:
+            self._validate_transition(status, target)
+        with self._transaction() as connection:
+            row = self._fetch(connection, job_id)
+            if row["status"] not in expected_statuses:
+                return self._payload(row)
+            row = self._update(
+                connection,
+                job_id,
+                target,
+                cancel_reason=cancel_reason,
+                error=error,
+                log_tail=log_tail,
+            )
+            if target in TERMINAL_STATUSES:
+                self._prune(connection)
+        return self._payload(row)
+
+    @staticmethod
+    def _validate_transition(current: str, target: str) -> None:
+        if current not in ALL_STATUSES or target not in ALL_STATUSES:
+            raise InvalidJobTransition(f"未知分析任务状态：{current} -> {target}")
+        if target not in _TRANSITIONS[current]:
+            raise InvalidJobTransition(f"不允许分析任务状态转换：{current} -> {target}")
+
+    def _update(
+        self,
+        connection: sqlite3.Connection,
+        job_id: str,
+        target: str,
+        *,
+        cancel_reason: str | None,
+        error: str | None,
+        log_tail: str | None,
+    ) -> sqlite3.Row:
+        now = self._clock()
+        connection.execute(
+            """
+            UPDATE analysis_jobs
+            SET status = ?,
+                started_at = CASE
+                    WHEN ? = 'running' THEN COALESCE(started_at, ?)
+                    ELSE started_at
+                END,
+                finished_at = CASE
+                    WHEN ? IN ('completed', 'failed', 'cancelled', 'interrupted') THEN ?
+                    ELSE finished_at
+                END,
+                cancel_reason = COALESCE(?, cancel_reason),
+                error = ?,
+                log_tail = COALESCE(?, log_tail)
+            WHERE analysis_job_id = ?
+            """,
+            (target, target, now, target, now, cancel_reason, error, log_tail, job_id),
+        )
+        return self._fetch(connection, job_id)
+
+    def mark_interrupted(self) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = 'interrupted', finished_at = ?
+                WHERE status IN ('queued', 'running', 'cancelling')
+                """,
+                (self._clock(),),
+            )
+            self._prune(connection)
+
+    @staticmethod
+    def _prune(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            DELETE FROM analysis_jobs
+            WHERE analysis_job_id IN (
+                SELECT analysis_job_id
+                FROM analysis_jobs
+                WHERE status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                ORDER BY finished_at DESC, created_at DESC
+                LIMIT -1 OFFSET 100
+            )
+            """
+        )
+
+
+class AnalysisJobManager:
+    """控制任务状态；只有 ``run`` 会在 Ghidra executor 线程触碰程序。"""
+
+    def __init__(self, journal: AnalysisJobJournal, workspace: _Workspace) -> None:
+        self.journal = journal
+        self.workspace = workspace
+        self._lock = RLock()
+        self._cancel_requested: dict[str, Event] = {}
+        self._monitors: dict[str, Any] = {}
+        self._finalizing: set[str] = set()
+        self._closing_programs: set[str] = set()
+        self._shutdown = False
+
+    def create(self, program_id: str) -> dict[str, str | None]:
+        with self._lock:
+            return self._create_locked(program_id)
+
+    def create_and_submit(
+        self,
+        program_id: str,
+        submit: Callable[[str], object],
+    ) -> dict[str, str | None]:
+        with self._lock:
+            job = self._create_locked(program_id)
+            job_id = str(job["analysis_job_id"])
+            try:
+                submit(job_id)
+            except BaseException:
+                failed = self.journal.try_transition(
+                    job_id,
+                    {"queued"},
+                    "failed",
+                    error="scheduling_failed",
+                )
+                self._forget_if_terminal_locked(job_id, failed)
+                raise
+            return job
+
+    def _create_locked(self, program_id: str) -> dict[str, str | None]:
+        if self._shutdown:
+            raise AnalysisJobShutdownError("服务正在关闭，不能创建分析任务")
+        if program_id in self._closing_programs:
+            raise AnalysisJobBusyError("程序正在关闭，不能创建分析任务")
+        if not self.workspace.contains(program_id):
+            raise WorkspaceError(f"程序会话不存在：{program_id}")
+        job = self.journal.create(program_id)
+        self._cancel_requested[str(job["analysis_job_id"])] = Event()
+        return job
+
+    @contextmanager
+    def reserve_close(self, program_id: str) -> Iterator[None]:
+        with self._lock:
+            if not self.workspace.contains(program_id):
+                raise WorkspaceError(f"程序会话不存在：{program_id}")
+            if program_id in self._closing_programs:
+                raise AnalysisWorkspaceBusyError("workspace_busy：程序正在关闭")
+            active = self.journal.active()
+            if active is not None and active["program_id"] == program_id:
+                raise AnalysisWorkspaceBusyError(
+                    "workspace_busy：程序仍有活跃分析任务；请先取消并等待终态"
+                )
+            self._closing_programs.add(program_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._closing_programs.discard(program_id)
+
+    def get(self, job_id: str) -> dict[str, str | None]:
+        return self.journal.get(job_id)
+
+    def has_active(self) -> bool:
+        return self.journal.active() is not None
+
+    def has_active_for(self, program_id: str) -> bool:
+        active = self.journal.active()
+        return active is not None and active["program_id"] == program_id
+
+    def cancel(self, job_id: str) -> dict[str, str | None]:
+        while True:
+            job = self.journal.get(job_id)
+            status = job["status"]
+            if status in TERMINAL_STATUSES:
+                self._forget_if_terminal(job_id, job)
+                return job
+            with self._lock:
+                if job_id in self._finalizing:
+                    return job
+                requested = self._cancel_requested.setdefault(job_id, Event())
+                requested.set()
+                monitor = self._monitors.get(job_id)
+            if status == "queued":
+                result = self.journal.try_transition(
+                    job_id,
+                    {"queued"},
+                    "cancelled",
+                    cancel_reason=CLIENT_CANCEL_REASON,
+                )
+                if result["status"] == "cancelled":
+                    self._forget_if_terminal(job_id, result)
+                    return result
+                continue
+            if status == "cancelling":
+                return job
+            if status == "running":
+                result = self.journal.try_transition(
+                    job_id,
+                    {"running"},
+                    "cancelling",
+                    cancel_reason=CLIENT_CANCEL_REASON,
+                )
+                if monitor is not None and result["status"] == "cancelling":
+                    monitor.cancel()
+                if result["status"] == "cancelling":
+                    return result
+                if result["status"] in TERMINAL_STATUSES:
+                    self._forget_if_terminal(job_id, result)
+                    return result
+
+    def publish_monitor(self, job_id: str, monitor: Any) -> None:
+        with self._lock:
+            self._monitors[job_id] = monitor
+            requested = self._cancel_requested.setdefault(job_id, Event())
+            if requested.is_set():
+                monitor.cancel()
+
+    def run(self, job_id: str) -> None:
+        job = self.journal.try_transition(job_id, {"queued"}, "running")
+        if job["status"] != "running":
+            self._forget_if_terminal(job_id, job)
+            return
+        with self._lock:
+            requested = self._cancel_requested.setdefault(job_id, Event())
+        phase = "analysis"
+        result = job
+        analysis_log: str | None = None
+
+        def persist() -> None:
+            nonlocal result
+            self.workspace.save(str(job["program_id"]))
+            result = self.journal.try_transition(
+                job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
+            )
+
+        try:
+            api = self.workspace.get(str(job["program_id"]))
+            program = api.getCurrentProgram()
+            with program_transaction(
+                program,
+                "Run analysis",
+                persist=persist,
+                finalize=lambda: self._finalize(job_id, requested),
+            ):
+                try:
+                    analysis_log = self.workspace.runtime.analyze(
+                        program,
+                        publish_monitor=lambda monitor: self.publish_monitor(job_id, monitor),
+                        cancel_requested=requested.is_set,
+                    )
+                finally:
+                    with self._lock:
+                        self._monitors.pop(job_id, None)
+                if requested.is_set():
+                    raise AnalysisCancelled("自动分析已由客户端取消")
+                phase = "persistence"
+        except AnalysisCancelled:
+            result = self.journal.try_transition(
+                job_id,
+                {"running", "cancelling"},
+                "cancelled",
+                cancel_reason=CLIENT_CANCEL_REASON,
+            )
+        except TimeoutError:
+            error = "analysis_timeout" if phase == "analysis" else "persistence_failed"
+            result = self.journal.try_transition(
+                job_id, {"running", "cancelling"}, "failed", error=error
+            )
+        except Exception:
+            error = "analysis_failed" if phase == "analysis" else "persistence_failed"
+            result = self.journal.try_transition(
+                job_id, {"running", "cancelling"}, "failed", error=error
+            )
+        self._forget_if_terminal(job_id, result)
+
+    @contextmanager
+    def _finalize(self, job_id: str, requested: Event) -> Iterator[None]:
+        with self._lock:
+            if requested.is_set():
+                raise AnalysisCancelled("自动分析已由客户端取消")
+            self._finalizing.add(job_id)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._finalizing.discard(job_id)
+
+    def mark_interrupted(self) -> None:
+        self.journal.mark_interrupted()
+
+    def request_shutdown(self) -> None:
+        with self._lock:
+            self._shutdown = True
+            for requested in self._cancel_requested.values():
+                requested.set()
+            monitors = tuple(self._monitors.values())
+        for monitor in monitors:
+            monitor.cancel()
+        self.journal.mark_interrupted()
+
+    def _forget_if_terminal(self, job_id: str, job: dict[str, str | None]) -> None:
+        if job["status"] not in TERMINAL_STATUSES:
+            return
+        with self._lock:
+            self._forget_if_terminal_locked(job_id, job)
+
+    def _forget_if_terminal_locked(self, job_id: str, job: dict[str, str | None]) -> None:
+        if job["status"] not in TERMINAL_STATUSES:
+            return
+        self._monitors.pop(job_id, None)
+        self._cancel_requested.pop(job_id, None)
+        self._finalizing.discard(job_id)

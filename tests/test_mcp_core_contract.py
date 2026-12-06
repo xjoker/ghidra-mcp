@@ -19,13 +19,13 @@ DESCRIPTION = """回显输入文本。
 """
 
 
-def write_ghidra_version(install_dir: Path, version: str = "12.1.2") -> None:
+def write_ghidra_version(install_dir: Path, version: str = "12.2") -> None:
     properties = install_dir / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True, exist_ok=True)
     properties.write_text(f"application.version={version}\n", encoding="utf-8")
 
 
-def test_mcp_app_exposes_registry_tools_without_schema_relay() -> None:
+def test_mcp_app_exposes_registry_tools_without_schema_relay(transfer) -> None:
     from ghidra_mcp.server import create_mcp_app
 
     registry = ToolRegistry()
@@ -34,7 +34,7 @@ def test_mcp_app_exposes_registry_tools_without_schema_relay() -> None:
         return text
 
     registry.register(ToolDefinition("echo", DESCRIPTION, echo))
-    app = create_mcp_app(registry, host="127.0.0.1", port=8765)
+    app = create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer)
 
     tools = asyncio.run(app.list_tools())
 
@@ -87,7 +87,18 @@ def test_schema_version_changes_when_tool_annotations_change() -> None:
     assert _schema_version(first) != _schema_version(second)
 
 
-def test_mcp_app_exposes_tool_risk_annotations() -> None:
+def test_schema_version_changes_when_execution_lane_changes() -> None:
+    from ghidra_mcp.server import _schema_version
+
+    first = ToolRegistry()
+    first.register(ToolDefinition("echo", DESCRIPTION, lambda: None))
+    second = ToolRegistry()
+    second.register(ToolDefinition("echo", DESCRIPTION, lambda: None, execution_lane="control"))
+
+    assert _schema_version(first) != _schema_version(second)
+
+
+def test_mcp_app_exposes_tool_risk_annotations(transfer) -> None:
     from mcp.types import ToolAnnotations
 
     from ghidra_mcp.server import create_mcp_app
@@ -111,12 +122,12 @@ def test_mcp_app_exposes_tool_risk_annotations() -> None:
         )
     )
 
-    listed = asyncio.run(create_mcp_app(registry, host="127.0.0.1", port=8765).list_tools())
+    listed = asyncio.run(create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer).list_tools())
 
     assert listed[0].annotations == registry.enabled_tools()[0].annotations
 
 
-def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token() -> None:
+def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token(transfer) -> None:
     from ghidra_mcp.server import create_mcp_app
 
     registry = ToolRegistry()
@@ -129,6 +140,7 @@ def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token() ->
         registry,
         host="0.0.0.0",
         port=8765,
+        transfer=transfer,
         auth_token="private-test-token",
         public_url="https://mcp.example",
         version="20260720.1",
@@ -182,9 +194,7 @@ def test_runtime_version_uses_package_metadata_built_from_root_version(
     import ghidra_mcp.server as server
 
     root = Path(__file__).parents[1]
-    pyproject = tomllib.loads(
-        (root / "pyproject.toml").read_text(encoding="utf-8")
-    )
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert "version" not in pyproject["project"]
     assert "version" in pyproject["project"]["dynamic"]
     assert pyproject["tool"]["hatch"]["version"]["path"] == "VERSION"
@@ -197,8 +207,10 @@ def test_runtime_version_uses_package_metadata_built_from_root_version(
         "Container": "https://github.com/xjoker/ghidra-mcp/pkgs/container/ghidra-mcp",
     }
     assert (root / "LICENSE").is_file()
-    assert (root / "NOTICE").read_text(encoding="utf-8").startswith(
-        "Ghidra MCP\nCopyright 2026 xjoker\n"
+    assert (
+        (root / "NOTICE")
+        .read_text(encoding="utf-8")
+        .startswith("Ghidra MCP\nCopyright 2026 xjoker\n")
     )
 
     monkeypatch.setattr(server, "package_version", lambda _: "package-metadata-version")
@@ -214,7 +226,7 @@ def test_token_verifier_rejects_unicode_without_raising() -> None:
     assert asyncio.run(verifier.verify_token("令牌")) is None
 
 
-def test_sync_tools_use_one_worker_without_blocking_event_loop() -> None:
+def test_sync_tools_use_one_worker_without_blocking_event_loop(transfer) -> None:
     from ghidra_mcp.server import GhidraToolExecutor, create_mcp_app
 
     registry = ToolRegistry()
@@ -231,6 +243,7 @@ def test_sync_tools_use_one_worker_without_blocking_event_loop() -> None:
         registry,
         host="127.0.0.1",
         port=8765,
+        transfer=transfer,
         tool_executor=executor,
     )
     tool = app._tool_manager._tools["slow"]
@@ -249,6 +262,127 @@ def test_sync_tools_use_one_worker_without_blocking_event_loop() -> None:
 
     assert len(set(worker_threads)) == 1
     assert worker_threads[0] != threading.get_ident()
+
+
+def test_control_lane_bypasses_worker_and_ghidra_lane_fails_fast_when_busy(transfer) -> None:
+    from time import monotonic
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+
+    registry = ToolRegistry()
+    control_threads: list[int] = []
+    ghidra_called = False
+
+    def status() -> str:
+        control_threads.append(threading.get_ident())
+        return "running"
+
+    def ghidra_tool() -> str:
+        nonlocal ghidra_called
+        ghidra_called = True
+        return "unexpected"
+
+    registry.register(
+        ToolDefinition("analysis_status", DESCRIPTION, status, execution_lane="control")
+    )
+    registry.register(ToolDefinition("program_info", DESCRIPTION, ghidra_tool))
+    executor = GhidraToolExecutor()
+    control_executor = ControlToolExecutor(max_workers=2)
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=executor,
+        control_executor=control_executor,
+        workspace_busy=lambda: True,
+    )
+
+    async def exercise() -> None:
+        status_tool = app._tool_manager._tools["analysis_status"]
+        program_tool = app._tool_manager._tools["program_info"]
+        latencies = []
+        for _ in range(100):
+            started = monotonic()
+            assert await status_tool.run({}) == "running"
+            latencies.append(monotonic() - started)
+        with pytest.raises(ToolError, match="workspace_busy"):
+            await program_tool.run({})
+        assert sorted(latencies)[94] < 0.2
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        control_executor.shutdown()
+        executor.shutdown()
+
+    assert len(set(control_threads)) == 1
+    assert control_threads[0] != threading.get_ident()
+    assert ghidra_called is False
+
+
+def test_blocking_control_handler_does_not_block_status_or_event_loop(transfer) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+
+    from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+
+    entered = threading.Event()
+    release = threading.Event()
+    registry = ToolRegistry()
+
+    def blocking_cancel() -> str:
+        entered.set()
+        release.wait()
+        return "cancelled"
+
+    registry.register(
+        ToolDefinition("analysis_cancel", DESCRIPTION, blocking_cancel, execution_lane="control")
+    )
+    registry.register(
+        ToolDefinition("analysis_status", DESCRIPTION, lambda: "running", execution_lane="control")
+    )
+    ghidra_executor = GhidraToolExecutor()
+    control_executor = ControlToolExecutor(max_workers=2)
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=ghidra_executor,
+        control_executor=control_executor,
+    )
+
+    def release_if_test_stalls() -> None:
+        assert entered.wait(1)
+        if not release.wait(0.5):
+            release.set()
+
+    async def exercise() -> None:
+        cancel_tool = app._tool_manager._tools["analysis_cancel"]
+        status_tool = app._tool_manager._tools["analysis_status"]
+        heartbeat = asyncio.Event()
+        cancel_task = asyncio.create_task(cancel_tool.run({}))
+        await asyncio.to_thread(entered.wait, 1)
+        asyncio.get_running_loop().call_soon(heartbeat.set)
+        started = monotonic()
+        assert await asyncio.wait_for(status_tool.run({}), timeout=0.2) == "running"
+        await asyncio.wait_for(heartbeat.wait(), timeout=0.2)
+        assert monotonic() - started < 0.2
+        release.set()
+        assert await cancel_task == "cancelled"
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as guard:
+            guardian = guard.submit(release_if_test_stalls)
+            asyncio.run(exercise())
+            guardian.result(timeout=1)
+    finally:
+        release.set()
+        control_executor.shutdown()
+        ghidra_executor.shutdown()
 
 
 class FakePyGhidra:
@@ -401,7 +535,7 @@ def test_runtime_deadline_includes_monitor_construction_time(
         runtime.analyze(object())
 
 
-@pytest.mark.parametrize("version", ["12.0.4", "12.1.0", "12.1.1"])
+@pytest.mark.parametrize("version", ["12.0.4", "12.1.0", "12.1.2", "12.1.4"])
 def test_runtime_rejects_ghidra_versions_with_known_reachable_vulnerabilities(
     tmp_path: Path, version: str
 ) -> None:
@@ -411,7 +545,7 @@ def test_runtime_rejects_ghidra_versions_with_known_reachable_vulnerabilities(
     write_ghidra_version(install_dir, version)
     fake = FakePyGhidra()
 
-    with pytest.raises(WorkspaceError, match=r"12\.1\.2"):
+    with pytest.raises(WorkspaceError, match=r"12\.2\.0"):
         GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()
 
     assert fake.start_calls == []
@@ -421,7 +555,7 @@ def test_runtime_accepts_future_two_component_ghidra_version(tmp_path: Path) -> 
     from ghidra_mcp.runtime import GhidraRuntime
 
     install_dir = tmp_path / "ghidra"
-    write_ghidra_version(install_dir, "12.2")
+    write_ghidra_version(install_dir, "12.3")
     fake = FakePyGhidra()
 
     GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()

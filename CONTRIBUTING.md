@@ -6,7 +6,7 @@ By intentionally submitting a pull request, you confirm that you have the right 
 
 ## Set up the development environment
 
-Requirements are Python 3.11+, `uv`, Zig for generating ELF fixtures, and Ghidra 12.1.2+ for integration tests.
+Requirements are Python 3.11+, `uv`, Zig for generating ELF fixtures, and Ghidra 12.2+ with JDK 25+ for integration tests.
 
 ```bash
 uv sync --locked --extra dev
@@ -28,6 +28,7 @@ The integration tests under `tests/integration/` are the executable reference fo
 ## Change requirements
 
 - Add a failing regression test before fixing a behavior bug, then implement the smallest root-cause fix.
+- The service is HTTP-only; do not reintroduce stdio. File bytes must never pass through MCP tools: add tools that issue transfer tickets and move bytes over `/files/*`.
 - Keep tools task-oriented and bounded. Do not add synonymous batch/bulk tools or GUI-dependent capabilities.
 - When a tool changes, update its schema contract, the [tool catalog](https://github.com/xjoker/ghidra-mcp/wiki/Tool-catalog), and relevant tests.
 - Preserve configuration precedence: environment variables > `.env` > TOML > defaults. Update `.env.example` and the public documentation when adding configuration.

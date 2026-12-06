@@ -1,5 +1,30 @@
 # Changelog
 
+## 20261205.1
+
+Platform
+- Upgraded the container to Ghidra 12.2 (`ghidra_12.2_PUBLIC_20261016.zip`, SHA-256 pinned) on OpenJDK 25, which Ghidra 12.2 requires. Installations older than 12.2 are rejected before JVM startup.
+- Upgraded PyGhidra to 3.2.0 (bundled with Ghidra 12.2), JPype1 to 1.8.1, the MCP SDK to 1.30.0, and pytest to 9.2.0.
+- Removed the stdio transport. The service always runs Streamable HTTP; a leftover `GHIDRA_MCP_TRANSPORT` or `server.transport` fails at startup. `GHIDRA_MCP_INPUT_ROOT` is now optional.
+- HTTP bearer tokens are declared not RFC 8707 resource-bound, keeping current authentication behavior ahead of the MCP SDK 3.0 default change.
+
+File transfer
+- Files move over HTTP, never through MCP. `file_upload_create` and `file_download_create` issue short-lived tickets for `PUT`/`GET /files/{file_id}`; the MCP bearer token is not accepted there. Uploads can declare size and SHA-256, are written atomically, and keep their sanitized original name. Downloads support `Range`.
+- Added `file_list` and `file_delete`, plus `GHIDRA_MCP_TRANSFER_TTL_SECONDS` and `GHIDRA_MCP_MAX_UPLOAD_BYTES`.
+- Unfinished upload slots expire with the ticket TTL and are swept at startup and on each new upload; at most 256 can be pending. An upload whose ticket expires mid-stream is aborted. Total disk use is bounded only by the volume, so size `/data/projects` accordingly.
+- `program_open` takes exactly one of `file_id` or `binary_path`; `binary_path` requires an input root.
+
+Analysis and iOS
+- `program_open` (contract version 3) accepts `language_id`, `compiler_spec_id`, `loader`, and `fat_arch`. Universal Mach-O files require an explicit slice (arm64 and arm64e are distinct), and each slice or override gets its own project.
+- Added `macho_info` (header, platform and SDK, dylibs, rpaths, UUID, FairPlay `cryptid` warning, entitlements), `imports_exports_list`, and `objc_classes` (classes with superclass, including external ones such as `NSObject`, methods with implementation addresses, protocols, categories).
+- `program_info` (contract version 2) reports source languages detected by Ghidra 12.2, selected program options, the creating Ghidra version, and `reanalysis_recommended`.
+- `analysis_status`, `analysis_start`, and `analysis_cancel` (contract version 2) return a bounded `log_tail` of the Ghidra analysis log.
+- Raised the default tool cap from 40 to 64; the default catalog has 44 tools.
+- Swift demangling is not available in the container: no small, reproducibly pinned `swift-demangle` exists outside the multi-gigabyte Swift toolchain.
+
+CI
+- Fixed the publish workflow's schema-digest step and added a container test for the ticketed upload, analysis, and download flow.
+
 ## 20260722.6
 
 - Moved detailed user documentation to the GitHub Wiki and made the remaining repository documentation English-first.

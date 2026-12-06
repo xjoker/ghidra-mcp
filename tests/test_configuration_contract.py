@@ -3,19 +3,24 @@ from types import SimpleNamespace
 
 import pytest
 
+VALID_ENV = {
+    "GHIDRA_MCP_AUTH_TOKEN": "test-token-0123456789012345678901",
+    "GHIDRA_MCP_PUBLIC_URL": "https://mcp.example",
+}
+
 
 def test_environment_overrides_dotenv_toml_and_defaults(tmp_path: Path) -> None:
     from ghidra_mcp.config import load_settings
 
     config = tmp_path / "settings.toml"
-    config.write_text('[server]\ntransport = "stdio"\nport = 7000\n', encoding="utf-8")
+    config.write_text("[server]\nport = 7000\n", encoding="utf-8")
     dotenv = tmp_path / ".env"
     dotenv.write_text("GHIDRA_MCP_PORT=7001\n", encoding="utf-8")
 
     settings = load_settings(
         config_path=config,
         dotenv_path=dotenv,
-        environ={"GHIDRA_MCP_PORT": "7002"},
+        environ={**VALID_ENV, "GHIDRA_MCP_PORT": "7002"},
     )
 
     assert settings.port == 7002
@@ -42,7 +47,7 @@ def test_unimplemented_tool_groups_fail_instead_of_being_silently_ignored(tmp_pa
 
 
 def test_runtime_path_and_transport_are_validated_at_configuration_boundary(tmp_path: Path) -> None:
-    from ghidra_mcp.config import ConfigurationError, load_settings
+    from ghidra_mcp.config import load_settings
 
     install_dir = tmp_path / "ghidra"
     install_dir.mkdir()
@@ -51,31 +56,84 @@ def test_runtime_path_and_transport_are_validated_at_configuration_boundary(tmp_
         dotenv_path=None,
         environ={
             "GHIDRA_INSTALL_DIR": str(install_dir),
-            "GHIDRA_MCP_TRANSPORT": "streamable-http",
             "GHIDRA_MCP_AUTH_TOKEN": "test-token-0123456789012345678901",
             "GHIDRA_MCP_INPUT_ROOT": str(tmp_path),
             "GHIDRA_MCP_PUBLIC_URL": "https://mcp.example",
         },
     )
     assert settings.install_dir == install_dir.resolve()
-    assert settings.transport == "streamable-http"
+    assert not hasattr(settings, "transport")
 
-    with pytest.raises(ConfigurationError, match="transport"):
+
+@pytest.mark.parametrize("value", ["stdio", "streamable-http", "websocket"])
+def test_leftover_transport_setting_fails_loudly_from_every_source(
+    tmp_path: Path, value: str
+) -> None:
+    from ghidra_mcp.config import ConfigurationError, load_settings
+
+    config = tmp_path / "settings.toml"
+    config.write_text(f'[server]\ntransport = "{value}"\n', encoding="utf-8")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"GHIDRA_MCP_TRANSPORT={value}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigurationError, match="stdio 模式已移除.*GHIDRA_MCP_TRANSPORT"):
         load_settings(
             config_path=None,
             dotenv_path=None,
-            environ={"GHIDRA_MCP_TRANSPORT": "websocket"},
+            environ={**VALID_ENV, "GHIDRA_MCP_TRANSPORT": value},
         )
+    with pytest.raises(ConfigurationError, match="stdio 模式已移除.*GHIDRA_MCP_TRANSPORT"):
+        load_settings(config_path=None, dotenv_path=dotenv, environ=VALID_ENV)
+    with pytest.raises(ConfigurationError, match=r"stdio 模式已移除.*server\.transport"):
+        load_settings(config_path=config, dotenv_path=None, environ=VALID_ENV)
 
 
-def test_streamable_http_requires_auth_token_and_input_root(tmp_path: Path) -> None:
+def test_transfer_settings_have_defaults_precedence_and_bounds(tmp_path: Path) -> None:
+    from ghidra_mcp.config import ConfigurationError, load_settings
+
+    default = load_settings(config_path=None, dotenv_path=None, environ=VALID_ENV)
+    assert default.transfer_ttl_seconds == 900
+    assert default.max_upload_bytes == 4 * 1024**3
+
+    config = tmp_path / "settings.toml"
+    config.write_text("[transfer]\nttl_seconds = 120\nmax_upload_bytes = 1000\n", encoding="utf-8")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("GHIDRA_MCP_TRANSFER_TTL_SECONDS=300\n", encoding="utf-8")
+    configured = load_settings(
+        config_path=config,
+        dotenv_path=dotenv,
+        environ={**VALID_ENV, "GHIDRA_MCP_MAX_UPLOAD_BYTES": "2000"},
+    )
+    assert configured.transfer_ttl_seconds == 300
+    assert configured.max_upload_bytes == 2000
+
+    for key, invalid in (
+        ("GHIDRA_MCP_TRANSFER_TTL_SECONDS", "59"),
+        ("GHIDRA_MCP_TRANSFER_TTL_SECONDS", "86401"),
+        ("GHIDRA_MCP_MAX_UPLOAD_BYTES", "0"),
+        ("GHIDRA_MCP_MAX_UPLOAD_BYTES", str(64 * 1024**3 + 1)),
+        ("GHIDRA_MCP_MAX_UPLOAD_BYTES", "lots"),
+    ):
+        with pytest.raises(ConfigurationError, match="transfer"):
+            load_settings(config_path=None, dotenv_path=None, environ={**VALID_ENV, key: invalid})
+    assert (
+        load_settings(
+            config_path=None,
+            dotenv_path=None,
+            environ={**VALID_ENV, "GHIDRA_MCP_MAX_UPLOAD_BYTES": str(64 * 1024**3)},
+        ).max_upload_bytes
+        == 64 * 1024**3
+    )
+
+
+def test_http_requires_auth_token_and_input_root_is_optional(tmp_path: Path) -> None:
     from ghidra_mcp.config import ConfigurationError, load_settings
 
     with pytest.raises(ConfigurationError, match="GHIDRA_MCP_AUTH_TOKEN"):
         load_settings(
             config_path=None,
             dotenv_path=None,
-            environ={"GHIDRA_MCP_TRANSPORT": "streamable-http"},
+            environ={},
         )
 
     with pytest.raises(ConfigurationError, match="32"):
@@ -83,22 +141,14 @@ def test_streamable_http_requires_auth_token_and_input_root(tmp_path: Path) -> N
             config_path=None,
             dotenv_path=None,
             environ={
-                "GHIDRA_MCP_TRANSPORT": "streamable-http",
                 "GHIDRA_MCP_AUTH_TOKEN": "short-token",
                 "GHIDRA_MCP_INPUT_ROOT": str(tmp_path),
                 "GHIDRA_MCP_PUBLIC_URL": "https://mcp.example",
             },
         )
 
-    with pytest.raises(ConfigurationError, match="GHIDRA_MCP_INPUT_ROOT"):
-        load_settings(
-            config_path=None,
-            dotenv_path=None,
-            environ={
-                "GHIDRA_MCP_TRANSPORT": "streamable-http",
-                "GHIDRA_MCP_AUTH_TOKEN": "test-token-0123456789012345678901",
-            },
-        )
+    settings = load_settings(config_path=None, dotenv_path=None, environ=VALID_ENV)
+    assert settings.input_root is None
 
 
 @pytest.mark.parametrize(
@@ -115,7 +165,6 @@ def test_streamable_http_rejects_environment_token_with_edge_whitespace(
             config_path=None,
             dotenv_path=None,
             environ={
-                "GHIDRA_MCP_TRANSPORT": "streamable-http",
                 "GHIDRA_MCP_AUTH_TOKEN": auth_token,
                 "GHIDRA_MCP_INPUT_ROOT": str(tmp_path),
                 "GHIDRA_MCP_PUBLIC_URL": "https://mcp.example",
@@ -127,7 +176,6 @@ def test_streamable_http_requires_an_explicit_valid_public_url(tmp_path: Path) -
     from ghidra_mcp.config import ConfigurationError, load_settings
 
     base = {
-        "GHIDRA_MCP_TRANSPORT": "streamable-http",
         "GHIDRA_MCP_AUTH_TOKEN": "test-token-0123456789012345678901",
         "GHIDRA_MCP_INPUT_ROOT": str(tmp_path),
     }
@@ -198,15 +246,32 @@ def test_public_url_rejects_mapped_ipv4_unspecified_across_python_versions(
 
 
 @pytest.mark.parametrize(
+    "public_url",
+    [
+        "http://10.0.5.31",
+        "http://203.0.113.1",
+        "http://mcp.example",
+    ],
+)
+def test_public_url_rejects_non_loopback_http_hosts(public_url: str) -> None:
+    from ghidra_mcp.config import ConfigurationError, normalize_http_public_url
+
+    with pytest.raises(ConfigurationError, match="HTTPS"):
+        normalize_http_public_url(public_url)
+
+
+@pytest.mark.parametrize(
     ("public_url", "expected"),
     [
         ("http://127.0.0.1", "http://127.0.0.1"),
+        ("http://[::1]:8765", "http://[::1]:8765"),
+        ("http://LOCALHOST", "http://localhost"),
+        ("https://10.0.5.31", "https://10.0.5.31"),
+        ("https://203.0.113.1", "https://203.0.113.1"),
         ("https://mcp.example", "https://mcp.example"),
-        ("http://[2001:db8::1]:8765", "http://[2001:db8::1]:8765"),
-        ("http://[::ffff:127.0.0.1]", "http://[::ffff:127.0.0.1]"),
     ],
 )
-def test_public_url_accepts_specific_ip_and_domain_hosts(public_url: str, expected: str) -> None:
+def test_public_url_accepts_loopback_http_and_all_https(public_url: str, expected: str) -> None:
     from ghidra_mcp.config import normalize_http_public_url
 
     assert normalize_http_public_url(public_url) == expected
@@ -225,7 +290,7 @@ def test_auth_token_is_loaded_from_dotenv_but_never_exposed_by_repr(tmp_path: Pa
     settings = load_settings(
         config_path=None,
         dotenv_path=dotenv,
-        environ={"GHIDRA_MCP_TRANSPORT": "streamable-http"},
+        environ={},
     )
 
     assert settings.auth_token == "private-test-token-0123456789012345"
@@ -256,7 +321,7 @@ def test_streamable_http_rejects_unquoted_dotenv_token_with_edge_whitespace(
         load_settings(
             config_path=None,
             dotenv_path=dotenv,
-            environ={"GHIDRA_MCP_TRANSPORT": "streamable-http"},
+            environ={},
         )
 
 
@@ -278,7 +343,7 @@ def test_streamable_http_accepts_dotenv_token_with_matching_outer_quotes(
     settings = load_settings(
         config_path=None,
         dotenv_path=dotenv,
-        environ={"GHIDRA_MCP_TRANSPORT": "streamable-http"},
+        environ={},
     )
 
     assert settings.auth_token == token
@@ -305,7 +370,7 @@ def test_streamable_http_rejects_dotenv_token_with_whitespace_inside_quotes(
         load_settings(
             config_path=None,
             dotenv_path=dotenv,
-            environ={"GHIDRA_MCP_TRANSPORT": "streamable-http"},
+            environ={},
         )
 
 
@@ -323,7 +388,7 @@ def test_input_root_uses_environment_dotenv_toml_precedence(tmp_path: Path) -> N
     settings = load_settings(
         config_path=config,
         dotenv_path=dotenv,
-        environ={"GHIDRA_MCP_INPUT_ROOT": str(environment_root)},
+        environ={**VALID_ENV, "GHIDRA_MCP_INPUT_ROOT": str(environment_root)},
     )
 
     assert settings.input_root == environment_root.resolve()
@@ -332,11 +397,11 @@ def test_input_root_uses_environment_dotenv_toml_precedence(tmp_path: Path) -> N
 def test_analysis_timeout_is_configurable_but_bounded() -> None:
     from ghidra_mcp.config import ConfigurationError, load_settings
 
-    default = load_settings(config_path=None, dotenv_path=None, environ={})
+    default = load_settings(config_path=None, dotenv_path=None, environ=VALID_ENV)
     configured = load_settings(
         config_path=None,
         dotenv_path=None,
-        environ={"GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS": "17"},
+        environ={**VALID_ENV, "GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS": "17"},
     )
 
     assert default.analysis_timeout_seconds == 300
@@ -346,5 +411,5 @@ def test_analysis_timeout_is_configurable_but_bounded() -> None:
             load_settings(
                 config_path=None,
                 dotenv_path=None,
-                environ={"GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS": invalid},
+                environ={**VALID_ENV, "GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS": invalid},
             )

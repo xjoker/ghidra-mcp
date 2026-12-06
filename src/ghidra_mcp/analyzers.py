@@ -278,7 +278,7 @@ def resolve_objc_messages(
     return True
 
 
-def _swift_symbol_names(program: Any) -> list[str]:
+def swift_symbol_names(program: Any) -> list[str]:
     """按 AbstractDemanglerAnalyzer 的方式（getCleanSymbolName）列出程序里的 Swift 重整名。"""
 
     from ghidra.program.model.symbol import SymbolUtilities
@@ -316,7 +316,7 @@ def swift_symbols_preloaded(program: Any) -> Iterator[list[str]]:
 
     started = monotonic()
     try:
-        outputs = swift_demangler.expand_many(_swift_symbol_names(program))
+        outputs = swift_demangler.expand_many(swift_symbol_names(program))
     except swift_demangler.SwiftDemanglerError as error:
         outputs = {}
         notes.append(f"Swift 批量还原未生效，改为逐个调用：{error}")

@@ -233,7 +233,12 @@ class GhidraRuntime:
             def work(monitor: Any) -> str:
                 return self.pyghidra.analyze(program, monitor=monitor)
 
-        log = self._monitored(work, publish_monitor, cancel_requested)
+        if plan is None or plan.runs_swift_demangler:
+            with analyzers.swift_symbols_preloaded(program) as notes:
+                log = self._monitored(work, publish_monitor, cancel_requested)
+            log = "\n".join([log, *notes]) if log else "\n".join(notes)
+        else:
+            log = self._monitored(work, publish_monitor, cancel_requested)
         if plan is not None:
             analyzers.record_plan(program, plan)
         return log

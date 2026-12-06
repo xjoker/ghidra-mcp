@@ -5,3 +5,7 @@ This product includes software developed independently for the Ghidra MCP projec
 
 Third-party components, including Ghidra, PyGhidra, and the Model Context Protocol SDK,
 remain subject to their respective licenses and notices.
+
+docker/ghidra-patch/ghidra/app/util/demangler/swift/SwiftNativeDemangler.java is a modified
+copy of the Ghidra 12.2 source file of the same name (Apache License 2.0); the changes
+add preloaded demangler output and are marked in the class documentation.

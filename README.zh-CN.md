@@ -126,6 +126,7 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 - **按需解析 Objective-C 消息。** 以 fast 分析的程序，`decompile_function` 在反编译某个函数前先对该函数运行 Objective-C Message Analyzer（每个函数一次，事务内完成并持久化），`objc_msgSend` 调用因此显示为 `类::选择子`；结果带 `objc_messages_resolved`。`analyzer_run(program_id, analyzer, addresses)` 可对最多 500 个函数批量执行；省略 `addresses` 时作为分析任务对整个程序运行。
 - **并行。** 工具跑在 `GHIDRA_MCP_TOOL_WORKERS` 个线程的线程池（默认 4），分析任务跑在独立的 `GHIDRA_MCP_ANALYSIS_WORKERS` 线程池（默认 2，多出的任务保持 `queued`）。同一程序的调用按顺序一次一个，不同程序并行；程序 A 分析时 AI 可以继续操作程序 B。
 - **不重复分析。** 项目身份是字节的 SHA-256 加导入选项（`fat_arch`、`dyld_image`、语言、编译器、loader），与路径无关。同样的字节再次上传或从 IPA 再次提取，会复用已有项目及其分析：`program_open` 返回 `already_analyzed`（或正在运行的任务）；本服务已打开该项目时返回同一个 `program_id` 并带 `reused: true`。用 `analysis_start(profile="full")` 把 fast 分析补成 full。
+- **批量还原 Swift 符号。** 上游 Ghidra 为每个 Swift 符号启动一个 `swift-demangle` 进程。服务在分析前用一个进程还原全部 Swift 符号，把输出交给打过补丁的 `SwiftNativeDemangler`（`docker/ghidra-patch`，镜像构建时放进 `Ghidra/patch`）；补丁类遇到没有预载的名字仍照旧启动进程。批量输出与逐个调用逐字节相同（在 21.8 MB 应用的全部 9,193 个 Swift 名字上核对过）。在该应用上，fast 分析中的 Swift 还原阶段从约 360 秒降到约 10 秒，整个 fast 分析从 871 秒降到 642 秒（amd64 模拟环境；原生 Linux 上单个进程更便宜，但成本仍随符号数线性增长）。分析日志末尾会写明预载了多少名字、仍启动了多少进程。
 - **内存。** `GHIDRA_MCP_JVM_MAX_HEAP` 默认是容器内存的 `70%`（`-XX:MaxRAMPercentage`），也可写绝对值如 `24g`（`-Xmx`）。21.8 MB 应用的峰值堆约 1.2 GB；每个并行分析或反编译都会增加占用，按每个并发分析预留数 GB。`program_info.jvm_max_heap_mb` 显示实际最大堆。
 
 ## 配置

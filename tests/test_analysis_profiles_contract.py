@@ -23,6 +23,16 @@ def test_profile_table_is_data_fast_disables_only_the_objc_message_analyzer() ->
     assert analyzers.DEFAULT_PROFILE == "fast"
 
 
+def test_swift_symbols_are_preloaded_only_when_the_swift_demangler_runs() -> None:
+    known = (*KNOWN, analyzers.SWIFT_DEMANGLER)
+    assert analyzers.plan_for_profile("fast", None, known).runs_swift_demangler
+    assert analyzers.plan_for_profile("full", None, known).runs_swift_demangler
+    off = analyzers.plan_for_profile("fast", {analyzers.SWIFT_DEMANGLER: False}, known)
+    assert not off.runs_swift_demangler
+    assert analyzers.plan_for_analyzer(analyzers.SWIFT_DEMANGLER, known).runs_swift_demangler
+    assert not analyzers.plan_for_analyzer("Stack", known).runs_swift_demangler
+
+
 def test_overrides_adjust_the_profile_by_exact_name() -> None:
     plan = analyzers.plan_for_profile("fast", {"Stack": False, OBJC_MESSAGE_ANALYZER: True}, KNOWN)
     assert dict(plan.analyzers) == {"Stack": False, OBJC_MESSAGE_ANALYZER: True}

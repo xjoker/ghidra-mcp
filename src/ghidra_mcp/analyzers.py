@@ -7,15 +7,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import get_close_matches
 import json
+from time import monotonic
 from typing import Any
 
+from . import swift_demangler
 from .transaction import program_transaction
 
 OBJC_MESSAGE_ANALYZER = "Objective-C Message Analyzer"
+SWIFT_DEMANGLER = "Demangler Swift"
+# 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
+_SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
 DEFAULT_PROFILE = "fast"
 # 档位 -> 该档位关闭的分析器；其余分析器保持 Ghidra 默认。
 PROFILES: Mapping[str, frozenset[str]] = {
@@ -46,6 +52,12 @@ class AnalysisPlan:
     @property
     def defers_objc_messages(self) -> bool:
         return dict(self.analyzers).get(OBJC_MESSAGE_ANALYZER, True) is False
+
+    @property
+    def runs_swift_demangler(self) -> bool:
+        if self.only is not None:
+            return self.only == SWIFT_DEMANGLER
+        return dict(self.analyzers).get(SWIFT_DEMANGLER, True)
 
 
 def _suggest(name: str, known: Iterable[str]) -> str:
@@ -264,3 +276,62 @@ def resolve_objc_messages(
         after=remember,
     )
     return True
+
+
+def _swift_symbol_names(program: Any) -> list[str]:
+    """按 AbstractDemanglerAnalyzer 的方式（getCleanSymbolName）列出程序里的 Swift 重整名。"""
+
+    from ghidra.program.model.symbol import SymbolUtilities
+
+    names = []
+    for symbol in program.getSymbolTable().getAllSymbols(True):
+        name = str(symbol.getName())
+        if name.startswith(_SWIFT_PREFIXES):
+            names.append(str(SymbolUtilities.getCleanSymbolName(name, symbol.getAddress())))
+    return names
+
+
+@contextmanager
+def swift_symbols_preloaded(program: Any) -> Iterator[list[str]]:
+    """分析前用一个 swift-demangle 进程还原全部 Swift 符号，交给打过补丁的 SwiftNativeDemangler。
+
+    上游 Ghidra 每个符号启动一个进程；补丁（docker/ghidra-patch）先查预载结果，查不到才照旧启动进程，
+    所以任何一步不可用时都只是退回上游行为。yield 的列表在退出时追加一行说明，写进分析日志。
+    """
+
+    notes: list[str] = []
+    try:
+        from ghidra.app.util.demangler.swift import SwiftDemangler, SwiftNativeDemangler
+    except ImportError:  # 没有 Swift 模块的 Ghidra 安装：照常分析
+        yield notes
+        return
+    if (
+        not hasattr(SwiftNativeDemangler, "preload")
+        or not swift_demangler.demangler_available()
+        or not SwiftDemangler().canDemangle(program)
+    ):
+        yield notes
+        return
+    from java.util import HashMap
+
+    started = monotonic()
+    try:
+        outputs = swift_demangler.expand_many(_swift_symbol_names(program))
+    except swift_demangler.SwiftDemanglerError as error:
+        outputs = {}
+        notes.append(f"Swift 批量还原未生效，改为逐个调用：{error}")
+    elapsed = monotonic() - started
+    preloaded = HashMap()
+    for name, output in outputs.items():
+        preloaded.put(name, output)
+    before = SwiftNativeDemangler.stats()
+    SwiftNativeDemangler.preload(preloaded)
+    try:
+        yield notes
+    finally:
+        SwiftNativeDemangler.forget(preloaded.keySet())
+        after = SwiftNativeDemangler.stats()
+        notes.append(
+            f"Swift 批量还原：{len(outputs)} 个名字用 {elapsed:.1f} 秒一次还原；分析期间命中 "
+            f"{after[0] - before[0]} 次，另启动 {after[1] - before[1]} 个 swift-demangle 进程"
+        )

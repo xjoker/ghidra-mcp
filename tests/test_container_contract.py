@@ -38,6 +38,25 @@ def test_container_ships_pinned_native_swift_demangler_only() -> None:
     assert "GHIDRA_SWIFT_DEMANGLER=/opt/swift/usr/bin/swift-demangle" in dockerfile
 
 
+def test_container_patches_swift_native_demangler_for_batch_preload() -> None:
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+    patch = Path(
+        "docker/ghidra-patch/ghidra/app/util/demangler/swift/SwiftNativeDemangler.java"
+    ).read_text(encoding="utf-8")
+    assert "FROM ghidra AS ghidra-patch" in dockerfile
+    assert "javac --release 21" in dockerfile
+    assert (
+        "COPY --from=ghidra-patch /opt/ghidra-patch/ghidra-mcp-patch.jar /opt/ghidra/Ghidra/patch/"
+        in dockerfile
+    )
+    for api in (
+        "public static void preload(",
+        "public static void forget(",
+        "public static long[] stats(",
+    ):
+        assert api in patch
+
+
 def test_container_context_excludes_repository_and_local_secrets() -> None:
     ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
 

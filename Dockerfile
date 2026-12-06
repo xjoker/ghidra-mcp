@@ -16,6 +16,20 @@ RUN curl -fsSL --continue-at - --retry 5 --retry-all-errors --retry-max-time 300
     && mv /opt/ghidra_*_PUBLIC /opt/ghidra \
     && rm /tmp/ghidra.zip
 
+# Ghidra 原生 Swift demangler 每个符号启动一个进程；补丁类改为优先读取分析前一次批量还原的结果。
+FROM ghidra AS ghidra-patch
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-25-jdk-headless \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker/ghidra-patch /tmp/ghidra-patch
+RUN find /tmp/ghidra-patch -name '*.java' > /tmp/patch-sources \
+    && javac --release 21 -nowarn \
+        -cp "$(find /opt/ghidra/Ghidra -name '*.jar' | tr '\n' ':')" \
+        -d /tmp/patch-classes @/tmp/patch-sources \
+    && mkdir -p /opt/ghidra-patch \
+    && jar cf /opt/ghidra-patch/ghidra-mcp-patch.jar -C /tmp/patch-classes .
+
 FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS swift
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -76,6 +90,7 @@ RUN apt-get update \
 
 COPY --from=ghidra /opt/ghidra /opt/ghidra
 COPY --from=swift /opt/swift /opt/swift
+COPY --from=ghidra-patch /opt/ghidra-patch/ghidra-mcp-patch.jar /opt/ghidra/Ghidra/patch/
 COPY --from=wheels /wheels /tmp/wheels
 COPY --from=wheels /dist /tmp/dist
 RUN pip install --no-cache-dir --no-index --find-links=/tmp/wheels /tmp/dist/*.whl \

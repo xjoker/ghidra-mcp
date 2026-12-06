@@ -30,3 +30,8 @@ GHIDRA_INSTALL_DIR=/path/to/ghidra \
 ```
 
 The temporary `user.home` prevents tests from modifying the user's Ghidra configuration.
+
+## Android fixtures
+
+- `libprobe.c` and `jni_min.h` (a minimal JNI declaration written from the JNI specification's function table order) are the end-to-end probe for the Android tools. The built libraries are not committed: build them into `tests/fixtures/generated/libprobe-arm64.so` and `libprobe-armv7.so` (the tests that read them skip when they are absent), with Android NDK r30's clang (`-target aarch64-linux-android24` and `armv7a-linux-androideabi24`, `-shared -fPIC -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now`); Zig cannot provide bionic.
+- `aapt2-AndroidManifest.bin` is `aapt2 link` output (Android SDK build-tools 35) for `aapt2-AndroidManifest.src.xml`; it is the independent oracle for the binary XML decoder.

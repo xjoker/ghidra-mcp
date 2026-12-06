@@ -10,7 +10,7 @@ from typing import Any, BinaryIO
 import zipfile
 
 from . import macho
-from .archives import MAX_ZIP_MEMBERS, ArchiveError, enclosing_bundle, open_zip
+from .archives import MAX_ZIP_MEMBERS, ArchiveError, enclosing_bundle, open_zip, read_member
 
 _MAX_COMPONENTS = 2000
 _MAX_PLIST_BYTES = 8 * 1024 * 1024
@@ -38,23 +38,9 @@ def _app_dir(names: list[str]) -> str:
     raise IpaError("压缩包内没有 Payload/*.app/；这不是 IPA")
 
 
-def _read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
-    info = archive.getinfo(name)
-    if info.file_size > limit:
-        raise IpaError(f"{name} 解压后 {info.file_size} 字节，超过读取上限 {limit}")
-    try:
-        with archive.open(info) as stream:
-            data = stream.read(limit + 1)
-    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
-        raise IpaError(f"无法读取 {name}：{type(error).__name__}") from error
-    if len(data) > limit:
-        raise IpaError(f"{name} 实际内容超过读取上限 {limit}")
-    return data
-
-
 def _plist(archive: zipfile.ZipFile, name: str, limit: int) -> dict[str, Any]:
     try:
-        value = plistlib.loads(_read_member(archive, name, limit))
+        value = plistlib.loads(read_member(archive, name, limit))
     except (plistlib.InvalidFileException, ValueError, OverflowError) as error:
         raise IpaError(f"{name} 不是有效的 plist") from error
     return value if isinstance(value, dict) else {}
@@ -84,7 +70,7 @@ def main_executable(path: Path) -> str | None:
             executable = _plist(archive, f"{app}/Info.plist", _MAX_PLIST_BYTES).get(
                 "CFBundleExecutable"
             )
-    except (IpaError, zipfile.BadZipFile, OSError):
+    except (ArchiveError, zipfile.BadZipFile, OSError):
         return None
     return f"{app}/{executable}" if isinstance(executable, str) else app
 
@@ -132,7 +118,7 @@ def _url_schemes(info: dict[str, Any]) -> list[dict[str, Any]]:
 def _provisioning(archive: zipfile.ZipFile, app: str) -> dict[str, Any] | None:
     name = f"{app}/embedded.mobileprovision"
     try:
-        blob = _read_member(archive, name, _MAX_PLIST_BYTES)
+        blob = read_member(archive, name, _MAX_PLIST_BYTES)
     except KeyError:
         return None
     start, end = blob.find(b"<?xml"), blob.rfind(b"</plist>")
@@ -213,7 +199,7 @@ class _Bundles:
                 self._cache[directory] = (
                     _plist(self._archive, name, _MAX_PLIST_BYTES) if name in self._names else {}
                 )
-            except IpaError:
+            except ArchiveError:
                 self._cache[directory] = {}
         return self._cache[directory]
 

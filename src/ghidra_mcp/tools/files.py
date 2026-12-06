@@ -6,7 +6,7 @@ from typing import Any, get_args
 
 from mcp.types import ToolAnnotations
 
-from .. import archives, dyld, formats, ipa
+from .. import apk, archives, dyld, formats, ipa
 from ..files import (
     FileKind,
     FileStoreError,
@@ -47,8 +47,8 @@ def _hint(stored: StoredFile) -> str:
         return "IPA 不能整体打开：program_open(file_id, member=<members 中的路径>)，主可执行文件见 ipa.main_executable"
     if detected.format == "apk":
         return (
-            "program_open(file_id) 经 Ghidra 的 ApkLoader 打开 DEX 代码；"
-            "原生库用 member=<native_libraries 中的路径>"
+            "apk_inspect 看清单、组件与签名；program_open(file_id) 经 Ghidra 的 ApkLoader 打开 DEX 代码；"
+            "原生库用 member=<native_libraries 中的路径>，再用 elf_info 与 jni_natives"
         )
     if detected.archive:
         return "program_open(file_id, member=<members 中的路径>)，或 archive_extract 取出成员"
@@ -227,6 +227,13 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         except archives.ArchiveError as error:
             raise ToolInputError(str(error)) from error
 
+    def apk_inspect(file_id: str) -> dict[str, Any]:
+        stored = _stored(file_id)
+        try:
+            return apk.inspect_apk(store.blob_path(stored.file_id))
+        except archives.ArchiveError as error:
+            raise ToolInputError(str(error)) from error
+
     def dyld_cache_images(
         file_id: str,
         subcache_file_ids: list[str] | None = None,
@@ -387,6 +394,23 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
 何时使用：拿到 IPA 后，先确认是否已解密、有哪些框架与扩展、暴露了哪些 scheme 与权限；随后用 program_open 的 member 打开组件，或用 archive_extract 取出组件。
 """,
             ipa_inspect,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "apk_inspect",
+            """检查已上传的 APK：清单配置、导出组件、原生库、DEX 与签名块。
+
+输入输出与副作用：输入 file_id（APK 上传所得）；返回 manifest（包名、versionCode 与 versionName、最低与目标 SDK、debuggable、allowBackup、usesCleartextTraffic 按目标 SDK 的缺省规则解析后的值、networkSecurityConfig、权限与自定义权限、应用类、appComponentFactory、application 下的 meta-data，以及 activity、service、receiver、provider 各组件的名称、exported 及其来源〔显式、intent-filter 推断或 provider 旧版默认〕、权限、进程、完整的 intent-filter、provider 的 authorities 与 URI 授权、启动 Activity 标记，每类带总数与导出数）、manifest_error（二进制清单损坏或被刻意破坏时只在此给出原因，其余字段照常返回）、native_libraries（按 ABI 分组的路径、大小、是否未压缩存储与 sha256 前 16 位）、dex_files（classes*.dex 的大小、版本与字符串/方法/类数量）、signing（v1 的 META-INF 签名文件，v2、v3 签名块是否存在；只看有无，不校验证书与摘要）、split_hints（拆分 APK 与仅原生代码的线索）；只读，不启动 Ghidra，不写盘；清单解码对每个块做边界校验并限制资源，不是 zip 或没有 AndroidManifest.xml 时报错。
+
+何时使用：拿到 APK 后的第一步，先看包名、可被其他应用调用的入口、是否可调试、各 ABI 有哪些 .so；随后用 program_open 的 member（如 lib/arm64-v8a/libfoo.so）打开原生库，再用 elf_info 与 jni_natives 分析；列出全部可加载成员改用 file_inspect。
+""",
+            apk_inspect,
             annotations=ToolAnnotations(
                 readOnlyHint=True,
                 destructiveHint=False,

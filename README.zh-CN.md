@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 60 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 64 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+，更低版本会在启动 JVM 前被拒绝。容器镜像内置 Ghidra 12.2（OpenJDK 25）。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -140,6 +140,19 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 系统框架（UIKit、Security、libobjc 等）只存在于 `dyld_shared_cache` 中。上传基础文件和 `dyld_cache_images` 列出的全部子缓存（合计约 2 到 5 GB，每个文件各用一张 `file_upload_create` 票据），把子缓存的 `file_id` 传给 `dyld_cache_images` 直到 `ready` 为 true，再调用 `program_open(file_id=<基础文件>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`。镜像经 Ghidra 12.2 的 `DyldCacheExtractLoader` 导入，并带入 libobjc、常量数据、只读数据与文本桩以改善分析；项目名为 `<缓存名>@<镜像名>`。`dyld_image` 与 `fat_arch` 互斥，子缓存缺失或镜像不存在会在启动 Ghidra 前报错。基础文件位于 `GHIDRA_MCP_INPUT_ROOT` 内且子缓存在其旁边时，也可用 `binary_path`。
 
 镜像内置固定版本 Swift 6.4.3 工具链中的原生 `swift-demangle`（约 12 MB：可执行文件加 `libswiftCore.so`）并设置 `GHIDRA_SWIFT_DEMANGLER`，因此 Ghidra 12.2 分析时会还原 Swift 符号。镜像之外请把 `GHIDRA_SWIFT_DEMANGLER` 设为 `swift-demangle` 的路径；未设置时 Swift 名称保持重整状态，`swift_demangle` 会报告缺少该变量。
+
+## Android APK 与原生库
+
+按常规文件传输流程上传 `.apk` 后：
+
+| 工具 | 用途 |
+| --- | --- |
+| `apk_inspect` | 只读，不启动 Ghidra。用纯 Python 解码二进制 `AndroidManifest.xml`（有界；清单损坏时在 `manifest_error` 里说明原因，其余字段照常返回），返回包名、版本、最低与目标 SDK、`debuggable`、`allowBackup`、按规则解析后的 `usesCleartextTraffic`、`networkSecurityConfig`、权限、应用类、application 下的 `meta-data`，以及每个 activity、service、receiver、provider 的 `exported`（附来源：显式、intent-filter 推断或 provider 旧版默认）、权限、进程与完整 intent-filter；另有按 ABI 分组的原生库（大小、是否未压缩存储、SHA-256 前缀）、`classes*.dex` 头部计数、签名证据（v1 的 `META-INF` 签名文件，v2/v3 签名块是否存在；不校验证书）与拆分 APK 线索。 |
+| `elf_info` | 只读。ELF 位数、字节序、机器、`e_type`、SONAME、`DT_NEEDED`、RPATH/RUNPATH、build-id、Android 标识注记（API 级别、NDK 版本）、编译器串、保护措施（PIE、NX、RELRO none/partial/full、`BIND_NOW`、栈保护、FORTIFY、文本重定位、RWX 段、是否 strip）、`DT_INIT`/`DT_FINI` 与 `init_array`/`fini_array`/`preinit_array` 各项（取自重定位后的映像并还原为函数名）、程序头、带大小与熵的节、动态导入导出符号数，以及加壳提示（节头缺失、代码熵过高、几乎没有导入、RWX、UPX 标记、入口点在代码之外）。 |
+| `jni_natives` | 只读。按 JNI 名称转义规则（`_1`、`_2`、`_3`、`_0xxxx`）把静态 `Java_*` 导出还原为 Java 类、方法与参数类型（只有带 `__` 的长名才有参数列表）；`JNI_OnLoad`/`JNI_OnUnload`；以及动态注册的 `JNINativeMethod` 表：在已初始化内存里扫描 `{name, signature, fnPtr}` 三元组（字符串须是合法方法描述符），给出每项的实现与函数，以及引用该表的代码和其后第一条调用（通常是 `RegisterNatives`）。运行时才在栈或堆上拼出的表找不到。 |
+| `jni_apply_types` | 写入，单个事务，已保存，幂等。在 `/JNI` 下定义 `JNIEnv`、`JavaVM`、`JNINativeInterface`（按 JNI 规范顺序共 236 个槽，到 JNI 24）、`JNIInvokeInterface`、`JNINativeMethod`、`jvalue` 与 `j*` 类型，再设置原型：带解码参数的 `Java_*` 导出、`JNI_OnLoad`/`JNI_OnUnload`，以及按签名得到原型的动态注册实现（默认的 `FUN_` 名改为 `jni_<方法>_<地址>`）。跳转桩（thunk）会被跳过。之后反编译器显示 `(*(*env)->FindClass)(env, ...)`，而不是 `(**(code **)(*param_1 + 0x30))(...)`。 |
+
+用 `program_open(file_id=<apk>, member=lib/arm64-v8a/libfoo.so)` 打开库，等分析完成后依次调用 `elf_info`、`jni_natives`、`jni_apply_types`。名称里没有 `__` 参数列表的静态导出（于是没有参数类型）只会被标成 `(JNIEnv *env, jobject thiz)`；静态方法与实例方法无法从名称区分，第二个参数一律是 `jobject`。
 
 ## 异步分析流程
 

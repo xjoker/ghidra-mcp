@@ -324,6 +324,7 @@ def test_upload_tool_issues_ticket_with_curl_example(tmp_path: Path) -> None:
         "file_delete",
         "archive_extract",
         "ipa_inspect",
+        "apk_inspect",
         "dyld_cache_images",
     ]
     assert all(tool.execution_lane == "control" for tool in tools.values())

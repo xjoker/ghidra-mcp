@@ -7,6 +7,7 @@ from .files import FileTransfer
 from .registry import ToolRegistry
 from .runtime import ProgramWorkspace
 from .tools.analysis import register_analysis_tools
+from .tools.android import register_android_tools
 from .tools.binary import register_binary_tools
 from .tools.files import register_file_tools
 from .tools.inspection import register_inspection_tools
@@ -39,4 +40,5 @@ def build_default_registry(
     register_swift_tools(registry, workspace)
     register_reverse_tools(registry, workspace, transfer)
     register_file_tools(registry, workspace, transfer)
+    register_android_tools(registry, workspace)
     return registry

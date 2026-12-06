@@ -73,7 +73,11 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "file_delete",
         "archive_extract",
         "ipa_inspect",
+        "apk_inspect",
         "dyld_cache_images",
+        "elf_info",
+        "jni_natives",
+        "jni_apply_types",
     ]
     assert all(callable(tool.handler) for tool in definitions)
     assert all("输入输出与副作用：" in tool.description for tool in definitions)
@@ -91,6 +95,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "file_delete": "control",
         "archive_extract": "control",
         "ipa_inspect": "control",
+        "apk_inspect": "control",
         "dyld_cache_images": "control",
         "swift_demangle": "control",
     }

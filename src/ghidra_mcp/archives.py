@@ -58,6 +58,22 @@ def open_zip(path: Path) -> zipfile.ZipFile:
     return archive
 
 
+def read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    """读取成员的全部内容；声明大小或实际内容超过 `limit`、或无法解压时抛 ArchiveError。"""
+
+    info = archive.getinfo(name)
+    if info.file_size > limit:
+        raise ArchiveError(f"{name} 解压后 {info.file_size} 字节，超过读取上限 {limit}")
+    try:
+        with archive.open(info) as stream:
+            data = stream.read(limit + 1)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
+        raise ArchiveError(f"无法读取 {name}：{type(error).__name__}") from error
+    if len(data) > limit:
+        raise ArchiveError(f"{name} 实际内容超过读取上限 {limit}")
+    return data
+
+
 def enclosing_bundle(path: str) -> tuple[str, str] | None:
     """文件所在的最近 .app/.appex/.framework 目录及其后缀；`(目录, 后缀)`。"""
 

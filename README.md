@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 60 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 64 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later; older installations are rejected before the JVM starts. The container image bundles Ghidra 12.2 on OpenJDK 25. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -139,6 +139,19 @@ Open a component with `program_open(file_id=<ipa>, member=<path from ipa_inspect
 System frameworks (UIKit, Security, libobjc, ...) exist only inside `dyld_shared_cache`. Upload the base file and every subcache listed by `dyld_cache_images` (about 2-5 GB in total; each file is a separate `file_upload_create` ticket), pass the subcache `file_id`s to `dyld_cache_images` until `ready` is true, then `program_open(file_id=<base>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`. The image is imported through Ghidra 12.2's `DyldCacheExtractLoader` with libobjc, constant data, read-only data and text stubs added for better analysis; the project is named `<cache>@<image>`. `dyld_image` is exclusive with `fat_arch`, and a missing subcache or unknown image fails before Ghidra starts. A cache base inside `GHIDRA_MCP_INPUT_ROOT` works with `binary_path` when its subcaches sit beside it.
 
 The image ships the native `swift-demangle` from the pinned Swift 6.4.3 toolchain (about 12 MB: the binary plus `libswiftCore.so`) and sets `GHIDRA_SWIFT_DEMANGLER`, so Ghidra 12.2 demangles Swift symbols during analysis. Outside the image, set `GHIDRA_SWIFT_DEMANGLER` to a `swift-demangle` path; without it Swift names stay mangled and `swift_demangle` reports the missing variable.
+
+## Android APK and native libraries
+
+Upload an `.apk` with the normal file transfer flow, then:
+
+| Tool | Purpose |
+| --- | --- |
+| `apk_inspect` | Read-only, no Ghidra. Decodes the binary `AndroidManifest.xml` in pure Python (bounded; a corrupt manifest is reported as `manifest_error` and the rest of the report is still returned) and returns package, version, min/target SDK, `debuggable`, `allowBackup`, effective `usesCleartextTraffic`, `networkSecurityConfig`, permissions, application class, application `meta-data`, and every activity, service, receiver and provider with its `exported` flag (and why: explicit, intent filter or legacy provider default), permission, process and full intent filters. It also lists native libraries per ABI (size, stored or compressed, SHA-256 prefix), `classes*.dex` header counts, signing evidence (v1 `META-INF` signer files, v2/v3 signing-block presence; no certificate validation) and split APK hints. |
+| `elf_info` | Read-only. ELF class, byte order, machine, `e_type`, SONAME, `DT_NEEDED`, RPATH/RUNPATH, build-id, the Android ident note (API level, NDK version), compiler strings, protections (PIE, NX, RELRO none/partial/full, `BIND_NOW`, stack canary, FORTIFY, text relocations, RWX segments, stripped), `DT_INIT`/`DT_FINI` and the `init_array`/`fini_array`/`preinit_array` entries resolved to function names from the relocated image, program headers, sections with size and entropy, dynamic import/export counts and packer hints (missing section headers, high-entropy code, almost no imports, RWX, UPX marker, entry outside code). |
+| `jni_natives` | Read-only. Static `Java_*` exports decoded per the JNI name-mangling rules (`_1`, `_2`, `_3`, `_0xxxx`) into Java class, method and argument types (the argument list only for `__` long names); `JNI_OnLoad`/`JNI_OnUnload`; and dynamically registered `JNINativeMethod` tables found by scanning initialized memory for `{name, signature, fnPtr}` triples whose strings parse as a method descriptor, with each entry's implementation and function, plus the code that references the table and the first call after it (normally `RegisterNatives`). Tables built on the stack or heap at run time are not found. |
+| `jni_apply_types` | Writes, one transaction, saved, idempotent. Defines `JNIEnv`, `JavaVM`, `JNINativeInterface` (236 slots in the order of the JNI specification up to JNI 24), `JNIInvokeInterface`, `JNINativeMethod`, `jvalue` and the `j*` types under `/JNI`, then sets prototypes: `Java_*` exports with the decoded arguments, `JNI_OnLoad`/`JNI_OnUnload`, and registered implementations with their signature-derived prototype (default `FUN_` names become `jni_<method>_<address>`). Thunks are skipped. Afterwards the decompiler shows `(*(*env)->FindClass)(env, ...)` instead of `(**(code **)(*param_1 + 0x30))(...)`. |
+
+Open a library with `program_open(file_id=<apk>, member=lib/arm64-v8a/libfoo.so)`, wait for analysis, then call `elf_info`, `jni_natives` and `jni_apply_types`. Static exports whose names carry no `__` argument list (and so no argument types) are typed as `(JNIEnv *env, jobject thiz)`; static and instance methods cannot be told apart from the name, so the second parameter is always `jobject`.
 
 ## Asynchronous analysis workflow
 

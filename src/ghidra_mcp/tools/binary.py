@@ -59,7 +59,11 @@ def _read_file_bytes(program: Any, offset: int, size: int) -> bytes:
     wanted = min(size, length - offset)
     buffer = JArray(JByte)(wanted)
     read = int(file_bytes.getOriginalBytes(offset, buffer))
-    return bytes(value & 0xFF for value in buffer[:read])
+    try:
+        # JPype 的基本类型数组支持缓冲区协议；逐字节转换在几 MB 的节上要慢几个数量级。
+        return memoryview(buffer)[:read].tobytes()
+    except TypeError:
+        return bytes(value & 0xFF for value in buffer[:read])
 
 
 def _load_objc_metadata(workspace: ProgramWorkspace, program: Any) -> Any:

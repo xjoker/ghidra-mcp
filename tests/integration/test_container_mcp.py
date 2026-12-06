@@ -11,6 +11,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult
 
+from ghidra_mcp.registry import MAX_DEFAULT_TOOLS
+
 
 def _payload(result: CallToolResult) -> Any:
     assert not result.isError, result.content
@@ -51,7 +53,7 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     listed = await session.list_tools()
-                    assert 44 <= len(listed.tools) <= 64
+                    assert 44 <= len(listed.tools) <= MAX_DEFAULT_TOOLS
 
                     opened = _payload(
                         await session.call_tool(

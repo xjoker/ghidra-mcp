@@ -167,9 +167,14 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
             opened = _payload(
                 await session.call_tool("program_open", {"file_id": file_id, "analyze": True})
             )
-            assert (await _wait_analysis(session, opened["analysis_job_id"]))[
-                "status"
-            ] == "completed"
+            if opened["analysis_job_id"] is None:
+                # The project is keyed by content: bytes analyzed before (the release job's
+                # input-root test opens the same fixture first) are reused, not re-analyzed.
+                assert opened["status"] == "already_analyzed", opened
+            else:
+                assert (await _wait_analysis(session, opened["analysis_job_id"]))[
+                    "status"
+                ] == "completed"
             functions = _payload(
                 await session.call_tool(
                     "functions_list",

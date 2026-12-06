@@ -4,7 +4,7 @@
 
 面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 58 个任务导向工具。
 
-> 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
+> 安全支持基线是 Ghidra 12.2+，更低版本会在启动 JVM 前被拒绝。容器镜像内置 Ghidra 12.2（OpenJDK 25）。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
 ## 项目状态
 
@@ -14,7 +14,7 @@
 
 ## 容器镜像
 
-仓库包含 GitHub Actions 发布流程：每次推送 `main` 后，以 `linux/amd64`、`--no-cache` 构建镜像，向 GHCR 推送版本标签和 `latest`，再按远端 digest 拉回，并核验 `/health` 中的版本与 Git commit。
+仓库包含 GitHub Actions 发布流程：推送与根目录 `VERSION` 文件一致的发版 tag `v<VERSION>` 时，以 `linux/amd64`、`--no-cache` 构建镜像，向 GHCR 推送版本标签和 `latest`，再按远端 digest 拉回，并核验 `/health` 中的版本与 Git commit。
 
 首次发布并把 GHCR package 可见性设为 public 后，可匿名拉取：
 
@@ -148,11 +148,26 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 | `GHIDRA_MCP_INPUT_ROOT` | 无 | 可选，预置二进制的只读目录，供 `program_open(binary_path)` 使用，符号链接不能越界 |
 | `GHIDRA_MCP_AUTH_TOKEN` | 无 | 必填，MCP token，至少 32 个 UTF-8 字节 |
 | `GHIDRA_MCP_TRANSFER_TTL_SECONDS` | `900` | 文件传输票据有效期，范围 60–86400 秒（TOML `[transfer] ttl_seconds`） |
-| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | 单文件上传上限，范围 1 字节–64 GiB（TOML `[transfer] max_upload_bytes`） |
+| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | 单文件上传上限（也是 `ipa_extract` 可复制的最大成员），范围 1 字节–64 GiB（TOML `[transfer] max_upload_bytes`） |
+| `GHIDRA_SWIFT_DEMANGLER` | 镜像内已设置 | 原生 `swift-demangle` 的路径；未设置时 Swift 名称保持重整形式。只从环境变量读取 |
 
-`GHIDRA_MCP_TRANSPORT` 已移除；设置它（或 TOML 的 `server.transport`）会导致启动失败。
+`GHIDRA_MCP_TRANSPORT` 与 `GHIDRA_MCP_MAX_WORKERS`（TOML 的 `server.transport` 与 `server.max_workers`）已移除，设置任何一个都会导致启动失败。`GHIDRA_MCP_MAX_WORKERS` 请改用 `GHIDRA_MCP_TOOL_WORKERS` 与 `GHIDRA_MCP_ANALYSIS_WORKERS`。
 
 公开 URL 不能包含 wildcard host、用户信息、查询参数或路径前缀。`https://` public URL 只声明并校验客户端看到的地址，不会为后端监听器启用原生 TLS。后端端口必须只允许可信反向代理网络访问，禁止直接暴露到公网。敏感值只从环境变量或未跟踪 `.env` 读取；不要把真实 token 写入 TOML、日志、命令历史或 Git。
+
+返回给 MCP 客户端的错误不会出现宿主机路径。ghidra-mcp 自己措辞的错误只回显客户端传入的内容（`binary_path`、`program_id`、地址等）；其他错误的文本只要像绝对路径，或包含配置的 Ghidra、存储或输入根目录，客户端就只会收到 `<错误类型>：错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志`，完整文本记录在 `ghidra_mcp.server` 日志中。
+
+## 关闭
+
+服务器在收到 SIGTERM（包括 `docker stop`）或 HTTP 传输正常返回时关闭。uvicorn 先优雅关闭：不再接受新连接，并让已在处理的请求结束。随后正在运行的分析任务被取消并记为 `interrupted`（重启后可用 `analysis_start` 重新开始），正在运行的工具调用运行完毕，再执行 `close_all` 尝试保存并关闭所有已打开的程序，最后释放存储根目录锁。SIGTERM 后进程以状态码 143 退出。传输关闭时仍在运行的调用的回复不会再送达，但这些调用会在 `close_all` 之前运行完毕。排空期间再次收到的 SIGTERM 只记日志，然后被忽略。
+
+排空没有时间上限，请给 `docker stop -t`（或编排系统的宽限期）留出足够时间，覆盖预期最长的工具调用（例如 C 导出或大范围的 `analyzer_run`）。宽限期过后的 SIGKILL 会打断排空，届时尚未存盘的工作会丢失。
+
+关闭时的存盘是尽力而为，不是保证：
+
+- 如果关闭时 `close_all` 抛出异常（例如某个程序无法存盘），服务器会记录 traceback，进程以状态码 1 退出。`close_all` 仍会尝试其余所有已打开的程序，但失败的程序不会存盘。
+- JVM 启动后大约最初一到两秒内，SIGTERM 仍由 JVM 自己处理：进程立即退出，不排空，也不执行 `close_all`。退出码通常是 143，但 JVM 也可能在启动过程中崩溃并 abort，以状态码 134（SIGABRT）退出，并在工作目录留下一个 `hs_err_pid*.log` 文件。JVM 在第一次 `program_open` 时启动，因此这段时间内还没有已打开的程序。
+- SIGINT 和 SIGHUP 不走这套关闭流程。JVM 启动后由 JVM 处理它们，进程以状态码 130（SIGINT）或 129（SIGHUP）退出，不执行 `close_all`。JVM 启动前，SIGHUP 会立即杀死进程；SIGINT 会先停止 uvicorn，再在没有已打开程序的情况下执行 `close_all`。请用 SIGTERM 停止服务器。
 
 ## 文档
 
@@ -166,13 +181,15 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 
 ## 开发
 
-当前只支持源码安装和本地构建，尚未声明 PyPI 发布渠道。
+当前只支持源码安装和本地构建，尚未声明 PyPI 发布渠道。前置条件：Python 3.11–3.13（`.python-version` 固定为 3.12）、Ghidra 12.2+ 与 JDK 25+、`uv` 和可写的项目目录。
 
 ```bash
 uv sync --locked --extra dev
 uv run --locked pytest -m 'not integration' -q
 uv run --locked ruff check src tests scripts
 ```
+
+持续集成：每个 pull request 和每次推送到 `main` 都会在 Python 3.11、3.12、3.13 上运行单元与契约测试和 `ruff check`（`.github/workflows/ci.yml`）。每日任务（`apt-pin-check.yml`）检查 Dockerfile 中固定版本的运行时 apt 包是否仍可安装，Ubuntu 发布更新后它会变红。CI 从 `tools/uv-requirements.txt` 安装按哈希固定版本的 `uv`。发布即在 `main` 的提交上打 `v<VERSION>` 标签：发布工作流先用只读 token 测试源码、构建镜像并运行容器端到端测试，再确认 `VERSION` 比所有已发布版本都新，否则拒绝发布；候选镜像通过 `/health` 校验后才把 digest 提升为 `<VERSION>` 和 `latest`。
 
 夹具生成与真实 Ghidra 集成测试见 [贡献指南](CONTRIBUTING.md)。
 

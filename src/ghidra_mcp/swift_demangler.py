@@ -1,6 +1,7 @@
 """调用容器随附的原生 swift-demangle，批量还原 Swift 重整名。"""
 
 from collections.abc import Sequence
+import logging
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,8 @@ import subprocess
 
 ENVIRONMENT_VARIABLE = "GHIDRA_SWIFT_DEMANGLER"
 TIMEOUT_SECONDS = 30
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class SwiftDemanglerError(RuntimeError):
@@ -41,7 +44,11 @@ def _run(path: str, lines: Sequence[str]) -> list[str]:
     except subprocess.TimeoutExpired as error:
         raise SwiftDemanglerError(f"swift-demangle 超过 {TIMEOUT_SECONDS} 秒未返回") from error
     except OSError as error:
-        raise SwiftDemanglerError(f"无法运行 {path}：{error}") from error
+        # The demangler path is a host path: log it, return only the reason.
+        _LOGGER.warning("无法运行 swift-demangle（%s）：%s", path, error)
+        raise SwiftDemanglerError(
+            f"无法运行 swift-demangle：{error.strerror or type(error).__name__}"
+        ) from error
     output = completed.stdout.split("\n")
     if output and output[-1] == "":
         output.pop()
@@ -105,7 +112,11 @@ def expand_many(names: Sequence[str]) -> dict[str, str]:
         except subprocess.TimeoutExpired as error:
             raise SwiftDemanglerError("批量 swift-demangle 超时") from error
         except OSError as error:
-            raise SwiftDemanglerError(f"无法运行 {path}：{error}") from error
+            # The demangler path is a host path: log it, return only the reason.
+            _LOGGER.warning("无法运行 swift-demangle（%s）：%s", path, error)
+            raise SwiftDemanglerError(
+                f"无法运行 swift-demangle：{error.strerror or type(error).__name__}"
+            ) from error
     return outputs
 
 

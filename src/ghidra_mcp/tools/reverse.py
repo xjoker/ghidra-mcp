@@ -45,6 +45,13 @@ def _prototype(function: Any) -> str:
     return str(function.getPrototypeString(False, False))
 
 
+def _parser_message(error: Any) -> str:
+    """Ghidra 解析或汇编异常的说明。输入是内存中的客户端文本（不读文件），所以不含宿主机路径。"""
+
+    message = error.getMessage() if hasattr(error, "getMessage") else None
+    return str(error if message is None else message)
+
+
 def _parse_signature(program: Any, function: Any, text: str) -> Any:
     from ghidra.app.util.cparser.C import ParseException
     from ghidra.app.util.parser import FunctionSignatureParser
@@ -53,7 +60,8 @@ def _parse_signature(program: Any, function: Any, text: str) -> Any:
     try:
         return parser.parse(function.getSignature(), text)
     except ParseException as error:
-        raise ToolInputError(f"无法解析函数签名 {text!r}：{error}") from error
+        reason = _parser_message(error)
+        raise ToolInputError(f"无法解析函数签名 {text!r}：{reason}") from error
 
 
 def _apply_signature(program: Any, entry: Any, definition: Any) -> None:
@@ -112,7 +120,8 @@ def _define_types(program: Any, c_source: str, category: str) -> list[Any]:
     try:
         parser.parse(ByteArrayInputStream(c_source.encode("utf-8")))
     except ParseException as error:
-        raise ToolInputError(f"C 声明解析失败：{error}") from error
+        reason = _parser_message(error)
+        raise ToolInputError(f"C 声明解析失败：{reason}") from error
     if not parser.didParseSucceed():
         raise ToolInputError(f"C 声明解析失败：{parser.getParseMessages()}")
     parsed: dict[str, Any] = {}
@@ -153,7 +162,8 @@ def _assemble(program: Any, start: Any, lines: list[str]) -> bytes:
         try:
             encoded = assembler.assembleLine(start.add(len(output)), line)
         except (AssemblySyntaxException, AssemblySemanticException) as error:
-            raise ToolInputError(f"汇编失败 {line!r}：{error}") from error
+            reason = _parser_message(error)
+            raise ToolInputError(f"汇编失败 {line!r}：{reason}") from error
         output += bytes(item & 0xFF for item in encoded)
     return bytes(output)
 

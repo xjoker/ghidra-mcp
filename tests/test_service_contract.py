@@ -75,16 +75,14 @@ def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -
             events.append("close_all")
 
     class Executor:
-        def run_sync(self, function):
-            events.append("run_sync")
-            function()
-
-        def shutdown(self):
-            events.append("shutdown")
+        def close(self, finalizer=None):
+            # Drains running calls, then runs the finalizer on a worker.
+            events.append("tool_close")
+            finalizer()
 
     class AnalysisExecutor:
-        def shutdown(self):
-            events.append("analysis_shutdown")
+        def close(self, finalizer=None):
+            events.append("analysis_close")
 
     class ControlExecutor:
         def shutdown(self):
@@ -110,10 +108,9 @@ def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -
     assert events == [
         ("app", "streamable-http"),
         "request_shutdown",
-        "analysis_shutdown",
-        "run_sync",
+        "analysis_close",
+        "tool_close",
         "close_all",
-        "shutdown",
         "control_shutdown",
         "lock_release",
     ]
@@ -218,3 +215,57 @@ def test_http_service_requires_public_url_even_for_direct_settings(tmp_path: Pat
 
     with pytest.raises(ConfigurationError, match="GHIDRA_MCP_PUBLIC_URL"):
         create_service(settings, pyghidra_module=FakePyGhidra())
+
+
+def test_too_old_ghidra_error_reaches_mcp_client_without_install_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ghidra_mcp.config import Settings
+    from ghidra_mcp.service import create_service
+
+    install_dir = tmp_path / "private-host-location" / "ghidra_12.1.4_PUBLIC"
+    properties = install_dir / "Ghidra" / "application.properties"
+    properties.parent.mkdir(parents=True)
+    properties.write_text("application.version=12.1.4\n", encoding="utf-8")
+    binary = tmp_path / "inputs" / "sample.so"
+    binary.parent.mkdir()
+    binary.write_bytes(b"\x7fELF")
+    fake = FakePyGhidra()
+    service = create_service(
+        Settings(
+            install_dir=install_dir,
+            storage_root=tmp_path / "projects",
+            input_root=binary.parent,
+            **HTTP,
+        ),
+        pyghidra_module=fake,
+    )
+
+    async def call_program_open() -> object:
+        async with create_connected_server_and_client_session(service.app._mcp_server) as client:
+            return await client.call_tool(
+                "program_open", {"binary_path": str(binary), "analyze": False}
+            )
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="ghidra_mcp.runtime"):
+            result = asyncio.run(call_program_open())
+    finally:
+        service.shutdown()
+
+    assert result.isError is True
+    client_text = "\n".join(getattr(item, "text", "") for item in result.content)
+    assert "Ghidra 12.1.4 低于最低支持版本 12.2.0" in client_text
+    assert "GHIDRA_INSTALL_DIR" in client_text
+    assert "private-host-location" not in client_text
+    assert str(install_dir.resolve()) not in client_text
+    assert fake.started is False
+    assert any(
+        str(install_dir.resolve()) in record.getMessage()
+        for record in caplog.records
+        if record.name == "ghidra_mcp.runtime"
+    )

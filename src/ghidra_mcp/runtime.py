@@ -5,9 +5,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import logging
 from pathlib import Path, PurePosixPath
 import re
+import signal
 import sys
+import threading
 from threading import RLock
 from time import monotonic
 from types import ModuleType
@@ -21,6 +24,9 @@ from .config import jvm_heap_argument
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 class WorkspaceError(RuntimeError):
     """程序工作区操作失败。"""
 
@@ -29,7 +35,18 @@ class AnalysisCancelled(RuntimeError):
     """客户端显式取消了正在运行的自动分析。"""
 
 
+# 最低支持版本。12.2 提供本服务依赖的 DyldCacheExtractLoader 组件选项与 Swift 分析能力，
+# 并已包含 12.1.3 的安全修复：导入 XML `*.bytes` 文件时的路径穿越漏洞（GP-7064）与
+# 12.1.2 引入的 ELF 导入回归（GP-7061）。本服务会导入不可信二进制，因此在启动 JVM 之前拒绝更低的版本。
 _MINIMUM_GHIDRA_VERSION = (12, 2, 0)
+_MINIMUM_GHIDRA_VERSION_REASON = (
+    "本服务依赖 12.2 的 dyld_shared_cache 导入选项与 Swift 分析，"
+    "且需要 12.1.3 起的安全修复（GP-7064 XML *.bytes 路径穿越、GP-7061 ELF 导入回归）"
+)
+
+
+def _format_version(version: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in version)
 
 
 _VERSION = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[-._\s].*)?")
@@ -65,7 +82,11 @@ def _read_ghidra_version(install_dir: Path) -> tuple[int, int, int]:
     try:
         lines = properties.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as error:
-        raise WorkspaceError(f"无法确认 Ghidra 版本：未能读取 {properties}") from error
+        # Host paths go to the server log only; the client-facing text stays path-free.
+        _LOGGER.error("无法确认 Ghidra 版本：未能读取 %s：%s", properties, error)
+        raise WorkspaceError(
+            "无法确认 Ghidra 版本：未能读取安装目录中的 application.properties"
+        ) from error
     for line in lines:
         key, separator, value = line.partition("=")
         if separator and key.strip() == "application.version":
@@ -73,7 +94,100 @@ def _read_ghidra_version(install_dir: Path) -> tuple[int, int, int]:
             if parsed is not None:
                 return parsed
             break
-    raise WorkspaceError(f"无法确认 Ghidra 版本：{properties} 缺少有效的 application.version")
+    _LOGGER.error("无法确认 Ghidra 版本：%s 缺少有效的 application.version", properties)
+    raise WorkspaceError(
+        "无法确认 Ghidra 版本：安装目录中的 application.properties 缺少有效的 application.version"
+    )
+
+
+def _detach_current_thread_from_jvm() -> None:
+    """Detach the calling thread from the JVM; a no-op when no real JVM is running."""
+
+    import jpype
+
+    if jpype.isJVMStarted():
+        jpype.JClass("java.lang.Thread").detach()
+
+
+def ensure_context_class_loader() -> None:
+    """Give the calling thread the system class loader as its Java context class loader.
+
+    Only the thread that creates the JVM gets ``ghidra.GhidraClassLoader`` as its context
+    class loader; threads that JPype attaches later get null. Since the JVM is created on
+    a detached helper thread (see ``GhidraRuntime._start_jvm``), every tool worker is such
+    an attached thread. Java code that uses ``getContextClassLoader()`` without a null check
+    (for example ``getContextClassLoader().getResource(...)``) would fail on it, and Java
+    threads that Ghidra starts from a worker (analysis and decompiler pools) would inherit
+    the null loader. (``ServiceLoader.load`` is not an example: it falls back to the system
+    class loader when the context class loader is null.) Under PyGhidra the
+    system class loader is ``GhidraClassLoader``. Leaves a non-null loader untouched, and is
+    a no-op until a real JVM runs: jpype is only looked up in ``sys.modules`` so this costs
+    nothing before PyGhidra is imported.
+    """
+
+    jpype = sys.modules.get("jpype")
+    if jpype is None or not jpype.isJVMStarted():
+        return
+    thread = jpype.JClass("java.lang.Thread").currentThread()
+    if thread.getContextClassLoader() is None:
+        thread.setContextClassLoader(jpype.JClass("java.lang.ClassLoader").getSystemClassLoader())
+
+
+# Keeps the Java-side SIGTERM handler proxy (and the handler it replaced) alive.
+_JVM_SIGTERM_FORWARDER: list[Any] = []
+
+# A Python SIGTERM handler returns this when the JVM forwarder calls it but it cannot act on
+# the signal; the forwarder then hands SIGTERM to the JVM's previous handler.
+SIGTERM_NOT_HANDLED: Any = object()
+
+
+def _forward_jvm_sigterm_to_python() -> None:
+    """Hand SIGTERM back to Python once the JVM has started.
+
+    On start-up the JVM installs its own SIGTERM handler, which runs Java shutdown hooks
+    and exits with status 143 without returning to Python, so the drain and ``close_all``
+    in ``MCPService.run`` never ran. This replaces the Java handler with one that calls the
+    Python-level SIGTERM handler that is current at signal time (ghidra-mcp's own handler,
+    or uvicorn's while it serves HTTP). Python's SIG_IGN is honoured. When Python has the
+    default disposition, the Python handler fails, or it returns ``SIGTERM_NOT_HANDLED``, it
+    falls back to the JVM's previous handler, so library users that never install a handler
+    keep the old behaviour. The
+    handler runs on a JVM signal thread, so Python handlers reached this way must be
+    thread-safe; ghidra-mcp's handler and uvicorn's only set flags. A no-op without a
+    real JVM.
+    """
+
+    import jpype
+
+    if not jpype.isJVMStarted() or _JVM_SIGTERM_FORWARDER:
+        return
+    previous: list[Any] = []
+
+    @jpype.JImplements("sun.misc.SignalHandler")
+    class _SigtermForwarder:
+        @jpype.JOverride
+        def handle(self, sig: Any) -> None:
+            handler = signal.getsignal(signal.SIGTERM)
+            if handler == signal.SIG_IGN:
+                return
+            if callable(handler):
+                try:
+                    if handler(signal.SIGTERM, None) is not SIGTERM_NOT_HANDLED:
+                        return
+                except BaseException:
+                    _LOGGER.exception("Python SIGTERM handler failed; using the JVM default")
+            previous[0].handle(sig)
+
+    signal_class = jpype.JClass("sun.misc.Signal")
+    forwarder = _SigtermForwarder()
+    try:
+        previous.append(signal_class.handle(signal_class("TERM"), forwarder))
+    except Exception:
+        # For example -Xrs, or SIGTERM ignored when the JVM started: the JVM then does not
+        # own SIGTERM and Python's handler already receives it directly.
+        _LOGGER.info("JVM does not own SIGTERM; leaving it to Python", exc_info=True)
+        return
+    _JVM_SIGTERM_FORWARDER.extend((forwarder, previous))
 
 
 def _noop() -> None:
@@ -169,16 +283,32 @@ class GhidraRuntime:
         with self._lock:
             if self._launcher is None:
                 if not self.install_dir.is_dir():
-                    raise WorkspaceError(f"Ghidra 安装目录不存在：{self.install_dir}")
+                    _LOGGER.error("Ghidra 安装目录不存在：%s", self.install_dir)
+                    raise WorkspaceError(
+                        "Ghidra 安装目录不存在：请将 GHIDRA_INSTALL_DIR 指向有效的 Ghidra 安装目录"
+                    )
                 version = _read_ghidra_version(self.install_dir)
                 if version < _MINIMUM_GHIDRA_VERSION:
-                    detected = ".".join(str(part) for part in version)
-                    minimum = ".".join(str(part) for part in _MINIMUM_GHIDRA_VERSION)
-                    raise WorkspaceError(f"Ghidra {detected} 低于安全最低版本 {minimum}")
+                    detected = _format_version(version)
+                    minimum = _format_version(_MINIMUM_GHIDRA_VERSION)
+                    # 绝对安装路径只写服务端日志；返回给 MCP 客户端的错误只含版本与升级说明，
+                    # 避免通过 Streamable HTTP 向远程客户端暴露宿主机路径。
+                    _LOGGER.error(
+                        "拒绝启动 JVM：%s 中的 Ghidra %s 低于最低支持版本 %s",
+                        self.install_dir,
+                        detected,
+                        minimum,
+                    )
+                    raise WorkspaceError(
+                        f"Ghidra {detected} 低于最低支持版本 {minimum}："
+                        f"{_MINIMUM_GHIDRA_VERSION_REASON}。"
+                        f"请安装 Ghidra {minimum} 或更高版本，"
+                        "并将 GHIDRA_INSTALL_DIR 指向新的安装目录"
+                    )
                 self._launcher = self._start_jvm()
             return self._launcher
 
-    def _start_jvm(self) -> object:
+    def _launch(self) -> object:
         """经 pyghidra 的启动器带 JVM 参数启动；没有启动器的替身模块退回 ``start``。"""
 
         if self._launcher_class is None:
@@ -187,6 +317,48 @@ class GhidraRuntime:
         launcher.add_vmargs(*self.jvm_args)
         launcher.start()
         return launcher
+
+    def _start_jvm(self) -> object:
+        """Start PyGhidra on a short-lived helper thread that detaches from the JVM before it ends.
+
+        JNI turns the thread that creates the JVM into the non-daemon Java thread "main".
+        If that thread ends without detaching (it used to be a tool worker thread), the JVM
+        keeps counting it as alive, and the DestroyJavaVM call that JPype makes at
+        interpreter exit waits for it forever: the process never exits after shutdown.
+        The helper detaches right after start-up, so later Java calls from worker threads
+        are attached by JPype as daemon threads and nothing blocks JVM shutdown.
+        """
+
+        outcome: dict[str, Any] = {}
+
+        def start() -> None:
+            try:
+                outcome["launcher"] = self._launch()
+            except BaseException as error:
+                outcome["error"] = error
+            else:
+                try:
+                    _forward_jvm_sigterm_to_python()
+                except Exception:
+                    _LOGGER.warning("Could not route JVM SIGTERM to Python", exc_info=True)
+            finally:
+                try:
+                    _detach_current_thread_from_jvm()
+                except Exception:
+                    _LOGGER.warning("Could not detach the JVM start-up thread", exc_info=True)
+
+        helper = threading.Thread(target=start, name="ghidra-mcp-jvm-start", daemon=True)
+        helper.start()
+        helper.join()
+        if "error" in outcome:
+            raise outcome["error"]
+        # The rest of the call that started the JVM runs on this thread with a null
+        # context class loader; restore it before returning (see ensure_context_class_loader).
+        try:
+            ensure_context_class_loader()
+        except Exception:
+            _LOGGER.warning("Could not set the context class loader", exc_info=True)
+        return outcome["launcher"]
 
     def heap_max_mb(self) -> int | None:
         """JVM 的实际最大堆（MiB）；JVM 尚未启动时为 None。"""
@@ -576,8 +748,13 @@ class ProgramWorkspace:
         extra_root: Path | None = None,
         import_options: ImportOptions | None = None,
         content_sha256: str | None = None,
+        client_name: str | None = None,
     ) -> OpenedProgram:
-        """打开程序；同一内容与导入选项的项目已在本服务打开时返回既有会话（reused=True）。"""
+        """打开程序；同一内容与导入选项的项目已在本服务打开时返回既有会话（reused=True）。
+
+        client_name 是客户端对该输入的称呼（例如 file_id）；缺省为 binary_path 本身。
+        找不到输入时错误只回显它，不回显服务端的存储路径。
+        """
 
         binary = binary_path.resolve()
         if self.input_root is not None:
@@ -585,9 +762,14 @@ class ProgramWorkspace:
             if extra_root is not None:
                 allowed.append(extra_root.resolve())
             if not any(binary.is_relative_to(root) for root in allowed):
-                raise WorkspaceError(f"输入路径超出允许的输入根目录：{self.input_root}")
+                # The resolved path and the input root are host paths: log them, and echo back
+                # only the path exactly as the client supplied it.
+                _LOGGER.warning("输入路径 %s 超出允许的输入根目录 %s", binary, self.input_root)
+                raise WorkspaceError("输入路径超出允许的输入根目录（GHIDRA_MCP_INPUT_ROOT）")
         if not binary.is_file():
-            raise WorkspaceError(f"输入二进制不存在：{binary}")
+            _LOGGER.warning("输入二进制不存在：%s", binary)
+            shown = binary_path if client_name is None else client_name
+            raise WorkspaceError(f"输入二进制不存在：{shown}")
         resolved = _resolve_import_options(binary, import_options)
         project_name = _content_project_name(
             content_sha256 or file_sha256(binary), "" if resolved is None else resolved.identity()
@@ -761,12 +943,18 @@ class ProgramWorkspace:
     def close_all(self) -> None:
         with self._lock:
             program_ids = tuple(self._programs)
+        _LOGGER.info("close_all: closing %d open program(s)", len(program_ids))
         failures: list[BaseException] = []
         for program_id in program_ids:
             try:
                 self.close(program_id)
             except BaseException as error:
                 failures.append(error)
+        _LOGGER.info(
+            "close_all: finished, %d closed, %d failed",
+            len(program_ids) - len(failures),
+            len(failures),
+        )
         if len(failures) == 1:
             raise failures[0]
         if failures:

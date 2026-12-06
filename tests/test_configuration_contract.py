@@ -394,6 +394,51 @@ def test_input_root_uses_environment_dotenv_toml_precedence(tmp_path: Path) -> N
     assert settings.input_root == environment_root.resolve()
 
 
+def test_tool_workers_is_configurable_but_bounded() -> None:
+    from ghidra_mcp.config import ConfigurationError, load_settings
+
+    default = load_settings(config_path=None, dotenv_path=None, environ=VALID_ENV)
+    configured = load_settings(
+        config_path=None,
+        dotenv_path=None,
+        environ={**VALID_ENV, "GHIDRA_MCP_TOOL_WORKERS": "8"},
+    )
+
+    assert default.tool_workers == 4
+    assert configured.tool_workers == 8
+    for invalid in ("0", "17", "many"):
+        with pytest.raises(ConfigurationError, match="tool_workers"):
+            load_settings(
+                config_path=None,
+                dotenv_path=None,
+                environ={**VALID_ENV, "GHIDRA_MCP_TOOL_WORKERS": invalid},
+            )
+
+
+def test_removed_max_workers_names_the_replacement_in_every_source(tmp_path: Path) -> None:
+    """main's GHIDRA_MCP_MAX_WORKERS became tool_workers plus analysis_workers."""
+
+    from ghidra_mcp.config import ConfigurationError, load_settings
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("GHIDRA_MCP_MAX_WORKERS=2\n", encoding="utf-8")
+    toml = tmp_path / "config.toml"
+    toml.write_text("[server]\nmax_workers = 2\n", encoding="utf-8")
+    sources = (
+        {
+            "config_path": None,
+            "dotenv_path": None,
+            "environ": {**VALID_ENV, "GHIDRA_MCP_MAX_WORKERS": "2"},
+        },
+        {"config_path": None, "dotenv_path": dotenv, "environ": VALID_ENV},
+        {"config_path": toml, "dotenv_path": None, "environ": VALID_ENV},
+    )
+    for source in sources:
+        with pytest.raises(ConfigurationError, match="GHIDRA_MCP_TOOL_WORKERS") as raised:
+            load_settings(**source)
+        assert "analysis_workers" in str(raised.value)
+
+
 def test_analysis_timeout_is_configurable_but_bounded() -> None:
     from ghidra_mcp.config import ConfigurationError, load_settings
 

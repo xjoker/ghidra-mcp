@@ -62,7 +62,7 @@ def _read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
         with archive.open(info) as stream:
             data = stream.read(limit + 1)
     except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
-        raise IpaError(f"无法读取 {name}：{error}") from error
+        raise IpaError(f"无法读取 {name}：{type(error).__name__}") from error
     if len(data) > limit:
         raise IpaError(f"{name} 实际内容超过读取上限 {limit}")
     return data
@@ -444,7 +444,7 @@ def _copier(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Callable[[Any], 
                         raise IpaError(f"{info.filename} 的实际内容超过声明大小 {info.file_size}")
                     stream.write(chunk)
         except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
-            raise IpaError(f"无法读取 {info.filename}：{error}") from error
+            raise IpaError(f"无法读取 {info.filename}：{type(error).__name__}") from error
         if written != info.file_size:
             raise IpaError(f"{info.filename} 的实际内容短于声明大小")
 

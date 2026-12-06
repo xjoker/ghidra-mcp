@@ -82,6 +82,7 @@ def register_program_tools(
                 extra_root=transfer.store.root,
                 import_options=requested,
                 content_sha256=stored.sha256,
+                client_name=f"file_id {stored.file_id}",
             )
             result: dict[str, object] = {
                 "program_id": opened.program_id,

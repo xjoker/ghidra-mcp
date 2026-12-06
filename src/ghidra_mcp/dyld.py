@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import mmap
 from pathlib import Path
 import struct
 from uuid import UUID
 
 from . import macho
+
+_LOGGER = logging.getLogger(__name__)
 
 _MAGIC_PREFIX = b"dyld_v1"
 _HEADER_READ = 0x400
@@ -76,7 +79,9 @@ def _read_prefix(path: Path, size: int) -> bytes:
         with path.open("rb") as stream:
             return stream.read(size)
     except OSError as error:
-        raise DyldError(f"无法读取文件：{error}") from error
+        # The OSError text names the stored file's host path: log it, return only the reason.
+        _LOGGER.warning("无法读取 dyld_shared_cache 文件 %s：%s", path, error)
+        raise DyldError(f"无法读取文件：{error.strerror or type(error).__name__}") from error
 
 
 def is_dyld_cache(path: Path) -> bool:

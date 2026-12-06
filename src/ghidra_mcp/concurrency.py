@@ -73,24 +73,37 @@ class ProgramLocks:
         finally:
             self.release(program_id)
 
-    @asynccontextmanager
-    async def hold_async(self, program_id: str) -> AsyncIterator[None]:
-        """事件循环侧获取回合；排队期间不占用任何线程，取消时不会泄漏回合。"""
+    async def acquire_async(self, program_id: str) -> None:
+        """事件循环侧获取回合；返回时调用方持有回合，必须调用 ``release``（可在任意线程）。
+
+        排队期间不占用任何线程；等待中被取消时回合不会泄漏。
+        """
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
 
         def hand_over() -> None:
-            loop.call_soon_threadsafe(self._complete, program_id, future)
-
-        if not self._try_acquire(program_id, hand_over):
             try:
-                await future
-            except asyncio.CancelledError:
-                if future.done() and not future.cancelled():
-                    # 移交已到达，随后任务才被取消：回合已归本调用方，必须转交下一位。
-                    self.release(program_id)
-                raise
+                loop.call_soon_threadsafe(self._complete, program_id, future)
+            except RuntimeError:
+                # 事件循环已关闭，这个等待者永远不会运行：回合直接转交下一位，不能卡在这里。
+                self.release(program_id)
+
+        if self._try_acquire(program_id, hand_over):
+            return
+        try:
+            await future
+        except asyncio.CancelledError:
+            if future.done() and not future.cancelled():
+                # 移交已到达，随后任务才被取消：回合已归本调用方，必须转交下一位。
+                self.release(program_id)
+            raise
+
+    @asynccontextmanager
+    async def hold_async(self, program_id: str) -> AsyncIterator[None]:
+        """``acquire_async`` 的上下文管理器形式；退出时释放回合。"""
+
+        await self.acquire_async(program_id)
         try:
             yield
         finally:

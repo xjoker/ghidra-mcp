@@ -1,10 +1,16 @@
 """完整 MCP 服务对象的装配与退出清理。"""
 
+from __future__ import annotations
+
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
+import logging
 import os
 from pathlib import Path
-from typing import Any
+import signal
+import threading
+from typing import Any, Iterator
 
 from mcp.server.fastmcp import FastMCP
 
@@ -18,8 +24,15 @@ from .config import (
     validate_http_auth_token,
 )
 from .files import FileStore, FileTransfer, TransferTickets
-from .runtime import GhidraRuntime, ProgramWorkspace
+from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
 from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+
+
+_LOGGER = logging.getLogger(__name__)
+
+# Exit status after a SIGTERM-triggered shutdown: the conventional 128 + signal number,
+# the same status `docker stop` reports for a process the signal killed.
+_SIGTERM_EXIT_STATUS = 128 + signal.SIGTERM
 
 
 class StorageRootLock:
@@ -74,14 +87,38 @@ class MCPService:
     control_executor: ControlToolExecutor
     storage_lock: StorageRootLock
     _shutdown: bool = field(default=False, init=False, repr=False)
+    _terminate_requested: threading.Event = field(
+        default_factory=threading.Event, init=False, repr=False
+    )
+    _draining: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
 
     def run(self) -> None:
-        try:
-            self.app.run(transport="streamable-http")
-        finally:
-            self.shutdown()
+        """Serve until the HTTP transport ends, then drain running calls and close all programs.
+
+        The transport ends on a normal return or on SIGTERM. On SIGTERM uvicorn shuts down
+        gracefully first (it stops accepting connections and lets open requests finish), then
+        analysis jobs are cancelled, running tool calls finish, and ``close_all`` saves and
+        releases every program. After a SIGTERM-triggered shutdown this raises
+        ``SystemExit(143)``. SIGTERM handling is installed only when called on the main thread,
+        because Python accepts signal handlers only there.
+        """
+
+        with self._sigterm_handling():
+            try:
+                self.app.run(transport="streamable-http")
+            finally:
+                self._draining.set()
+                _LOGGER.info("shutdown: transport stopped; draining running tool calls")
+                self.shutdown()
+        if self._terminate_requested.is_set():
+            raise SystemExit(_SIGTERM_EXIT_STATUS)
 
     def shutdown(self) -> None:
+        """Cancel analysis, drain running calls, close all programs, release the storage lock.
+
+        Best effort and idempotent: each step runs even when an earlier one failed.
+        """
+
         if self._shutdown:
             return
         self._shutdown = True
@@ -90,18 +127,63 @@ class MCPService:
         finally:
             try:
                 # 先让分析线程退出（监视器已取消），再关闭程序，避免关闭正被分析的程序。
-                self.analysis_executor.shutdown()
+                self.analysis_executor.close()
             finally:
                 try:
-                    self.tool_executor.run_sync(self.workspace.close_all)
+                    # 先排空仍在工作线程上运行的调用，再关闭程序，避免程序在读写途中被保存或释放。
+                    self.tool_executor.close(self.workspace.close_all)
                 finally:
                     try:
-                        self.tool_executor.shutdown()
+                        self.control_executor.shutdown()
                     finally:
-                        try:
-                            self.control_executor.shutdown()
-                        finally:
-                            self.storage_lock.release()
+                        self.storage_lock.release()
+                        _LOGGER.info("shutdown: finished")
+
+    def _on_sigterm(self, signum: int, _frame: Any) -> Any:
+        """SIGTERM handler; also called on a JVM signal thread once the JVM owns SIGTERM.
+
+        Returns ``SIGTERM_NOT_HANDLED`` when called off the main thread, so the JVM forwarder
+        falls back to the JVM's own SIGTERM handler.
+        """
+
+        if self._draining.is_set() or self._terminate_requested.is_set():
+            _LOGGER.warning("SIGTERM received again; shutdown is already in progress")
+            return None
+        if threading.current_thread() is not threading.main_thread():
+            # A JVM signal thread outside uvicorn's serve window (while serving, uvicorn's own
+            # handler is the current one and only sets a flag). Only the main thread can unwind
+            # the event loop, and _thread.interrupt_main() does not wake a loop idle in
+            # select(), so recording the request here would swallow the signal. The JVM's
+            # handler takes it instead: Java shutdown hooks run and the process exits 143,
+            # without drain or close_all.
+            _LOGGER.warning(
+                "SIGTERM received on a JVM thread with no transport to stop; "
+                "leaving it to the JVM (no drain, no close_all)"
+            )
+            return SIGTERM_NOT_HANDLED
+        self._terminate_requested.set()
+        _LOGGER.warning("SIGTERM received; stopping the transport, then draining running calls")
+        # Main thread. uvicorn handles SIGTERM itself while serving and re-raises it afterwards;
+        # this handler sees it then, or before uvicorn has started serving. SystemExit unwinds
+        # the event loop; the finally block in run() still drains and runs close_all.
+        raise SystemExit(_SIGTERM_EXIT_STATUS)
+
+    @contextmanager
+    def _sigterm_handling(self) -> Iterator[None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        previous_handler = signal.signal(signal.SIGTERM, self._on_sigterm)
+        try:
+            yield
+        finally:
+            # None means the previous handler was installed outside Python and cannot be
+            # restored. Leaving ours would ignore every later SIGTERM (_draining stays set),
+            # so fall back to the default disposition.
+            signal.signal(
+                signal.SIGTERM,
+                signal.SIG_DFL if previous_handler is None else previous_handler,
+            )
 
 
 def create_service(settings: Settings, *, pyghidra_module: Any | None = None) -> MCPService:
@@ -160,6 +242,16 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             program_locks=program_locks,
             program_guard=analysis_jobs.ensure_idle,
             transfer=transfer,
+            # Configured roots as given and as resolved: foreign errors naming any of them are
+            # hidden from clients even when the text does not look like an absolute path.
+            host_paths=(
+                settings.install_dir,
+                runtime.install_dir,
+                settings.storage_root,
+                workspace.project_location,
+                settings.input_root,
+                workspace.input_root,
+            ),
         )
         return MCPService(
             settings=settings,

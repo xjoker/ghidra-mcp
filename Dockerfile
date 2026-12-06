@@ -60,8 +60,9 @@ RUN apt-get update \
     && python3 -m venv /opt/build-venv
 ENV PATH=/opt/build-venv/bin:$PATH
 COPY pyproject.toml uv.lock README.md VERSION LICENSE NOTICE ./
+COPY tools/uv-requirements.txt ./tools/uv-requirements.txt
 COPY src ./src
-RUN pip install --no-cache-dir --retries 5 --timeout 60 uv==0.8.0 \
+RUN pip install --no-cache-dir --retries 5 --timeout 60 --require-hashes -r tools/uv-requirements.txt \
     && uv export --locked --no-dev --no-emit-project --output-file requirements.txt \
     && uv build --wheel --out-dir /dist \
     && pip wheel --no-cache-dir --retries 5 --timeout 60 --wheel-dir /wheels -r requirements.txt
@@ -81,8 +82,20 @@ ENV DEBIAN_FRONTEND=noninteractive \
     GHIDRA_MCP_INPUT_ROOT=/data/input \
     PATH=/opt/venv/bin:$PATH
 
+# Runtime apt pins: only the packages the server actually executes are pinned,
+# to exact versions resolved from noble-updates/noble-security for the base image
+# digest above. python3.12 pins python3.12-minimal and libpython3.12-stdlib through
+# its exact (=) dependencies; python3 and python3-venv are unversioned metapackages
+# that provide the python3 command and accept the pinned interpreter. Other runtime
+# libraries (for example OpenJDK's dependencies) are not pinned. The build stages
+# are not pinned because what they produce is verified or rebuilt from pinned
+# inputs (Ghidra by sha256, the Swift toolchain by ADD --checksum, Python wheels by
+# the hashes in uv.lock; the ghidra-patch stage's JDK only compiles the patch jar
+# from docker/ghidra-patch and is not shipped). Ubuntu only indexes the newest
+# version per pocket, so a pin stops resolving when Ubuntu ships an update; the
+# scheduled .github/workflows/apt-pin-check.yml run turns red when that happens.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openjdk-25-jre-headless python3 python3-venv \
+    && apt-get install -y --no-install-recommends ca-certificates openjdk-25-jre-headless=25.0.5.1+2-1~24.04.1 python3 python3-venv python3.12=3.12.3-1ubuntu0.18 python3.12-venv=3.12.3-1ubuntu0.18 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ghidra-mcp \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin ghidra-mcp \

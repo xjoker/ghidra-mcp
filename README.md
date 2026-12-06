@@ -4,7 +4,7 @@
 
 A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 58 task-oriented tools to AI clients.
 
-> The security baseline is Ghidra 12.2 or later. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
+> The security baseline is Ghidra 12.2 or later; older installations are rejected before the JVM starts. The container image bundles Ghidra 12.2 on OpenJDK 25. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
 ## Project status
 
@@ -14,7 +14,7 @@ This service is intended for controlled headless analysis, not as a multi-tenant
 
 ## Container image
 
-The repository contains a GitHub Actions workflow that builds `linux/amd64` with `--no-cache` after every push to `main`, publishes versioned and `latest` tags to GHCR, pulls the published digest, and verifies `/health` against the source version and commit.
+The repository contains a GitHub Actions workflow that builds `linux/amd64` with `--no-cache` when a release tag `v<VERSION>` (matching the root `VERSION` file) is pushed, publishes versioned and `latest` tags to GHCR, pulls the published digest, and verifies `/health` against the source version and commit.
 
 Once the GHCR package has been published and its visibility is set to public, pull it without authentication:
 
@@ -146,10 +146,27 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 | `GHIDRA_MCP_STORAGE_ROOT` | `data/projects` | Persistent Ghidra project directory |
 | `GHIDRA_MCP_INPUT_ROOT` | none | Optional read-only directory of pre-placed binaries for `program_open(binary_path)`; symlinks cannot escape it |
 | `GHIDRA_MCP_AUTH_TOKEN` | none | Required token of at least 32 UTF-8 bytes |
-
-`GHIDRA_MCP_TRANSPORT` was removed; setting it (or `server.transport` in TOML) is a startup error.
+| `GHIDRA_MCP_TRANSFER_TTL_SECONDS` | `900` | Lifetime of file transfer tickets and unfinished upload slots, from 60 to 86400 seconds |
+| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | Largest single upload (and largest IPA member `ipa_extract` copies), from 1 byte to 64 GiB |
+| `GHIDRA_SWIFT_DEMANGLER` | set in the image | Path to a native `swift-demangle`; without it Swift names stay mangled. Read from the environment only |
 
 The public URL cannot contain a wildcard host, user information, query string, or path prefix. Setting an `https://` public URL only declares and validates the client-facing address; it does not enable native TLS on the backend listener. Keep the backend port reachable only from the trusted reverse-proxy network and never expose it directly to the public Internet. Secrets are accepted only from environment variables or an untracked `.env`; do not put real tokens in TOML, logs, shell history, or Git.
+
+`GHIDRA_MCP_TRANSPORT` and `GHIDRA_MCP_MAX_WORKERS` (`server.transport` and `server.max_workers` in TOML) were removed; setting either is a startup error. Use `GHIDRA_MCP_TOOL_WORKERS` and `GHIDRA_MCP_ANALYSIS_WORKERS` instead of `GHIDRA_MCP_MAX_WORKERS`.
+
+Errors returned to MCP clients never show host paths. Messages that ghidra-mcp words itself echo only what the client sent (a `binary_path`, a `program_id`, an address); any other error whose text looks like an absolute path, or names the configured Ghidra, storage or input root, reaches the client as `<ErrorType>：错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志`, and the full text is logged on `ghidra_mcp.server`.
+
+## Shutdown
+
+The server shuts down on SIGTERM (including `docker stop`) and when the HTTP transport returns. uvicorn first shuts down gracefully: it stops accepting connections and lets open requests finish. Then running analysis jobs are cancelled and recorded as `interrupted` (start them again with `analysis_start` after the restart), running tool calls finish, and `close_all` tries to save and close every open program before the storage-root lock is released. The process exits with status 143 after SIGTERM. Replies to calls that were still running when the transport closed are not delivered, but those calls run to completion before `close_all`. A second SIGTERM during the drain is logged and ignored.
+
+The drain has no time limit, so give `docker stop -t` (or your orchestrator's grace period) enough time for the longest tool call you expect, such as a C export or a large `analyzer_run`. SIGKILL after the grace period interrupts the drain; work that was not saved by then is lost.
+
+Saving on shutdown is best effort, not a guarantee:
+
+- If `close_all` raises during shutdown, for example because a program cannot be saved, the server logs a traceback and the process exits with status 1. `close_all` still tries every other open program, but a program that failed is not saved.
+- For roughly the first one to two seconds after the JVM starts, the JVM still handles SIGTERM itself: the process exits at once, with no drain and no `close_all`. The exit status is usually 143, but the JVM can also crash while it is still starting and abort with status 134 (SIGABRT), leaving an `hs_err_pid*.log` file in the working directory. The JVM starts during the first `program_open`, so no program is open yet in that window.
+- SIGINT and SIGHUP do not run this shutdown. Once the JVM has started, the JVM handles them and the process exits with status 130 (SIGINT) or 129 (SIGHUP) without `close_all`. Before the JVM starts, SIGHUP kills the process at once; SIGINT stops uvicorn and then runs `close_all` with no program open. Stop the server with SIGTERM.
 
 ## Documentation
 
@@ -163,13 +180,15 @@ The [GitHub Wiki](https://github.com/xjoker/ghidra-mcp/wiki) contains the detail
 
 ## Development
 
-The project currently supports source installation and local builds; no PyPI distribution is declared.
+The project currently supports source installation and local builds; no PyPI distribution is declared. Requirements: Python 3.11–3.13 (`.python-version` pins 3.12), Ghidra 12.2+ with JDK 25+, `uv`, and a writable project directory.
 
 ```bash
 uv sync --locked --extra dev
 uv run --locked pytest -m 'not integration' -q
 uv run --locked ruff check src tests scripts
 ```
+
+Continuous integration: every pull request and every push to `main` runs the unit and contract tests and `ruff check` on Python 3.11, 3.12 and 3.13 (`.github/workflows/ci.yml`). A daily job (`apt-pin-check.yml`) checks that the Dockerfile's pinned runtime apt packages are still installable and turns red when Ubuntu publishes an update. CI installs `uv` from `tools/uv-requirements.txt`, which pins one version by hash. A release is a `v<VERSION>` tag on a commit of `main`: the release workflow tests the source, builds the image and runs the container end-to-end test with a read-only token, then refuses to publish unless `VERSION` is newer than every published version, and promotes the digest to `<VERSION>` and `latest` only after it passes `/health`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for fixture generation and real Ghidra integration tests.
 

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import wraps
+from functools import partial, wraps
 from hashlib import sha256
 import hmac
 from importlib.metadata import PackageNotFoundError, version as package_version
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import subprocess
-from typing import Any, Callable
+from threading import Condition
+from typing import Any, Callable, Iterable
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.provider import AccessToken, TokenVerifier
@@ -24,33 +27,214 @@ from starlette.responses import JSONResponse, Response
 from .concurrency import ProgramLocks
 from .files import FileTransfer
 from .registry import ToolDefinition, ToolRegistry
+from .runtime import WorkspaceError, ensure_context_class_loader
+from .tools.navigation import ToolInputError
 from .transfer_routes import register_transfer_routes
 
 
+_LOGGER = logging.getLogger(__name__)
+
+# Error types whose text ghidra-mcp writes itself. Each of their messages is audited to be
+# free of host paths and may deliberately echo a value the client supplied (for example a
+# binary path or a Ghidra data type path), so their text reaches the client unchanged.
+# tests/test_client_error_paths_contract.py checks every place that builds one of them.
+_CLIENT_SAFE_ERRORS = (WorkspaceError, ToolInputError)
+
+# Something that looks like an absolute host path:
+# - a POSIX "/x" that does not continue an ASCII word or a relative "./" / "../" segment
+#   (this also covers "file:///x" URLs);
+# - a well-known root directory followed by a separator ("/home/", "/srv/", "\Users\", ...)
+#   wherever it appears, including right after an ASCII letter, digit, "_" or "."
+#   ("projectdir/srv/x"); a root name that only ends a word ("x86/data") is not a path;
+# - a Windows drive "C:\" or "C:/", a UNC "\\server" prefix, or a root-relative
+#   "\Users\x" with no drive letter, but not a lone escape sequence such as "\n", "\d",
+#   "\x41" or "\u00e9" (one that is followed by a further path character still matches);
+# - a home directory "~/x" or "~user/x".
+# It is deliberately conservative: http(s) URLs and Ghidra category paths such as
+# "/Demangler/foo" match too, so foreign errors that contain them are hidden as well.
+_WELL_KNOWN_ROOTS = (
+    "home|Users|tmp|var|opt|srv|data|workspace|root|mnt|private|etc|usr|Volumes|media"
+)
+# A backslash escape (a letter, up to three octal digits, \xHH, \uHHHH, \UHHHHHHHH or one
+# ASCII punctuation character) that no further path character follows. Non-ASCII characters
+# count as path characters, so "\数据\项目" or "\Документы" is still a path.
+_LONE_ESCAPE = (
+    r"(?:[A-Za-z]|[0-7]{1,3}|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}"
+    r"|(?=[!-~])[^A-Za-z0-9_.~$\\/-])(?![A-Za-z0-9_.~$\\/-]|[^\x00-\x7f])"
+)
+_ABSOLUTE_PATH = re.compile(
+    r"(?<![A-Za-z0-9_.])/(?=[^\s/])"
+    rf"|[/\\](?:{_WELL_KNOWN_ROOTS})(?=[/\\])"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+    r"|\\\\"
+    rf"|(?<![A-Za-z0-9_\\])\\(?=[^\s\\])(?!{_LONE_ESCAPE})"
+    r"|(?<![A-Za-z0-9_.])~[A-Za-z0-9_.-]*[/\\]"
+)
+
+
+def _host_path_forms(paths: Iterable[Path | str | None]) -> tuple[str, ...]:
+    """Return the absolute spellings of the server's configured roots to look for in error text.
+
+    Each root is taken as configured (when absolute), made absolute without resolving
+    symlinks, and fully resolved, since Ghidra and the OS may report any of them. Relative
+    spellings and the filesystem root itself are skipped: they would match ordinary text.
+    """
+
+    forms: set[str] = set()
+    for path in paths:
+        if path is None:
+            continue
+        configured = Path(path)
+        candidates = [os.path.abspath(configured)]
+        if configured.is_absolute():
+            candidates.append(str(configured))
+        try:
+            candidates.append(str(configured.resolve()))
+        except (OSError, RuntimeError):
+            pass
+        for candidate in candidates:
+            candidate = candidate.rstrip("/\\")
+            if candidate and Path(candidate) != Path(Path(candidate).anchor):
+                forms.add(candidate)
+    # Longest first, so the log names the most specific match.
+    return tuple(sorted(forms, key=len, reverse=True))
+
+
+def _shows_host_path(text: str, host_paths: tuple[str, ...]) -> bool:
+    return _ABSOLUTE_PATH.search(text) is not None or any(path in text for path in host_paths)
+
+
+class _ClientSafeToolError(RuntimeError):
+    """Replaces an error whose text would show host paths to the MCP client."""
+
+
+def _client_safe_error(
+    tool_name: str, error: Exception, host_paths: tuple[str, ...] = ()
+) -> Exception | None:
+    """Return a path-free stand-in for ``error``, or None when its text may reach the client.
+
+    FastMCP returns ``str(error)`` of any exception a tool raises to the client over
+    Streamable HTTP. Errors that ghidra-mcp does not word itself (Java exceptions
+    from Ghidra, ``OSError``, PyGhidra start-up failures, ``Path.resolve`` symlink loops, ...)
+    can carry install, project or input paths. Such text is logged server-side in full and
+    the client only gets the error type plus, for ``OSError``, its path-free reason.
+    ``host_paths`` are the server's configured roots (see ``_host_path_forms``); text that
+    contains one is hidden even when the pattern above does not match it.
+    """
+
+    if isinstance(error, _CLIENT_SAFE_ERRORS):
+        return None
+    text = str(error)
+    if not _shows_host_path(text, host_paths):
+        return None
+    _LOGGER.error(
+        "工具 %s 失败，错误信息含服务端路径，已对客户端隐去：%s",
+        tool_name,
+        text,
+        exc_info=error,
+    )
+    reason = ""
+    if isinstance(error, OSError) and error.strerror:
+        strerror = str(error.strerror)
+        if not _shows_host_path(strerror, host_paths):
+            reason = f"{strerror}；"
+    return _ClientSafeToolError(
+        f"{type(error).__name__}：{reason}错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志"
+    )
+
+
+def _on_worker(call: Callable[[], Any]) -> Callable[[], Any]:
+    """Wrap a call so it runs with the system class loader as the worker's context class loader.
+
+    Worker threads are attached to the JVM by JPype with a null context class loader (the
+    JVM is created on a detached helper thread). Checking before every call is cheap and
+    also covers workers that start after the JVM. A failure here is logged and does not
+    fail the tool call.
+    """
+
+    def run() -> Any:
+        try:
+            ensure_context_class_loader()
+        except Exception:
+            _LOGGER.warning("Could not set the worker's context class loader", exc_info=True)
+        return call()
+
+    return run
+
+
+class ExecutorClosedError(RuntimeError):
+    """执行器正在关闭或已经关闭，不再接受新的工具调用。"""
+
+
 class GhidraToolExecutor:
-    """有界的 JVM 工作线程池；同一程序的串行由 ``ProgramLocks`` 保证，而不是靠单线程。"""
+    """有界的 JVM 工作线程池；同一程序的串行由 ``ProgramLocks`` 保证，而不是靠单线程。
+
+    每个调用都先把工作线程的 Java 上下文类加载器设好（见 ``_on_worker``）。``close`` 停止接收
+    新调用并等待已提交的调用结束，用于退出时排空。
+    """
 
     def __init__(self, *, max_workers: int = 4, name: str = "ghidra-mcp") -> None:
         if max_workers < 1:
             raise ValueError("max_workers 必须大于或等于 1")
         self.max_workers = max_workers
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=name)
+        self._state = Condition()
+        self._in_flight = 0
+        self._closing = False
 
     def submit(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
-        return self._executor.submit(function, *args, **kwargs)
+        return self._submit(partial(function, *args, **kwargs))
 
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         return await asyncio.wrap_future(self.submit(function, *args, **kwargs))
 
     def run_sync(self, function: Any, *args: Any, **kwargs: Any) -> Any:
-        return self._executor.submit(function, *args, **kwargs).result()
+        return self._submit(partial(function, *args, **kwargs)).result()
+
+    def close(self, finalizer: Callable[[], Any] | None = None) -> Any:
+        """停止接收新调用，等待已提交的调用全部结束，再在 worker 上执行 finalizer。
+
+        用于退出清理：finalizer（例如关闭全部程序）不会与仍在运行的工具调用并发。
+        """
+
+        with self._state:
+            self._closing = True
+            self._state.wait_for(lambda: self._in_flight == 0)
+        try:
+            if finalizer is not None:
+                return self._executor.submit(_on_worker(finalizer)).result()
+            return None
+        finally:
+            self._executor.shutdown(wait=True)
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=True)
+        self.close()
+
+    def _submit(self, call: Callable[[], Any]) -> Future[Any]:
+        with self._state:
+            if self._closing:
+                raise ExecutorClosedError("服务正在关闭，不再接受新的工具调用")
+            self._in_flight += 1
+        try:
+            future = self._executor.submit(_on_worker(call))
+        except BaseException:
+            self._finish(None)
+            raise
+        future.add_done_callback(self._finish)
+        return future
+
+    def _finish(self, _future: Future[Any] | None) -> None:
+        with self._state:
+            self._in_flight -= 1
+            if self._in_flight == 0:
+                self._state.notify_all()
 
 
 class ControlToolExecutor:
-    """隔离短控制操作，避免同步处理阻塞 MCP 事件循环。"""
+    """隔离短控制操作，避免同步处理阻塞 MCP 事件循环。
+
+    控制操作也会调用 Java（例如取消分析监视器），所以同样设置上下文类加载器。
+    """
 
     def __init__(self, *, max_workers: int = 4) -> None:
         self._executor = ThreadPoolExecutor(
@@ -59,7 +243,7 @@ class ControlToolExecutor:
         )
 
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
-        future = self._executor.submit(function, *args, **kwargs)
+        future = self._executor.submit(_on_worker(partial(function, *args, **kwargs)))
         return await asyncio.wrap_future(future)
 
     def shutdown(self) -> None:
@@ -73,17 +257,48 @@ def _program_id_argument(
     return str(bound.arguments["program_id"])
 
 
+async def _run_holding_turn(
+    executor: GhidraToolExecutor,
+    locks: ProgramLocks,
+    program_id: str,
+    program_guard: Callable[[str], None] | None,
+    tool: ToolDefinition,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """取得程序回合后在工作线程上运行；回合跟随工作线程上的调用释放。
+
+    asyncio 侧被取消时，已在运行的调用继续持有回合，直到它真正结束，
+    所以同一程序上不会有两个调用重叠。
+    """
+
+    await locks.acquire_async(program_id)
+    try:
+        if program_guard is not None:
+            # 排队期间可能有人为该程序创建了分析任务。
+            program_guard(program_id)
+        future = executor.submit(tool.handler, *args, **kwargs)
+    except BaseException:
+        locks.release(program_id)
+        raise
+    future.add_done_callback(lambda _: locks.release(program_id))
+    return await asyncio.wrap_future(future)
+
+
 def _async_handler(
     tool: ToolDefinition,
     executor: GhidraToolExecutor,
     control_executor: ControlToolExecutor,
     locks: ProgramLocks,
     program_guard: Callable[[str], None] | None,
+    host_paths: tuple[str, ...] = (),
 ) -> Any:
-    """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。"""
+    """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
 
-    @wraps(tool.handler)
-    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+    错误文本若含服务端路径，会被换成不含路径的替身（见 ``_client_safe_error``）。
+    """
+
+    async def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         if tool.execution_lane == "control":
             return await control_executor.run(tool.handler, *args, **kwargs)
         if tool.scope == "workspace":
@@ -91,11 +306,21 @@ def _async_handler(
         program_id = _program_id_argument(tool, args, kwargs)
         if program_guard is not None:
             program_guard(program_id)
-        async with locks.hold_async(program_id):
-            if program_guard is not None:
-                # 排队期间可能有人为该程序创建了分析任务。
-                program_guard(program_id)
-            return await executor.run(tool.handler, *args, **kwargs)
+        return await _run_holding_turn(
+            executor, locks, program_id, program_guard, tool, args, kwargs
+        )
+
+    @wraps(tool.handler)
+    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await dispatch(args, kwargs)
+        except Exception as error:
+            replacement = _client_safe_error(tool.name, error, host_paths)
+            if replacement is None:
+                raise
+            raise replacement from error
+
+    return wrapped
 
     return wrapped
 
@@ -176,7 +401,19 @@ def create_mcp_app(
     program_locks: ProgramLocks | None = None,
     program_guard: Callable[[str], None] | None = None,
     transfer: FileTransfer,
+    host_paths: Iterable[Path | str | None] = (),
 ) -> FastMCP:
+    """绑定工具注册表到 FastMCP。
+
+    program_guard（分析任务的 ``ensure_idle``）必须与 program_locks 一起传入，且两者来自同一个
+    ``AnalysisJobManager``：分析任务与程序级工具只有共用同一个 ``ProgramLocks`` 才互斥。
+    默认路径走 ``create_service``，已这样装配。
+
+    host_paths are the server's configured roots (install, storage and input root). A
+    foreign error whose text contains one of them is hidden from the client even when it
+    does not look like an absolute path; ``create_service`` passes them.
+    """
+
     auth = None
     verifier = None
     if auth_token is not None:
@@ -198,15 +435,20 @@ def create_mcp_app(
         auth=auth,
         token_verifier=verifier,
     )
+    if program_guard is not None and program_locks is None:
+        raise ValueError(
+            "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"
+        )
     executor = tool_executor or GhidraToolExecutor()
     controls = control_executor or ControlToolExecutor()
     locks = program_locks or ProgramLocks()
+    known_paths = _host_path_forms(host_paths)
     for tool in registry.enabled_tools():
         app.tool(
             name=tool.name,
             description=tool.description,
             annotations=tool.annotations,
-        )(_async_handler(tool, executor, controls, locks, program_guard))
+        )(_async_handler(tool, executor, controls, locks, program_guard, known_paths))
 
     health_payload = {
         "status": "ok",

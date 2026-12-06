@@ -172,6 +172,7 @@ def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token(tran
         "schema_version": health.json()["schema_version"],
     }
     assert len(health.json()["schema_version"]) == 16
+    assert app.settings.auth.validate_token_resource is False
     assert missing.status_code == 401
     assert wrong.status_code == 401
     assert accepted.status_code != 401
@@ -272,14 +273,15 @@ def test_control_lane_bypasses_worker_and_busy_program_fails_fast(transfer) -> N
 
     from mcp.server.fastmcp.exceptions import ToolError
 
+    from ghidra_mcp.concurrency import ProgramLocks
     from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
 
     registry = ToolRegistry()
-    control_threads: list[int] = []
+    control_threads: list[str] = []
     ghidra_called = False
 
     def status() -> str:
-        control_threads.append(threading.get_ident())
+        control_threads.append(threading.current_thread().name)
         return "running"
 
     def ghidra_tool(program_id: str) -> str:
@@ -304,6 +306,7 @@ def test_control_lane_bypasses_worker_and_busy_program_fails_fast(transfer) -> N
         transfer=transfer,
         tool_executor=executor,
         control_executor=control_executor,
+        program_locks=ProgramLocks(),
         program_guard=guard,
     )
 
@@ -325,8 +328,10 @@ def test_control_lane_bypasses_worker_and_busy_program_fails_fast(transfer) -> N
         control_executor.shutdown()
         executor.shutdown()
 
-    assert len(set(control_threads)) == 1
-    assert control_threads[0] != threading.get_ident()
+    # Every status call ran on the control pool, never on the event loop or a Ghidra worker.
+    # How many control threads serve 100 sequential calls is up to ThreadPoolExecutor.
+    assert len(control_threads) == 100
+    assert all(name.startswith("ghidra-mcp-control") for name in control_threads)
     assert ghidra_called is False
 
 
@@ -548,20 +553,115 @@ def test_runtime_deadline_includes_monitor_construction_time(
         runtime.analyze(object())
 
 
-@pytest.mark.parametrize("version", ["12.0.4", "12.1.0", "12.1.2", "12.1.4"])
+@pytest.mark.parametrize(
+    ("version", "detected"),
+    [
+        ("12.0.4", "12.0.4"),
+        ("12.1", "12.1.0"),
+        ("12.1.0", "12.1.0"),
+        ("12.1.2", "12.1.2"),
+        ("12.1.3", "12.1.3"),
+        ("12.1.4", "12.1.4"),
+        ("12.1.4-DEV", "12.1.4"),
+        (" 12.1.4 ", "12.1.4"),
+        ("11.99.99", "11.99.99"),
+    ],
+)
 def test_runtime_rejects_ghidra_versions_with_known_reachable_vulnerabilities(
-    tmp_path: Path, version: str
+    tmp_path: Path, version: str, detected: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    import logging
+
     from ghidra_mcp.runtime import GhidraRuntime, WorkspaceError
 
     install_dir = tmp_path / "ghidra"
     write_ghidra_version(install_dir, version)
     fake = FakePyGhidra()
 
-    with pytest.raises(WorkspaceError, match=r"12\.2\.0"):
+    with caplog.at_level(logging.ERROR, logger="ghidra_mcp.runtime"):
+        with pytest.raises(WorkspaceError) as raised:
+            GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()
+
+    message = str(raised.value)
+    assert message.startswith(f"Ghidra {detected} 低于最低支持版本 12.2.0：")
+    # 错误文本会经 MCP 工具结果返回客户端，不得包含宿主机路径；路径只进服务端日志。
+    assert str(install_dir.resolve()) not in message
+    assert str(tmp_path) not in message
+    # Deliberately broad: this message's wording contains no "/" or "\\" at all, so any
+    # separator means a path slipped back in. If the wording ever needs one (a URL, a
+    # version range), switch to the absolute-path regex used in
+    # tests/test_client_error_paths_contract.py instead of dropping the check.
+    assert "/" not in message and "\\" not in message
+    server_logs = [
+        record.getMessage() for record in caplog.records if record.name == "ghidra_mcp.runtime"
+    ]
+    assert any(
+        str(install_dir.resolve()) in line and f"Ghidra {detected}" in line for line in server_logs
+    ), server_logs
+    assert "最低支持版本 12.2.0" in message
+    assert "dyld_shared_cache" in message and "Swift" in message
+    assert "路径穿越" in message and "GP-7064" in message
+    assert "ELF 导入回归" in message and "GP-7061" in message
+    assert "GHIDRA_INSTALL_DIR" in message
+    assert fake.start_calls == []
+
+
+@pytest.mark.parametrize("version", ["12.2", "12.2.0", "12.2.1", "12.2-DEV", "12.10", "13.0"])
+def test_runtime_accepts_ghidra_versions_at_or_above_the_minimum(
+    tmp_path: Path, version: str
+) -> None:
+    from ghidra_mcp.runtime import GhidraRuntime
+
+    install_dir = tmp_path / "ghidra"
+    write_ghidra_version(install_dir, version)
+    fake = FakePyGhidra()
+
+    GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()
+
+    assert fake.start_calls == [install_dir]
+
+
+@pytest.mark.parametrize("version", ["", "12", "12.x.4", "v12.1.4", "12..4"])
+def test_runtime_rejects_unparseable_ghidra_versions(tmp_path: Path, version: str) -> None:
+    from ghidra_mcp.runtime import GhidraRuntime, WorkspaceError
+
+    install_dir = tmp_path / "ghidra"
+    write_ghidra_version(install_dir, version)
+    fake = FakePyGhidra()
+
+    with pytest.raises(WorkspaceError, match="无法确认 Ghidra 版本"):
         GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()
 
     assert fake.start_calls == []
+
+
+def test_dockerfile_bundles_an_official_ghidra_release_at_or_above_the_minimum() -> None:
+    import re
+
+    from ghidra_mcp.runtime import _MINIMUM_GHIDRA_VERSION
+
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text(encoding="utf-8")
+    url = re.search(r"^ARG GHIDRA_URL=(\S+)$", dockerfile, re.MULTILINE)
+    digest = re.search(r"^ARG GHIDRA_SHA256=([0-9a-f]{64})$", dockerfile, re.MULTILINE)
+    assert url is not None and digest is not None
+    match = re.fullmatch(
+        r"https://github\.com/NationalSecurityAgency/ghidra/releases/download/"
+        r"Ghidra_(\d+)\.(\d+)(?:\.(\d+))?_build/ghidra_\1\.\2(?:\.\3)?_PUBLIC_\d{8}\.zip",
+        url.group(1),
+    )
+    assert match is not None, url.group(1)
+    major, minor, patch = match.groups()
+    assert (int(major), int(minor), int(patch or 0)) >= _MINIMUM_GHIDRA_VERSION
+    # 必须与 NSA 官方 GitHub Release 资产的 SHA-256 digest 一致，而不只是 64 位 hex。
+    # 升级捆绑的 Ghidra 时，把新资产名与 release API 的 digest 一并写入此表。
+    official_sha256 = {
+        "ghidra_12.2_PUBLIC_20261016.zip": (
+            "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
+        ),
+    }
+    asset = url.group(1).rsplit("/", 1)[1]
+    assert asset in official_sha256, asset
+    assert digest.group(1) == official_sha256[asset]
 
 
 def test_runtime_accepts_future_two_component_ghidra_version(tmp_path: Path) -> None:

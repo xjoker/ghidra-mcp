@@ -77,6 +77,10 @@ _ALLOWED_KEYS = {
 }
 
 _STDIO_REMOVED = "stdio 模式已移除，服务只运行 streamable-http；请删除{where}"
+_MAX_WORKERS_RENAMED = (
+    "{where} 已更名为 ghidra.tool_workers（环境变量 GHIDRA_MCP_TOOL_WORKERS），"
+    "分析任务另由 ghidra.analysis_workers 控制；请改用新名称"
+)
 
 
 def _read_toml(path: Path | None) -> dict[str, object]:
@@ -93,6 +97,10 @@ def _read_toml(path: Path | None) -> dict[str, object]:
             if section == "server" and key == "transport":
                 raise ConfigurationError(
                     _STDIO_REMOVED.format(where=f"配置键 server.transport，来源 {path.name}")
+                )
+            if section == "server" and key == "max_workers":
+                raise ConfigurationError(
+                    _MAX_WORKERS_RENAMED.format(where=f"配置键 server.max_workers（{path.name}）")
                 )
             if key not in _ALLOWED_KEYS[section]:
                 raise ConfigurationError(f"未知配置键 {section}.{key}，来源 {path.name}")
@@ -204,6 +212,10 @@ def load_settings(
     for source in (environment, dotenv):
         if "GHIDRA_MCP_TRANSPORT" in source:
             raise ConfigurationError(_STDIO_REMOVED.format(where="环境变量 GHIDRA_MCP_TRANSPORT"))
+        if "GHIDRA_MCP_MAX_WORKERS" in source:
+            raise ConfigurationError(
+                _MAX_WORKERS_RENAMED.format(where="环境变量 GHIDRA_MCP_MAX_WORKERS")
+            )
 
     server = document.get("server", {})
     ghidra = document.get("ghidra", {})

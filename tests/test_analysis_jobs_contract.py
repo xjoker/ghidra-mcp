@@ -474,7 +474,9 @@ def test_request_shutdown_marks_active_job_interrupted_and_cancels_monitor(tmp_p
     assert workspace.runtime.monitor.cancel_calls == 1
 
 
-def test_mcp_control_lane_stays_responsive_during_blocking_analysis(tmp_path: Path, transfer) -> None:
+def test_mcp_control_lane_stays_responsive_during_blocking_analysis(
+    tmp_path: Path, transfer
+) -> None:
     from mcp.server.fastmcp.exceptions import ToolError
 
     from ghidra_mcp.registry import ToolDefinition, ToolRegistry
@@ -606,7 +608,9 @@ def test_completed_job_keeps_a_bounded_sanitized_tail_of_the_analysis_log(tmp_pa
     from ghidra_mcp.analysis_jobs import MAX_LOG_TAIL_CHARS
 
     workspace = FakeWorkspace()
-    workspace.runtime.log = "HEAD-DROPPED\n" + "x" * MAX_LOG_TAIL_CHARS + "\x1b[31mswift demangler not found\x00\n"
+    workspace.runtime.log = (
+        "HEAD-DROPPED\n" + "x" * MAX_LOG_TAIL_CHARS + "\x1b[31mswift demangler not found\x00\n"
+    )
     manager, _ = _manager(tmp_path, workspace)
     created = manager.create("program-1")
 

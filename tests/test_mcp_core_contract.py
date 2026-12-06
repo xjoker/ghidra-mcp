@@ -122,7 +122,9 @@ def test_mcp_app_exposes_tool_risk_annotations(transfer) -> None:
         )
     )
 
-    listed = asyncio.run(create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer).list_tools())
+    listed = asyncio.run(
+        create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer).list_tools()
+    )
 
     assert listed[0].annotations == registry.enabled_tools()[0].annotations
 

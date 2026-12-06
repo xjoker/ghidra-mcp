@@ -211,7 +211,9 @@ def test_program_tools_cover_open_list_info_and_close(tmp_path: Path, transfer) 
     assert tools["program_close"].handler(analyzing_id) == {"closed": analyzing_id}
 
 
-def test_program_open_closes_new_context_when_job_scheduling_fails(tmp_path: Path, transfer) -> None:
+def test_program_open_closes_new_context_when_job_scheduling_fails(
+    tmp_path: Path, transfer
+) -> None:
     from ghidra_mcp.tools.programs import register_program_tools
 
     install_dir = tmp_path / "ghidra"

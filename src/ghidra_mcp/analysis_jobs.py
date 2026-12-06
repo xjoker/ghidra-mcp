@@ -31,6 +31,7 @@ def _log_tail(log: object) -> str | None:
         return None
     return _CONTROL_CHARACTERS.sub("", log)[-MAX_LOG_TAIL_CHARS:]
 
+
 _TRANSITIONS = {
     "queued": frozenset({"running", "failed", "cancelled", "interrupted"}),
     "running": frozenset({"cancelling", "completed", "failed", "cancelled", "interrupted"}),

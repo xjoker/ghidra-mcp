@@ -6,7 +6,15 @@ base image to simulate the installation. Ubuntu only indexes the newest version
 of a package per pocket, so a pin stops resolving once an update is published;
 this script then exits non-zero. It changes nothing: no image is built and no
 package is installed.
+
+The runtime pins must resolve on every platform the image is published for, so
+each platform is checked in turn (``--platform linux/arm64`` checks one). Docker
+runs a foreign platform through emulation; the scheduled workflow therefore runs
+each platform on a runner of its own architecture. Some local Docker stores cannot
+hold two platforms of one image digest; there, check one platform per run.
 """
+
+import argparse
 
 from pathlib import Path
 import re
@@ -15,6 +23,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PLATFORMS = ("linux/amd64", "linux/arm64")
 PIN = re.compile(r"^([a-z0-9][a-z0-9.+-]*)=([0-9][A-Za-z0-9.+~:-]*)$")
 
 
@@ -37,10 +46,9 @@ def runtime_pins(dockerfile: str) -> tuple[str, dict[str, str]]:
     return stage.group(1), pins
 
 
-def main() -> None:
-    base, pins = runtime_pins((ROOT / "Dockerfile").read_text(encoding="utf-8"))
+def check_platform(base: str, pins: dict[str, str], platform: str) -> None:
     requested = [f"{name}={version}" for name, version in pins.items()]
-    print(f"base image: {base}")
+    print(f"platform: {platform}")
     print("pins: " + " ".join(requested), flush=True)
     result = subprocess.run(
         [
@@ -48,6 +56,8 @@ def main() -> None:
             "run",
             "--rm",
             "--pull=missing",
+            "--platform",
+            platform,
             base,
             "sh",
             "-ec",
@@ -63,7 +73,8 @@ def main() -> None:
     print(result.stderr[-4000:], end="", file=sys.stderr)
     if result.returncode != 0:
         raise SystemExit(
-            f"apt cannot install the pinned runtime packages (exit {result.returncode})"
+            f"apt cannot install the pinned runtime packages on {platform} "
+            f"(exit {result.returncode})"
         )
     missing = [
         f"{name}={version}"
@@ -73,8 +84,25 @@ def main() -> None:
         )
     ]
     if missing:
-        raise SystemExit("apt would not install these exact versions: " + " ".join(missing))
-    print(f"all {len(pins)} runtime pins are installable")
+        raise SystemExit(
+            f"apt would not install these exact versions on {platform}: " + " ".join(missing)
+        )
+    print(f"all {len(pins)} runtime pins are installable on {platform}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--platform",
+        action="append",
+        choices=PLATFORMS,
+        help="platform to check (repeatable); default: every published platform",
+    )
+    args = parser.parse_args(argv)
+    base, pins = runtime_pins((ROOT / "Dockerfile").read_text(encoding="utf-8"))
+    print(f"base image: {base}")
+    for platform in args.platform or PLATFORMS:
+        check_platform(base, pins, platform)
 
 
 if __name__ == "__main__":

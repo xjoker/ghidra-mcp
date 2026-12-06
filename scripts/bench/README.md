@@ -2,6 +2,8 @@
 
 在真正部署的 Linux x86_64 服务器上，量 ghidra-mcp 分析一个 iOS 应用的原生耗时。开发机上的数字来自 Apple Silicon 模拟 amd64，进程启动慢约 6 倍、JVM 也更慢，不能代表服务器。
 
+镜像也有原生 arm64 构建，在 Apple Silicon 上直接用它（`docker build --platform linux/arm64 -t ghidra-mcp:arm64 .`，再给 `run.sh` 加 `--image ghidra-mcp:arm64`），不再经过模拟，适合日常对比前后改动。但 CPU 与服务器不同，生产数字仍要在 amd64 上量；`host.txt` 里的 `image:` 一行记录了镜像架构，不要把两种架构的数字混在一起比较。参考：同一个 21.8 MB 应用（9,127 个 Swift 名字）的 fast 档位，在 Apple Silicon 上用原生 arm64 镜像（`--cpus 8 --memory 16g`）跑一次是 285 秒，而模拟 amd64 是 642 秒；这是不同的 CPU，只跑了一次，只能说明量级。
+
 脚本走服务同一套代码：同样的 `fast`/`full` 档位、同样的 Swift 批量还原、同样的 JVM 堆参数。它不启动 MCP 服务，只直接调用这些代码，所以量到的是 Ghidra 分析本身，不含 HTTP 往返。
 
 ## 步骤

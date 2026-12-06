@@ -17,10 +17,21 @@ env:
 jobs:
   # Runs every gate and all third-party code (uv, dev dependencies, pytest)
   # with a read-only token and no registry credentials.
+  # Runs on a native runner for each published architecture, so the arm64 image
+  # (whose Ghidra natives are compiled from source) is built and exercised on real
+  # arm64 hardware. Both legs compute the same version and schema outputs.
   test:
-    name: Gate and test release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: Gate and test release (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     permissions:
       contents: read
     outputs:
@@ -75,7 +86,7 @@ jobs:
       - name: Build local test image
         shell: bash
         run: |
-          docker build --platform linux/amd64 \
+          docker build --platform "${{ matrix.platform }}" \
             --build-arg "GIT_COMMIT=${GITHUB_SHA}" \
             --build-arg "VERSION=${{ steps.version.outputs.value }}" \
             --tag ghidra-mcp-release-test:local .
@@ -113,11 +124,163 @@ jobs:
         if: always()
         run: docker rm -f ghidra-mcp-release-test 2>/dev/null || true
 
-  # Only this job can write packages. It runs no project or third-party Python
-  # code: only the pinned Docker actions, docker/curl and stdlib python3.
+  # Each architecture is built on a native runner and pushed by digest only: no tag
+  # points at it yet, so nothing can pull it by name. The publish job merges the two
+  # digests into the tagged manifest. The registry version check still runs before any
+  # tag is created, in the publish job.
+  build-amd64:
+    name: Build image (linux/amd64)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image by digest
+        id: image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          platforms: linux/amd64
+          no-cache: true
+          provenance: true
+          sbom: true
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            VERSION=${{ needs.test.outputs.version }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.test.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Verify the pushed digest
+        shell: bash
+        run: |
+          docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"
+          TOKEN="$(openssl rand -hex 32)"
+          docker run -d --name ghidra-mcp-build --network host \
+            -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
+            -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \
+            "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"
+          HEALTH=""
+          for _ in $(seq 1 30); do
+            HEALTH="$(curl -fsS http://127.0.0.1:8765/health || true)"
+            if [ -n "$HEALTH" ]; then
+              python3 -c 'import json,sys; data=json.loads(sys.argv[4]); assert data == {"status": "ok", "version": sys.argv[1], "git_commit": sys.argv[2], "schema_version": sys.argv[3]}' \
+                "${{ needs.test.outputs.version }}" "${{ github.sha }}" \
+                "${{ needs.test.outputs.schema }}" "$HEALTH"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$HEALTH" ]; then
+            docker logs ghidra-mcp-build
+            exit 1
+          fi
+
+      - name: Remove build verification container
+        if: always()
+        run: docker rm -f ghidra-mcp-build 2>/dev/null || true
+
+  build-arm64:
+    name: Build image (linux/arm64)
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image by digest
+        id: image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          platforms: linux/arm64
+          no-cache: true
+          provenance: true
+          sbom: true
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            VERSION=${{ needs.test.outputs.version }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.test.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Verify the pushed digest
+        shell: bash
+        run: |
+          docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"
+          TOKEN="$(openssl rand -hex 32)"
+          docker run -d --name ghidra-mcp-build --network host \
+            -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
+            -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \
+            "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"
+          HEALTH=""
+          for _ in $(seq 1 30); do
+            HEALTH="$(curl -fsS http://127.0.0.1:8765/health || true)"
+            if [ -n "$HEALTH" ]; then
+              python3 -c 'import json,sys; data=json.loads(sys.argv[4]); assert data == {"status": "ok", "version": sys.argv[1], "git_commit": sys.argv[2], "schema_version": sys.argv[3]}' \
+                "${{ needs.test.outputs.version }}" "${{ github.sha }}" \
+                "${{ needs.test.outputs.schema }}" "$HEALTH"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$HEALTH" ]; then
+            docker logs ghidra-mcp-build
+            exit 1
+          fi
+
+      - name: Remove build verification container
+        if: always()
+        run: docker rm -f ghidra-mcp-build 2>/dev/null || true
+
+  # Only the build and publish jobs can write packages. They run no project or
+  # third-party Python code: only the pinned Docker actions, docker/curl and stdlib python3.
   publish:
     name: Publish image
-    needs: test
+    needs: [test, build-amd64, build-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -296,26 +459,25 @@ jobs:
             exit 1
           fi
 
-      - name: Build and publish commit candidate
+      - name: Create commit candidate manifest
         id: image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
-        with:
-          context: .
-          platforms: linux/amd64
-          no-cache: true
-          push: true
-          provenance: true
-          sbom: true
-          build-args: |
-            GIT_COMMIT=${{ github.sha }}
-            VERSION=${{ steps.version.outputs.value }}
-          tags: |
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.version.outputs.value }}
-            org.opencontainers.image.licenses=Apache-2.0
+        shell: bash
+        env:
+          AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.build-arm64.outputs.digest }}
+        run: |
+          [[ "$AMD64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$ARM64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:sha-${{ github.sha }}" \
+            "${IMAGE_NAME}@${AMD64_DIGEST}" \
+            "${IMAGE_NAME}@${ARM64_DIGEST}"
+          RAW="$(docker buildx imagetools inspect "${IMAGE_NAME}:sha-${{ github.sha }}" --raw)"
+          python3 -c 'import json,sys; found = {(m["platform"]["os"], m["platform"]["architecture"]) for m in json.loads(sys.argv[1])["manifests"] if "platform" in m}; assert {("linux", "amd64"), ("linux", "arm64")} <= found, found' "$RAW"
+          DIGEST="$(docker buildx imagetools inspect "${IMAGE_NAME}:sha-${{ github.sha }}" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Verify the candidate digest
         shell: bash

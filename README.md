@@ -14,7 +14,11 @@ This service is intended for controlled headless analysis, not as a multi-tenant
 
 ## Container image
 
-The repository contains a GitHub Actions workflow that builds `linux/amd64` with `--no-cache` when a release tag `v<VERSION>` (matching the root `VERSION` file) is pushed, publishes versioned and `latest` tags to GHCR, pulls the published digest, and verifies `/health` against the source version and commit.
+The image is published for `linux/amd64` (the primary target) and `linux/arm64`; both come from one `Dockerfile`, and Docker picks the matching variant of a tag on its own. The repository contains a GitHub Actions workflow that, when a release tag `v<VERSION>` (matching the root `VERSION` file) is pushed, builds each architecture with `--no-cache` on a native runner, checks `/health` on each pushed image, merges them into one multi-arch manifest, verifies the merged candidate, and publishes versioned and `latest` tags to GHCR.
+
+Ghidra 12.2 ships native binaries (decompiler, sleigh, `lzfse`, the GNU demanglers) for x86_64 only. The `linux/arm64` image compiles them from Ghidra's own bundled sources with the Gradle native build that ships in the install (pinned Gradle distribution, SHA-256 checked) in a builder stage, so the arm64 decompiler is native, not emulated. The `linux/amd64` image keeps the shipped binaries unchanged. The Swift demangler is the official swift.org Ubuntu 24.04 toolchain for each architecture, pinned by SHA-256.
+
+**Apple Silicon and other arm64 hosts.** Run the arm64 image in Docker; do not install Ghidra or a JDK on the host. Leave `--platform` off (or pass `--platform linux/arm64`) so Docker runs the native variant; `linux/amd64` on an Apple Silicon Mac runs under emulation and is several times slower. For production numbers, run on amd64.
 
 Once the GHCR package has been published and its visibility is set to public, pull it without authentication:
 
@@ -32,7 +36,6 @@ docker volume create ghidra-mcp-projects
 read -rsp 'Ghidra MCP token: ' GHIDRA_MCP_AUTH_TOKEN && echo
 export GHIDRA_MCP_AUTH_TOKEN
 docker run -d --name ghidra-mcp \
-  --platform linux/amd64 \
   -p 127.0.0.1:8765:8765 \
   -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
   -e GHIDRA_MCP_AUTH_TOKEN \
@@ -45,7 +48,7 @@ The hidden prompt keeps the token value out of shell history. Anyone with Docker
 
 Connect to `http://127.0.0.1:8765/mcp` with `Authorization: Bearer <token>`. The public health endpoint is `http://127.0.0.1:8765/health`.
 
-To build from source, replace `<VERSION>` with the value in the root `VERSION` file:
+To build from source, replace `<VERSION>` with the value in the root `VERSION` file. Build the architecture you will run (omit `--platform` to build for the Docker host):
 
 ```bash
 docker buildx build \
@@ -55,7 +58,10 @@ docker buildx build \
   --build-arg GIT_COMMIT=<full Git commit> \
   --build-arg VERSION=<VERSION> \
   -t ghidra-mcp:<VERSION> .
+# on Apple Silicon or another arm64 host, use --platform linux/arm64 (native, compiles the Ghidra natives)
 ```
+
+The first arm64 build also compiles the Ghidra natives, which adds a few minutes; later builds reuse the layer cache. `--load` loads one platform at a time; publish both with `docker buildx build --platform linux/amd64,linux/arm64 --push ...` or let the release workflow do it.
 
 Field names and configuration locations vary by client: configure the `/mcp` URL and the Bearer authorization header. This project does not expose Ghidra GUI automation.
 

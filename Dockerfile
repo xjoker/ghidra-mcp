@@ -1,3 +1,8 @@
+# Built for linux/amd64 (primary) and linux/arm64 from this one file. BuildKit sets
+# TARGETARCH (amd64 or arm64); the stage names below that end in -amd64 or -arm64
+# are picked with it, and only the stages the chosen architecture needs are built.
+ARG TARGETARCH
+
 FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS ghidra
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -30,23 +35,80 @@ RUN find /tmp/ghidra-patch -name '*.java' > /tmp/patch-sources \
     && mkdir -p /opt/ghidra-patch \
     && jar cf /opt/ghidra-patch/ghidra-mcp-patch.jar -C /tmp/patch-classes .
 
-FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS swift
+# Ghidra 12.2 ships native binaries for linux_x86_64 only (the decompiler, sleigh, lzfse and the
+# GNU demanglers under os/linux_x86_64). The amd64 image uses them as shipped. For arm64 they are
+# compiled from the sources bundled in the same install with its own Gradle native build, then
+# copied to os/linux_arm_64, where Ghidra looks for them on aarch64. Gradle comes from the
+# distribution URL in the install's wrapper; the wrapper checks the SHA-256 pinned here, which is
+# the published checksum of gradle-9.8.0-bin.zip. The compiler packages are not pinned: what this
+# stage produces is built from the sha256-verified Ghidra sources, and the stage is not shipped.
+FROM ghidra AS natives-amd64
+
+RUN mkdir /natives
+
+FROM ghidra AS natives-arm64
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC
 
-# Only swift-demangle and libswiftCore.so are kept; the rest of the 1 GB toolchain stays in this stage.
+ARG GRADLE_SHA256=bafd5ce9cfaea0fbccfdc8439a1ac42fbd4cd9c89dc9a988228d8a2639a58e6c
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates g++ make openjdk-25-jdk-headless \
+    && rm -rf /var/lib/apt/lists/*
+RUN printf 'distributionSha256Sum=%s\n' "$GRADLE_SHA256" >> /opt/ghidra/support/gradle/gradle-wrapper.properties \
+    && for module in Ghidra/Features/Decompiler Ghidra/Features/FileFormats GPL/DemanglerGnu; do \
+        (cd "/opt/ghidra/$module" && /opt/ghidra/support/gradle/gradlew --no-daemon -p . buildNatives) \
+        && mkdir -p "/natives/$module/os" \
+        && cp -a "/opt/ghidra/$module/build/os/linux_arm_64" "/natives/$module/os/" \
+        || exit 1; \
+    done \
+    && for binary in Ghidra/Features/Decompiler/os/linux_arm_64/decompile \
+        Ghidra/Features/Decompiler/os/linux_arm_64/sleigh \
+        Ghidra/Features/FileFormats/os/linux_arm_64/lzfse \
+        GPL/DemanglerGnu/os/linux_arm_64/demangler_gnu_v2_41; do \
+        readelf -h "/natives/$binary" | grep -q 'Machine:.*AArch64' || exit 1; \
+    done
+
+FROM natives-${TARGETARCH} AS natives
+
+# Only swift-demangle and libswiftCore.so are kept; the rest of the 1 GB toolchain stays in these
+# stages. They start from the ghidra stage, which already has curl and ca-certificates, so they need
+# no package installs. The download resumes and retries like the Ghidra one and is checked against
+# a pinned sha256. The aarch64 tarball's detached signature was also checked against the swift.org
+# release keys when the pin was taken (primary key 52BB 7E3D E28A 71BE 22EC 05FF EF80 A866 B47A 981F);
+# the sha256 below is what the build enforces.
+FROM ghidra AS swift-amd64
+
 ARG SWIFT_VERSION=6.4.3
 ARG SWIFT_URL=https://download.swift.org/swift-6.4.3-release/ubuntu2404/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-ubuntu24.04.tar.gz
 ARG SWIFT_SHA256=9456e95bcbf73849dde44c90e94c6e4f747f72b35f70891eb7ea8562a2aea202
 
-# ADD verifies the pinned digest itself, so this stage needs no package installs.
-ADD --checksum=sha256:${SWIFT_SHA256} ${SWIFT_URL} /tmp/swift.tar.gz
-RUN mkdir -p /opt/swift \
+RUN curl -fsSL --continue-at - --retry 5 --retry-all-errors --retry-max-time 900 \
+        "$SWIFT_URL" -o /tmp/swift.tar.gz \
+    && echo "$SWIFT_SHA256  /tmp/swift.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/swift \
     && tar -xzf /tmp/swift.tar.gz -C /opt/swift --strip-components=1 \
         "swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04/usr/bin/swift-demangle" \
         "swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04/usr/lib/swift/linux/libswiftCore.so" \
     && rm /tmp/swift.tar.gz
+
+FROM ghidra AS swift-arm64
+
+ARG SWIFT_VERSION=6.4.3
+ARG SWIFT_URL=https://download.swift.org/swift-6.4.3-release/ubuntu2404-aarch64/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-ubuntu24.04-aarch64.tar.gz
+ARG SWIFT_SHA256=759306b7f7375e1b944c914cfebb2c164229da60dbd70430e4455d9b82186906
+
+RUN curl -fsSL --continue-at - --retry 5 --retry-all-errors --retry-max-time 900 \
+        "$SWIFT_URL" -o /tmp/swift.tar.gz \
+    && echo "$SWIFT_SHA256  /tmp/swift.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/swift \
+    && tar -xzf /tmp/swift.tar.gz -C /opt/swift --strip-components=1 \
+        "swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04-aarch64/usr/bin/swift-demangle" \
+        "swift-${SWIFT_VERSION}-RELEASE-ubuntu24.04-aarch64/usr/lib/swift/linux/libswiftCore.so" \
+    && rm /tmp/swift.tar.gz
+
+FROM swift-${TARGETARCH} AS swift
 
 FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS wheels
 
@@ -69,13 +131,15 @@ RUN pip install --no-cache-dir --retries 5 --timeout 60 --require-hashes -r tool
 
 FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS runtime
 
+# Ubuntu names the JVM directory java-25-openjdk-<amd64|arm64>, the same as TARGETARCH.
+ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC \
     PYTHONUNBUFFERED=1 \
     GHIDRA_INSTALL_DIR=/opt/ghidra \
     GHIDRA_SWIFT_DEMANGLER=/opt/swift/usr/bin/swift-demangle \
-    JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64 \
-    JAVA_HOME_OVERRIDE=/usr/lib/jvm/java-25-openjdk-amd64 \
+    JAVA_HOME=/usr/lib/jvm/java-25-openjdk-${TARGETARCH} \
+    JAVA_HOME_OVERRIDE=/usr/lib/jvm/java-25-openjdk-${TARGETARCH} \
     GHIDRA_MCP_HOST=0.0.0.0 \
     GHIDRA_MCP_PORT=8765 \
     GHIDRA_MCP_STORAGE_ROOT=/data/projects \
@@ -89,7 +153,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # that provide the python3 command and accept the pinned interpreter. Other runtime
 # libraries (for example OpenJDK's dependencies) are not pinned. The build stages
 # are not pinned because what they produce is verified or rebuilt from pinned
-# inputs (Ghidra by sha256, the Swift toolchain by ADD --checksum, Python wheels by
+# inputs (Ghidra by sha256, the Swift toolchains by sha256, Python wheels by
 # the hashes in uv.lock; the ghidra-patch stage's JDK only compiles the patch jar
 # from docker/ghidra-patch and is not shipped). Ubuntu only indexes the newest
 # version per pocket, so a pin stops resolving when Ubuntu ships an update; the
@@ -102,6 +166,7 @@ RUN apt-get update \
     && python3 -m venv /opt/venv
 
 COPY --from=ghidra /opt/ghidra /opt/ghidra
+COPY --from=natives /natives/ /opt/ghidra/
 COPY --from=swift /opt/swift /opt/swift
 COPY --from=ghidra-patch /opt/ghidra-patch/ghidra-mcp-patch.jar /opt/ghidra/Ghidra/patch/
 COPY --from=wheels /wheels /tmp/wheels

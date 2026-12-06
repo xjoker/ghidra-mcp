@@ -14,7 +14,11 @@
 
 ## 容器镜像
 
-仓库包含 GitHub Actions 发布流程：推送与根目录 `VERSION` 文件一致的发版 tag `v<VERSION>` 时，以 `linux/amd64`、`--no-cache` 构建镜像，向 GHCR 推送版本标签和 `latest`，再按远端 digest 拉回，并核验 `/health` 中的版本与 Git commit。
+镜像发布 `linux/amd64`（主要目标）和 `linux/arm64` 两个架构，由同一个 `Dockerfile` 构建，拉取同一个 tag 时 Docker 会自动选择匹配的架构。仓库包含 GitHub Actions 发布流程：推送与根目录 `VERSION` 文件一致的发版 tag `v<VERSION>` 时，在各架构的原生 runner 上以 `--no-cache` 分别构建，对推送后的每个镜像核验 `/health`，合并为一个多架构 manifest 并核验合并后的候选，再向 GHCR 推送版本标签和 `latest`。
+
+Ghidra 12.2 只随包提供 x86_64 的原生程序（反编译器、sleigh、`lzfse`、GNU demangler）。`linux/arm64` 镜像在构建阶段用安装包自带的 Gradle 原生构建（固定 Gradle 发行包并校验 SHA-256）从 Ghidra 自带源码编译它们，所以 arm64 上的反编译器是原生的，不是模拟的；`linux/amd64` 镜像沿用随包提供的二进制，不做改动。Swift demangler 使用 swift.org 为各架构发布的 Ubuntu 24.04 官方工具链，以 SHA-256 固定。
+
+**Apple Silicon 与其他 arm64 主机。** 在 Docker 里运行 arm64 镜像，不要在宿主机安装 Ghidra 或 JDK。不要加 `--platform`（或写 `--platform linux/arm64`），让 Docker 运行原生变体；在 Apple Silicon 上用 `linux/amd64` 会走模拟，慢数倍。要得到生产环境的数字，请在 amd64 上运行。
 
 首次发布并把 GHCR package 可见性设为 public 后，可匿名拉取：
 
@@ -32,7 +36,6 @@ docker volume create ghidra-mcp-projects
 read -rsp 'Ghidra MCP token: ' GHIDRA_MCP_AUTH_TOKEN && echo
 export GHIDRA_MCP_AUTH_TOKEN
 docker run -d --name ghidra-mcp \
-  --platform linux/amd64 \
   -p 127.0.0.1:8765:8765 \
   -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
   -e GHIDRA_MCP_AUTH_TOKEN \
@@ -46,7 +49,7 @@ docker run -d --name ghidra-mcp \
 
 客户端连接 `http://127.0.0.1:8765/mcp` 并发送 `Authorization: Bearer <token>`。公开健康检查位于 `http://127.0.0.1:8765/health`。
 
-从源码构建时，把 `<VERSION>` 替换为根目录 `VERSION` 文件的值：
+从源码构建时，把 `<VERSION>` 替换为根目录 `VERSION` 文件的值，并构建你要运行的架构（省略 `--platform` 即构建 Docker 宿主机的架构）：
 
 ```bash
 docker buildx build \
@@ -56,7 +59,10 @@ docker buildx build \
   --build-arg GIT_COMMIT=<完整 Git commit> \
   --build-arg VERSION=<VERSION> \
   -t ghidra-mcp:<VERSION> .
+# Apple Silicon 或其他 arm64 主机改用 --platform linux/arm64（原生构建，会编译 Ghidra 原生程序）
 ```
+
+首次构建 arm64 还要编译 Ghidra 原生程序，多花几分钟，之后会复用层缓存。`--load` 一次只能载入一个架构；同时发布两个架构用 `docker buildx build --platform linux/amd64,linux/arm64 --push ...`，或交给发布流程。
 
 不同客户端的字段名和配置位置可能不同：配置 `/mcp` URL 和 Bearer header 即可。本项目不暴露 Ghidra GUI 自动化。服务只以 Streamable HTTP 运行，没有 stdio 模式。
 

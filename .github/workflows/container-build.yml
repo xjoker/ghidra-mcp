@@ -1,0 +1,87 @@
+name: Container build
+
+# Builds the image natively on both published architectures and runs the
+# container end-to-end test against it, so an arm64-only breakage (the Ghidra
+# natives are compiled from source there) shows up before a release tag does.
+# Pull requests run it only when something that shapes the image changes.
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker/**
+      - pyproject.toml
+      - uv.lock
+      - tools/uv-requirements.txt
+      - tests/integration/test_container_mcp.py
+      - .github/workflows/container-build.yml
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Image and e2e (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Build the image for this platform
+        shell: bash
+        run: |
+          docker build --platform "${{ matrix.platform }}" \
+            --build-arg "GIT_COMMIT=${GITHUB_SHA}" \
+            --tag ghidra-mcp-ci:local .
+
+      - name: Install test tooling and compile the fixture
+        shell: bash
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/pip install --require-hashes -r tools/uv-requirements.txt
+          .ci-venv/bin/uv sync --locked --extra dev
+          mkdir .ci-fixtures
+          cc -shared -fPIC -g -o .ci-fixtures/libsymbolic.so tests/fixtures/src/symbolic.c
+
+      - name: Run container MCP end-to-end test
+        shell: bash
+        run: |
+          TOKEN="$(openssl rand -hex 32)"
+          docker run -d --name ghidra-mcp-ci --network host \
+            -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
+            -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \
+            -v "${GITHUB_WORKSPACE}/.ci-fixtures:/data/input:ro" \
+            ghidra-mcp-ci:local
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/health >/dev/null && break
+            sleep 2
+          done
+          GHIDRA_MCP_CONTAINER_URL=http://127.0.0.1:8765/mcp \
+            GHIDRA_MCP_CONTAINER_TOKEN="$TOKEN" \
+            GHIDRA_MCP_CONTAINER_UPLOAD_FIXTURE=.ci-fixtures/libsymbolic.so \
+            .ci-venv/bin/uv run pytest tests/integration/test_container_mcp.py
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs ghidra-mcp-ci || true
+
+      - name: Remove test container
+        if: always()
+        run: docker rm -f ghidra-mcp-ci 2>/dev/null || true

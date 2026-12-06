@@ -189,7 +189,7 @@ class FakeJobs:
     def __init__(self):
         self.created = []
 
-    def create_and_submit(self, program_id, submit):
+    def create_and_submit(self, program_id, submit, plan=None):
         self.created.append(program_id)
         job = self._payload(program_id)
         submit("job-1")
@@ -207,6 +207,7 @@ class FakeJobs:
             "cancel_reason": None,
             "error": None,
             "log_tail": None,
+            "profile": None,
         }
 
     def get(self, job_id):
@@ -214,6 +215,8 @@ class FakeJobs:
         payload["analysis_job_id"] = job_id
         payload["status"] = "running"
         return payload
+
+    status = get
 
     def cancel(self, job_id):
         payload = self.get(job_id)
@@ -246,6 +249,8 @@ def test_operation_tools_search_analyze_and_commit_mutations():
         "data_type_apply",
         "function_tag_update",
         "bookmark_set",
+        "analyzers_list",
+        "analyzer_run",
     ]
     assert tools["memory_search"]("p", "4242") == ["00400002"]
     started = tools["analysis_start"]("p")

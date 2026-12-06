@@ -28,7 +28,7 @@ def test_service_builds_default_catalog_without_starting_jvm(tmp_path: Path) -> 
     service = create_service(settings, pyghidra_module=fake)
     tools = asyncio.run(service.app.list_tools())
 
-    assert len(tools) == 56
+    assert len(tools) == 58
     assert fake.started is False
     assert service.settings is settings
     assert service.workspace.project_location == storage_root.resolve()
@@ -82,6 +82,10 @@ def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -
         def shutdown(self):
             events.append("shutdown")
 
+    class AnalysisExecutor:
+        def shutdown(self):
+            events.append("analysis_shutdown")
+
     class ControlExecutor:
         def shutdown(self):
             events.append("control_shutdown")
@@ -96,6 +100,7 @@ def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -
         workspace=Workspace(),
         analysis_jobs=Jobs(),
         tool_executor=Executor(),
+        analysis_executor=AnalysisExecutor(),
         control_executor=ControlExecutor(),
         storage_lock=StorageLock(),
     )
@@ -105,6 +110,7 @@ def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -
     assert events == [
         ("app", "streamable-http"),
         "request_shutdown",
+        "analysis_shutdown",
         "run_sync",
         "close_all",
         "shutdown",

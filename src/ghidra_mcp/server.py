@@ -13,7 +13,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.auth.provider import AccessToken, TokenVerifier
@@ -21,17 +21,20 @@ from mcp.server.auth.settings import AuthSettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .analysis_jobs import AnalysisWorkspaceBusyError
+from .concurrency import ProgramLocks
 from .files import FileTransfer
 from .registry import ToolDefinition, ToolRegistry
 from .transfer_routes import register_transfer_routes
 
 
 class GhidraToolExecutor:
-    """让 JVM 工具保持单线程所有权，同时不阻塞异步传输。"""
+    """有界的 JVM 工作线程池；同一程序的串行由 ``ProgramLocks`` 保证，而不是靠单线程。"""
 
-    def __init__(self) -> None:
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ghidra-mcp")
+    def __init__(self, *, max_workers: int = 4, name: str = "ghidra-mcp") -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers 必须大于或等于 1")
+        self.max_workers = max_workers
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=name)
 
     def submit(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
         return self._executor.submit(function, *args, **kwargs)
@@ -63,29 +66,36 @@ class ControlToolExecutor:
         self._executor.shutdown(wait=True)
 
 
+def _program_id_argument(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> str:
+    bound = inspect.signature(tool.handler).bind(*args, **kwargs)
+    return str(bound.arguments["program_id"])
+
+
 def _async_handler(
     tool: ToolDefinition,
     executor: GhidraToolExecutor,
     control_executor: ControlToolExecutor,
-    workspace_busy: Any | None,
+    locks: ProgramLocks,
+    program_guard: Callable[[str], None] | None,
 ) -> Any:
+    """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。"""
+
     @wraps(tool.handler)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
         if tool.execution_lane == "control":
             return await control_executor.run(tool.handler, *args, **kwargs)
-        if workspace_busy is not None and workspace_busy():
-            raise AnalysisWorkspaceBusyError(
-                "workspace_busy：自动分析正在运行；请使用 analysis_status 或 analysis_cancel"
-            )
-
-        def invoke() -> Any:
-            if workspace_busy is not None and workspace_busy():
-                raise AnalysisWorkspaceBusyError(
-                    "workspace_busy：自动分析正在运行；请使用 analysis_status 或 analysis_cancel"
-                )
-            return tool.handler(*args, **kwargs)
-
-        return await executor.run(invoke)
+        if tool.scope == "workspace":
+            return await executor.run(tool.handler, *args, **kwargs)
+        program_id = _program_id_argument(tool, args, kwargs)
+        if program_guard is not None:
+            program_guard(program_id)
+        async with locks.hold_async(program_id):
+            if program_guard is not None:
+                # 排队期间可能有人为该程序创建了分析任务。
+                program_guard(program_id)
+            return await executor.run(tool.handler, *args, **kwargs)
 
     return wrapped
 
@@ -115,6 +125,7 @@ def _schema_version(registry: ToolRegistry) -> str:
             "signature": str(inspect.signature(tool.handler)),
             "contract_version": tool.contract_version,
             "execution_lane": tool.execution_lane,
+            "scope": tool.scope,
             "annotations": (
                 tool.annotations.model_dump(exclude_none=True)
                 if tool.annotations is not None
@@ -162,7 +173,8 @@ def create_mcp_app(
     git_commit: str | None = None,
     tool_executor: GhidraToolExecutor | None = None,
     control_executor: ControlToolExecutor | None = None,
-    workspace_busy: Any | None = None,
+    program_locks: ProgramLocks | None = None,
+    program_guard: Callable[[str], None] | None = None,
     transfer: FileTransfer,
 ) -> FastMCP:
     auth = None
@@ -188,12 +200,13 @@ def create_mcp_app(
     )
     executor = tool_executor or GhidraToolExecutor()
     controls = control_executor or ControlToolExecutor()
+    locks = program_locks or ProgramLocks()
     for tool in registry.enabled_tools():
         app.tool(
             name=tool.name,
             description=tool.description,
             annotations=tool.annotations,
-        )(_async_handler(tool, executor, controls, workspace_busy))
+        )(_async_handler(tool, executor, controls, locks, program_guard))
 
     health_payload = {
         "status": "ok",

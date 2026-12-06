@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 56 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 58 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -111,11 +111,21 @@ The image ships the native `swift-demangle` from the pinned Swift 6.4.3 toolchai
 
 ## Asynchronous analysis workflow
 
-`program_open(file_id | binary_path, analyze=true)` first creates and persists the base project without analysis, then quickly returns a `program_id`, an `analysis_job_id`, and `queued` status. Poll `analysis_status(analysis_job_id)` until it reaches `completed`, `failed`, `cancelled`, or `interrupted`. Opening with `analyze=false` returns only the program fields; call `analysis_start(program_id)` later when analysis is needed.
+`program_open(file_id | binary_path, analyze=true)` first creates and persists the base project without analysis, then quickly returns a `program_id`, an `analysis_job_id`, and `queued` status. Poll `analysis_status(analysis_job_id)` until it reaches `completed`, `failed`, `cancelled`, or `interrupted`. Opening with `analyze=false` returns only the program fields; call `analysis_start(program_id)` later when analysis is needed. `analysis_profile` (`fast` by default, or `full`) selects what runs; see "Large apps" below. `analysis_status` also reports live `progress` (current analyzer message, progress, maximum, elapsed seconds) while a job runs.
 
-A client timeout or disconnect does not stop analysis. The persisted `analysis_status` result is the source of truth. `analysis_cancel` is cooperative: queued work is cancelled immediately, while running work first enters `cancelling` and reaches a terminal state after the Ghidra monitor responds. While analysis owns the single Ghidra worker, other Ghidra tools fail fast with `workspace_busy` instead of silently waiting for a client timeout; `analysis_status`, `analysis_cancel`, and `/health` remain available.
+A client timeout or disconnect does not stop analysis. The persisted `analysis_status` result is the source of truth. `analysis_cancel` is cooperative: queued work is cancelled immediately, while running work first enters `cancelling` and reaches a terminal state after the Ghidra monitor responds. Analysis blocks only the program it analyzes: tools on that program fail fast with `program_busy` (naming the `analysis_job_id`) instead of silently waiting for a client timeout, while tools on every other program keep running; `analysis_status`, `analysis_cancel`, and `/health` always remain available.
 
 An active analysis prevents the corresponding program from closing. Call `analysis_cancel`, wait for a terminal status, then call `program_close`. Streamable HTTP currently uses a single-token, single-tenant model, so connections authenticated with the same token share analysis jobs and status.
+
+## Large apps
+
+Big iOS apps take a long time to analyze, so the server avoids both waiting and repeating work.
+
+- **Fast profile (default).** `program_open(..., analysis_profile="fast")` and `analysis_start(program_id, profile="fast")` run Ghidra's default analyzers minus `Objective-C Message Analyzer`, which measured 71% of the time on a 21.8 MB Swift/ObjC app (1768 of 2474 s; 594 s without it). `profile="full"` runs everything. `analyzers={"<exact name>": false}` toggles single analyzers (unknown names are an error with close matches; `analyzers_list` shows names, state and descriptions). The profile table lives in `src/ghidra_mcp/analyzers.py`, and the profile a program was analyzed with is persisted and shown by `program_info`.
+- **On-demand Objective-C messages.** In a fast-analyzed program, `decompile_function` first runs the Objective-C Message Analyzer on that one function (once per function, inside a transaction, persisted) so `objc_msgSend` calls decompile as `Class::selector`. The result carries `objc_messages_resolved`. `analyzer_run(program_id, analyzer, addresses)` does the same for up to 500 functions, or for the whole program as an analysis job when `addresses` is omitted.
+- **Parallelism.** Tools run on a pool of `GHIDRA_MCP_TOOL_WORKERS` threads (default 4), analysis jobs on their own pool of `GHIDRA_MCP_ANALYSIS_WORKERS` (default 2; extra jobs stay `queued`). Calls on one program run one at a time, in order; different programs run in parallel. The AI can keep working on program B while program A analyzes.
+- **No repeated analysis.** A project is keyed by the SHA-256 of the bytes plus import options (`fat_arch`, `dyld_image`, language, compiler, loader), not by path. Uploading the same bytes again, or re-extracting them from an IPA, reuses the existing project and its analysis: `program_open` returns `already_analyzed` (or the running job), and a project already open in this server comes back as the same `program_id` with `reused: true`. Upgrade a fast analysis with `analysis_start(profile="full")`.
+- **Memory.** `GHIDRA_MCP_JVM_MAX_HEAP` is `70%` of the container memory by default (`-XX:MaxRAMPercentage`), or an absolute size such as `24g` (`-Xmx`). Peak heap on the 21.8 MB app was about 1.2 GB; each parallel analysis and decompile adds to that, so budget a few GB per concurrent analysis. `program_info.jvm_max_heap_mb` shows the effective maximum.
 
 ## Configuration
 
@@ -125,6 +135,9 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 |---|---:|---|
 | `GHIDRA_INSTALL_DIR` | none | Required Ghidra installation directory |
 | `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `3600` | Auto-analysis deadline, from 1 to 86400 seconds |
+| `GHIDRA_MCP_JVM_MAX_HEAP` | `70%` | JVM maximum heap: a percentage of container memory (`70%`, 1 to 95) or an absolute size (`24g`, `2048m`) |
+| `GHIDRA_MCP_TOOL_WORKERS` | `4` | Threads for Ghidra tool calls, 1 to 16; one program is still served one call at a time |
+| `GHIDRA_MCP_ANALYSIS_WORKERS` | `2` | Concurrent analysis jobs, 1 to 8; the rest stay `queued` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP listen address |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP port, from 1 to 65535 |
 | `GHIDRA_MCP_PUBLIC_URL` | none | Required root URL seen by clients, also used to build transfer URLs; `http://` is limited to `localhost` and loopback IPs, all other hosts require `https://` |

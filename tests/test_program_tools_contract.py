@@ -31,6 +31,11 @@ class FakeOptions:
         return self.values[name]
 
 
+class FakeStateOptions:
+    def getString(self, _name: str, default: str | None) -> str | None:
+        return default
+
+
 class FakeProgram:
     created_with = "12.2"
 
@@ -38,6 +43,8 @@ class FakeProgram:
         return {FakeSourceLanguage("Swift"), FakeSourceLanguage("Objective-C")}
 
     def getOptions(self, name: str) -> FakeOptions:
+        if name == "ghidra-mcp":
+            return FakeStateOptions()
         assert name == "Program Information"
         values = {
             "Executable Format": "Mach-O",
@@ -104,7 +111,10 @@ class FakeJobs:
         self.created: list[str] = []
         self.active_programs: set[str] = set()
 
-    def create_and_submit(self, program_id: str, submit) -> dict[str, str | None]:
+    def active_job_for(self, program_id: str) -> None:
+        return None
+
+    def create_and_submit(self, program_id: str, submit, plan=None) -> dict[str, str | None]:
         self.created.append(program_id)
         job = {
             "analysis_job_id": "job-1",
@@ -125,7 +135,7 @@ class FakeJobs:
     @contextmanager
     def reserve_close(self, program_id: str):
         if program_id in self.active_programs:
-            raise RuntimeError("workspace_busy：程序仍有活跃分析任务")
+            raise RuntimeError("program_busy：程序仍有活跃分析任务")
         yield
 
 
@@ -167,7 +177,7 @@ def test_program_tools_cover_open_list_info_and_close(
 
     opened = tools["program_open"].handler(str(binary), analyze=False)
     program_id = opened["program_id"]
-    assert opened == {"program_id": program_id, "path": str(binary.resolve())}
+    assert opened == {"program_id": program_id, "path": str(binary.resolve()), "reused": False}
     assert tools["program_list"].handler() == [
         {"program_id": program_id, "path": str(binary.resolve())}
     ]
@@ -191,6 +201,9 @@ def test_program_tools_cover_open_list_info_and_close(
             "Created With Ghidra Version": "12.2",
             "Date Created": "Mon Dec 01 00:00:00 UTC 2026",
         },
+        "analysis_profile": None,
+        "objc_messages": None,
+        "jvm_max_heap_mb": None,
     }
     assert tools["program_close"].handler(program_id) == {"closed": program_id}
     assert tools["program_list"].handler() == []
@@ -200,8 +213,10 @@ def test_program_tools_cover_open_list_info_and_close(
     assert analyzing == {
         "program_id": analyzing_id,
         "path": str(binary.resolve()),
+        "reused": False,
         "analysis_job_id": "job-1",
         "status": "queued",
+        "analysis_profile": "fast",
     }
     assert len(fake.open_options) == 2
     assert all(options["analyze"] is False for options in fake.open_options)
@@ -209,7 +224,7 @@ def test_program_tools_cover_open_list_info_and_close(
     assert submitted == ["job-1"]
 
     jobs.active_programs.add(analyzing_id)
-    with pytest.raises(RuntimeError, match="workspace_busy"):
+    with pytest.raises(RuntimeError, match="program_busy"):
         tools["program_close"].handler(analyzing_id)
     jobs.active_programs.clear()
     assert tools["program_close"].handler(analyzing_id) == {"closed": analyzing_id}
@@ -231,7 +246,10 @@ def test_program_open_closes_new_context_when_job_scheduling_fails(
     )
 
     class FailingJobs(FakeJobs):
-        def create_and_submit(self, program_id: str, submit):
+        def active_job_for(self, program_id: str):
+            return None
+
+        def create_and_submit(self, program_id: str, submit, plan=None):
             raise RuntimeError("executor unavailable")
 
     registry = ToolRegistry()

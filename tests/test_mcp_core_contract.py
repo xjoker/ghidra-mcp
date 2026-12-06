@@ -2,6 +2,7 @@ import asyncio
 from contextlib import contextmanager
 from pathlib import Path
 import threading
+import types
 import time
 import tomllib
 
@@ -240,7 +241,7 @@ def test_sync_tools_use_one_worker_without_blocking_event_loop(transfer) -> None
         return value
 
     registry.register(ToolDefinition("slow", DESCRIPTION, slow))
-    executor = GhidraToolExecutor()
+    executor = GhidraToolExecutor(max_workers=1)
     app = create_mcp_app(
         registry,
         host="127.0.0.1",
@@ -266,7 +267,7 @@ def test_sync_tools_use_one_worker_without_blocking_event_loop(transfer) -> None
     assert worker_threads[0] != threading.get_ident()
 
 
-def test_control_lane_bypasses_worker_and_ghidra_lane_fails_fast_when_busy(transfer) -> None:
+def test_control_lane_bypasses_worker_and_busy_program_fails_fast(transfer) -> None:
     from time import monotonic
 
     from mcp.server.fastmcp.exceptions import ToolError
@@ -281,10 +282,14 @@ def test_control_lane_bypasses_worker_and_ghidra_lane_fails_fast_when_busy(trans
         control_threads.append(threading.get_ident())
         return "running"
 
-    def ghidra_tool() -> str:
+    def ghidra_tool(program_id: str) -> str:
         nonlocal ghidra_called
         ghidra_called = True
         return "unexpected"
+
+    def guard(program_id: str) -> None:
+        if program_id == "busy":
+            raise RuntimeError("program_busy：程序正在分析")
 
     registry.register(
         ToolDefinition("analysis_status", DESCRIPTION, status, execution_lane="control")
@@ -299,7 +304,7 @@ def test_control_lane_bypasses_worker_and_ghidra_lane_fails_fast_when_busy(trans
         transfer=transfer,
         tool_executor=executor,
         control_executor=control_executor,
-        workspace_busy=lambda: True,
+        program_guard=guard,
     )
 
     async def exercise() -> None:
@@ -310,8 +315,8 @@ def test_control_lane_bypasses_worker_and_ghidra_lane_fails_fast_when_busy(trans
             started = monotonic()
             assert await status_tool.run({}) == "running"
             latencies.append(monotonic() - started)
-        with pytest.raises(ToolError, match="workspace_busy"):
-            await program_tool.run({})
+        with pytest.raises(ToolError, match="program_busy"):
+            await program_tool.run({"program_id": "busy"})
         assert sorted(latencies)[94] < 0.2
 
     try:
@@ -458,17 +463,23 @@ def test_workspace_starts_jvm_once_and_owns_program_lifecycle(tmp_path: Path) ->
     runtime = GhidraRuntime(install_dir=install_dir, pyghidra_module=fake)
     workspace = ProgramWorkspace(runtime)
 
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"other bytes")
+
     first_id = workspace.open(binary)
-    second_id = workspace.open(binary)
+    again = workspace.open_program(binary)
+    second_id = workspace.open(other)
 
     assert fake.start_calls == [install_dir]
     assert workspace.get(first_id)["binary"] == binary.resolve()
+    # 同一内容的项目已打开：复用会话而不是再开一个。
+    assert (again.program_id, again.reused) == (first_id, True)
     assert first_id != second_id
 
     workspace.close(first_id)
     assert fake.closed == [binary.resolve()]
     workspace.close_all()
-    assert fake.closed == [binary.resolve(), binary.resolve()]
+    assert fake.closed == [binary.resolve(), other.resolve()]
 
 
 def test_runtime_bounds_analysis_and_reports_monitor_cancellation(
@@ -653,7 +664,7 @@ def test_workspace_rejects_paths_outside_input_root_and_symlink_escape(tmp_path:
     assert fake.start_calls == []
 
 
-def test_workspace_project_identity_uses_canonical_path_and_content(tmp_path: Path) -> None:
+def test_workspace_project_identity_is_content_addressed(tmp_path: Path) -> None:
     from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
 
     install_dir = tmp_path / "ghidra"
@@ -681,9 +692,10 @@ def test_workspace_project_identity_uses_canonical_path_and_content(tmp_path: Pa
     workspace.close(updated_id)
 
     project_names = [option["project_name"] for option in fake.open_options]
-    assert len(set(project_names)) == 3
-    assert project_names[0] == project_names[1]
-    assert all(str(name).startswith("same.bin-") for name in project_names)
+    # 项目身份只取决于字节：路径不同、内容相同落在同一个项目；内容变化才是新项目。
+    assert len(set(project_names)) == 2
+    assert project_names[0] == project_names[1] == project_names[2]
+    assert project_names[3] != project_names[0]
 
 
 class RetryableCloseContext:
@@ -803,6 +815,11 @@ def test_existing_program_file_error_after_enter_never_falls_back_to_import(
 
         def close(self):
             self.closed = True
+
+        def getProjectData(self):
+            return types.SimpleNamespace(
+                getRootFolder=lambda: types.SimpleNamespace(getFiles=lambda: [])
+            )
 
     class ModernPyGhidra:
         def __init__(self):

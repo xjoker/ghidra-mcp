@@ -8,6 +8,7 @@ from pathlib import Path
 from socket import inet_aton
 from typing import Mapping
 import os
+import re
 import tomllib
 from urllib.parse import urlsplit
 
@@ -25,10 +26,33 @@ def validate_http_auth_token(token: str | None) -> None:
         raise ConfigurationError("GHIDRA_MCP_AUTH_TOKEN 至少需要 32 个 UTF-8 字节")
 
 
+_HEAP_PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
+_HEAP_ABSOLUTE = re.compile(r"(\d+)([kKmMgGtT])")
+
+
+def jvm_heap_argument(value: str) -> str:
+    """把 ghidra.jvm_max_heap 翻译成 JVM 参数：“70%” 是容器内存比例，“24g” 是绝对值。"""
+
+    text = value.strip()
+    if (percent := _HEAP_PERCENT.fullmatch(text)) is not None:
+        number = float(percent.group(1))
+        if not 1 <= number <= 95:
+            raise ConfigurationError("ghidra.jvm_max_heap 的百分比必须在 1 到 95 之间")
+        return f"-XX:MaxRAMPercentage={percent.group(1)}"
+    if (absolute := _HEAP_ABSOLUTE.fullmatch(text)) is not None:
+        if int(absolute.group(1)) < 1:
+            raise ConfigurationError("ghidra.jvm_max_heap 必须大于 0")
+        return f"-Xmx{absolute.group(1)}{absolute.group(2)}"
+    raise ConfigurationError(f"ghidra.jvm_max_heap 必须形如 70% 或 24g，实际为 {value!r}")
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     install_dir: Path | None = None
     analysis_timeout_seconds: int = 3600
+    jvm_max_heap: str = "70%"
+    tool_workers: int = 4
+    analysis_workers: int = 2
     host: str = "127.0.0.1"
     port: int = 8765
     storage_root: Path = Path("data/projects")
@@ -40,7 +64,13 @@ class Settings:
 
 
 _ALLOWED_KEYS = {
-    "ghidra": {"install_dir", "analysis_timeout_seconds"},
+    "ghidra": {
+        "install_dir",
+        "analysis_timeout_seconds",
+        "jvm_max_heap",
+        "tool_workers",
+        "analysis_workers",
+    },
     "server": {"host", "port", "public_url"},
     "storage": {"root", "input_root"},
     "transfer": {"ttl_seconds", "max_upload_bytes"},
@@ -209,6 +239,19 @@ def load_settings(
     )
     if not 1 <= analysis_timeout_seconds <= 86400:
         raise ConfigurationError("ghidra.analysis_timeout_seconds 必须在 1 到 86400 之间")
+    jvm_max_heap = str(value("GHIDRA_MCP_JVM_MAX_HEAP", ghidra, "jvm_max_heap", "70%")).strip()
+    jvm_heap_argument(jvm_max_heap)
+    tool_workers = _integer(
+        value("GHIDRA_MCP_TOOL_WORKERS", ghidra, "tool_workers", 4), key="ghidra.tool_workers"
+    )
+    if not 1 <= tool_workers <= 16:
+        raise ConfigurationError("ghidra.tool_workers 必须在 1 到 16 之间")
+    analysis_workers = _integer(
+        value("GHIDRA_MCP_ANALYSIS_WORKERS", ghidra, "analysis_workers", 2),
+        key="ghidra.analysis_workers",
+    )
+    if not 1 <= analysis_workers <= 8:
+        raise ConfigurationError("ghidra.analysis_workers 必须在 1 到 8 之间")
     port = _integer(value("GHIDRA_MCP_PORT", server, "port", 8765), key="server.port")
     if not 1 <= port <= 65535:
         raise ConfigurationError("server.port 必须在 1 到 65535 之间")
@@ -230,6 +273,9 @@ def load_settings(
     return Settings(
         install_dir=install_dir,
         analysis_timeout_seconds=analysis_timeout_seconds,
+        jvm_max_heap=jvm_max_heap,
+        tool_workers=tool_workers,
+        analysis_workers=analysis_workers,
         host=str(value("GHIDRA_MCP_HOST", server, "host", "127.0.0.1")),
         port=port,
         storage_root=Path(str(value("GHIDRA_MCP_STORAGE_ROOT", storage, "root", "data/projects"))),

@@ -439,7 +439,7 @@ def test_program_open_resolves_file_id_to_the_stored_blob(tmp_path: Path) -> Non
 
     assert fake.opened == [transfer.store.blob_path(file_id).resolve()]
     assert opened["file_id"] == file_id
-    assert tools["program_open"].contract_version == 4
+    assert tools["program_open"].contract_version == 5
 
 
 def test_program_open_file_id_is_allowed_even_when_input_root_is_set(tmp_path: Path) -> None:

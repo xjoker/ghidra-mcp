@@ -59,6 +59,10 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         function = _function(api, address)
+        # fast 档位推迟了 Objective-C 消息解析：每个函数第一次反编译前按需解析，之后记住。
+        messages_resolved = workspace.resolve_objc_messages(
+            program_id, function, timeout_seconds=max(timeout_seconds, 60)
+        )
         with decompiled(program, function, timeout_seconds) as results:
             decompiled_function = results.getDecompiledFunction()
             if decompiled_function is None:
@@ -68,6 +72,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 **_identity(function),
                 "c": text[:max_chars],
                 "truncated": len(text) > max_chars,
+                "objc_messages_resolved": messages_resolved,
             }
 
     def call_graph(program_id: str, address: str, limit: int = 100) -> dict[str, object]:
@@ -168,11 +173,12 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             "decompile_function",
             """将包含指定地址的函数反编译为 C 风格文本。
 
-输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时和文本字符上限；返回函数身份、受限 C 文本及截断标记；只读并在调用后释放反编译器。
+输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时和文本字符上限；返回函数身份、受限 C 文本、截断标记，以及 objc_messages_resolved（该函数的 Objective-C 消息是否已解析为 类::选择子 形式）；以 fast 档位分析且含 Objective-C 的程序，首次反编译某函数前会先对其函数体运行 Objective-C Message Analyzer（每个函数仅一次，在事务内完成并持久化，首次调用因此更慢）；除此之外只读并在调用后释放反编译器。
 
 何时使用：理解函数高层语义时调用；核对具体机器指令时改用 instructions_list。
 """,
             decompile_function,
+            contract_version=2,
         ),
         ToolDefinition(
             "call_graph",

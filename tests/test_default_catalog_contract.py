@@ -51,6 +51,8 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "data_type_apply",
         "function_tag_update",
         "bookmark_set",
+        "analyzers_list",
+        "analyzer_run",
         "macho_info",
         "imports_exports_list",
         "objc_classes",

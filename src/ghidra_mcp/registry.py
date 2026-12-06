@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from typing import Callable
 
 from mcp.types import ToolAnnotations
@@ -25,12 +26,28 @@ class ToolDefinition:
     contract_version: int = 1
     annotations: ToolAnnotations | None = None
     execution_lane: str = "ghidra"
+    # program：只触碰 program_id 指定的那一个程序，调用期间持有该程序的回合；
+    # workspace：不绑定单个程序（打开程序、列表、控制类），不持有任何程序回合。
+    # 缺省按处理函数是否声明 program_id 参数推断，推断结果可被显式值覆盖。
+    scope: str | None = None
 
     def __post_init__(self) -> None:
         if self.contract_version < 1:
             raise RegistryError("contract_version 必须大于或等于 1")
         if self.execution_lane not in {"ghidra", "control"}:
             raise RegistryError("execution_lane 必须是 ghidra 或 control")
+        if self.scope is None:
+            takes_program = "program_id" in inspect.signature(self.handler).parameters
+            object.__setattr__(self, "scope", "program" if takes_program else "workspace")
+        if self.scope not in {"program", "workspace"}:
+            raise RegistryError("scope 必须是 program 或 workspace")
+        if (
+            self.scope == "program"
+            and "program_id" not in inspect.signature(self.handler).parameters
+        ):
+            raise RegistryError(
+                f"工具 {self.name} 声明 scope=program 但处理函数没有 program_id 参数"
+            )
         for required in ("输入输出与副作用：", "何时使用："):
             if required not in self.description:
                 raise DescriptionError(f"工具 {self.name} 的说明缺少“{required.rstrip('：')}”段")

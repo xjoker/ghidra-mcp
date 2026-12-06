@@ -12,6 +12,8 @@ from threading import Event, RLock
 from typing import Any, Iterator, Protocol
 from uuid import uuid4
 
+from .analyzers import AnalysisPlan
+from .concurrency import ProgramLocks
 from .runtime import AnalysisCancelled, WorkspaceError
 from .transaction import program_transaction
 
@@ -48,7 +50,7 @@ class AnalysisJobError(RuntimeError):
 
 
 class AnalysisJobBusyError(AnalysisJobError):
-    """已有一个非终态分析任务。"""
+    """该程序已有一个非终态分析任务（其他程序的任务不受影响）。"""
 
 
 class AnalysisJobNotFoundError(AnalysisJobError):
@@ -63,8 +65,8 @@ class AnalysisJobShutdownError(AnalysisJobError):
     """任务管理器已进入关闭流程。"""
 
 
-class AnalysisWorkspaceBusyError(AnalysisJobError):
-    """自动分析占用唯一 Ghidra worker。"""
+class ProgramBusyError(AnalysisJobError):
+    """程序正在分析或关闭，不能执行该操作；只影响这一个程序。"""
 
 
 class _Workspace(Protocol):
@@ -130,17 +132,21 @@ class AnalysisJobJournal:
                     finished_at TEXT,
                     cancel_reason TEXT,
                     error TEXT,
-                    log_tail TEXT
+                    log_tail TEXT,
+                    profile TEXT
                 )
                 """
             )
             columns = {row[1] for row in connection.execute("PRAGMA table_info(analysis_jobs)")}
-            if "log_tail" not in columns:
-                connection.execute("ALTER TABLE analysis_jobs ADD COLUMN log_tail TEXT")
+            for column in ("log_tail", "profile"):
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE analysis_jobs ADD COLUMN {column} TEXT")
+            # 旧版本是全局只允许一个活跃任务；现在按程序各一个。
+            connection.execute("DROP INDEX IF EXISTS analysis_jobs_one_active")
             connection.execute(
                 """
-                CREATE UNIQUE INDEX IF NOT EXISTS analysis_jobs_one_active
-                ON analysis_jobs ((1))
+                CREATE UNIQUE INDEX IF NOT EXISTS analysis_jobs_one_active_per_program
+                ON analysis_jobs (program_id)
                 WHERE status IN ('queued', 'running', 'cancelling')
                 """
             )
@@ -166,6 +172,7 @@ class AnalysisJobJournal:
             "cancel_reason": row["cancel_reason"],
             "error": row["error"],
             "log_tail": row["log_tail"],
+            "profile": row["profile"],
         }
 
     @staticmethod
@@ -177,7 +184,7 @@ class AnalysisJobJournal:
             raise AnalysisJobNotFoundError(f"分析任务不存在：{job_id}")
         return row
 
-    def create(self, program_id: str) -> dict[str, str | None]:
+    def create(self, program_id: str, profile: str | None = None) -> dict[str, str | None]:
         job_id = uuid4().hex
         created_at = self._clock()
         try:
@@ -185,14 +192,16 @@ class AnalysisJobJournal:
                 connection.execute(
                     """
                     INSERT INTO analysis_jobs (
-                        analysis_job_id, program_id, status, created_at
-                    ) VALUES (?, ?, 'queued', ?)
+                        analysis_job_id, program_id, status, created_at, profile
+                    ) VALUES (?, ?, 'queued', ?, ?)
                     """,
-                    (job_id, program_id, created_at),
+                    (job_id, program_id, created_at, profile),
                 )
                 row = self._fetch(connection, job_id)
         except sqlite3.IntegrityError as error:
-            raise AnalysisJobBusyError("已有分析任务正在排队或运行") from error
+            raise AnalysisJobBusyError(
+                "已有分析任务正在排队或运行（每个程序同一时间一个）"
+            ) from error
         return self._payload(row)
 
     def get(self, job_id: str) -> dict[str, str | None]:
@@ -202,15 +211,17 @@ class AnalysisJobJournal:
         finally:
             connection.close()
 
-    def active(self) -> dict[str, str | None] | None:
+    def active(self, program_id: str | None = None) -> dict[str, str | None] | None:
         connection = self._connect()
         try:
             row = connection.execute(
                 """
                 SELECT * FROM analysis_jobs
                 WHERE status IN ('queued', 'running', 'cancelling')
+                  AND (? IS NULL OR program_id = ?)
                 LIMIT 1
-                """
+                """,
+                (program_id, program_id),
             ).fetchone()
             return None if row is None else self._payload(row)
         finally:
@@ -338,29 +349,37 @@ class AnalysisJobJournal:
 
 
 class AnalysisJobManager:
-    """控制任务状态；只有 ``run`` 会在 Ghidra executor 线程触碰程序。"""
+    """控制任务状态；只有 ``run`` 会在分析线程里、持有该程序回合时触碰程序。"""
 
-    def __init__(self, journal: AnalysisJobJournal, workspace: _Workspace) -> None:
+    def __init__(
+        self,
+        journal: AnalysisJobJournal,
+        workspace: _Workspace,
+        program_locks: ProgramLocks | None = None,
+    ) -> None:
         self.journal = journal
         self.workspace = workspace
+        self.program_locks = program_locks or ProgramLocks()
         self._lock = RLock()
         self._cancel_requested: dict[str, Event] = {}
+        self._plans: dict[str, AnalysisPlan | None] = {}
         self._monitors: dict[str, Any] = {}
         self._finalizing: set[str] = set()
         self._closing_programs: set[str] = set()
         self._shutdown = False
 
-    def create(self, program_id: str) -> dict[str, str | None]:
+    def create(self, program_id: str, plan: AnalysisPlan | None = None) -> dict[str, str | None]:
         with self._lock:
-            return self._create_locked(program_id)
+            return self._create_locked(program_id, plan)
 
     def create_and_submit(
         self,
         program_id: str,
         submit: Callable[[str], object],
+        plan: AnalysisPlan | None = None,
     ) -> dict[str, str | None]:
         with self._lock:
-            job = self._create_locked(program_id)
+            job = self._create_locked(program_id, plan)
             job_id = str(job["analysis_job_id"])
             try:
                 submit(job_id)
@@ -375,15 +394,19 @@ class AnalysisJobManager:
                 raise
             return job
 
-    def _create_locked(self, program_id: str) -> dict[str, str | None]:
+    def _create_locked(
+        self, program_id: str, plan: AnalysisPlan | None = None
+    ) -> dict[str, str | None]:
         if self._shutdown:
             raise AnalysisJobShutdownError("服务正在关闭，不能创建分析任务")
         if program_id in self._closing_programs:
             raise AnalysisJobBusyError("程序正在关闭，不能创建分析任务")
         if not self.workspace.contains(program_id):
             raise WorkspaceError(f"程序会话不存在：{program_id}")
-        job = self.journal.create(program_id)
-        self._cancel_requested[str(job["analysis_job_id"])] = Event()
+        job = self.journal.create(program_id, None if plan is None else plan.label)
+        job_id = str(job["analysis_job_id"])
+        self._cancel_requested[job_id] = Event()
+        self._plans[job_id] = plan
         return job
 
     @contextmanager
@@ -392,12 +415,10 @@ class AnalysisJobManager:
             if not self.workspace.contains(program_id):
                 raise WorkspaceError(f"程序会话不存在：{program_id}")
             if program_id in self._closing_programs:
-                raise AnalysisWorkspaceBusyError("workspace_busy：程序正在关闭")
-            active = self.journal.active()
-            if active is not None and active["program_id"] == program_id:
-                raise AnalysisWorkspaceBusyError(
-                    "workspace_busy：程序仍有活跃分析任务；请先取消并等待终态"
-                )
+                raise ProgramBusyError("program_busy：程序正在关闭")
+            active = self.journal.active(program_id)
+            if active is not None:
+                raise ProgramBusyError("program_busy：程序仍有活跃分析任务；请先取消并等待终态")
             self._closing_programs.add(program_id)
         try:
             yield
@@ -408,12 +429,55 @@ class AnalysisJobManager:
     def get(self, job_id: str) -> dict[str, str | None]:
         return self.journal.get(job_id)
 
-    def has_active(self) -> bool:
-        return self.journal.active() is not None
-
     def has_active_for(self, program_id: str) -> bool:
-        active = self.journal.active()
-        return active is not None and active["program_id"] == program_id
+        return self.journal.active(program_id) is not None
+
+    def active_job_for(self, program_id: str) -> dict[str, str | None] | None:
+        return self.journal.active(program_id)
+
+    def ensure_idle(self, program_id: str) -> None:
+        """程序正在分析时快速失败，并指明任务；其他程序不受影响。"""
+
+        active = self.journal.active(program_id)
+        if active is not None:
+            raise ProgramBusyError(
+                f"program_busy：程序 {program_id} 正在分析（analysis_job_id="
+                f"{active['analysis_job_id']}，状态 {active['status']}）；"
+                "用 analysis_status 查看进度，或 analysis_cancel 取消；其他程序不受影响"
+            )
+
+    def status(self, job_id: str) -> dict[str, Any]:
+        """任务状态加运行中的实时进度（来自任务自己的 TaskMonitor）。"""
+
+        job: dict[str, Any] = dict(self.journal.get(job_id))
+        job["progress"] = None
+        if job["status"] not in {"running", "cancelling"}:
+            return job
+        with self._lock:
+            monitor = self._monitors.get(job_id)
+        started = job["started_at"]
+        elapsed = (
+            None
+            if started is None
+            else round(
+                (datetime.now(UTC) - datetime.fromisoformat(str(started))).total_seconds(), 1
+            )
+        )
+        progress: dict[str, Any] = {
+            "message": None,
+            "progress": None,
+            "maximum": None,
+            "elapsed_seconds": elapsed,
+        }
+        if monitor is not None:
+            try:
+                progress["message"] = str(monitor.getMessage())
+                progress["progress"] = int(monitor.getProgress())
+                progress["maximum"] = int(monitor.getMaximum())
+            except Exception:
+                pass
+        job["progress"] = progress
+        return job
 
     def cancel(self, job_id: str) -> dict[str, str | None]:
         while True:
@@ -464,25 +528,36 @@ class AnalysisJobManager:
                 monitor.cancel()
 
     def run(self, job_id: str) -> None:
+        queued = self.journal.get(job_id)
+        if queued["status"] != "queued":
+            self._forget_if_terminal(job_id, queued)
+            return
+        program_id = str(queued["program_id"])
+        # 等待该程序上正在进行的工具调用结束；状态保持 queued，取消仍然即时生效。
+        with self.program_locks.hold(program_id):
+            self._run_holding_program(job_id, program_id)
+
+    def _run_holding_program(self, job_id: str, program_id: str) -> None:
         job = self.journal.try_transition(job_id, {"queued"}, "running")
         if job["status"] != "running":
             self._forget_if_terminal(job_id, job)
             return
         with self._lock:
             requested = self._cancel_requested.setdefault(job_id, Event())
+            plan = self._plans.get(job_id)
         phase = "analysis"
         result = job
         analysis_log: str | None = None
 
         def persist() -> None:
             nonlocal result
-            self.workspace.save(str(job["program_id"]))
+            self.workspace.save(program_id)
             result = self.journal.try_transition(
                 job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
             )
 
         try:
-            api = self.workspace.get(str(job["program_id"]))
+            api = self.workspace.get(program_id)
             program = api.getCurrentProgram()
             with program_transaction(
                 program,
@@ -493,6 +568,7 @@ class AnalysisJobManager:
                 try:
                     analysis_log = self.workspace.runtime.analyze(
                         program,
+                        **({} if plan is None else {"plan": plan}),
                         publish_monitor=lambda monitor: self.publish_monitor(job_id, monitor),
                         cancel_requested=requested.is_set,
                     )
@@ -557,4 +633,5 @@ class AnalysisJobManager:
             return
         self._monitors.pop(job_id, None)
         self._cancel_requested.pop(job_id, None)
+        self._plans.pop(job_id, None)
         self._finalizing.discard(job_id)

@@ -177,7 +177,12 @@ def test_journal_enforces_single_active_job_and_terminal_irreversibility(tmp_pat
     journal = AnalysisJobJournal(tmp_path / "jobs.sqlite3")
     first = journal.create("program-1")
     with pytest.raises(AnalysisJobBusyError):
-        journal.create("program-2")
+        journal.create("program-1")
+    # 不同程序的任务可以同时活跃。
+    other = journal.create("program-2")
+    assert {job["program_id"] for job in (first, other)} == {"program-1", "program-2"}
+    assert journal.active("program-2") == other
+    journal.transition(other["analysis_job_id"], "cancelled")
 
     running = journal.transition(first["analysis_job_id"], "running")
     assert running["started_at"] is not None
@@ -185,7 +190,7 @@ def test_journal_enforces_single_active_job_and_terminal_irreversibility(tmp_pat
     assert completed["finished_at"] is not None
     with pytest.raises(InvalidJobTransition):
         journal.transition(first["analysis_job_id"], "running")
-    assert journal.create("program-2")["status"] == "queued"
+    assert journal.create("program-1")["status"] == "queued"
 
 
 def test_cancel_queued_job_is_immediately_terminal(tmp_path: Path) -> None:
@@ -204,6 +209,7 @@ def test_cancel_queued_job_is_immediately_terminal(tmp_path: Path) -> None:
         "cancel_reason",
         "error",
         "log_tail",
+        "profile",
     }
     assert cancelled["log_tail"] is None
     assert cancelled["status"] == "cancelled"
@@ -338,7 +344,7 @@ def test_create_and_submit_does_not_schedule_after_busy_or_journal_failure(
 
     manager.cancel(str(first["analysis_job_id"]))
 
-    def fail_create(_program_id: str):
+    def fail_create(_program_id: str, _profile: str | None = None):
         raise sqlite3.OperationalError("journal unavailable")
 
     monkeypatch.setattr(journal, "create", fail_create)
@@ -386,13 +392,13 @@ def test_create_and_submit_rejects_missing_or_closing_program_without_job(
 
 
 def test_active_job_wins_race_against_close_reservation(tmp_path: Path) -> None:
-    from ghidra_mcp.analysis_jobs import AnalysisWorkspaceBusyError
+    from ghidra_mcp.analysis_jobs import ProgramBusyError
 
     manager, journal = _manager(tmp_path)
     submitted: list[str] = []
     created = manager.create_and_submit("program-1", submitted.append)
 
-    with pytest.raises(AnalysisWorkspaceBusyError, match="workspace_busy"):
+    with pytest.raises(ProgramBusyError, match="program_busy"):
         with manager.reserve_close("program-1"):
             pytest.fail("活跃任务存在时不得取得关闭保留")
 
@@ -512,14 +518,15 @@ def test_mcp_control_lane_stays_responsive_during_blocking_analysis(
             execution_lane="control",
         )
     )
-    registry.register(ToolDefinition("program_info", description, lambda: "unexpected"))
+    registry.register(ToolDefinition("program_info", description, lambda program_id: program_id))
     app = create_mcp_app(
         registry,
         host="127.0.0.1",
         port=8765,
         transfer=transfer,
         tool_executor=executor,
-        workspace_busy=manager.has_active,
+        program_locks=manager.program_locks,
+        program_guard=manager.ensure_idle,
     )
 
     async def poll_and_cancel() -> None:
@@ -537,8 +544,10 @@ def test_mcp_control_lane_stays_responsive_during_blocking_analysis(
             "cancelling"
         )
         assert monotonic() - started < 0.2
-        with pytest.raises(ToolError, match="workspace_busy"):
-            await ghidra_tool.run({})
+        with pytest.raises(ToolError, match="program_busy.*analysis_job_id"):
+            await ghidra_tool.run({"program_id": "program-1"})
+        # 只有被分析的程序受影响；其他程序的工具照常运行。
+        assert await ghidra_tool.run({"program_id": "program-2"}) == "program-2"
         assert sorted(latencies)[94] < 0.2
 
     try:
@@ -582,7 +591,6 @@ def test_new_mcp_client_session_can_query_existing_job(tmp_path: Path, transfer)
         port=8765,
         transfer=transfer,
         tool_executor=executor,
-        workspace_busy=manager.has_active,
     )
 
     async def query_from_new_session():

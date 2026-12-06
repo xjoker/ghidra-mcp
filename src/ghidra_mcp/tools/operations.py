@@ -1,7 +1,10 @@
 """搜索、分析和分类写入工具。"""
 
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
+from mcp.types import ToolAnnotations
+
+from .. import analyzers as profiles
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -90,11 +93,62 @@ def register_operation_tools(
                 scanned += length
         return results
 
-    def analysis_start(program_id: str) -> dict[str, str | None]:
-        return analysis_jobs.create_and_submit(program_id, submit_analysis)
+    def _known_analyzers(program_id: str) -> list[str]:
+        return workspace.analyzer_names(program_id)
 
-    def analysis_status(analysis_job_id: str) -> dict[str, str | None]:
-        return analysis_jobs.get(analysis_job_id)
+    def analysis_start(
+        program_id: str,
+        profile: Literal["fast", "full"] = "fast",
+        analyzers: dict[str, bool] | None = None,
+    ) -> dict[str, str | None]:
+        try:
+            plan = profiles.plan_for_profile(
+                profile,
+                analyzers,
+                _known_analyzers(program_id) if analyzers else (),
+            )
+        except profiles.AnalyzerSelectionError as error:
+            raise ToolInputError(str(error)) from error
+        return analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+
+    def analysis_status(analysis_job_id: str) -> dict[str, Any]:
+        return analysis_jobs.status(analysis_job_id)
+
+    def analyzers_list(program_id: str) -> list[dict[str, object]]:
+        return workspace.analyzer_catalog(program_id)
+
+    def analyzer_run(
+        program_id: str,
+        analyzer: str,
+        addresses: list[str] | None = None,
+        timeout_seconds: int = 300,
+    ) -> dict[str, object]:
+        if not 1 <= timeout_seconds <= 3600:
+            raise ToolInputError("timeout_seconds 必须在 1 到 3600 之间")
+        try:
+            profiles.require_analyzer(analyzer, _known_analyzers(program_id))
+        except profiles.AnalyzerSelectionError as error:
+            raise ToolInputError(str(error)) from error
+        if addresses is None:
+            plan = profiles.plan_for_analyzer(analyzer, _known_analyzers(program_id))
+            job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+            return {"mode": "program", **job}
+        if not 1 <= len(addresses) <= 500:
+            raise ToolInputError("addresses 必须包含 1 到 500 个函数内地址")
+        api = workspace.get(program_id)
+        functions: dict[str, Any] = {}
+        for text in addresses:
+            function = api.getFunctionContaining(_address(api, text))
+            if function is None:
+                raise ToolInputError(f"地址未包含在函数中：{text}")
+            functions[str(function.getEntryPoint())] = function
+        try:
+            outcome = workspace.run_analyzer(
+                program_id, analyzer, list(functions.values()), timeout_seconds=timeout_seconds
+            )
+        except profiles.AnalyzerSelectionError as error:
+            raise ToolInputError(str(error)) from error
+        return {"mode": "functions", **outcome}
 
     def analysis_cancel(analysis_job_id: str) -> dict[str, str | None]:
         return analysis_jobs.cancel(analysis_job_id)
@@ -169,21 +223,36 @@ def register_operation_tools(
         ),
         ToolDefinition(
             "analysis_start",
-            """为已打开程序启动持久化异步自动分析。\n\n输入输出与副作用：输入程序会话；快速返回共享任务的固定状态字段（含 log_tail，初始为 null），并把分析提交到唯一 Ghidra worker；全局仅允许一个活跃任务。\n\n何时使用：以 analyze=false 打开后补分析或需要重分析时调用；随后使用 analysis_status 轮询。\n""",
+            """为已打开程序启动持久化异步自动分析。
+
+输入输出与副作用：输入程序会话、档位 profile（fast 为默认，等于 Ghidra 默认分析器去掉实测占 71% 耗时的 Objective-C Message Analyzer，其消息解析推迟到 decompile_function 时按需完成；full 为全部默认分析器）与可选的 analyzers（按 Ghidra 精确名称逐个开关，未知名称报错并列出相近名称，名称见 analyzers_list）；快速返回共享任务的固定状态字段（含 log_tail，初始为 null；profile 为所用档位）；任务进入独立的分析线程池（并行数由 GHIDRA_MCP_ANALYSIS_WORKERS 限定，超出的任务保持 queued）；每个程序同一时间只允许一个活跃任务，不同程序的分析可以并行，且分析期间其他程序的工具照常运行，只有被分析的程序会快速失败。
+
+何时使用：以 analyze=false 打开后补分析、需要重分析，或要把 fast 分析过的程序补成 full 时调用；随后使用 analysis_status 轮询；只想补跑某一个分析器时改用 analyzer_run。
+""",
             analysis_start,
-            contract_version=2,
+            contract_version=3,
             execution_lane="control",
         ),
         ToolDefinition(
             "analysis_status",
-            """读取持久化异步分析任务状态。\n\n输入输出与副作用：输入分析任务标识；返回固定安全状态字段，其中 log_tail 是分析完成后 Ghidra 分析日志的有界尾部（如 Swift 反混淆器缺失的提示），未完成或失败时为 null；只读且不进入 Ghidra worker，同一服务 token 下的客户端共享任务视图。\n\n何时使用：program_open(analyze=true) 或 analysis_start 后轮询；客户端请求超时不代表任务停止，本工具是状态真相源。\n""",
+            """读取持久化异步分析任务状态。
+
+输入输出与副作用：输入分析任务标识；返回固定安全状态字段，其中 log_tail 是分析完成后 Ghidra 分析日志的有界尾部（如 Swift 反混淆器缺失的提示），未完成或失败时为 null；运行中另含 progress（当前分析器消息 message、progress 与 maximum、已运行秒数 elapsed_seconds，均来自该任务自己的 TaskMonitor）；只读且不进入 Ghidra worker，同一服务 token 下的客户端共享任务视图。
+
+何时使用：program_open(analyze=true) 或 analysis_start 后轮询；客户端请求超时不代表任务停止，本工具是状态真相源。
+""",
             analysis_status,
-            contract_version=2,
+            contract_version=3,
             execution_lane="control",
         ),
         ToolDefinition(
             "analysis_cancel",
-            """协作式取消持久化异步分析任务。\n\n输入输出与副作用：输入分析任务标识；queued 任务立即取消，running 任务转 cancelling 并仅调用 monitor.cancel；返回固定安全状态字段（含 log_tail）。\n\n何时使用：不再需要分析或准备关闭程序时调用；取消后继续用 analysis_status 等待终态。\n""",
+            """协作式取消持久化异步分析任务。
+
+输入输出与副作用：输入分析任务标识；queued 任务立即取消，running 任务转 cancelling 并仅调用 monitor.cancel；返回固定安全状态字段（含 log_tail）。
+
+何时使用：不再需要分析或准备关闭程序时调用；取消后继续用 analysis_status 等待终态。
+""",
             analysis_cancel,
             contract_version=2,
             execution_lane="control",
@@ -207,6 +276,38 @@ def register_operation_tools(
             "bookmark_set",
             """设置或删除指定地址的书签。\n\n输入输出与副作用：输入程序会话、地址、类型、分类和注释；comment 为 null 时删除精确匹配书签；事务失败自动回滚。\n\n何时使用：记录待办或审查锚点时调用；保存分析正文用 comment_set。\n""",
             bookmark_set,
+        ),
+        ToolDefinition(
+            "analyzers_list",
+            """列出程序可用的 Ghidra 自动分析器。
+
+输入输出与副作用：输入程序会话；返回每个分析器的精确名称、当前是否启用与说明；只读。
+
+何时使用：调用 analysis_start 的 analyzers 或 analyzer_run 前查精确名称与当前开关时调用；程序正在分析时本工具会快速失败，先用 analysis_status 等待。
+""",
+            analyzers_list,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        ),
+        ToolDefinition(
+            "analyzer_run",
+            """在函数范围或整个程序上只运行一个 Ghidra 分析器。
+
+输入输出与副作用：输入程序会话、分析器精确名称（见 analyzers_list）、可选的 1 到 500 个函数内地址与超时秒数；给出 addresses 时在这些函数体上同步运行并持久化，返回函数数量与分析器日志尾部，不触发其他待处理分析；addresses 为空时把整个程序的运行提交为异步分析任务（返回任务字段，用 analysis_status 轮询，期间只有该程序的工具快速失败）；对 Objective-C Message Analyzer 整程序运行完成后，按需解析不再重复。
+
+何时使用：fast 分析后想批量解析一组函数的 Objective-C 消息，或只补跑某个被关闭的分析器时调用；单个函数的消息解析由 decompile_function 自动完成，无需手工调用；想重新跑全部分析器时改用 analysis_start。
+""",
+            analyzer_run,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
     )
     for definition in definitions:

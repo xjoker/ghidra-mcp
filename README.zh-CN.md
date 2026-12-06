@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 56 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 58 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -112,11 +112,21 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 
 ## 异步分析流程
 
-`program_open(file_id | binary_path, analyze=true)` 会先同步建立并持久化基础项目，然后快速返回 `program_id`、`analysis_job_id` 和 `queued` 状态。之后轮询 `analysis_status(analysis_job_id)`，直到状态进入 `completed`、`failed`、`cancelled` 或 `interrupted`。以 `analyze=false` 打开时只返回程序信息；也可稍后调用 `analysis_start(program_id)`。
+`program_open(file_id | binary_path, analyze=true)` 会先同步建立并持久化基础项目，然后快速返回 `program_id`、`analysis_job_id` 和 `queued` 状态。之后轮询 `analysis_status(analysis_job_id)`，直到状态进入 `completed`、`failed`、`cancelled` 或 `interrupted`。以 `analyze=false` 打开时只返回程序信息；也可稍后调用 `analysis_start(program_id)`。`analysis_profile`（默认 `fast`，或 `full`）决定运行哪些分析器，见下文“大型应用”；任务运行时 `analysis_status` 还会返回实时 `progress`（当前分析器消息、进度、最大值、已运行秒数）。
 
-客户端请求超时或断线不代表分析停止，持久化的 `analysis_status` 才是状态真相源。`analysis_cancel` 是协作式取消：排队任务会立即取消，运行中的任务先进入 `cancelling`，待 Ghidra monitor 响应后进入终态。分析占用唯一 Ghidra worker 时，其他 Ghidra 工具会快速返回 `workspace_busy`，不会静默排队到客户端超时；`analysis_status`、`analysis_cancel` 和 `/health` 仍可用。
+客户端请求超时或断线不代表分析停止，持久化的 `analysis_status` 才是状态真相源。`analysis_cancel` 是协作式取消：排队任务会立即取消，运行中的任务先进入 `cancelling`，待 Ghidra monitor 响应后进入终态。分析只阻塞被分析的那一个程序：该程序上的工具会快速返回 `program_busy`（指明 `analysis_job_id`），不会静默排队到客户端超时；其他程序上的工具照常运行；`analysis_status`、`analysis_cancel` 和 `/health` 始终可用。
 
 活跃分析期间不能关闭对应程序。需要关闭时，先调用 `analysis_cancel`，轮询到终态，再调用 `program_close`。Streamable HTTP 当前是单 token、单租户服务；使用同一 token 的连接共享分析任务和状态。
+
+## 大型应用
+
+大型 iOS 应用分析耗时很长，服务既不让 AI 干等，也不重复做同样的工作。
+
+- **fast 档位（默认）。** `program_open(..., analysis_profile="fast")` 与 `analysis_start(program_id, profile="fast")` 运行 Ghidra 默认分析器，但关闭 `Objective-C Message Analyzer`。实测在 21.8 MB 的 Swift/ObjC 应用上它占 71% 的时间（2474 秒中的 1768 秒；关闭后 594 秒）。`profile="full"` 运行全部分析器；`analyzers={"<精确名称>": false}` 逐个开关（未知名称报错并列出相近名称；`analyzers_list` 查看名称、状态与说明）。档位表集中在 `src/ghidra_mcp/analyzers.py`，程序按哪个档位分析会被持久化并由 `program_info` 返回。
+- **按需解析 Objective-C 消息。** 以 fast 分析的程序，`decompile_function` 在反编译某个函数前先对该函数运行 Objective-C Message Analyzer（每个函数一次，事务内完成并持久化），`objc_msgSend` 调用因此显示为 `类::选择子`；结果带 `objc_messages_resolved`。`analyzer_run(program_id, analyzer, addresses)` 可对最多 500 个函数批量执行；省略 `addresses` 时作为分析任务对整个程序运行。
+- **并行。** 工具跑在 `GHIDRA_MCP_TOOL_WORKERS` 个线程的线程池（默认 4），分析任务跑在独立的 `GHIDRA_MCP_ANALYSIS_WORKERS` 线程池（默认 2，多出的任务保持 `queued`）。同一程序的调用按顺序一次一个，不同程序并行；程序 A 分析时 AI 可以继续操作程序 B。
+- **不重复分析。** 项目身份是字节的 SHA-256 加导入选项（`fat_arch`、`dyld_image`、语言、编译器、loader），与路径无关。同样的字节再次上传或从 IPA 再次提取，会复用已有项目及其分析：`program_open` 返回 `already_analyzed`（或正在运行的任务）；本服务已打开该项目时返回同一个 `program_id` 并带 `reused: true`。用 `analysis_start(profile="full")` 把 fast 分析补成 full。
+- **内存。** `GHIDRA_MCP_JVM_MAX_HEAP` 默认是容器内存的 `70%`（`-XX:MaxRAMPercentage`），也可写绝对值如 `24g`（`-Xmx`）。21.8 MB 应用的峰值堆约 1.2 GB；每个并行分析或反编译都会增加占用，按每个并发分析预留数 GB。`program_info.jvm_max_heap_mb` 显示实际最大堆。
 
 ## 配置
 
@@ -126,6 +136,9 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 |---|---:|---|
 | `GHIDRA_INSTALL_DIR` | 无 | Ghidra 安装目录；必填 |
 | `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `3600` | 自动分析期限，范围 1–86400 秒 |
+| `GHIDRA_MCP_JVM_MAX_HEAP` | `70%` | JVM 最大堆：容器内存的百分比（`70%`，1–95）或绝对值（`24g`、`2048m`） |
+| `GHIDRA_MCP_TOOL_WORKERS` | `4` | Ghidra 工具调用线程数，范围 1–16；同一程序仍一次只服务一个调用 |
+| `GHIDRA_MCP_ANALYSIS_WORKERS` | `2` | 并发分析任务数，范围 1–8；其余保持 `queued` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP 监听地址 |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP 端口，范围 1–65535 |
 | `GHIDRA_MCP_PUBLIC_URL` | 无 | 必填，客户端实际访问的根 URL，也用于生成传输 URL；`http://` 仅限 `localhost` 和 loopback IP，其余主机必须使用 `https://` |

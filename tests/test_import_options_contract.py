@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+import types
 import struct
 
 import pytest
@@ -187,6 +188,11 @@ def test_modern_context_wires_loader_language_compiler_and_slice(
     class Project:
         def close(self):
             pass
+
+        def getProjectData(self):
+            return types.SimpleNamespace(
+                getRootFolder=lambda: types.SimpleNamespace(getFiles=lambda: [])
+            )
 
     builder = Builder()
 

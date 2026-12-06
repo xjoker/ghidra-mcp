@@ -14,7 +14,10 @@ from types import ModuleType
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
-from . import dyld, swift_demangler
+from . import analyzers, dyld, swift_demangler
+from .analyzers import AnalysisPlan
+from .concurrency import ProgramLocks
+from .config import jvm_heap_argument
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
 
 
@@ -128,7 +131,14 @@ class _ProgramRecord:
     path: Path
     context: Any
     api: Any
+    project_key: tuple[str, str]
     fat_arch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedProgram:
+    program_id: str
+    reused: bool
 
 
 class GhidraRuntime:
@@ -138,14 +148,20 @@ class GhidraRuntime:
         *,
         pyghidra_module: ModuleType | Any | None = None,
         analysis_timeout_seconds: int = 3600,
+        jvm_max_heap: str = "70%",
     ) -> None:
         self.install_dir = install_dir.resolve()
         if pyghidra_module is None:
             import pyghidra
+            from pyghidra.launcher import HeadlessPyGhidraLauncher
 
             pyghidra_module = pyghidra
+            self._launcher_class: Any | None = HeadlessPyGhidraLauncher
+        else:
+            self._launcher_class = getattr(pyghidra_module, "HeadlessPyGhidraLauncher", None)
         self.pyghidra = pyghidra_module
         self.analysis_timeout_seconds = analysis_timeout_seconds
+        self.jvm_args = (jvm_heap_argument(jvm_max_heap),)
         self._launcher: object | None = None
         self._lock = RLock()
 
@@ -159,19 +175,115 @@ class GhidraRuntime:
                     detected = ".".join(str(part) for part in version)
                     minimum = ".".join(str(part) for part in _MINIMUM_GHIDRA_VERSION)
                     raise WorkspaceError(f"Ghidra {detected} 低于安全最低版本 {minimum}")
-                self._launcher = self.pyghidra.start(install_dir=self.install_dir)
+                self._launcher = self._start_jvm()
             return self._launcher
+
+    def _start_jvm(self) -> object:
+        """经 pyghidra 的启动器带 JVM 参数启动；没有启动器的替身模块退回 ``start``。"""
+
+        if self._launcher_class is None:
+            return self.pyghidra.start(install_dir=self.install_dir)
+        launcher = self._launcher_class(install_dir=self.install_dir)
+        launcher.add_vmargs(*self.jvm_args)
+        launcher.start()
+        return launcher
+
+    def heap_max_mb(self) -> int | None:
+        """JVM 的实际最大堆（MiB）；JVM 尚未启动时为 None。"""
+
+        if self._launcher is None or self._launcher_class is None:
+            return None
+        from java.lang import Runtime
+
+        return int(Runtime.getRuntime().maxMemory()) // 2**20
 
     def analyze(
         self,
         program: Any,
         *,
+        plan: AnalysisPlan | None = None,
         publish_monitor: Callable[[Any], None] | None = None,
         cancel_requested: Callable[[], bool] | None = None,
     ) -> str:
-        """运行自动分析并返回 Ghidra 分析日志（可能为空）。"""
+        """按计划运行自动分析（或单个分析器）并返回 Ghidra 分析日志（可能为空）。"""
 
         self.ensure_started()
+        if plan is not None and plan.only is not None:
+            only = plan.only
+
+            def work(monitor: Any) -> str:
+                try:
+                    return analyzers.run_analyzer(
+                        program,
+                        only,
+                        None,
+                        monitor,
+                        after=(
+                            analyzers.mark_objc_messages_resolved
+                            if only == analyzers.OBJC_MESSAGE_ANALYZER
+                            else None
+                        ),
+                    )
+                finally:
+                    monitor.cancel()  # 释放 PyGhidraTaskMonitor 的超时计时器
+        else:
+            if plan is not None:
+                analyzers.apply_plan(program, plan)
+
+            def work(monitor: Any) -> str:
+                return self.pyghidra.analyze(program, monitor=monitor)
+
+        log = self._monitored(work, publish_monitor, cancel_requested)
+        if plan is not None:
+            analyzers.record_plan(program, plan)
+        return log
+
+    def run_analyzer_on(
+        self,
+        program: Any,
+        name: str,
+        body: Any,
+        *,
+        timeout_seconds: int,
+        persist: Callable[[], None] | None = None,
+        after: Callable[[Any], None] | None = None,
+    ) -> str:
+        """同步在给定地址集上运行一个分析器（调用方已持有该程序的回合）。"""
+
+        self.ensure_started()
+        monitor = self.pyghidra.task_monitor(timeout_seconds)
+        try:
+            return analyzers.run_analyzer(
+                program, name, body, monitor, persist=persist, after=after
+            )
+        finally:
+            monitor.cancel()
+
+    def resolve_objc_messages(
+        self,
+        program: Any,
+        function: Any,
+        *,
+        timeout_seconds: int,
+        persist: Callable[[], None] | None = None,
+    ) -> bool:
+        """反编译前按需解析一个函数的 Objective-C 消息；失败不影响反编译，返回是否已解析。"""
+
+        self.ensure_started()
+        monitor = self.pyghidra.task_monitor(timeout_seconds)
+        try:
+            return analyzers.resolve_objc_messages(program, function, monitor, persist=persist)
+        except Exception:
+            return False
+        finally:
+            monitor.cancel()
+
+    def _monitored(
+        self,
+        work: Callable[[Any], str],
+        publish_monitor: Callable[[Any], None] | None,
+        cancel_requested: Callable[[], bool] | None,
+    ) -> str:
         deadline = monotonic() + self.analysis_timeout_seconds
         monitor = self.pyghidra.task_monitor(self.analysis_timeout_seconds)
         if publish_monitor is not None:
@@ -179,7 +291,7 @@ class GhidraRuntime:
         elif cancel_requested is not None and cancel_requested():
             monitor.cancel()
         try:
-            log = self.pyghidra.analyze(program, monitor=monitor)
+            log = work(monitor)
         except BaseException:
             if cancel_requested is not None and cancel_requested():
                 raise AnalysisCancelled("自动分析已由客户端取消") from None
@@ -236,7 +348,7 @@ class GhidraRuntime:
         project = self.pyghidra.open_project(location, name, create=True)
         options = import_options or ImportOptions()
         program_name = f"{binary.name}{options.program_name_suffix}"
-        project_path = f"/{program_name}"
+        project_path = self._existing_program_path(project, program_name)
         try:
             existing_context = self.pyghidra.program_context(project, project_path)
             try:
@@ -296,6 +408,17 @@ class GhidraRuntime:
                 close_source()
         finally:
             project.close()
+
+    @staticmethod
+    def _existing_program_path(project: Any, program_name: str) -> str:
+        """项目按内容建立，只会含一个程序；同样的字节以不同文件名再次上传时仍命中它。"""
+
+        names = [
+            str(file.getName()) for file in project.getProjectData().getRootFolder().getFiles()
+        ]
+        if program_name in names or len(names) != 1:
+            return f"/{program_name}"
+        return f"/{names[0]}"
 
     def _flat_api(self, program: Any) -> Any:
         from ghidra.program.flatapi import FlatProgramAPI
@@ -358,17 +481,20 @@ class GhidraRuntime:
         api.getCurrentProgram().save("ghidra-mcp", self.pyghidra.task_monitor())
 
 
-def _persistent_project_name(binary: Path, import_identity: str = "") -> str:
+def file_sha256(path: Path) -> str:
     digest = sha256()
-    digest.update(str(binary).encode("utf-8"))
-    digest.update(b"\0")
-    if import_identity:
-        digest.update(import_identity.encode("utf-8"))
-        digest.update(b"\0")
-    with binary.open("rb") as stream:
+    with path.open("rb") as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
-    return f"{binary.name}-{digest.hexdigest()[:20]}"
+    return digest.hexdigest()
+
+
+def _content_project_name(content_sha256: str, import_identity: str = "") -> str:
+    """项目身份 = 字节内容 + 导入选项，与文件路径无关：同样的字节再次上传复用同一个项目。"""
+
+    if not import_identity:
+        return content_sha256[:24]
+    return f"{content_sha256[:24]}-{sha256(import_identity.encode('utf-8')).hexdigest()[:8]}"
 
 
 def _check_dyld(binary: Path, requested: ImportOptions | None) -> None:
@@ -430,8 +556,13 @@ class ProgramWorkspace:
             self.project_location.mkdir(parents=True, exist_ok=True)
         self._programs: dict[str, _ProgramRecord] = {}
         self._lock = RLock()
+        # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
+        self._project_locks = ProgramLocks()
 
-    def open(
+    def open(self, binary_path: Path, **options: Any) -> str:
+        return self.open_program(binary_path, **options).program_id
+
+    def open_program(
         self,
         binary_path: Path,
         *,
@@ -439,7 +570,10 @@ class ProgramWorkspace:
         analyze: bool = True,
         extra_root: Path | None = None,
         import_options: ImportOptions | None = None,
-    ) -> str:
+        content_sha256: str | None = None,
+    ) -> OpenedProgram:
+        """打开程序；同一内容与导入选项的项目已在本服务打开时返回既有会话（reused=True）。"""
+
         binary = binary_path.resolve()
         if self.input_root is not None:
             allowed = [self.input_root]
@@ -450,33 +584,50 @@ class ProgramWorkspace:
         if not binary.is_file():
             raise WorkspaceError(f"输入二进制不存在：{binary}")
         resolved = _resolve_import_options(binary, import_options)
-        project_name = _persistent_project_name(
-            binary, "" if resolved is None else resolved.identity()
+        project_name = _content_project_name(
+            content_sha256 or file_sha256(binary), "" if resolved is None else resolved.identity()
         )
-        self.runtime.ensure_started()
         effective_location = (
             project_location.resolve() if project_location is not None else self.project_location
         )
-        context = self.runtime.program_context(
-            binary,
-            project_location=effective_location,
-            project_name=project_name,
-            analyze=analyze,
-            import_options=resolved,
-        )
-        api = context.__enter__()
-        try:
-            if analyze:
-                self.runtime.save(api)
-        except BaseException:
-            context.__exit__(*sys.exc_info())
-            raise
-        program_id = uuid4().hex
-        with self._lock:
-            self._programs[program_id] = _ProgramRecord(
-                binary, context, api, None if resolved is None else resolved.fat_arch
+        project_key = (str(effective_location), project_name)
+        with self._project_locks.hold("/".join(project_key)):
+            with self._lock:
+                existing = next(
+                    (
+                        program_id
+                        for program_id, record in self._programs.items()
+                        if record.project_key == project_key
+                    ),
+                    None,
+                )
+            if existing is not None:
+                return OpenedProgram(existing, True)
+            self.runtime.ensure_started()
+            context = self.runtime.program_context(
+                binary,
+                project_location=effective_location,
+                project_name=project_name,
+                analyze=analyze,
+                import_options=resolved,
             )
-        return program_id
+            api = context.__enter__()
+            try:
+                if analyze:
+                    self.runtime.save(api)
+            except BaseException:
+                context.__exit__(*sys.exc_info())
+                raise
+            program_id = uuid4().hex
+            with self._lock:
+                self._programs[program_id] = _ProgramRecord(
+                    binary,
+                    context,
+                    api,
+                    project_key,
+                    None if resolved is None else resolved.fat_arch,
+                )
+        return OpenedProgram(program_id, False)
 
     def get(self, program_id: str) -> Any:
         with self._lock:
@@ -527,6 +678,8 @@ class ProgramWorkspace:
                 created_version is not None and created_version < _MINIMUM_GHIDRA_VERSION
             ),
             "program_options": program_options,
+            **analyzers.read_state(program),
+            "jvm_max_heap_mb": self.runtime.heap_max_mb(),
         }
 
     def close(self, program_id: str) -> None:
@@ -535,15 +688,70 @@ class ProgramWorkspace:
                 record = self._programs[program_id]
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
-            self.runtime.save(record.api)
+        # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
+        self.runtime.save(record.api)
+        with self._lock:
             del self._programs[program_id]
-            record.context.__exit__(None, None, None)
+        record.context.__exit__(None, None, None)
 
     def save(self, program_id: str) -> None:
         self.runtime.save(self.get(program_id))
 
     def analyze(self, program_id: str) -> None:
         self.runtime.analyze(self.get(program_id).getCurrentProgram())
+
+    def analysis_state(self, program_id: str) -> dict[str, str | None]:
+        return analyzers.read_state(self.get(program_id).getCurrentProgram())
+
+    def analyzer_catalog(self, program_id: str) -> list[dict[str, object]]:
+        self.runtime.ensure_started()
+        return analyzers.list_analyzers(self.get(program_id).getCurrentProgram())
+
+    def analyzer_names(self, program_id: str) -> list[str]:
+        self.runtime.ensure_started()
+        return analyzers.analyzer_names(self.get(program_id).getCurrentProgram())
+
+    def run_analyzer(
+        self,
+        program_id: str,
+        name: str,
+        function_addresses: list[Any],
+        *,
+        timeout_seconds: int,
+    ) -> dict[str, object]:
+        """在给定函数体上同步运行一个分析器并持久化；调用方已持有该程序的回合。"""
+
+        from ghidra.program.model.address import AddressSet
+
+        program = self.get(program_id).getCurrentProgram()
+        body = AddressSet()
+        for function in function_addresses:
+            body.add(function.getBody())
+
+        def remember(target: Any) -> None:
+            for function in function_addresses:
+                analyzers.remember_objc_resolved(target, function.getEntryPoint())
+
+        log = self.runtime.run_analyzer_on(
+            program,
+            name,
+            body,
+            timeout_seconds=timeout_seconds,
+            persist=lambda: self.save(program_id),
+            after=remember if name == analyzers.OBJC_MESSAGE_ANALYZER else None,
+        )
+        return {"analyzer": name, "functions": len(function_addresses), "log_tail": log[-2000:]}
+
+    def resolve_objc_messages(
+        self, program_id: str, function: Any, *, timeout_seconds: int
+    ) -> bool:
+        program = self.get(program_id).getCurrentProgram()
+        return self.runtime.resolve_objc_messages(
+            program,
+            function,
+            timeout_seconds=timeout_seconds,
+            persist=lambda: self.save(program_id),
+        )
 
     def close_all(self) -> None:
         with self._lock:

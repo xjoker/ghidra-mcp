@@ -92,6 +92,9 @@ class FakeWorkspace:
         assert program_id == "program-1"
         return FakeAPI()
 
+    def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+        return False
+
 
 class FakeDecompiledFunction:
     def getC(self) -> str:
@@ -143,6 +146,7 @@ def test_analysis_tools_decompile_and_build_graphs(monkeypatch: pytest.MonkeyPat
         "entry_point": "00400010",
         "c": "int worker(void) { return 7; }",
         "truncated": False,
+        "objc_messages_resolved": False,
     }
     assert decompiler.disposed is True
     assert tools["call_graph"]("program-1", "00400010") == {
@@ -169,6 +173,7 @@ def test_analysis_outputs_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         "entry_point": "00400010",
         "c": "int worker",
         "truncated": True,
+        "objc_messages_resolved": False,
     }
     graph = tools["call_graph"]("program-1", "00400010", limit=1)
     assert len(graph["callers"]) <= 1

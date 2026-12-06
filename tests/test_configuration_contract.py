@@ -404,9 +404,9 @@ def test_analysis_timeout_is_configurable_but_bounded() -> None:
         environ={**VALID_ENV, "GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS": "17"},
     )
 
-    assert default.analysis_timeout_seconds == 300
+    assert default.analysis_timeout_seconds == 3600
     assert configured.analysis_timeout_seconds == 17
-    for invalid in ("0", "3601"):
+    for invalid in ("0", "86401"):
         with pytest.raises(ConfigurationError, match="analysis_timeout_seconds"):
             load_settings(
                 config_path=None,

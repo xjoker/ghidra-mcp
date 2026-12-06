@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 from threading import RLock
@@ -14,6 +14,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
+from . import dyld
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
 
 
@@ -38,6 +39,14 @@ def _parse_version(text: str) -> tuple[int, int, int] | None:
     major, minor, patch = match.groups()
     return int(major), int(minor), int(patch or 0)
 
+
+# 12.2 的 DyldCacheExtractLoader 选项：显式打开能显著改善分析质量的公共组件。
+_DYLD_COMPONENT_OPTIONS = (
+    "Add libobjc.dylib",
+    "Add CONST_DATA",
+    "Add TEXT_STUBS",
+    "Add READ_ONLY_DATA",
+)
 
 _PROGRAM_INFO_OPTIONS = (
     "Executable Format",
@@ -77,6 +86,7 @@ class ImportOptions:
     loader: str | None = None
     fat_arch: str | None = None
     fat_slice: FatSlice | None = None
+    dyld_image: str | None = None
 
     @property
     def is_default(self) -> bool:
@@ -85,6 +95,7 @@ class ImportOptions:
             and self.compiler_spec_id is None
             and self.loader is None
             and self.fat_slice is None
+            and self.dyld_image is None
         )
 
     def identity(self) -> str:
@@ -96,11 +107,19 @@ class ImportOptions:
             else f"{self.fat_slice.arch}:{self.fat_slice.offset}:{self.fat_slice.size}"
         )
         return "|".join(
-            (self.language_id or "", self.compiler_spec_id or "", self.loader or "", slice_part)
+            (
+                self.language_id or "",
+                self.compiler_spec_id or "",
+                self.loader or "",
+                slice_part,
+                self.dyld_image or "",
+            )
         )
 
     @property
     def program_name_suffix(self) -> str:
+        if self.dyld_image is not None:
+            return f"@{PurePosixPath(self.dyld_image).name}"
         return "" if self.fat_slice is None else f"@{self.fat_slice.arch}"
 
 
@@ -118,7 +137,7 @@ class GhidraRuntime:
         install_dir: Path,
         *,
         pyghidra_module: ModuleType | Any | None = None,
-        analysis_timeout_seconds: int = 300,
+        analysis_timeout_seconds: int = 3600,
     ) -> None:
         self.install_dir = install_dir.resolve()
         if pyghidra_module is None:
@@ -237,8 +256,10 @@ class GhidraRuntime:
                 return
 
             close_source: Callable[[], None] = _noop
-            if options.fat_slice is None:
-                source: Any = str(binary)
+            if options.dyld_image is not None:
+                source, close_source = self._open_dyld_image(binary, options.dyld_image)
+            elif options.fat_slice is None:
+                source = str(binary)
             else:
                 source, close_source = self._open_slice_provider(
                     binary, options.fat_slice.offset, options.fat_slice.size
@@ -250,6 +271,10 @@ class GhidraRuntime:
                     .project(project)
                     .name(program_name)
                 )
+                if options.dyld_image is not None:
+                    builder = builder.loaders(self._dyld_loader_class())
+                    for option in _DYLD_COMPONENT_OPTIONS:
+                        builder = builder.addLoaderArg(option, "true")
                 if options.loader is not None:
                     builder = builder.loaders(options.loader)
                 if options.language_id is not None:
@@ -299,6 +324,29 @@ class GhidraRuntime:
 
         return wrapper, close
 
+    def _open_dyld_image(self, binary: Path, image: str) -> tuple[Any, Callable[[], None]]:
+        """挂载 dyld_shared_cache 文件系统并返回镜像的 FSRL；Ghidra 按文件名在 base 旁查找子缓存。"""
+
+        from ghidra.file.formats.ios.dyldcache import DyldCacheFileSystem
+        from ghidra.formats.gfilesystem import FileSystemService
+        from java.io import File
+
+        service = FileSystemService.getInstance()
+        local = service.getLocalFSRL(File(str(binary)))
+        filesystem = service.mountSpecificFileSystem(
+            local, DyldCacheFileSystem.class_, self.pyghidra.task_monitor()
+        )
+        entry = filesystem.lookup(image)
+        if entry is None:
+            filesystem.close()
+            raise WorkspaceError(f"dyld_shared_cache 文件系统中没有镜像：{image}")
+        return entry.getFSRL(), filesystem.close
+
+    def _dyld_loader_class(self) -> Any:
+        from ghidra.app.util.opinion import DyldCacheExtractLoader
+
+        return DyldCacheExtractLoader.class_
+
     def _new_consumer(self) -> Any:
         from java.lang import Object
 
@@ -323,9 +371,37 @@ def _persistent_project_name(binary: Path, import_identity: str = "") -> str:
     return f"{binary.name}-{digest.hexdigest()[:20]}"
 
 
+def _check_dyld(binary: Path, requested: ImportOptions | None) -> None:
+    """dyld_shared_cache 必须配 dyld_image；dyld_image 必须指向已齐备的缓存里的真实镜像。"""
+
+    image = None if requested is None else requested.dyld_image
+    if not dyld.is_dyld_cache(binary):
+        if image is not None:
+            raise dyld.DyldError("文件不是 dyld_shared_cache，不能使用 dyld_image")
+        return
+    if image is None:
+        raise dyld.DyldError(
+            "该文件是 dyld_shared_cache，不能整体打开；先用 dyld_cache_images 列出镜像，"
+            "再用 dyld_image 指定要打开的镜像"
+        )
+    info = dyld.parse_cache(binary)
+    missing = dyld.missing_subcaches(binary.parent, binary.name, info)
+    if missing:
+        shown = ", ".join(missing[:8]) + (f" 等共 {len(missing)} 个" if len(missing) > 8 else "")
+        raise dyld.DyldError(
+            f"dyld_shared_cache 缺少子缓存文件：{shown}；请上传后传给 dyld_cache_images 的 "
+            "subcache_file_ids，再重新 program_open"
+        )
+    if image not in {path for path, _ in dyld.images(binary, info)}:
+        raise dyld.DyldError(
+            f"缓存中没有镜像 {image}；用 dyld_cache_images 的 contains 参数搜索准确的安装路径"
+        )
+
+
 def _resolve_import_options(binary: Path, requested: ImportOptions | None) -> ImportOptions | None:
     """校验胖二进制切片选择；全默认的选项归一为 None，保持既有项目标识不变。"""
 
+    _check_dyld(binary, requested)
     slices = read_fat_slices(binary)
     wanted = None if requested is None else requested.fat_arch
     if slices is None:

@@ -28,7 +28,7 @@ def validate_http_auth_token(token: str | None) -> None:
 @dataclass(frozen=True, slots=True)
 class Settings:
     install_dir: Path | None = None
-    analysis_timeout_seconds: int = 300
+    analysis_timeout_seconds: int = 3600
     host: str = "127.0.0.1"
     port: int = 8765
     storage_root: Path = Path("data/projects")
@@ -203,12 +203,12 @@ def load_settings(
             "GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS",
             ghidra,
             "analysis_timeout_seconds",
-            300,
+            3600,
         ),
         key="ghidra.analysis_timeout_seconds",
     )
-    if not 1 <= analysis_timeout_seconds <= 3600:
-        raise ConfigurationError("ghidra.analysis_timeout_seconds 必须在 1 到 3600 之间")
+    if not 1 <= analysis_timeout_seconds <= 86400:
+        raise ConfigurationError("ghidra.analysis_timeout_seconds 必须在 1 到 86400 之间")
     port = _integer(value("GHIDRA_MCP_PORT", server, "port", 8765), key="server.port")
     if not 1 <= port <= 65535:
         raise ConfigurationError("server.port 必须在 1 到 65535 之间")

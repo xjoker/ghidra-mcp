@@ -1,5 +1,5 @@
 [ghidra]
-analysis_timeout_seconds = 300
+analysis_timeout_seconds = 3600
 
 [server]
 host = "127.0.0.1"

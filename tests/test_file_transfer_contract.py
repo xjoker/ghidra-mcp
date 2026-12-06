@@ -323,6 +323,7 @@ def test_upload_tool_issues_ticket_with_curl_example(tmp_path: Path) -> None:
         "file_delete",
         "ipa_inspect",
         "ipa_extract",
+        "dyld_cache_images",
     ]
     assert all(tool.execution_lane == "control" for tool in tools.values())
     assert tools["file_delete"].annotations.destructiveHint is True
@@ -438,7 +439,7 @@ def test_program_open_resolves_file_id_to_the_stored_blob(tmp_path: Path) -> Non
 
     assert fake.opened == [transfer.store.blob_path(file_id).resolve()]
     assert opened["file_id"] == file_id
-    assert tools["program_open"].contract_version == 3
+    assert tools["program_open"].contract_version == 4
 
 
 def test_program_open_file_id_is_allowed_even_when_input_root_is_set(tmp_path: Path) -> None:

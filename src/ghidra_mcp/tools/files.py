@@ -6,7 +6,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import ipa
+from .. import dyld, ipa
 from ..files import FileStoreError, FileTransfer, Ticket, parse_file_id, parse_sha256, sanitize_name
 from ..registry import ToolDefinition, ToolRegistry
 from .navigation import ToolInputError
@@ -121,6 +121,54 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         except ipa.IpaError as error:
             raise ToolInputError(str(error)) from error
 
+    def dyld_cache_images(
+        file_id: str,
+        subcache_file_ids: list[str] | None = None,
+        contains: str | None = None,
+        offset: int = 0,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        if offset < 0:
+            raise ToolInputError("offset 不得小于 0")
+        if not 1 <= limit <= 1000:
+            raise ToolInputError("limit 必须在 1 到 1000 之间")
+        subcache_ids = subcache_file_ids or []
+        if len(subcache_ids) > 4096:
+            raise ToolInputError("subcache_file_ids 最多 4096 个")
+        try:
+            base = parse_file_id(file_id)
+            store.get(base)
+            blob = store.blob_path(base)
+            info = dyld.parse_cache(blob)
+            linked = []
+            for sub_id in dict.fromkeys(subcache_ids):
+                sub = parse_file_id(sub_id)
+                sub_blob = store.blob_path(sub)
+                store.get(sub)
+                suffix = dyld.subcache_suffix(blob.name, info, sub_blob.name, sub_blob)
+                linked.append(
+                    {"suffix": suffix, "file_id": sub, "file_name": store.link_beside(base, sub)}
+                )
+            everything = dyld.images(blob, info)
+        except (FileStoreError, dyld.DyldError) as error:
+            raise ToolInputError(str(error)) from error
+        needle = None if contains is None else contains.lower()
+        matched = [item for item in everything if needle is None or needle in item[0].lower()]
+        missing = dyld.missing_subcaches(blob.parent, blob.name, info)
+        return {
+            "file_id": base,
+            "name": blob.name,
+            "cache": info.to_json(base_name=blob.name, missing=missing),
+            "linked": linked,
+            "ready": not missing,
+            "total": len(matched),
+            "offset": offset,
+            "images": [
+                {"path": path, "address": f"0x{address:x}"}
+                for path, address in matched[offset : offset + limit]
+            ],
+        }
+
     definitions = (
         ToolDefinition(
             "file_upload_create",
@@ -220,6 +268,23 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
                 readOnlyHint=False,
                 destructiveHint=False,
                 idempotentHint=False,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "dyld_cache_images",
+            """登记 dyld_shared_cache 的子缓存并列出其中的镜像。
+
+输入输出与副作用：输入已上传基础缓存的 file_id（如 dyld_shared_cache_arm64e）、其子缓存文件的 file_id 列表（文件名须为基础文件名加头部登记的后缀，且头部 UUID 一致，否则拒绝）、可选 contains（按安装路径子串过滤，不区分大小写）、偏移与数量（1 到 1000）；把每个子缓存以原文件名链接到基础文件旁（幂等，子缓存被 file_delete 后视为缺失），返回缓存信息（魔数与架构、平台与系统版本、uuid、头部要求的全部子缓存后缀与缺失文件名）、本次登记结果、ready、匹配镜像总数，以及分页的镜像（安装路径与地址）；不启动 Ghidra，不是 dyld_shared_cache 时报错。
+
+何时使用：分析 iOS/macOS 系统框架（UIKit、Security、libobjc 等）时的第一步，用 file_upload_create 上传基础缓存与全部子缓存后调用；missing_subcaches 为空即 ready，再把确切安装路径交给 program_open 的 dyld_image；只给基础文件时先调用一次即可读到缺失清单。
+""",
+            dyld_cache_images,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
                 openWorldHint=False,
             ),
             execution_lane="control",

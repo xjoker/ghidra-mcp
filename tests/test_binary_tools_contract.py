@@ -269,6 +269,14 @@ def test_macho_info_rejects_non_macho_programs_before_parsing() -> None:
         tools["objc_classes"].handler("p1")
 
 
+def test_dyld_cache_components_count_as_macho_programs() -> None:
+    from ghidra_mcp.tools.binary import _require_macho
+
+    _require_macho(FakeProgram("Extracted DYLD Component"), "macho_info")
+    with pytest.raises(ToolInputError, match="不是 Mach-O"):
+        _require_macho(FakeProgram("Raw Binary"), "macho_info")
+
+
 # ---- imports_exports_list ---------------------------------------------------------------------
 
 

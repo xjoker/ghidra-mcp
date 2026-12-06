@@ -66,6 +66,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "file_delete",
         "ipa_inspect",
         "ipa_extract",
+        "dyld_cache_images",
     ]
     assert all(callable(tool.handler) for tool in definitions)
     assert all("输入输出与副作用：" in tool.description for tool in definitions)
@@ -82,6 +83,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "file_delete": "control",
         "ipa_inspect": "control",
         "ipa_extract": "control",
+        "dyld_cache_images": "control",
     }
     app = create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer)
     exposed = asyncio.run(app.list_tools())

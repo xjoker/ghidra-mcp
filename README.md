@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 52 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 53 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -95,6 +95,7 @@ Upload a decrypted `.ipa` with the normal file transfer flow, then:
 | --- | --- |
 | `ipa_inspect` | Read-only, no Ghidra. Returns app configuration (bundle id, version, minimum OS, URL schemes, queried schemes, ATS, background modes, usage descriptions, entitlements and associated domains from the code signature and `embedded.mobileprovision`) and every Mach-O in the bundle (main executable, frameworks, dylibs, app extensions, watch app) with architectures and per-architecture FairPlay encryption. A top-level `encrypted` flag and warning appear when any component is still encrypted. |
 | `ipa_extract` | Copy up to 32 members (paths from `ipa_inspect`) into file storage as new `extracted` files. Each `file_id` works with `program_open` (plus `fat_arch`), `file_download_create` and `file_delete`. |
+| `dyld_cache_images` | Read-only apart from linking, no Ghidra. Given an uploaded `dyld_shared_cache_*` base file and optionally its subcache `file_id`s (`subcache_file_ids`), links each subcache beside the base under its original name (idempotent; the name and header UUID must match an entry in the base header), then returns the cache header (arch, platform, OS version, uuid, expected and missing subcaches) plus a paged, `contains`-filterable image list (install path and address). |
 
 `program_open` on the `.ipa` itself fails fast and names the main executable. Members larger than `GHIDRA_MCP_MAX_UPLOAD_BYTES` are refused, as are archives with more than 200,000 entries.
 
@@ -103,6 +104,8 @@ Upload a decrypted `.ipa` with the normal file transfer flow, then:
 `macho_info` summarizes a Mach-O program (CPU type and subtype, platform and minimum OS, dylibs, rpaths, UUID, code-signature entitlements, and whether the binary is still FairPlay-encrypted, `cryptid != 0`). `objc_classes` lists Objective-C classes, protocols and categories with selectors and implementation addresses. `imports_exports_list` pages external libraries, imported symbols and export entry points. `program_info` also reports source languages, the Ghidra version that created the project, and `reanalysis_recommended` for projects created before 12.2.
 
 `program_open` accepts optional `language_id`, `compiler_spec_id` and `loader` overrides. A universal (fat) Mach-O must be opened with `fat_arch` (for example `arm64`, `arm64e`, `x86_64`; chosen by CPU subtype); without it the call fails and lists the available slices. Each slice and each override combination gets its own project.
+
+System frameworks (UIKit, Security, libobjc, ...) exist only inside `dyld_shared_cache`. Upload the base file and every subcache listed by `dyld_cache_images` (about 2-5 GB in total; each file is a separate `file_upload_create` ticket), pass the subcache `file_id`s to `dyld_cache_images` until `ready` is true, then `program_open(file_id=<base>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`. The image is imported through Ghidra 12.2's `DyldCacheExtractLoader` with libobjc, constant data, read-only data and text stubs added for better analysis; the project is named `<cache>@<image>`. `dyld_image` is exclusive with `fat_arch`, and a missing subcache or unknown image fails before Ghidra starts. A cache base inside `GHIDRA_MCP_INPUT_ROOT` works with `binary_path` when its subcaches sit beside it.
 
 Swift demangling is not available in the container: Ghidra needs the `swift-demangle` executable from a Swift toolchain, and no small, reproducibly pinned standalone build exists, so the image does not ship one. The analysis log tail returned by `analysis_status` (`log_tail`) shows when Ghidra reports it missing.
 
@@ -121,7 +124,7 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 | Variable | Default | Purpose |
 |---|---:|---|
 | `GHIDRA_INSTALL_DIR` | none | Required Ghidra installation directory |
-| `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `300` | Auto-analysis deadline, from 1 to 3600 seconds |
+| `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `3600` | Auto-analysis deadline, from 1 to 86400 seconds |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP listen address |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP port, from 1 to 65535 |
 | `GHIDRA_MCP_PUBLIC_URL` | none | Required root URL seen by clients, also used to build transfer URLs; `http://` is limited to `localhost` and loopback IPs, all other hosts require `https://` |

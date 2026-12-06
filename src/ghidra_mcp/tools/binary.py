@@ -72,8 +72,13 @@ def _load_objc_metadata(workspace: ProgramWorkspace, program: Any) -> Any:
 # ---- 共用校验 ---------------------------------------------------------------------------------
 
 
+# dyld_shared_cache 镜像经 DyldCacheExtractLoader 导入，仍是 Mach-O，只是格式名不同。
+_DYLD_COMPONENT_FORMAT = "Extracted DYLD Component"
+
+
 def _require_macho(program: Any, tool: str) -> None:
-    if "Mach-O" not in str(program.getExecutableFormat()):
+    executable_format = str(program.getExecutableFormat())
+    if "Mach-O" not in executable_format and executable_format != _DYLD_COMPONENT_FORMAT:
         raise ToolInputError(f"{tool} 只支持 Mach-O 程序；当前程序不是 Mach-O")
 
 

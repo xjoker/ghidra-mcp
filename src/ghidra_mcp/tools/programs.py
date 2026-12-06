@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from mcp.types import ToolAnnotations
 
-from .. import ipa
+from .. import dyld, ipa
 from ..files import FileStoreError, FileTransfer, parse_file_id
 from ..macho import MachoError
 from ..registry import ToolDefinition, ToolRegistry
@@ -28,6 +28,7 @@ def register_program_tools(
         compiler_spec_id: str | None = None,
         loader: str | None = None,
         fat_arch: str | None = None,
+        dyld_image: str | None = None,
     ) -> dict[str, str]:
         if (binary_path is None) == (file_id is None):
             raise ToolInputError("必须且只能提供 binary_path 或 file_id 之一")
@@ -36,18 +37,22 @@ def register_program_tools(
             ("compiler_spec_id", compiler_spec_id),
             ("loader", loader),
             ("fat_arch", fat_arch),
+            ("dyld_image", dyld_image),
         ):
             if value is not None and not value.strip():
                 raise ToolInputError(f"{label} 不能为空字符串")
+        if dyld_image is not None and fat_arch is not None:
+            raise ToolInputError("dyld_image 与 fat_arch 互斥：缓存镜像不是胖二进制切片")
         requested = ImportOptions(
             language_id=language_id,
             compiler_spec_id=compiler_spec_id,
             loader=loader,
             fat_arch=fat_arch,
+            dyld_image=dyld_image,
         )
         try:
             return _open(binary_path, file_id, analyze, requested)
-        except MachoError as error:
+        except (MachoError, dyld.DyldError) as error:
             raise ToolInputError(str(error)) from error
 
     def _open(
@@ -116,12 +121,12 @@ def register_program_tools(
             "program_open",
             """打开二进制并建立独立程序会话。
 
-输入输出与副作用：输入 file_id（上传所得）或输入根目录内的 binary_path，二者必须且只能给一个，以及是否分析；可选 language_id、compiler_spec_id、loader 覆盖 Ghidra 的自动识别（不同组合各自建立独立项目）；输入是通用（胖）Mach-O 时必须用 fat_arch（如 arm64、arm64e、x86_64，按 CPU 子类型区分）选择切片，未指定时报错并列出可用切片，不会静默选第一个；同步建立并持久化基础项目；analyze=true 时额外返回异步任务标识与 queued 状态。
+输入输出与副作用：输入 file_id（上传所得）或输入根目录内的 binary_path，二者必须且只能给一个，以及是否分析；可选 language_id、compiler_spec_id、loader 覆盖 Ghidra 的自动识别（不同组合各自建立独立项目）；输入是 dyld_shared_cache（先用 dyld_cache_images 传齐子缓存并列出镜像）时必须用 dyld_image 给出镜像安装路径（如 /System/Library/Frameworks/Security.framework/Security），经 12.2 的 DyldCacheExtractLoader 导入该镜像并自动带入 libobjc、常量数据与文本桩以改善分析，项目名为“缓存名@镜像名”，子缓存缺失、镜像不存在或与 fat_arch 同用时报错；输入是通用（胖）Mach-O 时必须用 fat_arch（如 arm64、arm64e、x86_64，按 CPU 子类型区分）选择切片，未指定时报错并列出可用切片，不会静默选第一个；同步建立并持久化基础项目；analyze=true 时额外返回异步任务标识与 queued 状态。
 
-何时使用：分析任何二进制前首先调用；上传的文件用 file_upload_create 取得 file_id，预置在输入根目录的文件用 binary_path；IPA 不能直接打开，先 ipa_inspect 再 ipa_extract 取得组件的 file_id；iOS 通用二进制先不带 fat_arch 调用一次即可读到切片列表；analyze=true 后用 analysis_status 轮询，已有会话时改用 program_list。
+何时使用：分析任何二进制前首先调用；上传的文件用 file_upload_create 取得 file_id，预置在输入根目录的文件用 binary_path；IPA 不能直接打开，先 ipa_inspect 再 ipa_extract 取得组件的 file_id；系统框架只存在于 dyld_shared_cache，先 dyld_cache_images 再带 dyld_image 调用；iOS 通用二进制先不带 fat_arch 调用一次即可读到切片列表；analyze=true 后用 analysis_status 轮询，已有会话时改用 program_list。
 """,
             program_open,
-            contract_version=3,
+            contract_version=4,
         ),
         ToolDefinition(
             "program_list",

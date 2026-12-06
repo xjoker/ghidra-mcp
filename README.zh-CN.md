@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 52 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 53 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -96,6 +96,7 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 | --- | --- |
 | `ipa_inspect` | 只读，不启动 Ghidra。返回应用配置（bundle id、版本、最低系统、URL scheme、queried schemes、ATS、后台模式、权限用途描述，以及来自代码签名与 `embedded.mobileprovision` 的 entitlements 与 associated domains），以及包内每个 Mach-O（主可执行文件、框架、dylib、App 扩展、Watch 应用）的架构与各架构的 FairPlay 加密状态；任一组件仍被加密时顶层给出 `encrypted` 与警告。 |
 | `ipa_extract` | 把最多 32 个成员（路径取自 `ipa_inspect`）复制为存储中的 `extracted` 新文件。每个 `file_id` 都可用于 `program_open`（配合 `fat_arch`）、`file_download_create` 与 `file_delete`。 |
+| `dyld_cache_images` | 除链接子缓存外只读，不启动 Ghidra。输入已上传的 `dyld_shared_cache_*` 基础文件，以及可选的子缓存 `file_id` 列表（`subcache_file_ids`）；把每个子缓存以原文件名链接到基础文件旁（幂等；文件名与头部 UUID 必须与基础头部的某个条目一致），返回缓存头部（架构、平台、系统版本、uuid、要求的与缺失的子缓存），以及可分页、可用 `contains` 过滤的镜像列表（安装路径与地址）。 |
 
 对 `.ipa` 本身调用 `program_open` 会立即失败并指出主可执行文件。大于 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 的成员与超过 20 万个条目的压缩包会被拒绝。
 
@@ -104,6 +105,8 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 `macho_info` 汇总 Mach-O 程序的 CPU 类型与子类型、平台与最低系统版本、依赖库、rpath、UUID、代码签名中的 entitlements，以及二进制是否仍被 FairPlay 加密（`cryptid != 0`）。`objc_classes` 列出 Objective-C 类、协议与分类及其选择子和实现地址。`imports_exports_list` 分页列出外部库、导入符号与导出入口。`program_info` 还会返回源语言、创建项目的 Ghidra 版本，以及对 12.2 之前创建的项目给出 `reanalysis_recommended`。
 
 `program_open` 支持可选的 `language_id`、`compiler_spec_id` 和 `loader` 覆盖。通用（胖）Mach-O 必须用 `fat_arch`（如 `arm64`、`arm64e`、`x86_64`，按 CPU 子类型区分）打开；未指定时调用失败并列出可用切片。每个切片和每种覆盖组合各有独立项目。
+
+系统框架（UIKit、Security、libobjc 等）只存在于 `dyld_shared_cache` 中。上传基础文件和 `dyld_cache_images` 列出的全部子缓存（合计约 2 到 5 GB，每个文件各用一张 `file_upload_create` 票据），把子缓存的 `file_id` 传给 `dyld_cache_images` 直到 `ready` 为 true，再调用 `program_open(file_id=<基础文件>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`。镜像经 Ghidra 12.2 的 `DyldCacheExtractLoader` 导入，并带入 libobjc、常量数据、只读数据与文本桩以改善分析；项目名为 `<缓存名>@<镜像名>`。`dyld_image` 与 `fat_arch` 互斥，子缓存缺失或镜像不存在会在启动 Ghidra 前报错。基础文件位于 `GHIDRA_MCP_INPUT_ROOT` 内且子缓存在其旁边时，也可用 `binary_path`。
 
 容器内暂不支持 Swift 反混淆：Ghidra 需要 Swift 工具链中的 `swift-demangle` 可执行文件，而没有体积小且可复现固定的独立构建，所以镜像不附带。`analysis_status` 返回的分析日志尾部（`log_tail`）会显示 Ghidra 报告缺失的提示。
 
@@ -122,7 +125,7 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 | 环境变量 | 默认值 | 说明 |
 |---|---:|---|
 | `GHIDRA_INSTALL_DIR` | 无 | Ghidra 安装目录；必填 |
-| `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `300` | 自动分析期限，范围 1–3600 秒 |
+| `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `3600` | 自动分析期限，范围 1–86400 秒 |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP 监听地址 |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP 端口，范围 1–65535 |
 | `GHIDRA_MCP_PUBLIC_URL` | 无 | 必填，客户端实际访问的根 URL，也用于生成传输 URL；`http://` 仅限 `localhost` 和 loopback IP，其余主机必须使用 `https://` |

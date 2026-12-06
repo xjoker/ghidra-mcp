@@ -322,6 +322,28 @@ class FileStore:
             raise
         return stored
 
+    def link_beside(self, base_id: str, sibling_id: str) -> str:
+        """把 sibling 以原文件名链接进 base 的 data 目录，使 base 旁边有完整的兄弟文件集；幂等。
+
+        用相对符号链接：兄弟被删除后链接悬空，调用方按“不存在”处理。返回链接文件名。
+        """
+
+        self.get(base_id)
+        self.get(sibling_id)
+        base_blob, sibling_blob = self.blob_path(base_id), self.blob_path(sibling_id)
+        link = base_blob.parent / sibling_blob.name
+        if link == base_blob:
+            raise FileStoreError("不能把文件链接到自身旁边")
+        target = os.path.relpath(sibling_blob, base_blob.parent)
+        if link.is_symlink():
+            if os.readlink(link) == target:
+                return link.name
+            link.unlink()
+        elif link.exists():
+            raise FileStoreError(f"{link.name} 已作为独立文件存在于基础文件旁")
+        os.symlink(target, link)
+        return link.name
+
     def delete(self, file_id: str) -> None:
         directory = self._directory(file_id)
         if not directory.is_dir():

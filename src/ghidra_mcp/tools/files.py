@@ -2,14 +2,63 @@
 
 from datetime import datetime, timezone
 import shlex
-from typing import Any
+from typing import Any, get_args
 
 from mcp.types import ToolAnnotations
 
-from .. import dyld, ipa
-from ..files import FileStoreError, FileTransfer, Ticket, parse_file_id, parse_sha256, sanitize_name
+from .. import archives, dyld, formats, ipa
+from ..files import (
+    FileKind,
+    FileStoreError,
+    FileTransfer,
+    StoredFile,
+    Ticket,
+    parse_file_id,
+    parse_sha256,
+    sanitize_name,
+)
 from ..registry import ToolDefinition, ToolRegistry
 from .navigation import ToolInputError
+
+
+_KINDS = frozenset(get_args(FileKind))
+
+
+def _page_bounds(offset: int, limit: int, maximum: int) -> None:
+    if offset < 0:
+        raise ToolInputError("offset 不得小于 0")
+    if not 1 <= limit <= maximum:
+        raise ToolInputError(f"limit 必须在 1 到 {maximum} 之间")
+
+
+def _page(items: list[Any], offset: int, limit: int, key: str) -> dict[str, Any]:
+    end = offset + limit
+    return {
+        "total": len(items),
+        "offset": offset,
+        "next_offset": end if end < len(items) else None,
+        key: items[offset:end],
+    }
+
+
+def _hint(stored: StoredFile) -> str:
+    detected = stored.format
+    if detected.format == "ipa":
+        return "IPA 不能整体打开：program_open(file_id, member=<members 中的路径>)，主可执行文件见 ipa.main_executable"
+    if detected.format == "apk":
+        return (
+            "program_open(file_id) 经 Ghidra 的 ApkLoader 打开 DEX 代码；"
+            "原生库用 member=<native_libraries 中的路径>"
+        )
+    if detected.archive:
+        return "program_open(file_id, member=<members 中的路径>)，或 archive_extract 取出成员"
+    if detected.format == "macho_fat":
+        return f"program_open(file_id, fat_arch=<{'|'.join(detected.archs)}>)"
+    if detected.format == "dyld_cache":
+        return "先 dyld_cache_images 传齐子缓存，再 program_open(file_id, dyld_image=<安装路径>)"
+    if detected.loadable:
+        return "program_open(file_id)；要换加载器或语言先看 program_loaders"
+    return "未识别的格式：用 program_loaders 查看 Ghidra 的候选，原始镜像用 loader=BinaryLoader、language_id 与 base_address 打开"
 
 
 def _iso(epoch: float) -> str:
@@ -62,11 +111,14 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         )
         return {"file_id": file_id, **view, "max_bytes": max_bytes, "example": example}
 
-    def file_download_create(file_id: str) -> dict[str, Any]:
+    def _stored(file_id: str) -> StoredFile:
         try:
-            stored = store.get(parse_file_id(file_id))
+            return store.get(parse_file_id(file_id))
         except FileStoreError as error:
             raise ToolInputError(str(error)) from error
+
+    def file_download_create(file_id: str) -> dict[str, Any]:
+        stored = _stored(file_id)
         token, ticket = tickets.issue("download", stored.file_id)
         view = _ticket_view(token, ticket, method="GET")
         example = (
@@ -75,50 +127,104 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         return {
             "file_id": stored.file_id,
             "name": stored.name,
+            "kind": stored.kind,
             "size_bytes": stored.size_bytes,
             "sha256": stored.sha256,
             **view,
             "example": example,
         }
 
-    def file_list(offset: int = 0, limit: int = 100) -> list[dict[str, object]]:
-        if offset < 0:
-            raise ToolInputError("offset 不得小于 0")
-        if not 1 <= limit <= 1000:
-            raise ToolInputError("limit 必须在 1 到 1000 之间")
-        return [item.to_json() for item in store.list()[offset : offset + limit]]
+    def file_list(
+        kind: str | None = None,
+        format: str | None = None,
+        parent_file_id: str | None = None,
+        contains: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        _page_bounds(offset, limit, 1000)
+        if kind is not None and kind not in _KINDS:
+            raise ToolInputError(f"kind 必须是 {', '.join(sorted(_KINDS))} 之一")
+        if format is not None and format not in formats.FORMAT_NAMES:
+            raise ToolInputError(f"format 必须是 {', '.join(sorted(formats.FORMAT_NAMES))} 之一")
+        parent = None
+        if parent_file_id is not None:
+            try:
+                parent = parse_file_id(parent_file_id)
+            except FileStoreError as error:
+                raise ToolInputError(str(error)) from error
+        needle = None if contains is None else contains.lower()
+        matched = [
+            item.to_json()
+            for item in store.list()
+            if (kind is None or item.kind == kind)
+            and (format is None or item.format.format == format)
+            and (parent is None or item.parent_file_id == parent)
+            and (needle is None or needle in item.name.lower())
+        ]
+        return _page(matched, offset, limit, "files")
 
-    def file_delete(file_id: str) -> dict[str, str]:
+    def file_delete(file_id: str, include_children: bool = False) -> dict[str, Any]:
+        target = _stored(file_id)
+        children = [item for item in store.list() if item.parent_file_id == target.file_id]
+        doomed = [target, *(children if include_children else [])]
+        opened = {item["path"] for item in workspace.list_open()}
+        busy = [
+            item.file_id
+            for item in doomed
+            if str(store.blob_path(item.file_id).resolve()) in opened
+        ]
+        if busy:
+            raise ToolInputError(
+                f"这些文件仍有打开的程序会话：{', '.join(busy)}；请先 program_close，未删除任何文件"
+            )
         try:
-            parsed = parse_file_id(file_id)
-            blob = store.blob_path(parsed).resolve()
-            if any(item["path"] == str(blob) for item in workspace.list_open()):
-                raise ToolInputError("该文件仍有打开的程序会话；请先 program_close")
-            store.delete(parsed)
+            for item in doomed:
+                store.delete(item.file_id)
         except FileStoreError as error:
             raise ToolInputError(str(error)) from error
-        return {"deleted": parsed}
+        return {
+            "deleted": [item.file_id for item in doomed],
+            "children_kept": [] if include_children else [item.file_id for item in children],
+        }
 
-    def _ipa_blob(file_id: str) -> Any:
+    def file_inspect(
+        file_id: str, contains: str | None = None, offset: int = 0, limit: int = 200
+    ) -> dict[str, Any]:
+        _page_bounds(offset, limit, 1000)
+        stored = _stored(file_id)
+        blob = store.blob_path(stored.file_id)
+        result: dict[str, Any] = {
+            **stored.to_json(),
+            "source": stored.source,
+            "hint": _hint(stored),
+        }
+        if not stored.format.archive:
+            return result
         try:
-            parsed = parse_file_id(file_id)
-            store.get(parsed)
-            return store.blob_path(parsed)
-        except FileStoreError as error:
+            members = archives.loadable_members(blob, contains)
+            if stored.format.format == "ipa":
+                result["ipa"] = {"main_executable": ipa.main_executable(blob)}
+            if stored.format.format in {"apk", "aar"}:
+                result["native_libraries"] = archives.native_libraries(blob)
+        except archives.ArchiveError as error:
             raise ToolInputError(str(error)) from error
+        result["members"] = _page([item.to_json() for item in members], offset, limit, "items")
+        return result
+
+    def archive_extract(file_id: str, paths: list[str]) -> list[dict[str, Any]]:
+        parent = _stored(file_id)
+        try:
+            extracted = archives.extract(store, parent, paths, max_bytes=transfer.max_upload_bytes)
+        except (archives.ArchiveError, FileStoreError) as error:
+            raise ToolInputError(str(error)) from error
+        return [item.to_json() for item in extracted]
 
     def ipa_inspect(file_id: str) -> dict[str, Any]:
+        stored = _stored(file_id)
         try:
-            return ipa.inspect_ipa(_ipa_blob(file_id))
-        except ipa.IpaError as error:
-            raise ToolInputError(str(error)) from error
-
-    def ipa_extract(file_id: str, paths: list[str]) -> list[dict[str, Any]]:
-        try:
-            return ipa.extract_members(
-                _ipa_blob(file_id), paths, store, max_bytes=transfer.max_upload_bytes
-            )
-        except ipa.IpaError as error:
+            return ipa.inspect_ipa(store.blob_path(stored.file_id))
+        except archives.ArchiveError as error:
             raise ToolInputError(str(error)) from error
 
     def dyld_cache_images(
@@ -176,7 +282,7 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
 
 输入输出与副作用：输入文件名，可选声明大小与 sha256；创建待填充的上传槽位并返回 file_id、HTTP PUT 地址、Authorization 头、过期时间、大小上限与 curl 示例；票据短期有效，槽位只能成功上传一次。
 
-何时使用：需要把本地二进制交给服务分析前调用，随后用返回的 curl 命令上传，再把 file_id 交给 program_open；已有 file_id 时无需重复调用。
+何时使用：需要把本地文件（IPA、APK、.so、Mach-O、ELF、PE、DEX、原始镜像或任意 zip）交给服务分析前调用，随后用返回的 curl 命令上传，再把 file_id 交给 file_inspect 与 program_open；已有 file_id 时无需重复调用。
 """,
             file_upload_create,
             annotations=ToolAnnotations(
@@ -191,9 +297,9 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             "file_download_create",
             """为已存储文件签发一次下载票据；文件字节不经过 MCP。
 
-输入输出与副作用：输入 file_id；返回文件名、大小、sha256、HTTP GET 地址、Authorization 头、过期时间与 curl 示例；只创建内存票据，不修改文件。
+输入输出与副作用：输入 file_id（上传、archive_extract 提取或 program_export 导出所得均可）；返回文件名、类别、大小、sha256、HTTP GET 地址、Authorization 头、过期时间与 curl 示例；只创建内存票据，不修改文件。
 
-何时使用：需要取回已上传或服务生成的文件时调用；文件尚未上传完成或已删除时会报错。
+何时使用：需要取回已上传、从压缩包提取或服务生成的文件时调用，下载后可用 sha256 校验；文件尚未上传完成或已删除时会报错。
 """,
             file_download_create,
             annotations=ToolAnnotations(
@@ -206,11 +312,11 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         ),
         ToolDefinition(
             "file_list",
-            """列出已完成存储的文件。
+            """按条件列出已完成存储的文件。
 
-输入输出与副作用：输入偏移与数量上限（1 到 1000）；返回 file_id、文件名、来源、大小、sha256 与创建时间，按创建时间从新到旧；只读，不含尚未上传完成的槽位。
+输入输出与副作用：可选 kind（upload、extracted、export）、format（识别出的格式，如 elf、macho、macho_fat、pe、dex、apk、ipa、aar、jar、zip、dyld_cache、unknown）、parent_file_id（只列从该压缩包提取的文件）、contains（文件名子串，不区分大小写），以及偏移与数量上限（1 到 1000）；返回 total、offset、next_offset 与 files，每行含 file_id、文件名、类别、大小、sha256、创建时间、format 摘要（格式、架构、位数等）、parent_file_id 与 member；按创建时间从新到旧；只读，不含尚未上传完成的槽位。
 
-何时使用：忘记 file_id、核对上传是否完成或清理前盘点时调用；已知 file_id 时直接用 file_download_create 或 program_open。
+何时使用：忘记 file_id、核对上传是否完成、找某个压缩包已提取的成员或清理前盘点时调用；已知 file_id 时直接用 file_inspect、file_download_create 或 program_open。
 """,
             file_list,
             annotations=ToolAnnotations(
@@ -222,12 +328,29 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             execution_lane="control",
         ),
         ToolDefinition(
+            "file_inspect",
+            """识别一个存储文件的格式，压缩包则列出其中可加载的成员。
+
+输入输出与副作用：输入 file_id，可选 contains（成员路径子串，不区分大小写）、偏移与数量（1 到 1000，默认 200）；按字节识别格式并返回文件信息、format（macho 的架构与类型、macho_fat 的各切片、elf 的位数/字节序/机器/e_type/OS ABI、pe 的机器与 PE32/PE32+、dex 的版本、dyld_cache 的架构，以及 apk、ipa、aar、jar、zip、unknown）、来源 source 与下一步提示 hint；zip 家族压缩包另返回 members（按每个成员开头的魔数判定的 Mach-O、ELF、PE、DEX、dyld 缓存与嵌套 zip，含路径、大小与格式，带 total 与 next_offset 分页），IPA 另返回主可执行文件路径，APK/AAR 另返回按 ABI 分组的 lib/<abi>/*.so；只读，不启动 Ghidra，每个成员只读开头 4 KiB。
+
+何时使用：上传任何文件后的第一步，确认它是什么、该怎样打开；压缩包据此选成员交给 program_open 的 member 或 archive_extract；IPA 的应用配置与签名改用 ipa_inspect。
+""",
+            file_inspect,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
             "file_delete",
-            """删除已存储文件及其上传槽位。
+            """删除已存储文件，可连同从它提取的文件一起删除。
 
-输入输出与副作用：输入 file_id；永久删除文件字节与元数据并返回已删除标识；不删除已生成的 Ghidra 项目；仍有程序会话打开该文件时拒绝。
+输入输出与副作用：输入 file_id 与 include_children（默认 false）；永久删除文件字节与元数据，返回 deleted（已删除的 file_id）与 children_kept（未一并删除、仍可独立使用的提取文件）；include_children=true 时也删除 parent_file_id 指向它的提取文件；要删除的任一文件仍有程序会话打开时整体拒绝，不删除任何文件；不删除已生成的 Ghidra 项目。
 
-何时使用：确认不再需要该文件、需要回收磁盘空间时调用；仍在分析时先 program_close。
+何时使用：确认不再需要该文件、需要回收磁盘空间时调用；删掉压缩包同时不再需要其成员时传 include_children=true；仍在分析时先 program_close。
 """,
             file_delete,
             annotations=ToolAnnotations(
@@ -239,16 +362,16 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             execution_lane="control",
         ),
         ToolDefinition(
-            "ipa_inspect",
-            """检查已上传的解密 IPA：应用配置、安全相关设置与全部 Mach-O 组件。
+            "archive_extract",
+            """把 zip 家族压缩包（IPA、APK、AAR、JAR、zip）内的成员提取为独立的存储文件。
 
-输入输出与副作用：输入 file_id（IPA 上传所得）；返回 app（bundle_id、名称、版本、构建号、主可执行文件、最低系统、设备族、app_path）、security（URL scheme、LSApplicationQueriesSchemes、ATS 及 allows_arbitrary_loads、后台模式、各 UsageDescription、主可执行文件签名里的 entitlements、associated domains、embedded.mobileprovision 的 team id/过期时间/get-task-allow/entitlements，不校验签名）、components（按魔数识别的每个 Mach-O：zip 内路径、main/framework/dylib/app_extension/watch_app/other、所属 bundle_id、大小、架构、各架构是否 FairPlay 加密）、顶层 encrypted 与警告；只读，不启动 Ghidra，不写盘；不是 zip、没有 Payload/*.app/ 或成员超限时报错。
+输入输出与副作用：输入压缩包的 file_id 与 1 到 32 个成员路径（须与 file_inspect 或 ipa_inspect 返回的 path 完全一致，本次新提取的总解压大小不得超过上传上限）；为每个成员建立类别为 extracted、记录 parent_file_id 与 member 的存储文件，返回 path、file_id、名称、大小、sha256、format 与 reused；幂等：同一压缩包的同一成员已提取过时返回原来的文件（reused=true）而不重复写盘；成员不存在时报错并给出相近的成员名；任一成员失败则回收本次新写入的文件。
 
-何时使用：拿到 IPA 后的第一步，先确认是否已解密、有哪些框架与扩展、暴露了哪些 scheme 与权限；随后用 ipa_extract 取出要分析的组件。
+何时使用：要下载、单独检查或多次打开压缩包成员时调用；只想打开一个成员时直接用 program_open 的 member，它会做同样的提取；返回的 file_id 可交给 program_open（胖二进制需 fat_arch）、file_download_create 或 file_delete。
 """,
-            ipa_inspect,
+            archive_extract,
             annotations=ToolAnnotations(
-                readOnlyHint=True,
+                readOnlyHint=False,
                 destructiveHint=False,
                 idempotentHint=True,
                 openWorldHint=False,
@@ -256,18 +379,18 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             execution_lane="control",
         ),
         ToolDefinition(
-            "ipa_extract",
-            """把 IPA 内的组件提取为独立的存储文件，以便 program_open。
+            "ipa_inspect",
+            """检查已上传的解密 IPA：应用配置、安全相关设置与全部 Mach-O 组件。
 
-输入输出与副作用：输入 IPA 的 file_id 与 1 到 32 个 zip 成员路径（须与 ipa_inspect 返回的 path 完全一致，总解压大小不得超过上传上限）；为每个成员新建一个类别为 extracted 的存储文件并返回 path、file_id、名称、大小与 sha256；写入盘上存储，任一成员失败则回收本次已写入的文件；成员内容超过声明大小时中止。
+输入输出与副作用：输入 file_id（IPA 上传所得）；返回 app（bundle_id、名称、版本、构建号、主可执行文件、最低系统、设备族、app_path）、security（URL scheme、LSApplicationQueriesSchemes、ATS 及 allows_arbitrary_loads、后台模式、各 UsageDescription、主可执行文件签名里的 entitlements、associated domains、embedded.mobileprovision 的 team id/过期时间/get-task-allow/entitlements，不校验签名）、components（按魔数识别的每个 Mach-O：zip 内路径、main/framework/dylib/app_extension/watch_app/other、所属 bundle_id、大小、架构、各架构是否 FairPlay 加密）、顶层 encrypted 与警告；只读，不启动 Ghidra，不写盘；不是 zip、没有 Payload/*.app/ 或成员超限时报错。
 
-何时使用：ipa_inspect 之后，对要反汇编的主可执行文件、框架或扩展调用；返回的 file_id 可交给 program_open（胖二进制需 fat_arch）、file_download_create 或 file_delete。
+何时使用：拿到 IPA 后，先确认是否已解密、有哪些框架与扩展、暴露了哪些 scheme 与权限；随后用 program_open 的 member 打开组件，或用 archive_extract 取出组件。
 """,
-            ipa_extract,
+            ipa_inspect,
             annotations=ToolAnnotations(
-                readOnlyHint=False,
+                readOnlyHint=True,
                 destructiveHint=False,
-                idempotentHint=False,
+                idempotentHint=True,
                 openWorldHint=False,
             ),
             execution_lane="control",

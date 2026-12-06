@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import hmac
@@ -18,6 +18,8 @@ from threading import Lock
 import time
 from typing import Any, BinaryIO, Literal, NewType
 from uuid import uuid4
+
+from .formats import DetectedFormat, detect_path
 
 FileId = NewType("FileId", str)
 FileKind = Literal["upload", "export", "extracted"]
@@ -84,15 +86,38 @@ def sanitize_name(name: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class StoredFile:
+    """一个已完成的存储文件；extracted 文件记录它来自哪个压缩包的哪个成员。"""
+
     file_id: FileId
     name: str
     kind: FileKind
     size_bytes: int
     sha256: str
     created_at: str
+    format: DetectedFormat
+    parent_file_id: FileId | None = None
+    member: str | None = None
 
     def to_json(self) -> dict[str, object]:
-        return asdict(self)
+        return {
+            "file_id": self.file_id,
+            "name": self.name,
+            "kind": self.kind,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "created_at": self.created_at,
+            "format": self.format.to_json(),
+            "parent_file_id": self.parent_file_id,
+            "member": self.member,
+        }
+
+    @property
+    def source(self) -> dict[str, object]:
+        """客户端可见的来源：提取所得的文件指回压缩包与成员，其余指向自身。"""
+
+        if self.parent_file_id is not None:
+            return {"file_id": self.parent_file_id, "member": self.member}
+        return {"file_id": self.file_id, "member": None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +162,12 @@ class FileStore:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._inflight: set[str] = set()
         self._lock = Lock()
+        # 串行化“查找已提取的成员，否则提取”，使并发的重复提取仍只产生一个文件。
+        self.extract_lock = Lock()
         self._pending_ttl_seconds = pending_ttl_seconds
         self._max_pending = max_pending
+        # 本改动之前存储的文件没有记录格式：首次读取时识别并缓存在内存里，不改写 meta.json。
+        self._detected: dict[str, DetectedFormat] = {}
         self._sweep_stale_pending()
 
     def _sweep_stale_pending(self) -> int:
@@ -199,7 +228,19 @@ class FileStore:
             raw = json.loads(meta.read_text(encoding="utf-8"))
         except (FileNotFoundError, NotADirectoryError) as error:
             raise FileNotFoundInStoreError("文件不存在或上传尚未完成") from error
-        return StoredFile(**raw)
+        detected = DetectedFormat.from_json(raw.pop("format", None))
+        if detected is None:
+            detected = self._detect_once(file_id)
+        return StoredFile(**raw, format=detected)
+
+    def _detect_once(self, file_id: str) -> DetectedFormat:
+        with self._lock:
+            cached = self._detected.get(file_id)
+        if cached is None:
+            cached = detect_path(self.blob_path(file_id))
+            with self._lock:
+                self._detected[file_id] = cached
+        return cached
 
     def list(self) -> list[StoredFile]:
         """已完成的文件，按创建时间从新到旧；忽略待上传槽位与非法目录。"""
@@ -270,6 +311,7 @@ class FileStore:
                 size_bytes=total,
                 sha256=actual,
                 created_at=_now_iso(),
+                format=await asyncio.to_thread(detect_path, partial),
             )
             await asyncio.to_thread(self._publish, directory, stored)
             return stored
@@ -295,7 +337,13 @@ class FileStore:
         (directory / "pending.json").unlink(missing_ok=True)
 
     def add_export(
-        self, name: str, writer: Callable[[BinaryIO], None], *, kind: FileKind = "export"
+        self,
+        name: str,
+        writer: Callable[[BinaryIO], None],
+        *,
+        kind: FileKind = "export",
+        parent_file_id: FileId | None = None,
+        member: str | None = None,
     ) -> StoredFile:
         file_id = FileId(uuid4().hex)
         directory = self.root / file_id
@@ -315,6 +363,9 @@ class FileStore:
                 size_bytes=size,
                 sha256=digest.hexdigest(),
                 created_at=_now_iso(),
+                format=detect_path(partial),
+                parent_file_id=parent_file_id,
+                member=member,
             )
             self._publish(directory, stored)
         except BaseException:
@@ -344,6 +395,18 @@ class FileStore:
         os.symlink(target, link)
         return link.name
 
+    def find_extracted(self, parent_file_id: str, member: str) -> StoredFile | None:
+        """该压缩包成员此前提取出的文件；用来让重复提取返回同一个文件。"""
+
+        return next(
+            (
+                item
+                for item in self.list()
+                if item.parent_file_id == parent_file_id and item.member == member
+            ),
+            None,
+        )
+
     def delete(self, file_id: str) -> None:
         directory = self._directory(file_id)
         if not directory.is_dir():
@@ -353,6 +416,7 @@ class FileStore:
             if file_id in self._inflight:
                 raise FileConflictError("文件正在上传")
             directory.rename(tombstone)
+            self._detected.pop(file_id, None)
         shutil.rmtree(tombstone)
 
 

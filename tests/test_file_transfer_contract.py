@@ -320,15 +320,18 @@ def test_upload_tool_issues_ticket_with_curl_example(tmp_path: Path) -> None:
         "file_upload_create",
         "file_download_create",
         "file_list",
+        "file_inspect",
         "file_delete",
+        "archive_extract",
         "ipa_inspect",
-        "ipa_extract",
         "dyld_cache_images",
     ]
     assert all(tool.execution_lane == "control" for tool in tools.values())
     assert tools["file_delete"].annotations.destructiveHint is True
     assert tools["file_upload_create"].annotations.readOnlyHint is False
     assert tools["file_list"].annotations.readOnlyHint is True
+    assert tools["file_inspect"].annotations.readOnlyHint is True
+    assert tools["archive_extract"].annotations.idempotentHint is True
 
     issued = tools["file_upload_create"].handler(
         "../app.ipa", size_bytes=50, sha256=sha256(b"x" * 50).hexdigest().upper()
@@ -371,6 +374,7 @@ def test_download_tool_and_delete_tool_respect_open_sessions(tmp_path: Path) -> 
 
     issued = tools["file_download_create"](stored.file_id)
     assert issued["name"] == "out.bin" and issued["size_bytes"] == 3
+    assert issued["kind"] == "export"
     assert issued["sha256"] == sha256(b"abc").hexdigest()
     assert issued["method"] == "GET"
     token = issued["headers"]["Authorization"].removeprefix("Bearer ")
@@ -380,7 +384,10 @@ def test_download_tool_and_delete_tool_respect_open_sessions(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="program_close"):
         tools["file_delete"](stored.file_id)
     open_programs.clear()
-    assert tools["file_delete"](stored.file_id) == {"deleted": stored.file_id}
+    assert tools["file_delete"](stored.file_id) == {
+        "deleted": [stored.file_id],
+        "children_kept": [],
+    }
     with pytest.raises(ValueError):
         tools["file_download_create"](stored.file_id)
     with pytest.raises(ValueError):
@@ -439,7 +446,8 @@ def test_program_open_resolves_file_id_to_the_stored_blob(tmp_path: Path) -> Non
 
     assert fake.opened == [transfer.store.blob_path(file_id).resolve()]
     assert opened["file_id"] == file_id
-    assert tools["program_open"].contract_version == 5
+    assert opened["source"] == {"file_id": file_id, "member": None}
+    assert tools["program_open"].contract_version == 6
 
 
 def test_program_open_file_id_is_allowed_even_when_input_root_is_set(tmp_path: Path) -> None:
@@ -552,9 +560,20 @@ def test_file_list_tool_is_paginated_and_read_only(tmp_path: Path) -> None:
     everything = definition.handler()
     page = definition.handler(offset=1, limit=1)
 
-    assert len(everything) == 3 and len(page) == 1
-    assert page[0] == everything[1]
-    assert set(everything[0]) == {"file_id", "name", "kind", "size_bytes", "sha256", "created_at"}
+    assert everything["total"] == 3 and len(everything["files"]) == 3
+    assert everything["next_offset"] is None
+    assert page["files"] == [everything["files"][1]] and page["next_offset"] == 2
+    assert set(everything["files"][0]) == {
+        "file_id",
+        "name",
+        "kind",
+        "size_bytes",
+        "sha256",
+        "created_at",
+        "format",
+        "parent_file_id",
+        "member",
+    }
     with pytest.raises(ValueError):
         definition.handler(limit=0)
     with pytest.raises(ValueError):

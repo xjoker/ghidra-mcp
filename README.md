@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 58 task-oriented tools to AI clients.
+A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 60 task-oriented tools to AI clients.
 
 > The security baseline is Ghidra 12.2 or later; older installations are rejected before the JVM starts. The container image bundles Ghidra 12.2 on OpenJDK 25. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
 
@@ -72,7 +72,39 @@ curl -fsS -T ./app.bin -H 'Authorization: Bearer <ticket>' https://mcp.example/f
 curl -fsS -OJ -H 'Authorization: Bearer <ticket>' https://mcp.example/files/<file_id>
 ```
 
-Tickets last `GHIDRA_MCP_TRANSFER_TTL_SECONDS` (default 900), can be retried until they expire, and an upload slot can be filled once (a second upload returns 409). Uploads are capped by `GHIDRA_MCP_MAX_UPLOAD_BYTES`, verified against the declared size and SHA-256, and published atomically. Files live in `files/` under the storage root, so they persist with the projects volume. Stored files keep their sanitized original name (`files/<file_id>/data/<name>`), so Ghidra projects get meaningful names; `file_list` enumerates completed files. There is no automatic cleanup; use `file_delete` (refused while a session is open on the file).
+Tickets last `GHIDRA_MCP_TRANSFER_TTL_SECONDS` (default 900), can be retried until they expire, and an upload slot can be filled once (a second upload returns 409). Uploads are capped by `GHIDRA_MCP_MAX_UPLOAD_BYTES`, verified against the declared size and SHA-256, and published atomically. Files live in `files/` under the storage root, so they persist with the projects volume. Stored files keep their sanitized original name (`files/<file_id>/data/<name>`), so Ghidra projects get meaningful names. There is no automatic cleanup.
+
+### Any file Ghidra loads: IPA, APK, .so, Mach-O, ELF, PE, DEX, raw images
+
+Every stored file gets its format detected from its bytes when the upload completes (files stored before this release are detected on first use): `macho`, `macho_fat` (with its slices), `elf` (class, byte order, machine, `e_type`, OS ABI), `pe` (machine, PE32/PE32+, exe/dll), `dex` (version), `dyld_cache`, the zip family `apk`, `ipa`, `aar`, `jar`, `zip`, or `unknown`.
+
+```bash
+# Upload an APK (the same flow works for .ipa, .so, .dylib, .exe, .dex, firmware images)
+size=$(stat -c %s app.apk 2>/dev/null || stat -f %z app.apk)
+digest=$(shasum -a 256 app.apk | cut -d' ' -f1)
+# MCP: file_upload_create(filename="app.apk", size_bytes=$size, sha256="$digest")
+curl -fsS -T ./app.apk -H 'Authorization: Bearer <upload ticket>' https://mcp.example/files/<apk_id>
+# MCP: file_inspect(file_id="<apk_id>")            -> format apk, native_libraries by ABI, members
+# MCP: program_open(file_id="<apk_id>", member="lib/arm64-v8a/libnative.so")
+# MCP: program_open(file_id="<ipa_id>", member="Payload/App.app/App", fat_arch="arm64")
+# Take members out to download or keep them:
+# MCP: archive_extract(file_id="<apk_id>", paths=["lib/arm64-v8a/libnative.so"])  -> <so_id>
+# MCP: file_download_create(file_id="<so_id>")
+curl -fsS -OJ -H 'Authorization: Bearer <download ticket>' https://mcp.example/files/<so_id>
+shasum -a 256 libnative.so   # compare with the sha256 returned by archive_extract
+```
+
+| Tool | Purpose |
+| --- | --- |
+| `file_inspect` | Read-only, no Ghidra. The detected format, the file's source, and a hint for the next call. For zip-family archives, the members that look loadable by their magic (Mach-O, ELF, PE, DEX, dyld caches and nested zips; 4 KiB read per member) with path, size and format, paged with `total` and `next_offset` and filterable by `contains`; the main executable of an IPA; `lib/<abi>/*.so` of an APK or AAR grouped by ABI. |
+| `archive_extract` | Copy up to 32 members of an IPA, APK, AAR, JAR or zip into file storage as `extracted` files that record `parent_file_id` and `member`. Idempotent: the same member of the same archive returns the same file (`reused: true`). An unknown member fails and names close matches. |
+| `program_loaders` | The load specs Ghidra 12.2's `LoaderService` offers for a file, an archive member or one fat slice: loader class name (pass it as `program_open`'s `loader`), display name, language, compiler spec, `preferred` (listed first) and image base, paged and filterable by `contains`. Raw Binary offers every language. |
+| `file_list` | Completed files, newest first, filtered by `kind`, `format`, `parent_file_id` or a name substring; each row has the format summary, size, SHA-256, creation time, parent and member. |
+| `file_delete` | Deletes one file. Files extracted from it stay (they are self-contained) and are listed in `children_kept`; `include_children=true` deletes them too. Refused as a whole, deleting nothing, while any of those files backs an open program. |
+
+`program_open(file_id, member=...)` extracts the member (idempotently) and opens it like an upload; `fat_arch` and the other options apply to the member, and content-addressed reuse still works. Results, `program_list` and `program_info` report `source`: `{file_id, member}` for stored files (the archive and member for extracted ones) or `{binary_path}`. An IPA, AAR, JAR or plain zip opened without `member` fails with a hint; an APK without `member` goes to Ghidra's `ApkLoader`, which loads its DEX code.
+
+Raw images have no header. Pick a language with `program_loaders(file_id, contains="AARCH64")`, then `program_open(file_id, language_id="AARCH64:LE:64:v8A", base_address="0x100004000")`. `base_address` selects the Raw Binary loader (`loader="BinaryLoader"`), requires `language_id`, and is part of the project identity, so each base gets its own project.
 
 ## Improving output, patching and export
 
@@ -94,16 +126,15 @@ Upload a decrypted `.ipa` with the normal file transfer flow, then:
 | Tool | Purpose |
 | --- | --- |
 | `ipa_inspect` | Read-only, no Ghidra. Returns app configuration (bundle id, version, minimum OS, URL schemes, queried schemes, ATS, background modes, usage descriptions, entitlements and associated domains from the code signature and `embedded.mobileprovision`) and every Mach-O in the bundle (main executable, frameworks, dylibs, app extensions, watch app) with architectures and per-architecture FairPlay encryption. A top-level `encrypted` flag and warning appear when any component is still encrypted. |
-| `ipa_extract` | Copy up to 32 members (paths from `ipa_inspect`) into file storage as new `extracted` files. Each `file_id` works with `program_open` (plus `fat_arch`), `file_download_create` and `file_delete`. |
 | `dyld_cache_images` | Read-only apart from linking, no Ghidra. Given an uploaded `dyld_shared_cache_*` base file and optionally its subcache `file_id`s (`subcache_file_ids`), links each subcache beside the base under its original name (idempotent; the name and header UUID must match an entry in the base header), then returns the cache header (arch, platform, OS version, uuid, expected and missing subcaches) plus a paged, `contains`-filterable image list (install path and address). |
 
-`program_open` on the `.ipa` itself fails fast and names the main executable. Members larger than `GHIDRA_MCP_MAX_UPLOAD_BYTES` are refused, as are archives with more than 200,000 entries.
+Open a component with `program_open(file_id=<ipa>, member=<path from ipa_inspect>)`, or copy it out with `archive_extract`. `program_open` on the `.ipa` itself fails fast and names the main executable. Members larger than `GHIDRA_MCP_MAX_UPLOAD_BYTES` are refused, as are archives with more than 200,000 entries.
 
 ## iOS and Mach-O analysis
 
 `macho_info` summarizes a Mach-O program (CPU type and subtype, platform and minimum OS, dylibs, rpaths, UUID, code-signature entitlements, and whether the binary is still FairPlay-encrypted, `cryptid != 0`). `objc_classes` lists Objective-C classes, protocols and categories with selectors and implementation addresses (on dyld cache images it lists only the image's own classes unless `include_added_components` is set). `objc_xrefs` finds the code that sends a selector, through `__objc_selrefs` and arm64 `objc_msgSend$<selector>` stubs, and the classes and categories that implement it. `swift_types` lists Swift classes, structs, enums, protocols and conformances from Ghidra's Swift metadata parser, with fields, vtable methods and overrides; Ghidra keys types by name, so same-named types from different modules collapse into one. `swift_demangle` demangles a batch of mangled names. `imports_exports_list` pages external libraries, imported symbols and export entry points. `program_info` also reports source languages, whether the Swift demangler is available (`swift_demangler_available`), the Ghidra version that created the project, and `reanalysis_recommended` for projects created before 12.2.
 
-`program_open` accepts optional `language_id`, `compiler_spec_id` and `loader` overrides. A universal (fat) Mach-O must be opened with `fat_arch` (for example `arm64`, `arm64e`, `x86_64`; chosen by CPU subtype); without it the call fails and lists the available slices. Each slice and each override combination gets its own project.
+`program_open` accepts optional `language_id`, `compiler_spec_id` and `loader` overrides (`loader` is a loader class name from `program_loaders`, such as `MachoLoader`). A universal (fat) Mach-O must be opened with `fat_arch` (for example `arm64`, `arm64e`, `x86_64`; chosen by CPU subtype); without it the call fails and lists the available slices. Each slice and each override combination gets its own project.
 
 System frameworks (UIKit, Security, libobjc, ...) exist only inside `dyld_shared_cache`. Upload the base file and every subcache listed by `dyld_cache_images` (about 2-5 GB in total; each file is a separate `file_upload_create` ticket), pass the subcache `file_id`s to `dyld_cache_images` until `ready` is true, then `program_open(file_id=<base>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`. The image is imported through Ghidra 12.2's `DyldCacheExtractLoader` with libobjc, constant data, read-only data and text stubs added for better analysis; the project is named `<cache>@<image>`. `dyld_image` is exclusive with `fat_arch`, and a missing subcache or unknown image fails before Ghidra starts. A cache base inside `GHIDRA_MCP_INPUT_ROOT` works with `binary_path` when its subcaches sit beside it.
 
@@ -124,7 +155,7 @@ Big iOS apps take a long time to analyze, so the server avoids both waiting and 
 - **Fast profile (default).** `program_open(..., analysis_profile="fast")` and `analysis_start(program_id, profile="fast")` run Ghidra's default analyzers minus `Objective-C Message Analyzer`, which measured 71% of the time on a 21.8 MB Swift/ObjC app (1768 of 2474 s; 594 s without it). `profile="full"` runs everything. `analyzers={"<exact name>": false}` toggles single analyzers (unknown names are an error with close matches; `analyzers_list` shows names, state and descriptions). The profile table lives in `src/ghidra_mcp/analyzers.py`, and the profile a program was analyzed with is persisted and shown by `program_info`.
 - **On-demand Objective-C messages.** In a fast-analyzed program, `decompile_function` first runs the Objective-C Message Analyzer on that one function (once per function, inside a transaction, persisted) so `objc_msgSend` calls decompile as `Class::selector`. The result carries `objc_messages_resolved`. `analyzer_run(program_id, analyzer, addresses)` does the same for up to 500 functions, or for the whole program as an analysis job when `addresses` is omitted.
 - **Parallelism.** Tools run on a pool of `GHIDRA_MCP_TOOL_WORKERS` threads (default 4), analysis jobs on their own pool of `GHIDRA_MCP_ANALYSIS_WORKERS` (default 2; extra jobs stay `queued`). Calls on one program run one at a time, in order; different programs run in parallel. The AI can keep working on program B while program A analyzes.
-- **No repeated analysis.** A project is keyed by the SHA-256 of the bytes plus import options (`fat_arch`, `dyld_image`, language, compiler, loader), not by path. Uploading the same bytes again, or re-extracting them from an IPA, reuses the existing project and its analysis: `program_open` returns `already_analyzed` (or the running job), and a project already open in this server comes back as the same `program_id` with `reused: true`. Upgrade a fast analysis with `analysis_start(profile="full")`.
+- **No repeated analysis.** A project is keyed by the SHA-256 of the bytes plus import options (`fat_arch`, `dyld_image`, language, compiler, loader, `base_address`), not by path. Uploading the same bytes again, or extracting them again from an archive, reuses the existing project and its analysis: `program_open` returns `already_analyzed` (or the running job), and a project already open in this server comes back as the same `program_id` with `reused: true`. Upgrade a fast analysis with `analysis_start(profile="full")`.
 - **Batched Swift demangling.** Upstream Ghidra starts one `swift-demangle` process per Swift symbol. Before analysis the server demangles every Swift symbol in one process and hands the output to a patched `SwiftNativeDemangler` (`docker/ghidra-patch`, built into `Ghidra/patch` in the image); the patched class falls back to the per-symbol process for any name it was not given. The output is byte-for-byte what the per-symbol call prints (checked on all 9,193 Swift names of the 21.8 MB app). On that app the demangling phase of a fast analysis fell from about 360 s to about 10 s, and the whole fast analysis from 871 s to 642 s (amd64 emulated; per-process cost is lower on native Linux, but it still grows with the symbol count). The analysis log ends with how many names were preloaded and how many processes were still started.
 - **Memory.** `GHIDRA_MCP_JVM_MAX_HEAP` is `70%` of the container memory by default (`-XX:MaxRAMPercentage`), or an absolute size such as `24g` (`-Xmx`). Peak heap on the 21.8 MB app was about 1.2 GB; each parallel analysis and decompile adds to that, so budget a few GB per concurrent analysis. `program_info.jvm_max_heap_mb` shows the effective maximum.
 - **Measure on your server.** `scripts/bench/run.sh <App.ipa>` times import and analysis with the same profiles and Swift batching the server uses, and records per-analyzer times, peak heap and process-start cost; see `scripts/bench/README.md`. The numbers above come from amd64 emulation on Apple Silicon.
@@ -147,7 +178,7 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 | `GHIDRA_MCP_INPUT_ROOT` | none | Optional read-only directory of pre-placed binaries for `program_open(binary_path)`; symlinks cannot escape it |
 | `GHIDRA_MCP_AUTH_TOKEN` | none | Required token of at least 32 UTF-8 bytes |
 | `GHIDRA_MCP_TRANSFER_TTL_SECONDS` | `900` | Lifetime of file transfer tickets and unfinished upload slots, from 60 to 86400 seconds |
-| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | Largest single upload (and largest IPA member `ipa_extract` copies), from 1 byte to 64 GiB |
+| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | Largest single upload (and the most `archive_extract` or `program_open(member=...)` copies out of an archive in one call), from 1 byte to 64 GiB |
 | `GHIDRA_SWIFT_DEMANGLER` | set in the image | Path to a native `swift-demangle`; without it Swift names stay mangled. Read from the environment only |
 
 The public URL cannot contain a wildcard host, user information, query string, or path prefix. Setting an `https://` public URL only declares and validates the client-facing address; it does not enable native TLS on the backend listener. Keep the backend port reachable only from the trusted reverse-proxy network and never expose it directly to the public Internet. Secrets are accepted only from environment variables or an untracked `.env`; do not put real tokens in TOML, logs, shell history, or Git.

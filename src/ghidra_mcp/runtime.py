@@ -68,6 +68,12 @@ _DYLD_COMPONENT_OPTIONS = (
     "Add READ_ONLY_DATA",
 )
 
+# Ghidra 的“Raw Binary”加载器：ProgramLoader.Builder.loaders(String) 按加载器类的简单名查找；
+# 加载器参数按 Option.getArg() 匹配（不区分大小写），BinaryLoader 的基址选项是
+# Loader.COMMAND_LINE_ARG_PREFIX + "-baseAddr"。
+RAW_BINARY_LOADER = "BinaryLoader"
+_RAW_BINARY_BASE_ARG = "-loader-baseAddr"
+
 _PROGRAM_INFO_OPTIONS = (
     "Executable Format",
     "Executable MD5",
@@ -204,6 +210,7 @@ class ImportOptions:
     fat_arch: str | None = None
     fat_slice: FatSlice | None = None
     dyld_image: str | None = None
+    base_address: str | None = None
 
     @property
     def is_default(self) -> bool:
@@ -213,6 +220,7 @@ class ImportOptions:
             and self.loader is None
             and self.fat_slice is None
             and self.dyld_image is None
+            and self.base_address is None
         )
 
     def identity(self) -> str:
@@ -223,15 +231,17 @@ class ImportOptions:
             if self.fat_slice is None
             else f"{self.fat_slice.arch}:{self.fat_slice.offset}:{self.fat_slice.size}"
         )
-        return "|".join(
-            (
-                self.language_id or "",
-                self.compiler_spec_id or "",
-                self.loader or "",
-                slice_part,
-                self.dyld_image or "",
-            )
-        )
+        parts = [
+            self.language_id or "",
+            self.compiler_spec_id or "",
+            self.loader or "",
+            slice_part,
+            self.dyld_image or "",
+        ]
+        if self.base_address is not None:
+            # 只在设置时追加，未设置基址的既有项目标识保持不变。
+            parts.append(f"base={self.base_address}")
+        return "|".join(parts)
 
     @property
     def program_name_suffix(self) -> str:
@@ -247,6 +257,7 @@ class _ProgramRecord:
     api: Any
     project_key: tuple[str, str]
     fat_arch: str | None = None
+    source: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,6 +581,8 @@ class GhidraRuntime:
                     builder = builder.language(options.language_id)
                 if options.compiler_spec_id is not None:
                     builder = builder.compiler(options.compiler_spec_id)
+                if options.base_address is not None:
+                    builder = builder.addLoaderArg(_RAW_BINARY_BASE_ARG, options.base_address)
                 results = builder.load()
                 consumer = self._new_consumer()
                 program = results.getPrimaryDomainObject(consumer)
@@ -602,20 +615,65 @@ class GhidraRuntime:
 
         return FlatProgramAPI(program)
 
-    def _open_slice_provider(
-        self, binary: Path, offset: int, size: int
-    ) -> tuple[Any, Callable[[], None]]:
-        """把胖二进制中的一个切片包装成 ByteProvider；返回提供者与关闭函数。"""
+    def load_specs(self, binary: Path, fat_slice: FatSlice | None) -> list[dict[str, object]]:
+        """Ghidra 加载器服务为这些字节（或胖二进制的一个切片）给出的全部加载规格，首选的在前。
 
-        from ghidra.app.util.bin import ByteProviderWrapper, FileByteProvider
+        每行的 loader 是加载器类的简单名，可原样交给 program_open 的 loader；loader_name 是显示名。
+        """
+
+        self.ensure_started()
+        test_factory = getattr(self.pyghidra, "_load_specs_factory", None)
+        if test_factory is not None:
+            return test_factory(binary, fat_slice)
+        from ghidra.app.util.opinion import LoaderService
+
+        if fat_slice is None:
+            provider, close = self._open_file_provider(binary)
+        else:
+            provider, close = self._open_slice_provider(binary, fat_slice.offset, fat_slice.size)
+        try:
+            rows: list[dict[str, object]] = []
+            for entry in LoaderService.getAllSupportedLoadSpecs(provider).entrySet():
+                loader = entry.getKey()
+                for spec in entry.getValue():
+                    pair = spec.getLanguageCompilerSpec()
+                    rows.append(
+                        {
+                            "loader": str(loader.getClass().getSimpleName()),
+                            "loader_name": str(loader.getName()),
+                            "language_id": None if pair is None else str(pair.getLanguageID()),
+                            "compiler_spec_id": (
+                                None if pair is None else str(pair.getCompilerSpecID())
+                            ),
+                            "preferred": bool(spec.isPreferred()),
+                            "image_base": f"0x{int(spec.getDesiredImageBase()) & (2**64 - 1):x}",
+                        }
+                    )
+        finally:
+            close()
+        # LoaderMap 按加载器层级排序；稳定排序只把首选规格提到前面。
+        return sorted(rows, key=lambda row: not row["preferred"])
+
+    def _open_file_provider(self, binary: Path) -> tuple[Any, Callable[[], None]]:
+        from ghidra.app.util.bin import FileByteProvider
         from ghidra.formats.gfilesystem import FileSystemService
         from java.io import File
         from java.nio.file import AccessMode
 
         file = File(str(binary))
-        base = FileByteProvider(
+        provider = FileByteProvider(
             file, FileSystemService.getInstance().getLocalFSRL(file), AccessMode.READ
         )
+        return provider, provider.close
+
+    def _open_slice_provider(
+        self, binary: Path, offset: int, size: int
+    ) -> tuple[Any, Callable[[], None]]:
+        """把胖二进制中的一个切片包装成 ByteProvider；返回提供者与关闭函数。"""
+
+        from ghidra.app.util.bin import ByteProviderWrapper
+
+        base, _ = self._open_file_provider(binary)
         wrapper = ByteProviderWrapper(base, offset, size)
 
         def close() -> None:
@@ -749,11 +807,13 @@ class ProgramWorkspace:
         import_options: ImportOptions | None = None,
         content_sha256: str | None = None,
         client_name: str | None = None,
+        source: dict[str, object] | None = None,
     ) -> OpenedProgram:
         """打开程序；同一内容与导入选项的项目已在本服务打开时返回既有会话（reused=True）。
 
         client_name 是客户端对该输入的称呼（例如 file_id）；缺省为 binary_path 本身。
-        找不到输入时错误只回显它，不回显服务端的存储路径。
+        找不到输入时错误只回显它，不回显服务端的存储路径。source 是会话来源，
+        由 program_list 与 program_info 原样返回；复用既有会话时保留首次打开时的来源。
         """
 
         binary = binary_path.resolve()
@@ -813,6 +873,7 @@ class ProgramWorkspace:
                     api,
                     project_key,
                     None if resolved is None else resolved.fat_arch,
+                    source if source is not None else {"binary_path": str(binary_path)},
                 )
         return OpenedProgram(program_id, False)
 
@@ -829,13 +890,20 @@ class ProgramWorkspace:
         with self._lock:
             return program_id in self._programs
 
-    def list_open(self) -> list[dict[str, str]]:
+    def list_open(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
-                {"program_id": program_id, "path": str(record.path)}
+                {"program_id": program_id, "path": str(record.path), "source": record.source}
                 | ({} if record.fat_arch is None else {"fat_arch": record.fat_arch})
                 for program_id, record in self._programs.items()
             ]
+
+    def source_of(self, program_id: str) -> dict[str, object] | None:
+        with self._lock:
+            try:
+                return self._programs[program_id].source
+            except KeyError as error:
+                raise WorkspaceError(f"程序会话不存在：{program_id}") from error
 
     def describe(self, program_id: str) -> dict[str, object]:
         program = self.get(program_id).getCurrentProgram()
@@ -849,6 +917,7 @@ class ProgramWorkspace:
         created_version = _parse_version(created_with) if created_with is not None else None
         return {
             "program_id": program_id,
+            "source": self.source_of(program_id),
             "name": str(program.getName()),
             "language": str(program.getLanguageID()),
             "compiler": str(program.getCompilerSpec().getCompilerSpecID()),

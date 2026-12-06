@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -11,35 +10,20 @@ from typing import Any, BinaryIO
 import zipfile
 
 from . import macho
-from .files import FileStore, StoredFile, sanitize_name
+from .archives import MAX_ZIP_MEMBERS, ArchiveError, enclosing_bundle, open_zip
 
-MAX_ZIP_MEMBERS = 200_000
-MAX_EXTRACT_PATHS = 32
 _MAX_COMPONENTS = 2000
 _MAX_PLIST_BYTES = 8 * 1024 * 1024
 _MIN_MACHO_BYTES = 32
-_COPY_CHUNK = 1024 * 1024
 _APP_DIR = re.compile(r"Payload/[^/]+\.app/")
-_BUNDLE_SUFFIXES = (".app", ".appex", ".framework")
 _THIN_MAGICS = {b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"}
 _FAT_MAGICS = {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
 _DEVICE_FAMILIES = {1: "iPhone", 2: "iPad", 3: "Apple TV", 4: "Apple Watch", 7: "Apple Vision"}
 _ENTITLEMENT_CHARS = 200_000
 
 
-class IpaError(ValueError):
+class IpaError(ArchiveError):
     """输入不是可解析的 IPA，或超出资源上限。"""
-
-
-def _open_zip(path: Path) -> zipfile.ZipFile:
-    try:
-        archive = zipfile.ZipFile(path)
-    except (zipfile.BadZipFile, OSError) as error:
-        raise IpaError("文件不是有效的 zip/IPA 压缩包") from error
-    if len(archive.infolist()) > MAX_ZIP_MEMBERS:
-        archive.close()
-        raise IpaError(f"压缩包成员数超过上限 {MAX_ZIP_MEMBERS}")
-    return archive
 
 
 def _app_dir(names: list[str]) -> str:
@@ -214,16 +198,6 @@ def _images(read: macho.Reader, size: int) -> list[macho.MachoImage]:
     return [image for image in found if image is not None]
 
 
-def _enclosing_bundle(path: str) -> tuple[str, str] | None:
-    """文件所在的最近 .app/.appex/.framework 目录及其后缀；`(目录, 后缀)`。"""
-
-    parts = PurePosixPath(path).parts[:-1]
-    for index in range(len(parts) - 1, 0, -1):
-        if parts[index].endswith(_BUNDLE_SUFFIXES):
-            return "/".join(parts[: index + 1]), PurePosixPath(parts[index]).suffix
-    return None
-
-
 class _Bundles:
     """按目录缓存嵌套 bundle 的 Info.plist。"""
 
@@ -247,7 +221,7 @@ class _Bundles:
 def _kind(path: str, app: str, bundles: _Bundles) -> tuple[str, str | None]:
     """(组件类别, 所属 bundle 的 CFBundleIdentifier)。"""
 
-    enclosing = _enclosing_bundle(path)
+    enclosing = enclosing_bundle(path)
     if enclosing is not None:
         directory, suffix = enclosing
         info = bundles.info(directory)
@@ -312,7 +286,7 @@ def _main_signature(read: macho.Reader, images: list[macho.MachoImage]) -> dict[
 
 
 def inspect_ipa(path: Path) -> dict[str, Any]:
-    with _open_zip(path) as archive:
+    with open_zip(path) as archive:
         infos = archive.infolist()
         names = {info.filename for info in infos}
         app = _app_dir(list(names))
@@ -375,77 +349,3 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
         "component_count": total,
         "components_truncated": total > len(components),
     }
-
-
-# ---- 提取 ---------------------------------------------------------------------------------------
-
-
-def extract_members(
-    path: Path,
-    members: list[str],
-    store: FileStore,
-    *,
-    max_bytes: int,
-) -> list[dict[str, Any]]:
-    """把 zip 成员复制成新的存储文件；任何一个成员失败前已写入的文件会被回收。"""
-
-    if not 1 <= len(members) <= MAX_EXTRACT_PATHS:
-        raise IpaError(f"paths 必须包含 1 到 {MAX_EXTRACT_PATHS} 个路径")
-    created: list[StoredFile] = []
-    try:
-        with _open_zip(path) as archive:
-            names = {info.filename for info in archive.infolist()}
-            app = _app_dir(list(names))
-            infos = []
-            for member in dict.fromkeys(members):
-                if member not in names or member.endswith("/"):
-                    raise IpaError(f"压缩包内没有该成员：{member}；请先用 ipa_inspect 取得路径")
-                infos.append(archive.getinfo(member))
-            if sum(info.file_size for info in infos) > max_bytes:
-                raise IpaError(f"所选成员解压后总大小超过上限 {max_bytes} 字节")
-            for info in infos:
-                created.append(
-                    store.add_export(
-                        _extracted_name(info.filename, app),
-                        _copier(archive, info),
-                        kind="extracted",
-                    )
-                )
-    except BaseException:
-        for stored in created:
-            store.delete(stored.file_id)
-        raise
-    return [
-        {
-            "path": info.filename,
-            "file_id": stored.file_id,
-            "name": stored.name,
-            "size_bytes": stored.size_bytes,
-            "sha256": stored.sha256,
-        }
-        for info, stored in zip(infos, created, strict=True)
-    ]
-
-
-def _extracted_name(member: str, app: str) -> str:
-    enclosing = _enclosing_bundle(member)
-    owner = PurePosixPath(enclosing[0] if enclosing else app).name
-    return sanitize_name(f"{owner}_{PurePosixPath(member).name}")
-
-
-def _copier(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Callable[[Any], None]:
-    def copy(stream: Any) -> None:
-        written = 0
-        try:
-            with archive.open(info) as source:
-                while chunk := source.read(_COPY_CHUNK):
-                    written += len(chunk)
-                    if written > info.file_size:
-                        raise IpaError(f"{info.filename} 的实际内容超过声明大小 {info.file_size}")
-                    stream.write(chunk)
-        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
-            raise IpaError(f"无法读取 {info.filename}：{type(error).__name__}") from error
-        if written != info.file_size:
-            raise IpaError(f"{info.filename} 的实际内容短于声明大小")
-
-    return copy

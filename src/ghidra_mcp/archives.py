@@ -1,0 +1,216 @@
+"""zip 家族压缩包（IPA、APK、AAR、JAR、普通 zip）：列出可加载成员，并把成员提取为存储文件。
+
+纯 Python，不依赖 JVM；成员只按需流式读取开头若干字节。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import difflib
+import logging
+from pathlib import Path, PurePosixPath
+import re
+from typing import Any
+import zipfile
+
+from . import formats
+from .files import FileStore, StoredFile, sanitize_name
+
+_LOGGER = logging.getLogger(__name__)
+
+MAX_ZIP_MEMBERS = 200_000
+MAX_EXTRACT_PATHS = 32
+_COPY_CHUNK = 1024 * 1024
+_MIN_SNIFF_BYTES = 4
+_BUNDLE_SUFFIXES = (".app", ".appex", ".framework")
+_NATIVE_LIBRARY = re.compile(r"lib/([^/]+)/[^/]+\.so")
+# 列表里除了可直接加载的二进制，也给出嵌套压缩包（AAR 里的 classes.jar、拆分 APK），先提取再查看。
+_LISTED = formats.LOADABLE | {"zip"}
+
+
+class ArchiveError(ValueError):
+    """输入不是可解析的 zip 压缩包、成员不存在，或超出资源上限。"""
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveMember:
+    path: str
+    size_bytes: int
+    format: formats.DetectedFormat
+
+    def to_json(self) -> dict[str, object]:
+        return {"path": self.path, "size_bytes": self.size_bytes, "format": self.format.to_json()}
+
+
+def open_zip(path: Path) -> zipfile.ZipFile:
+    try:
+        archive = zipfile.ZipFile(path)
+    except OSError as error:
+        # The OSError text names the stored file's host path: log it, return only the reason.
+        _LOGGER.warning("无法读取压缩包 %s：%s", path, error)
+        raise ArchiveError(f"无法读取文件：{error.strerror or type(error).__name__}") from error
+    except (zipfile.BadZipFile, ValueError, EOFError) as error:
+        raise ArchiveError("文件不是有效的 zip 压缩包（IPA、APK、AAR、JAR 都是 zip）") from error
+    if len(archive.infolist()) > MAX_ZIP_MEMBERS:
+        archive.close()
+        raise ArchiveError(f"压缩包成员数超过上限 {MAX_ZIP_MEMBERS}")
+    return archive
+
+
+def enclosing_bundle(path: str) -> tuple[str, str] | None:
+    """文件所在的最近 .app/.appex/.framework 目录及其后缀；`(目录, 后缀)`。"""
+
+    parts = PurePosixPath(path).parts[:-1]
+    for index in range(len(parts) - 1, 0, -1):
+        if parts[index].endswith(_BUNDLE_SUFFIXES):
+            return "/".join(parts[: index + 1]), PurePosixPath(parts[index]).suffix
+    return None
+
+
+def sniff(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> formats.DetectedFormat:
+    """按成员开头的魔数识别；读不了的成员视为 unknown。"""
+
+    if info.is_dir() or info.file_size < _MIN_SNIFF_BYTES:
+        return formats.UNKNOWN
+    try:
+        with archive.open(info) as stream:
+            head = stream.read(formats.MEMBER_HEAD_BYTES)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
+        return formats.UNKNOWN
+    return formats.detect_bytes(head, info.file_size)
+
+
+def loadable_members(path: Path, contains: str | None) -> list[ArchiveMember]:
+    """成员名含 `contains`（不区分大小写）且看起来可加载的成员，按压缩包内顺序。"""
+
+    needle = None if contains is None else contains.lower()
+    found: list[ArchiveMember] = []
+    with open_zip(path) as archive:
+        for info in archive.infolist():
+            if needle is not None and needle not in info.filename.lower():
+                continue
+            detected = sniff(archive, info)
+            if detected.format in _LISTED:
+                found.append(ArchiveMember(info.filename, info.file_size, detected))
+    return found
+
+
+def native_libraries(path: Path) -> dict[str, list[str]]:
+    """APK/AAR 的 `lib/<abi>/*.so`，按 ABI 分组。"""
+
+    grouped: dict[str, list[str]] = {}
+    with open_zip(path) as archive:
+        for name in archive.namelist():
+            match = _NATIVE_LIBRARY.fullmatch(name)
+            if match is not None:
+                grouped.setdefault(match.group(1), []).append(name)
+    return grouped
+
+
+def close_members(member: str, names: list[str]) -> list[str]:
+    """与 member 同名或相近的成员路径，最多 5 个。"""
+
+    basename = PurePosixPath(member).name
+    same_name = [name for name in names if PurePosixPath(name).name == basename][:5]
+    return same_name or difflib.get_close_matches(member, names, n=5, cutoff=0.5)
+
+
+def extracted_name(member: str) -> str:
+    """提取文件的名称：所在 bundle 或上级目录名加成员文件名，如 `Kit.framework_Kit`、`arm64-v8a_libx.so`。"""
+
+    enclosing = enclosing_bundle(member)
+    path = PurePosixPath(member)
+    owner = PurePosixPath(enclosing[0]).name if enclosing else path.parent.name
+    return sanitize_name(f"{owner}_{path.name}" if owner else path.name)
+
+
+@dataclass(frozen=True, slots=True)
+class Extracted:
+    stored: StoredFile
+    reused: bool
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "path": self.stored.member,
+            "file_id": self.stored.file_id,
+            "name": self.stored.name,
+            "size_bytes": self.stored.size_bytes,
+            "sha256": self.stored.sha256,
+            "format": self.stored.format.to_json(),
+            "reused": self.reused,
+        }
+
+
+def extract(
+    store: FileStore, parent: StoredFile, members: list[str], *, max_bytes: int
+) -> list[Extracted]:
+    """把成员复制为 extracted 存储文件，记录 parent_file_id 与 member；幂等。
+
+    同一压缩包的同一成员已提取过时返回那个文件（reused=True）。本次新写入的文件在任何成员失败时回收。
+    """
+
+    if not 1 <= len(members) <= MAX_EXTRACT_PATHS:
+        raise ArchiveError(f"paths 必须包含 1 到 {MAX_EXTRACT_PATHS} 个路径")
+    if not parent.format.archive:
+        kind = parent.format.format
+        raise ArchiveError(f"该文件不是 zip 压缩包（识别为 {kind}），没有可提取的成员")
+    blob = store.blob_path(parent.file_id)
+    wanted = list(dict.fromkeys(members))
+    created: list[StoredFile] = []
+    with store.extract_lock:
+        try:
+            with open_zip(blob) as archive:
+                names = archive.namelist()
+                present = set(names)
+                plan: list[tuple[str, StoredFile | None]] = []
+                for member in wanted:
+                    if member not in present or member.endswith("/"):
+                        close = close_members(member, names)
+                        raise ArchiveError(
+                            f"压缩包内没有该成员：{member}；相近的成员：{', '.join(close) or '无'}；"
+                            "用 file_inspect 列出可加载成员"
+                        )
+                    plan.append((member, store.find_extracted(parent.file_id, member)))
+                fresh = [archive.getinfo(member) for member, done in plan if done is None]
+                if sum(info.file_size for info in fresh) > max_bytes:
+                    raise ArchiveError(f"所选成员解压后总大小超过上限 {max_bytes} 字节")
+                results: list[Extracted] = []
+                for member, done in plan:
+                    if done is not None:
+                        results.append(Extracted(done, True))
+                        continue
+                    stored = store.add_export(
+                        extracted_name(member),
+                        _copier(archive, archive.getinfo(member)),
+                        kind="extracted",
+                        parent_file_id=parent.file_id,
+                        member=member,
+                    )
+                    created.append(stored)
+                    results.append(Extracted(stored, False))
+        except BaseException:
+            for stored in created:
+                store.delete(stored.file_id)
+            raise
+    return results
+
+
+def _copier(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Callable[[Any], None]:
+    def copy(stream: Any) -> None:
+        written = 0
+        try:
+            with archive.open(info) as source:
+                while chunk := source.read(_COPY_CHUNK):
+                    written += len(chunk)
+                    if written > info.file_size:
+                        raise ArchiveError(
+                            f"{info.filename} 的实际内容超过声明大小 {info.file_size}"
+                        )
+                    stream.write(chunk)
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as error:
+            raise ArchiveError(f"无法读取 {info.filename}：{type(error).__name__}") from error
+        if written != info.file_size:
+            raise ArchiveError(f"{info.filename} 的实际内容短于声明大小")
+
+    return copy

@@ -188,7 +188,7 @@ def test_extract_round_trips_bytes_and_files_open_like_uploads(tmp_path: Path) -
     stored = store_ipa(transfer, build_ipa(tmp_path / "a.ipa"))
     main, kit = "Payload/Probe.app/Probe", "Payload/Probe.app/Frameworks/Kit.framework/KitBin"
 
-    results = tools["ipa_extract"](stored.file_id, [main, kit])
+    results = tools["archive_extract"](stored.file_id, [main, kit])
 
     assert [r["path"] for r in results] == [main, kit]
     with zipfile.ZipFile(tmp_path / "a.ipa") as archive:
@@ -198,8 +198,18 @@ def test_extract_round_trips_bytes_and_files_open_like_uploads(tmp_path: Path) -
             assert result["size_bytes"] == len(original)
             record = transfer.store.get(result["file_id"])
             assert record.kind == "extracted"
+            assert record.parent_file_id == stored.file_id and record.member == result["path"]
+            assert result["reused"] is False
             assert transfer.store.blob_path(result["file_id"]).read_bytes() == original
     assert results[0]["name"] == "Probe.app_Probe" and results[1]["name"] == "Kit.framework_KitBin"
+    assert results[0]["format"]["format"] == "macho_fat"
+    assert results[1]["format"] == {
+        "format": "macho",
+        "arch": "arm64",
+        "bits": 64,
+        "endian": "little",
+        "file_type": "execute",
+    }
     assert {r["file_id"] for r in results}.isdisjoint({stored.file_id})
 
 
@@ -209,11 +219,11 @@ def test_extract_validates_paths_and_cleans_up(tmp_path: Path) -> None:
     before = {f.file_id for f in transfer.store.list()}
 
     with pytest.raises(ValueError, match="没有该成员"):
-        tools["ipa_extract"](stored.file_id, ["Payload/Probe.app/Probe", "Payload/Nope"])
+        tools["archive_extract"](stored.file_id, ["Payload/Probe.app/Probe", "Payload/Nope"])
     with pytest.raises(ValueError, match="1 到 32"):
-        tools["ipa_extract"](stored.file_id, [])
+        tools["archive_extract"](stored.file_id, [])
     with pytest.raises(ValueError, match="1 到 32"):
-        tools["ipa_extract"](stored.file_id, [f"p{i}" for i in range(33)])
+        tools["archive_extract"](stored.file_id, [f"p{i}" for i in range(33)])
     assert {f.file_id for f in transfer.store.list()} == before
 
 
@@ -225,12 +235,12 @@ def test_extract_refuses_members_larger_than_the_upload_limit(tmp_path: Path) ->
     before = {f.file_id for f in transfer.store.list()}
 
     with pytest.raises(ValueError, match="上限"):
-        tools["ipa_extract"](stored.file_id, ["Payload/Probe.app/big.bin"])
+        tools["archive_extract"](stored.file_id, ["Payload/Probe.app/big.bin"])
     assert {f.file_id for f in transfer.store.list()} == before
 
 
 def test_extract_aborts_when_a_member_streams_past_its_declared_size(tmp_path: Path) -> None:
-    from ghidra_mcp import ipa
+    from ghidra_mcp import archives
 
     path = build_ipa(tmp_path / "c.ipa")
     transfer, _ = make_transfer(tmp_path / "x2", max_upload_bytes=10_000_000)
@@ -238,8 +248,8 @@ def test_extract_aborts_when_a_member_streams_past_its_declared_size(tmp_path: P
     with zipfile.ZipFile(path) as archive:
         info = archive.getinfo(member)
         info.file_size = 5
-        with pytest.raises(ipa.IpaError):
-            ipa._copier(archive, info)(io.BytesIO())
+        with pytest.raises(archives.ArchiveError):
+            archives._copier(archive, info)(io.BytesIO())
     assert transfer.store.list() == []
 
 
@@ -247,6 +257,6 @@ def test_program_open_on_an_ipa_names_the_main_executable(tmp_path: Path) -> Non
     tools, transfer, fake = program_tools(tmp_path, input_root=None)
     stored = store_ipa(transfer, build_ipa(tmp_path / "a.ipa"))
 
-    with pytest.raises(ValueError, match=r"ipa_inspect.*ipa_extract.*Payload/Probe\.app/Probe"):
+    with pytest.raises(ValueError, match=r"file_inspect.*member.*Payload/Probe\.app/Probe"):
         tools["program_open"].handler(file_id=stored.file_id, analyze=False)
     assert fake.opened == []

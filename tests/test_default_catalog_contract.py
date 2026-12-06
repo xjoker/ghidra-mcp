@@ -15,6 +15,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
 
     assert [tool.name for tool in definitions] == [
         "program_open",
+        "program_loaders",
         "program_list",
         "program_info",
         "program_close",
@@ -68,9 +69,10 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "file_upload_create",
         "file_download_create",
         "file_list",
+        "file_inspect",
         "file_delete",
+        "archive_extract",
         "ipa_inspect",
-        "ipa_extract",
         "dyld_cache_images",
     ]
     assert all(callable(tool.handler) for tool in definitions)
@@ -85,9 +87,10 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "file_upload_create": "control",
         "file_download_create": "control",
         "file_list": "control",
+        "file_inspect": "control",
         "file_delete": "control",
+        "archive_extract": "control",
         "ipa_inspect": "control",
-        "ipa_extract": "control",
         "dyld_cache_images": "control",
         "swift_demangle": "control",
     }

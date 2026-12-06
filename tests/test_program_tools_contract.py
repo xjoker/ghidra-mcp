@@ -167,7 +167,13 @@ def test_program_tools_cover_open_list_info_and_close(
     register_program_tools(registry, workspace, jobs, submitted.append, transfer)
     tools = {tool.name: tool for tool in registry.enabled_tools()}
 
-    assert list(tools) == ["program_open", "program_list", "program_info", "program_close"]
+    assert list(tools) == [
+        "program_open",
+        "program_loaders",
+        "program_list",
+        "program_info",
+        "program_close",
+    ]
     close_annotations = tools["program_close"].annotations
     assert close_annotations is not None
     assert close_annotations.readOnlyHint is False
@@ -177,12 +183,22 @@ def test_program_tools_cover_open_list_info_and_close(
 
     opened = tools["program_open"].handler(str(binary), analyze=False)
     program_id = opened["program_id"]
-    assert opened == {"program_id": program_id, "path": str(binary.resolve()), "reused": False}
+    assert opened == {
+        "program_id": program_id,
+        "path": str(binary.resolve()),
+        "source": {"binary_path": str(binary)},
+        "reused": False,
+    }
     assert tools["program_list"].handler() == [
-        {"program_id": program_id, "path": str(binary.resolve())}
+        {
+            "program_id": program_id,
+            "path": str(binary.resolve()),
+            "source": {"binary_path": str(binary)},
+        }
     ]
     assert tools["program_info"].handler(program_id) == {
         "program_id": program_id,
+        "source": {"binary_path": str(binary)},
         "name": "sample.bin",
         "language": "x86:LE:64:default",
         "compiler": "default",
@@ -213,6 +229,7 @@ def test_program_tools_cover_open_list_info_and_close(
     assert analyzing == {
         "program_id": analyzing_id,
         "path": str(binary.resolve()),
+        "source": {"binary_path": str(binary)},
         "reused": False,
         "analysis_job_id": "job-1",
         "status": "queued",

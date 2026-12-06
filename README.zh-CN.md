@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 58 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 60 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+，更低版本会在启动 JVM 前被拒绝。容器镜像内置 Ghidra 12.2（OpenJDK 25）。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 
@@ -73,7 +73,39 @@ curl -fsS -T ./app.bin -H 'Authorization: Bearer <票据>' https://mcp.example/f
 curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<file_id>
 ```
 
-票据有效期为 `GHIDRA_MCP_TRANSFER_TTL_SECONDS`（默认 900 秒），期内可重试；上传槽位只能成功填充一次（再次上传返回 409）。上传受 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 限制，并按声明的大小与 SHA-256 校验，原子发布。文件保存在存储根目录下的 `files/`，随项目卷持久化。存储的文件保留净化后的原文件名（`files/<file_id>/data/<name>`），因此 Ghidra 项目名有意义；`file_list` 列出已完成的文件。没有自动清理，请用 `file_delete`（有程序会话打开该文件时会拒绝）。
+票据有效期为 `GHIDRA_MCP_TRANSFER_TTL_SECONDS`（默认 900 秒），期内可重试；上传槽位只能成功填充一次（再次上传返回 409）。上传受 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 限制，并按声明的大小与 SHA-256 校验，原子发布。文件保存在存储根目录下的 `files/`，随项目卷持久化。存储的文件保留净化后的原文件名（`files/<file_id>/data/<name>`），因此 Ghidra 项目名有意义。没有自动清理。
+
+### Ghidra 能加载的任何文件：IPA、APK、.so、Mach-O、ELF、PE、DEX、原始镜像
+
+每个存储文件在上传完成时按字节识别格式（本版本之前存储的文件在首次使用时识别）：`macho`、`macho_fat`（含各切片）、`elf`（位数、字节序、机器、`e_type`、OS ABI）、`pe`（机器、PE32/PE32+、exe/dll）、`dex`（版本）、`dyld_cache`，zip 家族的 `apk`、`ipa`、`aar`、`jar`、`zip`，或 `unknown`。
+
+```bash
+# 上传 APK（.ipa、.so、.dylib、.exe、.dex、固件镜像流程相同）
+size=$(stat -c %s app.apk 2>/dev/null || stat -f %z app.apk)
+digest=$(shasum -a 256 app.apk | cut -d' ' -f1)
+# MCP：file_upload_create(filename="app.apk", size_bytes=$size, sha256="$digest")
+curl -fsS -T ./app.apk -H 'Authorization: Bearer <上传票据>' https://mcp.example/files/<apk_id>
+# MCP：file_inspect(file_id="<apk_id>")            -> 格式 apk、按 ABI 分组的原生库、成员列表
+# MCP：program_open(file_id="<apk_id>", member="lib/arm64-v8a/libnative.so")
+# MCP：program_open(file_id="<ipa_id>", member="Payload/App.app/App", fat_arch="arm64")
+# 要下载或保留成员时先取出：
+# MCP：archive_extract(file_id="<apk_id>", paths=["lib/arm64-v8a/libnative.so"])  -> <so_id>
+# MCP：file_download_create(file_id="<so_id>")
+curl -fsS -OJ -H 'Authorization: Bearer <下载票据>' https://mcp.example/files/<so_id>
+shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
+```
+
+| 工具 | 用途 |
+| --- | --- |
+| `file_inspect` | 只读，不启动 Ghidra。返回识别出的格式、文件来源与下一步提示。zip 家族压缩包另返回按魔数判定可加载的成员（Mach-O、ELF、PE、DEX、dyld 缓存与嵌套 zip；每个成员只读 4 KiB），含路径、大小与格式，带 `total` 与 `next_offset` 分页，可用 `contains` 过滤；IPA 另返回主可执行文件；APK 或 AAR 另返回按 ABI 分组的 `lib/<abi>/*.so`。 |
+| `archive_extract` | 把 IPA、APK、AAR、JAR 或 zip 中最多 32 个成员复制为存储中的 `extracted` 文件，并记录 `parent_file_id` 与 `member`。幂等：同一压缩包的同一成员返回同一个文件（`reused: true`）。成员不存在时报错并给出相近的成员名。 |
+| `program_loaders` | Ghidra 12.2 的 `LoaderService` 为一个文件、压缩包成员或胖二进制切片给出的加载规格：加载器类名（原样作为 `program_open` 的 `loader`）、显示名、语言、编译器规格、`preferred`（排在前面）与镜像基址，可分页、可用 `contains` 过滤。Raw Binary 会列出全部语言。 |
+| `file_list` | 已完成的文件，从新到旧，可按 `kind`、`format`、`parent_file_id` 或文件名子串过滤；每行含格式摘要、大小、SHA-256、创建时间、来源压缩包与成员。 |
+| `file_delete` | 删除一个文件。从它提取的文件自成一体，会保留并列在 `children_kept` 中；`include_children=true` 时一并删除。其中任一文件仍有程序会话打开时整体拒绝，不删除任何文件。 |
+
+`program_open(file_id, member=...)` 先幂等地提取该成员，再像普通上传一样打开；`fat_arch` 等选项作用于该成员，按内容复用项目照常生效。结果、`program_list` 与 `program_info` 返回 `source`：存储文件为 `{file_id, member}`（提取所得的文件指回压缩包与成员），输入根目录的文件为 `{binary_path}`。IPA、AAR、JAR 或普通 zip 不带 `member` 打开会报错并给出提示；APK 不带 `member` 时交给 Ghidra 的 `ApkLoader`，载入其 DEX 代码。
+
+原始镜像没有头部。先用 `program_loaders(file_id, contains="AARCH64")` 选语言，再 `program_open(file_id, language_id="AARCH64:LE:64:v8A", base_address="0x100004000")`。`base_address` 选用 Raw Binary 加载器（`loader="BinaryLoader"`），必须同时给 `language_id`，并计入项目身份，不同基址各有独立项目。
 
 ## 改进输出、补丁与导出
 
@@ -95,16 +127,15 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 | 工具 | 用途 |
 | --- | --- |
 | `ipa_inspect` | 只读，不启动 Ghidra。返回应用配置（bundle id、版本、最低系统、URL scheme、queried schemes、ATS、后台模式、权限用途描述，以及来自代码签名与 `embedded.mobileprovision` 的 entitlements 与 associated domains），以及包内每个 Mach-O（主可执行文件、框架、dylib、App 扩展、Watch 应用）的架构与各架构的 FairPlay 加密状态；任一组件仍被加密时顶层给出 `encrypted` 与警告。 |
-| `ipa_extract` | 把最多 32 个成员（路径取自 `ipa_inspect`）复制为存储中的 `extracted` 新文件。每个 `file_id` 都可用于 `program_open`（配合 `fat_arch`）、`file_download_create` 与 `file_delete`。 |
 | `dyld_cache_images` | 除链接子缓存外只读，不启动 Ghidra。输入已上传的 `dyld_shared_cache_*` 基础文件，以及可选的子缓存 `file_id` 列表（`subcache_file_ids`）；把每个子缓存以原文件名链接到基础文件旁（幂等；文件名与头部 UUID 必须与基础头部的某个条目一致），返回缓存头部（架构、平台、系统版本、uuid、要求的与缺失的子缓存），以及可分页、可用 `contains` 过滤的镜像列表（安装路径与地址）。 |
 
-对 `.ipa` 本身调用 `program_open` 会立即失败并指出主可执行文件。大于 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 的成员与超过 20 万个条目的压缩包会被拒绝。
+用 `program_open(file_id=<ipa>, member=<ipa_inspect 给出的路径>)` 打开组件，或用 `archive_extract` 取出组件。对 `.ipa` 本身调用 `program_open` 会立即失败并指出主可执行文件。大于 `GHIDRA_MCP_MAX_UPLOAD_BYTES` 的成员与超过 20 万个条目的压缩包会被拒绝。
 
 ## iOS 与 Mach-O 分析
 
 `macho_info` 汇总 Mach-O 程序的 CPU 类型与子类型、平台与最低系统版本、依赖库、rpath、UUID、代码签名中的 entitlements，以及二进制是否仍被 FairPlay 加密（`cryptid != 0`）。`objc_classes` 列出 Objective-C 类、协议与分类及其选择子和实现地址（dyld 缓存镜像默认只列本镜像自己的类，设置 `include_added_components` 才包含一并导入的组件）。`objc_xrefs` 通过 `__objc_selrefs` 与 arm64 的 `objc_msgSend$<selector>` 桩找出发送某个选择子的代码，以及实现它的类与分类。`swift_types` 基于 Ghidra 的 Swift 元数据解析列出 Swift 的 class、struct、enum、协议与协议遵循，含字段、vtable 方法与重写；Ghidra 以类型名为键，不同模块的同名类型会合并为一个。`swift_demangle` 批量还原重整名。`imports_exports_list` 分页列出外部库、导入符号与导出入口。`program_info` 还会返回源语言、Swift demangler 是否可用（`swift_demangler_available`）、创建项目的 Ghidra 版本，以及对 12.2 之前创建的项目给出 `reanalysis_recommended`。
 
-`program_open` 支持可选的 `language_id`、`compiler_spec_id` 和 `loader` 覆盖。通用（胖）Mach-O 必须用 `fat_arch`（如 `arm64`、`arm64e`、`x86_64`，按 CPU 子类型区分）打开；未指定时调用失败并列出可用切片。每个切片和每种覆盖组合各有独立项目。
+`program_open` 支持可选的 `language_id`、`compiler_spec_id` 和 `loader` 覆盖（`loader` 是 `program_loaders` 给出的加载器类名，如 `MachoLoader`）。通用（胖）Mach-O 必须用 `fat_arch`（如 `arm64`、`arm64e`、`x86_64`，按 CPU 子类型区分）打开；未指定时调用失败并列出可用切片。每个切片和每种覆盖组合各有独立项目。
 
 系统框架（UIKit、Security、libobjc 等）只存在于 `dyld_shared_cache` 中。上传基础文件和 `dyld_cache_images` 列出的全部子缓存（合计约 2 到 5 GB，每个文件各用一张 `file_upload_create` 票据），把子缓存的 `file_id` 传给 `dyld_cache_images` 直到 `ready` 为 true，再调用 `program_open(file_id=<基础文件>, dyld_image="/System/Library/Frameworks/Security.framework/Security")`。镜像经 Ghidra 12.2 的 `DyldCacheExtractLoader` 导入，并带入 libobjc、常量数据、只读数据与文本桩以改善分析；项目名为 `<缓存名>@<镜像名>`。`dyld_image` 与 `fat_arch` 互斥，子缓存缺失或镜像不存在会在启动 Ghidra 前报错。基础文件位于 `GHIDRA_MCP_INPUT_ROOT` 内且子缓存在其旁边时，也可用 `binary_path`。
 
@@ -125,7 +156,7 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 - **fast 档位（默认）。** `program_open(..., analysis_profile="fast")` 与 `analysis_start(program_id, profile="fast")` 运行 Ghidra 默认分析器，但关闭 `Objective-C Message Analyzer`。实测在 21.8 MB 的 Swift/ObjC 应用上它占 71% 的时间（2474 秒中的 1768 秒；关闭后 594 秒）。`profile="full"` 运行全部分析器；`analyzers={"<精确名称>": false}` 逐个开关（未知名称报错并列出相近名称；`analyzers_list` 查看名称、状态与说明）。档位表集中在 `src/ghidra_mcp/analyzers.py`，程序按哪个档位分析会被持久化并由 `program_info` 返回。
 - **按需解析 Objective-C 消息。** 以 fast 分析的程序，`decompile_function` 在反编译某个函数前先对该函数运行 Objective-C Message Analyzer（每个函数一次，事务内完成并持久化），`objc_msgSend` 调用因此显示为 `类::选择子`；结果带 `objc_messages_resolved`。`analyzer_run(program_id, analyzer, addresses)` 可对最多 500 个函数批量执行；省略 `addresses` 时作为分析任务对整个程序运行。
 - **并行。** 工具跑在 `GHIDRA_MCP_TOOL_WORKERS` 个线程的线程池（默认 4），分析任务跑在独立的 `GHIDRA_MCP_ANALYSIS_WORKERS` 线程池（默认 2，多出的任务保持 `queued`）。同一程序的调用按顺序一次一个，不同程序并行；程序 A 分析时 AI 可以继续操作程序 B。
-- **不重复分析。** 项目身份是字节的 SHA-256 加导入选项（`fat_arch`、`dyld_image`、语言、编译器、loader），与路径无关。同样的字节再次上传或从 IPA 再次提取，会复用已有项目及其分析：`program_open` 返回 `already_analyzed`（或正在运行的任务）；本服务已打开该项目时返回同一个 `program_id` 并带 `reused: true`。用 `analysis_start(profile="full")` 把 fast 分析补成 full。
+- **不重复分析。** 项目身份是字节的 SHA-256 加导入选项（`fat_arch`、`dyld_image`、语言、编译器、loader、`base_address`），与路径无关。同样的字节再次上传或从压缩包再次提取，会复用已有项目及其分析：`program_open` 返回 `already_analyzed`（或正在运行的任务）；本服务已打开该项目时返回同一个 `program_id` 并带 `reused: true`。用 `analysis_start(profile="full")` 把 fast 分析补成 full。
 - **批量还原 Swift 符号。** 上游 Ghidra 为每个 Swift 符号启动一个 `swift-demangle` 进程。服务在分析前用一个进程还原全部 Swift 符号，把输出交给打过补丁的 `SwiftNativeDemangler`（`docker/ghidra-patch`，镜像构建时放进 `Ghidra/patch`）；补丁类遇到没有预载的名字仍照旧启动进程。批量输出与逐个调用逐字节相同（在 21.8 MB 应用的全部 9,193 个 Swift 名字上核对过）。在该应用上，fast 分析中的 Swift 还原阶段从约 360 秒降到约 10 秒，整个 fast 分析从 871 秒降到 642 秒（amd64 模拟环境；原生 Linux 上单个进程更便宜，但成本仍随符号数线性增长）。分析日志末尾会写明预载了多少名字、仍启动了多少进程。
 - **内存。** `GHIDRA_MCP_JVM_MAX_HEAP` 默认是容器内存的 `70%`（`-XX:MaxRAMPercentage`），也可写绝对值如 `24g`（`-Xmx`）。21.8 MB 应用的峰值堆约 1.2 GB；每个并行分析或反编译都会增加占用，按每个并发分析预留数 GB。`program_info.jvm_max_heap_mb` 显示实际最大堆。
 - **在自己的服务器上实测。** `scripts/bench/run.sh <App.ipa>` 用与服务相同的档位和 Swift 批量还原，量导入与分析耗时，并记录各分析器耗时、峰值堆和进程启动代价，见 `scripts/bench/README.md`。上面的数字来自 Apple Silicon 上模拟 amd64。
@@ -148,7 +179,7 @@ curl -fsS -OJ -H 'Authorization: Bearer <票据>' https://mcp.example/files/<fil
 | `GHIDRA_MCP_INPUT_ROOT` | 无 | 可选，预置二进制的只读目录，供 `program_open(binary_path)` 使用，符号链接不能越界 |
 | `GHIDRA_MCP_AUTH_TOKEN` | 无 | 必填，MCP token，至少 32 个 UTF-8 字节 |
 | `GHIDRA_MCP_TRANSFER_TTL_SECONDS` | `900` | 文件传输票据有效期，范围 60–86400 秒（TOML `[transfer] ttl_seconds`） |
-| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | 单文件上传上限（也是 `ipa_extract` 可复制的最大成员），范围 1 字节–64 GiB（TOML `[transfer] max_upload_bytes`） |
+| `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | 单文件上传上限（也是 `archive_extract` 或 `program_open(member=...)` 单次调用可从压缩包复制出的最大总量），范围 1 字节–64 GiB（TOML `[transfer] max_upload_bytes`） |
 | `GHIDRA_SWIFT_DEMANGLER` | 镜像内已设置 | 原生 `swift-demangle` 的路径；未设置时 Swift 名称保持重整形式。只从环境变量读取 |
 
 `GHIDRA_MCP_TRANSPORT` 与 `GHIDRA_MCP_MAX_WORKERS`（TOML 的 `server.transport` 与 `server.max_workers`）已移除，设置任何一个都会导致启动失败。`GHIDRA_MCP_MAX_WORKERS` 请改用 `GHIDRA_MCP_TOOL_WORKERS` 与 `GHIDRA_MCP_ANALYSIS_WORKERS`。

@@ -1063,6 +1063,7 @@ WRAPPED_TYPES = {
     "MachoError",
     "DyldError",
     "IpaError",
+    "ArchiveError",
     "AnalyzerSelectionError",
     "SwiftDemanglerError",
 }
@@ -1129,6 +1130,13 @@ AUDITED_INTERPOLATIONS = {
     "_MAX_DEMANGLE_NAMES": "a constant",
     "_MAX_PATCH_BYTES": "a constant",
     "_MAX_ASSEMBLY_LINES": "a constant",
+    # Added for file inspection, archive members and loaders.
+    "maximum": "a page size limit constant",
+    "kind": "a detected format name",
+    "', '.join(sorted(_KINDS))": "file kind constants",
+    "', '.join(sorted(formats.FORMAT_NAMES))": "format name constants",
+    "', '.join(busy)": "file_ids of stored files",
+    "', '.join(close) or '无'": "archive member paths close to the client's member argument",
 }
 
 # Names that hold host paths. They may never appear in a pass-through message, audited or not.
@@ -1739,7 +1747,7 @@ def test_file_tools_report_bad_ipa_and_dyld_inputs_without_paths(
             results = call_tools(
                 service,
                 ("ipa_inspect", {"file_id": not_a_zip}),
-                ("ipa_extract", {"file_id": not_a_zip, "paths": ["Payload/A.app/A"]}),
+                ("archive_extract", {"file_id": not_a_zip, "paths": ["Payload/A.app/A"]}),
                 ("dyld_cache_images", {"file_id": locked}),
                 ("program_open", {"file_id": locked, "dyld_image": "/usr/lib/libobjc.A.dylib"}),
                 ("file_download_create", {"file_id": "f" * 32}),
@@ -1750,9 +1758,8 @@ def test_file_tools_report_bad_ipa_and_dyld_inputs_without_paths(
 
     texts = [text_of(result) for result in results]
     assert all(result.isError for result in results), texts
-    assert (
-        "文件不是有效的 zip/IPA 压缩包" in texts[0] and "文件不是有效的 zip/IPA 压缩包" in texts[1]
-    )
+    assert "文件不是有效的 zip 压缩包" in texts[0]
+    assert "不是 zip 压缩包（识别为 unknown）" in texts[1]
     assert (
         "无法读取文件：Permission denied" in texts[2]
         and "无法读取文件：Permission denied" in texts[3]
@@ -1762,6 +1769,70 @@ def test_file_tools_report_bad_ipa_and_dyld_inputs_without_paths(
     for text in texts:
         assert_path_free(text, storage, tmp_path, "private-projects")
     assert any(str(locked_blob) in line for line in logged(caplog, "ghidra_mcp.dyld"))
+
+
+def zip_of(members: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read mode 000 files"
+)
+def test_archive_member_and_loader_errors_reach_the_client_without_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = tmp_path / "private-projects"
+    apk = store_file(
+        storage,
+        "probe.apk",
+        zip_of(
+            {"AndroidManifest.xml": b"<m/>", "lib/arm64-v8a/libprobe.so": b"\x7fELF" + bytes(60)}
+        ),
+    )
+    locked = store_file(storage, "locked.apk", zip_of({"AndroidManifest.xml": b"<m/>"}))
+    locked_blob = next((storage / "files" / locked / "data").iterdir())
+    plain = store_file(storage, "text.bin", b"plain bytes, no header")
+    locked_blob.chmod(0)
+    service = make_service(tmp_path, FakePyGhidra())
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="ghidra_mcp.archives"):
+            results = call_tools(
+                service,
+                ("file_inspect", {"file_id": locked}),
+                ("archive_extract", {"file_id": locked, "paths": ["AndroidManifest.xml"]}),
+                ("program_open", {"file_id": locked, "member": "AndroidManifest.xml"}),
+                ("program_open", {"file_id": apk, "member": "lib/arm64-v8a/libprob.so"}),
+                ("program_loaders", {"file_id": apk, "member": "lib/x86/libprobe.so"}),
+                ("program_open", {"file_id": plain, "member": "anything"}),
+                ("program_open", {"file_id": plain, "base_address": "0x1000"}),
+                ("file_list", {"format": "nonsense"}),
+                ("file_delete", {"file_id": "e" * 32}),
+                ("file_inspect", {"file_id": "../../etc/passwd"}),
+            )
+    finally:
+        locked_blob.chmod(0o600)
+
+    texts = [text_of(result) for result in results]
+    assert all(result.isError for result in results), texts
+    assert all("无法读取文件：Permission denied" in text for text in texts[:3]), texts[:3]
+    assert "相近的成员：lib/arm64-v8a/libprobe.so" in texts[3]
+    assert "相近的成员：lib/arm64-v8a/libprobe.so" in texts[4]
+    assert "不是 zip 压缩包（识别为 unknown）" in texts[5]
+    assert "language_id" in texts[6]
+    assert "format 必须是" in texts[7]
+    assert "文件不存在" in texts[8]
+    assert "file_id" in texts[9]
+    for text in texts:
+        assert_path_free(text, storage, tmp_path, "private-projects")
+    assert any(str(locked_blob) in line for line in logged(caplog, "ghidra_mcp.archives"))
 
 
 def test_swift_demangler_failures_reach_the_client_without_the_demangler_path(

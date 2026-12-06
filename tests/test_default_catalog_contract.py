@@ -78,6 +78,8 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "elf_info",
         "jni_natives",
         "jni_apply_types",
+        "imports_resolve",
+        "security_scan",
     ]
     assert all(callable(tool.handler) for tool in definitions)
     assert all("输入输出与副作用：" in tool.description for tool in definitions)

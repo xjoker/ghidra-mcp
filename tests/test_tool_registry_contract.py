@@ -14,7 +14,7 @@ def test_default_registry_never_exposes_more_than_64_tools() -> None:
 
     registry = ToolRegistry()
 
-    assert len(registry.enabled_tools()) <= 64
+    assert len(registry.enabled_tools()) <= 66
 
 
 def test_tool_description_requires_three_sections() -> None:
@@ -64,12 +64,12 @@ def test_execution_lane_defaults_to_ghidra_and_rejects_unknown_values() -> None:
         )
 
 
-def test_default_group_accepts_64_tools_and_rejects_the_65th() -> None:
+def test_default_group_accepts_66_tools_and_rejects_the_67th() -> None:
     from ghidra_mcp.registry import RegistryError, ToolDefinition, ToolRegistry
 
     registry = ToolRegistry()
-    for index in range(64):
+    for index in range(66):
         registry.register(ToolDefinition(f"tool_{index}", VALID_DESCRIPTION, lambda: None))
 
-    with pytest.raises(RegistryError, match="64"):
-        registry.register(ToolDefinition("tool_64", VALID_DESCRIPTION, lambda: None))
+    with pytest.raises(RegistryError, match="66"):
+        registry.register(ToolDefinition("tool_66", VALID_DESCRIPTION, lambda: None))

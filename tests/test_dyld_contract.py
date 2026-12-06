@@ -82,7 +82,7 @@ def file_tools(transfer: FileTransfer):
     from ghidra_mcp.tools.files import register_file_tools
 
     registry = ToolRegistry()
-    register_file_tools(registry, SimpleNamespace(list_open=lambda: []), transfer)
+    register_file_tools(registry, SimpleNamespace(open_paths=lambda: set()), transfer)
     return {tool.name: tool.handler for tool in registry.enabled_tools()}
 
 
@@ -270,5 +270,5 @@ def test_program_open_binary_path_finds_siblings_next_to_the_cache(
     (root / (BASE + ".01")).write_bytes(cache_bytes(SUBCACHES[".01"]))
     opened = open_(binary_path=str(root / BASE), dyld_image=IMAGES[0][0], analyze=False)
 
-    assert opened["path"] == str((root / BASE).resolve())
+    assert "path" not in opened and opened["source"] == {"binary_path": str(root / BASE)}
     assert fake.calls[0]["import_options"].dyld_image == IMAGES[0][0]

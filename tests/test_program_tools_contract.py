@@ -185,14 +185,12 @@ def test_program_tools_cover_open_list_info_and_close(
     program_id = opened["program_id"]
     assert opened == {
         "program_id": program_id,
-        "path": str(binary.resolve()),
         "source": {"binary_path": str(binary)},
         "reused": False,
     }
     assert tools["program_list"].handler() == [
         {
             "program_id": program_id,
-            "path": str(binary.resolve()),
             "source": {"binary_path": str(binary)},
         }
     ]
@@ -228,7 +226,6 @@ def test_program_tools_cover_open_list_info_and_close(
     analyzing_id = analyzing["program_id"]
     assert analyzing == {
         "program_id": analyzing_id,
-        "path": str(binary.resolve()),
         "source": {"binary_path": str(binary)},
         "reused": False,
         "analysis_job_id": "job-1",
@@ -327,3 +324,74 @@ def test_program_info_reports_unknown_creation_version_without_recommending_rean
     assert info["created_with_ghidra_version"] is None
     assert info["reanalysis_recommended"] is False
     assert "Created With Ghidra Version" not in info["program_options"]
+
+
+def _zip_with_members(members: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def test_member_programs_report_source_not_store_paths_and_group_by_parent(
+    tmp_path: Path, transfer, monkeypatch
+) -> None:
+    monkeypatch.setenv("GHIDRA_SWIFT_DEMANGLER", str(tmp_path / "missing-demangler"))
+    from ghidra_mcp.tools.programs import register_program_tools
+
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    write_ghidra_version(install_dir)
+    workspace = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra()),
+        input_root=tmp_path,
+        project_location=tmp_path / "projects",
+    )
+    registry = ToolRegistry()
+    register_program_tools(registry, workspace, FakeJobs(), lambda _job: None, transfer)
+    tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
+    thin = b"\xcf\xfa\xed\xfe" + bytes(60)
+    archive = transfer.store.add_export(
+        "App.ipa",
+        lambda stream: stream.write(
+            _zip_with_members(
+                {
+                    "Payload/App.app/Info.plist": b"x",
+                    "Payload/App.app/App": thin + b"1",
+                    "Payload/App.app/Frameworks/Kit.framework/Kit": thin + b"2",
+                }
+            )
+        ),
+        kind="upload",
+    )
+    other = transfer.store.add_export("o.bin", lambda stream: stream.write(thin + b"3"))
+
+    app = tools["program_open"](
+        file_id=archive.file_id, member="Payload/App.app/App", analyze=False
+    )
+    kit = tools["program_open"](
+        file_id=archive.file_id,
+        member="Payload/App.app/Frameworks/Kit.framework/Kit",
+        analyze=False,
+    )
+    solo = tools["program_open"](file_id=other.file_id, analyze=False)
+
+    store_root = str(transfer.store.root)
+    for result in (
+        app,
+        kit,
+        solo,
+        *tools["program_list"](),
+        tools["program_info"](app["program_id"]),
+    ):
+        assert store_root not in str(result) and "path" not in result
+    assert app["source"] == {"file_id": archive.file_id, "member": "Payload/App.app/App"}
+    group = tools["program_list"](parent_file_id=archive.file_id)
+    assert {item["program_id"] for item in group} == {app["program_id"], kit["program_id"]}
+    assert tools["program_list"](parent_file_id=other.file_id) == []
+    with pytest.raises(ValueError):
+        tools["program_list"](parent_file_id="../x")

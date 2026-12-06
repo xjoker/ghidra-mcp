@@ -14,6 +14,7 @@ from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
 from .analysis import decompiled
 from .navigation import ToolInputError
+from .objc_export import export_objc_header, preview
 from .operations import _data_type
 from .writes import _address, _address_set, _name, _user_defined_source
 
@@ -214,7 +215,7 @@ def _export_name(program_name: str, kind: str) -> str:
     if kind == "binary":
         original = PurePath(program_name)
         return f"{original.stem}.patched{original.suffix}"
-    return f"{program_name}.{'h' if kind == 'header' else 'c'}"
+    return f"{program_name}.{'h' if kind in {'header', 'objc_header'} else 'c'}"
 
 
 def register_reverse_tools(
@@ -396,13 +397,23 @@ def register_reverse_tools(
 
     def program_export(
         program_id: str,
-        format: Literal["c", "header", "binary"],
+        format: Literal["c", "header", "binary", "objc_header"],
         timeout_seconds: int = 300,
+        classes: list[str] | None = None,
     ) -> dict[str, object]:
-        if format not in {"c", "header", "binary"}:
-            raise ToolInputError("format 必须是 c、header 或 binary")
+        if format not in {"c", "header", "binary", "objc_header"}:
+            raise ToolInputError("format 必须是 c、header、binary 或 objc_header")
         if not 1 <= timeout_seconds <= 3600:
             raise ToolInputError("timeout_seconds 必须在 1 到 3600 之间")
+        if classes is not None and format != "objc_header":
+            raise ToolInputError("classes 只适用于 format=objc_header")
+        if format == "objc_header":
+            text, stats = export_objc_header(workspace, program_id, classes)
+            name = _export_name(
+                str(workspace.get(program_id).getCurrentProgram().getName()), format
+            )
+            stored = transfer.store.add_export(name, lambda stream: stream.write(text.encode()))
+            return {**stored.to_json(), "objc": stats, "preview": preview(text)}
         program = workspace.get(program_id).getCurrentProgram()
         monitor = _timeout_monitor(timeout_seconds)
 
@@ -478,13 +489,14 @@ def register_reverse_tools(
         ),
         ToolDefinition(
             "program_export",
-            """把程序导出为 C 源码、C 头文件或带补丁的原始二进制文件。
+            """把程序导出为 C 源码、C 头文件、Objective-C 类头文件或带补丁的原始二进制文件。
 
-输入输出与副作用：输入程序会话、格式（c、header、binary）和 1 到 3600 秒超时；c 与 header 经 Ghidra CppExporter 反编译全部函数，大程序耗时较长，超时被取消；binary 以原始文件字节叠加 memory_patch 的修改，文件名为原名加 .patched；通用（fat）Mach-O 只导出打开的那个切片，补丁会使代码签名失效，在设备上运行前需重新签名；结果写入文件存储并返回 file_id、名称、大小和 sha256，不修改程序。
+输入输出与副作用：输入程序会话、格式（c、header、binary、objc_header）和 1 到 3600 秒超时；objc_header 生成 class-dump 风格的 .h：只读 Objective-C 元数据（不修改程序、不需要等分析完成），含 @protocol（必选与可选方法）、@interface 类（父类、遵循的协议、实例变量及偏移、@property 与其特征、类方法与实例方法）与分类，方法选择子按类型编码解码成 C 声明（如 - (void)setName:(NSString *)arg1;）并在行尾注明实现地址，可选 classes（类名或 * ? 通配模式列表，作用于类、协议与分类的目标类，缺省导出全部）只导出一部分，结果额外含各项计数与开头几十行 preview，程序不是 Mach-O 时报错；c 与 header 经 Ghidra CppExporter 反编译全部函数，大程序耗时较长，超时被取消；binary 以原始文件字节叠加 memory_patch 的修改，文件名为原名加 .patched；通用（fat）Mach-O 只导出打开的那个切片，补丁会使代码签名失效，在设备上运行前需重新签名；结果写入文件存储并返回 file_id、名称、大小和 sha256，不修改程序。
 
-何时使用：需要把反编译结果或补丁后的二进制取出时调用，随后用 file_download_create 换取下载票据；只看单个函数时改用 decompile_function。
+何时使用：需要把反编译结果、补丁后的二进制或 iOS 应用的 Objective-C 类头文件取出时调用，随后用 file_download_create 换取下载票据；只想在对话里浏览类与方法时改用 objc_classes，只看单个函数时改用 decompile_function。
 """,
             program_export,
+            contract_version=2,
             annotations=ToolAnnotations(
                 readOnlyHint=False,
                 destructiveHint=False,

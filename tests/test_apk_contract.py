@@ -436,7 +436,7 @@ def tools_for(tmp_path: Path):
 
     transfer, _ = make_transfer(tmp_path / "xfer")
     registry = ToolRegistry()
-    register_file_tools(registry, SimpleNamespace(list_open=lambda: []), transfer)
+    register_file_tools(registry, SimpleNamespace(open_paths=lambda: set()), transfer)
     return {t.name: t for t in registry.enabled_tools()}, transfer
 
 

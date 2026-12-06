@@ -10,6 +10,7 @@ from typing import Any, BinaryIO
 import zipfile
 
 from . import macho
+from .ipa_facts import ats_facts, entitlement_facts, identify_sdks
 from .archives import MAX_ZIP_MEMBERS, ArchiveError, enclosing_bundle, open_zip, read_member
 
 _MAX_COMPONENTS = 2000
@@ -20,6 +21,14 @@ _THIN_MAGICS = {b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"}
 _FAT_MAGICS = {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
 _DEVICE_FAMILIES = {1: "iPhone", 2: "iPad", 3: "Apple TV", 4: "Apple Watch", 7: "Apple Vision"}
 _ENTITLEMENT_CHARS = 200_000
+_SIGNED_KINDS = frozenset({"main", "app_extension", "watch_app"})
+_BUNDLE_SUFFIX_KINDS = {
+    ".app": "app",
+    ".appex": "app_extension",
+    ".framework": "framework",
+    ".xpc": "xpc_service",
+}
+_MAX_BUNDLES = 500
 
 
 class IpaError(ArchiveError):
@@ -166,6 +175,10 @@ def _image_reader(stream: BinaryIO) -> macho.Reader:
     return read
 
 
+def _is_fat(read: macho.Reader) -> bool:
+    return read(0, 4) in _FAT_MAGICS
+
+
 def _images(read: macho.Reader, size: int) -> list[macho.MachoImage]:
     head = read(0, 4)
     if head in _THIN_MAGICS:
@@ -237,8 +250,9 @@ def _component(
             if not images:
                 return None
             kind, bundle_id = _kind(info.filename, app, bundles)
+            fat = _is_fat(read)
             signature = None
-            if kind == "main":
+            if kind in _SIGNED_KINDS:
                 signature = _main_signature(read, images)
     except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError):
         return None
@@ -248,7 +262,9 @@ def _component(
         "kind": kind,
         "bundle_id": bundle_id,
         "size_bytes": info.file_size,
+        "format": "macho_fat" if len(images) > 1 or fat else "macho",
         "archs": [image.arch for image in images],
+        "cryptids": {image.arch: image.cryptid for image in images},
         "encrypted": bool(encrypted_archs),
         "encrypted_archs": encrypted_archs,
     }
@@ -271,6 +287,91 @@ def _main_signature(read: macho.Reader, images: list[macho.MachoImage]) -> dict[
     return None
 
 
+def _bundle_kind(directory: str, app: str) -> str:
+    """bundle 目录的类别：主应用、框架、扩展、watch 应用/扩展、App Clip、XPC 服务或其他。"""
+
+    if directory == app:
+        return "app"
+    suffix = PurePosixPath(directory).suffix
+    base = _BUNDLE_SUFFIX_KINDS.get(suffix, "bundle")
+    padded = f"/{directory}/"
+    if "/Watch/" in padded and base in {"app", "app_extension"}:
+        return "watch_app" if base == "app" else "watch_extension"
+    if "/AppClips/" in padded and base == "app":
+        return "app_clip"
+    return base
+
+
+def _bundle_row(
+    directory: str,
+    kind: str,
+    info: dict[str, Any],
+    names: set[str],
+    components: dict[str, dict[str, Any]],
+    signatures: dict[str, dict[str, Any] | None],
+) -> dict[str, Any]:
+    stem = PurePosixPath(directory).stem
+    executable = info.get("CFBundleExecutable")
+    executable = executable if isinstance(executable, str) else stem
+    member = f"{directory}/{executable}"
+    binary = components.get(member)
+    row: dict[str, Any] = {
+        "kind": kind,
+        "path": directory,
+        "name_on_disk": stem,
+        "bundle_id": info.get("CFBundleIdentifier"),
+        "name": info.get("CFBundleDisplayName") or info.get("CFBundleName"),
+        "version": info.get("CFBundleShortVersionString"),
+        "build": info.get("CFBundleVersion"),
+        "minimum_os": info.get("MinimumOSVersion"),
+        "executable": executable,
+        "executable_path": member if member in names else None,
+        "binary": None
+        if binary is None
+        else {
+            key: binary[key] for key in ("format", "archs", "cryptids", "encrypted", "size_bytes")
+        },
+    }
+    point = info.get("NSExtension")
+    if isinstance(point, dict) and isinstance(point.get("NSExtensionPointIdentifier"), str):
+        row["extension_point"] = point["NSExtensionPointIdentifier"]
+    if kind in {"app", "app_extension", "watch_app", "watch_extension"}:
+        entitlements = _binary_entitlements(signatures.get(member))
+        row["entitlements"] = None if entitlements is None else entitlement_facts(entitlements)
+    return row
+
+
+def _bundles(
+    names: set[str],
+    app: str,
+    bundles: _Bundles,
+    components: dict[str, dict[str, Any]],
+    signatures: dict[str, dict[str, Any] | None],
+) -> tuple[list[dict[str, Any]], int]:
+    """主应用及其中每个带 Info.plist 的 bundle；返回（行，总数）。"""
+
+    directories = sorted(
+        name[: -len("/Info.plist")]
+        for name in names
+        if name.endswith("/Info.plist")
+        and name.startswith(f"{app}/")
+        and PurePosixPath(name[: -len("/Info.plist")]).suffix in _BUNDLE_SUFFIX_KINDS
+    )
+    directories = [app] + [item for item in directories if item != app]
+    rows = [
+        _bundle_row(
+            directory,
+            _bundle_kind(directory, app),
+            bundles.info(directory),
+            names,
+            components,
+            signatures,
+        )
+        for directory in directories[:_MAX_BUNDLES]
+    ]
+    return rows, len(directories)
+
+
 def inspect_ipa(path: Path) -> dict[str, Any]:
     with open_zip(path) as archive:
         infos = archive.infolist()
@@ -279,6 +380,8 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
         info = _plist(archive, f"{app}/Info.plist", _MAX_PLIST_BYTES)
         bundles = _Bundles(archive, names)
         components: list[dict[str, Any]] = []
+        by_path: dict[str, dict[str, Any]] = {}
+        signatures: dict[str, dict[str, Any] | None] = {}
         signature: dict[str, Any] | None = None
         total = 0
         for member in infos:
@@ -290,18 +393,23 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
             if found is None:
                 continue
             total += 1
+            by_path[member.filename] = found[0]
+            signatures[member.filename] = found[1]
             if len(components) < _MAX_COMPONENTS:
                 components.append(found[0])
-            if found[1] is not None and signature is None:
+            if found[0]["kind"] == "main" and found[1] is not None and signature is None:
                 signature = found[1]
         provisioning = _provisioning(archive, app)
+        bundle_rows, bundle_total = _bundles(names, app, bundles, by_path, signatures)
     entitlements = _binary_entitlements(signature)
+    provisioning_entitlements = provisioning.get("entitlements") if provisioning else None
     domains: list[str] = []
     for source in (entitlements, provisioning.get("entitlements") if provisioning else None):
         if isinstance(source, dict):
             domains = _strings(source.get("com.apple.developer.associated-domains")) or domains
     ats = info.get("NSAppTransportSecurity")
     ats = ats if isinstance(ats, dict) else None
+    facts = ats_facts(ats)
     usage = {
         key: value
         for key, value in info.items()
@@ -319,18 +427,20 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
         "security": {
             "url_schemes": _url_schemes(info),
             "queried_schemes": _strings(info.get("LSApplicationQueriesSchemes")),
-            "ats": {
-                "config": _plain(ats),
-                "allows_arbitrary_loads": bool(ats and ats.get("NSAllowsArbitraryLoads") is True),
-            },
+            "ats": {"config": _plain(ats), **facts},
             "background_modes": _strings(info.get("UIBackgroundModes")),
             "usage_descriptions": _plain(usage),
             "entitlements": entitlements,
+            "entitlement_facts": entitlement_facts(entitlements or provisioning_entitlements),
             "associated_domains": domains,
             "provisioning": provisioning,
         },
         "encrypted": bool(encrypted),
         "warning": warning,
+        "bundles": bundle_rows,
+        "bundle_count": bundle_total,
+        "bundles_truncated": bundle_total > len(bundle_rows),
+        "sdks": identify_sdks(bundle_rows),
         "components": components,
         "component_count": total,
         "components_truncated": total > len(components),

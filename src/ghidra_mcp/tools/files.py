@@ -168,7 +168,7 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         target = _stored(file_id)
         children = [item for item in store.list() if item.parent_file_id == target.file_id]
         doomed = [target, *(children if include_children else [])]
-        opened = {item["path"] for item in workspace.list_open()}
+        opened = workspace.open_paths()
         busy = [
             item.file_id
             for item in doomed
@@ -389,11 +389,12 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             "ipa_inspect",
             """检查已上传的解密 IPA：应用配置、安全相关设置与全部 Mach-O 组件。
 
-输入输出与副作用：输入 file_id（IPA 上传所得）；返回 app（bundle_id、名称、版本、构建号、主可执行文件、最低系统、设备族、app_path）、security（URL scheme、LSApplicationQueriesSchemes、ATS 及 allows_arbitrary_loads、后台模式、各 UsageDescription、主可执行文件签名里的 entitlements、associated domains、embedded.mobileprovision 的 team id/过期时间/get-task-allow/entitlements，不校验签名）、components（按魔数识别的每个 Mach-O：zip 内路径、main/framework/dylib/app_extension/watch_app/other、所属 bundle_id、大小、架构、各架构是否 FairPlay 加密）、顶层 encrypted 与警告；只读，不启动 Ghidra，不写盘；不是 zip、没有 Payload/*.app/ 或成员超限时报错。
+输入输出与副作用：输入 file_id（IPA 上传所得）；返回 app（bundle_id、名称、版本、构建号、主可执行文件、最低系统、设备族、app_path）、bundles（IPA 里每个带 Info.plist 的 bundle：主应用 app、framework、app_extension、watch_app、watch_extension、app_clip、xpc_service，含 bundle_id、版本、构建号、最低系统、可执行文件及其 zip 内路径 executable_path，该路径可直接作为 program_open 的 member，二进制的格式（macho 或 macho_fat）、各架构与各架构 cryptid、是否加密，扩展的 extension_point，以及主应用与扩展签名里的 entitlements 摘要）、sdks（按 bundle id 与框架名查数据表识别出的第三方 SDK：名称、类别、版本与证据路径，如 Firebase、Alamofire、Flutter）、security（URL scheme、LSApplicationQueriesSchemes、ATS：全局开关、逐域名例外与风险提示，后台模式、各 UsageDescription、主可执行文件签名里的 entitlements 及其摘要（keychain-access-groups、应用组、associated domains、get-task-allow、aps-environment）、embedded.mobileprovision 的 team id/过期时间/get-task-allow/entitlements，不校验签名）、components（按魔数识别的每个 Mach-O：zip 内路径、main/framework/dylib/app_extension/watch_app/other、所属 bundle_id、大小、格式、架构、cryptid、各架构是否 FairPlay 加密）、顶层 encrypted 与警告；只读，不启动 Ghidra，不写盘；不是 zip、没有 Payload/*.app/ 或成员超限时报错。
 
-何时使用：拿到 IPA 后，先确认是否已解密、有哪些框架与扩展、暴露了哪些 scheme 与权限；随后用 program_open 的 member 打开组件，或用 archive_extract 取出组件。
+何时使用：拿到 IPA 后，先确认是否已解密、有哪些框架与扩展、暴露了哪些 scheme 与权限；随后用 program_open(file_id, member=<bundles 里的 executable_path>) 打开主程序与想看的框架（同一个 IPA 打开的会话互为兄弟，可用 program_list 的 parent_file_id 列出，并用 imports_resolve 从应用跳进框架），或用 archive_extract 取出组件。
 """,
             ipa_inspect,
+            contract_version=2,
             annotations=ToolAnnotations(
                 readOnlyHint=True,
                 destructiveHint=False,

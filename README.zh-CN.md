@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 64 个任务导向工具。
+面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 66 个任务导向工具。
 
 > 安全支持基线是 Ghidra 12.2+，更低版本会在启动 JVM 前被拒绝。容器镜像内置 Ghidra 12.2（OpenJDK 25）。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
 

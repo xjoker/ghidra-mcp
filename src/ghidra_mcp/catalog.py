@@ -18,6 +18,7 @@ from .tools.operations import register_operation_tools
 from .tools.programs import register_program_tools
 from .tools.reverse import register_reverse_tools
 from .tools.swift import register_swift_tools
+from .tools.triage import register_triage_tools
 from .tools.writes import register_write_tools
 
 
@@ -41,4 +42,5 @@ def build_default_registry(
     register_reverse_tools(registry, workspace, transfer)
     register_file_tools(registry, workspace, transfer)
     register_android_tools(registry, workspace)
+    register_triage_tools(registry, workspace, analysis_jobs)
     return registry

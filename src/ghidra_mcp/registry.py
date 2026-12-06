@@ -9,6 +9,10 @@ from typing import Callable
 from mcp.types import ToolAnnotations
 
 
+# 默认工具数上限，等于当前默认目录的工具数；新增工具必须有意识地抬高它（并在 CHANGELOG 说明理由）。
+MAX_DEFAULT_TOOLS = 66
+
+
 class RegistryError(ValueError):
     """工具注册违反唯一性或命名契约。"""
 
@@ -65,9 +69,9 @@ class ToolRegistry:
         if tool.name in self._tools:
             raise RegistryError(f"tool {tool.name!r} already registered")
         self._tools[tool.name] = tool
-        if len(self.enabled_tools()) > 64 and tool.group == "default":
+        if len(self.enabled_tools()) > MAX_DEFAULT_TOOLS and tool.group == "default":
             del self._tools[tool.name]
-            raise RegistryError("默认工具不得超过 64 个")
+            raise RegistryError(f"默认工具不得超过 {MAX_DEFAULT_TOOLS} 个")
 
     def enabled_tools(self) -> tuple[ToolDefinition, ...]:
         return tuple(tool for tool in self._tools.values() if tool.group in self._enabled_groups)

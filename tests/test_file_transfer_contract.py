@@ -313,7 +313,7 @@ def test_upload_tool_issues_ticket_with_curl_example(tmp_path: Path) -> None:
 
     transfer, clock = make_transfer(tmp_path, max_upload_bytes=100)
     registry = ToolRegistry()
-    register_file_tools(registry, SimpleNamespace(list_open=lambda: []), transfer)
+    register_file_tools(registry, SimpleNamespace(open_paths=lambda: set()), transfer)
     tools = {tool.name: tool for tool in registry.enabled_tools()}
 
     assert list(tools) == [
@@ -368,9 +368,9 @@ def test_download_tool_and_delete_tool_respect_open_sessions(tmp_path: Path) -> 
 
     transfer, _ = make_transfer(tmp_path)
     stored = transfer.store.add_export("out.bin", lambda stream: stream.write(b"abc"))
-    open_programs: list[dict[str, str]] = []
+    open_programs: set[str] = set()
     registry = ToolRegistry()
-    register_file_tools(registry, SimpleNamespace(list_open=lambda: open_programs), transfer)
+    register_file_tools(registry, SimpleNamespace(open_paths=lambda: open_programs), transfer)
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
     issued = tools["file_download_create"](stored.file_id)
@@ -381,7 +381,7 @@ def test_download_tool_and_delete_tool_respect_open_sessions(tmp_path: Path) -> 
     token = issued["headers"]["Authorization"].removeprefix("Bearer ")
     assert transfer.tickets.resolve(token, "download", stored.file_id).scope == "download"
 
-    open_programs.append({"program_id": "p", "path": str(transfer.store.blob_path(stored.file_id))})
+    open_programs.add(str(transfer.store.blob_path(stored.file_id).resolve()))
     with pytest.raises(ValueError, match="program_close"):
         tools["file_delete"](stored.file_id)
     open_programs.clear()
@@ -554,7 +554,7 @@ def test_file_list_tool_is_paginated_and_read_only(tmp_path: Path) -> None:
     for index in range(3):
         transfer.store.add_export(f"f{index}.bin", lambda stream: stream.write(b"abc"))
     registry = ToolRegistry()
-    register_file_tools(registry, SimpleNamespace(list_open=lambda: []), transfer)
+    register_file_tools(registry, SimpleNamespace(open_paths=lambda: set()), transfer)
     definition = {tool.name: tool for tool in registry.enabled_tools()}["file_list"]
 
     assert definition.execution_lane == "control"

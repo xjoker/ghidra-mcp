@@ -61,11 +61,13 @@ def _parse_version(text: str) -> tuple[int, int, int] | None:
 
 
 # 12.2 的 DyldCacheExtractLoader 选项：显式打开能显著改善分析质量的公共组件。
+# ProgramLoader 按 Option.getArg() 匹配加载器参数（Loader.COMMAND_LINE_ARG_PREFIX 即 "-loader"，
+# 加上选项自己的 arg），而不是按显示名（"Add libobjc.dylib" 等）；显示名会被忽略并只留下警告。
 _DYLD_COMPONENT_OPTIONS = (
-    "Add libobjc.dylib",
-    "Add CONST_DATA",
-    "Add TEXT_STUBS",
-    "Add READ_ONLY_DATA",
+    "-loader-libobjc",
+    "-loader-constData",
+    "-loader-textStubs",
+    "-loader-readOnlyData",
 )
 
 # Ghidra 的“Raw Binary”加载器：ProgramLoader.Builder.loaders(String) 按加载器类的简单名查找；
@@ -890,13 +892,30 @@ class ProgramWorkspace:
         with self._lock:
             return program_id in self._programs
 
-    def list_open(self) -> list[dict[str, Any]]:
+    def list_open(self, parent_file_id: str | None = None) -> list[dict[str, Any]]:
+        """客户端可见的会话表：只含 program_id、来源 source 与胖二进制切片，不含服务端存储路径。
+
+        parent_file_id 只保留从该压缩包成员打开的会话（source.file_id 等于它且 member 非空）。
+        """
+
         with self._lock:
             return [
-                {"program_id": program_id, "path": str(record.path), "source": record.source}
+                {"program_id": program_id, "source": record.source}
                 | ({} if record.fat_arch is None else {"fat_arch": record.fat_arch})
                 for program_id, record in self._programs.items()
+                if parent_file_id is None
+                or (
+                    record.source is not None
+                    and record.source.get("member") is not None
+                    and record.source.get("file_id") == parent_file_id
+                )
             ]
+
+    def open_paths(self) -> set[str]:
+        """已打开会话背后的服务端文件路径；仅供服务端内部判断文件是否在用，绝不返回给客户端。"""
+
+        with self._lock:
+            return {str(record.path) for record in self._programs.values()}
 
     def source_of(self, program_id: str) -> dict[str, object] | None:
         with self._lock:

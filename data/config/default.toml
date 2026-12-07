@@ -2,8 +2,9 @@
 analysis_timeout_seconds = 3600
 # "70%" 是容器内存的比例（-XX:MaxRAMPercentage），"24g" 是绝对值（-Xmx）。
 jvm_max_heap = "70%"
-tool_workers = 4
-analysis_workers = 2
+# 缺省按可用 CPU 缩放：tool_workers = clamp(cpus // 2, 4, 16)，analysis_workers = clamp(cpus // 4, 2, 8)。
+# tool_workers = 4
+# analysis_workers = 2
 
 [server]
 host = "127.0.0.1"

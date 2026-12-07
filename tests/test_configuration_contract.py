@@ -397,6 +397,22 @@ def test_worker_defaults_scale_with_usable_cpus(
     assert (settings.tool_workers, settings.analysis_workers) == (tools, analysis)
 
 
+@pytest.mark.parametrize(
+    ("cpus", "tools", "analysis"),
+    [(8, 4, 2), (16, 8, 4), (32, 16, 8)],
+)
+def test_default_toml_does_not_override_cpu_scaled_worker_defaults(
+    monkeypatch: pytest.MonkeyPatch, cpus: int, tools: int, analysis: int
+) -> None:
+    from ghidra_mcp import config
+
+    default_toml = Path(__file__).resolve().parents[1] / "data" / "config" / "default.toml"
+    monkeypatch.setattr(config, "_usable_cpus", lambda: cpus)
+    settings = config.load_settings(config_path=default_toml, dotenv_path=None, environ=VALID_ENV)
+
+    assert (settings.tool_workers, settings.analysis_workers) == (tools, analysis)
+
+
 def test_tool_workers_is_configurable_but_bounded() -> None:
     from ghidra_mcp.config import ConfigurationError, load_settings
 

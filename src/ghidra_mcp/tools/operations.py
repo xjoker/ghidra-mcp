@@ -11,6 +11,22 @@ from ..transaction import program_transaction
 from .navigation import ToolInputError
 
 
+_MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
+_MEMORY_SEARCH_CHUNK_SIZE = 1024 * 1024
+
+
+def _compare_address(left: Any, right: Any) -> int:
+    if hasattr(left, "compareTo"):
+        return int(left.compareTo(right))
+    return int(str(left), 16) - int(str(right), 16)
+
+
+def _address_offset(address: Any, base: Any) -> int:
+    if hasattr(address, "subtract"):
+        return int(address.subtract(base))
+    return int(str(address), 16) - int(str(base), 16)
+
+
 def _address(api: Any, value: str) -> Any:
     resolved = api.toAddr(value)
     if resolved is None:
@@ -54,7 +70,12 @@ def register_operation_tools(
     analysis_jobs: Any,
     submit_analysis: Callable[[str], object],
 ) -> None:
-    def memory_search(program_id: str, hex_pattern: str, max_results: int = 100) -> list[str]:
+    def memory_search(
+        program_id: str,
+        hex_pattern: str,
+        max_results: int = 100,
+        start_address: str | None = None,
+    ) -> dict[str, object]:
         try:
             pattern = bytes.fromhex(hex_pattern)
         except ValueError as error:
@@ -64,34 +85,87 @@ def register_operation_tools(
         if not 1 <= max_results <= 1000:
             raise ToolInputError("max_results 必须在 1 到 1000 之间")
         api = workspace.get(program_id)
+        start_addr = _address(api, start_address) if start_address is not None else None
         results: list[str] = []
         scanned = 0
-        scan_limit = 64 * 1024 * 1024
-        chunk_size = 1024 * 1024
-        for block in api.getCurrentProgram().getMemory().getBlocks():
-            if not block.isInitialized():
-                continue
-            offset = 0
-            carry = b""
+        scan_limit = _MEMORY_SEARCH_SCAN_LIMIT
+        chunk_size = _MEMORY_SEARCH_CHUNK_SIZE
+        blocks = [
+            block
+            for block in api.getCurrentProgram().getMemory().getBlocks()
+            if block.isInitialized() and int(block.getSize()) > 0
+        ]
+        for index, block in enumerate(blocks):
             size = int(block.getSize())
-            while offset < size and scanned < scan_limit:
+            block_start = block.getStart()
+            block_end = block_start.add(size - 1)
+            if start_addr is not None:
+                if _compare_address(start_addr, block_end) > 0:
+                    continue
+                offset = (
+                    _address_offset(start_addr, block_start)
+                    if _compare_address(start_addr, block_start) > 0
+                    else 0
+                )
+            else:
+                offset = 0
+            initial_offset = offset
+            carry = b""
+            while offset < size:
+                if scanned >= scan_limit:
+                    resume = (
+                        max(initial_offset + 1, offset - (len(pattern) - 1))
+                        if offset > initial_offset
+                        else offset
+                    )
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "next_address": str(block_start.add(resume)),
+                    }
                 length = min(chunk_size, size - offset, scan_limit - scanned)
                 raw = bytes(
                     (int(item) & 0xFF)
-                    for item in api.getBytes(block.getStart().add(offset), length)
+                    for item in api.getBytes(block_start.add(offset), length)
                 )
                 data = carry + raw
                 cursor = 0
                 while (found := data.find(pattern, cursor)) >= 0:
                     absolute = offset - len(carry) + found
-                    results.append(str(block.getStart().add(absolute)))
+                    results.append(str(block_start.add(absolute)))
                     if len(results) >= max_results:
-                        return results
+                        next_addr: str | None
+                        if absolute + 1 < size:
+                            next_addr = str(block_start.add(absolute + 1))
+                        elif index + 1 < len(blocks):
+                            next_addr = str(blocks[index + 1].getStart())
+                        else:
+                            next_addr = None
+                        scanned_so_far = scanned + min(length, max(0, absolute + 1 - offset))
+                        return {
+                            "matches": results,
+                            "bytes_scanned": scanned_so_far,
+                            "truncated": next_addr is not None,
+                            "next_address": next_addr,
+                        }
                     cursor = found + 1
                 carry = data[-(len(pattern) - 1) :] if len(pattern) > 1 else b""
                 offset += length
                 scanned += length
-        return results
+            if scanned >= scan_limit and index + 1 < len(blocks):
+                return {
+                    "matches": results,
+                    "bytes_scanned": scanned,
+                    "truncated": True,
+                    "next_address": str(blocks[index + 1].getStart()),
+                }
+        return {
+            "matches": results,
+            "bytes_scanned": scanned,
+            "truncated": False,
+            "next_address": None,
+        }
 
     def _known_analyzers(program_id: str) -> list[str]:
         return workspace.analyzer_names(program_id)
@@ -218,8 +292,9 @@ def register_operation_tools(
     definitions = (
         ToolDefinition(
             "memory_search",
-            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式和结果上限；返回匹配地址，单次最多扫描 64 MiB；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
+            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式、结果上限与可选起始地址 start_address；返回 matches（匹配地址列表）、bytes_scanned（本次已扫描字节数）、truncated（是否因达到 64 MiB 扫描上限或 max_results 而截断）与 next_address（可传回 start_address 继续扫描的地址，扫描完成时为 null）；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；大程序 truncated=true 时用 next_address 继续；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
             memory_search,
+            contract_version=2,
         ),
         ToolDefinition(
             "analysis_start",

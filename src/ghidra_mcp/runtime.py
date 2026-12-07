@@ -464,6 +464,12 @@ class GhidraRuntime:
         try:
             return analyzers.resolve_objc_messages(program, function, monitor, persist=persist)
         except Exception:
+            entry = function.getEntryPoint() if hasattr(function, "getEntryPoint") else function
+            _LOGGER.warning(
+                "按需解析函数 %s 的 Objective-C 消息失败，继续反编译",
+                entry,
+                exc_info=True,
+            )
             return False
         finally:
             monitor.cancel()

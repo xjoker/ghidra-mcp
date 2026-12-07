@@ -4,6 +4,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from .. import analyzers
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .binary import _load_objc_metadata, _require_macho
@@ -169,9 +170,11 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             "selector": selector,
             "selector_known": bool(strings),
             "selrefs": [str(slot) for slot in slots[:_MAX_MATCHES]],
+            "selrefs_truncated": len(slots) > _MAX_MATCHES,
             "call_sites": sites[:limit],
             "call_sites_truncated": len(sites) > limit,
             "implementations": implementations[:limit],
+            "implementations_truncated": len(implementations) > limit,
         }
         if not strings:
             result["hint"] = (
@@ -180,10 +183,22 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         elif not slots:
             result["hint"] = "选择子字符串存在但没有 selref 引用它，可能只作为数据出现"
         elif not sites:
-            result["hint"] = (
-                "找到 selref 但没有指向它的代码引用；对程序运行分析后再试，"
-                "或先用 analysis_start 重新分析"
+            objc_state = (
+                workspace.analysis_state(program_id).get("objc_messages")
+                if hasattr(workspace, "analysis_state")
+                else None
             )
+            if objc_state == analyzers.OBJC_PENDING:
+                result["hint"] = (
+                    "找到 selref 但没有指向它的代码引用；当前程序使用 fast 分析档位，推迟了 "
+                    'Objective-C 消息解析，可用 analysis_start(profile="full") 或 '
+                    'analyzer_run(analyzer="Objective-C Message Analyzer") 补全后再试'
+                )
+            else:
+                result["hint"] = (
+                    "找到 selref 但没有指向它的代码引用；对程序运行分析后再试，"
+                    "或先用 analysis_start 重新分析"
+                )
         return result
 
     registry.register(

@@ -307,3 +307,32 @@ def test_control_flow_graph_excludes_calls_and_closes_edges_within_function_body
         }
     ]
     assert all(edge["to"] in graph["nodes"] for edge in graph["edges"])
+
+
+def test_decompile_function_respects_caller_timeout_for_objc_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    seen_timeouts: list[int] = []
+
+    class RecordingWorkspace(FakeWorkspace):
+        def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+            seen_timeouts.append(timeout_seconds)
+            return False
+
+    class RecordingDecompiler(FakeDecompiler):
+        def decompileFunction(
+            self, function: FakeFunction, timeout_seconds: int, monitor: object
+        ) -> FakeResults:
+            seen_timeouts.append(timeout_seconds)
+            return FakeResults()
+
+    monkeypatch.setattr(analysis, "_new_decompiler", RecordingDecompiler)
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, RecordingWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+
+    tool("program-1", "00400010", timeout_seconds=5)
+
+    assert seen_timeouts == [5, 5]

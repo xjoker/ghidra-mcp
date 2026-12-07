@@ -252,7 +252,12 @@ def test_operation_tools_search_analyze_and_commit_mutations():
         "analyzers_list",
         "analyzer_run",
     ]
-    assert tools["memory_search"]("p", "4242") == ["00400002"]
+    assert tools["memory_search"]("p", "4242") == {
+        "matches": ["00400002"],
+        "bytes_scanned": 6,
+        "truncated": False,
+        "next_address": None,
+    }
     started = tools["analysis_start"]("p")
     assert started["analysis_job_id"] == "job-1"
     assert tools["analysis_status"]("job-1")["status"] == "running"
@@ -296,3 +301,86 @@ def test_operation_write_rolls_back_when_persistence_fails():
 
     assert workspace.api.program.events[-1] == ("undo", "Apply data type")
     assert workspace.saved == ["p"]
+
+
+def test_memory_search_reports_scan_limit_truncation_and_resumes_across_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import operations
+
+    class PagedAPI(FakeAPI):
+        data = b"AABBAA"
+
+        def getBytes(self, address, length):
+            offset = int(str(address), 16) - 0x00400000
+            return self.data[offset : offset + length]
+
+    workspace = FakeWorkspace()
+    workspace.api = PagedAPI()
+    monkeypatch.setattr(operations, "_MEMORY_SEARCH_SCAN_LIMIT", 3)
+    registry = ToolRegistry()
+    _register(registry, workspace)
+    search = {tool.name: tool.handler for tool in registry.enabled_tools()}["memory_search"]
+
+    first = search("p", "4242")
+    assert first == {
+        "matches": [],
+        "bytes_scanned": 3,
+        "truncated": True,
+        "next_address": "00400002",
+    }
+
+    second = search("p", "4242", start_address=first["next_address"])
+    assert second == {
+        "matches": ["00400002"],
+        "bytes_scanned": 3,
+        "truncated": True,
+        "next_address": "00400004",
+    }
+
+    third = search("p", "4242", start_address=second["next_address"])
+    assert third == {
+        "matches": [],
+        "bytes_scanned": 2,
+        "truncated": False,
+        "next_address": None,
+    }
+
+
+def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
+    class MultiMatchAPI(FakeAPI):
+        data = b"AABBAA"
+
+        def getBytes(self, address, length):
+            offset = int(str(address), 16) - 0x00400000
+            return self.data[offset : offset + length]
+
+    workspace = FakeWorkspace()
+    workspace.api = MultiMatchAPI()
+    registry = ToolRegistry()
+    _register(registry, workspace)
+    search = {tool.name: tool.handler for tool in registry.enabled_tools()}["memory_search"]
+
+    first = search("p", "4141", max_results=1)
+    assert first == {
+        "matches": ["00400000"],
+        "bytes_scanned": 1,
+        "truncated": True,
+        "next_address": "00400001",
+    }
+
+    second = search("p", "4141", max_results=1, start_address=first["next_address"])
+    assert second == {
+        "matches": ["00400004"],
+        "bytes_scanned": 4,
+        "truncated": True,
+        "next_address": "00400005",
+    }
+
+    third = search("p", "4141", max_results=1, start_address=second["next_address"])
+    assert third == {
+        "matches": [],
+        "bytes_scanned": 1,
+        "truncated": False,
+        "next_address": None,
+    }

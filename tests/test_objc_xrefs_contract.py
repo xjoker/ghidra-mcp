@@ -165,7 +165,7 @@ class Metadata:
         self.closed = True
 
 
-def build(monkeypatch, *, strings, slots):
+def build(monkeypatch, *, strings, slots, objc_messages: str | None = None):
     import ghidra_mcp.tools.objc as objc
 
     program, metadata = Program(), Metadata()
@@ -173,7 +173,15 @@ def build(monkeypatch, *, strings, slots):
     monkeypatch.setattr(objc, "_selref_slots", lambda _w, _p, _strings: [Address(a) for a in slots])
     monkeypatch.setattr(objc, "_load_objc_metadata", lambda _w, _p: metadata)
     workspace = type(
-        "W", (), {"get": lambda _s, _id: type("A", (), {"getCurrentProgram": lambda _a: program})()}
+        "W",
+        (),
+        {
+            "get": lambda _s, _id: type("A", (), {"getCurrentProgram": lambda _a: program})(),
+            "analysis_state": lambda _s, _id: {
+                "analysis_profile": "fast" if objc_messages == "pending" else None,
+                "objc_messages": objc_messages,
+            },
+        },
     )()
     registry = ToolRegistry()
     objc.register_objc_tools(registry, workspace)
@@ -219,12 +227,31 @@ def test_objc_xrefs_hints_when_the_selector_or_its_references_are_missing(monkey
     result = unreferenced.handler("p1", "open:")
     assert result["call_sites"] == [] and "analysis_start" in result["hint"]
 
+    pending, _ = build(
+        monkeypatch, strings=[Address(0x6000)], slots=[0x5100], objc_messages="pending"
+    )
+    pending_result = pending.handler("p1", "open:")
+    assert pending_result["call_sites"] == []
+    assert "fast" in pending_result["hint"]
+    assert 'analysis_start(profile="full")' in pending_result["hint"]
+    assert "Objective-C Message Analyzer" in pending_result["hint"]
+
 
 def test_objc_xrefs_bounds_call_sites_and_validates_arguments(monkeypatch) -> None:
     tool, _ = build(monkeypatch, strings=[Address(0x6000)], slots=[0x5000, 0x5008])
 
     limited = tool.handler("p1", "open:", limit=1)
     assert len(limited["call_sites"]) == 1 and limited["call_sites_truncated"] is True
+    assert len(limited["implementations"]) == 1 and limited["implementations_truncated"] is True
+    assert limited["selrefs_truncated"] is False
+
+    many_slots, _ = build(
+        monkeypatch,
+        strings=[Address(0x6000)],
+        slots=[0x5000 + index * 8 for index in range(70)],
+    )
+    truncated_slots = many_slots.handler("p1", "open:")
+    assert len(truncated_slots["selrefs"]) == 64 and truncated_slots["selrefs_truncated"] is True
     for bad in ({"selector": ""}, {"selector": "x" * 300}, {"selector": "a", "limit": 0}):
         with pytest.raises(ToolInputError):
             tool.handler("p1", **bad)

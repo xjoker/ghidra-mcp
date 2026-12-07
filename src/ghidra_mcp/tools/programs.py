@@ -176,10 +176,21 @@ def register_program_tools(
             return result
         active = analysis_jobs.active_job_for(program_id)
         if active is not None:
+            active_profile = active.get("profile")
+            if active_profile is not None and not analyzers.covers(
+                str(active_profile), analysis_profile
+            ):
+                raise ToolInputError(
+                    f"程序 {program_id} 已有正在进行的分析任务（analysis_job_id="
+                    f"{active['analysis_job_id']}，状态 {active['status']}，"
+                    f"profile={active_profile}），无法满足请求的 analysis_profile={analysis_profile}；"
+                    "请先用 analysis_status 等待完成，或用 analysis_cancel 取消后再发起新分析"
+                )
             return {
                 **result,
                 "analysis_job_id": active["analysis_job_id"],
                 "status": active["status"],
+                "analysis_profile": active_profile,
             }
         recorded = workspace.analysis_state(program_id)["analysis_profile"]
         if analyzers.covers(recorded, analysis_profile):

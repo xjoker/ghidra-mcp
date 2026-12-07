@@ -178,10 +178,34 @@ def test_program_open_upgrades_a_fast_analysis_when_full_is_requested() -> None:
 
 
 def test_program_open_returns_the_running_job_of_a_reused_session() -> None:
-    active = {"analysis_job_id": "running-job", "status": "running"}
+    active = {"analysis_job_id": "running-job", "status": "running", "profile": "fast"}
     jobs = OpenJobs(active)
     result = _open(OpenWorkspace(None, reused=True), jobs)
-    assert (result["analysis_job_id"], result["status"]) == ("running-job", "running")
+    assert (result["analysis_job_id"], result["status"], result["analysis_profile"]) == (
+        "running-job",
+        "running",
+        "fast",
+    )
+    assert jobs.created == []
+
+
+def test_program_open_rejects_stronger_profile_when_weaker_analysis_job_is_active() -> None:
+    active = {"analysis_job_id": "running-job", "status": "running", "profile": "fast"}
+    jobs = OpenJobs(active)
+    with pytest.raises(ToolInputError, match=r"running-job.*profile=fast.*analysis_profile=full"):
+        _open(OpenWorkspace(None, reused=True), jobs, analysis_profile="full")
+    assert jobs.created == []
+
+
+def test_program_open_accepts_weaker_profile_when_full_analysis_job_is_active() -> None:
+    active = {"analysis_job_id": "full-job", "status": "queued", "profile": "full"}
+    jobs = OpenJobs(active)
+    result = _open(OpenWorkspace(None, reused=True), jobs, analysis_profile="fast")
+    assert (result["analysis_job_id"], result["status"], result["analysis_profile"]) == (
+        "full-job",
+        "queued",
+        "full",
+    )
     assert jobs.created == []
 
 

@@ -61,7 +61,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         function = _function(api, address)
         # fast 档位推迟了 Objective-C 消息解析：每个函数第一次反编译前按需解析，之后记住。
         messages_resolved = workspace.resolve_objc_messages(
-            program_id, function, timeout_seconds=max(timeout_seconds, 60)
+            program_id, function, timeout_seconds=timeout_seconds
         )
         with decompiled(program, function, timeout_seconds) as results:
             decompiled_function = results.getDecompiledFunction()

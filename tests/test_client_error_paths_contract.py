@@ -1143,6 +1143,10 @@ AUDITED_INTERPOLATIONS = {
     "', '.join(sorted(formats.FORMAT_NAMES))": "format name constants",
     "', '.join(busy)": "file_ids of stored files",
     "', '.join(close) or '无'": "archive member paths close to the client's member argument",
+    "active['analysis_job_id']": "analysis job identifier from the job journal",
+    "active['status']": "analysis job status enum from the job journal",
+    "active_profile": "analysis profile label from the job journal",
+    "analysis_profile": "the client's analysis_profile argument",
 }
 
 # Names that hold host paths. They may never appear in a pass-through message, audited or not.

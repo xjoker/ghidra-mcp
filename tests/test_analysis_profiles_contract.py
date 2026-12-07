@@ -411,3 +411,44 @@ def test_concurrent_opens_of_the_same_content_open_the_project_once(tmp_path: Pa
     assert len(opened) == 1
     assert len({r.program_id for r in results}) == 1
     assert sum(not r.reused for r in results) == 1
+
+
+def test_runtime_resolve_objc_messages_logs_warning_and_returns_false_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from ghidra_mcp.runtime import GhidraRuntime
+
+    install = tmp_path / "ghidra"
+    (install / "Ghidra").mkdir(parents=True)
+    (install / "Ghidra" / "application.properties").write_text("application.version=12.2\n")
+    cancelled: list[int] = []
+
+    class FakeMonitor:
+        def cancel(self) -> None:
+            cancelled.append(1)
+
+    class FakePyGhidra:
+        def start(self, *, install_dir: Path) -> object:
+            return object()
+
+        def task_monitor(self, timeout: int) -> FakeMonitor:
+            assert timeout == 7
+            return FakeMonitor()
+
+    def boom(*_args: object, **_kwargs: object) -> bool:
+        raise RuntimeError("objc resolver failed")
+
+    monkeypatch.setattr(analyzers, "resolve_objc_messages", boom)
+    runtime = GhidraRuntime(install, pyghidra_module=FakePyGhidra())
+
+    with caplog.at_level(logging.WARNING, logger="ghidra_mcp.runtime"):
+        result = runtime.resolve_objc_messages(Program(), Function("0x1000"), timeout_seconds=7)
+
+    assert result is False
+    assert cancelled == [1]
+    assert any(
+        "0x1000" in record.getMessage() and "objc resolver failed" in (record.exc_text or "")
+        for record in caplog.records
+    )

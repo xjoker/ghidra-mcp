@@ -535,7 +535,7 @@ def test_memory_patch_writes_bytes_clears_code_and_returns_instructions(setup) -
     patch.setattr(
         reverse,
         "_redisassemble",
-        lambda program, start, end: [{"address": str(start), "text": f"NOP..{end}"}],
+        lambda program, start, end: (True, [{"address": str(start), "text": f"NOP..{end}"}]),
     )
 
     result = tools["memory_patch"].handler("p", "400010", bytes_hex="90 90")
@@ -544,6 +544,7 @@ def test_memory_patch_writes_bytes_clears_code_and_returns_instructions(setup) -
         "address": "00400010",
         "old_bytes": "5589",
         "new_bytes": "9090",
+        "redisassembled": True,
         "instructions": [{"address": "00400010", "text": "NOP..00400011"}],
     }
     assert [event for event in _events(workspace) if event[0] in {"clear", "set_bytes"}] == [
@@ -551,6 +552,56 @@ def test_memory_patch_writes_bytes_clears_code_and_returns_instructions(setup) -
         ("set_bytes", "00400010", "9090"),
     ]
     assert workspace.saved == ["p"]
+
+
+def test_memory_patch_reports_failed_redisassembly(setup) -> None:
+    _, tools, patch = setup
+    patch.setattr(reverse, "_redisassemble", lambda *_: (False, []))
+
+    result = tools["memory_patch"].handler("p", "400010", bytes_hex="ff ff")
+
+    assert result["redisassembled"] is False
+    assert result["instructions"] == []
+
+
+def test_redisassemble_checks_disassemble_command_return_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    applied: list[bool] = []
+
+    class FakeCommand:
+        def __init__(self, address_set: Any, restricted: Any, follow: bool) -> None:
+            self.address_set = address_set
+
+        def applyTo(self, program: Any, monitor: Any) -> bool:
+            return applied.pop(0)
+
+    disassemble_mod = types.ModuleType("ghidra.app.cmd.disassemble")
+    disassemble_mod.DisassembleCommand = FakeCommand
+    for name in ("ghidra", "ghidra.app", "ghidra.app.cmd"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "ghidra.app.cmd.disassemble", disassemble_mod)
+    monkeypatch.setattr(reverse, "_address_set", lambda start, end: (start, end))
+    monkeypatch.setattr(reverse, "_dummy_monitor", lambda: "MONITOR")
+
+    class Listing:
+        def getInstructions(self, address_set: Any, forward: bool) -> list[Any]:
+            return []
+
+    program = types.SimpleNamespace(getListing=lambda: Listing())
+
+    applied.extend([True, False])
+    assert reverse._redisassemble(program, FakeAddress(0x400010), FakeAddress(0x400011)) == (
+        True,
+        [],
+    )
+    assert reverse._redisassemble(program, FakeAddress(0x400010), FakeAddress(0x400011)) == (
+        False,
+        [],
+    )
 
 
 def test_memory_patch_assembles_every_line_in_sequence(setup) -> None:
@@ -562,12 +613,13 @@ def test_memory_patch_assembles_every_line_in_sequence(setup) -> None:
         return bytes(range(len(parsed)))
 
     patch.setattr(reverse, "_assemble", assemble)
-    patch.setattr(reverse, "_redisassemble", lambda *_: [])
+    patch.setattr(reverse, "_redisassemble", lambda *_: (True, []))
 
     result = tools["memory_patch"].handler("p", "400010", assembly="mov w0,#0; ret\n nop ;")
 
     assert lines == ["mov w0,#0", "ret", "nop"]
     assert result["new_bytes"] == "000102"
+    assert result["redisassembled"] is True
 
 
 def test_memory_patch_rejects_invalid_requests_without_touching_memory(setup) -> None:
@@ -697,3 +749,9 @@ def test_gzf_export_saves_first_and_stores_a_packed_file_named_for_gzf_loader(
 def test_binary_export_name_keeps_extensionless_names() -> None:
     assert reverse._export_name("Payload", "binary") == "Payload.patched"
     assert reverse._export_name("a.b.dylib", "binary") == "a.b.patched.dylib"
+
+
+def test_program_export_documents_objc_header_timeout_behavior(setup) -> None:
+    _, tools, _ = setup
+    description = tools["program_export"].description
+    assert "objc_header" in description and "不使用该超时" in description

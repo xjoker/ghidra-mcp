@@ -1846,11 +1846,14 @@ MERGE_KEY_MUTATIONS = {
         "        if: always()\n",
         True,
     ),
-    "merged-list-first-wins": (
+    # Which mapping in a merge list wins changed in PyYAML 6.0.4 (first-wins became last-wins,
+    # yaml/pyyaml#953), so whether safe_load hides this one depends on the PyYAML release.
+    # The loader refuses it either way.
+    "merged-list": (
         REMOVE_STEP,
         "      - name: Remove verification container\n"
         "        <<: [{if: always()}, {if: failure()}]\n",
-        True,
+        False,
     ),
     "two-merge-keys": (
         REMOVE_STEP,

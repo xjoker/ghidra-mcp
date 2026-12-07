@@ -4,7 +4,7 @@
 
 面向 headless 逆向分析的单进程 MCP 服务。Python 进程通过 PyGhidra 启动 JVM、管理持久化 Ghidra 项目，并向 AI 客户端暴露 66 个任务导向工具。
 
-> 安全支持基线是 Ghidra 12.2+，更低版本会在启动 JVM 前被拒绝。容器镜像内置 Ghidra 12.2（OpenJDK 25）。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token；`http://` 仅允许 `localhost` 和 loopback IP，跨主机部署必须通过可信反向代理使用 HTTPS。
+> 安全支持基线是 Ghidra 12.2+，更低版本会在启动 JVM 前被拒绝。容器镜像内置 Ghidra 12.2（OpenJDK 25）。服务只以 Streamable HTTP 运行（没有 stdio 模式），必须配置 Bearer token。公开 URL 可以是 `http://` 或 `https://`，不限主机。
 
 ## 项目状态
 
@@ -193,7 +193,7 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 | `GHIDRA_MCP_ANALYSIS_WORKERS` | `2` | 并发分析任务数，范围 1–8；其余保持 `queued` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP 监听地址 |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP 端口，范围 1–65535 |
-| `GHIDRA_MCP_PUBLIC_URL` | 无 | 必填，客户端实际访问的根 URL，也用于生成传输 URL；`http://` 仅限 `localhost` 和 loopback IP，其余主机必须使用 `https://` |
+| `GHIDRA_MCP_PUBLIC_URL` | 无 | 必填，客户端实际访问的根 URL，也用于生成传输 URL；`http://` 或 `https://`，不限主机 |
 | `GHIDRA_MCP_STORAGE_ROOT` | `data/projects` | Ghidra 项目持久化目录 |
 | `GHIDRA_MCP_INPUT_ROOT` | 无 | 可选，预置二进制的只读目录，供 `program_open(binary_path)` 使用，符号链接不能越界 |
 | `GHIDRA_MCP_AUTH_TOKEN` | 无 | 必填，MCP token，至少 32 个 UTF-8 字节 |
@@ -203,7 +203,7 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 
 `GHIDRA_MCP_TRANSPORT` 与 `GHIDRA_MCP_MAX_WORKERS`（TOML 的 `server.transport` 与 `server.max_workers`）已移除，设置任何一个都会导致启动失败。`GHIDRA_MCP_MAX_WORKERS` 请改用 `GHIDRA_MCP_TOOL_WORKERS` 与 `GHIDRA_MCP_ANALYSIS_WORKERS`。
 
-公开 URL 不能包含 wildcard host、用户信息、查询参数或路径前缀。`https://` public URL 只声明并校验客户端看到的地址，不会为后端监听器启用原生 TLS。后端端口必须只允许可信反向代理网络访问，禁止直接暴露到公网。敏感值只从环境变量或未跟踪 `.env` 读取；不要把真实 token 写入 TOML、日志、命令历史或 Git。
+公开 URL 不能包含 wildcard host、用户信息、查询参数或路径前缀。服务本身只说明文 HTTP；`https://` 公开 URL 只声明客户端使用的地址，前面需要 TLS 反向代理。用 `http://` 时，Bearer token 与传输票据以明文经过网络。敏感值只从环境变量或未跟踪 `.env` 读取；不要把真实 token 写入 TOML、日志、命令历史或 Git。
 
 返回给 MCP 客户端的错误不会出现宿主机路径。ghidra-mcp 自己措辞的错误只回显客户端传入的内容（`binary_path`、`program_id`、地址等）；其他错误的文本只要像绝对路径，或包含配置的 Ghidra、存储或输入根目录，客户端就只会收到 `<错误类型>：错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志`，完整文本记录在 `ghidra_mcp.server` 日志中。
 

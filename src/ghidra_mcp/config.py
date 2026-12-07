@@ -152,7 +152,6 @@ def normalize_http_public_url(value: str | None) -> str:
         parsed.scheme not in {"http", "https"}
         or hostname is None
         or _is_unspecified_host(hostname)
-        or (parsed.scheme == "http" and not _is_loopback_host(hostname))
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path not in {"", "/"}
@@ -160,9 +159,7 @@ def normalize_http_public_url(value: str | None) -> str:
         or parsed.fragment
         or any(character.isspace() for character in parsed.netloc)
     ):
-        raise ConfigurationError(
-            "GHIDRA_MCP_PUBLIC_URL 必须是有效的 HTTP(S) 根 URL；非 loopback 主机必须使用 HTTPS"
-        )
+        raise ConfigurationError("GHIDRA_MCP_PUBLIC_URL 必须是有效的 HTTP(S) 根 URL")
     normalized = f"{parsed.scheme}://{parsed.hostname}"
     if ":" in parsed.hostname:
         normalized = f"{parsed.scheme}://[{parsed.hostname}]"
@@ -184,17 +181,6 @@ def _is_unspecified_host(hostname: str) -> bool:
             return inet_aton(candidate) == b"\0\0\0\0"
         except OSError:
             return False
-
-
-def _is_loopback_host(hostname: str) -> bool:
-    if hostname == "localhost":
-        return True
-    try:
-        address = ip_address(hostname)
-        mapped_address = getattr(address, "ipv4_mapped", None)
-        return address.is_loopback or (mapped_address is not None and mapped_address.is_loopback)
-    except ValueError:
-        return False
 
 
 def load_settings(

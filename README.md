@@ -4,7 +4,7 @@
 
 A single-process MCP server for headless reverse engineering. One Python process starts the JVM through PyGhidra, manages persistent Ghidra projects, and exposes 66 task-oriented tools to AI clients.
 
-> The security baseline is Ghidra 12.2 or later; older installations are rejected before the JVM starts. The container image bundles Ghidra 12.2 on OpenJDK 25. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token; `http://` is accepted only for `localhost` and loopback IPs, while deployments beyond the local host must use HTTPS through a trusted reverse proxy.
+> The security baseline is Ghidra 12.2 or later; older installations are rejected before the JVM starts. The container image bundles Ghidra 12.2 on OpenJDK 25. The service runs only as a Streamable HTTP server (there is no stdio mode) and requires a Bearer token. Both `http://` and `https://` public URLs are accepted for any host.
 
 ## Project status
 
@@ -192,7 +192,7 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 | `GHIDRA_MCP_ANALYSIS_WORKERS` | `2` | Concurrent analysis jobs, 1 to 8; the rest stay `queued` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP listen address |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP port, from 1 to 65535 |
-| `GHIDRA_MCP_PUBLIC_URL` | none | Required root URL seen by clients, also used to build transfer URLs; `http://` is limited to `localhost` and loopback IPs, all other hosts require `https://` |
+| `GHIDRA_MCP_PUBLIC_URL` | none | Required root URL seen by clients, also used to build transfer URLs; `http://` or `https://`, any host |
 | `GHIDRA_MCP_STORAGE_ROOT` | `data/projects` | Persistent Ghidra project directory |
 | `GHIDRA_MCP_INPUT_ROOT` | none | Optional read-only directory of pre-placed binaries for `program_open(binary_path)`; symlinks cannot escape it |
 | `GHIDRA_MCP_AUTH_TOKEN` | none | Required token of at least 32 UTF-8 bytes |
@@ -200,7 +200,7 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 | `GHIDRA_MCP_MAX_UPLOAD_BYTES` | `4294967296` | Largest single upload (and the most `archive_extract` or `program_open(member=...)` copies out of an archive in one call), from 1 byte to 64 GiB |
 | `GHIDRA_SWIFT_DEMANGLER` | set in the image | Path to a native `swift-demangle`; without it Swift names stay mangled. Read from the environment only |
 
-The public URL cannot contain a wildcard host, user information, query string, or path prefix. Setting an `https://` public URL only declares and validates the client-facing address; it does not enable native TLS on the backend listener. Keep the backend port reachable only from the trusted reverse-proxy network and never expose it directly to the public Internet. Secrets are accepted only from environment variables or an untracked `.env`; do not put real tokens in TOML, logs, shell history, or Git.
+The public URL cannot contain a wildcard host, user information, query string, or path prefix. The server itself speaks plain HTTP; an `https://` public URL only declares the address clients use and needs a TLS reverse proxy in front. With `http://`, the Bearer token and transfer tickets cross the network unencrypted. Secrets are accepted only from environment variables or an untracked `.env`; do not put real tokens in TOML, logs, shell history, or Git.
 
 `GHIDRA_MCP_TRANSPORT` and `GHIDRA_MCP_MAX_WORKERS` (`server.transport` and `server.max_workers` in TOML) were removed; setting either is a startup error. Use `GHIDRA_MCP_TOOL_WORKERS` and `GHIDRA_MCP_ANALYSIS_WORKERS` instead of `GHIDRA_MCP_MAX_WORKERS`.
 

@@ -246,21 +246,6 @@ def test_public_url_rejects_mapped_ipv4_unspecified_across_python_versions(
 
 
 @pytest.mark.parametrize(
-    "public_url",
-    [
-        "http://10.0.5.31",
-        "http://203.0.113.1",
-        "http://mcp.example",
-    ],
-)
-def test_public_url_rejects_non_loopback_http_hosts(public_url: str) -> None:
-    from ghidra_mcp.config import ConfigurationError, normalize_http_public_url
-
-    with pytest.raises(ConfigurationError, match="HTTPS"):
-        normalize_http_public_url(public_url)
-
-
-@pytest.mark.parametrize(
     ("public_url", "expected"),
     [
         ("http://127.0.0.1", "http://127.0.0.1"),
@@ -269,9 +254,12 @@ def test_public_url_rejects_non_loopback_http_hosts(public_url: str) -> None:
         ("https://10.0.5.31", "https://10.0.5.31"),
         ("https://203.0.113.1", "https://203.0.113.1"),
         ("https://mcp.example", "https://mcp.example"),
+        ("http://10.0.5.31", "http://10.0.5.31"),
+        ("http://172.26.99.201:8765", "http://172.26.99.201:8765"),
+        ("http://MCP.example", "http://mcp.example"),
     ],
 )
-def test_public_url_accepts_loopback_http_and_all_https(public_url: str, expected: str) -> None:
+def test_public_url_accepts_http_and_https_for_any_host(public_url: str, expected: str) -> None:
     from ghidra_mcp.config import normalize_http_public_url
 
     assert normalize_http_public_url(public_url) == expected

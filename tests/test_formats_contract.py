@@ -240,6 +240,96 @@ def test_oversized_zip_directories_are_refused_before_zipfile_parses_them(
         archives.open_zip(path)
 
 
+def zip64_directory_zip(
+    path: Path, entries: int, declared: int, *, decoy: int | None = None, prefix: bytes = b""
+) -> Path:
+    """Members whose count and directory size live only in a zip64 end record.
+
+    `decoy` puts a second zip64 record, claiming that many members, where the locator points;
+    the real record stays right before the locator, where older CPython looks for it.
+    """
+
+    local = struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, 1, 0) + b"a"
+    directory = b"".join(
+        struct.pack("<4s6H3I5H2I", b"PK\x01\x02", 45, 45, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0)
+        + b"%08d" % index
+        for index in range(entries)
+    )
+
+    def record(count: int) -> bytes:
+        return struct.pack(
+            "<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, count, count, len(directory), len(local)
+        )
+
+    body = prefix + local + directory
+    decoy_bytes = b"" if decoy is None else record(decoy)
+    real_at = len(body) + len(decoy_bytes)
+    pointed = len(body) if decoy is not None else real_at
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, pointed - len(prefix), 1)  # 偏移不含前缀
+    end = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    path.write_bytes(body + decoy_bytes + record(declared) + locator + end)
+    return path
+
+
+def commented_zip(path: Path, comment: bytes) -> Path:
+    path.write_bytes(path.read_bytes()[:-2] + struct.pack("<H", len(comment)) + comment)
+    return path
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda p: central_directory_zip(p, 3, 3),
+        lambda p: zip64_directory_zip(p, 4, 4),
+        lambda p: zip64_directory_zip(p, 2, 2, prefix=b"#!/bin/sh\n"),
+        lambda p: commented_zip(central_directory_zip(p, 2, 2), b"hello"),
+    ],
+    ids=["plain", "zip64", "zip64-prepended", "comment"],
+)
+def test_the_size_check_reads_the_directory_record_zipfile_uses(tmp_path: Path, build) -> None:
+    """zipfile 找目录的规则随 CPython 版本变；升级 Python 后这个测试失败就要重看 formats。"""
+
+    path = build(tmp_path / "a.zip")
+    with path.open("rb") as stream:
+        oracle = zipfile._EndRecData(stream)  # noqa: SLF001 - 只在测试里拿私有实现当对照
+        candidates = formats._directory_candidates(stream)  # noqa: SLF001
+    with zipfile.ZipFile(path) as archive:
+        start, members = archive.start_dir, len(archive.infolist())
+
+    expected = (oracle[zipfile._ECD_ENTRIES_TOTAL], oracle[zipfile._ECD_SIZE], start)  # noqa: SLF001
+    assert expected in candidates and expected[0] == members
+
+
+@pytest.mark.parametrize(
+    ("entries", "declared", "decoy"),
+    [(3, 11, None), (11, 1, None), (3, 3, 11)],
+    ids=["zip64-declares-too-many", "zip64-understates", "locator-points-at-a-bigger-record"],
+)
+def test_oversized_zip64_directories_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries: int, declared: int, decoy: int | None
+) -> None:
+    monkeypatch.setattr(formats, "MAX_ZIP_MEMBERS", 10)
+    path = zip64_directory_zip(tmp_path / "z64.zip", entries, declared, decoy=decoy)
+
+    assert formats.zip_directory_too_large(path)
+
+
+def test_zip64_directories_at_the_limit_are_not_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(formats, "MAX_ZIP_MEMBERS", 10)
+
+    assert not formats.zip_directory_too_large(zip64_directory_zip(tmp_path / "ok.zip", 10, 10))
+
+
+@pytest.mark.parametrize("data", [b"", b"PK\x05\x06", b"x" * 100, b"PK\x05\x06" + b"\x00" * 17])
+def test_truncated_or_foreign_files_are_not_called_oversized(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "junk.zip"
+    path.write_bytes(data)
+
+    assert not formats.zip_directory_too_large(path)
+
+
 def test_zip_directories_at_the_limit_still_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

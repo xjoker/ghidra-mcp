@@ -226,33 +226,84 @@ def detect_path(path: Path) -> DetectedFormat:
         return UNKNOWN
 
 
+_END_RECORD = struct.Struct(
+    "<4s4H2LH"
+)  # 22 字节：签名、盘号×2、成员数×2、目录字节数、目录偏移、注释长度
+_ZIP64_LOCATOR = struct.Struct("<4sLQL")  # 20 字节：签名、盘号、zip64 记录偏移、盘数
+_ZIP64_RECORD = struct.Struct("<4sQ2H2L4Q")  # 56 字节：…、成员数×2、目录字节数、目录偏移
+_MAX_ZIP_COMMENT = 0xFFFF
+
+
+def _directory_candidates(stream: Any) -> list[tuple[int, int, int]]:
+    """zipfile 可能采用的中央目录：(声明的成员数, 目录字节数, 目录起点) 的列表。
+
+    EOCD 的找法与 zipfile 一致：先看文件尾 22 字节，再在最后 64 KiB 里找最后一个签名。
+    zip64 记录的位置随 CPython 版本不同：3.12.3 只看 locator 前 56 字节，后来的版本按
+    locator 里的偏移找。两处都读，调用方取最坏的一个，所以不依赖 zipfile 的私有实现。
+    """
+
+    filesize = stream.seek(0, 2)
+    if filesize < _END_RECORD.size:
+        return []
+    stream.seek(filesize - _END_RECORD.size)
+    record = stream.read(_END_RECORD.size)
+    end = filesize - _END_RECORD.size
+    if record[:4] != b"PK\x05\x06" or record[-2:] != b"\x00\x00":
+        base = max(end - _MAX_ZIP_COMMENT, 0)
+        stream.seek(base)
+        window = stream.read(filesize - base)
+        found = window.rfind(b"PK\x05\x06")
+        if found < 0 or found + _END_RECORD.size > len(window):
+            return []
+        end, record = base + found, window[found : found + _END_RECORD.size]
+    entries, size = _END_RECORD.unpack(record)[4:6]
+    classic = (entries, size, end - size)
+    locator_at = end - _ZIP64_LOCATOR.size
+    if locator_at < 0:
+        return [classic]
+    stream.seek(locator_at)
+    signature, _, relative, _ = _ZIP64_LOCATOR.unpack(stream.read(_ZIP64_LOCATOR.size))
+    if signature != b"PK\x06\x07":
+        return [classic]
+    adjacent = locator_at - _ZIP64_RECORD.size
+    found: dict[int, tuple[int, int, int]] = {}
+    for position in {relative, adjacent}:
+        if not 0 <= position <= adjacent:
+            continue
+        stream.seek(position)
+        fields = _ZIP64_RECORD.unpack(stream.read(_ZIP64_RECORD.size))
+        if fields[0] == b"PK\x06\x06":
+            found[position] = (fields[7], fields[8], position - fields[8])
+    # 紧挨 locator 的位置有 zip64 记录时，各版本都不再用 EOCD 里的值（那里是 0xFFFF 之类的占位）；
+    # 没有时 3.12.3 退回 EOCD 的值。
+    return list(found.values()) if adjacent in found else [classic, *found.values()]
+
+
 def zip_directory_too_large(path: Path) -> bool:
     """中央目录的成员数或字节数是否超过上限；在 zipfile 解析目录之前调用。
 
-    与 zipfile 用同一个 EOCD（含 zip64）定位目录。声明的成员数可以造假：zipfile 按目录字节数
-    逐项解析，所以目录大到可能超限时按 zipfile 的方式逐项数一遍。读不了或不是 zip 时返回 False，
-    让 zipfile 自己报错。
+    声明的成员数可以造假：zipfile 按目录字节数逐项解析，所以目录大到可能超限时按 zipfile
+    的方式逐项数一遍。任何一个候选目录超限都算超限。读不了或不是 zip 时返回 False，让
+    zipfile 自己报错。
     """
 
     try:
         with path.open("rb") as stream:
-            # 私有函数：只有它保证与 zipfile 找到同一条目录记录。
-            record = zipfile._EndRecData(stream)  # noqa: SLF001
-            if not record:
-                return False
-            declared, size = record[zipfile._ECD_ENTRIES_TOTAL], record[zipfile._ECD_SIZE]  # noqa: SLF001
-            if declared > MAX_ZIP_MEMBERS or size > MAX_ZIP_DIRECTORY_BYTES:
+            candidates = _directory_candidates(stream)
+            if any(
+                declared > MAX_ZIP_MEMBERS or size > MAX_ZIP_DIRECTORY_BYTES
+                for declared, size, _ in candidates
+            ):
                 return True
-            if size < _CENTRAL_HEADER.size * (MAX_ZIP_MEMBERS + 1):
-                return False  # 每项至少 46 字节，装不下超限的成员数
-            start = record[zipfile._ECD_LOCATION] - size  # noqa: SLF001
-            if start < 0:
-                return False
-            stream.seek(start)
-            directory = stream.read(size)
-    except (OSError, zipfile.BadZipFile):
+            for _, size, start in candidates:
+                # 每项至少 46 字节，目录更小时装不下超限的成员数
+                if size >= _CENTRAL_HEADER.size * (MAX_ZIP_MEMBERS + 1) and start >= 0:
+                    stream.seek(start)
+                    if _count_entries(stream.read(size)) > MAX_ZIP_MEMBERS:
+                        return True
+    except OSError:
         return False
-    return _count_entries(directory) > MAX_ZIP_MEMBERS
+    return False
 
 
 def _count_entries(directory: bytes) -> int:

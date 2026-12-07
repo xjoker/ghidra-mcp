@@ -532,3 +532,25 @@ def test_manifest_built_by_aapt2_decodes_like_the_source_xml() -> None:
     assert {item["name"]: item["value"] for item in summary["meta_data"]}[
         "com.google.android.geo.API_KEY"
     ] == "AIzaFAKE"
+
+
+def test_exported_counts_reflect_all_components_beyond_display_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(apk, "_MAX_COMPONENTS", 2)
+    activities = [
+        apk.Element("activity", {"name": f".Act{i}", "exported": True}) for i in range(5)
+    ]
+    activities.append(apk.Element("activity", {"name": ".Hidden", "exported": False}))
+    root = apk.Element(
+        "manifest",
+        {"package": "com.example.many"},
+        [apk.Element("application", {}, activities)],
+    )
+
+    summary = apk.summarize_manifest(root)
+
+    assert summary["components_truncated"] is True
+    assert len(summary["components"]["activities"]) == 2
+    assert summary["component_counts"]["activities"] == 6
+    assert summary["exported_counts"]["activities"] == 5

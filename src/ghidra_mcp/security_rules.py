@@ -529,7 +529,8 @@ STRING_RULES: tuple[StringRule, ...] = (
         "secrets",
         "medium",
         "形如 api_key=... 或 password: ... 的写死凭据",
-        r"(?i)\b(api[_-]?key|secret|passwd|password|access[_-]?token|client[_-]?secret)\b\s*[=:]\s*[\"']?[A-Za-z0-9+/_\-]{8,}",
+        r"\b(api[_-]?key|secret|passwd|password|access[_-]?token|client[_-]?secret)\b\s*[=:]\s*[\"']?[A-Za-z0-9+/_\-]{8,}",
+        True,
     ),
 )
 

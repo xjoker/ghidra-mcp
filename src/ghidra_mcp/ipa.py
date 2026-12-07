@@ -27,6 +27,7 @@ _THIN_MAGICS = {b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"}
 _FAT_MAGICS = {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}
 _DEVICE_FAMILIES = {1: "iPhone", 2: "iPad", 3: "Apple TV", 4: "Apple Watch", 7: "Apple Vision"}
 _ENTITLEMENT_CHARS = 200_000
+_MAX_SIGNATURE_BUFFER_BYTES = 16 * 1024 * 1024
 _SIGNED_KINDS = frozenset({"main", "app_extension", "watch_app"})
 _BUNDLE_SUFFIX_KINDS = {
     ".app": "app",
@@ -217,34 +218,59 @@ def _binary_entitlements(signature: dict[str, Any] | None) -> dict[str, Any] | N
 # ---- Mach-O 组件 --------------------------------------------------------------------------------
 
 
-def _image_reader(stream: BinaryIO) -> macho.Reader:
-    def read(offset: int, length: int) -> bytes:
-        stream.seek(offset)
-        return stream.read(length)
+class _ForwardReader:
+    """对 ZipExtFile 的顺序读取封装：缓存开头字节，避免回退 seek(0) 触发整文件重解压。"""
 
-    return read
+    def __init__(self, stream: BinaryIO, prefix: bytes = b"") -> None:
+        self._stream = stream
+        self._prefix = bytearray(prefix)
+        self._pos = len(prefix)
+
+    def read(self, offset: int, length: int) -> bytes:
+        if length <= 0:
+            return b""
+        end = offset + length
+        if offset < len(self._prefix):
+            if end > len(self._prefix):
+                if self._pos != len(self._prefix):
+                    self._stream.seek(len(self._prefix))
+                    self._pos = len(self._prefix)
+                chunk = self._stream.read(end - len(self._prefix))
+                self._prefix.extend(chunk)
+                self._pos += len(chunk)
+            return bytes(self._prefix[offset:end])
+        if offset != self._pos:
+            self._stream.seek(offset)
+            self._pos = offset
+        data = self._stream.read(length)
+        self._pos += len(data)
+        return data
 
 
-def _is_fat(read: macho.Reader) -> bool:
-    return read(0, 4) in _FAT_MAGICS
+def _read_signature(read: macho.Reader, image: macho.MachoImage) -> dict[str, Any] | None:
+    if image.signature is None:
+        return None
+    base = image.base
+    offset, size = image.signature
+    if 0 < size <= _MAX_SIGNATURE_BUFFER_BYTES:
+        blob = read(base + offset, size)
 
+        def buffered(position: int, length: int) -> bytes:
+            start = position - offset
+            if start < 0 or length <= 0:
+                return b""
+            return blob[start : start + length]
 
-def _images(read: macho.Reader, size: int) -> list[macho.MachoImage]:
-    head = read(0, 4)
-    if head in _THIN_MAGICS:
-        image = macho.read_macho_image(read, 0, size)
-        return [image] if image else []
-    if head not in _FAT_MAGICS:
-        return []
-    try:
-        slices = macho.parse_fat_table(read, size) or []
-    except macho.MachoError:
-        return []
-    found = (
-        macho.read_macho_image(read, item.offset, item.size)
-        for item in sorted(slices, key=lambda item: item.offset)
+        return macho.read_code_signature(
+            buffered, offset, size, max_entitlement_chars=_ENTITLEMENT_CHARS
+        )
+
+    def shifted(position: int, length: int) -> bytes:
+        return read(base + position, length)
+
+    return macho.read_code_signature(
+        shifted, offset, size, max_entitlement_chars=_ENTITLEMENT_CHARS
     )
-    return [image for image in found if image is not None]
 
 
 class _Bundles:
@@ -295,15 +321,37 @@ def _component(
 ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     try:
         with archive.open(info) as stream:
-            read = _image_reader(stream)
-            images = _images(read, info.file_size)
-            if not images:
+            head = stream.read(4)
+            thin = head in _THIN_MAGICS
+            fat = head in _FAT_MAGICS
+            if not thin and not fat:
                 return None
+            reader = _ForwardReader(stream, head)
             kind, bundle_id = _kind(info.filename, app, bundles)
-            fat = _is_fat(read)
-            signature = None
-            if kind in _SIGNED_KINDS:
-                signature = _main_signature(read, images)
+            want_signature = kind in _SIGNED_KINDS
+            images: list[macho.MachoImage] = []
+            signature: dict[str, Any] | None = None
+            if thin:
+                image = macho.read_macho_image(reader.read, 0, info.file_size)
+                if image is None:
+                    return None
+                images.append(image)
+                if want_signature and image.signature is not None:
+                    signature = _read_signature(reader.read, image)
+            else:
+                try:
+                    slices = macho.parse_fat_table(reader.read, info.file_size) or []
+                except macho.MachoError:
+                    return None
+                for item in sorted(slices, key=lambda item: item.offset):
+                    image = macho.read_macho_image(reader.read, item.offset, item.size)
+                    if image is None:
+                        continue
+                    images.append(image)
+                    if want_signature and signature is None and image.signature is not None:
+                        signature = _read_signature(reader.read, image)
+                if not images:
+                    return None
     except MEMBER_READ_ERRORS:
         return None
     encrypted_archs = [image.arch for image in images if image.encrypted]
@@ -319,22 +367,6 @@ def _component(
         "encrypted_archs": encrypted_archs,
     }
     return component, signature
-
-
-def _main_signature(read: macho.Reader, images: list[macho.MachoImage]) -> dict[str, Any] | None:
-    for image in images:
-        if image.signature is None:
-            continue
-        base = image.base
-        offset, size = image.signature
-
-        def shifted(position: int, length: int, base: int = base) -> bytes:
-            return read(base + position, length)
-
-        return macho.read_code_signature(
-            shifted, offset, size, max_entitlement_chars=_ENTITLEMENT_CHARS
-        )
-    return None
 
 
 def _bundle_kind(directory: str, app: str) -> str:
@@ -465,7 +497,7 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
         for key, value in info.items()
         if key.startswith("NS") and key.endswith("UsageDescription")
     }
-    encrypted = [item["path"] for item in components if item["encrypted"]]
+    encrypted = [item["path"] for item in by_path.values() if item["encrypted"]]
     warning = (
         f"{len(encrypted)} 个组件仍被 FairPlay 加密（cryptid 非 0），例如 {encrypted[0]}；"
         "加密的 __TEXT 无法有意义地反汇编，请使用已解密的 IPA"

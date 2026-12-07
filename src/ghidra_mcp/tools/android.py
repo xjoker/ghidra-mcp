@@ -125,6 +125,9 @@ class JniScan:
     on_load: int | None
     on_unload: int | None
     tables: tuple[jni.NativeTable, ...]
+    tables_truncated: bool = False
+    memory_skipped_blocks: int = 0
+    memory_skipped_bytes: int = 0
 
 
 def _global_address(program: Any, name: str) -> int | None:
@@ -137,9 +140,15 @@ def _memory_image(program: Any) -> jni.MemoryImage:
 
     blocks = []
     budget = _MAX_IMAGE_BYTES
+    skipped_blocks = 0
+    skipped_bytes = 0
     for block in program.getMemory().getBlocks():
         size = int(block.getSize())
-        if not block.isInitialized() or block.isOverlay() or size == 0 or size > budget:
+        if not block.isInitialized() or block.isOverlay() or size == 0:
+            continue
+        if size > budget:
+            skipped_blocks += 1
+            skipped_bytes += size
             continue
         budget -= size
         buffer = JArray(JByte)(size)
@@ -157,6 +166,8 @@ def _memory_image(program: Any) -> jni.MemoryImage:
         int(program.getDefaultPointerSize()),
         bool(program.getLanguage().isBigEndian()),
         _is_arm32(program),
+        skipped_blocks=skipped_blocks,
+        skipped_bytes=skipped_bytes,
     )
 
 
@@ -174,11 +185,16 @@ def _scan_jni(program: Any) -> JniScan:
         ),
         key=lambda item: (item.address, item.name),
     )
+    image = _memory_image(program)
+    table_scan = jni.scan_native_tables(image)
     return JniScan(
         tuple(statics),
         _global_address(program, "JNI_OnLoad"),
         _global_address(program, "JNI_OnUnload"),
-        tuple(jni.find_native_tables(_memory_image(program))),
+        table_scan.tables,
+        tables_truncated=table_scan.truncated,
+        memory_skipped_blocks=image.skipped_blocks,
+        memory_skipped_bytes=image.skipped_bytes,
     )
 
 
@@ -371,6 +387,15 @@ def _natives_report(
                 "truncated": len(shown) < len(table.methods),
             }
         )
+    warnings: list[str] = []
+    if scan.memory_skipped_blocks > 0:
+        warnings.append(
+            f"内存扫描预算（{_MAX_IMAGE_BYTES // (1024 * 1024)} MiB）已满："
+            f"跳过了 {scan.memory_skipped_blocks} 个内存块（{scan.memory_skipped_bytes} 字节），"
+            "部分动态注册的 JNI 表可能未扫描"
+        )
+    if scan.tables_truncated:
+        warnings.append(f"动态注册表数量达到上限（{jni._MAX_TABLES} 张），后续表未扫描")
     return {
         "on_load": None if scan.on_load is None else _label(program, scan.on_load),
         "on_unload": None if scan.on_unload is None else _label(program, scan.on_unload),
@@ -382,7 +407,18 @@ def _natives_report(
             "registered_tables": len(scan.tables),
             "registered_methods": registered,
         },
-        "truncated": len(scan.statics) > len(statics) or len(tables) < len(scan.tables),
+        "tables_truncated": scan.tables_truncated,
+        "memory_truncated": scan.memory_skipped_blocks > 0,
+        "memory_skipped_blocks": scan.memory_skipped_blocks,
+        "memory_skipped_bytes": scan.memory_skipped_bytes,
+        "warning": "；".join(warnings) if warnings else None,
+        "truncated": (
+            len(scan.statics) > len(statics)
+            or len(tables) < len(scan.tables)
+            or any(t["truncated"] for t in tables)
+            or scan.tables_truncated
+            or scan.memory_skipped_blocks > 0
+        ),
     }
 
 

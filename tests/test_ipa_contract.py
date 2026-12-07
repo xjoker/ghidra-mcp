@@ -323,3 +323,69 @@ def test_info_plist_values_of_the_wrong_type_are_skipped(tmp_path: Path) -> None
     )  # fmt: skip
     report = ipa.inspect_ipa(info_only_ipa(tmp_path / "deep.ipa", deep))
     assert "<truncated>" in json.dumps(report["security"]["ats"]["config"])
+
+
+def test_inspect_ipa_has_zero_backward_seeks_on_compressed_thin_and_fat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+    from ghidra_mcp import ipa
+
+    # Build a compressed IPA with a fat main executable (2 slices + entitlements) and a thin framework
+    path = build_ipa(tmp_path / "compressed.ipa")
+    backward_seeks = 0
+    orig_open = zipfile.ZipFile.open
+
+    class TrackedStream:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+            self._pos = 0
+
+        def read(self, n: int = -1) -> bytes:
+            data = self._inner.read(n)
+            self._pos += len(data)
+            return data
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            nonlocal backward_seeks
+            if whence == 0 and offset < self._pos:
+                backward_seeks += 1
+            result = self._inner.seek(offset, whence)
+            self._pos = result
+            return result
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(
+        zipfile.ZipFile, "open", lambda self, *a, **kw: TrackedStream(orig_open(self, *a, **kw))
+    )
+
+    report = ipa.inspect_ipa(path)
+
+    assert backward_seeks == 0
+    assert report["security"]["entitlements"] == ENTITLEMENTS
+    main = next(c for c in report["components"] if c["kind"] == "main")
+    assert main["format"] == "macho_fat" and main["archs"] == ["arm64", "arm64e"]
+
+
+def test_inspect_ipa_reports_encrypted_component_beyond_display_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import ipa
+
+    monkeypatch.setattr(ipa, "_MAX_COMPONENTS", 1)
+    path = build_ipa(
+        tmp_path / "capped_enc.ipa",
+        extra={"Payload/Probe.app/Frameworks/Enc.dylib": macho(cryptid=1)},
+    )
+
+    report = ipa.inspect_ipa(path)
+
+    assert report["components_truncated"] is True
+    assert len(report["components"]) == 1
+    assert report["encrypted"] is True
+    assert report["warning"] is not None and "Enc.dylib" in report["warning"]

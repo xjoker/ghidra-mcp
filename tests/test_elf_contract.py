@@ -550,3 +550,15 @@ def test_real_ndk_libraries_parse(name: str, machine: str, bits: int, imported: 
     assert report.init_tables["init_array"].count == 1
     assert report.init_tables["fini_array"].count == 2
     assert info["packer_hints"] == []
+
+
+def test_gnu_hash_hitting_max_symbols_caps_instead_of_returning_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = gnu_hash_only_elf(program_headers=4, chain_words=100)
+    monkeypatch.setattr(elf, "_MAX_SYMBOLS", 20)
+
+    info = elf.parse_elf(lambda off, ln: data[off : off + ln], len(data)).info
+
+    assert info["symbols"]["dynamic_total"] == 19  # 20 symbols minus reserved index 0
+    assert info["symbols_truncated"] is True

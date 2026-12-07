@@ -255,50 +255,54 @@ def _split_paths(values: list[str]) -> list[str]:
 # ---- 符号 ---------------------------------------------------------------------------------------
 
 
-def _symbol_count(layout: Layout) -> int:
-    """动态符号数：优先节头里 .dynsym 的大小，其次 DT_HASH 的 nchain，最后遍历 DT_GNU_HASH。"""
+def _symbol_count(layout: Layout) -> tuple[int, bool]:
+    """动态符号数与是否触达上限：优先节头里 .dynsym 的大小，其次 DT_HASH 的 nchain，最后遍历 DT_GNU_HASH。"""
 
     entry = 16 if layout.bits == 32 else 24
     for section in layout.sections:
         if section.kind == SHT_DYNSYM and section.size:
-            return min(section.size // entry, _MAX_SYMBOLS)
+            raw = section.size // entry
+            return min(raw, _MAX_SYMBOLS), raw > _MAX_SYMBOLS
     hash_address = layout.dynamic.get(DT_HASH)
     if hash_address is not None:
         head = layout.read_vaddr(hash_address, 8)
         if len(head) == 8:
-            return min(struct.unpack(layout.endian + "II", head)[1], _MAX_SYMBOLS)
+            raw = struct.unpack(layout.endian + "II", head)[1]
+            return min(raw, _MAX_SYMBOLS), raw > _MAX_SYMBOLS
     gnu = layout.dynamic.get(DT_GNU_HASH)
-    return 0 if gnu is None else _gnu_hash_symbol_count(layout, gnu)
+    return (0, False) if gnu is None else _gnu_hash_symbol_count(layout, gnu)
 
 
-def _gnu_hash_symbol_count(layout: Layout, address: int) -> int:
+def _gnu_hash_symbol_count(layout: Layout, address: int) -> tuple[int, bool]:
     head = layout.read_vaddr(address, 16)
     if len(head) < 16:
-        return 0
+        return 0, False
     buckets, symoffset, bloom_size, _shift = struct.unpack(layout.endian + "IIII", head)
     word = layout.bits // 8
     if buckets > _MAX_SYMBOLS or bloom_size > _MAX_SYMBOLS:
-        return 0
+        return 0, False
     bucket_bytes = layout.read_vaddr(address + 16 + bloom_size * word, buckets * 4)
     if len(bucket_bytes) != buckets * 4:
-        return 0
+        return 0, False
     highest = max(struct.unpack(layout.endian + f"{buckets}I", bucket_bytes), default=0)
     if highest < symoffset:
-        return symoffset
+        return min(symoffset, _MAX_SYMBOLS), symoffset > _MAX_SYMBOLS
+    if highest >= _MAX_SYMBOLS:
+        return _MAX_SYMBOLS, True
     chain = address + 16 + bloom_size * word + buckets * 4
     index = highest
     # 链按块读：逐个 4 字节读时，每次都要在全部程序头里找所在段。
-    while index - symoffset < _MAX_SYMBOLS:
-        words = min(_CHAIN_WORDS_PER_READ, _MAX_SYMBOLS - (index - symoffset))
+    while index < _MAX_SYMBOLS:
+        words = min(_CHAIN_WORDS_PER_READ, _MAX_SYMBOLS - index)
         data = layout.read_vaddr(chain + (index - symoffset) * 4, words * 4)
         values = struct.unpack(layout.endian + f"{len(data) // 4}I", data[: len(data) // 4 * 4])
         for value in values:
             index += 1
             if value & 1:
-                return index
+                return index, False
         if len(values) < words:
-            return 0
-    return 0
+            return 0, False
+    return _MAX_SYMBOLS, True
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,13 +310,14 @@ class DynamicSymbols:
     imported: tuple[str, ...]
     exported: int
     total: int
+    truncated: bool = False
 
 
 def _dynamic_symbols(layout: Layout, strings: bytes) -> DynamicSymbols:
     address = layout.dynamic.get(DT_SYMTAB)
-    count = _symbol_count(layout) if address is not None else 0
+    count, truncated = _symbol_count(layout) if address is not None else (0, False)
     if address is None or count == 0:
-        return DynamicSymbols((), 0, 0)
+        return DynamicSymbols((), 0, 0, truncated)
     entry = 16 if layout.bits == 32 else 24
     data = layout.read_vaddr(address, count * entry)
     count = len(data) // entry
@@ -331,7 +336,7 @@ def _dynamic_symbols(layout: Layout, strings: bytes) -> DynamicSymbols:
                 imported.append(text)
         elif binding in (STB_GLOBAL, STB_WEAK) and (other & 3) != STV_HIDDEN:
             exported += 1
-    return DynamicSymbols(tuple(imported), exported, max(count - 1, 0))
+    return DynamicSymbols(tuple(imported), exported, max(count - 1, 0), truncated)
 
 
 # ---- 注释段 -------------------------------------------------------------------------------------
@@ -571,6 +576,7 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
             "exported": symbols.exported,
             "dynamic_total": symbols.total,
         },
+        "symbols_truncated": symbols.truncated,
         "segments": [
             {
                 "type": _segment_name(s.kind),

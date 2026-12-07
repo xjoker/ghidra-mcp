@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from itertools import islice
 from math import log2
 import re
 from typing import Any
@@ -118,6 +120,151 @@ _COMPILED_STRINGS = tuple(
 )
 
 
+_STRING_BATCH_SIZE = 32_768
+
+# 每条默认 StringRule 对应的必要字面量锚点（零漏报）：
+# 批量拼接后用 C 层 str.find 预筛，99.9% 不命中的字符串跳过全部正则。
+# 值是 (ignore_case, anchors)；网络 IP 规则用多行正则直接批扫，不走字面量锚点。
+_RULE_ANCHORS: dict[str, tuple[bool, tuple[str, ...]]] = {
+    "environment.jailbreak_path": (
+        False,
+        (
+            "/Applications/",
+            "/usr/sbin/sshd",
+            "/usr/libexec/sftp-server",
+            "/etc/apt",
+            "/var/lib/",
+            "/var/jb",
+            "/private/jailbreak.txt",
+            "/.installed_unc0ver",
+            "/.bootstrapped_electra",
+            "/.cydia_no_stash",
+            "/bin/bash",
+            "/usr/bin/ssh",
+            "cydia://",
+            "sileo://",
+            "zbra://",
+            "MobileSubstrate",
+            "libsubstrate",
+            "/private/var/",
+        ),
+    ),
+    "environment.root_path": (
+        True,
+        (
+            "/su",
+            "superuser.apk",
+            "magisk",
+            "supersu",
+            "noshufou",
+            "koushikdutta",
+            "which su",
+            "test-keys",
+            "busybox",
+        ),
+    ),
+    "environment.hooking_framework": (
+        True,
+        (
+            "frida",
+            "gum-js-loop",
+            "gmain",
+            "linjector",
+            "cycript",
+            "substrateloader",
+            "libhooker",
+            "sslkillswitch",
+            "objection",
+            "xposed",
+            "lsposed",
+            "substitute",
+        ),
+    ),
+    "environment.emulator": (
+        False,
+        (
+            "goldfish",
+            "ranchu",
+            "sdk_gphone",
+            "generic_x86",
+            "Genymotion",
+            "qemu_pipe",
+            "ro.kernel.qemu",
+            "vbox86",
+            "Andy",
+            "nox",
+        ),
+    ),
+    "anti_debug.debug_markers": (
+        False,
+        (
+            "TracerPid",
+            "/proc/self/",
+            "ro.debuggable",
+            "isDebuggerConnected",
+            "android.os.Debug",
+            "/proc/net/tcp",
+        ),
+    ),
+    "dynamic.dlopen_path": (False, ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD")),
+    "weak_crypto.ecb": (True, ("/ecb", "kccoptionecbmode")),
+    "weak_crypto.weak_cipher": (False, ("DES", "RC4", "RC2", "Blowfish")),
+    "weak_crypto.weak_digest": (True, ("md5", "md4", "sha1", "sha-1")),
+    "tls_trust.ats_key": (
+        False,
+        ("NSAllowsArbitraryLoads", "NSExceptionAllowsInsecureHTTPLoads"),
+    ),
+    "tls_trust.trust_all": (
+        True,
+        (
+            "allow_all_hostname_verifier",
+            "trustallcerts",
+            "trustallhosts",
+            "allowallhostnameverifier",
+        ),
+    ),
+    "unsafe_api.uiwebview": (False, ("UIWebView",)),
+    "network.cleartext_url": (False, ("http://", "ws://")),
+    "network.https_url": (False, ("https://", "wss://")),
+    "secrets.private_key": (False, ("PRIVATE KEY-----",)),
+    "secrets.certificate": (False, ("-----BEGIN CERTIFICATE-----",)),
+    "secrets.aws_access_key": (False, ("AKIA",)),
+    "secrets.google_api_key": (False, ("AIza",)),
+    "secrets.stripe_live": (False, ("k_live_",)),
+    "secrets.github_token": (False, ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")),
+    "secrets.slack_token": (False, ("xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-")),
+    "secrets.jwt": (False, ("eyJ",)),
+    "secrets.assignment": (
+        True,
+        (
+            "api_key",
+            "api-key",
+            "apikey",
+            "secret",
+            "passwd",
+            "password",
+            "access_token",
+            "access-token",
+            "accesstoken",
+        ),
+    ),
+}
+_BATCH_IP_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}(:\d{1,5})?$", re.MULTILINE)
+_BATCH_ENTROPY_RE = re.compile(
+    rf"^(?=[A-Za-z0-9+/=_\-]*\d)(?=[A-Za-z0-9+/=_\-]*[A-Za-z])"
+    rf"[A-Za-z0-9+/=_\-]{{{HIGH_ENTROPY['min_length']},{HIGH_ENTROPY['max_length']}}}$",
+    re.MULTILINE,
+)
+
+
+@dataclass(slots=True)
+class ExtractStats:
+    """记录 extract_strings 提取的字符串数量以及是否因达到上限而截断。"""
+
+    produced: int = 0
+    truncated: bool = False
+
+
 def scannable_for_strings(block: Block) -> bool:
     """只含机器码或桩的块不提取字符串；常量段与数据段才提取。"""
 
@@ -125,7 +272,10 @@ def scannable_for_strings(block: Block) -> bool:
 
 
 def extract_strings(
-    blocks: Iterable[Block], limit: int = _MAX_STRINGS
+    blocks: Iterable[Block],
+    limit: int = _MAX_STRINGS,
+    *,
+    stats: ExtractStats | None = None,
 ) -> Iterator[tuple[int, str]]:
     """从块字节里提取可打印 ASCII 串（长度 4 到 4096）：(地址, 文本)。不依赖分析是否完成。"""
 
@@ -134,10 +284,14 @@ def extract_strings(
         if not scannable_for_strings(block):
             continue
         for match in _PRINTABLE.finditer(block.data):
-            yield block.start + match.start(), match.group().decode("ascii")
-            produced += 1
             if produced >= limit:
+                if stats is not None:
+                    stats.truncated = True
                 return
+            produced += 1
+            if stats is not None:
+                stats.produced = produced
+            yield block.start + match.start(), match.group().decode("ascii")
 
 
 def shannon_entropy(text: str) -> float:
@@ -165,6 +319,113 @@ def _entropy_hit(address: int, text: str) -> Hit | None:
     )
 
 
+def _match_rule(rule: StringRule, pattern: re.Pattern[str], text: str) -> bool:
+    if rule.category == "network_endpoints":
+        if rule.id == "network.ip_address":
+            return pattern.search(text) is not None and _valid_ip(text)
+        return any(not BENIGN_URL_HOSTS.match(m.group()) for m in pattern.finditer(text))
+    return pattern.search(text) is not None
+
+
+def _match_single_string(
+    address: int,
+    text: str,
+    active: tuple[tuple[StringRule, re.Pattern[str]], ...],
+    entropy_on: bool,
+) -> Iterator[Hit]:
+    matched = False
+    for rule, pattern in active:
+        if not _match_rule(rule, pattern, text):
+            continue
+        matched = True
+        yield Hit(
+            rule.id,
+            rule.category,
+            rule.severity,
+            rule.title,
+            "string",
+            _clip(text),
+            address,
+        )
+    if entropy_on and not matched:
+        hit = _entropy_hit(address, text)
+        if hit is not None:
+            yield hit
+
+
+def _match_batch(
+    batch: list[tuple[int, str]],
+    active: tuple[tuple[StringRule, re.Pattern[str]], ...],
+    entropy_on: bool,
+) -> Iterator[Hit]:
+    """把一批不含换行符的字符串用 \\n 拼成大缓冲区，用 C 层 str.find 定位候选行再精确验证。"""
+
+    texts = [text for _, text in batch]
+    joined = "\n".join(texts)
+    # 每行在 joined 里的起始偏移，用于把字节偏移二分映射回行号
+    starts: list[int] = []
+    offset = 0
+    for text in texts:
+        starts.append(offset)
+        offset += len(text) + 1
+
+    # 候选行号 -> 需要验证的规则下标集合（按规则顺序去重）
+    candidates: dict[int, set[int]] = {}
+    joined_lower: str | None = None
+
+    for rule_idx, (rule, _pattern) in enumerate(active):
+        if rule.id == "network.ip_address":
+            for match in _BATCH_IP_RE.finditer(joined):
+                line_idx = bisect_right(starts, match.start()) - 1
+                candidates.setdefault(line_idx, set()).add(rule_idx)
+            continue
+        ignore_case, anchors = _RULE_ANCHORS[rule.id]
+        if ignore_case:
+            if joined_lower is None:
+                joined_lower = joined.lower()
+            haystack = joined_lower
+        else:
+            haystack = joined
+        for anchor in anchors:
+            pos = haystack.find(anchor)
+            while pos != -1:
+                line_idx = bisect_right(starts, pos) - 1
+                candidates.setdefault(line_idx, set()).add(rule_idx)
+                # 跳到下一行起点，避免同一行里多次命中同一个锚点重复二分
+                next_line = starts[line_idx + 1] if line_idx + 1 < len(starts) else len(haystack)
+                pos = haystack.find(anchor, next_line)
+
+    entropy_lines: set[int] = set()
+    if entropy_on:
+        for match in _BATCH_ENTROPY_RE.finditer(joined):
+            line_idx = bisect_right(starts, match.start()) - 1
+            entropy_lines.add(line_idx)
+
+    for line_idx in sorted(candidates.keys() | entropy_lines):
+        address, text = batch[line_idx]
+        matched = False
+        rule_indices = candidates.get(line_idx)
+        if rule_indices is not None:
+            for rule_idx in sorted(rule_indices):
+                rule, pattern = active[rule_idx]
+                if not _match_rule(rule, pattern, text):
+                    continue
+                matched = True
+                yield Hit(
+                    rule.id,
+                    rule.category,
+                    rule.severity,
+                    rule.title,
+                    "string",
+                    _clip(text),
+                    address,
+                )
+        if not matched and line_idx in entropy_lines:
+            hit = _entropy_hit(address, text)
+            if hit is not None:
+                yield hit
+
+
 def match_strings(
     strings: Iterable[tuple[int, str]],
     *,
@@ -175,24 +436,32 @@ def match_strings(
         (rule, pattern) for rule, pattern in rules if _selected(rule.category, categories)
     )
     entropy_on = _selected(HIGH_ENTROPY["category"], categories)
-    for address, text in strings:
-        matched = False
-        for rule, pattern in active:
-            found = pattern.search(text)
-            if found is None:
-                continue
-            if rule.category == "network_endpoints" and BENIGN_URL_HOSTS.match(found.group()):
-                continue
-            if rule.id == "network.ip_address" and not _valid_ip(text):
-                continue
-            matched = True
-            yield Hit(
-                rule.id, rule.category, rule.severity, rule.title, "string", _clip(text), address
-            )
-        if entropy_on and not matched:
-            hit = _entropy_hit(address, text)
-            if hit is not None:
-                yield hit
+    if not active and not entropy_on:
+        return
+    use_batch = all(
+        rule.id == "network.ip_address" or rule.id in _RULE_ANCHORS for rule, _ in active
+    )
+    if not use_batch:
+        for address, text in strings:
+            yield from _match_single_string(address, text, active, entropy_on)
+        return
+
+    iterator = iter(strings)
+    while True:
+        chunk = list(islice(iterator, _STRING_BATCH_SIZE))
+        if not chunk:
+            break
+        clean: list[tuple[int, str]] = []
+        for address, text in chunk:
+            if "\n" in text:
+                if clean:
+                    yield from _match_batch(clean, active, entropy_on)
+                    clean.clear()
+                yield from _match_single_string(address, text, active, entropy_on)
+            else:
+                clean.append((address, text))
+        if clean:
+            yield from _match_batch(clean, active, entropy_on)
 
 
 def _valid_ip(text: str) -> bool:
@@ -205,14 +474,13 @@ def _valid_ip(text: str) -> bool:
 
 # ---- 内存常量 -----------------------------------------------------------------------------------
 
-_MAX_CONSTANT_HITS_PER_PATTERN = 8
-
-
 def scan_constants(
     blocks: Iterable[Block],
     *,
     categories: frozenset[str] | None = None,
     rules: tuple[ConstantRule, ...] = CONSTANT_RULES,
+    per_pattern_cap: int | None = None,
+    extra_totals: Counter[str] | None = None,
 ) -> Iterator[Hit]:
     active = [rule for rule in rules if _selected(rule.category, categories)]
     if not active:
@@ -221,7 +489,11 @@ def scan_constants(
         for rule in active:
             for label, pattern in rule.patterns:
                 position, found = block.data.find(pattern), 0
-                while position != -1 and found < _MAX_CONSTANT_HITS_PER_PATTERN:
+                while position != -1:
+                    if per_pattern_cap is not None and found >= per_pattern_cap:
+                        if extra_totals is not None:
+                            extra_totals[rule.id] += block.data.count(pattern, position)
+                        break
                     yield Hit(
                         rule.id,
                         rule.category,
@@ -245,7 +517,12 @@ class ScanResult:
     totals: dict[str, int]  # 规则 id -> 命中总数（含超出每条规则保留上限的部分）
 
 
-def collect(hits: Iterable[Hit], per_rule_cap: int = DEFAULT_PER_RULE_CAP) -> ScanResult:
+def collect(
+    hits: Iterable[Hit],
+    per_rule_cap: int = DEFAULT_PER_RULE_CAP,
+    *,
+    extra_totals: Counter[str] | None = None,
+) -> ScanResult:
     """每条规则只保留前 per_rule_cap 个命中，总数照实计；结果按严重度、类别、规则、地址排序。"""
 
     kept: list[Hit] = []
@@ -254,6 +531,8 @@ def collect(hits: Iterable[Hit], per_rule_cap: int = DEFAULT_PER_RULE_CAP) -> Sc
         totals[hit.rule_id] += 1
         if totals[hit.rule_id] <= per_rule_cap:
             kept.append(hit)
+    if extra_totals:
+        totals.update(extra_totals)
     kept.sort(
         key=lambda hit: (
             _SEVERITY_RANK[hit.severity],

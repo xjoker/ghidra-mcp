@@ -578,7 +578,12 @@ class FakeProgram:
         return Functions()
 
 
-def make_triage(programs: dict[str, tuple[FakeProgram, dict]], busy: set[str] | None = None):
+def make_triage(
+    programs: dict[str, tuple[FakeProgram, dict]],
+    busy: set[str] | None = None,
+    *,
+    analysis_state: dict[str, str | None] | None = None,
+):
     from ghidra_mcp.tools.triage import register_triage_tools
 
     class Workspace:
@@ -596,7 +601,7 @@ def make_triage(programs: dict[str, tuple[FakeProgram, dict]], busy: set[str] | 
             ]
 
         def analysis_state(self, _):
-            return {"analysis_profile": "fast"}
+            return {"analysis_profile": "fast"} if analysis_state is None else analysis_state
 
     jobs = SimpleNamespace(active_job_for=lambda pid: {"id": 1} if pid in (busy or ()) else None)
     registry = ToolRegistry()
@@ -975,3 +980,130 @@ def test_walking_back_through_an_array_stops_at_a_slot_that_is_not_a_pointer() -
     )
 
     assert sites == []
+
+
+def test_match_strings_multi_url_does_not_hide_evil_url_behind_benign_url() -> None:
+    mixed = "xmlns='http://www.w3.org/2000/svg' endpoint='http://evil.example.com/beacon'"
+    hits = list(security.match_strings(strings_of(mixed)))
+    assert [h.rule_id for h in hits] == ["network.cleartext_url"]
+
+    all_benign = "http://www.w3.org/2000/svg http://apple.com/DTDs/PropertyList-1.0.dtd"
+    assert not list(security.match_strings(strings_of(all_benign)))
+
+
+def test_match_strings_anchor_table_covers_every_rule_and_matches_single_path() -> None:
+    for rule in security_rules.STRING_RULES:
+        assert rule.id == "network.ip_address" or rule.id in security._RULE_ANCHORS, rule.id
+
+    samples = [
+        *[text for _, text in STRING_CASES],
+        "multi\nline\nhttp://evil.example.com/x",
+        "k3J9xQz7LmP2vB8nR4tY6wC1aD5fG0hS",
+        "xmlns='http://www.w3.org/2000/svg' api='http://evil.example.com/v2'",
+        "plain benign string without matches",
+    ]
+    batch_hits = list(security.match_strings(strings_of(*samples)))
+    direct_hits = [
+        hit
+        for addr, text in strings_of(*samples)
+        for hit in security._match_single_string(addr, text, security._COMPILED_STRINGS, True)
+    ]
+    assert batch_hits == direct_hits
+
+
+def test_extract_strings_reports_truncation_via_stats() -> None:
+    data = block(b"\x00aaaa\x00bbbb\x00cccc\x00", "__cstring", 0x100)
+
+    exact_stats = security.ExtractStats()
+    assert len(list(security.extract_strings([data], limit=3, stats=exact_stats))) == 3
+    assert exact_stats.produced == 3 and exact_stats.truncated is False
+
+    capped_stats = security.ExtractStats()
+    assert len(list(security.extract_strings([data], limit=2, stats=capped_stats))) == 2
+    assert capped_stats.produced == 2 and capped_stats.truncated is True
+
+
+def test_scan_constants_counts_true_totals_past_eight_and_with_cap() -> None:
+    from collections import Counter
+
+    sig = b"expand 32-byte k"
+    big_block = block(sig * 40, "__const", 0x1000)
+
+    # Direct collect without cap: true total is 40, kept capped at 25
+    direct = security.collect(security.scan_constants([big_block]))
+    assert direct.totals["crypto.chacha_sigma"] == 40
+    assert len(direct.hits) == security.DEFAULT_PER_RULE_CAP
+
+    # Bounded scan_constants with extra_totals: yields at most 25 Hit objects, totals still exact (40)
+    overflow: Counter[str] = Counter()
+    yielded = list(
+        security.scan_constants([big_block], per_pattern_cap=25, extra_totals=overflow)
+    )
+    assert len(yielded) == 25
+    bounded = security.collect(yielded, extra_totals=overflow)
+    assert bounded.totals["crypto.chacha_sigma"] == 40
+
+
+def test_security_scan_warns_on_fast_objc_pending_memory_and_string_truncation(monkeypatch) -> None:
+    from ghidra_mcp import jni
+    from ghidra_mcp.tools import triage
+
+    program = FakeProgram("Mac OS X Mach-O")
+    tools, _ = make_triage(
+        {"p": (program, {"file_id": "F", "member": None})},
+        analysis_state={"analysis_profile": "fast", "objc_messages": "pending"},
+    )
+    image = jni.MemoryImage(
+        (block(b"\x00aaaa\x00bbbb\x00cccc\x00", "__cstring", 0x500),),
+        8,
+        skipped_blocks=2,
+        skipped_bytes=4096,
+    )
+    monkeypatch.setattr(triage, "_imports", lambda p: iter([]))
+    monkeypatch.setattr(triage, "_memory_image", lambda p: image)
+    monkeypatch.setattr(security, "_MAX_STRINGS", 2)
+    orig_extract = security.extract_strings
+    monkeypatch.setattr(
+        security,
+        "extract_strings",
+        lambda blocks, limit=2, *, stats=None: orig_extract(blocks, limit=2, stats=stats),
+    )
+    program.getReferenceManager = lambda: SimpleNamespace(getReferencesTo=lambda a: [])
+    program.getAddressFactory = lambda: SimpleNamespace(
+        getDefaultAddressSpace=lambda: SimpleNamespace(getAddress=lambda off: f"{off:08x}")
+    )
+
+    report = tools["security_scan"]("p")
+
+    assert report["memory_truncated"] is True
+    assert report["memory_skipped_blocks"] == 2
+    assert report["memory_skipped_bytes"] == 4096
+    assert report["strings_truncated"] is True
+    assert report["warning"] is not None
+    assert "fast" in report["warning"] and "objc_messages=pending" in report["warning"]
+    assert "跳过" in report["warning"]
+    assert "字符串达到上限" in report["warning"]
+
+
+def test_is_deny_attach_inspects_beyond_five_ptrace_call_sites(monkeypatch) -> None:
+    from ghidra_mcp.tools import triage
+
+    refs = [SimpleNamespace(getFromAddress=lambda i=i: _Addr(0x1000 + i * 0x10)) for i in range(12)]
+    functions = [
+        (f"caller_{i}", 0x1000 + i * 0x10, 0x1000 + i * 0x10 + 0x8) for i in range(12)
+    ]
+    space = _Space({}, {}, [], functions)
+    program = space.program()
+    program.getAddressFactory = lambda: SimpleNamespace(
+        getAddress=lambda text: _Addr(int(text, 16))
+    )
+    # Only the 10th call site (index 9, beyond _MAX_SITES=5) passes PT_DENY_ATTACH (0x1f)
+    target_addr = 0x1000 + 9 * 0x10
+    monkeypatch.setattr(triage, "_import_references", lambda _loc: refs)
+    monkeypatch.setattr(
+        triage,
+        "_instruction_texts_before",
+        lambda _p, addr: ["mov w0,#0x1f"] if int(addr) == target_addr else ["mov w0,#0x0"],
+    )
+
+    assert triage._is_deny_attach(program, object()) is True

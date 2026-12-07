@@ -396,16 +396,21 @@ def _intent_filters(component: Element) -> list[dict[str, Any]]:
     return filters
 
 
-def _component(tag: str, element: Element, package: str | None, target_sdk: int) -> dict[str, Any]:
-    filters = _intent_filters(element)
+def _component_exported(
+    tag: str, element: Element, target_sdk: int, has_filters: bool
+) -> tuple[bool, str]:
     explicit = _flag(element, "exported")
     if explicit is not None:
-        exported, source = explicit, "explicit"
-    elif tag == "provider":
+        return explicit, "explicit"
+    if tag == "provider":
         exported = target_sdk < _LEGACY_PROVIDER_SDK
-        source = "legacy_provider_default" if exported else "provider_default"
-    else:
-        exported, source = bool(filters), "intent_filter" if filters else "default"
+        return exported, "legacy_provider_default" if exported else "provider_default"
+    return has_filters, "intent_filter" if has_filters else "default"
+
+
+def _component(tag: str, element: Element, package: str | None, target_sdk: int) -> dict[str, Any]:
+    filters = _intent_filters(element)
+    exported, source = _component_exported(tag, element, target_sdk, bool(filters))
     row: dict[str, Any] = {
         "type": tag,
         "name": _qualified(package, _text(element.attributes.get("name"))),
@@ -451,13 +456,21 @@ def summarize_manifest(root: Element) -> dict[str, Any]:
         kind: [] for kind in dict.fromkeys(_COMPONENT_TAGS.values())
     }
     totals = dict.fromkeys(components, 0)
+    exported_counts = dict.fromkeys(components, 0)
     for child in application.children:
         group = _COMPONENT_TAGS.get(child.name)
         if group is None:
             continue
         totals[group] += 1
         if len(components[group]) < _MAX_COMPONENTS:
-            components[group].append(_component(child.name, child, package, effective_target))
+            row = _component(child.name, child, package, effective_target)
+            components[group].append(row)
+            if row["exported"]:
+                exported_counts[group] += 1
+        else:
+            has_filters = any(item.name == "intent-filter" for item in child.children)
+            if _component_exported(child.name, child, effective_target, has_filters)[0]:
+                exported_counts[group] += 1
     cleartext = _flag(application, "usesCleartextTraffic")
     backup = _flag(application, "allowBackup")
     meta = [
@@ -498,9 +511,7 @@ def summarize_manifest(root: Element) -> dict[str, Any]:
         ],
         "components": components,
         "component_counts": totals,
-        "exported_counts": {
-            kind: sum(1 for item in rows if item["exported"]) for kind, rows in components.items()
-        },
+        "exported_counts": exported_counts,
         "components_truncated": any(totals[kind] > len(rows) for kind, rows in components.items()),
         "meta_data": meta[:_MAX_META_DATA],
         "meta_data_truncated": len(meta) > _MAX_META_DATA,

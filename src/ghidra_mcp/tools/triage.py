@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
 import re
 from typing import Any
@@ -25,6 +26,7 @@ _MAX_IMPORTS = 20_000
 _MAX_NAMES = 1000
 _UNRESOLVED_SAMPLE = 50
 _MAX_SITES = 5
+_MAX_DENY_ATTACH_SITES = 256
 _SITE_DEPTH = (
     8  # 字符串 -> CFString 结构体 -> 常量数组的元素槽 -> 数组 -> 函数；链上每一跳是一层数据
 )
@@ -104,7 +106,9 @@ def _is_system_library(library: str) -> bool:
 # ---- 调用点 -------------------------------------------------------------------------------------
 
 
-def _referencing_functions(program: Any, references: list[Any]) -> list[dict[str, str]]:
+def _referencing_functions(
+    program: Any, references: list[Any], *, max_sites: int = _MAX_SITES
+) -> list[dict[str, str]]:
     """从一批引用出发找到真正调用它们的函数：穿过 thunk（桩）与数据槽（GOT、CFString）。"""
 
     functions = program.getFunctionManager()
@@ -113,7 +117,7 @@ def _referencing_functions(program: Any, references: list[Any]) -> list[dict[str
     seen: set[str] = set()
     found: list[dict[str, str]] = []
     frontier = [(references, _SITE_DEPTH)]
-    while frontier and len(found) < _MAX_SITES:
+    while frontier and len(found) < max_sites:
         batch, depth = frontier.pop(0)
         for reference in batch:
             origin = reference.getFromAddress()
@@ -136,7 +140,7 @@ def _referencing_functions(program: Any, references: list[Any]) -> list[dict[str
                 else:
                     target = _referenced_head(program, listing, manager, origin)
                 frontier.append((list(manager.getReferencesTo(target)), depth - 1))
-            if len(found) >= _MAX_SITES:
+            if len(found) >= max_sites:
                 break
     return found
 
@@ -204,7 +208,9 @@ def _is_deny_attach(program: Any, location: Any) -> bool:
                 program, program.getAddressFactory().getAddress(site["address"])
             )
         )
-        for site in _referencing_functions(program, _import_references(location))
+        for site in _referencing_functions(
+            program, _import_references(location), max_sites=_MAX_DENY_ATTACH_SITES
+        )
     )
 
 
@@ -403,13 +409,21 @@ def register_triage_tools(
             _promote_deny_attach(program, hit)
             for hit in security.match_imports(sites, categories=wanted)
         ]
-        strings = security.extract_strings(image.blocks)
+        string_stats = security.ExtractStats()
+        strings = security.extract_strings(image.blocks, stats=string_stats)
+        extra_constant_totals: Counter[str] = Counter()
         result = security.collect(
             [
                 *import_hits,
                 *security.match_strings(strings, categories=wanted),
-                *security.scan_constants(image.blocks, categories=wanted),
-            ]
+                *security.scan_constants(
+                    image.blocks,
+                    categories=wanted,
+                    per_pattern_cap=security.DEFAULT_PER_RULE_CAP,
+                    extra_totals=extra_constant_totals,
+                ),
+            ],
+            extra_totals=extra_constant_totals,
         )
         end = offset + limit
         page = result.hits[offset:end]
@@ -418,7 +432,30 @@ def register_triage_tools(
         for hit in result.hits:
             by_severity[hit.severity] = by_severity.get(hit.severity, 0) + 1
             by_category[hit.category] = by_category.get(hit.category, 0) + 1
-        analyzed = workspace.analysis_state(program_id).get("analysis_profile") is not None
+        state = workspace.analysis_state(program_id)
+        analyzed = state.get("analysis_profile") is not None
+        objc_pending = state.get("objc_messages") == "pending"
+        skipped_blocks = getattr(image, "skipped_blocks", 0)
+        skipped_bytes = getattr(image, "skipped_bytes", 0)
+        warnings: list[str] = []
+        if not analyzed:
+            warnings.append(
+                "程序尚未分析：referenced_from 多为空；先 analysis_start 再重新扫描以得到引用它们的函数"
+            )
+        elif objc_pending:
+            warnings.append(
+                "程序以 fast 档位分析，Objective-C 消息引用尚未解析（objc_messages=pending）："
+                "部分 ObjC 调用点可能缺失；可改用 full 档位分析或按需反编译目标函数"
+            )
+        if skipped_blocks > 0:
+            warnings.append(
+                f"内存扫描预算已满：跳过了 {skipped_blocks} 个内存块（{skipped_bytes} 字节），"
+                "部分字符串或加密常量可能未扫描"
+            )
+        if string_stats.truncated:
+            warnings.append(
+                f"提取的可打印字符串达到上限（{security._MAX_STRINGS} 条），后续字符串未扫描"
+            )
         return {
             "program_id": program_id,
             "format": format_name,
@@ -430,9 +467,11 @@ def register_triage_tools(
             "rule_totals": result.totals,
             "per_rule_cap": security.DEFAULT_PER_RULE_CAP,
             "bytes_scanned": sum(len(block.data) for block in image.blocks),
-            "warning": None
-            if analyzed
-            else "程序尚未分析：referenced_from 多为空；先 analysis_start 再重新扫描以得到引用它们的函数",
+            "memory_truncated": skipped_blocks > 0,
+            "memory_skipped_blocks": skipped_blocks,
+            "memory_skipped_bytes": skipped_bytes,
+            "strings_truncated": string_stats.truncated,
+            "warning": "；".join(warnings) if warnings else None,
             "findings": [_finding_json(program, hit) for hit in page],
         }
 

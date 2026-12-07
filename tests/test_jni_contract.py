@@ -1253,3 +1253,111 @@ def test_a_nested_apk_with_an_oversized_directory_is_refused_like_an_upload(
     found = dex.natives_in_apk_set(bundle)
 
     assert found.dex_files == [] and "成员数超过上限" in found.errors[0]
+
+
+def test_scan_native_tables_reports_truncation_when_max_tables_exceeded(monkeypatch) -> None:
+    entries = [("m0", "()V", 0x1100), ("m1", "()V", 0x1200), ("m2", "()V", 0x1300)]
+    memory, _, _ = image(entries, gap_after_first=2)
+    # Build 3 separate tables by inserting gaps between all 3 entries
+    rodata = next(b for b in memory.blocks if b.name == ".rodata")
+    text = next(b for b in memory.blocks if b.name == ".text")
+    data = next(b for b in memory.blocks if b.name == ".data.rel.ro")
+    # Extract the 3 method triples from data (first triple at 0..24, gap of 2 words = 16 bytes, then 2 triples)
+    triple0 = data.data[:24]
+    triple1 = data.data[40:64]
+    triple2 = data.data[64:88]
+    gap = bytes(16)
+    three_tables = jni.MemoryImage(
+        (text, rodata, jni.Block(".data.rel.ro", data.start, triple0 + gap + triple1 + gap + triple2, False)),
+        8,
+    )
+
+    monkeypatch.setattr(jni, "_MAX_TABLES", 3)
+    exact = jni.scan_native_tables(three_tables)
+    assert len(exact.tables) == 3 and exact.truncated is False
+
+    monkeypatch.setattr(jni, "_MAX_TABLES", 2)
+    capped = jni.scan_native_tables(three_tables)
+    assert len(capped.tables) == 2 and capped.truncated is True
+
+
+def test_jni_natives_surfaces_method_table_and_memory_truncation(monkeypatch) -> None:
+    import ghidra_mcp.tools.android as android
+
+    # Case 1: 0 static exports, 1 table with 3 methods, limit=2 -> top-level truncated must be True!
+    scan = make_scan(statics=[])
+    tools, _ = tools_with(monkeypatch, FakeProgram(), scan)
+    report = tools["jni_natives"].handler("p1", limit=2)
+    assert len(report["registered_tables"]) == 1
+    assert report["registered_tables"][0]["truncated"] is True
+    assert report["truncated"] is True
+    assert report["tables_truncated"] is False
+    assert report["memory_truncated"] is False
+
+    # Case 2: tables_truncated and memory skipped blocks surfaced with warnings
+    truncated_scan = android.JniScan(
+        (),
+        None,
+        None,
+        scan.tables,
+        tables_truncated=True,
+        memory_skipped_blocks=2,
+        memory_skipped_bytes=1024 * 1024,
+    )
+    tools2, _ = tools_with(monkeypatch, FakeProgram(), truncated_scan)
+    report2 = tools2["jni_natives"].handler("p1", limit=100)
+    assert report2["truncated"] is True
+    assert report2["tables_truncated"] is True
+    assert report2["memory_truncated"] is True
+    assert report2["memory_skipped_blocks"] == 2
+    assert report2["memory_skipped_bytes"] == 1024 * 1024
+    assert report2["warning"] is not None
+    assert "跳过" in report2["warning"] and "上限" in report2["warning"]
+
+
+def test_memory_image_tracks_skipped_blocks_and_bytes(monkeypatch) -> None:
+    import sys
+    import ghidra_mcp.tools.android as android
+
+    class FakeJArray:
+        def __init__(self, _kind):
+            pass
+
+        def __call__(self, size: int):
+            return bytearray(size)
+
+    monkeypatch.setitem(sys.modules, "jpype", SimpleNamespace(JArray=FakeJArray, JByte=object()))
+    monkeypatch.setattr(android, "_MAX_IMAGE_BYTES", 100)
+
+    def make_block(name: str, start: int, payload: bytes, *, init: bool = True, overlay: bool = False):
+        def get_bytes(_start, buf):
+            buf[:] = payload
+
+        return SimpleNamespace(
+            getName=lambda: name,
+            getStart=lambda: SimpleNamespace(getOffset=lambda: start),
+            getSize=lambda: len(payload),
+            isInitialized=lambda: init,
+            isOverlay=lambda: overlay,
+            isExecute=lambda: False,
+            getBytes=get_bytes,
+        )
+
+    program = SimpleNamespace(
+        getMemory=lambda: SimpleNamespace(
+            getBlocks=lambda: [
+                make_block(".rodata", 0x1000, b"a" * 60),
+                make_block(".huge", 0x2000, b"b" * 80),  # exceeds remaining 40-byte budget
+                make_block(".small", 0x3000, b"c" * 30),  # fits in remaining 40-byte budget
+                make_block(".bss", 0x4000, b"\0" * 200, init=False),  # uninitialized -> ignored
+            ]
+        ),
+        getDefaultPointerSize=lambda: 8,
+        getLanguage=lambda: SimpleNamespace(isBigEndian=lambda: False, getProcessor=lambda: "AARCH64"),
+    )
+
+    img = android._memory_image(program)
+    assert [b.name for b in img.blocks] == [".rodata", ".small"]
+    assert img.skipped_blocks == 1
+    assert img.skipped_bytes == 80
+    assert img.truncated is True

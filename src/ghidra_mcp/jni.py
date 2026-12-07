@@ -257,10 +257,24 @@ class MemoryImage:
     pointer_size: int  # 4 或 8
     big_endian: bool = False
     clear_low_bit: bool = False  # ARM32：函数指针最低位是 Thumb 标记，不属于地址
+    skipped_blocks: int = 0
+    skipped_bytes: int = 0
 
     def __post_init__(self) -> None:
         if self.pointer_size not in (4, 8):
             raise ValueError("pointer_size 必须是 4 或 8")
+
+    @property
+    def truncated(self) -> bool:
+        return self.skipped_blocks > 0
+
+
+@dataclass(frozen=True, slots=True)
+class NativeTableScan:
+    """JNINativeMethod 表扫描结果，含是否达到表数量上限。"""
+
+    tables: tuple[NativeTable, ...]
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,7 +376,7 @@ def _modified_utf8(raw: bytes) -> str | None:
         return None
 
 
-def find_native_tables(image: MemoryImage) -> list[NativeTable]:
+def scan_native_tables(image: MemoryImage) -> NativeTableScan:
     """在非可执行的已初始化内存里找 `{name, signature, fnPtr}` 三元组连成的 JNINativeMethod 表。
 
     三元组要求：前两个指针指向 C 字符串，名称是 Java 标识符，签名是合法方法描述符，
@@ -377,13 +391,15 @@ def find_native_tables(image: MemoryImage) -> list[NativeTable]:
             continue
         words, skip = _words(block, stride, image.big_endian)
         index = 0
-        while index + 3 <= len(words) and len(tables) < _MAX_TABLES:
+        while index + 3 <= len(words):
             methods: list[NativeMethod] = []
             cursor = index
             while cursor + 3 <= len(words) and len(methods) < _MAX_TABLE_ENTRIES:
                 found = _entry(lookup, words[cursor], words[cursor + 1], words[cursor + 2])
                 if found is None:
                     break
+                if len(tables) >= _MAX_TABLES:
+                    return NativeTableScan(tuple(tables), True)
                 name, signature, descriptor = found
                 methods.append(
                     NativeMethod(
@@ -400,7 +416,13 @@ def find_native_tables(image: MemoryImage) -> list[NativeTable]:
                 index = cursor
             else:
                 index += 1
-    return tables
+    return NativeTableScan(tuple(tables), False)
+
+
+def find_native_tables(image: MemoryImage) -> list[NativeTable]:
+    """返回扫描到的 JNINativeMethod 表列表；需要截断标记时改用 scan_native_tables。"""
+
+    return list(scan_native_tables(image).tables)
 
 
 # ---- JNI 类型声明 -------------------------------------------------------------------------------

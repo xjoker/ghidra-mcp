@@ -13,7 +13,7 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
 from .analysis import decompiled
-from .navigation import ToolInputError
+from .navigation import ToolInputError, unsigned_bytes
 from .objc_export import export_objc_header, preview
 from .operations import _data_type
 from .writes import _address, _address_set, _name, _user_defined_source
@@ -386,7 +386,7 @@ def register_reverse_tools(
         block = program.getMemory().getBlock(start)
         if block is None or not block.isInitialized() or not block.contains(end):
             raise ToolInputError("补丁必须完整落在同一个已初始化内存块内")
-        old = bytes((int(item) & 0xFF) for item in api.getBytes(start, len(data)))
+        old = unsigned_bytes(api.getBytes(start, len(data)))
         listing = program.getListing()
         with program_transaction(
             program, "Patch memory", persist=lambda: workspace.save(program_id)

@@ -8,7 +8,7 @@ from .. import analyzers as profiles
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
-from .navigation import ToolInputError
+from .navigation import ToolInputError, unsigned_bytes
 
 
 _MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
@@ -125,10 +125,7 @@ def register_operation_tools(
                         "next_address": str(block_start.add(resume)),
                     }
                 length = min(chunk_size, size - offset, scan_limit - scanned)
-                raw = bytes(
-                    (int(item) & 0xFF)
-                    for item in api.getBytes(block_start.add(offset), length)
-                )
+                raw = unsigned_bytes(api.getBytes(block_start.add(offset), length))
                 data = carry + raw
                 cursor = 0
                 while (found := data.find(pattern, cursor)) >= 0:

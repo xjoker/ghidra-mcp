@@ -11,6 +11,19 @@ class ToolInputError(ValueError):
     """工具输入不能解析或超出公开边界。"""
 
 
+def unsigned_bytes(data: Any) -> bytes:
+    """把 Java byte[]（支持 buffer protocol）或整数序列零循环转为无符号 bytes。"""
+
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    try:
+        return memoryview(data).cast("B").tobytes()
+    except TypeError:
+        return bytes((int(value) & 0xFF) for value in data)
+
+
 def _address(api: Any, value: str) -> Any:
     address = api.toAddr(value)
     if address is None:
@@ -63,7 +76,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("解释型 memory_read 的 length 不得超过 4096")
         api = workspace.get(program_id)
         resolved = _address(api, address)
-        data = bytes((int(value) & 0xFF) for value in api.getBytes(resolved, length))
+        data = unsigned_bytes(api.getBytes(resolved, length))
         result: dict[str, object] = {
             "address": str(resolved),
             "length": len(data),

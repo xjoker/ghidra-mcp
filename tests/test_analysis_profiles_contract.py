@@ -12,18 +12,21 @@ from ghidra_mcp import analyzers
 from ghidra_mcp.analyzers import (
     BASIC_CONSTANT_REFERENCE_ANALYZER,
     CALL_FIXUP_ANALYZER,
+    CREATE_ADDRESS_TABLES_ANALYZER,
     DECOMPILER_SWITCH_ANALYZER,
     OBJC_MESSAGE_ANALYZER,
+    STACK_ANALYZER,
     AnalyzerSelectionError,
 )
 
 KNOWN = (
-    "Stack",
+    STACK_ANALYZER,
     "ASCII Strings",
     OBJC_MESSAGE_ANALYZER,
     DECOMPILER_SWITCH_ANALYZER,
     CALL_FIXUP_ANALYZER,
     BASIC_CONSTANT_REFERENCE_ANALYZER,
+    CREATE_ADDRESS_TABLES_ANALYZER,
     "Objective-C Type Metadata Analyzer",
 )
 EXPECTED_FAST_DISABLED = frozenset(
@@ -32,6 +35,8 @@ EXPECTED_FAST_DISABLED = frozenset(
         DECOMPILER_SWITCH_ANALYZER,
         CALL_FIXUP_ANALYZER,
         BASIC_CONSTANT_REFERENCE_ANALYZER,
+        CREATE_ADDRESS_TABLES_ANALYZER,
+        STACK_ANALYZER,
     }
 )
 
@@ -59,11 +64,12 @@ def test_swift_symbols_are_preloaded_only_when_the_swift_demangler_runs() -> Non
 def test_overrides_adjust_the_profile_by_exact_name() -> None:
     plan = analyzers.plan_for_profile("fast", {"Stack": False, OBJC_MESSAGE_ANALYZER: True}, KNOWN)
     assert dict(plan.analyzers) == {
-        "Stack": False,
+        STACK_ANALYZER: False,
         OBJC_MESSAGE_ANALYZER: True,
         DECOMPILER_SWITCH_ANALYZER: False,
         CALL_FIXUP_ANALYZER: False,
         BASIC_CONSTANT_REFERENCE_ANALYZER: False,
+        CREATE_ADDRESS_TABLES_ANALYZER: False,
     }
     assert plan.label == "fast+overrides"
     assert not plan.defers_objc_messages

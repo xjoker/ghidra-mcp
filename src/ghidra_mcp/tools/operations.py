@@ -297,7 +297,7 @@ def register_operation_tools(
             "analysis_start",
             """为已打开程序启动持久化异步自动分析。
 
-输入输出与副作用：输入程序会话、档位 profile（fast 为默认，关闭 Objective-C Message Analyzer、Decompiler Switch Analysis、Call-Fixup Installer 与 Basic Constant Reference Analyzer，其中 Objective-C 消息解析推迟到 decompile_function 时按需完成，其余重型分析器可用 analyzer_run 按需补跑；full 为全部默认分析器）与可选的 analyzers（按 Ghidra 精确名称逐个开关，未知名称报错并列出相近名称，名称见 analyzers_list）；快速返回共享任务的固定状态字段（含 log_tail，初始为 null，失败时含异常摘要；profile 为所用档位）；任务进入独立的分析线程池（并行数由 GHIDRA_MCP_ANALYSIS_WORKERS 限定，超出的任务保持 queued）；每个程序同一时间只允许一个活跃任务，不同程序的分析可以并行，且分析期间其他程序的工具照常运行，只有被分析的程序会快速失败。
+输入输出与副作用：输入程序会话、档位 profile（fast 为默认，关闭 Objective-C Message Analyzer、Decompiler Switch Analysis、Call-Fixup Installer、Basic Constant Reference Analyzer、Create Address Tables 与 Stack，其中 Objective-C 消息解析推迟到 decompile_function 时按需完成，其余重型分析器可用 analyzer_run 按需补跑；full 为全部默认分析器）与可选的 analyzers（按 Ghidra 精确名称逐个开关，未知名称报错并列出相近名称，名称见 analyzers_list）；快速返回共享任务的固定状态字段（含 log_tail，初始为 null，失败时含异常摘要；profile 为所用档位）；任务进入独立的分析线程池（并行数由 GHIDRA_MCP_ANALYSIS_WORKERS 限定，超出的任务保持 queued）；每个程序同一时间只允许一个活跃任务，不同程序的分析可以并行，且分析期间其他程序的工具照常运行，只有被分析的程序会快速失败。
 
 何时使用：以 analyze=false 打开后补分析、需要重分析，或要把 fast 分析过的程序补成 full 时调用；随后使用 analysis_status 轮询；只想补跑某一个分析器时改用 analyzer_run。
 """,

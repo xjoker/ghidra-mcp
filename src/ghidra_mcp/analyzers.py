@@ -2,9 +2,9 @@
 
 档位是数据而不是分支：每个档位只声明要关闭的分析器。
 - “Objective-C Message Analyzer”在 21.8 MB Swift/ObjC 应用实测独占约 71% 耗时，推迟到反编译函数时按需解析。
-- “Decompiler Switch Analysis”、“Call-Fixup Installer”与“Basic Constant Reference Analyzer”在 200–380 MB
-  大型 Mach-O 上分别可耗 1–2+ 小时甚至单函数卡死，因此 fast 档位一并关闭它们，需要时可通过 analyzer_run
-  按需补跑或改用 full 档位。
+- “Decompiler Switch Analysis”、“Call-Fixup Installer”、“Basic Constant Reference Analyzer”、
+  “Create Address Tables”与“Stack”在 200–380 MB 大型 Mach-O 上分别导致数小时耗时、单函数卡死或
+  AddressSet 膨胀触发 64 GB 堆 OOM，因此 fast 档位一并关闭它们；需要时可通过 analyzer_run 按需补跑或改用 full 档位。
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ OBJC_MESSAGE_ANALYZER = "Objective-C Message Analyzer"
 DECOMPILER_SWITCH_ANALYZER = "Decompiler Switch Analysis"
 CALL_FIXUP_ANALYZER = "Call-Fixup Installer"
 BASIC_CONSTANT_REFERENCE_ANALYZER = "Basic Constant Reference Analyzer"
+CREATE_ADDRESS_TABLES_ANALYZER = "Create Address Tables"
+STACK_ANALYZER = "Stack"
 SWIFT_DEMANGLER = "Demangler Swift"
 # 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
 _SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
@@ -36,6 +38,8 @@ PROFILES: Mapping[str, frozenset[str]] = {
             DECOMPILER_SWITCH_ANALYZER,
             CALL_FIXUP_ANALYZER,
             BASIC_CONSTANT_REFERENCE_ANALYZER,
+            CREATE_ADDRESS_TABLES_ANALYZER,
+            STACK_ANALYZER,
         }
     ),
     "full": frozenset(),

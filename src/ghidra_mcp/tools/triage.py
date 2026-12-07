@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import re
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -28,6 +29,12 @@ _SITE_DEPTH = (
     8  # 字符串 -> CFString 结构体 -> 常量数组的元素槽 -> 数组 -> 函数；链上每一跳是一层数据
 )
 _ARGUMENT_WINDOW = 6
+# 没人引用的数据项往前退的上限：指针数组的元素退到数组头，ObjC 字面量对象的字段退到对象头。
+_ARRAY_SLOTS_BACK = 256
+_LITERAL_SLOTS_BACK = 4
+_OBJC_LITERAL_BLOCK = re.compile(
+    r"(^|\.)__objc_(arrayobj|dictobj|setobj|intobj|floatobj|doubleobj)$"
+)
 # 这些库是系统自带，不会在应用包里；linked_libraries_not_open 不提示它们。
 _SYSTEM_LIBRARY_PREFIXES = ("/usr/lib/", "/System/", "/Library/")
 _SYSTEM_SO = frozenset(
@@ -127,12 +134,50 @@ def _referencing_functions(program: Any, references: list[Any]) -> list[dict[str
                 if function is not None:
                     target = function.getEntryPoint()
                 else:
-                    data = listing.getDataContaining(origin)
-                    target = origin if data is None else data.getMinAddress()
+                    target = _referenced_head(program, listing, manager, origin)
                 frontier.append((list(manager.getReferencesTo(target)), depth - 1))
             if len(found) >= _MAX_SITES:
                 break
     return found
+
+
+def _referenced_head(program: Any, listing: Any, manager: Any, origin: Any) -> Any:
+    """origin 所在数据项的起点；它没人引用时，往前找被引用的数组头或对象头。
+
+    代码只引用指针数组的起点，不引用第 n 个元素槽；常量 NSArray 的 objects 字段也只被
+    对象头的引用间接带到。所以从元素槽沿连续的指针往前退，从 __objc_arrayobj 等字面量
+    对象的字段往前退几个指针宽度，停在第一个有引用的地址。其他数据不退，免得一个没人用的
+    CFString 借走前一个字符串的调用者。
+    """
+
+    data = listing.getDataContaining(origin)
+    if data is None:
+        return origin
+    head = data.getMinAddress()
+    if manager.hasReferencesTo(head):
+        return head
+    block = program.getMemory().getBlock(head)
+    if block is None:
+        return head
+    literal = _OBJC_LITERAL_BLOCK.search(str(block.getName())) is not None
+    if not literal and not data.isPointer():
+        return head
+    width = program.getDefaultPointerSize()
+    candidate = head
+    for _ in range(_LITERAL_SLOTS_BACK if literal else _ARRAY_SLOTS_BACK):
+        try:
+            candidate = candidate.subtractNoWrap(width)
+        except Exception:  # noqa: BLE001 - 地址空间起点，Ghidra 抛 AddressOverflowException
+            return head
+        if not block.contains(candidate):
+            return head
+        if not literal:
+            slot = listing.getDataAt(candidate)
+            if slot is None or not slot.isPointer():
+                return head
+        if manager.hasReferencesTo(candidate):
+            return candidate
+    return head
 
 
 def _import_references(location: Any) -> list[Any]:

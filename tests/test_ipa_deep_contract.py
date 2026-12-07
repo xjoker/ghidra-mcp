@@ -834,3 +834,144 @@ def test_dyld_component_loader_args_use_option_arg_names() -> None:
     from ghidra_mcp.runtime import _DYLD_COMPONENT_OPTIONS
 
     assert all(item.startswith("-loader-") and " " not in item for item in _DYLD_COMPONENT_OPTIONS)
+
+
+# ---- 引用链：字符串 -> CFString -> 常量数组 -> 函数 ------------------------------------------------
+
+
+class _Addr(int):
+    def __str__(self) -> str:
+        return f"{int(self):x}"
+
+    def subtractNoWrap(self, amount: int) -> "_Addr":
+        if amount > self:
+            raise OverflowError(amount)
+        return _Addr(self - amount)
+
+
+class _Space:
+    """按 Probe.ipa 的真实布局假造 Ghidra 的 listing、引用、函数与内存块（地址取自容器里的 Ghidra 12.2）。"""
+
+    def __init__(self, data, refs, blocks, functions) -> None:
+        self.data = data  # 起点 -> (长度, 是否指针)
+        self.refs = refs  # 被引用地址 -> [引用来源]
+        self.blocks = blocks  # (名字, 起点, 终点)
+        self.functions = functions  # (名字, 入口, 终点)
+
+    def program(self):
+        space = self
+
+        def item(start):
+            length, pointer = space.data[start]
+            return SimpleNamespace(getMinAddress=lambda: _Addr(start), isPointer=lambda: pointer)
+
+        def containing(address):
+            for start, (length, _) in space.data.items():
+                if start <= address < start + length:
+                    return item(start)
+            return None
+
+        def function_at(address):
+            for name, entry, end in space.functions:
+                if entry <= address < end:
+                    return SimpleNamespace(
+                        getName=lambda: name,
+                        getEntryPoint=lambda: _Addr(entry),
+                        isThunk=lambda: False,
+                    )
+            return None
+
+        def block(address):
+            for name, start, end in space.blocks:
+                if start <= address < end:
+                    return SimpleNamespace(
+                        getName=lambda: name, contains=lambda a: start <= a < end
+                    )
+            return None
+
+        def references_to(address):
+            return [
+                SimpleNamespace(getFromAddress=lambda o=o: _Addr(o))
+                for o in space.refs.get(int(address), [])
+            ]
+
+        return SimpleNamespace(
+            getFunctionManager=lambda: SimpleNamespace(getFunctionContaining=function_at),
+            getReferenceManager=lambda: SimpleNamespace(
+                getReferencesTo=references_to,
+                hasReferencesTo=lambda a: bool(space.refs.get(int(a))),
+            ),
+            getListing=lambda: SimpleNamespace(
+                getDataContaining=containing,
+                getDataAt=lambda a: item(int(a)) if int(a) in space.data else None,
+            ),
+            getMemory=lambda: SimpleNamespace(getBlock=block),
+            getDefaultPointerSize=lambda: 8,
+        )
+
+
+def _probe_layout() -> _Space:
+    """isJailbroken 里的 @[@"/Applications/Cydia.app", @"/usr/sbin/sshd", ...] 编成常量 NSArray 后的样子。"""
+
+    data = {
+        0x100008118: (32, False), 0x100008138: (32, False), 0x100008158: (32, False),  # __cfstring
+        0x1000081A8: (8, True), 0x1000081B0: (8, True), 0x1000081B8: (8, True),  # __objc_arraydata
+        0x1000081C0: (8, True), 0x1000081D0: (8, True),  # __objc_arrayobj: isa, count(未定义), objects
+    }  # fmt: skip
+    refs = {
+        0x100004C16: [0x100008128], 0x100004C2E: [0x100008148], 0x100004C3D: [0x100008168],
+        0x100008118: [0x1000081A8], 0x100008138: [0x1000081B0], 0x100008158: [0x1000081B8],
+        0x1000081A8: [0x1000081D0],  # 只有数组头被 arrayobj 的 objects 字段引用
+        0x1000081C0: [0x100004310],  # 代码只引用 NSConstantArray 对象头
+    }  # fmt: skip
+    blocks = [
+        ("__cfstring", 0x100008058, 0x1000081A8),
+        ("__objc_arraydata", 0x1000081A8, 0x1000081C0),
+        ("__objc_arrayobj", 0x1000081C0, 0x1000081D8),
+    ]
+    functions = [("_isJailbroken", 0x1000042E0, 0x100004400)]
+    return _Space(data, refs, blocks, functions)
+
+
+@pytest.mark.parametrize(
+    "string", [0x100004C16, 0x100004C2E, 0x100004C3D], ids=["first", "second", "third"]
+)
+def test_strings_in_an_objc_constant_array_reach_the_function_that_uses_the_array(string) -> None:
+    from ghidra_mcp.tools import triage
+
+    program = _probe_layout().program()
+    references = program.getReferenceManager().getReferencesTo(_Addr(string))
+
+    sites = triage._referencing_functions(program, references)
+
+    assert [site["function"] for site in sites] == ["_isJailbroken"]
+    assert sites[0]["address"] == "100004310"
+
+
+def test_an_unreferenced_cfstring_does_not_borrow_the_previous_strings_callers() -> None:
+    from ghidra_mcp.tools import triage
+
+    space = _probe_layout()
+    del space.refs[0x100008138]  # 第二个 CFString 没人用：不能往前退到第一个 CFString 的引用者
+    space.refs[0x100008118] = [0x100004320]
+    program = space.program()
+
+    sites = triage._referencing_functions(
+        program, program.getReferenceManager().getReferencesTo(_Addr(0x100004C2E))
+    )
+
+    assert sites == []
+
+
+def test_walking_back_through_an_array_stops_at_a_slot_that_is_not_a_pointer() -> None:
+    from ghidra_mcp.tools import triage
+
+    space = _probe_layout()
+    space.data[0x1000081B0] = (8, False)  # 中间夹着非指针数据：不再是同一个指针数组
+    program = space.program()
+
+    sites = triage._referencing_functions(
+        program, program.getReferenceManager().getReferencesTo(_Addr(0x100004C3D))
+    )
+
+    assert sites == []

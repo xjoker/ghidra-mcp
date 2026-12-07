@@ -138,8 +138,12 @@ def main() -> None:
         "heap_max_mb": runtime.maxMemory() // 2**20,
         "swift_patch_present": hasattr(SwiftNativeDemangler, "preload"),
     }
+    from ghidra_mcp.runtime import GhidraRuntime
+
+    # 与服务端同一条导入路径（open_project + program_loader）；JVM 已由上面的启动器带堆参数启动。
+    ghidra = GhidraRuntime(Path(os.environ["GHIDRA_INSTALL_DIR"]))
     started = time.monotonic()
-    with pyghidra.open_program(
+    with ghidra.program_context(
         binary, project_location=work, project_name="bench", analyze=False
     ) as api:
         program = api.getCurrentProgram()

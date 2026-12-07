@@ -211,10 +211,21 @@ def _java_file(path: Path) -> Any:
     return File(str(path))
 
 
+def _export_gzf(program: Any, target: Path, monitor: Any) -> Path:
+    """把已保存的程序打包成 Ghidra 打包文件（含分析结果、重命名、注释与类型）。"""
+
+    packed = target.with_suffix(".gzf")
+    program.getDomainFile().packFile(_java_file(packed), monitor)
+    return packed
+
+
 def _export_name(program_name: str, kind: str) -> str:
     if kind == "binary":
         original = PurePath(program_name)
         return f"{original.stem}.patched{original.suffix}"
+    if kind == "gzf":
+        # Ghidra 的 GzfLoader 只认 .gzf 结尾的文件名。
+        return f"{program_name}.gzf"
     return f"{program_name}.{'h' if kind in {'header', 'objc_header'} else 'c'}"
 
 
@@ -397,12 +408,12 @@ def register_reverse_tools(
 
     def program_export(
         program_id: str,
-        format: Literal["c", "header", "binary", "objc_header"],
+        format: Literal["c", "header", "binary", "objc_header", "gzf"],
         timeout_seconds: int = 300,
         classes: list[str] | None = None,
     ) -> dict[str, object]:
-        if format not in {"c", "header", "binary", "objc_header"}:
-            raise ToolInputError("format 必须是 c、header、binary 或 objc_header")
+        if format not in {"c", "header", "binary", "objc_header", "gzf"}:
+            raise ToolInputError("format 必须是 c、header、binary、objc_header 或 gzf")
         if not 1 <= timeout_seconds <= 3600:
             raise ToolInputError("timeout_seconds 必须在 1 到 3600 之间")
         if classes is not None and format != "objc_header":
@@ -416,11 +427,15 @@ def register_reverse_tools(
             return {**stored.to_json(), "objc": stats, "preview": preview(text)}
         program = workspace.get(program_id).getCurrentProgram()
         monitor = _timeout_monitor(timeout_seconds)
+        if format == "gzf":
+            workspace.save(program_id)
 
         def write(stream: BinaryIO) -> None:
             with tempfile.TemporaryDirectory(prefix="ghidra-mcp-export-") as scratch:
                 target = Path(scratch) / "export.c"
-                if format == "binary":
+                if format == "gzf":
+                    produced = _export_gzf(program, target, monitor)
+                elif format == "binary":
                     produced = _export_original(program, target, monitor)
                 else:
                     produced = _export_c(program, target, monitor, header=format == "header")
@@ -489,14 +504,14 @@ def register_reverse_tools(
         ),
         ToolDefinition(
             "program_export",
-            """把程序导出为 C 源码、C 头文件、Objective-C 类头文件或带补丁的原始二进制文件。
+            """把程序导出为 C 源码、C 头文件、Objective-C 类头文件、带补丁的原始二进制文件，或可下载、可恢复的 Ghidra 项目打包文件（.gzf）。
 
-输入输出与副作用：输入程序会话、格式（c、header、binary、objc_header）和 1 到 3600 秒超时；objc_header 生成 class-dump 风格的 .h：只读 Objective-C 元数据（不修改程序、不需要等分析完成），含 @protocol（必选与可选方法）、@interface 类（父类、遵循的协议、实例变量及偏移、@property 与其特征、类方法与实例方法）与分类，方法选择子按类型编码解码成 C 声明（如 - (void)setName:(NSString *)arg1;）并在行尾注明实现地址，可选 classes（类名或 * ? 通配模式列表，作用于类、协议与分类的目标类，缺省导出全部）只导出一部分，结果额外含各项计数与开头几十行 preview，程序不是 Mach-O 时报错；c 与 header 经 Ghidra CppExporter 反编译全部函数，大程序耗时较长，超时被取消；binary 以原始文件字节叠加 memory_patch 的修改，文件名为原名加 .patched；通用（fat）Mach-O 只导出打开的那个切片，补丁会使代码签名失效，在设备上运行前需重新签名；结果写入文件存储并返回 file_id、名称、大小和 sha256，不修改程序。
+输入输出与副作用：输入程序会话、格式（c、header、binary、objc_header、gzf）和 1 到 3600 秒超时；gzf 先保存程序，再打包成 Ghidra 打包文件（文件名为程序名加 .gzf），含分析结果、重命名、注释、类型、书签与分析档位，用 file_download_create 下载后可离线保存，之后用 file_upload_create 以 *.gzf 文件名上传并 program_open(file_id) 恢复（Ghidra 的 GzfLoader 导入，已记录的分析档位使 analyze=true 返回 already_analyzed，不重新分析）；objc_header 生成 class-dump 风格的 .h：只读 Objective-C 元数据（不修改程序、不需要等分析完成），含 @protocol（必选与可选方法）、@interface 类（父类、遵循的协议、实例变量及偏移、@property 与其特征、类方法与实例方法）与分类，方法选择子按类型编码解码成 C 声明（如 - (void)setName:(NSString *)arg1;）并在行尾注明实现地址，可选 classes（类名或 * ? 通配模式列表，作用于类、协议与分类的目标类，缺省导出全部）只导出一部分，结果额外含各项计数与开头几十行 preview，程序不是 Mach-O 时报错；c 与 header 经 Ghidra CppExporter 反编译全部函数，大程序耗时较长，超时被取消；binary 以原始文件字节叠加 memory_patch 的修改，文件名为原名加 .patched；通用（fat）Mach-O 只导出打开的那个切片，补丁会使代码签名失效，在设备上运行前需重新签名；结果写入文件存储并返回 file_id、名称、大小和 sha256，不修改程序。
 
-何时使用：需要把反编译结果、补丁后的二进制或 iOS 应用的 Objective-C 类头文件取出时调用，随后用 file_download_create 换取下载票据；只想在对话里浏览类与方法时改用 objc_classes，只看单个函数时改用 decompile_function。
+何时使用：需要把反编译结果、补丁后的二进制或 iOS 应用的 Objective-C 类头文件取出时调用；要备份或迁移分析成果（避免重新分析大程序）时用 gzf；随后用 file_download_create 换取下载票据；只想在对话里浏览类与方法时改用 objc_classes，只看单个函数时改用 decompile_function。
 """,
             program_export,
-            contract_version=2,
+            contract_version=3,
             annotations=ToolAnnotations(
                 readOnlyHint=False,
                 destructiveHint=False,

@@ -21,6 +21,7 @@ FormatName = Literal[
     "pe",
     "dex",
     "dyld_cache",
+    "gzf",
     "apk",
     "apk_set",
     "aab",
@@ -33,7 +34,9 @@ FormatName = Literal[
 FORMAT_NAMES: frozenset[str] = frozenset(get_args(FormatName))
 
 # 能交给 Ghidra 加载器的单个二进制；压缩包要先取出成员。
-LOADABLE: frozenset[str] = frozenset({"macho", "macho_fat", "elf", "pe", "dex", "dyld_cache"})
+LOADABLE: frozenset[str] = frozenset(
+    {"macho", "macho_fat", "elf", "pe", "dex", "dyld_cache", "gzf"}
+)
 ARCHIVES: frozenset[str] = frozenset({"apk", "apk_set", "aab", "ipa", "aar", "jar", "zip"})
 # .xapk、.apks、.apkm 把 base.apk 与拆分 APK 装在一个 zip 里，bundletool 的 .apks 放在 splits/ 下。
 _NESTED_APK = re.compile(r"(?:[^/]+/)?[^/]+\.apk")
@@ -172,6 +175,9 @@ class DetectedFormat:
 
 
 UNKNOWN = DetectedFormat("unknown")
+# Ghidra 打包文件（.gzf，ItemSerializer）：Java 序列化流头，第 6 字节起是 8 字节魔数。
+_JAVA_STREAM = b"\xac\xed\x00\x05"
+_GZF_MAGIC = bytes.fromhex("2e30212634e92c20")
 
 
 def detect_bytes(head: bytes, size: int) -> DetectedFormat:
@@ -194,6 +200,8 @@ def detect_bytes(head: bytes, size: int) -> DetectedFormat:
         return DetectedFormat("dex", version=head[4:7].decode("ascii", errors="replace"))
     if head.startswith(_ZIP_MAGICS):
         return DetectedFormat("zip")
+    if head.startswith(_JAVA_STREAM) and head[6:14] == _GZF_MAGIC:
+        return DetectedFormat("gzf")
     return UNKNOWN
 
 

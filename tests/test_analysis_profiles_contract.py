@@ -244,7 +244,12 @@ def test_invalid_jvm_heap_settings_are_rejected(value: str) -> None:
 
 
 def test_parallelism_and_heap_settings_parse_with_defaults_and_bounds(tmp_path: Path) -> None:
-    from ghidra_mcp.config import ConfigurationError, load_settings
+    from ghidra_mcp.config import (
+        ConfigurationError,
+        default_analysis_workers,
+        default_tool_workers,
+        load_settings,
+    )
 
     env = {
         "GHIDRA_MCP_AUTH_TOKEN": "test-token-0123456789012345678901",
@@ -253,8 +258,8 @@ def test_parallelism_and_heap_settings_parse_with_defaults_and_bounds(tmp_path: 
     defaults = load_settings(config_path=None, dotenv_path=None, environ=env)
     assert (defaults.jvm_max_heap, defaults.tool_workers, defaults.analysis_workers) == (
         "70%",
-        4,
-        2,
+        default_tool_workers(),
+        default_analysis_workers(),
     )
 
     config = tmp_path / "c.toml"

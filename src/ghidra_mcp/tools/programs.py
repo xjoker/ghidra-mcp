@@ -131,6 +131,10 @@ def register_program_tools(
             if member is None:
                 _refuse_whole_archive(stored)
             blob = transfer.store.blob_path(stored.file_id)
+            if stored.format.format == "gzf" and blob.suffix.lower() != ".gzf":
+                raise ToolInputError(
+                    "Ghidra 的 GzfLoader 只认 .gzf 结尾的文件名：重新上传时把 filename 设为 *.gzf"
+                )
             opened = workspace.open_program(
                 blob,
                 analyze=False,

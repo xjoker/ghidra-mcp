@@ -183,6 +183,24 @@ def _is_unspecified_host(hostname: str) -> bool:
             return False
 
 
+def _usable_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def default_tool_workers() -> int:
+    """Imports and tool calls each hold one worker and run on one core: half the CPUs, 4 to 16."""
+
+    return max(4, min(16, _usable_cpus() // 2))
+
+
+def default_analysis_workers() -> int:
+    """Ghidra analyzes one program on about one core: a quarter of the CPUs, 2 to 8."""
+
+    return max(2, min(8, _usable_cpus() // 4))
+
+
 def load_settings(
     *,
     config_path: Path | None = Path("data/config/default.toml"),
@@ -240,12 +258,15 @@ def load_settings(
     jvm_max_heap = str(value("GHIDRA_MCP_JVM_MAX_HEAP", ghidra, "jvm_max_heap", "70%")).strip()
     jvm_heap_argument(jvm_max_heap)
     tool_workers = _integer(
-        value("GHIDRA_MCP_TOOL_WORKERS", ghidra, "tool_workers", 4), key="ghidra.tool_workers"
+        value("GHIDRA_MCP_TOOL_WORKERS", ghidra, "tool_workers", default_tool_workers()),
+        key="ghidra.tool_workers",
     )
     if not 1 <= tool_workers <= 16:
         raise ConfigurationError("ghidra.tool_workers 必须在 1 到 16 之间")
     analysis_workers = _integer(
-        value("GHIDRA_MCP_ANALYSIS_WORKERS", ghidra, "analysis_workers", 2),
+        value(
+            "GHIDRA_MCP_ANALYSIS_WORKERS", ghidra, "analysis_workers", default_analysis_workers()
+        ),
         key="ghidra.analysis_workers",
     )
     if not 1 <= analysis_workers <= 8:

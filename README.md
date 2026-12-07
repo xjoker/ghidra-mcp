@@ -121,7 +121,7 @@ Raw images have no header. Pick a language with `program_loaders(file_id, contai
 | `data_type_define` | Parse C `struct`, `union`, `enum`, `typedef` and function typedef declarations into a category (default `/mcp`); same-name types are replaced. |
 | `equate_set` | Name a constant operand (`kSecAttrAccessible...`, errno, ioctl codes). |
 | `memory_patch` | Overwrite bytes (`bytes_hex`) or assemble instructions (`assembly`, e.g. `mov w0,#0; ret`), then re-disassemble. Destructive; the result returns `old_bytes` so the patch can be undone. |
-| `program_export` | Export `c`, `header`, or the original `binary` with patches applied (`<name>.patched.<ext>`) into file storage; fetch it with `file_download_create`. C export decompiles every function and can be slow; `timeout_seconds` bounds it. |
+| `program_export` | Export `c`, `header`, the original `binary` with patches applied (`<name>.patched.<ext>`), or `gzf` (the whole Ghidra program with analysis, names, comments and types, `<name>.gzf`) into file storage; fetch it with `file_download_create`. C export decompiles every function and can be slow; `timeout_seconds` bounds it. |
 
 Every write runs in one Ghidra transaction, is saved, and reports the old and new values.
 
@@ -173,7 +173,7 @@ Big iOS apps take a long time to analyze, so the server avoids both waiting and 
 
 - **Fast profile (default).** `program_open(..., analysis_profile="fast")` and `analysis_start(program_id, profile="fast")` run Ghidra's default analyzers minus `Objective-C Message Analyzer`, which measured 71% of the time on a 21.8 MB Swift/ObjC app (1768 of 2474 s; 594 s without it). `profile="full"` runs everything. `analyzers={"<exact name>": false}` toggles single analyzers (unknown names are an error with close matches; `analyzers_list` shows names, state and descriptions). The profile table lives in `src/ghidra_mcp/analyzers.py`, and the profile a program was analyzed with is persisted and shown by `program_info`.
 - **On-demand Objective-C messages.** In a fast-analyzed program, `decompile_function` first runs the Objective-C Message Analyzer on that one function (once per function, inside a transaction, persisted) so `objc_msgSend` calls decompile as `Class::selector`. The result carries `objc_messages_resolved`. `analyzer_run(program_id, analyzer, addresses)` does the same for up to 500 functions, or for the whole program as an analysis job when `addresses` is omitted.
-- **Parallelism.** Tools run on a pool of `GHIDRA_MCP_TOOL_WORKERS` threads (default 4), analysis jobs on their own pool of `GHIDRA_MCP_ANALYSIS_WORKERS` (default 2; extra jobs stay `queued`). Calls on one program run one at a time, in order; different programs run in parallel. The AI can keep working on program B while program A analyzes.
+- **Parallelism.** Tools (including `program_open` imports) run on a pool of `GHIDRA_MCP_TOOL_WORKERS` threads, analysis jobs on their own pool of `GHIDRA_MCP_ANALYSIS_WORKERS` (extra jobs stay `queued`). Ghidra imports and analyzes one program on about one core, so the defaults scale with the CPUs the process may use: half of them for tools (4 to 16) and a quarter for analysis (2 to 8). A single large binary does not get faster on more cores; several programs (an IPA's frameworks, an APK's ABIs) analyze side by side. Calls on one program run one at a time, in order; different programs run in parallel. The AI can keep working on program B while program A analyzes.
 - **No repeated analysis.** A project is keyed by the SHA-256 of the bytes plus import options (`fat_arch`, `dyld_image`, language, compiler, loader, `base_address`), not by path. Uploading the same bytes again, or extracting them again from an archive, reuses the existing project and its analysis: `program_open` returns `already_analyzed` (or the running job), and a project already open in this server comes back as the same `program_id` with `reused: true`. Upgrade a fast analysis with `analysis_start(profile="full")`.
 - **Batched Swift demangling.** Upstream Ghidra starts one `swift-demangle` process per Swift symbol. Before analysis the server demangles every Swift symbol in one process and hands the output to a patched `SwiftNativeDemangler` (`docker/ghidra-patch`, built into `Ghidra/patch` in the image); the patched class falls back to the per-symbol process for any name it was not given. The output is byte-for-byte what the per-symbol call prints (checked on all 9,193 Swift names of the 21.8 MB app). On that app the demangling phase of a fast analysis fell from about 360 s to about 10 s, and the whole fast analysis from 871 s to 642 s (amd64 emulated; per-process cost is lower on native Linux, but it still grows with the symbol count). The analysis log ends with how many names were preloaded and how many processes were still started.
 - **Memory.** `GHIDRA_MCP_JVM_MAX_HEAP` is `70%` of the container memory by default (`-XX:MaxRAMPercentage`), or an absolute size such as `24g` (`-Xmx`). Peak heap on the 21.8 MB app was about 1.2 GB; each parallel analysis and decompile adds to that, so budget a few GB per concurrent analysis. `program_info.jvm_max_heap_mb` shows the effective maximum.
@@ -188,8 +188,8 @@ Precedence is environment variables > `.env` > TOML > defaults. The default TOML
 | `GHIDRA_INSTALL_DIR` | none | Required Ghidra installation directory |
 | `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `3600` | Auto-analysis deadline, from 1 to 86400 seconds |
 | `GHIDRA_MCP_JVM_MAX_HEAP` | `70%` | JVM maximum heap: a percentage of container memory (`70%`, 1 to 95) or an absolute size (`24g`, `2048m`) |
-| `GHIDRA_MCP_TOOL_WORKERS` | `4` | Threads for Ghidra tool calls, 1 to 16; one program is still served one call at a time |
-| `GHIDRA_MCP_ANALYSIS_WORKERS` | `2` | Concurrent analysis jobs, 1 to 8; the rest stay `queued` |
+| `GHIDRA_MCP_TOOL_WORKERS` | CPUs ÷ 2, 4 to 16 | Threads for Ghidra tool calls, 1 to 16; one program is still served one call at a time |
+| `GHIDRA_MCP_ANALYSIS_WORKERS` | CPUs ÷ 4, 2 to 8 | Concurrent analysis jobs, 1 to 8; the rest stay `queued` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP listen address |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP port, from 1 to 65535 |
 | `GHIDRA_MCP_PUBLIC_URL` | none | Required root URL seen by clients, also used to build transfer URLs; `http://` or `https://`, any host |
@@ -205,6 +205,13 @@ The public URL cannot contain a wildcard host, user information, query string, o
 `GHIDRA_MCP_TRANSPORT` and `GHIDRA_MCP_MAX_WORKERS` (`server.transport` and `server.max_workers` in TOML) were removed; setting either is a startup error. Use `GHIDRA_MCP_TOOL_WORKERS` and `GHIDRA_MCP_ANALYSIS_WORKERS` instead of `GHIDRA_MCP_MAX_WORKERS`.
 
 Errors returned to MCP clients never show host paths. Messages that ghidra-mcp words itself echo only what the client sent (a `binary_path`, a `program_id`, an address); any other error whose text looks like an absolute path, or names the configured Ghidra, storage or input root, reaches the client as `<ErrorType>：错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志`, and the full text is logged on `ghidra_mcp.server`.
+
+## Saving, backup and restore
+
+Every write is saved in its own transaction, and a finished analysis is saved with the program. Ghidra projects live under `GHIDRA_MCP_STORAGE_ROOT` (the `/data/projects` volume in the container) and are keyed by the file's SHA-256, so opening the same bytes again after a restart reopens the analyzed project instead of importing it again. An analysis that is still running when the server stops is recorded as `interrupted` and starts over.
+
+- **One program.** `program_export(program_id, format="gzf")` packs the program into a Ghidra packed file; download it with `file_download_create`. To restore, upload it with a name ending in `.gzf` (Ghidra's `GzfLoader` requires the suffix) and call `program_open(file_id)`. The recorded analysis profile travels with it, so `analyze=true` returns `already_analyzed`.
+- **The whole volume.** `scripts/projects_volume.sh backup <container> <archive.tar.gz>` stops the container (the server saves and closes every program), archives the volume with the image's own `tar`, and starts the container again. `scripts/projects_volume.sh restore <container> <archive.tar.gz>` replaces the volume's contents with the archive and starts the container.
 
 ## Shutdown
 

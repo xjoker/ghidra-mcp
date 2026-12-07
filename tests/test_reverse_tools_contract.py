@@ -672,6 +672,28 @@ def test_program_export_validates_arguments_and_discards_cancelled_exports(
     assert transfer.store.list() == []
 
 
+def test_gzf_export_saves_first_and_stores_a_packed_file_named_for_gzf_loader(
+    setup, transfer: FileTransfer
+) -> None:
+    workspace, tools, patch = setup
+    patch.setattr(reverse, "_timeout_monitor", lambda seconds: FakeMonitor())
+    order: list[str] = []
+
+    def export_gzf(program: Any, destination: Path, monitor: Any) -> Path:
+        order.append(f"pack after save={workspace.saved == ['p']}")
+        packed = destination.with_suffix(".gzf")
+        packed.write_bytes(b"\xac\xed\x00\x05packed")
+        return packed
+
+    patch.setattr(reverse, "_export_gzf", export_gzf)
+
+    stored = tools["program_export"].handler("p", "gzf")
+
+    assert order == ["pack after save=True"]
+    assert stored["name"] == "libdemo.so.gzf"
+    assert transfer.store.blob_path(stored["file_id"]).read_bytes() == b"\xac\xed\x00\x05packed"
+
+
 def test_binary_export_name_keeps_extensionless_names() -> None:
     assert reverse._export_name("Payload", "binary") == "Payload.patched"
     assert reverse._export_name("a.b.dylib", "binary") == "a.b.patched.dylib"

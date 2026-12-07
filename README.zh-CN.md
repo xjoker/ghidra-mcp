@@ -122,7 +122,7 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 | `data_type_define` | 把 C 的 `struct`、`union`、`enum`、`typedef` 和函数 typedef 声明解析进指定目录（默认 `/mcp`），同名类型被替换。 |
 | `equate_set` | 给常量操作数命名（`kSecAttrAccessible...`、errno、ioctl 编号）。 |
 | `memory_patch` | 用字节（`bytes_hex`）或汇编（`assembly`，如 `mov w0,#0; ret`）改写内存并重新反汇编。破坏性操作，返回 `old_bytes` 以便还原。 |
-| `program_export` | 导出 `c`、`header`，或带补丁的原始 `binary`（`<name>.patched.<ext>`）到文件存储，再用 `file_download_create` 取回。C 导出会反编译全部函数，可能很慢，由 `timeout_seconds` 限制。 |
+| `program_export` | 导出 `c`、`header`、带补丁的原始 `binary`（`<name>.patched.<ext>`），或 `gzf`（整个 Ghidra 程序，含分析结果、命名、注释与类型，`<name>.gzf`）到文件存储，再用 `file_download_create` 取回。C 导出会反编译全部函数，可能很慢，由 `timeout_seconds` 限制。 |
 
 每次写入都在单个 Ghidra 事务中完成并保存，同时返回修改前后的值。
 
@@ -174,7 +174,7 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 
 - **fast 档位（默认）。** `program_open(..., analysis_profile="fast")` 与 `analysis_start(program_id, profile="fast")` 运行 Ghidra 默认分析器，但关闭 `Objective-C Message Analyzer`。实测在 21.8 MB 的 Swift/ObjC 应用上它占 71% 的时间（2474 秒中的 1768 秒；关闭后 594 秒）。`profile="full"` 运行全部分析器；`analyzers={"<精确名称>": false}` 逐个开关（未知名称报错并列出相近名称；`analyzers_list` 查看名称、状态与说明）。档位表集中在 `src/ghidra_mcp/analyzers.py`，程序按哪个档位分析会被持久化并由 `program_info` 返回。
 - **按需解析 Objective-C 消息。** 以 fast 分析的程序，`decompile_function` 在反编译某个函数前先对该函数运行 Objective-C Message Analyzer（每个函数一次，事务内完成并持久化），`objc_msgSend` 调用因此显示为 `类::选择子`；结果带 `objc_messages_resolved`。`analyzer_run(program_id, analyzer, addresses)` 可对最多 500 个函数批量执行；省略 `addresses` 时作为分析任务对整个程序运行。
-- **并行。** 工具跑在 `GHIDRA_MCP_TOOL_WORKERS` 个线程的线程池（默认 4），分析任务跑在独立的 `GHIDRA_MCP_ANALYSIS_WORKERS` 线程池（默认 2，多出的任务保持 `queued`）。同一程序的调用按顺序一次一个，不同程序并行；程序 A 分析时 AI 可以继续操作程序 B。
+- **并行。** 工具（含 `program_open` 的导入）跑在 `GHIDRA_MCP_TOOL_WORKERS` 个线程的线程池，分析任务跑在独立的 `GHIDRA_MCP_ANALYSIS_WORKERS` 线程池（多出的任务保持 `queued`）。Ghidra 导入与分析单个程序大约只用一个核，所以默认值随进程可用的 CPU 数变化：工具取一半（4 到 16），分析取四分之一（2 到 8）。单个大二进制不会因核多而变快；多个程序（IPA 的各个框架、APK 的各个 ABI）可以同时分析。同一程序的调用按顺序一次一个，不同程序并行；程序 A 分析时 AI 可以继续操作程序 B。
 - **不重复分析。** 项目身份是字节的 SHA-256 加导入选项（`fat_arch`、`dyld_image`、语言、编译器、loader、`base_address`），与路径无关。同样的字节再次上传或从压缩包再次提取，会复用已有项目及其分析：`program_open` 返回 `already_analyzed`（或正在运行的任务）；本服务已打开该项目时返回同一个 `program_id` 并带 `reused: true`。用 `analysis_start(profile="full")` 把 fast 分析补成 full。
 - **批量还原 Swift 符号。** 上游 Ghidra 为每个 Swift 符号启动一个 `swift-demangle` 进程。服务在分析前用一个进程还原全部 Swift 符号，把输出交给打过补丁的 `SwiftNativeDemangler`（`docker/ghidra-patch`，镜像构建时放进 `Ghidra/patch`）；补丁类遇到没有预载的名字仍照旧启动进程。批量输出与逐个调用逐字节相同（在 21.8 MB 应用的全部 9,193 个 Swift 名字上核对过）。在该应用上，fast 分析中的 Swift 还原阶段从约 360 秒降到约 10 秒，整个 fast 分析从 871 秒降到 642 秒（amd64 模拟环境；原生 Linux 上单个进程更便宜，但成本仍随符号数线性增长）。分析日志末尾会写明预载了多少名字、仍启动了多少进程。
 - **内存。** `GHIDRA_MCP_JVM_MAX_HEAP` 默认是容器内存的 `70%`（`-XX:MaxRAMPercentage`），也可写绝对值如 `24g`（`-Xmx`）。21.8 MB 应用的峰值堆约 1.2 GB；每个并行分析或反编译都会增加占用，按每个并发分析预留数 GB。`program_info.jvm_max_heap_mb` 显示实际最大堆。
@@ -189,8 +189,8 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 | `GHIDRA_INSTALL_DIR` | 无 | Ghidra 安装目录；必填 |
 | `GHIDRA_MCP_ANALYSIS_TIMEOUT_SECONDS` | `3600` | 自动分析期限，范围 1–86400 秒 |
 | `GHIDRA_MCP_JVM_MAX_HEAP` | `70%` | JVM 最大堆：容器内存的百分比（`70%`，1–95）或绝对值（`24g`、`2048m`） |
-| `GHIDRA_MCP_TOOL_WORKERS` | `4` | Ghidra 工具调用线程数，范围 1–16；同一程序仍一次只服务一个调用 |
-| `GHIDRA_MCP_ANALYSIS_WORKERS` | `2` | 并发分析任务数，范围 1–8；其余保持 `queued` |
+| `GHIDRA_MCP_TOOL_WORKERS` | CPU 数 ÷ 2，4–16 | Ghidra 工具调用线程数，范围 1–16；同一程序仍一次只服务一个调用 |
+| `GHIDRA_MCP_ANALYSIS_WORKERS` | CPU 数 ÷ 4，2–8 | 并发分析任务数，范围 1–8；其余保持 `queued` |
 | `GHIDRA_MCP_HOST` | `127.0.0.1` | HTTP 监听地址 |
 | `GHIDRA_MCP_PORT` | `8765` | HTTP 端口，范围 1–65535 |
 | `GHIDRA_MCP_PUBLIC_URL` | 无 | 必填，客户端实际访问的根 URL，也用于生成传输 URL；`http://` 或 `https://`，不限主机 |
@@ -206,6 +206,13 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 公开 URL 不能包含 wildcard host、用户信息、查询参数或路径前缀。服务本身只说明文 HTTP；`https://` 公开 URL 只声明客户端使用的地址，前面需要 TLS 反向代理。用 `http://` 时，Bearer token 与传输票据以明文经过网络。敏感值只从环境变量或未跟踪 `.env` 读取；不要把真实 token 写入 TOML、日志、命令历史或 Git。
 
 返回给 MCP 客户端的错误不会出现宿主机路径。ghidra-mcp 自己措辞的错误只回显客户端传入的内容（`binary_path`、`program_id`、地址等）；其他错误的文本只要像绝对路径，或包含配置的 Ghidra、存储或输入根目录，客户端就只会收到 `<错误类型>：错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志`，完整文本记录在 `ghidra_mcp.server` 日志中。
+
+## 保存、备份与恢复
+
+每次写入都在各自的事务里保存，分析完成后也随程序保存。Ghidra 项目放在 `GHIDRA_MCP_STORAGE_ROOT`（容器里是 `/data/projects` 卷），按文件的 SHA-256 建立，因此重启后再打开同样的字节会直接打开已分析的项目，不会重新导入。服务停止时仍在运行的分析记为 `interrupted`，需要重新开始。
+
+- **单个程序。** `program_export(program_id, format="gzf")` 把程序打包成 Ghidra 打包文件，用 `file_download_create` 下载。恢复时以 `.gzf` 结尾的文件名上传（Ghidra 的 `GzfLoader` 要求这个后缀），再 `program_open(file_id)`。已记录的分析档位随文件一起恢复，所以 `analyze=true` 会返回 `already_analyzed`。
+- **整个卷。** `scripts/projects_volume.sh backup <容器> <archive.tar.gz>` 先停止容器（服务保存并关闭所有程序），用镜像自带的 `tar` 打包卷，再启动容器。`scripts/projects_volume.sh restore <容器> <archive.tar.gz>` 用归档替换卷的内容并启动容器。
 
 ## 关闭
 

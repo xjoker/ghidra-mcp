@@ -71,6 +71,8 @@ def _hint(stored: StoredFile) -> str:
         return f"program_open(file_id, fat_arch=<{'|'.join(detected.archs)}>)"
     if detected.format == "dyld_cache":
         return "先 dyld_cache_images 传齐子缓存，再 program_open(file_id, dyld_image=<安装路径>)"
+    if detected.format == "gzf":
+        return "Ghidra 打包文件（program_export format=gzf 所得）：program_open(file_id) 恢复项目与分析结果；文件名须以 .gzf 结尾"
     if detected.loadable:
         return "program_open(file_id)；要换加载器或语言先看 program_loaders"
     return "未识别的格式：用 program_loaders 查看 Ghidra 的候选，原始镜像用 loader=BinaryLoader、language_id 与 base_address 打开"

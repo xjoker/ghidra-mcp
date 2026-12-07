@@ -335,6 +335,21 @@ def test_whole_archives_are_refused_except_apk(tmp_path: Path) -> None:
     assert env.fake.opened[-1]["binary"] == env.transfer.store.blob_path(apk.file_id).resolve()
 
 
+def test_gzf_upload_opens_whole_and_is_refused_without_the_gzf_suffix(tmp_path: Path) -> None:
+    env = make_tools(tmp_path)
+    packed = b"\xac\xed\x00\x05\x77\x0c" + bytes.fromhex("2e30212634e92c20") + bytes(64)
+    good = upload(env, "libx.so.gzf", packed)
+    renamed = upload(env, "backup.bin", packed + b"\0")
+
+    assert env.tools["file_inspect"](good.file_id)["hint"].startswith("Ghidra 打包文件")
+    with pytest.raises(ValueError, match=r"\.gzf 结尾"):
+        env.tools["program_open"](file_id=renamed.file_id, analyze=False)
+    assert env.fake.opened == []
+
+    env.tools["program_open"](file_id=good.file_id, analyze=False)
+    assert env.fake.opened[-1]["binary"] == env.transfer.store.blob_path(good.file_id).resolve()
+
+
 # ---- program_loaders -----------------------------------------------------------------------
 
 

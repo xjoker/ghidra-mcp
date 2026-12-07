@@ -84,12 +84,23 @@ def zip_bytes(tmp_path: Path, name: str, members: dict[str, bytes]) -> Path:
         ),
         (b"dex\n039\0" + bytes(100), {"format": "dex", "version": "039"}),
         (b"dyld_v1  arm64e\0" + bytes(64), {"format": "dyld_cache", "arch": "arm64e"}),
+        (
+            b"\xac\xed\x00\x05\x77\x0c" + bytes.fromhex("2e30212634e92c20") + bytes(64),
+            {"format": "gzf"},
+        ),
+        (b"\xac\xed\x00\x05\x77\x0c" + bytes(72), {"format": "unknown"}),
     ],
 )
 def test_detect_bytes_reports_each_single_file_format(data: bytes, expected: dict) -> None:
     detected = detect_bytes(data, len(data)).to_json()
 
     assert {key: detected.get(key) for key in expected} == expected
+
+
+def test_gzf_is_loadable_so_program_open_takes_it_whole() -> None:
+    packed = b"\xac\xed\x00\x05\x77\x0c" + bytes.fromhex("2e30212634e92c20") + bytes(64)
+
+    assert detect_bytes(packed, len(packed)).loadable
 
 
 def fat_table(*subtypes: int) -> bytes:

@@ -382,17 +382,30 @@ def test_input_root_uses_environment_dotenv_toml_precedence(tmp_path: Path) -> N
     assert settings.input_root == environment_root.resolve()
 
 
+@pytest.mark.parametrize(
+    ("cpus", "tools", "analysis"),
+    [(1, 4, 2), (8, 4, 2), (12, 6, 3), (32, 16, 8), (128, 16, 8)],
+)
+def test_worker_defaults_scale_with_usable_cpus(
+    monkeypatch: pytest.MonkeyPatch, cpus: int, tools: int, analysis: int
+) -> None:
+    from ghidra_mcp import config
+
+    monkeypatch.setattr(config, "_usable_cpus", lambda: cpus)
+    settings = config.load_settings(config_path=None, dotenv_path=None, environ=VALID_ENV)
+
+    assert (settings.tool_workers, settings.analysis_workers) == (tools, analysis)
+
+
 def test_tool_workers_is_configurable_but_bounded() -> None:
     from ghidra_mcp.config import ConfigurationError, load_settings
 
-    default = load_settings(config_path=None, dotenv_path=None, environ=VALID_ENV)
     configured = load_settings(
         config_path=None,
         dotenv_path=None,
         environ={**VALID_ENV, "GHIDRA_MCP_TOOL_WORKERS": "8"},
     )
 
-    assert default.tool_workers == 4
     assert configured.tool_workers == 8
     for invalid in ("0", "17", "many"):
         with pytest.raises(ConfigurationError, match="tool_workers"):

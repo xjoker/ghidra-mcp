@@ -535,9 +535,13 @@ class FakeProgram:
 
 
 class FakeWorkspace:
-    def __init__(self, program: FakeProgram) -> None:
+    def __init__(self, program: FakeProgram, source: dict | None = None) -> None:
         self.program = program
         self.saved = 0
+        self.source = source
+
+    def source_of(self, program_id: str) -> dict | None:
+        return self.source
 
     def get(self, program_id: str):
         assert program_id == "p1"
@@ -566,7 +570,15 @@ def make_scan(*, statics=None, on_load=0x1E64, on_unload=None):
     )
 
 
-def tools_with(monkeypatch: pytest.MonkeyPatch, program: FakeProgram, scan, **patches):
+def tools_with(
+    monkeypatch: pytest.MonkeyPatch,
+    program: FakeProgram,
+    scan,
+    *,
+    store=None,
+    source=None,
+    **patches,
+):
     import ghidra_mcp.tools.android as android
 
     names = {
@@ -595,9 +607,9 @@ def tools_with(monkeypatch: pytest.MonkeyPatch, program: FakeProgram, scan, **pa
     )
     for name, value in patches.items():
         monkeypatch.setattr(android, name, value)
-    workspace = FakeWorkspace(program)
+    workspace = FakeWorkspace(program, source)
     registry = ToolRegistry()
-    android.register_android_tools(registry, workspace)
+    android.register_android_tools(registry, workspace, store)
     return {t.name: t for t in registry.enabled_tools()}, workspace
 
 
@@ -810,19 +822,30 @@ def test_apply_types_skips_missing_functions_and_failed_prototypes_but_continues
     assert result["counts"] == {"applied": 6, "changed": 6, "skipped": 2}
 
 
-def test_apply_types_skips_thunks_because_the_prototype_would_land_on_the_target(
-    monkeypatch,
-) -> None:
-    functions = FakeFunctions(FUNCTIONS, thunks={0x1D8C, 0x1200})
+def test_a_thunk_hands_its_prototype_to_a_target_only_the_thunk_uses(monkeypatch) -> None:
+    import ghidra_mcp.tools.android as android
+
+    functions = FakeFunctions(
+        {**FUNCTIONS, 0x2D8C: ("is_debugged_impl", "undefined4")}, thunks={0x1D8C, 0x1200}
+    )
+    monkeypatch.setattr(
+        android,
+        "_thunk_target",
+        lambda _p, offset: (0x2D8C, "")
+        if offset == 0x1D8C
+        else (None, "是跳转桩（thunk），目标 00103000 还被 00104000 引用，可能被共用"),
+    )
     tool, _, _ = apply_tools(monkeypatch, functions)
 
     result = tool.handler("p1")
 
-    skipped = {row["address"]: row["reason"] for row in result["skipped"]}
-    assert set(skipped) == {"00001d8c", "00001200"}
-    assert all("跳转桩" in reason for reason in skipped.values())
+    via = {row["address"]: row["via_thunk"] for row in result["applied"]}
+    assert via["00002d8c"] == "00001d8c" and via["00001c08"] is None
+    assert dict(functions.calls)[0x2D8C].startswith("undefined4 is_debugged_impl(JNIEnv *env")
+    (skipped,) = result["skipped"]
+    assert skipped["address"] == "00001200" and "可能被共用" in skipped["reason"]
     assert 0x1D8C not in dict(functions.calls) and 0x1200 not in dict(functions.calls)
-    assert result["counts"] == {"applied": 6, "changed": 6, "skipped": 2}
+    assert result["counts"] == {"applied": 7, "changed": 7, "skipped": 1}
 
 
 def test_apply_types_rolls_back_when_type_definition_fails(monkeypatch) -> None:
@@ -932,3 +955,191 @@ def apply_relative_relocations(data, layout, blocks, pointer):
                 )
     assert elf is not None
     return [jni.Block(b.name, b.start, bytes(patched[b.start]), b.executable) for b in blocks]
+
+
+# ---- Java 端：母 APK 里的 DEX 给短名补上参数、返回类型与 static ------------------------------
+
+
+class FakeStore:
+    def __init__(self, apk: Path, kind: str = "apk") -> None:
+        self.apk, self.kind = apk, kind
+
+    def get(self, file_id: str):
+        assert file_id == "a" * 32
+        return SimpleNamespace(format=SimpleNamespace(format=self.kind))
+
+    def blob_path(self, file_id: str) -> Path:
+        return self.apk
+
+
+def apk_with_dex(path: Path, classes: dict) -> Path:
+    import zipfile
+
+    from test_dex_contract import build_dex
+
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("AndroidManifest.xml", b"\0")
+        archive.writestr("classes.dex", build_dex(classes))
+        archive.writestr("classes2.dex", b"not a dex at all")
+    return path
+
+
+JAVA = {
+    "Lcom/example/probe/Native;": [
+        ("greet", "(Ljava/lang/String;)Ljava/lang/String;", 0x0101),
+        ("add", "(II)I", 0x0101),
+        ("add", "(Ljava/lang/String;I)I", 0x0101),
+    ],
+    "Lcom/example/my_app/Util;": [("is_debugged_", "()I", 0x0109)],
+}
+APK_SOURCE = {"file_id": "a" * 32, "member": "lib/arm64-v8a/libprobe.so"}
+
+
+def test_jni_natives_reads_the_parent_apks_dex_for_short_names(monkeypatch, tmp_path) -> None:
+    store = FakeStore(apk_with_dex(tmp_path / "p.apk", JAVA))
+    tools, _ = tools_with(monkeypatch, FakeProgram(), make_scan(), store=store, source=APK_SOURCE)
+
+    report = tools["jni_natives"].handler("p1")
+
+    rows = {row["symbol"]: row for row in report["static_exports"]}
+    assert rows["Java_com_example_probe_Native_greet"]["java_declaration"] == {
+        "descriptor": "(Ljava/lang/String;)Ljava/lang/String;",
+        "java_arguments": ["java.lang.String"],
+        "java_return": "java.lang.String",
+        "static": False,
+    }
+    debugged = rows["Java_com_example_my_1app_Util_is_1debugged_1"]["java_declaration"]
+    assert debugged["static"] is True and debugged["java_return"] == "int"
+    assert rows["Java_com_example_probe_Native_add__II"]["java_declaration"]["java_return"] == "int"
+    side = report["java_side"]
+    assert side["dex_files"] == ["classes.dex"] and side["native_declarations"] == 4
+    assert len(side["errors"]) == 1 and side["errors"][0].startswith("classes2.dex")
+
+
+def test_apply_types_uses_the_dex_declaration_for_return_type_and_jclass(
+    monkeypatch, tmp_path
+) -> None:
+    functions = FakeFunctions(FUNCTIONS)
+    store = FakeStore(apk_with_dex(tmp_path / "p.apk", JAVA))
+    tools, _ = tools_with(
+        monkeypatch,
+        FakeProgram(),
+        make_scan(),
+        store=store,
+        source=APK_SOURCE,
+        _function_info=functions.info,
+        _apply_prototype=functions.apply,
+        _define_jni_types=lambda _p: ["t"],
+    )
+
+    tools["jni_apply_types"].handler("p1")
+
+    texts = dict(functions.calls)
+    assert texts[0x1C08] == (
+        "jstring Java_com_example_probe_Native_greet(JNIEnv *env, jobject thiz, jstring arg0)"
+    )
+    assert (
+        texts[0x1D8C]
+        == "jint Java_com_example_my_1app_Util_is_1debugged_1(JNIEnv *env, jclass clazz)"
+    )
+    assert (
+        texts[0x1D00]
+        == "jint Java_com_example_probe_Native_add__II(JNIEnv *env, jobject thiz, jint arg0, jint arg1)"
+    )
+
+
+def test_a_short_name_with_overloads_in_the_dex_is_not_guessed(monkeypatch, tmp_path) -> None:
+    import ghidra_mcp.tools.android as android
+
+    scan = make_scan(
+        statics=[android.StaticSymbol("Java_com_example_probe_Native_add", 0x1D00, True)]
+    )
+    store = FakeStore(apk_with_dex(tmp_path / "p.apk", JAVA))
+    tools, _ = tools_with(monkeypatch, FakeProgram(), scan, store=store, source=APK_SOURCE)
+
+    (row,) = tools["jni_natives"].handler("p1")["static_exports"]
+
+    assert row["java_declaration"] is None and "2 个同名" in row["java_declaration_note"]
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [(None, "apk"), ({"file_id": "a" * 32, "member": None}, "apk"), (APK_SOURCE, "ipa")],
+    ids=["opened-directly", "not-a-member", "parent-is-not-an-apk"],
+)
+def test_programs_not_opened_from_an_apk_have_no_java_side(
+    monkeypatch, tmp_path, source, kind
+) -> None:
+    store = FakeStore(apk_with_dex(tmp_path / "p.apk", JAVA), kind)
+    tools, _ = tools_with(monkeypatch, FakeProgram(), make_scan(), store=store, source=source)
+
+    report = tools["jni_natives"].handler("p1")
+
+    assert report["java_side"] is None
+    assert all("java_declaration" not in row for row in report["static_exports"])
+
+
+def test_a_corrupt_parent_apk_is_reported_not_raised(monkeypatch, tmp_path) -> None:
+    broken = tmp_path / "broken.apk"
+    broken.write_bytes(b"PK\x03\x04 not really a zip")
+    tools, _ = tools_with(
+        monkeypatch, FakeProgram(), make_scan(), store=FakeStore(broken), source=APK_SOURCE
+    )
+
+    side = tools["jni_natives"].handler("p1")["java_side"]
+
+    assert side["dex_files"] == [] and side["errors"]
+
+
+# ---- 跳转桩的目标 -------------------------------------------------------------------------------
+
+
+class _ThunkAddress(int):
+    def __str__(self) -> str:
+        return f"{int(self):08x}"
+
+    def getOffset(self) -> int:
+        return int(self)
+
+
+def _thunk_program(*, external=False, thunks=1, callers=(0x1D8C,)):
+    target = SimpleNamespace(
+        isExternal=lambda: external,
+        isThunk=lambda: False,
+        getEntryPoint=lambda: _ThunkAddress(0x2D8C),
+        getFunctionThunkAddresses=lambda _recursive: [_ThunkAddress(0x1D8C)] * thunks,
+    )
+    thunk = SimpleNamespace(
+        getThunkedFunction=lambda _recursive: target,
+        getBody=lambda: SimpleNamespace(contains=lambda a: 0x1D8C <= a < 0x1D90),
+    )
+    return SimpleNamespace(
+        getFunctionManager=lambda: SimpleNamespace(getFunctionAt=lambda _a: thunk),
+        getReferenceManager=lambda: SimpleNamespace(
+            getReferencesTo=lambda _a: [
+                SimpleNamespace(getFromAddress=lambda c=c: _ThunkAddress(c)) for c in callers
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, (0x2D8C, "")),
+        ({"external": True}, (None, "外部函数")),
+        ({"thunks": 2}, (None, "别的跳转桩")),
+        ({"callers": (0x1D8C, 0x5000)}, (None, "00005000")),
+    ],
+    ids=["only-this-thunk", "external", "second-thunk", "called-elsewhere"],
+)
+def test_thunk_targets_are_used_only_when_nothing_else_reaches_them(
+    monkeypatch, options, expected
+) -> None:
+    import ghidra_mcp.tools.android as android
+
+    monkeypatch.setattr(android, "_address_at", lambda _p, offset: _ThunkAddress(offset))
+
+    offset, reason = android._thunk_target(_thunk_program(**options), 0x1D8C)
+
+    assert offset == expected[0] and expected[1] in reason

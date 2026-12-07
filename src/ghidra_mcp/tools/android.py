@@ -7,7 +7,8 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import elf, jni
+from .. import archives, dex, elf, jni
+from ..files import FileStore, FileStoreError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -237,6 +238,24 @@ def _function_info(program: Any, offset: int) -> FunctionInfo | None:
     )
 
 
+def _thunk_target(program: Any, offset: int) -> tuple[int | None, str]:
+    """跳转桩的目标入口；目标在别处也被用到时返回 None 与原因，免得改写共用函数的原型。"""
+
+    thunk = program.getFunctionManager().getFunctionAt(_address_at(program, offset))
+    target = thunk.getThunkedFunction(True)
+    if target is None or target.isExternal() or target.isThunk():
+        return None, "是跳转桩（thunk），目标是外部函数或无法解析"
+    entry = target.getEntryPoint()
+    if len(list(target.getFunctionThunkAddresses(True) or ())) > 1:
+        return None, f"是跳转桩（thunk），目标 {entry} 还有别的跳转桩，可能被共用"
+    body = thunk.getBody()
+    for index, reference in enumerate(program.getReferenceManager().getReferencesTo(entry)):
+        origin = reference.getFromAddress()
+        if index >= _MAX_REFERENCES or not body.contains(origin):
+            return None, f"是跳转桩（thunk），目标 {entry} 还被 {origin} 引用，可能被共用"
+    return int(entry.getOffset()), ""
+
+
 def _define_jni_types(program: Any) -> list[Any]:
     return _define_types(program, jni.JNI_C_SOURCE, jni.JNI_CATEGORY)
 
@@ -256,7 +275,35 @@ def _apply_prototype(program: Any, offset: int, text: str) -> dict[str, str]:
 # ---- 输出构造 -----------------------------------------------------------------------------------
 
 
-def _static_row(program: Any, item: StaticSymbol) -> dict[str, Any]:
+def _java_declaration(
+    decoded: jni.DecodedExport, java: dex.JavaNatives | None
+) -> tuple[dex.NativeDeclaration | None, str | None]:
+    """导出名在 DEX 里对应的 native 声明；短名有多个同名重载时说明原因而不猜。"""
+
+    if java is None:
+        return None, None
+    candidates = java.lookup(decoded.java_class, decoded.method)
+    if decoded.overloaded:
+        candidates = [item for item in candidates if item.descriptor.arguments == decoded.arguments]
+    if len(candidates) == 1:
+        return candidates[0], None
+    if not candidates:
+        return None, "DEX 里没有这个 native 声明" if java.dex_files else None
+    return None, f"DEX 里有 {len(candidates)} 个同名 native 重载，短名无法区分"
+
+
+def _declaration_json(declaration: dex.NativeDeclaration) -> dict[str, Any]:
+    return {
+        "descriptor": declaration.descriptor.text,
+        "java_arguments": [jni.java_type(item) for item in declaration.descriptor.arguments],
+        "java_return": jni.java_type(declaration.descriptor.result),
+        "static": declaration.static,
+    }
+
+
+def _static_row(
+    program: Any, item: StaticSymbol, java: dex.JavaNatives | None = None
+) -> dict[str, Any]:
     decoded = jni.decode_export(item.name)
     row: dict[str, Any] = {
         "symbol": item.name,
@@ -279,6 +326,13 @@ def _static_row(program: Any, item: StaticSymbol) -> dict[str, Any]:
         )
         if decoded.overloaded and not decoded.valid_arguments:
             row["warning"] = "长名里的参数部分不是合法的 JNI 描述符"
+        declaration, note = _java_declaration(decoded, java)
+        if java is not None:
+            row["java_declaration"] = (
+                None if declaration is None else _declaration_json(declaration)
+            )
+            if note is not None:
+                row["java_declaration_note"] = note
     return row
 
 
@@ -295,7 +349,9 @@ def _method_row(program: Any, method: jni.NativeMethod) -> dict[str, Any]:
     }
 
 
-def _natives_report(program: Any, scan: JniScan, limit: int) -> dict[str, Any]:
+def _natives_report(
+    program: Any, scan: JniScan, limit: int, java: dex.JavaNatives | None = None
+) -> dict[str, Any]:
     statics = scan.statics[:limit]
     remaining = limit
     tables = []
@@ -318,7 +374,8 @@ def _natives_report(program: Any, scan: JniScan, limit: int) -> dict[str, Any]:
     return {
         "on_load": None if scan.on_load is None else _label(program, scan.on_load),
         "on_unload": None if scan.on_unload is None else _label(program, scan.on_unload),
-        "static_exports": [_static_row(program, item) for item in statics],
+        "static_exports": [_static_row(program, item, java) for item in statics],
+        "java_side": None if java is None else java.summary(),
         "registered_tables": tables,
         "counts": {
             "static_exports": len(scan.statics),
@@ -337,14 +394,20 @@ class _Target:
     build: Any  # (函数名, 当前返回类型) -> (原型文本, 重命名后的函数名或 None)
 
 
-def _static_target(item: StaticSymbol) -> _Target | None:
+def _static_target(item: StaticSymbol, java: dex.JavaNatives | None) -> _Target | None:
     decoded = jni.decode_export(item.name)
     if decoded is None or not decoded.valid_arguments:
         return None
-    arguments = list(decoded.arguments or ())
+    declaration, _ = _java_declaration(decoded, java)
 
     def build(name: str, result: str) -> tuple[str, str | None]:
-        return jni.prototype(name, arguments, result), None
+        if declaration is not None:  # DEX 给出参数、返回类型与是否 static
+            descriptor = declaration.descriptor
+            text = jni.prototype(
+                name, descriptor, jni.c_type(descriptor.result), static=declaration.static
+            )
+            return text, None
+        return jni.prototype(name, list(decoded.arguments or ()), result), None
 
     return _Target("static", item.address, item.name, build)
 
@@ -364,7 +427,7 @@ def _registered_target(method: jni.NativeMethod) -> _Target:
     return _Target("registered", method.implementation, method.name, build)
 
 
-def _targets(scan: JniScan) -> list[_Target]:
+def _targets(scan: JniScan, java: dex.JavaNatives | None = None) -> list[_Target]:
     found: list[_Target] = []
     seen: set[int] = set()
 
@@ -374,7 +437,7 @@ def _targets(scan: JniScan) -> list[_Target]:
             found.append(target)
 
     for item in scan.statics:
-        add(_static_target(item))
+        add(_static_target(item, java))
     for table in scan.tables:
         for method in table.methods:
             add(_registered_target(method))
@@ -395,7 +458,28 @@ def _targets(scan: JniScan) -> list[_Target]:
     return found
 
 
-def register_android_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
+_JAVA_ARCHIVES = frozenset({"apk", "aar", "jar", "zip"})
+
+
+def register_android_tools(
+    registry: ToolRegistry, workspace: ProgramWorkspace, store: FileStore | None = None
+) -> None:
+    def java_side(program_id: str) -> dex.JavaNatives | None:
+        """程序是从 APK 成员打开的时候，读母 APK 的 classes*.dex；否则返回 None。"""
+
+        if store is None:
+            return None
+        source = workspace.source_of(program_id) or {}
+        if not source.get("member"):
+            return None
+        try:
+            parent = store.get(str(source["file_id"]))
+            if parent.format.format not in _JAVA_ARCHIVES:
+                return None
+            return dex.natives_in_archive(store.blob_path(str(source["file_id"])))
+        except (FileStoreError, archives.ArchiveError, dex.DexError) as error:
+            return dex.JavaNatives(errors=[str(error)])
+
     def elf_info(program_id: str, max_sections: int = 200) -> dict[str, Any]:
         if not 1 <= max_sections <= 2000:
             raise ToolInputError("max_sections 必须在 1 到 2000 之间")
@@ -412,19 +496,20 @@ def register_android_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             raise ToolInputError(f"limit 必须在 1 到 {_MAX_LISTED} 之间")
         program = workspace.get(program_id).getCurrentProgram()
         _require_elf(program, "jni_natives")
-        return _natives_report(program, _scan_jni(program), limit)
+        return _natives_report(program, _scan_jni(program), limit, java_side(program_id))
 
     def jni_apply_types(program_id: str) -> dict[str, Any]:
         program = workspace.get(program_id).getCurrentProgram()
         _require_elf(program, "jni_apply_types")
         scan = _scan_jni(program)
+        java = java_side(program_id)
         applied: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         with program_transaction(
             program, "Apply JNI types", persist=lambda: workspace.save(program_id)
         ):
             defined = _define_jni_types(program)
-            for target in _targets(scan):
+            for target in _targets(scan, java):
                 address = str(_address_at(program, target.offset))
                 info = _function_info(program, target.offset)
                 if info is None:
@@ -432,19 +517,24 @@ def register_android_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         {"address": address, "name": target.label, "reason": "该地址没有函数"}
                     )
                     continue
+                offset, via_thunk = target.offset, None
                 if info.thunk:
-                    skipped.append(
-                        {
-                            "address": address,
-                            "name": info.name,
-                            "reason": "是跳转桩（thunk）：原型会落到被跳转的函数上，而它可能被别处共用；"
-                            "请对跳转目标用 function_signature_set 单独设置",
-                        }
-                    )
-                    continue
+                    resolved, reason = _thunk_target(program, target.offset)
+                    if resolved is None:
+                        skipped.append(
+                            {
+                                "address": address,
+                                "name": info.name,
+                                "reason": f"{reason}；请对跳转目标用 function_signature_set 单独设置",
+                            }
+                        )
+                        continue
+                    offset, via_thunk = resolved, address
+                    info = _function_info(program, offset)
+                    address = str(_address_at(program, offset))
                 text, renamed = target.build(info.name, info.result)
                 try:
-                    outcome = _apply_prototype(program, target.offset, text)
+                    outcome = _apply_prototype(program, offset, text)
                 except (ToolInputError, RuntimeError) as error:
                     skipped.append({"address": address, "name": info.name, "reason": str(error)})
                     continue
@@ -454,6 +544,7 @@ def register_android_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         "address": address,
                         "name": outcome["name"],
                         "renamed_from": info.name if renamed else None,
+                        "via_thunk": via_thunk,
                         "old_signature": outcome["old"],
                         "signature": outcome["new"],
                         "changed": outcome["old"] != outcome["new"],
@@ -487,7 +578,7 @@ def register_android_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "jni_natives",
             """列出原生库里 Java 能调用的全部入口：静态导出、JNI_OnLoad 与动态注册的 native 方法表。
 
-输入输出与副作用：输入程序会话标识与 limit（静态导出与已注册方法各自的返回上限，1 到 5000，默认 1000）；返回三部分：static_exports（Java_ 开头的符号，按 JNI 规则还原 `_1`、`_2`、`_3`、`_0xxxx` 转义后的 Java 类、方法名，带 `__` 的长名还给参数描述符与 Java 参数类型，短名的参数未知；注明是否为导出入口）、on_load 与 on_unload（JNI_OnLoad、JNI_OnUnload 的地址与函数名）、registered_tables（在已初始化的非可执行内存里扫描 `{name, signature, fnPtr}` 指针三元组得到的 JNINativeMethod 表：表地址、每项的方法名、JNI 签名、Java 参数与返回类型、实现地址与函数名，以及引用该表的代码位置和其后第一条调用指令，通常就是 RegisterNatives 调用点）；只读；运行时在栈或堆上拼出的表扫描不到，需要看 JNI_OnLoad 的反编译；程序不是 ELF 时报错。
+输入输出与副作用：输入程序会话标识与 limit（静态导出与已注册方法各自的返回上限，1 到 5000，默认 1000）；返回三部分：static_exports（Java_ 开头的符号，按 JNI 规则还原 `_1`、`_2`、`_3`、`_0xxxx` 转义后的 Java 类、方法名，带 `__` 的长名还给参数描述符与 Java 参数类型，短名的参数未知；注明是否为导出入口；程序是用 program_open(member=) 从 APK 里打开的时候，再读母 APK 的 classes*.dex 找 Java 端的 native 声明，每行多出 java_declaration〔描述符、Java 参数与返回类型、是否 static〕，短名有多个同名重载或 DEX 里没有时为 null 并在 java_declaration_note 说明；报告另有 java_side：读到的 DEX、声明数、读不了的 DEX 与是否截断，不是从 APK 打开时为 null）、on_load 与 on_unload（JNI_OnLoad、JNI_OnUnload 的地址与函数名）、registered_tables（在已初始化的非可执行内存里扫描 `{name, signature, fnPtr}` 指针三元组得到的 JNINativeMethod 表：表地址、每项的方法名、JNI 签名、Java 参数与返回类型、实现地址与函数名，以及引用该表的代码位置和其后第一条调用指令，通常就是 RegisterNatives 调用点）；只读；运行时在栈或堆上拼出的表扫描不到，需要看 JNI_OnLoad 的反编译；程序不是 ELF 时报错。
 
 何时使用：逆向 Android 原生库时用来找到所有 Java 可达的入口，再用 decompile_function 看具体实现；想让反编译结果显示 `(*env)->FindClass(...)` 而不是裸偏移，先调用 jni_apply_types；确认架构与保护措施改用 elf_info。
 """,
@@ -498,9 +589,9 @@ def register_android_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "jni_apply_types",
             """把 JNI 类型与函数原型写进程序，使反编译结果以 `(*env)->FindClass(env, ...)` 的形式显示。
 
-输入输出与副作用：输入程序会话标识；在一个事务里于 /JNI 分类下定义 JNIEnv、JavaVM、JNINativeInterface（按 JNI 规范的函数表顺序，236 个槽，含 JNI 21 与 24 新增的 GetModule、IsVirtualThread、GetStringUTFLengthAsLong）、JNIInvokeInterface、JNINativeMethod、jvalue 与 jint、jstring、jbyteArray 等 j 类型，再设置原型：能解码的 Java_ 导出得到 (JNIEnv *env, jobject thiz, 按长名解出的参数)，返回类型保持函数当前类型（名称里没有返回类型），短名不带参数列表，所以只给出 env 与 thiz，其余参数仍由反编译器按寄存器显示；JNI_OnLoad 为 jint (JavaVM *vm, void *reserved)，JNI_OnUnload 为 void；动态注册的实现按签名得到完整原型，仍是 FUN_ 默认名的改名为 jni_<方法名>_<地址>；名称不是 FUN_ 的函数保持原名；GetEnv 与 AttachCurrentThread 的输出参数声明为 JNIEnv **，使反编译器把局部变量推断为 JNIEnv *；返回 applied（含旧/新原型与是否改动）、skipped（没有函数、是跳转桩〔写入会落到被跳转的、可能被共用的函数上，所以跳过〕或原型失败的项及原因）与计数；会修改程序并保存，可重复调用，结果不变（幂等）。
+输入输出与副作用：输入程序会话标识；在一个事务里于 /JNI 分类下定义 JNIEnv、JavaVM、JNINativeInterface（按 JNI 规范的函数表顺序，236 个槽，含 JNI 21 与 24 新增的 GetModule、IsVirtualThread、GetStringUTFLengthAsLong）、JNIInvokeInterface、JNINativeMethod、jvalue 与 jint、jstring、jbyteArray 等 j 类型，再设置原型：能解码的 Java_ 导出得到 (JNIEnv *env, jobject thiz, 按长名解出的参数)，返回类型保持函数当前类型（名称里没有返回类型），短名不带参数列表，所以只给出 env 与 thiz，其余参数仍由反编译器按寄存器显示；程序是从 APK 里打开的、母 APK 的 DEX 里能唯一找到 Java 端声明时，改用声明里的参数与返回类型，static 方法的第二个参数为 jclass clazz；JNI_OnLoad 为 jint (JavaVM *vm, void *reserved)，JNI_OnUnload 为 void；动态注册的实现按签名得到完整原型，仍是 FUN_ 默认名的改名为 jni_<方法名>_<地址>；名称不是 FUN_ 的函数保持原名；GetEnv 与 AttachCurrentThread 的输出参数声明为 JNIEnv **，使反编译器把局部变量推断为 JNIEnv *；返回 applied（含旧/新原型与是否改动）、skipped（没有函数、是跳转桩〔写入会落到被跳转的、可能被共用的函数上，所以跳过〕或原型失败的项及原因；跳转桩的目标只被这个桩用到时，原型写到目标上并在 applied 的 via_thunk 记下桩地址，目标还被别处用到才跳过）与计数；会修改程序并保存，可重复调用，结果不变（幂等）。
 
-何时使用：用 jni_natives 确认入口后、反编译原生库的 JNI 代码之前调用一次；所有 JNI 调用点据此变成按名字的调用；静态方法与实例方法在名称里无法区分，第二个参数统一为 jobject；只想看入口而不改程序时用 jni_natives。
+何时使用：用 jni_natives 确认入口后、反编译原生库的 JNI 代码之前调用一次；所有 JNI 调用点据此变成按名字的调用；静态方法与实例方法在名称里无法区分，没有母 APK 的 DEX 时第二个参数统一为 jobject；只想看入口而不改程序时用 jni_natives。
 """,
             jni_apply_types,
             annotations=_WRITE_IDEMPOTENT,

@@ -121,11 +121,13 @@ def c_type(descriptor: str) -> str:
     return _C_OBJECTS.get(descriptor, "jobject")
 
 
-def prototype(name: str, descriptor: MethodDescriptor | list[str], result: str) -> str:
-    """native 方法的 C 原型文本；`result` 是返回类型的 C 写法。"""
+def prototype(
+    name: str, descriptor: MethodDescriptor | list[str], result: str, *, static: bool = False
+) -> str:
+    """native 方法的 C 原型文本；`result` 是返回类型的 C 写法。static 方法的第二个参数是 jclass。"""
 
     arguments = descriptor.arguments if isinstance(descriptor, MethodDescriptor) else descriptor
-    parameters = ["JNIEnv *env", "jobject thiz"]
+    parameters = ["JNIEnv *env", "jclass clazz" if static else "jobject thiz"]
     parameters += [f"{c_type(item)} arg{index}" for index, item in enumerate(arguments)]
     return f"{result} {name}({', '.join(parameters)})"
 

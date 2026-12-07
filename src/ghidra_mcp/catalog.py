@@ -41,6 +41,6 @@ def build_default_registry(
     register_swift_tools(registry, workspace)
     register_reverse_tools(registry, workspace, transfer)
     register_file_tools(registry, workspace, transfer)
-    register_android_tools(registry, workspace)
+    register_android_tools(registry, workspace, transfer.store)
     register_triage_tools(registry, workspace, analysis_jobs)
     return registry

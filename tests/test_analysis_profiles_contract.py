@@ -10,6 +10,7 @@ import pytest
 
 from ghidra_mcp import analyzers
 from ghidra_mcp.analyzers import (
+    BASIC_CONSTANT_REFERENCE_ANALYZER,
     CALL_FIXUP_ANALYZER,
     DECOMPILER_SWITCH_ANALYZER,
     OBJC_MESSAGE_ANALYZER,
@@ -22,10 +23,16 @@ KNOWN = (
     OBJC_MESSAGE_ANALYZER,
     DECOMPILER_SWITCH_ANALYZER,
     CALL_FIXUP_ANALYZER,
+    BASIC_CONSTANT_REFERENCE_ANALYZER,
     "Objective-C Type Metadata Analyzer",
 )
 EXPECTED_FAST_DISABLED = frozenset(
-    {OBJC_MESSAGE_ANALYZER, DECOMPILER_SWITCH_ANALYZER, CALL_FIXUP_ANALYZER}
+    {
+        OBJC_MESSAGE_ANALYZER,
+        DECOMPILER_SWITCH_ANALYZER,
+        CALL_FIXUP_ANALYZER,
+        BASIC_CONSTANT_REFERENCE_ANALYZER,
+    }
 )
 
 
@@ -56,6 +63,7 @@ def test_overrides_adjust_the_profile_by_exact_name() -> None:
         OBJC_MESSAGE_ANALYZER: True,
         DECOMPILER_SWITCH_ANALYZER: False,
         CALL_FIXUP_ANALYZER: False,
+        BASIC_CONSTANT_REFERENCE_ANALYZER: False,
     }
     assert plan.label == "fast+overrides"
     assert not plan.defers_objc_messages

@@ -465,7 +465,10 @@ def register_android_tools(
     registry: ToolRegistry, workspace: ProgramWorkspace, store: FileStore | None = None
 ) -> None:
     def java_side(program_id: str) -> dex.JavaNatives | None:
-        """程序是从 APK 成员打开的时候，读母 APK 的 classes*.dex；否则返回 None。"""
+        """程序是从 APK、AAB 或 APK 合集里打开的时候，读同一个应用的 DEX；否则返回 None。
+
+        ABI 拆分只有原生库，所以从合集里取出的拆分 APK 再往上找到合集，读合集里所有 APK。
+        """
 
         if store is None:
             return None
@@ -473,10 +476,17 @@ def register_android_tools(
         if not source.get("member"):
             return None
         try:
-            parent = store.get(str(source["file_id"]))
-            if parent.format.format not in _JAVA_ARCHIVES:
+            parent_id = str(source["file_id"])
+            parent = store.get(parent_id)
+            kind = parent.format.format
+            if kind == "aab":
+                return dex.natives_in_archive(store.blob_path(parent_id), bundle=True)
+            if kind not in _JAVA_ARCHIVES:
                 return None
-            return dex.natives_in_archive(store.blob_path(str(source["file_id"])))
+            grand_id = parent.parent_file_id
+            if grand_id is not None and store.get(grand_id).format.format == "apk_set":
+                return dex.natives_in_apk_set(store.blob_path(grand_id))
+            return dex.natives_in_archive(store.blob_path(parent_id))
         except (FileStoreError, archives.ArchiveError, dex.DexError) as error:
             return dex.JavaNatives(errors=[str(error)])
 
@@ -578,7 +588,7 @@ def register_android_tools(
             "jni_natives",
             """列出原生库里 Java 能调用的全部入口：静态导出、JNI_OnLoad 与动态注册的 native 方法表。
 
-输入输出与副作用：输入程序会话标识与 limit（静态导出与已注册方法各自的返回上限，1 到 5000，默认 1000）；返回三部分：static_exports（Java_ 开头的符号，按 JNI 规则还原 `_1`、`_2`、`_3`、`_0xxxx` 转义后的 Java 类、方法名，带 `__` 的长名还给参数描述符与 Java 参数类型，短名的参数未知；注明是否为导出入口；程序是用 program_open(member=) 从 APK 里打开的时候，再读母 APK 的 classes*.dex 找 Java 端的 native 声明，每行多出 java_declaration〔描述符、Java 参数与返回类型、是否 static〕，短名有多个同名重载或 DEX 里没有时为 null 并在 java_declaration_note 说明；报告另有 java_side：读到的 DEX、声明数、读不了的 DEX 与是否截断，不是从 APK 打开时为 null）、on_load 与 on_unload（JNI_OnLoad、JNI_OnUnload 的地址与函数名）、registered_tables（在已初始化的非可执行内存里扫描 `{name, signature, fnPtr}` 指针三元组得到的 JNINativeMethod 表：表地址、每项的方法名、JNI 签名、Java 参数与返回类型、实现地址与函数名，以及引用该表的代码位置和其后第一条调用指令，通常就是 RegisterNatives 调用点）；只读；运行时在栈或堆上拼出的表扫描不到，需要看 JNI_OnLoad 的反编译；程序不是 ELF 时报错。
+输入输出与副作用：输入程序会话标识与 limit（静态导出与已注册方法各自的返回上限，1 到 5000，默认 1000）；返回三部分：static_exports（Java_ 开头的符号，按 JNI 规则还原 `_1`、`_2`、`_3`、`_0xxxx` 转义后的 Java 类、方法名，带 `__` 的长名还给参数描述符与 Java 参数类型，短名的参数未知；注明是否为导出入口；程序是用 program_open(member=) 从 APK 里打开的时候，再读母 APK 的 classes*.dex（从 AAB 打开时读各模块的 dex/classes*.dex；从 APK 合集取出的拆分 APK 里打开时读整个合集里所有 APK 的 DEX） 找 Java 端的 native 声明，每行多出 java_declaration〔描述符、Java 参数与返回类型、是否 static〕，短名有多个同名重载或 DEX 里没有时为 null 并在 java_declaration_note 说明；报告另有 java_side：读到的 DEX、声明数、读不了的 DEX 与是否截断，不是从 APK 打开时为 null）、on_load 与 on_unload（JNI_OnLoad、JNI_OnUnload 的地址与函数名）、registered_tables（在已初始化的非可执行内存里扫描 `{name, signature, fnPtr}` 指针三元组得到的 JNINativeMethod 表：表地址、每项的方法名、JNI 签名、Java 参数与返回类型、实现地址与函数名，以及引用该表的代码位置和其后第一条调用指令，通常就是 RegisterNatives 调用点）；只读；运行时在栈或堆上拼出的表扫描不到，需要看 JNI_OnLoad 的反编译；程序不是 ELF 时报错。
 
 何时使用：逆向 Android 原生库时用来找到所有 Java 可达的入口，再用 decompile_function 看具体实现；想让反编译结果显示 `(*env)->FindClass(...)` 而不是裸偏移，先调用 jni_apply_types；确认架构与保护措施改用 elf_info。
 """,

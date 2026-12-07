@@ -41,6 +41,14 @@ _COPY_CHUNK = 1024 * 1024
 _MIN_SNIFF_BYTES = 4
 _BUNDLE_SUFFIXES = (".app", ".appex", ".framework")
 _NATIVE_LIBRARY = re.compile(r"lib/([^/]+)/[^/]+\.so")
+_BUNDLE_LIBRARY = re.compile(r"[^/]+/lib/([^/]+)/[^/]+\.so")  # AAB：<模块>/lib/<abi>/*.so
+_NESTED_APK = re.compile(r"(?:[^/]+/)?[^/]+\.apk")
+# 拆分 APK 的文件名里带 ABI：config.arm64_v8a.apk、split_config.x86_64.apk、splits/base-armeabi_v7a.apk
+_ABI_IN_NAME = re.compile(
+    r"(?<![a-z0-9])(arm64_v8a|armeabi_v7a|x86_64|x86|armeabi|mips64|mips)(?![a-z0-9])"
+)
+_ABI_NAMES = {"arm64_v8a": "arm64-v8a", "armeabi_v7a": "armeabi-v7a"}  # 其余与 Android 的写法相同
+MAX_NESTED_APKS = 256
 # 列表里除了可直接加载的二进制，也给出嵌套压缩包（AAR 里的 classes.jar、拆分 APK），先提取再查看。
 _LISTED = formats.LOADABLE | {"zip"}
 
@@ -129,13 +137,54 @@ def loadable_members(path: Path, contains: str | None) -> list[ArchiveMember]:
     return found
 
 
-def native_libraries(path: Path) -> dict[str, list[str]]:
-    """APK/AAR 的 `lib/<abi>/*.so`，按 ABI 分组。"""
+def copy_member(archive: zipfile.ZipFile, name: str, destination: Path, limit: int) -> None:
+    """把成员解压到 destination；声明大小或实际内容超过 limit、或无法解压时抛 ArchiveError。"""
 
+    info = archive.getinfo(name)
+    if info.file_size > limit:
+        raise ArchiveError(f"{name} 解压后 {info.file_size} 字节，超过上限 {limit}")
+    written = 0
+    try:
+        with archive.open(info) as source, destination.open("wb") as target:
+            while chunk := source.read(1024 * 1024):
+                written += len(chunk)
+                if written > limit:
+                    raise ArchiveError(f"{name} 实际内容超过上限 {limit}")
+                target.write(chunk)
+    except MEMBER_READ_ERRORS as error:
+        raise ArchiveError(f"无法读取 {name}：{type(error).__name__}") from error
+
+
+def nested_apks(path: Path) -> dict[str, object]:
+    """APK 合集里的 .apk 成员：路径、大小与文件名里的 ABI（base 与语言、密度拆分为 None）。"""
+
+    found: list[dict[str, object]] = []
+    total = 0
+    with open_zip(path) as archive:
+        for info in archive.infolist():
+            if info.is_dir() or not _NESTED_APK.fullmatch(info.filename):
+                continue
+            total += 1
+            if len(found) < MAX_NESTED_APKS:
+                abi = _ABI_IN_NAME.search(info.filename.lower().replace("-", "_"))
+                found.append(
+                    {
+                        "member": info.filename,
+                        "size_bytes": info.file_size,
+                        "abi": None if abi is None else _ABI_NAMES.get(abi.group(1), abi.group(1)),
+                    }
+                )
+    return {"apks": found, "total": total, "truncated": total > len(found)}
+
+
+def native_libraries(path: Path, bundle: bool = False) -> dict[str, list[str]]:
+    """APK/AAR 的 `lib/<abi>/*.so`，或 AAB 各模块的 `<模块>/lib/<abi>/*.so`，按 ABI 分组。"""
+
+    pattern = _BUNDLE_LIBRARY if bundle else _NATIVE_LIBRARY
     grouped: dict[str, list[str]] = {}
     with open_zip(path) as archive:
         for name in archive.namelist():
-            match = _NATIVE_LIBRARY.fullmatch(name)
+            match = pattern.fullmatch(name)
             if match is not None:
                 grouped.setdefault(match.group(1), []).append(name)
     return grouped

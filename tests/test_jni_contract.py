@@ -961,15 +961,19 @@ def apply_relative_relocations(data, layout, blocks, pointer):
 
 
 class FakeStore:
-    def __init__(self, apk: Path, kind: str = "apk") -> None:
-        self.apk, self.kind = apk, kind
+    """file_id -> (路径, 格式, 母文件)；只有一个文件时就是 "a" * 32。"""
+
+    def __init__(
+        self, apk: Path | None = None, kind: str = "apk", files: dict | None = None
+    ) -> None:
+        self.files = files or {"a" * 32: (apk, kind, None)}
 
     def get(self, file_id: str):
-        assert file_id == "a" * 32
-        return SimpleNamespace(format=SimpleNamespace(format=self.kind))
+        _, kind, parent = self.files[file_id]
+        return SimpleNamespace(format=SimpleNamespace(format=kind), parent_file_id=parent)
 
     def blob_path(self, file_id: str) -> Path:
-        return self.apk
+        return self.files[file_id][0]
 
 
 def apk_with_dex(path: Path, classes: dict) -> Path:
@@ -1143,3 +1147,109 @@ def test_thunk_targets_are_used_only_when_nothing_else_reaches_them(
     offset, reason = android._thunk_target(_thunk_program(**options), 0x1D8C)
 
     assert offset == expected[0] and expected[1] in reason
+
+
+# ---- AAB 与 APK 合集 ---------------------------------------------------------------------------
+
+
+def _zip(path: Path, members: dict[str, bytes]) -> Path:
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return path
+
+
+def test_a_library_from_an_aab_reads_every_modules_dex(monkeypatch, tmp_path) -> None:
+    from test_dex_contract import build_dex
+
+    native = {"Lcom/example/probe/Native;": JAVA["Lcom/example/probe/Native;"]}
+    util = {"Lcom/example/my_app/Util;": JAVA["Lcom/example/my_app/Util;"]}
+    aab = _zip(
+        tmp_path / "app.aab",
+        {
+            "BundleConfig.pb": b"",
+            "base/manifest/AndroidManifest.xml": b"",
+            "base/dex/classes.dex": build_dex(native),
+            "feature/dex/classes.dex": build_dex(util),
+            "base/lib/arm64-v8a/libprobe.so": b"\x7fELF",
+            "classes.dex": b"top-level dex is not part of a bundle",
+        },
+    )
+    source = {"file_id": "a" * 32, "member": "base/lib/arm64-v8a/libprobe.so"}
+    tools, _ = tools_with(
+        monkeypatch, FakeProgram(), make_scan(), store=FakeStore(aab, "aab"), source=source
+    )
+
+    report = tools["jni_natives"].handler("p1")
+
+    assert report["java_side"]["dex_files"] == ["base/dex/classes.dex", "feature/dex/classes.dex"]
+    rows = {row["symbol"]: row for row in report["static_exports"]}
+    assert rows["Java_com_example_my_1app_Util_is_1debugged_1"]["java_declaration"]["static"]
+
+
+def test_a_library_from_an_abi_split_reads_the_dex_of_the_whole_apk_set(
+    monkeypatch, tmp_path
+) -> None:
+    from test_dex_contract import build_dex
+
+    base = _zip(tmp_path / "base.apk", {"AndroidManifest.xml": b"", "classes.dex": build_dex(JAVA)})
+    split = _zip(
+        tmp_path / "split.apk", {"AndroidManifest.xml": b"", "lib/arm64-v8a/libprobe.so": b"x"}
+    )
+    bundle = _zip(
+        tmp_path / "app.xapk",
+        {
+            "manifest.json": b"{}",
+            "config.arm64_v8a.apk": split.read_bytes(),
+            "com.example.probe.apk": base.read_bytes(),
+            "broken.apk": b"PK\x03\x04 not a zip",
+        },
+    )
+    store = FakeStore(
+        files={"s" * 32: (bundle, "apk_set", None), "a" * 32: (split, "apk", "s" * 32)}
+    )
+    tools, _ = tools_with(monkeypatch, FakeProgram(), make_scan(), store=store, source=APK_SOURCE)
+
+    side = tools["jni_natives"].handler("p1")["java_side"]
+
+    assert side["dex_files"] == ["com.example.probe.apk!/classes.dex"]
+    assert side["native_declarations"] == 4
+    assert [error.split("：")[0] for error in side["errors"]] == ["broken.apk"]
+
+
+def test_apk_set_reading_is_capped(monkeypatch, tmp_path) -> None:
+    from ghidra_mcp import dex
+    from test_dex_contract import build_dex
+
+    one = _zip(tmp_path / "one.apk", {"classes.dex": build_dex(JAVA)}).read_bytes()
+    bundle = _zip(tmp_path / "many.apks", {f"splits/s{i}.apk": one for i in range(5)})
+    monkeypatch.setattr(dex, "MAX_SET_APKS", 2)
+
+    found = dex.natives_in_apk_set(bundle)
+
+    assert found.truncated and len(found.dex_files) == 2
+
+    monkeypatch.setattr(dex, "MAX_SET_APKS", 64)
+    monkeypatch.setattr(dex, "MAX_SET_APK_BYTES", 100)
+    capped = dex.natives_in_apk_set(bundle)
+    assert capped.dex_files == [] and all("超过上限 100" in error for error in capped.errors)
+
+
+def test_a_nested_apk_with_an_oversized_directory_is_refused_like_an_upload(
+    monkeypatch, tmp_path
+) -> None:
+    from ghidra_mcp import dex, formats
+    from test_dex_contract import build_dex
+
+    crowded = _zip(
+        tmp_path / "crowded.apk",
+        {"classes.dex": build_dex(JAVA), **{f"r/{i}": b"" for i in range(20)}},
+    )
+    bundle = _zip(tmp_path / "app.xapk", {"base.apk": crowded.read_bytes()})
+    monkeypatch.setattr(formats, "MAX_ZIP_MEMBERS", 10)
+
+    found = dex.natives_in_apk_set(bundle)
+
+    assert found.dex_files == [] and "成员数超过上限" in found.errors[0]

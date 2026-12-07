@@ -155,6 +155,11 @@ def test_garbage_never_raises() -> None:
         ({"META-INF/MANIFEST.MF": b"Manifest-Version: 1.0\n"}, "jar"),
         ({"com/example/A.class": b"\xca\xfe\xba\xbe"}, "jar"),
         ({"readme.txt": b"hi"}, "zip"),
+        ({"BundleConfig.pb": b"", "base/manifest/AndroidManifest.xml": b""}, "aab"),
+        ({"base/manifest/AndroidManifest.xml": b"", "base/dex/classes.dex": b""}, "aab"),
+        ({"manifest.json": b"{}", "base.apk": b"PK", "config.arm64_v8a.apk": b"PK"}, "apk_set"),
+        ({"toc.pb": b"", "splits/base-master.apk": b"PK"}, "apk_set"),
+        ({"deep/er/x.apk": b"PK"}, "zip"),  # 只认根目录或一层子目录里的 .apk
     ],
 )
 def test_detect_path_tells_the_zip_family_apart(

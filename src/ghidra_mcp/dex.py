@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import struct
+import tempfile
 
 from . import archives, jni
 
@@ -18,6 +19,8 @@ MAX_DEX_BYTES = 64 * 1024 * 1024
 MAX_NATIVE_METHODS = 50_000
 MAX_DEX_FILES = 64
 MAX_DEX_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_SET_APKS = 64  # APK 合集里最多读几个 APK
+MAX_SET_APK_BYTES = 1024 * 1024 * 1024  # 合集里单个 APK 解压后的上限
 MAX_CLASS_DATA_ENTRIES = 4_000_000  # 所有 class_data 里逐项读过的字段与方法总数
 _MAX_STRING_BYTES = 4096
 # magic、file_size、header_size、endian_tag，然后是 link、map 与六张表的 (size, off)
@@ -26,6 +29,8 @@ _ENDIAN_TAG = 0x12345678
 _ACC_STATIC = 0x0008
 _ACC_NATIVE = 0x0100
 _DEX_MEMBER = re.compile(r"classes\d*\.dex")
+_BUNDLE_DEX_MEMBER = re.compile(r"[^/]+/dex/classes\d*\.dex")  # AAB：<模块>/dex/classes*.dex
+_NESTED_APK = re.compile(r"(?:[^/]+/)?[^/]+\.apk")
 
 
 class DexError(ValueError):
@@ -48,6 +53,8 @@ class JavaNatives:
     declarations: list[NativeDeclaration] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     truncated: bool = False  # DEX 个数、总字节数或声明数超限，后面的没读
+    dex_bytes: int = 0
+    dex_seen: int = 0
     _index: dict[tuple[str, str], list[NativeDeclaration]] | None = None
 
     def lookup(self, java_class: str, method: str) -> list[NativeDeclaration]:
@@ -66,34 +73,81 @@ class JavaNatives:
         }
 
 
-def natives_in_archive(path: Path) -> JavaNatives:
-    """读 APK（zip）里的 classes*.dex，最多 MAX_DEX_FILES 个、合计 MAX_DEX_TOTAL_BYTES 字节。"""
+def natives_in_archive(
+    path: Path, *, bundle: bool = False, found: JavaNatives | None = None, prefix: str = ""
+) -> JavaNatives:
+    """读 APK 的 classes*.dex，或 AAB 各模块的 dex/classes*.dex。
 
-    found = JavaNatives()
+    found 跨多个压缩包累计：合计最多 MAX_DEX_FILES 个 DEX、MAX_DEX_TOTAL_BYTES 字节、
+    MAX_NATIVE_METHODS 个声明；prefix 加在记下的 DEX 路径前，如 "base.apk!/"。
+    """
+
+    found = JavaNatives() if found is None else found
+    pattern = _BUNDLE_DEX_MEMBER if bundle else _DEX_MEMBER
     with archives.open_zip(path) as archive:
         members = [
             info
             for info in archive.infolist()
-            if _DEX_MEMBER.fullmatch(info.filename) and not info.is_dir()
+            if pattern.fullmatch(info.filename) and not info.is_dir()
         ]
-        members.sort(key=lambda info: (len(info.filename), info.filename))  # classes, classes2, …
-        remaining = MAX_DEX_TOTAL_BYTES
-        for index, info in enumerate(members):
-            if index >= MAX_DEX_FILES or info.file_size > remaining:
+        # base 模块在前，再按 classes、classes2 … 的顺序
+        members.sort(
+            key=lambda info: (
+                not info.filename.startswith(("classes", "base/")),
+                len(info.filename),
+                info.filename,
+            )
+        )
+        for info in members:
+            if found.truncated:
+                break
+            remaining = MAX_DEX_TOTAL_BYTES - found.dex_bytes
+            if found.dex_seen >= MAX_DEX_FILES or info.file_size > remaining:
                 found.truncated = True
                 break
+            found.dex_seen += 1
+            name = prefix + info.filename
             try:
                 data = archives.read_member(archive, info.filename, min(MAX_DEX_BYTES, remaining))
-                remaining -= len(data)
+                found.dex_bytes += len(data)
                 found.declarations += native_methods(data)
             except (archives.ArchiveError, DexError) as error:
-                found.errors.append(f"{info.filename}：{error}")
+                found.errors.append(f"{name}：{error}")
                 continue
-            found.dex_files.append(info.filename)
+            found.dex_files.append(name)
             if len(found.declarations) > MAX_NATIVE_METHODS:
                 del found.declarations[MAX_NATIVE_METHODS:]
                 found.truncated = True
+    return found
+
+
+def natives_in_apk_set(path: Path) -> JavaNatives:
+    """APK 合集（.xapk、.apks、.apkm）里每个 APK 的 DEX：base 与功能拆分有代码，ABI 拆分只有原生库。
+
+    每个内层 APK 先复制到临时文件（解压后最多 MAX_SET_APK_BYTES），再按普通 APK 读，
+    所以内层的 zip 目录同样先过 open_zip 的上限。
+    """
+
+    found = JavaNatives()
+    with archives.open_zip(path) as archive, tempfile.TemporaryDirectory() as scratch:
+        nested = [
+            info
+            for info in archive.infolist()
+            if _NESTED_APK.fullmatch(info.filename) and not info.is_dir()
+        ]
+        nested.sort(key=lambda info: ("base" not in info.filename.lower(), info.filename))
+        for index, info in enumerate(nested):
+            if index >= MAX_SET_APKS or found.truncated:
+                found.truncated = True
                 break
+            copy = Path(scratch) / "member.apk"
+            try:
+                archives.copy_member(archive, info.filename, copy, MAX_SET_APK_BYTES)
+                natives_in_archive(copy, found=found, prefix=f"{info.filename}!/")
+            except archives.ArchiveError as error:
+                found.errors.append(f"{info.filename}：{error}")
+            finally:
+                copy.unlink(missing_ok=True)
     return found
 
 

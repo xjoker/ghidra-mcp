@@ -41,6 +41,17 @@ def _page(items: list[Any], offset: int, limit: int, key: str) -> dict[str, Any]
     }
 
 
+_AAB_HINT = (
+    "AAB 的清单是 protobuf，apk_inspect 读不了；原生库直接 program_open(file_id, member=<native_libraries 中的路径>)，"
+    "jni_natives 会读同一 AAB 里各模块的 dex/classes*.dex"
+)
+_APK_SET_HINT = (
+    "APK 合集：先 archive_extract(file_id, [<apks 中的 base.apk 与目标 ABI 的拆分>])，"
+    "再对取出的 APK 用 apk_inspect，或 program_open(<拆分的 file_id>, member=lib/<abi>/<库>.so)；"
+    "jni_natives 会读合集里所有 APK 的 DEX"
+)
+
+
 def _hint(stored: StoredFile) -> str:
     detected = stored.format
     if detected.format == "ipa":
@@ -50,6 +61,10 @@ def _hint(stored: StoredFile) -> str:
             "apk_inspect 看清单、组件与签名；program_open(file_id) 经 Ghidra 的 ApkLoader 打开 DEX 代码；"
             "原生库用 member=<native_libraries 中的路径>，再用 elf_info 与 jni_natives"
         )
+    if detected.format == "aab":
+        return _AAB_HINT
+    if detected.format == "apk_set":
+        return _APK_SET_HINT
     if detected.archive:
         return "program_open(file_id, member=<members 中的路径>)，或 archive_extract 取出成员"
     if detected.format == "macho_fat":
@@ -212,6 +227,10 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
                 result["ipa"] = {"main_executable": ipa.main_executable(blob)}
             if stored.format.format in {"apk", "aar"}:
                 result["native_libraries"] = archives.native_libraries(blob)
+            if stored.format.format == "aab":
+                result["native_libraries"] = archives.native_libraries(blob, bundle=True)
+            if stored.format.format == "apk_set":
+                result["apk_set"] = archives.nested_apks(blob)
         except archives.ArchiveError as error:
             raise ToolInputError(str(error)) from error
         result["members"] = _page([item.to_json() for item in members], offset, limit, "items")
@@ -234,6 +253,14 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
 
     def apk_inspect(file_id: str) -> dict[str, Any]:
         stored = _stored(file_id)
+        if stored.format.format == "aab":
+            raise ToolInputError(
+                "这是 aab，不是单个 APK：AAB 的清单是 protobuf，apk_inspect 读不了；file_inspect 的 hint 给出下一步"
+            )
+        if stored.format.format == "apk_set":
+            raise ToolInputError(
+                "这是 apk_set，不是单个 APK：先用 archive_extract 取出 base.apk 再 apk_inspect；file_inspect 的 hint 给出下一步"
+            )
         try:
             return apk.inspect_apk(store.blob_path(stored.file_id))
         except archives.ArchiveError as error:
@@ -343,7 +370,7 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             "file_inspect",
             """识别一个存储文件的格式，压缩包则列出其中可加载的成员。
 
-输入输出与副作用：输入 file_id，可选 contains（成员路径子串，不区分大小写）、偏移与数量（1 到 1000，默认 200）；按字节识别格式并返回文件信息、format（macho 的架构与类型、macho_fat 的各切片、elf 的位数/字节序/机器/e_type/OS ABI、pe 的机器与 PE32/PE32+、dex 的版本、dyld_cache 的架构，以及 apk、ipa、aar、jar、zip、unknown）、来源 source 与下一步提示 hint；zip 家族压缩包另返回 members（按每个成员开头的魔数判定的 Mach-O、ELF、PE、DEX、dyld 缓存与嵌套 zip，含路径、大小与格式，带 total 与 next_offset 分页），IPA 另返回主可执行文件路径，APK/AAR 另返回按 ABI 分组的 lib/<abi>/*.so；只读，不启动 Ghidra，每个成员只读开头 4 KiB。
+输入输出与副作用：输入 file_id，可选 contains（成员路径子串，不区分大小写）、偏移与数量（1 到 1000，默认 200）；按字节识别格式并返回文件信息、format（macho 的架构与类型、macho_fat 的各切片、elf 的位数/字节序/机器/e_type/OS ABI、pe 的机器与 PE32/PE32+、dex 的版本、dyld_cache 的架构，以及 apk、ipa、aar、jar、zip、unknown）、来源 source 与下一步提示 hint；zip 家族压缩包另返回 members（按每个成员开头的魔数判定的 Mach-O、ELF、PE、DEX、dyld 缓存与嵌套 zip，含路径、大小与格式，带 total 与 next_offset 分页），IPA 另返回主可执行文件路径，APK/AAR 另返回按 ABI 分组的 lib/<abi>/*.so，AAB 返回各模块按 ABI 分组的 <模块>/lib/<abi>/*.so，APK 合集（.xapk、.apks、.apkm，format 为 apk_set）返回 apk_set：内层 .apk 的路径、大小与文件名里的 ABI〔base 与语言、密度拆分为 null〕、总数与是否截断；只读，不启动 Ghidra，每个成员只读开头 4 KiB。
 
 何时使用：上传任何文件后的第一步，确认它是什么、该怎样打开；压缩包据此选成员交给 program_open 的 member 或 archive_extract；IPA 的应用配置与签名改用 ipa_inspect。
 """,

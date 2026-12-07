@@ -22,6 +22,8 @@ FormatName = Literal[
     "dex",
     "dyld_cache",
     "apk",
+    "apk_set",
+    "aab",
     "ipa",
     "aar",
     "jar",
@@ -32,7 +34,9 @@ FORMAT_NAMES: frozenset[str] = frozenset(get_args(FormatName))
 
 # 能交给 Ghidra 加载器的单个二进制；压缩包要先取出成员。
 LOADABLE: frozenset[str] = frozenset({"macho", "macho_fat", "elf", "pe", "dex", "dyld_cache"})
-ARCHIVES: frozenset[str] = frozenset({"apk", "ipa", "aar", "jar", "zip"})
+ARCHIVES: frozenset[str] = frozenset({"apk", "apk_set", "aab", "ipa", "aar", "jar", "zip"})
+# .xapk、.apks、.apkm 把 base.apk 与拆分 APK 装在一个 zip 里，bundletool 的 .apks 放在 splits/ 下。
+_NESTED_APK = re.compile(r"(?:[^/]+/)?[^/]+\.apk")
 
 # 整个文件读开头 64 KiB（PE 头可在 DOS 桩之后）；zip 成员只读 4 KiB，成员可能有几十万个。
 FILE_HEAD_BYTES = 64 * 1024
@@ -194,13 +198,17 @@ def detect_bytes(head: bytes, size: int) -> DetectedFormat:
 
 
 def classify_zip(names: list[str]) -> DetectedFormat:
-    """按成员名区分 zip 家族：IPA、AAR、APK、JAR，其余为普通 zip。"""
+    """按成员名区分 zip 家族：IPA、AAR、APK、AAB、APK 合集、JAR，其余为普通 zip。"""
 
     present = set(names)
     if any(_APP_DIR.match(name) for name in names):
         return DetectedFormat("ipa")
     if "AndroidManifest.xml" in present:
         return DetectedFormat("aar" if "classes.jar" in present else "apk")
+    if "BundleConfig.pb" in present or "base/manifest/AndroidManifest.xml" in present:
+        return DetectedFormat("aab")
+    if any(_NESTED_APK.fullmatch(name) for name in names):
+        return DetectedFormat("apk_set")
     if "META-INF/MANIFEST.MF" in present or any(name.endswith(".class") for name in names):
         return DetectedFormat("jar")
     return DetectedFormat("zip")

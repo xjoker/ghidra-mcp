@@ -152,6 +152,63 @@ def test_inspect_apk_lists_loadable_members_and_native_libraries_by_abi(tmp_path
     assert by_path["classes.dex"]["format"] == {"format": "dex", "version": "035"}
 
 
+def test_inspect_aab_groups_every_modules_native_libraries_by_abi(tmp_path: Path) -> None:
+    env = make_tools(tmp_path)
+    aab = upload_zip(
+        env,
+        tmp_path,
+        "app.aab",
+        {
+            "BundleConfig.pb": b"",
+            "base/manifest/AndroidManifest.xml": b"",
+            "base/lib/arm64-v8a/libprobe.so": ARM64_SO,
+            "feature/lib/arm64-v8a/libfeat.so": ARM64_SO,
+            "lib/arm64-v8a/not-in-a-module.so": ARM64_SO,
+        },
+    )
+
+    report = env.tools["file_inspect"](aab.file_id)
+
+    assert report["format"] == {"format": "aab"}
+    assert report["native_libraries"] == {
+        "arm64-v8a": ["base/lib/arm64-v8a/libprobe.so", "feature/lib/arm64-v8a/libfeat.so"]
+    }
+    assert "protobuf" in report["hint"]
+    with pytest.raises(ValueError, match="这是 aab，不是单个 APK"):
+        env.tools["apk_inspect"](aab.file_id)
+
+
+def test_inspect_apk_set_lists_the_nested_apks_with_their_abi(tmp_path: Path) -> None:
+    env = make_tools(tmp_path)
+    bundle = upload_zip(
+        env,
+        tmp_path,
+        "app.apks",
+        {
+            "toc.pb": b"",
+            "splits/base-master.apk": b"PK",
+            "splits/base-arm64_v8a.apk": b"PK",
+            "splits/base-x86_64.apk": b"PK",
+            "splits/base-xxhdpi.apk": b"PK",
+        },
+    )
+
+    report = env.tools["file_inspect"](bundle.file_id)
+
+    assert report["format"] == {"format": "apk_set"}
+    abis = {item["member"]: item["abi"] for item in report["apk_set"]["apks"]}
+    assert abis == {
+        "splits/base-master.apk": None,
+        "splits/base-arm64_v8a.apk": "arm64-v8a",
+        "splits/base-x86_64.apk": "x86_64",
+        "splits/base-xxhdpi.apk": None,
+    }
+    assert report["apk_set"]["total"] == 4 and not report["apk_set"]["truncated"]
+    assert "archive_extract" in report["hint"]
+    with pytest.raises(ValueError, match="这是 apk_set"):
+        env.tools["apk_inspect"](bundle.file_id)
+
+
 def test_inspect_pages_and_filters_members(tmp_path: Path) -> None:
     env = make_tools(tmp_path)
     apk = upload_zip(env, tmp_path, "probe.apk", APK_MEMBERS)

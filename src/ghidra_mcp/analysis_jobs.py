@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import UTC, datetime
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -24,6 +25,8 @@ ALL_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
 CLIENT_CANCEL_REASON = "client_requested"
 MAX_LOG_TAIL_CHARS = 8000
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_FS_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?!\s))[^\s'\"`<>|,:;)]+")
+_LOGGER = logging.getLogger(__name__)
 
 
 def _log_tail(log: object) -> str | None:
@@ -32,6 +35,14 @@ def _log_tail(log: object) -> str | None:
     if not isinstance(log, str) or not log:
         return None
     return _CONTROL_CHARACTERS.sub("", log)[-MAX_LOG_TAIL_CHARS:]
+
+
+def _failure_tail(exc: BaseException) -> str | None:
+    """分析异常的有界脱敏摘要，写入 failed 任务的 log_tail（不泄露服务端路径）。"""
+
+    message = _FS_PATH.sub("<path>", str(exc).strip())
+    detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return _log_tail(detail)
 
 
 _TRANSITIONS = {
@@ -585,15 +596,36 @@ class AnalysisJobManager:
                 "cancelled",
                 cancel_reason=CLIENT_CANCEL_REASON,
             )
-        except TimeoutError:
+        except TimeoutError as exc:
             error = "analysis_timeout" if phase == "analysis" else "persistence_failed"
-            result = self.journal.try_transition(
-                job_id, {"running", "cancelling"}, "failed", error=error
+            _LOGGER.warning(
+                "Analysis job %s (program=%s) timed out during %s: %s",
+                job_id,
+                program_id,
+                phase,
+                exc,
             )
-        except Exception:
-            error = "analysis_failed" if phase == "analysis" else "persistence_failed"
             result = self.journal.try_transition(
-                job_id, {"running", "cancelling"}, "failed", error=error
+                job_id,
+                {"running", "cancelling"},
+                "failed",
+                error=error,
+                log_tail=_failure_tail(exc),
+            )
+        except Exception as exc:
+            error = "analysis_failed" if phase == "analysis" else "persistence_failed"
+            _LOGGER.exception(
+                "Analysis job %s (program=%s) failed during %s",
+                job_id,
+                program_id,
+                phase,
+            )
+            result = self.journal.try_transition(
+                job_id,
+                {"running", "cancelling"},
+                "failed",
+                error=error,
+                log_tail=_failure_tail(exc),
             )
         self._forget_if_terminal(job_id, result)
 

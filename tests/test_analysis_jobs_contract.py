@@ -632,16 +632,27 @@ def test_completed_job_keeps_a_bounded_sanitized_tail_of_the_analysis_log(tmp_pa
     assert "\x1b" not in tail and "\x00" not in tail
 
 
-@pytest.mark.parametrize("outcome", ["timeout", "error"])
-def test_failed_job_has_no_log_tail(tmp_path: Path, outcome: str) -> None:
+@pytest.mark.parametrize(
+    ("outcome", "expected_type"),
+    [("timeout", "TimeoutError"), ("error", "RuntimeError")],
+)
+def test_failed_job_records_exception_summary_and_logs_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, outcome: str, expected_type: str
+) -> None:
     workspace = FakeWorkspace(outcome)
     workspace.runtime.log = "never returned"
     manager, _ = _manager(tmp_path, workspace)
     created = manager.create("program-1")
 
-    manager.run(created["analysis_job_id"])
+    with caplog.at_level("WARNING", logger="ghidra_mcp.analysis_jobs"):
+        manager.run(created["analysis_job_id"])
 
-    assert manager.get(created["analysis_job_id"])["log_tail"] is None
+    tail = manager.get(created["analysis_job_id"])["log_tail"]
+    assert tail is not None
+    assert "never returned" not in tail
+    assert "/secret/" not in tail
+    assert tail.startswith(expected_type)
+    assert created["analysis_job_id"] in caplog.text
 
 
 def test_journal_upgrades_a_database_created_before_log_tail_existed(tmp_path: Path) -> None:

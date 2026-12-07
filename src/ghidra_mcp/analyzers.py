@@ -1,8 +1,9 @@
 """自动分析的档位表、分析器选择，以及按需运行单个 Ghidra 分析器。
 
-档位是数据而不是分支：每个档位只声明要关闭的分析器。实测（21.8 MB Swift/ObjC 应用）
-“Objective-C Message Analyzer”独占约 71% 的分析耗时，是唯一的离群项，因此 fast 档位只关闭它，
-并把 Objective-C 消息解析推迟到反编译某个函数时按需完成。
+档位是数据而不是分支：每个档位只声明要关闭的分析器。
+- “Objective-C Message Analyzer”在 21.8 MB Swift/ObjC 应用实测独占约 71% 耗时，推迟到反编译函数时按需解析。
+- “Decompiler Switch Analysis”和“Call-Fixup Installer”在 200+ MB 大型 Mach-O 上分别可耗 1–2+ 小时并显著推高内存，
+  因此 fast 档位一并关闭它们，需要时可通过 analyzer_run 按需补跑或改用 full 档位。
 """
 
 from __future__ import annotations
@@ -19,13 +20,21 @@ from . import swift_demangler
 from .transaction import program_transaction
 
 OBJC_MESSAGE_ANALYZER = "Objective-C Message Analyzer"
+DECOMPILER_SWITCH_ANALYZER = "Decompiler Switch Analysis"
+CALL_FIXUP_ANALYZER = "Call-Fixup Installer"
 SWIFT_DEMANGLER = "Demangler Swift"
 # 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
 _SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
 DEFAULT_PROFILE = "fast"
 # 档位 -> 该档位关闭的分析器；其余分析器保持 Ghidra 默认。
 PROFILES: Mapping[str, frozenset[str]] = {
-    "fast": frozenset({OBJC_MESSAGE_ANALYZER}),
+    "fast": frozenset(
+        {
+            OBJC_MESSAGE_ANALYZER,
+            DECOMPILER_SWITCH_ANALYZER,
+            CALL_FIXUP_ANALYZER,
+        }
+    ),
     "full": frozenset(),
 }
 

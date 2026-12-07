@@ -9,16 +9,32 @@ import types
 import pytest
 
 from ghidra_mcp import analyzers
-from ghidra_mcp.analyzers import OBJC_MESSAGE_ANALYZER, AnalyzerSelectionError
+from ghidra_mcp.analyzers import (
+    CALL_FIXUP_ANALYZER,
+    DECOMPILER_SWITCH_ANALYZER,
+    OBJC_MESSAGE_ANALYZER,
+    AnalyzerSelectionError,
+)
 
-KNOWN = ("Stack", "ASCII Strings", OBJC_MESSAGE_ANALYZER, "Objective-C Type Metadata Analyzer")
+KNOWN = (
+    "Stack",
+    "ASCII Strings",
+    OBJC_MESSAGE_ANALYZER,
+    DECOMPILER_SWITCH_ANALYZER,
+    CALL_FIXUP_ANALYZER,
+    "Objective-C Type Metadata Analyzer",
+)
+EXPECTED_FAST_DISABLED = frozenset(
+    {OBJC_MESSAGE_ANALYZER, DECOMPILER_SWITCH_ANALYZER, CALL_FIXUP_ANALYZER}
+)
 
 
-def test_profile_table_is_data_fast_disables_only_the_objc_message_analyzer() -> None:
-    assert analyzers.PROFILES == {"fast": frozenset({OBJC_MESSAGE_ANALYZER}), "full": frozenset()}
+def test_profile_table_is_data_fast_disables_heavy_analyzers() -> None:
+    assert analyzers.PROFILES == {"fast": EXPECTED_FAST_DISABLED, "full": frozenset()}
     fast = analyzers.plan_for_profile("fast", None, KNOWN)
     full = analyzers.plan_for_profile("full", None, KNOWN)
-    assert fast.analyzers == ((OBJC_MESSAGE_ANALYZER, False),) and fast.defers_objc_messages
+    assert dict(fast.analyzers) == {name: False for name in EXPECTED_FAST_DISABLED}
+    assert fast.defers_objc_messages
     assert full.analyzers == () and not full.defers_objc_messages
     assert analyzers.DEFAULT_PROFILE == "fast"
 
@@ -35,7 +51,12 @@ def test_swift_symbols_are_preloaded_only_when_the_swift_demangler_runs() -> Non
 
 def test_overrides_adjust_the_profile_by_exact_name() -> None:
     plan = analyzers.plan_for_profile("fast", {"Stack": False, OBJC_MESSAGE_ANALYZER: True}, KNOWN)
-    assert dict(plan.analyzers) == {"Stack": False, OBJC_MESSAGE_ANALYZER: True}
+    assert dict(plan.analyzers) == {
+        "Stack": False,
+        OBJC_MESSAGE_ANALYZER: True,
+        DECOMPILER_SWITCH_ANALYZER: False,
+        CALL_FIXUP_ANALYZER: False,
+    }
     assert plan.label == "fast+overrides"
     assert not plan.defers_objc_messages
 
@@ -170,7 +191,7 @@ class Monitor:
 def test_plan_is_recorded_on_the_program_and_defers_objc_only_for_fast() -> None:
     program = Program()
     analyzers.apply_plan(program, analyzers.plan_for_profile("fast", None, KNOWN))
-    assert program.getOptions("Analyzers").values == {OBJC_MESSAGE_ANALYZER: False}
+    assert program.getOptions("Analyzers").values == {name: False for name in EXPECTED_FAST_DISABLED}
     analyzers.record_plan(program, analyzers.plan_for_profile("fast", None, KNOWN))
     assert analyzers.read_state(program) == {"analysis_profile": "fast", "objc_messages": "pending"}
     analyzers.record_plan(program, analyzers.plan_for_profile("full", None, KNOWN))

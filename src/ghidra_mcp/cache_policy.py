@@ -365,6 +365,15 @@ class BoundedArtifactCache:
             if existing is not None:
                 self._used_bytes -= existing.size_bytes
 
+    def clear_prefix(self, program_id: str, prefix: str) -> None:
+        with self._lock:
+            for key in [
+                k for k in self._entries if k[0] == program_id and k[1].startswith(prefix)
+            ]:
+                existing = self._entries.pop(key, None)
+                if existing is not None:
+                    self._used_bytes -= existing.size_bytes
+
     def clear_program(self, program_id: str) -> None:
         with self._lock:
             for key in [k for k in self._entries if k[0] == program_id]:

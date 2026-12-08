@@ -64,11 +64,14 @@ class _PooledFakeWorkspace:
 
 
 class _FakeFunction:
+    def __init__(self, entry: str = "00400010") -> None:
+        self._entry = entry
+
     def getName(self) -> str:
-        return "fn_a"
+        return f"fn_{self._entry}"
 
     def getEntryPoint(self) -> str:
-        return "00400010"
+        return self._entry
 
 
 class _FakeAPI:
@@ -79,7 +82,7 @@ class _FakeAPI:
         return address
 
     def getFunctionContaining(self, address: str) -> _FakeFunction:
-        return _FakeFunction()
+        return _FakeFunction(address)
 
 
 def test_decompiler_pool_reuses_healthy_and_evicts_failed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,22 +142,28 @@ def test_decompiler_pool_reuses_healthy_and_evicts_failed(monkeypatch: pytest.Mo
     analysis.register_analysis_tools(registry, ws)  # type: ignore[arg-type]
     decompile = {t.name: t.handler for t in registry.enabled_tools()}["decompile_function"]
 
-    # 连续两次同配置调用应复用同一个 DecompInterface
+    # 连续对两个不同函数调用应复用同一个 DecompInterface
     decompile("prog-1", "00400010", resolve_objc=False)
-    decompile("prog-1", "00400010", resolve_objc=False)
+    decompile("prog-1", "00400020", resolve_objc=False)
     assert len(created) == 1
     assert created[0].opened == 1
     assert created[0].disposed is False
+
+    # 同一函数不同 max_chars 直接命中结果缓存（不再调用反编译器）
+    r_short = decompile("prog-1", "00400010", resolve_objc=False, max_chars=4)
+    assert r_short["c"] == "void"
+    assert r_short["truncated"] is True
+    assert len(created) == 1
 
     # 不同 max_instructions 应分桶新建
     decompile("prog-1", "00400010", resolve_objc=False, max_instructions=200_000)
     assert len(created) == 2
     assert created[1].max_instructions == 200_000
 
-    # 失败时应立即 dispose，不归还池中
+    # 失败时应立即 dispose，不归还池中（换新地址绕过结果缓存）
     should_fail["flag"] = True
     with pytest.raises(RuntimeError, match="反编译失败"):
-        decompile("prog-1", "00400010", resolve_objc=False)
+        decompile("prog-1", "00400030", resolve_objc=False)
     assert created[0].disposed is True
 
     # 释放全部池中实例
@@ -463,4 +472,48 @@ def test_lazy_per_domain_sqlite_build_and_incremental_rename(tmp_path: Path) -> 
     assert [
         r["name"] for r in query_functions(db_path, offset=0, limit=10, contains="super_func")
     ] == ["_new_super_func"]
+
+
+def test_objc_selector_impls_sqlite_persistence_and_clear_prefix(tmp_path: Path) -> None:
+    from ghidra_mcp.cache_policy import BoundedArtifactCache
+    from ghidra_mcp.search_index import (
+        has_objc_selector_impls,
+        query_objc_selector_impls,
+        save_objc_selector_impls,
+    )
+
+    db_path = tmp_path / "objc.mcp_index.sqlite3"
+    assert has_objc_selector_impls(db_path) is False
+    saved = save_objc_selector_impls(
+        db_path,
+        {
+            "saveString:forKey:": (
+                {"class": "KeychainStore", "kind": "instance", "address": "0x100010000"},
+                {
+                    "class": "NSUserDefaults",
+                    "kind": "instance",
+                    "address": "0x100020000",
+                    "category": "Secure",
+                },
+            ),
+        },
+    )
+    assert saved == 2
+    assert has_objc_selector_impls(db_path) is True
+
+    rows, trunc = query_objc_selector_impls(db_path, "saveString:forKey:", limit=1)
+    assert trunc is True
+    assert rows == [{"class": "KeychainStore", "kind": "instance", "address": "0x100010000"}]
+
+    rows_all, trunc_all = query_objc_selector_impls(db_path, "saveString:forKey:", limit=10)
+    assert trunc_all is False
+    assert len(rows_all) == 2
+    assert rows_all[1]["category"] == "Secure"
+
+    cache = BoundedArtifactCache(max_bytes=4 * 1024 * 1024, idle_seconds=300.0)
+    cache.put(("p1", "decompile:1000:None:0"), "int f(){}")
+    cache.put(("p1", "objc_classes"), ["A"])
+    cache.clear_prefix("p1", "decompile:")
+    assert ("p1", "decompile:1000:None:0") not in cache
+    assert ("p1", "objc_classes") in cache
 

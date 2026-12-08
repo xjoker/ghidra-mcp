@@ -487,7 +487,7 @@ def test_references_scan_counts_null_decode_as_failure(
     assert result["coverage"]["scan"]["complete"] is False
 
 
-def test_references_scan_rejects_more_than_4096_candidates() -> None:
+def test_references_scan_rejects_more_than_65536_candidates() -> None:
     from ghidra_mcp.tools import listing
     from ghidra_mcp.tools.navigation import ToolInputError
 
@@ -495,13 +495,13 @@ def test_references_scan_rejects_more_than_4096_candidates() -> None:
     listing.register_listing_tools(registry, FakeWorkspace())
     tool = {item.name: item.handler for item in registry.enabled_tools()}["references_list"]
 
-    with pytest.raises(ToolInputError, match="4096"):
+    with pytest.raises(ToolInputError, match="65536"):
         tool(
             "program-1",
             "00400010",
             direction="to",
-            scan_start="00400000",
-            scan_end="00404000",
+            scan_start="004000000",
+            scan_end="004040000",
         )
 
 

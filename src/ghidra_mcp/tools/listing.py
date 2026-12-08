@@ -247,8 +247,12 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             if start.getOffset() % alignment or end.getOffset() % alignment:
                 raise ToolInputError("scan_start 与 scan_end 必须满足语言指令对齐")
             candidate_count = int(end.subtract(start)) // alignment + 1
-            if candidate_count > 4_096:
-                raise ToolInputError("扫描范围最多包含 4096 个对齐地址；更大范围请分块查询")
+            if candidate_count > 65_536:
+                max_span = (65_536 - 1) * alignment
+                raise ToolInputError(
+                    f"扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= {hex(max_span)}）；"
+                    "更大范围请分块查询"
+                )
             pseudo = _new_pseudo_disassembler(program)
             existing_pairs = {(item["from"], item["to"]) for item in found}
             decoded = 0
@@ -426,7 +430,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "references_list",
             """读取指定地址的入向、出向或双向引用。
 
-输入输出与副作用：输入程序会话、地址、方向（from=出向、to=入向、both=双向）、数量上限及可选伪反汇编扫描范围；scan_start 与 scan_end 必须成对提供、位于同一地址空间并满足指令对齐，最多扫描 4096 个候选地址。返回引用、来源/置信度、覆盖范围、不完整与截断状态；只读，不修改 Listing。
+输入输出与副作用：输入程序会话、地址、方向（from=出向、to=入向、both=双向）、数量上限及可选伪反汇编扫描范围；scan_start 与 scan_end 必须成对提供、位于同一地址空间并满足指令对齐，按闭区间最多扫描 65536 个候选地址（如 4 字节对齐时 scan_end - scan_start <= 0x3fffc）。返回引用、来源/置信度、覆盖范围、不完整与截断状态；只读，不修改 Listing。
 
 何时使用：追踪调用者、被调用者或数据交叉引用时调用；需要完整函数集合时改用 functions_list。
 """,

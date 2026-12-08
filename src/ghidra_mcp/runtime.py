@@ -1033,7 +1033,8 @@ class ProgramWorkspace:
         program_id: str | None = None
         with self._lock:
             for candidate_id, record in self._programs.items():
-                if record.api.getCurrentProgram() is program:
+                current = record.api.getCurrentProgram()
+                if current is program or current == program:
                     program_id = candidate_id
                     break
             if program_id is not None and program_id in self._objc_metadata_cache:

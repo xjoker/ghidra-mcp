@@ -150,8 +150,11 @@ class _MappedSlice:
     def __len__(self) -> int:
         return self._end - self._start
 
-    def __buffer__(self, flags: int) -> memoryview:
+    def view(self) -> memoryview:
         return memoryview(self._mm)[self._start : self._end]
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return self.view()
 
     def _clamp(self, start: int | None, end: int | None) -> tuple[int, int]:
         size = self._end - self._start

@@ -283,7 +283,8 @@ def extract_strings(
     for block in blocks:
         if not scannable_for_strings(block):
             continue
-        for match in _PRINTABLE.finditer(block.data):
+        view = block.data.view() if hasattr(block.data, "view") else block.data
+        for match in _PRINTABLE.finditer(view):
             if produced >= limit:
                 if stats is not None:
                     stats.truncated = True

@@ -571,6 +571,23 @@ def _import_strings(conn: sqlite3.Connection, path: Path) -> int:
     return count
 
 
+def existing_ready_index(
+    workspace: Any, program_id: str, domain: IndexDomain
+) -> Path | None:
+    """无锁检查目标域的持久化 SQLite 索引是否已就绪（零 ProgramDB 访问，供分析期 bypass 使用）。"""
+
+    path_getter = getattr(workspace, "search_index_path", None)
+    if not callable(path_getter):
+        return None
+    try:
+        db_path = path_getter(program_id)
+    except Exception:
+        return None
+    if db_path is None or not db_path.is_file():
+        return None
+    return db_path if _is_domain_ready(db_path, domain, expected_fn_count=None) else None
+
+
 def ensure_search_index(
     workspace: Any,
     program_id: str,

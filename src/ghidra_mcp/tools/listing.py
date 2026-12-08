@@ -9,7 +9,12 @@ from typing import Any, Iterable, Literal
 from .. import memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
-from ..search_index import ensure_search_index, query_strings, query_symbols
+from ..search_index import (
+    ensure_search_index,
+    existing_ready_index,
+    query_strings,
+    query_symbols,
+)
 from .navigation import ToolInputError, unsigned_bytes
 
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
@@ -277,7 +282,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     ) -> list[dict[str, object]]:
         _validate_page(offset=offset, limit=limit)
 
-        db_path = ensure_search_index(workspace, program_id, domain="symbols")
+        db_path = existing_ready_index(workspace, program_id, domain="symbols")
+        if db_path is None:
+            db_path = ensure_search_index(workspace, program_id, domain="symbols")
         if db_path is not None:
             return query_symbols(db_path, offset=offset, limit=limit, contains=contains)
 
@@ -563,7 +570,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             )
         )
 
-        db_path = ensure_search_index(workspace, program_id, domain="strings")
+        db_path = existing_ready_index(workspace, program_id, domain="strings")
+        if db_path is None:
+            db_path = ensure_search_index(workspace, program_id, domain="strings")
         if db_path is not None:
             return query_strings(
                 db_path,
@@ -611,6 +620,27 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             }
             for data in _page(values, offset=offset, limit=limit)
         ]
+
+    def _symbols_list_can_bypass_busy(
+        program_id: str,
+        contains: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> bool:
+        return existing_ready_index(workspace, program_id, domain="symbols") is not None
+
+    def _strings_list_can_bypass_busy(
+        program_id: str,
+        contains: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+        match_mode: Literal["contains", "exact", "prefix", "suffix", "regex"] = "contains",
+        case_sensitive: bool = True,
+    ) -> bool:
+        return existing_ready_index(workspace, program_id, domain="strings") is not None
+
+    symbols_list._can_bypass_program_busy = _symbols_list_can_bypass_busy  # type: ignore[attr-defined]
+    strings_list._can_bypass_program_busy = _strings_list_can_bypass_busy  # type: ignore[attr-defined]
 
     definitions = (
         ToolDefinition(

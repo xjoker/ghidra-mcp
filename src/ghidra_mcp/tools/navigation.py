@@ -7,7 +7,11 @@ from .. import memory_cache
 from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
-from ..search_index import ensure_search_index, query_functions
+from ..search_index import (
+    ensure_search_index,
+    existing_ready_index,
+    query_functions,
+)
 
 
 class ToolInputError(ValueError):
@@ -162,19 +166,25 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
 
-        db_path = ensure_search_index(workspace, program_id, domain="functions")
+        db_path = existing_ready_index(workspace, program_id, domain="functions")
+        if db_path is None:
+            db_path = ensure_search_index(workspace, program_id, domain="functions")
         if db_path is not None:
             rows = query_functions(db_path, offset=offset, limit=limit, contains=contains)
             missing_sig = [row for row in rows if not row.get("signature")]
             if missing_sig:
-                api = workspace.get(program_id)
-                manager = api.getCurrentProgram().getFunctionManager()
-                for row in missing_sig:
-                    addr = api.toAddr(str(row["entry_point"]))
-                    fn = manager.getFunctionAt(addr) if addr is not None else None
-                    row["signature"] = (
-                        str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
-                    )
+                try:
+                    api = workspace.get(program_id)
+                    manager = api.getCurrentProgram().getFunctionManager()
+                    for row in missing_sig:
+                        addr = api.toAddr(str(row["entry_point"]))
+                        fn = manager.getFunctionAt(addr) if addr is not None else None
+                        row["signature"] = (
+                            str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
+                        )
+                except Exception:
+                    for row in missing_sig:
+                        row["signature"] = f"undefined {row['name']}()"
             return rows
 
         def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:
@@ -198,6 +208,16 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if contains is not None:
             functions = (fn for fn in functions if contains in str(fn.getName()))
         return [_function_json(function) for function in islice(functions, offset, offset + limit)]
+
+    def _functions_list_can_bypass_busy(
+        program_id: str,
+        offset: int = 0,
+        limit: int = 100,
+        contains: str | None = None,
+    ) -> bool:
+        return existing_ready_index(workspace, program_id, domain="functions") is not None
+
+    functions_list._can_bypass_program_busy = _functions_list_can_bypass_busy  # type: ignore[attr-defined]
 
     def function_get(program_id: str, address: str) -> dict[str, object]:
         api = workspace.get(program_id)

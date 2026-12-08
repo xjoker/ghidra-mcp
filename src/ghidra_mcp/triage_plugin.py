@@ -17,6 +17,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -262,6 +263,83 @@ class TriagePluginConfig:
             auto_security_scan=auto_security_scan,
             rules_dir=rules_dir,
         )
+
+
+_SAFE_QUESTION_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_INSTRUCTION_ALIASES = ("instructions", "question", "claim", "text", "hypothesis", "content", "prompt")
+
+
+def _normalize_questions(
+    raw_questions: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """容错规范化客户端传入的 questions：支持常见字段别名、缺省 type、字符串简写与非 ASCII key。"""
+
+    normalized: dict[str, dict[str, Any]] = {}
+    key_map: dict[str, str] = {}
+    used_keys: set[str] = set()
+    for idx, (orig_key, spec) in enumerate(raw_questions.items()):
+        orig_str = str(orig_key)
+        if _SAFE_QUESTION_KEY_RE.match(orig_str) and orig_str not in used_keys:
+            api_key = orig_str
+        else:
+            api_key = f"q_{idx}"
+            while api_key in used_keys:
+                api_key = f"{api_key}_x"
+        used_keys.add(api_key)
+        key_map[api_key] = orig_str
+
+        if isinstance(spec, str):
+            text = spec.strip()
+            if not text:
+                raise ToolInputError("questions 中的问题文本不能为空")
+            normalized[api_key] = make_noul_question(text)
+            continue
+
+        if not isinstance(spec, Mapping):
+            raise ToolInputError("questions 中每项必须是对象或字符串")
+
+        instructions = ""
+        for alias in _INSTRUCTION_ALIASES:
+            val = spec.get(alias)
+            if isinstance(val, str) and val.strip():
+                instructions = val.strip()
+                break
+        if not instructions:
+            instructions = orig_str.strip()
+        if not instructions:
+            raise ToolInputError("questions 中每项必须包含非空 instructions")
+
+        raw_type = str(spec.get("type") or "").strip().lower()
+        choices_val = spec.get("choices")
+        rubric_val = spec.get("rubric")
+        criteria_val = spec.get("criteria")
+
+        if not raw_type:
+            if isinstance(choices_val, Mapping) or isinstance(criteria_val, Mapping):
+                raw_type = "choice"
+            elif (isinstance(rubric_val, Sequence) and not isinstance(rubric_val, (str, bytes))) or (
+                isinstance(criteria_val, Sequence) and not isinstance(criteria_val, (str, bytes))
+            ):
+                raw_type = "score"
+            else:
+                raw_type = "noul"
+
+        if raw_type == "noul":
+            normalized[api_key] = make_noul_question(instructions)
+        elif raw_type == "choice":
+            crit = criteria_val if isinstance(criteria_val, Mapping) else choices_val
+            if not isinstance(crit, Mapping):
+                raise ToolInputError("choice 类型问题必须提供 criteria 或 choices 映射")
+            normalized[api_key] = make_choice_question(instructions, crit)
+        elif raw_type == "score":
+            crit = criteria_val if isinstance(criteria_val, Sequence) else rubric_val
+            if crit is None or isinstance(crit, (str, bytes)):
+                crit = _RANK_RUBRIC
+            normalized[api_key] = make_score_question(instructions, crit)
+        else:
+            raise ToolInputError("questions 中 type 必须是 noul、choice 或 score")
+
+    return normalized, key_map
 
 
 def make_noul_question(instructions: str) -> dict[str, Any]:
@@ -1036,11 +1114,15 @@ class TriagePlugin:
                 ctx = (ctx + "\n\n" if ctx else "") + "\n".join(item_lines)
             if not ctx:
                 raise ToolInputError("必须提供 shared_context、items 或 decompile_addresses")
-            res = client.evaluate(ctx, questions)
+            normalized_qs, key_map = _normalize_questions(questions)
+            res = client.evaluate(ctx, normalized_qs)
+            remapped_answers = {
+                key_map.get(api_key, api_key): ans for api_key, ans in res.answers.items()
+            }
             return {
                 "mode": "questions",
-                "evaluated": len(questions),
-                "answers": res.answers,
+                "evaluated": len(normalized_qs),
+                "answers": remapped_answers,
                 "usage": {
                     "input_tokens": res.input_tokens,
                     "output_tokens": res.output_tokens,

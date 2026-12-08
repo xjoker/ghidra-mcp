@@ -261,6 +261,32 @@ def test_triage_plugin_rank_filter_matrix_and_security_scan_auto_enhance(
     assert ev["mode"] == "choice"
     assert ev["results"][0]["choice"] == "crypto"
 
+    # questions 模式容错归一化：兼容 claim/text/question 别名、缺省 type、字符串简写与中文 key
+    captured_qs: dict[str, Any] = {}
+
+    def q_resolver(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        captured_qs.clear()
+        captured_qs.update(qs)
+        return {k: {"type": "noul", "noul": 0.9, "confidence": 0.95} for k in qs}
+
+    norm_plugin = TriagePlugin(cfg, client=_StubDecisionClient(q_resolver))  # type: ignore[arg-type]
+    norm_res = norm_plugin.evaluate_batch(
+        shared_context="void fn() { DCAppAttestService_generateAssertion(); }",
+        questions={
+            "q1": {"claim": "Calls AppAttest?"},
+            "q2": "Uses crypto?",
+            "该函数调用了 DCAppAttestService 吗": {"hypothesis": "Verify attestation call"},
+        },
+    )
+    assert norm_res["mode"] == "questions"
+    assert norm_res["evaluated"] == 3
+    # 发送给 API 的 key 全部合法 ASCII，且全部含标准 type & instructions
+    assert all(k.isascii() for k in captured_qs)
+    assert all(q["type"] == "noul" and q["instructions"] for q in captured_qs.values())
+    # 返回的 answers 自动映射回原始中文 key
+    assert "该函数调用了 DCAppAttestService 吗" in norm_res["answers"]
+    assert norm_res["answers"]["q1"]["noul"] == 0.9
+
     report: dict[str, Any] = {
         "findings": [{"address": "0x10", "title": "ptrace", "severity": "high"}]
     }

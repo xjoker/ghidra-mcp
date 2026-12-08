@@ -471,12 +471,14 @@ def register_reverse_tools(
 
     def program_export(
         program_id: str,
-        format: Literal["c", "header", "binary", "objc_header", "gzf"],
+        format: Literal["c", "header", "binary", "objc_header", "objc_h", "gzf"],
         timeout_seconds: int = 300,
         classes: list[str] | None = None,
     ) -> dict[str, object]:
+        if format == "objc_h":
+            format = "objc_header"
         if format not in {"c", "header", "binary", "objc_header", "gzf"}:
-            raise ToolInputError("format 必须是 c、header、binary、objc_header 或 gzf")
+            raise ToolInputError("format 必须是 c、header、binary、objc_header（或 objc_h）或 gzf")
         if not 1 <= timeout_seconds <= 3600:
             raise ToolInputError("timeout_seconds 必须在 1 到 3600 之间")
         if classes is not None and format != "objc_header":

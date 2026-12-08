@@ -418,6 +418,7 @@ class HardwareProfile:
                     "-XX:+UseG1GC",
                     "-XX:MaxGCPauseMillis=100",
                     "-XX:G1HeapRegionSize=16m",
+                    "-XX:G1PeriodicGCInterval=60000",
                     f"-XX:ParallelGCThreads={self.jvm_parallel_gc_threads}",
                 ]
             )
@@ -492,7 +493,12 @@ def build_hardware_profile(
     m_mib = mem_bytes / _MIB
 
     raw_xmx = int(0.55 * m_gib)
-    if 32 <= raw_xmx < 46:
+    # Linux cgroup 下 ZGC 基于 memfd/shmem 多重映射记账，在 <128 GiB 容器（如 88 GiB）上
+    # 48g 堆会膨胀至 ~69 GiB shmem 触发内核直接内存回收抖动；因此 <128 GiB 统一封顶 31g G1GC
+    #（享受 Compressed OOPs 且配合 G1PeriodicGCInterval 主动归还闲置内存），>=128 GiB 再启用 ZGC。
+    if m_gib < 128.0:
+        jvm_xmx_gib = _clamp(raw_xmx, 4, 31)
+    elif 32 <= raw_xmx < 46:
         jvm_xmx_gib = 31
     else:
         jvm_xmx_gib = _clamp(raw_xmx, 4, 64)

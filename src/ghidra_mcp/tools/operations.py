@@ -423,8 +423,21 @@ def register_operation_tools(
             raise ToolInputError(str(error)) from error
         return analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
 
-    def analysis_status(analysis_job_id: str) -> dict[str, Any]:
-        return analysis_jobs.status(analysis_job_id)
+    def analysis_status(
+        analysis_job_id: str | None = None,
+        program_id: str | None = None,
+    ) -> dict[str, Any]:
+        if analysis_job_id is not None and str(analysis_job_id).strip():
+            return analysis_jobs.status(str(analysis_job_id))
+        list_fn = getattr(analysis_jobs, "list_status", None)
+        if callable(list_fn):
+            jobs = list_fn(program_id=program_id)
+            active = next(
+                (j for j in jobs if j.get("status") in {"queued", "running", "cancelling"}),
+                None,
+            )
+            return {"active_job": active, "jobs": jobs}
+        raise ToolInputError("analysis_job_id 不得为空")
 
     def analyzers_list(program_id: str) -> list[dict[str, object]]:
         return workspace.analyzer_catalog(program_id)
@@ -443,7 +456,12 @@ def register_operation_tools(
             raise ToolInputError(str(error)) from error
         if addresses is None:
             plan = profiles.plan_for_analyzer(analyzer, _known_analyzers(program_id))
-            job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+            try:
+                job = analysis_jobs.create_and_submit(
+                    program_id, submit_analysis, plan, timeout_seconds=timeout_seconds
+                )
+            except TypeError:
+                job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
             return {"mode": "program", **job}
         if not 1 <= len(addresses) <= 500:
             raise ToolInputError("addresses 必须包含 1 到 500 个函数内地址")
@@ -462,8 +480,11 @@ def register_operation_tools(
             raise ToolInputError(str(error)) from error
         return {"mode": "functions", **outcome}
 
-    def analysis_cancel(analysis_job_id: str) -> dict[str, str | None]:
-        return analysis_jobs.cancel(analysis_job_id)
+    def analysis_cancel(analysis_job_id: str, force: bool = False) -> dict[str, str | None]:
+        try:
+            return analysis_jobs.cancel(analysis_job_id, force=force)
+        except TypeError:
+            return analysis_jobs.cancel(analysis_job_id)
 
     def data_type_get(program_id: str, path: str) -> dict[str, object]:
         program = workspace.get(program_id).getCurrentProgram()

@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
-from threading import Event, RLock
+from threading import Event, RLock, Timer
 from typing import Any, Iterator, Protocol
 from uuid import uuid4
 
@@ -294,6 +294,27 @@ class AnalysisJobJournal:
         finally:
             connection.close()
 
+    def list_jobs(
+        self, program_id: str | None = None, limit: int = 20
+    ) -> list[dict[str, str | None]]:
+        bounded = max(1, min(int(limit), 100))
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """
+                SELECT * FROM analysis_jobs
+                WHERE (? IS NULL OR program_id = ?)
+                ORDER BY
+                    CASE WHEN status IN ('queued', 'running', 'cancelling') THEN 0 ELSE 1 END,
+                    created_at DESC
+                LIMIT ?
+                """,
+                (program_id, program_id, bounded),
+            ).fetchall()
+            return [self._payload(row) for row in rows]
+        finally:
+            connection.close()
+
     def transition(
         self,
         job_id: str,
@@ -433,6 +454,8 @@ class AnalysisJobManager:
         self._cancel_requested: dict[str, Event] = {}
         self._plans: dict[str, AnalysisPlan | None] = {}
         self._monitors: dict[str, Any] = {}
+        self._worker_threads: dict[str, Any] = {}
+        self._timeouts: dict[str, int] = {}
         self._finalizing: set[str] = set()
         self._closing_programs: set[str] = set()
         self._shutdown = False
@@ -446,13 +469,18 @@ class AnalysisJobManager:
         program_id: str,
         submit: Callable[[str], object],
         plan: AnalysisPlan | None = None,
+        *,
+        timeout_seconds: int | None = None,
     ) -> dict[str, str | None]:
         with self._lock:
             job = self._create_locked(program_id, plan)
             job_id = str(job["analysis_job_id"])
+            if timeout_seconds is not None and timeout_seconds > 0:
+                self._timeouts[job_id] = int(timeout_seconds)
             try:
                 submit(job_id)
             except BaseException:
+                self._timeouts.pop(job_id, None)
                 failed = self.journal.try_transition(
                     job_id,
                     {"queued"},
@@ -505,23 +533,41 @@ class AnalysisJobManager:
         return self.journal.active(program_id)
 
     def ensure_idle(self, program_id: str) -> None:
-        """程序正在分析时快速失败，并指明任务；其他程序不受影响。"""
+        """程序正在分析时快速失败，并指明任务、阶段与已耗时；其他程序不受影响。"""
 
         active = self.journal.active(program_id)
         if active is not None:
+            job_id = str(active["analysis_job_id"])
+            details = [f"analysis_job_id={job_id}", f"状态 {active['status']}"]
+            with self._lock:
+                monitor = self._monitors.get(job_id)
+            if monitor is not None:
+                try:
+                    msg = str(monitor.getMessage() or "").strip()
+                    if msg:
+                        details.append(f"阶段 {msg[:60]}")
+                except Exception:
+                    pass
+            started = active.get("started_at")
+            if started is not None:
+                try:
+                    elapsed = round(
+                        (datetime.now(UTC) - datetime.fromisoformat(str(started))).total_seconds(),
+                        1,
+                    )
+                    details.append(f"已耗时 {elapsed}s")
+                except Exception:
+                    pass
             raise ProgramBusyError(
-                f"program_busy：程序 {program_id} 正在分析（analysis_job_id="
-                f"{active['analysis_job_id']}，状态 {active['status']}）；"
+                f"program_busy：程序 {program_id} 正在分析（{'，'.join(details)}）；"
                 "用 analysis_status 查看进度，或 analysis_cancel 取消；其他程序不受影响"
             )
 
-    def status(self, job_id: str) -> dict[str, Any]:
-        """任务状态加运行中的实时进度（来自任务自己的 TaskMonitor）。"""
-
-        job: dict[str, Any] = dict(self.journal.get(job_id))
+    def _attach_live_progress(self, job: dict[str, Any]) -> dict[str, Any]:
         job["progress"] = None
         if job["status"] not in {"running", "cancelling"}:
             return job
+        job_id = str(job["analysis_job_id"])
         with self._lock:
             monitor = self._monitors.get(job_id)
         started = job["started_at"]
@@ -537,18 +583,54 @@ class AnalysisJobManager:
             "progress": None,
             "maximum": None,
             "elapsed_seconds": elapsed,
+            "rate_per_sec": None,
+            "eta_seconds": None,
         }
         if monitor is not None:
             try:
                 progress["message"] = str(monitor.getMessage())
-                progress["progress"] = int(monitor.getProgress())
-                progress["maximum"] = int(monitor.getMaximum())
+                prog_val = int(monitor.getProgress())
+                max_val = int(monitor.getMaximum())
+                progress["progress"] = prog_val
+                progress["maximum"] = max_val
+                if elapsed is not None and elapsed > 0 and prog_val > 0:
+                    rate = round(prog_val / elapsed, 2)
+                    progress["rate_per_sec"] = rate
+                    if max_val > prog_val and rate > 0:
+                        progress["eta_seconds"] = round((max_val - prog_val) / rate, 1)
             except Exception:
                 pass
         job["progress"] = progress
         return job
 
-    def cancel(self, job_id: str) -> dict[str, str | None]:
+    def status(self, job_id: str) -> dict[str, Any]:
+        """任务状态加运行中的实时进度（含速率与预估剩余时间）。"""
+
+        job: dict[str, Any] = dict(self.journal.get(job_id))
+        return self._attach_live_progress(job)
+
+    def list_status(
+        self, program_id: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """列出活跃及近期分析任务（运行中任务自动附带实时进度）。"""
+
+        return [
+            self._attach_live_progress(dict(item))
+            for item in self.journal.list_jobs(program_id=program_id, limit=limit)
+        ]
+
+    @staticmethod
+    def _interrupt_worker(worker_thread: Any) -> None:
+        if worker_thread is None:
+            return
+        interrupt = getattr(worker_thread, "interrupt", None)
+        if callable(interrupt):
+            try:
+                interrupt()
+            except Exception:
+                pass
+
+    def cancel(self, job_id: str, *, force: bool = False) -> dict[str, str | None]:
         while True:
             job = self.journal.get(job_id)
             status = job["status"]
@@ -561,6 +643,7 @@ class AnalysisJobManager:
                 requested = self._cancel_requested.setdefault(job_id, Event())
                 requested.set()
                 monitor = self._monitors.get(job_id)
+                worker_thread = self._worker_threads.get(job_id)
             if status == "queued":
                 result = self.journal.try_transition(
                     job_id,
@@ -573,6 +656,13 @@ class AnalysisJobManager:
                     return result
                 continue
             if status == "cancelling":
+                if monitor is not None:
+                    try:
+                        monitor.cancel()
+                    except Exception:
+                        pass
+                # 重复 cancel 或显式 force=True 时尝试中断卡住的 Java 工作线程。
+                self._interrupt_worker(worker_thread)
                 return job
             if status == "running":
                 result = self.journal.try_transition(
@@ -583,6 +673,8 @@ class AnalysisJobManager:
                 )
                 if monitor is not None and result["status"] == "cancelling":
                     monitor.cancel()
+                if force and result["status"] == "cancelling":
+                    self._interrupt_worker(worker_thread)
                 if result["status"] == "cancelling":
                     return result
                 if result["status"] in TERMINAL_STATUSES:
@@ -641,6 +733,20 @@ class AnalysisJobManager:
         with self._lock:
             requested = self._cancel_requested.setdefault(job_id, Event())
             plan = self._plans.get(job_id)
+            timeout_seconds = self._timeouts.pop(job_id, None)
+        watchdog: Timer | None = None
+        if timeout_seconds is not None and timeout_seconds > 0:
+            watchdog = Timer(timeout_seconds, lambda: self.cancel(job_id, force=True))
+            watchdog.daemon = True
+            watchdog.start()
+        try:
+            import jpype  # type: ignore[import-not-found]
+
+            if jpype.isJVMStarted():
+                with self._lock:
+                    self._worker_threads[job_id] = jpype.JClass("java.lang.Thread").currentThread()
+        except Exception:
+            pass
         phase = "analysis"
         result = job
         analysis_log: str | None = None
@@ -701,8 +807,11 @@ class AnalysisJobManager:
                             cancel_requested=requested.is_set,
                         )
                     finally:
+                        if watchdog is not None:
+                            watchdog.cancel()
                         with self._lock:
                             self._monitors.pop(job_id, None)
+                            self._worker_threads.pop(job_id, None)
                     if requested.is_set():
                         raise AnalysisCancelled("自动分析已由客户端取消")
                 except AnalysisCancelled:

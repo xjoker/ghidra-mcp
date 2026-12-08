@@ -737,3 +737,71 @@ def test_five_mcp_prompts_registered_and_renderable(transfer, triage_enabled: bo
             assert "triage(" in text
         else:
             assert "ghidra_exec" in text
+
+
+def test_analysis_jobs_busy_stage_rate_eta_list_and_force_interrupt(tmp_path) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager, ProgramBusyError
+    from ghidra_mcp.tools.operations import register_operation_tools
+    from ghidra_mcp.registry import ToolRegistry
+
+    class _FakeMonitor:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def getMessage(self) -> str:
+            return "Disassembled 1 K"
+
+        def getProgress(self) -> int:
+            return 500
+
+        def getMaximum(self) -> int:
+            return 1000
+
+    class _FakeThread:
+        def __init__(self) -> None:
+            self.interrupted = False
+
+        def interrupt(self) -> None:
+            self.interrupted = True
+
+    class _FakeWorkspace:
+        def contains(self, program_id: str) -> bool:
+            return program_id == "p1"
+
+    journal = AnalysisJobJournal(tmp_path / "jobs.db")
+    mgr = AnalysisJobManager(journal, _FakeWorkspace())  # type: ignore[arg-type]
+    job = mgr.create("p1")
+    job_id = str(job["analysis_job_id"])
+    journal.try_transition(job_id, {"queued"}, "running")
+    mon = _FakeMonitor()
+    worker_thread = _FakeThread()
+    mgr.publish_monitor(job_id, mon)
+    mgr._worker_threads[job_id] = worker_thread
+
+    # 1. ProgramBusyError includes stage & elapsed
+    with pytest.raises(ProgramBusyError) as exc_info:
+        mgr.ensure_idle("p1")
+    assert job_id in str(exc_info.value)
+    assert "Disassembled 1 K" in str(exc_info.value)
+
+    # 2. status() includes rate_per_sec & eta_seconds keys
+    st = mgr.status(job_id)
+    assert st["progress"]["message"] == "Disassembled 1 K"
+    assert "rate_per_sec" in st["progress"]
+    assert "eta_seconds" in st["progress"]
+
+    # 3. analysis_status without analysis_job_id returns active_job + jobs
+    reg = ToolRegistry(max_default_tools=None)
+    register_operation_tools(reg, _FakeWorkspace(), mgr, lambda _id: None)  # type: ignore[arg-type]
+    listed = reg.get("analysis_status").handler(program_id="p1")
+    assert listed["active_job"]["analysis_job_id"] == job_id
+    assert len(listed["jobs"]) == 1
+
+    # 4. cancel(force=True) interrupts worker thread
+    res = reg.get("analysis_cancel").handler(analysis_job_id=job_id, force=True)
+    assert res["status"] == "cancelling"
+    assert mon.cancelled is True
+    assert worker_thread.interrupted is True

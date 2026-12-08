@@ -112,7 +112,7 @@ def test_32c_64g_clamps_to_31g_avoiding_compressed_oops_dead_zone() -> None:
     assert "-XX:+UseZGC" not in profile.jvm_extra_args()
 
 
-def test_tier_xl_64c_88g_profile_uses_zgc_and_full_scaling() -> None:
+def test_tier_xl_64c_88g_profile_uses_g1_compressed_oops_to_avoid_zgc_shmem_bloat() -> None:
     from ghidra_mcp.hardware import build_hardware_profile, compute_tmpfs_staging_bytes
 
     mem = 88 * _GIB
@@ -124,16 +124,16 @@ def test_tier_xl_64c_88g_profile_uses_zgc_and_full_scaling() -> None:
         tmpfs_staging_bytes=staging,
     )
 
-    assert profile.jvm_xmx_gib == 48
-    assert profile.jvm_xms_gib == 24
-    assert profile.jvm_gc == "zgc"
+    assert profile.jvm_xmx_gib == 31
+    assert profile.jvm_xms_gib == 15
+    assert profile.jvm_gc == "g1"
     assert profile.jvm_parallel_gc_threads == 16
     assert profile.jvm_conc_gc_threads == 6
     assert profile.ghidra_cpu_override == 32
-    assert profile.ghidra_buffer_mgr_mb == 1536
+    assert profile.ghidra_buffer_mgr_mb == 1015
     assert profile.tool_workers == 48
     assert profile.analysis_workers == 32
-    assert profile.analysis_weight_budget == 48
+    assert profile.analysis_weight_budget == 31
     assert profile.decompiler_pool_max == 32
     assert profile.triage_decompile_workers == 24
     assert profile.engine_threads == 32
@@ -147,12 +147,29 @@ def test_tier_xl_64c_88g_profile_uses_zgc_and_full_scaling() -> None:
     assert profile.tmpfs_staging_bytes == int(0.60 * 20 * _GIB)
 
     args = profile.jvm_extra_args()
-    assert "-Xms24g" in args
+    assert "-Xms15g" in args
     assert "-XX:+AlwaysPreTouch" in args
-    assert "-XX:+UseZGC" in args
+    assert "-XX:+UseG1GC" in args
+    assert "-XX:G1PeriodicGCInterval=60000" in args
+    assert "-XX:+UseZGC" not in args
     assert "-XX:ParallelGCThreads=16" in args
-    assert "-XX:ConcGCThreads=6" in args
     assert "-XX:ActiveProcessorCount=64" in args
+
+
+def test_tier_xxl_64c_128g_profile_uses_zgc() -> None:
+    from ghidra_mcp.hardware import build_hardware_profile
+
+    profile = build_hardware_profile(
+        effective_cpus=64,
+        memory_bytes=128 * _GIB,
+        tmpfs_dir=Path("/dev/shm"),
+        tmpfs_staging_bytes=12 * _GIB,
+    )
+    assert profile.jvm_xmx_gib == 64
+    assert profile.jvm_gc == "zgc"
+    args = profile.jvm_extra_args()
+    assert "-XX:+UseZGC" in args
+    assert "-XX:+UseG1GC" not in args
     assert "-Dcpu.core.override=32" in args
     assert "-Dghidra.mcp.db.cache.mb=1536" in args
     assert "-Djava.io.tmpdir=/dev/shm" in args

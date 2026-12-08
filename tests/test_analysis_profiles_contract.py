@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 import sys
 import types
@@ -14,7 +15,10 @@ from ghidra_mcp.analyzers import (
     CALL_FIXUP_ANALYZER,
     CREATE_ADDRESS_TABLES_ANALYZER,
     DECOMPILER_SWITCH_ANALYZER,
+    NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
+    NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER,
     OBJC_MESSAGE_ANALYZER,
+    SHARED_RETURN_CALLS_ANALYZER,
     STACK_ANALYZER,
     AnalyzerSelectionError,
 )
@@ -27,6 +31,9 @@ KNOWN = (
     CALL_FIXUP_ANALYZER,
     BASIC_CONSTANT_REFERENCE_ANALYZER,
     CREATE_ADDRESS_TABLES_ANALYZER,
+    SHARED_RETURN_CALLS_ANALYZER,
+    NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
+    NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER,
     "Objective-C Type Metadata Analyzer",
 )
 EXPECTED_FAST_DISABLED = frozenset(
@@ -37,17 +44,24 @@ EXPECTED_FAST_DISABLED = frozenset(
         BASIC_CONSTANT_REFERENCE_ANALYZER,
         CREATE_ADDRESS_TABLES_ANALYZER,
         STACK_ANALYZER,
+        SHARED_RETURN_CALLS_ANALYZER,
+        NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
     }
 )
 
 
 def test_profile_table_is_data_fast_disables_heavy_analyzers() -> None:
     assert analyzers.PROFILES == {"fast": EXPECTED_FAST_DISABLED, "full": frozenset()}
+    assert NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER not in EXPECTED_FAST_DISABLED
     fast = analyzers.plan_for_profile("fast", None, KNOWN)
     full = analyzers.plan_for_profile("full", None, KNOWN)
     assert dict(fast.analyzers) == {name: False for name in EXPECTED_FAST_DISABLED}
+    assert dict(fast.sub_options) == {
+        f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Repair Flow Damage": False,
+        f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks": False,
+    }
     assert fast.defers_objc_messages
-    assert full.analyzers == () and not full.defers_objc_messages
+    assert full.analyzers == () and full.sub_options == () and not full.defers_objc_messages
     assert analyzers.DEFAULT_PROFILE == "fast"
 
 
@@ -70,6 +84,8 @@ def test_overrides_adjust_the_profile_by_exact_name() -> None:
         CALL_FIXUP_ANALYZER: False,
         BASIC_CONSTANT_REFERENCE_ANALYZER: False,
         CREATE_ADDRESS_TABLES_ANALYZER: False,
+        SHARED_RETURN_CALLS_ANALYZER: False,
+        NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER: False,
     }
     assert plan.label == "fast+overrides"
     assert not plan.defers_objc_messages
@@ -90,14 +106,26 @@ def test_a_recorded_profile_covers_equal_or_weaker_requests_only() -> None:
     assert analyzers.covers("fast+overrides", "fast")
     assert analyzers.covers("full", "fast") and analyzers.covers("full", "full")
     assert not analyzers.covers("fast", "full")
+    assert not analyzers.covers("fast+partial", "fast")
+    assert not analyzers.covers("fast+overrides+partial", "fast")
+    assert not analyzers.covers("full+partial", "fast")
+    assert not analyzers.covers("full+partial", "full")
     assert not analyzers.covers(None, "fast")
 
 
 class Options:
-    def __init__(self) -> None:
+    def __init__(self, option_names: Iterable[str] = ()) -> None:
         self.values: dict[str, object] = {}
+        self.option_names: set[str] = set(option_names)
+        self.restored: list[str] = []
+
+    def getOptionNames(self) -> list[str]:
+        return sorted(self.option_names | set(self.values))
 
     def setBoolean(self, name: str, value: bool) -> None:
+        self.values[name] = value
+
+    def setInt(self, name: str, value: int) -> None:
         self.values[name] = value
 
     def setString(self, name: str, value: str) -> None:
@@ -105,6 +133,10 @@ class Options:
 
     def getString(self, name: str, default):
         return self.values.get(name, default)
+
+    def restoreDefaultValue(self, name: str) -> None:
+        self.restored.append(name)
+        self.values.pop(name, None)
 
 
 class PropertyMap:
@@ -130,13 +162,17 @@ class Function:
 
 
 class Analyzer:
-    def __init__(self, applicable: bool = True) -> None:
+    def __init__(self, applicable: bool = True, default_enabled: bool = True) -> None:
         self.applicable = applicable
+        self.default_enabled = default_enabled
         self.bodies: list[str] = []
         self.ended = 0
 
     def canAnalyze(self, _program) -> bool:
         return self.applicable
+
+    def getDefaultEnablement(self, _program) -> bool:
+        return self.default_enabled
 
     def added(self, _program, body, _monitor, _log) -> bool:
         self.bodies.append(body)
@@ -147,12 +183,15 @@ class Analyzer:
 
 
 class Manager:
-    def __init__(self, analyzer: Analyzer) -> None:
+    def __init__(
+        self, analyzer: Analyzer, extra: dict[str, Analyzer] | None = None
+    ) -> None:
         self.analyzer = analyzer
+        self.by_name: dict[str, Analyzer] = {OBJC_MESSAGE_ANALYZER: analyzer, **(extra or {})}
         self.initialized = 0
 
     def getAnalyzer(self, name: str):
-        return self.analyzer if name == OBJC_MESSAGE_ANALYZER else None
+        return self.by_name.get(name)
 
     def initializeOptions(self) -> None:
         self.initialized += 1
@@ -202,7 +241,7 @@ class Monitor:
         pass
 
 
-def test_plan_is_recorded_on_the_program_and_defers_objc_only_for_fast() -> None:
+def test_plan_is_recorded_on_the_program_and_defers_objc_only_for_fast(fake_ghidra) -> None:
     program = Program()
     analyzers.apply_plan(program, analyzers.plan_for_profile("fast", None, KNOWN))
     assert program.getOptions("Analyzers").values == {name: False for name in EXPECTED_FAST_DISABLED}
@@ -213,6 +252,92 @@ def test_plan_is_recorded_on_the_program_and_defers_objc_only_for_fast() -> None
         "analysis_profile": "full",
         "objc_messages": "resolved",
     }
+
+
+def test_apply_plan_writes_existing_sub_options_and_restores_defaults_on_fast_to_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extra = {
+        name: Analyzer(default_enabled=(name != CALL_FIXUP_ANALYZER))
+        for name in EXPECTED_FAST_DISABLED
+        if name != OBJC_MESSAGE_ANALYZER
+    }
+    manager = Manager(Analyzer(default_enabled=True), extra=extra)
+    monkeypatch.setattr(analyzers, "_manager", lambda _program: manager)
+
+    program = Program()
+    repair_key = f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Repair Flow Damage"
+    bookmark_key = f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks"
+    int_key = f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Max Depth"
+    program.options["Analyzers"] = Options(option_names={repair_key, int_key})
+
+    fast = analyzers.plan_for_profile("fast", None, KNOWN)
+    custom = analyzers.AnalysisPlan(
+        label="fast",
+        profile="fast",
+        analyzers=fast.analyzers,
+        sub_options=(*fast.sub_options, (int_key, 42), ("Missing.Option", True)),
+    )
+    analyzers.apply_plan(program, custom)
+
+    opts = program.getOptions("Analyzers")
+    for name in EXPECTED_FAST_DISABLED:
+        assert opts.values[name] is False
+    assert opts.values[repair_key] is False
+    assert opts.values[int_key] == 42
+    assert bookmark_key not in opts.values
+    assert "Missing.Option" not in opts.values
+
+    # Upgrading fast -> full restores each profile analyzer's default enablement.
+    analyzers.apply_plan(program, analyzers.plan_for_profile("full", None, KNOWN))
+    for name in EXPECTED_FAST_DISABLED:
+        assert opts.values[name] is (name != CALL_FIXUP_ANALYZER)
+    assert repair_key in opts.restored
+
+
+def test_record_plan_marks_objc_resolved_for_non_objc_programs_and_supports_partial(
+    fake_ghidra,
+) -> None:
+    program = Program()
+    fake_ghidra.applicable = False
+    fast = analyzers.plan_for_profile("fast", None, KNOWN)
+    analyzers.record_plan(program, fast)
+    assert analyzers.read_state(program) == {
+        "analysis_profile": "fast",
+        "objc_messages": "resolved",
+    }
+
+    fake_ghidra.applicable = True
+    analyzers.record_plan(program, fast, partial=True)
+    assert analyzers.read_state(program) == {
+        "analysis_profile": "fast+partial",
+        "objc_messages": "pending",
+    }
+
+
+def test_fast_flow_helpers_gracefully_fallback_and_delegate_to_java_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(sys.modules, "ghidra.mcp", raising=False)
+    assert analyzers.run_fast_premark_noreturn(Program(), Monitor()) is None
+    assert analyzers.run_fast_tail_calls(Program(), Monitor()) == {}
+
+    class FakeFastFlowHelper:
+        @staticmethod
+        def premarkNoReturn(_program, _monitor) -> int:
+            return 17
+
+        @staticmethod
+        def applyFastTailCalls(_program, _monitor) -> list[int]:
+            return [23, 4096]
+
+    mcp_mod = types.ModuleType("ghidra.mcp")
+    mcp_mod.FastFlowHelper = FakeFastFlowHelper
+    monkeypatch.setitem(sys.modules, "ghidra", types.ModuleType("ghidra"))
+    monkeypatch.setitem(sys.modules, "ghidra.mcp", mcp_mod)
+
+    assert analyzers.run_fast_premark_noreturn(Program(), Monitor()) == 17
+    assert analyzers.run_fast_tail_calls(Program(), Monitor()) == {"marked": 23, "scanned": 4096}
 
 
 def test_objc_messages_resolve_once_per_function_and_only_when_deferred(fake_ghidra) -> None:
@@ -241,6 +366,12 @@ def test_programs_without_objective_c_are_not_resolved(fake_ghidra) -> None:
     program = Program()
     fake_ghidra.applicable = False
     analyzers.record_plan(program, analyzers.plan_for_profile("fast", None, KNOWN))
+    assert analyzers.read_state(program)["objc_messages"] == analyzers.OBJC_RESOLVED
+    assert analyzers.resolve_objc_messages(program, Function("100"), Monitor()) is True
+    assert fake_ghidra.bodies == []
+
+    # 遗留数据库若曾写入 pending，也会在 canAnalyze=False 时跳过。
+    program.getOptions("ghidra-mcp").setString("objc_messages", analyzers.OBJC_PENDING)
     assert analyzers.resolve_objc_messages(program, Function("100"), Monitor()) is False
     assert fake_ghidra.bodies == []
 

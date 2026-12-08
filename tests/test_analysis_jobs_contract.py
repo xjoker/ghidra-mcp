@@ -42,10 +42,25 @@ class BlockingPyGhidra:
         return "Swift demangler not found\n"
 
 
+class FakeOptions:
+    def __init__(self) -> None:
+        self.values: dict[str, object] = {}
+
+    def setString(self, name: str, value: str) -> None:
+        self.values[name] = value
+
+    def getString(self, name: str, default):
+        return self.values.get(name, default)
+
+
 class FakeProgram:
     def __init__(self) -> None:
         self.events: list[tuple[str, object]] = []
         self.undo_name: str | None = None
+        self.options: dict[str, FakeOptions] = {}
+
+    def getOptions(self, name: str) -> FakeOptions:
+        return self.options.setdefault(name, FakeOptions())
 
     def startTransaction(self, description: str) -> int:
         self.events.append(("start", description))
@@ -83,7 +98,7 @@ class FakeRuntime:
         self.release = Event()
         self.log: str | None = None
 
-    def analyze(self, program, *, publish_monitor, cancel_requested) -> str | None:
+    def analyze(self, program, *, plan=None, publish_monitor, cancel_requested) -> str | None:
         publish_monitor(self.monitor)
         self.published.set()
         if self.outcome == "blocking":
@@ -115,6 +130,7 @@ class FakeWorkspace:
         self.save_started = Event()
         self.release_save = Event()
         self.save_calls = 0
+        self.save_kwargs: list[dict[str, bool]] = []
         self.program_ids = {"program-1"}
 
     def contains(self, program_id: str) -> bool:
@@ -124,9 +140,21 @@ class FakeWorkspace:
         assert program_id == "program-1"
         return self.api
 
-    def save(self, program_id: str) -> None:
+    def save(
+        self,
+        program_id: str,
+        *,
+        preserve_search_index: bool = False,
+        preserve_memory_mirror: bool = False,
+    ) -> None:
         assert program_id == "program-1"
         self.save_calls += 1
+        self.save_kwargs.append(
+            {
+                "preserve_search_index": preserve_search_index,
+                "preserve_memory_mirror": preserve_memory_mirror,
+            }
+        )
         self.save_started.set()
         if self.block_save:
             self.release_save.wait()
@@ -247,8 +275,8 @@ def test_cancel_running_job_only_calls_published_monitor_cancel(tmp_path: Path) 
     assert cancelled["status"] == "cancelling"
     assert workspace.runtime.monitor.cancel_calls == 1
     assert manager.get(created["analysis_job_id"])["status"] == "cancelled"
-    assert workspace.save_calls == 0
-    assert workspace.program.events[-1] == ("end", False)
+    assert workspace.save_calls == 1
+    assert workspace.program.events[-1] == ("end", True)
 
 
 def test_cancel_before_monitor_publication_is_delivered_when_published(tmp_path: Path) -> None:
@@ -439,7 +467,7 @@ def test_runtime_distinguishes_normal_self_cancel_timeout_and_explicit_cancel(
     ("outcome", "fail_save", "status", "error", "save_calls", "last_event"),
     [
         ("success", False, "completed", None, 1, ("end", True)),
-        ("timeout", False, "failed", "analysis_timeout", 0, ("end", False)),
+        ("timeout", False, "failed", "analysis_timeout", 1, ("end", True)),
         ("error", False, "failed", "analysis_failed", 0, ("end", False)),
         ("success", True, "failed", "persistence_failed", 1, ("undo", "Run analysis")),
     ],
@@ -685,3 +713,100 @@ def test_journal_upgrades_a_database_created_before_log_tail_existed(tmp_path: P
     journal.transition(job["analysis_job_id"], "running")
     done = journal.transition(job["analysis_job_id"], "completed", log_tail="ok")
     assert done["log_tail"] == "ok"
+
+
+def _install_fake_task_times(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    import sys
+    import types
+
+    class FakeAutoAnalysisManager:
+        @staticmethod
+        def getAnalysisManager(_program):
+            return types.SimpleNamespace(getTaskTimesString=lambda: text)
+
+    for name in (
+        "ghidra",
+        "ghidra.app",
+        "ghidra.app.plugin",
+        "ghidra.app.plugin.core",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    analysis_mod = types.ModuleType("ghidra.app.plugin.core.analysis")
+    analysis_mod.AutoAnalysisManager = FakeAutoAnalysisManager
+    monkeypatch.setitem(sys.modules, "ghidra.app.plugin.core.analysis", analysis_mod)
+
+
+def test_partial_commit_on_cancel_and_timeout_records_partial_profile_and_task_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers
+
+    _install_fake_task_times(monkeypatch, "Decompiler Switch Analysis: 12.3s")
+    plan = analyzers.AnalysisPlan(label="fast", profile="fast")
+
+    # Cancel case
+    cancel_ws = FakeWorkspace("blocking")
+    (tmp_path / "cancel").mkdir()
+    cancel_mgr, _ = _manager(tmp_path / "cancel", cancel_ws)
+    cancel_job = cancel_mgr.create("program-1", plan=plan)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(cancel_mgr.run, cancel_job["analysis_job_id"])
+        assert cancel_ws.runtime.published.wait(1)
+        cancel_mgr.cancel(cancel_job["analysis_job_id"])
+        cancel_ws.runtime.release.set()
+        future.result(timeout=1)
+
+    cancelled = cancel_mgr.get(cancel_job["analysis_job_id"])
+    assert cancelled["status"] == "cancelled"
+    assert "Decompiler Switch Analysis: 12.3s" in (cancelled["log_tail"] or "")
+    assert cancel_ws.save_calls == 1
+    assert cancel_ws.save_kwargs == [
+        {"preserve_search_index": False, "preserve_memory_mirror": True}
+    ]
+    assert analyzers.read_state(cancel_ws.program)["analysis_profile"] == "fast+partial"
+    assert not analyzers.covers(analyzers.read_state(cancel_ws.program)["analysis_profile"], "fast")
+
+    # Timeout case
+    timeout_ws = FakeWorkspace("timeout")
+    (tmp_path / "timeout").mkdir()
+    timeout_mgr, _ = _manager(tmp_path / "timeout", timeout_ws)
+    timeout_job = timeout_mgr.create("program-1", plan=plan)
+    timeout_mgr.run(timeout_job["analysis_job_id"])
+
+    timed_out = timeout_mgr.get(timeout_job["analysis_job_id"])
+    assert timed_out["status"] == "failed"
+    assert timed_out["error"] == "analysis_timeout"
+    assert (timed_out["log_tail"] or "").startswith("TimeoutError:")
+    assert "Decompiler Switch Analysis: 12.3s" in (timed_out["log_tail"] or "")
+    assert timeout_ws.save_calls == 1
+    assert timeout_ws.save_kwargs == [
+        {"preserve_search_index": False, "preserve_memory_mirror": True}
+    ]
+    assert analyzers.read_state(timeout_ws.program)["analysis_profile"] == "fast+partial"
+
+
+def test_persist_preserves_memory_mirror_and_search_index_for_basic_constant_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers
+
+    _install_fake_task_times(monkeypatch, "Basic Constant Reference Analyzer: 4.5s")
+
+    workspace = FakeWorkspace()
+    workspace.runtime.log = "analysis done"
+    manager, _ = _manager(tmp_path, workspace)
+    plan = analyzers.AnalysisPlan(
+        label=f"analyzer:{analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER}",
+        profile=None,
+        only=analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+    )
+    job = manager.create("program-1", plan=plan)
+    manager.run(job["analysis_job_id"])
+
+    done = manager.get(job["analysis_job_id"])
+    assert done["status"] == "completed"
+    assert "analysis done" in (done["log_tail"] or "")
+    assert "Basic Constant Reference Analyzer: 4.5s" in (done["log_tail"] or "")
+    assert workspace.save_kwargs == [
+        {"preserve_search_index": True, "preserve_memory_mirror": True}
+    ]

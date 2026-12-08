@@ -26,6 +26,9 @@ CALL_FIXUP_ANALYZER = "Call-Fixup Installer"
 BASIC_CONSTANT_REFERENCE_ANALYZER = "Basic Constant Reference Analyzer"
 CREATE_ADDRESS_TABLES_ANALYZER = "Create Address Tables"
 STACK_ANALYZER = "Stack"
+SHARED_RETURN_CALLS_ANALYZER = "Shared Return Calls"
+NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER = "Non-Returning Functions - Discovered"
+NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER = "Non-Returning Functions - Known"
 SWIFT_DEMANGLER = "Demangler Swift"
 # 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
 _SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
@@ -40,9 +43,19 @@ PROFILES: Mapping[str, frozenset[str]] = {
             BASIC_CONSTANT_REFERENCE_ANALYZER,
             CREATE_ADDRESS_TABLES_ANALYZER,
             STACK_ANALYZER,
+            SHARED_RETURN_CALLS_ANALYZER,
+            NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
         }
     ),
     "full": frozenset(),
+}
+# 档位 -> 该档位覆盖的分析器子选项（Analyzers 选项表里的 "<Analyzer>.<Option>" 键）。
+PROFILE_SUB_OPTIONS: Mapping[str, Mapping[str, object]] = {
+    "fast": {
+        f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Repair Flow Damage": False,
+        f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks": False,
+    },
+    "full": {},
 }
 
 _STATE_OPTIONS = "ghidra-mcp"
@@ -64,6 +77,7 @@ class AnalysisPlan:
     profile: str | None
     analyzers: tuple[tuple[str, bool], ...] = ()
     only: str | None = None
+    sub_options: tuple[tuple[str, object], ...] = ()
 
     @property
     def defers_objc_messages(self) -> bool:
@@ -100,7 +114,8 @@ def plan_for_profile(
     for name, enabled in (overrides or {}).items():
         effective[require_analyzer(name, known)] = bool(enabled)
     label = profile if not overrides else f"{profile}+overrides"
-    return AnalysisPlan(label, profile, tuple(sorted(effective.items())))
+    sub_options = tuple(sorted(PROFILE_SUB_OPTIONS.get(profile, {}).items()))
+    return AnalysisPlan(label, profile, tuple(sorted(effective.items())), sub_options=sub_options)
 
 
 def plan_for_analyzer(name: str, known_analyzers: Iterable[str]) -> AnalysisPlan:
@@ -108,11 +123,14 @@ def plan_for_analyzer(name: str, known_analyzers: Iterable[str]) -> AnalysisPlan
 
 
 def covers(recorded: str | None, requested: str) -> bool:
-    """已记录的分析档位是否已满足请求：完全相同，或已做过更全的 full。"""
+    """已记录的分析档位是否已满足请求：完全相同，或已做过更全的 full；部分提交不覆盖完整档位。"""
 
     if recorded is None:
         return False
-    base = recorded.split("+", 1)[0]
+    parts = recorded.split("+")
+    if "partial" in parts[1:]:
+        return False
+    base = parts[0]
     return base == requested or base == "full"
 
 
@@ -148,18 +166,65 @@ def list_analyzers(program: Any) -> list[dict[str, object]]:
     return rows
 
 
+def _objc_analyzer_applicable(program: Any) -> bool:
+    try:
+        analyzer = _manager(program).getAnalyzer(OBJC_MESSAGE_ANALYZER)
+    except ImportError:
+        return False
+    return analyzer is not None and bool(analyzer.canAnalyze(program))
+
+
 def apply_plan(program: Any, plan: AnalysisPlan) -> None:
-    """把档位的分析器开关写进程序的 Analyzers 选项，随后 Ghidra 的 initializeOptions 会读取它们。"""
+    """把档位的分析器开关与子选项写进程序的 Analyzers 选项，随后 Ghidra 的 initializeOptions 会读取它们。"""
 
-    if not plan.analyzers:
+    explicit = dict(plan.analyzers)
+    all_profile_analyzers: set[str] = set().union(*PROFILES.values())
+    target_names = sorted(all_profile_analyzers | set(explicit))
+    restore_names = [name for name in target_names if name not in explicit]
+    all_profile_sub_options: set[str] = set().union(
+        *(opts.keys() for opts in PROFILE_SUB_OPTIONS.values())
+    )
+    plan_sub_options = dict(plan.sub_options)
+    restore_sub_options = (
+        sorted(all_profile_sub_options - set(plan_sub_options))
+        if plan.profile is not None
+        else []
+    )
+    if not target_names and not plan.sub_options and not restore_sub_options:
         return
+
+    manager = _manager(program) if restore_names else None
     options = program.getOptions(_ANALYZER_OPTIONS)
+    get_option_names = getattr(options, "getOptionNames", None)
+    existing_option_names = (
+        {str(name) for name in get_option_names()} if callable(get_option_names) else set()
+    )
+    restore_default = getattr(options, "restoreDefaultValue", None)
+
     with program_transaction(program, "Apply analysis profile"):
-        for name, enabled in plan.analyzers:
-            options.setBoolean(name, enabled)
+        for name in target_names:
+            if name in explicit:
+                options.setBoolean(name, explicit[name])
+            elif manager is not None:
+                analyzer = manager.getAnalyzer(name)
+                if analyzer is not None:
+                    options.setBoolean(name, bool(analyzer.getDefaultEnablement(program)))
+        for opt_name, value in plan.sub_options:
+            if opt_name not in existing_option_names:
+                continue
+            if isinstance(value, bool):
+                options.setBoolean(opt_name, value)
+            elif isinstance(value, int):
+                options.setInt(opt_name, value)
+            elif isinstance(value, str):
+                options.setString(opt_name, value)
+        if callable(restore_default):
+            for opt_name in restore_sub_options:
+                if opt_name in existing_option_names:
+                    restore_default(opt_name)
 
 
-def record_plan(program: Any, plan: AnalysisPlan) -> None:
+def record_plan(program: Any, plan: AnalysisPlan, *, partial: bool = False) -> None:
     """持久化“按哪个档位分析过”，以及 Objective-C 消息是否仍待按需解析。"""
 
     if plan.profile is None:
@@ -168,12 +233,18 @@ def record_plan(program: Any, plan: AnalysisPlan) -> None:
     overrides = {
         name: enabled for name, enabled in plan.analyzers if name not in PROFILES[plan.profile]
     }
+    label = (
+        f"{plan.label}+partial" if partial and not plan.label.endswith("+partial") else plan.label
+    )
+    objc_state = (
+        OBJC_PENDING
+        if plan.defers_objc_messages and _objc_analyzer_applicable(program)
+        else OBJC_RESOLVED
+    )
     with program_transaction(program, "Record analysis profile"):
-        state.setString("analysis_profile", plan.label)
+        state.setString("analysis_profile", label)
         state.setString("analysis_overrides", json.dumps(overrides, sort_keys=True))
-        state.setString(
-            "objc_messages", OBJC_PENDING if plan.defers_objc_messages else OBJC_RESOLVED
-        )
+        state.setString("objc_messages", objc_state)
 
 
 def read_state(program: Any) -> dict[str, str | None]:
@@ -292,6 +363,33 @@ def resolve_objc_messages(
         after=remember,
     )
     return True
+
+
+def _fast_flow_helper() -> Any | None:
+    try:
+        from ghidra.mcp import FastFlowHelper
+    except ImportError:
+        return None
+    return FastFlowHelper
+
+
+def run_fast_premark_noreturn(program: Any, monitor: Any) -> int | None:
+    """调用 ghidra.mcp.FastFlowHelper.premarkNoReturn 预标已知 noreturn 函数及 stub；不可用时返回 None。"""
+
+    helper = _fast_flow_helper()
+    if helper is None:
+        return None
+    return int(helper.premarkNoReturn(program, monitor))
+
+
+def run_fast_tail_calls(program: Any, monitor: Any) -> dict[str, int]:
+    """调用 ghidra.mcp.FastFlowHelper.applyFastTailCalls 标记无条件尾调用跳转；不可用时返回空字典。"""
+
+    helper = _fast_flow_helper()
+    if helper is None:
+        return {}
+    counts = helper.applyFastTailCalls(program, monitor)
+    return {"marked": int(counts[0]), "scanned": int(counts[1])}
 
 
 def swift_symbol_names(program: Any) -> list[str]:

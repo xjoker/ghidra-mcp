@@ -19,6 +19,7 @@ from .tools.programs import register_program_tools
 from .tools.reverse import register_reverse_tools
 from .tools.swift import register_swift_tools
 from .tools.triage import register_triage_tools
+from .tools.triage_plugin_tools import register_triage_plugin_tools
 from .tools.writes import register_write_tools
 
 
@@ -27,8 +28,12 @@ def build_default_registry(
     analysis_jobs: Any,
     submit_analysis: Callable[[str], object],
     transfer: FileTransfer,
+    *,
+    triage_plugin: Any | None = None,
+    program_locks: Any | None = None,
 ) -> ToolRegistry:
-    registry = ToolRegistry()
+    enabled_groups = ("triage",) if (triage_plugin is not None and triage_plugin.enabled) else ()
+    registry = ToolRegistry(enabled_groups=enabled_groups)
     register_program_tools(registry, workspace, analysis_jobs, submit_analysis, transfer)
     register_navigation_tools(registry, workspace)
     register_listing_tools(registry, workspace)
@@ -42,5 +47,9 @@ def build_default_registry(
     register_reverse_tools(registry, workspace, transfer)
     register_file_tools(registry, workspace, transfer)
     register_android_tools(registry, workspace, transfer.store)
-    register_triage_tools(registry, workspace, analysis_jobs)
+    register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
+    if triage_plugin is not None and triage_plugin.enabled:
+        register_triage_plugin_tools(
+            registry, workspace, triage_plugin, program_locks=program_locks
+        )
     return registry

@@ -406,7 +406,10 @@ def _soname(program: Any) -> str | None:
 
 
 def register_triage_tools(
-    registry: ToolRegistry, workspace: ProgramWorkspace, analysis_jobs: Any
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    triage_plugin: Any | None = None,
 ) -> None:
     def imports_resolve(
         program_id: str,
@@ -498,6 +501,7 @@ def register_triage_tools(
         categories: list[str] | None = None,
         limit: int = 100,
         offset: int = 0,
+        triage: bool | None = None,
     ) -> dict[str, Any]:
         if not 1 <= limit <= 500:
             raise ToolInputError("limit 必须在 1 到 500 之间")
@@ -570,7 +574,7 @@ def register_triage_tools(
             warnings.append(
                 f"提取的可打印字符串达到上限（{security._MAX_STRINGS} 条），后续字符串未扫描"
             )
-        return {
+        report = {
             "program_id": program_id,
             "format": format_name,
             "categories": sorted(wanted) if wanted is not None else list(CATEGORIES),
@@ -588,6 +592,13 @@ def register_triage_tools(
             "warning": "；".join(warnings) if warnings else None,
             "findings": [_finding_json(program, hit) for hit in page],
         }
+        if triage_plugin is not None and triage_plugin.enabled:
+            should_triage = (
+                triage if triage is not None else bool(triage_plugin.config.auto_security_scan)
+            )
+            if should_triage:
+                return triage_plugin.enhance_security_scan(program_id, report)
+        return report
 
     def _promote_deny_attach(program: Any, hit: security.Hit) -> security.Hit:
         if hit.rule_id != "anti_debug.ptrace" or hit.handle is None:

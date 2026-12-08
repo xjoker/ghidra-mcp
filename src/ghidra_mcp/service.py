@@ -27,6 +27,7 @@ from .files import FileStore, FileTransfer, TransferTickets
 from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
 from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
 from .telemetry import ToolTelemetry
+from .triage_plugin import TriagePlugin, TriagePluginConfig
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class MCPService:
     control_executor: ControlToolExecutor
     storage_lock: StorageRootLock
     telemetry: ToolTelemetry | None = None
+    triage_plugin: TriagePlugin | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
         default_factory=threading.Event, init=False, repr=False
@@ -140,6 +142,8 @@ class MCPService:
                     finally:
                         if self.telemetry is not None:
                             self.telemetry.close()
+                        if self.triage_plugin is not None:
+                            self.triage_plugin.close()
                         self.storage_lock.release()
                         _LOGGER.info("shutdown: finished")
 
@@ -229,13 +233,22 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             public_url=public_url,
             max_upload_bytes=settings.max_upload_bytes,
         )
+        triage_plugin = TriagePlugin(TriagePluginConfig.from_env())
         registry = build_default_registry(
             workspace,
             analysis_jobs,
             lambda job_id: analysis_executor.submit(analysis_jobs.run, job_id),
             transfer,
+            triage_plugin=triage_plugin,
+            program_locks=program_locks,
         )
         telemetry = ToolTelemetry(workspace.project_location / "telemetry" / "tool_calls.jsonl")
+
+        def _cache_and_plugin_stats() -> dict[str, object]:
+            stats = dict(workspace.cache_stats())
+            stats["triage_plugin"] = triage_plugin.status_summary()
+            return stats
+
         app = create_mcp_app(
             registry,
             host=settings.host,
@@ -248,7 +261,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             program_guard=analysis_jobs.ensure_idle,
             transfer=transfer,
             telemetry=telemetry,
-            cache_stats_provider=workspace.cache_stats,
+            cache_stats_provider=_cache_and_plugin_stats,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -270,6 +283,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             control_executor=control_executor,
             storage_lock=storage_lock,
             telemetry=telemetry,
+            triage_plugin=triage_plugin,
         )
     except BaseException:
         try:

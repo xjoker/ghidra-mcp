@@ -314,6 +314,17 @@ def _bind_arguments(
         return dict(kwargs)
 
 
+def _bind_arguments_with_defaults(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        bound = inspect.signature(tool.handler).bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        return dict(bound.arguments)
+    except Exception:
+        return dict(kwargs)
+
+
 async def _run_holding_turn(
     executor: GhidraToolExecutor,
     locks: ProgramLocks,
@@ -327,6 +338,12 @@ async def _run_holding_turn(
 
     t_enter = monotonic()
     is_read = _uses_read_lock(tool)
+    if is_read:
+        write_checker = getattr(tool.handler, "_requires_write_lock", None)
+        if callable(write_checker):
+            bound = _bind_arguments_with_defaults(tool, args, kwargs)
+            if await executor.run(write_checker, bound):
+                is_read = False
     if is_read:
         await locks.acquire_read_async(program_id)
         release = locks.release_read

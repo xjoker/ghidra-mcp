@@ -921,7 +921,16 @@ class ProgramWorkspace:
             except BaseException:
                 context.__exit__(*sys.exc_info())
                 raise
-            program_id = uuid4().hex
+            if effective_location is not None:
+                candidate_id = sha256(project_name.encode("utf-8")).hexdigest()[:32]
+                with self._lock:
+                    if candidate_id in self._programs:
+                        candidate_id = sha256(
+                            f"{effective_location}:{project_name}".encode("utf-8")
+                        ).hexdigest()[:32]
+                program_id = candidate_id
+            else:
+                program_id = uuid4().hex
             with self._lock:
                 self._programs[program_id] = _ProgramRecord(
                     binary,
@@ -988,6 +997,11 @@ class ProgramWorkspace:
         }
         created_with = program_options.get("Created With Ghidra Version")
         created_version = _parse_version(created_with) if created_with is not None else None
+        get_function_manager = getattr(program, "getFunctionManager", None)
+        function_manager = get_function_manager() if callable(get_function_manager) else None
+        function_count = (
+            int(function_manager.getFunctionCount()) if function_manager is not None else None
+        )
         return {
             "program_id": program_id,
             "source": self.source_of(program_id),
@@ -998,6 +1012,7 @@ class ProgramWorkspace:
             "format": str(program.getExecutableFormat()),
             "min_address": str(program.getMinAddress()),
             "max_address": str(program.getMaxAddress()),
+            "function_count": function_count,
             "source_languages": sorted(
                 str(language.getIdAsString()) for language in program.getSourceLanguageIDs()
             ),
@@ -1116,6 +1131,8 @@ class ProgramWorkspace:
     def save(self, program_id: str) -> None:
         with self._lock:
             self._strings_cache.pop(program_id, None)
+            self._artifact_cache.pop((program_id, "symbols_index"), None)
+            self._artifact_cache.pop((program_id, "functions_index"), None)
         self.runtime.save(self.get(program_id))
 
     def analyze(self, program_id: str) -> None:
@@ -1164,6 +1181,21 @@ class ProgramWorkspace:
         )
         self._invalidate_objc_caches(program_id)
         return {"analyzer": name, "functions": len(function_addresses), "log_tail": log[-2000:]}
+
+    def needs_objc_resolve(self, program_id: str) -> bool:
+        """快速判断该程序反编译前是否可能需要运行按需 ObjC 消息解析（写事务 + save）。"""
+
+        with self._lock:
+            if program_id in self._objc_resolve_skipped:
+                return False
+            record = self._programs.get(program_id)
+        if record is None:
+            return False
+        program = record.api.getCurrentProgram()
+        try:
+            return analyzers.read_state(program)["objc_messages"] == analyzers.OBJC_PENDING
+        except Exception:
+            return False
 
     def resolve_objc_messages(
         self, program_id: str, function: Any, *, timeout_seconds: int

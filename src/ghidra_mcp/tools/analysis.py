@@ -16,6 +16,12 @@ def _new_decompiler() -> Any:
     return DecompInterface()
 
 
+def _new_decompile_options() -> Any:
+    from ghidra.app.decompiler import DecompileOptions
+
+    return DecompileOptions()
+
+
 def _function(api: Any, address: str) -> Any:
     resolved = api.toAddr(address)
     if resolved is None:
@@ -27,10 +33,26 @@ def _function(api: Any, address: str) -> Any:
 
 
 @contextmanager
-def decompiled(program: Any, function: Any, timeout_seconds: int) -> Iterator[Any]:
+def decompiled(
+    program: Any,
+    function: Any,
+    timeout_seconds: int,
+    *,
+    max_instructions: int | None = None,
+) -> Iterator[Any]:
     """打开反编译器并产出完成的结果；离开时释放反编译器。"""
     decompiler = _new_decompiler()
     try:
+        if max_instructions is not None:
+            set_options = getattr(decompiler, "setOptions", None)
+            if callable(set_options):
+                try:
+                    options = _new_decompile_options()
+                except Exception:
+                    options = None
+                if options is not None and callable(getattr(options, "setMaxInstructions", None)):
+                    options.setMaxInstructions(max_instructions)
+                    set_options(options)
         if not decompiler.openProgram(program):
             raise RuntimeError(f"反编译器无法打开程序：{decompiler.getLastMessage()}")
         results = decompiler.decompileFunction(function, timeout_seconds, None)
@@ -52,11 +74,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         timeout_seconds: int = 30,
         max_chars: int = 50_000,
         resolve_objc: bool = True,
+        max_instructions: int | None = None,
     ) -> dict[str, str | bool]:
         if not 1 <= timeout_seconds <= 300:
             raise ToolInputError("timeout_seconds 必须在 1 到 300 之间")
         if not 1 <= max_chars <= 200_000:
             raise ToolInputError("max_chars 必须在 1 到 200000 之间")
+        if max_instructions is not None and not 1_000 <= max_instructions <= 10_000_000:
+            raise ToolInputError("max_instructions 必须在 1000 到 10000000 之间")
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         function = _function(api, address)
@@ -67,7 +92,9 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             if resolve_objc
             else False
         )
-        with decompiled(program, function, timeout_seconds) as results:
+        with decompiled(
+            program, function, timeout_seconds, max_instructions=max_instructions
+        ) as results:
             decompiled_function = results.getDecompiledFunction()
             if decompiled_function is None:
                 raise RuntimeError("反编译完成但没有生成 C 文本")
@@ -78,6 +105,17 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 "truncated": len(text) > max_chars,
                 "objc_messages_resolved": messages_resolved,
             }
+
+    def _decompile_requires_write_lock(bound_args: dict[str, Any]) -> bool:
+        if not bound_args.get("resolve_objc", True):
+            return False
+        program_id = bound_args.get("program_id")
+        if not isinstance(program_id, str):
+            return False
+        checker = getattr(workspace, "needs_objc_resolve", None)
+        return bool(checker(program_id)) if callable(checker) else False
+
+    decompile_function._requires_write_lock = _decompile_requires_write_lock  # type: ignore[attr-defined]
 
     def call_graph(program_id: str, address: str, limit: int = 100) -> dict[str, object]:
         if not 1 <= limit <= 1000:
@@ -177,7 +215,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             "decompile_function",
             """将包含指定地址的函数反编译为 C 风格文本。
 
-输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时、文本字符上限与可选 resolve_objc（默认 true）；返回函数身份、受限 C 文本、截断标记，以及 objc_messages_resolved（该函数的 Objective-C 消息是否已解析为 类::选择子 形式）；以 fast 档位分析且含 Objective-C 的程序，首次反编译某函数前默认会对其函数体运行 Objective-C Message Analyzer（每个函数仅一次，在事务内完成并持久化；超大二进制传 resolve_objc=false 可直接跳过，若首次按需解析超时则该会话后续自动熔断跳过以免反复等待）；除此之外只读并在调用后释放反编译器。
+输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时、文本字符上限、可选 resolve_objc（默认 true）与可选 max_instructions（1000 到 10000000，提高超大函数的反编译器指令上限）；返回函数身份、受限 C 文本、截断标记，以及 objc_messages_resolved（该函数的 Objective-C 消息是否已解析为 类::选择子 形式）；以 fast 档位分析且含 Objective-C 的程序，首次反编译某函数前默认会对其函数体运行 Objective-C Message Analyzer（每个函数仅一次，在事务内完成并持久化；超大二进制传 resolve_objc=false 可直接跳过，若首次按需解析超时则该会话后续自动熔断跳过以免反复等待）；除此之外只读并在调用后释放反编译器。
 
 何时使用：理解函数高层语义时调用；核对具体机器指令时改用 instructions_list。
 """,

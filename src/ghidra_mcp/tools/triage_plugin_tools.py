@@ -1,7 +1,8 @@
-"""服务端内置 AI 分诊插件工具注册（group="triage"，配置密钥后自动挂载）。"""
+"""服务端内置 AI 逆向协处理器统一工具注册（group="triage"，配置密钥后自动挂载）。"""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 import json
 from typing import Any
@@ -13,43 +14,214 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..triage_plugin import (
     TriagePlugin,
     _flatten_security_scan,
+    list_rulesets,
     run_parallel_snippets,
 )
+from ..triage_presets import list_presets
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 
+_TRIAGE_ACTIONS = frozenset(
+    {"rank_functions", "evaluate", "filter_findings", "behavior_matrix", "patch_diff", "help"}
+)
 
-def register_triage_plugin_tools(
-    registry: ToolRegistry,
+
+def _adapt_runner(runner: Any | None) -> Callable[..., Any] | None:
+    if runner is None:
+        return None
+    if callable(runner):
+        return runner
+    for attr in ("call", "invoke", "run"):
+        fn = getattr(runner, attr, None)
+        if callable(fn):
+            return fn
+    return None
+
+
+def _collect_behavior_evidence(
+    call_tool: Callable[..., Any] | None,
+    program_id: str,
+    *,
+    file_id: str | None = None,
+    lock_ctx_fn: Callable[[str], Any] | None = None,
+) -> tuple[str, list[str], list[str]]:
+    if call_tool is None:
+        raise ToolInputError("内部证据采集通道不可用，无法执行 behavior_matrix")
+
+    calls: list[tuple[str, str, dict[str, Any]]] = [
+        ("program_info", "program_info", {"program_id": program_id}),
+        ("security_scan", "security_scan", {"program_id": program_id, "limit": 200, "triage": False}),
+        (
+            "imports",
+            "imports_exports_list",
+            {"program_id": program_id, "kind": "imports", "limit": 200},
+        ),
+        (
+            "libraries",
+            "imports_exports_list",
+            {"program_id": program_id, "kind": "libraries", "limit": 100},
+        ),
+        ("objc_classes", "objc_classes", {"program_id": program_id, "limit": 100}),
+        ("strings", "strings_list", {"program_id": program_id, "limit": 200}),
+        (
+            "url_strings",
+            "strings_list",
+            {"program_id": program_id, "contains": "https://", "limit": 100},
+        ),
+    ]
+    if file_id:
+        calls.append(("ipa_inspect", "ipa_inspect", {"file_id": file_id}))
+
+    sections: list[str] = []
+    sources: list[str] = []
+    skipped: list[str] = []
+    ctx = lock_ctx_fn(program_id) if lock_ctx_fn is not None else nullcontext()
+    with ctx:
+        for label, tool_name, kwargs in calls:
+            try:
+                data = call_tool(tool_name, **kwargs)
+            except Exception as exc:
+                skipped.append(f"{label}: {type(exc).__name__}")
+                continue
+            if data is None or data == [] or data == {}:
+                continue
+            sources.append(label)
+            serialized = json.dumps(data, ensure_ascii=False)
+            sections.append(f"=== {label} ===\n{serialized[:40_000]}")
+
+    if not sections:
+        raise ToolInputError("无法收集任何程序证据用于行为矩阵评估")
+    return "\n\n".join(sections), sources, skipped
+
+
+def _build_help_payload(plugin: TriagePlugin) -> dict[str, Any]:
+    return {
+        "tool": "triage",
+        "model": plugin.config.model if plugin.enabled else None,
+        "actions": {
+            "rank_functions": {
+                "required": ["program_id", "goal"],
+                "optional": ["focus", "limit", "args(name_filter,max_candidates,offset,candidates,min_score,use_fingerprints)"],
+                "summary": "CSR 微指纹 + 两阶段低置信并行反编译漏斗排序（支持 stripped FUN_ 与 Android .so）。",
+            },
+            "evaluate": {
+                "required": ["(preset + items/decompile_addresses) OR questions OR (items + args.question)"],
+                "optional": ["program_id", "preset", "items", "questions", "shared_context", "decompile_addresses", "focus", "limit", "args(question,mode,choices,rubric)"],
+                "summary": "通用单次前向研判引擎，支持 noul/choice/score、自定义多头 questions 与 6 大内置多头预设。",
+            },
+            "filter_findings": {
+                "required": ["program_id"],
+                "optional": ["limit", "args(findings,categories,min_true_positive_prob,min_confidence,include_decompile,max_findings)"],
+                "summary": "批量过滤 security_scan 误报，返回 kept / needs_review / filtered_out。",
+            },
+            "behavior_matrix": {
+                "required": ["program_id"],
+                "optional": ["args(ruleset,custom_rules,min_probability,file_id)"],
+                "summary": "带缓存的单次前向全景安全与行为能力矩阵。",
+            },
+            "patch_diff": {
+                "required": ["program_id", "compare_program_id"],
+                "optional": ["focus", "limit"],
+                "summary": "跨版本二进制函数差异初筛 + patch_diff_triage 预设高信号分诊。",
+            },
+            "help": {
+                "required": [],
+                "optional": [],
+                "summary": "返回所有 action 参数与内置多头预设清单。",
+            },
+        },
+        "presets": list_presets(),
+        "rulesets": sorted(list_rulesets(plugin.config.rules_dir)),
+    }
+
+
+def build_triage_sandbox_api(
+    plugin: TriagePlugin,
     workspace: Any,
-    triage_plugin: TriagePlugin,
+    runner: Any | None = None,
     *,
     program_locks: Any | None = None,
-) -> None:
-    """将 3 个分诊插件工具注册到 group='triage'，不占用默认 66 工具额度。"""
+) -> dict[str, Callable[..., Any]]:
+    """构造供 `ghidra_exec` 沙箱直接暴露的 `triage.*` 方法字典。"""
+
+    call_tool = _adapt_runner(runner)
 
     def _hold_read(program_id: str) -> Any:
         if program_locks is None:
             return nullcontext()
         return program_locks.hold_read(program_id)
 
-    def _call_registered(name: str, **kwargs: Any) -> Any:
-        tool = registry._tools.get(name)
-        if tool is None:
-            raise ToolInputError("内部依赖工具未注册")
-        return tool.handler(**kwargs)
+    def _make_decompile_fn(program_id: str) -> Callable[..., Any] | None:
+        if call_tool is None:
+            return None
 
-    def triage_rank_functions(
+        def _decompile(**kw: Any) -> Any:
+            with _hold_read(program_id):
+                return call_tool("decompile_function", **kw)
+
+        return _decompile
+
+    def evaluate(
+        *,
+        shared_context: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        program_id: str | None = None,
+        decompile_addresses: list[str] | None = None,
+        question: str | None = None,
+        mode: str = "noul",
+        choices: Mapping[str, str] | None = None,
+        rubric: list[str] | None = None,
+        questions: Mapping[str, dict[str, Any]] | None = None,
+        preset: str | None = None,
+        focus: str | None = None,
+        top_k: int = 50,
+    ) -> dict[str, Any]:
+        merged_items: list[dict[str, Any]] = [
+            dict(it) for it in (items or []) if isinstance(it, Mapping)
+        ]
+        if decompile_addresses:
+            if not program_id:
+                raise ToolInputError("传入 decompile_addresses 时必须同时提供 program_id")
+            dec_fn = _make_decompile_fn(program_id)
+            if dec_fn is None:
+                raise ToolInputError("内部反编译工具不可用")
+            seed_items = [{"address": str(addr)} for addr in decompile_addresses[:20]]
+            snippets = run_parallel_snippets(dec_fn, program_id, seed_items, max_targets=20)
+            for idx, seed in enumerate(seed_items):
+                merged_items.append(
+                    {
+                        "address": seed["address"],
+                        "decompiled_c": snippets.get(idx, "<decompile_failed>"),
+                    }
+                )
+        return plugin.evaluate_batch(
+            shared_context=shared_context,
+            items=merged_items or None,
+            question=question,
+            mode=mode,
+            choices=choices,
+            rubric=rubric,
+            questions=questions,
+            preset=preset,
+            focus=focus,
+            program_id=program_id,
+            top_k=top_k,
+        )
+
+    def rank_functions(
         program_id: str,
         goal: str,
+        *,
         name_filter: str | None = None,
         max_candidates: int = 200,
         offset: int = 0,
         candidates: list[dict[str, Any]] | None = None,
         top_k: int = 30,
         min_score: float = 0.0,
+        focus: str | None = None,
+        use_fingerprints: bool | None = None,
     ) -> dict[str, Any]:
-        return triage_plugin.rank_functions(
+        return plugin.rank_functions(
             workspace=workspace,
             program_locks=program_locks,
             program_id=program_id,
@@ -60,10 +232,14 @@ def register_triage_plugin_tools(
             candidates=candidates,
             top_k=top_k,
             min_score=min_score,
+            decompile_fn=_make_decompile_fn(program_id),
+            focus=focus,
+            use_fingerprints=use_fingerprints,
         )
 
-    def triage_filter_findings(
+    def filter_findings(
         program_id: str,
+        *,
         findings: list[dict[str, Any]] | None = None,
         categories: list[str] | None = None,
         min_true_positive_prob: float = 0.5,
@@ -72,8 +248,10 @@ def register_triage_plugin_tools(
         max_findings: int = 100,
     ) -> dict[str, Any]:
         if findings is None:
+            if call_tool is None:
+                raise ToolInputError("未传入 findings 且内部 security_scan 工具不可用")
             with _hold_read(program_id):
-                scan_raw = _call_registered(
+                scan_raw = call_tool(
                     "security_scan",
                     program_id=program_id,
                     categories=categories,
@@ -82,20 +260,15 @@ def register_triage_plugin_tools(
                 )
             items = _flatten_security_scan(scan_raw, max_items=max_findings)
         else:
-            items = [dict(f) for f in findings[:max_findings] if isinstance(f, dict)]
+            items = [dict(f) for f in findings[:max_findings] if isinstance(f, Mapping)]
 
         snippets: dict[int, str] = {}
         if include_decompile and items:
-            decompile_tool = registry._tools.get("decompile_function")
-            if decompile_tool is not None:
+            dec_fn = _make_decompile_fn(program_id)
+            if dec_fn is not None:
+                snippets = run_parallel_snippets(dec_fn, program_id, items)
 
-                def _locked_decompile(**kw: Any) -> Any:
-                    with _hold_read(program_id):
-                        return decompile_tool.handler(**kw)
-
-                snippets = run_parallel_snippets(_locked_decompile, program_id, items)
-
-        return triage_plugin.filter_findings(
+        return plugin.filter_findings(
             program_id=program_id,
             findings=items,
             snippets=snippets,
@@ -104,60 +277,23 @@ def register_triage_plugin_tools(
             max_findings=max_findings,
         )
 
-    def triage_behavior_matrix(
+    def behavior_matrix(
         program_id: str,
+        *,
         ruleset: str = "mobile_security",
         custom_rules: list[dict[str, Any]] | None = None,
         min_probability: float = 0.5,
         file_id: str | None = None,
     ) -> dict[str, Any]:
-        calls: list[tuple[str, str, dict[str, Any]]] = [
-            ("program_info", "program_info", {"program_id": program_id}),
-            ("security_scan", "security_scan", {"program_id": program_id, "limit": 200, "triage": False}),
-            (
-                "imports",
-                "imports_exports_list",
-                {"program_id": program_id, "kind": "imports", "limit": 200},
-            ),
-            (
-                "libraries",
-                "imports_exports_list",
-                {"program_id": program_id, "kind": "libraries", "limit": 100},
-            ),
-            ("objc_classes", "objc_classes", {"program_id": program_id, "limit": 100}),
-            ("strings", "strings_list", {"program_id": program_id, "limit": 200}),
-            (
-                "url_strings",
-                "strings_list",
-                {"program_id": program_id, "contains": "https://", "limit": 100},
-            ),
-        ]
-        if file_id:
-            calls.append(("ipa_inspect", "ipa_inspect", {"file_id": file_id}))
-
-        sections: list[str] = []
-        sources: list[str] = []
-        skipped: list[str] = []
-        # 短读锁内一次性采集全部进程内证据，然后立即释放锁再发外部 Decisions API 请求。
-        with _hold_read(program_id):
-            for label, tool_name, kwargs in calls:
-                try:
-                    data = _call_registered(tool_name, **kwargs)
-                except Exception as exc:
-                    skipped.append(f"{label}: {type(exc).__name__}")
-                    continue
-                if data is None or data == [] or data == {}:
-                    continue
-                sources.append(label)
-                serialized = json.dumps(data, ensure_ascii=False)
-                sections.append(f"=== {label} ===\n{serialized[:40_000]}")
-
-        if not sections:
-            raise ToolInputError("无法收集任何程序证据用于行为矩阵评估")
-
-        return triage_plugin.behavior_matrix(
+        evidence, sources, skipped = _collect_behavior_evidence(
+            call_tool,
+            program_id,
+            file_id=file_id,
+            lock_ctx_fn=_hold_read,
+        )
+        return plugin.behavior_matrix(
             program_id=program_id,
-            evidence="\n\n".join(sections),
+            evidence=evidence,
             sources=sources,
             skipped=skipped,
             ruleset=ruleset,
@@ -165,114 +301,166 @@ def register_triage_plugin_tools(
             min_probability=min_probability,
         )
 
-    def triage_evaluate(
-        shared_context: str | None = None,
-        items: list[dict[str, Any]] | None = None,
-        program_id: str | None = None,
-        decompile_addresses: list[str] | None = None,
-        question: str | None = None,
-        mode: str = "noul",
-        choices: dict[str, str] | None = None,
-        rubric: list[str] | None = None,
-        questions: dict[str, dict[str, Any]] | None = None,
-        top_k: int = 50,
+    def patch_diff(
+        program_id: str,
+        compare_program_id: str,
+        *,
+        focus: str | None = None,
+        limit: int = 150,
     ) -> dict[str, Any]:
-        merged_items: list[dict[str, Any]] = [
-            dict(it) for it in (items or []) if isinstance(it, dict)
-        ]
-        if decompile_addresses:
+        return plugin.patch_diff_triage(
+            old_program_id=program_id,
+            new_program_id=compare_program_id,
+            workspace=workspace,
+            program_locks=program_locks,
+            focus=focus,
+            limit=limit,
+        )
+
+    def presets() -> dict[str, dict[str, Any]]:
+        return list_presets()
+
+    return {
+        "evaluate": evaluate,
+        "rank_functions": rank_functions,
+        "filter_findings": filter_findings,
+        "behavior_matrix": behavior_matrix,
+        "patch_diff": patch_diff,
+        "presets": presets,
+    }
+
+
+def register_triage_plugin_tools(
+    registry: ToolRegistry,
+    workspace: Any,
+    triage_plugin: TriagePlugin,
+    *,
+    program_locks: Any | None = None,
+) -> None:
+    """将统一 `triage` 协处理器工具注册到 group='triage'。"""
+
+    def _registry_runner(tool_name: str, **kwargs: Any) -> Any:
+        tool = registry._tools.get(tool_name)
+        if tool is None:
+            raise ToolInputError(f"内部依赖工具未注册：{tool_name}")
+        return tool.handler(**kwargs)
+
+    api = build_triage_sandbox_api(
+        triage_plugin,
+        workspace,
+        _registry_runner,
+        program_locks=program_locks,
+    )
+
+    def triage(
+        action: str,
+        program_id: str | None = None,
+        goal: str | None = None,
+        preset: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        questions: dict[str, dict[str, Any]] | None = None,
+        shared_context: str | None = None,
+        decompile_addresses: list[str] | None = None,
+        compare_program_id: str | None = None,
+        focus: str | None = None,
+        limit: int = 20,
+        args: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act not in _TRIAGE_ACTIONS:
+            valid = ", ".join(sorted(_TRIAGE_ACTIONS))
+            raise ToolInputError(f"未知 triage action '{action}'，可选：{valid}")
+
+        extra: dict[str, Any] = dict(args) if isinstance(args, Mapping) else {}
+
+        if act == "help":
+            return _build_help_payload(triage_plugin)
+
+        if act == "rank_functions":
             if not program_id:
-                raise ToolInputError("传入 decompile_addresses 时必须同时提供 program_id")
-            decompile_tool = registry._tools.get("decompile_function")
-            if decompile_tool is None:
-                raise ToolInputError("内部反编译工具未注册")
-            seed_items = [{"address": str(addr)} for addr in decompile_addresses[:20]]
-
-            def _locked_decompile(**kw: Any) -> Any:
-                with _hold_read(program_id):
-                    return decompile_tool.handler(**kw)
-
-            snippets = run_parallel_snippets(
-                _locked_decompile, program_id, seed_items, max_targets=20
+                raise ToolInputError("action='rank_functions' 必须提供 program_id")
+            eff_goal = (goal or focus or "").strip()
+            if not eff_goal:
+                raise ToolInputError("action='rank_functions' 必须提供 goal")
+            return api["rank_functions"](
+                program_id=program_id,
+                goal=eff_goal,
+                name_filter=extra.get("name_filter"),
+                max_candidates=int(extra.get("max_candidates", 200)),
+                offset=int(extra.get("offset", 0)),
+                candidates=extra.get("candidates") if "candidates" in extra else items,
+                top_k=int(extra.get("top_k", limit)),
+                min_score=float(extra.get("min_score", 0.0)),
+                focus=focus,
+                use_fingerprints=extra.get("use_fingerprints"),
             )
-            for idx, seed in enumerate(seed_items):
-                merged_items.append(
-                    {
-                        "address": seed["address"],
-                        "decompiled_c": snippets.get(idx, "<decompile_failed>"),
-                    }
-                )
-        return triage_plugin.evaluate_batch(
-            shared_context=shared_context,
-            items=merged_items or None,
-            question=question,
-            mode=mode,
-            choices=choices,
-            rubric=rubric,
-            questions=questions,
-            top_k=top_k,
+
+        if act == "evaluate":
+            return api["evaluate"](
+                shared_context=shared_context,
+                items=items,
+                program_id=program_id,
+                decompile_addresses=decompile_addresses,
+                question=extra.get("question") or goal,
+                mode=str(extra.get("mode", "noul")),
+                choices=extra.get("choices"),
+                rubric=extra.get("rubric"),
+                questions=questions,
+                preset=preset,
+                focus=focus,
+                top_k=int(extra.get("top_k", max(1, limit))),
+            )
+
+        if act == "filter_findings":
+            if not program_id:
+                raise ToolInputError("action='filter_findings' 必须提供 program_id")
+            return api["filter_findings"](
+                program_id=program_id,
+                findings=extra.get("findings") if "findings" in extra else items,
+                categories=extra.get("categories"),
+                min_true_positive_prob=float(extra.get("min_true_positive_prob", 0.5)),
+                min_confidence=float(extra.get("min_confidence", 0.6)),
+                include_decompile=bool(extra.get("include_decompile", False)),
+                max_findings=int(extra.get("max_findings", max(1, limit))),
+            )
+
+        if act == "behavior_matrix":
+            if not program_id:
+                raise ToolInputError("action='behavior_matrix' 必须提供 program_id")
+            return api["behavior_matrix"](
+                program_id=program_id,
+                ruleset=str(extra.get("ruleset", "mobile_security")),
+                custom_rules=extra.get("custom_rules"),
+                min_probability=float(extra.get("min_probability", 0.5)),
+                file_id=extra.get("file_id"),
+            )
+
+        # act == "patch_diff"
+        if not program_id or not compare_program_id:
+            raise ToolInputError("action='patch_diff' 必须同时提供 program_id 与 compare_program_id")
+        return api["patch_diff"](
+            program_id=program_id,
+            compare_program_id=compare_program_id,
+            focus=focus or goal,
+            limit=int(extra.get("limit", max(1, limit))),
         )
 
     registry.register(
         ToolDefinition(
-            name="triage_evaluate",
+            name="triage",
             group="triage",
             scope="workspace",
             description=(
-                "输入输出与副作用：通用单次前向研判引擎（0 output tokens）；支持传入任意 items（方法、ObjC 类、"
-                "Swift 类型、字符串、结构或代码片段）与/或 program_id + decompile_addresses（服务端 8 路并发反编译后"
-                "自动拼入上下文），按 mode=noul（是非概率）、choice（多分类，需传 choices）或 score（打分，可选 rubric）"
-                "对所有条目并行研判排序；也支持直接传 questions（最多 1000 个独立假设）并行评估 shared_context；只读。\n"
-                "何时使用：任何需要从几十到上千个方法、类、字符串或反编译函数中快速筛选/分类/验证假设的场景"
-                "（如定位加解密、协议封包、请求签名、状态机、业务逻辑分类、批量识别可疑代码），先用它把范围压到 Top K 再精读。"
+                "输入输出与副作用：统一内置 AI 逆向协处理器（基于 gemini-decision-1 单次前向 0 output tokens）；"
+                "按 action 分发：rank_functions（CSR 微指纹 + 两阶段低置信并行反编译漏斗排序，支持 stripped FUN_ 与 Android .so）、"
+                "evaluate（支持 6 大多头预设 module_clustering/algo_protocol_id/fun_semantic_naming/struct_field_roles/"
+                "callchain_denoise/patch_diff_triage、自定义 questions 及 decompile_addresses 并发反编译评估）、"
+                "filter_findings（安全扫描批量误报过滤）、behavior_matrix（带缓存的二进制全景行为画像）、"
+                "patch_diff（跨版本函数差异安全/协议/反调试高信号分诊）、help（参数与预设速查）；只读无写副作用。\n"
+                "何时使用：面对未知二进制需要快速建立全景画像、从大量函数/类/字符串/调用链/补丁差异中压缩噪声并锁定高价值目标时调用，"
+                "先由协处理器完成并行筛选与多维打标，再将高置信候选交由主模型精读。"
             ),
-            handler=triage_evaluate,
-            annotations=_READ_ONLY,
-        )
-    )
-    registry.register(
-        ToolDefinition(
-            name="triage_rank_functions",
-            group="triage",
-            scope="workspace",
-            description=(
-                "输入输出与副作用：输入程序标识、逆向目标 goal，以及可选 name_filter、offset、max_candidates、"
-                "candidates（直接传入候选函数列表）与 top_k；调用服务端内置分诊引擎对候选函数做 1-5 级单次前向打分，"
-                "返回按分数与置信度排序的 Top K 入口地址；只读。\n"
-                "何时使用：面对数万至百万级函数需要快速锁定精读入口时调用；"
-                "若二进制已剥离符号，建议先用 objc_classes、swift_types 或 strings_list 缩小范围后直接传入 candidates。"
-            ),
-            handler=triage_rank_functions,
-            annotations=_READ_ONLY,
-        )
-    )
-    registry.register(
-        ToolDefinition(
-            name="triage_filter_findings",
-            group="triage",
-            scope="workspace",
-            description=(
-                "输入输出与副作用：输入程序标识与可选 findings（省略时自动调用 security_scan）、categories、"
-                "min_true_positive_prob、min_confidence 与 include_decompile；并发判别每条安全发现的真阳性概率与置信度，"
-                "返回 kept、needs_review、filtered_out 三类结果；只读。\n"
-                "何时使用：需要过滤 security_scan 中的日志/测试代码误报，或在开启 include_decompile 时结合伪代码精筛高危线索。"
-            ),
-            handler=triage_filter_findings,
-            annotations=_READ_ONLY,
-        )
-    )
-    registry.register(
-        ToolDefinition(
-            name="triage_behavior_matrix",
-            group="triage",
-            scope="workspace",
-            description=(
-                "输入输出与副作用：输入程序标识、ruleset（默认 mobile_security）、可选 custom_rules、min_probability "
-                "与 file_id；聚合程序元数据、安全扫描、导入库、ObjC 类与 URL 字符串后并行评估行为规则矩阵，"
-                "返回带校准概率的触发清单与分类统计；只读。\n"
-                "何时使用：刚打开未知二进制需要 5 秒内获得反调试、越狱检测、自定义加密、TLS Pinning、隐私采集等全景行为画像时调用。"
-            ),
-            handler=triage_behavior_matrix,
+            handler=triage,
             annotations=_READ_ONLY,
         )
     )

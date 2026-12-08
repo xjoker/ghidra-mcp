@@ -265,12 +265,17 @@ def register_program_tools(
             "specs": matched[offset:end],
         }
 
-    def program_list(parent_file_id: str | None = None) -> list[dict[str, Any]]:
+    def program_list(
+        parent_file_id: str | None = None,
+        include_restorable: bool = False,
+    ) -> list[dict[str, Any]]:
         if parent_file_id is not None:
             try:
                 parent_file_id = parse_file_id(parent_file_id)
             except FileStoreError as error:
                 raise ToolInputError(str(error)) from error
+        if include_restorable:
+            return workspace.list_open(parent_file_id, include_restorable=True)
         return workspace.list_open(parent_file_id)
 
     def program_info(program_id: str) -> dict[str, object]:
@@ -311,11 +316,11 @@ def register_program_tools(
         ),
         ToolDefinition(
             "program_list",
-            """列出当前进程拥有的程序会话。
+            """列出当前进程拥有的程序会话；传 include_restorable=true 时同时列出磁盘上可经 program_open 秒级复用的历史项目。
 
-输入输出与副作用：输入可选 parent_file_id（压缩包的 file_id），给出时只列出用 program_open(file_id=<它>, member=...) 从该压缩包成员打开的会话，也就是同一个 IPA 的主程序与内嵌框架或同一个 APK 的各个 .so（它们互为 imports_resolve 的兄弟）；返回程序会话标识、来源 source（{file_id, member} 或 {binary_path}，复用会话时为首次打开时的来源）与胖二进制切片，不含任何服务端存储路径；只读。
+输入输出与副作用：输入可选 parent_file_id（压缩包的 file_id）与 include_restorable（默认 false）；返回程序会话标识、来源 source（{file_id, member} 或 {binary_path}）与胖二进制切片（include_restorable=true 时附带 state="active"/"restorable"），不含任何服务端存储路径；只读。
 
-何时使用：恢复上下文或选择目标程序时调用；想看某个 IPA 或 APK 已打开了哪些组件时带 parent_file_id；需要程序架构详情时改用 program_info。
+何时使用：恢复上下文、重启后发现磁盘可恢复项目或选择目标程序时调用；想看某个 IPA 或 APK 已打开了哪些组件时带 parent_file_id；需要程序架构详情时改用 program_info。
 """,
             program_list,
             contract_version=2,

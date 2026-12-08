@@ -4,7 +4,7 @@ from typing import Any, Callable, Literal
 
 from mcp.types import ToolAnnotations
 
-from .. import analyzers as profiles
+from .. import analyzers as profiles, memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -86,6 +86,20 @@ def register_operation_tools(
             raise ToolInputError("十六进制模式长度必须在 1 到 4096 字节之间")
         if not 1 <= max_results <= 1000:
             raise ToolInputError("max_results 必须在 1 到 1000 之间")
+        existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
+        existing_mirror = (
+            existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
+        )
+        if existing_mirror is not None:
+            fast_res = memory_cache.search_bytes_in_mirror(
+                existing_mirror,
+                pattern,
+                start_address=start_address,
+                max_results=max_results,
+                scan_limit=_MEMORY_SEARCH_SCAN_LIMIT,
+            )
+            if fast_res is not None:
+                return fast_res
         api = workspace.get(program_id)
         start_addr = _address(api, start_address) if start_address is not None else None
         results: list[str] = []
@@ -383,6 +397,13 @@ def register_operation_tools(
             "total_bytes": total_bytes,
             "next_address": None,
         }
+
+    def _memory_search_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        pid = bound_args.get("program_id")
+        checker = getattr(workspace, "has_existing_memory_mirror", None)
+        return isinstance(pid, str) and callable(checker) and bool(checker(pid))
+
+    memory_search._can_bypass_program_busy = _memory_search_can_bypass_busy  # type: ignore[attr-defined]
 
     def _known_analyzers(program_id: str) -> list[str]:
         return workspace.analyzer_names(program_id)

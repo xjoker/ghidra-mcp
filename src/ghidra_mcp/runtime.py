@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 import logging
 from pathlib import Path, PurePosixPath
 import re
@@ -948,16 +949,55 @@ class ProgramWorkspace:
                 program_id = candidate_id
             else:
                 program_id = uuid4().hex
+            session_source = source if source is not None else {"binary_path": str(binary_path)}
+            session_fat_arch = None if resolved is None else resolved.fat_arch
             with self._lock:
                 self._programs[program_id] = _ProgramRecord(
                     binary,
                     context,
                     api,
                     project_key,
-                    None if resolved is None else resolved.fat_arch,
-                    source if source is not None else {"binary_path": str(binary_path)},
+                    session_fat_arch,
+                    session_source,
+                )
+            if effective_location is not None:
+                self._write_session_manifest(
+                    effective_location,
+                    project_name,
+                    program_id=program_id,
+                    source=session_source,
+                    fat_arch=session_fat_arch,
                 )
         return OpenedProgram(program_id, False)
+
+    @staticmethod
+    def _write_session_manifest(
+        location: Path,
+        project_name: str,
+        *,
+        program_id: str,
+        source: dict[str, object] | None,
+        fat_arch: str | None,
+    ) -> None:
+        """持久化不含宿主机路径的客户端可见会话清单，供重启后 program_list(include_restorable=True) 发现。"""
+
+        safe_source = (
+            {k: v for k, v in source.items() if k != "binary_path"}
+            if isinstance(source, dict)
+            else None
+        )
+        payload: dict[str, Any] = {
+            "program_id": program_id,
+            "project_name": project_name,
+            "source": safe_source,
+        }
+        if fat_arch is not None:
+            payload["fat_arch"] = fat_arch
+        manifest = location / f"{project_name}.mcp_session.json"
+        try:
+            manifest.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        except OSError:
+            pass
 
     def get(self, program_id: str) -> Any:
         with self._lock:
@@ -972,24 +1012,64 @@ class ProgramWorkspace:
         with self._lock:
             return program_id in self._programs
 
-    def list_open(self, parent_file_id: str | None = None) -> list[dict[str, Any]]:
+    def list_open(
+        self, parent_file_id: str | None = None, *, include_restorable: bool = False
+    ) -> list[dict[str, Any]]:
         """客户端可见的会话表：只含 program_id、来源 source 与胖二进制切片，不含服务端存储路径。
 
         parent_file_id 只保留从该压缩包成员打开的会话（source.file_id 等于它且 member 非空）。
+        include_restorable=True 时额外附带磁盘上尚未打开但可经 program_open 复用的项目（state="restorable"）。
         """
 
+        def _matches_parent(source: dict[str, object] | None) -> bool:
+            if parent_file_id is None:
+                return True
+            return (
+                source is not None
+                and source.get("member") is not None
+                and source.get("file_id") == parent_file_id
+            )
+
         with self._lock:
-            return [
-                {"program_id": program_id, "source": record.source}
-                | ({} if record.fat_arch is None else {"fat_arch": record.fat_arch})
-                for program_id, record in self._programs.items()
-                if parent_file_id is None
-                or (
-                    record.source is not None
-                    and record.source.get("member") is not None
-                    and record.source.get("file_id") == parent_file_id
-                )
-            ]
+            active_ids: set[str] = set()
+            items: list[dict[str, Any]] = []
+            for program_id, record in self._programs.items():
+                if not _matches_parent(record.source):
+                    continue
+                active_ids.add(program_id)
+                entry: dict[str, Any] = {"program_id": program_id, "source": record.source}
+                if record.fat_arch is not None:
+                    entry["fat_arch"] = record.fat_arch
+                if include_restorable:
+                    entry["state"] = "active"
+                items.append(entry)
+
+        if not include_restorable or self.project_location is None or not self.project_location.is_dir():
+            return items
+
+        for manifest in sorted(self.project_location.glob("*.mcp_session.json")):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pid = data.get("program_id")
+            project_name = data.get("project_name")
+            if not isinstance(pid, str) or pid in active_ids or not isinstance(project_name, str):
+                continue
+            if not (self.project_location / f"{project_name}.gpr").is_file():
+                continue
+            src = data.get("source") if isinstance(data.get("source"), dict) else None
+            if not _matches_parent(src):
+                continue
+            restorable: dict[str, Any] = {
+                "program_id": pid,
+                "source": src,
+                "state": "restorable",
+            }
+            if isinstance(data.get("fat_arch"), str):
+                restorable["fat_arch"] = data["fat_arch"]
+            items.append(restorable)
+        return items
 
     def open_paths(self) -> set[str]:
         """已打开会话背后的服务端文件路径；仅供服务端内部判断文件是否在用，绝不返回给客户端。"""
@@ -1143,6 +1223,48 @@ class ProgramWorkspace:
             mirror = self._memory_mirrors.pop(program_id, None)
         if mirror is not None:
             mirror.close()
+
+    def get_existing_memory_mirror(self, program_id: str) -> memory_cache.MemoryMirror | None:
+        """不触碰 Ghidra API，返回已就绪的只读 mmap 内存镜像（支持后台分析期间豁免 program_busy）。"""
+
+        bin_path = self.memory_mirror_path(program_id)
+        if bin_path is None:
+            return None
+        with self._lock:
+            existing = self._memory_mirrors.get(program_id)
+            if existing is not None and existing.bin_path.is_file():
+                self.disk_cache_budget.touch(bin_path)
+                return existing
+            mirror_lock = self._memory_mirror_locks.setdefault(program_id, RLock())
+        with mirror_lock:
+            with self._lock:
+                existing = self._memory_mirrors.get(program_id)
+                if existing is not None and existing.bin_path.is_file():
+                    self.disk_cache_budget.touch(bin_path)
+                    return existing
+            mirror = memory_cache.open_existing_memory_mirror(
+                bin_path, disk_budget=self.disk_cache_budget
+            )
+            if mirror is None:
+                return None
+            with self._lock:
+                if program_id in self._programs:
+                    self._memory_mirrors[program_id] = mirror
+                    return mirror
+            mirror.close()
+            return None
+
+    def has_existing_memory_mirror(self, program_id: str) -> bool:
+        """快速判断是否已存在可安全无锁读取的持久化 mmap 内存镜像。"""
+
+        bin_path = self.memory_mirror_path(program_id)
+        if bin_path is None:
+            return False
+        with self._lock:
+            existing = self._memory_mirrors.get(program_id)
+            if existing is not None and existing.bin_path.is_file():
+                return True
+        return bin_path.is_file() and memory_cache._meta_path_for(bin_path).is_file()
 
     def get_memory_mirror(
         self, program_id: str, api: Any, blocks: list[Any], unsigned_bytes_fn: Any
@@ -1335,7 +1457,7 @@ class ProgramWorkspace:
     def analyze(self, program_id: str) -> None:
         self._invalidate_objc_caches(program_id)
         self.invalidate_search_index(program_id)
-        self.invalidate_memory_mirror(program_id)
+        # 自动分析不修改二进制原始内存字节，保留 .mcp_mem.bin 使分析期间 memory_read/memory_search 仍可无锁直读。
         self.runtime.analyze(self.get(program_id).getCurrentProgram())
 
     def analysis_state(self, program_id: str) -> dict[str, str | None]:

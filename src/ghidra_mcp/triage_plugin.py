@@ -1126,7 +1126,7 @@ def run_parallel_snippets(
     items: list[dict[str, Any]],
     *,
     max_targets: int = 20,
-    max_workers: int = 8,
+    max_workers: int | None = None,
 ) -> dict[int, str]:
     targets: list[tuple[int, str]] = []
     for idx, item in enumerate(items):
@@ -1137,6 +1137,13 @@ def run_parallel_snippets(
             break
     if not targets:
         return {}
+
+    if max_workers is None:
+        from .hardware import current_hardware_profile
+
+        resolved_workers = max(1, current_hardware_profile().triage_decompile_workers)
+    else:
+        resolved_workers = max(1, int(max_workers))
 
     def _one(pair: tuple[int, str]) -> tuple[int, str | None]:
         idx, addr = pair
@@ -1155,7 +1162,7 @@ def run_parallel_snippets(
         return idx, None
 
     snippets: dict[int, str] = {}
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as pool:
+    with ThreadPoolExecutor(max_workers=min(resolved_workers, len(targets))) as pool:
         for idx, text in pool.map(_one, targets):
             if text:
                 snippets[idx] = text

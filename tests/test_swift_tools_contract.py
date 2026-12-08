@@ -588,3 +588,292 @@ def test_swift_demangle_validates_and_names_the_missing_demangler(monkeypatch) -
     for bad in ([], ["x"] * 501):
         with pytest.raises(ToolInputError):
             tool.handler(bad)
+
+
+def _assert_pure_python_value(value: object) -> None:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _assert_pure_python_value(item)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            assert isinstance(key, str), f"non-str dict key: {type(key)}"
+            _assert_pure_python_value(item)
+        return
+    raise AssertionError(f"cached artifact contains non-pure-Python object: {type(value)!r}")
+
+
+def test_image_reads_scalars_and_cstrings_from_memory_mirror_without_jni(tmp_path) -> None:
+    from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror
+    from ghidra_mcp.tools.swift import _Image
+
+    payload = bytearray(0x100)
+    payload[0x00] = 0xAB
+    struct.pack_into("<H", payload, 0x02, 0xBEEF)
+    struct.pack_into("<I", payload, 0x04, 0xCAFEBABE)
+    struct.pack_into("<i", payload, 0x08, -123456)
+    struct.pack_into("<Q", payload, 0x10, 0x0123456789ABCDEF)
+    payload[0x20 : 0x20 + len(b"HelloSwift\x00")] = b"HelloSwift\x00"
+    payload[0x40] = 0x00
+
+    bin_path = tmp_path / "prog.mcp_mem.bin"
+    meta_path = tmp_path / "prog.mcp_mem.meta.json"
+    bin_path.write_bytes(payload)
+    mirror = MemoryMirror(
+        bin_path,
+        meta_path,
+        (MappedBlockMeta(start_text="1000", size=len(payload), file_offset=0),),
+        len(payload),
+    )
+
+    class FallbackMemory:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+
+        def getByte(self, address: int) -> int:
+            self.calls.append(("getByte", address))
+            if address == 0x2000:
+                return 0x5A
+            raise IndexError(address)
+
+        def getShort(self, address: int) -> int:
+            self.calls.append(("getShort", address))
+            raise IndexError(address)
+
+        def getInt(self, address: int) -> int:
+            self.calls.append(("getInt", address))
+            if address == 0x2004:
+                return -42
+            raise IndexError(address)
+
+        def getLong(self, address: int) -> int:
+            self.calls.append(("getLong", address))
+            raise IndexError(address)
+
+    fb_memory = FallbackMemory()
+    image = _Image(API(Program(fb_memory)), mirror=mirror)
+    try:
+        assert image.u8(0x1000) == 0xAB
+        assert image.u16(0x1002) == 0xBEEF
+        assert image.u32(0x1004) == 0xCAFEBABE
+        assert image.i32(0x1008) == -123456
+        assert image.s32(0x1008) == -123456
+        assert image.u64(0x1010) == 0x0123456789ABCDEF
+        assert image.cstring(0x1020) == "HelloSwift"
+        assert image.cstring(0x1040) is None
+        assert fb_memory.calls == []
+
+        # Unmapped address falls back cleanly to Ghidra memory
+        assert image.u8(0x2000) == 0x5A
+        assert image.i32(0x2004) == -42
+        assert fb_memory.calls == [("getByte", 0x2000), ("getInt", 0x2004)]
+    finally:
+        mirror.close()
+
+
+def test_swift_types_uses_memory_mirror_and_caches_only_pure_python_artifacts(
+    monkeypatch, tmp_path
+) -> None:
+    from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror
+    import ghidra_mcp.tools.swift as swift
+
+    memory, program = build_world()
+    _, metadata = sample_metadata()
+
+    bin_path = tmp_path / "world.mcp_mem.bin"
+    meta_path = tmp_path / "world.mcp_mem.meta.json"
+    bin_path.write_bytes(memory.data)
+    mirror = MemoryMirror(
+        bin_path,
+        meta_path,
+        (MappedBlockMeta(start_text=f"{BASE:x}", size=len(memory.data), file_offset=0),),
+        len(memory.data),
+    )
+
+    class NoJniMemory:
+        def getByte(self, address: int) -> int:
+            raise AssertionError(f"unexpected JNI getByte({hex(address)})")
+
+        def getInt(self, address: int) -> int:
+            raise AssertionError(f"unexpected JNI getInt({hex(address)})")
+
+        def getLong(self, address: int) -> int:
+            raise AssertionError(f"unexpected JNI getLong({hex(address)})")
+
+    program.memory = NoJniMemory()
+    monkeypatch.setattr(swift, "_load_swift_metadata", lambda _w, _p: metadata)
+
+    cache: dict[tuple[str, str], object] = {}
+
+    class CachingMirrorWorkspace(Workspace):
+        def get_existing_memory_mirror(self, program_id: str):
+            assert program_id == "p1"
+            return mirror
+
+        def cached_artifact(self, program_id: str, key: str, loader):
+            cache_key = (program_id, key)
+            if cache_key not in cache:
+                cache[cache_key] = loader()
+            return cache[cache_key]
+
+    registry = ToolRegistry()
+    swift.register_swift_tools(registry, CachingMirrorWorkspace(program))
+    handler = {tool.name: tool.handler for tool in registry.enabled_tools()}["swift_types"]
+
+    try:
+        point, acct = handler("p1", kind="types")
+        assert point["qualified_name"] == "App.Point"
+        assert acct["qualified_name"] == "App.Acct"
+        assert acct["fields"][0]["type"] == "App.Point"
+        assert handler("p1", kind="protocols")[0]["qualified_name"] == "App.Greeter"
+        assert handler("p1", kind="conformances")[0]["type"] == "App.Acct"
+
+        assert ("p1", "swift_types_index") in cache
+        assert ("p1", "swift_conformances_index") in cache
+        _assert_pure_python_value(cache[("p1", "swift_types_index")])
+        _assert_pure_python_value(cache[("p1", "swift_conformances_index")])
+    finally:
+        mirror.close()
+
+
+def test_objc_classes_caches_only_pure_python_artifacts(monkeypatch) -> None:
+    import ghidra_mcp.tools.binary as binary
+
+    class _ObjcMethod:
+        def __init__(self, name: str, impl: int, types: str = "v16@0:8") -> None:
+            self._name, self._impl, self._types = name, impl, types
+
+        def getName(self) -> str:
+            return self._name
+
+        def getImplementation(self) -> int:
+            return self._impl
+
+        def getTypes(self) -> str:
+            return self._types
+
+    class _ObjcMethodList:
+        def __init__(self, methods: list[_ObjcMethod]) -> None:
+            self._methods = methods
+
+        def getMethods(self) -> list[_ObjcMethod]:
+            return self._methods
+
+    class _ObjcProto:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def getName(self) -> str:
+            return self._name
+
+        def getInstanceMethods(self):
+            return _ObjcMethodList([_ObjcMethod("req:", 0x10)])
+
+        def getClassMethods(self):
+            return None
+
+        def getOptionalInstanceMethods(self):
+            return None
+
+        def getOptionalClassMethods(self):
+            return None
+
+    class _ObjcProtoList:
+        def __init__(self, protos: list[_ObjcProto]) -> None:
+            self._protos = protos
+
+        def getProtocols(self):
+            return self._protos
+
+    class _ObjcClassData:
+        def __init__(self, name: str, methods: list[_ObjcMethod]) -> None:
+            self._name, self._methods = name, methods
+
+        def getName(self) -> str:
+            return self._name
+
+        def getBaseMethods(self):
+            return _ObjcMethodList(self._methods)
+
+        def getBaseProtocols(self):
+            return _ObjcProtoList([_ObjcProto("P1")])
+
+    class _ObjcClass:
+        def __init__(self, name: str, superclass=None) -> None:
+            self._data = _ObjcClassData(
+                name, [_ObjcMethod("a", 0x1000), _ObjcMethod("b", 0x1010)]
+            )
+            self._meta = type("M", (), {"getData": lambda _s: _ObjcClassData(name, [])})()
+            self._super = superclass
+
+        def getData(self):
+            return self._data
+
+        def getISA(self):
+            return self._meta
+
+        def getSuperClass(self):
+            return self._super
+
+    class _ObjcCat:
+        def __init__(self, name: str, cls: _ObjcClass) -> None:
+            self._name, self._cls = name, cls
+
+        def getName(self) -> str:
+            return self._name
+
+        def getCls(self):
+            return self._cls
+
+        def getProtocols(self):
+            return None
+
+        def getInstanceMethods(self):
+            return _ObjcMethodList([_ObjcMethod("ext", 0x2000)])
+
+        def getClassMethods(self):
+            return None
+
+    cls = _ObjcClass("Demo", superclass=_ObjcClass("Base"))
+    meta = type(
+        "ObjcMeta",
+        (),
+        {
+            "getClasses": lambda _s: [cls],
+            "getProtocols": lambda _s: [_ObjcProto("Auth")],
+            "getCategories": lambda _s: [_ObjcCat("Ext", cls)],
+            "close": lambda _s: None,
+        },
+    )()
+    monkeypatch.setattr(binary, "_load_objc_metadata", lambda _w, _p: meta)
+
+    cache: dict[tuple[str, str], object] = {}
+
+    class CachingWorkspace(Workspace):
+        def cached_artifact(self, program_id: str, key: str, loader):
+            cache_key = (program_id, key)
+            if cache_key not in cache:
+                cache[cache_key] = loader()
+            return cache[cache_key]
+
+    _, program = build_world()
+    registry = ToolRegistry()
+    binary.register_binary_tools(registry, CachingWorkspace(program))
+    handler = {tool.name: tool.handler for tool in registry.enabled_tools()}["objc_classes"]
+
+    classes = handler("p1", kind="classes", max_methods=1)
+    assert classes[0]["name"] == "Demo"
+    assert classes[0]["superclass"] == "Base"
+    assert classes[0]["protocols"] == ["P1"]
+    assert len(classes[0]["instance_methods"]) == 1
+    assert classes[0]["methods_truncated"] is True
+    assert "instance_methods" not in handler("p1", kind="classes", include_methods=False)[0]
+    assert handler("p1", kind="protocols")[0]["name"] == "Auth"
+    assert handler("p1", kind="categories")[0]["class"] == "Demo"
+
+    for kind in ("classes", "protocols", "categories"):
+        key = ("p1", f"objc_index:{kind}:0")
+        assert key in cache
+        _assert_pure_python_value(cache[key])

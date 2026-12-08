@@ -1,7 +1,9 @@
 """调用容器随附的原生 swift-demangle，批量还原 Swift 重整名。"""
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -10,8 +12,40 @@ import subprocess
 
 ENVIRONMENT_VARIABLE = "GHIDRA_SWIFT_DEMANGLER"
 TIMEOUT_SECONDS = 30
+MIN_PARALLEL_CHUNK = 2_000
+MAX_PARALLEL_CHUNK = 10_000
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _default_max_workers() -> int:
+    return min(16, max(2, (os.cpu_count() or 4) // 2))
+
+
+def _split_chunks(
+    items: Sequence[str],
+    *,
+    max_workers: int,
+    min_chunk: int = MIN_PARALLEL_CHUNK,
+    max_chunk: int = MAX_PARALLEL_CHUNK,
+) -> list[Sequence[str]]:
+    total = len(items)
+    if total == 0:
+        return []
+    if total <= min_chunk or max_workers <= 1:
+        return [items]
+    target_size = max(min_chunk, min(max_chunk, math.ceil(total / max_workers)))
+    chunk_count = max(1, math.ceil(total / target_size))
+    if chunk_count == 1:
+        return [items]
+    base, extra = divmod(total, chunk_count)
+    chunks: list[Sequence[str]] = []
+    pos = 0
+    for idx in range(chunk_count):
+        size = base + (1 if idx < extra else 0)
+        chunks.append(items[pos : pos + size])
+        pos += size
+    return chunks
 
 
 class SwiftDemanglerError(RuntimeError):
@@ -96,7 +130,20 @@ def _expand_chunk(path: str, names: Sequence[str]) -> dict[str, str]:
     return outputs
 
 
-def expand_many(names: Sequence[str]) -> dict[str, str]:
+def _expand_chunk_checked(path: str, chunk: Sequence[str]) -> dict[str, str]:
+    try:
+        return _expand_chunk(path, chunk)
+    except subprocess.TimeoutExpired as error:
+        raise SwiftDemanglerError("批量 swift-demangle 超时") from error
+    except OSError as error:
+        # The demangler path is a host path: log it, return only the reason.
+        _LOGGER.warning("无法运行 swift-demangle（%s）：%s", path, error)
+        raise SwiftDemanglerError(
+            f"无法运行 swift-demangle：{error.strerror or type(error).__name__}"
+        ) from error
+
+
+def expand_many(names: Sequence[str], *, max_workers: int | None = None) -> dict[str, str]:
     """用尽量少的进程按 ``--compact --expand`` 还原，返回 名字 → 与逐个调用相同的原样输出。
 
     只处理 :func:`expandable` 的名字；切分后对不上的名字不出现在结果里，由调用方逐个处理。
@@ -105,22 +152,27 @@ def expand_many(names: Sequence[str]) -> dict[str, str]:
     if path is None:
         raise SwiftDemanglerError(f"未找到 Swift demangler（{ENVIRONMENT_VARIABLE}）")
     unique = list(dict.fromkeys(name for name in names if expandable(name)))
+    if not unique:
+        return {}
+    workers = _default_max_workers() if max_workers is None else max(1, int(max_workers))
+    chunks = _split_chunks(
+        unique,
+        max_workers=workers,
+        min_chunk=MIN_PARALLEL_CHUNK,
+        max_chunk=min(MAX_PARALLEL_CHUNK, EXPAND_CHUNK),
+    )
+    if len(chunks) == 1:
+        return _expand_chunk_checked(path, chunks[0])
     outputs: dict[str, str] = {}
-    for start in range(0, len(unique), EXPAND_CHUNK):
-        try:
-            outputs |= _expand_chunk(path, unique[start : start + EXPAND_CHUNK])
-        except subprocess.TimeoutExpired as error:
-            raise SwiftDemanglerError("批量 swift-demangle 超时") from error
-        except OSError as error:
-            # The demangler path is a host path: log it, return only the reason.
-            _LOGGER.warning("无法运行 swift-demangle（%s）：%s", path, error)
-            raise SwiftDemanglerError(
-                f"无法运行 swift-demangle：{error.strerror or type(error).__name__}"
-            ) from error
+    with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as executor:
+        for chunk_result in executor.map(lambda chunk: _expand_chunk_checked(path, chunk), chunks):
+            outputs |= chunk_result
     return outputs
 
 
-def demangle_many(names: Sequence[str]) -> list[dict[str, object]]:
+def demangle_many(
+    names: Sequence[str], *, max_workers: int | None = None
+) -> list[dict[str, object]]:
     """逐个还原；没有变化的名字视为不是 Swift 重整名（demangled 为 null）。"""
     path = demangler_path()
     if path is None:
@@ -138,7 +190,21 @@ def demangle_many(names: Sequence[str]) -> list[dict[str, object]]:
         else:
             runnable.append(index)
     if runnable:
-        output = _run(path, [names[index].strip() for index in runnable])
+        stripped = [names[index].strip() for index in runnable]
+        workers = _default_max_workers() if max_workers is None else max(1, int(max_workers))
+        chunks = _split_chunks(
+            stripped,
+            max_workers=workers,
+            min_chunk=MIN_PARALLEL_CHUNK,
+            max_chunk=MAX_PARALLEL_CHUNK,
+        )
+        if len(chunks) == 1:
+            output = _run(path, chunks[0])
+        else:
+            output = []
+            with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as executor:
+                for chunk_out in executor.map(lambda chunk: _run(path, chunk), chunks):
+                    output.extend(chunk_out)
         for index, text in zip(runnable, output):
             if text == names[index].strip():
                 results[index]["error"] = "不是可识别的 Swift 重整名"

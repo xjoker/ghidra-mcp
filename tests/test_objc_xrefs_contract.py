@@ -210,6 +210,8 @@ def test_objc_xrefs_returns_selref_users_stub_callers_and_implementations(monkey
             "function_entry": "00002100",
         },
     ]
+    assert result["data_refs"] == []
+    assert result["data_refs_truncated"] is False
     assert result["implementations"] == [
         {"class": "Vault", "kind": "instance", "address": "0x4000"},
         {"class": "Vault", "kind": "class", "address": "0x4020"},
@@ -255,3 +257,109 @@ def test_objc_xrefs_bounds_call_sites_and_validates_arguments(monkeypatch) -> No
     for bad in ({"selector": ""}, {"selector": "x" * 300}, {"selector": "a", "limit": 0}):
         with pytest.raises(ToolInputError):
             tool.handler("p1", **bad)
+
+
+def test_objc_xrefs_separates_non_executable_data_refs_from_call_sites(monkeypatch) -> None:
+    import ghidra_mcp.tools.objc as objc
+
+    class ExecBlock(Block):
+        def __init__(self, name: str, start: int, *, execute: bool) -> None:
+            super().__init__(name, start)
+            self._execute = execute
+
+        def isExecute(self) -> bool:
+            return self._execute
+
+    class SegmentedProgram(Program):
+        def __init__(self) -> None:
+            super().__init__()
+            self.text_block = ExecBlock("__text", 0x2000, execute=True)
+            self.stub_block = ExecBlock("__objc_stubs", 0x3000, execute=True)
+            self.data_block = ExecBlock("__DATA_CONST", 0x7000, execute=False)
+            self.refs = {
+                0x5000: [0x2010, 0x7010],
+                0x5008: [0x3004],
+                0x3000: [0x2104, 0x7020],
+            }
+
+        def getBlock(self, address: Address):
+            if address.offset in range(0x2000, 0x2200):
+                return self.text_block
+            if address.offset in range(0x3000, 0x3100):
+                return self.stub_block
+            if address.offset in range(0x7000, 0x7100):
+                return self.data_block
+            return None
+
+    program, metadata = SegmentedProgram(), Metadata()
+    monkeypatch.setattr(objc, "_selector_strings", lambda _w, _p, _s: [Address(0x6000)])
+    monkeypatch.setattr(objc, "_selref_slots", lambda _w, _p, _s: [Address(0x5000), Address(0x5008)])
+    monkeypatch.setattr(objc, "_load_objc_metadata", lambda _w, _p: metadata)
+    workspace = type(
+        "W",
+        (),
+        {"get": lambda _s, _id: type("A", (), {"getCurrentProgram": lambda _a: program})()},
+    )()
+    registry = ToolRegistry()
+    objc.register_objc_tools(registry, workspace)
+    tool = {t.name: t for t in registry.enabled_tools()}["objc_xrefs"]
+
+    result = tool.handler("p1", "open:")
+    assert [site["address"] for site in result["call_sites"]] == ["00002010", "00002104"]
+    assert result["data_refs"] == [
+        {
+            "address": "00007010",
+            "via": "selref",
+            "function": None,
+            "function_entry": None,
+        },
+        {
+            "address": "00007020",
+            "via": "objc_msgSend$ stub",
+            "stub": "00003000",
+            "function": None,
+            "function_entry": None,
+        },
+    ]
+    assert result["data_refs_truncated"] is False
+
+    limited = tool.handler("p1", "open:", limit=1)
+    assert len(limited["data_refs"]) == 1
+    assert limited["data_refs_truncated"] is True
+
+
+def test_objc_xrefs_falls_back_to_listing_instruction_when_block_missing(monkeypatch) -> None:
+    import ghidra_mcp.tools.objc as objc
+
+    class ListingProgram(Program):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refs = {0x5000: [0x2010, 0x8000]}
+            self.instructions = {0x2010: object()}
+
+        def getBlock(self, address: Address):
+            return None
+
+        def getListing(self):
+            return self
+
+        def getInstructionContaining(self, address: Address):
+            return self.instructions.get(address.offset)
+
+    program, metadata = ListingProgram(), Metadata()
+    monkeypatch.setattr(objc, "_selector_strings", lambda _w, _p, _s: [Address(0x6000)])
+    monkeypatch.setattr(objc, "_selref_slots", lambda _w, _p, _s: [Address(0x5000)])
+    monkeypatch.setattr(objc, "_load_objc_metadata", lambda _w, _p: metadata)
+    workspace = type(
+        "W",
+        (),
+        {"get": lambda _s, _id: type("A", (), {"getCurrentProgram": lambda _a: program})()},
+    )()
+    registry = ToolRegistry()
+    objc.register_objc_tools(registry, workspace)
+    tool = {t.name: t for t in registry.enabled_tools()}["objc_xrefs"]
+
+    result = tool.handler("p1", "open:")
+    assert [site["address"] for site in result["call_sites"]] == ["00002010"]
+    assert [ref["address"] for ref in result["data_refs"]] == ["00008000"]
+    assert result["data_refs_truncated"] is False

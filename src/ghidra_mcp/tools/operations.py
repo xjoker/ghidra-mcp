@@ -95,6 +95,7 @@ def register_operation_tools(
             for block in api.getCurrentProgram().getMemory().getBlocks()
             if block.isInitialized() and int(block.getSize()) > 0
         ]
+        total_bytes = sum(int(block.getSize()) for block in blocks)
         for index, block in enumerate(blocks):
             size = int(block.getSize())
             block_start = block.getStart()
@@ -122,6 +123,9 @@ def register_operation_tools(
                         "matches": results,
                         "bytes_scanned": scanned,
                         "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
                         "next_address": str(block_start.add(resume)),
                     }
                 length = min(chunk_size, size - offset, scan_limit - scanned)
@@ -140,10 +144,14 @@ def register_operation_tools(
                         else:
                             next_addr = None
                         scanned_so_far = scanned + min(length, max(0, absolute + 1 - offset))
+                        truncated = next_addr is not None
                         return {
                             "matches": results,
                             "bytes_scanned": scanned_so_far,
-                            "truncated": next_addr is not None,
+                            "truncated": truncated,
+                            "truncated_reason": "max_results" if truncated else None,
+                            "scan_limit_bytes": scan_limit,
+                            "total_bytes": total_bytes,
                             "next_address": next_addr,
                         }
                     cursor = found + 1
@@ -155,12 +163,18 @@ def register_operation_tools(
                     "matches": results,
                     "bytes_scanned": scanned,
                     "truncated": True,
+                    "truncated_reason": "scan_limit",
+                    "scan_limit_bytes": scan_limit,
+                    "total_bytes": total_bytes,
                     "next_address": str(blocks[index + 1].getStart()),
                 }
         return {
             "matches": results,
             "bytes_scanned": scanned,
             "truncated": False,
+            "truncated_reason": None,
+            "scan_limit_bytes": scan_limit,
+            "total_bytes": total_bytes,
             "next_address": None,
         }
 
@@ -289,7 +303,7 @@ def register_operation_tools(
     definitions = (
         ToolDefinition(
             "memory_search",
-            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式、结果上限与可选起始地址 start_address；返回 matches（匹配地址列表）、bytes_scanned（本次已扫描字节数）、truncated（是否因达到 64 MiB 扫描上限或 max_results 而截断）与 next_address（可传回 start_address 继续扫描的地址，扫描完成时为 null）；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；大程序 truncated=true 时用 next_address 继续；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
+            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式、结果上限与可选起始地址 start_address；返回 matches（匹配地址列表）、bytes_scanned（本次已扫描字节数）、truncated（是否截断）、truncated_reason（scan_limit、max_results 或 null）、scan_limit_bytes（单次扫描上限字节数）、total_bytes（所有已初始化内存块总字节数）与 next_address（可传回 start_address 继续扫描的地址，扫描完成时为 null）；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；大程序 truncated=true 时用 next_address 继续；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
             memory_search,
             contract_version=2,
         ),

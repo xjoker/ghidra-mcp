@@ -465,6 +465,95 @@ def test_swift_types_uses_the_native_demangler_when_available(monkeypatch, tmp_p
     assert acct["methods"][0]["function"] == "Acct.foo()"
 
 
+def test_swift_types_conformances_filters_external_protocols_and_deduplicates_demangling(
+    monkeypatch,
+) -> None:
+    import ghidra_mcp.swift_demangler as swift_demangler
+    import ghidra_mcp.tools.swift as swift
+
+    memory, program = build_world()
+    # 两个外部协议（间接指针，低位置 1）：Codable @ 0x1280, View @ 0x1290
+    # 两个 conformance：0x1180 -> Acct: Codable，0x11A0 -> Point: View，0x11C0 -> Point: Codable
+    memory.relative(0x1184, 0x1040)  # Acct
+    memory.relative(0x11A4, 0x1020)  # Point
+    memory.relative(0x11C4, 0x1020)  # Point
+    program.symbols[0x1280] = "_$sSEp"
+    program.symbols[0x1290] = "_$s7SwiftUI4ViewMp"
+    metadata = Metadata(
+        types=[
+            TargetStructDescriptor(0x1020, "Point"),
+            TargetClassDescriptor(0x1040, "Acct", 16),
+        ],
+        conformances=[
+            Conformance(0x1180, (0x1280 - 0x1180) | 1, 0x1040 - 0x1184, "DirectTypeDescriptor", 0),
+            Conformance(0x11A0, (0x1290 - 0x11A0) | 1, 0x1020 - 0x11A4, "DirectTypeDescriptor", 0),
+            Conformance(0x11C0, (0x1280 - 0x11C0) | 1, 0x1020 - 0x11C4, "DirectTypeDescriptor", 0),
+        ],
+    )
+
+    demangle_calls: list[list[str]] = []
+    fake_map = {
+        "_$sSEp": "protocol descriptor for Swift.Encodable",
+        "_$s7SwiftUI4ViewMp": "protocol descriptor for SwiftUI.View",
+    }
+
+    def fake_demangle_many(names: list[str]) -> list[dict[str, object]]:
+        demangle_calls.append(list(names))
+        return [{"mangled": n, "demangled": fake_map.get(n), "error": None} for n in names]
+
+    monkeypatch.setattr(swift_demangler, "demangler_available", lambda: True)
+    monkeypatch.setattr(swift_demangler, "demangle_many", fake_demangle_many)
+    monkeypatch.setattr(swift, "_load_swift_metadata", lambda _w, _p: metadata)
+
+    cache: dict[tuple[str, str], object] = {}
+
+    class CachingWorkspace(Workspace):
+        def cached_artifact(self, program_id: str, key: str, loader):
+            cache_key = (program_id, key)
+            if cache_key not in cache:
+                cache[cache_key] = loader()
+            return cache[cache_key]
+
+    registry = ToolRegistry()
+    swift.register_swift_tools(registry, CachingWorkspace(program))
+    handler = {tool.name: tool.handler for tool in registry.enabled_tools()}["swift_types"]
+
+    encodable = handler("p1", kind="conformances", contains="Encodable")
+    assert [(item["type"], item["protocol"]) for item in encodable] == [
+        ("App.Acct", "Swift.Encodable"),
+        ("App.Point", "Swift.Encodable"),
+    ]
+    # 批量去重：3 条 conformance 仅 2 个唯一外部协议，且只调用 1 次 demangle_many
+    assert demangle_calls == [["_$sSEp", "_$s7SwiftUI4ViewMp"]]
+
+    # 第二次按不同关键词过滤直接命中缓存，不再重复调用 demangler
+    views = handler("p1", kind="conformances", contains="view")
+    assert [(item["type"], item["protocol"]) for item in views] == [
+        ("App.Point", "SwiftUI.View"),
+    ]
+    assert len(demangle_calls) == 1
+
+
+def test_swift_types_conformances_matches_raw_external_symbol_without_demangler(
+    monkeypatch,
+) -> None:
+    memory, program = build_world()
+    memory.relative(0x11A4, 0x1020)
+    program.symbols[0x1290] = "_$s7SwiftUI4ViewMp"
+    metadata = Metadata(
+        types=[TargetStructDescriptor(0x1020, "Point")],
+        conformances=[
+            Conformance(0x11A0, (0x1290 - 0x11A0) | 1, 0x1020 - 0x11A4, "DirectTypeDescriptor", 0),
+        ],
+    )
+    handler = tools(program, metadata, monkeypatch)["swift_types"].handler
+
+    views = handler("p1", kind="conformances", contains="View")
+    assert len(views) == 1
+    assert views[0]["protocol"] == "_$s7SwiftUI4ViewMp"
+    assert views[0]["type"] == "App.Point"
+
+
 # ---- swift_demangle ---------------------------------------------------------------------------
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -13,7 +14,7 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
 from .binary import _read_file_bytes
-from .navigation import ToolInputError
+from .navigation import ToolInputError, unsigned_bytes
 from .reverse import _apply_signature, _define_types, _parse_signature
 
 _MAX_INIT_ENTRIES = 256
@@ -135,17 +136,138 @@ def _global_address(program: Any, name: str) -> int | None:
     return int(symbols[0].getAddress().getOffset()) if symbols else None
 
 
-def _memory_image(program: Any) -> jni.MemoryImage:
+class _MappedSlice:
+    """只读 mmap 镜像的零拷贝块视图：支持缓冲协议（re.finditer）、find/count 与切片。"""
+
+    __slots__ = ("_mirror", "_mm", "_start", "_end")
+
+    def __init__(self, mirror: Any, mm: Any, start: int, size: int) -> None:
+        self._mirror = mirror
+        self._mm = mm
+        self._start = start
+        self._end = start + size
+
+    def __len__(self) -> int:
+        return self._end - self._start
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(self._mm)[self._start : self._end]
+
+    def _clamp(self, start: int | None, end: int | None) -> tuple[int, int]:
+        size = self._end - self._start
+        s = 0 if start is None else (max(0, size + start) if start < 0 else min(size, start))
+        e = size if end is None else (max(0, size + end) if end < 0 else min(size, end))
+        return s, e
+
+    def find(self, sub: bytes, start: int | None = None, end: int | None = None) -> int:
+        s, e = self._clamp(start, end)
+        if s > e:
+            return -1
+        pos = self._mm.find(sub, self._start + s, self._start + e)
+        return -1 if pos < 0 else pos - self._start
+
+    def count(self, sub: bytes, start: int | None = None, end: int | None = None) -> int:
+        s, e = self._clamp(start, end)
+        if s > e:
+            return 0
+        if not sub:
+            return e - s + 1
+        step = len(sub)
+        total = 0
+        cursor = self._start + s
+        limit = self._start + e
+        while (pos := self._mm.find(sub, cursor, limit)) >= 0:
+            total += 1
+            cursor = pos + step
+        return total
+
+    def __getitem__(self, key: int | slice) -> Any:
+        if isinstance(key, slice):
+            s, e, step = key.indices(self._end - self._start)
+            if step == 1:
+                return self._mm[self._start + s : self._start + e]
+            return self._mm[self._start : self._end][key]
+        size = self._end - self._start
+        idx = key + size if key < 0 else key
+        if not 0 <= idx < size:
+            raise IndexError("index out of range")
+        return self._mm[self._start + idx]
+
+
+def _resolve_memory_mirror(
+    workspace: ProgramWorkspace | None,
+    program_id: str | None,
+    init_blocks: list[Any],
+) -> Any | None:
+    if workspace is None or not program_id:
+        return None
+    mirror_getter = getattr(workspace, "get_memory_mirror", None)
+    if callable(mirror_getter):
+        api = workspace.get(program_id)
+        mirror = mirror_getter(program_id, api, init_blocks, unsigned_bytes)
+        if mirror is not None and mirror.mapping is not None:
+            return mirror
+    existing_getter = getattr(workspace, "get_existing_memory_mirror", None)
+    if callable(existing_getter):
+        mirror = existing_getter(program_id)
+        if mirror is not None and mirror.mapping is not None:
+            return mirror
+    return None
+
+
+def _memory_image(
+    program: Any,
+    *,
+    workspace: ProgramWorkspace | None = None,
+    program_id: str | None = None,
+) -> jni.MemoryImage:
+    all_blocks = list(program.getMemory().getBlocks())
+    init_blocks = [
+        block for block in all_blocks if block.isInitialized() and int(block.getSize()) > 0
+    ]
+    mirror = _resolve_memory_mirror(workspace, program_id, init_blocks)
+    if mirror is not None:
+        mm = mirror.mapping
+        meta_by_key = {(meta.start_text, meta.size): meta for meta in mirror.blocks}
+        mapped_blocks: list[jni.Block] = []
+        all_matched = True
+        for block in init_blocks:
+            if block.isOverlay():
+                continue
+            size = int(block.getSize())
+            meta = meta_by_key.get((str(block.getStart()), size))
+            if meta is None:
+                all_matched = False
+                break
+            mapped_blocks.append(
+                jni.Block(
+                    str(block.getName()),
+                    int(block.getStart().getOffset()),
+                    _MappedSlice(mirror, mm, meta.file_offset, meta.size),  # type: ignore[arg-type]
+                    bool(block.isExecute()),
+                )
+            )
+        if all_matched:
+            return jni.MemoryImage(
+                tuple(mapped_blocks),
+                int(program.getDefaultPointerSize()),
+                bool(program.getLanguage().isBigEndian()),
+                _is_arm32(program),
+            )
+
     from jpype import JArray, JByte
+
+    # 无 mmap 镜像的回退路径：优先为非可执行数据段（__cstring/__const/__DATA/.rodata）
+    # 分配预算，避免大型 __text 段耗尽 256 MiB 上限导致数据段被跳过。
+    candidates = [block for block in init_blocks if not block.isOverlay()]
+    prioritized = sorted(candidates, key=lambda block: bool(block.isExecute()))
 
     blocks = []
     budget = _MAX_IMAGE_BYTES
     skipped_blocks = 0
     skipped_bytes = 0
-    for block in program.getMemory().getBlocks():
+    for block in prioritized:
         size = int(block.getSize())
-        if not block.isInitialized() or block.isOverlay() or size == 0:
-            continue
         if size > budget:
             skipped_blocks += 1
             skipped_bytes += size
@@ -171,7 +293,12 @@ def _memory_image(program: Any) -> jni.MemoryImage:
     )
 
 
-def _scan_jni(program: Any) -> JniScan:
+def _scan_jni(
+    program: Any,
+    *,
+    workspace: ProgramWorkspace | None = None,
+    program_id: str | None = None,
+) -> JniScan:
     table = program.getSymbolTable()
     statics = sorted(
         (
@@ -185,7 +312,7 @@ def _scan_jni(program: Any) -> JniScan:
         ),
         key=lambda item: (item.address, item.name),
     )
-    image = _memory_image(program)
+    image = _memory_image(program, workspace=workspace, program_id=program_id)
     table_scan = jni.scan_native_tables(image)
     return JniScan(
         tuple(statics),
@@ -196,6 +323,22 @@ def _scan_jni(program: Any) -> JniScan:
         memory_skipped_blocks=image.skipped_blocks,
         memory_skipped_bytes=image.skipped_bytes,
     )
+
+
+def _run_scan_jni(
+    program: Any,
+    *,
+    workspace: ProgramWorkspace,
+    program_id: str,
+) -> JniScan:
+    """调用 _scan_jni 并传递 workspace/program_id；兼容测试中单参数 lambda 替换。"""
+
+    params = inspect.signature(_scan_jni).parameters
+    if "workspace" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return _scan_jni(program, workspace=workspace, program_id=program_id)
+    return _scan_jni(program)
 
 
 def _label(program: Any, offset: int) -> dict[str, Any]:
@@ -542,12 +685,17 @@ def register_android_tools(
             raise ToolInputError(f"limit 必须在 1 到 {_MAX_LISTED} 之间")
         program = workspace.get(program_id).getCurrentProgram()
         _require_elf(program, "jni_natives")
-        return _natives_report(program, _scan_jni(program), limit, java_side(program_id))
+        return _natives_report(
+            program,
+            _run_scan_jni(program, workspace=workspace, program_id=program_id),
+            limit,
+            java_side(program_id),
+        )
 
     def jni_apply_types(program_id: str) -> dict[str, Any]:
         program = workspace.get(program_id).getCurrentProgram()
         _require_elf(program, "jni_apply_types")
-        scan = _scan_jni(program)
+        scan = _run_scan_jni(program, workspace=workspace, program_id=program_id)
         java = java_side(program_id)
         applied: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []

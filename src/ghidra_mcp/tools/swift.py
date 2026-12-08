@@ -115,14 +115,20 @@ class _Demangling:
 
     def resolve(self) -> None:
         """符号名（strip=True）还原失败时保留原符号名，其余字段保持 null。"""
-        results: list[dict[str, object]] = []
+        demangled_by_mangled: dict[str, object] = {}
         if self.pending and swift_demangler.demangler_available():
+            unique_mangled = list(dict.fromkeys(m for _, _, m, _ in self.pending))
             try:
-                results = swift_demangler.demangle_many([m for _, _, m, _ in self.pending])
+                results = swift_demangler.demangle_many(unique_mangled)
             except swift_demangler.SwiftDemanglerError:
                 results = []
-        for index, (item, key, mangled, strip) in enumerate(self.pending):
-            text = results[index]["demangled"] if results else None
+            if len(results) == len(unique_mangled):
+                demangled_by_mangled = {
+                    mangled: res["demangled"]
+                    for mangled, res in zip(unique_mangled, results, strict=True)
+                }
+        for item, key, mangled, strip in self.pending:
+            text = demangled_by_mangled.get(mangled)
             if text is None and strip:
                 item[key] = mangled
                 continue
@@ -554,12 +560,25 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 for protocol in _page(selected, offset=offset, limit=limit)
             ]
         else:
-            built = (
-                _conformance_json(image, types, demangling, conformance)
-                for conformance in swift_index["sorted_conformances"]
+
+            def _build_conformances() -> tuple[dict[str, object], ...]:
+                conf_demangling = _Demangling()
+                items = tuple(
+                    _conformance_json(image, types, conf_demangling, conformance)
+                    for conformance in swift_index["sorted_conformances"]
+                )
+                conf_demangling.resolve()
+                return items
+
+            resolved_conformances = (
+                cached_artifact(program_id, "swift_conformances_index", _build_conformances)
+                if callable(cached_artifact)
+                else _build_conformances()
             )
             selected_items = (
-                entry for entry in built if matches(entry.get("type"), entry.get("protocol"))
+                dict(entry)
+                for entry in resolved_conformances
+                if matches(entry.get("type"), entry.get("protocol"))
             )
             result = _page(selected_items, offset=offset, limit=limit)
         demangling.resolve()

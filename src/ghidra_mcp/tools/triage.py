@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import nullcontext
+import inspect
 import re
 from typing import Any
 
@@ -12,7 +14,7 @@ from mcp.types import ToolAnnotations
 from .. import crossbinary, macho, security
 from ..crossbinary import ImportEntry, Sibling
 from ..registry import ToolDefinition, ToolRegistry
-from ..runtime import ProgramWorkspace
+from ..runtime import ProgramWorkspace, WorkspaceError
 from ..security import ImportSite
 from ..security_rules import CATEGORIES, DENY_ATTACH_RULE
 from .android import _memory_image, _read_elf
@@ -221,34 +223,102 @@ def _site_address(program: Any, offset: int) -> Any:
 # ---- 导出查找 -----------------------------------------------------------------------------------
 
 
-def _export_lookup(workspace: ProgramWorkspace) -> Any:
+def _build_exports_map(program: Any) -> dict[str, tuple[str, str | None, str]] | None:
+    """一次性遍历外部入口点构建纯 Python 导出表（符号名 -> (地址, 函数名, 符号名)）。
+
+    测试里的精简假 SymbolTable 若未实现 getExternalEntryPointIterator，返回 None 以回退到按名查询。
+    """
+
+    table = program.getSymbolTable()
+    entry_iter = getattr(table, "getExternalEntryPointIterator", None)
+    if not callable(entry_iter):
+        return None
+    functions = program.getFunctionManager()
+    get_symbols = getattr(table, "getSymbols", None)
+    get_primary = getattr(table, "getPrimarySymbol", None)
+    exports: dict[str, tuple[str, str | None, str]] = {}
+    for address in entry_iter():
+        if address is None or not address.isMemoryAddress():
+            continue
+        if callable(get_symbols):
+            symbols = list(get_symbols(address))
+        elif callable(get_primary):
+            primary = get_primary(address)
+            symbols = [] if primary is None else [primary]
+        else:
+            symbols = []
+        if not symbols:
+            continue
+        function = functions.getFunctionAt(address)
+        function_name = None if function is None else str(function.getName())
+        address_text = str(address)
+        for symbol in symbols:
+            if symbol.isExternal():
+                continue
+            is_entry = getattr(symbol, "isExternalEntryPoint", None)
+            if callable(is_entry) and not is_entry():
+                continue
+            sym_name = str(symbol.getName())
+            exports.setdefault(sym_name, (address_text, function_name, sym_name))
+    return exports
+
+
+def _export_lookup(
+    workspace: ProgramWorkspace,
+    exports_by_sibling: dict[str, dict[str, tuple[str, str | None, str]]] | None = None,
+    *,
+    program_locks: Any | None = None,
+) -> Any:
+    hold_read = getattr(program_locks, "hold_read", None)
+
     def lookup(sibling: Sibling, variants: tuple[str, ...]) -> tuple[str, str | None, str] | None:
-        program = workspace.get(sibling.program_id).getCurrentProgram()
-        table = program.getSymbolTable()
-        for variant in variants:
-            for symbol in table.getGlobalSymbols(variant):
-                address = symbol.getAddress()
-                if (
-                    symbol.isExternal()
-                    or not symbol.isExternalEntryPoint()
-                    or address is None
-                    or not address.isMemoryAddress()
-                ):
-                    continue
-                function = program.getFunctionManager().getFunctionAt(address)
-                return (
-                    str(address),
-                    None if function is None else str(function.getName()),
-                    str(symbol.getName()),
-                )
+        if exports_by_sibling is not None and sibling.program_id in exports_by_sibling:
+            exports = exports_by_sibling[sibling.program_id]
+            for variant in variants:
+                hit = exports.get(variant)
+                if hit is not None:
+                    return hit
+            return None
+        guard = hold_read(sibling.program_id) if callable(hold_read) else nullcontext()
+        with guard:
+            try:
+                program = workspace.get(sibling.program_id).getCurrentProgram()
+            except (WorkspaceError, KeyError):
+                return None
+            table = program.getSymbolTable()
+            for variant in variants:
+                for symbol in table.getGlobalSymbols(variant):
+                    address = symbol.getAddress()
+                    if (
+                        symbol.isExternal()
+                        or not symbol.isExternalEntryPoint()
+                        or address is None
+                        or not address.isMemoryAddress()
+                    ):
+                        continue
+                    function = program.getFunctionManager().getFunctionAt(address)
+                    return (
+                        str(address),
+                        None if function is None else str(function.getName()),
+                        str(symbol.getName()),
+                    )
         return None
 
     return lookup
 
 
 def _siblings(
-    workspace: ProgramWorkspace, analysis_jobs: Any, program_id: str
-) -> tuple[dict[str, Any], list[Sibling], list[dict[str, Any]]]:
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    program_id: str,
+    *,
+    arch: str | None = None,
+) -> tuple[
+    dict[str, Any],
+    list[Sibling],
+    list[dict[str, Any]],
+    dict[str, dict[str, tuple[str, str | None, str]]],
+]:
     source = workspace.source_of(program_id) or {}
     if source.get("member") is None:
         raise ToolInputError(
@@ -260,23 +330,61 @@ def _siblings(
         for item in workspace.list_open(str(source["file_id"]))
         if item["program_id"] != program_id
     ]
+    program_locks = getattr(analysis_jobs, "program_locks", None)
+    hold_read = getattr(program_locks, "hold_read", None)
+    cached_artifact = getattr(workspace, "cached_artifact", None)
     ready: list[Sibling] = []
     busy: list[dict[str, Any]] = []
+    exports_by_sibling: dict[str, dict[str, tuple[str, str | None, str]]] = {}
     for item in group:
-        if analysis_jobs.active_job_for(item["program_id"]) is not None:
-            busy.append({"program_id": item["program_id"], "member": item["source"]["member"]})
-            continue
+        sibling_id = item["program_id"]
         member = item["source"]["member"]
-        program = workspace.get(item["program_id"]).getCurrentProgram()
-        ready.append(
-            Sibling(
-                item["program_id"],
+        if analysis_jobs.active_job_for(sibling_id) is not None:
+            busy.append({"program_id": sibling_id, "member": member})
+            continue
+        guard = hold_read(sibling_id) if callable(hold_read) else nullcontext()
+        with guard:
+            if analysis_jobs.active_job_for(sibling_id) is not None:
+                busy.append({"program_id": sibling_id, "member": member})
+                continue
+            try:
+                program = workspace.get(sibling_id).getCurrentProgram()
+            except (WorkspaceError, KeyError):
+                continue
+            sibling = Sibling(
+                sibling_id,
                 member,
                 crossbinary.sibling_identifiers(member, _soname(program)),
                 _arch(program),
             )
-        )
-    return source, ready, busy
+            ready.append(sibling)
+            if crossbinary.same_arch(sibling, arch):
+                table = program.getSymbolTable()
+                if callable(getattr(table, "getExternalEntryPointIterator", None)):
+                    exports = (
+                        cached_artifact(
+                            sibling_id, "exports_map", lambda p=program: _build_exports_map(p)
+                        )
+                        if callable(cached_artifact)
+                        else _build_exports_map(program)
+                    )
+                    if exports is not None:
+                        exports_by_sibling[sibling_id] = exports
+    return source, ready, busy, exports_by_sibling
+
+
+def _load_memory_image(
+    program: Any,
+    *,
+    workspace: ProgramWorkspace,
+    program_id: str,
+) -> Any:
+    """调用 _memory_image 并传递 workspace/program_id；兼容测试中单参数 lambda 替换。"""
+
+    params = inspect.signature(_memory_image).parameters
+    if "workspace" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return _memory_image(program, workspace=workspace, program_id=program_id)
+    return _memory_image(program)
 
 
 def _arch(program: Any) -> str:
@@ -314,7 +422,10 @@ def register_triage_tools(
             raise ToolInputError("names 必须是 1 到 1000 个符号名")
         program = workspace.get(program_id).getCurrentProgram()
         format_name = _format_of(program)
-        source, siblings, busy = _siblings(workspace, analysis_jobs, program_id)
+        arch = _arch(program)
+        source, siblings, busy, exports_by_sibling = _siblings(
+            workspace, analysis_jobs, program_id, arch=arch
+        )
         wanted = None if names is None else {item.strip() for item in names}
         entries: list[ImportEntry] = []
         truncated = False
@@ -333,11 +444,14 @@ def register_triage_tools(
                 )
             )
         linked = _linked_libraries(program, format_name)
-        arch = _arch(program)
         resolutions = crossbinary.resolve_imports(
             entries,
             siblings,
-            _export_lookup(workspace),
+            _export_lookup(
+                workspace,
+                exports_by_sibling,
+                program_locks=getattr(analysis_jobs, "program_locks", None),
+            ),
             frozenset(filter(None, map(crossbinary.library_key, linked))),
             arch,
         )
@@ -404,7 +518,7 @@ def register_triage_tools(
             ImportSite(str(location.getLabel()), str(location.getLibraryName()), handle=location)
             for location in _imports(program)
         ]
-        image = _memory_image(program)
+        image = _load_memory_image(program, workspace=workspace, program_id=program_id)
         import_hits = [
             _promote_deny_attach(program, hit)
             for hit in security.match_imports(sites, categories=wanted)

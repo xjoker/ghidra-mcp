@@ -1,8 +1,15 @@
 """Ghidra 写操作的原子事务边界。"""
 
-from contextlib import AbstractContextManager, contextmanager, nullcontext
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+import logging
 from typing import Any
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _undo_matches_description(undo_name: str, description: str) -> bool:
+    return undo_name == description or undo_name.endswith(f": {description}")
 
 
 @contextmanager
@@ -29,10 +36,10 @@ def program_transaction(
     except BaseException:
         if not committed:
             program.endTransaction(transaction_id, False)
-        elif persist is not None and (
-            not program.canUndo() or str(program.getUndoName()) != description
-        ):
-            raise RuntimeError(f"持久化失败，且无法安全撤销事务：{description}") from None
         elif persist is not None:
+            _LOGGER.warning("事务持久化失败（%s）", description, exc_info=True)
+            undo_name = str(program.getUndoName()) if program.canUndo() else ""
+            if not program.canUndo() or not _undo_matches_description(undo_name, description):
+                raise RuntimeError(f"持久化失败，且无法安全撤销事务：{description}") from None
             program.undo()
         raise

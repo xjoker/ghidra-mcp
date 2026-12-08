@@ -185,6 +185,14 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         with program_transaction(program, "Create function", persist=_persist_fn_create):
             function = api.createFunction(resolved, new_name)
             if function is None:
+                get_insn = getattr(api, "getInstructionAt", None)
+                disassemble = getattr(api, "disassemble", None)
+                if callable(disassemble) and (
+                    not callable(get_insn) or get_insn(resolved) is None
+                ):
+                    disassemble(resolved)
+                    function = api.createFunction(resolved, new_name)
+            if function is None:
                 raise RuntimeError(f"Ghidra 未能在 {address} 创建函数")
             proto_fn = getattr(function, "getPrototypeString", None)
             if callable(proto_fn):

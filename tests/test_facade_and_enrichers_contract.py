@@ -805,3 +805,36 @@ def test_analysis_jobs_busy_stage_rate_eta_list_and_force_interrupt(tmp_path) ->
     assert res["status"] == "cancelling"
     assert mon.cancelled is True
     assert worker_thread.interrupted is True
+
+
+def test_program_transaction_undo_matches_ghidra_prefixed_name() -> None:
+    from ghidra_mcp.transaction import program_transaction
+
+    class _FakeProgram:
+        def __init__(self) -> None:
+            self.undone = False
+
+        def startTransaction(self, desc: str) -> int:
+            return 1
+
+        def endTransaction(self, tx: int, commit: bool) -> None:
+            pass
+
+        def canUndo(self) -> bool:
+            return True
+
+        def getUndoName(self) -> str:
+            return "discover: Create function"
+
+        def undo(self) -> None:
+            self.undone = True
+
+    prog = _FakeProgram()
+    with pytest.raises(OSError, match="disk full"):
+        with program_transaction(
+            prog,
+            "Create function",
+            persist=lambda: (_ for _ in ()).throw(OSError("disk full")),
+        ):
+            pass
+    assert prog.undone is True

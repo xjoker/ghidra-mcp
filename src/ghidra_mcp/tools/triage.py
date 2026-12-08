@@ -664,8 +664,13 @@ def register_triage_tools(
                 csr_hits = []
             if csr_hits:
                 csr_refs = [
-                    _StaticReference(_site_address(program, int(from_addr)))
-                    for from_addr, _kind_str in csr_hits
+                    _StaticReference(
+                        _site_address(
+                            program,
+                            int(edge.from_addr) if hasattr(edge, "from_addr") else int(edge[0]),
+                        )
+                    )
+                    for edge in csr_hits
                 ]
                 referenced_from = _referencing_functions(program, csr_refs, max_sites=_MAX_SITES)
         return {

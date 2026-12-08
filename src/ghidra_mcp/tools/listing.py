@@ -345,22 +345,36 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 resolved_text = str(resolved)
                 csr_entries: list[tuple[str, str, str, str]] = []
                 if direction in {"from", "both"}:
-                    for to_addr, kind_str in cache.query_from(resolved_offset, limit=limit + 1):
+                    for edge in cache.query_from(resolved_offset, limit=limit + 1):
+                        if hasattr(edge, "to_addr"):
+                            to_addr = int(edge.to_addr)
+                            kind_str = str(getattr(edge, "kind_name", "DATA") or "DATA")
+                        else:
+                            to_addr, raw_kind = edge
+                            to_addr = int(to_addr)
+                            kind_str = str(raw_kind) if raw_kind else "DATA"
                         csr_entries.append(
                             (
                                 resolved_text,
-                                _format_address_like(resolved, int(to_addr)),
-                                str(kind_str) if kind_str else "DATA",
+                                _format_address_like(resolved, to_addr),
+                                kind_str,
                                 "from",
                             )
                         )
                 if direction in {"to", "both"}:
-                    for from_addr, kind_str in cache.query_to(resolved_offset, limit=limit + 1):
+                    for edge in cache.query_to(resolved_offset, limit=limit + 1):
+                        if hasattr(edge, "from_addr"):
+                            from_addr = int(edge.from_addr)
+                            kind_str = str(getattr(edge, "kind_name", "DATA") or "DATA")
+                        else:
+                            from_addr, raw_kind = edge
+                            from_addr = int(from_addr)
+                            kind_str = str(raw_kind) if raw_kind else "DATA"
                         csr_entries.append(
                             (
-                                _format_address_like(resolved, int(from_addr)),
+                                _format_address_like(resolved, from_addr),
                                 resolved_text,
-                                str(kind_str) if kind_str else "DATA",
+                                kind_str,
                                 "to",
                             )
                         )

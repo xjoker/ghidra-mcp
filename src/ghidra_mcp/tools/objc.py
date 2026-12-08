@@ -263,10 +263,11 @@ def _call_sites(
         origins = [reference.getFromAddress() for reference in references.getReferencesTo(target_addr)]
         if xref_cache_handle is not None:
             try:
-                for from_addr, _kind_str in xref_cache_handle.query_to(
+                for edge in xref_cache_handle.query_to(
                     _address_offset(target_addr), limit=cache_limit
                 ):
-                    origins.append(_address_from_offset(program, target_addr, int(from_addr)))
+                    from_addr = int(edge.from_addr) if hasattr(edge, "from_addr") else int(edge[0])
+                    origins.append(_address_from_offset(program, target_addr, from_addr))
             except Exception:
                 pass
         return origins

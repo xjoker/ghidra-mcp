@@ -1299,3 +1299,189 @@ def test_sqlite_auto_hex_fts5_split_matches_semantic_and_hex_identically(
     ro2 = search_index._get_ro_connection(db_path)
     with pytest.raises(sqlite3.OperationalError):
         ro2.execute("DELETE FROM functions")
+
+
+class _StubXrefCache:
+    def __init__(
+        self,
+        *,
+        to_map: dict[int, list[tuple[int, str]]] | None = None,
+        from_map: dict[int, list[tuple[int, str]]] | None = None,
+    ) -> None:
+        self.to_map = to_map or {}
+        self.from_map = from_map or {}
+        self.closed = False
+        self.queries: list[tuple[str, int, int]] = []
+
+    def query_to(self, target_addr: int, limit: int = 100) -> list[tuple[int, str]]:
+        self.queries.append(("to", target_addr, limit))
+        return list(self.to_map.get(target_addr, ()))[:limit]
+
+    def query_from(self, source_addr: int, limit: int = 100) -> list[tuple[int, str]]:
+        self.queries.append(("from", source_addr, limit))
+        return list(self.from_map.get(source_addr, ()))[:limit]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_references_list_merges_csr_xref_cache_with_dedup_and_limit(monkeypatch, tmp_path) -> None:
+    import sys
+    from types import ModuleType
+
+    import ghidra_mcp
+    from ghidra_mcp.tools.listing import register_listing_tools
+
+    opened_paths: list[object] = []
+    caches: list[_StubXrefCache] = []
+
+    def _open_existing(path):
+        opened_paths.append(path)
+        cache = _StubXrefCache(
+            to_map={
+                0x00400010: [
+                    (0x00400008, "DATA"),  # duplicate of FakeReferenceManager
+                    (0x00400040, "ADRP_ADD"),
+                    (0x00400048, "ADRP_LDR"),
+                ]
+            },
+            from_map={
+                0x00400010: [
+                    (0x00400030, "CALL"),  # duplicate of FakeReferenceManager
+                    (0x00400050, "ADRP_ADD"),
+                ]
+            },
+        )
+        caches.append(cache)
+        return cache
+
+    stub_mod = ModuleType("ghidra_mcp.xref_cache")
+    stub_mod.open_existing_xref_cache = _open_existing  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ghidra_mcp.xref_cache", stub_mod)
+    monkeypatch.setattr(ghidra_mcp, "xref_cache", stub_mod, raising=False)
+
+    class CacheWorkspace(FakeWorkspace):
+        def search_index_path(self, _program_id: str):
+            return tmp_path / "demo.mcp_index.sqlite3"
+
+    registry = ToolRegistry()
+    register_listing_tools(registry, CacheWorkspace())
+    ref_list = {tool.name: tool.handler for tool in registry.enabled_tools()}["references_list"]
+
+    # Both directions without scan_start/scan_end: merges + deduplicates
+    both = ref_list("program-1", "00400010", direction="both")
+    assert opened_paths == [tmp_path / "demo.mcp_xrefs.bin"]
+    assert caches[-1].closed is True
+    assert both["coverage"] == {"mode": "listing_and_xref_cache", "scan": None}
+    assert both["truncated"] is False
+    pairs = [(r["from"], r["to"], r["direction"], r["provenance"]) for r in both["references"]]
+    assert pairs == [
+        ("00400010", "00400030", "from", "ghidra_reference_manager"),
+        ("00400008", "00400010", "to", "ghidra_reference_manager"),
+        ("00400010", "00400050", "from", "xref_cache"),
+        ("00400040", "00400010", "to", "xref_cache"),
+        ("00400048", "00400010", "to", "xref_cache"),
+    ]
+
+    # Respects direction="to"
+    to_only = ref_list("program-1", "00400010", direction="to")
+    assert [r["direction"] for r in to_only["references"]] == ["to", "to", "to"]
+    assert [r["from"] for r in to_only["references"]] == ["00400008", "00400040", "00400048"]
+
+    # Respects direction="from"
+    from_only = ref_list("program-1", "00400010", direction="from")
+    assert [r["direction"] for r in from_only["references"]] == ["from", "from"]
+    assert [r["to"] for r in from_only["references"]] == ["00400030", "00400050"]
+
+    # Respects limit and sets truncated=True
+    limited = ref_list("program-1", "00400010", direction="to", limit=2)
+    assert len(limited["references"]) == 2
+    assert limited["truncated"] is True
+
+
+def test_security_scan_populates_referenced_from_via_csr_xref_cache(monkeypatch, tmp_path) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import ghidra_mcp
+    from ghidra_mcp import memory_cache
+    from ghidra_mcp.tools import triage
+
+    cstring_payload = b"\x00http://insecure.example.com/api\x00"
+    url_addr = 0x2001
+
+    stub_cache = _StubXrefCache(to_map={url_addr: [(0x1010, "ADRP_ADD")]})
+    stub_mod = ModuleType("ghidra_mcp.xref_cache")
+    stub_mod.open_existing_xref_cache = lambda _p: stub_cache  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ghidra_mcp.xref_cache", stub_mod)
+    monkeypatch.setattr(ghidra_mcp, "xref_cache", stub_mod, raising=False)
+
+    class _Addr:
+        def __init__(self, off: int) -> None:
+            self._off = off
+
+        def getOffset(self) -> int:
+            return self._off
+
+        def __str__(self) -> str:
+            return f"{self._off:08x}"
+
+    func = SimpleNamespace(
+        getName=lambda: "fetch_config",
+        getEntryPoint=lambda: _Addr(0x1000),
+        isThunk=lambda: False,
+    )
+    block = SimpleNamespace(
+        getName=lambda: "__cstring",
+        getStart=lambda: _Addr(0x2000),
+        getSize=lambda: len(cstring_payload),
+        isInitialized=lambda: True,
+        isOverlay=lambda: False,
+        isExecute=lambda: False,
+    )
+    program = SimpleNamespace(
+        getExecutableFormat=lambda: "Mac OS X Mach-O",
+        getMemory=lambda: SimpleNamespace(getBlocks=lambda: [block]),
+        getDefaultPointerSize=lambda: 8,
+        getLanguage=lambda: SimpleNamespace(isBigEndian=lambda: False, getProcessor=lambda: "AARCH64"),
+        getFunctionManager=lambda: SimpleNamespace(
+            getFunctionContaining=lambda a: func if str(a) == "00001010" else None
+        ),
+        getListing=lambda: SimpleNamespace(getDataContaining=lambda _a: None),
+        getReferenceManager=lambda: SimpleNamespace(getReferencesTo=lambda _a: []),
+        getAddressFactory=lambda: SimpleNamespace(
+            getDefaultAddressSpace=lambda: SimpleNamespace(getAddress=lambda off: _Addr(off))
+        ),
+    )
+
+    bin_path = tmp_path / "fast.mcp_mem.bin"
+    bin_path.write_bytes(cstring_payload)
+    mirror = memory_cache.MemoryMirror(
+        bin_path,
+        memory_cache._meta_path_for(bin_path),
+        (memory_cache.MappedBlockMeta("00002000", len(cstring_payload), 0),),
+        len(cstring_payload),
+    )
+    try:
+        workspace = SimpleNamespace(
+            get=lambda _pid: SimpleNamespace(getCurrentProgram=lambda: program),
+            get_memory_mirror=lambda _pid, _api, _blocks, _fn: mirror,
+            xref_cache_path=lambda _pid: tmp_path / "fast.mcp_xrefs.bin",
+            analysis_state=lambda _pid: {"analysis_profile": "fast"},
+        )
+        registry = ToolRegistry()
+        triage.register_triage_tools(
+            registry, workspace, SimpleNamespace(active_job_for=lambda _: None)
+        )
+        scan = {t.name: t.handler for t in registry.enabled_tools()}["security_scan"]
+        monkeypatch.setattr(triage, "_imports", lambda _p: iter([]))
+
+        report = scan("fast")
+        url_finding = next(f for f in report["findings"] if f["rule"] == "network.cleartext_url")
+        assert url_finding["referenced_from"] == [
+            {"address": "00001010", "function": "fetch_config", "entry": "00001000"}
+        ]
+        assert stub_cache.queries == [("to", url_addr, 5)]
+        assert stub_cache.closed is True
+    finally:
+        mirror.close()

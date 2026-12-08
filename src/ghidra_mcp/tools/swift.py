@@ -480,17 +480,44 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         _require_macho(program, "swift_types")
-        metadata = _load_swift_metadata(workspace, program)
-        descriptors = list(metadata.getTargetTypeContextDescriptors().values())
-        protocols = list(metadata.getTargetProtocolDescriptors())
-        conformances = list(metadata.getTargetProtocolConformanceDescriptors())
-        has_swift = any(
-            str(language.getIdAsString()) == "Swift" for language in program.getSourceLanguageIDs()
+
+        def _build_swift_index() -> dict[str, Any]:
+            metadata = _load_swift_metadata(workspace, program)
+            descriptors = list(metadata.getTargetTypeContextDescriptors().values())
+            protocols = list(metadata.getTargetProtocolDescriptors())
+            conformances = list(metadata.getTargetProtocolConformanceDescriptors())
+            has_swift = any(
+                str(language.getIdAsString()) == "Swift"
+                for language in program.getSourceLanguageIDs()
+            )
+            if not (descriptors or protocols or conformances or has_swift):
+                raise ToolInputError("程序没有 Swift 类型元数据（缺少 __swift5_types 等节）")
+            image = _Image(api)
+            types = _build_types(image, metadata)
+            return {
+                "metadata": metadata,
+                "image": image,
+                "types": types,
+                "field_descriptors": metadata.getFieldDescriptors(),
+                "sorted_types": tuple(
+                    (str(descriptor.getName() or "").lower(), descriptor)
+                    for descriptor in _sorted_by_address(descriptors)
+                ),
+                "sorted_protocols": tuple(
+                    (str(protocol.getName() or "").lower(), protocol)
+                    for protocol in _sorted_by_address(protocols)
+                ),
+                "sorted_conformances": tuple(_sorted_by_address(conformances)),
+            }
+
+        cached_artifact = getattr(workspace, "cached_artifact", None)
+        swift_index = (
+            cached_artifact(program_id, "swift_types_index", _build_swift_index)
+            if callable(cached_artifact)
+            else _build_swift_index()
         )
-        if not (descriptors or protocols or conformances or has_swift):
-            raise ToolInputError("程序没有 Swift 类型元数据（缺少 __swift5_types 等节）")
-        image = _Image(api)
-        types = _build_types(image, metadata)
+        image = swift_index["image"]
+        types = swift_index["types"]
         demangling = _Demangling()
         wanted = None if contains is None else contains.lower()
 
@@ -498,11 +525,11 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             return wanted is None or any(wanted in str(name or "").lower() for name in names)
 
         if kind == "types":
-            field_descriptors = metadata.getFieldDescriptors()
+            field_descriptors = swift_index["field_descriptors"]
             selected = (
                 descriptor
-                for descriptor in _sorted_by_address(descriptors)
-                if matches(descriptor.getName())
+                for lower_name, descriptor in swift_index["sorted_types"]
+                if wanted is None or wanted in lower_name
             )
             result = [
                 _type_json(
@@ -519,8 +546,8 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         elif kind == "protocols":
             selected = (
                 protocol
-                for protocol in _sorted_by_address(protocols)
-                if matches(protocol.getName())
+                for lower_name, protocol in swift_index["sorted_protocols"]
+                if wanted is None or wanted in lower_name
             )
             result = [
                 _protocol_json(image, types, protocol, include_methods=include_methods)
@@ -529,7 +556,7 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         else:
             built = (
                 _conformance_json(image, types, demangling, conformance)
-                for conformance in _sorted_by_address(conformances)
+                for conformance in swift_index["sorted_conformances"]
             )
             selected_items = (
                 entry for entry in built if matches(entry.get("type"), entry.get("protocol"))

@@ -350,3 +350,188 @@ def test_many_threads_on_many_programs_never_overlap_within_a_program() -> None:
     assert set(probe.max_per_program.values()) == {1}
     assert probe.max_total >= 2
     assert not any(locks.is_held(f"p{i}") for i in range(3))
+
+
+def test_read_only_tools_run_in_parallel_on_same_program_while_writes_stay_exclusive() -> None:
+    from threading import Barrier, Thread
+
+    locks = ProgramLocks()
+    read_barrier = Barrier(3)
+    events: list[str] = []
+
+    def reader(label: str) -> None:
+        with locks.hold_read("p1"):
+            read_barrier.wait(timeout=2)
+            events.append(f"read:{label}")
+
+    threads = [Thread(target=reader, args=(str(i),)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3)
+        assert not t.is_alive()
+
+    assert len(events) == 3
+    assert not locks.is_held("p1")
+
+
+def test_fair_rwlock_queues_writer_and_blocks_later_readers_until_write_completes() -> None:
+    async def run() -> list[str]:
+        locks = ProgramLocks()
+        order: list[str] = []
+        r1_in = asyncio.Event()
+        release_r1 = asyncio.Event()
+
+        async def first_reader() -> None:
+            async with locks.hold_read_async("p1"):
+                order.append("r1:start")
+                r1_in.set()
+                await release_r1.wait()
+                order.append("r1:end")
+
+        async def writer() -> None:
+            await r1_in.wait()
+            async with locks.hold_async("p1"):
+                order.append("w:start")
+                await asyncio.sleep(0.01)
+                order.append("w:end")
+
+        async def later_reader(name: str) -> None:
+            async with locks.hold_read_async("p1"):
+                order.append(f"{name}:start")
+
+        t_r1 = asyncio.create_task(first_reader())
+        await r1_in.wait()
+        t_w = asyncio.create_task(writer())
+        await asyncio.sleep(0.01)
+        t_r2 = asyncio.create_task(later_reader("r2"))
+        t_r3 = asyncio.create_task(later_reader("r3"))
+        await asyncio.sleep(0.01)
+        release_r1.set()
+        await asyncio.gather(t_r1, t_w, t_r2, t_r3)
+        assert not locks.is_held("p1")
+        return order
+
+    order = asyncio.run(run())
+    assert order[:4] == ["r1:start", "r1:end", "w:start", "w:end"]
+    assert set(order[4:]) == {"r2:start", "r3:start"}
+
+
+def test_decompile_function_uses_write_lock_only_when_objc_resolve_is_needed(
+    transfer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    probe = Probe()
+    parallel_barrier: threading.Barrier | None = None
+
+    class FakeFunction:
+        def getName(self) -> str:
+            return "f"
+
+        def getEntryPoint(self) -> str:
+            return "00400010"
+
+    class FakeAPI:
+        def getCurrentProgram(self) -> object:
+            return object()
+
+        def toAddr(self, address: str) -> str:
+            return address
+
+        def getFunctionContaining(self, _addr: str) -> FakeFunction:
+            return FakeFunction()
+
+    class FakeWorkspace:
+        def __init__(self) -> None:
+            self.pending = True
+
+        def get(self, _program_id: str) -> FakeAPI:
+            return FakeAPI()
+
+        def needs_objc_resolve(self, _program_id: str) -> bool:
+            return self.pending
+
+        def resolve_objc_messages(
+            self, _program_id: str, _function: object, *, timeout_seconds: int
+        ) -> bool:
+            return False
+
+    class FakeDecompiledFunction:
+        def getC(self) -> str:
+            return "void f(void) {}"
+
+    class FakeResults:
+        def decompileCompleted(self) -> bool:
+            return True
+
+        def getDecompiledFunction(self) -> FakeDecompiledFunction:
+            return FakeDecompiledFunction()
+
+    class ProbeDecompiler:
+        def openProgram(self, _program: object) -> bool:
+            return True
+
+        def decompileFunction(
+            self, _function: object, _timeout: int, _monitor: object
+        ) -> FakeResults:
+            probe.enter("p1")
+            try:
+                if parallel_barrier is not None:
+                    parallel_barrier.wait(timeout=2)
+                else:
+                    time.sleep(0.05)
+                return FakeResults()
+            finally:
+                probe.leave("p1")
+
+        def getLastMessage(self) -> str:
+            return ""
+
+        def dispose(self) -> None:
+            pass
+
+    monkeypatch.setattr(analysis, "_new_decompiler", ProbeDecompiler)
+    workspace = FakeWorkspace()
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, workspace)
+    executor = GhidraToolExecutor(max_workers=4)
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=executor,
+    )
+    tool = app._tool_manager._tools["decompile_function"]
+
+    async def exercise() -> None:
+        nonlocal parallel_barrier
+        # 1. pending=True + resolve_objc=True -> exclusive write lock (never overlaps).
+        parallel_barrier = None
+        await asyncio.gather(
+            tool.run({"program_id": "p1", "address": "00400010"}),
+            tool.run({"program_id": "p1", "address": "00400010"}),
+        )
+        assert probe.max_per_program["p1"] == 1
+
+        # 2. pending=True + resolve_objc=False -> shared read lock (runs in parallel).
+        parallel_barrier = threading.Barrier(2)
+        await asyncio.gather(
+            tool.run({"program_id": "p1", "address": "00400010", "resolve_objc": False}),
+            tool.run({"program_id": "p1", "address": "00400010", "resolve_objc": False}),
+        )
+        assert probe.max_per_program["p1"] == 2
+
+        # 3. Once resolved / circuit-broken (pending=False) -> default resolve_objc=True runs in parallel.
+        workspace.pending = False
+        parallel_barrier = threading.Barrier(2)
+        await asyncio.gather(
+            tool.run({"program_id": "p1", "address": "00400010"}),
+            tool.run({"program_id": "p1", "address": "00400010"}),
+        )
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        executor.shutdown()

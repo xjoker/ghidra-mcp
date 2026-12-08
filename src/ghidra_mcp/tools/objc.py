@@ -93,43 +93,73 @@ def _stub_entry(program: Any, address: Any) -> Any | None:
     return start.add(index * _STUB_SIZE)
 
 
-def _call_sites(program: Any, slots: list[Any]) -> list[dict[str, object]]:
+def _is_executable_address(program: Any, address: Any) -> bool:
+    """判断引用来源是否位于可执行代码段；若缺少内存块与指令信息则默认视为可执行。"""
+    get_memory = getattr(program, "getMemory", None)
+    memory = get_memory() if callable(get_memory) else None
+    get_block = getattr(memory, "getBlock", None)
+    if callable(get_block):
+        block = get_block(address)
+        if block is not None:
+            is_execute = getattr(block, "isExecute", None)
+            if callable(is_execute):
+                return bool(is_execute())
+    get_listing = getattr(program, "getListing", None)
+    listing = get_listing() if callable(get_listing) else None
+    get_instruction = getattr(listing, "getInstructionContaining", None)
+    if callable(get_instruction):
+        return get_instruction(address) is not None
+    return True
+
+
+def _sort_refs(refs: dict[str, dict[str, object]]) -> list[dict[str, object]]:
+    return sorted(refs.values(), key=lambda site: int(str(site["address"]).split("::")[-1], 16))
+
+
+def _call_sites(
+    program: Any, slots: list[Any]
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     references = program.getReferenceManager()
     sites: dict[str, dict[str, object]] = {}
+    data_refs: dict[str, dict[str, object]] = {}
     for slot in slots:
         for reference in references.getReferencesTo(slot):
             origin = reference.getFromAddress()
             stub = _stub_entry(program, origin)
             if stub is None:
-                sites.setdefault(
+                target = sites if _is_executable_address(program, origin) else data_refs
+                target.setdefault(
                     str(origin),
                     {"address": str(origin), "via": "selref"} | _function_info(program, origin),
                 )
                 continue
             for call in references.getReferencesTo(stub):
                 caller = call.getFromAddress()
-                sites.setdefault(
+                target = sites if _is_executable_address(program, caller) else data_refs
+                target.setdefault(
                     str(caller),
                     {"address": str(caller), "via": "objc_msgSend$ stub", "stub": str(stub)}
                     | _function_info(program, caller),
                 )
-    return sorted(sites.values(), key=lambda site: int(str(site["address"]).split("::")[-1], 16))
+    return _sort_refs(sites), _sort_refs(data_refs)
 
 
-def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
-    found: list[dict[str, object]] = []
+def _build_implementation_index(metadata: Any) -> dict[str, tuple[dict[str, object], ...]]:
+    """一次性构建 selector -> 实现列表的纯 Python 倒排索引，避免每次 objc_xrefs 跨 JNI 扫全表。"""
+
+    grouped: dict[str, list[dict[str, object]]] = {}
 
     def collect(owner: str, kind: str, method_list: Any, category: str | None = None) -> None:
         for method in [] if method_list is None else method_list.getMethods():
-            if str(method.getName()) == selector:
-                entry: dict[str, object] = {
-                    "class": owner,
-                    "kind": kind,
-                    "address": hex(int(method.getImplementation())),
-                }
-                if category is not None:
-                    entry["category"] = category
-                found.append(entry)
+            sel = str(method.getName())
+            entry: dict[str, object] = {
+                "class": owner,
+                "kind": kind,
+                "address": hex(int(method.getImplementation())),
+            }
+            if category is not None:
+                entry["category"] = category
+            grouped.setdefault(sel, []).append(entry)
 
     for cls in metadata.getClasses():
         data = cls.getData()
@@ -147,7 +177,11 @@ def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
         name = str(category.getName())
         collect(owner, "instance", category.getInstanceMethods(), name)
         collect(owner, "class", category.getClassMethods(), name)
-    return found
+    return {sel: tuple(items) for sel, items in grouped.items()}
+
+
+def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
+    return list(_build_implementation_index(metadata).get(selector, ()))
 
 
 def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
@@ -160,12 +194,28 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         _require_macho(program, "objc_xrefs")
         strings = _selector_strings(workspace, program, selector)
         slots = _selref_slots(workspace, program, strings)
-        sites = _call_sites(program, slots)
-        metadata = _load_objc_metadata(workspace, program)
-        try:
-            implementations = _implementations(metadata, selector)
-        finally:
-            metadata.close()
+        sites, data_refs = _call_sites(program, slots)
+        cached_artifact = getattr(workspace, "cached_artifact", None)
+        if callable(cached_artifact):
+
+            def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
+                metadata = _load_objc_metadata(workspace, program)
+                try:
+                    return _build_implementation_index(metadata)
+                finally:
+                    metadata.close()
+
+            implementations = list(
+                cached_artifact(program_id, "objc_selector_impls", _load_impl_index).get(
+                    selector, ()
+                )
+            )
+        else:
+            metadata = _load_objc_metadata(workspace, program)
+            try:
+                implementations = _implementations(metadata, selector)
+            finally:
+                metadata.close()
         result: dict[str, object] = {
             "selector": selector,
             "selector_known": bool(strings),
@@ -173,6 +223,8 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             "selrefs_truncated": len(slots) > _MAX_MATCHES,
             "call_sites": sites[:limit],
             "call_sites_truncated": len(sites) > limit,
+            "data_refs": data_refs[:limit],
+            "data_refs_truncated": len(data_refs) > limit,
             "implementations": implementations[:limit],
             "implementations_truncated": len(implementations) > limit,
         }
@@ -206,7 +258,7 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             "objc_xrefs",
             """列出发送某个 Objective-C 选择子的调用点以及该选择子的实现。
 
-输入输出与副作用：输入程序会话标识、选择子（含冒号，如 fileExistsAtPath:）与 limit（1 到 1000，默认 100）；在 __objc_methname 里定位选择子字符串，找出 __objc_selrefs 中指向它的槽位，再收集引用这些槽位的代码，并对 arm64 新式 objc_msgSend$<selector> 桩（__objc_stubs）改为返回调用该桩的位置；每个调用点给出地址、所在函数名与入口地址、来源方式（selref 或桩）；同时从类与分类的方法列表给出实现该选择子的类、实例/类方法与实现地址；只读，不修改程序；选择子不存在或没有引用时返回空列表并附 hint，程序不是 Mach-O 时报错。
+输入输出与副作用：输入程序会话标识、选择子（含冒号，如 fileExistsAtPath:）与 limit（1 到 1000，默认 100）；在 __objc_methname 里定位选择子字符串，找出 __objc_selrefs 中指向它的槽位，再收集引用这些槽位的代码，并对 arm64 新式 objc_msgSend$<selector> 桩（__objc_stubs）改为返回调用该桩的位置；非可执行数据段中指向 selref 或桩的引用单独归入 data_refs；每个调用点给出地址、所在函数名与入口地址、来源方式（selref 或桩）；同时从类与分类的方法列表给出实现该选择子的类、实例/类方法与实现地址；只读，不修改程序；选择子不存在或没有引用时返回空列表并附 hint，程序不是 Mach-O 时报错。
 
 何时使用：已知一个敏感的 Objective-C 方法或系统 API 选择子，想找出应用里谁在调用它时使用；只想浏览类与方法时改用 objc_classes，想按地址找普通引用时改用 references_list。
 """,

@@ -60,12 +60,25 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         program = api.getCurrentProgram()
         old_name = str(function.getName())
         new_name = _name(name)
-        with program_transaction(
-            program, "Rename function", persist=lambda: workspace.save(program_id)
-        ):
+        entry_point = str(function.getEntryPoint())
+        save_rename = getattr(workspace, "save_after_rename", None)
+
+        def _persist_fn_rename() -> None:
+            if callable(save_rename):
+                save_rename(
+                    program_id,
+                    address=entry_point,
+                    old_name=old_name,
+                    new_name=new_name,
+                    is_function=True,
+                )
+            else:
+                workspace.save(program_id)
+
+        with program_transaction(program, "Rename function", persist=_persist_fn_rename):
             function.setName(new_name, _user_defined_source())
         return {
-            "entry_point": str(function.getEntryPoint()),
+            "entry_point": entry_point,
             "old_name": old_name,
             "name": new_name,
         }
@@ -79,12 +92,25 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             raise ToolInputError(f"地址没有主符号：{address}")
         old_name = str(symbol.getName())
         new_name = _name(name)
-        with program_transaction(
-            program, "Rename symbol", persist=lambda: workspace.save(program_id)
-        ):
+        sym_addr = str(symbol.getAddress())
+        save_rename = getattr(workspace, "save_after_rename", None)
+
+        def _persist_sym_rename() -> None:
+            if callable(save_rename):
+                save_rename(
+                    program_id,
+                    address=sym_addr,
+                    old_name=old_name,
+                    new_name=new_name,
+                    is_function=False,
+                )
+            else:
+                workspace.save(program_id)
+
+        with program_transaction(program, "Rename symbol", persist=_persist_sym_rename):
             symbol.setName(new_name, _user_defined_source())
         return {
-            "address": str(symbol.getAddress()),
+            "address": sym_addr,
             "old_name": old_name,
             "name": new_name,
         }
@@ -97,9 +123,15 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         program = api.getCurrentProgram()
         normalized_kind = kind.lower()
         comment_type = _comment_type(normalized_kind)
-        with program_transaction(
-            program, "Set comment", persist=lambda: workspace.save(program_id)
-        ):
+        def _persist_comment() -> None:
+            try:
+                workspace.save(
+                    program_id, preserve_search_index=True, preserve_memory_mirror=True
+                )
+            except TypeError:
+                workspace.save(program_id)
+
+        with program_transaction(program, "Set comment", persist=_persist_comment):
             program.getListing().setComment(resolved, comment_type, text)
         return {"address": str(resolved), "kind": normalized_kind, "text": text}
 

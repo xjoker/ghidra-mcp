@@ -388,9 +388,27 @@ def register_reverse_tools(
             raise ToolInputError("补丁必须完整落在同一个已初始化内存块内")
         old = unsigned_bytes(api.getBytes(start, len(data)))
         listing = program.getListing()
-        with program_transaction(
-            program, "Patch memory", persist=lambda: workspace.save(program_id)
-        ):
+        get_start = getattr(block, "getStart", None)
+        patch_fn = getattr(workspace, "patch_memory_mirror", None)
+
+        def _persist_patch() -> None:
+            patched_in_place = False
+            if callable(get_start) and callable(patch_fn):
+                block_start = get_start()
+                patch_offset = int(start.subtract(block_start))
+                patched_in_place = bool(
+                    patch_fn(program_id, str(block_start), patch_offset, data)
+                )
+            try:
+                workspace.save(
+                    program_id,
+                    preserve_search_index=True,
+                    preserve_memory_mirror=patched_in_place,
+                )
+            except TypeError:
+                workspace.save(program_id)
+
+        with program_transaction(program, "Patch memory", persist=_persist_patch):
             first = listing.getCodeUnitContaining(start)
             last = listing.getCodeUnitContaining(end)
             listing.clearCodeUnits(

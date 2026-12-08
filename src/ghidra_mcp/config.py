@@ -261,8 +261,8 @@ def load_settings(
         value("GHIDRA_MCP_TOOL_WORKERS", ghidra, "tool_workers", default_tool_workers()),
         key="ghidra.tool_workers",
     )
-    if not 1 <= tool_workers <= 16:
-        raise ConfigurationError("ghidra.tool_workers 必须在 1 到 16 之间")
+    if not 1 <= tool_workers <= 64:
+        raise ConfigurationError("ghidra.tool_workers 必须在 1 到 64 之间")
     analysis_workers = _integer(
         value(
             "GHIDRA_MCP_ANALYSIS_WORKERS", ghidra, "analysis_workers", default_analysis_workers()

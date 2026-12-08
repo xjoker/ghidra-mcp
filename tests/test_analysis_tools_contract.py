@@ -437,3 +437,103 @@ def test_workspace_objc_circuit_breaker_and_metadata_cache(monkeypatch: pytest.M
 
     workspace.close("p1")
     assert closed == 1
+
+
+def test_workspace_needs_objc_resolve_tracks_state_and_circuit_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    class DummyProgram:
+        pass
+
+    class DummyApi:
+        def __init__(self, program: DummyProgram) -> None:
+            self._program = program
+
+        def getCurrentProgram(self) -> DummyProgram:
+            return self._program
+
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            pass
+
+    workspace = ProgramWorkspace(DummyRuntime())
+    program = DummyProgram()
+    api = DummyApi(program)
+    workspace._programs["p1"] = _ProgramRecord(
+        path=Path("/tmp/a"),
+        context=nullcontext(api),
+        api=api,
+        project_key=("k", ""),
+        source={},
+    )
+
+    state = {"objc_messages": analyzers.OBJC_PENDING}
+    monkeypatch.setattr(analyzers, "read_state", lambda _p: state)
+
+    assert workspace.needs_objc_resolve("unknown") is False
+    assert workspace.needs_objc_resolve("p1") is True
+
+    workspace._objc_resolve_skipped.add("p1")
+    assert workspace.needs_objc_resolve("p1") is False
+
+    workspace._objc_resolve_skipped.clear()
+    state["objc_messages"] = analyzers.OBJC_RESOLVED
+    assert workspace.needs_objc_resolve("p1") is False
+
+
+def test_decompile_function_max_instructions_options_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    events: list[tuple[str, object]] = []
+
+    class FakeOptions:
+        def setMaxInstructions(self, value: int) -> None:
+            events.append(("setMaxInstructions", value))
+
+    class OptionsDecompiler(FakeDecompiler):
+        def setOptions(self, opts: object) -> None:
+            events.append(("setOptions", type(opts).__name__))
+
+        def openProgram(self, program: FakeProgram) -> bool:
+            events.append(("openProgram", True))
+            return True
+
+    monkeypatch.setattr(analysis, "_new_decompiler", OptionsDecompiler)
+    monkeypatch.setattr(analysis, "_new_decompile_options", FakeOptions)
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, FakeWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+
+    result = tool("program-1", "00400010", max_instructions=250_000)
+    assert result["name"] == "worker"
+    assert events == [
+        ("setMaxInstructions", 250_000),
+        ("setOptions", "FakeOptions"),
+        ("openProgram", True),
+    ]
+
+    with pytest.raises(ToolInputError, match="max_instructions"):
+        tool("program-1", "00400010", max_instructions=999)
+    with pytest.raises(ToolInputError, match="max_instructions"):
+        tool("program-1", "00400010", max_instructions=10_000_001)
+
+    # Gracefully skips when fake decompiler lacks setOptions or ghidra module is unavailable.
+    monkeypatch.setattr(analysis, "_new_decompiler", FakeDecompiler)
+    assert tool("program-1", "00400010", max_instructions=50_000)["name"] == "worker"
+
+    monkeypatch.setattr(analysis, "_new_decompiler", OptionsDecompiler)
+    monkeypatch.setattr(
+        analysis,
+        "_new_decompile_options",
+        lambda: (_ for _ in ()).throw(ImportError("no ghidra")),
+    )
+    assert tool("program-1", "00400010", max_instructions=50_000)["name"] == "worker"

@@ -252,10 +252,15 @@ def test_operation_tools_search_analyze_and_commit_mutations():
         "analyzers_list",
         "analyzer_run",
     ]
+    from ghidra_mcp.tools import operations
+
     assert tools["memory_search"]("p", "4242") == {
         "matches": ["00400002"],
         "bytes_scanned": 6,
         "truncated": False,
+        "truncated_reason": None,
+        "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
+        "total_bytes": 6,
         "next_address": None,
     }
     started = tools["analysis_start"]("p")
@@ -327,6 +332,9 @@ def test_memory_search_reports_scan_limit_truncation_and_resumes_across_boundary
         "matches": [],
         "bytes_scanned": 3,
         "truncated": True,
+        "truncated_reason": "scan_limit",
+        "scan_limit_bytes": 3,
+        "total_bytes": 6,
         "next_address": "00400002",
     }
 
@@ -335,6 +343,9 @@ def test_memory_search_reports_scan_limit_truncation_and_resumes_across_boundary
         "matches": ["00400002"],
         "bytes_scanned": 3,
         "truncated": True,
+        "truncated_reason": "scan_limit",
+        "scan_limit_bytes": 3,
+        "total_bytes": 6,
         "next_address": "00400004",
     }
 
@@ -343,11 +354,16 @@ def test_memory_search_reports_scan_limit_truncation_and_resumes_across_boundary
         "matches": [],
         "bytes_scanned": 2,
         "truncated": False,
+        "truncated_reason": None,
+        "scan_limit_bytes": 3,
+        "total_bytes": 6,
         "next_address": None,
     }
 
 
 def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
+    from ghidra_mcp.tools import operations
+
     class MultiMatchAPI(FakeAPI):
         data = b"AABBAA"
 
@@ -366,6 +382,9 @@ def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
         "matches": ["00400000"],
         "bytes_scanned": 1,
         "truncated": True,
+        "truncated_reason": "max_results",
+        "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
+        "total_bytes": 6,
         "next_address": "00400001",
     }
 
@@ -374,6 +393,9 @@ def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
         "matches": ["00400004"],
         "bytes_scanned": 4,
         "truncated": True,
+        "truncated_reason": "max_results",
+        "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
+        "total_bytes": 6,
         "next_address": "00400005",
     }
 
@@ -382,5 +404,78 @@ def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
         "matches": [],
         "bytes_scanned": 1,
         "truncated": False,
+        "truncated_reason": None,
+        "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
+        "total_bytes": 6,
+        "next_address": None,
+    }
+
+
+def test_memory_search_reports_total_bytes_across_blocks_and_block_boundary_scan_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import operations
+
+    class SizedBlock:
+        def __init__(self, start: str, size: int, *, initialized: bool = True) -> None:
+            self._start = FakeAddress(start)
+            self._size = size
+            self._initialized = initialized
+
+        def getStart(self):
+            return self._start
+
+        def getSize(self):
+            return self._size
+
+        def isInitialized(self):
+            return self._initialized
+
+    class MultiBlockAPI(FakeAPI):
+        def __init__(self) -> None:
+            super().__init__()
+            blocks = [
+                SizedBlock("00400000", 4),
+                SizedBlock("00401000", 100, initialized=False),
+                SizedBlock("00402000", 3),
+            ]
+            self.program.getMemory = lambda: type("M", (), {"getBlocks": lambda _s: blocks})()
+            self.regions = {0x00400000: b"ABCD", 0x00402000: b"XYZ"}
+
+        def getBytes(self, address, length):
+            value = int(str(address), 16)
+            for base, raw in self.regions.items():
+                if base <= value < base + len(raw):
+                    offset = value - base
+                    return raw[offset : offset + length]
+            raise AssertionError(f"unexpected address {address}")
+
+    workspace = FakeWorkspace()
+    workspace.api = MultiBlockAPI()
+    monkeypatch.setattr(operations, "_MEMORY_SEARCH_SCAN_LIMIT", 4)
+    registry = ToolRegistry()
+    _register(registry, workspace)
+    search = {tool.name: tool.handler for tool in registry.enabled_tools()}["memory_search"]
+
+    first = search("p", "5a")
+    assert first == {
+        "matches": [],
+        "bytes_scanned": 4,
+        "truncated": True,
+        "truncated_reason": "scan_limit",
+        "scan_limit_bytes": 4,
+        "total_bytes": 7,
+        "next_address": "00402000",
+    }
+
+    # Final byte match hitting max_results=1 at end of last block is not truncated.
+    second = search("p", "5a", max_results=1, start_address=first["next_address"])
+    assert second == {
+        "matches": ["00402002"],
+        "bytes_scanned": 3,
+        "truncated": False,
+        "truncated_reason": None,
+        "scan_limit_bytes": 4,
+        "total_bytes": 7,
         "next_address": None,
     }

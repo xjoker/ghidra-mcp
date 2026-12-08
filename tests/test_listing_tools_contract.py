@@ -633,3 +633,234 @@ def test_references_scan_rejects_unaligned_range() -> None:
             scan_start="00400009",
             scan_end="00400010",
         )
+
+
+def test_symbols_list_uses_cached_artifact_and_preserves_case_sensitive_contains() -> None:
+    from ghidra_mcp.tools.listing import register_listing_tools
+
+    scans = 0
+    cache: dict[tuple[str, str], object] = {}
+
+    class CountingSymbolTable:
+        def getAllSymbols(self, include_dynamic: bool) -> list[FakeSymbol]:
+            nonlocal scans
+            assert include_dynamic is True
+            scans += 1
+            return [
+                FakeSymbol("EntryPoint", "00400010"),
+                FakeSymbol("entry_helper", "00400020"),
+                FakeSymbol("worker", "00400030"),
+            ]
+
+    class CountingProgram(FakeProgram):
+        def getSymbolTable(self) -> CountingSymbolTable:
+            return CountingSymbolTable()
+
+    class CountingAPI(FakeAPI):
+        def getCurrentProgram(self) -> CountingProgram:
+            return CountingProgram()
+
+    class CachingWorkspace:
+        def get(self, program_id: str) -> CountingAPI:
+            assert program_id == "program-1"
+            return CountingAPI()
+
+        def cached_artifact(self, program_id: str, key: str, loader):
+            cache_key = (program_id, key)
+            if cache_key not in cache:
+                cache[cache_key] = loader()
+            return cache[cache_key]
+
+    registry = ToolRegistry()
+    register_listing_tools(registry, CachingWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["symbols_list"]
+
+    page = tool("program-1", offset=1, limit=2)
+    assert [row["name"] for row in page] == ["entry_helper", "worker"]
+    assert tool("program-1", contains="Entry") == [
+        {
+            "name": "EntryPoint",
+            "address": "00400010",
+            "type": "Function",
+            "source": "ANALYSIS",
+            "primary": True,
+        }
+    ]
+    assert [row["name"] for row in tool("program-1", contains="entry")] == ["entry_helper"]
+    assert scans == 1
+    assert ("program-1", "symbols_index") in cache
+
+
+@pytest.mark.parametrize("profile", ["fast", "fast+overrides"])
+@pytest.mark.parametrize("direction", ["to", "both"])
+def test_references_list_attaches_fast_profile_hint_when_empty(
+    monkeypatch: pytest.MonkeyPatch, profile: str, direction: str
+) -> None:
+    from ghidra_mcp.tools.listing import register_listing_tools
+
+    monkeypatch.setattr(FakeReferenceManager, "getReferencesFrom", lambda _self, _addr: [])
+    monkeypatch.setattr(FakeReferenceManager, "getReferencesTo", lambda _self, _addr: [])
+
+    class FastWorkspace(FakeWorkspace):
+        def analysis_state(self, program_id: str) -> dict[str, str | None]:
+            assert program_id == "program-1"
+            return {"analysis_profile": profile, "objc_messages": "pending"}
+
+    registry = ToolRegistry()
+    register_listing_tools(registry, FastWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["references_list"]
+
+    result = tool("program-1", "00400010", direction=direction)
+    assert result["references"] == []
+    assert "hint" in result
+    hint = str(result["hint"])
+    assert "Basic Constant Reference Analyzer" in hint
+    assert 'analyzer_run(analyzer="Basic Constant Reference Analyzer")' in hint
+    assert 'analysis_start(profile="full")' in hint
+
+
+def test_references_list_omits_hint_for_from_nonempty_or_full_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools.listing import register_listing_tools
+
+    class ProfileWorkspace(FakeWorkspace):
+        def __init__(self, profile: str | None) -> None:
+            self.profile = profile
+
+        def analysis_state(self, _program_id: str) -> dict[str, str | None]:
+            return {"analysis_profile": self.profile, "objc_messages": "resolved"}
+
+    # Non-empty references under fast profile -> no hint
+    registry = ToolRegistry()
+    register_listing_tools(registry, ProfileWorkspace("fast"))
+    fast_tool = {item.name: item.handler for item in registry.enabled_tools()}["references_list"]
+    assert "hint" not in fast_tool("program-1", "00400010", direction="to")
+
+    # Empty references with direction="from" under fast profile -> no hint
+    monkeypatch.setattr(FakeReferenceManager, "getReferencesFrom", lambda _self, _addr: [])
+    monkeypatch.setattr(FakeReferenceManager, "getReferencesTo", lambda _self, _addr: [])
+    assert "hint" not in fast_tool("program-1", "00400010", direction="from")
+
+    # Empty references under full or None profile -> no hint
+    for profile in ("full", None):
+        reg = ToolRegistry()
+        register_listing_tools(reg, ProfileWorkspace(profile))
+        tool = {item.name: item.handler for item in reg.enabled_tools()}["references_list"]
+        assert "hint" not in tool("program-1", "00400010", direction="to")
+
+
+def test_strings_list_match_modes_and_case_sensitivity(transfer) -> None:
+    from ghidra_mcp.server import create_mcp_app
+    from ghidra_mcp.tools.listing import ToolInputError, register_listing_tools
+
+    rows_data = [
+        FakeData("00401000", "Hello"),
+        FakeData("00401010", "hello_world"),
+        FakeData("00401020", "say_hello"),
+        FakeData("00401030", "WORLD"),
+    ]
+    scans = 0
+    cache: dict[str, tuple[dict[str, object], ...]] = {}
+
+    class MultiStringListing(FakeListing):
+        def getDefinedData(self, forward: bool) -> list[FakeData]:
+            nonlocal scans
+            assert forward is True
+            scans += 1
+            return rows_data
+
+    class MultiStringProgram(FakeProgram):
+        def getListing(self) -> MultiStringListing:
+            return MultiStringListing()
+
+    class MultiStringAPI(FakeAPI):
+        def getCurrentProgram(self) -> MultiStringProgram:
+            return MultiStringProgram()
+
+    class CachedStringsWorkspace:
+        def get(self, program_id: str) -> MultiStringAPI:
+            assert program_id == "program-1"
+            return MultiStringAPI()
+
+        def cached_strings(self, program_id: str, loader):
+            if program_id not in cache:
+                cache[program_id] = loader()
+            return cache[program_id]
+
+    class UncachedStringsWorkspace:
+        def get(self, program_id: str) -> MultiStringAPI:
+            assert program_id == "program-1"
+            return MultiStringAPI()
+
+    for workspace_obj in (CachedStringsWorkspace(), UncachedStringsWorkspace()):
+        registry = ToolRegistry()
+        register_listing_tools(registry, workspace_obj)
+        tool = {item.name: item.handler for item in registry.enabled_tools()}["strings_list"]
+
+        # Default contains + case_sensitive=True
+        assert [r["value"] for r in tool("program-1", contains="hello")] == [
+            '"hello_world"',
+            '"say_hello"',
+        ]
+        # contains + case_sensitive=False
+        assert [r["value"] for r in tool("program-1", contains="hello", case_sensitive=False)] == [
+            '"Hello"',
+            '"hello_world"',
+            '"say_hello"',
+        ]
+        # exact strips outer quotes
+        assert [r["value"] for r in tool("program-1", contains="Hello", match_mode="exact")] == [
+            '"Hello"'
+        ]
+        assert [
+            r["value"]
+            for r in tool("program-1", contains="hello", match_mode="exact", case_sensitive=False)
+        ] == ['"Hello"']
+        # prefix strips outer quotes
+        assert [r["value"] for r in tool("program-1", contains="hello", match_mode="prefix")] == [
+            '"hello_world"'
+        ]
+        assert [
+            r["value"]
+            for r in tool("program-1", contains="hello", match_mode="prefix", case_sensitive=False)
+        ] == ['"Hello"', '"hello_world"']
+        # suffix strips outer quotes
+        assert [r["value"] for r in tool("program-1", contains="world", match_mode="suffix")] == [
+            '"hello_world"'
+        ]
+        assert [
+            r["value"]
+            for r in tool("program-1", contains="world", match_mode="suffix", case_sensitive=False)
+        ] == ['"hello_world"', '"WORLD"']
+        # regex supports anchors on unquoted value and case_sensitive flag
+        assert [
+            r["value"] for r in tool("program-1", contains=r"^hello_.*$", match_mode="regex")
+        ] == ['"hello_world"']
+        assert [
+            r["value"]
+            for r in tool(
+                "program-1", contains=r"^world$", match_mode="regex", case_sensitive=False
+            )
+        ] == ['"WORLD"']
+        # Validation errors
+        with pytest.raises(ToolInputError, match="match_mode"):
+            tool("program-1", contains="hello", match_mode="glob")
+        with pytest.raises(ToolInputError, match="正则"):
+            tool("program-1", contains="[unclosed", match_mode="regex")
+
+    # Verify MCP schema exposes match_mode enum
+    registry = ToolRegistry()
+    register_listing_tools(registry, FakeWorkspace())
+    mcp_tools = asyncio.run(
+        create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer).list_tools()
+    )
+    strings_tool = next(t for t in mcp_tools if t.name == "strings_list")
+    assert strings_tool.inputSchema["properties"]["match_mode"]["enum"] == [
+        "contains",
+        "exact",
+        "prefix",
+        "suffix",
+        "regex",
+    ]
+    assert scans >= 1

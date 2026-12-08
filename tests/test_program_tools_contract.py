@@ -204,6 +204,7 @@ def test_program_tools_cover_open_list_info_and_close(
         "format": "Executable and Linking Format (ELF)",
         "min_address": "00400000",
         "max_address": "00401fff",
+        "function_count": None,
         "source_languages": ["Objective-C", "Swift"],
         "swift_demangler_available": False,
         "created_with_ghidra_version": "12.2",
@@ -395,3 +396,61 @@ def test_member_programs_report_source_not_store_paths_and_group_by_parent(
     assert tools["program_list"](parent_file_id=other.file_id) == []
     with pytest.raises(ValueError):
         tools["program_list"](parent_file_id="../x")
+
+
+def test_deterministic_program_id_across_restarts_and_save_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    write_ghidra_version(install_dir)
+    binary_a = tmp_path / "a.bin"
+    binary_b = tmp_path / "b.bin"
+    binary_a.write_bytes(b"binary-a")
+    binary_b.write_bytes(b"binary-b")
+    projects = tmp_path / "projects"
+
+    ws1 = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra()),
+        project_location=projects,
+    )
+    ws2 = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra()),
+        project_location=projects,
+    )
+
+    id_a1 = ws1.open(binary_a, analyze=False)
+    id_a2 = ws2.open(binary_a, analyze=False)
+    id_b1 = ws1.open(binary_b, analyze=False)
+
+    assert id_a1 == id_a2
+    assert id_a1 != id_b1
+    assert len(id_a1) == 32
+
+    # project_location=None retains non-deterministic random IDs across close/reopen.
+    ws_ephemeral = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=FakePyGhidra()),
+    )
+    ephemeral_1 = ws_ephemeral.open(binary_a, analyze=False)
+    ws_ephemeral.close(ephemeral_1)
+    ephemeral_2 = ws_ephemeral.open(binary_a, analyze=False)
+    assert ephemeral_1 != ephemeral_2
+
+    # describe() reports function_count when getFunctionManager() is available.
+    class FakeFunctionManager:
+        def getFunctionCount(self) -> int:
+            return 42
+
+    monkeypatch.setattr(
+        FakeProgram, "getFunctionManager", lambda _self: FakeFunctionManager(), raising=False
+    )
+    assert ws1.describe(id_a1)["function_count"] == 42
+
+    # save() invalidates symbols_index and functions_index in _artifact_cache.
+    ws1.cached_artifact(id_a1, "symbols_index", lambda: ["s1"])
+    ws1.cached_artifact(id_a1, "functions_index", lambda: ["f1"])
+    ws1.cached_artifact(id_a1, "other_index", lambda: ["o1"])
+    ws1.save(id_a1)
+    assert (id_a1, "symbols_index") not in ws1._artifact_cache
+    assert (id_a1, "functions_index") not in ws1._artifact_cache
+    assert (id_a1, "other_index") in ws1._artifact_cache

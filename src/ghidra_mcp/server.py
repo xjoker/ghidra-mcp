@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import subprocess
 from threading import Condition
+from time import monotonic
 from typing import Any, Callable, Iterable
 
 from mcp.server.fastmcp import FastMCP
@@ -28,6 +29,7 @@ from .concurrency import ProgramLocks
 from .files import FileTransfer
 from .registry import ToolDefinition, ToolRegistry
 from .runtime import WorkspaceError, ensure_context_class_loader
+from .telemetry import ToolTelemetry
 from .tools.navigation import ToolInputError
 from .transfer_routes import register_transfer_routes
 
@@ -257,6 +259,72 @@ def _program_id_argument(
     return str(bound.arguments["program_id"])
 
 
+# 经过验证可安全共享读锁并发执行的程序级只读工具集合。
+_PARALLEL_READ_TOOLS = frozenset(
+    {
+        "analyzers_list",
+        "bookmarks_list",
+        "call_graph",
+        "comments_list",
+        "control_flow_graph",
+        "data_get",
+        "data_list",
+        "data_type_get",
+        "data_types_list",
+        "decompile_function",
+        "elf_info",
+        "function_get",
+        "function_tags",
+        "functions_list",
+        "imports_exports_list",
+        "instructions_list",
+        "jni_natives",
+        "macho_info",
+        "memory_blocks_list",
+        "memory_read",
+        "memory_search",
+        "objc_classes",
+        "objc_xrefs",
+        "pcode_list",
+        "program_export",
+        "program_info",
+        "references_list",
+        "security_scan",
+        "strings_list",
+        "swift_types",
+        "symbols_list",
+        "variables_list",
+    }
+)
+
+
+def _uses_read_lock(tool: ToolDefinition) -> bool:
+    if tool.name in _PARALLEL_READ_TOOLS:
+        return True
+    return bool(tool.annotations is not None and tool.annotations.readOnlyHint is True)
+
+
+def _bind_arguments(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        bound = inspect.signature(tool.handler).bind_partial(*args, **kwargs)
+        return dict(bound.arguments)
+    except Exception:
+        return dict(kwargs)
+
+
+def _bind_arguments_with_defaults(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        bound = inspect.signature(tool.handler).bind_partial(*args, **kwargs)
+        bound.apply_defaults()
+        return dict(bound.arguments)
+    except Exception:
+        return dict(kwargs)
+
+
 async def _run_holding_turn(
     executor: GhidraToolExecutor,
     locks: ProgramLocks,
@@ -265,24 +333,39 @@ async def _run_holding_turn(
     tool: ToolDefinition,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> Any:
-    """取得程序回合后在工作线程上运行；回合跟随工作线程上的调用释放。
+) -> tuple[Any, str, float, float]:
+    """取得程序回合后在工作线程上运行；只读工具共享读锁并发，写/分析/关闭独占写锁。"""
 
-    asyncio 侧被取消时，已在运行的调用继续持有回合，直到它真正结束，
-    所以同一程序上不会有两个调用重叠。
-    """
-
-    await locks.acquire_async(program_id)
+    t_enter = monotonic()
+    is_read = _uses_read_lock(tool)
+    if is_read:
+        write_checker = getattr(tool.handler, "_requires_write_lock", None)
+        if callable(write_checker):
+            bound = _bind_arguments_with_defaults(tool, args, kwargs)
+            if await executor.run(write_checker, bound):
+                is_read = False
+    if is_read:
+        await locks.acquire_read_async(program_id)
+        release = locks.release_read
+        mode = "read"
+    else:
+        await locks.acquire_async(program_id)
+        release = locks.release
+        mode = "write"
+    wait_ms = (monotonic() - t_enter) * 1000.0
+    t_run = monotonic()
     try:
         if program_guard is not None:
             # 排队期间可能有人为该程序创建了分析任务。
             program_guard(program_id)
         future = executor.submit(tool.handler, *args, **kwargs)
     except BaseException:
-        locks.release(program_id)
+        release(program_id)
         raise
-    future.add_done_callback(lambda _: locks.release(program_id))
-    return await asyncio.wrap_future(future)
+    future.add_done_callback(lambda _: release(program_id))
+    result = await asyncio.wrap_future(future)
+    run_ms = (monotonic() - t_run) * 1000.0
+    return result, mode, wait_ms, run_ms
 
 
 def _async_handler(
@@ -292,17 +375,27 @@ def _async_handler(
     locks: ProgramLocks,
     program_guard: Callable[[str], None] | None,
     host_paths: tuple[str, ...] = (),
+    telemetry: ToolTelemetry | None = None,
 ) -> Any:
     """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
 
     错误文本若含服务端路径，会被换成不含路径的替身（见 ``_client_safe_error``）。
+    所有通道的调用耗时与脱敏出入参摘要统一写入 ``telemetry``。
     """
 
-    async def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    recorder = telemetry or ToolTelemetry(None)
+
+    async def dispatch(
+        args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[Any, str, float, float]:
         if tool.execution_lane == "control":
-            return await control_executor.run(tool.handler, *args, **kwargs)
+            t0 = monotonic()
+            res = await control_executor.run(tool.handler, *args, **kwargs)
+            return res, "control", 0.0, (monotonic() - t0) * 1000.0
         if tool.scope == "workspace":
-            return await executor.run(tool.handler, *args, **kwargs)
+            t0 = monotonic()
+            res = await executor.run(tool.handler, *args, **kwargs)
+            return res, "workspace", 0.0, (monotonic() - t0) * 1000.0
         program_id = _program_id_argument(tool, args, kwargs)
         if program_guard is not None:
             program_guard(program_id)
@@ -312,15 +405,43 @@ def _async_handler(
 
     @wraps(tool.handler)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        bound_args = _bind_arguments(tool, args, kwargs)
+        t_start = monotonic()
+        mode = (
+            "control"
+            if tool.execution_lane == "control"
+            else (
+                "workspace"
+                if tool.scope == "workspace"
+                else ("read" if _uses_read_lock(tool) else "write")
+            )
+        )
         try:
-            return await dispatch(args, kwargs)
+            result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
         except Exception as error:
+            elapsed_ms = (monotonic() - t_start) * 1000.0
             replacement = _client_safe_error(tool.name, error, host_paths)
+            reported = replacement if replacement is not None else error
+            recorder.record(
+                tool=tool.name,
+                mode=mode,
+                wait_ms=0.0,
+                run_ms=elapsed_ms,
+                args=bound_args,
+                error=reported,
+            )
             if replacement is None:
                 raise
             raise replacement from error
-
-    return wrapped
+        recorder.record(
+            tool=tool.name,
+            mode=mode,
+            wait_ms=wait_ms,
+            run_ms=run_ms,
+            args=bound_args,
+            result=result,
+        )
+        return result
 
     return wrapped
 
@@ -402,6 +523,8 @@ def create_mcp_app(
     program_guard: Callable[[str], None] | None = None,
     transfer: FileTransfer,
     host_paths: Iterable[Path | str | None] = (),
+    telemetry: ToolTelemetry | None = None,
+    cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -448,7 +571,11 @@ def create_mcp_app(
             name=tool.name,
             description=tool.description,
             annotations=tool.annotations,
-        )(_async_handler(tool, executor, controls, locks, program_guard, known_paths))
+        )(
+            _async_handler(
+                tool, executor, controls, locks, program_guard, known_paths, telemetry=telemetry
+            )
+        )
 
     health_payload = {
         "status": "ok",
@@ -458,7 +585,9 @@ def create_mcp_app(
     }
 
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
-    async def health(_request: Request) -> Response:
+    async def health(request: Request) -> Response:
+        if request.query_params.get("verbose") == "1" and cache_stats_provider is not None:
+            return JSONResponse({**health_payload, "caches": cache_stats_provider()})
         return JSONResponse(health_payload)
 
     register_transfer_routes(app, transfer)

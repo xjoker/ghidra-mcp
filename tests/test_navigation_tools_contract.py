@@ -207,3 +207,64 @@ def test_functions_list_stops_after_limit(monkeypatch: pytest.MonkeyPatch) -> No
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
     assert tools["functions_list"]("program-1", limit=1)[0]["name"] == "entry"
+
+
+def test_functions_list_uses_cached_artifact_and_filters_contains() -> None:
+    from ghidra_mcp.tools.navigation import register_navigation_tools
+
+    scans = 0
+    cache: dict[tuple[str, str], object] = {}
+
+    class CountingFunctionManager:
+        def getFunctions(self, forward: bool) -> list[FakeFunction]:
+            nonlocal scans
+            assert forward is True
+            scans += 1
+            return [
+                FakeFunction("entry", "00400010"),
+                FakeFunction("worker_alpha", "00400030"),
+                FakeFunction("worker_beta", "00400050"),
+            ]
+
+    class CountingProgram(FakeProgram):
+        def getFunctionManager(self) -> CountingFunctionManager:
+            return CountingFunctionManager()
+
+    class CountingAPI(FakeAPI):
+        def getCurrentProgram(self) -> CountingProgram:
+            return CountingProgram()
+
+    class CachingWorkspace:
+        def get(self, program_id: str) -> CountingAPI:
+            assert program_id == "program-1"
+            return CountingAPI()
+
+        def cached_artifact(self, program_id: str, key: str, loader):
+            cache_key = (program_id, key)
+            if cache_key not in cache:
+                cache[cache_key] = loader()
+            return cache[cache_key]
+
+    registry = ToolRegistry()
+    register_navigation_tools(registry, CachingWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["functions_list"]
+
+    assert [row["name"] for row in tool("program-1", offset=1, limit=2)] == [
+        "worker_alpha",
+        "worker_beta",
+    ]
+    assert [row["name"] for row in tool("program-1", contains="worker", offset=1, limit=1)] == [
+        "worker_beta"
+    ]
+    assert scans == 1
+    assert ("program-1", "functions_index") in cache
+
+
+def test_functions_list_fallback_supports_contains() -> None:
+    from ghidra_mcp.tools.navigation import register_navigation_tools
+
+    registry = ToolRegistry()
+    register_navigation_tools(registry, FakeWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["functions_list"]
+
+    assert [row["name"] for row in tool("program-1", contains="work")] == ["worker"]

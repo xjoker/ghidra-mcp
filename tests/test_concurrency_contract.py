@@ -11,7 +11,7 @@ import time
 import pytest
 
 from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager
-from ghidra_mcp.concurrency import ProgramLocks
+from ghidra_mcp.concurrency import ProgramLocks, WeightedAnalysisSemaphore
 from ghidra_mcp.registry import ToolDefinition, ToolRegistry
 from ghidra_mcp.server import GhidraToolExecutor, create_mcp_app
 
@@ -558,4 +558,204 @@ def test_decompile_function_uses_write_lock_only_when_objc_resolve_is_needed(
     try:
         asyncio.run(exercise())
     finally:
+        executor.shutdown()
+
+
+def test_phase_fair_rwlock_wakes_queued_readers_between_back_to_back_writers() -> None:
+    async def run() -> list[str]:
+        locks = ProgramLocks()
+        order: list[str] = []
+        w1_in = asyncio.Event()
+        release_w1 = asyncio.Event()
+        r_phase_in = asyncio.Event()
+        release_r_phase = asyncio.Event()
+        r_entered = 0
+
+        async def first_writer() -> None:
+            async with locks.hold_async("p1"):
+                order.append("w1:start")
+                w1_in.set()
+                await release_w1.wait()
+                order.append("w1:end")
+
+        async def second_writer() -> None:
+            async with locks.hold_async("p1"):
+                order.append("w2:start")
+                await asyncio.sleep(0.01)
+                order.append("w2:end")
+
+        async def queued_reader(name: str) -> None:
+            nonlocal r_entered
+            async with locks.hold_read_async("p1"):
+                order.append(f"{name}:start")
+                r_entered += 1
+                if r_entered == 2:
+                    r_phase_in.set()
+                await release_r_phase.wait()
+                order.append(f"{name}:end")
+
+        async def late_reader() -> None:
+            async with locks.hold_read_async("p1"):
+                order.append("r3:start")
+
+        t_w1 = asyncio.create_task(first_writer())
+        await w1_in.wait()
+        # w2 queues before r1/r2; phase-fairness must still grant r1/r2 a bounded read phase
+        # as soon as w1 releases so back-to-back writers cannot starve readers.
+        t_w2 = asyncio.create_task(second_writer())
+        await asyncio.sleep(0.01)
+        t_r1 = asyncio.create_task(queued_reader("r1"))
+        t_r2 = asyncio.create_task(queued_reader("r2"))
+        await asyncio.sleep(0.01)
+        release_w1.set()
+
+        await asyncio.wait_for(r_phase_in.wait(), 1.0)
+        # A reader arriving during the bounded read phase while w2 is still queued must wait
+        # until after w2 completes.
+        t_r3 = asyncio.create_task(late_reader())
+        await asyncio.sleep(0.01)
+        release_r_phase.set()
+
+        await asyncio.gather(t_w1, t_w2, t_r1, t_r2, t_r3)
+        assert not locks.is_held("p1")
+        return order
+
+    order = asyncio.run(run())
+    assert order[:2] == ["w1:start", "w1:end"]
+    assert set(order[2:4]) == {"r1:start", "r2:start"}
+    assert set(order[4:6]) == {"r1:end", "r2:end"}
+    assert order[6:] == ["w2:start", "w2:end", "r3:start"]
+
+
+def test_weighted_analysis_semaphore_weights_and_small_budget_clamp() -> None:
+    mib = 1024 * 1024
+    assert WeightedAnalysisSemaphore.weight_for_size(0) == 1
+    assert WeightedAnalysisSemaphore.weight_for_size(19 * mib) == 1
+    assert WeightedAnalysisSemaphore.weight_for_size(20 * mib) == 3
+    assert WeightedAnalysisSemaphore.weight_for_size(79 * mib) == 3
+    assert WeightedAnalysisSemaphore.weight_for_size(80 * mib) == 8
+    assert WeightedAnalysisSemaphore.weight_for_size(179 * mib) == 8
+    assert WeightedAnalysisSemaphore.weight_for_size(180 * mib) == 20
+    assert WeightedAnalysisSemaphore.weight_for_size(382 * mib) == 20
+
+    # Small machine budget (3): giant binary (weight=20) clamps to 3 (exclusive 1-slot, no deadlock).
+    sem = WeightedAnalysisSemaphore(budget=3)
+    giant_entered = threading.Event()
+    release_giant = threading.Event()
+    small_entered = threading.Event()
+
+    def run_giant() -> None:
+        with sem.acquire(WeightedAnalysisSemaphore.weight_for_size(382 * mib)) as effective:
+            assert effective == 3
+            assert sem.available == 0
+            giant_entered.set()
+            release_giant.wait(2.0)
+
+    def run_small() -> None:
+        with sem.acquire(1) as effective:
+            assert effective == 1
+            small_entered.set()
+
+    t_giant = threading.Thread(target=run_giant)
+    t_giant.start()
+    assert giant_entered.wait(1.0)
+
+    t_small = threading.Thread(target=run_small)
+    t_small.start()
+    time.sleep(0.05)
+    assert not small_entered.is_set()
+
+    release_giant.set()
+    t_giant.join(timeout=2.0)
+    t_small.join(timeout=2.0)
+    assert small_entered.is_set()
+    assert sem.available == 3
+
+
+def test_analysis_job_manager_enforces_weighted_semaphore(tmp_path: Path) -> None:
+    mib = 1024 * 1024
+
+    class SizedWorkspace(PerProgramWorkspace):
+        def __init__(self, sizes: dict[str, int]) -> None:
+            super().__init__(tuple(sizes))
+            self._sizes = sizes
+
+        def binary_size_bytes(self, program_id: str) -> int | None:
+            return self._sizes.get(program_id)
+
+    workspace = SizedWorkspace({"giant": 300 * mib, "small": 5 * mib})
+    sem = WeightedAnalysisSemaphore(budget=3)
+    manager = AnalysisJobManager(
+        AnalysisJobJournal(tmp_path / "weighted.sqlite3"),
+        workspace,
+        weight_semaphore=sem,
+    )
+    pool = GhidraToolExecutor(max_workers=2, name="weighted-analysis-test")
+    try:
+        j_giant = manager.create_and_submit("giant", lambda j: pool.submit(manager.run, j))
+        assert workspace.started["giant"].wait(2.0)
+        j_small = manager.create_and_submit("small", lambda j: pool.submit(manager.run, j))
+        time.sleep(0.08)
+        # Giant binary clamped to full budget=3: small job stays queued until giant finishes.
+        assert not workspace.started["small"].is_set()
+        assert manager.get(str(j_small["analysis_job_id"]))["status"] == "queued"
+
+        workspace.release["giant"].set()
+        assert workspace.started["small"].wait(2.0)
+        workspace.release["small"].set()
+    finally:
+        for ev in workspace.release.values():
+            ev.set()
+        pool.shutdown()
+
+    assert manager.get(str(j_giant["analysis_job_id"]))["status"] == "completed"
+    assert manager.get(str(j_small["analysis_job_id"]))["status"] == "completed"
+    assert sem.available == 3
+
+
+def test_mvcc_bypass_read_does_not_block_on_busy_program_lock_writer(transfer) -> None:
+    writer_in = threading.Event()
+    release_writer = threading.Event()
+
+    def slow_write(program_id: str) -> str:
+        writer_in.set()
+        release_writer.wait(2.0)
+        return f"wrote:{program_id}"
+
+    def symbols_list(program_id: str) -> list[str]:
+        return [f"sym:{program_id}"]
+
+    symbols_list._can_bypass_program_busy = lambda args: args.get("program_id") == "p1"  # type: ignore[attr-defined]
+
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("slow_write", DESCRIPTION, slow_write))
+    registry.register(ToolDefinition("symbols_list", DESCRIPTION, symbols_list))
+    executor = GhidraToolExecutor(max_workers=2)
+    locks = ProgramLocks()
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=executor,
+        program_locks=locks,
+    )
+    write_tool = app._tool_manager._tools["slow_write"]
+    read_tool = app._tool_manager._tools["symbols_list"]
+
+    async def exercise() -> None:
+        w_task = asyncio.create_task(write_tool.run({"program_id": "p1"}))
+        await asyncio.to_thread(writer_in.wait, 2.0)
+        assert locks.is_held("p1")
+        # Ready SQLite domain bypasses the busy ProgramLocks writer immediately.
+        started = time.monotonic()
+        assert await asyncio.wait_for(read_tool.run({"program_id": "p1"}), 0.5) == ["sym:p1"]
+        assert time.monotonic() - started < 0.5
+        release_writer.set()
+        assert await asyncio.wait_for(w_task, 2.0) == "wrote:p1"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release_writer.set()
         executor.shutdown()

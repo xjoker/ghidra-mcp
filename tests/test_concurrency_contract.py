@@ -350,3 +350,68 @@ def test_many_threads_on_many_programs_never_overlap_within_a_program() -> None:
     assert set(probe.max_per_program.values()) == {1}
     assert probe.max_total >= 2
     assert not any(locks.is_held(f"p{i}") for i in range(3))
+
+
+def test_read_only_tools_run_in_parallel_on_same_program_while_writes_stay_exclusive() -> None:
+    from threading import Barrier, Thread
+
+    locks = ProgramLocks()
+    read_barrier = Barrier(3)
+    events: list[str] = []
+
+    def reader(label: str) -> None:
+        with locks.hold_read("p1"):
+            read_barrier.wait(timeout=2)
+            events.append(f"read:{label}")
+
+    threads = [Thread(target=reader, args=(str(i),)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3)
+        assert not t.is_alive()
+
+    assert len(events) == 3
+    assert not locks.is_held("p1")
+
+
+def test_fair_rwlock_queues_writer_and_blocks_later_readers_until_write_completes() -> None:
+    async def run() -> list[str]:
+        locks = ProgramLocks()
+        order: list[str] = []
+        r1_in = asyncio.Event()
+        release_r1 = asyncio.Event()
+
+        async def first_reader() -> None:
+            async with locks.hold_read_async("p1"):
+                order.append("r1:start")
+                r1_in.set()
+                await release_r1.wait()
+                order.append("r1:end")
+
+        async def writer() -> None:
+            await r1_in.wait()
+            async with locks.hold_async("p1"):
+                order.append("w:start")
+                await asyncio.sleep(0.01)
+                order.append("w:end")
+
+        async def later_reader(name: str) -> None:
+            async with locks.hold_read_async("p1"):
+                order.append(f"{name}:start")
+
+        t_r1 = asyncio.create_task(first_reader())
+        await r1_in.wait()
+        t_w = asyncio.create_task(writer())
+        await asyncio.sleep(0.01)
+        t_r2 = asyncio.create_task(later_reader("r2"))
+        t_r3 = asyncio.create_task(later_reader("r3"))
+        await asyncio.sleep(0.01)
+        release_r1.set()
+        await asyncio.gather(t_r1, t_w, t_r2, t_r3)
+        assert not locks.is_held("p1")
+        return order
+
+    order = asyncio.run(run())
+    assert order[:4] == ["r1:start", "r1:end", "w:start", "w:end"]
+    assert set(order[4:]) == {"r2:start", "r3:start"}

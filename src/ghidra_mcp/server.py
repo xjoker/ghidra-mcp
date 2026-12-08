@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import subprocess
 from threading import Condition
+from time import monotonic
 from typing import Any, Callable, Iterable
 
 from mcp.server.fastmcp import FastMCP
@@ -257,6 +258,51 @@ def _program_id_argument(
     return str(bound.arguments["program_id"])
 
 
+# 经过验证可安全共享读锁并发执行的程序级只读工具集合。
+_PARALLEL_READ_TOOLS = frozenset(
+    {
+        "analyzers_list",
+        "bookmarks_list",
+        "call_graph",
+        "comments_list",
+        "control_flow_graph",
+        "data_get",
+        "data_list",
+        "data_type_get",
+        "data_types_list",
+        "decompile_function",
+        "elf_info",
+        "function_get",
+        "function_tags",
+        "functions_list",
+        "imports_exports_list",
+        "instructions_list",
+        "jni_natives",
+        "macho_info",
+        "memory_blocks_list",
+        "memory_read",
+        "memory_search",
+        "objc_classes",
+        "objc_xrefs",
+        "pcode_list",
+        "program_export",
+        "program_info",
+        "references_list",
+        "security_scan",
+        "strings_list",
+        "swift_types",
+        "symbols_list",
+        "variables_list",
+    }
+)
+
+
+def _uses_read_lock(tool: ToolDefinition) -> bool:
+    if tool.name in _PARALLEL_READ_TOOLS:
+        return True
+    return bool(tool.annotations is not None and tool.annotations.readOnlyHint is True)
+
+
 async def _run_holding_turn(
     executor: GhidraToolExecutor,
     locks: ProgramLocks,
@@ -266,23 +312,40 @@ async def _run_holding_turn(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
-    """取得程序回合后在工作线程上运行；回合跟随工作线程上的调用释放。
+    """取得程序回合后在工作线程上运行；只读工具共享读锁并发，写/分析/关闭独占写锁。"""
 
-    asyncio 侧被取消时，已在运行的调用继续持有回合，直到它真正结束，
-    所以同一程序上不会有两个调用重叠。
-    """
-
-    await locks.acquire_async(program_id)
+    t_enter = monotonic()
+    is_read = _uses_read_lock(tool)
+    if is_read:
+        await locks.acquire_read_async(program_id)
+        release = locks.release_read
+        mode = "read"
+    else:
+        await locks.acquire_async(program_id)
+        release = locks.release
+        mode = "write"
+    wait_ms = (monotonic() - t_enter) * 1000.0
+    t_run = monotonic()
     try:
         if program_guard is not None:
             # 排队期间可能有人为该程序创建了分析任务。
             program_guard(program_id)
         future = executor.submit(tool.handler, *args, **kwargs)
     except BaseException:
-        locks.release(program_id)
+        release(program_id)
         raise
-    future.add_done_callback(lambda _: locks.release(program_id))
-    return await asyncio.wrap_future(future)
+    future.add_done_callback(lambda _: release(program_id))
+    try:
+        return await asyncio.wrap_future(future)
+    finally:
+        run_ms = (monotonic() - t_run) * 1000.0
+        _LOGGER.info(
+            "tool=%s mode=%s wait_ms=%.1f run_ms=%.1f",
+            tool.name,
+            mode,
+            wait_ms,
+            run_ms,
+        )
 
 
 def _async_handler(

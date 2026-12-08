@@ -245,6 +245,27 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     def strings_list(
         program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100
     ) -> list[dict[str, object]]:
+        def _scan_all() -> tuple[dict[str, object], ...]:
+            listing = workspace.get(program_id).getCurrentProgram().getListing()
+            return tuple(
+                {
+                    "address": str(data.getAddress()),
+                    "length": int(data.getLength()),
+                    "data_type": str(data.getDataType()),
+                    "value": str(data.getDefaultValueRepresentation()),
+                }
+                for data in listing.getDefinedData(True)
+                if data.hasStringValue()
+            )
+
+        cached_loader = getattr(workspace, "cached_strings", None)
+        if callable(cached_loader):
+            rows = cached_loader(program_id, _scan_all)
+            if contains is not None:
+                matched = (row for row in rows if contains in str(row["value"]))
+                return list(_page(matched, offset=offset, limit=limit))
+            return list(_page(rows, offset=offset, limit=limit))
+
         listing = workspace.get(program_id).getCurrentProgram().getListing()
         values = (data for data in listing.getDefinedData(True) if data.hasStringValue())
         if contains is not None:

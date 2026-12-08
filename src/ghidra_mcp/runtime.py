@@ -839,9 +839,14 @@ class ProgramWorkspace:
         self._lock = RLock()
         # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
         self._project_locks = ProgramLocks()
-        # 按 program_id 缓存只读 Objc2TypeMetadata（关闭或重分析时释放）与按需 ObjC 超时熔断集合。
+        # 按 program_id 缓存只读 Objc2TypeMetadata / 字符串表与按需 ObjC 超时熔断集合，
+        # 并配 per-program singleflight 锁防止并发只读请求冷启动惊群。
         self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
+        self._strings_cache: dict[str, tuple[dict[str, object], ...]] = {}
         self._objc_resolve_skipped: set[str] = set()
+        self._objc_build_locks: dict[str, RLock] = {}
+        self._strings_build_locks: dict[str, RLock] = {}
+        self._objc_resolve_locks: dict[str, RLock] = {}
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -1020,7 +1025,11 @@ class ProgramWorkspace:
     def _invalidate_objc_caches(self, program_id: str) -> None:
         with self._lock:
             cached = self._objc_metadata_cache.pop(program_id, None)
+            self._strings_cache.pop(program_id, None)
             self._objc_resolve_skipped.discard(program_id)
+            self._objc_build_locks.pop(program_id, None)
+            self._strings_build_locks.pop(program_id, None)
+            self._objc_resolve_locks.pop(program_id, None)
         if cached is not None:
             try:
                 cached.close_underlying()
@@ -1028,7 +1037,7 @@ class ProgramWorkspace:
                 _LOGGER.warning("释放程序 %s 的 ObjC 元数据缓存失败", program_id, exc_info=True)
 
     def cached_objc_metadata(self, program: Any, loader: Callable[[Any], Any]) -> Any:
-        """按已打开的程序会话缓存只读 Objc2TypeMetadata，避免超大 Mach-O 每次重复解析十几秒。"""
+        """按已打开的程序会话缓存只读 Objc2TypeMetadata（带 singleflight 防并发惊群）。"""
 
         program_id: str | None = None
         with self._lock:
@@ -1039,18 +1048,50 @@ class ProgramWorkspace:
                     break
             if program_id is not None and program_id in self._objc_metadata_cache:
                 return self._objc_metadata_cache[program_id]
-        metadata = loader(program)
-        if program_id is None:
+            build_lock = (
+                self._objc_build_locks.setdefault(program_id, RLock())
+                if program_id is not None
+                else None
+            )
+        if program_id is None or build_lock is None:
+            return loader(program)
+        with build_lock:
+            with self._lock:
+                if program_id in self._objc_metadata_cache:
+                    return self._objc_metadata_cache[program_id]
+            metadata = loader(program)
+            wrapped = _CachedObjcMetadata(metadata)
+            with self._lock:
+                if program_id in self._programs:
+                    self._objc_metadata_cache[program_id] = wrapped
+                    return wrapped
+            wrapped.close_underlying()
             return metadata
-        wrapped = _CachedObjcMetadata(metadata)
+
+    def cached_strings(
+        self, program_id: str, loader: Callable[[], tuple[dict[str, object], ...]]
+    ) -> tuple[dict[str, object], ...]:
+        """按程序缓存已定义字符串表（带 singleflight），避免并发 strings_list 重复跨 JNI 扫描。"""
+
         with self._lock:
-            if program_id in self._programs:
-                self._objc_metadata_cache[program_id] = wrapped
-                return wrapped
-        wrapped.close_underlying()
-        return metadata
+            cached = self._strings_cache.get(program_id)
+            if cached is not None:
+                return cached
+            build_lock = self._strings_build_locks.setdefault(program_id, RLock())
+        with build_lock:
+            with self._lock:
+                cached = self._strings_cache.get(program_id)
+                if cached is not None:
+                    return cached
+            rows = loader()
+            with self._lock:
+                if program_id in self._programs:
+                    self._strings_cache[program_id] = rows
+            return rows
 
     def save(self, program_id: str) -> None:
+        with self._lock:
+            self._strings_cache.pop(program_id, None)
         self.runtime.save(self.get(program_id))
 
     def analyze(self, program_id: str) -> None:
@@ -1105,23 +1146,27 @@ class ProgramWorkspace:
     ) -> bool:
         program = self.get(program_id).getCurrentProgram()
         with self._lock:
-            skipped = program_id in self._objc_resolve_skipped
-        if skipped:
-            return analyzers.objc_messages_resolved_for(program, function)
-        resolved, failed = self.runtime._resolve_objc_messages_status(
-            program,
-            function,
-            timeout_seconds=timeout_seconds,
-            persist=lambda: self.save(program_id),
-        )
-        if failed:
+            if program_id in self._objc_resolve_skipped:
+                return analyzers.objc_messages_resolved_for(program, function)
+            resolve_lock = self._objc_resolve_locks.setdefault(program_id, RLock())
+        with resolve_lock:
             with self._lock:
-                self._objc_resolve_skipped.add(program_id)
-            _LOGGER.info(
-                "程序 %s 按需 ObjC 消息解析失败或超时，后续反编译将跳过按需解析（可用 analyzer_run 手动补跑）",
-                program_id,
+                if program_id in self._objc_resolve_skipped:
+                    return analyzers.objc_messages_resolved_for(program, function)
+            resolved, failed = self.runtime._resolve_objc_messages_status(
+                program,
+                function,
+                timeout_seconds=timeout_seconds,
+                persist=lambda: self.save(program_id),
             )
-        return resolved
+            if failed:
+                with self._lock:
+                    self._objc_resolve_skipped.add(program_id)
+                _LOGGER.info(
+                    "程序 %s 按需 ObjC 消息解析失败或超时，后续反编译将跳过按需解析（可用 analyzer_run 手动补跑）",
+                    program_id,
+                )
+            return resolved
 
     def close_all(self) -> None:
         with self._lock:

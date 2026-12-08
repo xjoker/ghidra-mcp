@@ -1,11 +1,16 @@
-"""默认工具集的唯一装配入口。"""
+"""内部 66 项能力目录与公开 <=10 工具 AI-Native 门面的唯一装配入口。"""
+
+from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 from typing import Any
 
+from .facade import build_facade_registry
 from .files import FileTransfer
 from .registry import ToolRegistry
 from .runtime import ProgramWorkspace
+from .server import InternalToolRunner
 from .tools.analysis import register_analysis_tools
 from .tools.android import register_android_tools
 from .tools.binary import register_binary_tools
@@ -23,7 +28,7 @@ from .tools.triage_plugin_tools import register_triage_plugin_tools
 from .tools.writes import register_write_tools
 
 
-def build_default_registry(
+def build_internal_registry(
     workspace: ProgramWorkspace,
     analysis_jobs: Any,
     submit_analysis: Callable[[str], object],
@@ -32,8 +37,10 @@ def build_default_registry(
     triage_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
-    enabled_groups = ("triage",) if (triage_plugin is not None and triage_plugin.enabled) else ()
-    registry = ToolRegistry(enabled_groups=enabled_groups)
+    """注册全部 66 项底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
+
+    _ = program_locks
+    registry = ToolRegistry(enabled_groups=(), max_default_tools=None)
     register_program_tools(
         registry,
         workspace,
@@ -55,8 +62,56 @@ def build_default_registry(
     register_file_tools(registry, workspace, transfer)
     register_android_tools(registry, workspace, transfer.store)
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
-    if triage_plugin is not None and triage_plugin.enabled:
-        register_triage_plugin_tools(
-            registry, workspace, triage_plugin, program_locks=program_locks
-        )
     return registry
+
+
+def build_default_registry(
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    submit_analysis: Callable[[str], object],
+    transfer: FileTransfer,
+    *,
+    triage_plugin: Any | None = None,
+    program_locks: Any | None = None,
+) -> ToolRegistry:
+    """装配公开 <=10 工具 MCP 门面（9 默认工具 + 可选 1 个 group='triage' 工具）。"""
+
+    internal_registry = build_internal_registry(
+        workspace,
+        analysis_jobs,
+        submit_analysis,
+        transfer,
+        triage_plugin=triage_plugin,
+        program_locks=program_locks,
+    )
+    runner = InternalToolRunner(
+        internal_registry,
+        program_locks=program_locks,
+        program_guard=getattr(analysis_jobs, "ensure_idle", None),
+    )
+    triage_enabled = bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
+    enabled_groups = ("triage",) if triage_enabled else ()
+    public_registry = build_facade_registry(
+        internal_registry,
+        runner,
+        workspace=workspace,
+        triage_plugin=triage_plugin,
+        enabled_groups=enabled_groups,
+    )
+    public_registry.internal_registry = internal_registry  # type: ignore[attr-defined]
+    public_registry.internal_runner = runner  # type: ignore[attr-defined]
+
+    if triage_enabled:
+        sig = inspect.signature(register_triage_plugin_tools)
+        extra_kwargs: dict[str, Any] = {"program_locks": program_locks}
+        if "internal_registry" in sig.parameters:
+            extra_kwargs["internal_registry"] = internal_registry
+        if "runner" in sig.parameters:
+            extra_kwargs["runner"] = runner
+        register_triage_plugin_tools(
+            public_registry,
+            workspace,
+            triage_plugin,
+            **extra_kwargs,
+        )
+    return public_registry

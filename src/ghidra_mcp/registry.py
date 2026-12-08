@@ -9,8 +9,8 @@ from typing import Callable
 from mcp.types import ToolAnnotations
 
 
-# 默认工具数上限，等于当前默认目录的工具数；新增工具必须有意识地抬高它（并在 CHANGELOG 说明理由）。
-MAX_DEFAULT_TOOLS = 66
+# 公开 MCP 门面默认工具数上限（9 个默认工具 + 1 个可选 group="triage" 工具 = 最多 10 个）。
+MAX_DEFAULT_TOOLS = 9
 
 
 class RegistryError(ValueError):
@@ -34,6 +34,8 @@ class ToolDefinition:
     # workspace：不绑定单个程序（打开程序、列表、控制类），不持有任何程序回合。
     # 缺省按处理函数是否声明 program_id 参数推断，推断结果可被显式值覆盖。
     scope: str | None = None
+    # 可选的锁外后置增强钩子：在释放 ProgramLocks 后执行，不得阻塞程序锁。
+    post_unlock_enricher: Callable[..., object] | None = None
 
     def __post_init__(self) -> None:
         if self.contract_version < 1:
@@ -58,9 +60,15 @@ class ToolDefinition:
 
 
 class ToolRegistry:
-    def __init__(self, enabled_groups: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        enabled_groups: tuple[str, ...] = (),
+        *,
+        max_default_tools: int | None = MAX_DEFAULT_TOOLS,
+    ) -> None:
         self._tools: dict[str, ToolDefinition] = {}
         self._enabled_groups = frozenset(("default", *enabled_groups))
+        self._max_default_tools = max_default_tools
 
     def register(self, tool: ToolDefinition) -> None:
         lowered = tool.name.lower()
@@ -69,9 +77,20 @@ class ToolRegistry:
         if tool.name in self._tools:
             raise RegistryError(f"tool {tool.name!r} already registered")
         self._tools[tool.name] = tool
-        if len(self.enabled_tools()) > MAX_DEFAULT_TOOLS and tool.group == "default":
-            del self._tools[tool.name]
-            raise RegistryError(f"默认工具不得超过 {MAX_DEFAULT_TOOLS} 个")
+        if self._max_default_tools is not None and tool.group == "default":
+            default_count = sum(1 for item in self._tools.values() if item.group == "default")
+            if default_count > self._max_default_tools:
+                del self._tools[tool.name]
+                raise RegistryError(f"默认工具不得超过 {self._max_default_tools} 个")
+
+    def get(self, name: str) -> ToolDefinition | None:
+        return self._tools.get(name)
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._tools.keys())
+
+    def all_tools(self) -> tuple[ToolDefinition, ...]:
+        return tuple(self._tools.values())
 
     def enabled_tools(self) -> tuple[ToolDefinition, ...]:
         return tuple(tool for tool in self._tools.values() if tool.group in self._enabled_groups)

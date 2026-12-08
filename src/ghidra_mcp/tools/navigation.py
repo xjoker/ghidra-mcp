@@ -165,14 +165,16 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         db_path = ensure_search_index(workspace, program_id, domain="functions")
         if db_path is not None:
             rows = query_functions(db_path, offset=offset, limit=limit, contains=contains)
-            api = workspace.get(program_id)
-            manager = api.getCurrentProgram().getFunctionManager()
-            for row in rows:
-                addr = api.toAddr(str(row["entry_point"]))
-                fn = manager.getFunctionAt(addr) if addr is not None else None
-                row["signature"] = (
-                    str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
-                )
+            missing_sig = [row for row in rows if not row.get("signature")]
+            if missing_sig:
+                api = workspace.get(program_id)
+                manager = api.getCurrentProgram().getFunctionManager()
+                for row in missing_sig:
+                    addr = api.toAddr(str(row["entry_point"]))
+                    fn = manager.getFunctionAt(addr) if addr is not None else None
+                    row["signature"] = (
+                        str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
+                    )
             return rows
 
         def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:

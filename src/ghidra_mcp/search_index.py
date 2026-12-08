@@ -16,6 +16,7 @@ from collections.abc import Callable
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import threading
@@ -23,15 +24,63 @@ from time import monotonic
 from typing import Any, Literal
 
 _LOGGER = logging.getLogger(__name__)
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
 _BATCH_SIZE = 20_000
+_DEFAULT_MMAP_MB = 4096
+_BUILD_CACHE_KIB = 524_288  # 512 MiB build page cache
 _THREAD_LOCAL = threading.local()
 _CONN_GENERATION_LOCK = threading.Lock()
 _CONN_GENERATION = 0
 _MAX_RO_CONNS_PER_THREAD = 4
 
+_AUTO_HEX_RE = re.compile(r"^(?:FUN_|LAB_|DAT_|PTR_|SUB_|switchD_)[0-9a-fA-F]+$")
+_AUTO_HEX_CONTAINS_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
 IndexDomain = Literal["functions", "symbols", "strings"]
 _VALID_DOMAINS = frozenset({"functions", "symbols", "strings"})
+
+
+def is_auto_hex_name(name: str) -> bool:
+    return bool(_AUTO_HEX_RE.match(name))
+
+
+def _could_match_auto_hex(contains: str) -> bool:
+    return bool(_AUTO_HEX_CONTAINS_RE.match(contains))
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _sqlite_mmap_bytes() -> int:
+    raw = os.environ.get("GHIDRA_MCP_SQLITE_MMAP_MB")
+    if raw is not None:
+        try:
+            mb = max(0, int(raw.strip()))
+            return mb * 1024 * 1024
+        except ValueError:
+            pass
+    return _DEFAULT_MMAP_MB * 1024 * 1024
+
+
+def _sqlite_build_threads() -> int:
+    cpus = os.cpu_count() or 4
+    return min(8, max(2, cpus // 4))
+
+
+def _apply_build_pragmas(conn: sqlite3.Connection, *, exclusive: bool) -> None:
+    threads = _sqlite_build_threads()
+    if exclusive:
+        conn.execute("PRAGMA page_size=16384")
+        conn.execute("PRAGMA synchronous=OFF")
+        conn.execute("PRAGMA journal_mode=OFF")
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+    else:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute(f"PRAGMA cache_size=-{_BUILD_CACHE_KIB}")
+    conn.execute(f"PRAGMA threads={threads}")
 
 
 def unescape_tsv_field(value: str) -> str:
@@ -132,6 +181,8 @@ def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
     try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute(f"PRAGMA mmap_size={_sqlite_mmap_bytes()}")
         conn.execute("PRAGMA cache_size=-32768")
         conn.execute("PRAGMA temp_store=MEMORY")
     except Exception:
@@ -204,18 +255,25 @@ def _build_domain_on_conn(
                 entry_point TEXT NOT NULL,
                 name TEXT NOT NULL,
                 external INTEGER NOT NULL,
-                thunk INTEGER NOT NULL
+                thunk INTEGER NOT NULL,
+                signature TEXT NOT NULL DEFAULT '',
+                is_auto_hex INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX idx_functions_entry ON functions(entry_point);
             """
         )
         count = _import_functions(conn, tsv_path)
         conn.executescript(
             """
+            CREATE INDEX idx_functions_entry ON functions(entry_point);
+            CREATE INDEX idx_functions_auto_hex_name ON functions(name) WHERE is_auto_hex = 1;
             CREATE VIRTUAL TABLE functions_fts USING fts5(
                 name, content='functions', content_rowid='id', tokenize='trigram'
             );
-            INSERT INTO functions_fts(functions_fts) VALUES('rebuild');
+            INSERT INTO functions_fts(functions_fts, rank) VALUES('automerge', 0);
+            INSERT INTO functions_fts(functions_fts, rank) VALUES('crisismerge', 2000);
+            INSERT INTO functions_fts(functions_fts, rank) VALUES('pgsz', 16384);
+            INSERT INTO functions_fts(rowid, name)
+                SELECT id, name FROM functions WHERE is_auto_hex = 0;
             """
         )
         recorded_fn_count = expected_fn_count if expected_fn_count is not None else count
@@ -239,18 +297,24 @@ def _build_domain_on_conn(
                 address TEXT NOT NULL,
                 type TEXT NOT NULL,
                 source TEXT NOT NULL,
-                is_primary INTEGER NOT NULL
+                is_primary INTEGER NOT NULL,
+                is_auto_hex INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX idx_symbols_addr ON symbols(address);
             """
         )
         count = _import_symbols(conn, tsv_path)
         conn.executescript(
             """
+            CREATE INDEX idx_symbols_addr ON symbols(address);
+            CREATE INDEX idx_symbols_auto_hex_name ON symbols(name) WHERE is_auto_hex = 1;
             CREATE VIRTUAL TABLE symbols_fts USING fts5(
                 name, content='symbols', content_rowid='id', tokenize='trigram'
             );
-            INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild');
+            INSERT INTO symbols_fts(symbols_fts, rank) VALUES('automerge', 0);
+            INSERT INTO symbols_fts(symbols_fts, rank) VALUES('crisismerge', 2000);
+            INSERT INTO symbols_fts(symbols_fts, rank) VALUES('pgsz', 16384);
+            INSERT INTO symbols_fts(rowid, name)
+                SELECT id, name FROM symbols WHERE is_auto_hex = 0;
             """
         )
         conn.executemany(
@@ -283,6 +347,9 @@ def _build_domain_on_conn(
             CREATE VIRTUAL TABLE strings_fts USING fts5(
                 value, unquoted, content='strings', content_rowid='id', tokenize='trigram'
             );
+            INSERT INTO strings_fts(strings_fts, rank) VALUES('automerge', 0);
+            INSERT INTO strings_fts(strings_fts, rank) VALUES('crisismerge', 2000);
+            INSERT INTO strings_fts(strings_fts, rank) VALUES('pgsz', 16384);
             INSERT INTO strings_fts(strings_fts) VALUES('rebuild');
             """
         )
@@ -316,15 +383,14 @@ def build_domain_from_tsv(
         try:
             conn = sqlite3.connect(str(tmp_path))
             try:
-                conn.execute("PRAGMA synchronous=OFF")
-                conn.execute("PRAGMA journal_mode=OFF")
-                conn.execute("PRAGMA temp_store=MEMORY")
-                conn.execute("PRAGMA cache_size=-131072")
+                _apply_build_pragmas(conn, exclusive=True)
                 count = _build_domain_on_conn(
                     conn, domain, tsv_path, expected_fn_count=expected_fn_count
                 )
                 conn.commit()
+                conn.execute("PRAGMA locking_mode=NORMAL")
                 conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.commit()
             finally:
                 conn.close()
@@ -340,10 +406,7 @@ def build_domain_from_tsv(
 
     conn = sqlite3.connect(str(db_path), timeout=60.0)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-131072")
+        _apply_build_pragmas(conn, exclusive=False)
         count = _build_domain_on_conn(
             conn, domain, tsv_path, expected_fn_count=expected_fn_count
         )
@@ -369,10 +432,7 @@ def build_sqlite_from_tsvs(
     try:
         conn = sqlite3.connect(str(tmp_path))
         try:
-            conn.execute("PRAGMA synchronous=OFF")
-            conn.execute("PRAGMA journal_mode=OFF")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-131072")
+            _apply_build_pragmas(conn, exclusive=True)
             fn_count = _build_domain_on_conn(
                 conn, "functions", functions_tsv, expected_fn_count=expected_fn_count
             )
@@ -380,7 +440,9 @@ def build_sqlite_from_tsvs(
             str_count = _build_domain_on_conn(conn, "strings", strings_tsv)
             conn.execute("INSERT OR REPLACE INTO _meta(key, value) VALUES ('built', '1')")
             conn.commit()
+            conn.execute("PRAGMA locking_mode=NORMAL")
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
             conn.close()
@@ -397,30 +459,36 @@ def build_sqlite_from_tsvs(
 
 def _import_functions(conn: sqlite3.Connection, path: Path) -> int:
     count = 0
-    batch: list[tuple[str, str, int, int]] = []
+    batch: list[tuple[str, str, int, int, str, int]] = []
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 4:
                 continue
+            name = unescape_tsv_field(parts[1])
+            signature = unescape_tsv_field(parts[4]) if len(parts) >= 5 else ""
             batch.append(
                 (
                     unescape_tsv_field(parts[0]),
-                    unescape_tsv_field(parts[1]),
+                    name,
                     1 if parts[2] == "1" else 0,
                     1 if parts[3] == "1" else 0,
+                    signature,
+                    1 if is_auto_hex_name(name) else 0,
                 )
             )
             if len(batch) >= _BATCH_SIZE:
                 conn.executemany(
-                    "INSERT INTO functions(entry_point, name, external, thunk) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO functions(entry_point, name, external, thunk, signature, is_auto_hex) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     batch,
                 )
                 count += len(batch)
                 batch.clear()
     if batch:
         conn.executemany(
-            "INSERT INTO functions(entry_point, name, external, thunk) VALUES (?, ?, ?, ?)",
+            "INSERT INTO functions(entry_point, name, external, thunk, signature, is_auto_hex) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             batch,
         )
         count += len(batch)
@@ -430,32 +498,35 @@ def _import_functions(conn: sqlite3.Connection, path: Path) -> int:
 
 def _import_symbols(conn: sqlite3.Connection, path: Path) -> int:
     count = 0
-    batch: list[tuple[str, str, str, str, int]] = []
+    batch: list[tuple[str, str, str, str, int, int]] = []
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 5:
                 continue
+            name = unescape_tsv_field(parts[0])
             batch.append(
                 (
-                    unescape_tsv_field(parts[0]),
+                    name,
                     unescape_tsv_field(parts[1]),
                     unescape_tsv_field(parts[2]),
                     unescape_tsv_field(parts[3]),
                     1 if parts[4] == "1" else 0,
+                    1 if is_auto_hex_name(name) else 0,
                 )
             )
             if len(batch) >= _BATCH_SIZE:
                 conn.executemany(
-                    "INSERT INTO symbols(name, address, type, source, is_primary) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO symbols(name, address, type, source, is_primary, is_auto_hex) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     batch,
                 )
                 count += len(batch)
                 batch.clear()
     if batch:
         conn.executemany(
-            "INSERT INTO symbols(name, address, type, source, is_primary) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO symbols(name, address, type, source, is_primary, is_auto_hex) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             batch,
         )
         count += len(batch)
@@ -576,43 +647,63 @@ def update_function_name(db_path: Path, entry_point: str, new_name: str) -> bool
     meta = _read_meta(db_path)
     if meta is None:
         return True
+    if meta.get("schema_version") != _SCHEMA_VERSION:
+        return False
     has_functions = meta.get("functions_built") == "1" or meta.get("built") == "1"
     has_symbols = meta.get("symbols_built") == "1" or meta.get("built") == "1"
     if not has_functions and not has_symbols:
         return True
+    new_auto_hex = 1 if is_auto_hex_name(new_name) else 0
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         old_names: set[str] = set()
         if has_functions:
             rows = conn.execute(
-                "SELECT id, name FROM functions WHERE entry_point = ?", (entry_point,)
-            ).fetchall()
-            for row_id, old_name in rows:
-                old_names.add(old_name)
-                conn.execute(
-                    "INSERT INTO functions_fts(functions_fts, rowid, name) VALUES('delete', ?, ?)",
-                    (row_id, old_name),
-                )
-                conn.execute("UPDATE functions SET name = ? WHERE id = ?", (new_name, row_id))
-                conn.execute(
-                    "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
-                )
-        if has_symbols:
-            sym_rows = conn.execute(
-                "SELECT id, name FROM symbols WHERE address = ? AND type = 'Function'",
+                "SELECT id, name, is_auto_hex FROM functions WHERE entry_point = ?",
                 (entry_point,),
             ).fetchall()
-            for row_id, old_name in sym_rows:
-                if not old_names or old_name in old_names:
+            for row_id, old_name, old_auto_hex in rows:
+                old_names.add(old_name)
+                if not old_auto_hex:
                     conn.execute(
-                        "INSERT INTO symbols_fts(symbols_fts, rowid, name) VALUES('delete', ?, ?)",
+                        "INSERT INTO functions_fts(functions_fts, rowid, name) "
+                        "VALUES('delete', ?, ?)",
                         (row_id, old_name),
                     )
-                    conn.execute("UPDATE symbols SET name = ? WHERE id = ?", (new_name, row_id))
+                conn.execute(
+                    "UPDATE functions SET name = ?, is_auto_hex = ? WHERE id = ?",
+                    (new_name, new_auto_hex, row_id),
+                )
+                if not new_auto_hex:
                     conn.execute(
-                        "INSERT INTO symbols_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
+                        "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)",
+                        (row_id, new_name),
                     )
+        if has_symbols:
+            sym_rows = conn.execute(
+                "SELECT id, name, is_auto_hex FROM symbols "
+                "WHERE address = ? AND type = 'Function'",
+                (entry_point,),
+            ).fetchall()
+            for row_id, old_name, old_auto_hex in sym_rows:
+                if not old_names or old_name in old_names:
+                    if not old_auto_hex:
+                        conn.execute(
+                            "INSERT INTO symbols_fts(symbols_fts, rowid, name) "
+                            "VALUES('delete', ?, ?)",
+                            (row_id, old_name),
+                        )
+                    conn.execute(
+                        "UPDATE symbols SET name = ?, is_auto_hex = ? WHERE id = ?",
+                        (new_name, new_auto_hex, row_id),
+                    )
+                    if not new_auto_hex:
+                        conn.execute(
+                            "INSERT INTO symbols_fts(rowid, name) VALUES(?, ?)",
+                            (row_id, new_name),
+                        )
         conn.commit()
+        invalidate_index()
         return True
     except Exception:
         _LOGGER.warning("增量更新函数名索引失败，将退回重建", exc_info=True)
@@ -629,44 +720,179 @@ def update_symbol_name(
     meta = _read_meta(db_path)
     if meta is None:
         return True
+    if meta.get("schema_version") != _SCHEMA_VERSION:
+        return False
     has_symbols = meta.get("symbols_built") == "1" or meta.get("built") == "1"
     has_functions = meta.get("functions_built") == "1" or meta.get("built") == "1"
     if not has_symbols and not has_functions:
         return True
+    new_auto_hex = 1 if is_auto_hex_name(new_name) else 0
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         if has_symbols:
             rows = conn.execute(
-                "SELECT id, name FROM symbols WHERE address = ? AND name = ?",
+                "SELECT id, name, is_auto_hex FROM symbols WHERE address = ? AND name = ?",
                 (address, old_name),
             ).fetchall()
-            for row_id, cur_name in rows:
+            for row_id, cur_name, old_auto_hex in rows:
+                if not old_auto_hex:
+                    conn.execute(
+                        "INSERT INTO symbols_fts(symbols_fts, rowid, name) "
+                        "VALUES('delete', ?, ?)",
+                        (row_id, cur_name),
+                    )
                 conn.execute(
-                    "INSERT INTO symbols_fts(symbols_fts, rowid, name) VALUES('delete', ?, ?)",
-                    (row_id, cur_name),
+                    "UPDATE symbols SET name = ?, is_auto_hex = ? WHERE id = ?",
+                    (new_name, new_auto_hex, row_id),
                 )
-                conn.execute("UPDATE symbols SET name = ? WHERE id = ?", (new_name, row_id))
-                conn.execute(
-                    "INSERT INTO symbols_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
-                )
+                if not new_auto_hex:
+                    conn.execute(
+                        "INSERT INTO symbols_fts(rowid, name) VALUES(?, ?)",
+                        (row_id, new_name),
+                    )
         if has_functions:
             fn_rows = conn.execute(
-                "SELECT id, name FROM functions WHERE entry_point = ? AND name = ?",
+                "SELECT id, name, is_auto_hex FROM functions WHERE entry_point = ? AND name = ?",
                 (address, old_name),
             ).fetchall()
-            for row_id, cur_name in fn_rows:
+            for row_id, cur_name, old_auto_hex in fn_rows:
+                if not old_auto_hex:
+                    conn.execute(
+                        "INSERT INTO functions_fts(functions_fts, rowid, name) "
+                        "VALUES('delete', ?, ?)",
+                        (row_id, cur_name),
+                    )
                 conn.execute(
-                    "INSERT INTO functions_fts(functions_fts, rowid, name) VALUES('delete', ?, ?)",
-                    (row_id, cur_name),
+                    "UPDATE functions SET name = ?, is_auto_hex = ? WHERE id = ?",
+                    (new_name, new_auto_hex, row_id),
                 )
-                conn.execute("UPDATE functions SET name = ? WHERE id = ?", (new_name, row_id))
-                conn.execute(
-                    "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
-                )
+                if not new_auto_hex:
+                    conn.execute(
+                        "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)",
+                        (row_id, new_name),
+                    )
         conn.commit()
+        invalidate_index()
         return True
     except Exception:
         _LOGGER.warning("增量更新符号名索引失败，将退回重建", exc_info=True)
+        return False
+    finally:
+        conn.close()
+
+
+def insert_function(
+    db_path: Path,
+    entry_point: str,
+    name: str,
+    signature: str = "",
+    external: bool = False,
+    thunk: bool = False,
+) -> bool:
+    """原地增量向 SQLite 插入单个函数及其 FTS5 记录（<1 ms），避免删库重建。"""
+
+    meta = _read_meta(db_path)
+    if meta is None:
+        return True
+    if meta.get("schema_version") != _SCHEMA_VERSION:
+        return False
+    has_functions = meta.get("functions_built") == "1" or meta.get("built") == "1"
+    if not has_functions:
+        return True
+    auto_hex = 1 if is_auto_hex_name(name) else 0
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        existing = conn.execute(
+            "SELECT id, name, is_auto_hex FROM functions WHERE entry_point = ?",
+            (entry_point,),
+        ).fetchall()
+        for row_id, old_name, old_auto_hex in existing:
+            if not old_auto_hex:
+                conn.execute(
+                    "INSERT INTO functions_fts(functions_fts, rowid, name) "
+                    "VALUES('delete', ?, ?)",
+                    (row_id, old_name),
+                )
+            conn.execute("DELETE FROM functions WHERE id = ?", (row_id,))
+
+        cursor = conn.execute(
+            "INSERT INTO functions(entry_point, name, external, thunk, signature, is_auto_hex) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (entry_point, name, 1 if external else 0, 1 if thunk else 0, signature, auto_hex),
+        )
+        new_row_id = cursor.lastrowid
+        if not auto_hex and new_row_id is not None:
+            conn.execute(
+                "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)",
+                (new_row_id, name),
+            )
+        delta = 1 - len(existing)
+        if delta != 0:
+            row = conn.execute(
+                "SELECT value FROM _meta WHERE key = 'function_count'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    updated_count = max(0, int(row[0]) + delta)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO _meta(key, value) VALUES ('function_count', ?)",
+                        (str(updated_count),),
+                    )
+                except ValueError:
+                    pass
+        conn.commit()
+        invalidate_index()
+        return True
+    except Exception:
+        _LOGGER.warning("增量插入函数索引失败，将退回重建", exc_info=True)
+        return False
+    finally:
+        conn.close()
+
+
+def delete_function(db_path: Path, entry_point: str) -> bool:
+    """原地增量从 SQLite 删除单个函数及其 FTS5 记录（<1 ms），避免删库重建。"""
+
+    meta = _read_meta(db_path)
+    if meta is None:
+        return True
+    if meta.get("schema_version") != _SCHEMA_VERSION:
+        return False
+    has_functions = meta.get("functions_built") == "1" or meta.get("built") == "1"
+    if not has_functions:
+        return True
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        rows = conn.execute(
+            "SELECT id, name, is_auto_hex FROM functions WHERE entry_point = ?",
+            (entry_point,),
+        ).fetchall()
+        for row_id, old_name, old_auto_hex in rows:
+            if not old_auto_hex:
+                conn.execute(
+                    "INSERT INTO functions_fts(functions_fts, rowid, name) "
+                    "VALUES('delete', ?, ?)",
+                    (row_id, old_name),
+                )
+            conn.execute("DELETE FROM functions WHERE id = ?", (row_id,))
+        if rows:
+            meta_row = conn.execute(
+                "SELECT value FROM _meta WHERE key = 'function_count'"
+            ).fetchone()
+            if meta_row is not None:
+                try:
+                    updated_count = max(0, int(meta_row[0]) - len(rows))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO _meta(key, value) VALUES ('function_count', ?)",
+                        (str(updated_count),),
+                    )
+                except ValueError:
+                    pass
+        conn.commit()
+        invalidate_index()
+        return True
+    except Exception:
+        _LOGGER.warning("增量删除函数索引失败，将退回重建", exc_info=True)
         return False
     finally:
         conn.close()
@@ -682,22 +908,38 @@ def query_functions(
     conn = _get_ro_connection(db_path)
     if contains is None or contains == "":
         rows = conn.execute(
-            "SELECT entry_point, name, external, thunk FROM functions "
+            "SELECT entry_point, name, external, thunk, signature FROM functions "
             "WHERE id > ? ORDER BY id LIMIT ?",
             (offset, limit),
         ).fetchall()
     elif len(contains) >= 3:
-        rows = conn.execute(
-            "SELECT f.entry_point, f.name, f.external, f.thunk "
-            "FROM functions f "
-            "JOIN functions_fts ON f.id = functions_fts.rowid "
-            "WHERE functions_fts MATCH ? AND instr(f.name, ?) > 0 "
-            "ORDER BY f.id LIMIT ? OFFSET ?",
-            (_fts_phrase(contains), contains, limit, offset),
-        ).fetchall()
+        if _could_match_auto_hex(contains):
+            like_pattern = f"%{_escape_like(contains)}%"
+            rows = conn.execute(
+                "SELECT entry_point, name, external, thunk, signature FROM ("
+                "  SELECT f.id, f.entry_point, f.name, f.external, f.thunk, f.signature "
+                "  FROM functions f "
+                "  JOIN functions_fts ON f.id = functions_fts.rowid "
+                "  WHERE f.is_auto_hex = 0 AND functions_fts MATCH ? AND instr(f.name, ?) > 0 "
+                "  UNION ALL "
+                "  SELECT id, entry_point, name, external, thunk, signature "
+                "  FROM functions "
+                "  WHERE is_auto_hex = 1 AND name LIKE ? ESCAPE '\\' AND instr(name, ?) > 0"
+                ") ORDER BY id LIMIT ? OFFSET ?",
+                (_fts_phrase(contains), contains, like_pattern, contains, limit, offset),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT f.entry_point, f.name, f.external, f.thunk, f.signature "
+                "FROM functions f "
+                "JOIN functions_fts ON f.id = functions_fts.rowid "
+                "WHERE f.is_auto_hex = 0 AND functions_fts MATCH ? AND instr(f.name, ?) > 0 "
+                "ORDER BY f.id LIMIT ? OFFSET ?",
+                (_fts_phrase(contains), contains, limit, offset),
+            ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT entry_point, name, external, thunk FROM functions "
+            "SELECT entry_point, name, external, thunk, signature FROM functions "
             "WHERE instr(name, ?) > 0 ORDER BY id LIMIT ? OFFSET ?",
             (contains, limit, offset),
         ).fetchall()
@@ -705,10 +947,11 @@ def query_functions(
         {
             "name": name,
             "entry_point": entry_point,
+            "signature": signature,
             "external": bool(external),
             "thunk": bool(thunk),
         }
-        for entry_point, name, external, thunk in rows
+        for entry_point, name, external, thunk, signature in rows
     ]
 
 
@@ -727,14 +970,30 @@ def query_symbols(
             (offset, limit),
         ).fetchall()
     elif len(contains) >= 3:
-        rows = conn.execute(
-            "SELECT s.name, s.address, s.type, s.source, s.is_primary "
-            "FROM symbols s "
-            "JOIN symbols_fts ON s.id = symbols_fts.rowid "
-            "WHERE symbols_fts MATCH ? AND instr(s.name, ?) > 0 "
-            "ORDER BY s.id LIMIT ? OFFSET ?",
-            (_fts_phrase(contains), contains, limit, offset),
-        ).fetchall()
+        if _could_match_auto_hex(contains):
+            like_pattern = f"%{_escape_like(contains)}%"
+            rows = conn.execute(
+                "SELECT name, address, type, source, is_primary FROM ("
+                "  SELECT s.id, s.name, s.address, s.type, s.source, s.is_primary "
+                "  FROM symbols s "
+                "  JOIN symbols_fts ON s.id = symbols_fts.rowid "
+                "  WHERE s.is_auto_hex = 0 AND symbols_fts MATCH ? AND instr(s.name, ?) > 0 "
+                "  UNION ALL "
+                "  SELECT id, name, address, type, source, is_primary "
+                "  FROM symbols "
+                "  WHERE is_auto_hex = 1 AND name LIKE ? ESCAPE '\\' AND instr(name, ?) > 0"
+                ") ORDER BY id LIMIT ? OFFSET ?",
+                (_fts_phrase(contains), contains, like_pattern, contains, limit, offset),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT s.name, s.address, s.type, s.source, s.is_primary "
+                "FROM symbols s "
+                "JOIN symbols_fts ON s.id = symbols_fts.rowid "
+                "WHERE s.is_auto_hex = 0 AND symbols_fts MATCH ? AND instr(s.name, ?) > 0 "
+                "ORDER BY s.id LIMIT ? OFFSET ?",
+                (_fts_phrase(contains), contains, limit, offset),
+            ).fetchall()
     else:
         rows = conn.execute(
             "SELECT name, address, type, source, is_primary FROM symbols "

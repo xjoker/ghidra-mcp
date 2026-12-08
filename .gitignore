@@ -12,3 +12,5 @@ data/*
 !data/config/
 !data/config/default.toml
 bench-results/
+.audit/
+HANDOFF.md

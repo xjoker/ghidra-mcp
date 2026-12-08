@@ -255,7 +255,7 @@ def test_public_url_rejects_mapped_ipv4_unspecified_across_python_versions(
         ("https://203.0.113.1", "https://203.0.113.1"),
         ("https://mcp.example", "https://mcp.example"),
         ("http://10.0.5.31", "http://10.0.5.31"),
-        ("http://172.26.99.201:8765", "http://172.26.99.201:8765"),
+        ("http://172.16.0.10:8765", "http://172.16.0.10:8765"),
         ("http://MCP.example", "http://mcp.example"),
     ],
 )

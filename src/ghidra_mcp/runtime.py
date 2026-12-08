@@ -1294,6 +1294,7 @@ class ProgramWorkspace:
         preserve_memory_mirror: bool = False,
     ) -> None:
         self._dispose_decompilers(program_id)
+        self._artifact_cache.clear_prefix(program_id, "decompile:")
         self._artifact_cache.pop_key((program_id, "strings_index"))
         self._artifact_cache.pop_key((program_id, "symbols_index"))
         self._artifact_cache.pop_key((program_id, "functions_index"))

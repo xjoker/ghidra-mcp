@@ -7,6 +7,11 @@ from mcp.types import ToolAnnotations
 from .. import analyzers
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
+from ..search_index import (
+    has_objc_selector_impls,
+    query_objc_selector_impls,
+    save_objc_selector_impls,
+)
 from .binary import _load_objc_metadata, _require_macho
 from .navigation import ToolInputError
 
@@ -195,27 +200,50 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         strings = _selector_strings(workspace, program, selector)
         slots = _selref_slots(workspace, program, strings)
         sites, data_refs = _call_sites(program, slots)
-        cached_artifact = getattr(workspace, "cached_artifact", None)
-        if callable(cached_artifact):
+        path_fn = getattr(workspace, "search_index_path", None)
+        lock_fn = getattr(workspace, "search_index_lock", None)
+        db_path = path_fn(program_id) if callable(path_fn) else None
+        implementations_truncated = False
 
-            def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
-                metadata = _load_objc_metadata(workspace, program)
-                try:
-                    return _build_implementation_index(metadata)
-                finally:
-                    metadata.close()
-
-            implementations = list(
-                cached_artifact(program_id, "objc_selector_impls", _load_impl_index).get(
-                    selector, ()
-                )
+        if db_path is not None and has_objc_selector_impls(db_path):
+            disk_budget = getattr(workspace, "disk_cache_budget", None)
+            if disk_budget is not None:
+                disk_budget.touch(db_path)
+            implementations, implementations_truncated = query_objc_selector_impls(
+                db_path, selector, limit=limit
             )
         else:
-            metadata = _load_objc_metadata(workspace, program)
-            try:
-                implementations = _implementations(metadata, selector)
-            finally:
-                metadata.close()
+            cached_artifact = getattr(workspace, "cached_artifact", None)
+            if callable(cached_artifact):
+
+                def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
+                    metadata = _load_objc_metadata(workspace, program)
+                    try:
+                        grouped = _build_implementation_index(metadata)
+                    finally:
+                        metadata.close()
+                    if db_path is not None and callable(lock_fn):
+                        try:
+                            with lock_fn(program_id):
+                                if not has_objc_selector_impls(db_path):
+                                    save_objc_selector_impls(db_path, grouped)
+                        except Exception:
+                            pass
+                    return grouped
+
+                all_impls = cached_artifact(program_id, "objc_selector_impls", _load_impl_index).get(
+                    selector, ()
+                )
+                implementations = list(all_impls[:limit])
+                implementations_truncated = len(all_impls) > limit
+            else:
+                metadata = _load_objc_metadata(workspace, program)
+                try:
+                    all_impls = _implementations(metadata, selector)
+                finally:
+                    metadata.close()
+                implementations = all_impls[:limit]
+                implementations_truncated = len(all_impls) > limit
         result: dict[str, object] = {
             "selector": selector,
             "selector_known": bool(strings),
@@ -225,8 +253,8 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             "call_sites_truncated": len(sites) > limit,
             "data_refs": data_refs[:limit],
             "data_refs_truncated": len(data_refs) > limit,
-            "implementations": implementations[:limit],
-            "implementations_truncated": len(implementations) > limit,
+            "implementations": implementations,
+            "implementations_truncated": implementations_truncated,
         }
         if not strings:
             result["hint"] = (

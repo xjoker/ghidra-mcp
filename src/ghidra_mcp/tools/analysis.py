@@ -120,24 +120,37 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             if resolve_objc
             else False
         )
-        with decompiled(
-            program,
-            function,
-            timeout_seconds,
-            max_instructions=max_instructions,
-            workspace=workspace,
-            program_id=program_id,
-        ) as results:
-            decompiled_function = results.getDecompiledFunction()
-            if decompiled_function is None:
-                raise RuntimeError("反编译完成但没有生成 C 文本")
-            text = str(decompiled_function.getC())
-            return {
-                **_identity(function),
-                "c": text[:max_chars],
-                "truncated": len(text) > max_chars,
-                "objc_messages_resolved": messages_resolved,
-            }
+        identity = _identity(function)
+
+        def _run_decompile() -> str:
+            with decompiled(
+                program,
+                function,
+                timeout_seconds,
+                max_instructions=max_instructions,
+                workspace=workspace,
+                program_id=program_id,
+            ) as results:
+                decompiled_function = results.getDecompiledFunction()
+                if decompiled_function is None:
+                    raise RuntimeError("反编译完成但没有生成 C 文本")
+                return str(decompiled_function.getC())
+
+        cached_loader = getattr(workspace, "cached_artifact", None)
+        if callable(cached_loader):
+            cache_key = (
+                f"decompile:{identity['entry_point']}:{max_instructions}:"
+                f"{1 if messages_resolved else 0}"
+            )
+            text = str(cached_loader(program_id, cache_key, _run_decompile))
+        else:
+            text = _run_decompile()
+        return {
+            **identity,
+            "c": text[:max_chars],
+            "truncated": len(text) > max_chars,
+            "objc_messages_resolved": messages_resolved,
+        }
 
     def _decompile_requires_write_lock(bound_args: dict[str, Any]) -> bool:
         if not bound_args.get("resolve_objc", True):

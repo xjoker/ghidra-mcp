@@ -773,3 +773,94 @@ def query_strings(
         if len(matched) >= limit:
             break
     return matched
+
+
+def has_objc_selector_impls(db_path: Path) -> bool:
+    meta = _read_meta(db_path)
+    return (
+        meta is not None
+        and meta.get("schema_version") == _SCHEMA_VERSION
+        and meta.get("objc_impls_built") == "1"
+    )
+
+
+def save_objc_selector_impls(
+    db_path: Path,
+    grouped: dict[str, tuple[dict[str, object], ...]],
+) -> int:
+    """将 objc_xrefs 的 selector -> 实现倒排索引持久化写入 SQLite，重启后零重建。"""
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[tuple[str, str, str, str, str | None]] = []
+    for selector, items in grouped.items():
+        for item in items:
+            rows.append(
+                (
+                    selector,
+                    str(item.get("class", "")),
+                    str(item.get("kind", "")),
+                    str(item.get("address", "")),
+                    None if "category" not in item else str(item["category"]),
+                )
+            )
+    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _ensure_meta_table(conn)
+        conn.executescript(
+            """
+            DROP TABLE IF EXISTS objc_selector_impls;
+            CREATE TABLE objc_selector_impls (
+                id INTEGER PRIMARY KEY,
+                selector TEXT NOT NULL,
+                class_name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                address TEXT NOT NULL,
+                category TEXT
+            );
+            """
+        )
+        for i in range(0, len(rows), _BATCH_SIZE):
+            conn.executemany(
+                "INSERT INTO objc_selector_impls(selector, class_name, kind, address, category) "
+                "VALUES (?, ?, ?, ?, ?)",
+                rows[i : i + _BATCH_SIZE],
+            )
+        conn.execute(
+            "CREATE INDEX idx_objc_impls_sel ON objc_selector_impls(selector)"
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
+            (
+                ("objc_impls_built", "1"),
+                ("objc_impls_count", str(len(rows))),
+            ),
+        )
+        conn.commit()
+        return len(rows)
+    finally:
+        conn.close()
+
+
+def query_objc_selector_impls(
+    db_path: Path, selector: str, *, limit: int
+) -> tuple[list[dict[str, object]], bool]:
+    conn = _get_ro_connection(db_path)
+    rows = conn.execute(
+        "SELECT class_name, kind, address, category FROM objc_selector_impls "
+        "WHERE selector = ? ORDER BY id LIMIT ?",
+        (selector, limit + 1),
+    ).fetchall()
+    truncated = len(rows) > limit
+    out: list[dict[str, object]] = []
+    for class_name, kind, address, category in rows[:limit]:
+        entry: dict[str, object] = {
+            "class": class_name,
+            "kind": kind,
+            "address": address,
+        }
+        if category is not None:
+            entry["category"] = category
+        out.append(entry)
+    return out, truncated

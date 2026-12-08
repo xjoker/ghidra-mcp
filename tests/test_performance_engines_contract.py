@@ -517,3 +517,91 @@ def test_objc_selector_impls_sqlite_persistence_and_clear_prefix(tmp_path: Path)
     assert ("p1", "decompile:1000:None:0") not in cache
     assert ("p1", "objc_classes") in cache
 
+
+def test_mmap_read_and_search_zero_ghidra_api(tmp_path: Path) -> None:
+    from ghidra_mcp.memory_cache import (
+        build_or_open_memory_mirror,
+        open_existing_memory_mirror,
+        read_bytes_from_mirror,
+        search_bytes_in_mirror,
+    )
+
+    blob = b"\x11\x22\x33\x44" + b"\x00" * 12 + b"\xde\xad\xbe\xef" + b"\x00" * 12
+
+    class _Addr:
+        def __init__(self, v: int) -> None:
+            self.v = v
+
+        def add(self, d: int) -> "_Addr":
+            return _Addr(self.v + d)
+
+        def __str__(self) -> str:
+            return f"{self.v:09x}"
+
+    class _Blk:
+        def getStart(self) -> _Addr:
+            return _Addr(0x100000000)
+
+        def getSize(self) -> int:
+            return len(blob)
+
+    class _Api:
+        def getBytes(self, addr: _Addr, length: int) -> bytes:
+            off = addr.v - 0x100000000
+            return blob[off : off + length]
+
+    bin_path = tmp_path / "p.mcp_mem.bin"
+    built = build_or_open_memory_mirror(bin_path, _Api(), [_Blk()], lambda b: b)
+    built.close()
+
+    # 无需任何 Ghidra API 即可打开只读 mmap 并完成读字节 + 搜字节（供分析期豁免使用）
+    mirror = open_existing_memory_mirror(bin_path)
+    assert mirror is not None
+    try:
+        read_out = read_bytes_from_mirror(mirror, "0x100000000", 4)
+        assert read_out == ("100000000", b"\x11\x22\x33\x44")
+        search_out = search_bytes_in_mirror(
+            mirror, b"\xde\xad\xbe\xef", start_address=None, max_results=5, scan_limit=1024
+        )
+        assert search_out is not None
+        assert search_out["matches"] == ["100000010"]
+        assert search_out["truncated"] is False
+    finally:
+        mirror.close()
+
+
+def test_program_list_include_restorable_discovers_closed_projects(tmp_path: Path) -> None:
+    import json
+
+    from ghidra_mcp.runtime import ProgramWorkspace
+
+    ws = object.__new__(ProgramWorkspace)
+    ws._lock = __import__("threading").RLock()
+    ws._programs = {}
+    ws.project_location = tmp_path
+
+    # 构造一个已落盘但未打开的 .gpr + .mcp_session.json
+    (tmp_path / "proj_abc.gpr").write_text("gpr", encoding="utf-8")
+    (tmp_path / "proj_abc.mcp_session.json").write_text(
+        json.dumps(
+            {
+                "program_id": "deadbeef" * 4,
+                "project_name": "proj_abc",
+                "source": {"file_id": "a" * 32, "member": "Payload/App.app/App"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 默认保持空（兼容旧契约）
+    assert ws.list_open() == []
+    # include_restorable=True 可发现磁盘上的可恢复项目
+    restorable = ws.list_open(include_restorable=True)
+    assert restorable == [
+        {
+            "program_id": "deadbeef" * 4,
+            "source": {"file_id": "a" * 32, "member": "Payload/App.app/App"},
+            "state": "restorable",
+        }
+    ]
+

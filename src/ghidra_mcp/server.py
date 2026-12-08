@@ -25,6 +25,7 @@ from mcp.server.auth.settings import AuthSettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from .analysis_jobs import ProgramBusyError
 from .concurrency import ProgramLocks
 from .files import FileTransfer
 from .registry import ToolDefinition, ToolRegistry
@@ -398,7 +399,15 @@ def _async_handler(
             return res, "workspace", 0.0, (monotonic() - t0) * 1000.0
         program_id = _program_id_argument(tool, args, kwargs)
         if program_guard is not None:
-            program_guard(program_id)
+            try:
+                program_guard(program_id)
+            except ProgramBusyError:
+                bypass = getattr(tool.handler, "_can_bypass_program_busy", None)
+                if callable(bypass) and bypass(_bind_arguments_with_defaults(tool, args, kwargs)):
+                    t0 = monotonic()
+                    res = await control_executor.run(tool.handler, *args, **kwargs)
+                    return res, "read", 0.0, (monotonic() - t0) * 1000.0
+                raise
         return await _run_holding_turn(
             executor, locks, program_id, program_guard, tool, args, kwargs
         )

@@ -221,3 +221,187 @@ def remove_memory_mirror_files(bin_path: Path) -> None:
             candidate.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _parse_hex_address(text: str) -> int | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if ":" in cleaned:
+        _, _, cleaned = cleaned.rpartition(":")
+    try:
+        value = int(cleaned, 16)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _format_hex_address(value: int, template: str) -> str:
+    width = len(template.removeprefix("0x").removeprefix("0X"))
+    return f"{value:0{max(width, 1)}x}"
+
+
+def open_existing_memory_mirror(
+    bin_path: Path, *, disk_budget: Any | None = None
+) -> MemoryMirror | None:
+    """不触碰 Ghidra API，直接打开磁盘上已存在的只读 mmap 镜像（供后台分析期豁免使用）。"""
+
+    meta_path = _meta_path_for(bin_path)
+    if not bin_path.is_file() or not meta_path.is_file():
+        return None
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != _SCHEMA_VERSION:
+            return None
+        parsed: list[MappedBlockMeta] = [
+            MappedBlockMeta(
+                start_text=str(item["start"]),
+                size=int(item["size"]),
+                file_offset=int(item["file_offset"]),
+            )
+            for item in payload.get("blocks", [])
+        ]
+        total_bytes = int(payload["total_bytes"])
+        if bin_path.stat().st_size != total_bytes:
+            return None
+        if disk_budget is not None:
+            disk_budget.touch(bin_path)
+        return MemoryMirror(bin_path, meta_path, tuple(parsed), total_bytes)
+    except Exception:
+        return None
+
+
+def read_bytes_from_mirror(
+    mirror: MemoryMirror, address_text: str, length: int
+) -> tuple[str, bytes] | None:
+    """从只读 mmap 镜像按地址读取字节（零 Ghidra API 调用）；跨块或越界返回 None。"""
+
+    mm = mirror.mapping
+    if mm is None:
+        return None
+    target = _parse_hex_address(address_text)
+    if target is None:
+        return None
+    for blk in mirror.blocks:
+        start_val = _parse_hex_address(blk.start_text)
+        if start_val is None:
+            continue
+        if start_val <= target < start_val + blk.size:
+            offset = target - start_val
+            if offset + length > blk.size:
+                return None
+            file_pos = blk.file_offset + offset
+            return _format_hex_address(target, blk.start_text), mm[file_pos : file_pos + length]
+    return None
+
+
+def search_bytes_in_mirror(
+    mirror: MemoryMirror,
+    pattern: bytes,
+    *,
+    start_address: str | None,
+    max_results: int,
+    scan_limit: int,
+) -> dict[str, object] | None:
+    """在只读 mmap 镜像上执行字节模式搜索（零 Ghidra API 调用，兼容分析期只读豁免）。"""
+
+    mm = mirror.mapping
+    if mm is None:
+        return None
+    start_val: int | None = None
+    if start_address is not None:
+        start_val = _parse_hex_address(start_address)
+        if start_val is None:
+            return None
+
+    parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
+    for blk in mirror.blocks:
+        s_val = _parse_hex_address(blk.start_text)
+        if s_val is None:
+            return None
+        parsed_blocks.append((s_val, s_val + blk.size - 1, blk))
+
+    results: list[str] = []
+    scanned = 0
+    total_bytes = mirror.total_bytes
+    for index, (blk_start, blk_end, meta) in enumerate(parsed_blocks):
+        size = meta.size
+        if start_val is not None:
+            if start_val > blk_end:
+                continue
+            offset = start_val - blk_start if start_val > blk_start else 0
+        else:
+            offset = 0
+        remaining_budget = scan_limit - scanned
+        if remaining_budget <= 0:
+            return {
+                "matches": results,
+                "bytes_scanned": scanned,
+                "truncated": True,
+                "truncated_reason": "scan_limit",
+                "scan_limit_bytes": scan_limit,
+                "total_bytes": total_bytes,
+                "next_address": _format_hex_address(blk_start + offset, meta.start_text),
+            }
+        window_len = min(size - offset, remaining_budget)
+        window_end = offset + window_len
+        base_off = meta.file_offset
+        cursor = offset
+        while (found_file := mm.find(pattern, base_off + cursor, base_off + window_end)) >= 0:
+            found = found_file - base_off
+            results.append(_format_hex_address(blk_start + found, meta.start_text))
+            if len(results) >= max_results:
+                next_addr: str | None
+                if found + 1 < size:
+                    next_addr = _format_hex_address(blk_start + found + 1, meta.start_text)
+                elif index + 1 < len(parsed_blocks):
+                    next_addr = parsed_blocks[index + 1][2].start_text
+                else:
+                    next_addr = None
+                scanned_so_far = scanned + min(window_len, max(0, found + 1 - offset))
+                truncated = next_addr is not None
+                return {
+                    "matches": results,
+                    "bytes_scanned": scanned_so_far,
+                    "truncated": truncated,
+                    "truncated_reason": "max_results" if truncated else None,
+                    "scan_limit_bytes": scan_limit,
+                    "total_bytes": total_bytes,
+                    "next_address": next_addr,
+                }
+            cursor = found + 1
+        scanned += window_len
+        if window_end < size:
+            resume = (
+                max(offset + 1, window_end - (len(pattern) - 1))
+                if window_end > offset
+                else window_end
+            )
+            return {
+                "matches": results,
+                "bytes_scanned": scanned,
+                "truncated": True,
+                "truncated_reason": "scan_limit",
+                "scan_limit_bytes": scan_limit,
+                "total_bytes": total_bytes,
+                "next_address": _format_hex_address(blk_start + resume, meta.start_text),
+            }
+        if scanned >= scan_limit and index + 1 < len(parsed_blocks):
+            return {
+                "matches": results,
+                "bytes_scanned": scanned,
+                "truncated": True,
+                "truncated_reason": "scan_limit",
+                "scan_limit_bytes": scan_limit,
+                "total_bytes": total_bytes,
+                "next_address": parsed_blocks[index + 1][2].start_text,
+            }
+    return {
+        "matches": results,
+        "bytes_scanned": scanned,
+        "truncated": False,
+        "truncated_reason": None,
+        "scan_limit_bytes": scan_limit,
+        "total_bytes": total_bytes,
+        "next_address": None,
+    }

@@ -3,6 +3,7 @@
 from itertools import islice
 from typing import Any
 
+from .. import memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import ensure_search_index, query_functions
@@ -75,11 +76,26 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("byte_order 必须是 little 或 big")
         if interpret and length > 4096:
             raise ToolInputError("解释型 memory_read 的 length 不得超过 4096")
-        api = workspace.get(program_id)
-        resolved = _address(api, address)
-        data = unsigned_bytes(api.getBytes(resolved, length))
+        existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
+        mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
+        resolved_text: str
+        data: bytes
+        if mirror is not None:
+            mirrored = memory_cache.read_bytes_from_mirror(mirror, address, length)
+            if mirrored is not None:
+                resolved_text, data = mirrored
+            else:
+                api = workspace.get(program_id)
+                resolved = _address(api, address)
+                resolved_text = str(resolved)
+                data = unsigned_bytes(api.getBytes(resolved, length))
+        else:
+            api = workspace.get(program_id)
+            resolved = _address(api, address)
+            resolved_text = str(resolved)
+            data = unsigned_bytes(api.getBytes(resolved, length))
         result: dict[str, object] = {
-            "address": str(resolved),
+            "address": resolved_text,
             "length": len(data),
             "hex": data.hex(),
         }
@@ -99,6 +115,13 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             }
         )
         return result
+
+    def _memory_read_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        pid = bound_args.get("program_id")
+        checker = getattr(workspace, "has_existing_memory_mirror", None)
+        return isinstance(pid, str) and callable(checker) and bool(checker(pid))
+
+    memory_read._can_bypass_program_busy = _memory_read_can_bypass_busy  # type: ignore[attr-defined]
 
     def functions_list(
         program_id: str,

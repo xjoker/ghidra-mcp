@@ -337,6 +337,42 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             raise ToolInputError("max_methods 必须在 1 到 5000 之间")
         program = workspace.get(program_id).getCurrentProgram()
         _require_macho(program, "objc_classes")
+        own_only = (
+            not include_added_components
+            and str(program.getExecutableFormat()) == _DYLD_COMPONENT_FORMAT
+        )
+        wanted = None if contains is None else contains.lower()
+        api = workspace.get(program_id)
+        builders = {
+            "classes": partial(_class_json, superclass_name=partial(_superclass_name, api)),
+            "protocols": _protocol_json,
+            "categories": _category_json,
+        }
+        build = builders[kind]
+
+        def _build_index() -> tuple[tuple[str, Any], ...]:
+            metadata = _load_objc_metadata(workspace, program)
+            try:
+                entries = {
+                    "classes": metadata.getClasses,
+                    "protocols": metadata.getProtocols,
+                    "categories": metadata.getCategories,
+                }[kind]()
+                if own_only:
+                    entries = _own_image_entries(entries, _own_image_ranges(program))
+                return tuple((_entry_name(kind, entry).lower(), entry) for entry in entries)
+            finally:
+                metadata.close()
+
+        cached_artifact = getattr(workspace, "cached_artifact", None)
+        if callable(cached_artifact):
+            indexed = cached_artifact(program_id, f"objc_index:{kind}:{int(own_only)}", _build_index)
+            named = (entry for lower_name, entry in indexed if wanted is None or wanted in lower_name)
+            return [
+                build(entry, include_methods, max_methods)
+                for entry in _page(named, offset=offset, limit=limit)
+            ]
+
         metadata = _load_objc_metadata(workspace, program)
         try:
             entries = {
@@ -344,19 +380,8 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 "protocols": metadata.getProtocols,
                 "categories": metadata.getCategories,
             }[kind]()
-            wanted = None if contains is None else contains.lower()
-            if (
-                not include_added_components
-                and str(program.getExecutableFormat()) == _DYLD_COMPONENT_FORMAT
-            ):
+            if own_only:
                 entries = _own_image_entries(entries, _own_image_ranges(program))
-            api = workspace.get(program_id)
-            builders = {
-                "classes": partial(_class_json, superclass_name=partial(_superclass_name, api)),
-                "protocols": _protocol_json,
-                "categories": _category_json,
-            }
-            build = builders[kind]
             named = (
                 entry
                 for entry in entries

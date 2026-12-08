@@ -843,9 +843,11 @@ class ProgramWorkspace:
         # 并配 per-program singleflight 锁防止并发只读请求冷启动惊群。
         self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
         self._strings_cache: dict[str, tuple[dict[str, object], ...]] = {}
+        self._artifact_cache: dict[tuple[str, str], Any] = {}
         self._objc_resolve_skipped: set[str] = set()
         self._objc_build_locks: dict[str, RLock] = {}
         self._strings_build_locks: dict[str, RLock] = {}
+        self._artifact_build_locks: dict[tuple[str, str], RLock] = {}
         self._objc_resolve_locks: dict[str, RLock] = {}
 
     def open(self, binary_path: Path, **options: Any) -> str:
@@ -1026,6 +1028,10 @@ class ProgramWorkspace:
         with self._lock:
             cached = self._objc_metadata_cache.pop(program_id, None)
             self._strings_cache.pop(program_id, None)
+            for cache_key in [k for k in self._artifact_cache if k[0] == program_id]:
+                self._artifact_cache.pop(cache_key, None)
+            for lock_key in [k for k in self._artifact_build_locks if k[0] == program_id]:
+                self._artifact_build_locks.pop(lock_key, None)
             self._objc_resolve_skipped.discard(program_id)
             self._objc_build_locks.pop(program_id, None)
             self._strings_build_locks.pop(program_id, None)
@@ -1035,6 +1041,24 @@ class ProgramWorkspace:
                 cached.close_underlying()
             except Exception:
                 _LOGGER.warning("释放程序 %s 的 ObjC 元数据缓存失败", program_id, exc_info=True)
+
+    def cached_artifact(self, program_id: str, key: str, loader: Callable[[], Any]) -> Any:
+        """按 (program_id, key) 缓存只读索引（带 singleflight 防并发惊群），关闭或重分析时清理。"""
+
+        cache_key = (program_id, key)
+        with self._lock:
+            if cache_key in self._artifact_cache:
+                return self._artifact_cache[cache_key]
+            build_lock = self._artifact_build_locks.setdefault(cache_key, RLock())
+        with build_lock:
+            with self._lock:
+                if cache_key in self._artifact_cache:
+                    return self._artifact_cache[cache_key]
+            value = loader()
+            with self._lock:
+                if program_id in self._programs:
+                    self._artifact_cache[cache_key] = value
+            return value
 
     def cached_objc_metadata(self, program: Any, loader: Callable[[Any], Any]) -> Any:
         """按已打开的程序会话缓存只读 Objc2TypeMetadata（带 singleflight 防并发惊群）。"""

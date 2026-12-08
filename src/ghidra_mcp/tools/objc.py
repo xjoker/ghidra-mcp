@@ -116,20 +116,22 @@ def _call_sites(program: Any, slots: list[Any]) -> list[dict[str, object]]:
     return sorted(sites.values(), key=lambda site: int(str(site["address"]).split("::")[-1], 16))
 
 
-def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
-    found: list[dict[str, object]] = []
+def _build_implementation_index(metadata: Any) -> dict[str, tuple[dict[str, object], ...]]:
+    """一次性构建 selector -> 实现列表的纯 Python 倒排索引，避免每次 objc_xrefs 跨 JNI 扫全表。"""
+
+    grouped: dict[str, list[dict[str, object]]] = {}
 
     def collect(owner: str, kind: str, method_list: Any, category: str | None = None) -> None:
         for method in [] if method_list is None else method_list.getMethods():
-            if str(method.getName()) == selector:
-                entry: dict[str, object] = {
-                    "class": owner,
-                    "kind": kind,
-                    "address": hex(int(method.getImplementation())),
-                }
-                if category is not None:
-                    entry["category"] = category
-                found.append(entry)
+            sel = str(method.getName())
+            entry: dict[str, object] = {
+                "class": owner,
+                "kind": kind,
+                "address": hex(int(method.getImplementation())),
+            }
+            if category is not None:
+                entry["category"] = category
+            grouped.setdefault(sel, []).append(entry)
 
     for cls in metadata.getClasses():
         data = cls.getData()
@@ -147,7 +149,11 @@ def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
         name = str(category.getName())
         collect(owner, "instance", category.getInstanceMethods(), name)
         collect(owner, "class", category.getClassMethods(), name)
-    return found
+    return {sel: tuple(items) for sel, items in grouped.items()}
+
+
+def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
+    return list(_build_implementation_index(metadata).get(selector, ()))
 
 
 def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
@@ -161,11 +167,27 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         strings = _selector_strings(workspace, program, selector)
         slots = _selref_slots(workspace, program, strings)
         sites = _call_sites(program, slots)
-        metadata = _load_objc_metadata(workspace, program)
-        try:
-            implementations = _implementations(metadata, selector)
-        finally:
-            metadata.close()
+        cached_artifact = getattr(workspace, "cached_artifact", None)
+        if callable(cached_artifact):
+
+            def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
+                metadata = _load_objc_metadata(workspace, program)
+                try:
+                    return _build_implementation_index(metadata)
+                finally:
+                    metadata.close()
+
+            implementations = list(
+                cached_artifact(program_id, "objc_selector_impls", _load_impl_index).get(
+                    selector, ()
+                )
+            )
+        else:
+            metadata = _load_objc_metadata(workspace, program)
+            try:
+                implementations = _implementations(metadata, selector)
+            finally:
+                metadata.close()
         result: dict[str, object] = {
             "selector": selector,
             "selector_known": bool(strings),

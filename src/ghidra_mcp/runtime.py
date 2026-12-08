@@ -449,6 +449,34 @@ class GhidraRuntime:
         finally:
             monitor.cancel()
 
+    def _resolve_objc_messages_status(
+        self,
+        program: Any,
+        function: Any,
+        *,
+        timeout_seconds: int,
+        persist: Callable[[], None] | None = None,
+    ) -> tuple[bool, bool]:
+        """反编译前按需解析一个函数的 Objective-C 消息；返回 (是否已解析, 是否因异常/超时失败)。"""
+
+        self.ensure_started()
+        monitor = self.pyghidra.task_monitor(timeout_seconds)
+        try:
+            return (
+                analyzers.resolve_objc_messages(program, function, monitor, persist=persist),
+                False,
+            )
+        except Exception:
+            entry = function.getEntryPoint() if hasattr(function, "getEntryPoint") else function
+            _LOGGER.warning(
+                "按需解析函数 %s 的 Objective-C 消息失败，继续反编译",
+                entry,
+                exc_info=True,
+            )
+            return False, True
+        finally:
+            monitor.cancel()
+
     def resolve_objc_messages(
         self,
         program: Any,
@@ -459,20 +487,10 @@ class GhidraRuntime:
     ) -> bool:
         """反编译前按需解析一个函数的 Objective-C 消息；失败不影响反编译，返回是否已解析。"""
 
-        self.ensure_started()
-        monitor = self.pyghidra.task_monitor(timeout_seconds)
-        try:
-            return analyzers.resolve_objc_messages(program, function, monitor, persist=persist)
-        except Exception:
-            entry = function.getEntryPoint() if hasattr(function, "getEntryPoint") else function
-            _LOGGER.warning(
-                "按需解析函数 %s 的 Objective-C 消息失败，继续反编译",
-                entry,
-                exc_info=True,
-            )
-            return False
-        finally:
-            monitor.cancel()
+        resolved, _ = self._resolve_objc_messages_status(
+            program, function, timeout_seconds=timeout_seconds, persist=persist
+        )
+        return resolved
 
     def _monitored(
         self,
@@ -784,6 +802,26 @@ def _resolve_import_options(binary: Path, requested: ImportOptions | None) -> Im
     return replace(requested or ImportOptions(), fat_arch=chosen.arch, fat_slice=chosen)
 
 
+class _CachedObjcMetadata:
+    """只读缓存代理：屏蔽调用方的 close()，把底层 Objc2TypeMetadata 的释放延迟到程序关闭或失效。"""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def close(self) -> None:
+        return None
+
+    def close_underlying(self) -> None:
+        close = getattr(self._inner, "close", None)
+        if callable(close):
+            close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class ProgramWorkspace:
     def __init__(
         self,
@@ -801,6 +839,9 @@ class ProgramWorkspace:
         self._lock = RLock()
         # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
         self._project_locks = ProgramLocks()
+        # 按 program_id 缓存只读 Objc2TypeMetadata（关闭或重分析时释放）与按需 ObjC 超时熔断集合。
+        self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
+        self._objc_resolve_skipped: set[str] = set()
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -970,15 +1011,49 @@ class ProgramWorkspace:
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
         # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
+        self._invalidate_objc_caches(program_id)
         self.runtime.save(record.api)
         with self._lock:
             del self._programs[program_id]
         record.context.__exit__(None, None, None)
 
+    def _invalidate_objc_caches(self, program_id: str) -> None:
+        with self._lock:
+            cached = self._objc_metadata_cache.pop(program_id, None)
+            self._objc_resolve_skipped.discard(program_id)
+        if cached is not None:
+            try:
+                cached.close_underlying()
+            except Exception:
+                _LOGGER.warning("释放程序 %s 的 ObjC 元数据缓存失败", program_id, exc_info=True)
+
+    def cached_objc_metadata(self, program: Any, loader: Callable[[Any], Any]) -> Any:
+        """按已打开的程序会话缓存只读 Objc2TypeMetadata，避免超大 Mach-O 每次重复解析十几秒。"""
+
+        program_id: str | None = None
+        with self._lock:
+            for candidate_id, record in self._programs.items():
+                if record.api.getCurrentProgram() is program:
+                    program_id = candidate_id
+                    break
+            if program_id is not None and program_id in self._objc_metadata_cache:
+                return self._objc_metadata_cache[program_id]
+        metadata = loader(program)
+        if program_id is None:
+            return metadata
+        wrapped = _CachedObjcMetadata(metadata)
+        with self._lock:
+            if program_id in self._programs:
+                self._objc_metadata_cache[program_id] = wrapped
+                return wrapped
+        wrapped.close_underlying()
+        return metadata
+
     def save(self, program_id: str) -> None:
         self.runtime.save(self.get(program_id))
 
     def analyze(self, program_id: str) -> None:
+        self._invalidate_objc_caches(program_id)
         self.runtime.analyze(self.get(program_id).getCurrentProgram())
 
     def analysis_state(self, program_id: str) -> dict[str, str | None]:
@@ -1021,18 +1096,31 @@ class ProgramWorkspace:
             persist=lambda: self.save(program_id),
             after=remember if name == analyzers.OBJC_MESSAGE_ANALYZER else None,
         )
+        self._invalidate_objc_caches(program_id)
         return {"analyzer": name, "functions": len(function_addresses), "log_tail": log[-2000:]}
 
     def resolve_objc_messages(
         self, program_id: str, function: Any, *, timeout_seconds: int
     ) -> bool:
         program = self.get(program_id).getCurrentProgram()
-        return self.runtime.resolve_objc_messages(
+        with self._lock:
+            skipped = program_id in self._objc_resolve_skipped
+        if skipped:
+            return analyzers.objc_messages_resolved_for(program, function)
+        resolved, failed = self.runtime._resolve_objc_messages_status(
             program,
             function,
             timeout_seconds=timeout_seconds,
             persist=lambda: self.save(program_id),
         )
+        if failed:
+            with self._lock:
+                self._objc_resolve_skipped.add(program_id)
+            _LOGGER.info(
+                "程序 %s 按需 ObjC 消息解析失败或超时，后续反编译将跳过按需解析（可用 analyzer_run 手动补跑）",
+                program_id,
+            )
+        return resolved
 
     def close_all(self) -> None:
         with self._lock:

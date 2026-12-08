@@ -336,3 +336,104 @@ def test_decompile_function_respects_caller_timeout_for_objc_resolution(
     tool("program-1", "00400010", timeout_seconds=5)
 
     assert seen_timeouts == [5, 5]
+
+
+def test_decompile_function_skips_objc_resolution_when_resolve_objc_is_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    called = 0
+
+    class RecordingWorkspace(FakeWorkspace):
+        def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+            nonlocal called
+            called += 1
+            return True
+
+    monkeypatch.setattr(analysis, "_new_decompiler", FakeDecompiler)
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, RecordingWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+
+    result = tool("program-1", "00400010", timeout_seconds=30, resolve_objc=False)
+
+    assert called == 0
+    assert result["objc_messages_resolved"] is False
+
+
+def test_workspace_objc_circuit_breaker_and_metadata_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    class DummyProgram:
+        pass
+
+    class DummyApi:
+        def __init__(self, program: DummyProgram) -> None:
+            self._program = program
+
+        def getCurrentProgram(self) -> DummyProgram:
+            return self._program
+
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            self.resolve_calls = 0
+            self.saved = 0
+
+        def _resolve_objc_messages_status(
+            self, program: object, function: object, *, timeout_seconds: int, persist=None
+        ) -> tuple[bool, bool]:
+            self.resolve_calls += 1
+            return False, True
+
+        def save(self, api: object) -> None:
+            self.saved += 1
+
+    runtime = DummyRuntime()
+    workspace = ProgramWorkspace(runtime)
+    program = DummyProgram()
+    api = DummyApi(program)
+    workspace._programs["p1"] = _ProgramRecord(
+        path=Path("/tmp/a"),
+        context=nullcontext(api),
+        api=api,
+        project_key=("k", ""),
+        source={},
+    )
+    monkeypatch.setattr(analyzers, "objc_messages_resolved_for", lambda _p, _f: False)
+
+    # First call fails/times out -> circuit breaker trips; second call skips runtime completely.
+    assert workspace.resolve_objc_messages("p1", object(), timeout_seconds=5) is False
+    assert workspace.resolve_objc_messages("p1", object(), timeout_seconds=5) is False
+    assert runtime.resolve_calls == 1
+
+    # Metadata cache loads once, ignores caller close(), and closes underlying on workspace.close().
+    closed = 0
+    loaded = 0
+
+    class DummyMeta:
+        def getClasses(self) -> list[str]:
+            return ["A"]
+
+        def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def loader(_prog: object) -> DummyMeta:
+        nonlocal loaded
+        loaded += 1
+        return DummyMeta()
+
+    m1 = workspace.cached_objc_metadata(program, loader)
+    m1.close()
+    m2 = workspace.cached_objc_metadata(program, loader)
+    assert loaded == 1
+    assert closed == 0
+    assert m2.getClasses() == ["A"]
+
+    workspace.close("p1")
+    assert closed == 1

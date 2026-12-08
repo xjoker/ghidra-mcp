@@ -67,10 +67,16 @@ def _read_file_bytes(program: Any, offset: int, size: int) -> bytes:
 
 
 def _load_objc_metadata(workspace: ProgramWorkspace, program: Any) -> Any:
-    from ghidra.app.util.bin.format.objc.objc2 import Objc2TypeMetadata
-    from ghidra.app.util.importer import MessageLog
+    def _build(target: Any) -> Any:
+        from ghidra.app.util.bin.format.objc.objc2 import Objc2TypeMetadata
+        from ghidra.app.util.importer import MessageLog
 
-    return Objc2TypeMetadata(program, workspace.runtime.pyghidra.task_monitor(), MessageLog())
+        return Objc2TypeMetadata(target, workspace.runtime.pyghidra.task_monitor(), MessageLog())
+
+    cached_loader = getattr(workspace, "cached_objc_metadata", None)
+    if callable(cached_loader):
+        return cached_loader(program, _build)
+    return _build(program)
 
 
 def _own_image_ranges(program: Any) -> list[tuple[int, int]] | None:

@@ -563,6 +563,9 @@ class AnalysisJobManager:
         def persist() -> None:
             nonlocal result
             self.workspace.save(program_id)
+            invalidate = getattr(self.workspace, "_invalidate_objc_caches", None)
+            if callable(invalidate):
+                invalidate(program_id)
             result = self.journal.try_transition(
                 job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
             )

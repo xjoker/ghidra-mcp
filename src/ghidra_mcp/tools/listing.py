@@ -283,9 +283,8 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 raise ToolInputError("scan_start 与 scan_end 必须满足语言指令对齐")
             candidate_count = int(end.subtract(start)) // alignment + 1
             if candidate_count > 65_536:
-                max_span = (65_536 - 1) * alignment
                 raise ToolInputError(
-                    f"扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= {hex(max_span)}）；"
+                    "扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；"
                     "更大范围请分块查询"
                 )
             existing_pairs = {(item["from"], item["to"]) for item in found}

@@ -1,0 +1,1013 @@
+/* ###
+ * IP: GHIDRA
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package ghidra.mcp;
+
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.FunctionIterator;
+import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.mem.Memory;
+import ghidra.program.model.mem.MemoryBlock;
+import ghidra.util.task.TaskMonitor;
+
+/**
+ * Multi-threaded ARM64 constant/data cross-reference scanner operating lock-free on a
+ * read-only {@code .mcp_mem.bin} mmap mirror and emitting a compact bidirectional CSR
+ * {@code GMCPXRF1} binary cache ({@code .mcp_xrefs.bin}).
+ */
+public final class Arm64ParallelConstRefEngine {
+
+	public static final byte[] MAGIC = "GMCPXRF1".getBytes(StandardCharsets.US_ASCII);
+	public static final int VERSION = 1;
+	public static final int HEADER_SIZE = 128;
+
+	public static final int FLAG_AARCH64_COMPLETE = 1 << 0;
+	public static final int FLAG_HAS_INDIRECT_SLOTS = 1 << 1;
+
+	public static final byte KIND_DATA = 1;
+	public static final byte KIND_READ = 2;
+	public static final byte KIND_WRITE = 3;
+	public static final byte KIND_CALL = 4;
+
+	private static final long ADDR_MASK = 0x00FFFFFFFFFFFFFFL;
+	private static final long PAC_ADDR_MASK = 0x0000FFFFFFFFFFFFL;
+	private static final int WARMUP_INSNS = 64;
+	private static final int MIN_SLICE_BYTES = 256 * 1024;
+	private static final long MAX_MAP_BYTES = 1024L * 1024L * 1024L;
+
+	private static final byte REG_INVALID = 0;
+	private static final byte REG_PAGE = 1;
+	private static final byte REG_ADDR = 2;
+
+	private static final Set<String> POINTER_SLOT_BLOCKS = Set.of(
+		"__got",
+		"__auth_got",
+		"__objc_selrefs",
+		"__objc_classrefs",
+		"__objc_superrefs",
+		"__cfstring",
+		"__la_symbol_ptr",
+		"__nl_symbol_ptr",
+		"__auth_ptr"
+	);
+
+	private static final Pattern BLOCK_OBJ_PATTERN = Pattern.compile("\\{([^}]+)\\}");
+	private static final Pattern START_FIELD_PATTERN =
+		Pattern.compile("\"start\"\\s*:\\s*\"([^\"]+)\"");
+	private static final Pattern SIZE_FIELD_PATTERN = Pattern.compile("\"size\"\\s*:\\s*(\\d+)");
+	private static final Pattern OFFSET_FIELD_PATTERN =
+		Pattern.compile("\"file_offset\"\\s*:\\s*(\\d+)");
+
+	private Arm64ParallelConstRefEngine() {
+	}
+
+	private static final class MirrorBlock {
+		final long start;
+		final long size;
+		final long fileOffset;
+		final boolean executable;
+		final boolean pointerSlot;
+
+		MirrorBlock(long start, long size, long fileOffset, boolean executable, boolean pointerSlot) {
+			this.start = start;
+			this.size = size;
+			this.fileOffset = fileOffset;
+			this.executable = executable;
+			this.pointerSlot = pointerSlot;
+		}
+	}
+
+	private static final class ScanSlice {
+		final MirrorBlock block;
+		final long startOffsetInBlock;
+		final long endOffsetInBlock;
+
+		ScanSlice(MirrorBlock block, long startOffsetInBlock, long endOffsetInBlock) {
+			this.block = block;
+			this.startOffsetInBlock = startOffsetInBlock;
+			this.endOffsetInBlock = endOffsetInBlock;
+		}
+	}
+
+	private static final class EdgeChunk {
+		long[] froms = new long[1024];
+		long[] tos = new long[1024];
+		byte[] kinds = new byte[1024];
+		int size = 0;
+		boolean hasIndirectSlots = false;
+
+		void add(long from, long to, byte kind) {
+			if (size == froms.length) {
+				int nextCap = froms.length * 2;
+				froms = Arrays.copyOf(froms, nextCap);
+				tos = Arrays.copyOf(tos, nextCap);
+				kinds = Arrays.copyOf(kinds, nextCap);
+			}
+			froms[size] = from & ADDR_MASK;
+			tos[size] = to & ADDR_MASK;
+			kinds[size] = kind;
+			size++;
+		}
+	}
+
+	private static final class CsrTable {
+		final long[] keys;
+		final int[] rowptr;
+		final long[] edges;
+
+		CsrTable(long[] keys, int[] rowptr, long[] edges) {
+			this.keys = keys;
+			this.rowptr = rowptr;
+			this.edges = edges;
+		}
+	}
+
+	/**
+	 * Scans executable blocks in {@code mirrorBinPath} using up to 32 threads and atomically
+	 * writes a bidirectional {@code GMCPXRF1} CSR xref cache to {@code outputXrefsPath}.
+	 *
+	 * @param program target program (used for block metadata and function entry boundaries)
+	 * @param mirrorBinPath path to {@code .mcp_mem.bin}
+	 * @param mirrorMetaJsonPath path to {@code .mcp_mem.meta.json}
+	 * @param outputXrefsPath destination path for {@code .mcp_xrefs.bin}
+	 * @param threads worker thread count (clamped to {@code [1, 32]})
+	 * @param monitor optional cancellation monitor
+	 * @return two-element array {@code [uniqueTargets, totalEdges]}
+	 * @throws Exception on I/O, parsing, or worker execution error
+	 */
+	public static long[] buildXrefCache(
+		Program program,
+		String mirrorBinPath,
+		String mirrorMetaJsonPath,
+		String outputXrefsPath,
+		int threads,
+		TaskMonitor monitor
+	) throws Exception {
+		int workerCount = Math.max(1, Math.min(threads, 32));
+		Path binPath = Path.of(mirrorBinPath);
+		Path metaPath = Path.of(mirrorMetaJsonPath);
+		Path outPath = Path.of(outputXrefsPath);
+
+		if (!Files.isRegularFile(binPath)) {
+			throw new FileNotFoundException("Memory mirror binary not found: " + mirrorBinPath);
+		}
+		if (!Files.isRegularFile(metaPath)) {
+			throw new FileNotFoundException("Memory mirror meta JSON not found: " + mirrorMetaJsonPath);
+		}
+
+		List<MirrorBlock> allBlocks = loadMirrorBlocks(program, metaPath);
+		long[] funcEntries = collectSortedFunctionEntries(program, monitor);
+
+		// Build sorted arrays for O(log B) block containment and pointer-slot lookup.
+		allBlocks.sort((a, b) -> Long.compareUnsigned(a.start, b.start));
+		long[] blockStarts = new long[allBlocks.size()];
+		long[] blockEnds = new long[allBlocks.size()];
+		long[] blockFileOffsets = new long[allBlocks.size()];
+		boolean[] blockIsPtrSlot = new boolean[allBlocks.size()];
+		List<MirrorBlock> execBlocks = new ArrayList<>();
+		long totalExecBytes = 0L;
+
+		for (int i = 0; i < allBlocks.size(); i++) {
+			MirrorBlock blk = allBlocks.get(i);
+			blockStarts[i] = blk.start;
+			blockEnds[i] = blk.start + blk.size;
+			blockFileOffsets[i] = blk.fileOffset;
+			blockIsPtrSlot[i] = blk.pointerSlot;
+			if (blk.executable && blk.size >= 4) {
+				execBlocks.add(blk);
+				totalExecBytes += blk.size;
+			}
+		}
+
+		List<ScanSlice> slices = buildSlices(execBlocks, totalExecBytes, workerCount);
+		List<EdgeChunk> chunks = new ArrayList<>();
+		boolean hasIndirectSlots = false;
+
+		if (!slices.isEmpty() && (monitor == null || !monitor.isCancelled())) {
+			try (FileChannel channel = FileChannel.open(binPath, StandardOpenOption.READ)) {
+				long fileSize = channel.size();
+				if (workerCount == 1 || slices.size() == 1) {
+					for (ScanSlice slice : slices) {
+						if (monitor != null && monitor.isCancelled()) {
+							break;
+						}
+						EdgeChunk chunk = scanSlice(
+							channel,
+							fileSize,
+							slice,
+							funcEntries,
+							blockStarts,
+							blockEnds,
+							blockFileOffsets,
+							blockIsPtrSlot,
+							monitor
+						);
+						if (chunk.hasIndirectSlots) {
+							hasIndirectSlots = true;
+						}
+						if (chunk.size > 0) {
+							chunks.add(chunk);
+						}
+					}
+				}
+				else {
+					ExecutorService pool = Executors.newFixedThreadPool(Math.min(workerCount, slices.size()));
+					try {
+						List<Future<EdgeChunk>> futures = new ArrayList<>(slices.size());
+						for (ScanSlice slice : slices) {
+							Callable<EdgeChunk> task = () -> scanSlice(
+								channel,
+								fileSize,
+								slice,
+								funcEntries,
+								blockStarts,
+								blockEnds,
+								blockFileOffsets,
+								blockIsPtrSlot,
+								monitor
+							);
+							futures.add(pool.submit(task));
+						}
+						for (Future<EdgeChunk> fut : futures) {
+							EdgeChunk chunk = fut.get();
+							if (chunk.hasIndirectSlots) {
+								hasIndirectSlots = true;
+							}
+							if (chunk.size > 0) {
+								chunks.add(chunk);
+							}
+						}
+					}
+					finally {
+						pool.shutdownNow();
+					}
+				}
+			}
+		}
+
+		int totalRaw = 0;
+		for (EdgeChunk chunk : chunks) {
+			totalRaw += chunk.size;
+		}
+
+		long[] toKeysIn = new long[totalRaw];
+		long[] toValsIn = new long[totalRaw];
+		long[] fromKeysIn = new long[totalRaw];
+		long[] fromValsIn = new long[totalRaw];
+		int cursor = 0;
+		for (EdgeChunk chunk : chunks) {
+			for (int i = 0; i < chunk.size; i++) {
+				long from = chunk.froms[i];
+				long to = chunk.tos[i];
+				long kindBits = ((long) (chunk.kinds[i] & 0xFF)) << 56;
+				toKeysIn[cursor] = to;
+				toValsIn[cursor] = kindBits | from;
+				fromKeysIn[cursor] = from;
+				fromValsIn[cursor] = kindBits | to;
+				cursor++;
+			}
+		}
+
+		CsrTable toCsr = buildCsr(toKeysIn, toValsIn);
+		CsrTable fromCsr = buildCsr(fromKeysIn, fromValsIn);
+
+		int flags = FLAG_AARCH64_COMPLETE | (hasIndirectSlots ? FLAG_HAS_INDIRECT_SLOTS : 0);
+		writeCsrAtomic(outPath, flags, toCsr, fromCsr);
+
+		return new long[] { toCsr.keys.length, toCsr.edges.length };
+	}
+
+	private static List<MirrorBlock> loadMirrorBlocks(Program program, Path metaPath)
+		throws IOException {
+		Map<Long, MemoryBlock> progBlocksByStart = new HashMap<>();
+		if (program != null) {
+			Memory memory = program.getMemory();
+			if (memory != null) {
+				for (MemoryBlock blk : memory.getBlocks()) {
+					if (blk != null && blk.getStart() != null) {
+						progBlocksByStart.put(blk.getStart().getOffset(), blk);
+					}
+				}
+			}
+		}
+
+		String json = Files.readString(metaPath, StandardCharsets.UTF_8);
+		int blocksIdx = json.indexOf("\"blocks\"");
+		if (blocksIdx < 0) {
+			return new ArrayList<>();
+		}
+		int arrayStart = json.indexOf('[', blocksIdx);
+		int arrayEnd = json.lastIndexOf(']');
+		if (arrayStart < 0 || arrayEnd <= arrayStart) {
+			return new ArrayList<>();
+		}
+		String arrayBody = json.substring(arrayStart + 1, arrayEnd);
+
+		List<MirrorBlock> result = new ArrayList<>();
+		Matcher objMatcher = BLOCK_OBJ_PATTERN.matcher(arrayBody);
+		while (objMatcher.find()) {
+			String body = objMatcher.group(1);
+			Matcher sm = START_FIELD_PATTERN.matcher(body);
+			Matcher zm = SIZE_FIELD_PATTERN.matcher(body);
+			Matcher om = OFFSET_FIELD_PATTERN.matcher(body);
+			if (!sm.find() || !zm.find() || !om.find()) {
+				continue;
+			}
+			long start = parseHexAddress(sm.group(1));
+			long size = Long.parseLong(zm.group(1));
+			long fileOffset = Long.parseLong(om.group(1));
+			if (size <= 0 || fileOffset < 0) {
+				continue;
+			}
+			MemoryBlock mb = progBlocksByStart.get(start);
+			boolean executable = mb != null && mb.isExecute() && mb.isInitialized();
+			boolean pointerSlot = mb != null && isPointerSlotBlock(mb.getName());
+			result.add(new MirrorBlock(start, size, fileOffset, executable, pointerSlot));
+		}
+		return result;
+	}
+
+	private static boolean isPointerSlotBlock(String blockName) {
+		if (blockName == null) {
+			return false;
+		}
+		return POINTER_SLOT_BLOCKS.contains(blockName);
+	}
+
+	private static long parseHexAddress(String text) {
+		String s = text.trim();
+		int colon = s.lastIndexOf(':');
+		if (colon >= 0) {
+			s = s.substring(colon + 1);
+		}
+		if (s.startsWith("0x") || s.startsWith("0X")) {
+			s = s.substring(2);
+		}
+		return Long.parseUnsignedLong(s, 16);
+	}
+
+	private static long[] collectSortedFunctionEntries(Program program, TaskMonitor monitor) {
+		if (program == null) {
+			return new long[0];
+		}
+		FunctionManager fm = program.getFunctionManager();
+		if (fm == null) {
+			return new long[0];
+		}
+		int cap = Math.max(16, fm.getFunctionCount());
+		long[] entries = new long[cap];
+		int count = 0;
+		FunctionIterator it = fm.getFunctions(true);
+		while (it.hasNext()) {
+			if ((count & 0x3FFF) == 0 && monitor != null && monitor.isCancelled()) {
+				break;
+			}
+			Function fn = it.next();
+			if (fn == null || fn.getEntryPoint() == null) {
+				continue;
+			}
+			if (count == entries.length) {
+				entries = Arrays.copyOf(entries, entries.length * 2);
+			}
+			entries[count++] = fn.getEntryPoint().getOffset();
+		}
+		if (count < entries.length) {
+			entries = Arrays.copyOf(entries, count);
+		}
+		Arrays.sort(entries);
+		return entries;
+	}
+
+	private static List<ScanSlice> buildSlices(
+		List<MirrorBlock> execBlocks,
+		long totalExecBytes,
+		int workerCount
+	) {
+		List<ScanSlice> slices = new ArrayList<>();
+		if (execBlocks.isEmpty() || totalExecBytes <= 0) {
+			return slices;
+		}
+		long targetSlice = Math.max(MIN_SLICE_BYTES, (totalExecBytes + workerCount - 1) / workerCount);
+		targetSlice = (targetSlice + 3L) & ~3L;
+		targetSlice = Math.min(targetSlice, MAX_MAP_BYTES - (WARMUP_INSNS * 4L));
+
+		for (MirrorBlock blk : execBlocks) {
+			long alignedSize = blk.size & ~3L;
+			long pos = 0L;
+			while (pos < alignedSize) {
+				long end = Math.min(alignedSize, pos + targetSlice);
+				slices.add(new ScanSlice(blk, pos, end));
+				pos = end;
+			}
+		}
+		return slices;
+	}
+
+	private static EdgeChunk scanSlice(
+		FileChannel channel,
+		long fileSize,
+		ScanSlice slice,
+		long[] funcEntries,
+		long[] blockStarts,
+		long[] blockEnds,
+		long[] blockFileOffsets,
+		boolean[] blockIsPtrSlot,
+		TaskMonitor monitor
+	) throws IOException {
+		EdgeChunk out = new EdgeChunk();
+		long warmupBytes = (long) WARMUP_INSNS * 4L;
+		long mapStartInBlock = Math.max(0L, slice.startOffsetInBlock - warmupBytes);
+		long mapFileOffset = slice.block.fileOffset + mapStartInBlock;
+		long mapLen = slice.endOffsetInBlock - mapStartInBlock;
+		if (mapLen <= 0 || mapFileOffset + mapLen > fileSize) {
+			return out;
+		}
+
+		MappedByteBuffer buf = channel.map(FileChannel.MapMode.READ_ONLY, mapFileOffset, mapLen);
+		buf.order(ByteOrder.LITTLE_ENDIAN);
+
+		long[] regVal = new long[32];
+		byte[] regState = new byte[32];
+
+		long emitStartPc = slice.block.start + slice.startOffsetInBlock;
+		long firstPc = slice.block.start + mapStartInBlock;
+		int funcIdx = findFirstAtOrAfter(funcEntries, firstPc);
+		ByteBuffer ptrSlotBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+
+		int insnCount = (int) (mapLen >>> 2);
+		for (int i = 0; i < insnCount; i++) {
+			if ((i & 0xFFFF) == 0 && monitor != null && monitor.isCancelled()) {
+				break;
+			}
+			long pc = firstPc + ((long) i << 2);
+			while (funcIdx < funcEntries.length && Long.compareUnsigned(funcEntries[funcIdx], pc) < 0) {
+				funcIdx++;
+			}
+			if (funcIdx < funcEntries.length && funcEntries[funcIdx] == pc) {
+				Arrays.fill(regState, REG_INVALID);
+				funcIdx++;
+			}
+
+			boolean emit = Long.compareUnsigned(pc, emitStartPc) >= 0;
+			int w = buf.getInt(i << 2);
+
+			// 1. ADRP Xd, #imm21
+			if ((w & 0x9F000000) == 0x90000000) {
+				int rd = w & 0x1F;
+				if (rd != 31) {
+					int imm21 = (((w >>> 5) & 0x7FFFF) << 2) | ((w >>> 29) & 0x3);
+					long simm = ((long) imm21 << 43) >> 43;
+					regVal[rd] = (pc & ~0xFFFL) + (simm << 12);
+					regState[rd] = REG_PAGE;
+				}
+				continue;
+			}
+
+			// 2. ADR Xd, #imm21
+			if ((w & 0x9F000000) == 0x10000000) {
+				int rd = w & 0x1F;
+				int imm21 = (((w >>> 5) & 0x7FFFF) << 2) | ((w >>> 29) & 0x3);
+				long simm = ((long) imm21 << 43) >> 43;
+				long target = pc + simm;
+				if (rd != 31) {
+					regVal[rd] = target;
+					regState[rd] = REG_ADDR;
+				}
+				if (emit && isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
+					out.add(pc, target, KIND_DATA);
+				}
+				continue;
+			}
+
+			// 3. ADD Xd, Xn, #imm12{, LSL #12} (64-bit)
+			if ((w & 0xFF800000) == 0x91000000) {
+				int rd = w & 0x1F;
+				int rn = (w >>> 5) & 0x1F;
+				if (rn != 31 && regState[rn] != REG_INVALID) {
+					long imm = (w >>> 10) & 0xFFFL;
+					if ((w & 0x00400000) != 0) {
+						imm <<= 12;
+					}
+					long target = regVal[rn] + imm;
+					if (rd != 31) {
+						regVal[rd] = target;
+						regState[rd] = REG_ADDR;
+					}
+					if (emit) {
+						int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+						if (blkIdx >= 0) {
+							out.add(pc, target, KIND_DATA);
+							maybeEmitPointerSlot(
+								channel,
+								fileSize,
+								ptrSlotBuf,
+								pc,
+								target,
+								blkIdx,
+								blockStarts,
+								blockEnds,
+								blockFileOffsets,
+								blockIsPtrSlot,
+								out
+							);
+						}
+					}
+				}
+				else if (rd != 31) {
+					regState[rd] = REG_INVALID;
+				}
+				continue;
+			}
+
+			// 4. LDR / STR unsigned offset
+			if ((w & 0x3B000000) == 0x39000000) {
+				int size = (w >>> 30) & 0x3;
+				int v = (w >>> 26) & 0x1;
+				int opc = (w >>> 22) & 0x3;
+				int scale = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
+				long offset = (long) ((w >>> 10) & 0xFFF) * scale;
+				int rn = (w >>> 5) & 0x1F;
+				int rt = w & 0x1F;
+				boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+
+				if (rn != 31 && regState[rn] != REG_INVALID) {
+					long target = regVal[rn] + offset;
+					if (emit) {
+						int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+						if (blkIdx >= 0) {
+							out.add(pc, target, isStore ? KIND_WRITE : KIND_READ);
+							if (!isStore) {
+								maybeEmitPointerSlot(
+									channel,
+									fileSize,
+									ptrSlotBuf,
+									pc,
+									target,
+									blkIdx,
+									blockStarts,
+									blockEnds,
+									blockFileOffsets,
+									blockIsPtrSlot,
+									out
+								);
+							}
+						}
+					}
+				}
+				if (!isStore && v == 0 && rt != 31) {
+					regState[rt] = REG_INVALID;
+				}
+				continue;
+			}
+
+			// 5. LDR literal (PC-relative)
+			if ((w & 0x3B000000) == 0x18000000) {
+				int imm19 = (w >>> 5) & 0x7FFFF;
+				long simm = ((long) imm19 << 45) >> 45;
+				long target = pc + (simm << 2);
+				int rt = w & 0x1F;
+				int v = (w >>> 26) & 0x1;
+				if (emit) {
+					int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+					if (blkIdx >= 0) {
+						out.add(pc, target, KIND_READ);
+						maybeEmitPointerSlot(
+							channel,
+							fileSize,
+							ptrSlotBuf,
+							pc,
+							target,
+							blkIdx,
+							blockStarts,
+							blockEnds,
+							blockFileOffsets,
+							blockIsPtrSlot,
+							out
+						);
+					}
+				}
+				if (v == 0 && rt != 31) {
+					regState[rt] = REG_INVALID;
+				}
+				continue;
+			}
+
+			// 6. BL imm26 / BLR / BLRAA / BLRAB -> clear caller-saved X0..X18, X30; keep X19..X28
+			if ((w & 0xFC000000) == 0x94000000 || (w & 0xFEFFF800) == 0xD63F0000) {
+				clearCallerSaved(regState);
+				continue;
+			}
+
+			// 7. Unconditional branch B imm26 or RET/ERET/BR -> clear all registers
+			if ((w & 0xFC000000) == 0x14000000 || (w & 0xFE000000) == 0xD6000000) {
+				Arrays.fill(regState, REG_INVALID);
+				continue;
+			}
+
+			// 8. MOV Xd, Xm (ORR Xd, XZR, Xm)
+			if ((w & 0xFFE0FFE0) == 0xAA0003E0) {
+				int rd = w & 0x1F;
+				int rm = (w >>> 16) & 0x1F;
+				if (rd != 31) {
+					if (rm != 31 && regState[rm] != REG_INVALID) {
+						regVal[rd] = regVal[rm];
+						regState[rd] = regState[rm];
+					}
+					else {
+						regState[rd] = REG_INVALID;
+					}
+				}
+				continue;
+			}
+
+			// 9. LDP (GPR) invalidates Rt and Rt2
+			if ((w & 0x3E400000) == 0x28400000) {
+				int rt = w & 0x1F;
+				int rt2 = (w >>> 10) & 0x1F;
+				if (rt != 31) {
+					regState[rt] = REG_INVALID;
+				}
+				if (rt2 != 31) {
+					regState[rt2] = REG_INVALID;
+				}
+				continue;
+			}
+
+			// 10. Common GPR-writing instructions invalidate Rd to prevent stale register reuse
+			int top = w & 0x1F800000;
+			if (top == 0x12800000 || top == 0x11000000 || top == 0x51000000 || top == 0x12000000
+				|| (w & 0x0E000000) == 0x0A000000 || (w & 0x0E000000) == 0x0B000000) {
+				int rd = w & 0x1F;
+				if (rd != 31) {
+					regState[rd] = REG_INVALID;
+				}
+			}
+		}
+
+		return out;
+	}
+
+	private static void maybeEmitPointerSlot(
+		FileChannel channel,
+		long fileSize,
+		ByteBuffer ptrSlotBuf,
+		long pc,
+		long slotAddr,
+		int blkIdx,
+		long[] blockStarts,
+		long[] blockEnds,
+		long[] blockFileOffsets,
+		boolean[] blockIsPtrSlot,
+		EdgeChunk out
+	) {
+		if (!blockIsPtrSlot[blkIdx]) {
+			return;
+		}
+		long offsetInBlk = slotAddr - blockStarts[blkIdx];
+		if (offsetInBlk < 0 || slotAddr + 8L > blockEnds[blkIdx]) {
+			return;
+		}
+		long filePos = blockFileOffsets[blkIdx] + offsetInBlk;
+		if (filePos < 0 || filePos + 8L > fileSize) {
+			return;
+		}
+		try {
+			ptrSlotBuf.clear();
+			int n = channel.read(ptrSlotBuf, filePos);
+			if (n != 8) {
+				return;
+			}
+			ptrSlotBuf.flip();
+			long raw = ptrSlotBuf.getLong();
+			if (raw == 0L) {
+				return;
+			}
+			long deref = raw;
+			if (isAddressInBlocks(deref, blockStarts, blockEnds) < 0) {
+				deref = raw & PAC_ADDR_MASK;
+				if (deref == 0L || isAddressInBlocks(deref, blockStarts, blockEnds) < 0) {
+					return;
+				}
+			}
+			if (deref != slotAddr) {
+				out.add(pc, deref, KIND_DATA);
+				out.hasIndirectSlots = true;
+			}
+		}
+		catch (IOException ignored) {
+			// Best-effort secondary dereference.
+		}
+	}
+
+	private static void clearCallerSaved(byte[] regState) {
+		for (int r = 0; r <= 18; r++) {
+			regState[r] = REG_INVALID;
+		}
+		regState[30] = REG_INVALID;
+	}
+
+	private static int findFirstAtOrAfter(long[] sortedUnsigned, long target) {
+		int lo = 0;
+		int hi = sortedUnsigned.length;
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			if (Long.compareUnsigned(sortedUnsigned[mid], target) < 0) {
+				lo = mid + 1;
+			}
+			else {
+				hi = mid;
+			}
+		}
+		return lo;
+	}
+
+	private static int isAddressInBlocks(long addr, long[] starts, long[] ends) {
+		int lo = 0;
+		int hi = starts.length - 1;
+		while (lo <= hi) {
+			int mid = (lo + hi) >>> 1;
+			if (Long.compareUnsigned(addr, starts[mid]) < 0) {
+				hi = mid - 1;
+			}
+			else if (Long.compareUnsigned(addr, ends[mid]) >= 0) {
+				lo = mid + 1;
+			}
+			else {
+				return mid;
+			}
+		}
+		return -1;
+	}
+
+	/**
+	 * Builds a deduplicated CSR table sorted by ascending unsigned {@code keys} (and ascending
+	 * unsigned {@code vals} within each key) using 7-pass 8-bit LSD radix sort on 56-bit keys.
+	 */
+	private static CsrTable buildCsr(long[] keys, long[] vals) {
+		int n = keys.length;
+		if (n == 0) {
+			return new CsrTable(new long[0], new int[] { 0 }, new long[0]);
+		}
+
+		radixSortPairs(keys, vals);
+
+		// Sort within each equal-key run and deduplicate identical (key, val) pairs.
+		int uniqueKeys = 0;
+		int writePos = 0;
+		int i = 0;
+		while (i < n) {
+			long k = keys[i];
+			int j = i + 1;
+			while (j < n && keys[j] == k) {
+				j++;
+			}
+			if (j - i > 1) {
+				Arrays.sort(vals, i, j);
+			}
+			long prevVal = 0L;
+			boolean first = true;
+			for (int p = i; p < j; p++) {
+				long v = vals[p];
+				if (first || v != prevVal) {
+					keys[writePos] = k;
+					vals[writePos] = v;
+					writePos++;
+					prevVal = v;
+					first = false;
+				}
+			}
+			uniqueKeys++;
+			i = j;
+		}
+
+		long[] outKeys = new long[uniqueKeys];
+		int[] rowptr = new int[uniqueKeys + 1];
+		long[] outEdges = (writePos == n) ? vals : Arrays.copyOf(vals, writePos);
+
+		int keyIdx = 0;
+		int p = 0;
+		while (p < writePos) {
+			long k = keys[p];
+			outKeys[keyIdx] = k;
+			rowptr[keyIdx] = p;
+			while (p < writePos && keys[p] == k) {
+				p++;
+			}
+			keyIdx++;
+		}
+		rowptr[uniqueKeys] = writePos;
+		return new CsrTable(outKeys, rowptr, outEdges);
+	}
+
+	private static void radixSortPairs(long[] keys, long[] vals) {
+		int n = keys.length;
+		if (n <= 1) {
+			return;
+		}
+		long[] tmpKeys = new long[n];
+		long[] tmpVals = new long[n];
+		int[] counts = new int[256];
+
+		long[] srcK = keys;
+		long[] srcV = vals;
+		long[] dstK = tmpKeys;
+		long[] dstV = tmpVals;
+
+		// 7 passes cover all 56 address bits (unsigned ascending order).
+		for (int pass = 0; pass < 7; pass++) {
+			int shift = pass * 8;
+			Arrays.fill(counts, 0);
+			for (int i = 0; i < n; i++) {
+				counts[(int) ((srcK[i] >>> shift) & 0xFFL)]++;
+			}
+			int sum = 0;
+			for (int b = 0; b < 256; b++) {
+				int c = counts[b];
+				counts[b] = sum;
+				sum += c;
+			}
+			for (int i = 0; i < n; i++) {
+				int bucket = (int) ((srcK[i] >>> shift) & 0xFFL);
+				int pos = counts[bucket]++;
+				dstK[pos] = srcK[i];
+				dstV[pos] = srcV[i];
+			}
+			long[] swapK = srcK;
+			srcK = dstK;
+			dstK = swapK;
+			long[] swapV = srcV;
+			srcV = dstV;
+			dstV = swapV;
+		}
+
+		// 7 is odd, so sorted result sits in tmpKeys/tmpVals -> copy back.
+		System.arraycopy(srcK, 0, keys, 0, n);
+		System.arraycopy(srcV, 0, vals, 0, n);
+	}
+
+	private static long align64(long offset) {
+		return (offset + 63L) & ~63L;
+	}
+
+	private static void writeCsrAtomic(Path outPath, int flags, CsrTable toCsr, CsrTable fromCsr)
+		throws IOException {
+		Path parent = outPath.toAbsolutePath().getParent();
+		if (parent != null) {
+			Files.createDirectories(parent);
+		}
+		String tmpName =
+			outPath.getFileName().toString() + ".tmp." + ProcessHandle.current().pid() + "."
+				+ Thread.currentThread().threadId();
+		Path tmpPath = (parent != null) ? parent.resolve(tmpName) : Path.of(tmpName);
+
+		long toKeysOff = HEADER_SIZE;
+		long toRowptrOff = align64(toKeysOff + (long) toCsr.keys.length * 8L);
+		long toEdgesOff = align64(toRowptrOff + (long) toCsr.rowptr.length * 4L);
+		long fromKeysOff = align64(toEdgesOff + (long) toCsr.edges.length * 8L);
+		long fromRowptrOff = align64(fromKeysOff + (long) fromCsr.keys.length * 8L);
+		long fromEdgesOff = align64(fromRowptrOff + (long) fromCsr.rowptr.length * 4L);
+
+		boolean moved = false;
+		try {
+			try (FileChannel ch = FileChannel.open(
+				tmpPath,
+				StandardOpenOption.CREATE,
+				StandardOpenOption.TRUNCATE_EXISTING,
+				StandardOpenOption.WRITE
+			)) {
+				ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+				header.put(MAGIC);
+				header.putInt(VERSION);
+				header.putInt(flags);
+				header.putLong(toCsr.keys.length);
+				header.putLong(toCsr.edges.length);
+				header.putLong(fromCsr.keys.length);
+				header.putLong(toKeysOff);
+				header.putLong(toRowptrOff);
+				header.putLong(toEdgesOff);
+				header.putLong(fromKeysOff);
+				header.putLong(fromRowptrOff);
+				header.putLong(fromEdgesOff);
+				header.position(HEADER_SIZE);
+				header.flip();
+				writeFully(ch, header);
+
+				ByteBuffer ioBuf = ByteBuffer.allocate(1024 * 1024).order(ByteOrder.LITTLE_ENDIAN);
+				writeLongArrayAt(ch, toKeysOff, toCsr.keys, ioBuf);
+				writeIntArrayAt(ch, toRowptrOff, toCsr.rowptr, ioBuf);
+				writeLongArrayAt(ch, toEdgesOff, toCsr.edges, ioBuf);
+				writeLongArrayAt(ch, fromKeysOff, fromCsr.keys, ioBuf);
+				writeIntArrayAt(ch, fromRowptrOff, fromCsr.rowptr, ioBuf);
+				writeLongArrayAt(ch, fromEdgesOff, fromCsr.edges, ioBuf);
+				long expectedEnd = fromEdgesOff + (long) fromCsr.edges.length * 8L;
+				if (ch.size() < expectedEnd) {
+					ch.position(expectedEnd - 1);
+					writeFully(ch, ByteBuffer.wrap(new byte[] { 0 }));
+				}
+			}
+
+			try {
+				Files.move(
+					tmpPath,
+					outPath,
+					StandardCopyOption.REPLACE_EXISTING,
+					StandardCopyOption.ATOMIC_MOVE
+				);
+			}
+			catch (AtomicMoveNotSupportedException ex) {
+				Files.move(tmpPath, outPath, StandardCopyOption.REPLACE_EXISTING);
+			}
+			moved = true;
+		}
+		finally {
+			if (!moved) {
+				try {
+					Files.deleteIfExists(tmpPath);
+				}
+				catch (IOException ignored) {
+					// Best-effort cleanup.
+				}
+			}
+		}
+	}
+
+	private static void writeLongArrayAt(FileChannel ch, long pos, long[] arr, ByteBuffer buf)
+		throws IOException {
+		ch.position(pos);
+		buf.clear();
+		for (long v : arr) {
+			if (buf.remaining() < 8) {
+				buf.flip();
+				writeFully(ch, buf);
+				buf.clear();
+			}
+			buf.putLong(v);
+		}
+		if (buf.position() > 0) {
+			buf.flip();
+			writeFully(ch, buf);
+		}
+	}
+
+	private static void writeIntArrayAt(FileChannel ch, long pos, int[] arr, ByteBuffer buf)
+		throws IOException {
+		ch.position(pos);
+		buf.clear();
+		for (int v : arr) {
+			if (buf.remaining() < 4) {
+				buf.flip();
+				writeFully(ch, buf);
+				buf.clear();
+			}
+			buf.putInt(v);
+		}
+		if (buf.position() > 0) {
+			buf.flip();
+			writeFully(ch, buf);
+		}
+	}
+
+	private static void writeFully(FileChannel ch, ByteBuffer buf) throws IOException {
+		while (buf.hasRemaining()) {
+			ch.write(buf);
+		}
+	}
+}

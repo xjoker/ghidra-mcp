@@ -363,3 +363,164 @@ def test_objc_xrefs_falls_back_to_listing_instruction_when_block_missing(monkeyp
     assert [site["address"] for site in result["call_sites"]] == ["00002010"]
     assert [ref["address"] for ref in result["data_refs"]] == ["00008000"]
     assert result["data_refs_truncated"] is False
+
+
+def test_objc_xrefs_uses_memory_mirror_for_methname_and_selrefs(monkeypatch, tmp_path) -> None:
+    from ghidra_mcp import memory_cache
+    import ghidra_mcp.tools.objc as objc
+
+    # __objc_methname at 0x6000:
+    #   0x6000: "open:\0" (block start match!)
+    #   0x6006: "reopen:\0" (must NOT match "open:")
+    #   0x600e: "open:\0" (NUL-preceded match!)
+    methname_bytes = b"open:\x00reopen:\x00open:\x00"
+    # __objc_selrefs at 0x5000: 8-byte little-endian pointers to 0x6000 and 0x600e
+    selrefs_bytes = (0x6000).to_bytes(8, "little") + (0x600E).to_bytes(8, "little")
+
+    class SizedBlock(Block):
+        def __init__(self, name: str, start: int, size: int) -> None:
+            super().__init__(name, start)
+            self._size = size
+
+        def getSize(self) -> int:
+            return self._size
+
+        def isInitialized(self) -> bool:
+            return True
+
+    meth_block = SizedBlock("__objc_methname", 0x6000, len(methname_bytes))
+    selref_block = SizedBlock("__objc_selrefs", 0x5000, len(selrefs_bytes))
+
+    class MirrorProgram(Program):
+        def getDefaultPointerSize(self) -> int:
+            return 8
+
+        def getBlocks(self):
+            return [meth_block, selref_block]
+
+        def findBytes(self, *_args):
+            raise AssertionError("should search mmap mirror instead of Ghidra findBytes")
+
+    bin_path = tmp_path / "objc.mcp_mem.bin"
+    raw = methname_bytes + selrefs_bytes
+    bin_path.write_bytes(raw)
+    mirror = memory_cache.MemoryMirror(
+        bin_path,
+        memory_cache._meta_path_for(bin_path),
+        (
+            memory_cache.MappedBlockMeta("00006000", len(methname_bytes), 0),
+            memory_cache.MappedBlockMeta("00005000", len(selrefs_bytes), len(methname_bytes)),
+        ),
+        len(raw),
+    )
+    try:
+        program, metadata = MirrorProgram(), Metadata()
+        monkeypatch.setattr(objc, "_load_objc_metadata", lambda _w, _p: metadata)
+        workspace = type(
+            "W",
+            (),
+            {
+                "get": lambda _s, _id: type("A", (), {"getCurrentProgram": lambda _a: program})(),
+                "get_existing_memory_mirror": lambda _s, _id: mirror,
+            },
+        )()
+        registry = ToolRegistry()
+        objc.register_objc_tools(registry, workspace)
+        tool = {t.name: t for t in registry.enabled_tools()}["objc_xrefs"]
+
+        result = tool.handler("p1", "open:")
+        assert result["selector_known"] is True
+        assert result["selrefs"] == ["00005000", "00005008"]
+        assert [site["address"] for site in result["call_sites"]] == ["00002010", "00002104"]
+    finally:
+        mirror.close()
+
+
+def test_objc_xrefs_merges_csr_xref_cache_with_executable_filter(monkeypatch, tmp_path) -> None:
+    import sys
+    from types import ModuleType
+
+    import ghidra_mcp
+    import ghidra_mcp.tools.objc as objc
+
+    class ExecBlock(Block):
+        def __init__(self, name: str, start: int, *, execute: bool) -> None:
+            super().__init__(name, start)
+            self._execute = execute
+
+        def isExecute(self) -> bool:
+            return self._execute
+
+    class FastProfileProgram(Program):
+        def __init__(self) -> None:
+            super().__init__()
+            self.text_block = ExecBlock("__text", 0x2000, execute=True)
+            self.stub_block = ExecBlock("__objc_stubs", 0x3000, execute=True)
+            self.data_block = ExecBlock("__DATA_CONST", 0x7000, execute=False)
+            self.refs = {0x5000: [0x2010]}  # Ghidra only knows 0x2010
+
+        def getBlock(self, address: Address):
+            if address.offset in range(0x2000, 0x2200):
+                return self.text_block
+            if address.offset in range(0x3000, 0x3100):
+                return self.stub_block
+            if address.offset in range(0x7000, 0x7100):
+                return self.data_block
+            return None
+
+    class StubCache:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def query_to(self, target_addr: int, limit: int = 100) -> list[tuple[int, str]]:
+            mapping = {
+                0x5000: [
+                    (0x2010, "ADRP_LDR"),  # duplicate of Ghidra
+                    (0x2040, "ADRP_LDR"),  # executable code ref from CSR
+                    (0x7010, "DATA"),  # non-executable data ref from CSR
+                ],
+                0x5008: [(0x3004, "ADRP_LDR")],  # stub ref from CSR
+                0x3000: [(0x2104, "CALL")],  # stub caller from CSR
+            }
+            return mapping.get(target_addr, [])[:limit]
+
+        def close(self) -> None:
+            self.closed = True
+
+    stub_cache = StubCache()
+    stub_mod = ModuleType("ghidra_mcp.xref_cache")
+    stub_mod.open_existing_xref_cache = lambda _p: stub_cache  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ghidra_mcp.xref_cache", stub_mod)
+    monkeypatch.setattr(ghidra_mcp, "xref_cache", stub_mod, raising=False)
+
+    program, metadata = FastProfileProgram(), Metadata()
+    monkeypatch.setattr(objc, "_selector_strings", lambda _w, _p, _s: [Address(0x6000)])
+    monkeypatch.setattr(objc, "_selref_slots", lambda _w, _p, _s: [Address(0x5000), Address(0x5008)])
+    monkeypatch.setattr(objc, "_load_objc_metadata", lambda _w, _p: metadata)
+    workspace = type(
+        "W",
+        (),
+        {
+            "get": lambda _s, _id: type("A", (), {"getCurrentProgram": lambda _a: program})(),
+            "xref_cache_path": lambda _s, _id: tmp_path / "fast.mcp_xrefs.bin",
+        },
+    )()
+    registry = ToolRegistry()
+    objc.register_objc_tools(registry, workspace)
+    tool = {t.name: t for t in registry.enabled_tools()}["objc_xrefs"]
+
+    result = tool.handler("p1", "open:")
+    assert stub_cache.closed is True
+    assert [(s["address"], s["via"]) for s in result["call_sites"]] == [
+        ("00002010", "selref"),
+        ("00002040", "selref"),
+        ("00002104", "objc_msgSend$ stub"),
+    ]
+    assert result["data_refs"] == [
+        {
+            "address": "00007010",
+            "via": "selref",
+            "function": None,
+            "function_entry": None,
+        }
+    ]

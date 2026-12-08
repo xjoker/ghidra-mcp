@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from itertools import chain, islice
+from pathlib import Path
 import re
 from typing import Any, Iterable, Literal
 
@@ -155,6 +156,67 @@ def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: A
         return None
 
 
+def _resolve_xref_cache_path(workspace: Any, program_id: str) -> Path | None:
+    xref_path_fn = getattr(workspace, "xref_cache_path", None)
+    if callable(xref_path_fn):
+        path = xref_path_fn(program_id)
+        if path is not None:
+            return Path(path)
+    search_path_fn = getattr(workspace, "search_index_path", None)
+    if callable(search_path_fn):
+        search_path = search_path_fn(program_id)
+        if search_path is not None:
+            text = str(search_path)
+            if text.endswith(".mcp_index.sqlite3"):
+                return Path(text.removesuffix(".mcp_index.sqlite3") + ".mcp_xrefs.bin")
+            return Path(search_path).with_suffix(".mcp_xrefs.bin")
+    mirror_path_fn = getattr(workspace, "memory_mirror_path", None)
+    if callable(mirror_path_fn):
+        mirror_path = mirror_path_fn(program_id)
+        if mirror_path is not None:
+            text = str(mirror_path)
+            if text.endswith(".mcp_mem.bin"):
+                return Path(text.removesuffix(".mcp_mem.bin") + ".mcp_xrefs.bin")
+            return Path(mirror_path).with_suffix(".mcp_xrefs.bin")
+    return None
+
+
+def _open_xref_cache(workspace: Any, program_id: str) -> Any | None:
+    try:
+        from .. import xref_cache
+    except ImportError:
+        xref_cache = None
+    if xref_cache is None:
+        return None
+    open_fn = getattr(xref_cache, "open_existing_xref_cache", None)
+    if not callable(open_fn):
+        return None
+    path = _resolve_xref_cache_path(workspace, program_id)
+    if path is None:
+        return None
+    try:
+        return open_fn(path)
+    except Exception:
+        return None
+
+
+def _format_address_like(resolved: Any, offset: int) -> str:
+    new_addr = getattr(resolved, "getNewAddress", None)
+    if callable(new_addr):
+        try:
+            return str(new_addr(offset))
+        except Exception:
+            pass
+    template = str(resolved)
+    prefix = ""
+    if ":" in template:
+        space, sep, rest = template.rpartition(":")
+        prefix = space + sep
+        template = rest
+    width = len(template.removeprefix("0x").removeprefix("0X"))
+    return f"{prefix}{offset:0{max(width, 1)}x}"
+
+
 def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def instructions_list(
         program_id: str,
@@ -273,6 +335,62 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             raise ToolInputError("scan_start 与 scan_end 必须同时提供")
         if scan_start is not None and direction == "from":
             raise ToolInputError("伪反汇编扫描仅用于 to 或 both 方向")
+        existing_pairs = {(str(item["from"]), str(item["to"])) for item in found}
+        xref_cache_used = False
+        cache = _open_xref_cache(workspace, program_id)
+        if cache is not None:
+            try:
+                xref_cache_used = True
+                resolved_offset = int(resolved.getOffset())
+                resolved_text = str(resolved)
+                csr_entries: list[tuple[str, str, str, str]] = []
+                if direction in {"from", "both"}:
+                    for to_addr, kind_str in cache.query_from(resolved_offset, limit=limit + 1):
+                        csr_entries.append(
+                            (
+                                resolved_text,
+                                _format_address_like(resolved, int(to_addr)),
+                                str(kind_str) if kind_str else "DATA",
+                                "from",
+                            )
+                        )
+                if direction in {"to", "both"}:
+                    for from_addr, kind_str in cache.query_to(resolved_offset, limit=limit + 1):
+                        csr_entries.append(
+                            (
+                                _format_address_like(resolved, int(from_addr)),
+                                resolved_text,
+                                str(kind_str) if kind_str else "DATA",
+                                "to",
+                            )
+                        )
+                for from_text, to_text, kind_text, entry_dir in csr_entries:
+                    pair = (from_text, to_text)
+                    if pair in existing_pairs:
+                        continue
+                    if len(found) >= limit:
+                        truncated = True
+                        break
+                    existing_pairs.add(pair)
+                    found.append(
+                        {
+                            "from": from_text,
+                            "to": to_text,
+                            "type": kind_text,
+                            "operand_index": -1,
+                            "primary": False,
+                            "direction": entry_dir,
+                            "provenance": "xref_cache",
+                            "source": "XREF_CACHE",
+                            "confidence": "inferred",
+                        }
+                    )
+            except Exception:
+                xref_cache_used = False
+            finally:
+                close_fn = getattr(cache, "close", None)
+                if callable(close_fn):
+                    close_fn()
         if scan_start is not None and scan_end is not None:
             start = _address(api, scan_start)
             end = _address(api, scan_end)
@@ -287,7 +405,6 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；"
                     "更大范围请分块查询"
                 )
-            existing_pairs = {(item["from"], item["to"]) for item in found}
             mmap_matches: list[dict[str, object]] | None = None
             if _is_aarch64_program(program):
                 mirror = _try_get_memory_mirror(workspace, program_id, api, program)
@@ -385,11 +502,16 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "decode_failures": failures,
                     "complete": failures == 0 and scanned == candidate_count,
                 }
+        coverage_mode = (
+            "listing_and_pseudo_disassembly"
+            if scan is not None
+            else ("listing_and_xref_cache" if xref_cache_used else "listing_only")
+        )
         result: dict[str, object] = {
             "requested_address": str(resolved),
             "references": found,
             "coverage": {
-                "mode": ("listing_only" if scan is None else "listing_and_pseudo_disassembly"),
+                "mode": coverage_mode,
                 "scan": scan,
             },
             "incomplete": True,

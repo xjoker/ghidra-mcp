@@ -19,6 +19,7 @@ from ..security import ImportSite
 from ..security_rules import CATEGORIES, DENY_ATTACH_RULE
 from .android import _memory_image, _read_elf
 from .binary import _DYLD_COMPONENT_FORMAT, _location_json, _open_macho_header
+from .listing import _open_xref_cache
 from .navigation import ToolInputError
 
 _READ_ONLY = ToolAnnotations(
@@ -214,6 +215,18 @@ def _is_deny_attach(program: Any, location: Any) -> bool:
             program, _import_references(location), max_sites=_MAX_DENY_ATTACH_SITES
         )
     )
+
+
+class _StaticReference:
+    """将 CSR xref 缓存返回的来源地址适配为 _referencing_functions 所需的最小接口。"""
+
+    __slots__ = ("_from_address",)
+
+    def __init__(self, from_address: Any) -> None:
+        self._from_address = from_address
+
+    def getFromAddress(self) -> Any:
+        return self._from_address
 
 
 def _site_address(program: Any, offset: int) -> Any:
@@ -574,6 +587,15 @@ def register_triage_tools(
             warnings.append(
                 f"提取的可打印字符串达到上限（{security._MAX_STRINGS} 条），后续字符串未扫描"
             )
+        xref_cache_handle = _open_xref_cache(workspace, program_id)
+        try:
+            findings = [
+                _finding_json(program, hit, xref_cache_handle=xref_cache_handle) for hit in page
+            ]
+        finally:
+            close_fn = getattr(xref_cache_handle, "close", None)
+            if callable(close_fn):
+                close_fn()
         report = {
             "program_id": program_id,
             "format": format_name,
@@ -590,7 +612,7 @@ def register_triage_tools(
             "memory_skipped_bytes": skipped_bytes,
             "strings_truncated": string_stats.truncated,
             "warning": "；".join(warnings) if warnings else None,
-            "findings": [_finding_json(program, hit) for hit in page],
+            "findings": findings,
         }
         if triage_plugin is not None and triage_plugin.enabled:
             should_triage = (
@@ -617,7 +639,9 @@ def register_triage_tools(
             handle=hit.handle,
         )
 
-    def _finding_json(program: Any, hit: security.Hit) -> dict[str, Any]:
+    def _finding_json(
+        program: Any, hit: security.Hit, *, xref_cache_handle: Any | None = None
+    ) -> dict[str, Any]:
         if hit.kind == "import":
             references = _import_references(hit.handle)
             address = _address_string(hit.handle.getAddress()) or _address_string(
@@ -627,6 +651,23 @@ def register_triage_tools(
             target = _site_address(program, hit.address or 0)
             references = list(program.getReferenceManager().getReferencesTo(target))
             address = str(target)
+        referenced_from = _referencing_functions(program, references)
+        if (
+            not referenced_from
+            and hit.kind != "import"
+            and hit.address is not None
+            and xref_cache_handle is not None
+        ):
+            try:
+                csr_hits = xref_cache_handle.query_to(int(hit.address), limit=_MAX_SITES)
+            except Exception:
+                csr_hits = []
+            if csr_hits:
+                csr_refs = [
+                    _StaticReference(_site_address(program, int(from_addr)))
+                    for from_addr, _kind_str in csr_hits
+                ]
+                referenced_from = _referencing_functions(program, csr_refs, max_sites=_MAX_SITES)
         return {
             "rule": hit.rule_id,
             "category": hit.category,
@@ -636,7 +677,7 @@ def register_triage_tools(
             "evidence": hit.evidence,
             "address": address,
             "detail": hit.detail,
-            "referenced_from": _referencing_functions(program, references),
+            "referenced_from": referenced_from,
         }
 
     definitions = (

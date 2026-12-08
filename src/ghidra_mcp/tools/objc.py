@@ -1,10 +1,11 @@
 """Objective-C 调用关系：谁发送了某个选择子，以及谁实现了它。"""
 
+import inspect
 from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import analyzers
+from .. import analyzers, memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import (
@@ -13,6 +14,7 @@ from ..search_index import (
     save_objc_selector_impls,
 )
 from .binary import _load_objc_metadata, _require_macho
+from .listing import _open_xref_cache, _try_get_memory_mirror
 from .navigation import ToolInputError
 
 _READ_ONLY = ToolAnnotations(
@@ -30,8 +32,80 @@ def _blocks_named(program: Any, suffix: str) -> list[Any]:
     return [block for block in program.getMemory().getBlocks() if str(block.getName()) == suffix]
 
 
-def _find_bytes(workspace: ProgramWorkspace, program: Any, block: Any, pattern: bytes) -> list[Any]:
+def _address_offset(address: Any) -> int:
+    get_offset = getattr(address, "getOffset", None)
+    if callable(get_offset):
+        return int(get_offset())
+    if hasattr(address, "offset"):
+        return int(address.offset)
+    return int(str(address).split("::")[-1].rpartition(":")[2], 16)
+
+
+def _address_from_offset(program: Any, template_addr: Any, offset: int) -> Any:
+    new_addr = getattr(template_addr, "getNewAddress", None)
+    if callable(new_addr):
+        try:
+            return new_addr(offset)
+        except Exception:
+            pass
+    get_factory = getattr(program, "getAddressFactory", None)
+    if callable(get_factory):
+        try:
+            return get_factory().getDefaultAddressSpace().getAddress(offset)
+        except Exception:
+            pass
+    add_fn = getattr(template_addr, "add", None)
+    if callable(add_fn):
+        return add_fn(offset - _address_offset(template_addr))
+    return template_addr
+
+
+def _find_block_in_mirror(mirror: Any, block: Any) -> tuple[Any, int, int] | None:
+    mm = getattr(mirror, "mapping", None)
+    if mm is None:
+        return None
+    blocks = getattr(mirror, "blocks", None)
+    if not blocks:
+        return None
+    get_start = getattr(block, "getStart", None)
+    get_size = getattr(block, "getSize", None)
+    if not callable(get_start) or not callable(get_size):
+        return None
+    block_start = _address_offset(get_start())
+    block_size = int(get_size())
+    if block_size <= 0:
+        return None
+    for meta in blocks:
+        meta_start = memory_cache._parse_hex_address(meta.start_text)
+        if meta_start is None:
+            continue
+        if meta_start <= block_start and block_start + block_size <= meta_start + meta.size:
+            file_start = meta.file_offset + (block_start - meta_start)
+            return mm, file_start, file_start + block_size
+    return None
+
+
+def _find_bytes(
+    workspace: ProgramWorkspace,
+    program: Any,
+    block: Any,
+    pattern: bytes,
+    *,
+    mirror: Any | None = None,
+) -> list[Any]:
     """返回 block 内每一处 pattern 的起始地址。"""
+    if mirror is not None:
+        region = _find_block_in_mirror(mirror, block)
+        if region is not None:
+            mm, file_start, file_end = region
+            block_start = block.getStart()
+            found = []
+            cursor = file_start
+            while (pos := mm.find(pattern, cursor, file_end)) >= 0:
+                found.append(block_start.add(pos - file_start))
+                cursor = pos + 1
+            return found
+
     from ghidra.util.task import TaskMonitor
     from jpype import JArray, JByte
 
@@ -48,11 +122,32 @@ def _find_bytes(workspace: ProgramWorkspace, program: Any, block: Any, pattern: 
     return found
 
 
-def _selector_strings(workspace: ProgramWorkspace, program: Any, selector: str) -> list[Any]:
+def _selector_strings(
+    workspace: ProgramWorkspace,
+    program: Any,
+    selector: str,
+    *,
+    mirror: Any | None = None,
+) -> list[Any]:
     needle = selector.encode() + b"\x00"
+    prefixed = b"\x00" + needle
     memory = program.getMemory()
     matches = []
     for block in _blocks_named(program, "__objc_methname"):
+        region = None if mirror is None else _find_block_in_mirror(mirror, block)
+        if region is not None:
+            mm, file_start, file_end = region
+            block_start = block.getStart()
+            if (
+                file_end - file_start >= len(needle)
+                and mm[file_start : file_start + len(needle)] == needle
+            ):
+                matches.append(block_start)
+            cursor = file_start
+            while (pos := mm.find(prefixed, cursor, file_end)) >= 0:
+                matches.append(block_start.add(pos - file_start + 1))
+                cursor = pos + 1
+            continue
         for address in _find_bytes(workspace, program, block, needle):
             at_start = address.equals(block.getStart())
             if at_start or int(memory.getByte(address.subtract(1))) == 0:
@@ -60,18 +155,50 @@ def _selector_strings(workspace: ProgramWorkspace, program: Any, selector: str) 
     return matches
 
 
-def _selref_slots(workspace: ProgramWorkspace, program: Any, strings: list[Any]) -> list[Any]:
+def _selref_slots(
+    workspace: ProgramWorkspace,
+    program: Any,
+    strings: list[Any],
+    *,
+    mirror: Any | None = None,
+) -> list[Any]:
     pointer_size = int(program.getDefaultPointerSize())
     slots = []
     for string_address in strings:
-        pointer = int(string_address.getOffset()).to_bytes(pointer_size, "little")
+        pointer = _address_offset(string_address).to_bytes(pointer_size, "little")
         for block in _blocks_named(program, "__objc_selrefs"):
             slots.extend(
                 match
-                for match in _find_bytes(workspace, program, block, pointer)
-                if int(match.getOffset()) % pointer_size == 0
+                for match in _find_bytes(workspace, program, block, pointer, mirror=mirror)
+                if _address_offset(match) % pointer_size == 0
             )
     return slots
+
+
+def _call_selector_strings(
+    workspace: ProgramWorkspace,
+    program: Any,
+    selector: str,
+    *,
+    mirror: Any | None = None,
+) -> list[Any]:
+    params = inspect.signature(_selector_strings).parameters
+    if "mirror" in params:
+        return _selector_strings(workspace, program, selector, mirror=mirror)
+    return _selector_strings(workspace, program, selector)
+
+
+def _call_selref_slots(
+    workspace: ProgramWorkspace,
+    program: Any,
+    strings: list[Any],
+    *,
+    mirror: Any | None = None,
+) -> list[Any]:
+    params = inspect.signature(_selref_slots).parameters
+    if "mirror" in params:
+        return _selref_slots(workspace, program, strings, mirror=mirror)
+    return _selref_slots(workspace, program, strings)
 
 
 # ---- 引用到调用点 -----------------------------------------------------------------------------
@@ -122,14 +249,30 @@ def _sort_refs(refs: dict[str, dict[str, object]]) -> list[dict[str, object]]:
 
 
 def _call_sites(
-    program: Any, slots: list[Any]
+    program: Any,
+    slots: list[Any],
+    *,
+    xref_cache_handle: Any | None = None,
+    cache_limit: int = 1000,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     references = program.getReferenceManager()
     sites: dict[str, dict[str, object]] = {}
     data_refs: dict[str, dict[str, object]] = {}
+
+    def _collect_origins(target_addr: Any) -> list[Any]:
+        origins = [reference.getFromAddress() for reference in references.getReferencesTo(target_addr)]
+        if xref_cache_handle is not None:
+            try:
+                for from_addr, _kind_str in xref_cache_handle.query_to(
+                    _address_offset(target_addr), limit=cache_limit
+                ):
+                    origins.append(_address_from_offset(program, target_addr, int(from_addr)))
+            except Exception:
+                pass
+        return origins
+
     for slot in slots:
-        for reference in references.getReferencesTo(slot):
-            origin = reference.getFromAddress()
+        for origin in _collect_origins(slot):
             stub = _stub_entry(program, origin)
             if stub is None:
                 target = sites if _is_executable_address(program, origin) else data_refs
@@ -138,8 +281,7 @@ def _call_sites(
                     {"address": str(origin), "via": "selref"} | _function_info(program, origin),
                 )
                 continue
-            for call in references.getReferencesTo(stub):
-                caller = call.getFromAddress()
+            for caller in _collect_origins(stub):
                 target = sites if _is_executable_address(program, caller) else data_refs
                 target.setdefault(
                     str(caller),
@@ -195,11 +337,24 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             raise ToolInputError(f"selector 必须是 1 到 {_MAX_SELECTOR_CHARS} 个字符的选择子")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
-        program = workspace.get(program_id).getCurrentProgram()
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
         _require_macho(program, "objc_xrefs")
-        strings = _selector_strings(workspace, program, selector)
-        slots = _selref_slots(workspace, program, strings)
-        sites, data_refs = _call_sites(program, slots)
+        mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+        strings = _call_selector_strings(workspace, program, selector, mirror=mirror)
+        slots = _call_selref_slots(workspace, program, strings, mirror=mirror)
+        xref_cache_handle = _open_xref_cache(workspace, program_id)
+        try:
+            sites, data_refs = _call_sites(
+                program,
+                slots,
+                xref_cache_handle=xref_cache_handle,
+                cache_limit=max(limit, 1000),
+            )
+        finally:
+            close_fn = getattr(xref_cache_handle, "close", None)
+            if callable(close_fn):
+                close_fn()
         path_fn = getattr(workspace, "search_index_path", None)
         lock_fn = getattr(workspace, "search_index_lock", None)
         db_path = path_fn(program_id) if callable(path_fn) else None

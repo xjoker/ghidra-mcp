@@ -1192,3 +1192,110 @@ def test_sqlite_ro_connection_lru_cap_generation_and_mtime_cleanup(tmp_path) -> 
     assert after_mtime is not fresh
     with pytest.raises(sqlite3.ProgrammingError):
         fresh.execute("SELECT 1")
+
+
+def test_sqlite_auto_hex_fts5_split_matches_semantic_and_hex_identically(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from ghidra_mcp import search_index
+
+    monkeypatch.setenv("GHIDRA_MCP_SQLITE_MMAP_MB", "64")
+    search_index.invalidate_index()
+
+    fn_tsv = tmp_path / "functions.tsv"
+    sym_tsv = tmp_path / "symbols.tsv"
+    fn_tsv.write_text(
+        "\n".join(
+            [
+                "100001000\tFUN_100001000\t0\t0\tvoid FUN_100001000(void)",
+                "100002000\t_my_FUN_1000_helper\t0\t0\tint _my_FUN_1000_helper(int)",
+                "100003000\tFUN_100003000\t0\t0\tvoid FUN_100003000(void)",
+                "100004000\t-[FooBar doWork:]\t0\t0\tvoid -[FooBar doWork:](id)",
+                "100005000\tswitchD_1000dead\t0\t0\tvoid switchD_1000dead(void)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sym_tsv.write_text(
+        "\n".join(
+            [
+                "LAB_100001000\t100001000\tLabel\tDEFAULT\t1",
+                "DAT_100002000\t100002000\tData\tDEFAULT\t1",
+                "_custom_LAB_1000\t100003000\tFunction\tUSER_DEFINED\t1",
+                "PTR_1000dead\t100004000\tData\tDEFAULT\t1",
+                "-[KeychainStore save:]\t100005000\tFunction\tANALYSIS\t1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "split.mcp_index.sqlite3"
+    assert search_index.build_domain_from_tsv(db_path, domain="functions", tsv_path=fn_tsv) == 5
+    assert search_index.build_domain_from_tsv(db_path, domain="symbols", tsv_path=sym_tsv) == 5
+
+    # Verify auto-hex rows are excluded from FTS5 inverted index while semantic rows are indexed
+    ro = search_index._get_ro_connection(db_path)
+    assert ro.execute("PRAGMA query_only").fetchone() == (1,)
+    assert ro.execute("SELECT COUNT(*) FROM functions WHERE is_auto_hex = 1").fetchone() == (3,)
+    assert ro.execute("SELECT COUNT(*) FROM functions_fts_docsize").fetchone() == (2,)
+    assert ro.execute(
+        "SELECT rowid FROM functions_fts WHERE functions_fts MATCH '\"switchD\"'"
+    ).fetchall() == []
+    assert ro.execute("SELECT COUNT(*) FROM symbols WHERE is_auto_hex = 1").fetchone() == (3,)
+    assert ro.execute("SELECT COUNT(*) FROM symbols_fts_docsize").fetchone() == (2,)
+    assert ro.execute(
+        "SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH '\"PTR_1000\"'"
+    ).fetchall() == []
+    # Verify secondary indexes exist (deferred after bulk insert)
+    idx_names = {
+        row[0]
+        for row in ro.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+    }
+    assert "idx_functions_entry" in idx_names
+    assert "idx_symbols_addr" in idx_names
+
+    # Union query preserves exact id order across auto-hex and semantic functions
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=0, limit=10, contains="FUN_1000")
+    ] == ["FUN_100001000", "_my_FUN_1000_helper", "FUN_100003000"]
+    # Case sensitivity preserved (lowercase 'fun_1000' must NOT match 'FUN_1000')
+    assert search_index.query_functions(db_path, offset=0, limit=10, contains="fun_1000") == []
+    # Exact auto-hex match
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=0, limit=10, contains="switchD_1000")
+    ] == ["switchD_1000dead"]
+    # Non-auto-hex chars (ObjC) hit FTS5-only path
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=0, limit=10, contains="[FooBar")
+    ] == ["-[FooBar doWork:]"]
+    # Pagination over unioned results
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=1, limit=1, contains="FUN_1000")
+    ] == ["_my_FUN_1000_helper"]
+
+    # Same guarantees for symbols
+    assert [
+        r["name"] for r in search_index.query_symbols(db_path, offset=0, limit=10, contains="LAB_1000")
+    ] == ["LAB_100001000", "_custom_LAB_1000"]
+    assert [
+        r["name"] for r in search_index.query_symbols(db_path, offset=0, limit=10, contains="1000dead")
+    ] == ["PTR_1000dead"]
+    assert [
+        r["name"] for r in search_index.query_symbols(db_path, offset=0, limit=10, contains="[Keychain")
+    ] == ["-[KeychainStore save:]"]
+
+    # Renaming auto-hex -> semantic adds to FTS5 cleanly
+    assert search_index.update_function_name(db_path, "100001000", "parse_auth_header") is True
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=0, limit=10, contains="auth_header")
+    ] == ["parse_auth_header"]
+    assert search_index.query_functions(db_path, offset=0, limit=10, contains="FUN_100001000") == []
+
+    # Verify RO connection rejects writes
+    ro2 = search_index._get_ro_connection(db_path)
+    with pytest.raises(sqlite3.OperationalError):
+        ro2.execute("DELETE FROM functions")

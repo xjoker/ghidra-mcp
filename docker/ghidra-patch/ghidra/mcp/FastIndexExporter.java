@@ -61,6 +61,15 @@ public final class FastIndexExporter {
                         BUFFER_SIZE)) {
             while (iterator.hasNext()) {
                 Function fn = iterator.next();
+                String signature = "";
+                try {
+                    String proto = fn.getPrototypeString(false, false);
+                    if (proto != null) {
+                        signature = proto;
+                    }
+                } catch (Exception ignored) {
+                    signature = "";
+                }
                 writeEscaped(writer, fn.getEntryPoint().toString());
                 writer.write('\t');
                 writeEscaped(writer, fn.getName());
@@ -68,6 +77,8 @@ public final class FastIndexExporter {
                 writer.write(fn.isExternal() ? '1' : '0');
                 writer.write('\t');
                 writer.write(fn.isThunk() ? '1' : '0');
+                writer.write('\t');
+                writeEscaped(writer, signature);
                 writer.write('\n');
                 count++;
             }

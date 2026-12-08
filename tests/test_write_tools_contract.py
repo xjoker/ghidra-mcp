@@ -247,3 +247,90 @@ def test_write_tool_rolls_back_when_persistence_fails(monkeypatch: pytest.Monkey
 
     assert workspace.api.program.events[-1] == ("undo", "Rename function")
     assert workspace.saved == ["program-1"]
+
+
+def test_function_create_and_delete_sync_sqlite_in_place_and_preserve_index(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import RLock
+
+    from ghidra_mcp import search_index
+
+    fn_tsv = tmp_path / "functions.tsv"
+    fn_tsv.write_text(
+        "00400010\tFUN_00400010\t0\t0\tvoid FUN_00400010(void)\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "prog.mcp_index.sqlite3"
+    assert search_index.build_domain_from_tsv(db_path, domain="functions", tsv_path=fn_tsv) == 1
+
+    class IndexedWorkspace(FakeWorkspace):
+        def __init__(self) -> None:
+            super().__init__()
+            self.save_kwargs: list[dict[str, object]] = []
+            self._lock = RLock()
+
+        def search_index_path(self, _program_id: str):
+            return db_path
+
+        def search_index_lock(self, _program_id: str) -> RLock:
+            return self._lock
+
+        def save(
+            self,
+            program_id: str,
+            *,
+            preserve_search_index: bool = False,
+            preserve_memory_mirror: bool = False,
+            **_extra: object,
+        ) -> None:
+            self.saved.append(program_id)
+            self.save_kwargs.append(
+                {
+                    "preserve_search_index": preserve_search_index,
+                    "preserve_memory_mirror": preserve_memory_mirror,
+                }
+            )
+
+    workspace = IndexedWorkspace()
+    tools = _tools(workspace, monkeypatch)
+
+    # Create semantic function -> inserted into SQLite + FTS5, index preserved
+    created = tools["function_create"]("program-1", "00400030", "verify_token")
+    assert created == {"name": "verify_token", "entry_point": "00400030"}
+    assert workspace.save_kwargs[-1] == {
+        "preserve_search_index": True,
+        "preserve_memory_mirror": True,
+    }
+    assert db_path.is_file()
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=0, limit=10, contains="verify_token")
+    ] == ["verify_token"]
+    assert search_index._read_meta(db_path)["function_count"] == "2"
+
+    # Direct insert_function with auto-hex name skips FTS5 but is still queryable
+    assert search_index.insert_function(
+        db_path,
+        "00400040",
+        "FUN_00400040",
+        signature="void FUN_00400040(void)",
+    ) is True
+    assert [
+        r["name"] for r in search_index.query_functions(db_path, offset=0, limit=10, contains="FUN_00400040")
+    ] == ["FUN_00400040"]
+    assert search_index._read_meta(db_path)["function_count"] == "3"
+
+    # Delete function via tool -> removed from SQLite in-place, index preserved
+    deleted = tools["function_delete"]("program-1", "00400010")
+    assert deleted == {"deleted": "00400010"}
+    assert workspace.save_kwargs[-1] == {
+        "preserve_search_index": True,
+        "preserve_memory_mirror": True,
+    }
+    assert search_index.query_functions(db_path, offset=0, limit=10, contains="FUN_00400010") == []
+    assert search_index._read_meta(db_path)["function_count"] == "2"
+
+    # Direct delete_function removes semantic function from both table and FTS5
+    assert search_index.delete_function(db_path, "00400030") is True
+    assert search_index.query_functions(db_path, offset=0, limit=10, contains="verify_token") == []
+    assert search_index._read_meta(db_path)["function_count"] == "1"

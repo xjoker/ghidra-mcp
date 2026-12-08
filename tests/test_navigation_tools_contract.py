@@ -336,3 +336,88 @@ def test_memory_read_busy_bypass_never_falls_back_to_lockless_ghidra(tmp_path) -
             tool("program-1", "00400002", 8)
     finally:
         mirror.close()
+
+
+def test_functions_list_uses_sqlite_signature_with_zero_jni_calls(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import search_index
+    from ghidra_mcp.tools import navigation
+
+    fn_tsv = tmp_path / "functions.tsv"
+    fn_tsv.write_text(
+        "\n".join(
+            [
+                "00400010\tentry\t0\t0\tint entry(int argc, char **argv)",
+                "00400030\tFUN_00400030\t0\t1\tvoid FUN_00400030(void)",
+                "00400050\tlegacy_no_sig\t0\t0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "funcs.mcp_index.sqlite3"
+    assert search_index.build_domain_from_tsv(db_path, domain="functions", tsv_path=fn_tsv) == 3
+
+    jni_calls = 0
+
+    class TrackingFunctionManager:
+        def getFunctionAt(self, addr: str) -> FakeFunction | None:
+            nonlocal jni_calls
+            jni_calls += 1
+            return FakeFunction("legacy_no_sig", addr) if addr == "00400050" else None
+
+    class TrackingProgram:
+        def getFunctionManager(self) -> TrackingFunctionManager:
+            return TrackingFunctionManager()
+
+    class TrackingAPI:
+        def getCurrentProgram(self) -> TrackingProgram:
+            return TrackingProgram()
+
+        def toAddr(self, address: str) -> str:
+            return address
+
+    class SqliteWorkspace:
+        def get(self, _program_id: str) -> TrackingAPI:
+            nonlocal jni_calls
+            jni_calls += 1
+            return TrackingAPI()
+
+    monkeypatch.setattr(navigation, "ensure_search_index", lambda _ws, _pid, domain="functions": db_path)
+    registry = ToolRegistry()
+    navigation.register_navigation_tools(registry, SqliteWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["functions_list"]
+
+    # First two rows have populated SQLite signatures -> ZERO JNI calls (workspace.get not even invoked)
+    page = tool("program-1", offset=0, limit=2)
+    assert jni_calls == 0
+    assert page == [
+        {
+            "name": "entry",
+            "entry_point": "00400010",
+            "signature": "int entry(int argc, char **argv)",
+            "external": False,
+            "thunk": False,
+        },
+        {
+            "name": "FUN_00400030",
+            "entry_point": "00400030",
+            "signature": "void FUN_00400030(void)",
+            "external": False,
+            "thunk": True,
+        },
+    ]
+
+    # Third row has empty signature (legacy 4-col TSV) -> falls back to Ghidra getFunctionAt()
+    legacy_page = tool("program-1", offset=2, limit=1)
+    assert jni_calls > 0
+    assert legacy_page == [
+        {
+            "name": "legacy_no_sig",
+            "entry_point": "00400050",
+            "signature": "void legacy_no_sig(void)",
+            "external": False,
+            "thunk": False,
+        }
+    ]

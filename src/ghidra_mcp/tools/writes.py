@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from .. import search_index
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -145,9 +146,39 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             raise ToolInputError(f"地址已有函数：{address}")
         program = api.getCurrentProgram()
         new_name = _name(name)
+        created_meta: dict[str, Any] = {}
+
         def _persist_fn_create() -> None:
+            index_synced = True
+            path_fn = getattr(workspace, "search_index_path", None)
+            lock_fn = getattr(workspace, "search_index_lock", None)
+            db_path = path_fn(program_id) if callable(path_fn) else None
+            if db_path is not None and db_path.is_file() and created_meta:
+                if callable(lock_fn):
+                    with lock_fn(program_id):
+                        index_synced = search_index.insert_function(
+                            db_path,
+                            created_meta["entry_point"],
+                            created_meta["name"],
+                            signature=created_meta["signature"],
+                            external=created_meta["external"],
+                            thunk=created_meta["thunk"],
+                        )
+                else:
+                    index_synced = search_index.insert_function(
+                        db_path,
+                        created_meta["entry_point"],
+                        created_meta["name"],
+                        signature=created_meta["signature"],
+                        external=created_meta["external"],
+                        thunk=created_meta["thunk"],
+                    )
             try:
-                workspace.save(program_id, preserve_memory_mirror=True)
+                workspace.save(
+                    program_id,
+                    preserve_search_index=index_synced,
+                    preserve_memory_mirror=True,
+                )
             except TypeError:
                 workspace.save(program_id)
 
@@ -155,6 +186,26 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             function = api.createFunction(resolved, new_name)
             if function is None:
                 raise RuntimeError(f"Ghidra 未能在 {address} 创建函数")
+            proto_fn = getattr(function, "getPrototypeString", None)
+            if callable(proto_fn):
+                try:
+                    sig = str(proto_fn(False, False) or "")
+                except Exception:
+                    sig = ""
+            else:
+                get_sig = getattr(function, "getSignature", None)
+                sig = str(get_sig()) if callable(get_sig) else ""
+            is_ext = getattr(function, "isExternal", None)
+            is_thunk = getattr(function, "isThunk", None)
+            created_meta.update(
+                {
+                    "entry_point": str(function.getEntryPoint()),
+                    "name": str(function.getName()),
+                    "signature": sig,
+                    "external": bool(is_ext()) if callable(is_ext) else False,
+                    "thunk": bool(is_thunk()) if callable(is_thunk) else False,
+                }
+            )
         return {"name": str(function.getName()), "entry_point": str(function.getEntryPoint())}
 
     def function_delete(program_id: str, address: str) -> dict[str, str]:
@@ -165,9 +216,24 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             raise ToolInputError(f"地址不是函数入口：{address}")
         entry_point = str(function.getEntryPoint())
         program = api.getCurrentProgram()
+
         def _persist_fn_delete() -> None:
+            index_synced = True
+            path_fn = getattr(workspace, "search_index_path", None)
+            lock_fn = getattr(workspace, "search_index_lock", None)
+            db_path = path_fn(program_id) if callable(path_fn) else None
+            if db_path is not None and db_path.is_file():
+                if callable(lock_fn):
+                    with lock_fn(program_id):
+                        index_synced = search_index.delete_function(db_path, entry_point)
+                else:
+                    index_synced = search_index.delete_function(db_path, entry_point)
             try:
-                workspace.save(program_id, preserve_memory_mirror=True)
+                workspace.save(
+                    program_id,
+                    preserve_search_index=index_synced,
+                    preserve_memory_mirror=True,
+                )
             except TypeError:
                 workspace.save(program_id)
 

@@ -1,19 +1,89 @@
 """指令、符号、引用与字符串只读工具。"""
 
+from collections.abc import Callable
 from itertools import chain, islice
+import re
 from typing import Any, Iterable, Literal
 
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .navigation import ToolInputError
 
+_STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
+_FAST_PROFILE_XREF_HINT = (
+    "当前程序按 fast 档位分析，跳过了 Basic Constant Reference Analyzer，"
+    "部分数据/常量交叉引用可能缺失；可调用 "
+    'analyzer_run(analyzer="Basic Constant Reference Analyzer") 补跑，'
+    '或运行 analysis_start(profile="full")。'
+)
 
-def _page(values: Iterable[Any], *, offset: int, limit: int) -> list[Any]:
+
+def _validate_page(*, offset: int, limit: int) -> None:
     if offset < 0:
         raise ToolInputError("offset 不得小于 0")
     if not 1 <= limit <= 1000:
         raise ToolInputError("limit 必须在 1 到 1000 之间")
+
+
+def _page(values: Iterable[Any], *, offset: int, limit: int) -> list[Any]:
+    _validate_page(offset=offset, limit=limit)
     return list(islice(values, offset, offset + limit))
+
+
+def _symbol_entry(symbol: Any) -> tuple[str, dict[str, object]]:
+    name = str(symbol.getName())
+    return (
+        name,
+        {
+            "name": name,
+            "address": str(symbol.getAddress()),
+            "type": str(symbol.getSymbolType()),
+            "source": str(symbol.getSource()),
+            "primary": bool(symbol.isPrimary()),
+        },
+    )
+
+
+def _unquote_string_value(value: str) -> str:
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def _build_string_matcher(
+    needle: str,
+    *,
+    match_mode: str,
+    case_sensitive: bool,
+) -> Callable[[str], bool]:
+    if match_mode == "contains":
+        if case_sensitive:
+            return lambda value: needle in value
+        folded = needle.lower()
+        return lambda value: folded in value.lower()
+    if match_mode == "exact":
+        if case_sensitive:
+            return lambda value: _unquote_string_value(value) == needle
+        folded = needle.lower()
+        return lambda value: _unquote_string_value(value).lower() == folded
+    if match_mode == "prefix":
+        if case_sensitive:
+            return lambda value: _unquote_string_value(value).startswith(needle)
+        folded = needle.lower()
+        return lambda value: _unquote_string_value(value).lower().startswith(folded)
+    if match_mode == "suffix":
+        if case_sensitive:
+            return lambda value: _unquote_string_value(value).endswith(needle)
+        folded = needle.lower()
+        return lambda value: _unquote_string_value(value).lower().endswith(folded)
+    if match_mode == "regex":
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            pattern = re.compile(needle, flags)
+        except re.error as error:
+            raise ToolInputError(f"无效的正则表达式：{error}") from error
+        return lambda value: pattern.search(_unquote_string_value(value)) is not None
+    raise ToolInputError("match_mode 必须是 contains、exact、prefix、suffix 或 regex")
 
 
 def _address(api: Any, value: str) -> Any:
@@ -107,20 +177,27 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     def symbols_list(
         program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100
     ) -> list[dict[str, object]]:
+        _validate_page(offset=offset, limit=limit)
+
+        def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:
+            program = workspace.get(program_id).getCurrentProgram()
+            return tuple(
+                _symbol_entry(symbol) for symbol in program.getSymbolTable().getAllSymbols(True)
+            )
+
+        cached_loader = getattr(workspace, "cached_artifact", None)
+        if callable(cached_loader):
+            entries = cached_loader(program_id, "symbols_index", _scan_all)
+            if contains is None:
+                return [row for _, row in entries[offset : offset + limit]]
+            matched = (row for name, row in entries if contains in name)
+            return _page(matched, offset=offset, limit=limit)
+
         program = workspace.get(program_id).getCurrentProgram()
         symbols = program.getSymbolTable().getAllSymbols(True)
         if contains is not None:
             symbols = (symbol for symbol in symbols if contains in str(symbol.getName()))
-        return [
-            {
-                "name": str(symbol.getName()),
-                "address": str(symbol.getAddress()),
-                "type": str(symbol.getSymbolType()),
-                "source": str(symbol.getSource()),
-                "primary": bool(symbol.isPrimary()),
-            }
-            for symbol in _page(symbols, offset=offset, limit=limit)
-        ]
+        return [_symbol_entry(symbol)[1] for symbol in _page(symbols, offset=offset, limit=limit)]
 
     def references_list(
         program_id: str,
@@ -227,7 +304,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 "decode_failures": failures,
                 "complete": failures == 0 and scanned == candidate_count,
             }
-        return {
+        result: dict[str, object] = {
             "requested_address": str(resolved),
             "references": found,
             "coverage": {
@@ -241,10 +318,34 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             ],
             "truncated": truncated,
         }
+        if direction in {"to", "both"} and not found:
+            state_reader = getattr(workspace, "analysis_state", None)
+            if callable(state_reader):
+                state = state_reader(program_id)
+                profile = state.get("analysis_profile") if isinstance(state, dict) else None
+                if isinstance(profile, str) and profile.startswith("fast"):
+                    result["hint"] = _FAST_PROFILE_XREF_HINT
+        return result
 
     def strings_list(
-        program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100
+        program_id: str,
+        contains: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+        match_mode: Literal["contains", "exact", "prefix", "suffix", "regex"] = "contains",
+        case_sensitive: bool = True,
     ) -> list[dict[str, object]]:
+        if match_mode not in _STRING_MATCH_MODES:
+            raise ToolInputError("match_mode 必须是 contains、exact、prefix、suffix 或 regex")
+        _validate_page(offset=offset, limit=limit)
+        matcher = (
+            None
+            if contains is None
+            else _build_string_matcher(
+                contains, match_mode=match_mode, case_sensitive=case_sensitive
+            )
+        )
+
         def _scan_all() -> tuple[dict[str, object], ...]:
             listing = workspace.get(program_id).getCurrentProgram().getListing()
             return tuple(
@@ -261,16 +362,16 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         cached_loader = getattr(workspace, "cached_strings", None)
         if callable(cached_loader):
             rows = cached_loader(program_id, _scan_all)
-            if contains is not None:
-                matched = (row for row in rows if contains in str(row["value"]))
-                return list(_page(matched, offset=offset, limit=limit))
-            return list(_page(rows, offset=offset, limit=limit))
+            if matcher is not None:
+                matched = (row for row in rows if matcher(str(row["value"])))
+                return _page(matched, offset=offset, limit=limit)
+            return list(rows[offset : offset + limit])
 
         listing = workspace.get(program_id).getCurrentProgram().getListing()
         values = (data for data in listing.getDefinedData(True) if data.hasStringValue())
-        if contains is not None:
+        if matcher is not None:
             values = (
-                data for data in values if contains in str(data.getDefaultValueRepresentation())
+                data for data in values if matcher(str(data.getDefaultValueRepresentation()))
             )
         return [
             {
@@ -319,7 +420,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "strings_list",
             """分页列出已定义字符串并可按内容过滤。
 
-输入输出与副作用：输入程序会话、可选内容片段和分页参数；返回地址、长度、数据类型与显示值；只读。
+输入输出与副作用：输入程序会话、可选内容片段、匹配模式（contains/exact/prefix/suffix/regex）、大小写敏感开关和分页参数；返回地址、长度、数据类型与显示值；只读。
 
 何时使用：从文本线索定位行为和引用时调用；搜索任意原始字节模式时不应使用本工具。
 """,

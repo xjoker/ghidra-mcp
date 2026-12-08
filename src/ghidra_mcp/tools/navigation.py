@@ -100,14 +100,36 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         return result
 
     def functions_list(
-        program_id: str, offset: int = 0, limit: int = 100
+        program_id: str,
+        offset: int = 0,
+        limit: int = 100,
+        contains: str | None = None,
     ) -> list[dict[str, object]]:
         if offset < 0:
             raise ToolInputError("offset 不得小于 0")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+
+        def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:
+            program = workspace.get(program_id).getCurrentProgram()
+            rows: list[tuple[str, dict[str, object]]] = []
+            for function in program.getFunctionManager().getFunctions(True):
+                row = _function_json(function)
+                rows.append((str(row["name"]), row))
+            return tuple(rows)
+
+        cached_loader = getattr(workspace, "cached_artifact", None)
+        if callable(cached_loader):
+            entries = cached_loader(program_id, "functions_index", _scan_all)
+            if contains is None:
+                return [row for _, row in entries[offset : offset + limit]]
+            matched = (row for name, row in entries if contains in name)
+            return list(islice(matched, offset, offset + limit))
+
         program = workspace.get(program_id).getCurrentProgram()
         functions = program.getFunctionManager().getFunctions(True)
+        if contains is not None:
+            functions = (fn for fn in functions if contains in str(fn.getName()))
         return [_function_json(function) for function in islice(functions, offset, offset + limit)]
 
     def function_get(program_id: str, address: str) -> dict[str, object]:
@@ -151,9 +173,9 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         ),
         ToolDefinition(
             "functions_list",
-            """按地址顺序分页列出已定义函数。
+            """按地址顺序分页列出已定义函数，并可按名称片段过滤。
 
-输入输出与副作用：输入程序会话标识、偏移和数量；返回名称、入口、签名及外部或 thunk 属性；只读。
+输入输出与副作用：输入程序会话标识、偏移、数量和可选名称片段；返回名称、入口、签名及外部或 thunk 属性；只读。
 
 何时使用：浏览函数集合或寻找候选目标时调用；已知函数内地址并需单项详情时改用 function_get。
 """,

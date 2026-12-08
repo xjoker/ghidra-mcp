@@ -180,7 +180,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     ) -> list[dict[str, object]]:
         _validate_page(offset=offset, limit=limit)
 
-        db_path = ensure_search_index(workspace, program_id)
+        db_path = ensure_search_index(workspace, program_id, domain="symbols")
         if db_path is not None:
             return query_symbols(db_path, offset=offset, limit=limit, contains=contains)
 
@@ -351,7 +351,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             )
         )
 
-        db_path = ensure_search_index(workspace, program_id)
+        db_path = ensure_search_index(workspace, program_id, domain="strings")
         if db_path is not None:
             return query_strings(
                 db_path,

@@ -248,6 +248,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             program_guard=analysis_jobs.ensure_idle,
             transfer=transfer,
             telemetry=telemetry,
+            cache_stats_provider=workspace.cache_stats,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(

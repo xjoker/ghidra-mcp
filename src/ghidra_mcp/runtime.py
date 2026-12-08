@@ -7,7 +7,6 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import logging
 from pathlib import Path, PurePosixPath
-import queue
 import re
 import signal
 import sys
@@ -18,8 +17,9 @@ from types import ModuleType
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
-from . import analyzers, dyld, swift_demangler
+from . import analyzers, dyld, memory_cache, search_index, swift_demangler
 from .analyzers import AnalysisPlan
+from .cache_policy import BoundedArtifactCache, CacheLimits, DiskCacheBudget, GlobalDecompilerPool
 from .concurrency import ProgramLocks
 from .config import jvm_heap_argument
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
@@ -840,18 +840,32 @@ class ProgramWorkspace:
         self._lock = RLock()
         # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
         self._project_locks = ProgramLocks()
-        # 按 program_id 缓存只读 Objc2TypeMetadata / 字符串表与按需 ObjC 超时熔断集合，
+        self._cache_limits = CacheLimits.from_env()
+        self._decompiler_pool = GlobalDecompilerPool(
+            max_total=self._cache_limits.decompiler_pool_max,
+            idle_seconds=self._cache_limits.decompiler_idle_seconds,
+        )
+        self._decompiler_pool.start_reaper()
+        self._artifact_cache = BoundedArtifactCache(
+            max_bytes=self._cache_limits.artifact_cache_max_mb * 1024 * 1024,
+            idle_seconds=self._cache_limits.artifact_idle_seconds,
+        )
+        self.disk_cache_budget = DiskCacheBudget(
+            self.project_location,
+            max_bytes=self._cache_limits.disk_index_max_gb * 1024 * 1024 * 1024,
+            min_free_bytes=self._cache_limits.disk_min_free_gb * 1024 * 1024 * 1024,
+        )
+        # 按 program_id 缓存只读 Objc2TypeMetadata / mmap 内存镜像与按需 ObjC 超时熔断集合，
         # 并配 per-program singleflight 锁防止并发只读请求冷启动惊群。
         self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
-        self._strings_cache: dict[str, tuple[dict[str, object], ...]] = {}
-        self._artifact_cache: dict[tuple[str, str], Any] = {}
+        self._memory_mirrors: dict[str, memory_cache.MemoryMirror] = {}
         self._objc_resolve_skipped: set[str] = set()
         self._objc_build_locks: dict[str, RLock] = {}
         self._strings_build_locks: dict[str, RLock] = {}
         self._artifact_build_locks: dict[tuple[str, str], RLock] = {}
         self._objc_resolve_locks: dict[str, RLock] = {}
-        self._decompiler_pools: dict[tuple[str, int | None], queue.LifoQueue[Any]] = {}
         self._search_index_locks: dict[str, RLock] = {}
+        self._memory_mirror_locks: dict[str, RLock] = {}
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -1044,17 +1058,17 @@ class ProgramWorkspace:
 
     def _invalidate_objc_caches(self, program_id: str) -> None:
         self._dispose_decompilers(program_id)
+        self._close_memory_mirror(program_id)
+        self._artifact_cache.clear_program(program_id)
         with self._lock:
             cached = self._objc_metadata_cache.pop(program_id, None)
-            self._strings_cache.pop(program_id, None)
-            for cache_key in [k for k in self._artifact_cache if k[0] == program_id]:
-                self._artifact_cache.pop(cache_key, None)
             for lock_key in [k for k in self._artifact_build_locks if k[0] == program_id]:
                 self._artifact_build_locks.pop(lock_key, None)
             self._objc_resolve_skipped.discard(program_id)
             self._objc_build_locks.pop(program_id, None)
             self._strings_build_locks.pop(program_id, None)
             self._objc_resolve_locks.pop(program_id, None)
+            self._memory_mirror_locks.pop(program_id, None)
         if cached is not None:
             try:
                 cached.close_underlying()
@@ -1064,51 +1078,22 @@ class ProgramWorkspace:
     def _dispose_decompilers(self, program_id: str) -> None:
         """排空并释放某程序会话对应的全部池化 DecompInterface 实例。"""
 
-        pools: list[queue.LifoQueue[Any]] = []
-        with self._lock:
-            for pool_key in [k for k in self._decompiler_pools if k[0] == program_id]:
-                pool = self._decompiler_pools.pop(pool_key, None)
-                if pool is not None:
-                    pools.append(pool)
-        for pool in pools:
-            while True:
-                try:
-                    decompiler = pool.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    decompiler.dispose()
-                except Exception:
-                    _LOGGER.warning("释放池化 DecompInterface 失败", exc_info=True)
+        self._decompiler_pool.dispose_program(program_id)
 
     def checkout_decompiler(self, program_id: str, max_instructions: int | None = None) -> Any | None:
-        """尝试从池中借出一个已打开该程序的 DecompInterface；空则返回 None。"""
+        """尝试从全局有界池中借出一个已打开该程序的 DecompInterface；空则返回 None。"""
 
-        key = (program_id, max_instructions)
-        with self._lock:
-            pool = self._decompiler_pools.get(key)
-        if pool is None:
-            return None
-        try:
-            return pool.get_nowait()
-        except queue.Empty:
-            return None
+        return self._decompiler_pool.checkout(program_id, max_instructions)
 
     def checkin_decompiler(
         self, program_id: str, max_instructions: int | None, decompiler: Any
     ) -> bool:
-        """把健康的 DecompInterface 归还池中；程序已关闭或池满时返回 False（调用方应 dispose）。"""
+        """把健康的 DecompInterface 归还全局池；程序已关闭时返回 False（调用方应 dispose）。"""
 
-        key = (program_id, max_instructions)
         with self._lock:
             if program_id not in self._programs:
                 return False
-            pool = self._decompiler_pools.setdefault(key, queue.LifoQueue(maxsize=32))
-        try:
-            pool.put_nowait(decompiler)
-            return True
-        except queue.Full:
-            return False
+        return self._decompiler_pool.checkin(program_id, max_instructions, decompiler)
 
     def search_index_path(self, program_id: str) -> Path | None:
         """返回该程序会话对应的持久化 SQLite 搜索索引路径；无持久化项目目录时返回 None。"""
@@ -1122,12 +1107,98 @@ class ProgramWorkspace:
             return None
         return Path(location_text) / f"{project_name}.mcp_index.sqlite3"
 
+    def memory_mirror_path(self, program_id: str) -> Path | None:
+        """返回该程序会话对应的持久化 mmap 内存镜像路径；无持久化项目目录时返回 None。"""
+
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return None
+        location_text, project_name = record.project_key
+        if not location_text or location_text == "None":
+            return None
+        return Path(location_text) / f"{project_name}.mcp_mem.bin"
+
+    def active_disk_cache_paths(self) -> list[Path]:
+        """返回当前全部已打开程序的持久化索引与 mmap 镜像路径，防止被磁盘 LRU 误淘汰。"""
+
+        with self._lock:
+            records = list(self._programs.values())
+        paths: list[Path] = []
+        for record in records:
+            location_text, project_name = record.project_key
+            if not location_text or location_text == "None":
+                continue
+            root = Path(location_text)
+            paths.append(root / f"{project_name}.mcp_index.sqlite3")
+            paths.append(root / f"{project_name}.mcp_mem.bin")
+        return paths
+
     def search_index_lock(self, program_id: str) -> RLock:
         with self._lock:
             return self._search_index_locks.setdefault(program_id, RLock())
 
+    def _close_memory_mirror(self, program_id: str) -> None:
+        with self._lock:
+            mirror = self._memory_mirrors.pop(program_id, None)
+        if mirror is not None:
+            mirror.close()
+
+    def get_memory_mirror(
+        self, program_id: str, api: Any, blocks: list[Any], unsigned_bytes_fn: Any
+    ) -> memory_cache.MemoryMirror | None:
+        """获取该程序的零堆内存只读 mmap 镜像；无持久化项目目录时返回 None。"""
+
+        bin_path = self.memory_mirror_path(program_id)
+        if bin_path is None:
+            return None
+        with self._lock:
+            existing = self._memory_mirrors.get(program_id)
+            if existing is not None and existing.bin_path.is_file():
+                self.disk_cache_budget.touch(bin_path)
+                return existing
+            mirror_lock = self._memory_mirror_locks.setdefault(program_id, RLock())
+        with mirror_lock:
+            with self._lock:
+                existing = self._memory_mirrors.get(program_id)
+                if existing is not None and existing.bin_path.is_file():
+                    self.disk_cache_budget.touch(bin_path)
+                    return existing
+            mirror = memory_cache.build_or_open_memory_mirror(
+                bin_path,
+                api,
+                blocks,
+                unsigned_bytes_fn,
+                disk_budget=self.disk_cache_budget,
+            )
+            with self._lock:
+                if program_id in self._programs:
+                    self._memory_mirrors[program_id] = mirror
+                    return mirror
+            mirror.close()
+            return None
+
+    def patch_memory_mirror(
+        self, program_id: str, block_start_text: str, offset_in_block: int, data: bytes
+    ) -> bool:
+        """原地 pwrite 更新 mmap 内存镜像；文件不存在时直接返回 True（无需处理）。"""
+
+        bin_path = self.memory_mirror_path(program_id)
+        if bin_path is None or not bin_path.is_file():
+            return True
+        with self._lock:
+            mirror_lock = self._memory_mirror_locks.setdefault(program_id, RLock())
+        with mirror_lock:
+            return memory_cache.patch_memory_mirror(bin_path, block_start_text, offset_in_block, data)
+
+    def invalidate_memory_mirror(self, program_id: str) -> None:
+        self._close_memory_mirror(program_id)
+        bin_path = self.memory_mirror_path(program_id)
+        if bin_path is not None:
+            memory_cache.remove_memory_mirror_files(bin_path)
+
     def invalidate_search_index(self, program_id: str) -> None:
-        """标记持久化搜索索引失效并清理内存缓存（程序保存或重新分析后调用）。"""
+        """标记持久化搜索索引失效并清理磁盘文件（程序全量重分析或结构变更后调用）。"""
 
         path = self.search_index_path(program_id)
         if path is not None:
@@ -1139,22 +1210,41 @@ class ProgramWorkspace:
                     except OSError:
                         pass
 
+    def cache_stats(self) -> dict[str, Any]:
+        """返回四层缓存的实时水位、命中率与淘汰统计。"""
+
+        with self._lock:
+            mirrors = list(self._memory_mirrors.values())
+            objc_cached = len(self._objc_metadata_cache)
+        return {
+            "decompiler_pool": self._decompiler_pool.stats(),
+            "artifact_cache": self._artifact_cache.stats(),
+            "mmap_cache": {
+                "mapped_programs": len(mirrors),
+                "total_mb": round(sum(m.total_bytes for m in mirrors) / (1024 * 1024), 2),
+            },
+            "objc_metadata_programs": objc_cached,
+            "disk_cache": self.disk_cache_budget.stats(),
+        }
+
     def cached_artifact(self, program_id: str, key: str, loader: Callable[[], Any]) -> Any:
-        """按 (program_id, key) 缓存只读索引（带 singleflight 防并发惊群），关闭或重分析时清理。"""
+        """按 (program_id, key) 缓存只读索引（全局字节预算 LRU + 空闲 TTL + singleflight）。"""
 
         cache_key = (program_id, key)
+        hit, cached = self._artifact_cache.get(cache_key)
+        if hit:
+            return cached
         with self._lock:
-            if cache_key in self._artifact_cache:
-                return self._artifact_cache[cache_key]
             build_lock = self._artifact_build_locks.setdefault(cache_key, RLock())
         with build_lock:
-            with self._lock:
-                if cache_key in self._artifact_cache:
-                    return self._artifact_cache[cache_key]
+            hit, cached = self._artifact_cache.get(cache_key)
+            if hit:
+                return cached
             value = loader()
             with self._lock:
-                if program_id in self._programs:
-                    self._artifact_cache[cache_key] = value
+                still_open = program_id in self._programs
+            if still_open:
+                self._artifact_cache.put(cache_key, value)
             return value
 
     def cached_objc_metadata(self, program: Any, loader: Callable[[Any], Any]) -> Any:
@@ -1192,37 +1282,59 @@ class ProgramWorkspace:
     def cached_strings(
         self, program_id: str, loader: Callable[[], tuple[dict[str, object], ...]]
     ) -> tuple[dict[str, object], ...]:
-        """按程序缓存已定义字符串表（带 singleflight），避免并发 strings_list 重复跨 JNI 扫描。"""
+        """按程序缓存已定义字符串表（受全局字节预算 LRU + singleflight 管控）。"""
 
-        with self._lock:
-            cached = self._strings_cache.get(program_id)
-            if cached is not None:
-                return cached
-            build_lock = self._strings_build_locks.setdefault(program_id, RLock())
-        with build_lock:
-            with self._lock:
-                cached = self._strings_cache.get(program_id)
-                if cached is not None:
-                    return cached
-            rows = loader()
-            with self._lock:
-                if program_id in self._programs:
-                    self._strings_cache[program_id] = rows
-            return rows
+        return self.cached_artifact(program_id, "strings_index", loader)
 
-    def save(self, program_id: str) -> None:
+    def save(
+        self,
+        program_id: str,
+        *,
+        preserve_search_index: bool = False,
+        preserve_memory_mirror: bool = False,
+    ) -> None:
         self._dispose_decompilers(program_id)
-        with self._lock:
-            self._strings_cache.pop(program_id, None)
-            self._artifact_cache.pop((program_id, "symbols_index"), None)
-            self._artifact_cache.pop((program_id, "functions_index"), None)
-            self._artifact_cache.pop((program_id, "memory_blocks_bytes"), None)
-        self.invalidate_search_index(program_id)
+        self._artifact_cache.pop_key((program_id, "strings_index"))
+        self._artifact_cache.pop_key((program_id, "symbols_index"))
+        self._artifact_cache.pop_key((program_id, "functions_index"))
+        self._artifact_cache.pop_key((program_id, "memory_blocks_bytes"))
+        if not preserve_search_index:
+            self.invalidate_search_index(program_id)
+        if not preserve_memory_mirror:
+            self.invalidate_memory_mirror(program_id)
         self.runtime.save(self.get(program_id))
+
+    def save_after_rename(
+        self,
+        program_id: str,
+        *,
+        address: str,
+        old_name: str,
+        new_name: str,
+        is_function: bool,
+    ) -> None:
+        """单点重命名后的快速持久化：原地增量同步 SQLite FTS5，避免删库重建。"""
+
+        index_synced = True
+        db_path = self.search_index_path(program_id)
+        if db_path is not None and db_path.is_file():
+            with self.search_index_lock(program_id):
+                if is_function:
+                    index_synced = search_index.update_function_name(db_path, address, new_name)
+                else:
+                    index_synced = search_index.update_symbol_name(
+                        db_path, address, old_name, new_name
+                    )
+        self.save(
+            program_id,
+            preserve_search_index=index_synced,
+            preserve_memory_mirror=True,
+        )
 
     def analyze(self, program_id: str) -> None:
         self._invalidate_objc_caches(program_id)
         self.invalidate_search_index(program_id)
+        self.invalidate_memory_mirror(program_id)
         self.runtime.analyze(self.get(program_id).getCurrentProgram())
 
     def analysis_state(self, program_id: str) -> dict[str, str | None]:
@@ -1320,6 +1432,9 @@ class ProgramWorkspace:
                 self.close(program_id)
             except BaseException as error:
                 failures.append(error)
+        pool = getattr(self, "_decompiler_pool", None)
+        if pool is not None:
+            pool.dispose_all()
         _LOGGER.info(
             "close_all: finished, %d closed, %d failed",
             len(program_ids) - len(failures),

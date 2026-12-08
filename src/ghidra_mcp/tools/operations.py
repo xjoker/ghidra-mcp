@@ -98,6 +98,104 @@ def register_operation_tools(
             if block.isInitialized() and int(block.getSize()) > 0
         ]
         total_bytes = sum(int(block.getSize()) for block in blocks)
+        mirror_getter = getattr(workspace, "get_memory_mirror", None)
+        mirror = (
+            mirror_getter(program_id, api, blocks, unsigned_bytes)
+            if callable(mirror_getter)
+            else None
+        )
+        if mirror is not None and mirror.mapping is not None:
+            mm = mirror.mapping
+            block_addrs = [
+                (blk.getStart(), blk.getStart().add(int(blk.getSize()) - 1), meta)
+                for blk, meta in zip(blocks, mirror.blocks, strict=True)
+            ]
+            for index, (block_start, block_end, meta) in enumerate(block_addrs):
+                size = meta.size
+                if start_addr is not None:
+                    if _compare_address(start_addr, block_end) > 0:
+                        continue
+                    offset = (
+                        _address_offset(start_addr, block_start)
+                        if _compare_address(start_addr, block_start) > 0
+                        else 0
+                    )
+                else:
+                    offset = 0
+                remaining_budget = scan_limit - scanned
+                if remaining_budget <= 0:
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
+                        "next_address": str(block_start.add(offset)),
+                    }
+                window_len = min(size - offset, remaining_budget)
+                window_end = offset + window_len
+                base_off = meta.file_offset
+                cursor = offset
+                while (found_file := mm.find(pattern, base_off + cursor, base_off + window_end)) >= 0:
+                    found = found_file - base_off
+                    results.append(str(block_start.add(found)))
+                    if len(results) >= max_results:
+                        next_addr: str | None
+                        if found + 1 < size:
+                            next_addr = str(block_start.add(found + 1))
+                        elif index + 1 < len(block_addrs):
+                            next_addr = str(block_addrs[index + 1][0])
+                        else:
+                            next_addr = None
+                        scanned_so_far = scanned + min(window_len, max(0, found + 1 - offset))
+                        truncated = next_addr is not None
+                        return {
+                            "matches": results,
+                            "bytes_scanned": scanned_so_far,
+                            "truncated": truncated,
+                            "truncated_reason": "max_results" if truncated else None,
+                            "scan_limit_bytes": scan_limit,
+                            "total_bytes": total_bytes,
+                            "next_address": next_addr,
+                        }
+                    cursor = found + 1
+                scanned += window_len
+                if window_end < size:
+                    resume = (
+                        max(offset + 1, window_end - (len(pattern) - 1))
+                        if window_end > offset
+                        else window_end
+                    )
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
+                        "next_address": str(block_start.add(resume)),
+                    }
+                if scanned >= scan_limit and index + 1 < len(block_addrs):
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
+                        "next_address": str(block_addrs[index + 1][0]),
+                    }
+            return {
+                "matches": results,
+                "bytes_scanned": scanned,
+                "truncated": False,
+                "truncated_reason": None,
+                "scan_limit_bytes": scan_limit,
+                "total_bytes": total_bytes,
+                "next_address": None,
+            }
+
         cached_loader = getattr(workspace, "cached_artifact", None)
         if callable(cached_loader) and total_bytes <= _MEMORY_CACHE_MAX_TOTAL_BYTES:
 

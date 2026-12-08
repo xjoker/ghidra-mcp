@@ -524,6 +524,7 @@ def create_mcp_app(
     transfer: FileTransfer,
     host_paths: Iterable[Path | str | None] = (),
     telemetry: ToolTelemetry | None = None,
+    cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -584,7 +585,9 @@ def create_mcp_app(
     }
 
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
-    async def health(_request: Request) -> Response:
+    async def health(request: Request) -> Response:
+        if request.query_params.get("verbose") == "1" and cache_stats_provider is not None:
+            return JSONResponse({**health_payload, "caches": cache_stats_provider()})
         return JSONResponse(health_payload)
 
     register_transfer_routes(app, transfer)

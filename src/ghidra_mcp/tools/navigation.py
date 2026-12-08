@@ -111,7 +111,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
 
-        db_path = ensure_search_index(workspace, program_id)
+        db_path = ensure_search_index(workspace, program_id, domain="functions")
         if db_path is not None:
             rows = query_functions(db_path, offset=offset, limit=limit, contains=contains)
             api = workspace.get(program_id)

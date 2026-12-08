@@ -1,7 +1,12 @@
 """持久化 SQLite（B-Tree + FTS5 trigram）只读搜索索引。
 
-在 JVM 内通过 ``ghidra.mcp.FastIndexExporter`` 一次批量导出函数、符号、字符串 TSV，
-写入程序项目目录旁的 ``<project>.mcp_index.sqlite3``，重启容器后无需重新扫描即可直接复用。
+面向超大型目标设计：
+1. **按域懒构建**：``functions``、``symbols``、``strings`` 各自独立按需从 JVM 导出与建表，
+   避免只查函数列表时被迫等待数千万符号建库；向下兼容旧版 ``built=1`` 全量索引。
+2. **磁盘双阈值 LRU 配额**：每次查询刷新活跃时间，新建索引时自动按配额与最小剩余空间淘汰
+   最久未使用的非活跃程序索引。
+3. **单点写操作增量同步**：重命名函数/符号时直接原地更新对应行与 FTS5 索引（<1 ms），
+   不再因改一个名字而整库删除重建。
 """
 
 from __future__ import annotations
@@ -14,12 +19,15 @@ import sqlite3
 import tempfile
 import threading
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = "1"
 _BATCH_SIZE = 20_000
 _THREAD_LOCAL = threading.local()
+
+IndexDomain = Literal["functions", "symbols", "strings"]
+_VALID_DOMAINS = frozenset({"functions", "symbols", "strings"})
 
 
 def unescape_tsv_field(value: str) -> str:
@@ -73,8 +81,8 @@ def _load_exporter_class() -> Any | None:
 
 def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
     stat = db_path.stat()
-    cache_key = (str(db_path), stat.st_ino, stat.st_mtime_ns)
-    conns: dict[str, tuple[tuple[str, int, int], sqlite3.Connection]] = getattr(
+    cache_key = (str(db_path), stat.st_ino)
+    conns: dict[str, tuple[tuple[str, int], sqlite3.Connection]] = getattr(
         _THREAD_LOCAL, "conns", None
     )
     if conns is None:
@@ -104,19 +112,206 @@ def _expected_function_count(program: Any) -> int | None:
     return int(count_fn()) if callable(count_fn) else None
 
 
-def _is_valid_index(db_path: Path, expected_fn_count: int | None) -> bool:
+def _read_meta(db_path: Path) -> dict[str, str] | None:
     if not db_path.is_file():
-        return False
+        return None
     try:
         conn = _get_ro_connection(db_path)
-        meta = dict(conn.execute("SELECT key, value FROM _meta").fetchall())
+        return dict(conn.execute("SELECT key, value FROM _meta").fetchall())
     except Exception:
+        return None
+
+
+def _is_domain_ready(
+    db_path: Path, domain: IndexDomain, expected_fn_count: int | None
+) -> bool:
+    meta = _read_meta(db_path)
+    if meta is None or meta.get("schema_version") != _SCHEMA_VERSION:
         return False
-    if meta.get("schema_version") != _SCHEMA_VERSION or meta.get("built") != "1":
+    built_flag = meta.get(f"{domain}_built") == "1" or meta.get("built") == "1"
+    if not built_flag:
         return False
-    if expected_fn_count is not None and meta.get("function_count") != str(expected_fn_count):
-        return False
+    if domain == "functions" and expected_fn_count is not None:
+        recorded = meta.get("function_count")
+        if recorded is not None and recorded != str(expected_fn_count):
+            return False
     return True
+
+
+def _ensure_meta_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO _meta(key, value) VALUES ('schema_version', ?)",
+        (_SCHEMA_VERSION,),
+    )
+
+
+def _build_domain_on_conn(
+    conn: sqlite3.Connection,
+    domain: IndexDomain,
+    tsv_path: Path,
+    *,
+    expected_fn_count: int | None = None,
+) -> int:
+    _ensure_meta_table(conn)
+    if domain == "functions":
+        conn.executescript(
+            """
+            DROP TABLE IF EXISTS functions_fts;
+            DROP TABLE IF EXISTS functions;
+            CREATE TABLE functions (
+                id INTEGER PRIMARY KEY,
+                entry_point TEXT NOT NULL,
+                name TEXT NOT NULL,
+                external INTEGER NOT NULL,
+                thunk INTEGER NOT NULL
+            );
+            CREATE INDEX idx_functions_entry ON functions(entry_point);
+            """
+        )
+        count = _import_functions(conn, tsv_path)
+        conn.executescript(
+            """
+            CREATE VIRTUAL TABLE functions_fts USING fts5(
+                name, content='functions', content_rowid='id', tokenize='trigram'
+            );
+            INSERT INTO functions_fts(functions_fts) VALUES('rebuild');
+            """
+        )
+        recorded_fn_count = expected_fn_count if expected_fn_count is not None else count
+        conn.executemany(
+            "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
+            (
+                ("functions_built", "1"),
+                ("function_count", str(recorded_fn_count)),
+            ),
+        )
+        return count
+
+    if domain == "symbols":
+        conn.executescript(
+            """
+            DROP TABLE IF EXISTS symbols_fts;
+            DROP TABLE IF EXISTS symbols;
+            CREATE TABLE symbols (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                address TEXT NOT NULL,
+                type TEXT NOT NULL,
+                source TEXT NOT NULL,
+                is_primary INTEGER NOT NULL
+            );
+            CREATE INDEX idx_symbols_addr ON symbols(address);
+            """
+        )
+        count = _import_symbols(conn, tsv_path)
+        conn.executescript(
+            """
+            CREATE VIRTUAL TABLE symbols_fts USING fts5(
+                name, content='symbols', content_rowid='id', tokenize='trigram'
+            );
+            INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild');
+            """
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
+            (
+                ("symbols_built", "1"),
+                ("symbol_count", str(count)),
+            ),
+        )
+        return count
+
+    if domain == "strings":
+        conn.executescript(
+            """
+            DROP TABLE IF EXISTS strings_fts;
+            DROP TABLE IF EXISTS strings;
+            CREATE TABLE strings (
+                id INTEGER PRIMARY KEY,
+                address TEXT NOT NULL,
+                length INTEGER NOT NULL,
+                data_type TEXT NOT NULL,
+                value TEXT NOT NULL,
+                unquoted TEXT NOT NULL
+            );
+            """
+        )
+        count = _import_strings(conn, tsv_path)
+        conn.executescript(
+            """
+            CREATE VIRTUAL TABLE strings_fts USING fts5(
+                value, unquoted, content='strings', content_rowid='id', tokenize='trigram'
+            );
+            INSERT INTO strings_fts(strings_fts) VALUES('rebuild');
+            """
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
+            (
+                ("strings_built", "1"),
+                ("string_count", str(count)),
+            ),
+        )
+        return count
+
+    raise ValueError(f"未知索引域：{domain}")
+
+
+def build_domain_from_tsv(
+    db_path: Path,
+    *,
+    domain: IndexDomain,
+    tsv_path: Path,
+    expected_fn_count: int | None = None,
+) -> int:
+    """按域增量构建 SQLite 表与 FTS5 索引；首次创建时走临时文件原子替换。"""
+
+    if domain not in _VALID_DOMAINS:
+        raise ValueError(f"未知索引域：{domain}")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not db_path.is_file():
+        tmp_path = db_path.with_name(f"{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            conn = sqlite3.connect(str(tmp_path))
+            try:
+                conn.execute("PRAGMA synchronous=OFF")
+                conn.execute("PRAGMA journal_mode=OFF")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-131072")
+                count = _build_domain_on_conn(
+                    conn, domain, tsv_path, expected_fn_count=expected_fn_count
+                )
+                conn.commit()
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.commit()
+            finally:
+                conn.close()
+            os.replace(tmp_path, db_path)
+            return count
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-131072")
+        count = _build_domain_on_conn(
+            conn, domain, tsv_path, expected_fn_count=expected_fn_count
+        )
+        conn.commit()
+        return count
+    finally:
+        conn.close()
 
 
 def build_sqlite_from_tsvs(
@@ -127,7 +322,7 @@ def build_sqlite_from_tsvs(
     strings_tsv: Path,
     expected_fn_count: int | None = None,
 ) -> dict[str, int]:
-    """从 TSV 批量导入并原子替换 SQLite（含 B-Tree 与 FTS5 trigram 索引）。"""
+    """一次性从三份 TSV 批量构建完整 SQLite 索引（用于测试或批量预热）。"""
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = db_path.with_name(f"{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
@@ -138,73 +333,12 @@ def build_sqlite_from_tsvs(
             conn.execute("PRAGMA journal_mode=OFF")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA cache_size=-131072")
-            conn.executescript(
-                """
-                CREATE TABLE _meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                CREATE TABLE functions (
-                    id INTEGER PRIMARY KEY,
-                    entry_point TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    external INTEGER NOT NULL,
-                    thunk INTEGER NOT NULL
-                );
-                CREATE TABLE symbols (
-                    id INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    address TEXT NOT NULL,
-                    type TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    is_primary INTEGER NOT NULL
-                );
-                CREATE TABLE strings (
-                    id INTEGER PRIMARY KEY,
-                    address TEXT NOT NULL,
-                    length INTEGER NOT NULL,
-                    data_type TEXT NOT NULL,
-                    value TEXT NOT NULL,
-                    unquoted TEXT NOT NULL
-                );
-                """
+            fn_count = _build_domain_on_conn(
+                conn, "functions", functions_tsv, expected_fn_count=expected_fn_count
             )
-
-            fn_count = _import_functions(conn, functions_tsv)
-            sym_count = _import_symbols(conn, symbols_tsv)
-            str_count = _import_strings(conn, strings_tsv)
-
-            conn.executescript(
-                """
-                CREATE VIRTUAL TABLE functions_fts USING fts5(
-                    name, content='functions', content_rowid='id', tokenize='trigram'
-                );
-                INSERT INTO functions_fts(functions_fts) VALUES('rebuild');
-
-                CREATE VIRTUAL TABLE symbols_fts USING fts5(
-                    name, content='symbols', content_rowid='id', tokenize='trigram'
-                );
-                INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild');
-
-                CREATE VIRTUAL TABLE strings_fts USING fts5(
-                    value, unquoted, content='strings', content_rowid='id', tokenize='trigram'
-                );
-                INSERT INTO strings_fts(strings_fts) VALUES('rebuild');
-                """
-            )
-            recorded_fn_count = (
-                expected_fn_count if expected_fn_count is not None else fn_count
-            )
-            conn.executemany(
-                "INSERT INTO _meta(key, value) VALUES (?, ?)",
-                (
-                    ("schema_version", _SCHEMA_VERSION),
-                    ("built", "1"),
-                    ("function_count", str(recorded_fn_count)),
-                    ("symbol_count", str(sym_count)),
-                    ("string_count", str(str_count)),
-                ),
-            )
+            sym_count = _build_domain_on_conn(conn, "symbols", symbols_tsv)
+            str_count = _build_domain_on_conn(conn, "strings", strings_tsv)
+            conn.execute("INSERT OR REPLACE INTO _meta(key, value) VALUES ('built', '1')")
             conn.commit()
             conn.execute("PRAGMA journal_mode=WAL")
             conn.commit()
@@ -325,8 +459,12 @@ def _import_strings(conn: sqlite3.Connection, path: Path) -> int:
     return count
 
 
-def ensure_search_index(workspace: Any, program_id: str) -> Path | None:
-    """确保该程序拥有最新持久化 SQLite 索引；不可用时返回 None（由调用方回退）。"""
+def ensure_search_index(
+    workspace: Any,
+    program_id: str,
+    domain: IndexDomain = "functions",
+) -> Path | None:
+    """按域懒构建持久化 SQLite 索引；不可用时返回 None（由调用方回退）。"""
 
     path_fn = getattr(workspace, "search_index_path", None)
     lock_fn = getattr(workspace, "search_index_lock", None)
@@ -336,9 +474,12 @@ def ensure_search_index(workspace: Any, program_id: str) -> Path | None:
     if db_path is None:
         return None
 
+    disk_budget = getattr(workspace, "disk_cache_budget", None)
     program = workspace.get(program_id).getCurrentProgram()
-    expected_fn_count = _expected_function_count(program)
-    if _is_valid_index(db_path, expected_fn_count):
+    expected_fn_count = _expected_function_count(program) if domain == "functions" else None
+    if _is_domain_ready(db_path, domain, expected_fn_count):
+        if disk_budget is not None:
+            disk_budget.touch(db_path)
         return db_path
 
     exporter = _load_exporter_class()
@@ -346,35 +487,148 @@ def ensure_search_index(workspace: Any, program_id: str) -> Path | None:
         return None
 
     with lock_fn(program_id):
-        if _is_valid_index(db_path, expected_fn_count):
+        if _is_domain_ready(db_path, domain, expected_fn_count):
+            if disk_budget is not None:
+                disk_budget.touch(db_path)
             return db_path
         t0 = monotonic()
         with tempfile.TemporaryDirectory(prefix="ghidra-mcp-idx-") as tmp_dir:
-            tmp_root = Path(tmp_dir)
-            fn_tsv = tmp_root / "functions.tsv"
-            sym_tsv = tmp_root / "symbols.tsv"
-            str_tsv = tmp_root / "strings.tsv"
-            exporter.exportAll(program, str(fn_tsv), str(sym_tsv), str(str_tsv))
+            tsv_path = Path(tmp_dir) / f"{domain}.tsv"
+            if domain == "functions":
+                exporter.exportFunctions(program, str(tsv_path))
+            elif domain == "symbols":
+                exporter.exportSymbols(program, str(tsv_path))
+            elif domain == "strings":
+                exporter.exportStrings(program, str(tsv_path))
+            else:
+                raise ValueError(f"未知索引域：{domain}")
             t_export = monotonic() - t0
-            counts = build_sqlite_from_tsvs(
+            count = build_domain_from_tsv(
                 db_path,
-                functions_tsv=fn_tsv,
-                symbols_tsv=sym_tsv,
-                strings_tsv=str_tsv,
+                domain=domain,
+                tsv_path=tsv_path,
                 expected_fn_count=expected_fn_count,
             )
             t_total = monotonic() - t0
+            if disk_budget is not None:
+                disk_budget.touch(db_path)
+                protected_paths = (
+                    workspace.active_disk_cache_paths()
+                    if callable(getattr(workspace, "active_disk_cache_paths", None))
+                    else (db_path,)
+                )
+                disk_budget.enforce(protected=protected_paths)
             _LOGGER.info(
-                "构建持久化搜索索引完成：program_id=%s functions=%d symbols=%d strings=%d "
-                "export=%.2fs total=%.2fs",
+                "按域构建持久化搜索索引完成：program_id=%s domain=%s rows=%d export=%.2fs total=%.2fs",
                 program_id,
-                counts["functions"],
-                counts["symbols"],
-                counts["strings"],
+                domain,
+                count,
                 t_export,
                 t_total,
             )
     return db_path
+
+
+def update_function_name(db_path: Path, entry_point: str, new_name: str) -> bool:
+    """原地增量更新 SQLite 中的函数名与 FTS5 索引（<1 ms），避免整库重建。"""
+
+    meta = _read_meta(db_path)
+    if meta is None:
+        return True
+    has_functions = meta.get("functions_built") == "1" or meta.get("built") == "1"
+    has_symbols = meta.get("symbols_built") == "1" or meta.get("built") == "1"
+    if not has_functions and not has_symbols:
+        return True
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        old_names: set[str] = set()
+        if has_functions:
+            rows = conn.execute(
+                "SELECT id, name FROM functions WHERE entry_point = ?", (entry_point,)
+            ).fetchall()
+            for row_id, old_name in rows:
+                old_names.add(old_name)
+                conn.execute(
+                    "INSERT INTO functions_fts(functions_fts, rowid, name) VALUES('delete', ?, ?)",
+                    (row_id, old_name),
+                )
+                conn.execute("UPDATE functions SET name = ? WHERE id = ?", (new_name, row_id))
+                conn.execute(
+                    "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
+                )
+        if has_symbols:
+            sym_rows = conn.execute(
+                "SELECT id, name FROM symbols WHERE address = ? AND type = 'Function'",
+                (entry_point,),
+            ).fetchall()
+            for row_id, old_name in sym_rows:
+                if not old_names or old_name in old_names:
+                    conn.execute(
+                        "INSERT INTO symbols_fts(symbols_fts, rowid, name) VALUES('delete', ?, ?)",
+                        (row_id, old_name),
+                    )
+                    conn.execute("UPDATE symbols SET name = ? WHERE id = ?", (new_name, row_id))
+                    conn.execute(
+                        "INSERT INTO symbols_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
+                    )
+        conn.commit()
+        return True
+    except Exception:
+        _LOGGER.warning("增量更新函数名索引失败，将退回重建", exc_info=True)
+        return False
+    finally:
+        conn.close()
+
+
+def update_symbol_name(
+    db_path: Path, address: str, old_name: str, new_name: str
+) -> bool:
+    """原地增量更新 SQLite 中的符号名与 FTS5 索引（<1 ms）。"""
+
+    meta = _read_meta(db_path)
+    if meta is None:
+        return True
+    has_symbols = meta.get("symbols_built") == "1" or meta.get("built") == "1"
+    has_functions = meta.get("functions_built") == "1" or meta.get("built") == "1"
+    if not has_symbols and not has_functions:
+        return True
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    try:
+        if has_symbols:
+            rows = conn.execute(
+                "SELECT id, name FROM symbols WHERE address = ? AND name = ?",
+                (address, old_name),
+            ).fetchall()
+            for row_id, cur_name in rows:
+                conn.execute(
+                    "INSERT INTO symbols_fts(symbols_fts, rowid, name) VALUES('delete', ?, ?)",
+                    (row_id, cur_name),
+                )
+                conn.execute("UPDATE symbols SET name = ? WHERE id = ?", (new_name, row_id))
+                conn.execute(
+                    "INSERT INTO symbols_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
+                )
+        if has_functions:
+            fn_rows = conn.execute(
+                "SELECT id, name FROM functions WHERE entry_point = ? AND name = ?",
+                (address, old_name),
+            ).fetchall()
+            for row_id, cur_name in fn_rows:
+                conn.execute(
+                    "INSERT INTO functions_fts(functions_fts, rowid, name) VALUES('delete', ?, ?)",
+                    (row_id, cur_name),
+                )
+                conn.execute("UPDATE functions SET name = ? WHERE id = ?", (new_name, row_id))
+                conn.execute(
+                    "INSERT INTO functions_fts(rowid, name) VALUES(?, ?)", (row_id, new_name)
+                )
+        conn.commit()
+        return True
+    except Exception:
+        _LOGGER.warning("增量更新符号名索引失败，将退回重建", exc_info=True)
+        return False
+    finally:
+        conn.close()
 
 
 def query_functions(

@@ -322,3 +322,145 @@ def test_cached_memory_search_avoids_repeated_get_bytes() -> None:
     assert r2["truncated"] is False
     # 两次搜索仅调用一次底层 getBytes
     assert get_bytes_calls["count"] == 1
+
+
+def test_global_decompiler_pool_enforces_max_total_lru_and_idle_ttl() -> None:
+    from ghidra_mcp.cache_policy import GlobalDecompilerPool
+
+    class _D:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    pool = GlobalDecompilerPool(max_total=2, idle_seconds=60.0)
+    d1, d2, d3 = _D("d1"), _D("d2"), _D("d3")
+
+    pool.checkin("p1", None, d1, now=100.0)
+    pool.checkin("p2", None, d2, now=105.0)
+    # 超过全局上限 2，应 LRU 淘汰最旧的 d1
+    pool.checkin("p3", None, d3, now=110.0)
+    assert d1.disposed is True
+    assert d2.disposed is False
+    assert d3.disposed is False
+
+    # 超过空闲 TTL (60s) 自动回收 d2，保留仍在有效期内的 d3
+    reaped = pool.reap_expired(now=166.0)
+    assert reaped == 1
+    assert d2.disposed is True
+    assert d3.disposed is False
+
+    assert pool.checkout("p3", None, now=166.0) is d3
+    assert pool.stats()["evictions"] == 2
+
+
+def test_bounded_artifact_cache_evicts_by_bytes_and_ttl() -> None:
+    from ghidra_mcp.cache_policy import BoundedArtifactCache
+
+    cache = BoundedArtifactCache(max_bytes=2 * 1024 * 1024, idle_seconds=100.0)
+    assert cache.put(("p1", "k1"), b"a", size_bytes=1_200_000, now=10.0) is True
+    assert cache.put(("p2", "k2"), b"b", size_bytes=1_200_000, now=20.0) is True
+    # 总量超 2 MiB，应淘汰 p1
+    assert cache.get(("p1", "k1"), now=25.0) == (False, None)
+    assert cache.get(("p2", "k2"), now=25.0)[0] is True
+    # 超过 TTL 后自动淘汰 p2
+    assert cache.get(("p2", "k2"), now=130.0) == (False, None)
+    assert cache.stats()["evictions"] == 2
+
+
+def test_disk_cache_budget_evicts_oldest_unprotected_groups(tmp_path: Path) -> None:
+    import os
+
+    from ghidra_mcp.cache_policy import DiskCacheBudget
+
+    old_db = tmp_path / "old.mcp_index.sqlite3"
+    old_wal = tmp_path / "old.mcp_index.sqlite3-wal"
+    active_db = tmp_path / "active.mcp_index.sqlite3"
+    old_mem = tmp_path / "old2.mcp_mem.bin"
+    old_meta = tmp_path / "old2.mcp_mem.meta.json"
+
+    old_db.write_bytes(b"x" * (40 * 1024 * 1024))
+    old_wal.write_bytes(b"w" * 1024)
+    old_mem.write_bytes(b"m" * (40 * 1024 * 1024))
+    old_meta.write_text("{}", encoding="utf-8")
+    active_db.write_bytes(b"a" * (40 * 1024 * 1024))
+
+    os.utime(old_db, (1000, 1000))
+    os.utime(old_mem, (2000, 2000))
+    os.utime(active_db, (3000, 3000))
+
+    budget = DiskCacheBudget(tmp_path, max_bytes=64 * 1024 * 1024, min_free_bytes=0)
+    evicted = budget.enforce(protected=(active_db,))
+    assert evicted == 2
+    assert not old_db.exists()
+    assert not old_wal.exists()
+    assert not old_mem.exists()
+    assert not old_meta.exists()
+    assert active_db.exists()
+
+
+def test_mmap_memory_mirror_search_and_in_place_patch(tmp_path: Path) -> None:
+    from ghidra_mcp.memory_cache import build_or_open_memory_mirror, patch_memory_mirror
+
+    blob = bytearray(b"\x00" * 32 + b"\xde\xad\xbe\xef" + b"\x00" * 32)
+
+    class _Addr:
+        def __init__(self, v: int) -> None:
+            self.v = v
+
+        def add(self, d: int) -> "_Addr":
+            return _Addr(self.v + d)
+
+        def __str__(self) -> str:
+            return f"{self.v:08x}"
+
+    class _Blk:
+        def getStart(self) -> _Addr:
+            return _Addr(0x2000)
+
+        def getSize(self) -> int:
+            return len(blob)
+
+    class _Api:
+        def getBytes(self, addr: _Addr, length: int) -> bytes:
+            off = addr.v - 0x2000
+            return bytes(blob[off : off + length])
+
+    bin_path = tmp_path / "prog.mcp_mem.bin"
+    mirror = build_or_open_memory_mirror(bin_path, _Api(), [_Blk()], lambda b: b)
+    try:
+        assert mirror.mapping is not None
+        assert mirror.mapping.find(b"\xde\xad\xbe\xef") == 32
+        # 原地 pwrite 更新 4 字节，只读 mmap 立即看到新字节，无需重建文件
+        assert patch_memory_mirror(bin_path, "00002000", 32, b"\xca\xfe\xba\xbe") is True
+        assert mirror.mapping.find(b"\xde\xad\xbe\xef") == -1
+        assert mirror.mapping.find(b"\xca\xfe\xba\xbe") == 32
+    finally:
+        mirror.close()
+
+
+def test_lazy_per_domain_sqlite_build_and_incremental_rename(tmp_path: Path) -> None:
+    from ghidra_mcp.search_index import (
+        build_domain_from_tsv,
+        update_function_name,
+    )
+
+    fn_tsv = tmp_path / "functions.tsv"
+    fn_tsv.write_text("100001000\t_old_func_name\t0\t0\n", encoding="utf-8")
+    db_path = tmp_path / "lazy.mcp_index.sqlite3"
+
+    # 仅按需构建 functions 域
+    assert build_domain_from_tsv(db_path, domain="functions", tsv_path=fn_tsv) == 1
+    assert [r["name"] for r in query_functions(db_path, offset=0, limit=10, contains="old_func")] == [
+        "_old_func_name"
+    ]
+
+    # 单点原地重命名并增量同步 FTS5（不重建整库）
+    assert update_function_name(db_path, "100001000", "_new_super_func") is True
+    assert query_functions(db_path, offset=0, limit=10, contains="old_func") == []
+    assert [
+        r["name"] for r in query_functions(db_path, offset=0, limit=10, contains="super_func")
+    ] == ["_new_super_func"]
+

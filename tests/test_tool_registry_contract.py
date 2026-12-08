@@ -9,12 +9,13 @@ VALID_DESCRIPTION = """读取程序概要信息。
 """
 
 
-def test_default_registry_never_exposes_more_than_64_tools() -> None:
-    from ghidra_mcp.registry import ToolRegistry
+def test_default_registry_never_exposes_more_than_max_default_tools() -> None:
+    from ghidra_mcp.registry import MAX_DEFAULT_TOOLS, ToolRegistry
 
     registry = ToolRegistry()
 
-    assert len(registry.enabled_tools()) <= 66
+    assert MAX_DEFAULT_TOOLS == 9
+    assert len(registry.enabled_tools()) <= MAX_DEFAULT_TOOLS
 
 
 def test_tool_description_requires_three_sections() -> None:
@@ -64,12 +65,15 @@ def test_execution_lane_defaults_to_ghidra_and_rejects_unknown_values() -> None:
         )
 
 
-def test_default_group_accepts_66_tools_and_rejects_the_67th() -> None:
-    from ghidra_mcp.registry import RegistryError, ToolDefinition, ToolRegistry
+def test_default_group_accepts_max_default_tools_and_rejects_the_next() -> None:
+    from ghidra_mcp.registry import MAX_DEFAULT_TOOLS, RegistryError, ToolDefinition, ToolRegistry
 
+    assert MAX_DEFAULT_TOOLS == 9
     registry = ToolRegistry()
-    for index in range(66):
+    for index in range(MAX_DEFAULT_TOOLS):
         registry.register(ToolDefinition(f"tool_{index}", VALID_DESCRIPTION, lambda: None))
 
-    with pytest.raises(RegistryError, match="66"):
-        registry.register(ToolDefinition("tool_66", VALID_DESCRIPTION, lambda: None))
+    with pytest.raises(RegistryError, match=str(MAX_DEFAULT_TOOLS)):
+        registry.register(
+            ToolDefinition(f"tool_{MAX_DEFAULT_TOOLS}", VALID_DESCRIPTION, lambda: None)
+        )

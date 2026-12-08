@@ -236,7 +236,7 @@ def _register(registry, workspace, jobs=None, submitted=None):
 
 def test_operation_tools_search_analyze_and_commit_mutations():
     workspace = FakeWorkspace()
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     jobs, submitted = _register(registry, workspace)
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
@@ -286,7 +286,7 @@ def test_operation_tools_search_analyze_and_commit_mutations():
 
 
 def test_operation_tools_reject_unbounded_or_ambiguous_inputs():
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     _register(registry, FakeWorkspace())
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
     with pytest.raises(ValueError, match="十六进制"):
@@ -297,7 +297,7 @@ def test_operation_tools_reject_unbounded_or_ambiguous_inputs():
 
 def test_operation_write_rolls_back_when_persistence_fails():
     workspace = FakeWorkspace(fail_save=True)
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     _register(registry, workspace)
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
@@ -323,7 +323,7 @@ def test_memory_search_reports_scan_limit_truncation_and_resumes_across_boundary
     workspace = FakeWorkspace()
     workspace.api = PagedAPI()
     monkeypatch.setattr(operations, "_MEMORY_SEARCH_SCAN_LIMIT", 3)
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     _register(registry, workspace)
     search = {tool.name: tool.handler for tool in registry.enabled_tools()}["memory_search"]
 
@@ -373,7 +373,7 @@ def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
 
     workspace = FakeWorkspace()
     workspace.api = MultiMatchAPI()
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     _register(registry, workspace)
     search = {tool.name: tool.handler for tool in registry.enabled_tools()}["memory_search"]
 
@@ -453,7 +453,7 @@ def test_memory_search_reports_total_bytes_across_blocks_and_block_boundary_scan
     workspace = FakeWorkspace()
     workspace.api = MultiBlockAPI()
     monkeypatch.setattr(operations, "_MEMORY_SEARCH_SCAN_LIMIT", 4)
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     _register(registry, workspace)
     search = {tool.name: tool.handler for tool in registry.enabled_tools()}["memory_search"]
 

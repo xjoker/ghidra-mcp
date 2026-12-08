@@ -138,7 +138,7 @@ def test_decompiler_pool_reuses_healthy_and_evicts_failed(monkeypatch: pytest.Mo
     monkeypatch.setattr(analysis, "_new_decompile_options", _Opts)
 
     ws = _PooledFakeWorkspace(_FakeAPI())
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     analysis.register_analysis_tools(registry, ws)  # type: ignore[arg-type]
     decompile = {t.name: t.handler for t in registry.enabled_tools()}["decompile_function"]
 
@@ -316,7 +316,7 @@ def test_cached_memory_search_avoids_repeated_get_bytes() -> None:
             return blob[start : start + length]
 
     ws = _PooledFakeWorkspace(_MemAPI())
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     operations.register_operation_tools(registry, ws, None, lambda _pid: None)  # type: ignore[arg-type]
     search = {t.name: t.handler for t in registry.enabled_tools()}["memory_search"]
 
@@ -835,7 +835,7 @@ def test_metadata_write_tools_preserve_search_index_and_memory_mirror() -> None:
             )
 
     ws = _RecordingWorkspace()
-    reg = ToolRegistry()
+    reg = ToolRegistry(max_default_tools=None)
     operations.register_operation_tools(reg, ws, None, lambda _pid: None)  # type: ignore[arg-type]
     reverse.register_reverse_tools(reg, ws, None)  # type: ignore[arg-type]
     tools = {t.name: t.handler for t in reg.enabled_tools()}

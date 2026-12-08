@@ -99,7 +99,7 @@ def make_tools(tmp_path: Path, *, max_upload: int = 10_000_000):
         GhidraRuntime(install, pyghidra_module=fake), project_location=tmp_path / "projects"
     )
     transfer, _ = make_transfer(tmp_path / "xfer", max_upload_bytes=max_upload)
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     register_program_tools(registry, workspace, object(), lambda _job: None, transfer)
     register_file_tools(registry, workspace, transfer)
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}

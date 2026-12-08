@@ -44,7 +44,7 @@ def _tools(tmp_path: Path):
     workspace = Workspace()
     manager = AnalysisJobManager(AnalysisJobJournal(tmp_path / "j.sqlite3"), workspace)
     submitted: list[str] = []
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     register_operation_tools(registry, workspace, manager, submitted.append)
     return {t.name: t.handler for t in registry.enabled_tools()}, manager, workspace, submitted
 
@@ -158,7 +158,7 @@ class OpenJobs:
 def _open(workspace, jobs, **arguments):
     from ghidra_mcp.tools.programs import register_program_tools
 
-    registry = ToolRegistry()
+    registry = ToolRegistry(max_default_tools=None)
     register_program_tools(registry, workspace, jobs, lambda _job: None, SimpleNamespace())
     tools = {t.name: t.handler for t in registry.enabled_tools()}
     return tools["program_open"]("/in/app", **arguments)

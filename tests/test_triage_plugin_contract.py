@@ -85,7 +85,7 @@ class _DummyTransfer:
     max_upload_bytes = 1024
 
 
-def test_triage_plugin_disabled_by_default_keeps_66_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_triage_plugin_disabled_by_default_keeps_default_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "GHIDRA_MCP_TRIAGE_API_KEY",
         "GEMINI_API_KEY",
@@ -108,7 +108,7 @@ def test_triage_plugin_disabled_by_default_keeps_66_tools(monkeypatch: pytest.Mo
     )
     enabled = reg.enabled_tools()
     assert len(enabled) == MAX_DEFAULT_TOOLS
-    assert not any(t.name.startswith("triage_") for t in enabled)
+    assert not any(t.name == "triage" or t.name.startswith("triage_") for t in enabled)
 
 
 def test_triage_plugin_enabled_registers_three_workspace_tools_and_proxy_config(
@@ -139,14 +139,9 @@ def test_triage_plugin_enabled_registers_three_workspace_tools_and_proxy_config(
         triage_plugin=plugin,
     )
     enabled = reg.enabled_tools()
-    assert len(enabled) == MAX_DEFAULT_TOOLS + 4
+    assert len(enabled) == MAX_DEFAULT_TOOLS + 1
     triage_tools = {t.name: t for t in enabled if t.group == "triage"}
-    assert set(triage_tools) == {
-        "triage_rank_functions",
-        "triage_filter_findings",
-        "triage_behavior_matrix",
-        "triage_evaluate",
-    }
+    assert set(triage_tools) == {"triage"}
     assert all(t.scope == "workspace" for t in triage_tools.values())
 
 
@@ -212,6 +207,7 @@ def test_triage_plugin_rank_filter_matrix_and_security_scan_auto_enhance(
         program_locks=None,
         program_id="p1",
         goal="find crypto",
+        use_fingerprints=False,
     )
     assert ranked["candidates_evaluated"] == 6
     assert "hint" in ranked
@@ -241,9 +237,10 @@ def test_triage_plugin_rank_filter_matrix_and_security_scan_auto_enhance(
     assert matrix_cached["usage"]["requests_made"] == 0
 
     instructions = plugin.server_instructions()
-    assert "triage_behavior_matrix" in instructions
-    assert "triage_rank_functions" in instructions
-    assert "triage_evaluate" in instructions
+    assert "behavior_matrix" in instructions
+    assert "rank_functions" in instructions
+    assert "evaluate" in instructions
+    assert "triage(action=" in instructions
     ext = plugin.program_info_extension("p1")
     assert ext is not None and ext["enabled"] is True
 

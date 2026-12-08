@@ -614,12 +614,9 @@ def register_triage_tools(
             "warning": "；".join(warnings) if warnings else None,
             "findings": findings,
         }
-        if triage_plugin is not None and triage_plugin.enabled:
-            should_triage = (
-                triage if triage is not None else bool(triage_plugin.config.auto_security_scan)
-            )
-            if should_triage:
-                return triage_plugin.enhance_security_scan(program_id, report)
+        # 外部 AI 分诊增强已迁移至锁外 post_unlock_enricher（facade/server），
+        # 避免在持有 ProgramLocks 读锁期间发起外部 HTTP 请求阻塞写锁与按需分析。
+        _ = (triage, triage_plugin)
         return report
 
     def _promote_deny_attach(program: Any, hit: security.Hit) -> security.Hit:

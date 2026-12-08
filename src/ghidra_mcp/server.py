@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from contextlib import nullcontext
 from functools import partial, wraps
 from hashlib import sha256
 import hmac
@@ -15,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from threading import Condition
+from threading import Condition, Lock
 from time import monotonic
 from typing import Any, Callable, Iterable
 
@@ -28,6 +29,7 @@ from starlette.responses import JSONResponse, Response
 from .analysis_jobs import ProgramBusyError
 from .concurrency import ProgramLocks
 from .files import FileTransfer
+from .prompts import register_prompts
 from .registry import ToolDefinition, ToolRegistry
 from .runtime import WorkspaceError, ensure_context_class_loader
 from .telemetry import ToolTelemetry
@@ -380,6 +382,349 @@ async def _run_holding_turn(
     return result, mode, wait_ms, run_ms
 
 
+_ENRICHER_TIMEOUT_SECONDS = 2.5
+_ENRICHER_FAILURE_THRESHOLD = 2
+_ENRICHER_RECOVERY_SECONDS = 60.0
+
+
+class PostUnlockCircuitBreaker:
+    """线程安全的锁外增强快熔断器：2.5s 超时，连续 2 次失败/超时后熔断 60s，到期进入半开探测。
+
+    任何超时或异常均 fail-open 返回原始结果，绝不阻塞 ProgramLocks 或破坏核心工具。
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = _ENRICHER_TIMEOUT_SECONDS,
+        failure_threshold: int = _ENRICHER_FAILURE_THRESHOLD,
+        recovery_seconds: float = _ENRICHER_RECOVERY_SECONDS,
+        max_workers: int = 4,
+    ) -> None:
+        self.timeout_seconds = float(timeout_seconds)
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.recovery_seconds = float(recovery_seconds)
+        self._lock = Lock()
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+        self._half_open_in_flight = False
+        self._executor = ThreadPoolExecutor(
+            max_workers=max(1, int(max_workers)),
+            thread_name_prefix="ghidra-mcp-enricher",
+        )
+
+    @property
+    def state(self) -> str:
+        now = monotonic()
+        with self._lock:
+            if self._open_until <= 0.0:
+                return "closed"
+            if now < self._open_until:
+                return "open"
+            return "half_open"
+
+    def _allow_attempt(self) -> tuple[bool, bool]:
+        """返回 (allowed, is_half_open_probe)。"""
+
+        now = monotonic()
+        with self._lock:
+            if self._open_until <= 0.0:
+                return True, False
+            if now < self._open_until:
+                return False, False
+            if self._half_open_in_flight:
+                return False, False
+            self._half_open_in_flight = True
+            return True, True
+
+    def _record_success(self, is_probe: bool) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._open_until = 0.0
+            if is_probe:
+                self._half_open_in_flight = False
+
+    def _record_failure(self, is_probe: bool) -> None:
+        now = monotonic()
+        with self._lock:
+            if is_probe:
+                self._half_open_in_flight = False
+                self._consecutive_failures = self.failure_threshold
+                self._open_until = now + self.recovery_seconds
+                return
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.failure_threshold:
+                self._open_until = now + self.recovery_seconds
+
+    def run_sync(self, enricher: Callable[[Any], Any], raw_result: Any) -> Any:
+        allowed, is_probe = self._allow_attempt()
+        if not allowed:
+            return raw_result
+        try:
+            future = self._executor.submit(enricher, raw_result)
+            enriched = future.result(timeout=self.timeout_seconds)
+        except (FutureTimeoutError, TimeoutError):
+            self._record_failure(is_probe)
+            _LOGGER.warning(
+                "post_unlock_enricher 超时（>%.1fs），已 fail-open 返回原始结果",
+                self.timeout_seconds,
+            )
+            return raw_result
+        except Exception:  # noqa: BLE001 - 锁外增强失败绝不影响核心工具结果
+            self._record_failure(is_probe)
+            _LOGGER.warning("post_unlock_enricher 执行异常，已 fail-open 返回原始结果", exc_info=True)
+            return raw_result
+        self._record_success(is_probe)
+        return raw_result if enriched is None else enriched
+
+    async def run_async(self, enricher: Callable[[Any], Any], raw_result: Any) -> Any:
+        allowed, is_probe = self._allow_attempt()
+        if not allowed:
+            return raw_result
+        try:
+            future = self._executor.submit(enricher, raw_result)
+            enriched = await asyncio.wait_for(
+                asyncio.wrap_future(future), timeout=self.timeout_seconds
+            )
+        except (asyncio.TimeoutError, FutureTimeoutError, TimeoutError):
+            self._record_failure(is_probe)
+            _LOGGER.warning(
+                "post_unlock_enricher 异步超时（>%.1fs），已 fail-open 返回原始结果",
+                self.timeout_seconds,
+            )
+            return raw_result
+        except Exception:  # noqa: BLE001 - 锁外增强失败绝不影响核心工具结果
+            self._record_failure(is_probe)
+            _LOGGER.warning("post_unlock_enricher 异步异常，已 fail-open 返回原始结果", exc_info=True)
+            return raw_result
+        self._record_success(is_probe)
+        return raw_result if enriched is None else enriched
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False)
+
+
+class InternalToolRunner:
+    """锁安全的内部能力执行器，供门面工具与 ghidra_exec 沙箱复用。
+
+    与 ``_async_handler`` 保持一致的调度与锁契约：
+    - ``execution_lane == "control"`` -> ``control_executor``
+    - ``scope == "workspace"`` -> ``executor``
+    - ``scope == "program"`` -> ``program_guard`` + ``_can_bypass_program_busy`` MVCC 免锁直读 +
+      ``_uses_read_lock`` / ``_requires_write_lock`` + ``ProgramLocks`` 读写锁；
+    - 所有 ``post_unlock_enricher`` 严格在释放 ``ProgramLocks`` 之后运行，并受 2.5s 快熔断保护。
+    """
+
+    def __init__(
+        self,
+        internal_registry: ToolRegistry,
+        *,
+        executor: GhidraToolExecutor | None = None,
+        control_executor: ControlToolExecutor | None = None,
+        program_locks: ProgramLocks | None = None,
+        program_guard: Callable[[str], None] | None = None,
+        circuit_breaker: PostUnlockCircuitBreaker | None = None,
+    ) -> None:
+        self.internal_registry = internal_registry
+        self._executor = executor
+        self._control_executor = control_executor
+        self._locks = program_locks
+        self._program_guard = program_guard
+        self.circuit_breaker = circuit_breaker or PostUnlockCircuitBreaker()
+
+    def bind_runtime(
+        self,
+        *,
+        executor: GhidraToolExecutor | None = None,
+        control_executor: ControlToolExecutor | None = None,
+        program_locks: ProgramLocks | None = None,
+        program_guard: Callable[[str], None] | None = None,
+    ) -> None:
+        if executor is not None:
+            self._executor = executor
+        if control_executor is not None:
+            self._control_executor = control_executor
+        if program_locks is not None:
+            self._locks = program_locks
+        if program_guard is not None:
+            self._program_guard = program_guard
+
+    def _resolve_tool(self, name: str) -> ToolDefinition:
+        tool = self.internal_registry.get(name)
+        if tool is None:
+            raise ToolInputError(f"未知内部能力：{name}")
+        return tool
+
+    def run_sync(
+        self,
+        name: str,
+        kwargs: dict[str, Any] | None = None,
+        *,
+        post_unlock_enricher: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        tool = self._resolve_tool(name)
+        call_kwargs = dict(kwargs or {})
+        enricher = post_unlock_enricher or tool.post_unlock_enricher
+        try:
+            ensure_context_class_loader()
+        except Exception:  # noqa: BLE001
+            pass
+
+        if tool.execution_lane == "control" or tool.scope == "workspace":
+            result = tool.handler(**call_kwargs)
+        else:
+            program_id = _program_id_argument(tool, (), call_kwargs)
+            guard = self._program_guard
+            bypassed = False
+            if guard is not None:
+                try:
+                    guard(program_id)
+                except ProgramBusyError:
+                    if _can_bypass_program_busy(tool, (), call_kwargs):
+                        result = tool.handler(**call_kwargs)
+                        bypassed = True
+                    else:
+                        raise
+            if not bypassed:
+                if _can_bypass_program_busy(tool, (), call_kwargs):
+                    result = tool.handler(**call_kwargs)
+                else:
+                    is_read = _uses_read_lock(tool)
+                    if is_read:
+                        write_checker = getattr(tool.handler, "_requires_write_lock", None)
+                        if callable(write_checker):
+                            bound = _bind_arguments_with_defaults(tool, (), call_kwargs)
+                            if write_checker(bound):
+                                is_read = False
+                    locks = self._locks
+                    if locks is None:
+                        lock_ctx: Any = nullcontext()
+                    elif is_read:
+                        lock_ctx = locks.hold_read(program_id)
+                    else:
+                        lock_ctx = locks.hold(program_id)
+                    with lock_ctx:
+                        if guard is not None:
+                            guard(program_id)
+                        result = tool.handler(**call_kwargs)
+
+        if enricher is not None:
+            return self.circuit_breaker.run_sync(enricher, result)
+        return result
+
+    async def run_async(
+        self,
+        name: str,
+        kwargs: dict[str, Any] | None = None,
+        *,
+        post_unlock_enricher: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        tool = self._resolve_tool(name)
+        call_kwargs = dict(kwargs or {})
+        enricher = post_unlock_enricher or tool.post_unlock_enricher
+
+        if tool.execution_lane == "control":
+            if self._control_executor is not None:
+                result = await self._control_executor.run(tool.handler, **call_kwargs)
+            else:
+                result = await asyncio.to_thread(_on_worker(partial(tool.handler, **call_kwargs)))
+        elif tool.scope == "workspace":
+            if self._executor is not None:
+                result = await self._executor.run(tool.handler, **call_kwargs)
+            else:
+                result = await asyncio.to_thread(_on_worker(partial(tool.handler, **call_kwargs)))
+        else:
+            program_id = _program_id_argument(tool, (), call_kwargs)
+            guard = self._program_guard
+            bypassed = False
+            if guard is not None:
+                try:
+                    guard(program_id)
+                except ProgramBusyError:
+                    if _can_bypass_program_busy(tool, (), call_kwargs):
+                        if self._control_executor is not None:
+                            result = await self._control_executor.run(tool.handler, **call_kwargs)
+                        else:
+                            result = await asyncio.to_thread(
+                                _on_worker(partial(tool.handler, **call_kwargs))
+                            )
+                        bypassed = True
+                    else:
+                        raise
+            if not bypassed:
+                if _can_bypass_program_busy(tool, (), call_kwargs):
+                    if self._locks is not None and self._locks.is_held(program_id):
+                        runner_exec: Any = self._control_executor or self._executor
+                    else:
+                        runner_exec = self._executor or self._control_executor
+                    if runner_exec is not None:
+                        result = await runner_exec.run(tool.handler, **call_kwargs)
+                    else:
+                        result = await asyncio.to_thread(
+                            _on_worker(partial(tool.handler, **call_kwargs))
+                        )
+                elif self._executor is not None and self._locks is not None:
+                    result, _, _, _ = await _run_holding_turn(
+                        self._executor,
+                        self._locks,
+                        program_id,
+                        guard,
+                        tool,
+                        (),
+                        call_kwargs,
+                    )
+                else:
+                    result = await asyncio.to_thread(
+                        self.run_sync, name, call_kwargs, post_unlock_enricher=None
+                    )
+
+        if enricher is not None:
+            return await self.circuit_breaker.run_async(enricher, result)
+        return result
+
+
+def build_server_instructions(*, triage_enabled: bool = False) -> str:
+    """面向所有 MCP 客户端的 10 工具 AI-Native 逆向工作流指南。"""
+
+    triage_block = (
+        "- **10 候选法则（Rule of 10）**：候选函数/类/发现 > 10 个时，严禁串行逐个 `decompile`；"
+        "优先用 `triage`（0 output tokens 单次前向排序/多头分类/补丁分诊）或 `ghidra_exec` 批量并发筛选到 Top 5 后再精读。\n"
+        "- **零输出降噪（focus）**：在 `xrefs`、`search`、`decompile` 中传入 `focus='你的分析目标'`，"
+        "服务端会在释放程序锁后自动完成语义降噪与超大函数切片大纲。\n"
+        "- **服务端 AI 分诊（triage）**：未知二进制先调 `triage(action='behavior_matrix', program_id=...)`；"
+        "无符号/巨型二进制找入口用 `triage(action='rank_functions', program_id=..., goal=...)`；"
+        "新旧版本对比用 `triage(action='patch_diff', program_id=old, compare_program_id=new)`。\n"
+        if triage_enabled
+        else (
+            "- **10 候选法则（Rule of 10）**：候选函数/类/发现 > 10 个时，严禁串行逐个 `decompile`；"
+            "改用 `ghidra_exec` 在服务端一次脚本过滤、关联并并发反编译，把结果收敛到 Top 5。\n"
+        )
+    )
+    return (
+        "ghidra-mcp 10 工具 AI-Native 逆向工作流：\n"
+        "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
+        "`program(action='list', args={'include_restorable': True})` 恢复）→ `search` / `xrefs` / "
+        "`security_scan` / `decompile` / `inspect` / `edit`。\n"
+        f"{triage_block}"
+        "- **代码模式（ghidra_exec）**：凡需多步过滤、跨表关联、并发反编译或批量重命名/打标，直接用 "
+        "`ghidra_exec(code=...)` 在 1 次工具调用内完成（内置 `ghidra.*` 全部 66 项底层能力与 `parallel()`）。\n"
+        "- **自描述帮助**：不确定子动作参数时，对任意门面工具传 `action='help'` / `kind='help'`，"
+        "或调用 `ghidra_exec(code='help()')` 查看精确签名。"
+    )
+
+
+def _select_server_instructions(
+    instructions: str | None, *, triage_enabled: bool
+) -> str:
+    if not instructions:
+        return build_server_instructions(triage_enabled=triage_enabled)
+    # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为 10 工具指南。
+    legacy_markers = ("triage_behavior_matrix", "strings_list", "triage_rank_functions")
+    if any(marker in instructions for marker in legacy_markers):
+        return build_server_instructions(triage_enabled=triage_enabled)
+    return instructions
+
+
 def _async_handler(
     tool: ToolDefinition,
     executor: GhidraToolExecutor,
@@ -388,14 +733,17 @@ def _async_handler(
     program_guard: Callable[[str], None] | None,
     host_paths: tuple[str, ...] = (),
     telemetry: ToolTelemetry | None = None,
+    circuit_breaker: PostUnlockCircuitBreaker | None = None,
 ) -> Any:
     """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
 
     错误文本若含服务端路径，会被换成不含路径的替身（见 ``_client_safe_error``）。
     所有通道的调用耗时与脱敏出入参摘要统一写入 ``telemetry``。
+    若工具声明了 ``post_unlock_enricher``，严格在释放程序锁之后执行并受快熔断保护。
     """
 
     recorder = telemetry or ToolTelemetry(None)
+    breaker = circuit_breaker or PostUnlockCircuitBreaker()
 
     async def dispatch(
         args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -457,6 +805,8 @@ def _async_handler(
             if replacement is None:
                 raise
             raise replacement from error
+        if tool.post_unlock_enricher is not None:
+            result = await breaker.run_async(tool.post_unlock_enricher, result)
         recorder.record(
             tool=tool.name,
             mode=mode,
@@ -579,29 +929,13 @@ def create_mcp_app(
         verifier = StaticTokenVerifier(auth_token)
     app = FastMCP(
         "ghidra-mcp",
-        instructions=instructions,
+        instructions=_select_server_instructions(instructions, triage_enabled=triage_enabled),
         host=host,
         port=port,
         auth=auth,
         token_verifier=verifier,
     )
-    if triage_enabled:
-
-        @app.prompt(
-            name="quick_triage",
-            description="使用服务端内置 AI 分诊插件快速完成未知二进制画像、候选排序与精读定位。",
-        )
-        def quick_triage_prompt(
-            program_id: str, goal: str = "安全审计与核心业务逻辑定位"
-        ) -> str:
-            return (
-                f"请对 program_id={program_id} 按以下高效步骤完成逆向分诊（目标：{goal}）：\n"
-                f"1. 调用 triage_behavior_matrix(program_id='{program_id}') 获取行为矩阵画像；\n"
-                f"2. 调用 security_scan(program_id='{program_id}') 查看已自动 AI 过滤的高置信安全发现（triage.kept）；\n"
-                "3. 结合 objc_classes / swift_types / strings_list 与 references_list 缩小候选范围，"
-                f"把候选传给 triage_rank_functions(program_id='{program_id}', goal='{goal}', candidates=...) 排序；\n"
-                "4. 仅对 Top 5 高分函数调用 decompile_function 精读并输出结论。"
-            )
+    register_prompts(app, triage_enabled=triage_enabled)
     if program_guard is not None and program_locks is None:
         raise ValueError(
             "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"
@@ -610,6 +944,17 @@ def create_mcp_app(
     controls = control_executor or ControlToolExecutor()
     locks = program_locks or ProgramLocks()
     known_paths = _host_path_forms(host_paths)
+    internal_runner = getattr(registry, "internal_runner", None)
+    if isinstance(internal_runner, InternalToolRunner):
+        internal_runner.bind_runtime(
+            executor=executor,
+            control_executor=controls,
+            program_locks=locks,
+            program_guard=program_guard,
+        )
+        breaker = internal_runner.circuit_breaker
+    else:
+        breaker = PostUnlockCircuitBreaker()
     for tool in registry.enabled_tools():
         app.tool(
             name=tool.name,
@@ -617,7 +962,14 @@ def create_mcp_app(
             annotations=tool.annotations,
         )(
             _async_handler(
-                tool, executor, controls, locks, program_guard, known_paths, telemetry=telemetry
+                tool,
+                executor,
+                controls,
+                locks,
+                program_guard,
+                known_paths,
+                telemetry=telemetry,
+                circuit_breaker=breaker,
             )
         )
 

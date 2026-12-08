@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -49,6 +50,8 @@ import ghidra.framework.OperatingSystem;
 public class SwiftNativeDemangler {
 
 	private static final Map<String, String> PRELOADED = new ConcurrentHashMap<>();
+	private static final ConcurrentHashMap<String, AtomicInteger> PRELOADED_REFS =
+		new ConcurrentHashMap<>();
 	private static final AtomicLong PRELOADED_HITS = new AtomicLong();
 	private static final AtomicLong PROCESS_CALLS = new AtomicLong();
 
@@ -58,21 +61,42 @@ public class SwiftNativeDemangler {
 	/**
 	 * Adds native demangler output, keyed by mangled name, for later {@link #demangle(String)}
 	 * calls. Each value is exactly what {@code swift-demangle --compact --expand -- <name>}
-	 * prints for its key.
+	 * prints for its key. Reference-counted so concurrent analyses sharing symbols do not evict
+	 * entries while another analysis is still running.
 	 *
 	 * @param outputs mangled name to raw demangler output
 	 */
 	public static void preload(Map<String, String> outputs) {
-		PRELOADED.putAll(outputs);
+		for (Map.Entry<String, String> entry : outputs.entrySet()) {
+			String key = entry.getKey();
+			String value = entry.getValue();
+			PRELOADED_REFS.compute(key, (k, count) -> {
+				PRELOADED.put(k, value);
+				if (count == null) {
+					return new AtomicInteger(1);
+				}
+				count.incrementAndGet();
+				return count;
+			});
+		}
 	}
 
 	/**
-	 * Drops preloaded entries that were never consumed.
+	 * Decrements reference counts for the given preloaded entries and removes an entry once its
+	 * count reaches zero.
 	 *
-	 * @param mangledNames the names to drop
+	 * @param mangledNames the names to release
 	 */
 	public static void forget(Collection<String> mangledNames) {
-		mangledNames.forEach(PRELOADED::remove);
+		for (String key : mangledNames) {
+			PRELOADED_REFS.compute(key, (k, count) -> {
+				if (count == null || count.decrementAndGet() <= 0) {
+					PRELOADED.remove(k);
+					return null;
+				}
+				return count;
+			});
+		}
 	}
 
 	/**
@@ -149,7 +173,7 @@ public class SwiftNativeDemangler {
 		List<String> demanglerArgs = new ArrayList<>();
 		demanglerArgs.add("--compact"); // Compact mode (only emit the demangled names)
 		demanglerArgs.add("--expand");  // Expand mode (show node structure of the demangling)
-		String preloaded = PRELOADED.remove(mangled);
+		String preloaded = PRELOADED.get(mangled);
 		if (preloaded != null) {
 			PRELOADED_HITS.incrementAndGet();
 		}

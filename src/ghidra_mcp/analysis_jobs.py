@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from datetime import UTC, datetime
+import inspect
 import logging
 from pathlib import Path
 import re
@@ -13,7 +14,8 @@ from threading import Event, RLock
 from typing import Any, Iterator, Protocol
 from uuid import uuid4
 
-from .analyzers import AnalysisPlan
+from . import analyzers
+from .analyzers import BASIC_CONSTANT_REFERENCE_ANALYZER, AnalysisPlan
 from .concurrency import ProgramLocks
 from .runtime import AnalysisCancelled, WorkspaceError
 from .transaction import program_transaction
@@ -43,6 +45,54 @@ def _failure_tail(exc: BaseException) -> str | None:
     message = _FS_PATH.sub("<path>", str(exc).strip())
     detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
     return _log_tail(detail)
+
+
+def _append_log(base: str | None, extra: str | None) -> str | None:
+    if not extra:
+        return base
+    if not base:
+        return extra
+    return f"{base}\n{extra}"
+
+
+def _capture_task_times(program: Any) -> str | None:
+    """读取 AutoAnalysisManager 的各分析器耗时汇总；无 JVM 或替身对象时安全返回 None。"""
+
+    try:
+        from ghidra.app.plugin.core.analysis import AutoAnalysisManager
+
+        manager = AutoAnalysisManager.getAnalysisManager(program)
+        if manager is None:
+            return None
+        text = manager.getTaskTimesString()
+    except Exception:
+        return None
+    if not text:
+        return None
+    rendered = str(text).strip()
+    return rendered or None
+
+
+def _record_partial_profile(program: Any, plan: AnalysisPlan | None) -> None:
+    if plan is None or plan.profile is None or not hasattr(program, "getOptions"):
+        return
+    analyzers.record_plan(program, plan, partial=True)
+
+
+def _save_workspace(
+    workspace: _Workspace,
+    program_id: str,
+    *,
+    preserve_memory_mirror: bool = True,
+    preserve_search_index: bool = False,
+) -> None:
+    kwargs: dict[str, bool] = {"preserve_memory_mirror": preserve_memory_mirror}
+    if preserve_search_index:
+        kwargs["preserve_search_index"] = True
+    params = inspect.signature(workspace.save).parameters
+    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if accepts_kwargs else {k: v for k, v in kwargs.items() if k in params}
+    workspace.save(program_id, **filtered)
 
 
 _TRANSITIONS = {
@@ -87,7 +137,13 @@ class _Workspace(Protocol):
 
     def get(self, program_id: str) -> Any: ...
 
-    def save(self, program_id: str) -> None: ...
+    def save(
+        self,
+        program_id: str,
+        *,
+        preserve_search_index: bool = False,
+        preserve_memory_mirror: bool = False,
+    ) -> None: ...
 
 
 def _now() -> str:
@@ -559,16 +615,42 @@ class AnalysisJobManager:
         phase = "analysis"
         result = job
         analysis_log: str | None = None
+        partial_outcome: str | None = None
+        timeout_exc: TimeoutError | None = None
+        preserve_search_index = plan is not None and plan.only == BASIC_CONSTANT_REFERENCE_ANALYZER
 
         def persist() -> None:
             nonlocal result
-            self.workspace.save(program_id)
+            _save_workspace(
+                self.workspace,
+                program_id,
+                preserve_memory_mirror=True,
+                preserve_search_index=preserve_search_index,
+            )
             invalidate = getattr(self.workspace, "_invalidate_objc_caches", None)
             if callable(invalidate):
                 invalidate(program_id)
-            result = self.journal.try_transition(
-                job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
-            )
+            if partial_outcome == "cancelled":
+                result = self.journal.try_transition(
+                    job_id,
+                    {"running", "cancelling"},
+                    "cancelled",
+                    cancel_reason=CLIENT_CANCEL_REASON,
+                    log_tail=_log_tail(analysis_log),
+                )
+            elif partial_outcome == "timeout":
+                tail_base = _failure_tail(timeout_exc) if timeout_exc is not None else None
+                result = self.journal.try_transition(
+                    job_id,
+                    {"running", "cancelling"},
+                    "failed",
+                    error="analysis_timeout",
+                    log_tail=_log_tail(_append_log(tail_base, analysis_log)),
+                )
+            else:
+                result = self.journal.try_transition(
+                    job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
+                )
 
         try:
             api = self.workspace.get(program_id)
@@ -577,20 +659,41 @@ class AnalysisJobManager:
                 program,
                 "Run analysis",
                 persist=persist,
-                finalize=lambda: self._finalize(job_id, requested),
+                finalize=lambda: self._finalize(
+                    job_id, requested, allow_cancelled=partial_outcome is not None
+                ),
             ):
                 try:
-                    analysis_log = self.workspace.runtime.analyze(
-                        program,
-                        **({} if plan is None else {"plan": plan}),
-                        publish_monitor=lambda monitor: self.publish_monitor(job_id, monitor),
-                        cancel_requested=requested.is_set,
+                    try:
+                        analysis_log = self.workspace.runtime.analyze(
+                            program,
+                            **({} if plan is None else {"plan": plan}),
+                            publish_monitor=lambda monitor: self.publish_monitor(job_id, monitor),
+                            cancel_requested=requested.is_set,
+                        )
+                    finally:
+                        with self._lock:
+                            self._monitors.pop(job_id, None)
+                    if requested.is_set():
+                        raise AnalysisCancelled("自动分析已由客户端取消")
+                except AnalysisCancelled:
+                    partial_outcome = "cancelled"
+                    analysis_log = _append_log(analysis_log, _capture_task_times(program))
+                    _record_partial_profile(program, plan)
+                except TimeoutError as exc:
+                    partial_outcome = "timeout"
+                    timeout_exc = exc
+                    analysis_log = _capture_task_times(program)
+                    _record_partial_profile(program, plan)
+                    _LOGGER.warning(
+                        "Analysis job %s (program=%s) timed out during %s: %s",
+                        job_id,
+                        program_id,
+                        phase,
+                        exc,
                     )
-                finally:
-                    with self._lock:
-                        self._monitors.pop(job_id, None)
-                if requested.is_set():
-                    raise AnalysisCancelled("自动分析已由客户端取消")
+                else:
+                    analysis_log = _append_log(analysis_log, _capture_task_times(program))
                 phase = "persistence"
         except AnalysisCancelled:
             result = self.journal.try_transition(
@@ -633,9 +736,11 @@ class AnalysisJobManager:
         self._forget_if_terminal(job_id, result)
 
     @contextmanager
-    def _finalize(self, job_id: str, requested: Event) -> Iterator[None]:
+    def _finalize(
+        self, job_id: str, requested: Event, *, allow_cancelled: bool = False
+    ) -> Iterator[None]:
         with self._lock:
-            if requested.is_set():
+            if not allow_cancelled and requested.is_set():
                 raise AnalysisCancelled("自动分析已由客户端取消")
             self._finalizing.add(job_id)
         try:

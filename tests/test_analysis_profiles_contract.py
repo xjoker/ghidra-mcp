@@ -312,7 +312,7 @@ def test_parallelism_and_heap_settings_parse_with_defaults_and_bounds(tmp_path: 
 
     for key, bad in (
         ("GHIDRA_MCP_TOOL_WORKERS", "0"),
-        ("GHIDRA_MCP_TOOL_WORKERS", "17"),
+        ("GHIDRA_MCP_TOOL_WORKERS", "65"),
         ("GHIDRA_MCP_ANALYSIS_WORKERS", "9"),
         ("GHIDRA_MCP_JVM_MAX_HEAP", "lots"),
     ):

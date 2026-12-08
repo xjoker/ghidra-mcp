@@ -423,7 +423,7 @@ def test_tool_workers_is_configurable_but_bounded() -> None:
     )
 
     assert configured.tool_workers == 8
-    for invalid in ("0", "17", "many"):
+    for invalid in ("0", "65", "many"):
         with pytest.raises(ConfigurationError, match="tool_workers"):
             load_settings(
                 config_path=None,

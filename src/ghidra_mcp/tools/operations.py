@@ -13,6 +13,8 @@ from .navigation import ToolInputError, unsigned_bytes
 
 _MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
 _MEMORY_SEARCH_CHUNK_SIZE = 1024 * 1024
+_MEMORY_CACHE_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+_MEMORY_CACHE_READ_CHUNK = 4 * 1024 * 1024
 
 
 def _compare_address(left: Any, right: Any) -> int:
@@ -96,6 +98,112 @@ def register_operation_tools(
             if block.isInitialized() and int(block.getSize()) > 0
         ]
         total_bytes = sum(int(block.getSize()) for block in blocks)
+        cached_loader = getattr(workspace, "cached_artifact", None)
+        if callable(cached_loader) and total_bytes <= _MEMORY_CACHE_MAX_TOTAL_BYTES:
+
+            def _load_blocks() -> tuple[tuple[Any, Any, int, bytes], ...]:
+                loaded: list[tuple[Any, Any, int, bytes]] = []
+                for blk in blocks:
+                    blk_size = int(blk.getSize())
+                    blk_start = blk.getStart()
+                    blk_end = blk_start.add(blk_size - 1)
+                    if blk_size <= _MEMORY_CACHE_READ_CHUNK:
+                        raw = unsigned_bytes(api.getBytes(blk_start, blk_size))
+                    else:
+                        parts: list[bytes] = []
+                        pos = 0
+                        while pos < blk_size:
+                            step = min(_MEMORY_CACHE_READ_CHUNK, blk_size - pos)
+                            parts.append(unsigned_bytes(api.getBytes(blk_start.add(pos), step)))
+                            pos += step
+                        raw = b"".join(parts)
+                    loaded.append((blk_start, blk_end, blk_size, raw))
+                return tuple(loaded)
+
+            cached_blocks = cached_loader(program_id, "memory_blocks_bytes", _load_blocks)
+            for index, (block_start, block_end, size, data) in enumerate(cached_blocks):
+                if start_addr is not None:
+                    if _compare_address(start_addr, block_end) > 0:
+                        continue
+                    offset = (
+                        _address_offset(start_addr, block_start)
+                        if _compare_address(start_addr, block_start) > 0
+                        else 0
+                    )
+                else:
+                    offset = 0
+                remaining_budget = scan_limit - scanned
+                if remaining_budget <= 0:
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
+                        "next_address": str(block_start.add(offset)),
+                    }
+                window_len = min(size - offset, remaining_budget)
+                window_end = offset + window_len
+                cursor = offset
+                while (found := data.find(pattern, cursor, window_end)) >= 0:
+                    results.append(str(block_start.add(found)))
+                    if len(results) >= max_results:
+                        next_addr: str | None
+                        if found + 1 < size:
+                            next_addr = str(block_start.add(found + 1))
+                        elif index + 1 < len(cached_blocks):
+                            next_addr = str(cached_blocks[index + 1][0])
+                        else:
+                            next_addr = None
+                        scanned_so_far = scanned + min(window_len, max(0, found + 1 - offset))
+                        truncated = next_addr is not None
+                        return {
+                            "matches": results,
+                            "bytes_scanned": scanned_so_far,
+                            "truncated": truncated,
+                            "truncated_reason": "max_results" if truncated else None,
+                            "scan_limit_bytes": scan_limit,
+                            "total_bytes": total_bytes,
+                            "next_address": next_addr,
+                        }
+                    cursor = found + 1
+                scanned += window_len
+                if window_end < size:
+                    resume = (
+                        max(offset + 1, window_end - (len(pattern) - 1))
+                        if window_end > offset
+                        else window_end
+                    )
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
+                        "next_address": str(block_start.add(resume)),
+                    }
+                if scanned >= scan_limit and index + 1 < len(cached_blocks):
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "truncated_reason": "scan_limit",
+                        "scan_limit_bytes": scan_limit,
+                        "total_bytes": total_bytes,
+                        "next_address": str(cached_blocks[index + 1][0]),
+                    }
+            return {
+                "matches": results,
+                "bytes_scanned": scanned,
+                "truncated": False,
+                "truncated_reason": None,
+                "scan_limit_bytes": scan_limit,
+                "total_bytes": total_bytes,
+                "next_address": None,
+            }
+
         for index, block in enumerate(blocks):
             size = int(block.getSize())
             block_start = block.getStart()

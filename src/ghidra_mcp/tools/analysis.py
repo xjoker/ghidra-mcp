@@ -32,15 +32,11 @@ def _function(api: Any, address: str) -> Any:
     return function
 
 
-@contextmanager
-def decompiled(
+def _configure_and_open_decompiler(
     program: Any,
-    function: Any,
-    timeout_seconds: int,
     *,
     max_instructions: int | None = None,
-) -> Iterator[Any]:
-    """打开反编译器并产出完成的结果；离开时释放反编译器。"""
+) -> Any:
     decompiler = _new_decompiler()
     try:
         if max_instructions is not None:
@@ -55,12 +51,44 @@ def decompiled(
                     set_options(options)
         if not decompiler.openProgram(program):
             raise RuntimeError(f"反编译器无法打开程序：{decompiler.getLastMessage()}")
+        return decompiler
+    except BaseException:
+        decompiler.dispose()
+        raise
+
+
+@contextmanager
+def decompiled(
+    program: Any,
+    function: Any,
+    timeout_seconds: int,
+    *,
+    max_instructions: int | None = None,
+    workspace: Any = None,
+    program_id: str | None = None,
+) -> Iterator[Any]:
+    """借出或创建反编译器并产出完成的结果；健康实例归还复用池，异常或未池化时立即释放。"""
+    checkout = getattr(workspace, "checkout_decompiler", None) if workspace is not None else None
+    checkin = getattr(workspace, "checkin_decompiler", None) if workspace is not None else None
+    pooled = program_id is not None and callable(checkout) and callable(checkin)
+
+    decompiler = checkout(program_id, max_instructions) if pooled else None
+    if decompiler is None:
+        decompiler = _configure_and_open_decompiler(program, max_instructions=max_instructions)
+
+    healthy = False
+    try:
         results = decompiler.decompileFunction(function, timeout_seconds, None)
         if not results.decompileCompleted():
             raise RuntimeError(f"反编译失败：{decompiler.getLastMessage()}")
         yield results
+        healthy = True
     finally:
-        decompiler.dispose()
+        if pooled and healthy:
+            if not checkin(program_id, max_instructions, decompiler):
+                decompiler.dispose()
+        else:
+            decompiler.dispose()
 
 
 def _identity(function: Any) -> dict[str, str]:
@@ -93,7 +121,12 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             else False
         )
         with decompiled(
-            program, function, timeout_seconds, max_instructions=max_instructions
+            program,
+            function,
+            timeout_seconds,
+            max_instructions=max_instructions,
+            workspace=workspace,
+            program_id=program_id,
         ) as results:
             decompiled_function = results.getDecompiledFunction()
             if decompiled_function is None:

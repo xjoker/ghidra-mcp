@@ -5,6 +5,7 @@ from typing import Any
 
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
+from ..search_index import ensure_search_index, query_functions
 
 
 class ToolInputError(ValueError):
@@ -109,6 +110,19 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("offset 不得小于 0")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+
+        db_path = ensure_search_index(workspace, program_id)
+        if db_path is not None:
+            rows = query_functions(db_path, offset=offset, limit=limit, contains=contains)
+            api = workspace.get(program_id)
+            manager = api.getCurrentProgram().getFunctionManager()
+            for row in rows:
+                addr = api.toAddr(str(row["entry_point"]))
+                fn = manager.getFunctionAt(addr) if addr is not None else None
+                row["signature"] = (
+                    str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
+                )
+            return rows
 
         def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:
             program = workspace.get(program_id).getCurrentProgram()

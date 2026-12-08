@@ -7,6 +7,7 @@ from typing import Any, Iterable, Literal
 
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
+from ..search_index import ensure_search_index, query_strings, query_symbols
 from .navigation import ToolInputError
 
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
@@ -179,6 +180,10 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     ) -> list[dict[str, object]]:
         _validate_page(offset=offset, limit=limit)
 
+        db_path = ensure_search_index(workspace, program_id)
+        if db_path is not None:
+            return query_symbols(db_path, offset=offset, limit=limit, contains=contains)
+
         def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:
             program = workspace.get(program_id).getCurrentProgram()
             return tuple(
@@ -345,6 +350,18 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 contains, match_mode=match_mode, case_sensitive=case_sensitive
             )
         )
+
+        db_path = ensure_search_index(workspace, program_id)
+        if db_path is not None:
+            return query_strings(
+                db_path,
+                offset=offset,
+                limit=limit,
+                contains=contains,
+                match_mode=match_mode,
+                case_sensitive=case_sensitive,
+                matcher=matcher,
+            )
 
         def _scan_all() -> tuple[dict[str, object], ...]:
             listing = workspace.get(program_id).getCurrentProgram().getListing()

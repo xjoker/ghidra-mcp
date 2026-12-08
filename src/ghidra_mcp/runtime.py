@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import logging
 from pathlib import Path, PurePosixPath
+import queue
 import re
 import signal
 import sys
@@ -849,6 +850,8 @@ class ProgramWorkspace:
         self._strings_build_locks: dict[str, RLock] = {}
         self._artifact_build_locks: dict[tuple[str, str], RLock] = {}
         self._objc_resolve_locks: dict[str, RLock] = {}
+        self._decompiler_pools: dict[tuple[str, int | None], queue.LifoQueue[Any]] = {}
+        self._search_index_locks: dict[str, RLock] = {}
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -1040,6 +1043,7 @@ class ProgramWorkspace:
         record.context.__exit__(None, None, None)
 
     def _invalidate_objc_caches(self, program_id: str) -> None:
+        self._dispose_decompilers(program_id)
         with self._lock:
             cached = self._objc_metadata_cache.pop(program_id, None)
             self._strings_cache.pop(program_id, None)
@@ -1056,6 +1060,84 @@ class ProgramWorkspace:
                 cached.close_underlying()
             except Exception:
                 _LOGGER.warning("释放程序 %s 的 ObjC 元数据缓存失败", program_id, exc_info=True)
+
+    def _dispose_decompilers(self, program_id: str) -> None:
+        """排空并释放某程序会话对应的全部池化 DecompInterface 实例。"""
+
+        pools: list[queue.LifoQueue[Any]] = []
+        with self._lock:
+            for pool_key in [k for k in self._decompiler_pools if k[0] == program_id]:
+                pool = self._decompiler_pools.pop(pool_key, None)
+                if pool is not None:
+                    pools.append(pool)
+        for pool in pools:
+            while True:
+                try:
+                    decompiler = pool.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    decompiler.dispose()
+                except Exception:
+                    _LOGGER.warning("释放池化 DecompInterface 失败", exc_info=True)
+
+    def checkout_decompiler(self, program_id: str, max_instructions: int | None = None) -> Any | None:
+        """尝试从池中借出一个已打开该程序的 DecompInterface；空则返回 None。"""
+
+        key = (program_id, max_instructions)
+        with self._lock:
+            pool = self._decompiler_pools.get(key)
+        if pool is None:
+            return None
+        try:
+            return pool.get_nowait()
+        except queue.Empty:
+            return None
+
+    def checkin_decompiler(
+        self, program_id: str, max_instructions: int | None, decompiler: Any
+    ) -> bool:
+        """把健康的 DecompInterface 归还池中；程序已关闭或池满时返回 False（调用方应 dispose）。"""
+
+        key = (program_id, max_instructions)
+        with self._lock:
+            if program_id not in self._programs:
+                return False
+            pool = self._decompiler_pools.setdefault(key, queue.LifoQueue(maxsize=32))
+        try:
+            pool.put_nowait(decompiler)
+            return True
+        except queue.Full:
+            return False
+
+    def search_index_path(self, program_id: str) -> Path | None:
+        """返回该程序会话对应的持久化 SQLite 搜索索引路径；无持久化项目目录时返回 None。"""
+
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return None
+        location_text, project_name = record.project_key
+        if not location_text or location_text == "None":
+            return None
+        return Path(location_text) / f"{project_name}.mcp_index.sqlite3"
+
+    def search_index_lock(self, program_id: str) -> RLock:
+        with self._lock:
+            return self._search_index_locks.setdefault(program_id, RLock())
+
+    def invalidate_search_index(self, program_id: str) -> None:
+        """标记持久化搜索索引失效并清理内存缓存（程序保存或重新分析后调用）。"""
+
+        path = self.search_index_path(program_id)
+        if path is not None:
+            with self.search_index_lock(program_id):
+                for suffix in ("", "-wal", "-shm"):
+                    candidate = Path(f"{path}{suffix}")
+                    try:
+                        candidate.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def cached_artifact(self, program_id: str, key: str, loader: Callable[[], Any]) -> Any:
         """按 (program_id, key) 缓存只读索引（带 singleflight 防并发惊群），关闭或重分析时清理。"""
@@ -1129,14 +1211,18 @@ class ProgramWorkspace:
             return rows
 
     def save(self, program_id: str) -> None:
+        self._dispose_decompilers(program_id)
         with self._lock:
             self._strings_cache.pop(program_id, None)
             self._artifact_cache.pop((program_id, "symbols_index"), None)
             self._artifact_cache.pop((program_id, "functions_index"), None)
+            self._artifact_cache.pop((program_id, "memory_blocks_bytes"), None)
+        self.invalidate_search_index(program_id)
         self.runtime.save(self.get(program_id))
 
     def analyze(self, program_id: str) -> None:
         self._invalidate_objc_caches(program_id)
+        self.invalidate_search_index(program_id)
         self.runtime.analyze(self.get(program_id).getCurrentProgram())
 
     def analysis_state(self, program_id: str) -> dict[str, str | None]:

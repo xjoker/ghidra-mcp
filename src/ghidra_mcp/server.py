@@ -326,6 +326,17 @@ def _bind_arguments_with_defaults(
         return dict(kwargs)
 
 
+def _can_bypass_program_busy(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> bool:
+    """判断只读工具是否具备已就绪的 MVCC 持久化快照（mmap 镜像或 SQLite 域），可免锁直读。"""
+
+    bypass = getattr(tool.handler, "_can_bypass_program_busy", None)
+    if not callable(bypass):
+        return False
+    return bool(bypass(_bind_arguments_with_defaults(tool, args, kwargs)))
+
+
 async def _run_holding_turn(
     executor: GhidraToolExecutor,
     locks: ProgramLocks,
@@ -402,12 +413,16 @@ def _async_handler(
             try:
                 program_guard(program_id)
             except ProgramBusyError:
-                bypass = getattr(tool.handler, "_can_bypass_program_busy", None)
-                if callable(bypass) and bypass(_bind_arguments_with_defaults(tool, args, kwargs)):
+                if _can_bypass_program_busy(tool, args, kwargs):
                     t0 = monotonic()
                     res = await control_executor.run(tool.handler, *args, **kwargs)
                     return res, "read", 0.0, (monotonic() - t0) * 1000.0
                 raise
+        if _can_bypass_program_busy(tool, args, kwargs):
+            t0 = monotonic()
+            runner = control_executor if locks.is_held(program_id) else executor
+            res = await runner.run(tool.handler, *args, **kwargs)
+            return res, "read", 0.0, (monotonic() - t0) * 1000.0
         return await _run_holding_turn(
             executor, locks, program_id, program_guard, tool, args, kwargs
         )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 import inspect
 import logging
@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from . import analyzers
 from .analyzers import BASIC_CONSTANT_REFERENCE_ANALYZER, AnalysisPlan
-from .concurrency import ProgramLocks
+from .concurrency import ProgramLocks, WeightedAnalysisSemaphore
 from .runtime import AnalysisCancelled, WorkspaceError
 from .transaction import program_transaction
 
@@ -423,10 +423,12 @@ class AnalysisJobManager:
         journal: AnalysisJobJournal,
         workspace: _Workspace,
         program_locks: ProgramLocks | None = None,
+        weight_semaphore: WeightedAnalysisSemaphore | None = None,
     ) -> None:
         self.journal = journal
         self.workspace = workspace
         self.program_locks = program_locks or ProgramLocks()
+        self.weight_semaphore = weight_semaphore
         self._lock = RLock()
         self._cancel_requested: dict[str, Event] = {}
         self._plans: dict[str, AnalysisPlan | None] = {}
@@ -594,21 +596,48 @@ class AnalysisJobManager:
             if requested.is_set():
                 monitor.cancel()
 
+    def _analysis_weight(self, program_id: str) -> int:
+        size_getter = getattr(self.workspace, "binary_size_bytes", None)
+        size_bytes: int | None = None
+        if callable(size_getter):
+            try:
+                raw = size_getter(program_id)
+                if isinstance(raw, int) and raw >= 0:
+                    size_bytes = raw
+            except Exception:
+                size_bytes = None
+        if size_bytes is None:
+            return 1
+        return WeightedAnalysisSemaphore.weight_for_size(size_bytes)
+
     def run(self, job_id: str) -> None:
         queued = self.journal.get(job_id)
         if queued["status"] != "queued":
             self._forget_if_terminal(job_id, queued)
             return
         program_id = str(queued["program_id"])
-        # 等待该程序上正在进行的工具调用结束；状态保持 queued，取消仍然即时生效。
-        with self.program_locks.hold(program_id):
-            self._run_holding_program(job_id, program_id)
+        slot_ctx = (
+            self.weight_semaphore.acquire(self._analysis_weight(program_id))
+            if self.weight_semaphore is not None
+            else nullcontext()
+        )
+        with slot_ctx:
+            current = self.journal.get(job_id)
+            if current["status"] != "queued":
+                self._forget_if_terminal(job_id, current)
+                return
+            # 等待该程序上正在进行的工具调用结束；状态保持 queued，取消仍然即时生效。
+            with self.program_locks.hold(program_id):
+                self._run_holding_program(job_id, program_id)
 
     def _run_holding_program(self, job_id: str, program_id: str) -> None:
         job = self.journal.try_transition(job_id, {"queued"}, "running")
         if job["status"] != "running":
             self._forget_if_terminal(job_id, job)
             return
+        flush_pending = getattr(self.workspace, "flush_pending_saves", None)
+        if callable(flush_pending):
+            flush_pending(program_id)
         with self._lock:
             requested = self._cancel_requested.setdefault(job_id, Event())
             plan = self._plans.get(job_id)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import inspect
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import threading
 from threading import RLock
 from time import monotonic
 from types import ModuleType
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from uuid import uuid4
 
 from . import analyzers, dyld, memory_cache, search_index, swift_demangler
@@ -293,6 +294,27 @@ class OpenedProgram:
     reused: bool
 
 
+def _merge_jvm_args(heap_arg: str, extra_args: Iterable[str]) -> tuple[str, ...]:
+    """合并堆参数与附加 JVM 参数，确保 -Xmx 与完全重复参数不会重复注入。"""
+
+    merged: list[str] = [heap_arg]
+    seen: set[str] = {heap_arg}
+    has_xmx = heap_arg.startswith("-Xmx")
+    for raw in extra_args:
+        arg = raw.strip()
+        if not arg:
+            continue
+        if arg.startswith("-Xmx"):
+            if has_xmx:
+                continue
+            has_xmx = True
+        if arg in seen:
+            continue
+        seen.add(arg)
+        merged.append(arg)
+    return tuple(merged)
+
+
 class GhidraRuntime:
     def __init__(
         self,
@@ -301,6 +323,7 @@ class GhidraRuntime:
         pyghidra_module: ModuleType | Any | None = None,
         analysis_timeout_seconds: int = 3600,
         jvm_max_heap: str = "70%",
+        jvm_extra_args: tuple[str, ...] = (),
     ) -> None:
         self.install_dir = install_dir.resolve()
         if pyghidra_module is None:
@@ -313,7 +336,7 @@ class GhidraRuntime:
             self._launcher_class = getattr(pyghidra_module, "HeadlessPyGhidraLauncher", None)
         self.pyghidra = pyghidra_module
         self.analysis_timeout_seconds = analysis_timeout_seconds
-        self.jvm_args = (jvm_heap_argument(jvm_max_heap),)
+        self.jvm_args = _merge_jvm_args(jvm_heap_argument(jvm_max_heap), jvm_extra_args)
         self._launcher: object | None = None
         self._lock = RLock()
 
@@ -350,7 +373,17 @@ class GhidraRuntime:
         """经 pyghidra 的启动器带 JVM 参数启动；没有启动器的替身模块退回 ``start``。"""
 
         if self._launcher_class is None:
-            return self.pyghidra.start(install_dir=self.install_dir)
+            start_fn = self.pyghidra.start
+            try:
+                params = inspect.signature(start_fn).parameters
+                accepts_jvm_args = "jvm_args" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_jvm_args = False
+            if accepts_jvm_args:
+                return start_fn(install_dir=self.install_dir, jvm_args=list(self.jvm_args))
+            return start_fn(install_dir=self.install_dir)
         launcher = self._launcher_class(install_dir=self.install_dir)
         launcher.add_vmargs(*self.jvm_args)
         launcher.start()
@@ -868,6 +901,159 @@ class _CachedObjcMetadata:
         return getattr(self._inner, name)
 
 
+class DebouncedSaveWorker:
+    """后台分组刷盘工作器：将高频元数据写入的 ``program.save()`` 合并为批量磁盘提交。
+
+    - 静默窗口（默认 250ms）：最后一次标记脏后静默满该时长触发刷盘；
+    - 最大脏窗口（默认 2.0s）：持续写入时至多延迟该时长强制刷盘，防脏页无限积压；
+    - ``flush_pending_saves`` 同步刷盘并等待在途刷盘完成，供 ``close`` / ``close_all`` /
+      ``export`` / ``analyze`` 在边界点保证零丢数据。
+    """
+
+    def __init__(
+        self,
+        flush_callback: Callable[[str], None],
+        *,
+        quiet_seconds: float = 0.25,
+        max_dirty_seconds: float = 2.0,
+    ) -> None:
+        self._flush_callback = flush_callback
+        self._quiet_seconds = max(0.0, float(quiet_seconds))
+        self._max_dirty_seconds = max(self._quiet_seconds, float(max_dirty_seconds))
+        self._cond = threading.Condition()
+        self._pending: dict[str, tuple[float, float]] = {}
+        self._in_flight: set[str] = set()
+        self._stopped = False
+        self._thread: threading.Thread | None = None
+
+    def schedule_save(self, program_id: str) -> None:
+        now = monotonic()
+        with self._cond:
+            if self._stopped:
+                return
+            if program_id in self._pending:
+                first_dirty, _ = self._pending[program_id]
+                self._pending[program_id] = (first_dirty, now)
+            else:
+                self._pending[program_id] = (now, now)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="ghidra-mcp-debounced-save",
+                    daemon=True,
+                )
+                self._thread.start()
+            self._cond.notify_all()
+
+    def clear_pending(self, program_id: str) -> None:
+        """取消某程序的待刷盘条目并等待任何在途后台刷盘结束（同步 save 前调用）。"""
+
+        with self._cond:
+            self._pending.pop(program_id, None)
+            while program_id in self._in_flight:
+                self._cond.wait()
+
+    def has_pending(self, program_id: str | None = None) -> bool:
+        with self._cond:
+            if program_id is None:
+                return bool(self._pending or self._in_flight)
+            return program_id in self._pending or program_id in self._in_flight
+
+    def flush_pending_saves(self, program_id: str | None = None) -> int:
+        """同步刷盘：指定 ``program_id`` 时仅刷该程序，否则刷清全部待刷盘程序。"""
+
+        if program_id is not None:
+            should_flush = False
+            with self._cond:
+                while program_id in self._in_flight:
+                    self._cond.wait()
+                if program_id in self._pending:
+                    self._pending.pop(program_id, None)
+                    self._in_flight.add(program_id)
+                    should_flush = True
+            if not should_flush:
+                return 0
+            try:
+                self._flush_callback(program_id)
+            finally:
+                with self._cond:
+                    self._in_flight.discard(program_id)
+                    self._cond.notify_all()
+            return 1
+
+        flushed = 0
+        while True:
+            batch: list[str] = []
+            with self._cond:
+                while self._in_flight:
+                    self._cond.wait()
+                if not self._pending:
+                    return flushed
+                batch = list(self._pending)
+                self._pending.clear()
+                self._in_flight.update(batch)
+            for pid in batch:
+                try:
+                    self._flush_callback(pid)
+                    flushed += 1
+                finally:
+                    with self._cond:
+                        self._in_flight.discard(pid)
+                        self._cond.notify_all()
+
+    def stop(self) -> None:
+        self.flush_pending_saves()
+        with self._cond:
+            self._stopped = True
+            thread = self._thread
+            self._cond.notify_all()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while True:
+            due: list[str] = []
+            with self._cond:
+                while not self._stopped and not self._pending:
+                    self._cond.wait()
+                if self._stopped and not self._pending:
+                    return
+                now = monotonic()
+                next_deadline: float | None = None
+                for pid, (first_dirty, last_dirty) in list(self._pending.items()):
+                    if pid in self._in_flight:
+                        continue
+                    deadline = min(
+                        last_dirty + self._quiet_seconds,
+                        first_dirty + self._max_dirty_seconds,
+                    )
+                    if now >= deadline:
+                        due.append(pid)
+                    elif next_deadline is None or deadline < next_deadline:
+                        next_deadline = deadline
+                if due:
+                    for pid in due:
+                        self._pending.pop(pid, None)
+                        self._in_flight.add(pid)
+                else:
+                    if self._stopped:
+                        return
+                    wait_for = (
+                        max(0.005, next_deadline - now) if next_deadline is not None else None
+                    )
+                    self._cond.wait(timeout=wait_for)
+                    continue
+            for pid in due:
+                try:
+                    self._flush_callback(pid)
+                except Exception:
+                    _LOGGER.warning("延迟刷盘程序 %s 失败", pid, exc_info=True)
+                finally:
+                    with self._cond:
+                        self._in_flight.discard(pid)
+                        self._cond.notify_all()
+
+
 class ProgramWorkspace:
     def __init__(
         self,
@@ -913,6 +1099,7 @@ class ProgramWorkspace:
         self._objc_resolve_locks: dict[str, RLock] = {}
         self._search_index_locks: dict[str, RLock] = {}
         self._memory_mirror_locks: dict[str, RLock] = {}
+        self._save_worker = DebouncedSaveWorker(self._flush_program_save)
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -1184,6 +1371,45 @@ class ProgramWorkspace:
             "jvm_max_heap_mb": self.runtime.heap_max_mb(),
         }
 
+    def binary_size_bytes(self, program_id: str) -> int | None:
+        """返回已打开程序对应二进制文件的字节大小；不可用时返回 None。"""
+
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return None
+        try:
+            return record.path.stat().st_size
+        except OSError:
+            return None
+
+    def _flush_program_save(self, program_id: str) -> None:
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return
+        get_program = getattr(record.api, "getCurrentProgram", None)
+        current = get_program() if callable(get_program) else None
+        if getattr(current, "isChanged", lambda: True)():
+            self.runtime.save(record.api)
+
+    def schedule_save(self, program_id: str) -> None:
+        """将程序磁盘保存排入 250ms 合并刷盘队列。"""
+
+        worker = getattr(self, "_save_worker", None)
+        if worker is None:
+            self._flush_program_save(program_id)
+            return
+        worker.schedule_save(program_id)
+
+    def flush_pending_saves(self, program_id: str | None = None) -> int:
+        """同步刷清待落盘的程序保存（指定 program_id 或全部）。"""
+
+        worker = getattr(self, "_save_worker", None)
+        if worker is None:
+            return 0
+        return worker.flush_pending_saves(program_id)
+
     def close(self, program_id: str) -> None:
         with self._lock:
             try:
@@ -1191,10 +1417,11 @@ class ProgramWorkspace:
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
         # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
+        flushed = self.flush_pending_saves(program_id)
         self._invalidate_objc_caches(program_id, refresh_objc_state=False)
         get_program = getattr(record.api, "getCurrentProgram", None)
         current = get_program() if callable(get_program) else None
-        if getattr(current, "isChanged", lambda: True)():
+        if not flushed and getattr(current, "isChanged", lambda: True)():
             self.runtime.save(record.api)
         with self._lock:
             del self._programs[program_id]
@@ -1503,6 +1730,7 @@ class ProgramWorkspace:
         preserve_memory_mirror: bool = False,
         preserve_decompilers: bool = False,
         preserve_decompile_cache: bool = False,
+        defer_disk_save: bool = False,
     ) -> None:
         if not preserve_decompilers:
             self._dispose_decompilers(program_id)
@@ -1516,7 +1744,14 @@ class ProgramWorkspace:
             self.invalidate_search_index(program_id)
         if not preserve_memory_mirror:
             self.invalidate_memory_mirror(program_id)
-        self.runtime.save(self.get(program_id))
+        api = self.get(program_id)
+        if defer_disk_save:
+            self.schedule_save(program_id)
+            return
+        worker = getattr(self, "_save_worker", None)
+        if worker is not None:
+            worker.clear_pending(program_id)
+        self.runtime.save(api)
 
     def save_after_rename(
         self,
@@ -1546,6 +1781,7 @@ class ProgramWorkspace:
         )
 
     def analyze(self, program_id: str) -> None:
+        self.flush_pending_saves(program_id)
         self._invalidate_objc_caches(program_id, refresh_objc_state=False)
         self.invalidate_search_index(program_id)
         # 自动分析不修改二进制原始内存字节，保留 .mcp_mem.bin 使分析期间 memory_read/memory_search 仍可无锁直读。
@@ -1678,6 +1914,7 @@ class ProgramWorkspace:
             return resolved
 
     def close_all(self) -> None:
+        self.flush_pending_saves()
         with self._lock:
             program_ids = tuple(self._programs)
         _LOGGER.info("close_all: closing %d open program(s)", len(program_ids))
@@ -1687,6 +1924,9 @@ class ProgramWorkspace:
                 self.close(program_id)
             except BaseException as error:
                 failures.append(error)
+        save_worker = getattr(self, "_save_worker", None)
+        if save_worker is not None:
+            save_worker.stop()
         pool = getattr(self, "_decompiler_pool", None)
         if pool is not None:
             pool.dispose_all()

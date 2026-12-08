@@ -11,3 +11,4 @@ build
 dist
 data/projects
 tests/fixtures/generated
+bench-results

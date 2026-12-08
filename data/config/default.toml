@@ -1,14 +1,22 @@
 [ghidra]
-analysis_timeout_seconds = 300
+analysis_timeout_seconds = 3600
+# "70%" 是容器内存的比例（-XX:MaxRAMPercentage），"24g" 是绝对值（-Xmx）。
+jvm_max_heap = "70%"
+# 缺省按可用 CPU 缩放：tool_workers = clamp(cpus // 2, 4, 16)，analysis_workers = clamp(cpus // 4, 2, 8)。
+# tool_workers = 4
+# analysis_workers = 2
 
 [server]
-transport = "stdio"
 host = "127.0.0.1"
 port = 8765
-# Streamable HTTP 必须显式设置客户端实际访问的公开根 URL。
+# 必须显式设置客户端实际访问的公开根 URL。
 # public_url = "http://127.0.0.1:8765"
 
 [storage]
 root = "data/projects"
-# Streamable HTTP 必须显式设置 input_root，将可分析文件限制在该目录内。
+# 可选：预置二进制的只读目录；上传的文件保存在 root/files。
 # input_root = "data/input"
+
+[transfer]
+ttl_seconds = 900
+max_upload_bytes = 4294967296

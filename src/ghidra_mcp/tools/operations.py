@@ -1,11 +1,30 @@
 """搜索、分析和分类写入工具。"""
 
-from typing import Any
+from typing import Any, Callable, Literal
 
+from mcp.types import ToolAnnotations
+
+from .. import analyzers as profiles
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
-from .navigation import ToolInputError
+from .navigation import ToolInputError, unsigned_bytes
+
+
+_MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
+_MEMORY_SEARCH_CHUNK_SIZE = 1024 * 1024
+
+
+def _compare_address(left: Any, right: Any) -> int:
+    if hasattr(left, "compareTo"):
+        return int(left.compareTo(right))
+    return int(str(left), 16) - int(str(right), 16)
+
+
+def _address_offset(address: Any, base: Any) -> int:
+    if hasattr(address, "subtract"):
+        return int(address.subtract(base))
+    return int(str(address), 16) - int(str(base), 16)
 
 
 def _address(api: Any, value: str) -> Any:
@@ -15,8 +34,22 @@ def _address(api: Any, value: str) -> Any:
     return resolved
 
 
+def _parse_data_type(manager: Any, text: str) -> Any:
+    from ghidra.util.data import DataTypeParser
+    from ghidra.util.data.DataTypeParser import AllowedDataTypes
+
+    try:
+        return DataTypeParser(manager, manager, None, AllowedDataTypes.ALL).parse(text)
+    except Exception as error:
+        raise ToolInputError(f"数据类型不存在或无法解析：{text}") from error
+
+
 def _data_type(program: Any, path: str) -> Any:
-    value = program.getDataTypeManager().getDataType(path)
+    """按完整路径解析，否则按 `int`、`char *`、`MyStruct[4]` 这类类型表达式解析。"""
+    manager = program.getDataTypeManager()
+    value = manager.getDataType(path)
+    if value is None:
+        value = _parse_data_type(manager, path)
     if value is None:
         raise ToolInputError(f"数据类型不存在：{path}")
     return value
@@ -31,8 +64,18 @@ def _data_type_json(value: Any) -> dict[str, object]:
     }
 
 
-def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
-    def memory_search(program_id: str, hex_pattern: str, max_results: int = 100) -> list[str]:
+def register_operation_tools(
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    submit_analysis: Callable[[str], object],
+) -> None:
+    def memory_search(
+        program_id: str,
+        hex_pattern: str,
+        max_results: int = 100,
+        start_address: str | None = None,
+    ) -> dict[str, object]:
         try:
             pattern = bytes.fromhex(hex_pattern)
         except ValueError as error:
@@ -42,45 +85,144 @@ def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace
         if not 1 <= max_results <= 1000:
             raise ToolInputError("max_results 必须在 1 到 1000 之间")
         api = workspace.get(program_id)
+        start_addr = _address(api, start_address) if start_address is not None else None
         results: list[str] = []
         scanned = 0
-        scan_limit = 64 * 1024 * 1024
-        chunk_size = 1024 * 1024
-        for block in api.getCurrentProgram().getMemory().getBlocks():
-            if not block.isInitialized():
-                continue
-            offset = 0
-            carry = b""
+        scan_limit = _MEMORY_SEARCH_SCAN_LIMIT
+        chunk_size = _MEMORY_SEARCH_CHUNK_SIZE
+        blocks = [
+            block
+            for block in api.getCurrentProgram().getMemory().getBlocks()
+            if block.isInitialized() and int(block.getSize()) > 0
+        ]
+        for index, block in enumerate(blocks):
             size = int(block.getSize())
-            while offset < size and scanned < scan_limit:
-                length = min(chunk_size, size - offset, scan_limit - scanned)
-                raw = bytes(
-                    (int(item) & 0xFF)
-                    for item in api.getBytes(block.getStart().add(offset), length)
+            block_start = block.getStart()
+            block_end = block_start.add(size - 1)
+            if start_addr is not None:
+                if _compare_address(start_addr, block_end) > 0:
+                    continue
+                offset = (
+                    _address_offset(start_addr, block_start)
+                    if _compare_address(start_addr, block_start) > 0
+                    else 0
                 )
+            else:
+                offset = 0
+            initial_offset = offset
+            carry = b""
+            while offset < size:
+                if scanned >= scan_limit:
+                    resume = (
+                        max(initial_offset + 1, offset - (len(pattern) - 1))
+                        if offset > initial_offset
+                        else offset
+                    )
+                    return {
+                        "matches": results,
+                        "bytes_scanned": scanned,
+                        "truncated": True,
+                        "next_address": str(block_start.add(resume)),
+                    }
+                length = min(chunk_size, size - offset, scan_limit - scanned)
+                raw = unsigned_bytes(api.getBytes(block_start.add(offset), length))
                 data = carry + raw
                 cursor = 0
                 while (found := data.find(pattern, cursor)) >= 0:
                     absolute = offset - len(carry) + found
-                    results.append(str(block.getStart().add(absolute)))
+                    results.append(str(block_start.add(absolute)))
                     if len(results) >= max_results:
-                        return results
+                        next_addr: str | None
+                        if absolute + 1 < size:
+                            next_addr = str(block_start.add(absolute + 1))
+                        elif index + 1 < len(blocks):
+                            next_addr = str(blocks[index + 1].getStart())
+                        else:
+                            next_addr = None
+                        scanned_so_far = scanned + min(length, max(0, absolute + 1 - offset))
+                        return {
+                            "matches": results,
+                            "bytes_scanned": scanned_so_far,
+                            "truncated": next_addr is not None,
+                            "next_address": next_addr,
+                        }
                     cursor = found + 1
                 carry = data[-(len(pattern) - 1) :] if len(pattern) > 1 else b""
                 offset += length
                 scanned += length
-        return results
+            if scanned >= scan_limit and index + 1 < len(blocks):
+                return {
+                    "matches": results,
+                    "bytes_scanned": scanned,
+                    "truncated": True,
+                    "next_address": str(blocks[index + 1].getStart()),
+                }
+        return {
+            "matches": results,
+            "bytes_scanned": scanned,
+            "truncated": False,
+            "next_address": None,
+        }
 
-    def analysis_run(program_id: str) -> dict[str, int]:
+    def _known_analyzers(program_id: str) -> list[str]:
+        return workspace.analyzer_names(program_id)
+
+    def analysis_start(
+        program_id: str,
+        profile: Literal["fast", "full"] = "fast",
+        analyzers: dict[str, bool] | None = None,
+    ) -> dict[str, str | None]:
+        try:
+            plan = profiles.plan_for_profile(
+                profile,
+                analyzers,
+                _known_analyzers(program_id) if analyzers else (),
+            )
+        except profiles.AnalyzerSelectionError as error:
+            raise ToolInputError(str(error)) from error
+        return analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+
+    def analysis_status(analysis_job_id: str) -> dict[str, Any]:
+        return analysis_jobs.status(analysis_job_id)
+
+    def analyzers_list(program_id: str) -> list[dict[str, object]]:
+        return workspace.analyzer_catalog(program_id)
+
+    def analyzer_run(
+        program_id: str,
+        analyzer: str,
+        addresses: list[str] | None = None,
+        timeout_seconds: int = 300,
+    ) -> dict[str, object]:
+        if not 1 <= timeout_seconds <= 3600:
+            raise ToolInputError("timeout_seconds 必须在 1 到 3600 之间")
+        try:
+            profiles.require_analyzer(analyzer, _known_analyzers(program_id))
+        except profiles.AnalyzerSelectionError as error:
+            raise ToolInputError(str(error)) from error
+        if addresses is None:
+            plan = profiles.plan_for_analyzer(analyzer, _known_analyzers(program_id))
+            job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+            return {"mode": "program", **job}
+        if not 1 <= len(addresses) <= 500:
+            raise ToolInputError("addresses 必须包含 1 到 500 个函数内地址")
         api = workspace.get(program_id)
-        program = api.getCurrentProgram()
-        manager = program.getFunctionManager()
-        before = int(manager.getFunctionCount())
-        with program_transaction(
-            program, "Run analysis", persist=lambda: workspace.save(program_id)
-        ):
-            workspace.analyze(program_id)
-        return {"functions_before": before, "functions_after": int(manager.getFunctionCount())}
+        functions: dict[str, Any] = {}
+        for text in addresses:
+            function = api.getFunctionContaining(_address(api, text))
+            if function is None:
+                raise ToolInputError(f"地址未包含在函数中：{text}")
+            functions[str(function.getEntryPoint())] = function
+        try:
+            outcome = workspace.run_analyzer(
+                program_id, analyzer, list(functions.values()), timeout_seconds=timeout_seconds
+            )
+        except profiles.AnalyzerSelectionError as error:
+            raise ToolInputError(str(error)) from error
+        return {"mode": "functions", **outcome}
+
+    def analysis_cancel(analysis_job_id: str) -> dict[str, str | None]:
+        return analysis_jobs.cancel(analysis_job_id)
 
     def data_type_get(program_id: str, path: str) -> dict[str, object]:
         program = workspace.get(program_id).getCurrentProgram()
@@ -147,20 +289,50 @@ def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace
     definitions = (
         ToolDefinition(
             "memory_search",
-            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式和结果上限；返回匹配地址，单次最多扫描 64 MiB；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
+            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式、结果上限与可选起始地址 start_address；返回 matches（匹配地址列表）、bytes_scanned（本次已扫描字节数）、truncated（是否因达到 64 MiB 扫描上限或 max_results 而截断）与 next_address（可传回 start_address 继续扫描的地址，扫描完成时为 null）；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；大程序 truncated=true 时用 next_address 继续；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
             memory_search,
-            mutates=False,
+            contract_version=2,
         ),
         ToolDefinition(
-            "analysis_run",
-            """对已打开程序同步运行 Ghidra 自动分析。\n\n输入输出与副作用：输入程序会话；返回分析前后函数数；按配置期限执行，超时或持久化失败时回滚本次分析。\n\n何时使用：以 analyze=false 打开后补分析或修改定义后重分析；首次打开通常直接让 program_open 执行分析。\n""",
-            analysis_run,
+            "analysis_start",
+            """为已打开程序启动持久化异步自动分析。
+
+输入输出与副作用：输入程序会话、档位 profile（fast 为默认，关闭 Objective-C Message Analyzer、Decompiler Switch Analysis、Call-Fixup Installer、Basic Constant Reference Analyzer、Create Address Tables 与 Stack，其中 Objective-C 消息解析推迟到 decompile_function 时按需完成，其余重型分析器可用 analyzer_run 按需补跑；full 为全部默认分析器）与可选的 analyzers（按 Ghidra 精确名称逐个开关，未知名称报错并列出相近名称，名称见 analyzers_list）；快速返回共享任务的固定状态字段（含 log_tail，初始为 null，失败时含异常摘要；profile 为所用档位）；任务进入独立的分析线程池（并行数由 GHIDRA_MCP_ANALYSIS_WORKERS 限定，超出的任务保持 queued）；每个程序同一时间只允许一个活跃任务，不同程序的分析可以并行，且分析期间其他程序的工具照常运行，只有被分析的程序会快速失败。
+
+何时使用：以 analyze=false 打开后补分析、需要重分析，或要把 fast 分析过的程序补成 full 时调用；随后使用 analysis_status 轮询；只想补跑某一个分析器时改用 analyzer_run。
+""",
+            analysis_start,
+            contract_version=3,
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "analysis_status",
+            """读取持久化异步分析任务状态。
+
+输入输出与副作用：输入分析任务标识；返回固定安全状态字段，其中 log_tail 是分析完成后 Ghidra 分析日志的有界尾部（如 Swift 反混淆器缺失的提示），未完成或失败时为 null；运行中另含 progress（当前分析器消息 message、progress 与 maximum、已运行秒数 elapsed_seconds，均来自该任务自己的 TaskMonitor）；只读且不进入 Ghidra worker，同一服务 token 下的客户端共享任务视图。
+
+何时使用：program_open(analyze=true) 或 analysis_start 后轮询；客户端请求超时不代表任务停止，本工具是状态真相源。
+""",
+            analysis_status,
+            contract_version=3,
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "analysis_cancel",
+            """协作式取消持久化异步分析任务。
+
+输入输出与副作用：输入分析任务标识；queued 任务立即取消，running 任务转 cancelling 并仅调用 monitor.cancel；返回固定安全状态字段（含 log_tail）。
+
+何时使用：不再需要分析或准备关闭程序时调用；取消后继续用 analysis_status 等待终态。
+""",
+            analysis_cancel,
+            contract_version=2,
+            execution_lane="control",
         ),
         ToolDefinition(
             "data_type_get",
             """按完整路径读取一个数据类型。\n\n输入输出与副作用：输入程序会话和类型路径；返回名称、路径、长度与说明；只读。\n\n何时使用：应用类型前核对精确定义；按片段发现候选类型用 data_types_list。\n""",
             data_type_get,
-            mutates=False,
         ),
         ToolDefinition(
             "data_type_apply",
@@ -176,6 +348,38 @@ def register_operation_tools(registry: ToolRegistry, workspace: ProgramWorkspace
             "bookmark_set",
             """设置或删除指定地址的书签。\n\n输入输出与副作用：输入程序会话、地址、类型、分类和注释；comment 为 null 时删除精确匹配书签；事务失败自动回滚。\n\n何时使用：记录待办或审查锚点时调用；保存分析正文用 comment_set。\n""",
             bookmark_set,
+        ),
+        ToolDefinition(
+            "analyzers_list",
+            """列出程序可用的 Ghidra 自动分析器。
+
+输入输出与副作用：输入程序会话；返回每个分析器的精确名称、当前是否启用与说明；只读。
+
+何时使用：调用 analysis_start 的 analyzers 或 analyzer_run 前查精确名称与当前开关时调用；程序正在分析时本工具会快速失败，先用 analysis_status 等待。
+""",
+            analyzers_list,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        ),
+        ToolDefinition(
+            "analyzer_run",
+            """在函数范围或整个程序上只运行一个 Ghidra 分析器。
+
+输入输出与副作用：输入程序会话、分析器精确名称（见 analyzers_list）、可选的 1 到 500 个函数内地址与超时秒数；给出 addresses 时在这些函数体上同步运行并持久化，返回函数数量与分析器日志尾部，不触发其他待处理分析；addresses 为空时把整个程序的运行提交为异步分析任务（返回任务字段，用 analysis_status 轮询，期间只有该程序的工具快速失败）；对 Objective-C Message Analyzer 整程序运行完成后，按需解析不再重复。
+
+何时使用：fast 分析后想批量解析一组函数的 Objective-C 消息，或只补跑某个被关闭的分析器时调用；单个函数的消息解析由 decompile_function 自动完成，无需手工调用；想重新跑全部分析器时改用 analysis_start。
+""",
+            analyzer_run,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
     )
     for definition in definitions:

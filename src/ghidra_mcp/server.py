@@ -24,10 +24,12 @@ from mcp.server.auth.settings import AuthSettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .concurrency import ProgramGates, program_resource_key
+from .concurrency import ProgramLocks
+from .files import FileTransfer
 from .registry import ToolDefinition, ToolRegistry
 from .runtime import WorkspaceError, ensure_context_class_loader
 from .tools.navigation import ToolInputError
+from .transfer_routes import register_transfer_routes
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -111,8 +113,8 @@ def _client_safe_error(
 ) -> Exception | None:
     """Return a path-free stand-in for ``error``, or None when its text may reach the client.
 
-    FastMCP returns ``str(error)`` of any exception a tool raises to the client, over stdio
-    and Streamable HTTP alike. Errors that ghidra-mcp does not word itself (Java exceptions
+    FastMCP returns ``str(error)`` of any exception a tool raises to the client over
+    Streamable HTTP. Errors that ghidra-mcp does not word itself (Java exceptions
     from Ghidra, ``OSError``, PyGhidra start-up failures, ``Path.resolve`` symlink loops, ...)
     can carry install, project or input paths. Such text is logged server-side in full and
     the client only gets the error type plus, for ``OSError``, its path-free reason.
@@ -165,46 +167,26 @@ class ExecutorClosedError(RuntimeError):
 
 
 class GhidraToolExecutor:
-    """在固定 worker 池上运行 JVM 工具，并按程序串行写、并行读。
+    """有界的 JVM 工作线程池；同一程序的串行由 ``ProgramLocks`` 保证，而不是靠单线程。
 
-    调用先在事件循环上拿到程序闸门，再占用 worker 线程；闸门在 worker 上的调用
-    真正结束时才释放。max_workers=1 时唯一的 worker 本身已经串行化所有调用，
-    闸门不会增加安全性，因此直接按提交顺序排队，与单线程执行器的顺序完全一致。
+    每个调用都先把工作线程的 Java 上下文类加载器设好（见 ``_on_worker``）。``close`` 停止接收
+    新调用并等待已提交的调用结束，用于退出时排空。
     """
 
-    def __init__(self, max_workers: int = 1, *, gates: ProgramGates | None = None) -> None:
+    def __init__(self, *, max_workers: int = 4, name: str = "ghidra-mcp") -> None:
         if max_workers < 1:
-            raise ValueError("max_workers 必须大于等于 1")
+            raise ValueError("max_workers 必须大于或等于 1")
         self.max_workers = max_workers
-        self._gates = gates if gates is not None else ProgramGates()
-        self._executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="ghidra-mcp"
-        )
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=name)
         self._state = Condition()
         self._in_flight = 0
         self._closing = False
 
-    async def run(
-        self,
-        function: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        *,
-        resource: str | None = None,
-        exclusive: bool = False,
-    ) -> Any:
-        call = partial(function, *args, **kwargs)
-        if resource is None or self.max_workers == 1:
-            return await asyncio.wrap_future(self._submit(call))
-        await self._gates.acquire(resource, exclusive=exclusive)
-        try:
-            future = self._submit(call)
-        except BaseException:
-            self._gates.release(resource, exclusive=exclusive)
-            raise
-        # 闸门跟随 worker 上的调用释放：asyncio 侧被取消时，仍在运行的调用继续持有闸门。
-        future.add_done_callback(lambda _: self._gates.release(resource, exclusive=exclusive))
-        return await asyncio.wrap_future(future)
+    def submit(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+        return self._submit(partial(function, *args, **kwargs))
+
+    async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.wrap_future(self.submit(function, *args, **kwargs))
 
     def run_sync(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         return self._submit(partial(function, *args, **kwargs)).result()
@@ -248,33 +230,97 @@ class GhidraToolExecutor:
                 self._state.notify_all()
 
 
+class ControlToolExecutor:
+    """隔离短控制操作，避免同步处理阻塞 MCP 事件循环。
+
+    控制操作也会调用 Java（例如取消分析监视器），所以同样设置上下文类加载器。
+    """
+
+    def __init__(self, *, max_workers: int = 4) -> None:
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="ghidra-mcp-control",
+        )
+
+    async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+        future = self._executor.submit(_on_worker(partial(function, *args, **kwargs)))
+        return await asyncio.wrap_future(future)
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=True)
+
+
+def _program_id_argument(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> str:
+    bound = inspect.signature(tool.handler).bind(*args, **kwargs)
+    return str(bound.arguments["program_id"])
+
+
+async def _run_holding_turn(
+    executor: GhidraToolExecutor,
+    locks: ProgramLocks,
+    program_id: str,
+    program_guard: Callable[[str], None] | None,
+    tool: ToolDefinition,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """取得程序回合后在工作线程上运行；回合跟随工作线程上的调用释放。
+
+    asyncio 侧被取消时，已在运行的调用继续持有回合，直到它真正结束，
+    所以同一程序上不会有两个调用重叠。
+    """
+
+    await locks.acquire_async(program_id)
+    try:
+        if program_guard is not None:
+            # 排队期间可能有人为该程序创建了分析任务。
+            program_guard(program_id)
+        future = executor.submit(tool.handler, *args, **kwargs)
+    except BaseException:
+        locks.release(program_id)
+        raise
+    future.add_done_callback(lambda _: locks.release(program_id))
+    return await asyncio.wrap_future(future)
+
+
 def _async_handler(
     tool: ToolDefinition,
     executor: GhidraToolExecutor,
-    resource_namer: Any,
+    control_executor: ControlToolExecutor,
+    locks: ProgramLocks,
+    program_guard: Callable[[str], None] | None,
     host_paths: tuple[str, ...] = (),
 ) -> Any:
+    """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
+
+    错误文本若含服务端路径，会被换成不含路径的替身（见 ``_client_safe_error``）。
+    """
+
+    async def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if tool.execution_lane == "control":
+            return await control_executor.run(tool.handler, *args, **kwargs)
+        if tool.scope == "workspace":
+            return await executor.run(tool.handler, *args, **kwargs)
+        program_id = _program_id_argument(tool, args, kwargs)
+        if program_guard is not None:
+            program_guard(program_id)
+        return await _run_holding_turn(
+            executor, locks, program_id, program_guard, tool, args, kwargs
+        )
+
     @wraps(tool.handler)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
         try:
-            # 单 worker 不使用闸门，因此不推导资源键，保持与单线程执行器相同的调用路径。
-            # 多 worker 时资源键（含 Path.resolve）放到线程池，避免在事件循环线程上做 realpath/lstat。
-            if executor.max_workers > 1:
-                resource = await asyncio.to_thread(resource_namer, kwargs)
-            else:
-                resource = None
-            return await executor.run(
-                tool.handler,
-                args,
-                kwargs,
-                resource=resource,
-                exclusive=tool.mutates,
-            )
+            return await dispatch(args, kwargs)
         except Exception as error:
             replacement = _client_safe_error(tool.name, error, host_paths)
             if replacement is None:
                 raise
             raise replacement from error
+
+    return wrapped
 
     return wrapped
 
@@ -303,6 +349,8 @@ def _schema_version(registry: ToolRegistry) -> str:
             "description": tool.description,
             "signature": str(inspect.signature(tool.handler)),
             "contract_version": tool.contract_version,
+            "execution_lane": tool.execution_lane,
+            "scope": tool.scope,
             "annotations": (
                 tool.annotations.model_dump(exclude_none=True)
                 if tool.annotations is not None
@@ -349,16 +397,17 @@ def create_mcp_app(
     version: str | None = None,
     git_commit: str | None = None,
     tool_executor: GhidraToolExecutor | None = None,
-    max_workers: int = 1,
-    resource_namer: Any = None,
+    control_executor: ControlToolExecutor | None = None,
+    program_locks: ProgramLocks | None = None,
+    program_guard: Callable[[str], None] | None = None,
+    transfer: FileTransfer,
     host_paths: Iterable[Path | str | None] = (),
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
-    max_workers（或传入的 tool_executor.max_workers）大于 1 时必须提供 resource_namer，
-    把 program_id 映射到与 binary_path 相同的底层二进制键（例如
-    ``partial(program_resource_key, resolve_program=workspace.resource_key)``）；
-    否则同一二进制的各会话不会互斥。默认 CLI 路径走 ``create_service``，已传入该映射。
+    program_guard（分析任务的 ``ensure_idle``）必须与 program_locks 一起传入，且两者来自同一个
+    ``AnalysisJobManager``：分析任务与程序级工具只有共用同一个 ``ProgramLocks`` 才互斥。
+    默认路径走 ``create_service``，已这样装配。
 
     host_paths are the server's configured roots (install, storage and input root). A
     foreign error whose text contains one of them is hidden from the client even when it
@@ -375,7 +424,7 @@ def create_mcp_app(
             issuer_url=base_url,
             resource_server_url=f"{base_url}/mcp",
             required_scopes=["mcp"],
-            # 静态 Bearer token 不携带 RFC 8707 resource/audience，由 StaticTokenVerifier 自行比对。
+            # 单一静态 Bearer token 不携带 RFC 8707 resource；StaticTokenVerifier 即受众校验点。
             validate_token_resource=False,
         )
         verifier = StaticTokenVerifier(auth_token)
@@ -386,19 +435,20 @@ def create_mcp_app(
         auth=auth,
         token_verifier=verifier,
     )
-    executor = tool_executor or GhidraToolExecutor(max_workers=max_workers)
-    if executor.max_workers > 1 and resource_namer is None:
+    if program_guard is not None and program_locks is None:
         raise ValueError(
-            "max_workers 大于 1 时必须提供 resource_namer，以便将同一二进制的各会话映射到同一闸门"
+            "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"
         )
-    namer = resource_namer or program_resource_key
+    executor = tool_executor or GhidraToolExecutor()
+    controls = control_executor or ControlToolExecutor()
+    locks = program_locks or ProgramLocks()
     known_paths = _host_path_forms(host_paths)
     for tool in registry.enabled_tools():
         app.tool(
             name=tool.name,
             description=tool.description,
             annotations=tool.annotations,
-        )(_async_handler(tool, executor, namer, known_paths))
+        )(_async_handler(tool, executor, controls, locks, program_guard, known_paths))
 
     health_payload = {
         "status": "ok",
@@ -410,5 +460,7 @@ def create_mcp_app(
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(_request: Request) -> Response:
         return JSONResponse(health_payload)
+
+    register_transfer_routes(app, transfer)
 
     return app

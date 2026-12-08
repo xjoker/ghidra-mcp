@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 
 import pytest
@@ -191,6 +192,24 @@ class FakeWorkspace:
     def get(self, program_id: str) -> FakeAPI:
         assert program_id == "program-1"
         return FakeAPI()
+
+
+def test_references_list_exposes_direction_enum_in_mcp_input_schema(transfer) -> None:
+    from ghidra_mcp.server import create_mcp_app
+    from ghidra_mcp.tools.listing import register_listing_tools
+
+    registry = ToolRegistry()
+    register_listing_tools(registry, FakeWorkspace())
+    tools = asyncio.run(
+        create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer).list_tools()
+    )
+    references_list = next(tool for tool in tools if tool.name == "references_list")
+
+    assert references_list.inputSchema["properties"]["direction"]["enum"] == [
+        "from",
+        "to",
+        "both",
+    ]
 
 
 def test_listing_tools_return_stable_json_contracts() -> None:

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.probe"
+    android:versionCode="42"
+    android:versionName="1.4.2"
+    android:installLocation="auto"
+    android:compileSdkVersion="34">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission-sdk-23 android:name="android.permission.READ_CONTACTS" />
+    <permission android:name="com.example.probe.PRIVATE" android:protectionLevel="signature" />
+    <application
+        android:name=".ProbeApp"
+        android:label="Probe"
+        android:debuggable="true"
+        android:allowBackup="true"
+        android:usesCleartextTraffic="true"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:extractNativeLibs="false"
+        android:requestLegacyExternalStorage="true"
+        android:testOnly="false"
+        android:appComponentFactory="androidx.core.app.CoreComponentFactory"
+        android:fullBackupContent="@xml/backup"
+        android:dataExtractionRules="@xml/rules"
+        android:hasCode="true">
+        <meta-data android:name="com.google.android.geo.API_KEY" android:value="AIzaFAKE" />
+        <meta-data android:name="com.android.vending.splits.required" android:value="true" />
+        <meta-data android:name="res.ref" android:resource="@xml/rules" />
+        <activity android:name=".MainActivity" android:exported="true" android:label="Main">
+            <intent-filter android:priority="5">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="probe.example.com" android:pathPrefix="/open" />
+                <data android:scheme="probe" android:host="deep" android:port="8443" android:path="/x" android:pathPattern="/.*" android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+        <activity android:name="com.other.Hidden" android:exported="false" android:enabled="false" android:process=":remote" />
+        <activity-alias android:name=".Alias" android:targetActivity=".MainActivity" android:exported="true" />
+        <service android:name=".SyncService" android:permission="com.example.probe.PRIVATE" android:exported="true">
+            <intent-filter><action android:name="com.example.SYNC" /></intent-filter>
+        </service>
+        <service android:name=".Implicit"><intent-filter><action android:name="com.example.IMPLICIT" /></intent-filter></service>
+        <receiver android:name=".BootReceiver" android:exported="false" />
+        <provider android:name=".Files" android:authorities="com.example.probe.files;com.example.probe.alt"
+            android:exported="false" android:grantUriPermissions="true" android:readPermission="com.example.probe.PRIVATE" />
+        <provider android:name=".Legacy" android:authorities="com.example.probe.legacy" />
+    </application>
+</manifest>

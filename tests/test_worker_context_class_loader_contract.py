@@ -1,7 +1,8 @@
-"""Tool workers get the system class loader as their Java context class loader (SAF-19 follow-up).
+"""Every thread that calls Java gets the system class loader as its context class loader.
 
-The JVM is created on a detached helper thread, so JPype attaches every tool worker with a
-null context class loader. These tests use a fake jpype; the real-JVM check is in
+The JVM is created on a detached helper thread, so JPype attaches every worker with a null
+context class loader. The tool pool, the analysis pool and the control pool (which cancels
+analysis monitors) all call Java. These tests use a fake jpype; the real-JVM check is in
 tests/integration/test_real_ghidra_worker_context_class_loader.py.
 """
 
@@ -19,7 +20,7 @@ import pytest
 
 from ghidra_mcp import runtime as runtime_module
 from ghidra_mcp import server as server_module
-from ghidra_mcp.server import GhidraToolExecutor
+from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor
 
 
 class _FakeJava:
@@ -106,8 +107,8 @@ def test_every_executor_path_sets_the_loader_on_the_worker_before_the_call(
     assert executor.run_sync(probe).startswith("ghidra-mcp")
 
     async def run_async() -> None:
-        await executor.run(probe, (), {})
-        await executor.run(probe, (), {}, resource="program", exclusive=False)
+        await executor.run(probe)
+        await asyncio.wrap_future(executor.submit(probe))
 
     asyncio.run(run_async())
 
@@ -155,6 +156,53 @@ def test_close_finalizer_sets_the_loader_on_a_worker_that_only_ran_calls_before_
     assert seen[1] is fake_java.system_loader
 
 
+def test_the_control_pool_sets_the_loader_before_each_call(fake_java: _FakeJava) -> None:
+    controls = ControlToolExecutor(max_workers=2)
+    try:
+        name, loader = asyncio.run(
+            controls.run(lambda: (threading.current_thread().name, fake_java.current_loader()))
+        )
+    finally:
+        controls.shutdown()
+
+    assert name.startswith("ghidra-mcp-control")
+    assert loader is fake_java.system_loader
+
+
+def test_every_pool_of_the_service_sets_the_loader(fake_java: _FakeJava, tmp_path: Path) -> None:
+    from ghidra_mcp.config import Settings
+    from ghidra_mcp.service import create_service
+
+    service = create_service(
+        Settings(
+            install_dir=_write_ghidra_install(tmp_path),
+            storage_root=tmp_path / "projects",
+            public_url="http://127.0.0.1:8765",
+            auth_token="worker-loader-test-token-0123456789",
+        ),
+        pyghidra_module=object(),
+    )
+
+    def probe() -> tuple[str, Any]:
+        return threading.current_thread().name, fake_java.current_loader()
+
+    try:
+        seen = [
+            service.tool_executor.run_sync(probe),
+            service.analysis_executor.submit(probe).result(10),
+            asyncio.run(service.control_executor.run(probe)),
+        ]
+    finally:
+        service.shutdown()
+
+    assert [name.rsplit("_", 1)[0] for name, _ in seen] == [
+        "ghidra-mcp-tool",
+        "ghidra-mcp-analysis",
+        "ghidra-mcp-control",
+    ]
+    assert all(loader is fake_java.system_loader for _, loader in seen), seen
+
+
 def test_a_failing_loader_update_is_logged_and_the_call_still_runs(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -172,7 +220,7 @@ def test_a_failing_loader_update_is_logged_and_the_call_still_runs(
 def _write_ghidra_install(root: Path) -> Path:
     properties = root / "ghidra" / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True)
-    properties.write_text("application.version=12.1.4\n", encoding="utf-8")
+    properties.write_text("application.version=12.2\n", encoding="utf-8")
     return root / "ghidra"
 
 

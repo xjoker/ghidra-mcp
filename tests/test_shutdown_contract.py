@@ -1,8 +1,9 @@
-"""Shutdown contract (SAF-19): stdin EOF and SIGTERM both drain running calls, then close_all.
+"""Shutdown contract (SAF-19): SIGTERM drains running calls, then close_all runs.
 
 Process-level tests run ``MCPService.run`` in a child process with a fake PyGhidra, so the
-real signal handling, stdio transport and uvicorn shutdown are exercised; only Ghidra is
-mocked. tests/integration/test_real_ghidra_shutdown.py repeats the key cases with a real JVM.
+real signal handling and uvicorn shutdown of the Streamable HTTP server are exercised; only
+Ghidra is mocked. tests/integration/test_real_ghidra_shutdown.py repeats the key cases with
+a real JVM.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from shutdown_harness import (
 )
 
 DEADLINE = 30.0
-# Exit budget after SIGTERM or stdin EOF when nothing is in flight (generous for slow CI).
+# Exit budget after SIGTERM when nothing is in flight (generous for slow CI).
 PROMPT_EXIT = 10.0
 SIGTERM_STATUS = 128 + signal.SIGTERM
 
@@ -41,51 +42,8 @@ def _write_ghidra_install(root: Path) -> Path:
     install_dir = root / "ghidra"
     properties = install_dir / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True)
-    properties.write_text("application.version=12.1.4\n", encoding="utf-8")
+    properties.write_text("application.version=12.2\n", encoding="utf-8")
     return install_dir
-
-
-def _environment(
-    tmp_path: Path, *, transport: str, workers: int, slow_seconds: float = 0.0
-) -> dict[str, str]:
-    inputs = tmp_path / "inputs"
-    inputs.mkdir(exist_ok=True)
-    (inputs / "fast.bin").write_bytes(b"fast")
-    (inputs / "slow.bin").write_bytes(b"slow")
-    return {
-        "HARNESS_TRANSPORT": transport,
-        "HARNESS_INSTALL_DIR": str(_write_ghidra_install(tmp_path)),
-        "HARNESS_STORAGE": str(tmp_path / "projects"),
-        "HARNESS_WORKERS": str(workers),
-        "HARNESS_INPUT_ROOT": str(inputs),
-        "SLOW_SECONDS": str(slow_seconds),
-    }
-
-
-def _start_stdio(
-    tmp_path: Path,
-    *,
-    workers: int = 1,
-    slow_seconds: float = 0.0,
-    script: str = FAKE_SERVICE_SCRIPT,
-    extra_env: dict[str, str] | None = None,
-) -> ServerProcess:
-    env = _environment(tmp_path, transport="stdio", workers=workers, slow_seconds=slow_seconds)
-    env.update(extra_env or {})
-    server = start_server(script, env=env, cwd=tmp_path, stdio=True)
-    try:
-        server.stdio_initialize(DEADLINE)
-        server.stdio_call(
-            2,
-            "program_open",
-            {"binary_path": str(tmp_path / "inputs" / "fast.bin"), "analyze": False},
-        )
-        reply = server.wait_reply(2, DEADLINE)
-        assert not reply["result"].get("isError"), f"{reply}\n{server.stderr}"
-    except BaseException:
-        server.kill()
-        raise
-    return server
 
 
 def _assert_closed_after_drain(server: ServerProcess, *names: str) -> None:
@@ -97,79 +55,31 @@ def _assert_closed_after_drain(server: ServerProcess, *names: str) -> None:
     assert f"close_all: finished, {len(names)} closed, 0 failed" in server.stderr
 
 
-# ------------------------------------------------------------------ stdio
-
-
-def test_stdio_exits_promptly_on_stdin_eof_and_runs_close_all(tmp_path: Path) -> None:
-    server = _start_stdio(tmp_path)
-    try:
-        started = time.monotonic()
-        server.close_stdin()
-        status = server.wait_exit(DEADLINE)
-        elapsed = time.monotonic() - started
-    finally:
-        server.kill()
-    assert status == 0, server.stderr
-    assert elapsed < PROMPT_EXIT
-    _assert_closed_after_drain(server, "fast.bin")
-    assert "SIGTERM" not in server.stderr
-
-
-def test_stdio_sigterm_with_stdin_still_open_drains_and_runs_close_all(tmp_path: Path) -> None:
-    server = _start_stdio(tmp_path)
-    try:
-        started = server.terminate()
-        status = server.wait_exit(DEADLINE)
-        elapsed = time.monotonic() - started
-    finally:
-        server.kill()
-    assert status == SIGTERM_STATUS, server.stderr
-    assert elapsed < PROMPT_EXIT
-    assert "SIGTERM received; stopping the transport" in server.stderr
-    _assert_closed_after_drain(server, "fast.bin")
-
-
-@pytest.mark.parametrize("workers", [1, 4])
-def test_stdio_sigterm_lets_the_running_call_finish_before_close_all(
-    tmp_path: Path, workers: int
-) -> None:
-    server = _start_stdio(tmp_path, workers=workers, slow_seconds=2.0)
-    try:
-        server.stdio_call(
-            3,
-            "program_open",
-            {"binary_path": str(tmp_path / "inputs" / "slow.bin"), "analyze": False},
-        )
-        server.wait_stderr("SLOW_OPEN_STARTED", DEADLINE)
-        server.terminate()
-        server.wait_stderr("SIGTERM received; stopping the transport", DEADLINE)
-        # A second SIGTERM during the drain must not cut it short.
-        server.terminate()
-        status = server.wait_exit(DEADLINE)
-    finally:
-        server.kill()
-    assert status == SIGTERM_STATUS, server.stderr
-    assert "SIGTERM received again; shutdown is already in progress" in server.stderr
-    finished = server.line_index("SLOW_OPEN_FINISHED")
-    assert server.line_index("PROGRAM_CLOSED fast.bin") > finished, server.stderr
-    assert server.line_index("PROGRAM_CLOSED slow.bin") > finished, server.stderr
-    _assert_closed_after_drain(server, "fast.bin", "slow.bin")
-
-
-# ---------------------------------------------------------- streamable-http
-
-
-def _start_http(tmp_path: Path, *, workers: int, slow_seconds: float = 0.0) -> tuple[Any, int]:
+def _start_http(
+    tmp_path: Path,
+    *,
+    workers: int = 1,
+    slow_seconds: float = 0.0,
+    script: str = FAKE_SERVICE_SCRIPT,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[ServerProcess, int]:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir(exist_ok=True)
+    (inputs / "fast.bin").write_bytes(b"fast")
+    (inputs / "slow.bin").write_bytes(b"slow")
     port = free_port()
-    env = _environment(
-        tmp_path, transport="streamable-http", workers=workers, slow_seconds=slow_seconds
-    )
-    env.update(
-        HARNESS_PORT=str(port),
-        HARNESS_PUBLIC_URL=f"http://127.0.0.1:{port}",
-        HARNESS_TOKEN=TEST_TOKEN,
-    )
-    server = start_server(FAKE_SERVICE_SCRIPT, env=env, cwd=tmp_path, stdio=False)
+    env = {
+        "HARNESS_INSTALL_DIR": str(_write_ghidra_install(tmp_path)),
+        "HARNESS_STORAGE": str(tmp_path / "projects"),
+        "HARNESS_WORKERS": str(workers),
+        "HARNESS_INPUT_ROOT": str(inputs),
+        "HARNESS_PORT": str(port),
+        "HARNESS_PUBLIC_URL": f"http://127.0.0.1:{port}",
+        "HARNESS_TOKEN": TEST_TOKEN,
+        "SLOW_SECONDS": str(slow_seconds),
+        **(extra_env or {}),
+    }
+    server = start_server(script, env=env, cwd=tmp_path)
     try:
         wait_http_ready(port, DEADLINE)
     except BaseException:
@@ -179,9 +89,13 @@ def _start_http(tmp_path: Path, *, workers: int, slow_seconds: float = 0.0) -> t
 
 
 async def _http_session_then_sigterm(
-    server: ServerProcess, port: int, inputs: Path, *, slow: bool
+    server: ServerProcess, port: int, inputs: Path, *, slow: bool, sigterms: int = 1
 ) -> float:
-    """Open programs over a live MCP session, send SIGTERM while it is still open."""
+    """Open programs over a live MCP session, send SIGTERM while it is still open.
+
+    With ``slow``, a second program_open is still running when the first SIGTERM arrives;
+    any further SIGTERMs are sent once the drain has started.
+    """
 
     import httpx
     from mcp import ClientSession
@@ -213,6 +127,12 @@ async def _http_session_then_sigterm(
                         )
                         await asyncio.to_thread(server.wait_stderr, "SLOW_OPEN_STARTED", DEADLINE)
                     started = server.terminate()
+                    if sigterms > 1:
+                        await asyncio.to_thread(
+                            server.wait_stderr, "draining running tool calls", DEADLINE
+                        )
+                        for _ in range(sigterms - 1):
+                            server.terminate()
                     await asyncio.to_thread(server.wait_exit, DEADLINE)
                     if pending is not None:
                         pending.cancel()
@@ -223,7 +143,7 @@ async def _http_session_then_sigterm(
     return started
 
 
-@pytest.mark.parametrize(("workers", "slow"), [(1, False), (4, True)])
+@pytest.mark.parametrize(("workers", "slow"), [(1, False), (1, True), (4, True)])
 def test_streamable_http_sigterm_drains_and_runs_close_all(
     tmp_path: Path, workers: int, slow: bool
 ) -> None:
@@ -248,128 +168,63 @@ def test_streamable_http_sigterm_drains_and_runs_close_all(
         _assert_closed_after_drain(server, "fast.bin")
 
 
-# ----------------------------------------------------------- interruptible stdin
-
-
-def test_interruptible_stdin_delivers_all_input_before_a_real_eof() -> None:
-    from ghidra_mcp.service import _InterruptibleStdin
-
-    read_fd, write_fd = os.pipe()
+def test_a_second_sigterm_during_the_drain_does_not_cut_it_short(tmp_path: Path) -> None:
+    server, port = _start_http(tmp_path, workers=4, slow_seconds=3.0)
     try:
-        raw = _InterruptibleStdin(read_fd, max_chunks=2)
-        payload = b"".join(f'{{"line": {index}}}\n'.encode() for index in range(5000))
-        writer = threading.Thread(target=lambda: (os.write(write_fd, payload), os.close(write_fd)))
-        writer.start()
-        import io
-
-        received = io.BufferedReader(raw).read()
-        writer.join(DEADLINE)
+        asyncio.run(
+            _http_session_then_sigterm(server, port, tmp_path / "inputs", slow=True, sigterms=2)
+        )
+        status = server.wait_exit(DEADLINE)
     finally:
-        os.close(read_fd)
-    assert received == payload
-
-
-def test_interruptible_stdin_stop_unblocks_a_reader_while_the_writer_stays_open() -> None:
-    import io
-
-    from ghidra_mcp.service import _InterruptibleStdin
-
-    read_fd, write_fd = os.pipe()
-    try:
-        os.write(write_fd, b'{"first": 1}\n')
-        raw = _InterruptibleStdin(read_fd)
-        text = io.TextIOWrapper(io.BufferedReader(raw), encoding="utf-8")
-        assert text.readline() == '{"first": 1}\n'
-        result: list[str] = []
-        reader = threading.Thread(target=lambda: result.append(text.readline()))
-        reader.start()
-        time.sleep(0.2)
-        assert reader.is_alive()
-        raw.stop()
-        reader.join(5)
-        assert not reader.is_alive()
-        assert result == [""]
-        # Input that arrives after stop() is not delivered.
-        os.write(write_fd, b'{"late": 1}\n')
-        assert text.readline() == ""
-    finally:
-        os.close(write_fd)
-        os.close(read_fd)
-
-
-def test_interruptible_stdin_leaves_input_that_arrives_during_the_last_poll_in_fd_0(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Input written after release() while the copying thread is still in a poll stays in fd 0.
-
-    The first poll is gated so the order is fixed: the copying thread is inside the poll,
-    then stop() runs, then input arrives, and only then does the poll report it readable.
-    """
-
-    import select
-
-    from ghidra_mcp.service import _InterruptibleStdin
-
-    if not hasattr(select, "poll"):
-        pytest.skip("needs select.poll")
-    in_first_poll = threading.Event()
-    let_poll_return = threading.Event()
-    real_wait_readable = _InterruptibleStdin._wait_readable
-    gated = [True]
-
-    def gated_wait_readable(self: Any) -> bool:
-        if gated[0]:
-            gated[0] = False
-            in_first_poll.set()
-            assert let_poll_return.wait(DEADLINE)
-        return real_wait_readable(self)
-
-    monkeypatch.setattr(_InterruptibleStdin, "_wait_readable", gated_wait_readable)
-    read_fd, write_fd = os.pipe()
-    try:
-        raw = _InterruptibleStdin(read_fd)
-        assert in_first_poll.wait(DEADLINE)
-        raw.stop()
-        os.write(write_fd, b'{"next_reader": 1}\n')
-        let_poll_return.set()
-        raw.release()
-        assert not raw._pump.is_alive()
-        os.set_blocking(read_fd, False)
-        try:
-            left_in_fd = os.read(read_fd, 1024)
-        except BlockingIOError:
-            left_in_fd = b""
-        assert left_in_fd == b'{"next_reader": 1}\n'
-    finally:
-        let_poll_return.set()
-        os.close(write_fd)
-        os.close(read_fd)
+        server.kill()
+    assert status == SIGTERM_STATUS, server.stderr
+    assert "SIGTERM received again; shutdown is already in progress" in server.stderr
+    finished = server.line_index("SLOW_OPEN_FINISHED")
+    assert server.line_index("PROGRAM_CLOSED slow.bin") > finished, server.stderr
+    _assert_closed_after_drain(server, "fast.bin", "slow.bin")
 
 
 # ------------------------------------------------------------- handler semantics
 
 
-def _service(transport: str = "stdio") -> Any:
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.server import GhidraToolExecutor
+def _service() -> Any:
     from ghidra_mcp.service import MCPService
 
     return MCPService(
-        settings=Settings(transport=transport),
+        settings=object(),  # type: ignore[arg-type]
         app=object(),  # type: ignore[arg-type]
         workspace=object(),  # type: ignore[arg-type]
-        tool_executor=GhidraToolExecutor(),
+        analysis_jobs=object(),  # type: ignore[arg-type]
+        tool_executor=object(),  # type: ignore[arg-type]
+        analysis_executor=object(),  # type: ignore[arg-type]
+        control_executor=object(),  # type: ignore[arg-type]
+        storage_lock=object(),  # type: ignore[arg-type]
     )
 
 
-def test_http_sigterm_handler_unwinds_the_main_thread_with_exit_status_143() -> None:
-    service = _service("streamable-http")
+def _runnable_service(app: Any) -> Any:
+    from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor
+    from ghidra_mcp.service import MCPService
+
+    return MCPService(
+        settings=object(),  # type: ignore[arg-type]
+        app=app,
+        workspace=types.SimpleNamespace(close_all=lambda: None),  # type: ignore[arg-type]
+        analysis_jobs=types.SimpleNamespace(request_shutdown=lambda: None),  # type: ignore[arg-type]
+        tool_executor=GhidraToolExecutor(),
+        analysis_executor=GhidraToolExecutor(),
+        control_executor=ControlToolExecutor(),
+        storage_lock=types.SimpleNamespace(release=lambda: None),  # type: ignore[arg-type]
+    )
+
+
+def test_sigterm_handler_unwinds_the_main_thread_with_exit_status_143() -> None:
+    service = _service()
     with pytest.raises(SystemExit) as raised:
         service._on_sigterm(signal.SIGTERM, None)
     assert raised.value.code == SIGTERM_STATUS
     # Already shutting down: later signals only log.
     service._on_sigterm(signal.SIGTERM, None)
-    service.tool_executor.close()
 
 
 def _call_on_another_thread(function: Any, *args: Any) -> Any:
@@ -392,11 +247,8 @@ def _call_on_another_thread(function: Any, *args: Any) -> Any:
     return outcome["result"]
 
 
-@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
-def test_sigterm_off_the_main_thread_with_nothing_to_stop_is_left_to_the_jvm(
-    transport: str,
-) -> None:
-    """P4: no stdin wrapper to stop (stdio without a stdin fd, or HTTP) on a JVM thread.
+def test_sigterm_off_the_main_thread_is_left_to_the_jvm() -> None:
+    """P4: on a JVM signal thread the handler can stop nothing.
 
     Recording the request there would swallow the signal, because only the main thread can
     unwind the event loop. The handler must not raise there either; it reports
@@ -405,52 +257,33 @@ def test_sigterm_off_the_main_thread_with_nothing_to_stop_is_left_to_the_jvm(
 
     from ghidra_mcp.runtime import SIGTERM_NOT_HANDLED
 
-    service = _service(transport)
-    assert service._stdin is None
+    service = _service()
     result = _call_on_another_thread(service._on_sigterm, signal.SIGTERM, None)
     assert result is SIGTERM_NOT_HANDLED
     assert not service._terminate_requested.is_set()
-    service.tool_executor.close()
 
 
-def test_sigterm_off_the_main_thread_stops_the_stdin_wrapper_when_there_is_one() -> None:
-    service = _service("stdio")
-    stopped: list[str] = []
-    service._stdin = types.SimpleNamespace(stop=lambda: stopped.append("stop"))  # type: ignore[assignment]
-    result = _call_on_another_thread(service._on_sigterm, signal.SIGTERM, None)
-    assert result is None
-    assert stopped == ["stop"]
-    assert service._terminate_requested.is_set()
-    # During the drain a later SIGTERM is deliberately ignored, not handed to the JVM.
+def test_sigterm_off_the_main_thread_during_the_drain_is_ignored() -> None:
+    """Once the drain runs, a JVM-thread SIGTERM must not let the JVM cut it short."""
+
+    service = _service()
+    service._draining.set()
     assert _call_on_another_thread(service._on_sigterm, signal.SIGTERM, None) is None
-    assert stopped == ["stop"]
-    service._stdin = None
-    service.tool_executor.close()
 
 
-def test_run_restores_the_previous_sigterm_handler_and_stdin(tmp_path: Path) -> None:
+def test_run_serves_streamable_http_and_restores_the_previous_sigterm_handler() -> None:
     sentinel_handler = signal.getsignal(signal.SIGTERM)
-    original_stdin = sys.stdin
     seen: dict[str, Any] = {}
 
     class App:
         def run(self, transport: str) -> None:
+            seen["transport"] = transport
             seen["handler"] = signal.getsignal(signal.SIGTERM)
 
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.server import GhidraToolExecutor
-    from ghidra_mcp.service import MCPService
-
-    service = MCPService(
-        settings=Settings(),
-        app=App(),  # type: ignore[arg-type]
-        workspace=types.SimpleNamespace(close_all=lambda: None),  # type: ignore[arg-type]
-        tool_executor=GhidraToolExecutor(),
-    )
+    service = _runnable_service(App())
     service.run()
-    assert seen["handler"] == service._on_sigterm
+    assert seen == {"transport": "streamable-http", "handler": service._on_sigterm}
     assert signal.getsignal(signal.SIGTERM) is sentinel_handler
-    assert sys.stdin is original_stdin
 
 
 def test_run_restores_the_default_when_the_previous_handler_is_unknown(
@@ -470,24 +303,29 @@ def test_run_restores_the_default_when_the_previous_handler_is_unknown(
         def run(self, transport: str) -> None:
             pass
 
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.server import GhidraToolExecutor
-    from ghidra_mcp.service import MCPService
-
     original = signal.getsignal(signal.SIGTERM)
     monkeypatch.setattr(signal, "signal", fake_signal)
-    service = MCPService(
-        settings=Settings(),
-        app=App(),  # type: ignore[arg-type]
-        workspace=types.SimpleNamespace(close_all=lambda: None),  # type: ignore[arg-type]
-        tool_executor=GhidraToolExecutor(),
-    )
+    service = _runnable_service(App())
     try:
         service.run()
         assert calls == [service._on_sigterm, signal.SIG_DFL]
         assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
     finally:
         real_signal(signal.SIGTERM, original)
+
+
+def test_run_shuts_down_even_when_the_transport_fails() -> None:
+    steps: list[str] = []
+
+    class App:
+        def run(self, transport: str) -> None:
+            raise RuntimeError("transport failed")
+
+    service = _runnable_service(App())
+    service.workspace = types.SimpleNamespace(close_all=lambda: steps.append("close_all"))
+    with pytest.raises(RuntimeError, match="transport failed"):
+        service.run()
+    assert steps == ["close_all"]
 
 
 # --------------------------------------------- what run() leaves behind (subprocess)
@@ -499,69 +337,37 @@ def test_sigterm_after_run_returned_takes_the_default_action(
 ) -> None:
     """P5: once run() is over, SIGTERM must not hit a handler that ignores it forever."""
 
-    server = _start_stdio(
+    server, _ = _start_http(
         tmp_path,
         script=AFTER_RUN_SCRIPT,
-        extra_env={
-            "HARNESS_UNKNOWN_SIGTERM_HANDLER": "1" if unknown_previous_handler else "0",
-            "HARNESS_AFTER_RUN": "wait_for_signal",
-        },
+        extra_env={"HARNESS_UNKNOWN_SIGTERM_HANDLER": "1" if unknown_previous_handler else "0"},
     )
     try:
-        server.close_stdin()
+        server.terminate()
         server.wait_stderr("WAITING_FOR_SIGNAL", DEADLINE)
         server.terminate()
         status = server.wait_exit(PROMPT_EXIT)
     finally:
         server.kill()
-    assert server.line_index("RUN_RETURNED") > server.line_index("PROGRAM_CLOSED fast.bin")
+    assert server.line_index("WAITING_FOR_SIGNAL") > server.line_index("shutdown: finished")
+    assert "RUN_FAILED SystemExit" in server.stderr
     assert status == -signal.SIGTERM, server.stderr
     assert "SIGTERM received again" not in server.stderr
     assert "STILL_ALIVE_AFTER_WAIT" not in server.stderr
 
 
-def test_stdin_is_released_when_the_transport_fails(tmp_path: Path) -> None:
-    """P6: after run() ends with an error, the copying thread must not keep reading fd 0."""
+def test_close_all_failure_after_sigterm_still_ends_the_process(tmp_path: Path) -> None:
+    """P3: a save that fails at shutdown is logged; the process still exits."""
 
-    env = _environment(tmp_path, transport="stdio", workers=1)
-    env.update(HARNESS_APP_RUN_FAILS="1", HARNESS_AFTER_RUN="read_stdin")
-    server = start_server(AFTER_RUN_SCRIPT, env=env, cwd=tmp_path, stdio=True)
+    server, port = _start_http(tmp_path, extra_env={"HARNESS_FAIL_SAVE": "1"})
     try:
-        server.send_raw(b"first\n")
-        server.wait_stderr("READING_STDIN", DEADLINE)
-        server.send_raw(b"second\n")
-        server.wait_stderr("AFTER_RUN_READ", DEADLINE)
+        asyncio.run(_http_session_then_sigterm(server, port, tmp_path / "inputs", slow=False))
         status = server.wait_exit(DEADLINE)
     finally:
         server.kill()
-    assert "APP_RUN_READ 'first\\n'" in server.stderr
-    assert "RUN_FAILED RuntimeError" in server.stderr
-    assert "STDIN_PUMP_ALIVE False" in server.stderr
-    assert "AFTER_RUN_READ b'second\\n'" in server.stderr
-    assert status == 0, server.stderr
-
-
-def test_stdin_is_released_when_close_all_fails_after_sigterm(tmp_path: Path) -> None:
-    """P6 via the P3 path: SIGTERM, then close_all raises, so run() ends with an error."""
-
-    server = _start_stdio(
-        tmp_path,
-        script=AFTER_RUN_SCRIPT,
-        extra_env={"HARNESS_FAIL_SAVE": "1", "HARNESS_AFTER_RUN": "read_stdin"},
-    )
-    try:
-        server.terminate()
-        server.wait_stderr("READING_STDIN", DEADLINE)
-        server.send_raw(b"second\n")
-        server.wait_stderr("AFTER_RUN_READ", DEADLINE)
-        status = server.wait_exit(DEADLINE)
-    finally:
-        server.kill()
+    assert status is not None, server.stderr
     assert "close_all: finished, 0 closed, 1 failed" in server.stderr
-    assert "RUN_FAILED RuntimeError" in server.stderr
-    assert "STDIN_PUMP_ALIVE False" in server.stderr
-    assert "AFTER_RUN_READ b'second\\n'" in server.stderr
-    assert status == 0, server.stderr
+    assert "shutdown: finished" in server.stderr
 
 
 _FAKE_RICH_LOGGING = """
@@ -595,13 +401,13 @@ def test_harness_log_lines_stay_plain_when_rich_is_installed(tmp_path: Path) -> 
     python_path = os.pathsep.join(
         part for part in (str(fake_rich.parent), os.environ.get("PYTHONPATH")) if part
     )
-    server = _start_stdio(tmp_path, extra_env={"PYTHONPATH": python_path})
+    server, port = _start_http(tmp_path, extra_env={"PYTHONPATH": python_path})
     try:
-        server.close_stdin()
+        asyncio.run(_http_session_then_sigterm(server, port, tmp_path / "inputs", slow=False))
         status = server.wait_exit(DEADLINE)
     finally:
         server.kill()
-    assert status == 0, server.stderr
+    assert status == SIGTERM_STATUS, server.stderr
     assert "[rich]" not in server.stderr
     _assert_closed_after_drain(server, "fast.bin")
 
@@ -793,16 +599,15 @@ def test_jvm_sigterm_forwarder_respects_python_default_and_ignore(
 def test_jvm_sigterm_forwarder_hands_an_unhandled_sigterm_to_the_jvm(
     fake_jpype: _FakeJavaSignalApi, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P4 end to end through the forwarder: stdio service without a stdin fd, JVM started."""
+    """P4 end to end through the forwarder: a JVM-thread SIGTERM goes back to the JVM."""
 
-    service = _service("stdio")
+    service = _service()
     monkeypatch.setattr(signal, "getsignal", lambda _: service._on_sigterm)
     forwarder = _install_forwarder(fake_jpype)
 
     _call_on_another_thread(forwarder.handle, "SIGTERM")
 
     assert fake_jpype.previous_calls == ["SIGTERM"]
-    service.tool_executor.close()
 
 
 def test_jvm_sigterm_forwarder_falls_back_to_the_jvm_when_the_python_handler_fails(

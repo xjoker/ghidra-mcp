@@ -34,6 +34,7 @@ class FakeInstruction:
     flows: tuple[str, ...]
     fallthrough: str | None
     computed: bool = False
+    call: bool = False
 
     def getAddress(self) -> str:
         return self.address
@@ -48,7 +49,14 @@ class FakeInstruction:
         return () if self.computed else self.flows
 
     def getFlowType(self) -> object:
-        return type("FlowType", (), {"isComputed": lambda _self: self.computed})()
+        return type(
+            "FlowType",
+            (),
+            {
+                "isCall": lambda _self: self.call,
+                "isComputed": lambda _self: self.computed,
+            },
+        )()
 
 
 class FakeListing:
@@ -56,7 +64,7 @@ class FakeListing:
         assert forward is True
         assert body == {"00400010", "00400012"}
         return [
-            FakeInstruction("00400010", ("00400030",), "00400012", computed=True),
+            FakeInstruction("00400010", (), "00400012"),
             FakeInstruction("00400012", (), None),
         ]
 
@@ -83,6 +91,9 @@ class FakeWorkspace:
     def get(self, program_id: str) -> FakeAPI:
         assert program_id == "program-1"
         return FakeAPI()
+
+    def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+        return False
 
 
 class FakeDecompiledFunction:
@@ -135,6 +146,7 @@ def test_analysis_tools_decompile_and_build_graphs(monkeypatch: pytest.MonkeyPat
         "entry_point": "00400010",
         "c": "int worker(void) { return 7; }",
         "truncated": False,
+        "objc_messages_resolved": False,
     }
     assert decompiler.disposed is True
     assert tools["call_graph"]("program-1", "00400010") == {
@@ -161,6 +173,7 @@ def test_analysis_outputs_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         "entry_point": "00400010",
         "c": "int worker",
         "truncated": True,
+        "objc_messages_resolved": False,
     }
     graph = tools["call_graph"]("program-1", "00400010", limit=1)
     assert len(graph["callers"]) <= 1
@@ -176,21 +189,10 @@ def test_analysis_outputs_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
                 "provenance": "instruction_fallthrough",
                 "confidence": "high",
             },
-            {
-                "from": "00400010",
-                "to": "00400030",
-                "kind": "computed_flow",
-                "provenance": "ghidra_non_default_flow",
-                "confidence": "inferred",
-            },
         ],
         "coverage": {"scope": "ghidra_function_body", "defined_instructions": 2},
         "incomplete": True,
-        "incomplete_reasons": [
-            "ghidra_function_body_only",
-            "non_default_flow_targets_are_inferred",
-            "computed_flow_targets_are_inferred",
-        ],
+        "incomplete_reasons": ["ghidra_function_body_only"],
     }
 
 
@@ -235,16 +237,20 @@ def test_control_flow_graph_marks_non_default_flow_as_inferred(
 ) -> None:
     from ghidra_mcp.tools import analysis
 
-    instruction = FakeInstruction("00400010", ("00400030", "00400040"), None)
+    instruction = FakeInstruction("00400010", ("00400012", "00400014"), None)
     monkeypatch.setattr(
         instruction,
         "getDefaultFlows",
-        lambda: ("00400030",),
+        lambda: ("00400012",),
     )
     monkeypatch.setattr(
         FakeListing,
         "getInstructions",
-        lambda _self, _body, _forward: [instruction],
+        lambda _self, _body, _forward: [
+            instruction,
+            FakeInstruction("00400012", (), None),
+            FakeInstruction("00400014", (), None),
+        ],
     )
     registry = ToolRegistry()
     analysis.register_analysis_tools(registry, FakeWorkspace())
@@ -255,16 +261,179 @@ def test_control_flow_graph_marks_non_default_flow_as_inferred(
     assert graph["edges"] == [
         {
             "from": "00400010",
-            "to": "00400030",
+            "to": "00400012",
             "kind": "direct_flow",
             "provenance": "instruction_default_flow",
             "confidence": "high",
         },
         {
             "from": "00400010",
-            "to": "00400040",
+            "to": "00400014",
             "kind": "inferred_flow",
             "provenance": "ghidra_non_default_flow",
             "confidence": "inferred",
         },
     ]
+
+
+def test_control_flow_graph_excludes_calls_and_closes_edges_within_function_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    instructions = [
+        FakeInstruction("00400010", ("00400030", "00400012"), None, call=True),
+        FakeInstruction("00400012", ("00400014",), None),
+        FakeInstruction("00400014", (), None),
+    ]
+    monkeypatch.setattr(
+        FakeListing,
+        "getInstructions",
+        lambda _self, _body, _forward: instructions,
+    )
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, FakeWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["control_flow_graph"]
+
+    graph = tool("program-1", "00400010")
+
+    assert graph["edges"] == [
+        {
+            "from": "00400012",
+            "to": "00400014",
+            "kind": "direct_flow",
+            "provenance": "instruction_default_flow",
+            "confidence": "high",
+        }
+    ]
+    assert all(edge["to"] in graph["nodes"] for edge in graph["edges"])
+
+
+def test_decompile_function_respects_caller_timeout_for_objc_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    seen_timeouts: list[int] = []
+
+    class RecordingWorkspace(FakeWorkspace):
+        def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+            seen_timeouts.append(timeout_seconds)
+            return False
+
+    class RecordingDecompiler(FakeDecompiler):
+        def decompileFunction(
+            self, function: FakeFunction, timeout_seconds: int, monitor: object
+        ) -> FakeResults:
+            seen_timeouts.append(timeout_seconds)
+            return FakeResults()
+
+    monkeypatch.setattr(analysis, "_new_decompiler", RecordingDecompiler)
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, RecordingWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+
+    tool("program-1", "00400010", timeout_seconds=5)
+
+    assert seen_timeouts == [5, 5]
+
+
+def test_decompile_function_skips_objc_resolution_when_resolve_objc_is_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    called = 0
+
+    class RecordingWorkspace(FakeWorkspace):
+        def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+            nonlocal called
+            called += 1
+            return True
+
+    monkeypatch.setattr(analysis, "_new_decompiler", FakeDecompiler)
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, RecordingWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+
+    result = tool("program-1", "00400010", timeout_seconds=30, resolve_objc=False)
+
+    assert called == 0
+    assert result["objc_messages_resolved"] is False
+
+
+def test_workspace_objc_circuit_breaker_and_metadata_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    class DummyProgram:
+        pass
+
+    class DummyApi:
+        def __init__(self, program: DummyProgram) -> None:
+            self._program = program
+
+        def getCurrentProgram(self) -> DummyProgram:
+            return self._program
+
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            self.resolve_calls = 0
+            self.saved = 0
+
+        def _resolve_objc_messages_status(
+            self, program: object, function: object, *, timeout_seconds: int, persist=None
+        ) -> tuple[bool, bool]:
+            self.resolve_calls += 1
+            return False, True
+
+        def save(self, api: object) -> None:
+            self.saved += 1
+
+    runtime = DummyRuntime()
+    workspace = ProgramWorkspace(runtime)
+    program = DummyProgram()
+    api = DummyApi(program)
+    workspace._programs["p1"] = _ProgramRecord(
+        path=Path("/tmp/a"),
+        context=nullcontext(api),
+        api=api,
+        project_key=("k", ""),
+        source={},
+    )
+    monkeypatch.setattr(analyzers, "objc_messages_resolved_for", lambda _p, _f: False)
+
+    # First call fails/times out -> circuit breaker trips; second call skips runtime completely.
+    assert workspace.resolve_objc_messages("p1", object(), timeout_seconds=5) is False
+    assert workspace.resolve_objc_messages("p1", object(), timeout_seconds=5) is False
+    assert runtime.resolve_calls == 1
+
+    # Metadata cache loads once, ignores caller close(), and closes underlying on workspace.close().
+    closed = 0
+    loaded = 0
+
+    class DummyMeta:
+        def getClasses(self) -> list[str]:
+            return ["A"]
+
+        def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def loader(_prog: object) -> DummyMeta:
+        nonlocal loaded
+        loaded += 1
+        return DummyMeta()
+
+    m1 = workspace.cached_objc_metadata(program, loader)
+    m1.close()
+    m2 = workspace.cached_objc_metadata(program, loader)
+    assert loaded == 1
+    assert closed == 0
+    assert m2.getClasses() == ["A"]
+
+    workspace.close("p1")
+    assert closed == 1

@@ -1,7 +1,7 @@
 """Errors that reach an MCP client must not show absolute host paths (SAF-48).
 
-FastMCP returns ``str(error)`` of any exception raised by a tool as the tool result text,
-over stdio and Streamable HTTP alike. Each test below drives one client-reachable error
+FastMCP returns ``str(error)`` of any exception raised by a tool as the tool result text
+over Streamable HTTP. Each test below drives one client-reachable error
 path and checks that the client text holds no install, input, project or tmp_path fragment
 and no absolute-path-looking fragment, while the server log still names the path.
 
@@ -10,15 +10,19 @@ Inventory (IDs are used in the PR description and in evidence/saf-48):
   P2  application.properties unreadable/undecodable runtime._read_ghidra_version
   P3  application.properties without a valid version runtime._read_ghidra_version
   P4  Ghidra older than the minimum (fixed in #16)  runtime.GhidraRuntime.ensure_started
-  P5  input path outside GHIDRA_MCP_INPUT_ROOT      runtime.ProgramWorkspace.open
-  P6  input binary does not exist                  runtime.ProgramWorkspace.open
-  P7  input binary unreadable (OSError)            runtime._persistent_project_name
+  P5  input path outside GHIDRA_MCP_INPUT_ROOT      runtime.ProgramWorkspace.open_program
+  P6  input binary does not exist                  runtime.ProgramWorkspace.open_program
+  P7  input binary unreadable (OSError)            dyld._read_prefix, runtime.file_sha256
   P8  PyGhidra / JVM start-up failure              runtime.GhidraRuntime.ensure_started
   P9  Ghidra project open / import failure         runtime.ProgramWorkspace.open
   P10 Ghidra save failure (program_close, writes)   runtime.GhidraRuntime.save
   P11 foreign error inside a tool (decompiler message, Java exception, OSError)
-  P12 resource key failure with max_workers > 1 (Path.resolve symlink loop)
+  P12 Path.resolve symlink loop with several tool workers
   P13 Streamable HTTP transport carries the same path-free text
+  P14 stored file whose content is gone (file_id)   runtime.ProgramWorkspace.open_program
+  P15 unreadable or invalid IPA / dyld cache        ipa, dyld
+  P16 swift-demangle missing or not runnable        swift_demangler
+Every tool lane (workspace, program, control) goes through the same guard.
 Unchanged and path-free (kept verbatim): session not found, ToolInputError, timeouts,
 transaction errors, executor shutdown, FastMCP argument validation.
 """
@@ -76,7 +80,7 @@ def logged(caplog: pytest.LogCaptureFixture, logger: str) -> list[str]:
     return lines
 
 
-def write_ghidra_version(install_dir: Path, version: str = "12.1.4") -> None:
+def write_ghidra_version(install_dir: Path, version: str = "12.2") -> None:
     properties = install_dir / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True, exist_ok=True)
     properties.write_text(f"application.version={version}\n", encoding="utf-8")
@@ -137,27 +141,34 @@ def make_service(
     *,
     install_dir: Path | None = None,
     input_root: Path | None = None,
-    max_workers: int = 1,
+    tool_workers: int = 1,
 ) -> Any:
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.service import create_service
+    """A service whose input root is tmp_path unless given (binary_path needs one)."""
 
     if install_dir is None:
         install_dir = tmp_path / "private-host-location" / "ghidra"
         write_ghidra_version(install_dir)
-    return create_service(
-        Settings(
-            install_dir=install_dir,
-            storage_root=tmp_path / "private-projects",
-            input_root=input_root,
-            max_workers=max_workers,
-        ),
+    return create_service_for(
+        install_dir=install_dir,
+        storage_root=tmp_path / "private-projects",
+        input_root=input_root if input_root is not None else tmp_path,
+        tool_workers=tool_workers,
         pyghidra_module=fake,
     )
 
 
+def create_service_for(*, pyghidra_module: Any, **settings: Any) -> Any:
+    from ghidra_mcp.config import Settings
+    from ghidra_mcp.service import create_service
+
+    return create_service(
+        Settings(public_url="http://127.0.0.1:8765", auth_token=TOKEN, **settings),
+        pyghidra_module=pyghidra_module,
+    )
+
+
 def call_tools(service: Any, *calls: tuple[str, dict[str, Any]]) -> list[Any]:
-    """Run tool calls through an in-memory MCP client session, the way stdio clients see them."""
+    """Run tool calls through an in-memory MCP client session; shuts the service down after."""
 
     from mcp.shared.memory import create_connected_server_and_client_session
 
@@ -168,7 +179,7 @@ def call_tools(service: Any, *calls: tuple[str, dict[str, Any]]) -> list[Any]:
     try:
         return asyncio.run(run())
     finally:
-        service.tool_executor.close(service.workspace.close_all)
+        service.shutdown()
 
 
 def text_of(result: Any) -> str:
@@ -195,7 +206,7 @@ def broken_install(tmp_path: Path, case: str) -> Path:
     elif case == "version-unparsable":
         properties.write_text("application.version=banana\n", encoding="utf-8")
     elif case == "version-too-old":
-        properties.write_text("application.version=12.1.2\n", encoding="utf-8")
+        properties.write_text("application.version=12.1.4\n", encoding="utf-8")
     else:  # pragma: no cover - test table typo
         raise AssertionError(case)
     return install_dir
@@ -233,7 +244,7 @@ INSTALL_CASES = {
         "无法确认 Ghidra 版本：安装目录中的 application.properties 缺少有效的 application.version",
         "properties",
     ),
-    "version-too-old": ("P4", "Ghidra 12.1.2 低于最低支持版本 12.1.3：", "install"),
+    "version-too-old": ("P4", "Ghidra 12.1.4 低于最低支持版本 12.2.0：", "install"),
 }
 
 
@@ -384,16 +395,17 @@ def test_unreadable_binary_reports_the_reason_without_the_path(
     service = make_service(tmp_path, fake)
 
     try:
-        with caplog.at_level(logging.ERROR, logger="ghidra_mcp.server"):
+        with caplog.at_level(logging.WARNING, logger="ghidra_mcp.dyld"):
             (result,) = call_tools(service, ("program_open", {"binary_path": "locked.bin"}))
     finally:
         binary.chmod(0o600)
 
+    # The first read is the dyld_shared_cache magic check, which reports only the OS reason.
     assert result.isError is True
     client_text = text_of(result)
-    assert "PermissionError：Permission denied；错误详情包含服务端路径" in client_text
+    assert "无法读取文件：Permission denied" in client_text
     assert_path_free(client_text, tmp_path)
-    assert any(str(binary.resolve()) in line for line in logged(caplog, "ghidra_mcp.server"))
+    assert any(str(binary.resolve()) in line for line in logged(caplog, "ghidra_mcp.dyld"))
     assert fake.start_calls == []
 
 
@@ -475,7 +487,7 @@ def test_save_failure_on_close_reaches_the_mcp_client_without_project_paths(
         finally:
             # The fake keeps failing to save; drop the session instead of closing it.
             service.workspace._programs.clear()
-            service.tool_executor.close()
+            service.shutdown()
 
     assert opened.isError is False
     assert closed.isError is True
@@ -488,31 +500,56 @@ def test_save_failure_on_close_reaches_the_mcp_client_without_project_paths(
 # ---------------------------------------------------------------- P11-P12: generic guard
 
 
-def failing_app(error: Exception, *, max_workers: int = 1, resource_namer: Any = None) -> Any:
+LANES = ("workspace", "program", "control")
+
+
+def failing_app(error: Exception, *, lane: str = "workspace") -> Any:
+    """An app with one tool ``fail`` that raises ``error`` on the given execution lane."""
+
+    from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets
     from ghidra_mcp.server import GhidraToolExecutor, create_mcp_app
+    import tempfile
 
     def fail() -> str:
         raise error
 
+    def fail_on_program(program_id: str) -> str:
+        raise error
+
+    handler = fail_on_program if lane == "program" else fail
     registry = ToolRegistry()
-    registry.register(ToolDefinition("fail", DESCRIPTION, fail, mutates=False))
-    executor = GhidraToolExecutor(max_workers=max_workers)
+    registry.register(
+        ToolDefinition(
+            "fail",
+            DESCRIPTION,
+            handler,
+            execution_lane="control" if lane == "control" else "ghidra",
+        )
+    )
+    executor = GhidraToolExecutor(max_workers=2)
+    transfer = FileTransfer(
+        store=FileStore(Path(tempfile.mkdtemp())),
+        tickets=TransferTickets(ttl_seconds=900),
+        public_url="https://mcp.example",
+        max_upload_bytes=1024,
+    )
     app = create_mcp_app(
         registry,
         host="127.0.0.1",
         port=8765,
         tool_executor=executor,
-        resource_namer=resource_namer,
+        transfer=transfer,
     )
     return app, executor
 
 
-def call_failing(app: Any, executor: Any, arguments: dict[str, Any] | None = None) -> Any:
+def call_failing(app: Any, executor: Any, lane: str = "workspace") -> Any:
     from mcp.shared.memory import create_connected_server_and_client_session
 
     async def run() -> Any:
         async with create_connected_server_and_client_session(app._mcp_server) as client:
-            return await client.call_tool("fail", arguments or {})
+            arguments = {"program_id": "p1"} if lane == "program" else {}
+            return await client.call_tool("fail", arguments)
 
     try:
         return asyncio.run(run())
@@ -708,17 +745,17 @@ def test_foreign_errors_with_host_paths_are_replaced_for_the_client(
     assert any(fragment in line for line in logged(caplog, "ghidra_mcp.server"))
 
 
-def test_resource_key_failure_with_several_workers_is_replaced_for_the_client(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("lane", LANES)
+def test_every_tool_lane_replaces_foreign_errors_with_host_paths(
+    lane: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def namer(arguments: dict[str, Any]) -> str:
-        # What Path.resolve raises for a symlink loop on Python 3.11 and 3.12.
-        raise RuntimeError("Symlink loop from '/srv/private/inputs/loop'")
-
-    app, executor = failing_app(ValueError("unreachable"), max_workers=2, resource_namer=namer)
+    # Workspace tools, program tools (which first take the program's turn) and control tools
+    # (which skip the Ghidra pool) all go through the same guard.
+    error = RuntimeError("Symlink loop from '/srv/private/inputs/loop'")
+    app, executor = failing_app(error, lane=lane)
 
     with caplog.at_level(logging.ERROR, logger="ghidra_mcp.server"):
-        result = call_failing(app, executor)
+        result = call_failing(app, executor, lane)
 
     assert result.isError is True
     assert "RuntimeError：错误详情包含服务端路径" in text_of(result)
@@ -731,7 +768,7 @@ def test_real_symlink_loop_with_several_workers_reaches_the_client_without_paths
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "loop").symlink_to(tmp_path / "loop")
-    service = make_service(tmp_path, FakePyGhidra(), max_workers=2)
+    service = make_service(tmp_path, FakePyGhidra(), tool_workers=2)
 
     (result,) = call_tools(service, ("program_open", {"binary_path": "loop"}))
 
@@ -829,7 +866,6 @@ def test_streamable_http_client_sees_the_same_path_free_error(
     service = create_service(
         Settings(
             install_dir=install_dir,
-            transport="streamable-http",
             host="127.0.0.1",
             public_url="http://127.0.0.1:8765",
             auth_token=TOKEN,
@@ -897,7 +933,7 @@ def test_streamable_http_client_sees_the_same_path_free_error(
                     )
                 )
     finally:
-        service.tool_executor.close(service.workspace.close_all)
+        service.shutdown()
 
     result = called["result"]
     assert result["isError"] is True
@@ -958,15 +994,14 @@ def test_foreign_error_naming_a_configured_root_is_hidden_without_the_pattern(
     named = link if spelling == "configured" else real
     error = RuntimeError(f"Unable to lock project!project{named}/x.rep")
 
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.service import create_service
-
     install_dir = tmp_path / "private-host-location" / "ghidra"
     write_ghidra_version(install_dir)
     (tmp_path / "sample.bin").write_bytes(b"sample")
     monkeypatch.chdir(tmp_path)
-    service = create_service(
-        Settings(install_dir=install_dir, storage_root=link),
+    service = create_service_for(
+        install_dir=install_dir,
+        storage_root=link,
+        input_root=tmp_path,
         pyghidra_module=FakePyGhidra(open_error=error),
     )
 
@@ -996,11 +1031,10 @@ def test_create_service_passes_every_configured_root_to_the_guard(
     named = {"install": install_dir, "storage": storage, "input": input_root}[root]
     error = RuntimeError(f"failed near x{named}/x")
 
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.service import create_service
-
-    service = create_service(
-        Settings(install_dir=install_dir, storage_root=storage, input_root=input_root),
+    service = create_service_for(
+        install_dir=install_dir,
+        storage_root=storage,
+        input_root=input_root,
         pyghidra_module=FakePyGhidra(open_error=error),
     )
     (result,) = call_tools(
@@ -1015,7 +1049,28 @@ def test_create_service_passes_every_configured_root_to_the_guard(
 # ------------------------------------------- pass-through error types (review L4, no regression)
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "ghidra_mcp"
-PASS_THROUGH_TYPES = {"WorkspaceError", "ToolInputError"}
+# The types the server passes through unchanged (server._CLIENT_SAFE_ERRORS).
+TRUSTED_TYPES = {"WorkspaceError", "ToolInputError"}
+# ghidra-mcp's own error types whose text tools hand to the client as
+# `ToolInputError(str(error))`. Their construction sites are scanned like the trusted ones.
+WRAPPED_TYPES = {
+    "FileStoreError",
+    "InvalidFileIdError",
+    "FileNotFoundInStoreError",
+    "FileConflictError",
+    "UploadTooLargeError",
+    "UploadIntegrityError",
+    "MachoError",
+    "DyldError",
+    "IpaError",
+    "ApkError",
+    "AxmlError",
+    "ElfError",
+    "ArchiveError",
+    "AnalyzerSelectionError",
+    "SwiftDemanglerError",
+}
+PASS_THROUGH_TYPES = TRUSTED_TYPES | WRAPPED_TYPES
 
 # Every value interpolated into a WorkspaceError / ToolInputError message, with why it may
 # reach the client. A new interpolation fails the test below until it is reviewed and added.
@@ -1030,6 +1085,68 @@ AUDITED_INTERPOLATIONS = {
     "detected": "detected Ghidra version string",
     "minimum": "minimum Ghidra version string",
     "_MINIMUM_GHIDRA_VERSION_REASON": "constant text",
+    # Added for the HTTP-only branch's tools (file transfer, IPA, dyld, Mach-O, Swift, writes).
+    "shown": "the client's binary_path or file_id, or subcache names from the cache header",
+    "text": "the client's type expression or address argument",
+    "tool": "a tool name constant",
+    "label": "an argument name constant",
+    "name": "the client's name argument, or an archive member / file name (not a host path)",
+    "member": "an archive member path the client asked for",
+    "image": "the client's dyld_image install path (inside the cache, not on the host)",
+    "line": "one line of the client's assembly",
+    "reason": "Ghidra parser or assembler message about the client's in-memory text",
+    "executable": "the IPA's main executable member path (inside the archive)",
+    "known": "decompiler variable names",
+    "equate_name": "the client's equate name",
+    "operand_index": "the client's operand index",
+    "requested": "the client's fat_arch argument",
+    "available": "fat slice architecture names",
+    "index": "a fat slice index",
+    "expected": "subcache suffixes from the cache header",
+    "base_name": "the stored base file's original name",
+    "limit": "a size limit",
+    "max_bytes": "a size limit",
+    "candidates[0]": "an .app directory inside the archive",
+    "info.filename": "an archive member path",
+    "info.file_size": "an archive member size",
+    "link.name": "a stored subcache file's original name",
+    "entry.suffix": "a subcache suffix from the cache header",
+    "len(scalars)": "a count",
+    "len(output)": "a count",
+    "len(lines)": "a count",
+    "len(names)": "a count",
+    "completed.returncode": "a process exit status",
+    "int(existing.getValue())": "an equate value",
+    "instruction.getNumOperands() - 1": "an operand count",
+    "parser.getParseMessages()": "Ghidra C parser messages about the client's in-memory text",
+    "_suggest(name, known)": "close analyzer names",
+    "' 或 '.join(sorted(PROFILES))": "profile name constants",
+    "type(error).__name__": "an exception class name",
+    "error.strerror or type(error).__name__": "an OS error reason without its file name",
+    "transfer.max_upload_bytes": "a configured size limit",
+    "self._max_pending": "a configured limit",
+    "TIMEOUT_SECONDS": "a constant",
+    "ENVIRONMENT_VARIABLE": "an environment variable name constant",
+    "MAX_ZIP_MEMBERS": "a constant",
+    "MAX_ZIP_DIRECTORY_BYTES": "a constant",
+    "MAX_EXTRACT_PATHS": "a constant",
+    "_MAX_LISTED": "a constant",
+    "what": "a constant name of an ELF table",
+    "_MAX_SELECTOR_CHARS": "a constant",
+    "_MAX_DEMANGLE_NAMES": "a constant",
+    "_MAX_PATCH_BYTES": "a constant",
+    "_MAX_ASSEMBLY_LINES": "a constant",
+    # Added for file inspection, archive members and loaders.
+    "maximum": "a page size limit constant",
+    "kind": "a detected format name",
+    "', '.join(sorted(_KINDS))": "file kind constants",
+    "', '.join(sorted(formats.FORMAT_NAMES))": "format name constants",
+    "', '.join(busy)": "file_ids of stored files",
+    "', '.join(close) or '无'": "archive member paths close to the client's member argument",
+    "active['analysis_job_id']": "analysis job identifier from the job journal",
+    "active['status']": "analysis job status enum from the job journal",
+    "active_profile": "analysis profile label from the job journal",
+    "analysis_profile": "the client's analysis_profile argument",
 }
 
 # Names that hold host paths. They may never appear in a pass-through message, audited or not.
@@ -1105,6 +1222,48 @@ def _pass_through_sites() -> list[tuple[str, int, ast.expr, _Module, ast.Call]]:
             assert arguments, f"{where}: {ast.unparse(node.func)}() without a message"
             sites.extend((where, node.lineno, argument, module, node) for argument in arguments)
     return sites
+
+
+def _wraps_a_pass_through_error(module: _Module, argument: ast.expr, names: set[str]) -> bool:
+    """`str(error)` where `error` is bound only by `except <pass-through types> as error`.
+
+    The wrapped error's own message was built at a construction site this scan checks, so
+    re-wording it as a ToolInputError adds nothing unscanned. Any other binding of the name in
+    the handler (or catching a type outside the set) makes it fail as a non-literal message.
+    """
+
+    if not (
+        isinstance(argument, ast.Call)
+        and isinstance(argument.func, ast.Name)
+        and argument.func.id == "str"
+        and len(argument.args) == 1
+        and not argument.keywords
+        and isinstance(argument.args[0], ast.Name)
+    ):
+        return False
+    name = argument.args[0].id
+    node: ast.AST = argument
+    while node in module.parents:
+        node = module.parents[node]
+        if isinstance(node, _SCOPES):
+            return False
+        if isinstance(node, ast.ExceptHandler) and node.name == name:
+            caught = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+            if not caught or not all(_names_a_type(item, names) for item in caught):
+                return False
+            rebound = [
+                child
+                for statement in node.body
+                for child in ast.walk(statement)
+                if (
+                    isinstance(child, ast.Name)
+                    and child.id == name
+                    and not isinstance(child.ctx, ast.Load)
+                )
+                or (isinstance(child, ast.ExceptHandler) and child.name == name)
+            ]
+            return not rebound
+    return False
 
 
 def _parameters(scope: ast.AST) -> set[str]:
@@ -1254,11 +1413,14 @@ def _provenance_problems(module: _Module, site: ast.Call, name: str) -> list[str
 def test_pass_through_error_messages_only_interpolate_audited_client_values() -> None:
     sites = _pass_through_sites()
     assert len(sites) >= 50, len(sites)
+    names = _pass_through_names(_modules())
     problems = []
     for where, _, argument, module, call in sites:
         if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
             if HOST_PATH_NAMES.search(argument.value) and "/" in argument.value:
                 problems.append(f"{where}: constant message looks like it names a host path")
+            continue
+        if _wraps_a_pass_through_error(module, argument, names):
             continue
         if not isinstance(argument, ast.JoinedStr):
             problems.append(
@@ -1284,7 +1446,7 @@ def test_pass_through_error_messages_only_interpolate_audited_client_values() ->
 def test_pass_through_error_types_have_no_subclasses_and_stay_the_only_trusted_ones() -> None:
     from ghidra_mcp import server
 
-    assert {error.__name__ for error in server._CLIENT_SAFE_ERRORS} == PASS_THROUGH_TYPES
+    assert {error.__name__ for error in server._CLIENT_SAFE_ERRORS} == TRUSTED_TYPES
     modules = _modules()
     names = _pass_through_names(modules)
     for module in modules:
@@ -1448,6 +1610,23 @@ SCAN_BYPASS_MUTANTS = {
         test_pass_through_error_messages_only_interpolate_audited_client_values,
         "interpolates a host path: {os.getcwd()}",
     ),
+    # The HTTP-only branch's wrapped types: a foreign error re-worded as a ToolInputError, and a
+    # host path in a wrapped type's own message.
+    "str-of-a-foreign-error": (
+        "        try:\n"
+        "            open(path)\n"
+        "        except OSError as error:\n"
+        "            raise ToolInputError(str(error)) from error",
+        test_pass_through_error_messages_only_interpolate_audited_client_values,
+        "message is not a literal or f-string: str(error)",
+    ),
+    "host-path-in-a-wrapped-type": (
+        "        from ..dyld import DyldError\n"
+        "        import os\n"
+        '        raise DyldError(f"数据类型不存在：{path}（{os.getcwd()}）")',
+        test_pass_through_error_messages_only_interpolate_audited_client_values,
+        "interpolates a host path",
+    ),
     "subclass-of-an-alias": (
         DATA_TYPE_SITE[1] + "\n\n\n"
         "from .navigation import ToolInputError as _Base\n\n\n"
@@ -1503,11 +1682,10 @@ def test_pass_through_errors_never_show_configured_roots(
     (input_root / "dir").mkdir(parents=True)
     monkeypatch.chdir(input_root)
 
-    from ghidra_mcp.config import Settings
-    from ghidra_mcp.service import create_service
-
-    service = create_service(
-        Settings(install_dir=install_dir, storage_root=storage, input_root=input_root),
+    service = create_service_for(
+        install_dir=install_dir,
+        storage_root=storage,
+        input_root=input_root,
         pyghidra_module=FakePyGhidra(),
     )
     results = call_tools(
@@ -1526,3 +1704,169 @@ def test_pass_through_errors_never_show_configured_roots(
         for root in (install_dir, storage, input_root, tmp_path, Path.cwd()):
             assert str(root) not in client_text, (root, client_text)
         assert "sentinel" not in client_text, client_text
+
+
+# ------------------------------------------- P14-P16: the HTTP-only branch's own surfaces
+
+
+def store_file(storage: Path, name: str, data: bytes) -> str:
+    """Put a completed file into the service's file store, as an upload would."""
+
+    from ghidra_mcp.files import FileStore
+
+    return FileStore(storage / "files").add_export(name, lambda stream: stream.write(data)).file_id
+
+
+def test_missing_stored_content_echoes_the_file_id_not_the_storage_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, WorkspaceError
+
+    install_dir = tmp_path / "ghidra"
+    write_ghidra_version(install_dir)
+    storage = tmp_path / "private-projects"
+    workspace = ProgramWorkspace(
+        GhidraRuntime(install_dir, pyghidra_module=FakePyGhidra()), project_location=storage
+    )
+    blob = storage / "files" / ("0" * 32) / "data" / "gone.bin"
+
+    with caplog.at_level(logging.WARNING, logger="ghidra_mcp.runtime"):
+        with pytest.raises(WorkspaceError) as raised:
+            workspace.open_program(blob, analyze=False, client_name=f"file_id {'0' * 32}")
+
+    assert str(raised.value) == f"输入二进制不存在：file_id {'0' * 32}"
+    assert_path_free(str(raised.value), storage, "private-projects")
+    assert any(str(blob) in line for line in logged(caplog, "ghidra_mcp.runtime"))
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read mode 000 files"
+)
+def test_file_tools_report_bad_ipa_and_dyld_inputs_without_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = tmp_path / "private-projects"
+    not_a_zip = store_file(storage, "app.ipa", b"not a zip archive")
+    locked = store_file(storage, "dyld_shared_cache_arm64e", b"dyld_v1  arm64e\0")
+    locked_blob = next((storage / "files" / locked / "data").iterdir())
+    locked_blob.chmod(0)
+    service = make_service(tmp_path, FakePyGhidra())
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="ghidra_mcp.dyld"):
+            results = call_tools(
+                service,
+                ("ipa_inspect", {"file_id": not_a_zip}),
+                ("archive_extract", {"file_id": not_a_zip, "paths": ["Payload/A.app/A"]}),
+                ("dyld_cache_images", {"file_id": locked}),
+                ("program_open", {"file_id": locked, "dyld_image": "/usr/lib/libobjc.A.dylib"}),
+                ("file_download_create", {"file_id": "f" * 32}),
+                ("ipa_inspect", {"file_id": "not-a-file-id"}),
+            )
+    finally:
+        locked_blob.chmod(0o600)
+
+    texts = [text_of(result) for result in results]
+    assert all(result.isError for result in results), texts
+    assert "文件不是有效的 zip 压缩包" in texts[0]
+    assert "不是 zip 压缩包（识别为 unknown）" in texts[1]
+    assert (
+        "无法读取文件：Permission denied" in texts[2]
+        and "无法读取文件：Permission denied" in texts[3]
+    )
+    assert "文件不存在" in texts[4]
+    assert "file_id" in texts[5]
+    for text in texts:
+        assert_path_free(text, storage, tmp_path, "private-projects")
+    assert any(str(locked_blob) in line for line in logged(caplog, "ghidra_mcp.dyld"))
+
+
+def zip_of(members: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read mode 000 files"
+)
+def test_archive_member_and_loader_errors_reach_the_client_without_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = tmp_path / "private-projects"
+    apk = store_file(
+        storage,
+        "probe.apk",
+        zip_of(
+            {"AndroidManifest.xml": b"<m/>", "lib/arm64-v8a/libprobe.so": b"\x7fELF" + bytes(60)}
+        ),
+    )
+    locked = store_file(storage, "locked.apk", zip_of({"AndroidManifest.xml": b"<m/>"}))
+    locked_blob = next((storage / "files" / locked / "data").iterdir())
+    plain = store_file(storage, "text.bin", b"plain bytes, no header")
+    locked_blob.chmod(0)
+    service = make_service(tmp_path, FakePyGhidra())
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="ghidra_mcp.archives"):
+            results = call_tools(
+                service,
+                ("file_inspect", {"file_id": locked}),
+                ("archive_extract", {"file_id": locked, "paths": ["AndroidManifest.xml"]}),
+                ("program_open", {"file_id": locked, "member": "AndroidManifest.xml"}),
+                ("program_open", {"file_id": apk, "member": "lib/arm64-v8a/libprob.so"}),
+                ("program_loaders", {"file_id": apk, "member": "lib/x86/libprobe.so"}),
+                ("program_open", {"file_id": plain, "member": "anything"}),
+                ("program_open", {"file_id": plain, "base_address": "0x1000"}),
+                ("file_list", {"format": "nonsense"}),
+                ("file_delete", {"file_id": "e" * 32}),
+                ("file_inspect", {"file_id": "../../etc/passwd"}),
+            )
+    finally:
+        locked_blob.chmod(0o600)
+
+    texts = [text_of(result) for result in results]
+    assert all(result.isError for result in results), texts
+    assert all("无法读取文件：Permission denied" in text for text in texts[:3]), texts[:3]
+    assert "相近的成员：lib/arm64-v8a/libprobe.so" in texts[3]
+    assert "相近的成员：lib/arm64-v8a/libprobe.so" in texts[4]
+    assert "不是 zip 压缩包（识别为 unknown）" in texts[5]
+    assert "language_id" in texts[6]
+    assert "format 必须是" in texts[7]
+    assert "文件不存在" in texts[8]
+    assert "file_id" in texts[9]
+    for text in texts:
+        assert_path_free(text, storage, tmp_path, "private-projects")
+    assert any(str(locked_blob) in line for line in logged(caplog, "ghidra_mcp.archives"))
+
+
+def test_swift_demangler_failures_reach_the_client_without_the_demangler_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Executable, but not a program the OS can run: subprocess raises OSError naming the path.
+    demangler = tmp_path / "private-toolchain" / "swift-demangle"
+    demangler.parent.mkdir()
+    demangler.write_bytes(b"\0not an executable format\0")
+    demangler.chmod(0o700)
+    monkeypatch.setenv("GHIDRA_SWIFT_DEMANGLER", str(demangler))
+    service = make_service(tmp_path, FakePyGhidra())
+
+    with caplog.at_level(logging.WARNING, logger="ghidra_mcp.swift_demangler"):
+        (broken,) = call_tools(service, ("swift_demangle", {"names": ["$s4main3FooV"]}))
+    monkeypatch.setenv("GHIDRA_SWIFT_DEMANGLER", str(tmp_path / "private-toolchain" / "missing"))
+    (missing,) = call_tools(
+        make_service(tmp_path / "second", FakePyGhidra()),
+        ("swift_demangle", {"names": ["$s4main3FooV"]}),
+    )
+
+    assert broken.isError is True and missing.isError is True
+    assert "无法运行 swift-demangle：" in text_of(broken)
+    assert "未找到 Swift demangler" in text_of(missing)
+    for text in (text_of(broken), text_of(missing)):
+        assert_path_free(text, demangler.parent, "private-toolchain")
+    assert any(str(demangler) in line for line in logged(caplog, "ghidra_mcp.swift_demangler"))

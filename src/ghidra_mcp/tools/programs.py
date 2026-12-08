@@ -1,26 +1,284 @@
 """程序会话生命周期工具。"""
 
 from pathlib import Path
+import re
+from typing import Any, Callable, Literal
 
 from mcp.types import ToolAnnotations
 
+from .. import analyzers, archives, dyld, ipa
+from ..files import FileStoreError, FileTransfer, StoredFile, parse_file_id
+from ..macho import MachoError, read_fat_slices, select_slice
 from ..registry import ToolDefinition, ToolRegistry
-from ..runtime import ProgramWorkspace
+from ..runtime import RAW_BINARY_LOADER, ImportOptions, ProgramWorkspace
+from .navigation import ToolInputError
+
+_HEX_ADDRESS = re.compile(r"(?:0x)?([0-9a-f]{1,16})")
 
 
-def register_program_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
-    def program_open(binary_path: str, analyze: bool = True) -> dict[str, str]:
-        program_id = workspace.open(Path(binary_path), analyze=analyze)
-        return {"program_id": program_id, "path": str(Path(binary_path).resolve())}
+def _parse_base_address(value: str) -> str:
+    """原始镜像基址：十六进制（可带 0x），最多 64 位；归一为小写 `0x...`。"""
 
-    def program_list() -> list[dict[str, str]]:
-        return workspace.list_open()
+    match = _HEX_ADDRESS.fullmatch(value.strip().lower())
+    if match is None:
+        raise ToolInputError("base_address 必须是最多 64 位的十六进制地址，如 0x100000000")
+    return f"0x{int(match.group(1), 16):x}"
 
-    def program_info(program_id: str) -> dict[str, str]:
+
+def register_program_tools(
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    analysis_jobs: Any,
+    submit_analysis: Callable[[str], object],
+    transfer: FileTransfer,
+) -> None:
+    def _resolve(file_id: str, member: str | None) -> StoredFile:
+        """file_id 指向的存储文件；给了 member 时先把该成员提取为存储文件（幂等）。"""
+
+        try:
+            stored = transfer.store.get(parse_file_id(file_id))
+            if member is None:
+                return stored
+            (extracted,) = archives.extract(
+                transfer.store, stored, [member], max_bytes=transfer.max_upload_bytes
+            )
+        except (FileStoreError, archives.ArchiveError) as error:
+            raise ToolInputError(str(error)) from error
+        return extracted.stored
+
+    def _refuse_whole_archive(stored: StoredFile) -> None:
+        detected = stored.format
+        # APK 交给 Ghidra 的 ApkLoader（合并全部 classes*.dex）；其余压缩包没有对应的加载器。
+        if not detected.archive or detected.format == "apk":
+            return
+        kind = detected.format
+        if kind == "ipa":
+            executable = ipa.main_executable(transfer.store.blob_path(stored.file_id))
+            raise ToolInputError(
+                f"该文件是 {kind} 压缩包，不能整体打开；先用 file_inspect 列出可加载成员，"
+                f"再带 member 调用 program_open；主可执行文件：{executable}"
+            )
+        raise ToolInputError(
+            f"该文件是 {kind} 压缩包，不能整体打开；先用 file_inspect 列出可加载成员，"
+            "再带 member 调用 program_open"
+        )
+
+    def program_open(
+        binary_path: str | None = None,
+        file_id: str | None = None,
+        analyze: bool = True,
+        language_id: str | None = None,
+        compiler_spec_id: str | None = None,
+        loader: str | None = None,
+        fat_arch: str | None = None,
+        dyld_image: str | None = None,
+        analysis_profile: Literal["fast", "full"] = "fast",
+        member: str | None = None,
+        base_address: str | None = None,
+    ) -> dict[str, object]:
+        if (binary_path is None) == (file_id is None):
+            raise ToolInputError("必须且只能提供 binary_path 或 file_id 之一")
+        for label, value in (
+            ("language_id", language_id),
+            ("compiler_spec_id", compiler_spec_id),
+            ("loader", loader),
+            ("fat_arch", fat_arch),
+            ("dyld_image", dyld_image),
+            ("member", member),
+        ):
+            if value is not None and not value.strip():
+                raise ToolInputError(f"{label} 不能为空字符串")
+        if dyld_image is not None and fat_arch is not None:
+            raise ToolInputError("dyld_image 与 fat_arch 互斥：缓存镜像不是胖二进制切片")
+        if member is not None and file_id is None:
+            raise ToolInputError("member 只能与 file_id（压缩包上传所得）一起使用")
+        base = None
+        if base_address is not None:
+            base = _parse_base_address(base_address)
+            if dyld_image is not None:
+                raise ToolInputError("base_address 不能与 dyld_image 同用")
+            if (loader or RAW_BINARY_LOADER) != RAW_BINARY_LOADER:
+                raise ToolInputError("base_address 只适用于原始镜像加载器 loader=BinaryLoader")
+            if language_id is None:
+                raise ToolInputError(
+                    "原始镜像没有可识别的头部，必须给 language_id（如 AARCH64:LE:64:v8A）；"
+                    "用 program_loaders 查看可选语言"
+                )
+            loader = RAW_BINARY_LOADER
+        requested = ImportOptions(
+            language_id=language_id,
+            compiler_spec_id=compiler_spec_id,
+            loader=loader,
+            fat_arch=fat_arch,
+            dyld_image=dyld_image,
+            base_address=base,
+        )
+        try:
+            return _open(binary_path, file_id, member, analyze, requested, analysis_profile)
+        except (MachoError, dyld.DyldError) as error:
+            raise ToolInputError(str(error)) from error
+
+    def _open(
+        binary_path: str | None,
+        file_id: str | None,
+        member: str | None,
+        analyze: bool,
+        requested: ImportOptions,
+        analysis_profile: str,
+    ) -> dict[str, object]:
+        if file_id is not None:
+            stored = _resolve(file_id, member)
+            if member is None:
+                _refuse_whole_archive(stored)
+            blob = transfer.store.blob_path(stored.file_id)
+            if stored.format.format == "gzf" and blob.suffix.lower() != ".gzf":
+                raise ToolInputError(
+                    "Ghidra 的 GzfLoader 只认 .gzf 结尾的文件名：重新上传时把 filename 设为 *.gzf"
+                )
+            opened = workspace.open_program(
+                blob,
+                analyze=False,
+                extra_root=transfer.store.root,
+                import_options=requested,
+                content_sha256=stored.sha256,
+                client_name=f"file_id {stored.file_id}",
+                source=stored.source,
+            )
+            result: dict[str, object] = {
+                "program_id": opened.program_id,
+                "file_id": stored.file_id,
+                "source": stored.source,
+            }
+        else:
+            assert binary_path is not None
+            if workspace.input_root is None:
+                raise ToolInputError("binary_path 需要配置 GHIDRA_MCP_INPUT_ROOT；请改用 file_id")
+            opened = workspace.open_program(
+                Path(binary_path), analyze=False, import_options=requested
+            )
+            result = {
+                "program_id": opened.program_id,
+                "source": {"binary_path": binary_path},
+            }
+        program_id = opened.program_id
+        result["reused"] = opened.reused
+        selected = next(
+            (
+                item.get("fat_arch")
+                for item in workspace.list_open()
+                if item["program_id"] == program_id
+            ),
+            None,
+        )
+        if selected is not None:
+            result["fat_arch"] = selected
+        if not analyze:
+            return result
+        active = analysis_jobs.active_job_for(program_id)
+        if active is not None:
+            active_profile = active.get("profile")
+            if active_profile is not None and not analyzers.covers(
+                str(active_profile), analysis_profile
+            ):
+                raise ToolInputError(
+                    f"程序 {program_id} 已有正在进行的分析任务（analysis_job_id="
+                    f"{active['analysis_job_id']}，状态 {active['status']}，"
+                    f"profile={active_profile}），无法满足请求的 analysis_profile={analysis_profile}；"
+                    "请先用 analysis_status 等待完成，或用 analysis_cancel 取消后再发起新分析"
+                )
+            return {
+                **result,
+                "analysis_job_id": active["analysis_job_id"],
+                "status": active["status"],
+                "analysis_profile": active_profile,
+            }
+        recorded = workspace.analysis_state(program_id)["analysis_profile"]
+        if analyzers.covers(recorded, analysis_profile):
+            # 同样的字节已按该档位分析过：沿用持久化的结果，不重复分析。
+            return {
+                **result,
+                "analysis_job_id": None,
+                "status": "already_analyzed",
+                "analysis_profile": recorded,
+            }
+        plan = analyzers.plan_for_profile(analysis_profile, None, ())
+        try:
+            job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+        except BaseException:
+            if not opened.reused:
+                workspace.close(program_id)
+            raise
+        return {
+            **result,
+            "analysis_job_id": str(job["analysis_job_id"]),
+            "status": str(job["status"]),
+            "analysis_profile": plan.label,
+        }
+
+    def program_loaders(
+        file_id: str,
+        member: str | None = None,
+        fat_arch: str | None = None,
+        contains: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> dict[str, object]:
+        if offset < 0:
+            raise ToolInputError("offset 不得小于 0")
+        if not 1 <= limit <= 1000:
+            raise ToolInputError("limit 必须在 1 到 1000 之间")
+        stored = _resolve(file_id, member)
+        blob = transfer.store.blob_path(stored.file_id)
+        try:
+            slices = read_fat_slices(blob)
+            if slices is None:
+                if fat_arch is not None:
+                    raise MachoError("输入不是胖二进制，不能指定 fat_arch")
+                chosen = None
+            elif fat_arch is None:
+                available = ", ".join(item.arch for item in slices)
+                raise MachoError(f"输入是胖二进制；请用 fat_arch 选择切片，可用切片：{available}")
+            else:
+                chosen = select_slice(slices, fat_arch)
+        except MachoError as error:
+            raise ToolInputError(str(error)) from error
+        rows = workspace.runtime.load_specs(blob, chosen)
+        needle = None if contains is None else contains.lower()
+        matched = [
+            row
+            for row in rows
+            if needle is None
+            or any(
+                needle in str(row[key] or "").lower()
+                for key in ("loader", "loader_name", "language_id", "compiler_spec_id")
+            )
+        ]
+        end = offset + limit
+        return {
+            "file_id": stored.file_id,
+            "source": stored.source,
+            "format": stored.format.to_json(),
+            "fat_arch": None if chosen is None else chosen.arch,
+            "total": len(matched),
+            "offset": offset,
+            "next_offset": end if end < len(matched) else None,
+            "specs": matched[offset:end],
+        }
+
+    def program_list(parent_file_id: str | None = None) -> list[dict[str, Any]]:
+        if parent_file_id is not None:
+            try:
+                parent_file_id = parse_file_id(parent_file_id)
+            except FileStoreError as error:
+                raise ToolInputError(str(error)) from error
+        return workspace.list_open(parent_file_id)
+
+    def program_info(program_id: str) -> dict[str, object]:
         return workspace.describe(program_id)
 
     def program_close(program_id: str) -> dict[str, str]:
-        workspace.close(program_id)
+        with analysis_jobs.reserve_close(program_id):
+            workspace.close(program_id)
         return {"closed": program_id}
 
     definitions = (
@@ -28,41 +286,58 @@ def register_program_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "program_open",
             """打开二进制并建立独立程序会话。
 
-输入输出与副作用：输入本地二进制路径和是否分析；返回程序会话标识与规范路径；会创建或打开 Ghidra 项目数据。
+输入输出与副作用：输入 file_id（上传所得）或输入根目录内的 binary_path，二者必须且只能给一个，以及是否分析；file_id 是 zip 家族压缩包（IPA、APK、AAR、JAR、zip）时可用 member 给出成员路径（取自 file_inspect），先把该成员提取为类别 extracted 的存储文件（同一成员重复调用返回同一个文件），再像普通上传一样打开，fat_arch 等选项照常作用于该成员，成员不存在时报错并给出相近的成员名；IPA、AAR、JAR、zip 不带 member 时报错并提示改用 member，APK 不带 member 时交给 Ghidra 的 ApkLoader 打开其 DEX 代码；可选 language_id、compiler_spec_id、loader（加载器类名，取自 program_loaders 的 loader 字段，如 ElfLoader、PeLoader、BinaryLoader）覆盖 Ghidra 的自动识别（不同组合各自建立独立项目）；没有可识别头部的原始镜像用 base_address（十六进制，如 0x100000000）作为 Raw Binary 加载器的基址，此时 loader 默认为 BinaryLoader 且必须给 language_id，基址计入项目身份；输入是 dyld_shared_cache（先用 dyld_cache_images 传齐子缓存并列出镜像）时必须用 dyld_image 给出镜像安装路径（如 /System/Library/Frameworks/Security.framework/Security），经 12.2 的 DyldCacheExtractLoader 导入该镜像并自动带入 libobjc、常量数据与文本桩以改善分析，项目名为“缓存名@镜像名”，子缓存缺失、镜像不存在或与 fat_arch 同用时报错；输入是通用（胖）Mach-O 时必须用 fat_arch（如 arm64、arm64e、x86_64，按 CPU 子类型区分）选择切片，未指定时报错并列出可用切片，不会静默选第一个；同步建立并持久化基础项目；项目身份由文件字节的 sha256 加导入选项决定而与路径无关，同样的字节再次上传或从压缩包再次提取会复用已有项目与既有分析，并且本服务已打开该项目时直接返回既有会话（reused=true）而不是重复打开；结果含实际打开的 file_id 与来源 source（{file_id, member}，member 仅对提取所得的文件非空；binary_path 打开时为 {binary_path}），不返回服务端存储路径；analyze=true 时按 analysis_profile 异步分析（fast 为默认，关闭 Objective-C Message Analyzer、Decompiler Switch Analysis、Call-Fixup Installer、Basic Constant Reference Analyzer、Create Address Tables 与 Stack，其中 Objective-C 消息在 decompile_function 时按需解析；full 为 Ghidra 全部默认分析器），返回异步任务标识与 queued 状态，已按该档位分析过的项目返回 already_analyzed 且不重复分析，该程序已有分析任务时返回那个任务；分析期间其他程序的工具照常运行，仅该程序的工具会快速失败并指向 analysis_status。
 
-何时使用：分析任何二进制前首先调用；已有会话时改用 program_list，不要重复打开。
+何时使用：分析任何二进制前首先调用；上传的文件用 file_upload_create 取得 file_id，先 file_inspect 看清格式，预置在输入根目录的文件用 binary_path；IPA 的组件、APK 里的 lib/<abi>/*.so 用 member 直接打开；自动识别不对或是原始镜像时先 program_loaders 选加载器与语言；系统框架只存在于 dyld_shared_cache，先 dyld_cache_images 再带 dyld_image 调用；iOS 通用二进制先不带 fat_arch 调用一次即可读到切片列表；analyze=true 后用 analysis_status 轮询（分析期间可以继续操作其他程序），已有会话时改用 program_list；追求最完整的 Objective-C 消息解析且愿意等待时传 analysis_profile=full。
 """,
             program_open,
+            contract_version=6,
+        ),
+        ToolDefinition(
+            "program_loaders",
+            """列出 Ghidra 能用哪些加载器、语言与编译器规格加载一个存储文件。
+
+输入输出与副作用：输入 file_id，可选 member（压缩包成员路径，先幂等提取为存储文件）、fat_arch（胖二进制必须指定切片）、contains（按加载器类名、显示名、语言或编译器规格子串过滤，不区分大小写）、偏移与数量（1 到 1000，默认 100）；在这些字节上调用 Ghidra 12.2 的 LoaderService.getAllSupportedLoadSpecs，返回文件信息、来源、格式、所选切片、total 与 next_offset，以及 specs：loader（加载器类名，原样交给 program_open 的 loader）、loader_name（显示名，如 Executable and Linking Format (ELF)、Raw Binary）、language_id、compiler_spec_id、preferred（加载器首选，排在前面）与 image_base；不建立项目，不修改文件（给 member 时会提取成员）；Raw Binary 对任何输入都会列出全部语言，可用 contains 缩小。
+
+何时使用：自动识别选错了处理器或加载器、要比较候选，或者文件是没有头部的原始镜像时，在 program_open 之前调用；把选中的 loader、language_id、compiler_spec_id（原始镜像再加 base_address）交给 program_open。
+""",
+            program_loaders,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
         ToolDefinition(
             "program_list",
             """列出当前进程拥有的程序会话。
 
-输入输出与副作用：无输入；返回程序会话标识与二进制路径列表；只读。
+输入输出与副作用：输入可选 parent_file_id（压缩包的 file_id），给出时只列出用 program_open(file_id=<它>, member=...) 从该压缩包成员打开的会话，也就是同一个 IPA 的主程序与内嵌框架或同一个 APK 的各个 .so（它们互为 imports_resolve 的兄弟）；返回程序会话标识、来源 source（{file_id, member} 或 {binary_path}，复用会话时为首次打开时的来源）与胖二进制切片，不含任何服务端存储路径；只读。
 
-何时使用：恢复上下文或选择目标程序时调用；需要程序架构详情时改用 program_info。
+何时使用：恢复上下文或选择目标程序时调用；想看某个 IPA 或 APK 已打开了哪些组件时带 parent_file_id；需要程序架构详情时改用 program_info。
 """,
             program_list,
-            mutates=False,
+            contract_version=2,
         ),
         ToolDefinition(
             "program_info",
-            """读取一个程序的格式、语言和地址范围。
+            """读取一个程序的格式、语言、地址范围与项目来源信息。
 
-输入输出与副作用：输入程序会话标识；返回名称、语言、编译器、格式和地址边界；只读。
+输入输出与副作用：输入程序会话标识；返回来源 source（{file_id, member} 或 {binary_path}）、名称、语言、编译器、格式、地址边界、源语言列表（如 Swift、Objective-C）、服务是否内置可用的 Swift demangler（swift_demangler_available，为 false 时 Swift 符号会保持重整状态）、可执行文件格式与 MD5/SHA256、创建该项目的 Ghidra 版本与创建时间，项目由 12.2 之前版本创建时的 reanalysis_recommended 提示，该程序上次按哪个档位分析（analysis_profile）、Objective-C 消息是待按需解析（pending）还是已全部解析（resolved），以及 JVM 实际最大堆 MiB（jvm_max_heap_mb）；只读。
 
-何时使用：开始分析时建立程序级上下文；只需寻找现有会话时改用 program_list。
+何时使用：开始分析时建立程序级上下文，或确认复用的旧项目是否需要 analysis_start 重新分析；只需寻找现有会话时改用 program_list。
 """,
             program_info,
-            mutates=False,
+            contract_version=4,
         ),
         ToolDefinition(
             "program_close",
             """关闭程序会话并释放对应 Ghidra 上下文。
 
-输入输出与副作用：输入程序会话标识；返回已关闭标识；先保存项目，保存成功后才关闭并释放资源；保存失败时保留会话并返回错误。
+输入输出与副作用：输入程序会话标识；返回已关闭标识；保存成功后关闭并释放资源；该程序有活跃分析时快速拒绝，其他程序不受影响。
 
-何时使用：完成该程序的全部操作后调用；仍需继续读取或修改时不要关闭。
+何时使用：完成该程序的全部操作后调用；有活跃分析时先 analysis_cancel 并等待终态。
 """,
             program_close,
             annotations=ToolAnnotations(

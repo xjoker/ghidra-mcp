@@ -1,5 +1,7 @@
 """反编译与函数图分析工具。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from itertools import islice
 from typing import Any
 
@@ -24,6 +26,21 @@ def _function(api: Any, address: str) -> Any:
     return function
 
 
+@contextmanager
+def decompiled(program: Any, function: Any, timeout_seconds: int) -> Iterator[Any]:
+    """打开反编译器并产出完成的结果；离开时释放反编译器。"""
+    decompiler = _new_decompiler()
+    try:
+        if not decompiler.openProgram(program):
+            raise RuntimeError(f"反编译器无法打开程序：{decompiler.getLastMessage()}")
+        results = decompiler.decompileFunction(function, timeout_seconds, None)
+        if not results.decompileCompleted():
+            raise RuntimeError(f"反编译失败：{decompiler.getLastMessage()}")
+        yield results
+    finally:
+        decompiler.dispose()
+
+
 def _identity(function: Any) -> dict[str, str]:
     return {"name": str(function.getName()), "entry_point": str(function.getEntryPoint())}
 
@@ -34,6 +51,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         address: str,
         timeout_seconds: int = 30,
         max_chars: int = 50_000,
+        resolve_objc: bool = True,
     ) -> dict[str, str | bool]:
         if not 1 <= timeout_seconds <= 300:
             raise ToolInputError("timeout_seconds 必须在 1 到 300 之间")
@@ -42,24 +60,24 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         function = _function(api, address)
-        decompiler = _new_decompiler()
-        try:
-            if not decompiler.openProgram(program):
-                raise RuntimeError(f"反编译器无法打开程序：{decompiler.getLastMessage()}")
-            results = decompiler.decompileFunction(function, timeout_seconds, None)
-            if not results.decompileCompleted():
-                raise RuntimeError(f"反编译失败：{decompiler.getLastMessage()}")
-            decompiled = results.getDecompiledFunction()
-            if decompiled is None:
+        # fast 档位推迟了 Objective-C 消息解析：每个函数第一次反编译前按需解析，之后记住；
+        # 调用方可传 resolve_objc=False 跳过，或在超大程序首次超时后自动熔断跳过。
+        messages_resolved = (
+            workspace.resolve_objc_messages(program_id, function, timeout_seconds=timeout_seconds)
+            if resolve_objc
+            else False
+        )
+        with decompiled(program, function, timeout_seconds) as results:
+            decompiled_function = results.getDecompiledFunction()
+            if decompiled_function is None:
                 raise RuntimeError("反编译完成但没有生成 C 文本")
-            text = str(decompiled.getC())
+            text = str(decompiled_function.getC())
             return {
                 **_identity(function),
                 "c": text[:max_chars],
                 "truncated": len(text) > max_chars,
+                "objc_messages_resolved": messages_resolved,
             }
-        finally:
-            decompiler.dispose()
 
     def call_graph(program_id: str, address: str, limit: int = 100) -> dict[str, object]:
         if not 1 <= limit <= 1000:
@@ -92,13 +110,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if len(instructions) > 10_000:
             raise RuntimeError("函数指令超过 10000 条，拒绝生成过大的控制流图")
         nodes = [str(instruction.getAddress()) for instruction in instructions]
+        node_addresses = set(nodes)
         edges: list[dict[str, str]] = []
         has_computed_flow = False
         has_inferred_flow = False
         for instruction in instructions:
             source = str(instruction.getAddress())
             fallthrough = instruction.getFallThrough()
-            if fallthrough is not None:
+            if fallthrough is not None and str(fallthrough) in node_addresses:
                 edges.append(
                     {
                         "from": source,
@@ -109,10 +128,15 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     }
                 )
             default_flows = {str(target) for target in instruction.getDefaultFlows() or ()}
-            computed = bool(instruction.getFlowType().isComputed())
+            flow_type = instruction.getFlowType()
+            if flow_type.isCall():
+                continue
+            computed = bool(flow_type.isComputed())
             has_computed_flow = has_computed_flow or computed
             for target in instruction.getFlows() or ():
                 target_text = str(target)
+                if target_text not in node_addresses:
+                    continue
                 inferred = target_text not in default_flows
                 has_inferred_flow = has_inferred_flow or inferred
                 edges.append(
@@ -153,12 +177,12 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             "decompile_function",
             """将包含指定地址的函数反编译为 C 风格文本。
 
-输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时和文本字符上限；返回函数身份、受限 C 文本及截断标记；只读并在调用后释放反编译器。
+输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时、文本字符上限与可选 resolve_objc（默认 true）；返回函数身份、受限 C 文本、截断标记，以及 objc_messages_resolved（该函数的 Objective-C 消息是否已解析为 类::选择子 形式）；以 fast 档位分析且含 Objective-C 的程序，首次反编译某函数前默认会对其函数体运行 Objective-C Message Analyzer（每个函数仅一次，在事务内完成并持久化；超大二进制传 resolve_objc=false 可直接跳过，若首次按需解析超时则该会话后续自动熔断跳过以免反复等待）；除此之外只读并在调用后释放反编译器。
 
 何时使用：理解函数高层语义时调用；核对具体机器指令时改用 instructions_list。
 """,
             decompile_function,
-            mutates=False,
+            contract_version=2,
         ),
         ToolDefinition(
             "call_graph",
@@ -169,7 +193,6 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
 何时使用：定位调用关系和影响范围时调用；分析函数内部跳转结构时改用 control_flow_graph。
 """,
             call_graph,
-            mutates=False,
         ),
         ToolDefinition(
             "control_flow_graph",
@@ -181,7 +204,6 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
 """,
             control_flow_graph,
             contract_version=2,
-            mutates=False,
         ),
     )
     for definition in definitions:

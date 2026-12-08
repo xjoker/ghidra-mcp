@@ -35,6 +35,9 @@ ALLOWED_PUBLISH_ACTIONS = {
     "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
     "docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f",
     "docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9",
+}
+# The per-architecture build jobs additionally build and push by digest.
+ALLOWED_BUILD_ACTIONS = ALLOWED_PUBLISH_ACTIONS | {
     "docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8",
 }
 CANDIDATE_IMAGE = '"${IMAGE_NAME}@${{ steps.image.outputs.digest }}"'
@@ -626,7 +629,7 @@ def test_publish_checks_version_before_login_and_build() -> None:
 
     assert names.index("Re-read version and test outputs") < names.index(VERSION_CHECK)
     assert names.index(VERSION_CHECK) < names.index("Log in to GHCR")
-    assert names.index(VERSION_CHECK) < names.index("Build and publish commit candidate")
+    assert names.index(VERSION_CHECK) < names.index("Create commit candidate manifest")
     assert names.index("Verify the candidate digest") < names.index("Promote verified digest")
 
 
@@ -685,6 +688,21 @@ PUBLISH_RUN_LINES: dict[str, tuple[str, ...]] = {
         "fi",
         "",
     ),
+    "Create commit candidate manifest": (
+        '[[ "$AMD64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]',
+        '[[ "$ARM64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]',
+        "docker buildx imagetools create \\",
+        '  --tag "${IMAGE_NAME}:sha-${{ github.sha }}" \\',
+        '  "${IMAGE_NAME}@${AMD64_DIGEST}" \\',
+        '  "${IMAGE_NAME}@${ARM64_DIGEST}"',
+        'RAW="$(docker buildx imagetools inspect "${IMAGE_NAME}:sha-${{ github.sha }}" --raw)"',
+        'python3 -c \'import json,sys; found = {(m["platform"]["os"], m["platform"]["architecture"]) for m in json.loads(sys.argv[1])["manifests"] if "platform" in m}; assert {("linux", "amd64"), ("linux", "arm64")} <= found, found\' "$RAW"',
+        'DIGEST="$(docker buildx imagetools inspect "${IMAGE_NAME}:sha-${{ github.sha }}" \\',
+        "  --format '{{json .Manifest.Digest}}' | tr -d '\"')\"",
+        '[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]',
+        'echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"',
+        "",
+    ),
     "Verify the candidate digest": (
         'docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"',
         'TOKEN="$(openssl rand -hex 32)"',
@@ -737,7 +755,7 @@ PUBLISH_STEP_NAMES = (
     "Set up Docker Buildx",
     "Log in to GHCR",
     "Refuse to overwrite a released version",
-    "Build and publish commit candidate",
+    "Create commit candidate manifest",
     "Verify the candidate digest",
     "Promote verified digest",
     "Remove verification container",
@@ -762,6 +780,14 @@ PUBLISH_RUN_STEP_FIELDS: dict[str, dict[str, object]] = {
         "env": {"VERSION": "${{ steps.version.outputs.value }}", "REGISTRY_URL": "https://ghcr.io"},
     },
     "Refuse to overwrite a released version": {"shell": "bash"},
+    "Create commit candidate manifest": {
+        "id": "image",
+        "shell": "bash",
+        "env": {
+            "AMD64_DIGEST": "${{ needs.build-amd64.outputs.digest }}",
+            "ARM64_DIGEST": "${{ needs.build-arm64.outputs.digest }}",
+        },
+    },
     "Verify the candidate digest": {"shell": "bash"},
     "Promote verified digest": {"shell": "bash"},
     "Remove verification container": {"if": "always()"},
@@ -899,10 +925,10 @@ def test_publish_allowlist_tables_are_consistent() -> None:
     assert [name for name in PUBLISH_STEP_NAMES if name in PUBLISH_RUN_STEP_FIELDS] == list(
         PUBLISH_RUN_STEP_FIELDS
     )
-    # 49 non-empty physical lines plus the "" after the final newline of 4 steps.
-    assert sum(map(len, PUBLISH_RUN_LINES.values())) == 53
-    assert sum(1 for lines in PUBLISH_RUN_LINES.values() for line in lines if line) == 49
-    assert len(ALL_PUBLISH_RUN_LINES) == 43
+    # 61 non-empty physical lines plus the "" after the final newline of 5 steps.
+    assert sum(map(len, PUBLISH_RUN_LINES.values())) == 66
+    assert sum(1 for lines in PUBLISH_RUN_LINES.values() for line in lines if line) == 61
+    assert len(ALL_PUBLISH_RUN_LINES) == 53
 
 
 def test_publish_job_steps_use_only_pinned_actions() -> None:
@@ -1601,17 +1627,21 @@ def test_release_test_job_really_runs_the_container_e2e_test() -> None:
     pytest_line = commands.index(
         ".ci-venv/bin/uv run pytest tests/integration/test_container_mcp.py"
     )
-    assert commands[pytest_line - 2].startswith(
+    assert commands[pytest_line - 3].startswith(
         "GHIDRA_MCP_CONTAINER_URL=http://127.0.0.1:8765/mcp"
     )
-    assert commands[pytest_line - 1].startswith('GHIDRA_MCP_CONTAINER_TOKEN="$TOKEN"')
+    assert commands[pytest_line - 2].startswith('GHIDRA_MCP_CONTAINER_TOKEN="$TOKEN"')
+    # The upload tests need a real binary; without it they skip and prove nothing.
+    assert commands[pytest_line - 1].startswith(
+        "GHIDRA_MCP_CONTAINER_UPLOAD_FIXTURE=.ci-fixtures/libsymbolic.so"
+    )
     assert any(line.startswith("ghidra-mcp-release-test:local") for line in commands)
 
 
 def test_release_jobs_have_timeouts() -> None:
     jobs = _workflow()["jobs"]
 
-    assert set(jobs) == {"test", "publish"}
+    assert set(jobs) == {"test", "build-amd64", "build-arm64", "publish"}
     assert all(10 <= job["timeout-minutes"] <= 60 for job in jobs.values())
     assert 1 <= _step("publish", VERSION_CHECK).raw["timeout-minutes"] <= 10
 
@@ -1816,11 +1846,14 @@ MERGE_KEY_MUTATIONS = {
         "        if: always()\n",
         True,
     ),
-    "merged-list-first-wins": (
+    # Which mapping in a merge list wins changed in PyYAML 6.0.4 (first-wins became last-wins,
+    # yaml/pyyaml#953), so whether safe_load hides this one depends on the PyYAML release.
+    # The loader refuses it either way.
+    "merged-list": (
         REMOVE_STEP,
         "      - name: Remove verification container\n"
         "        <<: [{if: always()}, {if: failure()}]\n",
-        True,
+        False,
     ),
     "two-merge-keys": (
         REMOVE_STEP,
@@ -1913,8 +1946,8 @@ RAW_MUTATIONS = {
         False,
     ),
     "non-ascii-in-a-comment": (
-        "  # Only this job can write packages.",
-        "  # Only this job can write packages.\u00a0",
+        "  # Only the build and publish jobs can write packages.",
+        "  # Only the build and publish jobs can write packages.\u00a0",
         True,
     ),
 }
@@ -1954,3 +1987,119 @@ def test_raw_workflow_check_names_each_problem() -> None:
     whole_file_crlf = _workflow_text().replace("\n", "\r\n").encode("ascii")
     assert _raw_workflow_problems(whole_file_crlf) == ["raw workflow contains CR (\\r)"]
     assert _raw_workflow_problems(WORKFLOW.read_bytes()) == []
+
+
+# ---------------------------------------------------------------------------
+# Per-architecture build jobs (multi-arch release).
+#
+# Each build job has packages: write, so its steps are frozen too: the same pinned
+# actions, the same `with:` inputs apart from the platform, and one verification
+# script whose physical lines must equal the frozen tuple below. The two jobs must
+# differ only in runner and platform.
+# ---------------------------------------------------------------------------
+BUILD_JOBS = {
+    "build-amd64": ("amd64", "ubuntu-latest"),
+    "build-arm64": ("arm64", "ubuntu-24.04-arm"),
+}
+BUILD_STEP_NAMES = (
+    "Check out repository",
+    "Set up Docker Buildx",
+    "Log in to GHCR",
+    "Build and push the image by digest",
+    "Verify the pushed digest",
+    "Remove build verification container",
+)
+BUILD_VERIFY_LINES = (
+    'docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"',
+    'TOKEN="$(openssl rand -hex 32)"',
+    "docker run -d --name ghidra-mcp-build --network host \\",
+    "  -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \\",
+    '  -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \\',
+    '  "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"',
+    'HEALTH=""',
+    "for _ in $(seq 1 30); do",
+    '  HEALTH="$(curl -fsS http://127.0.0.1:8765/health || true)"',
+    '  if [ -n "$HEALTH" ]; then',
+    '    python3 -c \'import json,sys; data=json.loads(sys.argv[4]); assert data == {"status": "ok", "version": sys.argv[1], "git_commit": sys.argv[2], "schema_version": sys.argv[3]}\' \\',
+    '      "${{ needs.test.outputs.version }}" "${{ github.sha }}" \\',
+    '      "${{ needs.test.outputs.schema }}" "$HEALTH"',
+    "    break",
+    "  fi",
+    "  sleep 2",
+    "done",
+    'if [ -z "$HEALTH" ]; then',
+    "  docker logs ghidra-mcp-build",
+    "  exit 1",
+    "fi",
+    "",
+)
+
+
+@pytest.mark.parametrize("job_name", sorted(BUILD_JOBS))
+def test_build_jobs_are_frozen_to_pinned_actions_and_one_verify_script(job_name: str) -> None:
+    arch, runner = BUILD_JOBS[job_name]
+    job = _workflow()["jobs"][job_name]
+
+    assert set(job) == {
+        "name",
+        "needs",
+        "runs-on",
+        "timeout-minutes",
+        "permissions",
+        "outputs",
+        "steps",
+    }
+    assert job["needs"] == "test"
+    assert job["runs-on"] == runner
+    assert job["permissions"] == {"contents": "read", "packages": "write"}
+    assert job["outputs"] == {"digest": "${{ steps.image.outputs.digest }}"}
+    steps = job["steps"]
+    assert tuple(step["name"] for step in steps) == BUILD_STEP_NAMES
+
+    uses = [step["uses"] for step in steps if "uses" in step]
+    assert uses and set(uses) <= ALLOWED_BUILD_ACTIONS
+    assert steps[0]["with"] == {"persist-credentials": False}
+    build = steps[3]
+    assert build["id"] == "image"
+    assert build["with"]["platforms"] == f"linux/{arch}"
+    assert build["with"]["no-cache"] is True and "push" not in build["with"]
+    assert build["with"]["provenance"] is True and build["with"]["sbom"] is True
+    assert build["with"]["outputs"] == (
+        "type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
+    )
+    verify = steps[4]
+    assert set(verify) == {"name", "shell", "run"} and verify["shell"] == "bash"
+    assert _physical_lines(verify["run"]) == BUILD_VERIFY_LINES
+    assert not _forbidden_characters(verify["run"])
+    assert steps[5] == {
+        "name": "Remove build verification container",
+        "if": "always()",
+        "run": "docker rm -f ghidra-mcp-build 2>/dev/null || true",
+    }
+
+
+def test_build_jobs_differ_only_in_runner_and_platform() -> None:
+    jobs = _workflow()["jobs"]
+    amd64 = json.dumps(jobs["build-amd64"], sort_keys=True)
+    arm64 = json.dumps(jobs["build-arm64"], sort_keys=True)
+
+    assert amd64.replace("amd64", "ARCH").replace("ubuntu-latest", "RUNNER") == arm64.replace(
+        "arm64", "ARCH"
+    ).replace("ubuntu-24.04-arm", "RUNNER")
+
+
+def test_candidate_manifest_merges_the_two_verified_build_digests() -> None:
+    publish = _workflow()["jobs"]["publish"]
+    step = _step("publish", "Create commit candidate manifest")
+
+    assert publish["needs"] == ["test", "build-amd64", "build-arm64"]
+    assert step.raw["env"] == {
+        "AMD64_DIGEST": "${{ needs.build-amd64.outputs.digest }}",
+        "ARM64_DIGEST": "${{ needs.build-arm64.outputs.digest }}",
+    }
+    # Both digests are shape-checked before use, then the merged manifest must list both platforms.
+    assert step.run is not None
+    commands = _commands(step.run)
+    assert commands[0].startswith('[[ "$AMD64_DIGEST" =~ ^sha256:')
+    assert commands[1].startswith('[[ "$ARM64_DIGEST" =~ ^sha256:')
+    assert '"linux", "amd64"' in step.run and '"linux", "arm64"' in step.run

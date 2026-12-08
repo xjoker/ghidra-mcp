@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+HTTP = {"public_url": "https://mcp.example", "auth_token": "test-token-0123456789012345678901"}
+
 
 class FakePyGhidra:
     def __init__(self) -> None:
@@ -21,46 +23,126 @@ def test_service_builds_default_catalog_without_starting_jvm(tmp_path: Path) -> 
     install_dir.mkdir()
     fake = FakePyGhidra()
     storage_root = tmp_path / "projects"
-    settings = Settings(install_dir=install_dir, storage_root=storage_root)
+    settings = Settings(install_dir=install_dir, storage_root=storage_root, **HTTP)
 
     service = create_service(settings, pyghidra_module=fake)
     tools = asyncio.run(service.app.list_tools())
 
-    assert len(tools) == 35
+    assert len(tools) == 66
     assert fake.started is False
     assert service.settings is settings
     assert service.workspace.project_location == storage_root.resolve()
-    assert service.tool_executor.max_workers == settings.max_workers
+    assert service.analysis_jobs.journal.path == storage_root.resolve() / "analysis_jobs.sqlite3"
 
 
-def test_service_threads_configured_max_workers_into_the_executor(tmp_path: Path) -> None:
+def test_service_recovers_persisted_nonterminal_job_as_interrupted(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal
     from ghidra_mcp.config import Settings
     from ghidra_mcp.service import create_service
 
     install_dir = tmp_path / "ghidra"
     install_dir.mkdir()
-    settings = Settings(install_dir=install_dir, max_workers=6)
+    storage_root = tmp_path / "projects"
+    storage_root.mkdir()
+    journal = AnalysisJobJournal(storage_root / "analysis_jobs.sqlite3")
+    created = journal.create("program-1")
 
-    service = create_service(settings, pyghidra_module=FakePyGhidra())
+    service = create_service(
+        Settings(install_dir=install_dir, storage_root=storage_root, **HTTP),
+        pyghidra_module=FakePyGhidra(),
+    )
 
-    assert service.tool_executor.max_workers == 6
+    assert service.analysis_jobs.get(created["analysis_job_id"])["status"] == "interrupted"
 
 
-def test_http_service_requires_input_root_even_for_direct_settings(tmp_path: Path) -> None:
+def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -> None:
+    from types import SimpleNamespace
+
+    from ghidra_mcp.service import MCPService
+
+    events = []
+
+    class App:
+        def run(self, *, transport):
+            events.append(("app", transport))
+
+    class Jobs:
+        def request_shutdown(self):
+            events.append("request_shutdown")
+
+    class Workspace:
+        def close_all(self):
+            events.append("close_all")
+
+    class Executor:
+        def close(self, finalizer=None):
+            # Drains running calls, then runs the finalizer on a worker.
+            events.append("tool_close")
+            finalizer()
+
+    class AnalysisExecutor:
+        def close(self, finalizer=None):
+            events.append("analysis_close")
+
+    class ControlExecutor:
+        def shutdown(self):
+            events.append("control_shutdown")
+
+    class StorageLock:
+        def release(self):
+            events.append("lock_release")
+
+    service = MCPService(
+        settings=SimpleNamespace(),
+        app=App(),
+        workspace=Workspace(),
+        analysis_jobs=Jobs(),
+        tool_executor=Executor(),
+        analysis_executor=AnalysisExecutor(),
+        control_executor=ControlExecutor(),
+        storage_lock=StorageLock(),
+    )
+
+    service.run()
+
+    assert events == [
+        ("app", "streamable-http"),
+        "request_shutdown",
+        "analysis_close",
+        "tool_close",
+        "close_all",
+        "control_shutdown",
+        "lock_release",
+    ]
+
+
+def test_service_storage_root_lock_is_exclusive_and_precedes_journal_recovery(
+    tmp_path: Path,
+) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal
     from ghidra_mcp.config import ConfigurationError, Settings
     from ghidra_mcp.service import create_service
 
     install_dir = tmp_path / "ghidra"
     install_dir.mkdir()
-    settings = Settings(
-        install_dir=install_dir,
-        transport="streamable-http",
-        public_url="https://mcp.example",
-        auth_token="test-token-0123456789012345678901",
-    )
+    storage_root = tmp_path / "projects"
+    settings = Settings(install_dir=install_dir, storage_root=storage_root, **HTTP)
+    first = create_service(settings, pyghidra_module=FakePyGhidra())
+    journal = AnalysisJobJournal(storage_root / "analysis_jobs.sqlite3")
+    queued = journal.create("program-1")
 
-    with pytest.raises(ConfigurationError, match="GHIDRA_MCP_INPUT_ROOT"):
+    with pytest.raises(ConfigurationError, match="已被另一个进程"):
         create_service(settings, pyghidra_module=FakePyGhidra())
+
+    assert journal.get(queued["analysis_job_id"])["status"] == "queued"
+    assert (storage_root / ".ghidra-mcp.lock").stat().st_mode & 0o777 == 0o600
+
+    first.shutdown()
+    replacement = create_service(settings, pyghidra_module=FakePyGhidra())
+    try:
+        assert replacement.analysis_jobs.get(queued["analysis_job_id"])["status"] == ("interrupted")
+    finally:
+        replacement.shutdown()
 
 
 def test_http_service_requires_token_even_for_direct_settings(tmp_path: Path) -> None:
@@ -71,7 +153,6 @@ def test_http_service_requires_token_even_for_direct_settings(tmp_path: Path) ->
     install_dir.mkdir()
     settings = Settings(
         install_dir=install_dir,
-        transport="streamable-http",
         input_root=tmp_path,
         auth_token="   ",
     )
@@ -88,7 +169,6 @@ def test_http_service_rejects_weak_token_even_for_direct_settings(tmp_path: Path
     install_dir.mkdir()
     settings = Settings(
         install_dir=install_dir,
-        transport="streamable-http",
         input_root=tmp_path,
         public_url="https://mcp.example",
         auth_token="short-token",
@@ -112,7 +192,6 @@ def test_http_service_rejects_token_with_edge_whitespace_even_for_direct_setting
     install_dir.mkdir()
     settings = Settings(
         install_dir=install_dir,
-        transport="streamable-http",
         input_root=tmp_path,
         public_url="https://mcp.example",
         auth_token=auth_token,
@@ -130,7 +209,6 @@ def test_http_service_requires_public_url_even_for_direct_settings(tmp_path: Pat
     install_dir.mkdir()
     settings = Settings(
         install_dir=install_dir,
-        transport="streamable-http",
         input_root=tmp_path,
         auth_token="test-token-0123456789012345678901",
     )
@@ -149,16 +227,21 @@ def test_too_old_ghidra_error_reaches_mcp_client_without_install_path(
     from ghidra_mcp.config import Settings
     from ghidra_mcp.service import create_service
 
-    install_dir = tmp_path / "private-host-location" / "ghidra_12.1.2_PUBLIC"
+    install_dir = tmp_path / "private-host-location" / "ghidra_12.1.4_PUBLIC"
     properties = install_dir / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True)
-    properties.write_text("application.version=12.1.2\n", encoding="utf-8")
+    properties.write_text("application.version=12.1.4\n", encoding="utf-8")
     binary = tmp_path / "inputs" / "sample.so"
     binary.parent.mkdir()
     binary.write_bytes(b"\x7fELF")
     fake = FakePyGhidra()
     service = create_service(
-        Settings(install_dir=install_dir, storage_root=tmp_path / "projects"),
+        Settings(
+            install_dir=install_dir,
+            storage_root=tmp_path / "projects",
+            input_root=binary.parent,
+            **HTTP,
+        ),
         pyghidra_module=fake,
     )
 
@@ -172,11 +255,11 @@ def test_too_old_ghidra_error_reaches_mcp_client_without_install_path(
         with caplog.at_level(logging.ERROR, logger="ghidra_mcp.runtime"):
             result = asyncio.run(call_program_open())
     finally:
-        service.tool_executor.close(service.workspace.close_all)
+        service.shutdown()
 
     assert result.isError is True
     client_text = "\n".join(getattr(item, "text", "") for item in result.content)
-    assert "Ghidra 12.1.2 低于最低支持版本 12.1.3" in client_text
+    assert "Ghidra 12.1.4 低于最低支持版本 12.2.0" in client_text
     assert "GHIDRA_INSTALL_DIR" in client_text
     assert "private-host-location" not in client_text
     assert str(install_dir.resolve()) not in client_text

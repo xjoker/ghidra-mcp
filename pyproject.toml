@@ -12,7 +12,7 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "mcp>=1.30,<2",
-  "pyghidra>=3.0,<4",
+  "pyghidra>=3.2,<4",
 ]
 
 [project.urls]
@@ -25,8 +25,8 @@ ghidra-mcp = "ghidra_mcp.cli:main"
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=9.0.3,<10",
-  "pyyaml>=6.0.3,<7",
+  "pytest>=9.2,<10",
+  "pyyaml>=6.0.4,<7",
   "ruff>=0.12,<0.13",
 ]
 

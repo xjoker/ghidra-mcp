@@ -11,6 +11,19 @@ class ToolInputError(ValueError):
     """工具输入不能解析或超出公开边界。"""
 
 
+def unsigned_bytes(data: Any) -> bytes:
+    """把 Java byte[]（支持 buffer protocol）或整数序列零循环转为无符号 bytes。"""
+
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    try:
+        return memoryview(data).cast("B").tobytes()
+    except TypeError:
+        return bytes((int(value) & 0xFF) for value in data)
+
+
 def _address(api: Any, value: str) -> Any:
     address = api.toAddr(value)
     if address is None:
@@ -63,7 +76,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("解释型 memory_read 的 length 不得超过 4096")
         api = workspace.get(program_id)
         resolved = _address(api, address)
-        data = bytes((int(value) & 0xFF) for value in api.getBytes(resolved, length))
+        data = unsigned_bytes(api.getBytes(resolved, length))
         result: dict[str, object] = {
             "address": str(resolved),
             "length": len(data),
@@ -125,7 +138,6 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 何时使用：判断代码与数据布局或选择读取范围时调用；读取实际字节时改用 memory_read。
 """,
             memory_blocks_list,
-            mutates=False,
         ),
         ToolDefinition(
             "memory_read",
@@ -136,7 +148,6 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 何时使用：需要原始字节、字符串线索、整数或指针候选时调用；只需查看内存布局时改用 memory_blocks_list，机器指令用 instructions_list。
 """,
             memory_read,
-            mutates=False,
         ),
         ToolDefinition(
             "functions_list",
@@ -147,7 +158,6 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 何时使用：浏览函数集合或寻找候选目标时调用；已知函数内地址并需单项详情时改用 function_get。
 """,
             functions_list,
-            mutates=False,
         ),
         ToolDefinition(
             "function_get",
@@ -159,7 +169,6 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             """,
             function_get,
             contract_version=2,
-            mutates=False,
         ),
     )
     for definition in definitions:

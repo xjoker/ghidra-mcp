@@ -2,6 +2,7 @@ import asyncio
 from contextlib import contextmanager
 from pathlib import Path
 import threading
+import types
 import time
 import tomllib
 
@@ -19,13 +20,13 @@ DESCRIPTION = """回显输入文本。
 """
 
 
-def write_ghidra_version(install_dir: Path, version: str = "12.1.4") -> None:
+def write_ghidra_version(install_dir: Path, version: str = "12.2") -> None:
     properties = install_dir / "Ghidra" / "application.properties"
     properties.parent.mkdir(parents=True, exist_ok=True)
     properties.write_text(f"application.version={version}\n", encoding="utf-8")
 
 
-def test_mcp_app_exposes_registry_tools_without_schema_relay() -> None:
+def test_mcp_app_exposes_registry_tools_without_schema_relay(transfer) -> None:
     from ghidra_mcp.server import create_mcp_app
 
     registry = ToolRegistry()
@@ -34,7 +35,7 @@ def test_mcp_app_exposes_registry_tools_without_schema_relay() -> None:
         return text
 
     registry.register(ToolDefinition("echo", DESCRIPTION, echo))
-    app = create_mcp_app(registry, host="127.0.0.1", port=8765)
+    app = create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer)
 
     tools = asyncio.run(app.list_tools())
 
@@ -87,7 +88,18 @@ def test_schema_version_changes_when_tool_annotations_change() -> None:
     assert _schema_version(first) != _schema_version(second)
 
 
-def test_mcp_app_exposes_tool_risk_annotations() -> None:
+def test_schema_version_changes_when_execution_lane_changes() -> None:
+    from ghidra_mcp.server import _schema_version
+
+    first = ToolRegistry()
+    first.register(ToolDefinition("echo", DESCRIPTION, lambda: None))
+    second = ToolRegistry()
+    second.register(ToolDefinition("echo", DESCRIPTION, lambda: None, execution_lane="control"))
+
+    assert _schema_version(first) != _schema_version(second)
+
+
+def test_mcp_app_exposes_tool_risk_annotations(transfer) -> None:
     from mcp.types import ToolAnnotations
 
     from ghidra_mcp.server import create_mcp_app
@@ -111,12 +123,14 @@ def test_mcp_app_exposes_tool_risk_annotations() -> None:
         )
     )
 
-    listed = asyncio.run(create_mcp_app(registry, host="127.0.0.1", port=8765).list_tools())
+    listed = asyncio.run(
+        create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer).list_tools()
+    )
 
     assert listed[0].annotations == registry.enabled_tools()[0].annotations
 
 
-def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token() -> None:
+def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token(transfer) -> None:
     from ghidra_mcp.server import create_mcp_app
 
     registry = ToolRegistry()
@@ -129,6 +143,7 @@ def test_http_health_is_public_and_mcp_requires_the_configured_bearer_token() ->
         registry,
         host="0.0.0.0",
         port=8765,
+        transfer=transfer,
         auth_token="private-test-token",
         public_url="https://mcp.example",
         version="20260720.1",
@@ -183,9 +198,7 @@ def test_runtime_version_uses_package_metadata_built_from_root_version(
     import ghidra_mcp.server as server
 
     root = Path(__file__).parents[1]
-    pyproject = tomllib.loads(
-        (root / "pyproject.toml").read_text(encoding="utf-8")
-    )
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     assert "version" not in pyproject["project"]
     assert "version" in pyproject["project"]["dynamic"]
     assert pyproject["tool"]["hatch"]["version"]["path"] == "VERSION"
@@ -198,8 +211,10 @@ def test_runtime_version_uses_package_metadata_built_from_root_version(
         "Container": "https://github.com/xjoker/ghidra-mcp/pkgs/container/ghidra-mcp",
     }
     assert (root / "LICENSE").is_file()
-    assert (root / "NOTICE").read_text(encoding="utf-8").startswith(
-        "Ghidra MCP\nCopyright 2026 xjoker\n"
+    assert (
+        (root / "NOTICE")
+        .read_text(encoding="utf-8")
+        .startswith("Ghidra MCP\nCopyright 2026 xjoker\n")
     )
 
     monkeypatch.setattr(server, "package_version", lambda _: "package-metadata-version")
@@ -215,7 +230,7 @@ def test_token_verifier_rejects_unicode_without_raising() -> None:
     assert asyncio.run(verifier.verify_token("令牌")) is None
 
 
-def test_sync_tools_use_one_worker_without_blocking_event_loop() -> None:
+def test_sync_tools_use_one_worker_without_blocking_event_loop(transfer) -> None:
     from ghidra_mcp.server import GhidraToolExecutor, create_mcp_app
 
     registry = ToolRegistry()
@@ -227,11 +242,12 @@ def test_sync_tools_use_one_worker_without_blocking_event_loop() -> None:
         return value
 
     registry.register(ToolDefinition("slow", DESCRIPTION, slow))
-    executor = GhidraToolExecutor()
+    executor = GhidraToolExecutor(max_workers=1)
     app = create_mcp_app(
         registry,
         host="127.0.0.1",
         port=8765,
+        transfer=transfer,
         tool_executor=executor,
     )
     tool = app._tool_manager._tools["slow"]
@@ -250,6 +266,135 @@ def test_sync_tools_use_one_worker_without_blocking_event_loop() -> None:
 
     assert len(set(worker_threads)) == 1
     assert worker_threads[0] != threading.get_ident()
+
+
+def test_control_lane_bypasses_worker_and_busy_program_fails_fast(transfer) -> None:
+    from time import monotonic
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from ghidra_mcp.concurrency import ProgramLocks
+    from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+
+    registry = ToolRegistry()
+    control_threads: list[str] = []
+    ghidra_called = False
+
+    def status() -> str:
+        control_threads.append(threading.current_thread().name)
+        return "running"
+
+    def ghidra_tool(program_id: str) -> str:
+        nonlocal ghidra_called
+        ghidra_called = True
+        return "unexpected"
+
+    def guard(program_id: str) -> None:
+        if program_id == "busy":
+            raise RuntimeError("program_busy：程序正在分析")
+
+    registry.register(
+        ToolDefinition("analysis_status", DESCRIPTION, status, execution_lane="control")
+    )
+    registry.register(ToolDefinition("program_info", DESCRIPTION, ghidra_tool))
+    executor = GhidraToolExecutor()
+    control_executor = ControlToolExecutor(max_workers=2)
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=executor,
+        control_executor=control_executor,
+        program_locks=ProgramLocks(),
+        program_guard=guard,
+    )
+
+    async def exercise() -> None:
+        status_tool = app._tool_manager._tools["analysis_status"]
+        program_tool = app._tool_manager._tools["program_info"]
+        latencies = []
+        for _ in range(100):
+            started = monotonic()
+            assert await status_tool.run({}) == "running"
+            latencies.append(monotonic() - started)
+        with pytest.raises(ToolError, match="program_busy"):
+            await program_tool.run({"program_id": "busy"})
+        assert sorted(latencies)[94] < 0.2
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        control_executor.shutdown()
+        executor.shutdown()
+
+    # Every status call ran on the control pool, never on the event loop or a Ghidra worker.
+    # How many control threads serve 100 sequential calls is up to ThreadPoolExecutor.
+    assert len(control_threads) == 100
+    assert all(name.startswith("ghidra-mcp-control") for name in control_threads)
+    assert ghidra_called is False
+
+
+def test_blocking_control_handler_does_not_block_status_or_event_loop(transfer) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+
+    from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+
+    entered = threading.Event()
+    release = threading.Event()
+    registry = ToolRegistry()
+
+    def blocking_cancel() -> str:
+        entered.set()
+        release.wait()
+        return "cancelled"
+
+    registry.register(
+        ToolDefinition("analysis_cancel", DESCRIPTION, blocking_cancel, execution_lane="control")
+    )
+    registry.register(
+        ToolDefinition("analysis_status", DESCRIPTION, lambda: "running", execution_lane="control")
+    )
+    ghidra_executor = GhidraToolExecutor()
+    control_executor = ControlToolExecutor(max_workers=2)
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        tool_executor=ghidra_executor,
+        control_executor=control_executor,
+    )
+
+    def release_if_test_stalls() -> None:
+        assert entered.wait(1)
+        if not release.wait(0.5):
+            release.set()
+
+    async def exercise() -> None:
+        cancel_tool = app._tool_manager._tools["analysis_cancel"]
+        status_tool = app._tool_manager._tools["analysis_status"]
+        heartbeat = asyncio.Event()
+        cancel_task = asyncio.create_task(cancel_tool.run({}))
+        await asyncio.to_thread(entered.wait, 1)
+        asyncio.get_running_loop().call_soon(heartbeat.set)
+        started = monotonic()
+        assert await asyncio.wait_for(status_tool.run({}), timeout=0.2) == "running"
+        await asyncio.wait_for(heartbeat.wait(), timeout=0.2)
+        assert monotonic() - started < 0.2
+        release.set()
+        assert await cancel_task == "cancelled"
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as guard:
+            guardian = guard.submit(release_if_test_stalls)
+            asyncio.run(exercise())
+            guardian.result(timeout=1)
+    finally:
+        release.set()
+        control_executor.shutdown()
+        ghidra_executor.shutdown()
 
 
 class FakePyGhidra:
@@ -323,40 +468,23 @@ def test_workspace_starts_jvm_once_and_owns_program_lifecycle(tmp_path: Path) ->
     runtime = GhidraRuntime(install_dir=install_dir, pyghidra_module=fake)
     workspace = ProgramWorkspace(runtime)
 
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"other bytes")
+
     first_id = workspace.open(binary)
-    second_id = workspace.open(binary)
+    again = workspace.open_program(binary)
+    second_id = workspace.open(other)
 
     assert fake.start_calls == [install_dir]
     assert workspace.get(first_id)["binary"] == binary.resolve()
+    # 同一内容的项目已打开：复用会话而不是再开一个。
+    assert (again.program_id, again.reused) == (first_id, True)
     assert first_id != second_id
 
     workspace.close(first_id)
     assert fake.closed == [binary.resolve()]
     workspace.close_all()
-    assert fake.closed == [binary.resolve(), binary.resolve()]
-
-
-def test_workspace_resource_key_is_shared_across_sessions_of_one_binary(tmp_path: Path) -> None:
-    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
-
-    install_dir = tmp_path / "ghidra"
-    install_dir.mkdir()
-    write_ghidra_version(install_dir)
-    binary = tmp_path / "sample.bin"
-    binary.write_bytes(b"sample")
-    other = tmp_path / "other.bin"
-    other.write_bytes(b"other")
-    workspace = ProgramWorkspace(GhidraRuntime(install_dir, pyghidra_module=FakePyGhidra()))
-
-    first_id = workspace.open(binary)
-    second_id = workspace.open(binary)
-    other_id = workspace.open(other)
-
-    assert workspace.resource_key(first_id) == workspace.resource_key(second_id)
-    assert workspace.resource_key(first_id) != workspace.resource_key(other_id)
-    assert workspace.resource_key(first_id) == str(binary.resolve())
-    assert workspace.resource_key("missing") == "missing"
-    workspace.close_all()
+    assert fake.closed == [binary.resolve(), other.resolve()]
 
 
 def test_runtime_bounds_analysis_and_reports_monitor_cancellation(
@@ -431,10 +559,11 @@ def test_runtime_deadline_includes_monitor_construction_time(
         ("12.0.4", "12.0.4"),
         ("12.1", "12.1.0"),
         ("12.1.0", "12.1.0"),
-        ("12.1.1", "12.1.1"),
         ("12.1.2", "12.1.2"),
-        ("12.1.2-DEV", "12.1.2"),
-        (" 12.1.2 ", "12.1.2"),
+        ("12.1.3", "12.1.3"),
+        ("12.1.4", "12.1.4"),
+        ("12.1.4-DEV", "12.1.4"),
+        (" 12.1.4 ", "12.1.4"),
         ("11.99.99", "11.99.99"),
     ],
 )
@@ -454,7 +583,7 @@ def test_runtime_rejects_ghidra_versions_with_known_reachable_vulnerabilities(
             GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()
 
     message = str(raised.value)
-    assert message.startswith(f"Ghidra {detected} 低于最低支持版本 12.1.3：")
+    assert message.startswith(f"Ghidra {detected} 低于最低支持版本 12.2.0：")
     # 错误文本会经 MCP 工具结果返回客户端，不得包含宿主机路径；路径只进服务端日志。
     assert str(install_dir.resolve()) not in message
     assert str(tmp_path) not in message
@@ -469,14 +598,15 @@ def test_runtime_rejects_ghidra_versions_with_known_reachable_vulnerabilities(
     assert any(
         str(install_dir.resolve()) in line and f"Ghidra {detected}" in line for line in server_logs
     ), server_logs
-    assert "最低支持版本 12.1.3" in message
+    assert "最低支持版本 12.2.0" in message
+    assert "dyld_shared_cache" in message and "Swift" in message
     assert "路径穿越" in message and "GP-7064" in message
     assert "ELF 导入回归" in message and "GP-7061" in message
     assert "GHIDRA_INSTALL_DIR" in message
     assert fake.start_calls == []
 
 
-@pytest.mark.parametrize("version", ["12.1.3", "12.1.4", "12.1.10", "12.1.4-DEV", "13.0"])
+@pytest.mark.parametrize("version", ["12.2", "12.2.0", "12.2.1", "12.2-DEV", "12.10", "13.0"])
 def test_runtime_accepts_ghidra_versions_at_or_above_the_minimum(
     tmp_path: Path, version: str
 ) -> None:
@@ -516,16 +646,17 @@ def test_dockerfile_bundles_an_official_ghidra_release_at_or_above_the_minimum()
     assert url is not None and digest is not None
     match = re.fullmatch(
         r"https://github\.com/NationalSecurityAgency/ghidra/releases/download/"
-        r"Ghidra_(\d+)\.(\d+)\.(\d+)_build/ghidra_\1\.\2\.\3_PUBLIC_\d{8}\.zip",
+        r"Ghidra_(\d+)\.(\d+)(?:\.(\d+))?_build/ghidra_\1\.\2(?:\.\3)?_PUBLIC_\d{8}\.zip",
         url.group(1),
     )
     assert match is not None, url.group(1)
-    assert tuple(int(part) for part in match.groups()) >= _MINIMUM_GHIDRA_VERSION
+    major, minor, patch = match.groups()
+    assert (int(major), int(minor), int(patch or 0)) >= _MINIMUM_GHIDRA_VERSION
     # 必须与 NSA 官方 GitHub Release 资产的 SHA-256 digest 一致，而不只是 64 位 hex。
     # 升级捆绑的 Ghidra 时，把新资产名与 release API 的 digest 一并写入此表。
     official_sha256 = {
-        "ghidra_12.1.4_PUBLIC_20260921.zip": (
-            "ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db"
+        "ghidra_12.2_PUBLIC_20261016.zip": (
+            "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
         ),
     }
     asset = url.group(1).rsplit("/", 1)[1]
@@ -537,7 +668,7 @@ def test_runtime_accepts_future_two_component_ghidra_version(tmp_path: Path) -> 
     from ghidra_mcp.runtime import GhidraRuntime
 
     install_dir = tmp_path / "ghidra"
-    write_ghidra_version(install_dir, "12.2")
+    write_ghidra_version(install_dir, "12.3")
     fake = FakePyGhidra()
 
     GhidraRuntime(install_dir, pyghidra_module=fake).ensure_started()
@@ -633,7 +764,7 @@ def test_workspace_rejects_paths_outside_input_root_and_symlink_escape(tmp_path:
     assert fake.start_calls == []
 
 
-def test_workspace_project_identity_uses_canonical_path_and_content(tmp_path: Path) -> None:
+def test_workspace_project_identity_is_content_addressed(tmp_path: Path) -> None:
     from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
 
     install_dir = tmp_path / "ghidra"
@@ -661,9 +792,10 @@ def test_workspace_project_identity_uses_canonical_path_and_content(tmp_path: Pa
     workspace.close(updated_id)
 
     project_names = [option["project_name"] for option in fake.open_options]
-    assert len(set(project_names)) == 3
-    assert project_names[0] == project_names[1]
-    assert all(str(name).startswith("same.bin-") for name in project_names)
+    # 项目身份只取决于字节：路径不同、内容相同落在同一个项目；内容变化才是新项目。
+    assert len(set(project_names)) == 2
+    assert project_names[0] == project_names[1] == project_names[2]
+    assert project_names[3] != project_names[0]
 
 
 class RetryableCloseContext:
@@ -783,6 +915,11 @@ def test_existing_program_file_error_after_enter_never_falls_back_to_import(
 
         def close(self):
             self.closed = True
+
+        def getProjectData(self):
+            return types.SimpleNamespace(
+                getRootFolder=lambda: types.SimpleNamespace(getFiles=lambda: [])
+            )
 
     class ModernPyGhidra:
         def __init__(self):

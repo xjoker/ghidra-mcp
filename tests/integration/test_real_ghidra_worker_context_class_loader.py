@@ -27,9 +27,11 @@ import sys
 import threading
 from pathlib import Path
 
-from ghidra_mcp.catalog import build_default_registry
+from ghidra_mcp.registry import ToolRegistry
 from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
 from ghidra_mcp.server import GhidraToolExecutor
+from ghidra_mcp.tools.analysis import register_analysis_tools
+from ghidra_mcp.tools.navigation import register_navigation_tools
 
 install_dir, fixture, projects, workers = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 
@@ -47,15 +49,18 @@ def context_class_loader(where):
 
 
 workspace = ProgramWorkspace(GhidraRuntime(Path(install_dir)), project_location=Path(projects))
-tools = {tool.name: tool.handler for tool in build_default_registry(workspace).enabled_tools()}
+registry = ToolRegistry()
+register_navigation_tools(registry, workspace)
+register_analysis_tools(registry, workspace)
+tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 executor = GhidraToolExecutor(max_workers=workers)
 report = {"workers": workers, "probes": []}
 
 
 def open_program():
     # The first tool call starts the JVM on this worker; probe the rest of the same call.
-    opened = tools["program_open"](fixture, analyze=True)
-    return opened["program_id"], context_class_loader("first call, after JVM start")
+    opened = workspace.open(Path(fixture), analyze=True)
+    return opened, context_class_loader("first call, after JVM start")
 
 
 program_id, probe = executor.run_sync(open_program)

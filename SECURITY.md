@@ -19,10 +19,10 @@ If **Report a vulnerability** is not available, do not create a public issue or 
 
 ## Deployment boundaries
 
-- Use stdio only with a trusted client on the same machine.
-- Streamable HTTP requires a random Bearer token of at least 32 UTF-8 bytes.
-- Terminate TLS at a trusted reverse proxy for non-loopback access and restrict allowed sources.
-- Mount only the analysis input directory at `GHIDRA_MCP_INPUT_ROOT`; use a read-only container mount and never expose sensitive host directories.
+- The service runs only as Streamable HTTP; stdio was removed. It requires a random Bearer token of at least 32 UTF-8 bytes.
+- File bytes move over plain HTTP on `/files/{file_id}`, never through MCP. A transfer ticket is a random 256-bit token issued by an MCP tool, bound to one file and one direction (upload or download), and held in memory only as a SHA-256 hash. It expires after `GHIDRA_MCP_TRANSFER_TTL_SECONDS` (default 900), is reusable until then so a failed transfer can be retried, and is lost on restart. Treat it as a bearer secret: anyone holding it can transfer that one file until expiry, so use HTTPS and avoid logging request headers. The MCP token is not accepted on transfer routes. Uploads are size-capped, verified, and published atomically; a slot accepts one successful upload. Stored files are never garbage-collected automatically; delete them with `file_delete`.
+- Non-loopback access must use HTTPS through a trusted reverse proxy; the service rejects non-loopback `http://` public URLs. An `https://` public URL is declarative and does not enable TLS on the backend listener, so restrict that port to the trusted proxy network and never expose it directly to the public Internet.
+- If you set `GHIDRA_MCP_INPUT_ROOT`, mount only the analysis input directory there as read-only and never expose sensitive host directories. Uploaded files live under the storage root and are treated as untrusted input.
 - Run Ghidra in a non-root, resource-limited container with minimal network access because it parses untrusted binaries.
 - Treat the Bearer token as a deployment credential, not user-level authorization. Rotate it and restart the service after exposure.
 - Back up the persistent project volume as sensitive data, restrict access, and verify restoration.

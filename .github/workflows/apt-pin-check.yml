@@ -2,7 +2,8 @@ name: Apt pin check
 
 # Read-only early warning: fails when a pinned runtime apt package in the
 # Dockerfile can no longer be installed in the pinned base image (Ubuntu has
-# published a newer version). A red scheduled run is the signal; it does not
+# published a newer version) on linux/amd64 or linux/arm64, each checked on a
+# runner of its own architecture. A red scheduled run is the signal; it does not
 # open issues or write anything.
 on:
   schedule:
@@ -18,8 +19,16 @@ concurrency:
 
 jobs:
   check:
-    name: Runtime apt pins are installable
-    runs-on: ubuntu-latest
+    name: Runtime apt pins are installable (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
       - name: Check out repository
@@ -28,4 +37,4 @@ jobs:
           persist-credentials: false
 
       - name: Simulate installing the pinned runtime packages
-        run: python3 scripts/check_apt_pins.py
+        run: python3 scripts/check_apt_pins.py --platform "${{ matrix.platform }}"

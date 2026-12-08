@@ -11,3 +11,4 @@ tests/fixtures/generated/
 data/*
 !data/config/
 !data/config/default.toml
+bench-results/

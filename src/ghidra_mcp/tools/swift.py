@@ -1,7 +1,9 @@
 """Swift 静态分析工具：swift_types 读取 Ghidra 解析的类型元数据，swift_demangle 调用原生 demangler。"""
 
+from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
+import struct
 from typing import Any, Literal
 
 from mcp.types import ToolAnnotations
@@ -11,7 +13,7 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .binary import _require_macho
 from .listing import _page
-from .navigation import ToolInputError
+from .navigation import ToolInputError, unsigned_bytes
 
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -42,27 +44,132 @@ def _address(api: Any, offset: int) -> Any:
     return api.toAddr(jpype.JLong(offset) if jpype.isJVMStarted() else offset)
 
 
-class _Image:
-    """按地址读取程序内存；读取失败一律返回 None，不让单个坏指针中断整个列表。"""
+def _parse_hex_address(text: str) -> int | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    if ":" in cleaned:
+        _, _, cleaned = cleaned.rpartition(":")
+    try:
+        value = int(cleaned, 16)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
 
-    def __init__(self, api: Any) -> None:
+
+def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: Any) -> Any | None:
+    existing_fn = getattr(workspace, "get_existing_memory_mirror", None)
+    if callable(existing_fn):
+        mirror = existing_fn(program_id)
+        if mirror is not None:
+            return mirror
+    getter = getattr(workspace, "get_memory_mirror", None)
+    if not callable(getter):
+        return None
+    get_memory = getattr(program, "getMemory", None)
+    if callable(get_memory):
+        memory = get_memory()
+        get_blocks = getattr(memory, "getBlocks", None)
+        if callable(get_blocks):
+            blocks = [
+                block
+                for block in get_blocks()
+                if block.isInitialized() and int(block.getSize()) > 0
+            ]
+            try:
+                return getter(program_id, api, blocks, unsigned_bytes)
+            except TypeError:
+                pass
+    try:
+        return getter(program_id)
+    except TypeError:
+        return None
+
+
+class _Image:
+    """按地址读取程序内存；优先走零拷贝 MemoryMirror mmap，未命中时无缝回退到 Ghidra Memory。"""
+
+    def __init__(self, api: Any, *, mirror: Any | None = None) -> None:
         self.api = api
         self.program = api.getCurrentProgram()
         self.memory = self.program.getMemory()
+        is_big_endian_fn = getattr(self.memory, "isBigEndian", None)
+        endian = ">" if callable(is_big_endian_fn) and bool(is_big_endian_fn()) else "<"
+        self._fmt_u16 = f"{endian}H"
+        self._fmt_u32 = f"{endian}I"
+        self._fmt_i32 = f"{endian}i"
+        self._fmt_u64 = f"{endian}Q"
+        self._mirror_mapping: Any | None = None
+        self._block_ranges: list[tuple[int, int, int]] = []
+        self._block_starts: list[int] = []
+        if mirror is not None:
+            mapping = getattr(mirror, "mapping", None)
+            if mapping is not None:
+                ranges: list[tuple[int, int, int]] = []
+                for blk in getattr(mirror, "blocks", ()):
+                    start = _parse_hex_address(str(blk.start_text))
+                    size = int(blk.size)
+                    if start is not None and size > 0:
+                        ranges.append((start, start + size, int(blk.file_offset)))
+                if ranges:
+                    ranges.sort(key=lambda entry: entry[0])
+                    self._block_ranges = ranges
+                    self._block_starts = [entry[0] for entry in ranges]
+                    self._mirror_mapping = mapping
+
+    def _mirror_offset(self, offset: int, size: int) -> int | None:
+        if self._mirror_mapping is None or not self._block_starts:
+            return None
+        idx = bisect_right(self._block_starts, offset) - 1
+        if idx < 0:
+            return None
+        start, end, file_offset = self._block_ranges[idx]
+        if offset + size <= end:
+            return file_offset + (offset - start)
+        return None
 
     def s32(self, offset: int) -> int | None:
+        pos = self._mirror_offset(offset, 4)
+        if pos is not None:
+            return int(struct.unpack_from(self._fmt_i32, self._mirror_mapping, pos)[0])
         try:
             return int(self.memory.getInt(_address(self.api, offset)))
         except Exception:  # noqa: BLE001 - JPype 的 MemoryAccessException 没有稳定的 Python 基类
             return None
 
+    i32 = s32
+
     def u8(self, offset: int) -> int | None:
+        pos = self._mirror_offset(offset, 1)
+        if pos is not None:
+            return int(self._mirror_mapping[pos])
         try:
             return int(self.memory.getByte(_address(self.api, offset))) & 0xFF
         except Exception:  # noqa: BLE001
             return None
 
+    def u16(self, offset: int) -> int | None:
+        pos = self._mirror_offset(offset, 2)
+        if pos is not None:
+            return int(struct.unpack_from(self._fmt_u16, self._mirror_mapping, pos)[0])
+        try:
+            return int(self.memory.getShort(_address(self.api, offset))) & 0xFFFF
+        except Exception:  # noqa: BLE001
+            return None
+
+    def u32(self, offset: int) -> int | None:
+        pos = self._mirror_offset(offset, 4)
+        if pos is not None:
+            return int(struct.unpack_from(self._fmt_u32, self._mirror_mapping, pos)[0])
+        try:
+            return int(self.memory.getInt(_address(self.api, offset))) & 0xFFFFFFFF
+        except Exception:  # noqa: BLE001
+            return None
+
     def u64(self, offset: int) -> int | None:
+        pos = self._mirror_offset(offset, 8)
+        if pos is not None:
+            return int(struct.unpack_from(self._fmt_u64, self._mirror_mapping, pos)[0])
         try:
             return int(self.memory.getLong(_address(self.api, offset))) & 0xFFFFFFFFFFFFFFFF
         except Exception:  # noqa: BLE001
@@ -76,6 +183,28 @@ class _Image:
     def cstring(self, offset: int | None) -> str | None:
         if offset is None:
             return None
+        if self._mirror_mapping is not None and self._block_starts:
+            idx = bisect_right(self._block_starts, offset) - 1
+            if idx >= 0:
+                start, end, file_offset = self._block_ranges[idx]
+                if offset < end:
+                    pos = file_offset + (offset - start)
+                    max_len = min(_MAX_NAME_BYTES, end - offset)
+                    find_fn = getattr(self._mirror_mapping, "find", None)
+                    if callable(find_fn):
+                        nul = find_fn(b"\x00", pos, pos + max_len)
+                        if nul != -1:
+                            raw_bytes = self._mirror_mapping[pos:nul]
+                            return raw_bytes.decode("utf-8", errors="replace") if raw_bytes else None
+                    else:
+                        chunk = bytes(self._mirror_mapping[pos : pos + max_len])
+                        rel_nul = chunk.find(b"\x00")
+                        if rel_nul != -1:
+                            raw_bytes = chunk[:rel_nul]
+                            return raw_bytes.decode("utf-8", errors="replace") if raw_bytes else None
+                    if max_len == _MAX_NAME_BYTES:
+                        raw_bytes = bytes(self._mirror_mapping[pos : pos + _MAX_NAME_BYTES])
+                        return raw_bytes.decode("utf-8", errors="replace") if raw_bytes else None
         raw = bytearray()
         for index in range(_MAX_NAME_BYTES):
             byte = self.u8(offset + index)
@@ -471,6 +600,144 @@ def _sorted_by_address(items: Any) -> Iterator[Any]:
     return iter(sorted(items, key=lambda entry: int(entry.getBase())))
 
 
+def _extract_type_record(
+    image: _Image, types: _Types, descriptor: Any, field_descriptors: Any
+) -> dict[str, Any]:
+    base = int(descriptor.getBase())
+    kind = _descriptor_kind(descriptor)
+    parent = types.reference(base)
+    base_item: dict[str, object] = {
+        "kind": kind,
+        "name": str(descriptor.getName()),
+        "qualified_name": None if parent is None else parent["qualified_name"],
+        "mangled_name": None if parent is None else parent["mangled_name"],
+        "descriptor": hex(base),
+        "generic_param_count": _generic_count(descriptor),
+    }
+    superclass_demangle: tuple[str, bool] | None = None
+    if kind == "class":
+        base_item["superclass"] = None
+        if int(descriptor.getSuperclassType()):
+            pending = _Demangling()
+            _type_name(image, types, pending, base_item, "superclass", image.relative(base + 20))
+            if pending.pending:
+                _, _, mangled, strip = pending.pending[0]
+                superclass_demangle = (mangled, strip)
+    fields: list[tuple[dict[str, object], tuple[str, bool] | None]] = []
+    field_descriptor = descriptor.getFieldDescriptor(field_descriptors)
+    for record in field_descriptor.getFieldRecords() if field_descriptor is not None else []:
+        field_item: dict[str, object] = {
+            "name": str(record.getFieldName() or ""),
+            "is_var": bool(int(record.getFlags()) & 2),
+        }
+        pending = _Demangling()
+        _type_name(
+            image, types, pending, field_item, "type", image.relative(int(record.getBase()) + 4)
+        )
+        field_demangle = (pending.pending[0][2], pending.pending[0][3]) if pending.pending else None
+        fields.append((field_item, field_demangle))
+    methods: list[tuple[dict[str, object], str | None]] = []
+    if kind == "class":
+        vtable = list(descriptor.getMethodDescriptors() or [])
+        overrides = list(descriptor.getMethodOverrideDescriptors() or [])
+        for method in vtable[:_MAX_METHODS]:
+            pending = _Demangling()
+            method_item = _method_json(
+                image,
+                method,
+                pending,
+                field_offset=4,
+                kind=str(method.getFlags().getKind()),
+                instance=bool(method.getFlags().isInstance()),
+            )
+            method_demangle = pending.pending[0][2] if pending.pending else None
+            methods.append((method_item, method_demangle))
+        for override in overrides[: max(0, _MAX_METHODS - len(methods))]:
+            pending = _Demangling()
+            method_item = _method_json(
+                image, override, pending, field_offset=8, kind="Override", instance=None
+            )
+            method_demangle = pending.pending[0][2] if pending.pending else None
+            methods.append((method_item, method_demangle))
+    return {
+        "base_item": base_item,
+        "superclass_demangle": superclass_demangle,
+        "qualified_demangle": None if parent is None else str(parent["mangled_name"]),
+        "fields": tuple(fields),
+        "methods": tuple(methods),
+    }
+
+
+def _render_type_record(
+    record: dict[str, Any],
+    demangling: _Demangling,
+    *,
+    include_fields: bool,
+    include_methods: bool,
+) -> dict[str, object]:
+    item: dict[str, object] = dict(record["base_item"])
+    superclass_demangle = record["superclass_demangle"]
+    if superclass_demangle is not None:
+        mangled, strip = superclass_demangle
+        demangling.want(item, "superclass", mangled, strip=strip)
+    if include_fields:
+        fields_out: list[dict[str, object]] = []
+        for field_dict, field_demangle in record["fields"]:
+            field_item = dict(field_dict)
+            if field_demangle is not None:
+                mangled, strip = field_demangle
+                demangling.want(field_item, "type", mangled, strip=strip)
+            fields_out.append(field_item)
+        item["fields"] = fields_out
+    if include_methods and item["kind"] == "class":
+        methods_out: list[dict[str, object]] = []
+        for method_dict, method_demangle in record["methods"]:
+            method_item = dict(method_dict)
+            if method_demangle is not None:
+                demangling.want(method_item, "function_demangled", method_demangle)
+            methods_out.append(method_item)
+        item["methods"] = methods_out
+    qualified_demangle = record["qualified_demangle"]
+    if qualified_demangle is not None:
+        demangling.want(item, "qualified_name_demangled", qualified_demangle)
+    return item
+
+
+def _extract_protocol_record(image: _Image, types: _Types, protocol: Any) -> dict[str, Any]:
+    base = int(protocol.getBase())
+    path = types.path(base)
+    return {
+        "item": {
+            "name": str(protocol.getName()),
+            "qualified_name": None if path is None else ".".join(name for name, _ in path),
+            "descriptor": hex(base),
+            "requirement_count": int(protocol.getNumRequirements()),
+        },
+        "requirements": tuple(
+            {
+                "kind": str(requirement.getFlags().getKind()),
+                "instance": bool(requirement.getFlags().isInstance()),
+                "has_default_implementation": bool(int(requirement.getImpl())),
+            }
+            for requirement in list(protocol.getRequirements())[:_MAX_METHODS]
+        ),
+    }
+
+
+def _render_protocol_record(record: dict[str, Any], *, include_methods: bool) -> dict[str, object]:
+    item: dict[str, object] = dict(record["item"])
+    if include_methods:
+        item["requirements"] = [dict(req) for req in record["requirements"]]
+    return item
+
+
+def _extract_conformance_record(image: _Image, types: _Types, conformance: Any) -> dict[str, Any]:
+    pending = _Demangling()
+    item = _conformance_json(image, types, pending, conformance)
+    demangles = tuple((key, mangled, strip) for _, key, mangled, strip in pending.pending)
+    return {"item": item, "demangles": demangles}
+
+
 def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def swift_types(
         program_id: str,
@@ -498,22 +765,29 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             )
             if not (descriptors or protocols or conformances or has_swift):
                 raise ToolInputError("程序没有 Swift 类型元数据（缺少 __swift5_types 等节）")
-            image = _Image(api)
+            mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+            image = _Image(api, mirror=mirror)
             types = _build_types(image, metadata)
+            field_descriptors = metadata.getFieldDescriptors()
             return {
-                "metadata": metadata,
-                "image": image,
-                "types": types,
-                "field_descriptors": metadata.getFieldDescriptors(),
                 "sorted_types": tuple(
-                    (str(descriptor.getName() or "").lower(), descriptor)
+                    (
+                        str(descriptor.getName() or "").lower(),
+                        _extract_type_record(image, types, descriptor, field_descriptors),
+                    )
                     for descriptor in _sorted_by_address(descriptors)
                 ),
                 "sorted_protocols": tuple(
-                    (str(protocol.getName() or "").lower(), protocol)
+                    (
+                        str(protocol.getName() or "").lower(),
+                        _extract_protocol_record(image, types, protocol),
+                    )
                     for protocol in _sorted_by_address(protocols)
                 ),
-                "sorted_conformances": tuple(_sorted_by_address(conformances)),
+                "raw_conformances": tuple(
+                    _extract_conformance_record(image, types, conformance)
+                    for conformance in _sorted_by_address(conformances)
+                ),
             }
 
         cached_artifact = getattr(workspace, "cached_artifact", None)
@@ -522,8 +796,6 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             if callable(cached_artifact)
             else _build_swift_index()
         )
-        image = swift_index["image"]
-        types = swift_index["types"]
         demangling = _Demangling()
         wanted = None if contains is None else contains.lower()
 
@@ -531,44 +803,42 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             return wanted is None or any(wanted in str(name or "").lower() for name in names)
 
         if kind == "types":
-            field_descriptors = swift_index["field_descriptors"]
             selected = (
-                descriptor
-                for lower_name, descriptor in swift_index["sorted_types"]
+                record
+                for lower_name, record in swift_index["sorted_types"]
                 if wanted is None or wanted in lower_name
             )
             result = [
-                _type_json(
-                    image,
-                    types,
+                _render_type_record(
+                    record,
                     demangling,
-                    descriptor,
-                    field_descriptors,
                     include_fields=include_fields,
                     include_methods=include_methods,
                 )
-                for descriptor in _page(selected, offset=offset, limit=limit)
+                for record in _page(selected, offset=offset, limit=limit)
             ]
         elif kind == "protocols":
             selected = (
-                protocol
-                for lower_name, protocol in swift_index["sorted_protocols"]
+                record
+                for lower_name, record in swift_index["sorted_protocols"]
                 if wanted is None or wanted in lower_name
             )
             result = [
-                _protocol_json(image, types, protocol, include_methods=include_methods)
-                for protocol in _page(selected, offset=offset, limit=limit)
+                _render_protocol_record(record, include_methods=include_methods)
+                for record in _page(selected, offset=offset, limit=limit)
             ]
         else:
 
             def _build_conformances() -> tuple[dict[str, object], ...]:
                 conf_demangling = _Demangling()
-                items = tuple(
-                    _conformance_json(image, types, conf_demangling, conformance)
-                    for conformance in swift_index["sorted_conformances"]
-                )
+                items: list[dict[str, object]] = []
+                for record in swift_index["raw_conformances"]:
+                    item: dict[str, object] = dict(record["item"])
+                    for key, mangled, strip in record["demangles"]:
+                        conf_demangling.want(item, key, mangled, strip=strip)
+                    items.append(item)
                 conf_demangling.resolve()
-                return items
+                return tuple(items)
 
             resolved_conformances = (
                 cached_artifact(program_id, "swift_conformances_index", _build_conformances)

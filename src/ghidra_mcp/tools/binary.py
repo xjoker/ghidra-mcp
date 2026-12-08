@@ -350,7 +350,7 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         }
         build = builders[kind]
 
-        def _build_index() -> tuple[tuple[str, Any], ...]:
+        def _build_index() -> tuple[tuple[str, dict[str, object]], ...]:
             metadata = _load_objc_metadata(workspace, program)
             try:
                 entries = {
@@ -360,17 +360,26 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 }[kind]()
                 if own_only:
                     entries = _own_image_entries(entries, _own_image_ranges(program))
-                return tuple((_entry_name(kind, entry).lower(), entry) for entry in entries)
+                superclass_fn = partial(_superclass_name, api)
+                return tuple(
+                    (
+                        _entry_name(kind, entry).lower(),
+                        _extract_objc_record(kind, entry, superclass_name=superclass_fn),
+                    )
+                    for entry in entries
+                )
             finally:
                 metadata.close()
 
         cached_artifact = getattr(workspace, "cached_artifact", None)
         if callable(cached_artifact):
             indexed = cached_artifact(program_id, f"objc_index:{kind}:{int(own_only)}", _build_index)
-            named = (entry for lower_name, entry in indexed if wanted is None or wanted in lower_name)
+            named = (
+                record for lower_name, record in indexed if wanted is None or wanted in lower_name
+            )
             return [
-                build(entry, include_methods, max_methods)
-                for entry in _page(named, offset=offset, limit=limit)
+                _render_objc_record(kind, record, include_methods, max_methods)
+                for record in _page(named, offset=offset, limit=limit)
             ]
 
         metadata = _load_objc_metadata(workspace, program)
@@ -559,3 +568,90 @@ def _category_json(entry: Any, include_methods: bool, max_methods: int) -> dict[
         include_methods,
         max_methods,
     )
+
+
+def _extract_method_tuples(method_list: Any) -> tuple[tuple[str, str, str], ...]:
+    if method_list is None:
+        return ()
+    return tuple(
+        (
+            str(method.getName()),
+            hex(int(method.getImplementation())),
+            str(method.getTypes()),
+        )
+        for method in method_list.getMethods()
+    )
+
+
+def _extract_objc_record(
+    kind: str, entry: Any, *, superclass_name: Callable[[Any], str | None]
+) -> dict[str, object]:
+    if kind == "classes":
+        data = entry.getData()
+        metaclass = entry.getISA()
+        meta_data = None if metaclass is None else metaclass.getData()
+        return {
+            "name": "" if data is None else str(data.getName() or ""),
+            "superclass": superclass_name(entry.getSuperClass()),
+            "protocols": () if data is None else tuple(_protocol_names(data.getBaseProtocols())),
+            "instance_methods": () if data is None else _extract_method_tuples(data.getBaseMethods()),
+            "class_methods": (
+                () if meta_data is None else _extract_method_tuples(meta_data.getBaseMethods())
+            ),
+        }
+    if kind == "protocols":
+        return {
+            "name": str(entry.getName()),
+            "instance_methods": _extract_method_tuples(entry.getInstanceMethods()),
+            "class_methods": _extract_method_tuples(entry.getClassMethods()),
+            "optional_instance_methods": _extract_method_tuples(entry.getOptionalInstanceMethods()),
+            "optional_class_methods": _extract_method_tuples(entry.getOptionalClassMethods()),
+        }
+    target = entry.getCls()
+    target_data = None if target is None else target.getData()
+    return {
+        "name": str(entry.getName()),
+        "class": None if target_data is None else str(target_data.getName()),
+        "protocols": tuple(_protocol_names(entry.getProtocols())),
+        "instance_methods": _extract_method_tuples(entry.getInstanceMethods()),
+        "class_methods": _extract_method_tuples(entry.getClassMethods()),
+    }
+
+
+def _render_objc_record(
+    kind: str, record: dict[str, Any], include_methods: bool, max_methods: int
+) -> dict[str, object]:
+    if kind == "classes":
+        item: dict[str, object] = {
+            "name": record["name"],
+            "superclass": record["superclass"],
+            "protocols": list(record["protocols"]),
+        }
+        method_keys = ("instance_methods", "class_methods")
+    elif kind == "protocols":
+        item = {"name": record["name"]}
+        method_keys = (
+            "instance_methods",
+            "class_methods",
+            "optional_instance_methods",
+            "optional_class_methods",
+        )
+    else:
+        item = {
+            "name": record["name"],
+            "class": record["class"],
+            "protocols": list(record["protocols"]),
+        }
+        method_keys = ("instance_methods", "class_methods")
+    if not include_methods:
+        return item
+    truncated = False
+    for key in method_keys:
+        methods = record[key]
+        item[key] = [
+            {"selector": selector, "implementation": implementation, "types": types}
+            for selector, implementation, types in methods[:max_methods]
+        ]
+        truncated = truncated or len(methods) > max_methods
+    item["methods_truncated"] = truncated
+    return item

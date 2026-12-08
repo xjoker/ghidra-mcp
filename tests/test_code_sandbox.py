@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import tracemalloc
 from typing import Any
 
 import pytest
@@ -356,3 +357,99 @@ def test_circular_reference_result_is_json_safe() -> None:
     assert out["ok"] is True
     assert out["result"] == [1, "<circular reference>"]
     json.dumps(out)
+
+
+def test_re_sub_expansion_bomb_aborts_incrementally_with_low_memory() -> None:
+    script = 's = "a" * 20000\nr = "b" * 1000\nresult = re_sub("a", r, s)'
+    tracemalloc.start()
+    try:
+        start = time.monotonic()
+        with pytest.raises(SandboxError, match="String length"):
+            execute_sandbox_script(
+                script,
+                ghidra_api={},
+                limits=SandboxLimits(timeout_seconds=2.0),
+            )
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert elapsed_ms < 200.0
+    assert peak_bytes < 2 * 1024 * 1024
+
+
+def test_catastrophic_regex_redos_is_rejected_immediately() -> None:
+    start = time.monotonic()
+    with pytest.raises(SandboxSecurityError, match="catastrophic regex"):
+        execute_sandbox_script(
+            'result = re_search("(a+)+$", "a" * 28 + "!")',
+            ghidra_api={},
+            limits=SandboxLimits(timeout_seconds=2.0),
+        )
+    elapsed_ms = (time.monotonic() - start) * 1000.0
+    assert elapsed_ms < 50.0
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(a+)+$",
+        "(a|a)+",
+        "(.*a){20}",
+        "(a|ab)+",
+        "([a-z]+)*",
+        "(a+b)+",
+        "(a|.)+",
+    ],
+)
+def test_catastrophic_regex_patterns_blocked_across_re_helpers(pattern: str) -> None:
+    for call in (
+        f"re_search({pattern!r}, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!')",
+        f"re_findall({pattern!r}, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!')",
+        f"re_sub({pattern!r}, 'x', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!')",
+    ):
+        with pytest.raises(SandboxSecurityError, match="catastrophic regex"):
+            execute_sandbox_script(call, ghidra_api={})
+
+
+def test_re_sub_backreferences_count_and_safe_regexes() -> None:
+    script = r"""
+swapped = re_sub(r"(\w+)=(\d+)", r"\2:\1", "a=1 b=2")
+named_once = re_sub(r"(?P<k>\w+)=(?P<v>\d+)", r"\g<v>:\g<k>", "a=1 b=2", count=1)
+alt = re_search(r"(?:foo|bar)+", "foobar")
+opt = re_search(r"(?:0x[0-9a-f]+)?", "0xdeadbeef")
+result = {
+    "swapped": swapped,
+    "named_once": named_once,
+    "alt": alt["match"],
+    "opt": opt["match"],
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api={})
+    assert out["ok"] is True
+    assert out["result"] == {
+        "swapped": "1:a 2:b",
+        "named_once": "1:a b=2",
+        "alt": "foobar",
+        "opt": "0xdeadbeef",
+    }
+
+
+def test_regex_input_length_cap_enforced() -> None:
+    script = 's = "a" * 70000\nresult = re_search("a", s)'
+    with pytest.raises(SandboxError, match="Regex input length"):
+        execute_sandbox_script(script, ghidra_api={})
+
+
+def test_final_timeout_check_prevents_ok_true_after_slow_last_call() -> None:
+    def slow_once() -> str:
+        time.sleep(0.08)
+        return "late"
+
+    with pytest.raises(SandboxTimeoutError, match="timeout_seconds"):
+        execute_sandbox_script(
+            "result = ghidra.slow_once()",
+            ghidra_api={"slow_once": slow_once},
+            limits=SandboxLimits(timeout_seconds=0.04),
+        )

@@ -13,6 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import re
+try:
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 import threading
 import time
 from typing import Any
@@ -41,6 +45,7 @@ class SandboxTimeoutError(SandboxError):
 _MAX_CALL_DEPTH = 32
 _MAX_AST_DEPTH = 128
 _MAX_REGEX_PATTERN_LEN = 2_000
+_MAX_REGEX_INPUT_LEN = 65_536
 _MAX_FORMAT_SPEC_LEN = 32
 _MAX_FORMAT_WIDTH = 10_000
 _MAX_POW_EXPONENT = 1_000
@@ -464,6 +469,85 @@ def _validate_format_spec(spec: str) -> None:
             raise SandboxError(
                 f"Format specifier width {num_str} exceeds limit ({_MAX_FORMAT_WIDTH})"
             )
+
+
+_REGEX_REPEAT_OPS = tuple(
+    op
+    for op in (
+        getattr(_re_parser, "MAX_REPEAT", None),
+        getattr(_re_parser, "MIN_REPEAT", None),
+        getattr(_re_parser, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_REGEX_ATOMIC_GROUP = getattr(_re_parser, "ATOMIC_GROUP", None)
+
+
+def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
+    """Validate a regex pattern against catastrophic backtracking and compile it."""
+    if len(pattern) > _MAX_REGEX_PATTERN_LEN:
+        raise SandboxError("Regex pattern exceeds maximum allowed length")
+
+    parsed = _re_parser.parse(pattern, flags)
+    initial_ignorecase = bool((flags | parsed.state.flags) & re.IGNORECASE)
+
+    def _walk(subpattern: Any, *, inside_repeat: bool, ignorecase: bool) -> None:
+        for op, av in subpattern:
+            if op in _REGEX_REPEAT_OPS:
+                min_count, max_count, inner = av
+                is_variable = min_count != max_count
+                is_multi = max_count > 1
+                if inside_repeat and (is_multi or is_variable):
+                    raise SandboxSecurityError(
+                        "Potentially catastrophic regex pattern: nested quantifiers are forbidden"
+                    )
+                _walk(inner, inside_repeat=inside_repeat or is_multi, ignorecase=ignorecase)
+            elif op == _re_parser.SUBPATTERN:
+                _, add_flags, del_flags, inner = av
+                sub_ic = (ignorecase or bool(add_flags & re.IGNORECASE)) and not bool(
+                    del_flags & re.IGNORECASE
+                )
+                _walk(inner, inside_repeat=inside_repeat, ignorecase=sub_ic)
+            elif _REGEX_ATOMIC_GROUP is not None and op == _REGEX_ATOMIC_GROUP:
+                _walk(av, inside_repeat=inside_repeat, ignorecase=ignorecase)
+            elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
+                _, inner = av
+                _walk(inner, inside_repeat=inside_repeat, ignorecase=ignorecase)
+            elif op == _re_parser.GROUPREF_EXISTS:
+                _, item_yes, item_no = av
+                _walk(item_yes, inside_repeat=inside_repeat, ignorecase=ignorecase)
+                if item_no is not None:
+                    _walk(item_no, inside_repeat=inside_repeat, ignorecase=ignorecase)
+            elif op == _re_parser.BRANCH:
+                _, branches = av
+                if inside_repeat:
+                    seen_first_chars: set[int] = set()
+                    for branch in branches:
+                        if not branch:
+                            raise SandboxSecurityError(
+                                "Potentially catastrophic regex pattern: "
+                                "overlapping alternation inside repetition is forbidden"
+                            )
+                        first_op, first_av = branch[0]
+                        if first_op != _re_parser.LITERAL:
+                            raise SandboxSecurityError(
+                                "Potentially catastrophic regex pattern: "
+                                "overlapping alternation inside repetition is forbidden"
+                            )
+                        char_code = (
+                            ord(chr(first_av).lower()) if ignorecase else int(first_av)
+                        )
+                        if char_code in seen_first_chars:
+                            raise SandboxSecurityError(
+                                "Potentially catastrophic regex pattern: "
+                                "overlapping alternation inside repetition is forbidden"
+                            )
+                        seen_first_chars.add(char_code)
+                for branch in branches:
+                    _walk(branch, inside_repeat=inside_repeat, ignorecase=ignorecase)
+
+    _walk(parsed, inside_repeat=False, ignorecase=initial_ignorecase)
+    return re.compile(pattern, flags)
 
 
 class _SandboxEvaluator:
@@ -909,12 +993,21 @@ class _SandboxEvaluator:
 
             return isinstance(obj, _resolve(classinfo))
 
+        def _check_regex_input(string: str) -> None:
+            if len(string) > _MAX_REGEX_INPUT_LEN:
+                raise SandboxError(
+                    f"Regex input length {len(string)} exceeds maximum allowed "
+                    f"({_MAX_REGEX_INPUT_LEN})"
+                )
+
         def _safe_re_search(pattern: str, string: str, flags: int = 0) -> dict[str, Any] | None:
             if not isinstance(pattern, str) or not isinstance(string, str):
                 raise TypeError("re_search() expects string pattern and string")
-            if len(pattern) > _MAX_REGEX_PATTERN_LEN:
-                raise SandboxError("Regex pattern exceeds maximum allowed length")
-            match = re.search(pattern, string, flags)
+            self.check_timeout()
+            _check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+            match = compiled.search(string)
+            self.check_timeout()
             if match is None:
                 return None
             return {
@@ -927,9 +1020,11 @@ class _SandboxEvaluator:
         def _safe_re_findall(pattern: str, string: str, flags: int = 0) -> list[Any]:
             if not isinstance(pattern, str) or not isinstance(string, str):
                 raise TypeError("re_findall() expects string pattern and string")
-            if len(pattern) > _MAX_REGEX_PATTERN_LEN:
-                raise SandboxError("Regex pattern exceeds maximum allowed length")
-            matches = re.findall(pattern, string, flags)
+            self.check_timeout()
+            _check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+            matches = compiled.findall(string)
+            self.check_timeout()
             self._check_collection_size(len(matches))
             return matches
 
@@ -940,11 +1035,51 @@ class _SandboxEvaluator:
                 raise TypeError("re_sub() expects string pattern and string")
             if not isinstance(repl, str):
                 raise TypeError("re_sub() replacement must be a string")
-            if len(pattern) > _MAX_REGEX_PATTERN_LEN:
-                raise SandboxError("Regex pattern exceeds maximum allowed length")
-            result = re.sub(pattern, repl, string, count=count, flags=flags)
-            self._check_str_size(len(result))
-            return result
+            if not isinstance(count, int):
+                raise TypeError("re_sub() count must be an int")
+            self.check_timeout()
+            _check_regex_input(string)
+            self._check_str_size(len(repl))
+            compiled = _compile_safe_regex(pattern, flags)
+
+            if count < 0:
+                self._check_str_size(len(string))
+                self.check_timeout()
+                return string
+
+            chunks: list[str] = []
+            total_len = 0
+            last_end = 0
+            replacements = 0
+            has_backslash = "\\" in repl
+
+            for match in compiled.finditer(string):
+                self.check_timeout()
+                start, end = match.span()
+                prefix_len = start - last_end
+                if prefix_len > 0:
+                    total_len += prefix_len
+                    self._check_str_size(total_len)
+                    chunks.append(string[last_end:start])
+
+                replacement = match.expand(repl) if has_backslash else repl
+                total_len += len(replacement)
+                self._check_str_size(total_len)
+                chunks.append(replacement)
+
+                last_end = end
+                replacements += 1
+                if count > 0 and replacements >= count:
+                    break
+
+            if last_end < len(string):
+                tail_len = len(string) - last_end
+                total_len += tail_len
+                self._check_str_size(total_len)
+                chunks.append(string[last_end:])
+
+            self.check_timeout()
+            return "".join(chunks)
 
         def _safe_json_loads(raw: str) -> Any:
             if not isinstance(raw, str):
@@ -1781,6 +1916,7 @@ def execute_sandbox_script(
         limits=effective_limits,
     )
     raw_result = evaluator.execute(tree)
+    evaluator.check_timeout()
     elapsed_ms = round((time.monotonic() - start) * 1000.0, 3)
 
     return {

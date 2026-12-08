@@ -382,14 +382,75 @@ def run_fast_premark_noreturn(program: Any, monitor: Any) -> int | None:
     return int(helper.premarkNoReturn(program, monitor))
 
 
-def run_fast_tail_calls(program: Any, monitor: Any) -> dict[str, int]:
+def run_fast_tail_calls(program: Any, monitor: Any, *, threads: int = 1) -> dict[str, int]:
     """调用 ghidra.mcp.FastFlowHelper.applyFastTailCalls 标记无条件尾调用跳转；不可用时返回空字典。"""
 
     helper = _fast_flow_helper()
     if helper is None:
         return {}
-    counts = helper.applyFastTailCalls(program, monitor)
+    effective_threads = max(1, int(threads))
+    if effective_threads > 1:
+        try:
+            counts = helper.applyFastTailCalls(program, effective_threads, monitor)
+        except TypeError:
+            counts = helper.applyFastTailCalls(program, monitor)
+    else:
+        counts = helper.applyFastTailCalls(program, monitor)
     return {"marked": int(counts[0]), "scanned": int(counts[1])}
+
+
+def _parallel_const_ref_engine() -> Any | None:
+    try:
+        from ghidra.mcp import Arm64ParallelConstRefEngine
+    except ImportError:
+        return None
+    return Arm64ParallelConstRefEngine
+
+
+def run_parallel_const_refs(
+    program: Any,
+    mirror_bin_path: Any,
+    mirror_meta_path: Any,
+    output_xrefs_path: Any,
+    threads: int,
+    monitor: Any,
+) -> dict[str, int] | None:
+    """调用 ghidra.mcp.Arm64ParallelConstRefEngine.buildXrefCache 构建 ARM64 常量引用 CSR 缓存；不可用时返回 None。"""
+
+    engine = _parallel_const_ref_engine()
+    if engine is None:
+        return None
+    counts = engine.buildXrefCache(
+        program,
+        str(mirror_bin_path),
+        str(mirror_meta_path),
+        str(output_xrefs_path),
+        max(1, int(threads)),
+        monitor,
+    )
+    return {"unique_targets": int(counts[0]), "total_edges": int(counts[1])}
+
+
+def _parallel_objc_resolver() -> Any | None:
+    try:
+        from ghidra.mcp import Arm64ObjcParallelResolver
+    except ImportError:
+        return None
+    return Arm64ObjcParallelResolver
+
+
+def run_parallel_objc_resolver(
+    program: Any,
+    threads: int,
+    monitor: Any,
+) -> dict[str, int] | None:
+    """调用 ghidra.mcp.Arm64ObjcParallelResolver.resolve 并行解析 ARM64 ObjC 消息调用；不可用时返回 None。"""
+
+    resolver = _parallel_objc_resolver()
+    if resolver is None:
+        return None
+    counts = resolver.resolve(program, max(1, int(threads)), monitor)
+    return {"resolved_calls": int(counts[0]), "scanned_functions": int(counts[1])}
 
 
 def swift_symbol_names(program: Any) -> list[str]:

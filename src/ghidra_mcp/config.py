@@ -12,6 +12,8 @@ import re
 import tomllib
 from urllib.parse import urlsplit
 
+from .hardware import detect_effective_cpus, scale_analysis_workers, scale_tool_workers
+
 
 class ConfigurationError(ValueError):
     """配置文件或环境变量不符合公开契约。"""
@@ -184,21 +186,19 @@ def _is_unspecified_host(hostname: str) -> bool:
 
 
 def _usable_cpus() -> int:
-    if hasattr(os, "sched_getaffinity"):
-        return len(os.sched_getaffinity(0))
-    return os.cpu_count() or 1
+    return detect_effective_cpus()
 
 
 def default_tool_workers() -> int:
-    """Imports and tool calls each hold one worker and run on one core: half the CPUs, 4 to 16."""
+    """Imports and tool calls scale with effective CPUs: clamp(int(0.75 * C), 6, 48)."""
 
-    return max(4, min(16, _usable_cpus() // 2))
+    return scale_tool_workers(_usable_cpus())
 
 
 def default_analysis_workers() -> int:
-    """Ghidra analyzes one program on about one core: a quarter of the CPUs, 2 to 8."""
+    """Analysis workers scale with effective CPUs: clamp(C // 2, 2, 32)."""
 
-    return max(2, min(8, _usable_cpus() // 4))
+    return scale_analysis_workers(_usable_cpus())
 
 
 def load_settings(
@@ -261,16 +261,16 @@ def load_settings(
         value("GHIDRA_MCP_TOOL_WORKERS", ghidra, "tool_workers", default_tool_workers()),
         key="ghidra.tool_workers",
     )
-    if not 1 <= tool_workers <= 64:
-        raise ConfigurationError("ghidra.tool_workers 必须在 1 到 64 之间")
+    if not 1 <= tool_workers <= 128:
+        raise ConfigurationError("ghidra.tool_workers 必须在 1 到 128 之间")
     analysis_workers = _integer(
         value(
             "GHIDRA_MCP_ANALYSIS_WORKERS", ghidra, "analysis_workers", default_analysis_workers()
         ),
         key="ghidra.analysis_workers",
     )
-    if not 1 <= analysis_workers <= 8:
-        raise ConfigurationError("ghidra.analysis_workers 必须在 1 到 8 之间")
+    if not 1 <= analysis_workers <= 64:
+        raise ConfigurationError("ghidra.analysis_workers 必须在 1 到 64 之间")
     port = _integer(value("GHIDRA_MCP_PORT", server, "port", 8765), key="server.port")
     if not 1 <= port <= 65535:
         raise ConfigurationError("server.port 必须在 1 到 65535 之间")

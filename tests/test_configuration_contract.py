@@ -384,7 +384,7 @@ def test_input_root_uses_environment_dotenv_toml_precedence(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     ("cpus", "tools", "analysis"),
-    [(1, 4, 2), (8, 4, 2), (12, 6, 3), (32, 16, 8), (128, 16, 8)],
+    [(1, 6, 2), (8, 6, 4), (12, 9, 6), (32, 24, 16), (64, 48, 32), (128, 48, 32)],
 )
 def test_worker_defaults_scale_with_usable_cpus(
     monkeypatch: pytest.MonkeyPatch, cpus: int, tools: int, analysis: int
@@ -399,7 +399,7 @@ def test_worker_defaults_scale_with_usable_cpus(
 
 @pytest.mark.parametrize(
     ("cpus", "tools", "analysis"),
-    [(8, 4, 2), (16, 8, 4), (32, 16, 8)],
+    [(8, 6, 4), (16, 12, 8), (32, 24, 16)],
 )
 def test_default_toml_does_not_override_cpu_scaled_worker_defaults(
     monkeypatch: pytest.MonkeyPatch, cpus: int, tools: int, analysis: int
@@ -419,16 +419,24 @@ def test_tool_workers_is_configurable_but_bounded() -> None:
     configured = load_settings(
         config_path=None,
         dotenv_path=None,
-        environ={**VALID_ENV, "GHIDRA_MCP_TOOL_WORKERS": "8"},
+        environ={**VALID_ENV, "GHIDRA_MCP_TOOL_WORKERS": "128", "GHIDRA_MCP_ANALYSIS_WORKERS": "64"},
     )
 
-    assert configured.tool_workers == 8
-    for invalid in ("0", "65", "many"):
+    assert configured.tool_workers == 128
+    assert configured.analysis_workers == 64
+    for invalid in ("0", "129", "many"):
         with pytest.raises(ConfigurationError, match="tool_workers"):
             load_settings(
                 config_path=None,
                 dotenv_path=None,
                 environ={**VALID_ENV, "GHIDRA_MCP_TOOL_WORKERS": invalid},
+            )
+    for invalid in ("0", "65", "many"):
+        with pytest.raises(ConfigurationError, match="analysis_workers"):
+            load_settings(
+                config_path=None,
+                dotenv_path=None,
+                environ={**VALID_ENV, "GHIDRA_MCP_ANALYSIS_WORKERS": invalid},
             )
 
 

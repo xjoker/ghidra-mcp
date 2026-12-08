@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from .config import (
     validate_http_auth_token,
 )
 from .files import FileStore, FileTransfer, TransferTickets
+from .hardware import detect_hardware_profile
 from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
 from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
 from .telemetry import ToolTelemetry
@@ -199,11 +201,18 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         raise ConfigurationError("必须通过 GHIDRA_INSTALL_DIR 或 TOML 配置 Ghidra 安装目录")
     validate_http_auth_token(settings.auth_token)
     public_url = normalize_http_public_url(settings.public_url)
+    hardware_profile = detect_hardware_profile(storage_root=settings.storage_root)
+    _LOGGER.info("hardware profile: %s", hardware_profile.summary())
+    runtime_kwargs: dict[str, Any] = {
+        "pyghidra_module": pyghidra_module,
+        "analysis_timeout_seconds": settings.analysis_timeout_seconds,
+        "jvm_max_heap": settings.jvm_max_heap,
+    }
+    if "jvm_extra_args" in inspect.signature(GhidraRuntime.__init__).parameters:
+        runtime_kwargs["jvm_extra_args"] = hardware_profile.jvm_extra_args()
     runtime = GhidraRuntime(
         settings.install_dir,
-        pyghidra_module=pyghidra_module,
-        analysis_timeout_seconds=settings.analysis_timeout_seconds,
-        jvm_max_heap=settings.jvm_max_heap,
+        **runtime_kwargs,
     )
     workspace = ProgramWorkspace(
         runtime,
@@ -247,6 +256,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         def _cache_and_plugin_stats() -> dict[str, object]:
             stats = dict(workspace.cache_stats())
             stats["triage_plugin"] = triage_plugin.status_summary()
+            stats["hardware"] = hardware_profile.summary()
             return stats
 
         app = create_mcp_app(

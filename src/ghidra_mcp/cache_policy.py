@@ -21,6 +21,8 @@ import threading
 from time import monotonic
 from typing import Any
 
+from .hardware import detect_hardware_profile
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -52,24 +54,37 @@ class CacheLimits:
 
     @classmethod
     def from_env(cls) -> "CacheLimits":
+        profile = detect_hardware_profile()
         return cls(
             decompiler_pool_max=_env_int(
-                "GHIDRA_MCP_DECOMPILER_POOL_MAX", 24, minimum=1, maximum=64
+                "GHIDRA_MCP_DECOMPILER_POOL_MAX",
+                profile.decompiler_pool_max,
+                minimum=1,
+                maximum=64,
             ),
             decompiler_idle_seconds=_env_int(
                 "GHIDRA_MCP_DECOMPILER_IDLE_SECONDS", 300, minimum=10, maximum=86400
             ),
             artifact_cache_max_mb=_env_int(
-                "GHIDRA_MCP_CACHE_MAX_MB", 4096, minimum=64, maximum=65536
+                "GHIDRA_MCP_CACHE_MAX_MB",
+                profile.artifact_cache_max_mb,
+                minimum=64,
+                maximum=65536,
             ),
             artifact_idle_seconds=_env_int(
                 "GHIDRA_MCP_CACHE_IDLE_SECONDS", 1800, minimum=30, maximum=86400
             ),
             disk_index_max_gb=_env_int(
-                "GHIDRA_MCP_INDEX_MAX_GB", 50, minimum=1, maximum=10000
+                "GHIDRA_MCP_INDEX_MAX_GB",
+                profile.disk_index_max_gb,
+                minimum=1,
+                maximum=10000,
             ),
             disk_min_free_gb=_env_int(
-                "GHIDRA_MCP_DISK_MIN_FREE_GB", 10, minimum=1, maximum=1000
+                "GHIDRA_MCP_DISK_MIN_FREE_GB",
+                profile.disk_min_free_gb,
+                minimum=1,
+                maximum=1000,
             ),
         )
 

@@ -113,16 +113,25 @@ async def _http_session_then_sigterm(
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     opened = await session.call_tool(
-                        "program_open",
-                        {"binary_path": str(inputs / "fast.bin"), "analyze": False},
+                        "program",
+                        {
+                            "action": "open",
+                            "args": {"binary_path": str(inputs / "fast.bin"), "analyze": False},
+                        },
                     )
                     assert not opened.isError, opened
                     pending = None
                     if slow:
                         pending = asyncio.create_task(
                             session.call_tool(
-                                "program_open",
-                                {"binary_path": str(inputs / "slow.bin"), "analyze": False},
+                                "program",
+                                {
+                                    "action": "open",
+                                    "args": {
+                                        "binary_path": str(inputs / "slow.bin"),
+                                        "analyze": False,
+                                    },
+                                },
                             )
                         )
                         await asyncio.to_thread(server.wait_stderr, "SLOW_OPEN_STARTED", DEADLINE)

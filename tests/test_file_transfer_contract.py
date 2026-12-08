@@ -508,7 +508,7 @@ def test_service_wires_transfer_routes_and_tools(tmp_path: Path) -> None:
     service = create_service(settings, pyghidra_module=FakePyGhidra())
     try:
         names = {tool.name for tool in asyncio.run(service.app.list_tools())}
-        assert {"file_upload_create", "file_download_create", "file_delete"} <= names
+        assert {"files", "program"} <= names
         with TestClient(service.app.streamable_http_app()) as client:
             assert client.put("/files/" + "a" * 32, content=b"x").status_code == 401
         assert (tmp_path / "projects" / "files").is_dir()

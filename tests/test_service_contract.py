@@ -28,7 +28,7 @@ def test_service_builds_default_catalog_without_starting_jvm(tmp_path: Path) -> 
     service = create_service(settings, pyghidra_module=fake)
     tools = asyncio.run(service.app.list_tools())
 
-    assert len(tools) == 66
+    assert len(tools) == 9
     assert fake.started is False
     assert service.settings is settings
     assert service.workspace.project_location == storage_root.resolve()
@@ -248,7 +248,8 @@ def test_too_old_ghidra_error_reaches_mcp_client_without_install_path(
     async def call_program_open() -> object:
         async with create_connected_server_and_client_session(service.app._mcp_server) as client:
             return await client.call_tool(
-                "program_open", {"binary_path": str(binary), "analyze": False}
+                "program",
+                {"action": "open", "args": {"binary_path": str(binary), "analyze": False}},
             )
 
     try:

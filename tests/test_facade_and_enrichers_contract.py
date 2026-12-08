@@ -1,0 +1,739 @@
+"""Contract tests for the <=10-tool AI-Native MCP facade, ghidra_exec Code Mode,
+lock-free post_unlock_enricher + circuit breaker, CSR micro-fingerprints, 6 multi-head
+triage presets, 2-stage rank funnel, patch_diff, and 5 MCP lifecycle prompts."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import time
+from typing import Any
+
+import pytest
+
+from ghidra_mcp.catalog import build_default_registry
+from ghidra_mcp.concurrency import ProgramLocks
+from ghidra_mcp.registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
+from ghidra_mcp.search_index import build_sqlite_from_tsvs
+from ghidra_mcp.server import (
+    InternalToolRunner,
+    PostUnlockCircuitBreaker,
+    create_mcp_app,
+)
+from ghidra_mcp.triage_enrichers import (
+    enrich_call_graph,
+    enrich_decompile_outline,
+    enrich_package_members,
+)
+from ghidra_mcp.triage_plugin import (
+    DecisionResult,
+    ProgramSemanticCache,
+    TriagePlugin,
+    TriagePluginConfig,
+    build_csr_micro_fingerprints,
+)
+from ghidra_mcp.triage_presets import (
+    PRESET_REGISTRY,
+    build_preset,
+    list_presets,
+    strip_decompile_boilerplate,
+)
+from ghidra_mcp.xref_cache import KIND_CALL, KIND_DATA, write_xref_cache
+
+
+# ---------------------------------------------------------------------------
+# Shared test doubles
+# ---------------------------------------------------------------------------
+
+
+class _StubDecisionClient:
+    def __init__(self, resolver) -> None:
+        self.resolver = resolver
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def evaluate(
+        self,
+        shared_input: str,
+        questions: dict[str, Any],
+        **_kwargs: Any,
+    ) -> DecisionResult:
+        self.calls.append((shared_input, dict(questions)))
+        answers = self.resolver(shared_input, questions)
+        return DecisionResult(
+            answers=answers,
+            input_tokens=80,
+            output_tokens=0,
+            requests_made=1,
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class _FakeFn:
+    def __init__(self, ep: str, name: str, sig: str = "void()") -> None:
+        self._ep = ep
+        self._name = name
+        self._sig = sig
+
+    def getEntryPoint(self) -> str:
+        return self._ep
+
+    def getName(self) -> str:
+        return self._name
+
+    def getSignature(self) -> str:
+        return self._sig
+
+
+class _FakeWorkspace:
+    def __init__(
+        self,
+        programs: dict[str, list[tuple[str, str, str]]] | None = None,
+        *,
+        xref_paths: dict[str, Path] | None = None,
+        index_paths: dict[str, Path] | None = None,
+    ) -> None:
+        self._programs = programs or {}
+        self._xref_paths = xref_paths or {}
+        self._index_paths = index_paths or {}
+
+    def list_open(
+        self, parent_file_id: str | None = None, *, include_restorable: bool = False
+    ) -> list[dict[str, Any]]:
+        _ = (parent_file_id, include_restorable)
+        return [{"program_id": pid, "name": f"{pid}.bin"} for pid in self._programs]
+
+    def get(self, program_id: str) -> Any:
+        rows = self._programs.get(program_id, [])
+
+        class _FM:
+            def getFunctions(self, _forward: bool) -> list[_FakeFn]:
+                return [_FakeFn(ep, name, sig) for ep, name, sig in rows]
+
+        class _Prog:
+            def getFunctionManager(self) -> _FM:
+                return _FM()
+
+        class _Api:
+            def getCurrentProgram(self) -> _Prog:
+                return _Prog()
+
+        return _Api()
+
+    def search_index_path(self, program_id: str) -> Path | None:
+        return self._index_paths.get(program_id)
+
+    def xref_cache_path(self, program_id: str) -> Path | None:
+        return self._xref_paths.get(program_id)
+
+
+def _make_plugin(resolver=None) -> tuple[TriagePlugin, _StubDecisionClient]:
+    def _default_resolver(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, q in qs.items():
+            qtype = q.get("type")
+            if qtype == "score":
+                out[k] = {"type": "score", "score": 3.2, "confidence": 0.91}
+            elif qtype == "choice":
+                first = next(iter(q.get("criteria", {"other": ""})), "other")
+                out[k] = {"type": "choice", "choice": first, "confidence": 0.92}
+            else:
+                out[k] = {"type": "noul", "noul": 0.85, "confidence": 0.90}
+        return out
+
+    client = _StubDecisionClient(resolver or _default_resolver)
+    cfg = TriagePluginConfig(enabled=True, api_key="test-key", auto_security_scan=True)
+    return TriagePlugin(cfg, client=client), client  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact 9 / 10 tool surface & tools/list description budget reduction
+# ---------------------------------------------------------------------------
+
+
+def test_facade_exposes_exact_9_default_or_10_with_triage_and_shrinks_schema(transfer) -> None:
+    disabled_plugin = TriagePlugin(TriagePluginConfig(enabled=False))
+    reg_9 = build_default_registry(
+        _FakeWorkspace(),  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=disabled_plugin,
+    )
+    app_9 = create_mcp_app(reg_9, host="127.0.0.1", port=8765, transfer=transfer)
+    tools_9 = asyncio.run(app_9.list_tools())
+    assert len(tools_9) == MAX_DEFAULT_TOOLS == 9
+    assert [t.name for t in tools_9] == [
+        "files",
+        "program",
+        "search",
+        "xrefs",
+        "decompile",
+        "inspect",
+        "edit",
+        "security_scan",
+        "ghidra_exec",
+    ]
+
+    enabled_plugin, _ = _make_plugin()
+    reg_10 = build_default_registry(
+        _FakeWorkspace(),  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=enabled_plugin,
+    )
+    app_10 = create_mcp_app(
+        reg_10, host="127.0.0.1", port=8765, transfer=transfer, triage_enabled=True
+    )
+    tools_10 = asyncio.run(app_10.list_tools())
+    assert len(tools_10) == 10
+    assert [t.name for t in tools_10][-1] == "triage"
+
+    # Compare total description payload of public 9-tool facade vs legacy 66 internal tools.
+    legacy_desc_chars = sum(len(t.description) for t in reg_9.internal_registry.all_tools())
+    facade_desc_chars = sum(len(t.description or "") for t in tools_9)
+    assert len(reg_9.internal_registry.all_tools()) == 66
+    assert facade_desc_chars < legacy_desc_chars * 0.5
+
+
+# ---------------------------------------------------------------------------
+# 2. action="help" / kind="help" across all multiplexed facade tools + triage
+# ---------------------------------------------------------------------------
+
+
+def test_help_introspection_on_all_facade_tools_and_triage(transfer) -> None:
+    plugin, _ = _make_plugin()
+    reg = build_default_registry(
+        _FakeWorkspace(),  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=plugin,
+    )
+    handlers = {t.name: t.handler for t in reg.enabled_tools()}
+
+    files_help = handlers["files"](action="help")
+    assert files_help["tool"] == "files"
+    assert {"upload_create", "list", "ipa_inspect", "apk_inspect"} <= set(files_help["supported"])
+
+    program_help = handlers["program"](action="help")
+    assert program_help["tool"] == "program"
+    assert {"open", "list", "info", "close", "analysis_start"} <= set(program_help["supported"])
+
+    search_help = handlers["search"](program_id="p1", kind="help")
+    assert search_help["tool"] == "search"
+    assert {"functions", "strings", "symbols", "objc_classes", "jni_natives"} <= set(
+        search_help["supported"]
+    )
+
+    xrefs_help = handlers["xrefs"](program_id="p1", kind="help")
+    assert xrefs_help["tool"] == "xrefs"
+    assert {"references", "objc_xrefs", "call_graph", "cfg", "imports_resolve"} <= set(
+        xrefs_help["supported"]
+    )
+
+    inspect_help = handlers["inspect"](program_id="p1", kind="help")
+    assert inspect_help["tool"] == "inspect"
+    assert {"function", "instructions", "pcode", "memory", "macho", "elf"} <= set(
+        inspect_help["supported"]
+    )
+
+    edit_help = handlers["edit"](program_id="p1", action="help")
+    assert edit_help["tool"] == "edit"
+    assert {"function_rename", "comment_set", "memory_patch", "data_type_define"} <= set(
+        edit_help["supported"]
+    )
+
+    triage_help = handlers["triage"](action="help")
+    assert triage_help["tool"] == "triage"
+    assert {"rank_functions", "evaluate", "filter_findings", "behavior_matrix", "patch_diff"} <= set(
+        triage_help["actions"]
+    )
+    assert set(triage_help["presets"]) == set(PRESET_REGISTRY)
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-end ghidra_exec Code Mode (ghidra.*, triage.*, parallel, help)
+# ---------------------------------------------------------------------------
+
+
+def test_ghidra_exec_end_to_end_ghidra_triage_parallel_and_help(transfer) -> None:
+    ws = _FakeWorkspace({"p1": [("0x1000", "aes_encrypt", "void()")]})
+    plugin, _ = _make_plugin()
+    reg = build_default_registry(
+        ws,  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=plugin,
+    )
+    ghidra_exec = {t.name: t.handler for t in reg.enabled_tools()}["ghidra_exec"]
+
+    # help() lists both ghidra.* and triage.* APIs
+    help_res = ghidra_exec(code="result = help('program_list')")
+    assert help_res["ok"] is True
+    assert "program_list" in str(help_res["result"])
+
+    # End-to-end script exercising ghidra.*, triage.*, and parallel(...)
+    script = """
+progs = ghidra.program_list()
+presets = triage.presets()
+ev = triage.evaluate(
+    items=[{"name": "aes_encrypt"}],
+    question="Is this crypto?",
+    mode="noul",
+)
+squared = parallel(lambda x: x * x, [1, 2, 3, 4], max_workers=2)
+result = {
+    "programs": progs,
+    "preset_count": len(presets),
+    "eval_count": ev["evaluated"],
+    "squared": squared,
+}
+"""
+    exec_res = ghidra_exec(code=script, timeout_seconds=15.0)
+    assert exec_res["ok"] is True, exec_res
+    payload = exec_res["result"]
+    assert payload["programs"] == [{"program_id": "p1", "name": "p1.bin"}]
+    assert payload["preset_count"] == 6
+    assert payload["eval_count"] == 1
+    assert payload["squared"] == [1, 4, 9, 16]
+
+
+# ---------------------------------------------------------------------------
+# 4. post_unlock_enricher lock release ordering + PostUnlockCircuitBreaker
+# ---------------------------------------------------------------------------
+
+
+def test_post_unlock_enricher_runs_after_program_lock_released() -> None:
+    import threading
+
+    locks = ProgramLocks()
+    observed: dict[str, bool] = {}
+
+    def _can_acquire_write_immediately(pid: str) -> bool:
+        acquired = threading.Event()
+        done = threading.Event()
+
+        def _probe() -> None:
+            with locks.hold(pid):
+                acquired.set()
+            done.set()
+
+        t = threading.Thread(target=_probe, daemon=True)
+        t.start()
+        ok = acquired.wait(timeout=0.08)
+        if ok:
+            done.wait(timeout=0.5)
+        return ok
+
+    def _core_read(program_id: str) -> dict[str, Any]:
+        # While core handler runs under read lock, a writer thread cannot acquire write lock.
+        observed["write_blocked_in_core"] = not _can_acquire_write_immediately(program_id)
+        return {"program_id": program_id, "value": 42}
+
+    def _enricher(raw: dict[str, Any]) -> dict[str, Any]:
+        # By the time post_unlock_enricher runs, the ProgramLocks read lock MUST be released,
+        # so acquiring hold immediately succeeds without deadlocking.
+        with locks.hold(raw["program_id"]):
+            observed["write_lock_acquired_in_enricher"] = True
+        return {**raw, "enriched": True}
+
+    desc = "读取测试。\n\n输入输出与副作用：只读。\n\n何时使用：测试锁顺序。"
+    internal = ToolRegistry(max_default_tools=None)
+    internal.register(
+        ToolDefinition(
+            name="read_probe",
+            description=desc,
+            handler=_core_read,
+            scope="program",
+        )
+    )
+    runner = InternalToolRunner(internal, program_locks=locks)
+    try:
+        out = runner.run_sync(
+            "read_probe",
+            {"program_id": "p-lock"},
+            post_unlock_enricher=_enricher,
+        )
+    finally:
+        runner.circuit_breaker.shutdown()
+
+    assert observed == {
+        "write_blocked_in_core": True,
+        "write_lock_acquired_in_enricher": True,
+    }
+    assert out == {"program_id": "p-lock", "value": 42, "enriched": True}
+
+
+def test_post_unlock_circuit_breaker_timeout_open_and_fail_open() -> None:
+    breaker = PostUnlockCircuitBreaker(
+        timeout_seconds=0.05,
+        failure_threshold=2,
+        recovery_seconds=0.15,
+    )
+    raw = {"findings": ["a"]}
+    invoked = 0
+
+    def _slow_enricher(data: Any) -> Any:
+        nonlocal invoked
+        invoked += 1
+        time.sleep(0.25)
+        return {**data, "triage": "late"}
+
+    try:
+        assert breaker.state == "closed"
+        # First timeout -> fail-open returns raw
+        assert breaker.run_sync(_slow_enricher, raw) == raw
+        assert breaker.state == "closed"
+        # Second consecutive timeout -> trips circuit to open
+        assert breaker.run_sync(_slow_enricher, raw) == raw
+        assert breaker.state == "open"
+
+        # While open, enricher is skipped immediately (fail-open)
+        calls_before = invoked
+        assert breaker.run_sync(lambda d: {**d, "triage": "should_skip"}, raw) == raw
+        assert invoked == calls_before
+
+        # After recovery window, half-open probe succeeds and closes the circuit
+        time.sleep(0.18)
+        assert breaker.state == "half_open"
+        recovered = breaker.run_sync(lambda d: {**d, "triage": "ok"}, raw)
+        assert recovered == {"findings": ["a"], "triage": "ok"}
+        assert breaker.state == "closed"
+    finally:
+        breaker.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 5. All 6 triage_presets + strip_decompile_boilerplate
+# ---------------------------------------------------------------------------
+
+
+def test_strip_decompile_boilerplate_removes_arc_canary_and_decl_wall() -> None:
+    noisy_c = """
+void FUN_1000(id param_1) {
+    undefined8 uVar1;
+    undefined8 uVar2;
+    undefined8 uVar3;
+    undefined8 uVar4;
+    long local_10;
+    local_10 = *(long *)PTR____stack_chk_guard;
+    /* WARNING: Could not recover jumptable */
+    objc_retain(param_1);
+    swift_retain(param_1);
+    aes_cbc_encrypt(param_1, 0x10);
+    objc_release(param_1);
+    if (local_10 != *(long *)PTR____stack_chk_guard) {
+        __stack_chk_fail();
+    }
+    return;
+}
+"""
+    cleaned = strip_decompile_boilerplate(noisy_c, max_chars=500)
+    assert "aes_cbc_encrypt(param_1, 0x10);" in cleaned
+    assert "objc_retain" not in cleaned
+    assert "swift_retain" not in cleaned
+    assert "objc_release" not in cleaned
+    assert "__stack_chk_fail" not in cleaned
+    assert "PTR____stack_chk_guard" not in cleaned
+    assert "uVar1" not in cleaned
+    assert "WARNING:" not in cleaned
+
+
+@pytest.mark.parametrize(
+    ("preset_name", "expected_heads"),
+    [
+        ("module_clustering", 3),
+        ("algo_protocol_id", 4),
+        ("fun_semantic_naming", 3),
+        ("struct_field_roles", 2),
+        ("callchain_denoise", 2),
+        ("patch_diff_triage", 3),
+    ],
+)
+def test_all_six_triage_presets_build_and_postprocess(
+    preset_name: str, expected_heads: int
+) -> None:
+    assert len(list_presets()) == 6
+    items = [{"name": "item_a", "address": "0x1000"}, {"name": "item_b", "address": "0x2000"}]
+    questions, postprocess = build_preset(preset_name, items, focus="crypto audit")
+    assert len(questions) == len(items) * expected_heads
+
+    # Synthesize valid answers for every question type
+    answers: dict[str, Any] = {}
+    for qid, q in questions.items():
+        if q["type"] == "choice":
+            first_choice = next(iter(q["criteria"]))
+            answers[qid] = {"type": "choice", "choice": first_choice, "confidence": 0.9}
+        elif q["type"] == "score":
+            answers[qid] = {"type": "score", "score": 3.5, "confidence": 0.88}
+        else:
+            answers[qid] = {"type": "noul", "noul": 0.85, "confidence": 0.9}
+
+    rows = postprocess(answers)
+    assert len(rows) == 2
+    if preset_name == "fun_semantic_naming":
+        # High confidence >= 0.75 and certainty >= 0.70 produces synthesized verb_noun name
+        assert rows[0]["suggested_name"] is not None and "_" in rows[0]["suggested_name"]
+
+
+# ---------------------------------------------------------------------------
+# 6. ProgramSemanticCache
+# ---------------------------------------------------------------------------
+
+
+def test_program_semantic_cache_lru_merge_and_clear() -> None:
+    cache = ProgramSemanticCache(max_programs=2, max_entries_per_program=16)
+    cache.put("p1", "0x1000", {"domain": "crypto", "confidence": 0.8})
+    # Lower confidence does not overwrite existing field
+    cache.put("p1", "0x1000", {"domain": "ui", "confidence": 0.4})
+    assert cache.get("p1", "0x1000")["domain"] == "crypto"  # type: ignore[index]
+    # Higher confidence updates field
+    cache.put("p1", "0x1000", {"domain": "auth", "role": "core_domain", "confidence": 0.95})
+    entry = cache.get("p1", "0x1000")
+    assert entry is not None
+    assert entry["domain"] == "auth" and entry["role"] == "core_domain"
+    assert cache.stats("p1") == {"cached_labels": 1}
+
+    # LRU eviction across programs (max_programs=2)
+    cache.put("p2", "0x2000", {"domain": "net", "confidence": 0.7})
+    cache.put("p3", "0x3000", {"domain": "io", "confidence": 0.7})
+    assert cache.get("p1", "0x1000") is None
+    cache.clear_program("p2")
+    assert cache.get("p2", "0x2000") is None
+
+
+# ---------------------------------------------------------------------------
+# 7. CSR micro-fingerprint builder (GMCPXRF1 + SQLite search index)
+# ---------------------------------------------------------------------------
+
+
+def test_build_csr_micro_fingerprints_extracts_callers_callees_strings_and_imports(
+    tmp_path: Path,
+) -> None:
+    xref_file = tmp_path / "prog.xref.bin"
+    # Function at 0x1000 (size 0x40):
+    # - called from 0x0800
+    # - calls 0x2000 (CCCrypt import symbol)
+    # - references string at 0x3000 ("AES-256-GCM")
+    write_xref_cache(
+        xref_file,
+        [
+            (0x0800, 0x1000, KIND_CALL),
+            (0x1010, 0x2000, KIND_CALL),
+            (0x1018, 0x3000, KIND_DATA),
+        ],
+    )
+
+    fn_tsv = tmp_path / "functions.tsv"
+    sym_tsv = tmp_path / "symbols.tsv"
+    str_tsv = tmp_path / "strings.tsv"
+    fn_tsv.write_text("00001000\tFUN_00001000\t0\t0\n", encoding="utf-8")
+    sym_tsv.write_text("CCCrypt\t00002000\tFunction\tIMPORTED\t1\n", encoding="utf-8")
+    str_tsv.write_text("00003000\t11\tstring\tAES-256-GCM\n", encoding="utf-8")
+    db_path = tmp_path / "search.sqlite3"
+    build_sqlite_from_tsvs(
+        db_path,
+        functions_tsv=fn_tsv,
+        symbols_tsv=sym_tsv,
+        strings_tsv=str_tsv,
+    )
+
+    ws = _FakeWorkspace(
+        {"p1": [("0x1000", "FUN_00001000", "void()")]},
+        xref_paths={"p1": xref_file},
+        index_paths={"p1": db_path},
+    )
+    fps = build_csr_micro_fingerprints(
+        ws,
+        "p1",
+        [{"entry_point": "0x1000", "name": "FUN_00001000", "size": 0x40}],
+    )
+    assert len(fps) == 1
+    fp = fps[0]
+    assert fp["callers"] == 1
+    assert fp["callees"] == 1
+    assert "AES-256-GCM" in fp["strings"]
+    assert "CCCrypt" in fp["imports"]
+
+
+# ---------------------------------------------------------------------------
+# 8. 2-stage low-confidence parallel decompile funnel in rank_functions
+# ---------------------------------------------------------------------------
+
+
+def test_rank_functions_two_stage_low_confidence_decompile_funnel() -> None:
+    stage = {"n": 0}
+
+    def _resolver(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        stage["n"] += 1
+        if stage["n"] == 1:
+            # Stage 1 returns low confidence (< 0.72) to trigger Stage 2 parallel decompile
+            return {k: {"type": "score", "score": 2.0, "confidence": 0.40} for k in qs}
+        return {k: {"type": "score", "score": 3.8, "confidence": 0.94} for k in qs}
+
+    plugin, client = _make_plugin(_resolver)
+    ws = _FakeWorkspace(
+        {"p1": [("0x1000", "FUN_1000", "void()"), ("0x1100", "FUN_1100", "void()")]}
+    )
+    decompiled: list[str] = []
+
+    def _fake_decompile(*, program_id: str, address: str, **_kw: Any) -> dict[str, Any]:
+        decompiled.append(f"{program_id}:{address}")
+        return {"c": f"void {address}(void) {{ AES_encrypt(); }}"}
+
+    res = plugin.rank_functions(
+        workspace=ws,
+        program_locks=None,
+        program_id="p1",
+        goal="locate AES encryption routine",
+        decompile_fn=_fake_decompile,
+    )
+    assert res["stage2_refined_count"] == 2
+    assert len(decompiled) == 2
+    assert len(client.calls) == 2
+    assert res["ranked"][0]["stage2_refined"] is True
+    assert res["ranked"][0]["confidence"] == 0.94
+
+
+# ---------------------------------------------------------------------------
+# 9. enrich_decompile_outline (>16K code), enrich_package_members, enrich_call_graph
+# ---------------------------------------------------------------------------
+
+
+def test_enrich_decompile_outline_on_large_code() -> None:
+    plugin, _ = _make_plugin()
+    blocks = []
+    for i in range(12):
+        body = f"  x += {i}; // " + ("A" * 1500)
+        blocks.append(f"if (state == {i}) {{\n{body}\n}}")
+    huge_code = "void giant_dispatch(int state) {\n" + "\n".join(blocks) + "\n}\n"
+    assert len(huge_code) >= 16_000
+
+    raw = {"name": "giant_dispatch", "address": "0x4000", "c": huge_code, "truncated": False}
+    enriched = enrich_decompile_outline(plugin, "p1", raw)
+    assert enriched["c"] == huge_code
+    assert "triage_outline" in enriched
+    assert enriched["triage_outline"]["total_blocks"] >= 2
+    assert 1 <= len(enriched["triage_outline"]["top_blocks"]) <= 5
+
+
+def test_enrich_package_members_for_apk_and_ipa() -> None:
+    plugin, _ = _make_plugin()
+    apk_raw = {
+        "native_libs": [
+            {"path": f"lib/arm64-v8a/libmod{i}.so", "size": 1000 * (i + 1)} for i in range(8)
+        ]
+    }
+    apk_out = enrich_package_members(plugin, "apk_inspect", apk_raw, goal="find request signing")
+    assert len(apk_out["triage_recommended_members"]) == 5
+    assert apk_out["native_libs"] == apk_raw["native_libs"]
+
+    ipa_raw = {
+        "frameworks": [{"path": f"Frameworks/SDK{i}.framework/SDK{i}"} for i in range(7)],
+        "main_executable": {"path": "Payload/App.app/App"},
+    }
+    ipa_out = enrich_package_members(plugin, "ipa_inspect", ipa_raw, goal="find TLS pinning")
+    assert len(ipa_out["triage_recommended_members"]) == 5
+
+
+def test_enrich_call_graph_triggers_on_large_neighborhood_and_populates_semantic_cache() -> None:
+    plugin, _ = _make_plugin()
+    raw = {
+        "function": "handle_request",
+        "callees": [{"name": f"callee_{i}", "entry_point": f"0x20{i:02x}"} for i in range(14)],
+    }
+    enriched = enrich_call_graph(plugin, "p1", raw)
+    assert "triage" in enriched
+    assert enriched["triage"]["preset"] == "callchain_denoise"
+    assert enriched["triage"]["evaluated"] == 14
+    assert plugin.semantic_cache.stats("p1")["cached_labels"] > 0
+
+    # triage=False explicitly skips enrichment
+    skipped = enrich_call_graph(plugin, "p1", raw, triage=False)
+    assert "triage" not in skipped
+
+
+# ---------------------------------------------------------------------------
+# 10. patch_diff_triage
+# ---------------------------------------------------------------------------
+
+
+def test_patch_diff_triage_detects_added_modified_removed_functions() -> None:
+    plugin, _ = _make_plugin()
+    ws = _FakeWorkspace(
+        {
+            "old": [
+                ("0x0800", "unchanged_fn", "void()"),
+                ("0x1000", "verify_sig", "int(char*)"),
+                ("0x2000", "legacy_check", "void()"),
+            ],
+            "new": [
+                ("0x0800", "unchanged_fn", "void()"),
+                ("0x1000", "verify_sig", "int(char*, size_t)"),
+                ("0x4000", "anti_frida_guard", "int()"),
+            ],
+        }
+    )
+    res = plugin.patch_diff_triage(
+        old_program_id="old",
+        new_program_id="new",
+        workspace=ws,
+        focus="security fixes",
+    )
+    assert res["summary"]["added_count"] == 1
+    assert res["summary"]["modified_count"] == 1
+    assert res["summary"]["removed_count"] == 1
+    assert len(res["all_changes"]) == 3
+
+
+# ---------------------------------------------------------------------------
+# 11. All 5 MCP lifecycle prompts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("triage_enabled", [False, True])
+def test_five_mcp_prompts_registered_and_renderable(transfer, triage_enabled: bool) -> None:
+    plugin = (
+        _make_plugin()[0]
+        if triage_enabled
+        else TriagePlugin(TriagePluginConfig(enabled=False))
+    )
+    reg = build_default_registry(
+        _FakeWorkspace(),  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=plugin,
+    )
+    app = create_mcp_app(
+        reg, host="127.0.0.1", port=8765, transfer=transfer, triage_enabled=triage_enabled
+    )
+    prompts = asyncio.run(app.list_prompts())
+    prompt_names = {p.name for p in prompts}
+    assert prompt_names == {
+        "quick_triage",
+        "architecture_radar",
+        "protocol_crypto_hunt",
+        "patch_diff_audit",
+        "hypothesis_court",
+    }
+
+    samples = [
+        ("quick_triage", {"program_id": "p1"}),
+        ("architecture_radar", {"program_id": "p1"}),
+        ("protocol_crypto_hunt", {"program_id": "p1", "clue": "X-Sign"}),
+        ("patch_diff_audit", {"old_program_id": "p1", "new_program_id": "p2"}),
+        ("hypothesis_court", {"program_id": "p1", "mechanism_question": "Uses AES-GCM?"}),
+    ]
+    for name, args in samples:
+        rendered = asyncio.run(app.get_prompt(name, args))
+        text = "\n".join(getattr(m.content, "text", "") for m in rendered.messages)
+        assert "p1" in text
+        if triage_enabled:
+            assert "triage(" in text
+        else:
+            assert "ghidra_exec" in text

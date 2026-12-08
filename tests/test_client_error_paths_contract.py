@@ -285,7 +285,8 @@ def test_install_check_errors_reach_the_mcp_client_without_paths(
 
     with caplog.at_level(logging.ERROR):
         (result,) = call_tools(
-            service, ("program_open", {"binary_path": str(binary), "analyze": False})
+            service,
+            ("program", {"action": "open", "args": {"binary_path": str(binary), "analyze": False}}),
         )
 
     assert result.isError is True
@@ -316,8 +317,14 @@ def test_input_root_escape_does_not_reveal_the_input_root(
     with caplog.at_level(logging.WARNING, logger="ghidra_mcp.runtime"):
         results = call_tools(
             service,
-            ("program_open", {"binary_path": "../outside.bin", "analyze": False}),
-            ("program_open", {"binary_path": str(input_root / "escape.bin"), "analyze": False}),
+            ("program", {"action": "open", "args": {"binary_path": "../outside.bin", "analyze": False}}),
+            (
+                "program",
+                {
+                    "action": "open",
+                    "args": {"binary_path": str(input_root / "escape.bin"), "analyze": False},
+                },
+            ),
         )
 
     relative, symlink = (text_of(result) for result in results)
@@ -371,7 +378,7 @@ def test_missing_relative_binary_reaches_the_mcp_client_without_the_working_dire
     monkeypatch.chdir(tmp_path)
     service = make_service(tmp_path, FakePyGhidra())
 
-    (result,) = call_tools(service, ("program_open", {"binary_path": "missing.bin"}))
+    (result,) = call_tools(service, ("program", {"action": "open", "args": {"binary_path": "missing.bin"}}))
 
     assert result.isError is True
     assert "输入二进制不存在：missing.bin" in text_of(result)
@@ -396,7 +403,7 @@ def test_unreadable_binary_reports_the_reason_without_the_path(
 
     try:
         with caplog.at_level(logging.WARNING, logger="ghidra_mcp.dyld"):
-            (result,) = call_tools(service, ("program_open", {"binary_path": "locked.bin"}))
+            (result,) = call_tools(service, ("program", {"action": "open", "args": {"binary_path": "locked.bin"}}))
     finally:
         binary.chmod(0o600)
 
@@ -427,7 +434,7 @@ def test_jvm_start_failure_reaches_the_mcp_client_without_the_install_path(
     service = make_service(tmp_path, fake, install_dir=install_dir)
 
     with caplog.at_level(logging.ERROR, logger="ghidra_mcp.server"):
-        (result,) = call_tools(service, ("program_open", {"binary_path": "sample.bin"}))
+        (result,) = call_tools(service, ("program", {"action": "open", "args": {"binary_path": "sample.bin"}}))
 
     assert result.isError is True
     client_text = text_of(result)
@@ -453,7 +460,7 @@ def test_project_open_failure_reaches_the_mcp_client_without_project_paths(
     service = make_service(tmp_path, fake)
 
     with caplog.at_level(logging.ERROR, logger="ghidra_mcp.server"):
-        (result,) = call_tools(service, ("program_open", {"binary_path": "sample.bin"}))
+        (result,) = call_tools(service, ("program", {"action": "open", "args": {"binary_path": "sample.bin"}}))
 
     assert result.isError is True
     client_text = text_of(result)
@@ -476,10 +483,13 @@ def test_save_failure_on_close_reaches_the_mcp_client_without_project_paths(
     async def run() -> tuple[Any, Any]:
         async with create_connected_server_and_client_session(service.app._mcp_server) as client:
             opened = await client.call_tool(
-                "program_open", {"binary_path": "sample.bin", "analyze": False}
+                "program",
+                {"action": "open", "args": {"binary_path": "sample.bin", "analyze": False}},
             )
             program_id = json.loads(text_of(opened))["program_id"]
-            return opened, await client.call_tool("program_close", {"program_id": program_id})
+            return opened, await client.call_tool(
+                "program", {"action": "close", "program_id": program_id}
+            )
 
     with caplog.at_level(logging.ERROR, logger="ghidra_mcp.server"):
         try:
@@ -770,7 +780,7 @@ def test_real_symlink_loop_with_several_workers_reaches_the_client_without_paths
     (tmp_path / "loop").symlink_to(tmp_path / "loop")
     service = make_service(tmp_path, FakePyGhidra(), tool_workers=2)
 
-    (result,) = call_tools(service, ("program_open", {"binary_path": "loop"}))
+    (result,) = call_tools(service, ("program", {"action": "open", "args": {"binary_path": "loop"}}))
 
     # Python 3.11/3.12 raise from Path.resolve (replaced by the guard); 3.13 resolves the
     # loop and the workspace reports the binary as missing, echoing the relative name.
@@ -834,8 +844,8 @@ def test_unknown_session_and_bad_arguments_stay_path_free(tmp_path: Path) -> Non
 
     unknown, invalid = call_tools(
         service,
-        ("program_info", {"program_id": "no-such-session"}),
-        ("program_open", {"binary_path": ["not", "a", "string"]}),
+        ("program", {"action": "info", "program_id": "no-such-session"}),
+        ("program", {"action": "open", "args": ["not", "a", "dict"]}),
     )
 
     assert unknown.isError is True and invalid.isError is True
@@ -843,7 +853,7 @@ def test_unknown_session_and_bad_arguments_stay_path_free(tmp_path: Path) -> Non
     # FastMCP's argument validation text links to the pydantic docs; that URL is not a
     # host path, so drop it before the generic absolute-path check.
     invalid_text = re.sub(r"https://errors\.pydantic\.dev/\S+", "<url>", text_of(invalid))
-    assert "binary_path" in invalid_text
+    assert "args" in invalid_text
     for client_text in (text_of(unknown), invalid_text):
         assert_path_free(client_text, tmp_path, "private-host-location")
 
@@ -922,10 +932,13 @@ def test_streamable_http_client_sees_the_same_path_free_error(
                             "id": 2,
                             "method": "tools/call",
                             "params": {
-                                "name": "program_open",
+                                "name": "program",
                                 "arguments": {
-                                    "binary_path": str(input_root / "sample.bin"),
-                                    "analyze": False,
+                                    "action": "open",
+                                    "args": {
+                                        "binary_path": str(input_root / "sample.bin"),
+                                        "analyze": False,
+                                    },
                                 },
                             },
                         },
@@ -1006,7 +1019,7 @@ def test_foreign_error_naming_a_configured_root_is_hidden_without_the_pattern(
     )
 
     with caplog.at_level(logging.ERROR, logger="ghidra_mcp.server"):
-        (result,) = call_tools(service, ("program_open", {"binary_path": "sample.bin"}))
+        (result,) = call_tools(service, ("program", {"action": "open", "args": {"binary_path": "sample.bin"}}))
 
     assert result.isError is True
     client_text = text_of(result)
@@ -1038,7 +1051,8 @@ def test_create_service_passes_every_configured_root_to_the_guard(
         pyghidra_module=FakePyGhidra(open_error=error),
     )
     (result,) = call_tools(
-        service, ("program_open", {"binary_path": str(input_root / "sample.bin")})
+        service,
+        ("program", {"action": "open", "args": {"binary_path": str(input_root / "sample.bin")}}),
     )
 
     assert result.isError is True
@@ -1690,12 +1704,12 @@ def test_pass_through_errors_never_show_configured_roots(
     )
     results = call_tools(
         service,
-        ("program_open", {"binary_path": "missing.bin"}),
-        ("program_open", {"binary_path": "dir"}),
-        ("program_open", {"binary_path": "../outside.bin"}),
-        ("program_open", {"binary_path": str(tmp_path / "outside.bin")}),
-        ("program_info", {"program_id": "no-such-session"}),
-        ("program_close", {"program_id": "no-such-session"}),
+        ("program", {"action": "open", "args": {"binary_path": "missing.bin"}}),
+        ("program", {"action": "open", "args": {"binary_path": "dir"}}),
+        ("program", {"action": "open", "args": {"binary_path": "../outside.bin"}}),
+        ("program", {"action": "open", "args": {"binary_path": str(tmp_path / "outside.bin")}}),
+        ("program", {"action": "info", "program_id": "no-such-session"}),
+        ("program", {"action": "close", "program_id": "no-such-session"}),
     )
 
     for result in results:
@@ -1756,12 +1770,18 @@ def test_file_tools_report_bad_ipa_and_dyld_inputs_without_paths(
         with caplog.at_level(logging.WARNING, logger="ghidra_mcp.dyld"):
             results = call_tools(
                 service,
-                ("ipa_inspect", {"file_id": not_a_zip}),
-                ("archive_extract", {"file_id": not_a_zip, "paths": ["Payload/A.app/A"]}),
-                ("dyld_cache_images", {"file_id": locked}),
-                ("program_open", {"file_id": locked, "dyld_image": "/usr/lib/libobjc.A.dylib"}),
-                ("file_download_create", {"file_id": "f" * 32}),
-                ("ipa_inspect", {"file_id": "not-a-file-id"}),
+                ("files", {"action": "ipa_inspect", "file_id": not_a_zip}),
+                ("files", {"action": "extract", "file_id": not_a_zip, "args": {"paths": ["Payload/A.app/A"]}}),
+                ("files", {"action": "dyld_cache_images", "file_id": locked}),
+                (
+                    "program",
+                    {
+                        "action": "open",
+                        "args": {"file_id": locked, "dyld_image": "/usr/lib/libobjc.A.dylib"},
+                    },
+                ),
+                ("files", {"action": "download_create", "file_id": "f" * 32}),
+                ("files", {"action": "ipa_inspect", "file_id": "not-a-file-id"}),
             )
     finally:
         locked_blob.chmod(0o600)
@@ -1816,16 +1836,16 @@ def test_archive_member_and_loader_errors_reach_the_client_without_paths(
         with caplog.at_level(logging.WARNING, logger="ghidra_mcp.archives"):
             results = call_tools(
                 service,
-                ("file_inspect", {"file_id": locked}),
-                ("archive_extract", {"file_id": locked, "paths": ["AndroidManifest.xml"]}),
-                ("program_open", {"file_id": locked, "member": "AndroidManifest.xml"}),
-                ("program_open", {"file_id": apk, "member": "lib/arm64-v8a/libprob.so"}),
-                ("program_loaders", {"file_id": apk, "member": "lib/x86/libprobe.so"}),
-                ("program_open", {"file_id": plain, "member": "anything"}),
-                ("program_open", {"file_id": plain, "base_address": "0x1000"}),
-                ("file_list", {"format": "nonsense"}),
-                ("file_delete", {"file_id": "e" * 32}),
-                ("file_inspect", {"file_id": "../../etc/passwd"}),
+                ("files", {"action": "inspect", "file_id": locked}),
+                ("files", {"action": "extract", "file_id": locked, "args": {"paths": ["AndroidManifest.xml"]}}),
+                ("program", {"action": "open", "args": {"file_id": locked, "member": "AndroidManifest.xml"}}),
+                ("program", {"action": "open", "args": {"file_id": apk, "member": "lib/arm64-v8a/libprob.so"}}),
+                ("program", {"action": "loaders", "args": {"file_id": apk, "member": "lib/x86/libprobe.so"}}),
+                ("program", {"action": "open", "args": {"file_id": plain, "member": "anything"}}),
+                ("program", {"action": "open", "args": {"file_id": plain, "base_address": "0x1000"}}),
+                ("files", {"action": "list", "args": {"format": "nonsense"}}),
+                ("files", {"action": "delete", "file_id": "e" * 32}),
+                ("files", {"action": "inspect", "file_id": "../../etc/passwd"}),
             )
     finally:
         locked_blob.chmod(0o600)
@@ -1857,11 +1877,14 @@ def test_swift_demangler_failures_reach_the_client_without_the_demangler_path(
     service = make_service(tmp_path, FakePyGhidra())
 
     with caplog.at_level(logging.WARNING, logger="ghidra_mcp.swift_demangler"):
-        (broken,) = call_tools(service, ("swift_demangle", {"names": ["$s4main3FooV"]}))
+        (broken,) = call_tools(
+            service,
+            ("inspect", {"program_id": "", "kind": "swift_demangle", "args": {"names": ["$s4main3FooV"]}}),
+        )
     monkeypatch.setenv("GHIDRA_SWIFT_DEMANGLER", str(tmp_path / "private-toolchain" / "missing"))
     (missing,) = call_tools(
         make_service(tmp_path / "second", FakePyGhidra()),
-        ("swift_demangle", {"names": ["$s4main3FooV"]}),
+        ("inspect", {"program_id": "", "kind": "swift_demangle", "args": {"names": ["$s4main3FooV"]}}),
     )
 
     assert broken.isError is True and missing.isError is True

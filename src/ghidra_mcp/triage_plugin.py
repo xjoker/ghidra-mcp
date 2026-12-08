@@ -9,15 +9,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from bisect import bisect_left
+from collections import OrderedDict
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -25,6 +30,12 @@ import httpx
 
 from . import search_index
 from .tools.navigation import ToolInputError
+from .triage_presets import (
+    build_preset,
+    get_preset_spec,
+    list_presets,
+    strip_decompile_boilerplate,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -422,6 +433,9 @@ class DecisionClient:
         self,
         shared_input: str | list[dict[str, Any]],
         questions: Mapping[str, dict[str, Any]],
+        *,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
     ) -> DecisionResult:
         if not questions:
             return DecisionResult(answers={}, input_tokens=0, output_tokens=0, requests_made=0)
@@ -434,7 +448,12 @@ class DecisionClient:
         total_in = 0
         total_out = 0
         for chunk in chunks:
-            payload = self._post_chunk(shared_input, chunk)
+            payload = self._post_chunk(
+                shared_input,
+                chunk,
+                timeout_seconds=timeout_seconds,
+                max_retries=max_retries,
+            )
             answers = payload.get("answers")
             if not isinstance(answers, dict):
                 raise DecisionAPIError("Decisions API 响应缺少 answers 对象")
@@ -453,28 +472,33 @@ class DecisionClient:
         self,
         shared_input: str | list[dict[str, Any]],
         questions: dict[str, dict[str, Any]],
+        *,
+        timeout_seconds: float | None = None,
+        max_retries: int | None = None,
     ) -> dict[str, Any]:
         body = {"model": self.model, "input": shared_input, "questions": questions}
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
+        eff_timeout = self.timeout_seconds if timeout_seconds is None else max(0.1, float(timeout_seconds))
+        eff_retries = _MAX_RETRIES if max_retries is None else max(1, int(max_retries))
         last_error: Exception | None = None
-        for attempt in range(_MAX_RETRIES):
+        for attempt in range(eff_retries):
             try:
                 response = self._client.post(
                     self.decisions_url,
                     headers=headers,
                     json=body,
-                    timeout=self.timeout_seconds,
+                    timeout=eff_timeout,
                 )
             except httpx.HTTPError as exc:
                 last_error = exc
-                if attempt + 1 < _MAX_RETRIES:
+                if attempt + 1 < eff_retries:
                     time.sleep(0.25 * (2**attempt))
                     continue
                 raise DecisionAPIError(f"Decisions API 网络错误：{type(exc).__name__}") from exc
 
             if response.status_code in _TRANSIENT_STATUS_CODES:
                 last_error = DecisionAPIError(f"Decisions API 返回瞬态 HTTP {response.status_code}")
-                if attempt + 1 < _MAX_RETRIES:
+                if attempt + 1 < eff_retries:
                     time.sleep(0.25 * (2**attempt))
                     continue
                 raise last_error
@@ -588,6 +612,474 @@ def _flatten_security_scan(scan: Any, *, max_items: int) -> list[dict[str, Any]]
     return findings
 
 
+class ProgramSemanticCache:
+    """线程安全的进程内按 program_id LRU 语义标签缓存（0ms 零外部 API 复用）。"""
+
+    _FIELDS = ("domain", "role", "owner", "is_noise", "suggested_name", "confidence")
+
+    def __init__(self, *, max_programs: int = 32, max_entries_per_program: int = 4096) -> None:
+        self._lock = threading.RLock()
+        self._max_programs = max(1, int(max_programs))
+        self._max_entries = max(16, int(max_entries_per_program))
+        self._store: OrderedDict[str, OrderedDict[str, dict[str, Any]]] = OrderedDict()
+
+    @classmethod
+    def _normalize_label(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for field in cls._FIELDS:
+            if field in raw and raw[field] is not None:
+                if field == "confidence":
+                    try:
+                        out[field] = round(float(raw[field]), 4)
+                    except (TypeError, ValueError):
+                        continue
+                elif field == "is_noise":
+                    out[field] = bool(raw[field])
+                else:
+                    out[field] = str(raw[field])
+        return out
+
+    def put(self, program_id: str, key: str, label: Mapping[str, Any]) -> None:
+        norm_key = str(key or "").strip()
+        if not program_id or not norm_key:
+            return
+        cleaned = self._normalize_label(label)
+        if not cleaned:
+            return
+        with self._lock:
+            bucket = self._store.get(program_id)
+            if bucket is None:
+                while len(self._store) >= self._max_programs:
+                    self._store.popitem(last=False)
+                bucket = OrderedDict()
+                self._store[program_id] = bucket
+            else:
+                self._store.move_to_end(program_id)
+
+            existing = bucket.get(norm_key)
+            if existing is not None:
+                old_conf = float(existing.get("confidence", 0.0))
+                new_conf = float(cleaned.get("confidence", 0.0))
+                merged = dict(existing)
+                for k, v in cleaned.items():
+                    if k not in merged or new_conf >= old_conf:
+                        merged[k] = v
+                bucket[norm_key] = merged
+                bucket.move_to_end(norm_key)
+            else:
+                while len(bucket) >= self._max_entries:
+                    bucket.popitem(last=False)
+                bucket[norm_key] = cleaned
+
+    def put_many(self, program_id: str, entries: Mapping[str, Mapping[str, Any]]) -> None:
+        if not program_id or not entries:
+            return
+        with self._lock:
+            for key, label in entries.items():
+                self.put(program_id, key, label)
+
+    def get(self, program_id: str, key: str) -> dict[str, Any] | None:
+        norm_key = str(key or "").strip()
+        if not program_id or not norm_key:
+            return None
+        with self._lock:
+            bucket = self._store.get(program_id)
+            if bucket is None:
+                return None
+            val = bucket.get(norm_key)
+            if val is None:
+                return None
+            bucket.move_to_end(norm_key)
+            self._store.move_to_end(program_id)
+            return dict(val)
+
+    def get_many(self, program_id: str, keys: Iterable[str]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            bucket = self._store.get(program_id)
+            if bucket is None:
+                return out
+            for raw_key in keys:
+                k = str(raw_key or "").strip()
+                if not k:
+                    continue
+                val = bucket.get(k)
+                if val is not None:
+                    bucket.move_to_end(k)
+                    out[k] = dict(val)
+            if out:
+                self._store.move_to_end(program_id)
+        return out
+
+    def stats(self, program_id: str) -> dict[str, int]:
+        with self._lock:
+            bucket = self._store.get(program_id)
+            if bucket is None:
+                return {"cached_labels": 0}
+            return {"cached_labels": len(bucket)}
+
+    def clear_program(self, program_id: str) -> None:
+        with self._lock:
+            self._store.pop(program_id, None)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+class FastEnricherCircuitBreaker:
+    """自动增强钩子专用断路器：默认 2.5s 超时，连续 2 次失败熔断 60s，到期进入 half-open 试探。"""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 2.5,
+        failure_threshold: int = 2,
+        cooldown_seconds: float = 60.0,
+    ) -> None:
+        self.timeout_seconds = max(0.2, float(timeout_seconds))
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self._lock = threading.Lock()
+        self._state = "closed"
+        self._consecutive_failures = 0
+        self._opened_at = 0.0
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            if (
+                self._state == "open"
+                and (time.monotonic() - self._opened_at) >= self.cooldown_seconds
+            ):
+                self._state = "half_open"
+            return self._state
+
+    def allow_request(self) -> bool:
+        with self._lock:
+            if self._state == "closed":
+                return True
+            if self._state == "open":
+                if (time.monotonic() - self._opened_at) >= self.cooldown_seconds:
+                    self._state = "half_open"
+                    return True
+                return False
+            # half_open 允许单次试探
+            return True
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._state = "closed"
+            self._opened_at = 0.0
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._consecutive_failures += 1
+            if self._state == "half_open" or self._consecutive_failures >= self.failure_threshold:
+                self._state = "open"
+                self._opened_at = time.monotonic()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            state = self._state
+            remaining = 0.0
+            if state == "open":
+                elapsed = now - self._opened_at
+                if elapsed >= self.cooldown_seconds:
+                    state = "half_open"
+                else:
+                    remaining = round(self.cooldown_seconds - elapsed, 2)
+            return {
+                "state": state,
+                "consecutive_failures": self._consecutive_failures,
+                "timeout_seconds": self.timeout_seconds,
+                "cooldown_remaining_seconds": remaining,
+            }
+
+
+def _parse_hex_addr(raw: Any) -> int | None:
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    try:
+        return int(text, 16)
+    except ValueError:
+        return None
+
+
+def _resolve_xref_cache_path(workspace: Any, program_id: str) -> Path | None:
+    xref_path_fn = getattr(workspace, "xref_cache_path", None)
+    if callable(xref_path_fn):
+        try:
+            path = xref_path_fn(program_id)
+            if path is not None:
+                return Path(path)
+        except Exception:
+            pass
+    search_path_fn = getattr(workspace, "search_index_path", None)
+    if callable(search_path_fn):
+        try:
+            search_path = search_path_fn(program_id)
+            if search_path is not None:
+                text = str(search_path)
+                if text.endswith(".mcp_index.sqlite3"):
+                    return Path(text.removesuffix(".mcp_index.sqlite3") + ".mcp_xrefs.bin")
+                return Path(search_path).with_suffix(".mcp_xrefs.bin")
+        except Exception:
+            pass
+    mirror_path_fn = getattr(workspace, "memory_mirror_path", None)
+    if callable(mirror_path_fn):
+        try:
+            mirror_path = mirror_path_fn(program_id)
+            if mirror_path is not None:
+                text = str(mirror_path)
+                if text.endswith(".mcp_mem.bin"):
+                    return Path(text.removesuffix(".mcp_mem.bin") + ".mcp_xrefs.bin")
+                return Path(mirror_path).with_suffix(".mcp_xrefs.bin")
+        except Exception:
+            pass
+    return None
+
+
+def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection | None:
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except Exception:
+        return None
+
+
+def _load_sqlite_addr_tables(
+    db_path: Path,
+    target_addrs: set[int],
+    *,
+    has_functions: bool,
+    has_symbols: bool,
+    has_strings: bool,
+) -> tuple[dict[int, str], dict[int, str]]:
+    """批量从 SQLite 只读索引中解析目标地址集合对应的字符串值与符号/函数名。"""
+
+    str_by_addr: dict[int, str] = {}
+    sym_by_addr: dict[int, str] = {}
+    if not target_addrs:
+        return str_by_addr, sym_by_addr
+    conn = _open_ro_sqlite(db_path)
+    if conn is None:
+        return str_by_addr, sym_by_addr
+    try:
+        # 构造多种常见十六进制地址写法（不带 0x、带前导零 8/16 位）以兼容不同导出格式
+        addr_variants: dict[str, int] = {}
+        for addr in target_addrs:
+            hex_plain = f"{addr:x}"
+            for variant in (hex_plain, f"0x{hex_plain}", f"{addr:08x}", f"{addr:016x}"):
+                addr_variants[variant] = addr
+        variant_list = list(addr_variants)
+
+        def _query_in(table: str, addr_col: str, val_col: str, dest: dict[int, str]) -> None:
+            for start in range(0, len(variant_list), 400):
+                chunk = variant_list[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                try:
+                    rows = conn.execute(
+                        f"SELECT {addr_col}, {val_col} FROM {table} WHERE {addr_col} IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                except Exception:
+                    return
+                for raw_a, val in rows:
+                    parsed = addr_variants.get(str(raw_a))
+                    if parsed is None:
+                        parsed = _parse_hex_addr(raw_a)
+                    if parsed is not None and parsed not in dest and val:
+                        dest[parsed] = str(val)
+
+        if has_strings:
+            _query_in("strings", "address", "value", str_by_addr)
+        if has_functions:
+            _query_in("functions", "entry_point", "name", sym_by_addr)
+        if has_symbols:
+            _query_in("symbols", "address", "name", sym_by_addr)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return str_by_addr, sym_by_addr
+
+
+def _collect_outgoing_edges_for_function(
+    cache: Any, entry_int: int, size: int, *, max_edges: int = 64
+) -> list[Any]:
+    """从 GMCPXRF1 CSR 缓存中 O(log N) 收集函数体区间内的全部出边。"""
+
+    from_keys = getattr(cache, "_from_keys", None)
+    from_rowptr = getattr(cache, "_from_rowptr", None)
+    from_edges = getattr(cache, "_from_edges", None)
+    if (
+        size > 0
+        and from_keys is not None
+        and from_rowptr is not None
+        and from_edges is not None
+        and len(from_keys) > 0
+    ):
+        from . import xref_cache as _xc
+
+        end_int = entry_int + min(size, 65_536)
+        pos = bisect_left(from_keys, entry_int)
+        n_from = len(from_keys)
+        collected: list[Any] = []
+        while pos < n_from and int(from_keys[pos]) < end_int and len(collected) < max_edges:
+            src = int(from_keys[pos])
+            row_start = int(from_rowptr[pos])
+            row_end = int(from_rowptr[pos + 1])
+            for edge_pos in range(row_start, row_end):
+                packed = int(from_edges[edge_pos])
+                kind = (packed >> 56) & 0xFF
+                dst = packed & _xc.ADDR_MASK
+                collected.append(_xc.XrefEdge(from_addr=src, to_addr=dst, kind=kind))
+                if len(collected) >= max_edges:
+                    break
+            pos += 1
+        return collected
+    try:
+        return list(cache.query_from(entry_int, limit=max_edges))
+    except Exception:
+        return []
+
+
+def build_csr_micro_fingerprints(
+    workspace: Any,
+    program_id: str,
+    functions: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = 250,
+) -> list[dict[str, Any]]:
+    """无反编译零锁构建 CSR 微指纹，为 stripped `FUN_*` / Android `.so` 函数补全结构语义。
+
+    读取已就绪的 `GMCPXRF1`（`xref_cache.open_existing_xref_cache`）与 SQLite 搜索索引
+    （`search_index.existing_ready_index`），为每个候选函数补齐：
+    `size`, `callers`, `callees`, `strings` (<=4), `imports` (<=4)。
+    """
+
+    capped = [dict(fn) for fn in list(functions)[: max(0, int(limit))] if isinstance(fn, Mapping)]
+    if not capped:
+        return []
+
+    from . import xref_cache
+
+    xref_path = _resolve_xref_cache_path(workspace, program_id)
+    cache = xref_cache.open_existing_xref_cache(xref_path) if xref_path is not None else None
+
+    fn_db = search_index.existing_ready_index(workspace, program_id, domain="functions")
+    sym_db = search_index.existing_ready_index(workspace, program_id, domain="symbols")
+    str_db = search_index.existing_ready_index(workspace, program_id, domain="strings")
+    db_path = fn_db or sym_db or str_db
+
+    # 预先估算相邻函数间距作为缺失 size 的下界近似
+    parsed_entries: list[int | None] = [
+        _parse_hex_addr(fn.get("entry_point") or fn.get("address")) for fn in capped
+    ]
+    sorted_valid = sorted({addr for addr in parsed_entries if addr is not None})
+    next_addr_map: dict[int, int] = {}
+    for i in range(len(sorted_valid) - 1):
+        delta = sorted_valid[i + 1] - sorted_valid[i]
+        if 4 <= delta <= 65_536:
+            next_addr_map[sorted_valid[i]] = delta
+
+    try:
+        raw_per_fn: list[tuple[int, list[Any], list[Any]]] = []
+        lookup_addrs: set[int] = set()
+        for fn, entry_int in zip(capped, parsed_entries, strict=False):
+            explicit_size = fn.get("size") or fn.get("body_size")
+            try:
+                size = int(explicit_size) if explicit_size is not None else 0
+            except (TypeError, ValueError):
+                size = 0
+            if size <= 0 and entry_int is not None:
+                size = next_addr_map.get(entry_int, 0)
+
+            in_edges: list[Any] = []
+            out_edges: list[Any] = []
+            if cache is not None and entry_int is not None:
+                try:
+                    in_edges = list(cache.query_to(entry_int, limit=32))
+                except Exception:
+                    in_edges = []
+                out_edges = _collect_outgoing_edges_for_function(cache, entry_int, size, max_edges=64)
+                for edge in out_edges:
+                    lookup_addrs.add(int(edge.to_addr))
+                for edge in in_edges[:8]:
+                    lookup_addrs.add(int(edge.from_addr))
+            raw_per_fn.append((size, in_edges, out_edges))
+
+        str_by_addr: dict[int, str] = {}
+        sym_by_addr: dict[int, str] = {}
+        if db_path is not None and lookup_addrs:
+            str_by_addr, sym_by_addr = _load_sqlite_addr_tables(
+                db_path,
+                lookup_addrs,
+                has_functions=fn_db is not None,
+                has_symbols=sym_db is not None,
+                has_strings=str_db is not None,
+            )
+
+        enriched: list[dict[str, Any]] = []
+        for fn, (size, in_edges, out_edges) in zip(capped, raw_per_fn, strict=False):
+            caller_addrs = {int(e.from_addr) for e in in_edges}
+            callee_addrs: set[int] = set()
+            ref_strings: list[str] = []
+            seen_strings: set[str] = set()
+            ref_imports: list[str] = []
+            seen_imports: set[str] = set()
+
+            for edge in out_edges:
+                dst = int(edge.to_addr)
+                if int(edge.kind) == xref_cache.KIND_CALL:
+                    callee_addrs.add(dst)
+                s_val = str_by_addr.get(dst)
+                if s_val and s_val not in seen_strings and len(ref_strings) < 4:
+                    seen_strings.add(s_val)
+                    ref_strings.append(s_val[:80])
+                sym_name = sym_by_addr.get(dst)
+                if (
+                    sym_name
+                    and not search_index.is_auto_hex_name(sym_name)
+                    and sym_name not in seen_imports
+                    and len(ref_imports) < 4
+                ):
+                    seen_imports.add(sym_name)
+                    ref_imports.append(sym_name[:80])
+
+            item = dict(fn)
+            if size > 0:
+                item["size"] = size
+            item["callers"] = len(caller_addrs)
+            item["callees"] = len(callee_addrs)
+            if ref_strings:
+                item["strings"] = ref_strings
+            if ref_imports:
+                item["imports"] = ref_imports
+            enriched.append(item)
+        return enriched
+    finally:
+        if cache is not None:
+            try:
+                cache.close()
+            except Exception:
+                pass
+
+
 class TriagePlugin:
     """进程内服务端 AI 分诊插件，直接复用 ProgramWorkspace 且严格在锁外调用外部 API。"""
 
@@ -599,6 +1091,8 @@ class TriagePlugin:
     ) -> None:
         self.config = config
         self._matrix_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self.semantic_cache = ProgramSemanticCache()
+        self.circuit_breaker = FastEnricherCircuitBreaker()
         self._client = client or (
             DecisionClient(
                 api_key=config.api_key,
@@ -619,6 +1113,46 @@ class TriagePlugin:
         if self._client is not None:
             self._client.close()
 
+    def clear_program(self, program_id: str) -> None:
+        """程序关闭或重载时清理该程序的语义标签缓存与行为矩阵缓存。"""
+
+        self.semantic_cache.clear_program(program_id)
+        stale_keys = [key for key in self._matrix_cache if key[0] == program_id]
+        for key in stale_keys:
+            self._matrix_cache.pop(key, None)
+
+    def evaluate_fast(
+        self,
+        shared_input: str | list[dict[str, Any]],
+        questions: Mapping[str, dict[str, Any]],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> DecisionResult | None:
+        """面向自动增强钩子的快速熔断调用：受 2.5s 超时与断路器保护，失败静默返回 None。"""
+
+        if not self.enabled or self._client is None or not questions:
+            return None
+        if not self.circuit_breaker.allow_request():
+            return None
+        eff_timeout = (
+            self.circuit_breaker.timeout_seconds
+            if timeout_seconds is None
+            else max(0.2, float(timeout_seconds))
+        )
+        try:
+            res = self._client.evaluate(
+                shared_input,
+                questions,
+                timeout_seconds=eff_timeout,
+                max_retries=1,
+            )
+        except Exception as exc:
+            self.circuit_breaker.record_failure()
+            _LOGGER.debug("fast triage enricher 调用失败已计入断路器：%s", exc)
+            return None
+        self.circuit_breaker.record_success()
+        return res
+
     def status_summary(self) -> dict[str, object]:
         env_proxy = bool(
             os.environ.get("HTTPS_PROXY")
@@ -634,6 +1168,8 @@ class TriagePlugin:
             "model": self.config.model if self.enabled else None,
             "proxy_configured": bool(self.config.proxy) or env_proxy,
             "rulesets": sorted(list_rulesets(self.config.rules_dir)),
+            "presets": sorted(list_presets()),
+            "circuit_breaker": self.circuit_breaker.status(),
         }
 
     def server_instructions(self) -> str:
@@ -651,13 +1187,14 @@ class TriagePlugin:
         )
         return (
             f"{base}\n"
-            f"本服务已启用内置 AI 研判引擎（model={self.config.model}，单次前向 0 output tokens 并行评估）：{auto_note}\n"
-            "能力不限于安全分诊，凡是批量筛选方法/ObjC类/Swift类型/字符串、批量反编译函数语义分类、多假设并行验证，"
-            "均可直接调用插件工具大幅节省主模型上下文与轮次：\n"
-            "1) 未知二进制先调 triage_behavior_matrix 获取全景行为画像；\n"
-            "2) 候选方法筛选用 triage_rank_functions(candidates=...) 快速锁定 Top K；\n"
-            "3) 通用批量研判/代码语义分类用 triage_evaluate（支持 noul 是非概率、choice 多分类、score 打分，"
-            "并支持传 decompile_addresses 让服务端并发反编译后一次前向分类/定位，只把高置信命中留给主模型精读）。"
+            f"本服务已启用内置 AI 逆向协处理器（model={self.config.model}，单次前向 0 output tokens 并行评估）：{auto_note}\n"
+            "统一入口工具 `triage(action=...)` 支持：\n"
+            "1) `action='behavior_matrix'`：未知二进制全景行为画像（带缓存）；\n"
+            "2) `action='rank_functions'`：CSR 微指纹 + 两阶段低置信反编译漏斗排序（无符号 FUN_/Android .so 同样有效）；\n"
+            "3) `action='evaluate'`：通用批量研判与 6 大多头预设（module_clustering / algo_protocol_id / "
+            "fun_semantic_naming / struct_field_roles / callchain_denoise / patch_diff_triage）；\n"
+            "4) `action='filter_findings'`：批量安全扫描误报过滤；\n"
+            "5) `action='patch_diff'`：跨版本函数差异安全/协议/反调试高信号分诊。"
         )
 
     def cached_matrix_summary(self, program_id: str, ruleset: str = "mobile_security") -> list[str] | None:
@@ -677,18 +1214,16 @@ class TriagePlugin:
         ext: dict[str, object] = {
             "enabled": True,
             "auto_security_scan": self.config.auto_security_scan,
-            "tools": [
-                "triage_behavior_matrix",
-                "triage_rank_functions",
-                "triage_filter_findings",
-                "triage_evaluate",
-            ],
+            "tools": ["triage"],
+            "presets": sorted(list_presets()),
+            "semantic_cache": self.semantic_cache.stats(program_id),
         }
         if triggered is not None:
             ext["cached_behavior_triggered"] = triggered
         else:
             ext["hint"] = (
-                "可先调 triage_behavior_matrix 获取全景行为画像，或直接调 security_scan 获取自动分诊结果。"
+                "可先调 triage(action='behavior_matrix', program_id=...) 获取全景行为画像，"
+                "或直接调 security_scan 获取自动分诊结果。"
             )
         return ext
     def _require_client(self) -> DecisionClient:
@@ -760,6 +1295,9 @@ class TriagePlugin:
         candidates: list[dict[str, Any]] | None = None,
         top_k: int = 30,
         min_score: float = 0.0,
+        decompile_fn: Any | None = None,
+        focus: str | None = None,
+        use_fingerprints: bool | None = None,
     ) -> dict[str, Any]:
         client = self._require_client()
         goal = goal.strip()
@@ -789,26 +1327,63 @@ class TriagePlugin:
                 "program_id": program_id,
                 "goal": goal,
                 "candidates_evaluated": 0,
+                "fingerprints_used": False,
+                "stage2_refined_count": 0,
                 "ranked": [],
                 "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
             }
 
+        unnamed_count = sum(
+            1
+            for fn in resolved
+            if search_index.is_auto_hex_name(str(fn.get("name") or ""))
+            or str(fn.get("name") or "").startswith("FUN_")
+        )
+        should_fp = (
+            bool(use_fingerprints)
+            if use_fingerprints is not None
+            else (unnamed_count >= max(1, int(len(resolved) * 0.3)))
+        )
+        fingerprints_used = False
+        if should_fp and workspace is not None:
+            try:
+                resolved = build_csr_micro_fingerprints(
+                    workspace,
+                    program_id,
+                    resolved,
+                    limit=min(len(resolved), 250),
+                ) + resolved[250:]
+                fingerprints_used = True
+            except Exception as exc:
+                _LOGGER.debug("CSR 微指纹构建降级跳过：%s", exc)
+
+        effective_goal = f"{goal} (focus: {focus.strip()})" if focus and focus.strip() else goal
         scored: list[dict[str, Any]] = []
         total_in = 0
         total_out = 0
         total_reqs = 0
         for start in range(0, len(resolved), _RANK_BATCH_SIZE):
             batch = resolved[start : start + _RANK_BATCH_SIZE]
-            lines = [f"Reverse-engineering goal: {goal}", "", "Candidate functions:"]
+            lines = [f"Reverse-engineering goal: {effective_goal}", "", "Candidate functions:"]
             questions: dict[str, dict[str, Any]] = {}
             for idx_offset, fn in enumerate(batch):
                 idx = start + idx_offset
                 addr = str(fn.get("entry_point") or fn.get("address") or "")
                 name = str(fn.get("name") or "")
                 sig = str(fn.get("signature") or "")
-                lines.append(f"[{idx}] {addr} | {name} | {sig}")
+                fp_parts: list[str] = []
+                if fn.get("size"):
+                    fp_parts.append(f"size={fn['size']}B")
+                if "callers" in fn or "callees" in fn:
+                    fp_parts.append(f"callers={fn.get('callers', 0)},callees={fn.get('callees', 0)}")
+                if fn.get("imports"):
+                    fp_parts.append(f"imports={fn['imports'][:4]}")
+                if fn.get("strings"):
+                    fp_parts.append(f"strings={fn['strings'][:4]}")
+                fp_suffix = f" | {' ; '.join(fp_parts)}" if fp_parts else ""
+                lines.append(f"[{idx}] {addr} | {name} | {sig}{fp_suffix}")
                 questions[f"fn_{idx}"] = make_score_question(
-                    f"Rate how relevant candidate [{idx}] ({name}) is to the goal: {goal}",
+                    f"Rate how relevant candidate [{idx}] ({name}) is to the goal: {effective_goal}",
                     _RANK_RUBRIC,
                 )
             result = client.evaluate("\n".join(lines), questions)
@@ -821,37 +1396,115 @@ class TriagePlugin:
                 raw_score = ans.get("score")
                 score = float(raw_score) + 1.0 if isinstance(raw_score, (int, float)) else 0.0
                 confidence = float(ans.get("confidence", 0.0))
-                if score >= min_score:
-                    scored.append(
-                        {
-                            "entry_point": str(fn.get("entry_point") or fn.get("address") or ""),
-                            "name": str(fn.get("name") or ""),
-                            "signature": str(fn.get("signature") or ""),
-                            "score": round(score, 4),
-                            "confidence": round(confidence, 4),
-                        }
-                    )
+                entry_row: dict[str, Any] = {
+                    "entry_point": str(fn.get("entry_point") or fn.get("address") or ""),
+                    "name": str(fn.get("name") or ""),
+                    "signature": str(fn.get("signature") or ""),
+                    "score": round(score, 4),
+                    "confidence": round(confidence, 4),
+                }
+                if fn.get("size"):
+                    entry_row["size"] = int(fn["size"])
+                if fn.get("strings"):
+                    entry_row["strings"] = list(fn["strings"][:4])
+                if fn.get("imports"):
+                    entry_row["imports"] = list(fn["imports"][:4])
+                scored.append(entry_row)
 
-        scored.sort(key=lambda item: (item["score"], item["confidence"]), reverse=True)
+        # 2-stage 低置信并行反编译漏斗：最多挑 12 个低置信(<0.55)或中高分模糊候选做精排
+        stage2_refined_count = 0
+        if callable(decompile_fn) and scored:
+            ambiguous: list[tuple[int, dict[str, Any]]] = []
+            for pos, row in enumerate(scored):
+                addr = row.get("entry_point", "")
+                if not addr:
+                    continue
+                size_val = int(row.get("size", 0) or 0)
+                if size_val and size_val < 64:
+                    continue
+                conf_val = float(row.get("confidence", 0.0))
+                score_val = float(row.get("score", 0.0))
+                if conf_val < 0.55 or (score_val >= 2.5 and conf_val < 0.78):
+                    ambiguous.append((pos, row))
+            ambiguous.sort(
+                key=lambda pair: (float(pair[1]["score"]), -float(pair[1]["confidence"])),
+                reverse=True,
+            )
+            stage2_picks = ambiguous[:12]
+            if stage2_picks:
+                seed_items = [
+                    {"address": pair[1]["entry_point"], "name": pair[1]["name"]}
+                    for pair in stage2_picks
+                ]
+                snippets = run_parallel_snippets(
+                    decompile_fn,
+                    program_id,
+                    seed_items,
+                    max_targets=12,
+                )
+                s2_lines = [
+                    f"Reverse-engineering goal: {effective_goal}",
+                    "",
+                    "Stage-2 decompiled candidates (boilerplate stripped):",
+                ]
+                s2_questions: dict[str, dict[str, Any]] = {}
+                s2_map: list[tuple[int, int]] = []
+                for local_idx, (orig_pos, row) in enumerate(stage2_picks):
+                    snippet = snippets.get(local_idx)
+                    if not snippet:
+                        continue
+                    s2_lines.append(
+                        f"[{local_idx}] {row['entry_point']} | {row['name']}\n{snippet}"
+                    )
+                    s2_questions[f"s2_{local_idx}"] = make_score_question(
+                        f"Using the decompiled C code, rate how relevant candidate [{local_idx}] "
+                        f"({row['name']}) is to the goal: {effective_goal}",
+                        _RANK_RUBRIC,
+                    )
+                    s2_map.append((local_idx, orig_pos))
+                if s2_questions:
+                    s2_res = client.evaluate("\n".join(s2_lines), s2_questions)
+                    total_in += s2_res.input_tokens
+                    total_out += s2_res.output_tokens
+                    total_reqs += s2_res.requests_made
+                    for local_idx, orig_pos in s2_map:
+                        ans = s2_res.answers.get(f"s2_{local_idx}", {})
+                        raw_score = ans.get("score")
+                        if isinstance(raw_score, (int, float)):
+                            scored[orig_pos]["stage1_score"] = scored[orig_pos]["score"]
+                            scored[orig_pos]["score"] = round(float(raw_score) + 1.0, 4)
+                            scored[orig_pos]["confidence"] = round(
+                                float(ans.get("confidence", scored[orig_pos]["confidence"])), 4
+                            )
+                            scored[orig_pos]["stage2_refined"] = True
+                            stage2_refined_count += 1
+
+        filtered_scored = [row for row in scored if float(row["score"]) >= min_score]
+        filtered_scored.sort(key=lambda item: (item["score"], item["confidence"]), reverse=True)
         response: dict[str, Any] = {
             "program_id": program_id,
             "goal": goal,
             "candidates_evaluated": len(resolved),
-            "ranked": scored[:top_k],
+            "fingerprints_used": fingerprints_used,
+            "stage2_refined_count": stage2_refined_count,
+            "ranked": filtered_scored[:top_k],
             "usage": {
                 "input_tokens": total_in,
                 "output_tokens": total_out,
                 "requests_made": total_reqs,
             },
         }
-        if candidates is None and not name_filter:
-            unnamed = sum(1 for fn in resolved if str(fn.get("name") or "").startswith("FUN_"))
-            if unnamed >= max(5, int(len(resolved) * 0.7)):
-                response["hint"] = (
-                    "当前候选集大部分为无符号 FUN_ 函数（常见于 stripped 或 fast 档位大二进制）；"
-                    "建议传 name_filter，或先用 objc_classes / swift_types / strings_list + "
-                    "references_list 缩小范围后直接传入 candidates 参数打分。"
-                )
+        if (
+            candidates is None
+            and not name_filter
+            and not fingerprints_used
+            and stage2_refined_count == 0
+            and unnamed_count >= max(5, int(len(resolved) * 0.7))
+        ):
+            response["hint"] = (
+                "当前候选集大部分为无符号 FUN_ 函数；建议先用 strings_list / references_list 缩小范围后"
+                "传入 candidates，或确保已生成 GMCPXRF1 索引以启用 CSR 微指纹。"
+            )
         return response
 
     def filter_findings(
@@ -1082,6 +1735,43 @@ class TriagePlugin:
             "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
         }
 
+    def _cache_preset_results(
+        self, program_id: str | None, preset_name: str, rows: Sequence[Mapping[str, Any]]
+    ) -> None:
+        if not program_id:
+            return
+        for row in rows:
+            conf = float(row.get("confidence", 0.0))
+            if conf < 0.70:
+                continue
+            item = row.get("item")
+            if not isinstance(item, Mapping):
+                continue
+            keys = [
+                str(item[k]).strip()
+                for k in ("entry_point", "address", "name", "class_name", "symbol")
+                if item.get(k) and str(item[k]).strip()
+            ]
+            if not keys:
+                continue
+            label: dict[str, Any] = {"confidence": conf}
+            if preset_name == "module_clustering":
+                label["owner"] = row.get("owner")
+                label["domain"] = row.get("domain")
+                label["is_noise"] = row.get("is_noise")
+            elif preset_name == "fun_semantic_naming":
+                if row.get("suggested_name"):
+                    label["suggested_name"] = row["suggested_name"]
+                else:
+                    continue
+            elif preset_name == "callchain_denoise":
+                label["role"] = row.get("role")
+                label["is_noise"] = row.get("is_noise")
+            else:
+                continue
+            for key in keys:
+                self.semantic_cache.put(program_id, key, label)
+
     def evaluate_batch(
         self,
         *,
@@ -1092,15 +1782,69 @@ class TriagePlugin:
         choices: Mapping[str, str] | None = None,
         rubric: Sequence[str] | None = None,
         questions: Mapping[str, dict[str, Any]] | None = None,
+        preset: str | None = None,
+        focus: str | None = None,
+        program_id: str | None = None,
         top_k: int = 50,
     ) -> dict[str, Any]:
-        """通用单次前向研判引擎：支持任意代码/方法/类/字符串/假设的 noul/choice/score 批量评估。"""
+        """通用单次前向研判引擎：支持多头预设、自定义 questions 或 noul/choice/score 批量评估。"""
 
         client = self._require_client()
         if mode not in {"noul", "choice", "score"}:
             raise ToolInputError("mode 必须是 noul、choice 或 score")
         if not 1 <= top_k <= 500:
             raise ToolInputError("top_k 必须在 1 到 500 之间")
+
+        if preset is not None and preset.strip():
+            preset_name = preset.strip().lower()
+            spec = get_preset_spec(preset_name)
+            if spec is None:
+                valid = ", ".join(sorted(list_presets()))
+                raise ToolInputError(f"未知预设 '{preset_name}'，可用预设：{valid}")
+            if not items:
+                raise ToolInputError("使用 preset 时必须提供非空 items 或 decompile_addresses")
+            heads_per_item = int(spec["heads_per_item"])
+            batch_size = max(1, MAX_QUESTIONS_PER_REQUEST // heads_per_item)
+            capped_items = items[:_MAX_RANK_CANDIDATES]
+            all_rows: list[dict[str, Any]] = []
+            total_in = 0
+            total_out = 0
+            total_reqs = 0
+            for start in range(0, len(capped_items), batch_size):
+                batch = capped_items[start : start + batch_size]
+                lines: list[str] = []
+                if shared_context and shared_context.strip():
+                    lines.append(shared_context.strip()[:12_000])
+                    lines.append("")
+                if focus and focus.strip():
+                    lines.append(f"Focus: {focus.strip()}")
+                    lines.append("")
+                lines.append(f"Items to evaluate (preset={preset_name}):")
+                for offset_i, item in enumerate(batch):
+                    idx = start + offset_i
+                    lines.append(f"[{idx}] {json.dumps(item, ensure_ascii=False)[:2000]}")
+                preset_qs, postprocessor = build_preset(
+                    preset_name, batch, focus=focus, index_offset=start
+                )
+                res = client.evaluate("\n".join(lines), preset_qs)
+                total_in += res.input_tokens
+                total_out += res.output_tokens
+                total_reqs += res.requests_made
+                all_rows.extend(postprocessor(res.answers))
+
+            self._cache_preset_results(program_id, preset_name, all_rows)
+            return {
+                "mode": "preset",
+                "preset": preset_name,
+                "heads_per_item": heads_per_item,
+                "evaluated": len(capped_items),
+                "results": all_rows[:top_k],
+                "usage": {
+                    "input_tokens": total_in,
+                    "output_tokens": total_out,
+                    "requests_made": total_reqs,
+                },
+            }
 
         if questions is not None:
             if not questions or len(questions) > MAX_QUESTIONS_PER_REQUEST:
@@ -1131,7 +1875,7 @@ class TriagePlugin:
             }
 
         if not items:
-            raise ToolInputError("未提供 questions 时，必须提供非空 items 或 decompile_addresses")
+            raise ToolInputError("未提供 questions/preset 时，必须提供非空 items 或 decompile_addresses")
         q_text = (question or "").strip()
         if not q_text:
             raise ToolInputError("批量条目研判必须提供 question")
@@ -1201,6 +1945,193 @@ class TriagePlugin:
             },
         }
 
+    def patch_diff_triage(
+        self,
+        old_program_id: str,
+        new_program_id: str,
+        workspace: Any,
+        *,
+        program_locks: Any | None = None,
+        focus: str | None = None,
+        limit: int = 150,
+    ) -> dict[str, Any]:
+        """跨版本二进制补丁差异分诊：先快速确定性初筛，再单次前向 patch_diff_triage 预设精筛。"""
+
+        self._require_client()
+        if not old_program_id or not new_program_id:
+            raise ToolInputError("patch_diff 必须同时提供 program_id 与 compare_program_id")
+        if old_program_id == new_program_id:
+            raise ToolInputError("program_id 与 compare_program_id 不能相同")
+        eff_limit = max(1, min(int(limit), 333))
+
+        scan_cap = 20_000
+        old_fns = self._collect_functions(
+            workspace, program_locks, old_program_id, contains=None, offset=0, limit=scan_cap
+        )
+        new_fns = self._collect_functions(
+            workspace, program_locks, new_program_id, contains=None, offset=0, limit=scan_cap
+        )
+
+        # 用 CSR 微指纹为前 500 个函数补充 size / strings / imports 特征
+        old_fp = build_csr_micro_fingerprints(workspace, old_program_id, old_fns, limit=500)
+        if len(old_fns) > 500:
+            old_fp.extend(old_fns[500:])
+        new_fp = build_csr_micro_fingerprints(workspace, new_program_id, new_fns, limit=500)
+        if len(new_fns) > 500:
+            new_fp.extend(new_fns[500:])
+
+        def _fn_key(fn: Mapping[str, Any]) -> str:
+            name = str(fn.get("name") or "").strip()
+            if name and not search_index.is_auto_hex_name(name):
+                return f"sym:{name}"
+            return f"addr:{fn.get('entry_point') or fn.get('address') or ''}"
+
+        def _norm_hash(fn: Mapping[str, Any]) -> str:
+            payload = {
+                "signature": str(fn.get("signature") or ""),
+                "size": int(fn.get("size", 0) or 0),
+                "callers": int(fn.get("callers", 0) or 0),
+                "callees": int(fn.get("callees", 0) or 0),
+                "strings": list(fn.get("strings") or []),
+                "imports": list(fn.get("imports") or []),
+            }
+            return hashlib.sha256(
+                json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+
+        old_map = {_fn_key(fn): fn for fn in old_fp}
+        new_map = {_fn_key(fn): fn for fn in new_fp}
+
+        diff_items: list[dict[str, Any]] = []
+        added_count = 0
+        removed_count = 0
+        modified_count = 0
+
+        for key, nfn in new_map.items():
+            ofn = old_map.get(key)
+            if ofn is None:
+                added_count += 1
+                diff_items.append(
+                    {
+                        "diff_kind": "added",
+                        "name": nfn.get("name", ""),
+                        "new_address": nfn.get("entry_point", ""),
+                        "new_size": int(nfn.get("size", 0) or 0),
+                        "new_strings": list(nfn.get("strings") or [])[:4],
+                        "new_imports": list(nfn.get("imports") or [])[:4],
+                        "_magnitude": 3
+                        + len(nfn.get("strings") or [])
+                        + len(nfn.get("imports") or []),
+                    }
+                )
+            else:
+                ohash = _norm_hash(ofn)
+                nhash = _norm_hash(nfn)
+                if ohash != nhash:
+                    modified_count += 1
+                    old_sz = int(ofn.get("size", 0) or 0)
+                    new_sz = int(nfn.get("size", 0) or 0)
+                    old_str = set(ofn.get("strings") or [])
+                    new_str = set(nfn.get("strings") or [])
+                    old_imp = set(ofn.get("imports") or [])
+                    new_imp = set(nfn.get("imports") or [])
+                    delta_sz = new_sz - old_sz
+                    mag = (
+                        abs(delta_sz) // 16
+                        + len(new_str ^ old_str) * 3
+                        + len(new_imp ^ old_imp) * 2
+                        + (2 if ofn.get("signature") != nfn.get("signature") else 0)
+                    )
+                    diff_items.append(
+                        {
+                            "diff_kind": "modified",
+                            "name": nfn.get("name", ""),
+                            "old_address": ofn.get("entry_point", ""),
+                            "new_address": nfn.get("entry_point", ""),
+                            "size_delta": delta_sz,
+                            "old_size": old_sz,
+                            "new_size": new_sz,
+                            "added_strings": sorted(new_str - old_str)[:4],
+                            "added_imports": sorted(new_imp - old_imp)[:4],
+                            "old_hash": ohash,
+                            "new_hash": nhash,
+                            "_magnitude": max(1, mag),
+                        }
+                    )
+
+        for key, ofn in old_map.items():
+            if key not in new_map:
+                removed_count += 1
+                diff_items.append(
+                    {
+                        "diff_kind": "removed",
+                        "name": ofn.get("name", ""),
+                        "old_address": ofn.get("entry_point", ""),
+                        "old_size": int(ofn.get("size", 0) or 0),
+                        "old_strings": list(ofn.get("strings") or [])[:4],
+                        "_magnitude": 1 + len(ofn.get("strings") or []),
+                    }
+                )
+
+        if not diff_items:
+            return {
+                "old_program_id": old_program_id,
+                "new_program_id": new_program_id,
+                "summary": {
+                    "added_count": 0,
+                    "removed_count": 0,
+                    "modified_count": 0,
+                    "evaluated": 0,
+                },
+                "high_signal": [],
+                "all_changes": [],
+                "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
+            }
+
+        diff_items.sort(key=lambda d: int(d.get("_magnitude", 0)), reverse=True)
+        selected = [
+            {k: v for k, v in item.items() if k != "_magnitude"}
+            for item in diff_items[:eff_limit]
+        ]
+
+        evaluated = self.evaluate_batch(
+            shared_context=(
+                f"Cross-version binary patch diff between old={old_program_id} and new={new_program_id}."
+            ),
+            items=selected,
+            preset="patch_diff_triage",
+            focus=focus,
+            top_k=len(selected),
+        )
+        rows = evaluated.get("results", [])
+        high_signal = [
+            r
+            for r in rows
+            if float(r.get("is_high_signal", 0.0)) >= 0.5
+            or float(r.get("audit_priority", 0.0)) >= 3.5
+            or r.get("change_nature")
+            in {
+                "security_vuln_fix",
+                "crypto_protocol_change",
+                "anti_tamper_hardening",
+                "new_attack_surface",
+            }
+        ]
+        return {
+            "old_program_id": old_program_id,
+            "new_program_id": new_program_id,
+            "summary": {
+                "added_count": added_count,
+                "removed_count": removed_count,
+                "modified_count": modified_count,
+                "evaluated": len(selected),
+                "high_signal_count": len(high_signal),
+            },
+            "high_signal": high_signal,
+            "all_changes": rows,
+            "usage": evaluated.get("usage", {"input_tokens": 0, "output_tokens": 0, "requests_made": 0}),
+        }
+
 
 def run_parallel_snippets(
     decompile_fn: Any,
@@ -1209,10 +2140,11 @@ def run_parallel_snippets(
     *,
     max_targets: int = 20,
     max_workers: int | None = None,
+    max_chars: int = 1500,
 ) -> dict[int, str]:
     targets: list[tuple[int, str]] = []
     for idx, item in enumerate(items):
-        addr = item.get("function_address") or item.get("address")
+        addr = item.get("function_address") or item.get("address") or item.get("entry_point")
         if isinstance(addr, str) and addr.strip():
             targets.append((idx, addr.strip()))
         if len(targets) >= max_targets:
@@ -1234,11 +2166,14 @@ def run_parallel_snippets(
                 program_id=program_id,
                 address=addr,
                 timeout_seconds=15,
-                max_chars=2000,
+                max_chars=max(4000, max_chars * 2),
                 resolve_objc=False,
             )
             if isinstance(dec, dict) and isinstance(dec.get("c"), str):
-                return idx, dec["c"].replace("\n", " ")[:1500]
+                cleaned = strip_decompile_boilerplate(dec["c"], max_chars=max_chars)
+                if cleaned:
+                    return idx, cleaned
+                return idx, dec["c"].replace("\n", " ")[:max_chars]
         except Exception:
             return idx, None
         return idx, None

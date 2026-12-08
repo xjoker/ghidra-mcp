@@ -5,10 +5,11 @@ from itertools import chain, islice
 import re
 from typing import Any, Iterable, Literal
 
+from .. import memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import ensure_search_index, query_strings, query_symbols
-from .navigation import ToolInputError
+from .navigation import ToolInputError, unsigned_bytes
 
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
 _FAST_PROFILE_XREF_HINT = (
@@ -46,8 +47,9 @@ def _symbol_entry(symbol: Any) -> tuple[str, dict[str, object]]:
 
 
 def _unquote_string_value(value: str) -> str:
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1]
+    for prefix in ('u8"', 'u"', 'U"', 'L"', '"'):
+        if value.startswith(prefix) and value.endswith('"') and len(value) >= len(prefix) + 1:
+            return value[len(prefix) : -1]
     return value
 
 
@@ -118,6 +120,39 @@ def _new_pseudo_disassembler(program: Any) -> Any:
     from ghidra.app.util import PseudoDisassembler
 
     return PseudoDisassembler(program)
+
+
+def _is_aarch64_program(program: Any) -> bool:
+    lang_id_fn = getattr(program, "getLanguageID", None)
+    if not callable(lang_id_fn):
+        return False
+    return "aarch64" in str(lang_id_fn()).lower()
+
+
+def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: Any) -> Any | None:
+    existing_fn = getattr(workspace, "get_existing_memory_mirror", None)
+    if callable(existing_fn):
+        mirror = existing_fn(program_id)
+        if mirror is not None:
+            return mirror
+    getter = getattr(workspace, "get_memory_mirror", None)
+    if not callable(getter):
+        return None
+    get_memory = getattr(program, "getMemory", None)
+    if callable(get_memory):
+        blocks = [
+            block
+            for block in get_memory().getBlocks()
+            if block.isInitialized() and int(block.getSize()) > 0
+        ]
+        try:
+            return getter(program_id, api, blocks, unsigned_bytes)
+        except TypeError:
+            pass
+    try:
+        return getter(program_id)
+    except TypeError:
+        return None
 
 
 def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
@@ -253,66 +288,104 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     f"扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= {hex(max_span)}）；"
                     "更大范围请分块查询"
                 )
-            pseudo = _new_pseudo_disassembler(program)
             existing_pairs = {(item["from"], item["to"]) for item in found}
-            decoded = 0
-            failures = 0
-            scanned = 0
-            for index in range(candidate_count):
-                if len(found) >= limit:
+            mmap_matches: list[dict[str, object]] | None = None
+            if _is_aarch64_program(program):
+                mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+                if mirror is not None:
+                    mmap_matches = memory_cache.scan_arm64_adrp_refs(
+                        mirror,
+                        int(resolved.getOffset()),
+                        int(start.getOffset()),
+                        int(end.getOffset()),
+                        limit=limit + 1,
+                    )
+            if mmap_matches is not None:
+                scan_truncated = len(found) >= limit
+                if scan_truncated:
                     truncated = True
-                    break
-                candidate = start.add(index * alignment)
-                scanned += 1
-                if (
-                    listing.getInstructionContaining(candidate) is not None
-                    or listing.getDefinedDataContaining(candidate) is not None
-                ):
-                    continue
-                try:
-                    instruction = pseudo.disassemble(candidate)
-                except Exception:
-                    failures += 1
-                    continue
-                if instruction is None:
-                    failures += 1
-                    continue
-                decoded += 1
-                if direction not in {"to", "both"}:
-                    continue
-                flows = instruction.getDefaultFlows() or ()
-                if resolved not in flows:
-                    continue
-                pair = (str(candidate), str(resolved))
-                if pair in existing_pairs:
-                    continue
-                existing_pairs.add(pair)
-                found.append(
-                    {
-                        "from": pair[0],
-                        "to": pair[1],
-                        "type": str(instruction.getFlowType()),
-                        "operand_index": -1,
-                        "primary": False,
-                        "direction": "to",
-                        "provenance": "pseudo_disassembly",
-                        "source": "PSEUDO_DISASSEMBLY",
-                        "confidence": "inferred",
-                    }
-                )
-            if len(found) > limit:
-                truncated = True
-                found = found[:limit]
-            scan = {
-                "start": str(start),
-                "end": str(end),
-                "instruction_alignment": alignment,
-                "candidate_addresses": candidate_count,
-                "scanned_addresses": scanned,
-                "decoded_instructions": decoded,
-                "decode_failures": failures,
-                "complete": failures == 0 and scanned == candidate_count,
-            }
+                else:
+                    for item in mmap_matches:
+                        pair = (str(item["from"]), str(resolved))
+                        if pair in existing_pairs:
+                            continue
+                        if len(found) >= limit:
+                            truncated = True
+                            scan_truncated = True
+                            break
+                        existing_pairs.add(pair)
+                        found.append({**item, "to": pair[1]})
+                scan = {
+                    "start": str(start),
+                    "end": str(end),
+                    "instruction_alignment": alignment,
+                    "candidate_addresses": candidate_count,
+                    "scanned_addresses": candidate_count,
+                    "decoded_instructions": candidate_count,
+                    "decode_failures": 0,
+                    "complete": not scan_truncated,
+                    "source": "mmap_arm64_scan",
+                }
+            else:
+                pseudo = _new_pseudo_disassembler(program)
+                decoded = 0
+                failures = 0
+                scanned = 0
+                for index in range(candidate_count):
+                    if len(found) >= limit:
+                        truncated = True
+                        break
+                    candidate = start.add(index * alignment)
+                    scanned += 1
+                    if (
+                        listing.getInstructionContaining(candidate) is not None
+                        or listing.getDefinedDataContaining(candidate) is not None
+                    ):
+                        continue
+                    try:
+                        instruction = pseudo.disassemble(candidate)
+                    except Exception:
+                        failures += 1
+                        continue
+                    if instruction is None:
+                        failures += 1
+                        continue
+                    decoded += 1
+                    if direction not in {"to", "both"}:
+                        continue
+                    flows = instruction.getDefaultFlows() or ()
+                    if resolved not in flows:
+                        continue
+                    pair = (str(candidate), str(resolved))
+                    if pair in existing_pairs:
+                        continue
+                    existing_pairs.add(pair)
+                    found.append(
+                        {
+                            "from": pair[0],
+                            "to": pair[1],
+                            "type": str(instruction.getFlowType()),
+                            "operand_index": -1,
+                            "primary": False,
+                            "direction": "to",
+                            "provenance": "pseudo_disassembly",
+                            "source": "PSEUDO_DISASSEMBLY",
+                            "confidence": "inferred",
+                        }
+                    )
+                if len(found) > limit:
+                    truncated = True
+                    found = found[:limit]
+                scan = {
+                    "start": str(start),
+                    "end": str(end),
+                    "instruction_alignment": alignment,
+                    "candidate_addresses": candidate_count,
+                    "scanned_addresses": scanned,
+                    "decoded_instructions": decoded,
+                    "decode_failures": failures,
+                    "complete": failures == 0 and scanned == candidate_count,
+                }
         result: dict[str, object] = {
             "requested_address": str(resolved),
             "references": found,

@@ -4,6 +4,7 @@ from itertools import islice
 from typing import Any
 
 from .. import memory_cache
+from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import ensure_search_index, query_functions
@@ -31,6 +32,20 @@ def _address(api: Any, value: str) -> Any:
     if address is None:
         raise ToolInputError(f"无法解析地址：{value}")
     return address
+
+
+def _assert_not_busy_for_fallback(workspace: Any, program_id: str) -> None:
+    """在镜像无法满足读取、准备回退到 Ghidra API 前，确保程序未处于后台分析忙碌状态。"""
+
+    ensure_idle = getattr(workspace, "ensure_idle", None)
+    if callable(ensure_idle):
+        ensure_idle(program_id)
+    for attr in ("is_analyzing", "is_program_busy"):
+        checker = getattr(workspace, attr, None)
+        if callable(checker) and checker(program_id):
+            raise ProgramBusyError(
+                "program_busy：程序正在分析中，所请求内存范围不在 mmap 镜像内，禁止无锁回退到 Ghidra"
+            )
 
 
 def _function_json(function: Any) -> dict[str, object]:
@@ -80,16 +95,15 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
         resolved_text: str
         data: bytes
-        if mirror is not None:
-            mirrored = memory_cache.read_bytes_from_mirror(mirror, address, length)
-            if mirrored is not None:
-                resolved_text, data = mirrored
-            else:
-                api = workspace.get(program_id)
-                resolved = _address(api, address)
-                resolved_text = str(resolved)
-                data = unsigned_bytes(api.getBytes(resolved, length))
+        mirrored = (
+            memory_cache.read_bytes_from_mirror(mirror, address, length)
+            if mirror is not None
+            else None
+        )
+        if mirrored is not None:
+            resolved_text, data = mirrored
         else:
+            _assert_not_busy_for_fallback(workspace, program_id)
             api = workspace.get(program_id)
             resolved = _address(api, address)
             resolved_text = str(resolved)
@@ -119,7 +133,21 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
     def _memory_read_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
         pid = bound_args.get("program_id")
         checker = getattr(workspace, "has_existing_memory_mirror", None)
-        return isinstance(pid, str) and callable(checker) and bool(checker(pid))
+        if not (isinstance(pid, str) and callable(checker) and bool(checker(pid))):
+            return False
+        existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
+        if not callable(existing_mirror_fn):
+            return True
+        mirror = existing_mirror_fn(pid)
+        if mirror is None:
+            return False
+        address = bound_args.get("address")
+        length = bound_args.get("length")
+        if not isinstance(address, str) or not isinstance(length, int):
+            return False
+        if not 1 <= length <= 1_048_576:
+            return False
+        return memory_cache.read_bytes_from_mirror(mirror, address, length) is not None
 
     memory_read._can_bypass_program_busy = _memory_read_can_bypass_busy  # type: ignore[attr-defined]
 

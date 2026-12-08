@@ -7,12 +7,14 @@ Python 匿名堆占用近似 0 MB，由 Linux OS Page Cache 自动管理热点�
 
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 import json
 import logging
 import mmap
 import os
 from pathlib import Path
+import sys
 import threading
 from time import monotonic
 from typing import Any
@@ -405,3 +407,190 @@ def search_bytes_in_mirror(
         "total_bytes": total_bytes,
         "next_address": None,
     }
+
+
+def scan_arm64_adrp_refs(
+    mirror: MemoryMirror,
+    target_addr: int,
+    scan_start: int,
+    scan_end: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]] | None:
+    """在只读 mmap 镜像上零拷贝解码 ARM64 ADRP+ADD/LDR 与 ADR 引用。
+
+    ``[scan_start, scan_end]`` 为闭区间指令起始地址（4 字节对齐）；若区间未被镜像块完整覆盖返回 None。
+    """
+
+    mm = mirror.mapping
+    if mm is None:
+        return None
+    if scan_start < 0 or scan_end < scan_start or (scan_start & 3) != 0 or (scan_end & 3) != 0:
+        return None
+
+    parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
+    for blk in mirror.blocks:
+        s_val = _parse_hex_address(blk.start_text)
+        if s_val is None:
+            continue
+        if blk.size > 0:
+            parsed_blocks.append((s_val, s_val + blk.size, blk))
+    if not parsed_blocks:
+        return None
+    parsed_blocks.sort(key=lambda item: item[0])
+
+    end_exclusive = scan_end + 4
+    cur = scan_start
+    segments: list[tuple[int, int, int, str]] = []
+    for b_start, b_end, blk in parsed_blocks:
+        if b_end <= cur:
+            continue
+        if b_start > cur:
+            return None
+        seg_end = min(b_end, end_exclusive)
+        file_start = blk.file_offset + (cur - b_start)
+        file_end = blk.file_offset + (seg_end - b_start)
+        segments.append((cur, file_start, file_end, blk.start_text))
+        cur = seg_end
+        if cur >= end_exclusive:
+            break
+    if cur < end_exclusive or not segments:
+        return None
+    if limit <= 0:
+        return []
+
+    addr_template = segments[0][3]
+    target_text = _format_hex_address(target_addr, addr_template)
+    matches: list[dict[str, object]] = []
+    adrp_regs: dict[int, tuple[int, int]] = {}
+    idx = 0
+    is_little = sys.byteorder == "little"
+
+    for seg_pc_start, file_start, file_end, _ in segments:
+        mv: memoryview | None = None
+        words_mv: memoryview | None = None
+        try:
+            if is_little:
+                mv = memoryview(mm)[file_start:file_end]
+                words_mv = mv.cast("I")
+                words_seq: Any = words_mv
+            else:
+                buf = array("I")
+                buf.frombytes(mm[file_start:file_end])
+                buf.byteswap()
+                words_seq = buf
+
+            pc = seg_pc_start
+            for word in words_seq:
+                op_adr = word & 0x9F000000
+                if op_adr == 0x90000000:  # ADRP Xd, imm
+                    rd = word & 0x1F
+                    if rd != 31:
+                        imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 0x3)
+                        if imm21 & 0x100000:
+                            imm21 -= 0x200000
+                        adrp_regs[rd] = ((pc & ~0xFFF) + (imm21 << 12), idx)
+                elif op_adr == 0x10000000:  # ADR Xd, imm
+                    rd = word & 0x1F
+                    if rd in adrp_regs:
+                        del adrp_regs[rd]
+                    imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 0x3)
+                    if imm21 & 0x100000:
+                        imm21 -= 0x200000
+                    if pc + imm21 == target_addr:
+                        matches.append(
+                            {
+                                "from": _format_hex_address(pc, addr_template),
+                                "to": target_text,
+                                "type": "DATA",
+                                "operand_index": -1,
+                                "primary": False,
+                                "direction": "to",
+                                "provenance": "mmap_arm64_scan",
+                                "source": "mmap_arm64_scan",
+                                "confidence": "inferred",
+                            }
+                        )
+                        if len(matches) >= limit:
+                            return matches
+                elif adrp_regs:
+                    if (word & 0xFF800000) == 0x91000000:  # ADD Xd, Xn, #imm12{, LSL #12}
+                        rn = (word >> 5) & 0x1F
+                        entry = adrp_regs.get(rn)
+                        if entry is not None:
+                            page, adrp_i = entry
+                            if idx - adrp_i <= 16:
+                                imm = (word >> 10) & 0xFFF
+                                if word & 0x00400000:
+                                    imm <<= 12
+                                if page + imm == target_addr:
+                                    matches.append(
+                                        {
+                                            "from": _format_hex_address(pc, addr_template),
+                                            "to": target_text,
+                                            "type": "DATA",
+                                            "operand_index": -1,
+                                            "primary": False,
+                                            "direction": "to",
+                                            "provenance": "mmap_arm64_scan",
+                                            "source": "mmap_arm64_scan",
+                                            "confidence": "inferred",
+                                        }
+                                    )
+                                    if len(matches) >= limit:
+                                        return matches
+                            else:
+                                del adrp_regs[rn]
+                        rd = word & 0x1F
+                        if rd in adrp_regs:
+                            del adrp_regs[rd]
+                    elif (word & 0x3B000000) == 0x39000000:  # LDR/STR unsigned offset
+                        rn = (word >> 5) & 0x1F
+                        entry = adrp_regs.get(rn)
+                        if entry is not None:
+                            page, adrp_i = entry
+                            if idx - adrp_i <= 16:
+                                size = (word >> 30) & 3
+                                v_bit = (word >> 26) & 1
+                                opc = (word >> 22) & 3
+                                scale = 4 if (v_bit and opc >= 2) else size
+                                offset = ((word >> 10) & 0xFFF) << scale
+                                if page + offset == target_addr:
+                                    matches.append(
+                                        {
+                                            "from": _format_hex_address(pc, addr_template),
+                                            "to": target_text,
+                                            "type": "DATA",
+                                            "operand_index": -1,
+                                            "primary": False,
+                                            "direction": "to",
+                                            "provenance": "mmap_arm64_scan",
+                                            "source": "mmap_arm64_scan",
+                                            "confidence": "inferred",
+                                        }
+                                    )
+                                    if len(matches) >= limit:
+                                        return matches
+                            else:
+                                del adrp_regs[rn]
+                        if ((word >> 26) & 1) == 0 and ((word >> 22) & 3) != 0:
+                            rt = word & 0x1F
+                            if rt in adrp_regs:
+                                del adrp_regs[rt]
+                    elif (
+                        (word & 0xFC000000) == 0x14000000
+                        or (word & 0xFFFFFC1F) == 0xD61F0000
+                        or (word & 0xFFFFFC1F) == 0xD65F0000
+                        or (word & 0xFFFFFBFF) == 0xD65F0BFF
+                    ):
+                        adrp_regs.clear()
+
+                pc += 4
+                idx += 1
+        finally:
+            if words_mv is not None:
+                words_mv.release()
+            if mv is not None:
+                mv.release()
+
+    return matches

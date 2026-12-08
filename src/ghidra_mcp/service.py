@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
@@ -15,9 +16,10 @@ from typing import Any, Iterator
 
 from mcp.server.fastmcp import FastMCP
 
+from . import search_index
 from .analysis_jobs import AnalysisJobJournal, AnalysisJobManager
 from .catalog import build_default_registry
-from .concurrency import ProgramLocks
+from .concurrency import ProgramLocks, WeightedAnalysisSemaphore
 from .config import (
     ConfigurationError,
     Settings,
@@ -26,9 +28,11 @@ from .config import (
 )
 from .files import FileStore, FileTransfer, TransferTickets
 from .hardware import detect_hardware_profile
+from .prewarm import PreWarmCoordinator
 from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
 from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
 from .telemetry import ToolTelemetry
+from .tools.navigation import unsigned_bytes
 from .triage_plugin import TriagePlugin, TriagePluginConfig
 
 
@@ -92,6 +96,7 @@ class MCPService:
     storage_lock: StorageRootLock
     telemetry: ToolTelemetry | None = None
     triage_plugin: TriagePlugin | None = None
+    prewarm: PreWarmCoordinator | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
         default_factory=threading.Event, init=False, repr=False
@@ -136,18 +141,22 @@ class MCPService:
                 self.analysis_executor.close()
             finally:
                 try:
-                    # 先排空仍在工作线程上运行的调用，再关闭程序，避免程序在读写途中被保存或释放。
-                    self.tool_executor.close(self.workspace.close_all)
+                    if self.prewarm is not None:
+                        self.prewarm.shutdown()
                 finally:
                     try:
-                        self.control_executor.shutdown()
+                        # 先排空仍在工作线程上运行的调用，再关闭程序，避免程序在读写途中被保存或释放。
+                        self.tool_executor.close(self.workspace.close_all)
                     finally:
-                        if self.telemetry is not None:
-                            self.telemetry.close()
-                        if self.triage_plugin is not None:
-                            self.triage_plugin.close()
-                        self.storage_lock.release()
-                        _LOGGER.info("shutdown: finished")
+                        try:
+                            self.control_executor.shutdown()
+                        finally:
+                            if self.telemetry is not None:
+                                self.telemetry.close()
+                            if self.triage_plugin is not None:
+                                self.triage_plugin.close()
+                            self.storage_lock.release()
+                            _LOGGER.info("shutdown: finished")
 
     def _on_sigterm(self, signum: int, _frame: Any) -> Any:
         """SIGTERM handler; also called on a JVM signal thread once the JVM owns SIGTERM.
@@ -227,11 +236,55 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     )
     control_executor = ControlToolExecutor()
     program_locks = ProgramLocks()
+    prewarm = PreWarmCoordinator(
+        max_workers=hardware_profile.prewarm_workers,
+        program_locks=program_locks,
+    )
+
+    def _schedule_prewarm(program_id: str) -> None:
+        def _warm_memory_mirror() -> object:
+            if not workspace.contains(program_id):
+                return None
+            existing = workspace.get_existing_memory_mirror(program_id)
+            if existing is not None:
+                return existing
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            get_memory = getattr(program, "getMemory", None)
+            if not callable(get_memory):
+                return None
+            blocks = [
+                block
+                for block in get_memory().getBlocks()
+                if block.isInitialized() and int(block.getSize()) > 0
+            ]
+            return workspace.get_memory_mirror(program_id, api, blocks, unsigned_bytes)
+
+        def _warm_domain(domain: search_index.IndexDomain) -> Callable[[], object]:
+            def _run() -> object:
+                if not workspace.contains(program_id):
+                    return None
+                return search_index.ensure_search_index(workspace, program_id, domain=domain)
+
+            return _run
+
+        prewarm.schedule(
+            program_id,
+            [
+                ("memory_mirror", _warm_memory_mirror),
+                ("index:functions", _warm_domain("functions")),
+                ("index:symbols", _warm_domain("symbols")),
+                ("index:strings", _warm_domain("strings")),
+            ],
+        )
+
+    workspace.set_prewarm_hooks(prewarm_hook=_schedule_prewarm, cancel_hook=prewarm.cancel)
     try:
         analysis_jobs = AnalysisJobManager(
             AnalysisJobJournal(workspace.project_location / "analysis_jobs.sqlite3"),
             workspace,
             program_locks,
+            weight_semaphore=WeightedAnalysisSemaphore(hardware_profile.analysis_weight_budget),
         )
         transfer = FileTransfer(
             store=FileStore(
@@ -257,6 +310,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             stats = dict(workspace.cache_stats())
             stats["triage_plugin"] = triage_plugin.status_summary()
             stats["hardware"] = hardware_profile.summary()
+            stats["prewarm"] = prewarm.stats()
             return stats
 
         app = create_mcp_app(
@@ -296,10 +350,12 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             storage_lock=storage_lock,
             telemetry=telemetry,
             triage_plugin=triage_plugin,
+            prewarm=prewarm,
         )
     except BaseException:
         try:
             analysis_executor.shutdown()
+            prewarm.shutdown()
             tool_executor.shutdown()
         finally:
             try:

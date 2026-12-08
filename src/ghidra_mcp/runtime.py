@@ -26,6 +26,7 @@ from .analyzers import AnalysisPlan
 from .cache_policy import BoundedArtifactCache, CacheLimits, DiskCacheBudget, GlobalDecompilerPool
 from .concurrency import ProgramLocks
 from .config import jvm_heap_argument
+from .hardware import current_hardware_profile
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
 
 
@@ -207,6 +208,13 @@ def _noop() -> None:
     return None
 
 
+def _is_aarch64_program(program: Any) -> bool:
+    lang_id_fn = getattr(program, "getLanguageID", None)
+    if not callable(lang_id_fn):
+        return False
+    return "aarch64" in str(lang_id_fn()).lower()
+
+
 def _normalize_addr_key(address: Any) -> str | None:
     """将地址文本归一为小写无前导零十六进制键（保留非默认地址空间前缀），仅用纯 Python。"""
 
@@ -339,6 +347,50 @@ class GhidraRuntime:
         self.jvm_args = _merge_jvm_args(jvm_heap_argument(jvm_max_heap), jvm_extra_args)
         self._launcher: object | None = None
         self._lock = RLock()
+        self._program_cache_paths_resolver: (
+            Callable[[Any], tuple[Path | None, Path | None]] | None
+        ) = None
+
+    def set_program_cache_paths_resolver(
+        self,
+        resolver: Callable[[Any], tuple[Path | None, Path | None]] | None,
+    ) -> None:
+        self._program_cache_paths_resolver = resolver
+
+    def _maybe_build_parallel_const_refs(
+        self,
+        program: Any,
+        monitor: Any,
+        *,
+        threads: int,
+        mirror_bin_path: Path | None,
+        xref_cache_path: Path | None,
+    ) -> None:
+        if (
+            mirror_bin_path is None or xref_cache_path is None
+        ) and self._program_cache_paths_resolver is not None:
+            try:
+                resolved_mirror, resolved_xref = self._program_cache_paths_resolver(program)
+            except Exception:
+                resolved_mirror, resolved_xref = None, None
+            if mirror_bin_path is None:
+                mirror_bin_path = resolved_mirror
+            if xref_cache_path is None:
+                xref_cache_path = resolved_xref
+        if mirror_bin_path is None or xref_cache_path is None:
+            return
+        meta_path = memory_cache._meta_path_for(mirror_bin_path)
+        if not (mirror_bin_path.is_file() and meta_path.is_file()):
+            return
+        build_xrefs = getattr(analyzers, "run_parallel_const_refs", None)
+        if not callable(build_xrefs):
+            return
+        try:
+            build_xrefs(program, mirror_bin_path, meta_path, xref_cache_path, threads, monitor)
+        except Exception:
+            _LOGGER.warning(
+                "Arm64ParallelConstRefEngine buildXrefCache 失败，继续分析", exc_info=True
+            )
 
     def ensure_started(self) -> object:
         with self._lock:
@@ -447,6 +499,8 @@ class GhidraRuntime:
         plan: AnalysisPlan | None = None,
         publish_monitor: Callable[[Any], None] | None = None,
         cancel_requested: Callable[[], bool] | None = None,
+        mirror_bin_path: Path | None = None,
+        xref_cache_path: Path | None = None,
     ) -> str:
         """按计划运行自动分析（或单个分析器）并返回 Ghidra 分析日志（可能为空）。"""
 
@@ -487,14 +541,28 @@ class GhidraRuntime:
                 result = self.pyghidra.analyze(program, monitor=monitor)
                 is_cancelled = getattr(monitor, "isCancelled", None)
                 if is_fast and not (callable(is_cancelled) and is_cancelled()):
+                    threads = current_hardware_profile().engine_threads
                     tail_calls = getattr(analyzers, "run_fast_tail_calls", None)
                     if callable(tail_calls):
                         try:
-                            tail_calls(program, monitor)
+                            try:
+                                tail_calls(program, monitor, threads=threads)
+                            except TypeError:
+                                tail_calls(program, monitor)
                         except Exception:
                             _LOGGER.warning(
                                 "FastFlowHelper applyFastTailCalls 失败，继续分析", exc_info=True
                             )
+                    if not (callable(is_cancelled) and is_cancelled()) and _is_aarch64_program(
+                        program
+                    ):
+                        self._maybe_build_parallel_const_refs(
+                            program,
+                            monitor,
+                            threads=threads,
+                            mirror_bin_path=mirror_bin_path,
+                            xref_cache_path=xref_cache_path,
+                        )
                 return result
 
         if plan is None or plan.runs_swift_demangler:
@@ -1061,12 +1129,16 @@ class ProgramWorkspace:
         *,
         project_location: Path | None = None,
         input_root: Path | None = None,
+        prewarm_hook: Callable[[str], None] | None = None,
+        prewarm_cancel_hook: Callable[[str], None] | None = None,
     ) -> None:
         self.runtime = runtime
         self.project_location = project_location.resolve() if project_location is not None else None
         self.input_root = input_root.resolve() if input_root is not None else None
         if self.project_location is not None:
             self.project_location.mkdir(parents=True, exist_ok=True)
+        self._prewarm_hook = prewarm_hook
+        self._prewarm_cancel_hook = prewarm_cancel_hook
         self._programs: dict[str, _ProgramRecord] = {}
         self._lock = RLock()
         # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
@@ -1100,6 +1172,55 @@ class ProgramWorkspace:
         self._search_index_locks: dict[str, RLock] = {}
         self._memory_mirror_locks: dict[str, RLock] = {}
         self._save_worker = DebouncedSaveWorker(self._flush_program_save)
+        set_resolver = getattr(self.runtime, "set_program_cache_paths_resolver", None)
+        if callable(set_resolver):
+            set_resolver(self._resolve_cache_paths_for_program)
+
+    def set_prewarm_hooks(
+        self,
+        *,
+        prewarm_hook: Callable[[str], None] | None = None,
+        cancel_hook: Callable[[str], None] | None = None,
+    ) -> None:
+        self._prewarm_hook = prewarm_hook
+        self._prewarm_cancel_hook = cancel_hook
+
+    @staticmethod
+    def _is_program_analyzed(program: Any) -> bool:
+        if program is None or not hasattr(program, "getOptions"):
+            return False
+        try:
+            return analyzers.read_state(program)["analysis_profile"] is not None
+        except Exception:
+            return False
+
+    def _invoke_prewarm(self, program_id: str) -> None:
+        hook = self._prewarm_hook
+        if hook is None:
+            return
+        try:
+            hook(program_id)
+        except Exception:
+            _LOGGER.warning("触发程序 %s 后台预热失败", program_id, exc_info=True)
+
+    def _invoke_prewarm_cancel(self, program_id: str) -> None:
+        hook = self._prewarm_cancel_hook
+        if hook is None:
+            return
+        try:
+            hook(program_id)
+        except Exception:
+            _LOGGER.warning("取消程序 %s 后台预热失败", program_id, exc_info=True)
+
+    def _resolve_cache_paths_for_program(self, program: Any) -> tuple[Path | None, Path | None]:
+        with self._lock:
+            for program_id, record in self._programs.items():
+                get_program = getattr(record.api, "getCurrentProgram", None)
+                if callable(get_program):
+                    current = get_program()
+                    if current is program or current == program:
+                        return self.memory_mirror_path(program_id), self.xref_cache_path(program_id)
+        return None, None
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -1194,8 +1315,12 @@ class ProgramWorkspace:
                     session_source,
                 )
             get_program = getattr(api, "getCurrentProgram", None)
+            should_prewarm = bool(analyze)
             if callable(get_program):
-                self._refresh_objc_pending_state(program_id, get_program())
+                current_program = get_program()
+                self._refresh_objc_pending_state(program_id, current_program)
+                if not should_prewarm:
+                    should_prewarm = self._is_program_analyzed(current_program)
             if effective_location is not None:
                 self._write_session_manifest(
                     effective_location,
@@ -1204,6 +1329,8 @@ class ProgramWorkspace:
                     source=session_source,
                     fat_arch=session_fat_arch,
                 )
+            if should_prewarm:
+                self._invoke_prewarm(program_id)
         return OpenedProgram(program_id, False)
 
     @staticmethod
@@ -1416,6 +1543,7 @@ class ProgramWorkspace:
                 record = self._programs[program_id]
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
+        self._invoke_prewarm_cancel(program_id)
         # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
         flushed = self.flush_pending_saves(program_id)
         self._invalidate_objc_caches(program_id, refresh_objc_state=False)
@@ -1468,7 +1596,10 @@ class ProgramWorkspace:
         if record is not None:
             get_program = getattr(record.api, "getCurrentProgram", None)
             if callable(get_program):
-                self._refresh_objc_pending_state(program_id, get_program())
+                current_program = get_program()
+                self._refresh_objc_pending_state(program_id, current_program)
+                if self._is_program_analyzed(current_program):
+                    self._invoke_prewarm(program_id)
 
     def _dispose_decompilers(self, program_id: str) -> None:
         """排空并释放某程序会话对应的全部池化 DecompInterface 实例。"""
@@ -1514,8 +1645,20 @@ class ProgramWorkspace:
             return None
         return Path(location_text) / f"{project_name}.mcp_mem.bin"
 
+    def xref_cache_path(self, program_id: str) -> Path | None:
+        """返回该程序会话对应的持久化 CSR 常量引用缓存路径；无持久化项目目录时返回 None。"""
+
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return None
+        location_text, project_name = record.project_key
+        if not location_text or location_text == "None":
+            return None
+        return Path(location_text) / f"{project_name}.mcp_xrefs.bin"
+
     def active_disk_cache_paths(self) -> list[Path]:
-        """返回当前全部已打开程序的持久化索引与 mmap 镜像路径，防止被磁盘 LRU 误淘汰。"""
+        """返回当前全部已打开程序的持久化索引、mmap 镜像与引用缓存路径，防止被磁盘 LRU 误淘汰。"""
 
         with self._lock:
             records = list(self._programs.values())
@@ -1527,6 +1670,7 @@ class ProgramWorkspace:
             root = Path(location_text)
             paths.append(root / f"{project_name}.mcp_index.sqlite3")
             paths.append(root / f"{project_name}.mcp_mem.bin")
+            paths.append(root / f"{project_name}.mcp_xrefs.bin")
         return paths
 
     def search_index_lock(self, program_id: str) -> RLock:
@@ -1780,14 +1924,23 @@ class ProgramWorkspace:
             preserve_memory_mirror=True,
         )
 
-    def analyze(self, program_id: str) -> None:
+    def analyze(self, program_id: str, *, plan: AnalysisPlan | None = None) -> None:
         self.flush_pending_saves(program_id)
         self._invalidate_objc_caches(program_id, refresh_objc_state=False)
         self.invalidate_search_index(program_id)
         # 自动分析不修改二进制原始内存字节，保留 .mcp_mem.bin 使分析期间 memory_read/memory_search 仍可无锁直读。
         program = self.get(program_id).getCurrentProgram()
-        self.runtime.analyze(program)
+        if plan is not None:
+            self.runtime.analyze(
+                program,
+                plan=plan,
+                mirror_bin_path=self.memory_mirror_path(program_id),
+                xref_cache_path=self.xref_cache_path(program_id),
+            )
+        else:
+            self.runtime.analyze(program)
         self._refresh_objc_pending_state(program_id, program)
+        self._invoke_prewarm(program_id)
 
     def analysis_state(self, program_id: str) -> dict[str, str | None]:
         return analyzers.read_state(self.get(program_id).getCurrentProgram())

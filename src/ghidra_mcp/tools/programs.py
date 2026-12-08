@@ -31,6 +31,8 @@ def register_program_tools(
     analysis_jobs: Any,
     submit_analysis: Callable[[str], object],
     transfer: FileTransfer,
+    *,
+    triage_plugin: Any | None = None,
 ) -> None:
     def _resolve(file_id: str, member: str | None) -> StoredFile:
         """file_id 指向的存储文件；给了 member 时先把该成员提取为存储文件（幂等）。"""
@@ -279,7 +281,12 @@ def register_program_tools(
         return workspace.list_open(parent_file_id)
 
     def program_info(program_id: str) -> dict[str, object]:
-        return workspace.describe(program_id)
+        info = dict(workspace.describe(program_id))
+        if triage_plugin is not None and triage_plugin.enabled:
+            ext = triage_plugin.program_info_extension(program_id)
+            if ext is not None:
+                info["triage_plugin"] = ext
+        return info
 
     def program_close(program_id: str) -> dict[str, str]:
         with analysis_jobs.reserve_close(program_id):

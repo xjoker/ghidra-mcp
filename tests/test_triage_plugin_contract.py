@@ -139,12 +139,13 @@ def test_triage_plugin_enabled_registers_three_workspace_tools_and_proxy_config(
         triage_plugin=plugin,
     )
     enabled = reg.enabled_tools()
-    assert len(enabled) == MAX_DEFAULT_TOOLS + 3
+    assert len(enabled) == MAX_DEFAULT_TOOLS + 4
     triage_tools = {t.name: t for t in enabled if t.group == "triage"}
     assert set(triage_tools) == {
         "triage_rank_functions",
         "triage_filter_findings",
         "triage_behavior_matrix",
+        "triage_evaluate",
     }
     assert all(t.scope == "workspace" for t in triage_tools.values())
 
@@ -223,7 +224,42 @@ def test_triage_plugin_rank_filter_matrix_and_security_scan_auto_enhance(
         ruleset="custom_set",
     )
     assert matrix["triggered_count"] == 1
+    assert matrix["cached"] is False
     assert matrix["triggered"][0]["id"] == "r1"
+
+    # 第二次无 custom_rules 命中进程内缓存，零 API 调用且支持重算阈值
+    matrix_cached = plugin.behavior_matrix(
+        program_id="p1",
+        evidence="ignored",
+        sources=["strings"],
+        skipped=[],
+        ruleset="custom_set",
+        min_probability=0.95,
+    )
+    assert matrix_cached["cached"] is True
+    assert matrix_cached["triggered_count"] == 0
+    assert matrix_cached["usage"]["requests_made"] == 0
+
+    instructions = plugin.server_instructions()
+    assert "triage_behavior_matrix" in instructions
+    assert "triage_rank_functions" in instructions
+    assert "triage_evaluate" in instructions
+    ext = plugin.program_info_extension("p1")
+    assert ext is not None and ext["enabled"] is True
+
+    # 通用多分类研判（choice 模式）与多问题并行验证
+    def choice_resolver(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        return {k: {"type": "choice", "choice": "crypto", "confidence": 0.93} for k in qs}
+
+    choice_plugin = TriagePlugin(cfg, client=_StubDecisionClient(choice_resolver))  # type: ignore[arg-type]
+    ev = choice_plugin.evaluate_batch(
+        items=[{"address": "0x2000", "decompiled_c": "AES_encrypt(...)"}],
+        question="Classify this function's primary responsibility",
+        mode="choice",
+        choices={"crypto": "Encryption/signing", "ui": "UI layout"},
+    )
+    assert ev["mode"] == "choice"
+    assert ev["results"][0]["choice"] == "crypto"
 
     report: dict[str, Any] = {
         "findings": [{"address": "0x10", "title": "ptrace", "severity": "high"}]

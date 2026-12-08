@@ -262,6 +262,8 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             transfer=transfer,
             telemetry=telemetry,
             cache_stats_provider=_cache_and_plugin_stats,
+            instructions=triage_plugin.server_instructions(),
+            triage_enabled=triage_plugin.enabled,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(

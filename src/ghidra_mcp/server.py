@@ -534,6 +534,8 @@ def create_mcp_app(
     host_paths: Iterable[Path | str | None] = (),
     telemetry: ToolTelemetry | None = None,
     cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
+    instructions: str | None = None,
+    triage_enabled: bool = False,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -562,11 +564,29 @@ def create_mcp_app(
         verifier = StaticTokenVerifier(auth_token)
     app = FastMCP(
         "ghidra-mcp",
+        instructions=instructions,
         host=host,
         port=port,
         auth=auth,
         token_verifier=verifier,
     )
+    if triage_enabled:
+
+        @app.prompt(
+            name="quick_triage",
+            description="使用服务端内置 AI 分诊插件快速完成未知二进制画像、候选排序与精读定位。",
+        )
+        def quick_triage_prompt(
+            program_id: str, goal: str = "安全审计与核心业务逻辑定位"
+        ) -> str:
+            return (
+                f"请对 program_id={program_id} 按以下高效步骤完成逆向分诊（目标：{goal}）：\n"
+                f"1. 调用 triage_behavior_matrix(program_id='{program_id}') 获取行为矩阵画像；\n"
+                f"2. 调用 security_scan(program_id='{program_id}') 查看已自动 AI 过滤的高置信安全发现（triage.kept）；\n"
+                "3. 结合 objc_classes / swift_types / strings_list 与 references_list 缩小候选范围，"
+                f"把候选传给 triage_rank_functions(program_id='{program_id}', goal='{goal}', candidates=...) 排序；\n"
+                "4. 仅对 Top 5 高分函数调用 decompile_function 精读并输出结论。"
+            )
     if program_guard is not None and program_locks is None:
         raise ValueError(
             "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"

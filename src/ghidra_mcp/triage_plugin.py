@@ -268,9 +268,15 @@ def make_noul_question(instructions: str) -> dict[str, Any]:
     return {"type": "noul", "instructions": instructions}
 
 
+def make_choice_question(instructions: str, criteria: Mapping[str, str]) -> dict[str, Any]:
+    if not 2 <= len(criteria) <= 255:
+        raise ToolInputError("choices 必须包含 2 到 255 个分类选项")
+    return {"type": "choice", "instructions": instructions, "criteria": dict(criteria)}
+
+
 def make_score_question(instructions: str, criteria: Sequence[str]) -> dict[str, Any]:
     if isinstance(criteria, (str, bytes)) or not 2 <= len(criteria) <= 255:
-        raise ValueError("score criteria must be a sequence of 2..255 level descriptions")
+        raise ToolInputError("rubric 必须包含 2 到 255 个评分等级描述")
     return {"type": "score", "instructions": instructions, "criteria": [str(c) for c in criteria]}
 
 
@@ -514,6 +520,7 @@ class TriagePlugin:
         client: DecisionClient | None = None,
     ) -> None:
         self.config = config
+        self._matrix_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._client = client or (
             DecisionClient(
                 api_key=config.api_key,
@@ -551,6 +558,61 @@ class TriagePlugin:
             "rulesets": sorted(list_rulesets(self.config.rules_dir)),
         }
 
+    def server_instructions(self) -> str:
+        base = (
+            "ghidra-mcp 高效逆向工作流：优先用 strings_list / symbols_list / functions_list（SQLite 亚毫秒索引）"
+            "与 memory_search / references_list（ARM64 零拷贝 mmap）定位线索；"
+            "服务端重启后可先调 program_list(include_restorable=True) 恢复既有项目。"
+        )
+        if not self.enabled:
+            return base
+        auto_note = (
+            "security_scan 已默认开启服务端自动 AI 分诊（返回 triage.kept / needs_review，传 triage=false 可跳过）。"
+            if self.config.auto_security_scan
+            else "security_scan 支持传 triage=true 开启服务端 AI 误报过滤。"
+        )
+        return (
+            f"{base}\n"
+            f"本服务已启用内置 AI 研判引擎（model={self.config.model}，单次前向 0 output tokens 并行评估）：{auto_note}\n"
+            "能力不限于安全分诊，凡是批量筛选方法/ObjC类/Swift类型/字符串、批量反编译函数语义分类、多假设并行验证，"
+            "均可直接调用插件工具大幅节省主模型上下文与轮次：\n"
+            "1) 未知二进制先调 triage_behavior_matrix 获取全景行为画像；\n"
+            "2) 候选方法筛选用 triage_rank_functions(candidates=...) 快速锁定 Top K；\n"
+            "3) 通用批量研判/代码语义分类用 triage_evaluate（支持 noul 是非概率、choice 多分类、score 打分，"
+            "并支持传 decompile_addresses 让服务端并发反编译后一次前向分类/定位，只把高置信命中留给主模型精读）。"
+        )
+
+    def cached_matrix_summary(self, program_id: str, ruleset: str = "mobile_security") -> list[str] | None:
+        cached = self._matrix_cache.get((program_id, ruleset))
+        if cached is None:
+            return None
+        return [
+            str(row["id"])
+            for row in cached.get("all_rules", [])
+            if isinstance(row, dict) and float(row.get("probability", 0.0)) >= 0.5
+        ]
+
+    def program_info_extension(self, program_id: str) -> dict[str, object] | None:
+        if not self.enabled:
+            return None
+        triggered = self.cached_matrix_summary(program_id)
+        ext: dict[str, object] = {
+            "enabled": True,
+            "auto_security_scan": self.config.auto_security_scan,
+            "tools": [
+                "triage_behavior_matrix",
+                "triage_rank_functions",
+                "triage_filter_findings",
+                "triage_evaluate",
+            ],
+        }
+        if triggered is not None:
+            ext["cached_behavior_triggered"] = triggered
+        else:
+            ext["hint"] = (
+                "可先调 triage_behavior_matrix 获取全景行为画像，或直接调 security_scan 获取自动分诊结果。"
+            )
+        return ext
     def _require_client(self) -> DecisionClient:
         if not self.enabled or self._client is None:
             raise ToolInputError("服务端未启用 triage 插件（请配置 GHIDRA_MCP_TRIAGE_API_KEY）")
@@ -853,6 +915,10 @@ class TriagePlugin:
         client = self._require_client()
         if not 0.0 <= min_probability <= 1.0:
             raise ToolInputError("min_probability 必须在 0.0 到 1.0 之间")
+        if not custom_rules:
+            cached = self._matrix_cache.get((program_id, ruleset))
+            if cached is not None:
+                return self._rethreshold_matrix(cached, min_probability=min_probability)
         loaded = load_ruleset(ruleset, extra_dir=self.config.rules_dir)
         rules: list[MatrixRule] = list(loaded.rules)
         if custom_rules:
@@ -888,7 +954,7 @@ class TriagePlugin:
                 triggered.append(row)
 
         triggered.sort(key=lambda item: (item["probability"], item["confidence"]), reverse=True)
-        return {
+        payload = {
             "program_id": program_id,
             "ruleset": loaded.name,
             "rules_evaluated": len(rules),
@@ -898,10 +964,158 @@ class TriagePlugin:
             "all_rules": all_rows,
             "evidence_sources": sources,
             "skipped_sources": skipped,
+            "cached": False,
             "usage": {
                 "input_tokens": result.input_tokens,
                 "output_tokens": result.output_tokens,
                 "requests_made": result.requests_made,
+            },
+        }
+        if not custom_rules:
+            if len(self._matrix_cache) >= 64:
+                self._matrix_cache.pop(next(iter(self._matrix_cache)))
+            self._matrix_cache[(program_id, loaded.name)] = payload
+        return payload
+
+    def _rethreshold_matrix(
+        self, cached: dict[str, Any], *, min_probability: float
+    ) -> dict[str, Any]:
+        all_rows: list[dict[str, Any]] = []
+        triggered: list[dict[str, Any]] = []
+        by_category: dict[str, dict[str, int]] = {}
+        for item in cached["all_rules"]:
+            prob = float(item["probability"])
+            is_hit = prob >= min_probability
+            row = {**item, "triggered": is_hit}
+            all_rows.append(row)
+            cat_bucket = by_category.setdefault(str(row["category"]), {"total": 0, "triggered": 0})
+            cat_bucket["total"] += 1
+            if is_hit:
+                cat_bucket["triggered"] += 1
+                triggered.append(row)
+        triggered.sort(key=lambda item: (item["probability"], item["confidence"]), reverse=True)
+        return {
+            **cached,
+            "triggered_count": len(triggered),
+            "triggered": triggered,
+            "by_category": by_category,
+            "all_rules": all_rows,
+            "cached": True,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
+        }
+
+    def evaluate_batch(
+        self,
+        *,
+        shared_context: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        question: str | None = None,
+        mode: str = "noul",
+        choices: Mapping[str, str] | None = None,
+        rubric: Sequence[str] | None = None,
+        questions: Mapping[str, dict[str, Any]] | None = None,
+        top_k: int = 50,
+    ) -> dict[str, Any]:
+        """通用单次前向研判引擎：支持任意代码/方法/类/字符串/假设的 noul/choice/score 批量评估。"""
+
+        client = self._require_client()
+        if mode not in {"noul", "choice", "score"}:
+            raise ToolInputError("mode 必须是 noul、choice 或 score")
+        if not 1 <= top_k <= 500:
+            raise ToolInputError("top_k 必须在 1 到 500 之间")
+
+        if questions is not None:
+            if not questions or len(questions) > MAX_QUESTIONS_PER_REQUEST:
+                raise ToolInputError("questions 数量必须在 1 到 1000 之间")
+            ctx = (shared_context or "").strip()
+            if items:
+                item_lines = [
+                    f"[{i}] {json.dumps(it, ensure_ascii=False)[:2000]}"
+                    for i, it in enumerate(items[:200])
+                ]
+                ctx = (ctx + "\n\n" if ctx else "") + "\n".join(item_lines)
+            if not ctx:
+                raise ToolInputError("必须提供 shared_context、items 或 decompile_addresses")
+            res = client.evaluate(ctx, questions)
+            return {
+                "mode": "questions",
+                "evaluated": len(questions),
+                "answers": res.answers,
+                "usage": {
+                    "input_tokens": res.input_tokens,
+                    "output_tokens": res.output_tokens,
+                    "requests_made": res.requests_made,
+                },
+            }
+
+        if not items:
+            raise ToolInputError("未提供 questions 时，必须提供非空 items 或 decompile_addresses")
+        q_text = (question or "").strip()
+        if not q_text:
+            raise ToolInputError("批量条目研判必须提供 question")
+        if mode == "choice" and not choices:
+            raise ToolInputError("mode=choice 时必须提供 choices 字典（2..255 个分类）")
+        effective_rubric = rubric if rubric is not None else _RANK_RUBRIC
+
+        results: list[dict[str, Any]] = []
+        total_in = 0
+        total_out = 0
+        total_reqs = 0
+        capped_items = items[:_MAX_RANK_CANDIDATES]
+        for start in range(0, len(capped_items), _RANK_BATCH_SIZE):
+            batch = capped_items[start : start + _RANK_BATCH_SIZE]
+            lines: list[str] = []
+            if shared_context and shared_context.strip():
+                lines.append(shared_context.strip()[:12_000])
+                lines.append("")
+            lines.append("Items to evaluate:")
+            batch_questions: dict[str, dict[str, Any]] = {}
+            for idx_offset, item in enumerate(batch):
+                idx = start + idx_offset
+                lines.append(f"[{idx}] {json.dumps(item, ensure_ascii=False)[:2000]}")
+                prompt = f"For item [{idx}]: {q_text}"
+                if mode == "noul":
+                    batch_questions[f"item_{idx}"] = make_noul_question(prompt)
+                elif mode == "choice":
+                    assert choices is not None
+                    batch_questions[f"item_{idx}"] = make_choice_question(prompt, choices)
+                else:
+                    batch_questions[f"item_{idx}"] = make_score_question(prompt, effective_rubric)
+            res = client.evaluate("\n".join(lines), batch_questions)
+            total_in += res.input_tokens
+            total_out += res.output_tokens
+            total_reqs += res.requests_made
+            for idx_offset, item in enumerate(batch):
+                idx = start + idx_offset
+                ans = res.answers.get(f"item_{idx}", {})
+                conf = round(float(ans.get("confidence", 0.0)), 4)
+                row: dict[str, Any] = {"index": idx, "item": item, "confidence": conf}
+                if mode == "noul":
+                    row["probability"] = round(float(ans.get("noul", 0.0)), 4)
+                elif mode == "choice":
+                    row["choice"] = ans.get("choice")
+                    if isinstance(ans.get("probabilities"), dict):
+                        row["probabilities"] = ans["probabilities"]
+                else:
+                    raw = ans.get("score")
+                    row["score"] = round(float(raw) + 1.0, 4) if isinstance(raw, (int, float)) else 0.0
+                results.append(row)
+
+        if mode == "noul":
+            results.sort(key=lambda r: (r["probability"], r["confidence"]), reverse=True)
+        elif mode == "score":
+            results.sort(key=lambda r: (r["score"], r["confidence"]), reverse=True)
+        else:
+            results.sort(key=lambda r: r["confidence"], reverse=True)
+
+        return {
+            "mode": mode,
+            "evaluated": len(capped_items),
+            "results": results[:top_k],
+            "usage": {
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "requests_made": total_reqs,
             },
         }
 

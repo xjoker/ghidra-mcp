@@ -242,7 +242,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
 输入输出与副作用：输入程序会话标识、偏移、数量和可选名称片段；返回名称、入口、签名及外部或 thunk 属性；只读。
 
-何时使用：浏览函数集合或寻找候选目标时调用；已知函数内地址并需单项详情时改用 function_get。
+何时使用：浏览函数集合或寻找候选目标时调用；已知函数内地址并需单项详情时改用 function_get；若候选函数过多需要按逆向目标快速排序且服务端启用了分诊插件，可配合 triage_rank_functions。
 """,
             functions_list,
         ),

@@ -165,6 +165,71 @@ def register_triage_plugin_tools(
             min_probability=min_probability,
         )
 
+    def triage_evaluate(
+        shared_context: str | None = None,
+        items: list[dict[str, Any]] | None = None,
+        program_id: str | None = None,
+        decompile_addresses: list[str] | None = None,
+        question: str | None = None,
+        mode: str = "noul",
+        choices: dict[str, str] | None = None,
+        rubric: list[str] | None = None,
+        questions: dict[str, dict[str, Any]] | None = None,
+        top_k: int = 50,
+    ) -> dict[str, Any]:
+        merged_items: list[dict[str, Any]] = [
+            dict(it) for it in (items or []) if isinstance(it, dict)
+        ]
+        if decompile_addresses:
+            if not program_id:
+                raise ToolInputError("传入 decompile_addresses 时必须同时提供 program_id")
+            decompile_tool = registry._tools.get("decompile_function")
+            if decompile_tool is None:
+                raise ToolInputError("内部反编译工具未注册")
+            seed_items = [{"address": str(addr)} for addr in decompile_addresses[:20]]
+
+            def _locked_decompile(**kw: Any) -> Any:
+                with _hold_read(program_id):
+                    return decompile_tool.handler(**kw)
+
+            snippets = run_parallel_snippets(
+                _locked_decompile, program_id, seed_items, max_targets=20
+            )
+            for idx, seed in enumerate(seed_items):
+                merged_items.append(
+                    {
+                        "address": seed["address"],
+                        "decompiled_c": snippets.get(idx, "<decompile_failed>"),
+                    }
+                )
+        return triage_plugin.evaluate_batch(
+            shared_context=shared_context,
+            items=merged_items or None,
+            question=question,
+            mode=mode,
+            choices=choices,
+            rubric=rubric,
+            questions=questions,
+            top_k=top_k,
+        )
+
+    registry.register(
+        ToolDefinition(
+            name="triage_evaluate",
+            group="triage",
+            scope="workspace",
+            description=(
+                "输入输出与副作用：通用单次前向研判引擎（0 output tokens）；支持传入任意 items（方法、ObjC 类、"
+                "Swift 类型、字符串、结构或代码片段）与/或 program_id + decompile_addresses（服务端 8 路并发反编译后"
+                "自动拼入上下文），按 mode=noul（是非概率）、choice（多分类，需传 choices）或 score（打分，可选 rubric）"
+                "对所有条目并行研判排序；也支持直接传 questions（最多 1000 个独立假设）并行评估 shared_context；只读。\n"
+                "何时使用：任何需要从几十到上千个方法、类、字符串或反编译函数中快速筛选/分类/验证假设的场景"
+                "（如定位加解密、协议封包、请求签名、状态机、业务逻辑分类、批量识别可疑代码），先用它把范围压到 Top K 再精读。"
+            ),
+            handler=triage_evaluate,
+            annotations=_READ_ONLY,
+        )
+    )
     registry.register(
         ToolDefinition(
             name="triage_rank_functions",

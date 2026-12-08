@@ -657,7 +657,7 @@ def register_triage_tools(
 
 输入输出与副作用：输入程序会话、可选 categories（anti_debug、environment_detection、dynamic_loading、crypto_constants、weak_crypto、tls_trust、unsafe_api、network_endpoints、secrets 的子集，缺省全部）、limit（1 到 500，默认 100）与 offset；规则全部来自数据表：反调试（ptrace 且参数为 PT_DENY_ATTACH 时升为 high、sysctl 的 P_TRACED 检查、getppid、直接 syscall、prctl）、越狱/root/模拟器/Frida 与 hook 框架特征字符串和路径、动态加载（dlopen、dlsym、NSClassFromString、方法 swizzling）、内存里的加密常量（AES S-box 与 T 表、SHA-1、SHA-256、SHA-512、MD5 初始状态与轮常量、CRC-32 表、Base64 字母表、ChaCha、Blowfish）、弱算法与风险 API（CC_MD5、CC_SHA1、DES、RC4、ECB 模式、SecTrustEvaluate 与关闭证书校验、UIWebView、gets/strcpy、Android 的 AES/ECB、MD5 字符串）、写死的 URL（明文 http 单独标出）与 IPv4、密钥特征（私钥、AWS、Google、Stripe、GitHub、Slack、JWT、password= 赋值）与高熵字符串；字符串直接从已初始化内存提取，不依赖分析完成，但 referenced_from（调用或引用它的函数，最多 5 个，穿过桩与数据槽）需要程序已分析，否则 warning 提示；每条规则最多保留 25 个命中，rule_totals 给出真实总数；返回按严重度、类别排序的 findings（rule、category、severity、title、kind、evidence、address、detail、referenced_from）、summary 与分页信息；只读，不修改程序。
 
-何时使用：拿到一个 iOS 应用或 Android .so 后做安全分诊，决定先读哪些函数；用 decompile_function 与 function_get 跟进 referenced_from 的函数，用 memory_read 看证据地址的字节；Info.plist 与 entitlements 层面的事实改用 ipa_inspect，Objective-C 类与方法改用 objc_classes。
+何时使用：拿到一个 iOS 应用或 Android .so 后做安全分诊，决定先读哪些函数；服务端启用内置分诊插件时默认自动附加 triage（kept / needs_review 误报过滤摘要，可传 triage=false 跳过）；用 decompile_function 与 function_get 跟进 referenced_from 的函数，用 memory_read 看证据地址的字节；Info.plist 与 entitlements 层面的事实改用 ipa_inspect，Objective-C 类与方法改用 objc_classes。
 """,
             security_scan,
             annotations=_READ_ONLY,

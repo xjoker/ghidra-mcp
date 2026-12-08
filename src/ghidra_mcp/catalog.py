@@ -34,7 +34,14 @@ def build_default_registry(
 ) -> ToolRegistry:
     enabled_groups = ("triage",) if (triage_plugin is not None and triage_plugin.enabled) else ()
     registry = ToolRegistry(enabled_groups=enabled_groups)
-    register_program_tools(registry, workspace, analysis_jobs, submit_analysis, transfer)
+    register_program_tools(
+        registry,
+        workspace,
+        analysis_jobs,
+        submit_analysis,
+        transfer,
+        triage_plugin=triage_plugin,
+    )
     register_navigation_tools(registry, workspace)
     register_listing_tools(registry, workspace)
     register_write_tools(registry, workspace)

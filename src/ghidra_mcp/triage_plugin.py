@@ -218,6 +218,196 @@ _BUILTIN_MOBILE_SECURITY = Ruleset(
 
 _BUILTIN_RULESETS: dict[str, Ruleset] = {_BUILTIN_MOBILE_SECURITY.name: _BUILTIN_MOBILE_SECURITY}
 
+_EVIDENCE_SECTION_RE = re.compile(r"^===\s*([^=\n]+?)\s*===\s*$", re.MULTILINE)
+_UNGATED_PROBABILITY_CAP = 0.25
+
+# 内置 behavior_matrix 维度的原始静态证据门控：
+# 仅当 security_scan 对应分类有真实命中，或非 scan 证据（导入/库/字符串/ObjC 类/包信息）中存在匹配特征时，
+# 才视为 evidence_backed=True；否则封顶概率并禁止仅凭模型先验触发 triggered=True。
+_RULE_EVIDENCE_GATES: dict[str, tuple[tuple[str, ...], re.Pattern[str]]] = {
+    "anti_debug_active": (
+        ("anti_debug",),
+        re.compile(
+            r"ptrace|pt_deny_attach|p_traced|sysctl|getppid|task_get_exception_ports|"
+            r"tracerpid|prctl|amibeingdebugged|debugserver",
+            re.IGNORECASE,
+        ),
+    ),
+    "jailbreak_or_root_detection": (
+        ("environment_detection",),
+        re.compile(
+            r"cydia|substrate|substitute|libhooker|magisk|supersu|jailbreak|/bin/bash|"
+            r"/usr/sbin/sshd|/etc/apt|/sbin/su|/system/xbin/su|sileo|zebra|checkra1n|"
+            r"unc0ver|dopamine|palera1n|rootbeer|ro\.debuggable|test-keys",
+            re.IGNORECASE,
+        ),
+    ),
+    "frida_or_hook_detection": (
+        ("environment_detection",),
+        re.compile(
+            r"frida|gum-js-loop|gmain|linjector|cycript|mshook|substrate|dobby|fishhook|"
+            r"dyld_image|_dyld_get_image_name|xposed|lsposed|edxposed|inline.?hook|27042",
+            re.IGNORECASE,
+        ),
+    ),
+    "dynamic_code_loading": (
+        ("dynamic_loading",),
+        re.compile(
+            r"\bdlopen\b|\bdlsym\b|dexclassloader|pathclassloader|inmemorydexclassloader|"
+            r"nsclassfromstring|nsselectorfromstring|method_exchangeimplementations|"
+            r"class_replacemethod|objc_getclass|loadlibrary",
+            re.IGNORECASE,
+        ),
+    ),
+    "custom_crypto_or_obfuscation": (
+        ("crypto_constants", "weak_crypto"),
+        re.compile(
+            r"\baes\b|chacha|salsa|\brsa\b|ecdsa|ecdh|hmac|sha256|sha512|pbkdf|hkdf|"
+            r"cipher|encrypt|decrypt|cccrypt|evp_|seckey|whitebox|obfuscat|sign_request|x-sign",
+            re.IGNORECASE,
+        ),
+    ),
+    "weak_crypto_primitives": (
+        ("weak_crypto", "crypto_constants"),
+        re.compile(
+            r"\bmd5\b|cc_md5|\bsha1\b|cc_sha1|\brc4\b|\bdes\b|3des|des3|\becb\b|"
+            r"aes/ecb|kccoptionalecbmode",
+            re.IGNORECASE,
+        ),
+    ),
+    "hardcoded_secrets_or_keys": (
+        ("secrets",),
+        re.compile(
+            r"begin (?:rsa |ec |openssh )?private key|akia[0-9a-z]{16}|aiza[0-9a-z_-]{20}|"
+            r"sk_live_|ghp_|xox[baprs]-|api[_-]?key|secret[_-]?key|client[_-]?secret|"
+            r"access[_-]?token|password\s*=|passwd|eyj[a-z0-9_-]{10,}\.",
+            re.IGNORECASE,
+        ),
+    ),
+    "tls_pinning_or_custom_trust": (
+        ("tls_trust",),
+        re.compile(
+            r"sectrust|ssl_ctx|x509|certificat|pinning|pinned|nsurlsession|urlsession|"
+            r"afsecuritypolicy|trustkit|okhttp|certificatepinner|trustmanager|servertrust|"
+            r"didreceivechallenge|sslcontext|boringssl|cfnetwork|\btls\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "tls_verification_bypass": (
+        ("tls_trust", "network_endpoints"),
+        re.compile(
+            r"sectrust|ssl_ctx|ssl_verify|x509|trustmanager|hostnameverifier|"
+            r"nsallowsarbitraryloads|allowinvalidcertificates|validatesdomainname|"
+            r"didreceivechallenge|http://|cleartext|nsurlsession|cfnetwork|boringssl|"
+            r"openssl|\btls\b|\bssl\b",
+            re.IGNORECASE,
+        ),
+    ),
+    "custom_network_protocol": (
+        ("network_endpoints",),
+        re.compile(
+            r"\bsocket\b|sendto|recvfrom|cfstream|nw_connection|websocket|ws://|wss://|"
+            r"quic|grpc|protobuf|http://|https://|nsurlsession|cfnetwork|curl_|okhttp|retrofit",
+            re.IGNORECASE,
+        ),
+    ),
+    "payment_or_iap_logic": (
+        (),
+        re.compile(
+            r"storekit|skpayment|skproduct|appstorereceipt|inappbilling|billingclient|"
+            r"\biap\b|purchase|receipt|alipay|wechatpay|wxpay|stripe|applepay|pkpayment|"
+            r"wallet|checkout",
+            re.IGNORECASE,
+        ),
+    ),
+    "auth_or_session_management": (
+        ("secrets",),
+        re.compile(
+            r"oauth|\bjwt\b|lacontext|localauthentication|secitem|keychain|biometric|"
+            r"touchid|faceid|refresh_token|access_token|session_token|bearer|login|signin|"
+            r"authenticate|credential|keystore",
+            re.IGNORECASE,
+        ),
+    ),
+    "native_bridge_or_js_interface": (
+        ("unsafe_api",),
+        re.compile(
+            r"wkwebview|uiwebview|wkscriptmessage|javascriptinterface|addjavascriptinterface|"
+            r"evaluatejavascript|jsbridge|openurl|universal.?link|applink|url.?scheme|"
+            r"deeplink|webkit",
+            re.IGNORECASE,
+        ),
+    ),
+    "sql_or_local_storage": (
+        (),
+        re.compile(
+            r"sqlite|sqlcipher|coredata|nsmanagedobject|realm|mmkv|leveldb|rocksdb|"
+            r"sharedpreferences|nsuserdefaults|roomdatabase|fmdb|keychain",
+            re.IGNORECASE,
+        ),
+    ),
+    "memory_corruption_primitives": (
+        ("unsafe_api",),
+        re.compile(
+            r"\bstrcpy\b|\bstrcat\b|\bsprintf\b|\bvsprintf\b|\bgets\b|\bscanf\b|"
+            r"\bsscanf\b|\bmemcpy\b|\bmemmove\b|\balloca\b|\bstrncpy\b",
+            re.IGNORECASE,
+        ),
+    ),
+}
+
+
+def _parse_evidence_sections(evidence: str) -> tuple[dict[str, int], str]:
+    """拆分 behavior_matrix 证据分段，提取 security_scan 各分类真实命中数与非 scan 文本。"""
+
+    matches = list(_EVIDENCE_SECTION_RE.finditer(evidence))
+    if not matches:
+        return {}, evidence
+
+    scan_counts: dict[str, int] = {}
+    non_scan_parts: list[str] = []
+    for idx, match in enumerate(matches):
+        label = match.group(1).strip().lower()
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(evidence)
+        body = evidence[start:end].strip()
+        if label == "security_scan":
+            try:
+                parsed = json.loads(body)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, Mapping):
+                summary = parsed.get("summary")
+                if isinstance(summary, Mapping):
+                    by_cat = summary.get("by_category")
+                    if isinstance(by_cat, Mapping):
+                        for cat, cnt in by_cat.items():
+                            if isinstance(cnt, int) and cnt > 0:
+                                scan_counts[str(cat)] = max(scan_counts.get(str(cat), 0), cnt)
+                findings = parsed.get("findings")
+                if isinstance(findings, list):
+                    for item in findings:
+                        if isinstance(item, Mapping) and item.get("category"):
+                            cat = str(item["category"])
+                            scan_counts[cat] = scan_counts.get(cat, 0) + 1
+        else:
+            non_scan_parts.append(body)
+    return scan_counts, "\n".join(non_scan_parts)
+
+
+def _rule_has_raw_evidence(
+    rule_id: str,
+    scan_counts: Mapping[str, int],
+    non_scan_text: str,
+) -> bool:
+    gate = _RULE_EVIDENCE_GATES.get(rule_id)
+    if gate is None:
+        return True
+    scan_categories, pattern = gate
+    if any(scan_counts.get(cat, 0) > 0 for cat in scan_categories):
+        return True
+    return bool(pattern.search(non_scan_text))
+
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
@@ -1661,22 +1851,28 @@ class TriagePlugin:
                 existing_ids.add(custom.id)
         questions = {rule.id: make_noul_question(rule.instructions) for rule in rules}
         result = client.evaluate(evidence, questions)
+        scan_counts, non_scan_text = _parse_evidence_sections(evidence)
 
         all_rows: list[dict[str, Any]] = []
         triggered: list[dict[str, Any]] = []
         by_category: dict[str, dict[str, int]] = {}
         for rule in rules:
             ans = result.answers.get(rule.id, {})
-            prob = float(ans.get("noul", 0.0))
+            raw_prob = float(ans.get("noul", 0.0))
             conf = float(ans.get("confidence", 0.0))
-            is_hit = prob >= min_probability
-            row = {
+            backed = _rule_has_raw_evidence(rule.id, scan_counts, non_scan_text)
+            effective_prob = raw_prob if backed else min(raw_prob, _UNGATED_PROBABILITY_CAP)
+            is_hit = backed and effective_prob >= min_probability
+            row: dict[str, Any] = {
                 "id": rule.id,
                 "category": rule.category,
-                "probability": round(prob, 4),
+                "probability": round(effective_prob, 4),
                 "confidence": round(conf, 4),
+                "evidence_backed": backed,
                 "triggered": is_hit,
             }
+            if not backed and raw_prob > effective_prob:
+                row["raw_probability"] = round(raw_prob, 4)
             all_rows.append(row)
             cat_bucket = by_category.setdefault(rule.category, {"total": 0, "triggered": 0})
             cat_bucket["total"] += 1
@@ -1716,7 +1912,8 @@ class TriagePlugin:
         by_category: dict[str, dict[str, int]] = {}
         for item in cached["all_rules"]:
             prob = float(item["probability"])
-            is_hit = prob >= min_probability
+            backed = bool(item.get("evidence_backed", True))
+            is_hit = backed and prob >= min_probability
             row = {**item, "triggered": is_hit}
             all_rows.append(row)
             cat_bucket = by_category.setdefault(str(row["category"]), {"total": 0, "triggered": 0})
@@ -1799,8 +1996,9 @@ class TriagePlugin:
             preset_name = preset.strip().lower()
             spec = get_preset_spec(preset_name)
             if spec is None:
-                valid = ", ".join(sorted(list_presets()))
-                raise ToolInputError(f"未知预设 '{preset_name}'，可用预设：{valid}")
+                value = preset_name
+                available = ", ".join(sorted(list_presets()))
+                raise ToolInputError(f"未知预设 '{value}'，可用预设：{available}")
             if not items:
                 raise ToolInputError("使用 preset 时必须提供非空 items 或 decompile_addresses")
             heads_per_item = int(spec["heads_per_item"])

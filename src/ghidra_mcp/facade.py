@@ -223,7 +223,14 @@ def _build_triage_api(
         module = importlib.import_module("ghidra_mcp.tools.triage_plugin_tools")
         builder = getattr(module, "build_triage_sandbox_api", None)
         if callable(builder):
-            return dict(builder(triage_plugin, workspace, runner))
+            return dict(
+                builder(
+                    triage_plugin,
+                    workspace,
+                    runner,
+                    program_locks=getattr(runner, "_locks", None),
+                )
+            )
     except ImportError:
         pass
 
@@ -268,9 +275,9 @@ def build_facade_registry(
             return _build_help(internal_registry, "files", _FILES_ACTIONS, param_name="action")
         internal_name = _FILES_ACTIONS.get(action)
         if internal_name is None:
-            raise ToolInputError(
-                f"未知 files action={action!r}；支持：{', '.join(sorted(_FILES_ACTIONS))}、help"
-            )
+            value = action
+            available = ", ".join(sorted(_FILES_ACTIONS))
+            raise ToolInputError(f"未知 files action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         params = _tool_params(internal_registry, internal_name)
         if file_id is not None and "file_id" in params and "file_id" not in call_kwargs:
@@ -298,9 +305,9 @@ def build_facade_registry(
             return _build_help(internal_registry, "program", _PROGRAM_ACTIONS, param_name="action")
         internal_name = _PROGRAM_ACTIONS.get(action)
         if internal_name is None:
-            raise ToolInputError(
-                f"未知 program action={action!r}；支持：{', '.join(sorted(_PROGRAM_ACTIONS))}、help"
-            )
+            value = action
+            available = ", ".join(sorted(_PROGRAM_ACTIONS))
+            raise ToolInputError(f"未知 program action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         params = _tool_params(internal_registry, internal_name)
         if program_id is not None and "program_id" in params and "program_id" not in call_kwargs:
@@ -326,9 +333,8 @@ def build_facade_registry(
             )
         spec = _SEARCH_KINDS.get(kind)
         if spec is None:
-            raise ToolInputError(
-                f"未知 search kind={kind!r}；支持：{', '.join(sorted(_SEARCH_KINDS))}、help"
-            )
+            available = ", ".join(sorted(_SEARCH_KINDS))
+            raise ToolInputError(f"未知 search kind={kind!r}；支持：{available}、help")
         internal_name, query_param, limit_param, offset_param = spec
         call_kwargs = _copy_args(args)
         triage_flag = call_kwargs.pop("triage", None)
@@ -397,9 +403,8 @@ def build_facade_registry(
             )
         spec = _XREFS_KINDS.get(kind)
         if spec is None:
-            raise ToolInputError(
-                f"未知 xrefs kind={kind!r}；支持：{', '.join(sorted(_XREFS_KINDS))}、help"
-            )
+            available = ", ".join(sorted(_XREFS_KINDS))
+            raise ToolInputError(f"未知 xrefs kind={kind!r}；支持：{available}、help")
         _ = depth  # 预留多跳深度参数；底层单跳查询保持稳定，多跳遍历推荐使用 ghidra_exec
         internal_name, target_param, supports_limit = spec
         call_kwargs = _copy_args(args)
@@ -492,9 +497,8 @@ def build_facade_registry(
             )
         spec = _INSPECT_KINDS.get(kind)
         if spec is None:
-            raise ToolInputError(
-                f"未知 inspect kind={kind!r}；支持：{', '.join(sorted(_INSPECT_KINDS))}、help"
-            )
+            available = ", ".join(sorted(_INSPECT_KINDS))
+            raise ToolInputError(f"未知 inspect kind={kind!r}；支持：{available}、help")
         internal_name, target_param, needs_program_id = spec
         call_kwargs = _copy_args(args)
         if needs_program_id:
@@ -518,9 +522,9 @@ def build_facade_registry(
             return _build_help(internal_registry, "edit", _EDIT_ACTIONS, param_name="action")
         internal_name = _EDIT_ACTIONS.get(action)
         if internal_name is None:
-            raise ToolInputError(
-                f"未知 edit action={action!r}；支持：{', '.join(sorted(_EDIT_ACTIONS))}、help"
-            )
+            value = action
+            available = ", ".join(sorted(_EDIT_ACTIONS))
+            raise ToolInputError(f"未知 edit action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         call_kwargs["program_id"] = program_id
         return runner.run_sync(internal_name, call_kwargs)
@@ -550,7 +554,13 @@ def build_facade_registry(
                 if enrich_fn is not None:
 
                     def _enrich_scan(raw: Any) -> Any:
-                        return enrich_fn(triage_plugin, program_id, raw, runner=runner)
+                        return enrich_fn(
+                            triage_plugin,
+                            program_id,
+                            raw,
+                            triage=triage,
+                            runner=runner,
+                        )
 
                     enricher = _enrich_scan
                 elif callable(getattr(triage_plugin, "enhance_security_scan", None)):
@@ -578,15 +588,22 @@ def build_facade_registry(
         except (ImportError, AttributeError) as exc:
             raise ToolInputError("ghidra_exec 沙箱模块（code_sandbox）尚未安装或不可用") from exc
 
-        def _make_proxy(tool_name: str) -> Callable[..., Any]:
-            def _proxy(**kw: Any) -> Any:
-                return runner.run_sync(tool_name, kw)
+        def _make_proxy(tool_name: str, handler: Callable[..., Any]) -> Callable[..., Any]:
+            sig = inspect.signature(handler)
+
+            def _proxy(*args: Any, **kw: Any) -> Any:
+                if args:
+                    bound = sig.bind(*args, **kw)
+                    call_kw = dict(bound.arguments)
+                else:
+                    call_kw = kw
+                return runner.run_sync(tool_name, call_kw)
 
             _proxy.__name__ = tool_name
             return _proxy
 
         ghidra_api = {
-            tool.name: _make_proxy(tool.name) for tool in internal_registry.all_tools()
+            tool.name: _make_proxy(tool.name, tool.handler) for tool in internal_registry.all_tools()
         }
         triage_api = _build_triage_api(triage_plugin, workspace, runner)
         api_docs = _build_api_docs(internal_registry, triage_api)
@@ -627,7 +644,7 @@ def build_facade_registry(
                 "查看分析进度或导出产物时调用；不确定参数时传 action='help'。"
             ),
             handler=program,
-            execution_lane="control",
+            execution_lane="ghidra",
             scope="workspace",
             annotations=_MUTABLE_LIFECYCLE,
         ),

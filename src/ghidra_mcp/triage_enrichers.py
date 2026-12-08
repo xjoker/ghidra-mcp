@@ -72,14 +72,15 @@ def enrich_security_scan(
     program_id: str,
     raw_result: Any,
     *,
+    triage: bool | None = None,
     runner: Any | None = None,
 ) -> Any:
     """锁外为 security_scan 结果附加 AI 真/误报分诊摘要，受断路器保护。"""
 
     del runner
-    if not _plugin_ready(plugin) or not isinstance(raw_result, dict):
+    if triage is False or not _plugin_ready(plugin) or not isinstance(raw_result, dict):
         return raw_result
-    if not plugin.config.auto_security_scan:
+    if triage is not True and not plugin.config.auto_security_scan:
         return raw_result
     if "triage" in raw_result:
         return raw_result
@@ -430,7 +431,7 @@ def enrich_decompile_outline(
     del program_id
     if triage is False or not _plugin_ready(plugin) or not isinstance(raw_result, dict):
         return raw_result
-    code = raw_result.get("c")
+    code = raw_result.get("c") or raw_result.get("code") or raw_result.get("decompiled_c")
     if not isinstance(code, str) or not code.strip():
         return raw_result
     truncated = bool(raw_result.get("truncated"))
@@ -754,7 +755,11 @@ def maybe_attach_triage_hint(
     ):
         return raw_result
 
-    truncated = bool(raw_result.get("truncated") or raw_result.get("has_more"))
+    truncated = bool(
+        raw_result.get("truncated")
+        or raw_result.get("has_more")
+        or raw_result.get("next_offset") is not None
+    )
     total_val = raw_result.get("total") or raw_result.get("total_count")
     shown_val = raw_result.get("count") or raw_result.get("returned")
     high_cardinality = False

@@ -26,16 +26,29 @@ _TRIAGE_ACTIONS = frozenset(
 )
 
 
-def _adapt_runner(runner: Any | None) -> Callable[..., Any] | None:
+def _adapt_runner(runner: Any | None) -> tuple[Callable[..., Any] | None, bool]:
+    """适配各类内部工具执行器，返回 ``(call_tool, self_locking)``。
+
+    当 ``runner`` 为 ``InternalToolRunner``（提供 ``run_sync(name, kwargs)``）时，
+    其内部已按工具类型自动获取读/写锁与 MVCC 免锁直读，调用方不得再外层重复持读锁以防读写锁死锁。
+    """
+
     if runner is None:
-        return None
+        return None, False
     if callable(runner):
-        return runner
+        return runner, False
+    run_sync = getattr(runner, "run_sync", None)
+    if callable(run_sync):
+
+        def _call_via_run_sync(tool_name: str, **kwargs: Any) -> Any:
+            return run_sync(tool_name, kwargs)
+
+        return _call_via_run_sync, True
     for attr in ("call", "invoke", "run"):
         fn = getattr(runner, attr, None)
         if callable(fn):
-            return fn
-    return None
+            return fn, False
+    return None, False
 
 
 def _collect_behavior_evidence(
@@ -144,10 +157,10 @@ def build_triage_sandbox_api(
 ) -> dict[str, Callable[..., Any]]:
     """构造供 `ghidra_exec` 沙箱直接暴露的 `triage.*` 方法字典。"""
 
-    call_tool = _adapt_runner(runner)
+    call_tool, runner_self_locking = _adapt_runner(runner)
 
     def _hold_read(program_id: str) -> Any:
-        if program_locks is None:
+        if program_locks is None or runner_self_locking:
             return nullcontext()
         return program_locks.hold_read(program_id)
 
@@ -336,19 +349,24 @@ def register_triage_plugin_tools(
     triage_plugin: TriagePlugin,
     *,
     program_locks: Any | None = None,
+    internal_registry: ToolRegistry | None = None,
+    runner: Any | None = None,
 ) -> None:
     """将统一 `triage` 协处理器工具注册到 group='triage'。"""
 
+    lookup_registry = internal_registry or registry
+
     def _registry_runner(tool_name: str, **kwargs: Any) -> Any:
-        tool = registry._tools.get(tool_name)
-        if tool is None:
-            raise ToolInputError(f"内部依赖工具未注册：{tool_name}")
-        return tool.handler(**kwargs)
+        entry = lookup_registry._tools.get(tool_name)
+        if entry is None:
+            tool = tool_name
+            raise ToolInputError(f"内部依赖工具未注册：{tool}")
+        return entry.handler(**kwargs)
 
     api = build_triage_sandbox_api(
         triage_plugin,
         workspace,
-        _registry_runner,
+        runner if runner is not None else _registry_runner,
         program_locks=program_locks,
     )
 
@@ -368,8 +386,9 @@ def register_triage_plugin_tools(
     ) -> dict[str, Any]:
         act = str(action or "").strip().lower()
         if act not in _TRIAGE_ACTIONS:
-            valid = ", ".join(sorted(_TRIAGE_ACTIONS))
-            raise ToolInputError(f"未知 triage action '{action}'，可选：{valid}")
+            value = action
+            available = ", ".join(sorted(_TRIAGE_ACTIONS))
+            raise ToolInputError(f"未知 triage action '{value}'，可选：{available}")
 
         extra: dict[str, Any] = dict(args) if isinstance(args, Mapping) else {}
 

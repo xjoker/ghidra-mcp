@@ -159,7 +159,13 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if not isinstance(program_id, str):
             return False
         checker = getattr(workspace, "needs_objc_resolve", None)
-        return bool(checker(program_id)) if callable(checker) else False
+        if not callable(checker):
+            return False
+        address = bound_args.get("address")
+        try:
+            return bool(checker(program_id, address if isinstance(address, str) else None))
+        except TypeError:
+            return bool(checker(program_id))
 
     decompile_function._requires_write_lock = _decompile_requires_write_lock  # type: ignore[attr-defined]
 

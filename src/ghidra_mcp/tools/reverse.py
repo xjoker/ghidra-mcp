@@ -233,6 +233,25 @@ def _export_name(program_name: str, kind: str) -> str:
 def register_reverse_tools(
     registry: ToolRegistry, workspace: ProgramWorkspace, transfer: FileTransfer
 ) -> None:
+    def _save_with_options(
+        program_id: str,
+        *,
+        preserve_search_index: bool = False,
+        preserve_memory_mirror: bool = False,
+        preserve_decompilers: bool = False,
+        preserve_decompile_cache: bool = False,
+    ) -> None:
+        try:
+            workspace.save(
+                program_id,
+                preserve_search_index=preserve_search_index,
+                preserve_memory_mirror=preserve_memory_mirror,
+                preserve_decompilers=preserve_decompilers,
+                preserve_decompile_cache=preserve_decompile_cache,
+            )
+        except TypeError:
+            workspace.save(program_id)
+
     def function_signature_set(program_id: str, address: str, signature: str) -> dict[str, str]:
         text = signature.strip()
         if not text:
@@ -243,7 +262,11 @@ def register_reverse_tools(
         old_signature = _prototype(function)
         definition = _parse_signature(program, function, text)
         with program_transaction(
-            program, "Set function signature", persist=lambda: workspace.save(program_id)
+            program,
+            "Set function signature",
+            persist=lambda: _save_with_options(
+                program_id, preserve_search_index=True, preserve_memory_mirror=True
+            ),
         ):
             _apply_signature(program, function.getEntryPoint(), definition)
         return {
@@ -277,7 +300,11 @@ def register_reverse_tools(
                 raise ToolInputError(f"反编译器未显示变量 {name}；可用变量：{known}")
             old = _variable_view(symbol)
             with program_transaction(
-                program, "Update variable", persist=lambda: workspace.save(program_id)
+                program,
+                "Update variable",
+                persist=lambda: _save_with_options(
+                    program_id, preserve_search_index=True, preserve_memory_mirror=True
+                ),
             ):
                 if symbol.isParameter():
                     _commit_params(high)
@@ -304,7 +331,14 @@ def register_reverse_tools(
             raise ToolInputError("category 必须以 / 开头")
         program = workspace.get(program_id).getCurrentProgram()
         with program_transaction(
-            program, "Define data types", persist=lambda: workspace.save(program_id)
+            program,
+            "Define data types",
+            persist=lambda: _save_with_options(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+            ),
         ):
             defined = _define_types(program, c_source, category)
         return {
@@ -344,7 +378,16 @@ def register_reverse_tools(
             raise ToolInputError(f"等价符号 {equate_name} 已存在且值为 {int(existing.getValue())}")
         previous = table.getEquate(resolved, operand_index, value)
         previous_name = str(previous.getName()) if previous is not None else None
-        with program_transaction(program, "Set equate", persist=lambda: workspace.save(program_id)):
+        with program_transaction(
+            program,
+            "Set equate",
+            persist=lambda: _save_with_options(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+            ),
+        ):
             if previous is not None and previous_name != equate_name:
                 previous.removeReference(resolved, operand_index)
                 if int(previous.getReferenceCount()) == 0:
@@ -448,7 +491,13 @@ def register_reverse_tools(
         program = workspace.get(program_id).getCurrentProgram()
         monitor = _timeout_monitor(timeout_seconds)
         if format == "gzf":
-            workspace.save(program_id)
+            _save_with_options(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+                preserve_decompile_cache=True,
+            )
 
         def write(stream: BinaryIO) -> None:
             with tempfile.TemporaryDirectory(prefix="ghidra-mcp-export-") as scratch:

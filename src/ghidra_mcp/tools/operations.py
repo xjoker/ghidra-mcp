@@ -469,13 +469,36 @@ def register_operation_tools(
         program = workspace.get(program_id).getCurrentProgram()
         return _data_type_json(_data_type(program, path))
 
+    def _save_with_options(
+        program_id: str,
+        *,
+        preserve_search_index: bool = False,
+        preserve_memory_mirror: bool = False,
+        preserve_decompilers: bool = False,
+        preserve_decompile_cache: bool = False,
+    ) -> None:
+        try:
+            workspace.save(
+                program_id,
+                preserve_search_index=preserve_search_index,
+                preserve_memory_mirror=preserve_memory_mirror,
+                preserve_decompilers=preserve_decompilers,
+                preserve_decompile_cache=preserve_decompile_cache,
+            )
+        except TypeError:
+            workspace.save(program_id)
+
     def data_type_apply(program_id: str, address: str, path: str) -> dict[str, object]:
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         resolved = _address(api, address)
         value = _data_type(program, path)
         with program_transaction(
-            program, "Apply data type", persist=lambda: workspace.save(program_id)
+            program,
+            "Apply data type",
+            persist=lambda: _save_with_options(
+                program_id, preserve_search_index=True, preserve_memory_mirror=True
+            ),
         ):
             data = program.getListing().createData(resolved, value)
         return {
@@ -498,7 +521,15 @@ def register_operation_tools(
             raise ToolInputError(f"地址未包含在函数中：{address}")
         program = api.getCurrentProgram()
         with program_transaction(
-            program, "Update function tag", persist=lambda: workspace.save(program_id)
+            program,
+            "Update function tag",
+            persist=lambda: _save_with_options(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+                preserve_decompile_cache=True,
+            ),
         ):
             if action == "add":
                 function.addTag(normalized)
@@ -517,7 +548,15 @@ def register_operation_tools(
         resolved = _address(api, address)
         manager = program.getBookmarkManager()
         with program_transaction(
-            program, "Set bookmark", persist=lambda: workspace.save(program_id)
+            program,
+            "Set bookmark",
+            persist=lambda: _save_with_options(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+                preserve_decompile_cache=True,
+            ),
         ):
             if comment is None:
                 existing = manager.getBookmark(resolved, kind, category)

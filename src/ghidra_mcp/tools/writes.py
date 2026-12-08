@@ -126,7 +126,10 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         def _persist_comment() -> None:
             try:
                 workspace.save(
-                    program_id, preserve_search_index=True, preserve_memory_mirror=True
+                    program_id,
+                    preserve_search_index=True,
+                    preserve_memory_mirror=True,
+                    preserve_decompilers=True,
                 )
             except TypeError:
                 workspace.save(program_id)
@@ -142,9 +145,13 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             raise ToolInputError(f"地址已有函数：{address}")
         program = api.getCurrentProgram()
         new_name = _name(name)
-        with program_transaction(
-            program, "Create function", persist=lambda: workspace.save(program_id)
-        ):
+        def _persist_fn_create() -> None:
+            try:
+                workspace.save(program_id, preserve_memory_mirror=True)
+            except TypeError:
+                workspace.save(program_id)
+
+        with program_transaction(program, "Create function", persist=_persist_fn_create):
             function = api.createFunction(resolved, new_name)
             if function is None:
                 raise RuntimeError(f"Ghidra 未能在 {address} 创建函数")
@@ -158,9 +165,13 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             raise ToolInputError(f"地址不是函数入口：{address}")
         entry_point = str(function.getEntryPoint())
         program = api.getCurrentProgram()
-        with program_transaction(
-            program, "Delete function", persist=lambda: workspace.save(program_id)
-        ):
+        def _persist_fn_delete() -> None:
+            try:
+                workspace.save(program_id, preserve_memory_mirror=True)
+            except TypeError:
+                workspace.save(program_id)
+
+        with program_transaction(program, "Delete function", persist=_persist_fn_delete):
             api.removeFunction(function)
         return {"deleted": entry_point}
 
@@ -180,8 +191,16 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         previous_ranges = _body_ranges(previous_body)
         new_body = previous_body.union(_address_set(resolved_start, resolved_end))
         program = api.getCurrentProgram()
+        def _persist_fn_body_add() -> None:
+            try:
+                workspace.save(
+                    program_id, preserve_search_index=True, preserve_memory_mirror=True
+                )
+            except TypeError:
+                workspace.save(program_id)
+
         with program_transaction(
-            program, "Add function body range", persist=lambda: workspace.save(program_id)
+            program, "Add function body range", persist=_persist_fn_body_add
         ):
             function.setBody(new_body)
         return {

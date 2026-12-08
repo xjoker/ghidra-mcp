@@ -445,12 +445,17 @@ def test_decompile_function_uses_write_lock_only_when_objc_resolve_is_needed(
     class FakeWorkspace:
         def __init__(self) -> None:
             self.pending = True
+            self.resolved_addrs: set[str] = set()
 
         def get(self, _program_id: str) -> FakeAPI:
             return FakeAPI()
 
-        def needs_objc_resolve(self, _program_id: str) -> bool:
-            return self.pending
+        def needs_objc_resolve(self, _program_id: str, address: str | None = None) -> bool:
+            if not self.pending:
+                return False
+            if address is not None and address in self.resolved_addrs:
+                return False
+            return True
 
         def resolve_objc_messages(
             self, _program_id: str, _function: object, *, timeout_seconds: int
@@ -523,13 +528,32 @@ def test_decompile_function_uses_write_lock_only_when_objc_resolve_is_needed(
         )
         assert probe.max_per_program["p1"] == 2
 
-        # 3. Once resolved / circuit-broken (pending=False) -> default resolve_objc=True runs in parallel.
-        workspace.pending = False
+        # 3. Per-function resolved address runs in parallel under read lock while unresolved stays exclusive.
+        workspace.resolved_addrs.add("00400010")
         parallel_barrier = threading.Barrier(2)
         await asyncio.gather(
             tool.run({"program_id": "p1", "address": "00400010"}),
             tool.run({"program_id": "p1", "address": "00400010"}),
         )
+        assert probe.max_per_program["p1"] == 2
+
+        # Unresolved address still takes exclusive write lock.
+        probe.max_per_program["p1"] = 0
+        parallel_barrier = None
+        await asyncio.gather(
+            tool.run({"program_id": "p1", "address": "00400020"}),
+            tool.run({"program_id": "p1", "address": "00400020"}),
+        )
+        assert probe.max_per_program["p1"] == 1
+
+        # 4. Once resolved / circuit-broken (pending=False) -> default resolve_objc=True runs in parallel.
+        workspace.pending = False
+        parallel_barrier = threading.Barrier(2)
+        await asyncio.gather(
+            tool.run({"program_id": "p1", "address": "00400020"}),
+            tool.run({"program_id": "p1", "address": "00400020"}),
+        )
+        assert probe.max_per_program["p1"] == 2
 
     try:
         asyncio.run(exercise())

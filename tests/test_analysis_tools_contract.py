@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -472,19 +473,168 @@ def test_workspace_needs_objc_resolve_tracks_state_and_circuit_breaker(
         project_key=("k", ""),
         source={},
     )
+    workspace._objc_pending_programs.add("p1")
 
-    state = {"objc_messages": analyzers.OBJC_PENDING}
-    monkeypatch.setattr(analyzers, "read_state", lambda _p: state)
+    # needs_objc_resolve must NEVER touch Ghidra DB / analyzers.read_state before ProgramLocks.
+    def _forbid_db(_p: object) -> dict[str, str]:
+        raise AssertionError("needs_objc_resolve must not access Ghidra DB")
+
+    monkeypatch.setattr(analyzers, "read_state", _forbid_db)
 
     assert workspace.needs_objc_resolve("unknown") is False
     assert workspace.needs_objc_resolve("p1") is True
+    assert workspace.needs_objc_resolve("p1", "00400010") is True
 
+    # Marking a normalized entry resolved skips write lock for that function only.
+    workspace._objc_resolved_entries["p1"] = {"400010"}
+    assert workspace.needs_objc_resolve("p1", "00400010") is False
+    assert workspace.needs_objc_resolve("p1", "0x400010") is False
+    assert workspace.needs_objc_resolve("p1", "0x00400020") is True
+
+    # Circuit breaker disables write lock for all addresses in the program.
     workspace._objc_resolve_skipped.add("p1")
-    assert workspace.needs_objc_resolve("p1") is False
+    assert workspace.needs_objc_resolve("p1", "0x00400020") is False
 
     workspace._objc_resolve_skipped.clear()
-    state["objc_messages"] = analyzers.OBJC_RESOLVED
-    assert workspace.needs_objc_resolve("p1") is False
+    workspace._objc_pending_programs.discard("p1")
+    assert workspace.needs_objc_resolve("p1", "0x00400020") is False
+
+
+def test_resolve_objc_messages_preserves_caches_and_pops_only_target_decompile(
+    tmp_path: Path,
+) -> None:
+    from contextlib import nullcontext
+
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    class DummyProgram:
+        pass
+
+    class DummyApi:
+        def __init__(self, program: DummyProgram) -> None:
+            self._program = program
+
+        def getCurrentProgram(self) -> DummyProgram:
+            return self._program
+
+    class DummyDecompiler:
+        def __init__(self) -> None:
+            self.disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            self.saved = 0
+
+        def _resolve_objc_messages_status(
+            self, program: object, function: object, *, timeout_seconds: int, persist=None
+        ) -> tuple[bool, bool]:
+            if callable(persist):
+                persist()
+            return True, False
+
+        def save(self, api: object) -> None:
+            self.saved += 1
+
+    runtime = DummyRuntime()
+    workspace = ProgramWorkspace(runtime, project_location=tmp_path)
+    program = DummyProgram()
+    api = DummyApi(program)
+    workspace._programs["p1"] = _ProgramRecord(
+        path=tmp_path / "a.bin",
+        context=nullcontext(api),
+        api=api,
+        project_key=(str(tmp_path), "proj1"),
+        source={},
+    )
+    workspace._objc_pending_programs.add("p1")
+
+    # Seed all caches: GlobalDecompilerPool, decompile cache for 2 functions, sqlite index, mmap bin.
+    decomp = DummyDecompiler()
+    assert workspace.checkin_decompiler("p1", None, decomp) is True
+    workspace._artifact_cache.put(("p1", "decompile:00400010:None:0"), "old_target_c")
+    workspace._artifact_cache.put(("p1", "decompile:00400020:None:1"), "other_func_c")
+    idx_path = tmp_path / "proj1.mcp_index.sqlite3"
+    mem_path = tmp_path / "proj1.mcp_mem.bin"
+    idx_path.write_bytes(b"sqlite")
+    mem_path.write_bytes(b"mmap")
+
+    target_fn = FakeFunction("target", "00400010")
+    assert workspace.resolve_objc_messages("p1", target_fn, timeout_seconds=10) is True
+
+    assert runtime.saved == 1
+    assert decomp.disposed is False
+    assert idx_path.is_file()
+    assert mem_path.is_file()
+    assert ("p1", "decompile:00400010:None:0") not in workspace._artifact_cache
+    assert ("p1", "decompile:00400020:None:1") in workspace._artifact_cache
+    assert workspace.needs_objc_resolve("p1", "0x400010") is False
+    assert workspace.needs_objc_resolve("p1", "0x400020") is True
+
+
+def test_runtime_analyze_hooks_fast_flow_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.analyzers import AnalysisPlan
+    from ghidra_mcp.runtime import GhidraRuntime
+
+    events: list[str] = []
+
+    class DummyMonitor:
+        def isCancelled(self) -> bool:
+            return False
+
+        def cancel(self) -> None:
+            pass
+
+    class DummyPyGhidra:
+        def task_monitor(self, _timeout: int = 0) -> DummyMonitor:
+            return DummyMonitor()
+
+        def analyze(self, _program: object, *, monitor: object) -> str:
+            events.append("pyghidra.analyze")
+            return "ok"
+
+    runtime = GhidraRuntime(tmp_path, pyghidra_module=DummyPyGhidra())
+    runtime._launcher = object()
+
+    monkeypatch.setattr(analyzers, "apply_plan", lambda _p, _plan: events.append("apply_plan"))
+    monkeypatch.setattr(analyzers, "record_plan", lambda _p, _plan: events.append("record_plan"))
+    monkeypatch.setattr(
+        analyzers,
+        "run_fast_premark_noreturn",
+        lambda _p, _m: events.append("premark_noreturn"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        analyzers,
+        "run_fast_tail_calls",
+        lambda _p, _m: events.append("tail_calls"),
+        raising=False,
+    )
+
+    fast_plan = AnalysisPlan("fast", "fast", ())
+    runtime.analyze(object(), plan=fast_plan)
+    assert events == [
+        "apply_plan",
+        "premark_noreturn",
+        "pyghidra.analyze",
+        "tail_calls",
+        "record_plan",
+    ]
+
+    events.clear()
+    full_plan = AnalysisPlan("full", "full", ())
+    runtime.analyze(object(), plan=full_plan)
+    assert events == [
+        "apply_plan",
+        "premark_noreturn",
+        "pyghidra.analyze",
+        "record_plan",
+    ]
 
 
 def test_decompile_function_max_instructions_options_and_validation(

@@ -605,3 +605,263 @@ def test_program_list_include_restorable_discovers_closed_projects(tmp_path: Pat
         }
     ]
 
+
+def test_workspace_save_fine_grained_preservation_and_hardening(tmp_path: Path) -> None:
+    from contextlib import nullcontext
+    import json
+
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    class _Prog:
+        def __init__(self, changed: bool) -> None:
+            self._changed = changed
+
+        def isChanged(self) -> bool:
+            return self._changed
+
+    class _Api:
+        def __init__(self, prog: _Prog) -> None:
+            self._prog = prog
+
+        def getCurrentProgram(self) -> _Prog:
+            return self._prog
+
+    class _Decomp:
+        def __init__(self) -> None:
+            self.disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    class _Runtime(GhidraRuntime):
+        def __init__(self) -> None:
+            self.saves = 0
+
+        def save(self, api: object) -> None:
+            self.saves += 1
+
+    runtime = _Runtime()
+    ws = ProgramWorkspace(runtime, project_location=tmp_path)
+    prog = _Prog(changed=False)
+    api = _Api(prog)
+    ws._programs["p1"] = _ProgramRecord(
+        path=tmp_path / "a.bin",
+        context=nullcontext(api),
+        api=api,
+        project_key=(str(tmp_path), "proj_fine"),
+        source={},
+    )
+
+    # 1. Fixed 64-shard _artifact_build_locks never grows unboundedly.
+    assert isinstance(ws._artifact_build_locks, tuple)
+    assert len(ws._artifact_build_locks) == 64
+    for i in range(200):
+        assert ws.cached_artifact("p1", f"k{i}", lambda idx=i: idx) == i
+    assert len(ws._artifact_build_locks) == 64
+
+    # 2. Atomic _write_session_manifest writes valid JSON and leaves no temp files.
+    ws._write_session_manifest(
+        tmp_path,
+        "proj_fine",
+        program_id="p1",
+        source={"file_id": "abc", "binary_path": "/secret/path"},
+        fat_arch="arm64",
+    )
+    manifest_file = tmp_path / "proj_fine.mcp_session.json"
+    assert manifest_file.is_file()
+    assert json.loads(manifest_file.read_text(encoding="utf-8")) == {
+        "program_id": "p1",
+        "project_name": "proj_fine",
+        "source": {"file_id": "abc"},
+        "fat_arch": "arm64",
+    }
+    assert list(tmp_path.glob("*.mcp_session.tmp")) == []
+
+    # 3. Fine-grained save() preserves decompilers, decompile cache, sqlite index, and mmap mirror.
+    decomp = _Decomp()
+    assert ws.checkin_decompiler("p1", None, decomp) is True
+    ws._artifact_cache.put(("p1", "decompile:1000:None:0"), "int f(){}")
+    idx_file = tmp_path / "proj_fine.mcp_index.sqlite3"
+    mem_file = tmp_path / "proj_fine.mcp_mem.bin"
+    idx_file.write_bytes(b"idx")
+    mem_file.write_bytes(b"mem")
+
+    ws.save(
+        "p1",
+        preserve_search_index=True,
+        preserve_memory_mirror=True,
+        preserve_decompilers=True,
+        preserve_decompile_cache=True,
+    )
+    assert runtime.saves == 1
+    assert decomp.disposed is False
+    assert ("p1", "decompile:1000:None:0") in ws._artifact_cache
+    assert idx_file.is_file()
+    assert mem_file.is_file()
+
+    # Default save() still invalidates all four layers for backwards compatibility.
+    ws.save("p1")
+    assert runtime.saves == 2
+    assert decomp.disposed is True
+    assert ("p1", "decompile:1000:None:0") not in ws._artifact_cache
+    assert not idx_file.exists()
+    assert not mem_file.exists()
+
+    # 4. close() skips redundant runtime.save() when program.isChanged() is False.
+    ws.close("p1")
+    assert runtime.saves == 2
+
+    # close() calls runtime.save() when program.isChanged() is True.
+    prog_dirty = _Prog(changed=True)
+    api_dirty = _Api(prog_dirty)
+    ws._programs["p2"] = _ProgramRecord(
+        path=tmp_path / "b.bin",
+        context=nullcontext(api_dirty),
+        api=api_dirty,
+        project_key=(str(tmp_path), "proj_dirty"),
+        source={},
+    )
+    ws.close("p2")
+    assert runtime.saves == 3
+
+
+def test_metadata_write_tools_preserve_search_index_and_memory_mirror() -> None:
+    from ghidra_mcp.tools import operations, reverse
+
+    save_calls: list[dict[str, bool]] = []
+
+    class _Tag:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def getName(self) -> str:
+            return self._name
+
+        def getComment(self) -> str:
+            return ""
+
+    class _Function:
+        def __init__(self) -> None:
+            self._tags: dict[str, _Tag] = {}
+
+        def getName(self) -> str:
+            return "f"
+
+        def getEntryPoint(self) -> str:
+            return "00400010"
+
+        def addTag(self, name: str) -> None:
+            self._tags[name] = _Tag(name)
+
+        def removeTag(self, name: str) -> None:
+            self._tags.pop(name, None)
+
+        def getTags(self) -> list[_Tag]:
+            return list(self._tags.values())
+
+    class _BookmarkMgr:
+        def setBookmark(self, *_args: object) -> None:
+            pass
+
+    class _Listing:
+        def createData(self, addr: str, dt: object) -> object:
+            return type(
+                "D",
+                (),
+                {
+                    "getAddress": lambda _s: addr,
+                    "getLength": lambda _s: 4,
+                    "getDataType": lambda _s: str(dt),
+                },
+            )()
+
+    class _DTM:
+        def getDataType(self, path: str) -> object:
+            return path
+
+    class _Prog:
+        def startTransaction(self, _desc: str) -> int:
+            return 1
+
+        def endTransaction(self, _tx: int, _commit: bool) -> None:
+            pass
+
+        def getBookmarkManager(self) -> _BookmarkMgr:
+            return _BookmarkMgr()
+
+        def getListing(self) -> _Listing:
+            return _Listing()
+
+        def getDataTypeManager(self) -> _DTM:
+            return _DTM()
+
+    class _Api:
+        def __init__(self) -> None:
+            self._prog = _Prog()
+            self._fn = _Function()
+
+        def getCurrentProgram(self) -> _Prog:
+            return self._prog
+
+        def toAddr(self, addr: str) -> str:
+            return addr
+
+        def getFunctionContaining(self, _addr: str) -> _Function:
+            return self._fn
+
+    class _RecordingWorkspace:
+        def __init__(self) -> None:
+            self._api = _Api()
+
+        def get(self, _pid: str) -> _Api:
+            return self._api
+
+        def save(
+            self,
+            _pid: str,
+            *,
+            preserve_search_index: bool = False,
+            preserve_memory_mirror: bool = False,
+            preserve_decompilers: bool = False,
+            preserve_decompile_cache: bool = False,
+        ) -> None:
+            save_calls.append(
+                {
+                    "preserve_search_index": preserve_search_index,
+                    "preserve_memory_mirror": preserve_memory_mirror,
+                    "preserve_decompilers": preserve_decompilers,
+                    "preserve_decompile_cache": preserve_decompile_cache,
+                }
+            )
+
+    ws = _RecordingWorkspace()
+    reg = ToolRegistry()
+    operations.register_operation_tools(reg, ws, None, lambda _pid: None)  # type: ignore[arg-type]
+    reverse.register_reverse_tools(reg, ws, None)  # type: ignore[arg-type]
+    tools = {t.name: t.handler for t in reg.enabled_tools()}
+
+    tools["bookmark_set"]("p1", "00400010", "Note", "cat", "hi")
+    tools["function_tag_update"]("p1", "00400010", "add", "crypto")
+    tools["data_type_apply"]("p1", "00400010", "/int")
+
+    assert save_calls == [
+        {
+            "preserve_search_index": True,
+            "preserve_memory_mirror": True,
+            "preserve_decompilers": True,
+            "preserve_decompile_cache": True,
+        },
+        {
+            "preserve_search_index": True,
+            "preserve_memory_mirror": True,
+            "preserve_decompilers": True,
+            "preserve_decompile_cache": True,
+        },
+        {
+            "preserve_search_index": True,
+            "preserve_memory_mirror": True,
+            "preserve_decompilers": False,
+            "preserve_decompile_cache": False,
+        },
+    ]
+

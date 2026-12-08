@@ -7,10 +7,12 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import logging
+import os
 from pathlib import Path, PurePosixPath
 import re
 import signal
 import sys
+import tempfile
 import threading
 from threading import RLock
 from time import monotonic
@@ -202,6 +204,27 @@ def _forward_jvm_sigterm_to_python() -> None:
 
 def _noop() -> None:
     return None
+
+
+def _normalize_addr_key(address: Any) -> str | None:
+    """将地址文本归一为小写无前导零十六进制键（保留非默认地址空间前缀），仅用纯 Python。"""
+
+    if address is None:
+        return None
+    text = str(address).strip().lower()
+    if not text:
+        return None
+    prefix = ""
+    if ":" in text:
+        space, _, rest = text.rpartition(":")
+        prefix = f"{space}:"
+        text = rest.strip()
+    if text.startswith("0x"):
+        text = text[2:]
+    try:
+        return f"{prefix}{int(text, 16):x}"
+    except ValueError:
+        return f"{prefix}{text}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,7 +441,28 @@ class GhidraRuntime:
                 analyzers.apply_plan(program, plan)
 
             def work(monitor: Any) -> str:
-                return self.pyghidra.analyze(program, monitor=monitor)
+                is_fast = plan is not None and plan.profile == "fast"
+                if is_fast or plan is None or plan.only is None:
+                    premark = getattr(analyzers, "run_fast_premark_noreturn", None)
+                    if callable(premark):
+                        try:
+                            premark(program, monitor)
+                        except Exception:
+                            _LOGGER.warning(
+                                "FastFlowHelper premarkNoReturn 失败，继续分析", exc_info=True
+                            )
+                result = self.pyghidra.analyze(program, monitor=monitor)
+                is_cancelled = getattr(monitor, "isCancelled", None)
+                if is_fast and not (callable(is_cancelled) and is_cancelled()):
+                    tail_calls = getattr(analyzers, "run_fast_tail_calls", None)
+                    if callable(tail_calls):
+                        try:
+                            tail_calls(program, monitor)
+                        except Exception:
+                            _LOGGER.warning(
+                                "FastFlowHelper applyFastTailCalls 失败，继续分析", exc_info=True
+                            )
+                return result
 
         if plan is None or plan.runs_swift_demangler:
             with analyzers.swift_symbols_preloaded(program) as notes:
@@ -856,14 +900,16 @@ class ProgramWorkspace:
             max_bytes=self._cache_limits.disk_index_max_gb * 1024 * 1024 * 1024,
             min_free_bytes=self._cache_limits.disk_min_free_gb * 1024 * 1024 * 1024,
         )
-        # 按 program_id 缓存只读 Objc2TypeMetadata / mmap 内存镜像与按需 ObjC 超时熔断集合，
+        # 按 program_id 缓存只读 Objc2TypeMetadata / mmap 内存镜像与按需 ObjC 纯 Python 状态表，
         # 并配 per-program singleflight 锁防止并发只读请求冷启动惊群。
         self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
         self._memory_mirrors: dict[str, memory_cache.MemoryMirror] = {}
         self._objc_resolve_skipped: set[str] = set()
+        self._objc_pending_programs: set[str] = set()
+        self._objc_resolved_entries: dict[str, set[str]] = {}
         self._objc_build_locks: dict[str, RLock] = {}
         self._strings_build_locks: dict[str, RLock] = {}
-        self._artifact_build_locks: dict[tuple[str, str], RLock] = {}
+        self._artifact_build_locks: tuple[RLock, ...] = tuple(RLock() for _ in range(64))
         self._objc_resolve_locks: dict[str, RLock] = {}
         self._search_index_locks: dict[str, RLock] = {}
         self._memory_mirror_locks: dict[str, RLock] = {}
@@ -960,6 +1006,9 @@ class ProgramWorkspace:
                     session_fat_arch,
                     session_source,
                 )
+            get_program = getattr(api, "getCurrentProgram", None)
+            if callable(get_program):
+                self._refresh_objc_pending_state(program_id, get_program())
             if effective_location is not None:
                 self._write_session_manifest(
                     effective_location,
@@ -994,10 +1043,22 @@ class ProgramWorkspace:
         if fat_arch is not None:
             payload["fat_arch"] = fat_arch
         manifest = location / f"{project_name}.mcp_session.json"
+        tmp_path: Path | None = None
         try:
-            manifest.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(location), prefix=f".{project_name}.", suffix=".mcp_session.tmp"
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, separators=(",", ":"))
+            os.replace(tmp_path, manifest)
+            tmp_path = None
         except OSError:
-            pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def get(self, program_id: str) -> Any:
         with self._lock:
@@ -1130,30 +1191,57 @@ class ProgramWorkspace:
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
         # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
-        self._invalidate_objc_caches(program_id)
-        self.runtime.save(record.api)
+        self._invalidate_objc_caches(program_id, refresh_objc_state=False)
+        get_program = getattr(record.api, "getCurrentProgram", None)
+        current = get_program() if callable(get_program) else None
+        if getattr(current, "isChanged", lambda: True)():
+            self.runtime.save(record.api)
         with self._lock:
             del self._programs[program_id]
+            self._objc_pending_programs.discard(program_id)
+            self._objc_resolved_entries.pop(program_id, None)
         record.context.__exit__(None, None, None)
 
-    def _invalidate_objc_caches(self, program_id: str) -> None:
+    def _refresh_objc_pending_state(self, program_id: str, program: Any) -> None:
+        """在持有程序回合时同步纯 Python 的 _objc_pending_programs 状态表。"""
+
+        try:
+            is_pending = analyzers.read_state(program)["objc_messages"] == analyzers.OBJC_PENDING
+        except Exception:
+            is_pending = False
+        with self._lock:
+            if program_id not in self._programs:
+                self._objc_pending_programs.discard(program_id)
+                return
+            if is_pending:
+                self._objc_pending_programs.add(program_id)
+            else:
+                self._objc_pending_programs.discard(program_id)
+
+    def _invalidate_objc_caches(
+        self, program_id: str, *, refresh_objc_state: bool = True
+    ) -> None:
         self._dispose_decompilers(program_id)
         self._close_memory_mirror(program_id)
         self._artifact_cache.clear_program(program_id)
         with self._lock:
             cached = self._objc_metadata_cache.pop(program_id, None)
-            for lock_key in [k for k in self._artifact_build_locks if k[0] == program_id]:
-                self._artifact_build_locks.pop(lock_key, None)
             self._objc_resolve_skipped.discard(program_id)
+            self._objc_resolved_entries.pop(program_id, None)
             self._objc_build_locks.pop(program_id, None)
             self._strings_build_locks.pop(program_id, None)
             self._objc_resolve_locks.pop(program_id, None)
             self._memory_mirror_locks.pop(program_id, None)
+            record = self._programs.get(program_id) if refresh_objc_state else None
         if cached is not None:
             try:
                 cached.close_underlying()
             except Exception:
                 _LOGGER.warning("释放程序 %s 的 ObjC 元数据缓存失败", program_id, exc_info=True)
+        if record is not None:
+            get_program = getattr(record.api, "getCurrentProgram", None)
+            if callable(get_program):
+                self._refresh_objc_pending_state(program_id, get_program())
 
     def _dispose_decompilers(self, program_id: str) -> None:
         """排空并释放某程序会话对应的全部池化 DecompInterface 实例。"""
@@ -1356,8 +1444,7 @@ class ProgramWorkspace:
         hit, cached = self._artifact_cache.get(cache_key)
         if hit:
             return cached
-        with self._lock:
-            build_lock = self._artifact_build_locks.setdefault(cache_key, RLock())
+        build_lock = self._artifact_build_locks[hash(cache_key) % len(self._artifact_build_locks)]
         with build_lock:
             hit, cached = self._artifact_cache.get(cache_key)
             if hit:
@@ -1414,9 +1501,13 @@ class ProgramWorkspace:
         *,
         preserve_search_index: bool = False,
         preserve_memory_mirror: bool = False,
+        preserve_decompilers: bool = False,
+        preserve_decompile_cache: bool = False,
     ) -> None:
-        self._dispose_decompilers(program_id)
-        self._artifact_cache.clear_prefix(program_id, "decompile:")
+        if not preserve_decompilers:
+            self._dispose_decompilers(program_id)
+        if not preserve_decompile_cache:
+            self._artifact_cache.clear_prefix(program_id, "decompile:")
         self._artifact_cache.pop_key((program_id, "strings_index"))
         self._artifact_cache.pop_key((program_id, "symbols_index"))
         self._artifact_cache.pop_key((program_id, "functions_index"))
@@ -1455,10 +1546,12 @@ class ProgramWorkspace:
         )
 
     def analyze(self, program_id: str) -> None:
-        self._invalidate_objc_caches(program_id)
+        self._invalidate_objc_caches(program_id, refresh_objc_state=False)
         self.invalidate_search_index(program_id)
         # 自动分析不修改二进制原始内存字节，保留 .mcp_mem.bin 使分析期间 memory_read/memory_search 仍可无锁直读。
-        self.runtime.analyze(self.get(program_id).getCurrentProgram())
+        program = self.get(program_id).getCurrentProgram()
+        self.runtime.analyze(program)
+        self._refresh_objc_pending_state(program_id, program)
 
     def analysis_state(self, program_id: str) -> dict[str, str | None]:
         return analyzers.read_state(self.get(program_id).getCurrentProgram())
@@ -1501,40 +1594,72 @@ class ProgramWorkspace:
             after=remember if name == analyzers.OBJC_MESSAGE_ANALYZER else None,
         )
         self._invalidate_objc_caches(program_id)
+        if name == analyzers.OBJC_MESSAGE_ANALYZER:
+            with self._lock:
+                if program_id in self._objc_pending_programs:
+                    resolved_set = self._objc_resolved_entries.setdefault(program_id, set())
+                    for function in function_addresses:
+                        norm = _normalize_addr_key(function.getEntryPoint())
+                        if norm is not None:
+                            resolved_set.add(norm)
         return {"analyzer": name, "functions": len(function_addresses), "log_tail": log[-2000:]}
 
-    def needs_objc_resolve(self, program_id: str) -> bool:
-        """快速判断该程序反编译前是否可能需要运行按需 ObjC 消息解析（写事务 + save）。"""
+    def needs_objc_resolve(self, program_id: str, address: str | None = None) -> bool:
+        """纯 Python 快速判断反编译前是否可能需要按需 ObjC 解析（严禁在获取 ProgramLocks 前触碰 Ghidra DB）。"""
 
         with self._lock:
-            if program_id in self._objc_resolve_skipped:
+            if (
+                program_id not in self._programs
+                or program_id in self._objc_resolve_skipped
+                or program_id not in self._objc_pending_programs
+            ):
                 return False
-            record = self._programs.get(program_id)
-        if record is None:
-            return False
-        program = record.api.getCurrentProgram()
-        try:
-            return analyzers.read_state(program)["objc_messages"] == analyzers.OBJC_PENDING
-        except Exception:
-            return False
+            if address is not None:
+                norm = _normalize_addr_key(address)
+                if norm is not None and norm in self._objc_resolved_entries.get(program_id, ()):
+                    return False
+            return True
 
     def resolve_objc_messages(
         self, program_id: str, function: Any, *, timeout_seconds: int
     ) -> bool:
+        entry_text = str(function.getEntryPoint()) if hasattr(function, "getEntryPoint") else None
+        norm_entry = _normalize_addr_key(entry_text)
+        with self._lock:
+            if norm_entry is not None and norm_entry in self._objc_resolved_entries.get(
+                program_id, ()
+            ):
+                return True
         program = self.get(program_id).getCurrentProgram()
         with self._lock:
             if program_id in self._objc_resolve_skipped:
                 return analyzers.objc_messages_resolved_for(program, function)
             resolve_lock = self._objc_resolve_locks.setdefault(program_id, RLock())
+
+        def _persist_objc() -> None:
+            if entry_text is not None:
+                self._artifact_cache.clear_prefix(program_id, f"decompile:{entry_text}:")
+            self.save(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompilers=True,
+                preserve_decompile_cache=True,
+            )
+
         with resolve_lock:
             with self._lock:
+                if norm_entry is not None and norm_entry in self._objc_resolved_entries.get(
+                    program_id, ()
+                ):
+                    return True
                 if program_id in self._objc_resolve_skipped:
                     return analyzers.objc_messages_resolved_for(program, function)
             resolved, failed = self.runtime._resolve_objc_messages_status(
                 program,
                 function,
                 timeout_seconds=timeout_seconds,
-                persist=lambda: self.save(program_id),
+                persist=_persist_objc,
             )
             if failed:
                 with self._lock:
@@ -1543,6 +1668,13 @@ class ProgramWorkspace:
                     "程序 %s 按需 ObjC 消息解析失败或超时，后续反编译将跳过按需解析（可用 analyzer_run 手动补跑）",
                     program_id,
                 )
+            elif resolved:
+                if norm_entry is not None:
+                    with self._lock:
+                        self._objc_resolved_entries.setdefault(program_id, set()).add(norm_entry)
+            else:
+                with self._lock:
+                    self._objc_pending_programs.discard(program_id)
             return resolved
 
     def close_all(self) -> None:

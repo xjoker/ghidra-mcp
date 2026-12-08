@@ -26,6 +26,7 @@ from .config import (
 from .files import FileStore, FileTransfer, TransferTickets
 from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
 from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+from .telemetry import ToolTelemetry
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ class MCPService:
     analysis_executor: GhidraToolExecutor
     control_executor: ControlToolExecutor
     storage_lock: StorageRootLock
+    telemetry: ToolTelemetry | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
         default_factory=threading.Event, init=False, repr=False
@@ -136,6 +138,8 @@ class MCPService:
                     try:
                         self.control_executor.shutdown()
                     finally:
+                        if self.telemetry is not None:
+                            self.telemetry.close()
                         self.storage_lock.release()
                         _LOGGER.info("shutdown: finished")
 
@@ -231,6 +235,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             lambda job_id: analysis_executor.submit(analysis_jobs.run, job_id),
             transfer,
         )
+        telemetry = ToolTelemetry(workspace.project_location / "telemetry" / "tool_calls.jsonl")
         app = create_mcp_app(
             registry,
             host=settings.host,
@@ -242,6 +247,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             program_locks=program_locks,
             program_guard=analysis_jobs.ensure_idle,
             transfer=transfer,
+            telemetry=telemetry,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -262,6 +268,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             analysis_executor=analysis_executor,
             control_executor=control_executor,
             storage_lock=storage_lock,
+            telemetry=telemetry,
         )
     except BaseException:
         try:

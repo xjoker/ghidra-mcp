@@ -29,6 +29,7 @@ from .concurrency import ProgramLocks
 from .files import FileTransfer
 from .registry import ToolDefinition, ToolRegistry
 from .runtime import WorkspaceError, ensure_context_class_loader
+from .telemetry import ToolTelemetry
 from .tools.navigation import ToolInputError
 from .transfer_routes import register_transfer_routes
 
@@ -303,6 +304,16 @@ def _uses_read_lock(tool: ToolDefinition) -> bool:
     return bool(tool.annotations is not None and tool.annotations.readOnlyHint is True)
 
 
+def _bind_arguments(
+    tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        bound = inspect.signature(tool.handler).bind_partial(*args, **kwargs)
+        return dict(bound.arguments)
+    except Exception:
+        return dict(kwargs)
+
+
 async def _run_holding_turn(
     executor: GhidraToolExecutor,
     locks: ProgramLocks,
@@ -311,7 +322,7 @@ async def _run_holding_turn(
     tool: ToolDefinition,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-) -> Any:
+) -> tuple[Any, str, float, float]:
     """取得程序回合后在工作线程上运行；只读工具共享读锁并发，写/分析/关闭独占写锁。"""
 
     t_enter = monotonic()
@@ -335,17 +346,9 @@ async def _run_holding_turn(
         release(program_id)
         raise
     future.add_done_callback(lambda _: release(program_id))
-    try:
-        return await asyncio.wrap_future(future)
-    finally:
-        run_ms = (monotonic() - t_run) * 1000.0
-        _LOGGER.info(
-            "tool=%s mode=%s wait_ms=%.1f run_ms=%.1f",
-            tool.name,
-            mode,
-            wait_ms,
-            run_ms,
-        )
+    result = await asyncio.wrap_future(future)
+    run_ms = (monotonic() - t_run) * 1000.0
+    return result, mode, wait_ms, run_ms
 
 
 def _async_handler(
@@ -355,17 +358,27 @@ def _async_handler(
     locks: ProgramLocks,
     program_guard: Callable[[str], None] | None,
     host_paths: tuple[str, ...] = (),
+    telemetry: ToolTelemetry | None = None,
 ) -> Any:
     """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
 
     错误文本若含服务端路径，会被换成不含路径的替身（见 ``_client_safe_error``）。
+    所有通道的调用耗时与脱敏出入参摘要统一写入 ``telemetry``。
     """
 
-    async def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    recorder = telemetry or ToolTelemetry(None)
+
+    async def dispatch(
+        args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[Any, str, float, float]:
         if tool.execution_lane == "control":
-            return await control_executor.run(tool.handler, *args, **kwargs)
+            t0 = monotonic()
+            res = await control_executor.run(tool.handler, *args, **kwargs)
+            return res, "control", 0.0, (monotonic() - t0) * 1000.0
         if tool.scope == "workspace":
-            return await executor.run(tool.handler, *args, **kwargs)
+            t0 = monotonic()
+            res = await executor.run(tool.handler, *args, **kwargs)
+            return res, "workspace", 0.0, (monotonic() - t0) * 1000.0
         program_id = _program_id_argument(tool, args, kwargs)
         if program_guard is not None:
             program_guard(program_id)
@@ -375,15 +388,43 @@ def _async_handler(
 
     @wraps(tool.handler)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        bound_args = _bind_arguments(tool, args, kwargs)
+        t_start = monotonic()
+        mode = (
+            "control"
+            if tool.execution_lane == "control"
+            else (
+                "workspace"
+                if tool.scope == "workspace"
+                else ("read" if _uses_read_lock(tool) else "write")
+            )
+        )
         try:
-            return await dispatch(args, kwargs)
+            result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
         except Exception as error:
+            elapsed_ms = (monotonic() - t_start) * 1000.0
             replacement = _client_safe_error(tool.name, error, host_paths)
+            reported = replacement if replacement is not None else error
+            recorder.record(
+                tool=tool.name,
+                mode=mode,
+                wait_ms=0.0,
+                run_ms=elapsed_ms,
+                args=bound_args,
+                error=reported,
+            )
             if replacement is None:
                 raise
             raise replacement from error
-
-    return wrapped
+        recorder.record(
+            tool=tool.name,
+            mode=mode,
+            wait_ms=wait_ms,
+            run_ms=run_ms,
+            args=bound_args,
+            result=result,
+        )
+        return result
 
     return wrapped
 
@@ -465,6 +506,7 @@ def create_mcp_app(
     program_guard: Callable[[str], None] | None = None,
     transfer: FileTransfer,
     host_paths: Iterable[Path | str | None] = (),
+    telemetry: ToolTelemetry | None = None,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -511,7 +553,11 @@ def create_mcp_app(
             name=tool.name,
             description=tool.description,
             annotations=tool.annotations,
-        )(_async_handler(tool, executor, controls, locks, program_guard, known_paths))
+        )(
+            _async_handler(
+                tool, executor, controls, locks, program_guard, known_paths, telemetry=telemetry
+            )
+        )
 
     health_payload = {
         "status": "ok",

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 import logging
 import os
@@ -25,6 +26,9 @@ _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = "1"
 _BATCH_SIZE = 20_000
 _THREAD_LOCAL = threading.local()
+_CONN_GENERATION_LOCK = threading.Lock()
+_CONN_GENERATION = 0
+_MAX_RO_CONNS_PER_THREAD = 4
 
 IndexDomain = Literal["functions", "symbols", "strings"]
 _VALID_DOMAINS = frozenset({"functions", "symbols", "strings"})
@@ -59,8 +63,9 @@ def unescape_tsv_field(value: str) -> str:
 
 
 def _unquote_string_value(value: str) -> str:
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1]
+    for prefix in ('u8"', 'u"', 'U"', 'L"', '"'):
+        if value.startswith(prefix) and value.endswith('"') and len(value) >= len(prefix) + 1:
+            return value[len(prefix) : -1]
     return value
 
 
@@ -79,27 +84,60 @@ def _load_exporter_class() -> Any | None:
         return None
 
 
+def _close_conn_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def invalidate_index() -> int:
+    """递增全局只读连接代次，促使各线程下次访问时关闭陈旧 SQLite RO 连接。"""
+
+    global _CONN_GENERATION
+    with _CONN_GENERATION_LOCK:
+        _CONN_GENERATION += 1
+        return _CONN_GENERATION
+
+
 def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
     stat = db_path.stat()
-    cache_key = (str(db_path), stat.st_ino)
-    conns: dict[str, tuple[tuple[str, int], sqlite3.Connection]] = getattr(
+    path_str = str(db_path)
+    with _CONN_GENERATION_LOCK:
+        current_gen = _CONN_GENERATION
+    cache_key = (path_str, stat.st_ino, stat.st_mtime_ns, current_gen)
+    conns: OrderedDict[str, tuple[tuple[str, int, int, int], sqlite3.Connection]] | None = getattr(
         _THREAD_LOCAL, "conns", None
     )
     if conns is None:
-        conns = {}
+        conns = OrderedDict()
         _THREAD_LOCAL.conns = conns
-    cached = conns.get(str(db_path))
+
+    stale_keys = [key for key, (meta, _conn) in conns.items() if meta[3] != current_gen]
+    for stale_key in stale_keys:
+        _, stale_conn = conns.pop(stale_key)
+        _close_conn_quietly(stale_conn)
+
+    cached = conns.get(path_str)
     if cached is not None:
         if cached[0] == cache_key:
+            conns.move_to_end(path_str)
             return cached[1]
-        try:
-            cached[1].close()
-        except Exception:
-            pass
+        conns.pop(path_str, None)
+        _close_conn_quietly(cached[1])
+
+    while len(conns) >= _MAX_RO_CONNS_PER_THREAD:
+        _, (_, evicted) = conns.popitem(last=False)
+        _close_conn_quietly(evicted)
+
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
-    conn.execute("PRAGMA cache_size=-32768")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    conns[str(db_path)] = (cache_key, conn)
+    try:
+        conn.execute("PRAGMA cache_size=-32768")
+        conn.execute("PRAGMA temp_store=MEMORY")
+    except Exception:
+        _close_conn_quietly(conn)
+        raise
+    conns[path_str] = (cache_key, conn)
     return conn
 
 
@@ -291,6 +329,7 @@ def build_domain_from_tsv(
             finally:
                 conn.close()
             os.replace(tmp_path, db_path)
+            invalidate_index()
             return count
         finally:
             if tmp_path.exists():
@@ -309,6 +348,7 @@ def build_domain_from_tsv(
             conn, domain, tsv_path, expected_fn_count=expected_fn_count
         )
         conn.commit()
+        invalidate_index()
         return count
     finally:
         conn.close()
@@ -345,6 +385,7 @@ def build_sqlite_from_tsvs(
         finally:
             conn.close()
         os.replace(tmp_path, db_path)
+        invalidate_index()
         return {"functions": fn_count, "symbols": sym_count, "strings": str_count}
     finally:
         if tmp_path.exists():
@@ -838,6 +879,7 @@ def save_objc_selector_impls(
             ),
         )
         conn.commit()
+        invalidate_index()
         return len(rows)
     finally:
         conn.close()

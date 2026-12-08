@@ -864,3 +864,331 @@ def test_strings_list_match_modes_and_case_sensitivity(transfer) -> None:
         "regex",
     ]
     assert scans >= 1
+
+
+def _encode_arm64_adr(rd: int, pc: int, target: int) -> int:
+    delta = target - pc
+    assert -(1 << 20) <= delta < (1 << 20)
+    imm21 = delta & 0x1FFFFF
+    immlo = imm21 & 0x3
+    immhi = (imm21 >> 2) & 0x7FFFF
+    return 0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
+
+
+def _encode_arm64_adrp(rd: int, pc: int, target_addr: int) -> int:
+    page_delta = ((target_addr & ~0xFFF) - (pc & ~0xFFF)) >> 12
+    assert -(1 << 20) <= page_delta < (1 << 20)
+    imm21 = page_delta & 0x1FFFFF
+    immlo = imm21 & 0x3
+    immhi = (imm21 >> 2) & 0x7FFFF
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
+
+
+def _encode_arm64_add_imm(rd: int, rn: int, imm12: int, *, shift12: bool = False) -> int:
+    sh = 1 if shift12 else 0
+    return 0x91000000 | (sh << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+
+
+def _encode_arm64_ldr_uoff(
+    rt: int, rn: int, offset: int, *, size: int = 3, v_bit: int = 0, opc: int = 1
+) -> int:
+    scale = 4 if (v_bit and opc >= 2) else size
+    assert offset % (1 << scale) == 0
+    imm12 = (offset >> scale) & 0xFFF
+    return (
+        ((size & 3) << 30)
+        | 0x39000000
+        | ((v_bit & 1) << 26)
+        | ((opc & 3) << 22)
+        | (imm12 << 10)
+        | ((rn & 0x1F) << 5)
+        | (rt & 0x1F)
+    )
+
+
+def _build_test_mirror(tmp_path, start_hex: str, words: list[int]):
+    import json
+    import struct
+
+    from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror
+
+    raw = b"".join(struct.pack("<I", w) for w in words)
+    bin_path = tmp_path / "prog.mcp_mem.bin"
+    meta_path = tmp_path / "prog.mcp_mem.meta.json"
+    bin_path.write_bytes(raw)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "total_bytes": len(raw),
+                "blocks": [{"start": start_hex, "size": len(raw), "file_offset": 0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return MemoryMirror(
+        bin_path,
+        meta_path,
+        (MappedBlockMeta(start_text=start_hex, size=len(raw), file_offset=0),),
+        len(raw),
+    )
+
+
+def test_scan_arm64_adrp_refs_decodes_adrp_add_ldr_simd_and_adr(tmp_path) -> None:
+    from ghidra_mcp.memory_cache import scan_arm64_adrp_refs
+
+    base = 0x100004000
+    target = 0x100008120  # page 0x100008000, offset 0x120 (16-byte aligned)
+    nop = 0xD503201F
+    ret = 0xD65F03C0
+
+    words = [
+        # 0x00: ADRP X0, #page(target); 0x04: ADD X0, X0, #0x120 -> match at +0x04
+        _encode_arm64_adrp(0, base + 0x00, target),
+        _encode_arm64_add_imm(0, 0, 0x120),
+        # 0x08: ADD X1, X0, #0x120 -> X0 was invalidated by previous ADD, must NOT match
+        _encode_arm64_add_imm(1, 0, 0x120),
+        # 0x0c: ADRP X2, #page(target); 0x10: LDR X3, [X2, #0x120] -> match at +0x10
+        _encode_arm64_adrp(2, base + 0x0C, target),
+        _encode_arm64_ldr_uoff(3, 2, 0x120, size=3, v_bit=0, opc=1),
+        # 0x14: LDR Q0, [X2, #0x120] (128-bit SIMD, V=1, size=0, opc=3) -> match at +0x14
+        _encode_arm64_ldr_uoff(0, 2, 0x120, size=0, v_bit=1, opc=3),
+        # 0x18: RET clears X2; 0x1c: ADD X4, X2, #0x120 -> must NOT match
+        ret,
+        _encode_arm64_add_imm(4, 2, 0x120),
+        # 0x20: ADR X5, target -> match at +0x20
+        _encode_arm64_adr(5, base + 0x20, target),
+        # 0x24: ADRP X6, #page(target) followed by 17 NOPs then ADD -> expired (>16), must NOT match
+        _encode_arm64_adrp(6, base + 0x24, target),
+        *([nop] * 17),
+        _encode_arm64_add_imm(6, 6, 0x120),
+    ]
+    mirror = _build_test_mirror(tmp_path, f"{base:09x}", words)
+    try:
+        scan_end = base + (len(words) - 1) * 4
+        matches = scan_arm64_adrp_refs(mirror, target, base, scan_end, limit=10)
+        assert matches is not None
+        assert [m["from"] for m in matches] == [
+            f"{base + 0x04:09x}",
+            f"{base + 0x10:09x}",
+            f"{base + 0x14:09x}",
+            f"{base + 0x20:09x}",
+        ]
+        assert all(m["to"] == f"{target:09x}" for m in matches)
+        assert all(m["type"] == "DATA" and m["source"] == "mmap_arm64_scan" for m in matches)
+
+        # Limit stops early
+        limited = scan_arm64_adrp_refs(mirror, target, base, scan_end, limit=2)
+        assert limited is not None
+        assert len(limited) == 2
+
+        # Unmapped range returns None
+        assert scan_arm64_adrp_refs(mirror, target, base, scan_end + 4, limit=10) is None
+    finally:
+        mirror.close()
+
+
+def test_references_list_uses_mmap_arm64_scan_and_falls_back_cleanly(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp.tools import listing
+
+    base = 0x00400000
+    target = 0x00402040
+    words = [
+        _encode_arm64_adrp(0, base + 0x00, target),
+        _encode_arm64_add_imm(0, 0, 0x040),
+        _encode_arm64_adr(1, base + 0x08, target),
+    ]
+    mirror = _build_test_mirror(tmp_path, f"{base:08x}", words)
+    try:
+        monkeypatch.setattr(FakeReferenceManager, "getReferencesTo", lambda _self, _addr: [])
+        monkeypatch.setattr(
+            listing,
+            "_new_pseudo_disassembler",
+            lambda _program: pytest.fail("AARCH64 + mirror 时不应回退到 Ghidra PseudoDisassembler"),
+        )
+
+        class Arm64Program(FakeProgram):
+            def getLanguageID(self) -> str:
+                return "AARCH64:LE:64:AppleSilicon"
+
+        class Arm64API(FakeAPI):
+            def getCurrentProgram(self) -> Arm64Program:
+                return Arm64Program()
+
+        class Arm64Workspace:
+            def get(self, program_id: str) -> Arm64API:
+                assert program_id == "program-1"
+                return Arm64API()
+
+            def get_memory_mirror(self, _program_id: str):
+                return mirror
+
+        registry = ToolRegistry()
+        listing.register_listing_tools(registry, Arm64Workspace())
+        tool = {item.name: item.handler for item in registry.enabled_tools()}["references_list"]
+
+        result = tool(
+            "program-1",
+            f"{target:08x}",
+            direction="to",
+            scan_start=f"{base:08x}",
+            scan_end=f"{base + 8:08x}",
+        )
+        assert [ref["from"] for ref in result["references"]] == ["00400004", "00400008"]
+        assert all(ref["source"] == "mmap_arm64_scan" for ref in result["references"])
+        assert result["coverage"]["scan"]["source"] == "mmap_arm64_scan"
+        assert result["truncated"] is False
+    finally:
+        mirror.close()
+
+
+def test_utf16_and_prefixed_strings_unquote_for_exact_and_prefix_match(tmp_path) -> None:
+    from ghidra_mcp import search_index
+    from ghidra_mcp.tools.listing import _unquote_string_value, register_listing_tools
+
+    for fn in (_unquote_string_value, search_index._unquote_string_value):
+        assert fn('u"https://api.example.com"') == "https://api.example.com"
+        assert fn('L"wide_str"') == "wide_str"
+        assert fn('U"utf32_str"') == "utf32_str"
+        assert fn('u8"utf8_str"') == "utf8_str"
+        assert fn('"ascii_str"') == "ascii_str"
+        assert fn('u""') == ""
+        assert fn('u"unclosed') == 'u"unclosed'
+
+    # Test via listing fallback with iOS __ustring u"..." representation
+    @dataclass
+    class RawFakeData:
+        address: str
+        raw_value: str
+
+        def hasStringValue(self) -> bool:
+            return True
+
+        def getAddress(self) -> str:
+            return self.address
+
+        def getLength(self) -> int:
+            return len(self.raw_value)
+
+        def getDataType(self) -> str:
+            return "unicode"
+
+        def getDefaultValueRepresentation(self) -> str:
+            return self.raw_value
+
+    rows_data = [
+        RawFakeData("00401000", 'u"https://api.example.com/v1"'),
+        RawFakeData("00401040", 'L"https://wide.example.com"'),
+        RawFakeData("00401080", 'u8"https://utf8.example.com"'),
+    ]
+
+    class UStringListing(FakeListing):
+        def getDefinedData(self, forward: bool) -> list[RawFakeData]:
+            assert forward is True
+            return rows_data
+
+    class UStringProgram(FakeProgram):
+        def getListing(self) -> UStringListing:
+            return UStringListing()
+
+    class UStringAPI(FakeAPI):
+        def getCurrentProgram(self) -> UStringProgram:
+            return UStringProgram()
+
+    class UStringWorkspace:
+        def get(self, program_id: str) -> UStringAPI:
+            assert program_id == "program-1"
+            return UStringAPI()
+
+    registry = ToolRegistry()
+    register_listing_tools(registry, UStringWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["strings_list"]
+
+    assert [
+        r["value"]
+        for r in tool("program-1", contains="https://api.example.com/v1", match_mode="exact")
+    ] == ['u"https://api.example.com/v1"']
+    assert [
+        r["value"] for r in tool("program-1", contains="https://", match_mode="prefix")
+    ] == [
+        'u"https://api.example.com/v1"',
+        'L"https://wide.example.com"',
+        'u8"https://utf8.example.com"',
+    ]
+
+    # Also test via SQLite search_index
+    db_path = tmp_path / "strings.sqlite3"
+    tsv_path = tmp_path / "strings.tsv"
+    tsv_path.write_text(
+        '00401000\t52\tunicode\tu"https://api.example.com/v1"\n'
+        '00401040\t48\tunicode\tL"https://wide.example.com"\n',
+        encoding="utf-8",
+    )
+    search_index.build_domain_from_tsv(db_path, domain="strings", tsv_path=tsv_path)
+    exact_hits = search_index.query_strings(
+        db_path,
+        offset=0,
+        limit=10,
+        contains="https://api.example.com/v1",
+        match_mode="exact",
+        case_sensitive=True,
+        matcher=lambda v: _unquote_string_value(v) == "https://api.example.com/v1",
+    )
+    assert [r["value"] for r in exact_hits] == ['u"https://api.example.com/v1"']
+    prefix_hits = search_index.query_strings(
+        db_path,
+        offset=0,
+        limit=10,
+        contains="https://",
+        match_mode="prefix",
+        case_sensitive=True,
+        matcher=lambda v: _unquote_string_value(v).startswith("https://"),
+    )
+    assert len(prefix_hits) == 2
+
+
+def test_sqlite_ro_connection_lru_cap_generation_and_mtime_cleanup(tmp_path) -> None:
+    import os
+    import sqlite3
+
+    from ghidra_mcp import search_index
+
+    def _make_db(name: str):
+        p = tmp_path / name
+        c = sqlite3.connect(str(p))
+        c.execute("CREATE TABLE t (x INT)")
+        c.commit()
+        c.close()
+        return p
+
+    # Clear thread-local state before test
+    search_index.invalidate_index()
+    dbs = [_make_db(f"db_{i}.sqlite3") for i in range(6)]
+    conns = [search_index._get_ro_connection(p) for p in dbs]
+
+    # LRU cap = 4 -> first 2 connections must have been evicted and closed
+    cached = getattr(search_index._THREAD_LOCAL, "conns")
+    assert len(cached) <= 4
+    for evicted in conns[:2]:
+        with pytest.raises(sqlite3.ProgrammingError):
+            evicted.execute("SELECT 1")
+    # Most recent 4 remain open
+    for live in conns[2:]:
+        assert live.execute("SELECT 1").fetchone() == (1,)
+
+    # Generation bump closes all stale connections on next access
+    search_index.invalidate_index()
+    fresh = search_index._get_ro_connection(dbs[5])
+    assert fresh is not conns[5]
+    with pytest.raises(sqlite3.ProgrammingError):
+        conns[5].execute("SELECT 1")
+
+    # mtime change closes old connection and opens a new one
+    st = dbs[5].stat()
+    os.utime(dbs[5], ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    after_mtime = search_index._get_ro_connection(dbs[5])
+    assert after_mtime is not fresh
+    with pytest.raises(sqlite3.ProgrammingError):
+        fresh.execute("SELECT 1")

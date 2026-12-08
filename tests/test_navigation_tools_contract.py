@@ -268,3 +268,71 @@ def test_functions_list_fallback_supports_contains() -> None:
     tool = {item.name: item.handler for item in registry.enabled_tools()}["functions_list"]
 
     assert [row["name"] for row in tool("program-1", contains="work")] == ["worker"]
+
+
+def test_memory_read_busy_bypass_never_falls_back_to_lockless_ghidra(tmp_path) -> None:
+    import json
+
+    from ghidra_mcp.analysis_jobs import ProgramBusyError
+    from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror
+    from ghidra_mcp.tools.navigation import register_navigation_tools
+
+    bin_path = tmp_path / "busy.mcp_mem.bin"
+    meta_path = tmp_path / "busy.mcp_mem.meta.json"
+    raw = bytes([0xDE, 0xAD, 0xBE, 0xEF])
+    bin_path.write_bytes(raw)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "total_bytes": len(raw),
+                "blocks": [{"start": "00400000", "size": len(raw), "file_offset": 0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mirror = MemoryMirror(
+        bin_path,
+        meta_path,
+        (MappedBlockMeta(start_text="00400000", size=len(raw), file_offset=0),),
+        len(raw),
+    )
+
+    class BusyWorkspace:
+        def get(self, _program_id: str):
+            raise AssertionError("忙碌状态下禁止无锁回退到 workspace.get()")
+
+        def has_existing_memory_mirror(self, program_id: str) -> bool:
+            return program_id == "program-1"
+
+        def get_existing_memory_mirror(self, program_id: str):
+            return mirror if program_id == "program-1" else None
+
+        def is_analyzing(self, program_id: str) -> bool:
+            return program_id == "program-1"
+
+    try:
+        registry = ToolRegistry()
+        register_navigation_tools(registry, BusyWorkspace())
+        tool = {item.name: item.handler for item in registry.enabled_tools()}["memory_read"]
+        bypass = getattr(tool, "_can_bypass_program_busy")
+
+        # In-range read can bypass busy and reads from mmap without touching workspace.get()
+        assert bypass({"program_id": "program-1", "address": "00400000", "length": 4}) is True
+        assert tool("program-1", "00400000", 4) == {
+            "address": "00400000",
+            "length": 4,
+            "hex": "deadbeef",
+        }
+
+        # Out-of-range read cannot bypass busy and raises ProgramBusyError directly
+        assert bypass({"program_id": "program-1", "address": "00500000", "length": 4}) is False
+        with pytest.raises(ProgramBusyError, match="program_busy"):
+            tool("program-1", "00500000", 4)
+
+        # Length spanning past mirror end also raises ProgramBusyError without touching workspace.get()
+        assert bypass({"program_id": "program-1", "address": "00400002", "length": 8}) is False
+        with pytest.raises(ProgramBusyError, match="program_busy"):
+            tool("program-1", "00400002", 8)
+    finally:
+        mirror.close()

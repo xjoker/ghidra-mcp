@@ -81,7 +81,7 @@ def _build_string_matcher(
         try:
             pattern = re.compile(needle, flags)
         except re.error as error:
-            raise ToolInputError(f"无效的正则表达式：{error}") from error
+            raise ToolInputError("无效的正则表达式") from error
         return lambda value: pattern.search(_unquote_string_value(value)) is not None
     raise ToolInputError("match_mode 必须是 contains、exact、prefix、suffix 或 regex")
 

@@ -7,7 +7,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import pe
+from .. import delphi, dotnet, pe, win_driver
 from ..files import FileStore, FileStoreError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
@@ -16,6 +16,7 @@ from .navigation import ToolInputError
 
 _MAX_SECTIONS_LIMIT = 2000
 _MAX_SYMBOLS_LIMIT = 10_000
+_ALLOWED_PE_SECTIONS = frozenset({"win_driver", "delphi", "dotnet"})
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
 )
@@ -106,6 +107,33 @@ def _locate_source_path(
     return None
 
 
+def _load_raw_pe_bytes(
+    source_path: Path | None, program: Any, cached: bytes | None
+) -> bytes | None:
+    if cached is not None:
+        return cached
+    if source_path is not None:
+        try:
+            if source_path.stat().st_size <= pe._MAX_FILE_BYTES:
+                return source_path.read_bytes()
+        except OSError:
+            pass
+    return _read_program_file_bytes(program)
+
+
+def _merge_dotnet_report(
+    base: dict[str, Any] | None, enriched: dict[str, Any]
+) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(base or {})
+    merged.update(enriched)
+    if base:
+        if base.get("is_dotnet") and not merged.get("is_dotnet"):
+            merged["is_dotnet"] = True
+        if not merged.get("runtime_version") and base.get("runtime_version"):
+            merged["runtime_version"] = base["runtime_version"]
+    return merged
+
+
 def register_windows_tools(
     registry: ToolRegistry, workspace: ProgramWorkspace, store: FileStore | None = None
 ) -> None:
@@ -114,6 +142,7 @@ def register_windows_tools(
         max_sections: int = 100,
         max_imports: int = 500,
         max_exports: int = 500,
+        sections: list[str] | None = None,
     ) -> dict[str, Any]:
         if not 1 <= max_sections <= _MAX_SECTIONS_LIMIT:
             raise ToolInputError("max_sections 必须在 1 到 2000 之间")
@@ -122,10 +151,20 @@ def register_windows_tools(
         if not 1 <= max_exports <= _MAX_SYMBOLS_LIMIT:
             raise ToolInputError("max_exports 必须在 1 到 10000 之间")
 
+        requested_sections: set[str] = set()
+        if sections is not None:
+            if not isinstance(sections, list):
+                raise ToolInputError("sections 必须是字符串列表，仅支持 win_driver、delphi、dotnet")
+            for item in sections:
+                if not isinstance(item, str) or item not in _ALLOWED_PE_SECTIONS:
+                    raise ToolInputError("sections 仅支持 win_driver、delphi、dotnet")
+                requested_sections.add(item)
+
         program = workspace.get(program_id).getCurrentProgram()
         _require_pe(program, "pe_info")
 
         source_path = _locate_source_path(workspace, program_id, program, store)
+        raw_bytes: bytes | None = None
         try:
             if source_path is not None:
                 report = pe.inspect_pe_path(
@@ -135,11 +174,11 @@ def register_windows_tools(
                     max_exports=max_exports,
                 )
             else:
-                raw = _read_program_file_bytes(program)
-                if raw is None:
+                raw_bytes = _read_program_file_bytes(program)
+                if raw_bytes is None:
                     raise ToolInputError("程序没有保留原始文件字节或源文件，无法解析 PE")
                 report = pe.parse_pe_bytes(
-                    raw,
+                    raw_bytes,
                     max_sections=max_sections,
                     max_imports=max_imports,
                     max_exports=max_exports,
@@ -150,16 +189,50 @@ def register_windows_tools(
         callbacks = report.get("tls_callbacks")
         if isinstance(callbacks, list):
             report = {**report, "tls_callbacks": _resolve_tls_callbacks(program, callbacks)}
+        else:
+            report = dict(report)
+
+        base_dotnet = report.get("dotnet") if isinstance(report.get("dotnet"), dict) else None
+        need_dotnet = "dotnet" in requested_sections or bool(
+            base_dotnet and base_dotnet.get("is_dotnet")
+        )
+        need_delphi = "delphi" in requested_sections
+
+        if need_dotnet or need_delphi:
+            raw_bytes = _load_raw_pe_bytes(source_path, program, raw_bytes)
+
+        if need_dotnet and raw_bytes is not None:
+            report["dotnet"] = _merge_dotnet_report(
+                base_dotnet, dotnet.inspect_dotnet_bytes(raw_bytes)
+            )
+
+        if "win_driver" in requested_sections:
+            report["win_driver"] = win_driver.inspect_win_driver(program, pe_report=report)
+
+        if need_delphi:
+            if raw_bytes is not None:
+                report["delphi"] = delphi.detect_delphi_in_pe_bytes(raw_bytes)
+            else:
+                report["delphi"] = {
+                    "is_delphi": False,
+                    "compiler_markers": [],
+                    "delphi_sections": [],
+                    "forms": [],
+                    "forms_truncated": False,
+                    "event_handlers": [],
+                    "warnings": ["缺少原始文件字节，无法扫描 Delphi DFM"],
+                }
+
         return report
 
     registry.register(
         ToolDefinition(
             "pe_info",
-            """读取 Windows PE 程序（EXE / DLL / SYS）的头部、安全缓解、节熵、导入导出、TLS 回调、调试信息、签名、Overlay、.NET 与 Go 提示。
+            """读取 Windows PE 程序（EXE / DLL / SYS）的头部、安全缓解、节熵、导入导出、TLS 回调、调试信息、签名、Overlay、.NET、Go、内核驱动与 Delphi 信息。
 
-输入输出与副作用：输入程序会话标识及 max_sections（默认 100）、max_imports（默认 500）、max_exports（默认 500）；返回 header（架构、位数、PE32/PE32+、file_type、子系统、驱动判定、ASLR/DEP/CFG/SafeSEH 等安全缓解）、sections 与节熵、packer_hints（仅对可执行节判高熵、已知壳节名、RWX 节与扣除签名后的大 Overlay）、常规与延迟加载 imports、exports（含转发器）、解析到 Ghidra 函数名的 tls_callbacks、CodeView 调试信息、authenticode、overlay、dotnet、hijack_risks、go_hint 与 warnings；只读，输出有界；程序不是 PE 时报错。
+输入输出与副作用：输入程序会话标识及 max_sections（默认 100）、max_imports（默认 500）、max_exports（默认 500）、可选 sections（列表，支持 "win_driver"、"delphi"、"dotnet"）；返回 header（架构、位数、PE32/PE32+、file_type、子系统、驱动判定、ASLR/DEP/CFG/SafeSEH 等安全缓解）、sections 与节熵、packer_hints、常规与延迟加载 imports、exports、解析到 Ghidra 函数名的 tls_callbacks、CodeView 调试信息、authenticode、overlay、dotnet（当 is_dotnet 为真或请求 "dotnet" 时自动补充详细 CLR 元数据）、hijack_risks、go_hint、可选 win_driver（驱动模型、DriverEntry/DriverUnload、设备/符号链接与 IOCTL 解码）、可选 delphi（TPF0 窗体与事件处理器）与 warnings；只读，输出有界；程序不是 PE 时报错。
 
-何时使用：分析 Windows 可执行文件、DLL 或内核驱动的第一步，先确认安全特性、是否加壳、是否为 .NET/Go、是否存在 TLS 回调或非系统 DLL 劫持风险。
+何时使用：分析 Windows 可执行文件、DLL、.NET 程序、Delphi 程序或内核驱动的第一步，先确认安全特性、是否加壳、驱动 IOCTL 分发与窗体事件入口。
 """,
             pe_info,
             annotations=_READ_ONLY,

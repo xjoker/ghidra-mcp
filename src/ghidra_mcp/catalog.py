@@ -25,6 +25,7 @@ from .tools.reverse import register_reverse_tools
 from .tools.swift import register_swift_tools
 from .tools.triage import register_triage_tools
 from .tools.triage_plugin_tools import register_triage_plugin_tools
+from .tools.windows import register_windows_tools
 from .tools.writes import register_write_tools
 
 
@@ -61,6 +62,7 @@ def build_internal_registry(
     register_reverse_tools(registry, workspace, transfer)
     register_file_tools(registry, workspace, transfer)
     register_android_tools(registry, workspace, transfer.store)
+    register_windows_tools(registry, workspace, transfer.store)
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
     return registry
 

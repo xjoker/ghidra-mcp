@@ -97,6 +97,7 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "variables": ("variables_list", "address", True),
     "macho": ("macho_info", None, True),
     "elf": ("elf_info", None, True),
+    "pe": ("pe_info", None, True),
     "swift_demangle": ("swift_demangle", "names", False),
     "data_type": ("data_type_get", "path", True),
 }
@@ -507,12 +508,38 @@ def build_facade_registry(
         args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
-            return _build_help(
+            help_payload = _build_help(
                 internal_registry,
                 "inspect",
                 {k: v[0] for k, v in _INSPECT_KINDS.items()},
                 param_name="kind",
             )
+            help_payload["supported"] = sorted({*help_payload["supported"], "binary"})
+            return help_payload
+        if kind == "binary":
+            call_kwargs = _copy_args(args)
+            call_kwargs["program_id"] = program_id
+            fmt_label = ""
+            if workspace is not None:
+                try:
+                    api = workspace.get(program_id)
+                    fmt_label = str(api.getCurrentProgram().getExecutableFormat() or "").lower()
+                except Exception:
+                    fmt_label = ""
+            if "portable executable" in fmt_label or fmt_label == "pe":
+                target_internal, fmt_key = "pe_info", "pe"
+            elif "elf" in fmt_label:
+                target_internal, fmt_key = "elf_info", "elf"
+            elif "mach-o" in fmt_label or "macho" in fmt_label:
+                target_internal, fmt_key = "macho_info", "macho"
+            else:
+                raise ToolInputError(
+                    "无法自动识别程序格式以执行 inspect(kind='binary')；请显式指定 pe、elf 或 macho"
+                )
+            result = runner.run_sync(target_internal, call_kwargs)
+            if isinstance(result, dict) and "format" not in result:
+                return {"format": fmt_key, **result}
+            return result
         if kind == "symbols":
             call_kwargs = _copy_args(args)
             call_kwargs["program_id"] = program_id

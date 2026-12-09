@@ -27,7 +27,7 @@ _READ_ONLY = ToolAnnotations(
 def _require_pe(program: Any, tool: str) -> None:
     fmt = str(program.getExecutableFormat())
     if "PE" not in fmt and "Portable Executable" not in fmt:
-        raise ToolInputError(f"{tool} 只支持 PE 程序；当前程序不是 PE（{fmt}）")
+        raise ToolInputError("pe_info 只支持 Windows PE 程序；当前程序不是 PE")
 
 
 def _read_program_file_bytes(program: Any) -> bytes | None:
@@ -116,11 +116,11 @@ def register_windows_tools(
         max_exports: int = 500,
     ) -> dict[str, Any]:
         if not 1 <= max_sections <= _MAX_SECTIONS_LIMIT:
-            raise ToolInputError(f"max_sections 必须在 1 到 {_MAX_SECTIONS_LIMIT} 之间")
+            raise ToolInputError("max_sections 必须在 1 到 2000 之间")
         if not 1 <= max_imports <= _MAX_SYMBOLS_LIMIT:
-            raise ToolInputError(f"max_imports 必须在 1 到 {_MAX_SYMBOLS_LIMIT} 之间")
+            raise ToolInputError("max_imports 必须在 1 到 10000 之间")
         if not 1 <= max_exports <= _MAX_SYMBOLS_LIMIT:
-            raise ToolInputError(f"max_exports 必须在 1 到 {_MAX_SYMBOLS_LIMIT} 之间")
+            raise ToolInputError("max_exports 必须在 1 到 10000 之间")
 
         program = workspace.get(program_id).getCurrentProgram()
         _require_pe(program, "pe_info")
@@ -145,7 +145,7 @@ def register_windows_tools(
                     max_exports=max_exports,
                 )
         except pe.PeError as error:
-            raise ToolInputError(str(error)) from error
+            raise ToolInputError("PE 文件格式无效或已损坏，无法解析") from error
 
         callbacks = report.get("tls_callbacks")
         if isinstance(callbacks, list):

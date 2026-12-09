@@ -234,8 +234,9 @@ def register_program_tools(
                 "status": "already_analyzed",
                 "analysis_profile": recorded,
             }
-        api = workspace.get(program_id)
-        get_program = getattr(api, "getCurrentProgram", None)
+        get_fn = getattr(workspace, "get", None)
+        api = get_fn(program_id) if callable(get_fn) else None
+        get_program = getattr(api, "getCurrentProgram", None) if api is not None else None
         current_program = get_program() if callable(get_program) else None
         traits = analyzers.detect_program_traits(current_program) if current_program is not None else None
         plan = analyzers.plan_for_profile(analysis_profile, None, (), traits=traits)

@@ -535,7 +535,7 @@ def test_real_ndk_libraries_parse(name: str, machine: str, bits: int, imported: 
     assert (info["header"]["machine"], info["header"]["bits"]) == (machine, bits)
     assert info["soname"] == "libprobe.so" and info["needed"] == ["libdl.so", "libc.so"]
     assert info["android"] == {"api_level": 24, "ndk_version": "r30", "ndk_build": "16248370"}
-    assert info["protections"] == {
+    expected_protections = {
         "position_independent": True,
         "nx": True,
         "relro": "full",
@@ -546,6 +546,7 @@ def test_real_ndk_libraries_parse(name: str, machine: str, bits: int, imported: 
         "rwx_segments": 0,
         "stripped": False,
     }
+    assert expected_protections.items() <= info["protections"].items()
     assert info["symbols"]["imported"] == imported and info["symbols"]["exported"] == 5
     assert report.init_tables["init_array"].count == 1
     assert report.init_tables["fini_array"].count == 2

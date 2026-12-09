@@ -587,7 +587,11 @@ def register_triage_tools(
         wanted = None
         if categories is not None:
             if not categories or set(categories) - set(CATEGORIES):
-                raise ToolInputError(f"categories 必须是 {'、'.join(CATEGORIES)} 的非空子集")
+                raise ToolInputError(
+                    "categories 必须是 anti_debug、environment_detection、dynamic_loading、"
+                    "crypto_constants、weak_crypto、tls_trust、unsafe_api、network_endpoints、"
+                    "secrets、process_injection、persistence 的非空子集"
+                )
             wanted = frozenset(categories)
         program = workspace.get(program_id).getCurrentProgram()
         format_name = _format_of(program)

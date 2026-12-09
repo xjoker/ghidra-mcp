@@ -409,13 +409,18 @@ def build_facade_registry(
         internal_name, target_param, supports_limit = spec
         call_kwargs = _copy_args(args)
         call_kwargs["program_id"] = program_id
-        if target_param is not None and target is not None and target_param not in call_kwargs:
-            if kind == "imports_resolve":
-                stripped = target.strip()
-                if stripped and stripped not in {"*", "all"}:
-                    call_kwargs["names"] = [stripped]
-            else:
-                call_kwargs[target_param] = target
+        if target_param is not None and call_kwargs.get(target_param) is None:
+            resolved_target = target if target is not None else call_kwargs.pop("target", None)
+            if resolved_target is not None:
+                if kind == "imports_resolve":
+                    if isinstance(resolved_target, str):
+                        stripped = resolved_target.strip()
+                        if stripped and stripped not in {"*", "all"}:
+                            call_kwargs["names"] = [stripped]
+                    else:
+                        call_kwargs["names"] = resolved_target
+                else:
+                    call_kwargs[target_param] = resolved_target
         if supports_limit and "limit" not in call_kwargs:
             call_kwargs["limit"] = limit
 
@@ -503,11 +508,13 @@ def build_facade_registry(
         call_kwargs = _copy_args(args)
         if needs_program_id:
             call_kwargs["program_id"] = program_id
-        if target_param is not None and target is not None and target_param not in call_kwargs:
-            if kind == "swift_demangle":
-                call_kwargs["names"] = [target]
-            else:
-                call_kwargs[target_param] = target
+        if target_param is not None and call_kwargs.get(target_param) is None:
+            resolved_target = target if target is not None else call_kwargs.pop("target", None)
+            if resolved_target is not None:
+                if kind == "swift_demangle" and isinstance(resolved_target, str):
+                    call_kwargs["names"] = [resolved_target]
+                else:
+                    call_kwargs[target_param] = resolved_target
         if kind == "memory" and "length" not in call_kwargs:
             call_kwargs["length"] = 64
         return runner.run_sync(internal_name, call_kwargs)
@@ -576,11 +583,18 @@ def build_facade_registry(
     def ghidra_exec(
         code: str,
         timeout_seconds: float = 30.0,
+        max_steps: int = 250_000,
     ) -> Any:
         if not isinstance(code, str) or not code.strip():
             raise ToolInputError("code 必须是非空 Python 脚本字符串")
         if not 1.0 <= float(timeout_seconds) <= 120.0:
             raise ToolInputError("timeout_seconds 必须在 1 到 120 秒之间")
+        if (
+            isinstance(max_steps, bool)
+            or not isinstance(max_steps, int)
+            or not 1_000 <= max_steps <= 500_000
+        ):
+            raise ToolInputError("max_steps 必须在 1000 到 500000 之间")
         try:
             sandbox_mod = importlib.import_module("ghidra_mcp.code_sandbox")
             execute_fn = getattr(sandbox_mod, "execute_sandbox_script")
@@ -612,7 +626,7 @@ def build_facade_registry(
             ghidra_api=ghidra_api,
             triage_api=triage_api,
             api_docs=api_docs,
-            limits=limits_cls(timeout_seconds=float(timeout_seconds)),
+            limits=limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds)),
         )
 
     definitions = (
@@ -740,7 +754,7 @@ def build_facade_registry(
             name="ghidra_exec",
             description=(
                 "服务端零逃逸 Python 沙箱代码模式（Code Mode）：1 次调用编排多步逆向流水线。\n\n"
-                "输入输出与副作用：输入 Python 脚本 code 与 timeout_seconds（1-120s，默认 30s）；"
+                "输入输出与副作用：输入 Python 脚本 code、timeout_seconds（1-120s，默认 30s）与 max_steps（1000-500000，默认 250000）；"
                 "沙箱内注入只读命名空间 ghidra（全部 66 项底层能力，经锁安全执行器调用）、triage（启用插件时可用）、"
                 "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
                 "返回 result 变量（或末表达式值）与日志；若脚本调用写入类 ghidra.* 方法则会产生相应程序写副作用。\n\n"

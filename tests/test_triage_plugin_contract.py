@@ -300,3 +300,71 @@ def test_triage_plugin_rank_filter_matrix_and_security_scan_auto_enhance(
     )
     assert "triage_error" in fallback
     assert len(fallback["findings"]) == 1
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError],
+)
+def test_decision_client_connect_and_proxy_errors_fail_fast_with_bounded_connect_timeout(
+    exc_cls: type[httpx.HTTPError],
+) -> None:
+    attempts = 0
+    seen_timeouts: list[Any] = []
+
+    class _RecordingClient:
+        def post(self, url: str, *, headers: dict[str, str], json: Any, timeout: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            seen_timeouts.append(timeout)
+            raise exc_cls("unreachable proxy")
+
+        def close(self) -> None:
+            return None
+
+    client = DecisionClient(
+        api_key="k1",
+        timeout_seconds=45.0,
+        http_client=_RecordingClient(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(DecisionAPIError, match="proxy/connect"):
+        client.evaluate("ctx", {"q1": {"type": "noul", "instructions": "hit?"}})
+
+    assert attempts == 1
+    assert len(seen_timeouts) == 1
+    req_timeout = seen_timeouts[0]
+    assert isinstance(req_timeout, httpx.Timeout)
+    assert req_timeout.connect is not None and req_timeout.connect <= 5.0
+    assert req_timeout.read == 45.0
+
+    # Fast-enricher calls with eff_timeout < 5.0 cap connect/write/pool to eff_timeout as well.
+    seen_timeouts.clear()
+    attempts = 0
+    with pytest.raises(DecisionAPIError, match="proxy/connect"):
+        client.evaluate(
+            "ctx",
+            {"q1": {"type": "noul", "instructions": "hit?"}},
+            timeout_seconds=3.0,
+            max_retries=1,
+        )
+    assert attempts == 1
+    fast_timeout = seen_timeouts[0]
+    assert isinstance(fast_timeout, httpx.Timeout)
+    assert fast_timeout.connect == 3.0
+    assert fast_timeout.read == 3.0
+
+
+def test_decision_client_default_httpx_timeout_and_fast_breaker_default() -> None:
+    from ghidra_mcp.triage_plugin import FastEnricherCircuitBreaker
+
+    client = DecisionClient(api_key="k1", timeout_seconds=45.0)
+    try:
+        assert client._client.timeout.connect == 5.0
+        assert client._client.timeout.read == 45.0
+        assert client._client.timeout.write == 10.0
+        assert client._client.timeout.pool == 5.0
+    finally:
+        client.close()
+
+    breaker = FastEnricherCircuitBreaker()
+    assert breaker.timeout_seconds == 4.5

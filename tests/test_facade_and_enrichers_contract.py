@@ -838,3 +838,94 @@ def test_program_transaction_undo_matches_ghidra_prefixed_name() -> None:
         ):
             pass
     assert prog.undone is True
+
+
+def test_facade_xrefs_and_inspect_target_mapping_and_args_fallback() -> None:
+    from ghidra_mcp.facade import build_facade_registry
+
+    desc = "测试桩。\n\n输入输出与副作用：只读。\n\n何时使用：单元测试。"
+    internal = ToolRegistry(max_default_tools=None)
+
+    def _echo(**kwargs: Any) -> dict[str, Any]:
+        return dict(kwargs)
+
+    for name in (
+        "objc_xrefs",
+        "references_list",
+        "instructions_list",
+        "pcode_list",
+        "memory_read",
+        "data_get",
+        "function_get",
+        "variables_list",
+    ):
+        internal.register(
+            ToolDefinition(name=name, description=desc, handler=_echo, scope="workspace")
+        )
+
+    runner = InternalToolRunner(internal)
+    try:
+        public = build_facade_registry(internal, runner)
+        xrefs_fn = public.get("xrefs").handler
+        inspect_fn = public.get("inspect").handler
+
+        # xrefs(kind="objc_xrefs"): both flat target and nested args={"selector": ...} work
+        assert xrefs_fn(program_id="p1", kind="objc_xrefs", target="foo:")["selector"] == "foo:"
+        assert (
+            xrefs_fn(program_id="p1", kind="objc_xrefs", target=None, args={"selector": "foo:"})[
+                "selector"
+            ]
+            == "foo:"
+        )
+        assert (
+            xrefs_fn(program_id="p1", kind="objc_xrefs", target="foo:", args={"selector": None})[
+                "selector"
+            ]
+            == "foo:"
+        )
+
+        # inspect(kind=...): both flat target and nested args={"address": ...} work
+        for kind in ("instructions", "pcode", "memory", "data", "function", "variables"):
+            flat = inspect_fn(program_id="p1", kind=kind, target="0x1000")
+            nested = inspect_fn(program_id="p1", kind=kind, target=None, args={"address": "0x1000"})
+            assert flat["address"] == "0x1000"
+            assert nested["address"] == "0x1000"
+    finally:
+        runner.circuit_breaker.shutdown()
+
+
+def test_ghidra_exec_max_steps_validation_and_enforcement(transfer) -> None:
+    from ghidra_mcp.code_sandbox import SandboxError
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    ws = _FakeWorkspace({"p1": [("0x1000", "main", "void()")]})
+    reg = build_default_registry(
+        ws,  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=TriagePlugin(TriagePluginConfig(enabled=False)),
+    )
+    ghidra_exec = {t.name: t.handler for t in reg.enabled_tools()}["ghidra_exec"]
+
+    # Out-of-range or boolean max_steps raises ToolInputError
+    for bad in (0, 999, 500_001, True):
+        with pytest.raises(ToolInputError):
+            ghidra_exec(code="result = 1", max_steps=bad)
+
+    # Small max_steps=1_000 stops a 2_000-iteration loop, while max_steps=100_000 completes it
+    loop_code = "total = 0\nfor i in range(2000):\n    total += i\nresult = total"
+    with pytest.raises(SandboxError, match="max_steps"):
+        ghidra_exec(code=loop_code, max_steps=1_000)
+
+    large = ghidra_exec(code=loop_code, max_steps=100_000)
+    assert large["ok"] is True
+    assert large["result"] == sum(range(2000))
+
+
+def test_post_unlock_circuit_breaker_default_timeout_is_4_5s() -> None:
+    breaker = PostUnlockCircuitBreaker()
+    try:
+        assert breaker.timeout_seconds == 4.5
+    finally:
+        breaker.shutdown()

@@ -382,13 +382,13 @@ async def _run_holding_turn(
     return result, mode, wait_ms, run_ms
 
 
-_ENRICHER_TIMEOUT_SECONDS = 2.5
+_ENRICHER_TIMEOUT_SECONDS = 4.5
 _ENRICHER_FAILURE_THRESHOLD = 2
 _ENRICHER_RECOVERY_SECONDS = 60.0
 
 
 class PostUnlockCircuitBreaker:
-    """线程安全的锁外增强快熔断器：2.5s 超时，连续 2 次失败/超时后熔断 60s，到期进入半开探测。
+    """线程安全的锁外增强快熔断器：4.5s 超时，连续 2 次失败/超时后熔断 60s，到期进入半开探测。
 
     任何超时或异常均 fail-open 返回原始结果，绝不阻塞 ProgramLocks 或破坏核心工具。
     """

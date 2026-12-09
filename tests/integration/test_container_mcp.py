@@ -27,7 +27,12 @@ def _payload(result: CallToolResult) -> Any:
 async def _wait_analysis(session: ClientSession, job_id: str) -> dict[str, Any]:
     deadline = anyio.current_time() + 360
     while anyio.current_time() < deadline:
-        status = _payload(await session.call_tool("analysis_status", {"analysis_job_id": job_id}))
+        status = _payload(
+            await session.call_tool(
+                "program",
+                {"action": "analysis_status", "args": {"analysis_job_id": job_id}},
+            )
+        )
         if status["status"] in {"completed", "failed", "cancelled", "interrupted"}:
             return status
         await anyio.sleep(0.1)
@@ -53,11 +58,15 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     listed = await session.list_tools()
-                    assert 44 <= len(listed.tools) <= MAX_DEFAULT_TOOLS
+                    assert len(listed.tools) == MAX_DEFAULT_TOOLS
 
                     opened = _payload(
                         await session.call_tool(
-                            "program_open", {"binary_path": binary_path, "analyze": True}
+                            "program",
+                            {
+                                "action": "open",
+                                "args": {"binary_path": binary_path, "analyze": True},
+                            },
                         )
                     )
                     program_id = opened["program_id"]
@@ -66,15 +75,20 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                     ] == "completed"
                     functions = _payload(
                         await session.call_tool(
-                            "functions_list",
-                            {"program_id": program_id, "offset": 0, "limit": 1000},
+                            "search",
+                            {
+                                "program_id": program_id,
+                                "kind": "functions",
+                                "offset": 0,
+                                "limit": 1000,
+                            },
                         )
                     )
                     target = next(item for item in functions if item["name"] == expected_name)
                     entry = target["entry_point"]
                     decompiled = _payload(
                         await session.call_tool(
-                            "decompile_function",
+                            "decompile",
                             {"program_id": program_id, "address": entry, "timeout_seconds": 60},
                         )
                     )
@@ -83,42 +97,59 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                     if rename_to:
                         _payload(
                             await session.call_tool(
-                                "function_rename",
+                                "edit",
                                 {
                                     "program_id": program_id,
+                                    "action": "function_rename",
                                     "address": entry,
-                                    "name": rename_to,
+                                    "args": {"name": rename_to},
                                 },
                             )
                         )
                         _payload(
                             await session.call_tool(
-                                "comment_set",
+                                "edit",
                                 {
                                     "program_id": program_id,
+                                    "action": "comment_set",
                                     "address": entry,
-                                    "kind": "eol",
-                                    "text": "container persistence verified",
+                                    "args": {
+                                        "kind": "eol",
+                                        "text": "container persistence verified",
+                                    },
                                 },
                             )
                         )
-                    _payload(await session.call_tool("program_close", {"program_id": program_id}))
+                    _payload(
+                        await session.call_tool(
+                            "program", {"action": "close", "program_id": program_id}
+                        )
+                    )
 
                     reopened = _payload(
                         await session.call_tool(
-                            "program_open", {"binary_path": binary_path, "analyze": False}
+                            "program",
+                            {
+                                "action": "open",
+                                "args": {"binary_path": binary_path, "analyze": False},
+                            },
                         )
                     )
                     persisted = _payload(
                         await session.call_tool(
-                            "function_get",
-                            {"program_id": reopened["program_id"], "address": entry},
+                            "inspect",
+                            {
+                                "program_id": reopened["program_id"],
+                                "kind": "function",
+                                "target": entry,
+                            },
                         )
                     )
                     assert persisted["function"]["name"] == (rename_to or expected_name)
                     _payload(
                         await session.call_tool(
-                            "program_close", {"program_id": reopened["program_id"]}
+                            "program",
+                            {"action": "close", "program_id": reopened["program_id"]},
                         )
                     )
 
@@ -151,8 +182,15 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
             await session.initialize()
             ticket = _payload(
                 await session.call_tool(
-                    "file_upload_create",
-                    {"filename": local.name, "size_bytes": len(content), "sha256": digest},
+                    "files",
+                    {
+                        "action": "upload_create",
+                        "args": {
+                            "filename": local.name,
+                            "size_bytes": len(content),
+                            "sha256": digest,
+                        },
+                    },
                 )
             )
             rejected = await raw.put(
@@ -167,7 +205,10 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
 
             file_id = ticket["file_id"]
             opened = _payload(
-                await session.call_tool("program_open", {"file_id": file_id, "analyze": True})
+                await session.call_tool(
+                    "program",
+                    {"action": "open", "args": {"file_id": file_id, "analyze": True}},
+                )
             )
             if opened["analysis_job_id"] is None:
                 # The project is keyed by content: bytes analyzed before (the release job's
@@ -179,15 +220,26 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
                 ] == "completed"
             functions = _payload(
                 await session.call_tool(
-                    "functions_list",
-                    {"program_id": opened["program_id"], "offset": 0, "limit": 1000},
+                    "search",
+                    {
+                        "program_id": opened["program_id"],
+                        "kind": "functions",
+                        "offset": 0,
+                        "limit": 1000,
+                    },
                 )
             )
             assert any(item["name"] == "fixture_symbolic" for item in functions)
-            _payload(await session.call_tool("program_close", {"program_id": opened["program_id"]}))
+            _payload(
+                await session.call_tool(
+                    "program", {"action": "close", "program_id": opened["program_id"]}
+                )
+            )
 
             download = _payload(
-                await session.call_tool("file_download_create", {"file_id": file_id})
+                await session.call_tool(
+                    "files", {"action": "download_create", "file_id": file_id}
+                )
             )
             fetched = await raw.get(download["url"], headers=download["headers"])
             assert fetched.status_code == 200

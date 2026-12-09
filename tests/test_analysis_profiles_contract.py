@@ -61,7 +61,11 @@ def test_profile_table_is_data_fast_disables_heavy_analyzers() -> None:
         f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks": False,
     }
     assert fast.defers_objc_messages
-    assert full.analyzers == () and full.sub_options == () and not full.defers_objc_messages
+    assert full.analyzers == ()
+    assert dict(full.sub_options) == {
+        f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)": 5,
+    }
+    assert not full.defers_objc_messages
     assert analyzers.DEFAULT_PROFILE == "fast"
 
 

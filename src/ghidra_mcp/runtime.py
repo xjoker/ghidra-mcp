@@ -774,14 +774,31 @@ class GhidraRuntime:
 
     @staticmethod
     def _existing_program_path(project: Any, program_name: str) -> str:
-        """项目按内容建立，只会含一个程序；同样的字节以不同文件名再次上传时仍命中它。"""
+        """项目按内容建立，优先命中同名程序，其次命中单程序或多 DEX APK 的主程序（如 classes.dex）。"""
 
-        names = [
-            str(file.getName()) for file in project.getProjectData().getRootFolder().getFiles()
-        ]
-        if program_name in names or len(names) != 1:
+        files = list(project.getProjectData().getRootFolder().getFiles())
+        names = [str(file.getName()) for file in files]
+        if program_name in names or not names:
             return f"/{program_name}"
-        return f"/{names[0]}"
+        if len(names) == 1:
+            return f"/{names[0]}"
+        if "classes.dex" in names:
+            return "/classes.dex"
+
+        def _sort_key(domain_file: Any) -> tuple[bool, int, str]:
+            name = str(domain_file.getName())
+            get_meta = getattr(domain_file, "getMetadata", None)
+            meta = get_meta() if callable(get_meta) else None
+            analysed = False
+            if isinstance(meta, dict):
+                analysed = (
+                    str(meta.get("Analyzed", "")).lower() == "true"
+                    or str(meta.get("# of Functions", "0")) not in {"0", ""}
+                )
+            return (not analysed, len(name), name)
+
+        chosen = sorted(files, key=_sort_key)[0]
+        return f"/{chosen.getName()}"
 
     def _flat_api(self, program: Any) -> Any:
         from ghidra.program.flatapi import FlatProgramAPI

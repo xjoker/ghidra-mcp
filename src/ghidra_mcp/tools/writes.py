@@ -144,6 +144,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         resolved = _address(api, address)
         if api.getFunctionAt(resolved) is not None:
             raise ToolInputError(f"地址已有函数：{address}")
+        get_containing = getattr(api, "getFunctionContaining", None)
+        if callable(get_containing) and get_containing(resolved) is not None:
+            raise ToolInputError(f"地址位于已有函数内部，不能创建重叠函数：{address}")
         program = api.getCurrentProgram()
         new_name = _name(name)
         created_meta: dict[str, Any] = {}

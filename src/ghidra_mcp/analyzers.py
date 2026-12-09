@@ -236,11 +236,19 @@ def plan_for_profile(
     if profile not in PROFILES:
         raise AnalyzerSelectionError(f"profile 必须是 {' 或 '.join(sorted(PROFILES))}")
     known = tuple(known_analyzers)
-    disabled = (
-        fast_disabled_analyzers(traits)
-        if profile == "fast" and traits is not None
-        else PROFILES[profile]
-    )
+    if profile == "fast" and traits is not None:
+        disabled = fast_disabled_analyzers(traits)
+    elif (
+        profile == "full"
+        and traits is not None
+        and traits.code_bytes is not None
+        and traits.code_bytes >= _large_binary_threshold_bytes()
+    ):
+        # 超大型二进制（>=50 MiB 代码节）在 32 线程 ParallelDecompiler 下极易在 Decompiler Switch Analysis
+        # 触发 Java ConcurrentQ 死锁；full 档位默认跳过，仍允许调用方通过 overrides 显式开启。
+        disabled = frozenset({DECOMPILER_SWITCH_ANALYZER})
+    else:
+        disabled = PROFILES[profile]
     effective = {name: False for name in sorted(disabled)}
     for name, enabled in (overrides or {}).items():
         effective[require_analyzer(name, known)] = bool(enabled)

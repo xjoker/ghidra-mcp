@@ -182,7 +182,8 @@ COPY LICENSE NOTICE /app/
 
 ARG GIT_COMMIT=unknown
 ARG VERSION=unknown
-ENV GHIDRA_MCP_GIT_COMMIT=$GIT_COMMIT
+ENV GHIDRA_MCP_GIT_COMMIT=$GIT_COMMIT \
+    MALLOC_ARENA_MAX=4
 LABEL org.opencontainers.image.source="https://github.com/xjoker/ghidra-mcp" \
       org.opencontainers.image.revision="$GIT_COMMIT" \
       org.opencontainers.image.version="$VERSION" \

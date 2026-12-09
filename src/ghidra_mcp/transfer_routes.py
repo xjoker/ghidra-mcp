@@ -22,10 +22,17 @@ from .files import (
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-def _error(status: int, code: str, *, headers: dict[str, str] | None = None) -> JSONResponse:
-    return JSONResponse(
-        {"error": code}, status_code=status, headers={**_NO_STORE, **(headers or {})}
-    )
+def _error(
+    status: int,
+    code: str,
+    *,
+    headers: dict[str, str] | None = None,
+    extra: dict[str, object] | None = None,
+) -> JSONResponse:
+    payload: dict[str, object] = {"error": code}
+    if extra:
+        payload.update(extra)
+    return JSONResponse(payload, status_code=status, headers={**_NO_STORE, **(headers or {})})
 
 
 def _bearer(request: Request) -> str:
@@ -55,7 +62,11 @@ def register_transfer_routes(app: FastMCP, transfer: FileTransfer) -> None:
         max_bytes = ticket.max_bytes if ticket.max_bytes is not None else transfer.max_upload_bytes
         declared = request.headers.get("content-length", "")
         if declared.isdecimal() and int(declared) > max_bytes:
-            return _error(413, "too_large")
+            return _error(
+                413,
+                "too_large",
+                extra={"detail": "exceeds_ticket_max_bytes", "max_bytes": max_bytes},
+            )
         try:
             stored = await store.write_upload(
                 file_id,
@@ -67,7 +78,11 @@ def register_transfer_routes(app: FastMCP, transfer: FileTransfer) -> None:
                 clock=tickets.clock,
             )
         except UploadTooLargeError:
-            return _error(413, "too_large")
+            return _error(
+                413,
+                "too_large",
+                extra={"detail": "exceeds_ticket_max_bytes", "max_bytes": max_bytes},
+            )
         except UploadIntegrityError:
             return _error(400, "integrity_mismatch")
         except FileConflictError:

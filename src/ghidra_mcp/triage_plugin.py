@@ -43,7 +43,20 @@ DEFAULT_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisi
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
 MAX_QUESTIONS_PER_REQUEST = 1000
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
-_MAX_RETRIES = 3
+_MAX_RETRIES = 2
+_CONNECT_TIMEOUT_SECONDS = 5.0
+_WRITE_TIMEOUT_SECONDS = 10.0
+_POOL_TIMEOUT_SECONDS = 5.0
+
+
+def _build_httpx_timeout(eff_timeout: float) -> httpx.Timeout:
+    capped = max(0.1, float(eff_timeout))
+    return httpx.Timeout(
+        connect=min(_CONNECT_TIMEOUT_SECONDS, capped),
+        read=capped,
+        write=min(_WRITE_TIMEOUT_SECONDS, capped),
+        pool=min(_POOL_TIMEOUT_SECONDS, capped),
+    )
 
 _RANK_RUBRIC: tuple[str, ...] = (
     "Irrelevant boilerplate, runtime stub, UI glue, or unrelated third-party code.",
@@ -610,7 +623,10 @@ class DecisionClient:
         if http_client is not None:
             self._client = http_client
         else:
-            kwargs: dict[str, Any] = {"timeout": timeout_seconds, "trust_env": True}
+            kwargs: dict[str, Any] = {
+                "timeout": _build_httpx_timeout(timeout_seconds),
+                "trust_env": True,
+            }
             if proxy:
                 kwargs["proxy"] = proxy
             self._client = httpx.Client(**kwargs)
@@ -669,7 +685,9 @@ class DecisionClient:
         body = {"model": self.model, "input": shared_input, "questions": questions}
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
         eff_timeout = self.timeout_seconds if timeout_seconds is None else max(0.1, float(timeout_seconds))
+        req_timeout = _build_httpx_timeout(eff_timeout)
         eff_retries = _MAX_RETRIES if max_retries is None else max(1, int(max_retries))
+        deadline = time.monotonic() + eff_timeout
         last_error: Exception | None = None
         for attempt in range(eff_retries):
             try:
@@ -677,19 +695,25 @@ class DecisionClient:
                     self.decisions_url,
                     headers=headers,
                     json=body,
-                    timeout=eff_timeout,
+                    timeout=req_timeout,
                 )
+            except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError) as exc:
+                raise DecisionAPIError(
+                    f"Decisions API proxy/connect 失败或超时（{type(exc).__name__}，请检查代理或网络连通性）"
+                ) from exc
             except httpx.HTTPError as exc:
                 last_error = exc
-                if attempt + 1 < eff_retries:
-                    time.sleep(0.25 * (2**attempt))
+                remaining = deadline - time.monotonic()
+                if attempt + 1 < eff_retries and remaining > 0.5:
+                    time.sleep(min(0.25 * (2**attempt), remaining * 0.25))
                     continue
                 raise DecisionAPIError(f"Decisions API 网络错误：{type(exc).__name__}") from exc
 
             if response.status_code in _TRANSIENT_STATUS_CODES:
                 last_error = DecisionAPIError(f"Decisions API 返回瞬态 HTTP {response.status_code}")
-                if attempt + 1 < eff_retries:
-                    time.sleep(0.25 * (2**attempt))
+                remaining = deadline - time.monotonic()
+                if attempt + 1 < eff_retries and remaining > 0.5:
+                    time.sleep(min(0.25 * (2**attempt), remaining * 0.25))
                     continue
                 raise last_error
             if response.status_code >= 400:
@@ -918,12 +942,12 @@ class ProgramSemanticCache:
 
 
 class FastEnricherCircuitBreaker:
-    """自动增强钩子专用断路器：默认 2.5s 超时，连续 2 次失败熔断 60s，到期进入 half-open 试探。"""
+    """自动增强钩子专用断路器：默认 4.5s 超时，连续 2 次失败熔断 60s，到期进入 half-open 试探。"""
 
     def __init__(
         self,
         *,
-        timeout_seconds: float = 2.5,
+        timeout_seconds: float = 4.5,
         failure_threshold: int = 2,
         cooldown_seconds: float = 60.0,
     ) -> None:
@@ -1318,7 +1342,7 @@ class TriagePlugin:
         *,
         timeout_seconds: float | None = None,
     ) -> DecisionResult | None:
-        """面向自动增强钩子的快速熔断调用：受 2.5s 超时与断路器保护，失败静默返回 None。"""
+        """面向自动增强钩子的快速熔断调用：受 4.5s 超时与断路器保护，失败静默返回 None。"""
 
         if not self.enabled or self._client is None or not questions:
             return None

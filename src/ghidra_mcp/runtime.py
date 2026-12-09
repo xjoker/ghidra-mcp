@@ -247,6 +247,7 @@ class ImportOptions:
     fat_slice: FatSlice | None = None
     dyld_image: str | None = None
     base_address: str | None = None
+    symbols_sha256: str | None = None
 
     @property
     def is_default(self) -> bool:
@@ -257,6 +258,7 @@ class ImportOptions:
             and self.fat_slice is None
             and self.dyld_image is None
             and self.base_address is None
+            and self.symbols_sha256 is None
         )
 
     def identity(self) -> str:
@@ -277,6 +279,9 @@ class ImportOptions:
         if self.base_address is not None:
             # 只在设置时追加，未设置基址的既有项目标识保持不变。
             parts.append(f"base={self.base_address}")
+        if self.symbols_sha256 is not None:
+            # 只在附加外部符号时追加，未设置符号哈希的既有项目标识保持不变。
+            parts.append(f"symbols={self.symbols_sha256}")
         return "|".join(parts)
 
     @property

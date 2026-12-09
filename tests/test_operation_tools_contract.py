@@ -479,3 +479,219 @@ def test_memory_search_reports_total_bytes_across_blocks_and_block_boundary_scan
         "total_bytes": 7,
         "next_address": None,
     }
+
+
+def _make_wildcard_mirror(tmp_path, start_hex: str, payload: bytes):
+    import json
+
+    from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror
+
+    bin_path = tmp_path / "wc.mcp_mem.bin"
+    meta_path = tmp_path / "wc.mcp_mem.meta.json"
+    bin_path.write_bytes(payload)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "total_bytes": len(payload),
+                "blocks": [{"start": start_hex, "size": len(payload), "file_offset": 0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return MemoryMirror(
+        bin_path,
+        meta_path,
+        (MappedBlockMeta(start_text=start_hex, size=len(payload), file_offset=0),),
+        len(payload),
+    )
+
+
+def test_memory_search_wildcard_patterns_across_all_backends(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp.tools import operations
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    # Layout (base 0x00400000, length 20):
+    # 0x00..0x02: 19 97 92           (no leading byte -> "?? 19 97 92" must NOT match at 0x00)
+    # 0x03..0x06: aa 19 97 92        (matches "?? 19 97 92" at 0x03)
+    # 0x07..0x0a: 90 11 22 91        (matches "90 ?? ?? 91" at 0x07)
+    # 0x0b..0x0e: 90 33 44 92        (mismatch on last byte)
+    # 0x0f..0x11: bb 5a cc           (matches "?? 5a ??" at 0x0f, "bb 5a ??" at 0x0f)
+    # 0x12..0x13: bb 5a              (no trailing byte -> "bb 5a ??" must NOT match at 0x12)
+    payload = bytes.fromhex("199792 aa199792 90112291 90334492 bb5acc bb5a")
+    assert len(payload) == 20
+
+    class WildcardBlock:
+        def getStart(self):
+            return FakeAddress("00400000")
+
+        def getSize(self):
+            return len(payload)
+
+        def isInitialized(self):
+            return True
+
+    class WildcardAPI(FakeAPI):
+        def __init__(self) -> None:
+            super().__init__()
+            self.program.getMemory = lambda: type(
+                "M", (), {"getBlocks": lambda _s: [WildcardBlock()]}
+            )()
+
+        def getBytes(self, address, length):
+            offset = int(str(address), 16) - 0x00400000
+            return payload[offset : offset + length]
+
+    mirror = _make_wildcard_mirror(tmp_path, "00400000", payload)
+    try:
+        # 1) existing_mirror (search_bytes_in_mirror), 2) get_memory_mirror,
+        # 3) cached_artifact, 4) chunked Ghidra fallback (chunk_size=5 forces boundary splits)
+        class ExistingMirrorWS(FakeWorkspace):
+            def __init__(self) -> None:
+                super().__init__()
+                self.api = WildcardAPI()
+
+            def get_existing_memory_mirror(self, _pid: str):
+                return mirror
+
+        class BuiltMirrorWS(FakeWorkspace):
+            def __init__(self) -> None:
+                super().__init__()
+                self.api = WildcardAPI()
+
+            def get_memory_mirror(self, _pid: str, _api, _blocks, _fn):
+                return mirror
+
+        class CachedBytesWS(FakeWorkspace):
+            def __init__(self) -> None:
+                super().__init__()
+                self.api = WildcardAPI()
+                self._cache: dict[tuple[str, str], object] = {}
+
+            def cached_artifact(self, pid: str, key: str, loader):
+                if (pid, key) not in self._cache:
+                    self._cache[(pid, key)] = loader()
+                return self._cache[(pid, key)]
+
+        class FallbackWS(FakeWorkspace):
+            def __init__(self) -> None:
+                super().__init__()
+                self.api = WildcardAPI()
+
+        monkeypatch.setattr(operations, "_MEMORY_SEARCH_CHUNK_SIZE", 5)
+
+        for ws in (ExistingMirrorWS(), BuiltMirrorWS(), CachedBytesWS(), FallbackWS()):
+            registry = ToolRegistry(max_default_tools=None)
+            _register(registry, ws)
+            search = {t.name: t.handler for t in registry.enabled_tools()}["memory_search"]
+
+            # Leading wildcard (with and without spaces)
+            assert search("p", "?? 19 97 92")["matches"] == ["00400003"]
+            assert search("p", "??199792")["matches"] == ["00400003"]
+            # Middle wildcards
+            assert search("p", "90 ?? ?? 91")["matches"] == ["00400007"]
+            assert search("p", "90????91")["matches"] == ["00400007"]
+            # Trailing wildcard (does not match truncated tail at 0x12)
+            assert search("p", "bb 5a ??")["matches"] == ["0040000f"]
+            # Surrounding wildcards (single fixed byte anchor)
+            assert search("p", "?? 5a ??")["matches"] == ["0040000f"]
+            # Exact bytes fast path unchanged
+            assert search("p", "19 97 92")["matches"] == ["00400000", "00400004"]
+
+            # All-wildcard & malformed patterns rejected with ToolInputError
+            with pytest.raises(ToolInputError, match="通配符"):
+                search("p", "?? ??")
+            with pytest.raises(ToolInputError, match="通配符"):
+                search("p", "??")
+            with pytest.raises(ToolInputError, match="通配符"):
+                search("p", "?a 19")
+            with pytest.raises(ToolInputError, match="十六进制"):
+                search("p", "?? 1")
+    finally:
+        mirror.close()
+
+
+def test_memory_search_wildcard_pagination_with_next_address(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp.tools import operations
+
+    # Two matches for "90 ?? 91" at 0x00 and 0x05 (straddling scan_limit=6 boundary!)
+    payload = bytes.fromhex("90 aa 91 00 00 90 bb 91 00")
+
+    class PagedBlock:
+        def getStart(self):
+            return FakeAddress("00400000")
+
+        def getSize(self):
+            return len(payload)
+
+        def isInitialized(self):
+            return True
+
+    class PagedAPI(FakeAPI):
+        def __init__(self) -> None:
+            super().__init__()
+            self.program.getMemory = lambda: type(
+                "M", (), {"getBlocks": lambda _s: [PagedBlock()]}
+            )()
+
+        def getBytes(self, address, length):
+            offset = int(str(address), 16) - 0x00400000
+            return payload[offset : offset + length]
+
+    mirror = _make_wildcard_mirror(tmp_path, "00400000", payload)
+    try:
+        class MirrorWS(FakeWorkspace):
+            def __init__(self) -> None:
+                super().__init__()
+                self.api = PagedAPI()
+
+            def get_existing_memory_mirror(self, _pid: str):
+                return mirror
+
+        class FallbackWS(FakeWorkspace):
+            def __init__(self) -> None:
+                super().__init__()
+                self.api = PagedAPI()
+
+        for ws in (MirrorWS(), FallbackWS()):
+            registry = ToolRegistry(max_default_tools=None)
+            _register(registry, ws)
+            search = {t.name: t.handler for t in registry.enabled_tools()}["memory_search"]
+
+            # 1) max_results=1 pagination
+            p1 = search("p", "90 ?? 91", max_results=1)
+            assert p1["matches"] == ["00400000"]
+            assert p1["truncated"] is True
+            assert p1["truncated_reason"] == "max_results"
+            assert p1["next_address"] == "00400001"
+
+            p2 = search("p", "90 ?? 91", max_results=1, start_address=p1["next_address"])
+            assert p2["matches"] == ["00400005"]
+            assert p2["truncated"] is True
+            assert p2["truncated_reason"] == "max_results"
+            assert p2["next_address"] == "00400006"
+
+            p3 = search("p", "90 ?? 91", max_results=1, start_address=p2["next_address"])
+            assert p3["matches"] == []
+            assert p3["truncated"] is False
+            assert p3["next_address"] is None
+
+            # 2) scan_limit=6 boundary pagination (second match starts at 0x05, ends at 0x07)
+            monkeypatch.setattr(operations, "_MEMORY_SEARCH_SCAN_LIMIT", 6)
+            s1 = search("p", "90 ?? 91")
+            assert s1["matches"] == ["00400000"]
+            assert s1["truncated"] is True
+            assert s1["truncated_reason"] == "scan_limit"
+            assert s1["next_address"] == "00400004"
+
+            s2 = search("p", "90 ?? 91", start_address=s1["next_address"])
+            assert s2["matches"] == ["00400005"]
+            assert s2["truncated"] is False
+            assert s2["next_address"] is None
+            monkeypatch.undo()
+    finally:
+        mirror.close()

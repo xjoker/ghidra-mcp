@@ -17,6 +17,8 @@ from ..search_index import (
 )
 from .navigation import ToolInputError, unsigned_bytes
 
+_PSEUDO_SCAN_MAX_CANDIDATES = 65_536
+_MMAP_ARM64_SCAN_MAX_CANDIDATES = 4_194_304
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
 _FAST_PROFILE_XREF_HINT = (
     "当前程序按 fast 档位分析，跳过了 Basic Constant Reference Analyzer，"
@@ -421,13 +423,13 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             if start.getOffset() % alignment or end.getOffset() % alignment:
                 raise ToolInputError("scan_start 与 scan_end 必须满足语言指令对齐")
             candidate_count = int(end.subtract(start)) // alignment + 1
-            if candidate_count > 65_536:
-                raise ToolInputError(
-                    "扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；"
-                    "更大范围请分块查询"
-                )
             mmap_matches: list[dict[str, object]] | None = None
             if _is_aarch64_program(program):
+                if candidate_count > _MMAP_ARM64_SCAN_MAX_CANDIDATES:
+                    raise ToolInputError(
+                        "ARM64 mmap 扫描范围最多包含 4194304 个对齐地址（闭区间，16 MiB）；"
+                        "更大范围请分块查询"
+                    )
                 mirror = _try_get_memory_mirror(workspace, program_id, api, program)
                 if mirror is not None:
                     mmap_matches = memory_cache.scan_arm64_adrp_refs(
@@ -437,6 +439,11 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         int(end.getOffset()),
                         limit=limit + 1,
                     )
+            if mmap_matches is None and candidate_count > _PSEUDO_SCAN_MAX_CANDIDATES:
+                raise ToolInputError(
+                    "扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；"
+                    "更大范围请分块查询"
+                )
             if mmap_matches is not None:
                 scan_truncated = len(found) >= limit
                 if scan_truncated:
@@ -668,7 +675,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "references_list",
             """读取指定地址的入向、出向或双向引用。
 
-输入输出与副作用：输入程序会话、地址、方向（from=出向、to=入向、both=双向）、数量上限及可选伪反汇编扫描范围；scan_start 与 scan_end 必须成对提供、位于同一地址空间并满足指令对齐，按闭区间最多扫描 65536 个候选地址（如 4 字节对齐时 scan_end - scan_start <= 0x3fffc）。返回引用、来源/置信度、覆盖范围、不完整与截断状态；只读，不修改 Listing。
+输入输出与副作用：输入程序会话、地址、方向（from=出向、to=入向、both=双向）、数量上限及可选伪反汇编/mmap 扫描范围；scan_start 与 scan_end 必须成对提供、位于同一地址空间并满足指令对齐，ARM64 mmap 扫描按闭区间最多支持 4194304 个对齐地址（16 MiB），回退伪反汇编扫描最多支持 65536 个候选地址（如 4 字节对齐时 scan_end - scan_start <= 0x3fffc）。返回引用、来源/置信度、覆盖范围、不完整与截断状态；只读，不修改 Listing。
 
 何时使用：追踪调用者、被调用者或数据交叉引用时调用；需要完整函数集合时改用 functions_list。
 """,

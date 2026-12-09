@@ -1485,3 +1485,177 @@ def test_security_scan_populates_referenced_from_via_csr_xref_cache(monkeypatch,
         assert stub_cache.closed is True
     finally:
         mirror.close()
+
+
+def test_scan_arm64_adrp_refs_handles_non_4b_aligned_block_slices(tmp_path) -> None:
+    import json
+    import struct
+
+    from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror, scan_arm64_adrp_refs
+
+    base = 0x100004000
+    target = 0x100008120
+    # Block 1 (size 10, non-4B aligned): ADRP at +0x00, ADD at +0x04, plus 2 trailing bytes
+    blk1_raw = (
+        struct.pack("<I", _encode_arm64_adrp(0, base + 0x00, target))
+        + struct.pack("<I", _encode_arm64_add_imm(0, 0, 0x120))
+        + b"\xaa\xbb"
+    )
+    # Block 2 (starts at +0x0a, size 6, non-4B aligned): 2 leading bytes + ADR at +0x0c
+    blk2_raw = b"\xcc\xdd" + struct.pack("<I", _encode_arm64_adr(1, base + 0x0C, target))
+    # Block 3 & 4 (each size 2, < 4 bytes): must be skipped cleanly without ValueError
+    blk3_raw = b"\xee\xff"
+    blk4_raw = b"\x11\x22"
+
+    raw = blk1_raw + blk2_raw + blk3_raw + blk4_raw
+    blocks = (
+        MappedBlockMeta(start_text=f"{base:09x}", size=len(blk1_raw), file_offset=0),
+        MappedBlockMeta(
+            start_text=f"{base + 0x0A:09x}", size=len(blk2_raw), file_offset=len(blk1_raw)
+        ),
+        MappedBlockMeta(
+            start_text=f"{base + 0x10:09x}",
+            size=len(blk3_raw),
+            file_offset=len(blk1_raw) + len(blk2_raw),
+        ),
+        MappedBlockMeta(
+            start_text=f"{base + 0x12:09x}",
+            size=len(blk4_raw),
+            file_offset=len(blk1_raw) + len(blk2_raw) + len(blk3_raw),
+        ),
+    )
+    bin_path = tmp_path / "unaligned.mcp_mem.bin"
+    meta_path = tmp_path / "unaligned.mcp_mem.meta.json"
+    bin_path.write_bytes(raw)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "total_bytes": len(raw),
+                "blocks": [
+                    {"start": b.start_text, "size": b.size, "file_offset": b.file_offset}
+                    for b in blocks
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mirror = MemoryMirror(bin_path, meta_path, blocks, len(raw))
+    try:
+        matches = scan_arm64_adrp_refs(mirror, target, base, base + 0x10, limit=10)
+        assert matches is not None
+        assert [m["from"] for m in matches] == [f"{base + 0x04:09x}", f"{base + 0x0C:09x}"]
+        assert all(m["to"] == f"{target:09x}" for m in matches)
+    finally:
+        mirror.close()
+
+
+def test_references_list_allows_16mib_mmap_arm64_scan_window_and_rejects_above(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import memory_cache
+    from ghidra_mcp.tools import listing
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    base = 0x100000000
+    target = 0x100090040
+    # 131,072 instructions = 512 KiB (> 65,536 pseudo-disassembly cap, well within 16 MiB mmap cap)
+    nop = 0xD503201F
+    word_count = 131_072
+    words = [nop] * word_count
+    ref_pc = base + (word_count - 4) * 4
+    words[word_count - 4] = _encode_arm64_adrp(0, ref_pc, target)
+    words[word_count - 3] = _encode_arm64_add_imm(0, 0, 0x040)
+
+    mirror = _build_test_mirror(tmp_path, f"{base:09x}", words)
+    try:
+        monkeypatch.setattr(FakeReferenceManager, "getReferencesTo", lambda _self, _addr: [])
+        monkeypatch.setattr(
+            listing,
+            "_new_pseudo_disassembler",
+            lambda _program: pytest.fail("AARCH64 + mirror 时不应回退到 Ghidra PseudoDisassembler"),
+        )
+
+        class Arm64Program(FakeProgram):
+            def getLanguageID(self) -> str:
+                return "AARCH64:LE:64:AppleSilicon"
+
+        class Arm64API(FakeAPI):
+            def getCurrentProgram(self) -> Arm64Program:
+                return Arm64Program()
+
+            def toAddr(self, address: str) -> FakeAddress | None:
+                return FakeAddress(address)
+
+        class Arm64Workspace:
+            def __init__(self, active_mirror) -> None:
+                self._mirror = active_mirror
+
+            def get(self, program_id: str) -> Arm64API:
+                assert program_id == "program-1"
+                return Arm64API()
+
+            def get_memory_mirror(self, _program_id: str):
+                return self._mirror
+
+        registry = ToolRegistry()
+        listing.register_listing_tools(registry, Arm64Workspace(mirror))
+        tool = {item.name: item.handler for item in registry.enabled_tools()}["references_list"]
+
+        # 1. Real 512 KiB scan succeeds via mmap_arm64_scan
+        res = tool(
+            "program-1",
+            f"{target:09x}",
+            direction="to",
+            scan_start=f"{base:09x}",
+            scan_end=f"{base + (word_count - 1) * 4:09x}",
+        )
+        assert [r["from"] for r in res["references"]] == [f"{ref_pc + 4:09x}"]
+        assert res["coverage"]["scan"]["source"] == "mmap_arm64_scan"
+        assert res["coverage"]["scan"]["candidate_addresses"] == word_count
+
+        # 2. Exact 16 MiB boundary (4,194,304 candidates) is accepted for AARCH64 mmap scan
+        seen_ranges: list[tuple[int, int]] = []
+
+        def fake_scan(_mirror, _target, s_start, s_end, *, limit=100):
+            seen_ranges.append((s_start, s_end))
+            return []
+
+        monkeypatch.setattr(memory_cache, "scan_arm64_adrp_refs", fake_scan)
+        max_end = base + (4_194_304 - 1) * 4
+        res_16m = tool(
+            "program-1",
+            f"{target:09x}",
+            direction="to",
+            scan_start=f"{base:09x}",
+            scan_end=f"{max_end:09x}",
+        )
+        assert seen_ranges == [(base, max_end)]
+        assert res_16m["coverage"]["scan"]["candidate_addresses"] == 4_194_304
+
+        # 3. Above 16 MiB (4,194,305 candidates) is rejected cleanly
+        with pytest.raises(ToolInputError, match="4194304"):
+            tool(
+                "program-1",
+                f"{target:09x}",
+                direction="to",
+                scan_start=f"{base:09x}",
+                scan_end=f"{base + 4_194_304 * 4:09x}",
+            )
+
+        # 4. AARCH64 without mirror falls back to 65,536 pseudo-disassembly cap
+        no_mirror_reg = ToolRegistry()
+        listing.register_listing_tools(no_mirror_reg, Arm64Workspace(None))
+        no_mirror_tool = {item.name: item.handler for item in no_mirror_reg.enabled_tools()}[
+            "references_list"
+        ]
+        with pytest.raises(ToolInputError, match="65536"):
+            no_mirror_tool(
+                "program-1",
+                f"{target:09x}",
+                direction="to",
+                scan_start=f"{base:09x}",
+                scan_end=f"{base + 65_536 * 4:09x}",
+            )
+    finally:
+        mirror.close()

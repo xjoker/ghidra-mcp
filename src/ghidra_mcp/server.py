@@ -704,11 +704,14 @@ def build_server_instructions(*, triage_enabled: bool = False) -> str:
     return (
         "ghidra-mcp 10 工具 AI-Native 逆向工作流：\n"
         "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
-        "`program(action='list', args={'include_restorable': True})` 恢复）→ `search` / `xrefs` / "
-        "`security_scan` / `decompile` / `inspect` / `edit`。\n"
+        "`program(action='list', args={'include_restorable': True})` 恢复）→ 找加密/反调试/硬编码先用 "
+        "`security_scan`（零拷贝毫秒级扫描），查导入 API 调用方先用 `xrefs(kind='call_graph')`，再按需 "
+        "`search` / `xrefs` / `decompile` / `inspect`。\n"
         f"{triage_block}"
-        "- **代码模式（ghidra_exec）**：凡需多步过滤、跨表关联、并发反编译或批量重命名/打标，直接用 "
-        "`ghidra_exec(code=...)` 在 1 次工具调用内完成（内置 `ghidra.*` 全部 66 项底层能力与 `parallel()`）。\n"
+        "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 "
+        "`parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
+        "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / "
+        "`data_type_define` / `function_signature`）写回 Ghidra，后续全员 `decompile` 自动获得清晰符号与字段名。\n"
         "- **自描述帮助**：不确定子动作参数时，对任意门面工具传 `action='help'` / `kind='help'`，"
         "或调用 `ghidra_exec(code='help()')` 查看精确签名。"
     )

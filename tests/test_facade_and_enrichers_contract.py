@@ -1001,3 +1001,41 @@ def test_enrichers_skip_short_decompile_and_small_refs_while_returning_cached_se
     )
     assert api_calls == 0
     assert "triage" not in small_refs
+
+
+def test_facade_xrefs_and_inspect_common_aliases() -> None:
+    from ghidra_mcp.facade import build_facade_registry
+    from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+    from ghidra_mcp.server import InternalToolRunner
+
+    calls: list[tuple[str, dict[str, object]]] = []
+    internal = ToolRegistry(max_default_tools=None)
+
+    def _ref(program_id: str, address: str, direction: str = "both", limit: int = 50) -> dict[str, object]:
+        calls.append(("references_list", {"address": address, "direction": direction, "limit": limit}))
+        return {"references": []}
+
+    def _sym(program_id: str, contains: str | None = None) -> dict[str, object]:
+        calls.append(("symbols_list", {"contains": contains}))
+        return {"symbols": []}
+
+    for name, fn in (("references_list", _ref), ("symbols_list", _sym)):
+        internal.register(
+            ToolDefinition(
+                name=name,
+                description="test\n\n输入输出与副作用：无\n\n何时使用：测试",
+                handler=fn,
+            )
+        )
+
+    runner = InternalToolRunner(internal)
+    facade = build_facade_registry(internal, runner)
+    facade.get("xrefs").handler(program_id="p1", kind="refs_to", target="0x1000")
+    facade.get("xrefs").handler(program_id="p1", kind="to", target="0x2000")
+    facade.get("inspect").handler(program_id="p1", kind="symbols", target="Auth")
+
+    assert calls == [
+        ("references_list", {"address": "0x1000", "direction": "to", "limit": 50}),
+        ("references_list", {"address": "0x2000", "direction": "to", "limit": 50}),
+        ("symbols_list", {"contains": "Auth"}),
+    ]

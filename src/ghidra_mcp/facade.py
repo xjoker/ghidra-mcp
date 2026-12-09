@@ -401,6 +401,17 @@ def build_facade_registry(
                 {k: v[0] for k, v in _XREFS_KINDS.items()},
                 param_name="kind",
             )
+        _XREFS_ALIASES: dict[str, tuple[str, str | None]] = {
+            "to": ("references", "to"),
+            "refs_to": ("references", "to"),
+            "from": ("references", "from"),
+            "refs_from": ("references", "from"),
+            "callgraph": ("call_graph", None),
+        }
+        alias = _XREFS_ALIASES.get(kind)
+        default_direction: str | None = None
+        if alias is not None:
+            kind, default_direction = alias
         spec = _XREFS_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_XREFS_KINDS))
@@ -408,6 +419,8 @@ def build_facade_registry(
         _ = depth  # 预留多跳深度参数；底层单跳查询保持稳定，多跳遍历推荐使用 ghidra_exec
         internal_name, target_param, supports_limit = spec
         call_kwargs = _copy_args(args)
+        if default_direction is not None and "direction" not in call_kwargs:
+            call_kwargs["direction"] = default_direction
         call_kwargs["program_id"] = program_id
         if target_param is not None and call_kwargs.get(target_param) is None:
             resolved_target = target if target is not None else call_kwargs.pop("target", None)
@@ -500,6 +513,12 @@ def build_facade_registry(
                 {k: v[0] for k, v in _INSPECT_KINDS.items()},
                 param_name="kind",
             )
+        if kind == "symbols":
+            call_kwargs = _copy_args(args)
+            call_kwargs["program_id"] = program_id
+            if target is not None and "contains" not in call_kwargs:
+                call_kwargs["contains"] = target
+            return runner.run_sync("symbols_list", call_kwargs)
         spec = _INSPECT_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_INSPECT_KINDS))
@@ -759,7 +778,9 @@ def build_facade_registry(
                 "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
                 "返回 result 变量（或末表达式值）与日志；若脚本调用写入类 ghidra.* 方法则会产生相应程序写副作用。\n\n"
                 "何时使用：凡需多步过滤、跨表关联、并发反编译多个候选、多跳调用图探索或批量重命名/打标时，"
-                "优先用 ghidra_exec 在单轮内完成；开启决策插件时可直接串联 triage.* 批量筛选（最高 5000 项自动并发分片、0 output tokens），"
+                "优先用 ghidra_exec 在单轮内完成；多地址读取/反编译优先用内置 parallel() 并发而非串行 for 循环，"
+                "例：`res = parallel(lambda a: ghidra.decompile_function(program_id=pid, address=a), addrs[:12])`；"
+                "开启决策插件时可直接串联 triage.* 批量筛选（最高 5000 项自动并发分片、0 output tokens），"
                 "例：`addrs = [f['entry_point'] for f in ghidra.functions_list(program_id=pid, limit=30)]; "
                 "return triage.evaluate(program_id=pid, preset='algo_protocol_id', decompile_addresses=addrs)['results'][:5]`。"
                 "执行 ghidra_exec(code='help()') 或 dir(ghidra) 查看全部可用 API。"

@@ -73,6 +73,7 @@ _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     "objc_classes": ("objc_classes", "contains", "limit", "offset"),
     "swift_types": ("swift_types", "contains", "limit", "offset"),
     "rtti": ("rtti_classes", "contains", "limit", "offset"),
+    "syscalls": ("linux_syscalls_list", "contains", "limit", "offset"),
     "jni_natives": ("jni_natives", None, "limit", None),
     "data": ("data_list", "contains_type", "limit", "offset"),
     "blocks": ("memory_blocks_list", None, None, None),

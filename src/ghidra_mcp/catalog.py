@@ -21,6 +21,7 @@ from .tools.listing import register_listing_tools
 from .tools.navigation import register_navigation_tools
 from .tools.objc import register_objc_tools
 from .tools.operations import register_operation_tools
+from .tools.os_helpers import register_os_helper_tools
 from .tools.programs import register_program_tools
 from .tools.reverse import register_reverse_tools
 from .tools.swift import register_swift_tools
@@ -67,6 +68,7 @@ def build_internal_registry(
     register_windows_tools(registry, workspace, transfer.store)
     register_symbol_tools(registry, workspace, transfer.store)
     register_diff_tools(registry, workspace, program_locks=program_locks)
+    register_os_helper_tools(registry, workspace)
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
     return registry
 

@@ -79,11 +79,22 @@ def register_operation_tools(
         start_address: str | None = None,
     ) -> dict[str, object]:
         try:
-            pattern = bytes.fromhex(hex_pattern)
+            compiled = memory_cache.compile_hex_pattern(hex_pattern)
         except ValueError as error:
-            raise ToolInputError("hex_pattern 必须是偶数位十六进制字节") from error
-        if not pattern or len(pattern) > 4096:
-            raise ToolInputError("十六进制模式长度必须在 1 到 4096 字节之间")
+            reason = str(error)
+            if reason == "pattern_length":
+                raise ToolInputError("十六进制模式长度必须在 1 到 4096 字节之间") from error
+            if reason == "all_wildcards":
+                raise ToolInputError(
+                    "hex_pattern 不能全为 ?? 通配符，至少需要包含 1 个固定字节"
+                ) from error
+            if reason == "partial_wildcard":
+                raise ToolInputError(
+                    "hex_pattern 必须是偶数位十六进制字节，通配符仅支持完整字节 ??"
+                ) from error
+            raise ToolInputError("hex_pattern 必须是偶数位十六进制字节（支持 ?? 通配符）") from error
+        exact_pattern = compiled.exact
+        pat_len = compiled.length
         if not 1 <= max_results <= 1000:
             raise ToolInputError("max_results 必须在 1 到 1000 之间")
         existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
@@ -93,7 +104,7 @@ def register_operation_tools(
         if existing_mirror is not None:
             fast_res = memory_cache.search_bytes_in_mirror(
                 existing_mirror,
-                pattern,
+                compiled,
                 start_address=start_address,
                 max_results=max_results,
                 scan_limit=_MEMORY_SEARCH_SCAN_LIMIT,
@@ -151,7 +162,15 @@ def register_operation_tools(
                 window_end = offset + window_len
                 base_off = meta.file_offset
                 cursor = offset
-                while (found_file := mm.find(pattern, base_off + cursor, base_off + window_end)) >= 0:
+                while (
+                    found_file := (
+                        mm.find(exact_pattern, base_off + cursor, base_off + window_end)
+                        if exact_pattern is not None
+                        else memory_cache.find_byte_pattern(
+                            mm, compiled, base_off + cursor, base_off + window_end
+                        )
+                    )
+                ) >= 0:
                     found = found_file - base_off
                     results.append(str(block_start.add(found)))
                     if len(results) >= max_results:
@@ -177,7 +196,7 @@ def register_operation_tools(
                 scanned += window_len
                 if window_end < size:
                     resume = (
-                        max(offset + 1, window_end - (len(pattern) - 1))
+                        max(offset + 1, window_end - (pat_len - 1))
                         if window_end > offset
                         else window_end
                     )
@@ -258,7 +277,13 @@ def register_operation_tools(
                 window_len = min(size - offset, remaining_budget)
                 window_end = offset + window_len
                 cursor = offset
-                while (found := data.find(pattern, cursor, window_end)) >= 0:
+                while (
+                    found := (
+                        data.find(exact_pattern, cursor, window_end)
+                        if exact_pattern is not None
+                        else memory_cache.find_byte_pattern(data, compiled, cursor, window_end)
+                    )
+                ) >= 0:
                     results.append(str(block_start.add(found)))
                     if len(results) >= max_results:
                         next_addr: str | None
@@ -283,7 +308,7 @@ def register_operation_tools(
                 scanned += window_len
                 if window_end < size:
                     resume = (
-                        max(offset + 1, window_end - (len(pattern) - 1))
+                        max(offset + 1, window_end - (pat_len - 1))
                         if window_end > offset
                         else window_end
                     )
@@ -335,7 +360,7 @@ def register_operation_tools(
             while offset < size:
                 if scanned >= scan_limit:
                     resume = (
-                        max(initial_offset + 1, offset - (len(pattern) - 1))
+                        max(initial_offset + 1, offset - (pat_len - 1))
                         if offset > initial_offset
                         else offset
                     )
@@ -352,7 +377,13 @@ def register_operation_tools(
                 raw = unsigned_bytes(api.getBytes(block_start.add(offset), length))
                 data = carry + raw
                 cursor = 0
-                while (found := data.find(pattern, cursor)) >= 0:
+                while (
+                    found := (
+                        data.find(exact_pattern, cursor)
+                        if exact_pattern is not None
+                        else memory_cache.find_byte_pattern(data, compiled, cursor, len(data))
+                    )
+                ) >= 0:
                     absolute = offset - len(carry) + found
                     results.append(str(block_start.add(absolute)))
                     if len(results) >= max_results:
@@ -375,7 +406,7 @@ def register_operation_tools(
                             "next_address": next_addr,
                         }
                     cursor = found + 1
-                carry = data[-(len(pattern) - 1) :] if len(pattern) > 1 else b""
+                carry = data[-(pat_len - 1) :] if pat_len > 1 else b""
                 offset += length
                 scanned += length
             if scanned >= scan_limit and index + 1 < len(blocks):
@@ -590,7 +621,7 @@ def register_operation_tools(
     definitions = (
         ToolDefinition(
             "memory_search",
-            """在已初始化内存中搜索精确字节模式。\n\n输入输出与副作用：输入程序会话、十六进制模式、结果上限与可选起始地址 start_address；返回 matches（匹配地址列表）、bytes_scanned（本次已扫描字节数）、truncated（是否截断）、truncated_reason（scan_limit、max_results 或 null）、scan_limit_bytes（单次扫描上限字节数）、total_bytes（所有已初始化内存块总字节数）与 next_address（可传回 start_address 继续扫描的地址，扫描完成时为 null）；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；大程序 truncated=true 时用 next_address 继续；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
+            """在已初始化内存中搜索字节模式（支持精确字节与 ?? 通配符）。\n\n输入输出与副作用：输入程序会话、十六进制模式（支持 ?? 单字节通配符，至少包含 1 个固定字节）、结果上限与可选起始地址 start_address；返回 matches（匹配地址列表）、bytes_scanned（本次已扫描字节数）、truncated（是否截断）、truncated_reason（scan_limit、max_results 或 null）、scan_limit_bytes（单次扫描上限字节数）、total_bytes（所有已初始化内存块总字节数）与 next_address（可传回 start_address 继续扫描的地址，扫描完成时为 null）；只读。\n\n何时使用：按机器码、常量或文件签名定位地址时调用；大程序 truncated=true 时用 next_address 继续；已知地址读取内容用 memory_read，文本线索用 strings_list。\n""",
             memory_search,
             contract_version=2,
         ),

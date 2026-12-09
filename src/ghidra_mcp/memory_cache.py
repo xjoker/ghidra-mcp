@@ -31,6 +31,112 @@ class MappedBlockMeta:
     file_offset: int
 
 
+@dataclass(frozen=True, slots=True)
+class BytePattern:
+    """编译后的字节搜索模式，支持精确字节与 ``??`` 通配符。"""
+
+    length: int
+    exact: bytes | None
+    anchor: bytes
+    anchor_offset: int
+    checks: tuple[tuple[int, int], ...]
+
+
+def compile_hex_pattern(hex_pattern: str) -> BytePattern:
+    """将十六进制模式串编译为 ``BytePattern``（支持 ``??`` 字节通配符）。"""
+
+    if "?" not in hex_pattern:
+        exact = bytes.fromhex(hex_pattern)
+        if not exact or len(exact) > 4096:
+            raise ValueError("pattern_length")
+        return BytePattern(
+            length=len(exact),
+            exact=exact,
+            anchor=exact,
+            anchor_offset=0,
+            checks=(),
+        )
+
+    tokens: list[int | None] = []
+    for chunk in hex_pattern.split():
+        if len(chunk) % 2 != 0:
+            raise ValueError("odd_hex")
+        for i in range(0, len(chunk), 2):
+            pair = chunk[i : i + 2]
+            if pair == "??":
+                tokens.append(None)
+            elif "?" in pair:
+                raise ValueError("partial_wildcard")
+            else:
+                tokens.append(bytes.fromhex(pair)[0])
+
+    if not tokens or len(tokens) > 4096:
+        raise ValueError("pattern_length")
+
+    best_start = 0
+    best_len = 0
+    run_start = -1
+    for idx, val in enumerate(tokens):
+        if val is not None:
+            if run_start < 0:
+                run_start = idx
+            run_len = idx - run_start + 1
+            if run_len > best_len:
+                best_start = run_start
+                best_len = run_len
+        else:
+            run_start = -1
+
+    if best_len == 0:
+        raise ValueError("all_wildcards")
+
+    anchor = bytes(tokens[best_start : best_start + best_len])  # type: ignore[arg-type]
+    checks = tuple(
+        (idx, val)
+        for idx, val in enumerate(tokens)
+        if val is not None and not (best_start <= idx < best_start + best_len)
+    )
+    return BytePattern(
+        length=len(tokens),
+        exact=None,
+        anchor=anchor,
+        anchor_offset=best_start,
+        checks=checks,
+    )
+
+
+def find_byte_pattern(
+    buf: bytes | mmap.mmap,
+    compiled: BytePattern,
+    start: int,
+    end: int,
+) -> int:
+    """在 ``buf[start:end]`` 内查找 ``compiled`` 的首次出现位置，未找到返回 -1。"""
+
+    if compiled.exact is not None:
+        return buf.find(compiled.exact, start, end)
+
+    pat_len = compiled.length
+    if end - start < pat_len:
+        return -1
+    anchor = compiled.anchor
+    anchor_off = compiled.anchor_offset
+    checks = compiled.checks
+    search_start = start + anchor_off
+    search_end = end - pat_len + anchor_off + len(anchor)
+    while (anchor_pos := buf.find(anchor, search_start, search_end)) >= 0:
+        pos = anchor_pos - anchor_off
+        matched = True
+        for off, expected in checks:
+            if buf[pos + off] != expected:
+                matched = False
+                break
+        if matched:
+            return pos
+        search_start = anchor_pos + 1
+    return -1
+
+
 class MemoryMirror:
     """单个程序的只读 mmap 内存镜像句柄。"""
 
@@ -299,7 +405,7 @@ def read_bytes_from_mirror(
 
 def search_bytes_in_mirror(
     mirror: MemoryMirror,
-    pattern: bytes,
+    pattern: bytes | BytePattern,
     *,
     start_address: str | None,
     max_results: int,
@@ -310,6 +416,14 @@ def search_bytes_in_mirror(
     mm = mirror.mapping
     if mm is None:
         return None
+    if isinstance(pattern, bytes):
+        exact_pattern: bytes | None = pattern
+        compiled_pattern: BytePattern | None = None
+        pat_len = len(pattern)
+    else:
+        exact_pattern = pattern.exact
+        compiled_pattern = pattern
+        pat_len = pattern.length
     start_val: int | None = None
     if start_address is not None:
         start_val = _parse_hex_address(start_address)
@@ -349,7 +463,18 @@ def search_bytes_in_mirror(
         window_end = offset + window_len
         base_off = meta.file_offset
         cursor = offset
-        while (found_file := mm.find(pattern, base_off + cursor, base_off + window_end)) >= 0:
+        while (
+            found_file := (
+                mm.find(exact_pattern, base_off + cursor, base_off + window_end)
+                if exact_pattern is not None
+                else find_byte_pattern(
+                    mm,
+                    compiled_pattern,  # type: ignore[arg-type]
+                    base_off + cursor,
+                    base_off + window_end,
+                )
+            )
+        ) >= 0:
             found = found_file - base_off
             results.append(_format_hex_address(blk_start + found, meta.start_text))
             if len(results) >= max_results:
@@ -375,7 +500,7 @@ def search_bytes_in_mirror(
         scanned += window_len
         if window_end < size:
             resume = (
-                max(offset + 1, window_end - (len(pattern) - 1))
+                max(offset + 1, window_end - (pat_len - 1))
                 if window_end > offset
                 else window_end
             )
@@ -467,16 +592,24 @@ def scan_arm64_adrp_refs(
     is_little = sys.byteorder == "little"
 
     for seg_pc_start, file_start, file_end, _ in segments:
+        pad = (-seg_pc_start) & 3
+        if pad:
+            seg_pc_start += pad
+            file_start += pad
+        seg_len = file_end - file_start
+        if seg_len < 4:
+            continue
+        aligned_file_end = file_start + (seg_len - (seg_len % 4))
         mv: memoryview | None = None
         words_mv: memoryview | None = None
         try:
             if is_little:
-                mv = memoryview(mm)[file_start:file_end]
+                mv = memoryview(mm)[file_start:aligned_file_end]
                 words_mv = mv.cast("I")
                 words_seq: Any = words_mv
             else:
                 buf = array("I")
-                buf.frombytes(mm[file_start:file_end])
+                buf.frombytes(mm[file_start:aligned_file_end])
                 buf.byteswap()
                 words_seq = buf
 

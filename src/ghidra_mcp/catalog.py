@@ -14,6 +14,7 @@ from .server import InternalToolRunner
 from .tools.analysis import register_analysis_tools
 from .tools.android import register_android_tools
 from .tools.binary import register_binary_tools
+from .tools.diff import register_diff_tools
 from .tools.files import register_file_tools
 from .tools.inspection import register_inspection_tools
 from .tools.listing import register_listing_tools
@@ -23,6 +24,7 @@ from .tools.operations import register_operation_tools
 from .tools.programs import register_program_tools
 from .tools.reverse import register_reverse_tools
 from .tools.swift import register_swift_tools
+from .tools.symbols import register_symbol_tools
 from .tools.triage import register_triage_tools
 from .tools.triage_plugin_tools import register_triage_plugin_tools
 from .tools.windows import register_windows_tools
@@ -63,6 +65,8 @@ def build_internal_registry(
     register_file_tools(registry, workspace, transfer)
     register_android_tools(registry, workspace, transfer.store)
     register_windows_tools(registry, workspace, transfer.store)
+    register_symbol_tools(registry, workspace, transfer.store)
+    register_diff_tools(registry, workspace, program_locks=program_locks)
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
     return registry
 

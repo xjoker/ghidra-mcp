@@ -43,6 +43,7 @@ _FILES_ACTIONS: dict[str, str] = {
     "extract": "archive_extract",
     "ipa_inspect": "ipa_inspect",
     "apk_inspect": "apk_inspect",
+    "bundle_inspect": "bundle_inspect",
     "dyld_cache_images": "dyld_cache_images",
 }
 
@@ -58,6 +59,8 @@ _PROGRAM_ACTIONS: dict[str, str] = {
     "analysis_cancel": "analysis_cancel",
     "analyzers_list": "analyzers_list",
     "analyzer_run": "analyzer_run",
+    "load_symbols": "program_load_symbols",
+    "diff": "program_diff",
 }
 
 # kind -> (internal_tool_name, query_param, limit_param, offset_param)
@@ -69,6 +72,7 @@ _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     "imports_exports": ("imports_exports_list", "contains", "limit", "offset"),
     "objc_classes": ("objc_classes", "contains", "limit", "offset"),
     "swift_types": ("swift_types", "contains", "limit", "offset"),
+    "rtti": ("rtti_classes", "contains", "limit", "offset"),
     "jni_natives": ("jni_natives", None, "limit", None),
     "data": ("data_list", "contains_type", "limit", "offset"),
     "blocks": ("memory_blocks_list", None, None, None),
@@ -98,6 +102,7 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "macho": ("macho_info", None, True),
     "elf": ("elf_info", None, True),
     "pe": ("pe_info", None, True),
+    "demangle": ("demangle_symbols", "names", False),
     "swift_demangle": ("swift_demangle", "names", False),
     "data_type": ("data_type_get", "path", True),
 }
@@ -118,6 +123,7 @@ _EDIT_ACTIONS: dict[str, str] = {
     "tag_update": "function_tag_update",
     "bookmark_set": "bookmark_set",
     "memory_patch": "memory_patch",
+    "apply_recovered": "apply_recovered",
 }
 
 
@@ -557,7 +563,7 @@ def build_facade_registry(
         if target_param is not None and call_kwargs.get(target_param) is None:
             resolved_target = target if target is not None else call_kwargs.pop("target", None)
             if resolved_target is not None:
-                if kind == "swift_demangle" and isinstance(resolved_target, str):
+                if kind in {"swift_demangle", "demangle"} and isinstance(resolved_target, str):
                     call_kwargs["names"] = [resolved_target]
                 else:
                     call_kwargs[target_param] = resolved_target
@@ -588,7 +594,33 @@ def build_facade_registry(
         categories: list[str] | None = None,
         limit: int = 200,
         triage: bool | None = None,
+        engine: str = "builtin",
+        yara_rules: str | None = None,
+        yara_file_id: str | None = None,
     ) -> Any:
+        if engine == "yara":
+            from . import yara_engine
+
+            rules_text = yara_rules
+            if rules_text is None and yara_file_id is not None:
+                store = getattr(workspace, "_file_store", None)
+                if store is None:
+                    raise ToolInputError("当前会话不支持通过 yara_file_id 读取规则，请直接传入 yara_rules")
+                rules_text = store.blob_path(yara_file_id).read_text(encoding="utf-8")
+            if not rules_text:
+                raise ToolInputError("engine='yara' 必须提供 yara_rules 或 yara_file_id")
+            path_getter = getattr(workspace, "open_paths", None)
+            src_path = path_getter().get(program_id) if callable(path_getter) else None
+            if src_path is None:
+                raise ToolInputError("当前程序未保留磁盘源文件，无法运行 yara 扫描")
+            try:
+                return yara_engine.scan_path_with_yara(
+                    src_path, rules_text, max_matches=max(1, min(int(limit), 500))
+                )
+            except yara_engine.YaraError as exc:
+                raise ToolInputError("YARA 规则编译或扫描失败") from exc
+        if engine != "builtin":
+            raise ToolInputError("engine 必须是 builtin 或 yara")
         call_kwargs: dict[str, Any] = {
             "program_id": program_id,
             "categories": categories,

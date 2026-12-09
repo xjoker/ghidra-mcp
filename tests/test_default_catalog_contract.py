@@ -33,7 +33,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "files": "control",
     }
     internal_definitions = registry.internal_registry.all_tools()
-    assert len(internal_definitions) == 67
+    assert len(internal_definitions) == 73
     assert {
         tool.name: tool.execution_lane
         for tool in internal_definitions
@@ -50,8 +50,10 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "archive_extract": "control",
         "ipa_inspect": "control",
         "apk_inspect": "control",
+        "bundle_inspect": "control",
         "dyld_cache_images": "control",
         "swift_demangle": "control",
+        "demangle_symbols": "control",
     }
     app = create_mcp_app(registry, host="127.0.0.1", port=8765, transfer=transfer)
     exposed = asyncio.run(app.list_tools())

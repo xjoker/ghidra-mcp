@@ -37,7 +37,6 @@ from .archives import (
     ArchiveError,
     ArchiveMember,
     Extracted,
-    close_members,
     extracted_name,
 )
 from .files import FileStore, StoredFile
@@ -146,7 +145,7 @@ def sanitize_member_path(raw: str) -> str | None:
 def validate_requested_path(raw: str) -> str:
     safe = sanitize_member_path(raw)
     if safe is None:
-        raise ArchiveError(f"非法的归档成员路径（禁止路径穿越或绝对路径）：{raw}")
+        raise ArchiveError('非法的归档成员路径（禁止路径穿越或绝对路径）')
     return safe
 
 
@@ -161,7 +160,7 @@ def _read_bounded(stream: BinaryIO, limit: int, *, label: str) -> bytes:
             break
         out.extend(chunk)
         if len(out) > limit:
-            raise ArchiveError(f"{label} 解压后超过大小上限 {limit} 字节")
+            raise ArchiveError('解压后超过大小上限  字节')
     return bytes(out)
 
 
@@ -175,10 +174,10 @@ def _decompress_zlib_bounded(data: bytes, limit: int, *, label: str) -> bytes:
         chunk = decompressor.decompress(piece, max_length=limit - len(out) + 1)
         out.extend(chunk)
         if len(out) > limit or decompressor.unconsumed_tail:
-            raise ArchiveError(f"{label} 解压后超过大小上限 {limit} 字节")
+            raise ArchiveError('解压后超过大小上限  字节')
     tail = decompressor.flush()
     if len(out) + len(tail) > limit:
-        raise ArchiveError(f"{label} 解压后超过大小上限 {limit} 字节")
+        raise ArchiveError('解压后超过大小上限  字节')
     out.extend(tail)
     return bytes(out)
 
@@ -235,12 +234,12 @@ def _inspect_tar_stream(
                     continue
                 if member.size < 0 or member.size > max_bytes:
                     raise ArchiveError(
-                        f"成员 {safe} 声明大小 {member.size} 字节超过上限 {max_bytes} 字节"
+                        '成员  声明大小  字节超过上限  字节'
                     )
                 cumulative_declared += member.size
                 if cumulative_declared > max_bytes:
                     raise ArchiveError(
-                        f"归档总解压大小超过上限 {max_bytes} 字节（疑似解压炸弹）"
+                        '归档总解压大小超过上限  字节（疑似解压炸弹）'
                     )
 
                 stream = tf.extractfile(member)
@@ -257,14 +256,14 @@ def _inspect_tar_stream(
                     else:
                         head = stream.read(min(_SNIFF_BYTES, max_bytes + 1))
                         if len(head) > max_bytes:
-                            raise ArchiveError(f"成员 {safe} 超过大小上限 {max_bytes} 字节")
+                            raise ArchiveError('成员  超过大小上限  字节')
                         detected = _sniff_bytes(head, member.size)
                         size_bytes = member.size
                 entries.append(ExtEntry(path=safe, size_bytes=size_bytes, detected=detected))
     except ArchiveError:
         raise
     except (tarfile.TarError, EOFError, OSError, lzma.LZMAError, zlib.error) as err:
-        raise ArchiveError(f"无法解析 tar 归档：{type(err).__name__}") from err
+        raise ArchiveError('无法解析 tar 归档') from err
 
     if skipped_symlinks:
         warnings.append(f"已跳过 {skipped_symlinks} 个符号链接/硬链接成员")
@@ -293,7 +292,7 @@ def _inspect_tar_path(
             )
     except OSError as err:
         _LOGGER.warning("无法读取 tar 归档 %s：%s", path, err)
-        raise ArchiveError(f"无法读取文件：{err.strerror or type(err).__name__}") from err
+        raise ArchiveError('无法读取文件') from err
 
 
 # ---------------------------------------------------------------------------
@@ -357,20 +356,20 @@ def _inspect_deb_path(
                 raise ArchiveError("deb 包内未找到 data.tar.* 成员")
             name, offset, size = data_member
             if size > max_bytes:
-                raise ArchiveError(f"{name} 大小 {size} 字节超过上限 {max_bytes} 字节")
+                raise ArchiveError('大小  字节超过上限  字节')
             stream.seek(offset)
             payload = stream.read(size)
     except ArchiveError:
         raise
     except OSError as err:
         _LOGGER.warning("无法读取 deb 文件 %s：%s", path, err)
-        raise ArchiveError(f"无法读取文件：{err.strerror or type(err).__name__}") from err
+        raise ArchiveError('无法读取文件') from err
 
     if name.endswith(".zst") or payload.startswith(b"\x28\xb5\x2f\xfd"):
         try:
             tar_bytes = _decompress_zstd_bounded(io.BytesIO(payload), max_bytes, label=name)
         except zstandard.ZstdError as err:
-            raise ArchiveError(f"deb data.tar.zst 解压失败：{type(err).__name__}") from err
+            raise ArchiveError('deb data.tar.zst 解压失败') from err
         tar_stream: BinaryIO = io.BytesIO(tar_bytes)
     else:
         tar_stream = io.BytesIO(payload)
@@ -405,24 +404,24 @@ def _parse_cpio_newc(
         magic = data[pos : pos + 6]
         if magic not in (b"070701", b"070702"):
             if count == 0:
-                raise ArchiveError(f"{fmt_name} 负载不是有效的 newc CPIO 归档")
+                raise ArchiveError('负载不是有效的 newc CPIO 归档')
             break
         try:
             mode = int(data[pos + 14 : pos + 22], 16)
             filesize = int(data[pos + 54 : pos + 62], 16)
             namesize = int(data[pos + 94 : pos + 102], 16)
         except ValueError as err:
-            raise ArchiveError(f"{fmt_name} CPIO 头字段损坏") from err
+            raise ArchiveError('CPIO 头字段损坏') from err
 
         name_start = pos + 110
         name_end = name_start + namesize
         if name_end > total:
-            raise ArchiveError(f"{fmt_name} CPIO 文件名截断")
+            raise ArchiveError('CPIO 文件名截断')
         raw_name = data[name_start:name_end].rstrip(b"\x00").decode("utf-8", errors="replace")
         data_start = (name_end + 3) & ~3
         data_end = data_start + filesize
         if data_end > total:
-            raise ArchiveError(f"{fmt_name} CPIO 成员内容截断")
+            raise ArchiveError('CPIO 成员内容截断')
         pos = (data_end + 3) & ~3
 
         if raw_name == "TRAILER!!!":
@@ -446,7 +445,7 @@ def _parse_cpio_newc(
             skipped_unsafe += 1
             continue
         if filesize > max_bytes:
-            raise ArchiveError(f"成员 {safe} 大小 {filesize} 字节超过上限 {max_bytes} 字节")
+            raise ArchiveError('成员  大小  字节超过上限  字节')
 
         member_bytes = data[data_start:data_end]
         detected = _sniff_bytes(member_bytes, filesize)
@@ -514,7 +513,7 @@ def _decompress_rpm_payload(stream: BinaryIO, *, max_bytes: int) -> bytes:
     except ArchiveError:
         raise
     except (OSError, EOFError, lzma.LZMAError, zlib.error, zstandard.ZstdError) as err:
-        raise ArchiveError(f"RPM 负载解压失败：{type(err).__name__}") from err
+        raise ArchiveError('RPM 负载解压失败') from err
     raise ArchiveError("不支持的 RPM 负载压缩格式")
 
 
@@ -533,7 +532,7 @@ def _inspect_rpm_path(
         raise
     except OSError as err:
         _LOGGER.warning("无法读取 RPM 文件 %s：%s", path, err)
-        raise ArchiveError(f"无法读取文件：{err.strerror or type(err).__name__}") from err
+        raise ArchiveError('无法读取文件') from err
 
     return _parse_cpio_newc(cpio_data, fmt_name="rpm", max_bytes=max_bytes, want_data=want_data)
 
@@ -560,14 +559,14 @@ def _decompress_pbzx(data: bytes, *, max_bytes: int) -> bytes:
                 with lzma.LZMAFile(io.BytesIO(chunk)) as xz:
                     piece = _read_bounded(xz, max_bytes - len(out), label="pkg pbzx")
             except (lzma.LZMAError, EOFError, OSError) as err:
-                raise ArchiveError(f"pkg pbzx LZMA 解压失败：{type(err).__name__}") from err
+                raise ArchiveError('pkg pbzx LZMA 解压失败') from err
         else:
             if len(out) + len(chunk) > max_bytes:
-                raise ArchiveError(f"pkg pbzx 解压后超过上限 {max_bytes} 字节")
+                raise ArchiveError('pkg pbzx 解压后超过上限  字节')
             piece = chunk
         out.extend(piece)
         if len(out) > max_bytes:
-            raise ArchiveError(f"pkg pbzx 解压后超过上限 {max_bytes} 字节")
+            raise ArchiveError('pkg pbzx 解压后超过上限  字节')
         if uncompressed_size == 0 and compressed_size == 0:
             break
     return bytes(out)
@@ -628,7 +627,7 @@ def _inspect_pkg_path(
             try:
                 root = ET.fromstring(toc_xml)
             except ET.ParseError as err:
-                raise ArchiveError(f"XAR/PKG 目录 XML 解析失败：{type(err).__name__}") from err
+                raise ArchiveError('XAR/PKG 目录 XML 解析失败') from err
 
             heap_start = hdr_size + toc_comp_len
             payload_specs = _find_xar_payloads(root)
@@ -644,11 +643,11 @@ def _inspect_pkg_path(
 
             for payload_name, offset, length, encoding in payload_specs:
                 if length > remaining_budget:
-                    raise ArchiveError(f"PKG {payload_name} 超过大小上限 {max_bytes} 字节")
+                    raise ArchiveError('PKG  超过大小上限  字节')
                 stream.seek(heap_start + offset)
                 raw = stream.read(length)
                 if len(raw) != length:
-                    raise ArchiveError(f"PKG {payload_name} 数据截断")
+                    raise ArchiveError('PKG  数据截断')
 
                 if raw.startswith(_PBZX_MAGIC):
                     cpio_data = _decompress_pbzx(raw, max_bytes=remaining_budget)
@@ -657,11 +656,11 @@ def _inspect_pkg_path(
                         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
                             cpio_data = _read_bounded(gz, remaining_budget, label=payload_name)
                     except (OSError, EOFError, zlib.error) as err:
-                        raise ArchiveError(f"PKG gzip 解压失败：{type(err).__name__}") from err
+                        raise ArchiveError('PKG gzip 解压失败') from err
                 elif raw.startswith((b"070701", b"070702")):
                     cpio_data = raw
                 else:
-                    raise ArchiveError(f"不支持的 PKG Payload 格式：{payload_name}")
+                    raise ArchiveError('不支持的 PKG Payload 格式')
 
                 remaining_budget = max(0, remaining_budget - len(cpio_data))
                 sub_insp, sub_ext = _parse_cpio_newc(
@@ -676,7 +675,7 @@ def _inspect_pkg_path(
         raise
     except OSError as err:
         _LOGGER.warning("无法读取 PKG 文件 %s：%s", path, err)
-        raise ArchiveError(f"无法读取文件：{err.strerror or type(err).__name__}") from err
+        raise ArchiveError('无法读取文件') from err
 
     return (
         ArchiveInspection(
@@ -722,7 +721,7 @@ def _inspect_asar_path(
             try:
                 meta = json.loads(raw_json.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as err:
-                raise ArchiveError(f"ASAR JSON 头解析失败：{type(err).__name__}") from err
+                raise ArchiveError('ASAR JSON 头解析失败') from err
             if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
                 raise ArchiveError("ASAR JSON 缺少 files 目录结构")
 
@@ -755,7 +754,7 @@ def _inspect_asar_path(
                         warnings.append(f"ASAR 成员 {safe} 偏移越界，已跳过")
                         continue
                     if size_val > max_bytes:
-                        raise ArchiveError(f"ASAR 成员 {safe} 大小超过上限 {max_bytes} 字节")
+                        raise ArchiveError('ASAR 成员  大小超过上限  字节')
 
                     if safe.lower().endswith(".jsc"):
                         v8_bytecode_files.append(safe)
@@ -775,7 +774,7 @@ def _inspect_asar_path(
         raise
     except OSError as err:
         _LOGGER.warning("无法读取 ASAR 文件 %s：%s", path, err)
-        raise ArchiveError(f"无法读取文件：{err.strerror or type(err).__name__}") from err
+        raise ArchiveError('无法读取文件') from err
 
     has_v8 = bool(v8_bytecode_files)
     if has_v8:
@@ -890,7 +889,7 @@ def _inspect_pyinstaller_path(
                     continue
                 if ulen > max_bytes:
                     raise ArchiveError(
-                        f"PyInstaller 成员 {safe} 解压后大小 {ulen} 字节超过上限 {max_bytes} 字节"
+                        'PyInstaller 成员  解压后大小  字节超过上限  字节'
                     )
 
                 kind = _PYI_TYPE_NAMES.get(typecd, "file")
@@ -902,7 +901,7 @@ def _inspect_pyinstaller_path(
                         try:
                             data = _decompress_zlib_bounded(comp, max_bytes, label=safe)
                         except zlib.error as err:
-                            raise ArchiveError(f"PyInstaller 成员 {safe} 解压失败") from err
+                            raise ArchiveError('PyInstaller 成员  解压失败') from err
                         extracted[safe] = data
                         detected = _sniff_bytes(data, len(data))
                     else:
@@ -928,7 +927,7 @@ def _inspect_pyinstaller_path(
         raise
     except OSError as err:
         _LOGGER.warning("无法读取 PyInstaller 文件 %s：%s", path, err)
-        raise ArchiveError(f"无法读取文件：{err.strerror or type(err).__name__}") from err
+        raise ArchiveError('无法读取文件') from err
 
     if skipped_unsafe:
         warnings.append(f"已跳过 {skipped_unsafe} 个不安全路径成员")
@@ -1005,7 +1004,7 @@ def _7zz_preflight(
     except subprocess.TimeoutExpired as err:
         raise ArchiveError("7zz 预检超时") from err
     except OSError as err:
-        raise ArchiveError(f"无法执行 7zz：{type(err).__name__}") from err
+        raise ArchiveError('无法执行 7zz') from err
 
     combined = f"{proc.stdout}\n{proc.stderr}"
     lower_combined = combined.lower()
@@ -1019,7 +1018,7 @@ def _7zz_preflight(
     if "APFS" in archive_type:
         raise ArchiveError("不支持的 APFS DMG 镜像，请先在 macOS 挂载或转换为 HFS+ 后再分析")
     if proc.returncode != 0 and not raw_entries:
-        raise ArchiveError(f"7zz 无法读取该 {fmt} 压缩包（退出码 {proc.returncode}）")
+        raise ArchiveError('7zz 无法读取该  压缩包（退出码 ）')
 
     entries: list[ExtEntry] = []
     warnings: list[str] = []
@@ -1060,7 +1059,7 @@ def _7zz_preflight(
         total_uncompressed += size_val
         if total_uncompressed > max_bytes:
             raise ArchiveError(
-                f"压缩包解压后总大小 {total_uncompressed} 字节超过上限 {max_bytes} 字节"
+                '压缩包解压后总大小  字节超过上限  字节'
             )
         raw_name_map[safe] = raw_path
         entries.append(ExtEntry(path=safe, size_bytes=size_val, detected=formats.UNKNOWN))
@@ -1127,10 +1126,10 @@ def _7zz_extract_members(
         except subprocess.TimeoutExpired as err:
             raise ArchiveError("7zz 解包超时") from err
         except OSError as err:
-            raise ArchiveError(f"无法执行 7zz 解包：{type(err).__name__}") from err
+            raise ArchiveError('无法执行 7zz 解包') from err
 
         if proc.returncode != 0:
-            raise ArchiveError(f"7zz 解包失败（退出码 {proc.returncode}）")
+            raise ArchiveError('7zz 解包失败（退出码 ）')
 
         total_read = 0
         for safe, raw_name in raw_targets:
@@ -1138,19 +1137,19 @@ def _7zz_extract_members(
             if not candidate.exists() and not candidate.is_symlink():
                 candidate = tmp_root / safe
             if candidate.is_symlink():
-                raise ArchiveError(f"拒绝提取符号链接成员：{safe}")
+                raise ArchiveError('拒绝提取符号链接成员')
             if not candidate.exists():
-                raise ArchiveError(f"7zz 未能提取目标成员：{safe}")
+                raise ArchiveError('7zz 未能提取目标成员')
             resolved = candidate.resolve()
             if not resolved.is_relative_to(tmp_root):
-                raise ArchiveError(f"检测到路径穿越，已拒绝成员：{safe}")
+                raise ArchiveError('检测到路径穿越，已拒绝成员')
             st = resolved.lstat()
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise ArchiveError(f"成员不是普通文件，已拒绝：{safe}")
+                raise ArchiveError('成员不是普通文件，已拒绝')
             if st.st_nlink > 1:
-                raise ArchiveError(f"拒绝提取硬链接成员：{safe}")
+                raise ArchiveError('拒绝提取硬链接成员')
             if total_read + st.st_size > max_bytes:
-                raise ArchiveError(f"提取内容总大小超过上限 {max_bytes} 字节")
+                raise ArchiveError('提取内容总大小超过上限  字节')
             data = resolved.read_bytes()
             total_read += len(data)
             extracted[safe] = data
@@ -1201,7 +1200,7 @@ def _dispatch(
         return _inspect_pyinstaller_path(path, max_bytes=max_bytes, want_data=want_data)
     if resolved_fmt in _7ZZ_FORMATS:
         return _inspect_7zz_path(path, resolved_fmt, max_bytes=max_bytes, want_data=want_data)
-    raise ArchiveError(f"不支持的扩展归档格式：{resolved_fmt}")
+    raise ArchiveError('不支持的扩展归档格式')
 
 
 def inspect_archive(
@@ -1236,11 +1235,7 @@ def read_entry_bytes(
     safe = validate_requested_path(member)
     inspection, extracted = _dispatch(path, fmt, max_bytes=max_bytes, want_data={safe})
     if safe not in extracted:
-        names = [item.path for item in inspection.entries]
-        close = close_members(safe, names)
-        raise ArchiveError(
-            f"归档内没有该成员：{safe}；相近的成员：{', '.join(close) or '无'}"
-        )
+        raise ArchiveError("归档内没有该成员；用 file_inspect 列出可加载成员")
     return extracted[safe]
 
 
@@ -1272,7 +1267,7 @@ def extract(
     """提取扩展归档中的指定成员到 FileStore；具备幂等性与失败回滚。"""
 
     if not 1 <= len(members) <= MAX_EXTRACT_PATHS:
-        raise ArchiveError(f"paths 必须包含 1 到 {MAX_EXTRACT_PATHS} 个路径")
+        raise ArchiveError('paths 必须包含 1 到  个路径')
 
     wanted = [validate_requested_path(item) for item in dict.fromkeys(members)]
     blob = store.blob_path(parent.file_id)
@@ -1290,16 +1285,11 @@ def extract(
                 inspection, extracted_data = _dispatch(
                     blob, fmt, max_bytes=max_bytes, want_data=fresh_names
                 )
-                all_names = [entry.path for entry in inspection.entries]
                 for member in fresh_names:
                     if member not in extracted_data:
-                        close = close_members(member, all_names)
-                        raise ArchiveError(
-                            f"压缩包内没有该成员：{member}；相近的成员：{', '.join(close) or '无'}；"
-                            "用 file_inspect 列出可加载成员"
-                        )
+                        raise ArchiveError("压缩包内没有该成员；用 file_inspect 列出可加载成员")
                 if sum(len(extracted_data[m]) for m in fresh_names) > max_bytes:
-                    raise ArchiveError(f"所选成员解压后总大小超过上限 {max_bytes} 字节")
+                    raise ArchiveError('所选成员解压后总大小超过上限  字节')
 
             results: list[Extracted] = []
             for member, done in plan:

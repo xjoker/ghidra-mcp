@@ -799,6 +799,23 @@ class _SandboxEvaluator:
             self._check_str_size(len(res))
             return res
 
+        def _int_to_bytes(
+            n: int,
+            length: int = 1,
+            byteorder: str = "big",
+            *,
+            signed: bool = False,
+        ) -> bytes:
+            if not isinstance(length, int) or isinstance(length, bool):
+                raise TypeError("to_bytes() length must be an int")
+            if length < 0 or length > 32:
+                raise SandboxError(
+                    f"int.to_bytes() length {length} exceeds maximum allowed (32)"
+                )
+            if byteorder not in ("big", "little"):
+                raise ValueError("byteorder must be either 'little' or 'big'")
+            return n.to_bytes(length, byteorder, signed=bool(signed))
+
         return {
             str: {
                 "lower": str.lower,
@@ -893,6 +910,9 @@ class _SandboxEvaluator:
                 "count": bytes.count,
                 "startswith": bytes.startswith,
                 "endswith": bytes.endswith,
+            },
+            int: {
+                "to_bytes": _int_to_bytes,
             },
         }
 
@@ -1117,9 +1137,30 @@ class _SandboxEvaluator:
             self._check_str_size(len(items))
             return bytes(items)
 
+        def _safe_int_from_bytes(
+            data: Any,
+            byteorder: str = "big",
+            *,
+            signed: bool = False,
+        ) -> int:
+            if isinstance(data, (bytes, bytearray)):
+                raw = bytes(data)
+            else:
+                raw = bytes(self._bounded_materialize(data))
+            if len(raw) > 32:
+                raise SandboxError(
+                    f"int.from_bytes() input length {len(raw)} exceeds maximum allowed (32)"
+                )
+            if byteorder not in ("big", "little"):
+                raise ValueError("byteorder must be either 'little' or 'big'")
+            return int.from_bytes(raw, byteorder, signed=bool(signed))
+
         self._safe_type_methods = {
             bytes: {
                 "fromhex": _safe_bytes_fromhex,
+            },
+            int: {
+                "from_bytes": _safe_int_from_bytes,
             },
         }
 

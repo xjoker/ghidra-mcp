@@ -518,7 +518,7 @@ def build_hardware_profile(
 
     tool_workers = scale_tool_workers(cpus)
     analysis_workers = scale_analysis_workers(cpus)
-    analysis_weight_budget = _clamp(min(int(0.75 * cpus), jvm_xmx_gib), 3, 48)
+    analysis_weight_budget = _clamp(min(int(0.75 * cpus), int(0.55 * m_gib)), 3, 48)
 
     decompiler_pool_max = _clamp(min(cpus, int(0.40 * m_gib)), 4, 32)
     triage_decompile_workers = _clamp(min(decompiler_pool_max, cpus // 2), 2, 24)

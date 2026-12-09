@@ -810,3 +810,76 @@ def test_persist_preserves_memory_mirror_and_search_index_for_basic_constant_ref
     assert workspace.save_kwargs == [
         {"preserve_search_index": True, "preserve_memory_mirror": True}
     ]
+
+
+def test_full_profile_sets_decompiler_switch_timeout_to_5s() -> None:
+    from ghidra_mcp import analyzers
+
+    opt_key = f"{analyzers.DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)"
+    assert analyzers.PROFILE_SUB_OPTIONS["full"][opt_key] == 5
+
+    plan = analyzers.plan_for_profile("full", None, [analyzers.DECOMPILER_SWITCH_ANALYZER])
+    assert (opt_key, 5) in plan.sub_options
+
+
+def test_stall_watchdog_force_cancels_stalled_analysis_and_preserves_partial_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager, STALL_CANCEL_REASON
+    from ghidra_mcp.runtime import AnalysisCancelled
+
+    _install_fake_task_times(monkeypatch, "Decompiler Switch Analysis: 120.0s")
+
+    class StalledMonitor:
+        def __init__(self) -> None:
+            self.cancelled = Event()
+
+        def getMessage(self) -> str:
+            return "Decompiling position"
+
+        def getProgress(self) -> int:
+            return 32319
+
+        def getMaximum(self) -> int:
+            return 987905
+
+        def cancel(self) -> None:
+            self.cancelled.set()
+
+    class StallingRuntime:
+        def __init__(self) -> None:
+            self.monitor = StalledMonitor()
+
+        def analyze(
+            self,
+            program: object,
+            *,
+            plan: object = None,
+            publish_monitor=None,
+            cancel_requested=None,
+        ) -> str:
+            if publish_monitor is not None:
+                publish_monitor(self.monitor)
+            assert self.monitor.cancelled.wait(2.0), "stall watchdog did not cancel monitor"
+            raise AnalysisCancelled("stalled")
+
+    workspace = FakeWorkspace()
+    workspace.runtime = StallingRuntime()  # type: ignore[assignment]
+    journal = AnalysisJobJournal(tmp_path / "jobs.sqlite3")
+    manager = AnalysisJobManager(
+        journal,
+        workspace,
+        stall_timeout_seconds=0.15,
+        stall_poll_interval_seconds=0.05,
+    )
+    plan = analyzers.AnalysisPlan(label="full", profile="full")
+    job = manager.create("program-1", plan=plan)
+    manager.run(job["analysis_job_id"])
+
+    finished = manager.get(job["analysis_job_id"])
+    assert finished["status"] == "cancelled"
+    assert finished["cancel_reason"] == STALL_CANCEL_REASON
+    assert workspace.save_calls == 1
+    assert "Decompiler Switch Analysis: 120.0s" in (finished["log_tail"] or "")
+

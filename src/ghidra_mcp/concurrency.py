@@ -252,6 +252,8 @@ class WeightedAnalysisSemaphore:
         self._available = self.budget
         self._mutex = Lock()
         self._waiters: deque[tuple[int, Event]] = deque()
+        self._backfill_count = 0
+        self._max_backfills_per_head = 8
 
     @staticmethod
     def weight_for_size(size_bytes: int) -> int:
@@ -275,6 +277,15 @@ class WeightedAnalysisSemaphore:
         with self._mutex:
             if not self._waiters and self._available >= effective:
                 self._available -= effective
+            elif (
+                self._waiters
+                and effective < self._waiters[0][0]
+                and self._available >= effective
+                and self._backfill_count < self._max_backfills_per_head
+            ):
+                # 小/中型任务回填：当剩余预算充足且未触发防饿死上限时，不被队头巨型任务阻塞。
+                self._available -= effective
+                self._backfill_count += 1
             else:
                 ready = Event()
                 self._waiters.append((effective, ready))
@@ -289,6 +300,23 @@ class WeightedAnalysisSemaphore:
                 while self._waiters and self._waiters[0][0] <= self._available:
                     needed, waiter = self._waiters.popleft()
                     self._available -= needed
+                    self._backfill_count = 0
                     to_wake.append(waiter)
+                if self._waiters and self._available > 0:
+                    head_need = self._waiters[0][0]
+                    remaining: deque[tuple[int, Event]] = deque()
+                    for idx, (needed, waiter) in enumerate(self._waiters):
+                        if (
+                            idx > 0
+                            and needed < head_need
+                            and needed <= self._available
+                            and self._backfill_count < self._max_backfills_per_head
+                        ):
+                            self._available -= needed
+                            self._backfill_count += 1
+                            to_wake.append(waiter)
+                        else:
+                            remaining.append((needed, waiter))
+                    self._waiters = remaining
             for waiter in to_wake:
                 waiter.set()

@@ -133,7 +133,7 @@ def test_tier_xl_64c_88g_profile_uses_g1_compressed_oops_to_avoid_zgc_shmem_bloa
     assert profile.ghidra_buffer_mgr_mb == 1015
     assert profile.tool_workers == 48
     assert profile.analysis_workers == 32
-    assert profile.analysis_weight_budget == 31
+    assert profile.analysis_weight_budget == 48
     assert profile.decompiler_pool_max == 32
     assert profile.triage_decompile_workers == 24
     assert profile.engine_threads == 32
@@ -433,4 +433,59 @@ def test_service_exposes_hardware_summary_and_passes_jvm_extra_args_when_support
         assert stats["hardware"] == profile.summary()
     finally:
         svc.shutdown()
+
+
+def test_weighted_semaphore_backfills_small_job_past_queued_giant() -> None:
+    import threading
+    import time
+
+    from ghidra_mcp.concurrency import WeightedAnalysisSemaphore
+
+    sem = WeightedAnalysisSemaphore(30)
+    giant1_acquired = threading.Event()
+    giant1_release = threading.Event()
+    giant2_queued = threading.Event()
+    giant2_acquired = threading.Event()
+    small_acquired = threading.Event()
+    small_finished = threading.Event()
+
+    def run_giant1() -> None:
+        with sem.acquire(20):
+            giant1_acquired.set()
+            giant1_release.wait(2)
+
+    def run_giant2() -> None:
+        giant2_queued.set()
+        with sem.acquire(20):
+            giant2_acquired.set()
+
+    def run_small() -> None:
+        with sem.acquire(3):
+            small_acquired.set()
+            time.sleep(0.02)
+        small_finished.set()
+
+    t1 = threading.Thread(target=run_giant1)
+    t2 = threading.Thread(target=run_giant2)
+    t3 = threading.Thread(target=run_small)
+    t1.start()
+    assert giant1_acquired.wait(1)
+    t2.start()
+    assert giant2_queued.wait(1)
+    time.sleep(0.05)  # ensure giant2 is waiting at the head of _waiters
+    assert not giant2_acquired.is_set()
+
+    # Small job (weight=3) must backfill immediately while giant1 holds 20 and giant2 waits for 20
+    t3.start()
+    assert small_acquired.wait(1), "small job was head-of-line blocked by queued giant"
+    assert small_finished.wait(1)
+    assert not giant2_acquired.is_set()
+
+    # Release giant1 -> giant2 now proceeds
+    giant1_release.set()
+    assert giant2_acquired.wait(1)
+    t1.join(1)
+    t2.join(1)
+    t3.join(1)
+
 

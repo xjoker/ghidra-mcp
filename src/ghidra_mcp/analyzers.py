@@ -55,7 +55,11 @@ PROFILE_SUB_OPTIONS: Mapping[str, Mapping[str, object]] = {
         f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Repair Flow Damage": False,
         f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks": False,
     },
-    "full": {},
+    "full": {
+        # Ghidra 默认单函数反编译超时为 60s；大型 Swift/ObjC/C++ 二进制中的超大跳转表或混淆函数
+        # 容易在 Decompiler Switch Analysis 中长时间卡死，将上限收紧为 5s 以避免单点阻塞整条分析流水线。
+        f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)": 5,
+    },
 }
 
 _STATE_OPTIONS = "ghidra-mcp"

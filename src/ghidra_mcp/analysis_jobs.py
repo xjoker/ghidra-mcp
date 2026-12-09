@@ -7,10 +7,12 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 import inspect
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
-from threading import Event, RLock, Timer
+from threading import Event, RLock, Thread, Timer
+from time import monotonic
 from typing import Any, Iterator, Protocol
 from uuid import uuid4
 
@@ -25,10 +27,24 @@ ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 ALL_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
 CLIENT_CANCEL_REASON = "client_requested"
+STALL_CANCEL_REASON = "analysis_stalled"
+DEFAULT_STALL_TIMEOUT_SECONDS = 600.0
+DEFAULT_STALL_POLL_INTERVAL_SECONDS = 30.0
 MAX_LOG_TAIL_CHARS = 8000
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _FS_PATH = re.compile(r"(?:[A-Za-z]:\\|/(?!\s))[^\s'\"`<>|,:;)]+")
 _LOGGER = logging.getLogger(__name__)
+
+
+def _default_stall_timeout_seconds() -> float:
+    raw = os.environ.get("GHIDRA_MCP_ANALYSIS_STALL_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_STALL_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_STALL_TIMEOUT_SECONDS
+    return max(0.0, value)
 
 
 def _log_tail(log: object) -> str | None:
@@ -445,13 +461,23 @@ class AnalysisJobManager:
         workspace: _Workspace,
         program_locks: ProgramLocks | None = None,
         weight_semaphore: WeightedAnalysisSemaphore | None = None,
+        *,
+        stall_timeout_seconds: float | None = None,
+        stall_poll_interval_seconds: float = DEFAULT_STALL_POLL_INTERVAL_SECONDS,
     ) -> None:
         self.journal = journal
         self.workspace = workspace
         self.program_locks = program_locks or ProgramLocks()
         self.weight_semaphore = weight_semaphore
+        self._stall_timeout_seconds = (
+            _default_stall_timeout_seconds()
+            if stall_timeout_seconds is None
+            else max(0.0, float(stall_timeout_seconds))
+        )
+        self._stall_poll_interval_seconds = max(0.05, float(stall_poll_interval_seconds))
         self._lock = RLock()
         self._cancel_requested: dict[str, Event] = {}
+        self._cancel_reasons: dict[str, str] = {}
         self._plans: dict[str, AnalysisPlan | None] = {}
         self._monitors: dict[str, Any] = {}
         self._worker_threads: dict[str, Any] = {}
@@ -630,7 +656,13 @@ class AnalysisJobManager:
             except Exception:
                 pass
 
-    def cancel(self, job_id: str, *, force: bool = False) -> dict[str, str | None]:
+    def cancel(
+        self,
+        job_id: str,
+        *,
+        force: bool = False,
+        reason: str = CLIENT_CANCEL_REASON,
+    ) -> dict[str, str | None]:
         while True:
             job = self.journal.get(job_id)
             status = job["status"]
@@ -642,6 +674,7 @@ class AnalysisJobManager:
                     return job
                 requested = self._cancel_requested.setdefault(job_id, Event())
                 requested.set()
+                effective_reason = self._cancel_reasons.setdefault(job_id, reason)
                 monitor = self._monitors.get(job_id)
                 worker_thread = self._worker_threads.get(job_id)
             if status == "queued":
@@ -649,7 +682,7 @@ class AnalysisJobManager:
                     job_id,
                     {"queued"},
                     "cancelled",
-                    cancel_reason=CLIENT_CANCEL_REASON,
+                    cancel_reason=effective_reason,
                 )
                 if result["status"] == "cancelled":
                     self._forget_if_terminal(job_id, result)
@@ -669,7 +702,7 @@ class AnalysisJobManager:
                     job_id,
                     {"running"},
                     "cancelling",
-                    cancel_reason=CLIENT_CANCEL_REASON,
+                    cancel_reason=effective_reason,
                 )
                 if monitor is not None and result["status"] == "cancelling":
                     monitor.cancel()
@@ -722,6 +755,68 @@ class AnalysisJobManager:
             with self.program_locks.hold(program_id):
                 self._run_holding_program(job_id, program_id)
 
+    def _start_stall_watchdog(
+        self,
+        job_id: str,
+        program_id: str,
+        stop_event: Event,
+    ) -> Thread | None:
+        stall_timeout = self._stall_timeout_seconds
+        if stall_timeout <= 0:
+            return None
+        poll_interval = min(self._stall_poll_interval_seconds, max(0.05, stall_timeout / 4.0))
+
+        def _watch() -> None:
+            last_signature: tuple[str, int, int] | None = None
+            last_change_at = monotonic()
+            while not stop_event.wait(poll_interval):
+                with self._lock:
+                    monitor = self._monitors.get(job_id)
+                if monitor is None:
+                    last_signature = None
+                    last_change_at = monotonic()
+                    continue
+                try:
+                    sig = (
+                        str(monitor.getMessage() or ""),
+                        int(monitor.getProgress()),
+                        int(monitor.getMaximum()),
+                    )
+                except Exception:
+                    continue
+                now = monotonic()
+                if last_signature is None or sig != last_signature:
+                    last_signature = sig
+                    last_change_at = now
+                    continue
+                stalled_for = now - last_change_at
+                if stalled_for >= stall_timeout:
+                    _LOGGER.warning(
+                        "Analysis job %s (program=%s) stalled for %.1fs at %r (%d/%d); "
+                        "forcing cancel to preserve partial progress",
+                        job_id,
+                        program_id,
+                        stalled_for,
+                        sig[0],
+                        sig[1],
+                        sig[2],
+                    )
+                    try:
+                        self.cancel(job_id, force=True, reason=STALL_CANCEL_REASON)
+                    except Exception:
+                        _LOGGER.exception(
+                            "Failed to force-cancel stalled analysis job %s", job_id
+                        )
+                    return
+
+        thread = Thread(
+            target=_watch,
+            name=f"ghidra-stall-watchdog-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
     def _run_holding_program(self, job_id: str, program_id: str) -> None:
         job = self.journal.try_transition(job_id, {"queued"}, "running")
         if job["status"] != "running":
@@ -739,6 +834,8 @@ class AnalysisJobManager:
             watchdog = Timer(timeout_seconds, lambda: self.cancel(job_id, force=True))
             watchdog.daemon = True
             watchdog.start()
+        stall_stop = Event()
+        self._start_stall_watchdog(job_id, program_id, stall_stop)
         try:
             import jpype  # type: ignore[import-not-found]
 
@@ -766,11 +863,13 @@ class AnalysisJobManager:
             if callable(invalidate):
                 invalidate(program_id)
             if partial_outcome == "cancelled":
+                with self._lock:
+                    cancel_reason = self._cancel_reasons.get(job_id, CLIENT_CANCEL_REASON)
                 result = self.journal.try_transition(
                     job_id,
                     {"running", "cancelling"},
                     "cancelled",
-                    cancel_reason=CLIENT_CANCEL_REASON,
+                    cancel_reason=cancel_reason,
                     log_tail=_log_tail(analysis_log),
                 )
             elif partial_outcome == "timeout":
@@ -807,6 +906,7 @@ class AnalysisJobManager:
                             cancel_requested=requested.is_set,
                         )
                     finally:
+                        stall_stop.set()
                         if watchdog is not None:
                             watchdog.cancel()
                         with self._lock:
@@ -834,11 +934,13 @@ class AnalysisJobManager:
                     analysis_log = _append_log(analysis_log, _capture_task_times(program))
                 phase = "persistence"
         except AnalysisCancelled:
+            with self._lock:
+                cancel_reason = self._cancel_reasons.get(job_id, CLIENT_CANCEL_REASON)
             result = self.journal.try_transition(
                 job_id,
                 {"running", "cancelling"},
                 "cancelled",
-                cancel_reason=CLIENT_CANCEL_REASON,
+                cancel_reason=cancel_reason,
             )
         except TimeoutError as exc:
             error = "analysis_timeout" if phase == "analysis" else "persistence_failed"
@@ -911,5 +1013,6 @@ class AnalysisJobManager:
             return
         self._monitors.pop(job_id, None)
         self._cancel_requested.pop(job_id, None)
+        self._cancel_reasons.pop(job_id, None)
         self._plans.pop(job_id, None)
         self._finalizing.discard(job_id)

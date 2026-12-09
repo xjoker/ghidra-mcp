@@ -533,7 +533,7 @@ result = {
     assert "fromhex" in out["result"]["bytes_methods"]
     assert "decode" in out["result"]["bytes_methods"]
     assert "hex" in out["result"]["bytes_methods"]
-    assert out["result"]["int_dir"] == []
+    assert out["result"]["int_dir"] == ["to_bytes"]
     assert "ghidra" in out["result"]["top"]
     assert "dir" in out["result"]["top"]
     for group in out["result"].values():
@@ -659,3 +659,30 @@ def test_default_max_steps_is_250000_and_error_includes_steps_and_max_steps() ->
     msg = str(exc_info.value)
     assert "steps=" in msg
     assert "max_steps=120" in msg
+
+
+def test_int_from_bytes_and_to_bytes_with_length_cap() -> None:
+    out = execute_sandbox_script(
+        """
+raw = bytes.fromhex("78563412")
+val_le = int.from_bytes(raw, "little")
+val_be = int.from_bytes(raw, "big")
+neg = int.from_bytes(bytes.fromhex("feff"), "little", signed=True)
+back = val_le.to_bytes(4, "little").hex()
+result = {"le": val_le, "be": val_be, "neg": neg, "back": back}
+""",
+        ghidra_api={},
+    )
+    assert out["result"] == {
+        "le": 0x12345678,
+        "be": 0x78563412,
+        "neg": -2,
+        "back": "78563412",
+    }
+
+    with pytest.raises(SandboxError, match="exceeds maximum allowed"):
+        execute_sandbox_script("(1).to_bytes(64, 'big')", ghidra_api={})
+
+    with pytest.raises(SandboxError, match="exceeds maximum allowed"):
+        execute_sandbox_script("int.from_bytes(bytes(33), 'big')", ghidra_api={})
+

@@ -15,7 +15,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
-import hashlib
 import json
 import logging
 import os
@@ -2270,7 +2269,7 @@ class TriagePlugin:
         focus: str | None = None,
         limit: int = 150,
     ) -> dict[str, Any]:
-        """跨版本二进制补丁差异分诊：先快速确定性初筛，再单次前向 patch_diff_triage 预设精筛。"""
+        """跨版本二进制补丁差异分诊：委托 binary_diff 四阶段匹配与排序，再单次前向 patch_diff_triage 预设精筛。"""
 
         self._require_client()
         if not old_program_id or not new_program_id:
@@ -2279,135 +2278,39 @@ class TriagePlugin:
             raise ToolInputError("program_id 与 compare_program_id 不能相同")
         eff_limit = max(1, min(int(limit), 333))
 
-        scan_cap = 20_000
-        old_fns = self._collect_functions(
-            workspace, program_locks, old_program_id, contains=None, offset=0, limit=scan_cap
+        from . import binary_diff
+
+        diff_result = binary_diff.diff_programs(
+            workspace,
+            old_program_id,
+            new_program_id,
+            program_locks=program_locks,
+            include_unchanged=False,
+            limit=eff_limit,
+            offset=0,
         )
-        new_fns = self._collect_functions(
-            workspace, program_locks, new_program_id, contains=None, offset=0, limit=scan_cap
-        )
+        diff_summary = diff_result.get("summary", {})
+        added_count = int(diff_summary.get("added_count", 0))
+        removed_count = int(diff_summary.get("removed_count", 0))
+        modified_count = int(diff_summary.get("modified_count", 0))
+        selected = list(diff_result.get("changes", []))
 
-        # 用 CSR 微指纹为前 500 个函数补充 size / strings / imports 特征
-        old_fp = build_csr_micro_fingerprints(workspace, old_program_id, old_fns, limit=500)
-        if len(old_fns) > 500:
-            old_fp.extend(old_fns[500:])
-        new_fp = build_csr_micro_fingerprints(workspace, new_program_id, new_fns, limit=500)
-        if len(new_fns) > 500:
-            new_fp.extend(new_fns[500:])
-
-        def _fn_key(fn: Mapping[str, Any]) -> str:
-            name = str(fn.get("name") or "").strip()
-            if name and not search_index.is_auto_hex_name(name):
-                return f"sym:{name}"
-            return f"addr:{fn.get('entry_point') or fn.get('address') or ''}"
-
-        def _norm_hash(fn: Mapping[str, Any]) -> str:
-            payload = {
-                "signature": str(fn.get("signature") or ""),
-                "size": int(fn.get("size", 0) or 0),
-                "callers": int(fn.get("callers", 0) or 0),
-                "callees": int(fn.get("callees", 0) or 0),
-                "strings": list(fn.get("strings") or []),
-                "imports": list(fn.get("imports") or []),
-            }
-            return hashlib.sha256(
-                json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:16]
-
-        old_map = {_fn_key(fn): fn for fn in old_fp}
-        new_map = {_fn_key(fn): fn for fn in new_fp}
-
-        diff_items: list[dict[str, Any]] = []
-        added_count = 0
-        removed_count = 0
-        modified_count = 0
-
-        for key, nfn in new_map.items():
-            ofn = old_map.get(key)
-            if ofn is None:
-                added_count += 1
-                diff_items.append(
-                    {
-                        "diff_kind": "added",
-                        "name": nfn.get("name", ""),
-                        "new_address": nfn.get("entry_point", ""),
-                        "new_size": int(nfn.get("size", 0) or 0),
-                        "new_strings": list(nfn.get("strings") or [])[:4],
-                        "new_imports": list(nfn.get("imports") or [])[:4],
-                        "_magnitude": 3
-                        + len(nfn.get("strings") or [])
-                        + len(nfn.get("imports") or []),
-                    }
-                )
-            else:
-                ohash = _norm_hash(ofn)
-                nhash = _norm_hash(nfn)
-                if ohash != nhash:
-                    modified_count += 1
-                    old_sz = int(ofn.get("size", 0) or 0)
-                    new_sz = int(nfn.get("size", 0) or 0)
-                    old_str = set(ofn.get("strings") or [])
-                    new_str = set(nfn.get("strings") or [])
-                    old_imp = set(ofn.get("imports") or [])
-                    new_imp = set(nfn.get("imports") or [])
-                    delta_sz = new_sz - old_sz
-                    mag = (
-                        abs(delta_sz) // 16
-                        + len(new_str ^ old_str) * 3
-                        + len(new_imp ^ old_imp) * 2
-                        + (2 if ofn.get("signature") != nfn.get("signature") else 0)
-                    )
-                    diff_items.append(
-                        {
-                            "diff_kind": "modified",
-                            "name": nfn.get("name", ""),
-                            "old_address": ofn.get("entry_point", ""),
-                            "new_address": nfn.get("entry_point", ""),
-                            "size_delta": delta_sz,
-                            "old_size": old_sz,
-                            "new_size": new_sz,
-                            "added_strings": sorted(new_str - old_str)[:4],
-                            "added_imports": sorted(new_imp - old_imp)[:4],
-                            "old_hash": ohash,
-                            "new_hash": nhash,
-                            "_magnitude": max(1, mag),
-                        }
-                    )
-
-        for key, ofn in old_map.items():
-            if key not in new_map:
-                removed_count += 1
-                diff_items.append(
-                    {
-                        "diff_kind": "removed",
-                        "name": ofn.get("name", ""),
-                        "old_address": ofn.get("entry_point", ""),
-                        "old_size": int(ofn.get("size", 0) or 0),
-                        "old_strings": list(ofn.get("strings") or [])[:4],
-                        "_magnitude": 1 + len(ofn.get("strings") or []),
-                    }
-                )
-
-        if not diff_items:
+        if not selected:
             return {
                 "old_program_id": old_program_id,
                 "new_program_id": new_program_id,
                 "summary": {
-                    "added_count": 0,
-                    "removed_count": 0,
-                    "modified_count": 0,
+                    "added_count": added_count,
+                    "removed_count": removed_count,
+                    "modified_count": modified_count,
+                    "matched_count": int(diff_summary.get("matched_count", 0)),
+                    "by_match_method": dict(diff_summary.get("by_match_method", {})),
                     "evaluated": 0,
                 },
                 "high_signal": [],
                 "all_changes": [],
                 "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
             }
-
-        diff_items.sort(key=lambda d: int(d.get("_magnitude", 0)), reverse=True)
-        selected = [
-            {k: v for k, v in item.items() if k != "_magnitude"}
-            for item in diff_items[:eff_limit]
-        ]
 
         evaluated = self.evaluate_batch(
             shared_context=(
@@ -2439,6 +2342,8 @@ class TriagePlugin:
                 "added_count": added_count,
                 "removed_count": removed_count,
                 "modified_count": modified_count,
+                "matched_count": int(diff_summary.get("matched_count", 0)),
+                "by_match_method": dict(diff_summary.get("by_match_method", {})),
                 "evaluated": len(selected),
                 "high_signal_count": len(high_signal),
             },

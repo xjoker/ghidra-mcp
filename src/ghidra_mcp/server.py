@@ -687,8 +687,9 @@ def build_server_instructions(*, triage_enabled: bool = False) -> str:
     """面向所有 MCP 客户端的 10 工具 AI-Native 逆向工作流指南。"""
 
     triage_block = (
-        "- **10 候选法则（Rule of 10）**：候选函数/类/发现 > 10 个时，严禁串行逐个 `decompile`；"
-        "优先用 `triage`（0 output tokens 单次前向排序/多头分类/补丁分诊）或 `ghidra_exec` 批量并发筛选到 Top 5 后再精读。\n"
+        "- **10 候选法则（Rule of 10）与批量决策最划算用法**：候选函数/类/配置键 > 10 个时，严禁串行逐个 `decompile` 或逐个小请求；"
+        "优先在 `ghidra_exec` 内一次收集候选并直接调 `triage.evaluate(program_id=pid, preset='algo_protocol_id', decompile_addresses=addrs[:30])` "
+        "或单次传大批量 `items`（服务端自动按 N×K<=1000 4 路并发分片，0 output tokens），只把 Top 5 返回主上下文。\n"
         "- **零输出降噪（focus）**：在 `xrefs`、`search`、`decompile` 中传入 `focus='你的分析目标'`，"
         "服务端会在释放程序锁后自动完成语义降噪与超大函数切片大纲。\n"
         "- **服务端 AI 分诊（triage）**：未知二进制先调 `triage(action='behavior_matrix', program_id=...)`；"

@@ -759,7 +759,10 @@ def build_facade_registry(
                 "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
                 "返回 result 变量（或末表达式值）与日志；若脚本调用写入类 ghidra.* 方法则会产生相应程序写副作用。\n\n"
                 "何时使用：凡需多步过滤、跨表关联、并发反编译多个候选、多跳调用图探索或批量重命名/打标时，"
-                "优先用 ghidra_exec 在单轮内完成，大幅减少上下文与往返次数；执行 ghidra_exec(code='help()') 查看全部可用 API。"
+                "优先用 ghidra_exec 在单轮内完成；开启决策插件时可直接串联 triage.* 批量筛选（最高 5000 项自动并发分片、0 output tokens），"
+                "例：`addrs = [f['entry_point'] for f in ghidra.functions_list(program_id=pid, limit=30)]; "
+                "return triage.evaluate(program_id=pid, preset='algo_protocol_id', decompile_addresses=addrs)['results'][:5]`。"
+                "执行 ghidra_exec(code='help()') 或 dir(ghidra) 查看全部可用 API。"
             ),
             handler=ghidra_exec,
             execution_lane="ghidra",

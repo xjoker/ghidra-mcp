@@ -259,6 +259,9 @@ def enrich_references(
     has_focus = bool(focus and str(focus).strip())
     if not refs:
         return raw_result
+    # 小样本（<6 条）直接全量进入上下文，避免无谓的 1.5s 决策 API 往返。
+    if triage is not True and len(refs) < 6:
+        return raw_result
     if not has_focus and not (triage is True and len(refs) >= 20):
         return raw_result
     try:
@@ -322,6 +325,9 @@ def enrich_objc_xrefs(
     call_sites = _extract_list_field(raw_result, ("call_sites", "callers", "sites", "references"))
     has_focus = bool(focus and str(focus).strip())
     if not call_sites:
+        return raw_result
+    # 小样本（<6 个调用点）直接全量可读，不浪费外网 RTT。
+    if triage is not True and len(call_sites) < 6:
         return raw_result
     if not has_focus and not (triage is True and len(call_sites) >= 20):
         return raw_result
@@ -426,18 +432,35 @@ def enrich_decompile_outline(
     focus: str | None = None,
     triage: bool | None = None,
 ) -> Any:
-    """长函数反编译大纲与窗口外高价值代码块提炼（len(c)>=16000 / truncated / focus 时触发）。"""
+    """长函数反编译大纲与窗口外高价值代码块提炼，并 0ms 回填语义缓存。"""
 
-    del program_id
-    if triage is False or not _plugin_ready(plugin) or not isinstance(raw_result, dict):
+    if triage is False or not isinstance(raw_result, dict):
         return raw_result
-    code = raw_result.get("c") or raw_result.get("code") or raw_result.get("decompiled_c")
+    # 0ms 语义缓存回填（无需任何外部 API 调用）
+    semantic_cache = getattr(plugin, "semantic_cache", None) if plugin is not None else None
+    entry_key = str(raw_result.get("entry_point") or raw_result.get("address") or "").strip()
+    cached_tag = (
+        semantic_cache.get(program_id, entry_key)
+        if semantic_cache is not None and program_id and entry_key
+        else None
+    )
+    base_result = raw_result
+    if cached_tag is not None:
+        base_result = dict(raw_result)
+        base_result["cached_semantics"] = cached_tag
+
+    if not _plugin_ready(plugin):
+        return base_result
+    code = base_result.get("c") or base_result.get("code") or base_result.get("decompiled_c")
     if not isinstance(code, str) or not code.strip():
-        return raw_result
-    truncated = bool(raw_result.get("truncated"))
+        return base_result
+    truncated = bool(base_result.get("truncated"))
     has_focus = bool(focus and str(focus).strip())
     if not (len(code) >= 16_000 or truncated or has_focus or triage is True):
-        return raw_result
+        return base_result
+    # 短函数（<6K 字符、未截断、非 switch 状态机）无需花 1.5s 切大纲，直接 0ms 返回。
+    if triage is not True and not truncated and len(code) < 6_000 and "switch" not in code:
+        return base_result
     try:
         blocks = _split_decompile_blocks(code, max_blocks=80)
         if len(blocks) < 2:
@@ -466,7 +489,7 @@ def enrich_decompile_outline(
             )
         res = plugin.evaluate_fast("\n".join(lines), questions)
         if res is None:
-            return raw_result
+            return base_result
 
         outline: list[dict[str, Any]] = []
         for blk in blocks:

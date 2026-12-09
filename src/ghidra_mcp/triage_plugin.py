@@ -1294,6 +1294,39 @@ def build_csr_micro_fingerprints(
                 pass
 
 
+_MAX_BATCH_EVAL_ITEMS = 5_000
+_BATCH_CONCURRENT_CHUNKS = 4
+_BATCH_CHUNK_MAX_CHARS = 120_000
+
+
+def _pack_item_chunks(
+    items: Sequence[dict[str, Any]],
+    *,
+    max_items_per_chunk: int,
+    max_chars_per_chunk: int = _BATCH_CHUNK_MAX_CHARS,
+) -> list[tuple[int, list[dict[str, Any]]]]:
+    """按 N*K<=1000 与上下文字符上限自动切分批次，供并发前向批量研判。"""
+
+    chunks: list[tuple[int, list[dict[str, Any]]]] = []
+    start = 0
+    total = len(items)
+    limit = max(1, max_items_per_chunk)
+    while start < total:
+        batch: list[dict[str, Any]] = []
+        chars = 0
+        idx = start
+        while idx < total and len(batch) < limit:
+            rendered_len = min(2000, len(json.dumps(items[idx], ensure_ascii=False))) + 16
+            if batch and chars + rendered_len > max_chars_per_chunk:
+                break
+            batch.append(items[idx])
+            chars += rendered_len
+            idx += 1
+        chunks.append((start, batch))
+        start = idx
+    return chunks
+
+
 class TriagePlugin:
     """进程内服务端 AI 分诊插件，直接复用 ProgramWorkspace 且严格在锁外调用外部 API。"""
 
@@ -2013,8 +2046,8 @@ class TriagePlugin:
         client = self._require_client()
         if mode not in {"noul", "choice", "score"}:
             raise ToolInputError("mode 必须是 noul、choice 或 score")
-        if not 1 <= top_k <= 500:
-            raise ToolInputError("top_k 必须在 1 到 500 之间")
+        if not 1 <= top_k <= _MAX_BATCH_EVAL_ITEMS:
+            raise ToolInputError("top_k 必须在 1 到 5000 之间")
 
         if preset is not None and preset.strip():
             preset_name = preset.strip().lower()
@@ -2027,13 +2060,13 @@ class TriagePlugin:
                 raise ToolInputError("使用 preset 时必须提供非空 items 或 decompile_addresses")
             heads_per_item = int(spec["heads_per_item"])
             batch_size = max(1, MAX_QUESTIONS_PER_REQUEST // heads_per_item)
-            capped_items = items[:_MAX_RANK_CANDIDATES]
-            all_rows: list[dict[str, Any]] = []
-            total_in = 0
-            total_out = 0
-            total_reqs = 0
-            for start in range(0, len(capped_items), batch_size):
-                batch = capped_items[start : start + batch_size]
+            capped_items = items[:_MAX_BATCH_EVAL_ITEMS]
+            chunks = _pack_item_chunks(capped_items, max_items_per_chunk=batch_size)
+
+            def _run_preset_chunk(
+                chunk_entry: tuple[int, list[dict[str, Any]]]
+            ) -> tuple[list[dict[str, Any]], int, int, int]:
+                start_i, batch = chunk_entry
                 lines: list[str] = []
                 if shared_context and shared_context.strip():
                     lines.append(shared_context.strip()[:12_000])
@@ -2043,16 +2076,34 @@ class TriagePlugin:
                     lines.append("")
                 lines.append(f"Items to evaluate (preset={preset_name}):")
                 for offset_i, item in enumerate(batch):
-                    idx = start + offset_i
+                    idx = start_i + offset_i
                     lines.append(f"[{idx}] {json.dumps(item, ensure_ascii=False)[:2000]}")
                 preset_qs, postprocessor = build_preset(
-                    preset_name, batch, focus=focus, index_offset=start
+                    preset_name, batch, focus=focus, index_offset=start_i
                 )
                 res = client.evaluate("\n".join(lines), preset_qs)
-                total_in += res.input_tokens
-                total_out += res.output_tokens
-                total_reqs += res.requests_made
-                all_rows.extend(postprocessor(res.answers))
+                return postprocessor(res.answers), res.input_tokens, res.output_tokens, res.requests_made
+
+            all_rows: list[dict[str, Any]] = []
+            total_in = 0
+            total_out = 0
+            total_reqs = 0
+            if len(chunks) == 1:
+                rows_c, tin, tout, treq = _run_preset_chunk(chunks[0])
+                all_rows.extend(rows_c)
+                total_in += tin
+                total_out += tout
+                total_reqs += treq
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(_BATCH_CONCURRENT_CHUNKS, len(chunks)),
+                    thread_name_prefix="triage-batch",
+                ) as pool:
+                    for rows_c, tin, tout, treq in pool.map(_run_preset_chunk, chunks):
+                        all_rows.extend(rows_c)
+                        total_in += tin
+                        total_out += tout
+                        total_reqs += treq
 
             self._cache_preset_results(program_id, preset_name, all_rows)
             return {
@@ -2060,6 +2111,7 @@ class TriagePlugin:
                 "preset": preset_name,
                 "heads_per_item": heads_per_item,
                 "evaluated": len(capped_items),
+                "chunks_executed": len(chunks),
                 "results": all_rows[:top_k],
                 "usage": {
                     "input_tokens": total_in,
@@ -2105,13 +2157,16 @@ class TriagePlugin:
             raise ToolInputError("mode=choice 时必须提供 choices 字典（2..255 个分类）")
         effective_rubric = rubric if rubric is not None else _RANK_RUBRIC
 
-        results: list[dict[str, Any]] = []
-        total_in = 0
-        total_out = 0
-        total_reqs = 0
-        capped_items = items[:_MAX_RANK_CANDIDATES]
-        for start in range(0, len(capped_items), _RANK_BATCH_SIZE):
-            batch = capped_items[start : start + _RANK_BATCH_SIZE]
+        capped_items = items[:_MAX_BATCH_EVAL_ITEMS]
+        chunks = _pack_item_chunks(
+            capped_items,
+            max_items_per_chunk=min(MAX_QUESTIONS_PER_REQUEST, 500),
+        )
+
+        def _run_items_chunk(
+            chunk_entry: tuple[int, list[dict[str, Any]]]
+        ) -> tuple[list[dict[str, Any]], int, int, int]:
+            start_i, batch = chunk_entry
             lines: list[str] = []
             if shared_context and shared_context.strip():
                 lines.append(shared_context.strip()[:12_000])
@@ -2119,7 +2174,7 @@ class TriagePlugin:
             lines.append("Items to evaluate:")
             batch_questions: dict[str, dict[str, Any]] = {}
             for idx_offset, item in enumerate(batch):
-                idx = start + idx_offset
+                idx = start_i + idx_offset
                 lines.append(f"[{idx}] {json.dumps(item, ensure_ascii=False)[:2000]}")
                 prompt = f"For item [{idx}]: {q_text}"
                 if mode == "noul":
@@ -2130,11 +2185,9 @@ class TriagePlugin:
                 else:
                     batch_questions[f"item_{idx}"] = make_score_question(prompt, effective_rubric)
             res = client.evaluate("\n".join(lines), batch_questions)
-            total_in += res.input_tokens
-            total_out += res.output_tokens
-            total_reqs += res.requests_made
+            chunk_rows: list[dict[str, Any]] = []
             for idx_offset, item in enumerate(batch):
-                idx = start + idx_offset
+                idx = start_i + idx_offset
                 ans = res.answers.get(f"item_{idx}", {})
                 conf = round(float(ans.get("confidence", 0.0)), 4)
                 row: dict[str, Any] = {"index": idx, "item": item, "confidence": conf}
@@ -2147,7 +2200,46 @@ class TriagePlugin:
                 else:
                     raw = ans.get("score")
                     row["score"] = round(float(raw) + 1.0, 4) if isinstance(raw, (int, float)) else 0.0
-                results.append(row)
+                chunk_rows.append(row)
+            return chunk_rows, res.input_tokens, res.output_tokens, res.requests_made
+
+        results: list[dict[str, Any]] = []
+        total_in = 0
+        total_out = 0
+        total_reqs = 0
+        if len(chunks) == 1:
+            rows_c, tin, tout, treq = _run_items_chunk(chunks[0])
+            results.extend(rows_c)
+            total_in += tin
+            total_out += tout
+            total_reqs += treq
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(_BATCH_CONCURRENT_CHUNKS, len(chunks)),
+                thread_name_prefix="triage-batch",
+            ) as pool:
+                for rows_c, tin, tout, treq in pool.map(_run_items_chunk, chunks):
+                    results.extend(rows_c)
+                    total_in += tin
+                    total_out += tout
+                    total_reqs += treq
+
+        if program_id:
+            for row in results:
+                if row.get("confidence", 0.0) < 0.70:
+                    continue
+                it = row.get("item")
+                if not isinstance(it, dict):
+                    continue
+                addr = str(it.get("entry_point") or it.get("address") or "").strip()
+                if not addr:
+                    continue
+                tag: dict[str, Any] = {"confidence": row["confidence"]}
+                if "choice" in row and row["choice"] is not None:
+                    tag["role"] = str(row["choice"])
+                if "score" in row:
+                    tag["score"] = row["score"]
+                self.semantic_cache.put(program_id, addr, tag)
 
         if mode == "noul":
             results.sort(key=lambda r: (r["probability"], r["confidence"]), reverse=True)
@@ -2159,6 +2251,7 @@ class TriagePlugin:
         return {
             "mode": mode,
             "evaluated": len(capped_items),
+            "chunks_executed": len(chunks),
             "results": results[:top_k],
             "usage": {
                 "input_tokens": total_in,

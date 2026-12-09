@@ -929,3 +929,75 @@ def test_post_unlock_circuit_breaker_default_timeout_is_4_5s() -> None:
         assert breaker.timeout_seconds == 4.5
     finally:
         breaker.shutdown()
+
+
+def test_evaluate_batch_auto_chunks_large_items_and_caches_semantics() -> None:
+    from ghidra_mcp.triage_plugin import DecisionResult, TriagePlugin, TriagePluginConfig
+
+    calls: list[int] = []
+
+    class _FakeClient:
+        def evaluate(self, shared_input: str, questions: dict[str, dict[str, object]]) -> DecisionResult:
+            calls.append(len(questions))
+            answers = {k: {"noul": 0.9, "confidence": 0.88} for k in questions}
+            return DecisionResult(
+                answers=answers,
+                input_tokens=100,
+                output_tokens=0,
+                requests_made=1,
+            )
+
+    plugin = TriagePlugin(TriagePluginConfig(api_key="test-key", enabled=True))
+    plugin._client = _FakeClient()  # type: ignore[assignment]
+    items = [{"entry_point": f"0x{0x1000 + i:x}", "key": f"k_{i}"} for i in range(620)]
+    out = plugin.evaluate_batch(
+        items=items,
+        question="Is this security-sensitive?",
+        mode="noul",
+        program_id="p_batch",
+        top_k=620,
+    )
+    assert out["evaluated"] == 620
+    assert out["chunks_executed"] == 2
+    assert len(calls) == 2
+    assert sum(calls) == 620
+    assert len(out["results"]) == 620
+    cached = plugin.semantic_cache.get("p_batch", "0x1000")
+    assert cached is not None and cached["confidence"] == 0.88
+
+
+def test_enrichers_skip_short_decompile_and_small_refs_while_returning_cached_semantics() -> None:
+    from ghidra_mcp.triage_enrichers import enrich_decompile_outline, enrich_references
+    from ghidra_mcp.triage_plugin import TriagePlugin, TriagePluginConfig
+
+    api_calls = 0
+
+    class _NeverCallPlugin(TriagePlugin):
+        def evaluate_fast(self, *args, **kwargs):  # type: ignore[override]
+            nonlocal api_calls
+            api_calls += 1
+            return None
+
+    plugin = _NeverCallPlugin(TriagePluginConfig(api_key="test-key", enabled=True))
+    plugin.semantic_cache.put("p1", "0x1000", {"role": "crypto_signing", "confidence": 0.92})
+
+    # Short function (<6000 chars, no switch) with focus should skip API call but attach cached_semantics
+    short_res = enrich_decompile_outline(
+        plugin,
+        "p1",
+        {"entry_point": "0x1000", "c": "int foo(int a) {\n  return a + 1;\n}\n", "truncated": False},
+        focus="find signing",
+    )
+    assert api_calls == 0
+    assert short_res["cached_semantics"]["role"] == "crypto_signing"
+    assert "triage_outline" not in short_res
+
+    # Small refs (<6) with focus should skip API call
+    small_refs = enrich_references(
+        plugin,
+        "p1",
+        {"references": [{"from": "0x1000"}, {"from": "0x1004"}]},
+        focus="find caller",
+    )
+    assert api_calls == 0
+    assert "triage" not in small_refs

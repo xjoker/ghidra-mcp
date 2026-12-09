@@ -26,17 +26,25 @@ _MAX_NOTE_BYTES = 64 * 1024
 _MAX_ENTROPY_BYTES = 8 * 1024 * 1024
 _ENTROPY_CHUNK = 1024 * 1024
 _MAX_COMMENT_BYTES = 8192
+_MAX_INTERP_BYTES = 4096
+_MAX_MODINFO_BYTES = 64 * 1024
+_MAX_SYMTAB_BYTES = 8 * 1024 * 1024
+_MAX_DEBUGLINK_BYTES = 4096
 _HIGH_ENTROPY = 7.2
 _PACKED_MIN_BYTES = 4096
 _FEW_IMPORTS = 5
 _FEW_IMPORTS_MIN_CODE = 32 * 1024
 _UPX_SCAN_BYTES = 8192
 
-PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_GNU_STACK, PT_GNU_RELRO = 1, 2, 4, 0x6474E551, 0x6474E552
+ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
+PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_NOTE = 1, 2, 3, 4
+PT_GNU_STACK, PT_GNU_RELRO, PT_GNU_PROPERTY = 0x6474E551, 0x6474E552, 0x6474E553
 PF_X, PF_W = 1, 2
 SHT_SYMTAB, SHT_NOTE, SHT_NOBITS, SHT_DYNSYM = 2, 7, 8, 11
+SHT_INIT_ARRAY, SHT_FINI_ARRAY, SHT_PREINIT_ARRAY = 14, 15, 16
 SHN_UNDEF = 0
 STB_LOCAL, STB_GLOBAL, STB_WEAK = 0, 1, 2
+STT_GNU_IFUNC = 10
 STV_HIDDEN = 2
 DT_NULL, DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_INIT, DT_FINI = (
     0,
@@ -51,12 +59,19 @@ DT_NULL, DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_INIT, DT_FINI = 
 DT_SONAME, DT_RPATH, DT_BIND_NOW, DT_INIT_ARRAY, DT_FINI_ARRAY = 14, 15, 24, 25, 26
 DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ, DT_RUNPATH, DT_FLAGS, DT_PREINIT_ARRAY = 27, 28, 29, 30, 32
 DT_PREINIT_ARRAYSZ, DT_TEXTREL, DT_GNU_HASH, DT_FLAGS_1 = 33, 22, 0x6FFFFEF5, 0x6FFFFFFB
-DF_TEXTREL, DF_BIND_NOW, DF_1_NOW = 4, 8, 1
-NT_GNU_BUILD_ID, NT_ANDROID_IDENT = 3, 1
+DF_TEXTREL, DF_BIND_NOW, DF_1_NOW, DF_1_PIE = 4, 8, 1, 0x08000000
+NT_GNU_BUILD_ID, NT_GNU_PROPERTY_TYPE_0, NT_ANDROID_IDENT, NT_GO_BUILDID = 3, 5, 1, 4
+GNU_PROPERTY_AARCH64_FEATURE_1_AND, GNU_PROPERTY_X86_FEATURE_1_AND = 0xC0000000, 0xC0000002
+GNU_PROPERTY_X86_FEATURE_1_IBT, GNU_PROPERTY_X86_FEATURE_1_SHSTK = 0x1, 0x2
+GNU_PROPERTY_AARCH64_FEATURE_1_BTI, GNU_PROPERTY_AARCH64_FEATURE_1_PAC = 0x1, 0x2
 
 _SECTION_FLAGS = ((0x1, "W"), (0x2, "A"), (0x4, "X"))
 _FORTIFIED = re.compile(r"__\w+_chk")
 _CANARY_SYMBOLS = frozenset({"__stack_chk_fail", "__stack_chk_guard"})
+_GO_SECTIONS = frozenset({".gopclntab", ".go.buildinfo", ".note.go.buildid"})
+_CLANG_VERSION = re.compile(r"clang\s+version\s+([0-9][0-9A-Za-z._-]*)", re.IGNORECASE)
+_GCC_VERSION = re.compile(r"GCC:\s*(?:\([^)]*\)\s*)?([0-9]+(?:\.[0-9]+)+)")
+_RUSTC_VERSION = re.compile(r"rustc\s+version\s+([0-9][0-9A-Za-z._-]*)", re.IGNORECASE)
 
 
 class ElfError(ValueError):
@@ -71,6 +86,7 @@ class Segment:
     vaddr: int
     filesz: int
     memsz: int
+    align: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +99,7 @@ class Section:
     size: int
     link: int
     entsize: int
+    align: int = 4
 
 
 @dataclass(slots=True)
@@ -168,10 +185,10 @@ def _read_segments(layout: Layout, offset: int, entry_size: int, count: int) -> 
     for index in range(count):
         row = layout.unpack(fmt, offset + index * entry_size, expected)
         if layout.bits == 32:
-            kind, p_offset, vaddr, _paddr, filesz, memsz, flags, _align = row
+            kind, p_offset, vaddr, _paddr, filesz, memsz, flags, align = row
         else:
-            kind, flags, p_offset, vaddr, _paddr, filesz, memsz, _align = row
-        segments.append(Segment(kind, flags, p_offset, vaddr, filesz, memsz))
+            kind, flags, p_offset, vaddr, _paddr, filesz, memsz, align = row
+        segments.append(Segment(kind, flags, p_offset, vaddr, filesz, memsz, align))
     return segments
 
 
@@ -198,15 +215,17 @@ def _read_sections(
     except ElfError:
         return [], False
     # 两种位宽的字段顺序相同：name, type, flags, addr, offset, size, link, info, addralign, entsize。
-    raw = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[9]) for r in rows]
+    raw = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[9], r[8]) for r in rows]
     names = b""
     if 0 <= names_index < len(raw):
-        _name, _kind, _flags, _addr, strings_offset, strings_size, _link, _ent = raw[names_index]
+        _name, _kind, _flags, _addr, strings_offset, strings_size, _link, _ent, _align = raw[
+            names_index
+        ]
         if strings_offset + strings_size <= layout.size and strings_size <= _MAX_TABLE_BYTES:
             names = layout.read(strings_offset, strings_size)
     sections = [
-        Section(_cstring(names, name), kind, flags, addr, off, sz, link, ent)
-        for name, kind, flags, addr, off, sz, link, ent in raw
+        Section(_cstring(names, name), kind, flags, addr, off, sz, link, ent, align)
+        for name, kind, flags, addr, off, sz, link, ent, align in raw
     ]
     return sections, True
 
@@ -311,18 +330,20 @@ class DynamicSymbols:
     exported: int
     total: int
     truncated: bool = False
+    ifunc_count: int = 0
 
 
 def _dynamic_symbols(layout: Layout, strings: bytes) -> DynamicSymbols:
     address = layout.dynamic.get(DT_SYMTAB)
     count, truncated = _symbol_count(layout) if address is not None else (0, False)
     if address is None or count == 0:
-        return DynamicSymbols((), 0, 0, truncated)
+        return DynamicSymbols((), 0, 0, truncated, 0)
     entry = 16 if layout.bits == 32 else 24
     data = layout.read_vaddr(address, count * entry)
     count = len(data) // entry
     imported: list[str] = []
     exported = 0
+    ifunc_count = 0
     for index in range(1, count):  # 第 0 项是保留的空符号
         row = data[index * entry : (index + 1) * entry]
         if layout.bits == 32:
@@ -330,34 +351,108 @@ def _dynamic_symbols(layout: Layout, strings: bytes) -> DynamicSymbols:
         else:
             name, info, other, shndx, _value, _size = struct.unpack(layout.endian + "IBBHQQ", row)
         binding = info >> 4
+        sym_type = info & 0xF
+        if sym_type == STT_GNU_IFUNC:
+            ifunc_count += 1
         if shndx == SHN_UNDEF:
             text = _cstring(strings, name)
             if text:
                 imported.append(text)
         elif binding in (STB_GLOBAL, STB_WEAK) and (other & 3) != STV_HIDDEN:
             exported += 1
-    return DynamicSymbols(tuple(imported), exported, max(count - 1, 0), truncated)
+    return DynamicSymbols(tuple(imported), exported, max(count - 1, 0), truncated, ifunc_count)
+
+
+@dataclass(frozen=True, slots=True)
+class SymtabScan:
+    present: bool
+    has_canary: bool = False
+    fortified: tuple[str, ...] = ()
+    ifunc_count: int = 0
+
+
+def _scan_symtab(layout: Layout) -> SymtabScan:
+    """有界扫描 SHT_SYMTAB：静态 ELF 没有 .dynsym 时作为 canary/fortify/IFUNC 的回退。"""
+
+    section = next((s for s in layout.sections if s.kind == SHT_SYMTAB), None)
+    if section is None or section.kind == SHT_NOBITS:
+        return SymtabScan(False)
+    entry = 16 if layout.bits == 32 else 24
+    if section.size < entry or section.offset >= layout.size:
+        return SymtabScan(True)
+    str_data = b""
+    if 0 <= section.link < len(layout.sections):
+        str_sec = layout.sections[section.link]
+        if str_sec.kind != SHT_NOBITS and str_sec.offset < layout.size:
+            str_len = min(str_sec.size, _MAX_STRING_TABLE_BYTES, layout.size - str_sec.offset)
+            str_data = layout.read(str_sec.offset, str_len)
+    sym_len = min(section.size, _MAX_SYMTAB_BYTES, layout.size - section.offset)
+    data = layout.read(section.offset, sym_len)
+    count = min(len(data) // entry, _MAX_SYMBOLS)
+    has_canary = False
+    fortified: set[str] = set()
+    ifunc_count = 0
+    for index in range(1, count):
+        row = data[index * entry : (index + 1) * entry]
+        if layout.bits == 32:
+            name, _value, _size, info, _other, _shndx = struct.unpack(layout.endian + "IIIBBH", row)
+        else:
+            name, info, _other, _shndx, _value, _size = struct.unpack(layout.endian + "IBBHQQ", row)
+        if (info & 0xF) == STT_GNU_IFUNC:
+            ifunc_count += 1
+        if str_data:
+            text = _cstring(str_data, name)
+            if text in _CANARY_SYMBOLS:
+                has_canary = True
+            elif text.startswith("__") and text.endswith("_chk") and _FORTIFIED.fullmatch(text):
+                fortified.add(text)
+    return SymtabScan(True, has_canary, tuple(sorted(fortified)), ifunc_count)
 
 
 # ---- 注释段 -------------------------------------------------------------------------------------
 
 
 def _notes(layout: Layout) -> list[tuple[str, int, bytes]]:
-    """PT_NOTE（没有程序头时用 SHT_NOTE 节）里的 (名称, 类型, 描述)。"""
+    """PT_NOTE / PT_GNU_PROPERTY（没有程序头时用 SHT_NOTE 节）里的 (名称, 类型, 描述)。"""
 
-    spans = [(s.offset, s.filesz) for s in layout.segments if s.kind == PT_NOTE]
-    if not spans:
-        spans = [(s.offset, s.size) for s in layout.sections if s.kind == SHT_NOTE]
+    spans: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add_span(offset: int, length: int, align: int) -> None:
+        key = (offset, length)
+        if length > 0 and key not in seen:
+            seen.add(key)
+            spans.append((offset, length, align))
+
+    has_pt_note = False
+    has_pt_prop = False
+    for s in layout.segments:
+        if s.kind == PT_NOTE:
+            has_pt_note = True
+            _add_span(s.offset, s.filesz, s.align)
+        elif s.kind == PT_GNU_PROPERTY:
+            has_pt_prop = True
+            _add_span(s.offset, s.filesz, s.align if s.align in (4, 8) else (8 if layout.bits == 64 else 4))
+    if not has_pt_note:
+        for s in layout.sections:
+            if s.kind == SHT_NOTE:
+                _add_span(s.offset, s.size, s.align)
+    elif not has_pt_prop:
+        for s in layout.sections:
+            if s.kind == SHT_NOTE and s.name == ".note.gnu.property":
+                _add_span(s.offset, s.size, s.align)
+
     found: list[tuple[str, int, bytes]] = []
-    for offset, length in spans:
+    for offset, length, span_align in spans:
         data = layout.read(offset, min(length, _MAX_NOTE_BYTES, max(0, layout.size - offset)))
+        align = 8 if (layout.bits == 64 and span_align == 8) else 4
         position = 0
         while position + 12 <= len(data):
             namesz, descsz, kind = struct.unpack_from(layout.endian + "III", data, position)
             body = position + 12
-            desc = body + (namesz + 3) // 4 * 4
-            end = desc + (descsz + 3) // 4 * 4
-            if end > len(data) or namesz > len(data) or descsz > len(data):
+            desc = position + ((12 + namesz + align - 1) // align) * align
+            end = desc + ((descsz + align - 1) // align) * align
+            if namesz > len(data) or descsz > len(data) or desc + descsz > len(data):
                 break
             found.append(
                 (
@@ -368,6 +463,214 @@ def _notes(layout: Layout) -> list[tuple[str, int, bytes]]:
             )
             position = end
     return found
+
+
+def _gnu_properties(notes: list[tuple[str, int, bytes]], layout: Layout) -> dict[str, bool]:
+    """解析 NT_GNU_PROPERTY_TYPE_0（64 位 ELF 按 8 字节对齐，32 位按 4 字节对齐）。"""
+
+    props = {
+        "cet_ibt": False,
+        "cet_shstk": False,
+        "aarch64_bti": False,
+        "aarch64_pac": False,
+    }
+    prop_align = 8 if layout.bits == 64 else 4
+    for name, kind, desc in notes:
+        if name != "GNU" or kind != NT_GNU_PROPERTY_TYPE_0:
+            continue
+        pos = 0
+        while pos + 8 <= len(desc):
+            pr_type, pr_datasz = struct.unpack_from(layout.endian + "II", desc, pos)
+            data_start = pos + 8
+            data_end = data_start + pr_datasz
+            if data_end > len(desc):
+                break
+            if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND and pr_datasz >= 4:
+                mask = struct.unpack_from(layout.endian + "I", desc, data_start)[0]
+                if mask & GNU_PROPERTY_X86_FEATURE_1_IBT:
+                    props["cet_ibt"] = True
+                if mask & GNU_PROPERTY_X86_FEATURE_1_SHSTK:
+                    props["cet_shstk"] = True
+            elif pr_type == GNU_PROPERTY_AARCH64_FEATURE_1_AND and pr_datasz >= 4:
+                mask = struct.unpack_from(layout.endian + "I", desc, data_start)[0]
+                if mask & GNU_PROPERTY_AARCH64_FEATURE_1_BTI:
+                    props["aarch64_bti"] = True
+                if mask & GNU_PROPERTY_AARCH64_FEATURE_1_PAC:
+                    props["aarch64_pac"] = True
+            pos = data_start + ((pr_datasz + prop_align - 1) // prop_align) * prop_align
+    return props
+
+
+def _interpreter(layout: Layout) -> str | None:
+    segment = next((s for s in layout.segments if s.kind == PT_INTERP), None)
+    if segment is None or segment.filesz <= 0 or segment.offset >= layout.size:
+        return None
+    length = min(segment.filesz, _MAX_INTERP_BYTES, layout.size - segment.offset)
+    value = _cstring(layout.read(segment.offset, length), 0, limit=_MAX_INTERP_BYTES)
+    return value or None
+
+
+def _linkage(layout: Layout, interpreter: str | None, needed: list[str]) -> str:
+    if layout.file_type == ET_REL:
+        return "relocatable"
+    has_dynamic = any(s.kind == PT_DYNAMIC for s in layout.segments)
+    if not has_dynamic:
+        return "static"
+    flags_1 = layout.dynamic.get(DT_FLAGS_1, 0)
+    if interpreter is None and not needed and bool(flags_1 & DF_1_PIE):
+        return "static-pie"
+    return "dynamic"
+
+
+def _toolchain(
+    layout: Layout,
+    comments: list[str],
+    interpreter: str | None,
+    needed: list[str],
+    notes: list[tuple[str, int, bytes]],
+    android: dict[str, Any] | None,
+) -> dict[str, str | None]:
+    go_build_id = next(
+        (
+            d.rstrip(b"\0").decode("utf-8", errors="replace")
+            for n, k, d in notes
+            if n == "Go" and k == NT_GO_BUILDID
+        ),
+        None,
+    )
+    compiler: str | None = None
+    version: str | None = None
+    for text in comments:
+        match = _CLANG_VERSION.search(text)
+        if match:
+            compiler, version = "clang", match.group(1)
+            break
+        match = _GCC_VERSION.search(text)
+        if match:
+            compiler, version = "gcc", match.group(1)
+            break
+        match = _RUSTC_VERSION.search(text)
+        if match:
+            compiler, version = "rustc", match.group(1)
+            break
+    if compiler is None and (
+        go_build_id is not None or any(s.name in _GO_SECTIONS for s in layout.sections)
+    ):
+        compiler = "go"
+
+    libc_hint: str | None = None
+    if interpreter is not None:
+        low = interpreter.lower()
+        if "musl" in low:
+            libc_hint = "musl"
+        elif "/system/bin/linker" in low or "/apex/" in low or low.endswith(("/linker", "/linker64")):
+            libc_hint = "bionic"
+        elif "ld-linux" in low or "ld64.so" in low or "/ld.so" in low:
+            libc_hint = "glibc"
+    if libc_hint is None:
+        if any("musl" in item.lower() for item in needed):
+            libc_hint = "musl"
+        elif any(item.startswith("libc.so.") or "ld-linux" in item for item in needed):
+            libc_hint = "glibc"
+        elif android is not None or "libc.so" in needed:
+            libc_hint = "bionic"
+
+    return {
+        "compiler": compiler,
+        "version": version,
+        "libc_hint": libc_hint,
+        "go_build_id": go_build_id,
+    }
+
+
+def _gnu_debuglink(layout: Layout) -> dict[str, Any] | None:
+    section = next(
+        (s for s in layout.sections if s.name == ".gnu_debuglink" and s.kind != SHT_NOBITS),
+        None,
+    )
+    if section is None or section.size <= 4 or section.offset >= layout.size:
+        return None
+    data = layout.read(section.offset, min(section.size, _MAX_DEBUGLINK_BYTES, layout.size - section.offset))
+    nul = data.find(b"\0")
+    if nul <= 0:
+        return None
+    filename = data[:nul].decode("utf-8", errors="replace")
+    crc_offset = (nul + 4) // 4 * 4
+    if crc_offset + 4 > len(data):
+        return None
+    crc32 = struct.unpack_from(layout.endian + "I", data, crc_offset)[0]
+    return {"filename": filename, "crc32": f"0x{crc32:08x}"}
+
+
+def _kernel_module(layout: Layout) -> dict[str, Any] | None:
+    """有界（64 KiB）解析内核模块的 .modinfo 节。"""
+
+    section = next(
+        (s for s in layout.sections if s.name == ".modinfo" and s.kind != SHT_NOBITS and s.size > 0),
+        None,
+    )
+    if section is None or section.offset >= layout.size:
+        return None
+    length = min(section.size, _MAX_MODINFO_BYTES, layout.size - section.offset)
+    data = layout.read(section.offset, length)
+    vermagic: str | None = None
+    license_val: str | None = None
+    author: str | None = None
+    description: str | None = None
+    srcversion: str | None = None
+    depends: list[str] = []
+    alias: list[str] = []
+    parm: list[str] = []
+    for raw in data.split(b"\0"):
+        if not raw:
+            continue
+        entry = raw.decode("utf-8", errors="replace")
+        key, sep, value = entry.partition("=")
+        if not sep:
+            continue
+        if key == "vermagic":
+            vermagic = value
+        elif key == "license":
+            license_val = value
+        elif key == "author":
+            author = value if author is None else f"{author}, {value}"
+        elif key == "description":
+            description = value
+        elif key == "srcversion":
+            srcversion = value
+        elif key == "depends":
+            depends.extend(part.strip() for part in value.split(",") if part.strip())
+        elif key == "alias":
+            alias.append(value)
+        elif key == "parm":
+            parm.append(value)
+    return {
+        "is_lkm": True,
+        "vermagic": vermagic,
+        "license": license_val,
+        "author": author,
+        "description": description,
+        "depends": depends,
+        "srcversion": srcversion,
+        "alias": alias,
+        "parm": parm,
+    }
+
+
+def _rpath_risks(rpath: list[str], runpath: list[str]) -> list[str]:
+    risks: list[str] = []
+    seen: set[str] = set()
+    for path in (*rpath, *runpath):
+        if path in seen:
+            continue
+        seen.add(path)
+        if "$ORIGIN" in path or "${ORIGIN}" in path:
+            risks.append(f"$ORIGIN in rpath/runpath: {path}")
+        elif path == "/tmp" or path.startswith("/tmp/") or path == "/var/tmp" or path.startswith("/var/tmp/"):
+            risks.append(f"world-writable temp path in rpath/runpath: {path}")
+        elif not path.startswith("/"):
+            risks.append(f"relative path in rpath/runpath: {path}")
+    return risks
 
 
 def _android_ident(notes: list[tuple[str, int, bytes]], endian: str) -> dict[str, Any] | None:
@@ -423,26 +726,89 @@ def _flag_letters(flags: int) -> str:
 # ---- 汇总 ---------------------------------------------------------------------------------------
 
 
-def _protections(layout: Layout, imports: tuple[str, ...]) -> dict[str, Any]:
+def _pie_status(
+    layout: Layout,
+    *,
+    interpreter: str | None,
+    soname: str | None,
+) -> str:
+    if layout.file_type != ET_DYN:
+        return "no"
+    flags_1 = layout.dynamic.get(DT_FLAGS_1, 0)
+    if flags_1 & DF_1_PIE:
+        return "pie"
+    if soname is not None:
+        return "dso"
+    if interpreter is not None:
+        return "pie"
+    if layout.entry == 0:
+        return "dso"
+    return "dso"
+
+
+def _protections(
+    layout: Layout,
+    symbols: DynamicSymbols,
+    *,
+    symtab: SymtabScan,
+    notes: list[tuple[str, int, bytes]],
+    interpreter: str | None,
+    soname: str | None,
+    rpath: list[str],
+    runpath: list[str],
+    is_go: bool,
+) -> dict[str, Any]:
     stack = next((s for s in layout.segments if s.kind == PT_GNU_STACK), None)
     flags = layout.dynamic.get(DT_FLAGS, 0)
     flags_1 = layout.dynamic.get(DT_FLAGS_1, 0)
     bind_now = bool(flags & DF_BIND_NOW or flags_1 & DF_1_NOW or DT_BIND_NOW in layout.dynamic)
     has_relro = any(s.kind == PT_GNU_RELRO for s in layout.segments)
     relro = "none" if not has_relro else ("full" if bind_now else "partial")
-    fortified = sorted({name for name in imports if _FORTIFIED.fullmatch(name)})
+
+    has_dynsym = DT_SYMTAB in layout.dynamic and symbols.total > 0
+    if has_dynsym:
+        canary_bool = any(name in _CANARY_SYMBOLS for name in symbols.imported)
+        fortified = sorted({name for name in symbols.imported if _FORTIFIED.fullmatch(name)})
+        canary_status = "yes" if canary_bool else "no"
+        fortify_status = "yes" if fortified else "no"
+    elif symtab.present:
+        canary_bool = symtab.has_canary
+        fortified = list(symtab.fortified)
+        canary_status = "yes" if canary_bool else "no"
+        fortify_status = "yes" if fortified else "no"
+    else:
+        canary_bool = False
+        fortified = []
+        canary_status = "unknown"
+        fortify_status = "unknown"
+
+    if is_go:
+        canary_status = "n/a(go)"
+        fortify_status = "n/a(go)"
+
+    has_debug = any(s.name.startswith((".debug_", ".zdebug_")) for s in layout.sections)
     return {
         "position_independent": _file_type_name(layout) == "dyn",
+        "pie": _pie_status(layout, interpreter=interpreter, soname=soname),
         "nx": None if stack is None else not stack.flags & PF_X,
         "relro": relro,
         "bind_now": bind_now,
-        "stack_canary": any(name in _CANARY_SYMBOLS for name in imports),
+        "stack_canary": canary_bool,
+        "stack_canary_status": canary_status,
         "fortify": {"enabled": bool(fortified), "functions": fortified[:100]},
+        "fortify_status": fortify_status,
         "textrel": bool(flags & DF_TEXTREL or DT_TEXTREL in layout.dynamic),
         "rwx_segments": sum(
             1 for s in layout.segments if s.kind == PT_LOAD and s.flags & PF_X and s.flags & PF_W
         ),
-        "stripped": not any(s.kind == SHT_SYMTAB for s in layout.sections),
+        "rpath_risks": _rpath_risks(rpath, runpath),
+        "gnu_properties": _gnu_properties(notes, layout),
+        "stripped": not symtab.present,
+        "stripped_detail": {
+            "symtab": symtab.present,
+            "debug_info": has_debug,
+            "gnu_debuglink": _gnu_debuglink(layout),
+        },
     }
 
 
@@ -535,8 +901,20 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
     _read_dynamic(layout)
     strings = _string_table(layout)
     symbols = _dynamic_symbols(layout, strings)
+    symtab = _scan_symtab(layout)
     notes = _notes(layout)
     build_id = next((d.hex() for n, k, d in notes if n == "GNU" and k == NT_GNU_BUILD_ID), None)
+    android = _android_ident(notes, layout.endian)
+    comments = _comment(layout)
+    interpreter = _interpreter(layout)
+    soname = next(iter(_dynamic_strings(layout, DT_SONAME, strings)), None)
+    needed = _dynamic_strings(layout, DT_NEEDED, strings)
+    rpath = _split_paths(_dynamic_strings(layout, DT_RPATH, strings))
+    runpath = _split_paths(_dynamic_strings(layout, DT_RUNPATH, strings))
+    toolchain = _toolchain(layout, comments, interpreter, needed, notes, android)
+    is_go = toolchain["go_build_id"] is not None or any(
+        s.name in _GO_SECTIONS for s in layout.sections
+    )
     executable_entropy = _executable_entropy(layout)
     word = layout.bits // 8
     tables = {
@@ -548,6 +926,20 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
         )
         if array_tag in layout.dynamic and layout.dynamic.get(size_tag)
     }
+    # 静态 ELF 无 PT_DYNAMIC 时，从 SHT_PREINIT_ARRAY / SHT_INIT_ARRAY / SHT_FINI_ARRAY 节回退。
+    if not any(s.kind == PT_DYNAMIC for s in layout.segments):
+        for name, sht_kind in (
+            ("preinit_array", SHT_PREINIT_ARRAY),
+            ("init_array", SHT_INIT_ARRAY),
+            ("fini_array", SHT_FINI_ARRAY),
+        ):
+            if name in tables:
+                continue
+            section = next((s for s in layout.sections if s.kind == sht_kind and s.size >= word), None)
+            if section is not None:
+                tables[name] = InitTables(section.address, section.size // word)
+
+    ifunc_count = symbols.ifunc_count if symbols.ifunc_count > 0 else symtab.ifunc_count
     info: dict[str, Any] = {
         "header": {
             "class": f"ELF{layout.bits}",
@@ -563,14 +955,30 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
             "program_header_count": len(layout.segments),
             "section_header_count": len(layout.sections),
         },
-        "soname": next(iter(_dynamic_strings(layout, DT_SONAME, strings)), None),
-        "needed": _dynamic_strings(layout, DT_NEEDED, strings),
-        "rpath": _split_paths(_dynamic_strings(layout, DT_RPATH, strings)),
-        "runpath": _split_paths(_dynamic_strings(layout, DT_RUNPATH, strings)),
+        "linkage": _linkage(layout, interpreter, needed),
+        "interpreter": interpreter,
+        "toolchain": toolchain,
+        "soname": soname,
+        "needed": needed,
+        "rpath": rpath,
+        "runpath": runpath,
         "build_id": build_id,
-        "android": _android_ident(notes, layout.endian),
-        "compiler": _comment(layout),
-        "protections": _protections(layout, symbols.imported),
+        "android": android,
+        "compiler": comments,
+        "kernel_module": _kernel_module(layout),
+        "has_plt_sec": any(s.name == ".plt.sec" for s in layout.sections),
+        "ifunc_count": ifunc_count,
+        "protections": _protections(
+            layout,
+            symbols,
+            symtab=symtab,
+            notes=notes,
+            interpreter=interpreter,
+            soname=soname,
+            rpath=rpath,
+            runpath=runpath,
+            is_go=is_go,
+        ),
         "symbols": {
             "imported": len(symbols.imported),
             "exported": symbols.exported,

@@ -30,6 +30,8 @@ from .security_rules import (
 
 DEFAULT_PER_RULE_CAP = 25
 _PRINTABLE = re.compile(rb"[\x20-\x7e]{4,4096}")
+_UTF16LE_PRINTABLE = re.compile(rb"(?:[\x20-\x7e]\x00){4,2048}")
+_STDCALL_SUFFIX = re.compile(r"@\d+$")
 _MAX_STRINGS = 2_000_000
 _MAX_EVIDENCE_CHARS = 200
 _CODE_ONLY_BLOCK = re.compile(
@@ -64,10 +66,27 @@ class Hit:
     handle: Any = None
 
 
-def normalize_import(name: str) -> str:
-    """去掉一个前导下划线（Mach-O 把 C 名字加了前缀）。"""
+def normalize_import(
+    name: str, *, format_kind: str | None = None, bits: int | None = None
+) -> str:
+    """规范化导入符号名：去 DLL:: 前缀、__imp_、@N stdcall 后缀；除 64 位 PE 外去掉一个前导下划线。"""
 
-    return name[1:] if name.startswith("_") else name
+    if "::" in name:
+        name = name.rsplit("::", 1)[-1]
+    if name.startswith("__imp_"):
+        name = name[6:]
+    name = _STDCALL_SUFFIX.sub("", name)
+    if not (format_kind == "pe" and bits == 64) and name.startswith("_"):
+        name = name[1:]
+    return name
+
+
+def _import_match_candidates(name: str) -> tuple[str, ...]:
+    """Zw* 内核/ntdll 导出在匹配规则时也按 Nt* 尝试。"""
+
+    if len(name) > 2 and name.startswith("Zw") and name[2].isupper():
+        return (name, "Nt" + name[2:])
+    return (name,)
 
 
 def loads_pt_deny_attach(instruction_texts: Iterable[str]) -> bool:
@@ -94,11 +113,16 @@ def match_imports(
     *,
     categories: frozenset[str] | None = None,
     rules: tuple[tuple[ImportRule, re.Pattern[str]], ...] = _COMPILED_IMPORTS,
+    format_kind: str | None = None,
+    bits: int | None = None,
 ) -> Iterator[Hit]:
     for site in imports:
-        name = normalize_import(site.name)
+        normalized = normalize_import(site.name, format_kind=format_kind, bits=bits)
+        candidates = _import_match_candidates(normalized)
         for rule, pattern in rules:
-            if _selected(rule.category, categories) and pattern.fullmatch(name):
+            if _selected(rule.category, categories) and any(
+                pattern.fullmatch(cand) for cand in candidates
+            ):
                 where = f" ({site.library})" if site.library else ""
                 yield Hit(
                     rule.id,
@@ -246,8 +270,13 @@ _RULE_ANCHORS: dict[str, tuple[bool, tuple[str, ...]]] = {
             "access_token",
             "access-token",
             "accesstoken",
+            "client_secret",
+            "client-secret",
         ),
     ),
+    "persistence.win_run_key": (True, ("currentversion\\run",)),
+    "persistence.linux_ld_preload": (False, ("/etc/ld.so.preload", "LD_AUDIT")),
+    "network.linux_raw_socket": (False, ("AF_PACKET", "SOCK_RAW")),
 }
 _BATCH_IP_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}(:\d{1,5})?$", re.MULTILINE)
 _BATCH_ENTROPY_RE = re.compile(
@@ -277,7 +306,7 @@ def extract_strings(
     *,
     stats: ExtractStats | None = None,
 ) -> Iterator[tuple[int, str]]:
-    """从块字节里提取可打印 ASCII 串（长度 4 到 4096）：(地址, 文本)。不依赖分析是否完成。"""
+    """从块字节里提取可打印 ASCII 串（长度 4-4096）与 UTF-16LE 宽串（4-2048 字符）：(地址, 文本)。"""
 
     produced = 0
     for block in blocks:
@@ -293,6 +322,15 @@ def extract_strings(
             if stats is not None:
                 stats.produced = produced
             yield block.start + match.start(), match.group().decode("ascii")
+        for match in _UTF16LE_PRINTABLE.finditer(view):
+            if produced >= limit:
+                if stats is not None:
+                    stats.truncated = True
+                return
+            produced += 1
+            if stats is not None:
+                stats.produced = produced
+            yield block.start + match.start(), match.group().decode("utf-16-le")
 
 
 def shannon_entropy(text: str) -> float:

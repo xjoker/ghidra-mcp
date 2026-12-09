@@ -60,6 +60,54 @@ _SYSTEM_SO = frozenset(
         "libgles.so",
     }
 )
+_SYSTEM_DLL_PREFIXES = ("api-ms-win-", "ext-ms-win-")
+_SYSTEM_DLL = frozenset(
+    {
+        "kernel32.dll",
+        "kernelbase.dll",
+        "ntdll.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "advapi32.dll",
+        "shell32.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "ws2_32.dll",
+        "winhttp.dll",
+        "wininet.dll",
+        "crypt32.dll",
+        "bcrypt.dll",
+        "msvcrt.dll",
+        "ucrtbase.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "comctl32.dll",
+        "comdlg32.dll",
+        "shlwapi.dll",
+        "rpcrt4.dll",
+        "secur32.dll",
+        "psapi.dll",
+        "dbghelp.dll",
+        "version.dll",
+        "iphlpapi.dll",
+        "netapi32.dll",
+        "userenv.dll",
+        "wtsapi32.dll",
+        "imm32.dll",
+        "setupapi.dll",
+        "winmm.dll",
+        "mpr.dll",
+        "dnsapi.dll",
+        "cfgmgr32.dll",
+        "powrprof.dll",
+        "uxtheme.dll",
+        "dwmapi.dll",
+        "dxgi.dll",
+        "d3d11.dll",
+        "opengl32.dll",
+    }
+)
 
 
 # ---- 公共：程序格式与会话分组 ------------------------------------------------------------------
@@ -71,7 +119,9 @@ def _format_of(program: Any) -> str:
         return "macho"
     if "ELF" in executable_format:
         return "elf"
-    raise ToolInputError("只支持 Mach-O 与 ELF 程序；当前程序是另一种格式")
+    if "Portable Executable (PE)" in executable_format or executable_format == "PE":
+        return "pe"
+    raise ToolInputError("只支持 Mach-O、ELF 与 PE 程序；当前程序是另一种格式")
 
 
 def _address_string(address: Any) -> str | None:
@@ -90,6 +140,16 @@ def _linked_libraries(program: Any, format_name: str) -> list[str]:
             return [str(item) for item in _read_elf(program, 1).info["needed"]]
         except Exception:  # noqa: BLE001 - 读不到 ELF 头时放弃这条附加信息
             return []
+    if format_name == "pe":
+        try:
+            manager = program.getExternalManager()
+            return [
+                str(name)
+                for name in manager.getExternalLibraryNames()
+                if crossbinary.library_key(str(name)) is not None
+            ]
+        except Exception:  # noqa: BLE001 - 外部库表不可读时放弃这条附加信息
+            return []
     try:
         with _open_macho_header(program) as header:
             return [
@@ -103,7 +163,11 @@ def _linked_libraries(program: Any, format_name: str) -> list[str]:
 
 def _is_system_library(library: str) -> bool:
     key = crossbinary.library_key(library)
-    return library.startswith(_SYSTEM_LIBRARY_PREFIXES) or key in _SYSTEM_SO
+    return (
+        library.startswith(_SYSTEM_LIBRARY_PREFIXES)
+        or key in _SYSTEM_SO
+        or (key is not None and (key in _SYSTEM_DLL or key.startswith(_SYSTEM_DLL_PREFIXES)))
+    )
 
 
 # ---- 调用点 -------------------------------------------------------------------------------------
@@ -523,14 +587,12 @@ def register_triage_tools(
         wanted = None
         if categories is not None:
             if not categories or set(categories) - set(CATEGORIES):
-                raise ToolInputError(
-                    "categories 必须是 anti_debug、environment_detection、dynamic_loading、"
-                    "crypto_constants、weak_crypto、tls_trust、unsafe_api、network_endpoints、"
-                    "secrets 的非空子集"
-                )
+                raise ToolInputError(f"categories 必须是 {'、'.join(CATEGORIES)} 的非空子集")
             wanted = frozenset(categories)
         program = workspace.get(program_id).getCurrentProgram()
         format_name = _format_of(program)
+        ptr_size_fn = getattr(program, "getDefaultPointerSize", None)
+        bits = int(ptr_size_fn()) * 8 if callable(ptr_size_fn) else None
         sites = [
             ImportSite(str(location.getLabel()), str(location.getLibraryName()), handle=location)
             for location in _imports(program)
@@ -538,7 +600,9 @@ def register_triage_tools(
         image = _load_memory_image(program, workspace=workspace, program_id=program_id)
         import_hits = [
             _promote_deny_attach(program, hit)
-            for hit in security.match_imports(sites, categories=wanted)
+            for hit in security.match_imports(
+                sites, categories=wanted, format_kind=format_name, bits=bits
+            )
         ]
         string_stats = security.ExtractStats()
         strings = security.extract_strings(image.blocks, stats=string_stats)

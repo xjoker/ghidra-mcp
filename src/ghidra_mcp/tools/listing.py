@@ -61,6 +61,36 @@ def _unquote_string_value(value: str) -> str:
     return value
 
 
+def _extract_plate_comment(data: Any) -> str | None:
+    get_comment = getattr(data, "getComment", None)
+    if not callable(get_comment):
+        return None
+    comment: Any = None
+    try:
+        from ghidra.program.model.listing import CommentType
+
+        comment = get_comment(CommentType.PLATE)
+    except Exception:
+        try:
+            comment = get_comment(3)
+        except Exception:
+            return None
+    if comment is None:
+        return None
+    text = str(comment).strip()
+    return text if text else None
+
+
+def _extract_string_value(data: Any) -> str | None:
+    if data.hasStringValue():
+        return str(data.getDefaultValueRepresentation())
+    data_type = data.getDataType()
+    type_name = "" if data_type is None else str(data_type)
+    if "StringIDItem" in type_name:
+        return _extract_plate_comment(data)
+    return None
+
+
 def _build_string_matcher(
     needle: str,
     *,
@@ -593,16 +623,20 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         def _scan_all() -> tuple[dict[str, object], ...]:
             listing = workspace.get(program_id).getCurrentProgram().getListing()
-            return tuple(
-                {
-                    "address": str(data.getAddress()),
-                    "length": int(data.getLength()),
-                    "data_type": str(data.getDataType()),
-                    "value": str(data.getDefaultValueRepresentation()),
-                }
-                for data in listing.getDefinedData(True)
-                if data.hasStringValue()
-            )
+            items: list[dict[str, object]] = []
+            for data in listing.getDefinedData(True):
+                value = _extract_string_value(data)
+                if value is None:
+                    continue
+                items.append(
+                    {
+                        "address": str(data.getAddress()),
+                        "length": int(data.getLength()),
+                        "data_type": str(data.getDataType()),
+                        "value": value,
+                    }
+                )
+            return tuple(items)
 
         cached_loader = getattr(workspace, "cached_strings", None)
         if callable(cached_loader):
@@ -613,20 +647,22 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             return list(rows[offset : offset + limit])
 
         listing = workspace.get(program_id).getCurrentProgram().getListing()
-        values = (data for data in listing.getDefinedData(True) if data.hasStringValue())
-        if matcher is not None:
-            values = (
-                data for data in values if matcher(str(data.getDefaultValueRepresentation()))
-            )
-        return [
-            {
-                "address": str(data.getAddress()),
-                "length": int(data.getLength()),
-                "data_type": str(data.getDataType()),
-                "value": str(data.getDefaultValueRepresentation()),
-            }
-            for data in _page(values, offset=offset, limit=limit)
-        ]
+
+        def _iter_strings() -> Iterable[dict[str, object]]:
+            for data in listing.getDefinedData(True):
+                value = _extract_string_value(data)
+                if value is None:
+                    continue
+                if matcher is not None and not matcher(value):
+                    continue
+                yield {
+                    "address": str(data.getAddress()),
+                    "length": int(data.getLength()),
+                    "data_type": str(data.getDataType()),
+                    "value": value,
+                }
+
+        return _page(_iter_strings(), offset=offset, limit=limit)
 
     def _symbols_list_can_bypass_busy(
         program_id: str,

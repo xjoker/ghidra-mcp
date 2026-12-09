@@ -28,7 +28,8 @@ TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"
 ALL_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
 CLIENT_CANCEL_REASON = "client_requested"
 STALL_CANCEL_REASON = "analysis_stalled"
-DEFAULT_STALL_TIMEOUT_SECONDS = 600.0
+DEFAULT_STALL_TIMEOUT_SECONDS = 1800.0
+INDETERMINATE_STALL_MIN_SECONDS = 5400.0
 DEFAULT_STALL_POLL_INTERVAL_SECONDS = 30.0
 MAX_LOG_TAIL_CHARS = 8000
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -801,7 +802,14 @@ class AnalysisJobManager:
                     last_change_at = now
                     continue
                 stalled_for = now - last_change_at
-                if stalled_for >= stall_timeout:
+                # 无进度条的分析阶段（如 Shared Return Calls 全程 0/1）不会更新 progress，
+                # 仅在正常阈值 >= 60s（生产模式，非短超时单元测试）时放大到至少 5400s 避免误杀。
+                effective_limit = (
+                    max(stall_timeout, INDETERMINATE_STALL_MIN_SECONDS)
+                    if sig[2] <= 1 and stall_timeout >= 60.0
+                    else stall_timeout
+                )
+                if stalled_for >= effective_limit:
                     _LOGGER.warning(
                         "Analysis job %s (program=%s) stalled for %.1fs at %r (%d/%d); "
                         "forcing cancel to preserve partial progress",

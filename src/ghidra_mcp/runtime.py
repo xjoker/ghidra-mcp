@@ -288,7 +288,7 @@ class ImportOptions:
 
 @dataclass(slots=True)
 class _ProgramRecord:
-    path: Path
+    path: Path | None
     context: Any
     api: Any
     project_key: tuple[str, str]
@@ -772,6 +772,44 @@ class GhidraRuntime:
         finally:
             project.close()
 
+    def existing_project_context(
+        self,
+        *,
+        project_location: Path,
+        project_name: str,
+    ) -> Any:
+        """直接打开已有 Ghidra 项目中的主程序，不依赖原始二进制文件路径。"""
+
+        test_factory = getattr(self.pyghidra, "_existing_project_context_factory", None)
+        if test_factory is not None:
+            return test_factory(project_location=project_location, project_name=project_name)
+        return self._open_existing_project_context(
+            project_location=project_location,
+            project_name=project_name,
+        )
+
+    @contextmanager
+    def _open_existing_project_context(
+        self,
+        *,
+        project_location: Path,
+        project_name: str,
+    ) -> Iterator[Any]:
+        project = self.pyghidra.open_project(project_location, project_name, create=False)
+        project_path = self._existing_program_path(project, project_name)
+        try:
+            existing_context = self.pyghidra.program_context(project, project_path)
+            program = existing_context.__enter__()
+            try:
+                yield self._flat_api(program)
+            except BaseException:
+                if not existing_context.__exit__(*sys.exc_info()):
+                    raise
+            else:
+                existing_context.__exit__(None, None, None)
+        finally:
+            project.close()
+
     @staticmethod
     def _existing_program_path(project: Any, program_name: str) -> str:
         """项目按内容建立，优先命中同名程序，其次命中单程序或多 DEX APK 的主程序（如 classes.dex）。"""
@@ -1229,6 +1267,11 @@ class ProgramWorkspace:
         except Exception:
             _LOGGER.warning("取消程序 %s 后台预热失败", program_id, exc_info=True)
 
+    def cancel_prewarm(self, program_id: str) -> None:
+        """立即取消某程序的后台预热任务（如在提交分析任务前）。"""
+
+        self._invoke_prewarm_cancel(program_id)
+
     def _resolve_cache_paths_for_program(self, program: Any) -> tuple[Path | None, Path | None]:
         with self._lock:
             for program_id, record in self._programs.items():
@@ -1350,6 +1393,86 @@ class ProgramWorkspace:
                 self._invoke_prewarm(program_id)
         return OpenedProgram(program_id, False)
 
+    def _find_restorable_manifest(
+        self, program_id: str
+    ) -> tuple[str, dict[str, object] | None, str | None] | None:
+        if self.project_location is None or not self.project_location.is_dir():
+            return None
+        for manifest in sorted(self.project_location.glob("*.mcp_session.json")):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if data.get("program_id") != program_id:
+                continue
+            project_name = data.get("project_name")
+            if (
+                not isinstance(project_name, str)
+                or not project_name
+                or project_name in {".", ".."}
+                or Path(project_name).name != project_name
+            ):
+                continue
+            if not (self.project_location / f"{project_name}.gpr").is_file():
+                continue
+            src = data.get("source") if isinstance(data.get("source"), dict) else None
+            fat_arch = data.get("fat_arch") if isinstance(data.get("fat_arch"), str) else None
+            return project_name, src, fat_arch
+        return None
+
+    def restore_program(self, program_id: str) -> OpenedProgram:
+        """从磁盘会话清单与 .gpr 项目直接恢复历史会话，不要求原始二进制仍存在于磁盘。"""
+
+        with self._lock:
+            if program_id in self._programs:
+                return OpenedProgram(program_id, True)
+        found = self._find_restorable_manifest(program_id)
+        if found is None or self.project_location is None:
+            raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}")
+        project_name, source, fat_arch = found
+        project_key = (str(self.project_location), project_name)
+        with self._project_locks.hold("/".join(project_key)):
+            with self._lock:
+                if program_id in self._programs:
+                    return OpenedProgram(program_id, True)
+                existing = next(
+                    (
+                        existing_id
+                        for existing_id, record in self._programs.items()
+                        if record.project_key == project_key
+                    ),
+                    None,
+                )
+            if existing is not None:
+                return OpenedProgram(existing, True)
+            self.runtime.ensure_started()
+            context = self.runtime.existing_project_context(
+                project_location=self.project_location,
+                project_name=project_name,
+            )
+            try:
+                api = context.__enter__()
+            except FileNotFoundError as error:
+                raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}") from error
+            with self._lock:
+                self._programs[program_id] = _ProgramRecord(
+                    None,
+                    context,
+                    api,
+                    project_key,
+                    fat_arch,
+                    source,
+                )
+            get_program = getattr(api, "getCurrentProgram", None)
+            should_prewarm = False
+            if callable(get_program):
+                current_program = get_program()
+                self._refresh_objc_pending_state(program_id, current_program)
+                should_prewarm = self._is_program_analyzed(current_program)
+            if should_prewarm:
+                self._invoke_prewarm(program_id)
+        return OpenedProgram(program_id, False)
+
     @staticmethod
     def _write_session_manifest(
         location: Path,
@@ -1467,7 +1590,9 @@ class ProgramWorkspace:
         """已打开会话背后的服务端文件路径；仅供服务端内部判断文件是否在用，绝不返回给客户端。"""
 
         with self._lock:
-            return {str(record.path) for record in self._programs.values()}
+            return {
+                str(record.path) for record in self._programs.values() if record.path is not None
+            }
 
     def source_of(self, program_id: str) -> dict[str, object] | None:
         with self._lock:
@@ -1520,11 +1645,26 @@ class ProgramWorkspace:
 
         with self._lock:
             record = self._programs.get(program_id)
-        if record is None:
+        if record is None or record.path is None:
             return None
         try:
             return record.path.stat().st_size
         except OSError:
+            return None
+
+    def executable_code_bytes(self, program_id: str) -> int | None:
+        """返回已打开程序可执行且已初始化内存块的总字节数；不可用时返回 None。"""
+
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return None
+        get_program = getattr(record.api, "getCurrentProgram", None)
+        if not callable(get_program):
+            return None
+        try:
+            return analyzers.executable_code_bytes(get_program())
+        except Exception:
             return None
 
     def _flush_program_save(self, program_id: str) -> None:

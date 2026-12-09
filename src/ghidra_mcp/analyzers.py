@@ -14,8 +14,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import get_close_matches
 import json
+import os
+import re
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 from . import swift_demangler
 from .transaction import program_transaction
@@ -33,6 +35,9 @@ SWIFT_DEMANGLER = "Demangler Swift"
 # 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
 _SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
 DEFAULT_PROFILE = "fast"
+LARGE_BINARY_THRESHOLD_BYTES = 50 * 1024 * 1024
+_PE_FORMAT_RE = re.compile(r"\bpe\b")
+_ELF_FORMAT_RE = re.compile(r"\belf\b")
 # 档位 -> 该档位关闭的分析器；其余分析器保持 Ghidra 默认。
 PROFILES: Mapping[str, frozenset[str]] = {
     "fast": frozenset(
@@ -49,6 +54,21 @@ PROFILES: Mapping[str, frozenset[str]] = {
     ),
     "full": frozenset(),
 }
+_FAST_PE_DISABLED: frozenset[str] = frozenset(
+    {
+        OBJC_MESSAGE_ANALYZER,
+        CREATE_ADDRESS_TABLES_ANALYZER,
+        SHARED_RETURN_CALLS_ANALYZER,
+    }
+)
+_FAST_ELF_DISABLED: frozenset[str] = frozenset(
+    {
+        OBJC_MESSAGE_ANALYZER,
+        CALL_FIXUP_ANALYZER,
+        CREATE_ADDRESS_TABLES_ANALYZER,
+        SHARED_RETURN_CALLS_ANALYZER,
+    }
+)
 # 档位 -> 该档位覆盖的分析器子选项（Analyzers 选项表里的 "<Analyzer>.<Option>" 键）。
 PROFILE_SUB_OPTIONS: Mapping[str, Mapping[str, object]] = {
     "fast": {
@@ -106,19 +126,129 @@ def require_analyzer(name: str, known: Iterable[str]) -> str:
     return name
 
 
+@dataclass(frozen=True, slots=True)
+class ProgramTraits:
+    """程序的格式、可执行代码体量与语言特征，用于自适应选择 fast 档位分析器。"""
+
+    format_kind: Literal["pe", "elf", "macho", "other"]
+    code_bytes: int | None = None
+    language_id: str | None = None
+
+
+def _large_binary_threshold_bytes() -> int:
+    raw = os.environ.get("GHIDRA_MCP_LARGE_BINARY_MB", "").strip()
+    if not raw:
+        return LARGE_BINARY_THRESHOLD_BYTES
+    try:
+        mb = float(raw)
+    except ValueError:
+        return LARGE_BINARY_THRESHOLD_BYTES
+    if mb <= 0:
+        return LARGE_BINARY_THRESHOLD_BYTES
+    return int(mb * 1024 * 1024)
+
+
+def executable_code_bytes(program: Any) -> int | None:
+    """汇总程序中所有已初始化且可执行内存块的字节数；不可用时返回 None。"""
+
+    if program is None:
+        return None
+    get_memory = getattr(program, "getMemory", None)
+    if not callable(get_memory):
+        return None
+    try:
+        memory = get_memory()
+        if memory is None:
+            return None
+        get_blocks = getattr(memory, "getBlocks", None)
+        if not callable(get_blocks):
+            return None
+        total = 0
+        for block in get_blocks():
+            if block.isInitialized() and block.isExecute():
+                total += int(block.getSize())
+        return total
+    except Exception:
+        return None
+
+
+def detect_program_traits(program: Any) -> ProgramTraits:
+    """从 Ghidra Program 提取格式类别、可执行代码字节数与语言标识。"""
+
+    fmt_text = ""
+    get_fmt = getattr(program, "getExecutableFormat", None)
+    if callable(get_fmt):
+        try:
+            raw_fmt = get_fmt()
+            if raw_fmt is not None:
+                fmt_text = str(raw_fmt)
+        except Exception:
+            fmt_text = ""
+    fmt_lower = fmt_text.lower()
+    if "mach-o" in fmt_lower or "macho" in fmt_lower:
+        format_kind: Literal["pe", "elf", "macho", "other"] = "macho"
+    elif _ELF_FORMAT_RE.search(fmt_lower) is not None:
+        format_kind = "elf"
+    elif "portable executable" in fmt_lower or _PE_FORMAT_RE.search(fmt_lower) is not None:
+        format_kind = "pe"
+    else:
+        format_kind = "other"
+
+    code_bytes = executable_code_bytes(program)
+
+    language_id: str | None = None
+    get_lang = getattr(program, "getLanguageID", None)
+    if callable(get_lang):
+        try:
+            raw_lang = get_lang()
+            if raw_lang is not None:
+                language_id = str(raw_lang)
+        except Exception:
+            language_id = None
+
+    return ProgramTraits(format_kind=format_kind, code_bytes=code_bytes, language_id=language_id)
+
+
+def fast_disabled_analyzers(traits: ProgramTraits | None) -> frozenset[str]:
+    """根据程序特征决定 fast 档位要关闭的分析器集合。"""
+
+    threshold = _large_binary_threshold_bytes()
+    if (
+        traits is None
+        or traits.format_kind == "macho"
+        or (traits.code_bytes is not None and traits.code_bytes >= threshold)
+    ):
+        return PROFILES["fast"]
+    if traits.format_kind == "pe":
+        return _FAST_PE_DISABLED
+    if traits.format_kind == "elf":
+        return _FAST_ELF_DISABLED
+    return PROFILES["fast"]
+
+
 def plan_for_profile(
     profile: str,
     overrides: Mapping[str, bool] | None,
     known_analyzers: Iterable[str],
+    *,
+    traits: ProgramTraits | None = None,
 ) -> AnalysisPlan:
     if profile not in PROFILES:
         raise AnalyzerSelectionError(f"profile 必须是 {' 或 '.join(sorted(PROFILES))}")
     known = tuple(known_analyzers)
-    effective = {name: False for name in sorted(PROFILES[profile])}
+    disabled = (
+        fast_disabled_analyzers(traits)
+        if profile == "fast" and traits is not None
+        else PROFILES[profile]
+    )
+    effective = {name: False for name in sorted(disabled)}
     for name, enabled in (overrides or {}).items():
         effective[require_analyzer(name, known)] = bool(enabled)
     label = profile if not overrides else f"{profile}+overrides"
-    sub_options = tuple(sorted(PROFILE_SUB_OPTIONS.get(profile, {}).items()))
+    sub_opts = dict(PROFILE_SUB_OPTIONS.get(profile, {}))
+    if profile == "fast" and traits is not None and DECOMPILER_SWITCH_ANALYZER not in disabled:
+        sub_opts[f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)"] = 5
+    sub_options = tuple(sorted(sub_opts.items()))
     return AnalysisPlan(label, profile, tuple(sorted(effective.items())), sub_options=sub_options)
 
 

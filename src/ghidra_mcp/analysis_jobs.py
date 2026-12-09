@@ -503,6 +503,14 @@ class AnalysisJobManager:
             job_id = str(job["analysis_job_id"])
             if timeout_seconds is not None and timeout_seconds > 0:
                 self._timeouts[job_id] = int(timeout_seconds)
+            cancel_prewarm = getattr(self.workspace, "cancel_prewarm", None)
+            if not callable(cancel_prewarm):
+                cancel_prewarm = getattr(self.workspace, "_invoke_prewarm_cancel", None)
+            if callable(cancel_prewarm):
+                try:
+                    cancel_prewarm(program_id)
+                except Exception:
+                    _LOGGER.warning("提交分析任务前取消程序 %s 后台预热失败", program_id, exc_info=True)
             try:
                 submit(job_id)
             except BaseException:
@@ -722,15 +730,18 @@ class AnalysisJobManager:
                 monitor.cancel()
 
     def _analysis_weight(self, program_id: str) -> int:
-        size_getter = getattr(self.workspace, "binary_size_bytes", None)
         size_bytes: int | None = None
-        if callable(size_getter):
+        for attr in ("executable_code_bytes", "binary_size_bytes"):
+            getter = getattr(self.workspace, attr, None)
+            if not callable(getter):
+                continue
             try:
-                raw = size_getter(program_id)
-                if isinstance(raw, int) and raw >= 0:
+                raw = getter(program_id)
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
                     size_bytes = raw
+                    break
             except Exception:
-                size_bytes = None
+                continue
         if size_bytes is None:
             return 1
         return WeightedAnalysisSemaphore.weight_for_size(size_bytes)

@@ -68,6 +68,7 @@ def register_program_tools(
     def program_open(
         binary_path: str | None = None,
         file_id: str | None = None,
+        program_id: str | None = None,
         analyze: bool = True,
         language_id: str | None = None,
         compiler_spec_id: str | None = None,
@@ -78,9 +79,11 @@ def register_program_tools(
         member: str | None = None,
         base_address: str | None = None,
     ) -> dict[str, object]:
-        if (binary_path is None) == (file_id is None):
-            raise ToolInputError("必须且只能提供 binary_path 或 file_id 之一")
+        provided = sum(item is not None for item in (binary_path, file_id, program_id))
+        if provided != 1:
+            raise ToolInputError("必须且只能提供 binary_path、file_id 或 program_id 之一")
         for label, value in (
+            ("program_id", program_id),
             ("language_id", language_id),
             ("compiler_spec_id", compiler_spec_id),
             ("loader", loader),
@@ -90,6 +93,19 @@ def register_program_tools(
         ):
             if value is not None and not value.strip():
                 raise ToolInputError(f"{label} 不能为空字符串")
+        if program_id is not None and any(
+            opt is not None
+            for opt in (
+                language_id,
+                compiler_spec_id,
+                loader,
+                fat_arch,
+                dyld_image,
+                member,
+                base_address,
+            )
+        ):
+            raise ToolInputError("恢复已有会话 program_id 时不能同时指定导入选项")
         if dyld_image is not None and fat_arch is not None:
             raise ToolInputError("dyld_image 与 fat_arch 互斥：缓存镜像不是胖二进制切片")
         if member is not None and file_id is None:
@@ -116,19 +132,34 @@ def register_program_tools(
             base_address=base,
         )
         try:
-            return _open(binary_path, file_id, member, analyze, requested, analysis_profile)
+            return _open(
+                binary_path,
+                file_id,
+                program_id,
+                member,
+                analyze,
+                requested,
+                analysis_profile,
+            )
         except (MachoError, dyld.DyldError) as error:
             raise ToolInputError(str(error)) from error
 
     def _open(
         binary_path: str | None,
         file_id: str | None,
+        restore_id: str | None,
         member: str | None,
         analyze: bool,
         requested: ImportOptions,
         analysis_profile: str,
     ) -> dict[str, object]:
-        if file_id is not None:
+        if restore_id is not None:
+            opened = workspace.restore_program(restore_id.strip())
+            result: dict[str, object] = {
+                "program_id": opened.program_id,
+                "source": workspace.source_of(opened.program_id),
+            }
+        elif file_id is not None:
             stored = _resolve(file_id, member)
             if member is None:
                 _refuse_whole_archive(stored)
@@ -146,7 +177,7 @@ def register_program_tools(
                 client_name=f"file_id {stored.file_id}",
                 source=stored.source,
             )
-            result: dict[str, object] = {
+            result = {
                 "program_id": opened.program_id,
                 "file_id": stored.file_id,
                 "source": stored.source,
@@ -203,7 +234,11 @@ def register_program_tools(
                 "status": "already_analyzed",
                 "analysis_profile": recorded,
             }
-        plan = analyzers.plan_for_profile(analysis_profile, None, ())
+        api = workspace.get(program_id)
+        get_program = getattr(api, "getCurrentProgram", None)
+        current_program = get_program() if callable(get_program) else None
+        traits = analyzers.detect_program_traits(current_program) if current_program is not None else None
+        plan = analyzers.plan_for_profile(analysis_profile, None, (), traits=traits)
         try:
             job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
         except BaseException:
@@ -303,6 +338,7 @@ def register_program_tools(
 何时使用：分析任何二进制前首先调用；上传的文件用 file_upload_create 取得 file_id，先 file_inspect 看清格式，预置在输入根目录的文件用 binary_path；IPA 的组件、APK 里的 lib/<abi>/*.so 用 member 直接打开；自动识别不对或是原始镜像时先 program_loaders 选加载器与语言；系统框架只存在于 dyld_shared_cache，先 dyld_cache_images 再带 dyld_image 调用；iOS 通用二进制先不带 fat_arch 调用一次即可读到切片列表；analyze=true 后用 analysis_status 轮询（分析期间可以继续操作其他程序），已有会话时改用 program_list；追求最完整的 Objective-C 消息解析且愿意等待时传 analysis_profile=full。
 """,
             program_open,
+            scope="workspace",
             contract_version=6,
         ),
         ToolDefinition(

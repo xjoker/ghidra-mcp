@@ -15,6 +15,7 @@ from math import log2
 import re
 from typing import Any
 
+from .apihash_floss import extract_stack_strings, scan_api_hashes
 from .jni import Block
 from .security_rules import (
     BENIGN_URL_HOSTS,
@@ -581,3 +582,35 @@ def collect(
         )
     )
     return ScanResult(tuple(kept), dict(totals))
+
+
+# ---- 可选深度扫描：API 哈希常量与栈字符串（不计入默认 security_scan 路径） --------------------------
+
+
+def _blocks_to_tuples(blocks: Iterable[Block]) -> list[tuple[int, bytes, bool]]:
+    result: list[tuple[int, bytes, bool]] = []
+    for block in blocks:
+        raw = block.data.view() if hasattr(block.data, "view") else block.data
+        result.append((block.start, raw, block.executable))
+    return result
+
+
+def scan_api_hashes_in_image(
+    blocks: Iterable[Block],
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]]:
+    """按需扫描镜像可执行块中的 WinAPI 哈希立即数（ROR13 / DJB2 / CRC32）。"""
+
+    return scan_api_hashes(_blocks_to_tuples(blocks), limit=limit)
+
+
+def scan_stack_strings_in_image(
+    blocks: Iterable[Block],
+    *,
+    min_len: int = 5,
+    limit: int = 100,
+) -> list[dict[str, object]]:
+    """按需提取镜像可执行块中的 x86/x64 FLOSS 风格栈字符串。"""
+
+    return extract_stack_strings(_blocks_to_tuples(blocks), min_len=min_len, limit=limit)

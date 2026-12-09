@@ -24,7 +24,7 @@ from typing import Any
 
 @dataclass(frozen=True, slots=True)
 class SandboxLimits:
-    max_steps: int = 50_000
+    max_steps: int = 250_000
     timeout_seconds: float = 30.0
     max_output_chars: int = 32_000
     max_collection_items: int = 50_000
@@ -57,10 +57,17 @@ _ALLOWED_EXCEPT_TYPES: dict[str, type[Exception]] = {
     "ValueError": ValueError,
     "KeyError": KeyError,
     "TypeError": TypeError,
+    "NameError": NameError,
     "IndexError": IndexError,
     "RuntimeError": RuntimeError,
     "ZeroDivisionError": ZeroDivisionError,
+    "AttributeError": AttributeError,
 }
+
+_ALLOWED_TEXT_ENCODINGS: frozenset[str] = frozenset(
+    {"utf-8", "utf8", "ascii", "latin-1", "latin1"}
+)
+_ALLOWED_TEXT_ERRORS: frozenset[str] = frozenset({"strict", "replace", "ignore"})
 
 _ALLOWED_AST_NODES: tuple[type[ast.AST], ...] = (
     ast.Module,
@@ -572,8 +579,8 @@ class _SandboxEvaluator:
         self._log_chars = 0
         self._truncated = False
 
-        self._ghidra_names = sorted(ghidra_api.keys())
-        self._triage_names = sorted(triage_api.keys()) if triage_api else []
+        self._ghidra_names = sorted(k for k in ghidra_api if not k.startswith("_"))
+        self._triage_names = sorted(k for k in (triage_api or {}) if not k.startswith("_"))
         self._api_docs = dict(api_docs) if api_docs else {}
 
         ghidra_entries = {
@@ -590,6 +597,7 @@ class _SandboxEvaluator:
         self._triage_ns = _Namespace("triage", triage_entries)
 
         self._safe_methods = self._build_safe_methods()
+        self._safe_type_methods: dict[type, dict[str, Callable[..., Any]]] = {}
         self._builtins_scope = _Scope(self._build_builtins())
 
     @property
@@ -613,7 +621,8 @@ class _SandboxEvaluator:
             current = self._steps
         if current > self.limits.max_steps:
             raise SandboxError(
-                f"Execution exceeded max_steps limit ({self.limits.max_steps})"
+                f"Execution exceeded max_steps limit "
+                f"(steps={current}, max_steps={self.limits.max_steps})"
             )
         if current % _TIMEOUT_CHECK_STRIDE == 0:
             self.check_timeout()
@@ -763,6 +772,33 @@ class _SandboxEvaluator:
                 result.update(items)
             return result
 
+        def _bytes_hex(b: bytes, *args: Any) -> str:
+            self._check_str_size(len(b) * 2)
+            res = b.hex(*args)
+            self._check_str_size(len(res))
+            return res
+
+        def _bytes_decode(
+            b: bytes, encoding: str = "utf-8", errors: str = "strict"
+        ) -> str:
+            if not isinstance(encoding, str):
+                raise TypeError("decode() encoding must be a str")
+            if not isinstance(errors, str):
+                raise TypeError("decode() errors must be a str")
+            enc_norm = encoding.lower()
+            if enc_norm not in _ALLOWED_TEXT_ENCODINGS:
+                raise SandboxSecurityError(
+                    f"Encoding '{encoding}' is not allowed in sandbox"
+                )
+            if errors not in _ALLOWED_TEXT_ERRORS:
+                raise SandboxSecurityError(
+                    f"Error handler '{errors}' is not allowed in sandbox"
+                )
+            self._check_str_size(len(b))
+            res = b.decode(enc_norm, errors=errors)
+            self._check_str_size(len(res))
+            return res
+
         return {
             str: {
                 "lower": str.lower,
@@ -849,6 +885,15 @@ class _SandboxEvaluator:
                 "count": tuple.count,
                 "index": tuple.index,
             },
+            bytes: {
+                "hex": _bytes_hex,
+                "decode": _bytes_decode,
+                "find": bytes.find,
+                "rfind": bytes.rfind,
+                "count": bytes.count,
+                "startswith": bytes.startswith,
+                "endswith": bytes.endswith,
+            },
         }
 
     def _build_builtins(self) -> dict[str, Any]:
@@ -865,26 +910,62 @@ class _SandboxEvaluator:
                 text = json.dumps(_to_json_safe(value), ensure_ascii=False)
             self._append_log(text)
 
-        def _safe_help(name: str | None = None) -> list[str] | str:
+        def _safe_help(name: Any = None) -> list[str] | str:
             if name is None:
                 names = [f"ghidra.{k}" for k in self._ghidra_names] + [
                     f"triage.{k}" for k in self._triage_names
                 ]
                 return sorted(names)
-            if not isinstance(name, str):
-                raise TypeError("help(name) expects a string or None")
-            candidates = [name]
-            if name.startswith("ghidra."):
-                candidates.append(name.removeprefix("ghidra."))
-            elif name.startswith("triage."):
-                candidates.append(name.removeprefix("triage."))
+            if isinstance(name, _Namespace):
+                return sorted(
+                    f"{name._ns_name}.{k}"
+                    for k in name._entries
+                    if not k.startswith("_")
+                )
+            if isinstance(name, _ApiCallable):
+                lookup_name = name.name
+            elif isinstance(name, _SafeBuiltin):
+                lookup_name = name.name
+            elif isinstance(name, str):
+                lookup_name = name
             else:
-                candidates.append(f"ghidra.{name}")
-                candidates.append(f"triage.{name}")
+                raise TypeError(
+                    "help() expects a string, namespace, API callable, or None"
+                )
+            candidates = [lookup_name]
+            if lookup_name.startswith("ghidra."):
+                candidates.append(lookup_name.removeprefix("ghidra."))
+            elif lookup_name.startswith("triage."):
+                candidates.append(lookup_name.removeprefix("triage."))
+            else:
+                candidates.append(f"ghidra.{lookup_name}")
+                candidates.append(f"triage.{lookup_name}")
             for key in candidates:
                 if key in self._api_docs:
                     return self._api_docs[key]
-            return f"No documentation found for '{name}'. Call help() to list available APIs."
+            return f"No documentation found for '{lookup_name}'. Call help() to list available APIs."
+
+        def _safe_dir(obj: Any = None) -> list[str]:
+            if obj is None:
+                return sorted(
+                    k for k in self._builtins_scope.values if not k.startswith("_")
+                )
+            if isinstance(obj, _Namespace):
+                return sorted(k for k in obj._entries if not k.startswith("_"))
+            if isinstance(obj, dict):
+                return sorted(
+                    k
+                    for k in obj
+                    if isinstance(k, str) and not k.startswith("_")
+                )
+            if isinstance(obj, _SafeBuiltin) and obj.type_obj is not None:
+                methods = set(self._safe_methods.get(obj.type_obj, ()))
+                methods.update(self._safe_type_methods.get(obj.type_obj, ()))
+                return sorted(k for k in methods if not k.startswith("_"))
+            type_methods = self._safe_methods.get(type(obj))
+            if type_methods is not None:
+                return sorted(k for k in type_methods if not k.startswith("_"))
+            return []
 
         def _safe_parallel(
             fn: Any,
@@ -973,8 +1054,77 @@ class _SandboxEvaluator:
             self._check_str_size(len(res))
             return res
 
+        def _safe_repr(obj: Any) -> str:
+            res = repr(obj)
+            self._check_str_size(len(res))
+            return res
+
+        def _safe_bytes_fromhex(hex_str: str) -> bytes:
+            if not isinstance(hex_str, str):
+                raise TypeError("bytes_fromhex() expects a string")
+            self._check_str_size(len(hex_str))
+            raw = bytes.fromhex(hex_str)
+            self._check_str_size(len(raw))
+            return raw
+
+        def _safe_hex_to_ascii(hex_str: str) -> str:
+            if not isinstance(hex_str, str):
+                raise TypeError("hex_to_ascii() expects a hex string")
+            self._check_str_size(len(hex_str))
+            cleaned = hex_str.strip()
+            if cleaned.startswith(("0x", "0X")):
+                cleaned = cleaned[2:]
+            raw = bytes.fromhex(cleaned)
+            self._check_str_size(len(raw))
+            return raw.decode("utf-8", errors="replace")
+
+        def _safe_bytes(
+            source: Any = b"",
+            encoding: str | None = None,
+            errors: str = "strict",
+        ) -> bytes:
+            if encoding is not None:
+                if not isinstance(source, str):
+                    raise TypeError("encoding without a string argument")
+                if not isinstance(encoding, str):
+                    raise TypeError("bytes() encoding must be a str")
+                if not isinstance(errors, str):
+                    raise TypeError("bytes() errors must be a str")
+                enc_norm = encoding.lower()
+                if enc_norm not in _ALLOWED_TEXT_ENCODINGS:
+                    raise SandboxSecurityError(
+                        f"Encoding '{encoding}' is not allowed in sandbox"
+                    )
+                if errors not in _ALLOWED_TEXT_ERRORS:
+                    raise SandboxSecurityError(
+                        f"Error handler '{errors}' is not allowed in sandbox"
+                    )
+                self._check_str_size(len(source))
+                res = source.encode(enc_norm, errors=errors)
+                self._check_str_size(len(res))
+                return res
+            if isinstance(source, str):
+                raise TypeError("string argument without an encoding")
+            if isinstance(source, int):
+                if source < 0:
+                    raise ValueError("negative count")
+                self._check_str_size(source)
+                return bytes(source)
+            if isinstance(source, (bytes, bytearray)):
+                self._check_str_size(len(source))
+                return bytes(source)
+            items = self._bounded_materialize(source)
+            self._check_str_size(len(items))
+            return bytes(items)
+
+        self._safe_type_methods = {
+            bytes: {
+                "fromhex": _safe_bytes_fromhex,
+            },
+        }
+
         def _safe_isinstance(obj: Any, classinfo: Any) -> bool:
-            allowed_types = (bool, int, float, str, list, dict, set, tuple)
+            allowed_types = (bool, int, float, str, bytes, list, dict, set, tuple)
 
             def _resolve(spec: Any) -> type | tuple[type, ...]:
                 if isinstance(spec, _SafeBuiltin) and spec.type_obj in allowed_types:
@@ -1101,6 +1251,7 @@ class _SandboxEvaluator:
             "triage": self._triage_ns,
             "parallel": _SafeBuiltin("parallel", _safe_parallel),
             "help": _SafeBuiltin("help", _safe_help),
+            "dir": _SafeBuiltin("dir", _safe_dir),
             "print": _SafeBuiltin("print", _safe_print),
             "emit": _SafeBuiltin("emit", _safe_emit),
             "len": _SafeBuiltin("len", len),
@@ -1116,9 +1267,14 @@ class _SandboxEvaluator:
             "set": _SafeBuiltin("set", _safe_set, type_obj=set),
             "tuple": _SafeBuiltin("tuple", _safe_tuple, type_obj=tuple),
             "str": _SafeBuiltin("str", _safe_str, type_obj=str),
+            "bytes": _SafeBuiltin("bytes", _safe_bytes, type_obj=bytes),
             "int": _SafeBuiltin("int", int, type_obj=int),
             "float": _SafeBuiltin("float", float, type_obj=float),
             "bool": _SafeBuiltin("bool", bool, type_obj=bool),
+            "chr": _SafeBuiltin("chr", chr),
+            "ord": _SafeBuiltin("ord", ord),
+            "divmod": _SafeBuiltin("divmod", divmod),
+            "repr": _SafeBuiltin("repr", _safe_repr),
             "hex": _SafeBuiltin("hex", hex),
             "oct": _SafeBuiltin("oct", oct),
             "bin": _SafeBuiltin("bin", bin),
@@ -1127,6 +1283,8 @@ class _SandboxEvaluator:
             "any": _SafeBuiltin("any", any),
             "all": _SafeBuiltin("all", all),
             "isinstance": _SafeBuiltin("isinstance", _safe_isinstance),
+            "bytes_fromhex": _SafeBuiltin("bytes_fromhex", _safe_bytes_fromhex),
+            "hex_to_ascii": _SafeBuiltin("hex_to_ascii", _safe_hex_to_ascii),
             "re_search": _SafeBuiltin("re_search", _safe_re_search),
             "re_findall": _SafeBuiltin("re_findall", _safe_re_findall),
             "re_sub": _SafeBuiltin("re_sub", _safe_re_sub),
@@ -1611,6 +1769,10 @@ class _SandboxEvaluator:
             obj = self._eval_expr(expr.value, scope)
             if isinstance(obj, _Namespace):
                 return obj._lookup(expr.attr)
+            if isinstance(obj, _SafeBuiltin) and obj.type_obj is not None:
+                cls_methods = self._safe_type_methods.get(obj.type_obj)
+                if cls_methods is not None and expr.attr in cls_methods:
+                    return _SafeBuiltin(f"{obj.name}.{expr.attr}", cls_methods[expr.attr])
             type_methods = self._safe_methods.get(type(obj))
             if type_methods is not None and expr.attr in type_methods:
                 return _BoundSafeMethod(obj, expr.attr, type_methods[expr.attr])

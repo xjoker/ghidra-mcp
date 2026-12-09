@@ -453,3 +453,209 @@ def test_final_timeout_check_prevents_ok_true_after_slow_last_call() -> None:
             ghidra_api={"slow_once": slow_once},
             limits=SandboxLimits(timeout_seconds=0.04),
         )
+
+
+def test_top_level_return_in_control_flow_and_bare_return() -> None:
+    out_if = execute_sandbox_script(
+        "result = 'stale'\nif True:\n    print('early')\n    return {'found': 42}\nresult = 'never'",
+        ghidra_api={},
+    )
+    assert out_if["ok"] is True
+    assert out_if["result"] == {"found": 42}
+    assert out_if["logs"] == ["early"]
+
+    out_loop = execute_sandbox_script(
+        "for i in range(10):\n    if i == 3:\n        return i * 10\nresult = -1",
+        ghidra_api={},
+    )
+    assert out_loop["result"] == 30
+
+    out_bare = execute_sandbox_script("x = 1\nreturn\nx = 2", ghidra_api={})
+    assert out_bare["result"] is None
+
+
+def test_help_accepts_callable_proxies_and_namespaces() -> None:
+    ghidra_api, triage_api, api_docs = _sample_apis()
+    script = """
+result = {
+    "ghidra_fn": help(ghidra.decompile_function),
+    "ghidra_str": help("ghidra.decompile_function"),
+    "triage_fn": help(triage.evaluate),
+    "triage_str": help("triage.evaluate"),
+    "ghidra_ns": help(ghidra),
+    "triage_ns": help(triage),
+}
+"""
+    out = execute_sandbox_script(
+        script,
+        ghidra_api=ghidra_api,
+        triage_api=triage_api,
+        api_docs=api_docs,
+    )
+    assert out["result"]["ghidra_fn"] == out["result"]["ghidra_str"]
+    assert out["result"]["ghidra_fn"] == api_docs["decompile_function"]
+    assert out["result"]["triage_fn"] == out["result"]["triage_str"]
+    assert out["result"]["triage_fn"] == api_docs["triage.evaluate"]
+    assert out["result"]["ghidra_ns"] == [
+        "ghidra.decompile_function",
+        "ghidra.list_functions",
+    ]
+    assert out["result"]["triage_ns"] == ["triage.evaluate"]
+
+    # Internals on proxy callables remain completely inaccessible.
+    for blocked in (
+        "ghidra.decompile_function.__doc__",
+        "ghidra.decompile_function.name",
+        "ghidra.decompile_function.fn",
+    ):
+        with pytest.raises(SandboxSecurityError):
+            execute_sandbox_script(blocked, ghidra_api=ghidra_api, triage_api=triage_api)
+
+
+def test_safe_dir_on_namespaces_dicts_and_values() -> None:
+    ghidra_api, triage_api, _ = _sample_apis()
+    ghidra_api["_private_helper"] = lambda: "secret"
+    script = """
+d = {"z": 1, "a": 2, "_hidden": 3, "__dunder__": 4, 99: 5}
+result = {
+    "ghidra": dir(ghidra),
+    "triage": dir(triage),
+    "dict_keys": dir(d),
+    "bytes_methods": dir(bytes),
+    "int_dir": dir(42),
+    "top": dir(),
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api=ghidra_api, triage_api=triage_api)
+    assert out["result"]["ghidra"] == ["decompile_function", "list_functions"]
+    assert out["result"]["triage"] == ["evaluate"]
+    assert out["result"]["dict_keys"] == ["a", "z"]
+    assert "fromhex" in out["result"]["bytes_methods"]
+    assert "decode" in out["result"]["bytes_methods"]
+    assert "hex" in out["result"]["bytes_methods"]
+    assert out["result"]["int_dir"] == []
+    assert "ghidra" in out["result"]["top"]
+    assert "dir" in out["result"]["top"]
+    for group in out["result"].values():
+        assert all(not name.startswith("_") for name in group)
+
+
+def test_binary_and_hex_builtins_and_bytes_support() -> None:
+    script = """
+raw = bytes.fromhex("48656c6c6f20576f726c64")
+raw2 = bytes_fromhex("de ad be ef")
+built = bytes([65, 66, 67])
+encoded = bytes("hi", "utf-8")
+zeros = bytes(4)
+q, r = divmod(17, 5)
+result = {
+    "chr_ord": [chr(65), ord("A"), ord(b"Z")],
+    "divmod": [q, r],
+    "repr": repr("a\\nb"),
+    "hex_to_ascii_plain": hex_to_ascii("48656c6c6f"),
+    "hex_to_ascii_prefix": hex_to_ascii("0x48656c6c6f20ff"),
+    "hex": raw2.hex(),
+    "decode_utf8": raw.decode("utf-8"),
+    "decode_ascii_ignore": bytes.fromhex("41ff42").decode("ascii", errors="ignore"),
+    "decode_latin1": bytes.fromhex("41ff").decode("latin-1"),
+    "find": raw.find(b"World"),
+    "startswith": raw.startswith(b"Hello"),
+    "endswith": raw.endswith(b"World"),
+    "index_slice": [raw[0], raw[6:11].decode("ascii")],
+    "built": built.decode("ascii"),
+    "encoded": encoded.hex(),
+    "zeros": zeros.hex(),
+    "is_bytes": isinstance(raw, bytes),
+    "raw_json_safe": raw2,
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api={})
+    assert out["ok"] is True
+    assert out["result"]["chr_ord"] == ["A", 65, 90]
+    assert out["result"]["divmod"] == [3, 2]
+    assert out["result"]["repr"] == "'a\\nb'"
+    assert out["result"]["hex_to_ascii_plain"] == "Hello"
+    assert out["result"]["hex_to_ascii_prefix"] == "Hello \ufffd"
+    assert out["result"]["hex"] == "deadbeef"
+    assert out["result"]["decode_utf8"] == "Hello World"
+    assert out["result"]["decode_ascii_ignore"] == "AB"
+    assert out["result"]["decode_latin1"] == "A\u00ff"
+    assert out["result"]["find"] == 6
+    assert out["result"]["startswith"] is True
+    assert out["result"]["endswith"] is True
+    assert out["result"]["index_slice"] == [72, "World"]
+    assert out["result"]["built"] == "ABC"
+    assert out["result"]["encoded"] == "6869"
+    assert out["result"]["zeros"] == "00000000"
+    assert out["result"]["is_bytes"] is True
+    assert isinstance(out["result"]["raw_json_safe"], str)
+    json.dumps(out)
+
+
+def test_bytes_and_repr_security_and_memory_caps() -> None:
+    with pytest.raises(SandboxError, match="String length"):
+        execute_sandbox_script("bytes(1000000)", ghidra_api={})
+
+    with pytest.raises(SandboxError, match="String length"):
+        execute_sandbox_script('bytes.fromhex("41" * 100000)', ghidra_api={})
+
+    with pytest.raises(SandboxError, match="String length"):
+        execute_sandbox_script('repr("\\x00" * 50000)', ghidra_api={})
+
+    with pytest.raises(SandboxSecurityError, match="Encoding"):
+        execute_sandbox_script('b"abc".decode("utf-7")', ghidra_api={})
+
+    with pytest.raises(SandboxSecurityError, match="Error handler"):
+        execute_sandbox_script('b"abc".decode("utf-8", errors="namereplace")', ghidra_api={})
+
+    with pytest.raises(SandboxSecurityError):
+        execute_sandbox_script("bytes.__class__", ghidra_api={})
+
+
+def test_standard_exception_types_in_except_and_forbidden_catches() -> None:
+    script = """
+caught = []
+try:
+    int("not-an-int")
+except ValueError:
+    caught.append("ValueError")
+
+for kind in ("key", "name", "type", "index", "zero"):
+    try:
+        if kind == "key":
+            _ = {}["missing"]
+        elif kind == "name":
+            _ = undefined_var
+        elif kind == "type":
+            _ = 1 + "a"
+        elif kind == "index":
+            _ = [1][5]
+        elif kind == "zero":
+            _ = 1 // 0
+    except (KeyError, TypeError, NameError, IndexError, RuntimeError, ZeroDivisionError, AttributeError):
+        caught.append(kind)
+result = caught
+"""
+    out = execute_sandbox_script(script, ghidra_api={})
+    assert out["result"] == ["ValueError", "key", "name", "type", "index", "zero"]
+
+    for forbidden in ("BaseException", "SandboxError", "SandboxSecurityError", "SandboxTimeoutError"):
+        with pytest.raises(SandboxSecurityError):
+            execute_sandbox_script(
+                f"try:\n    x = 1\nexcept {forbidden}:\n    pass",
+                ghidra_api={},
+            )
+
+
+def test_default_max_steps_is_250000_and_error_includes_steps_and_max_steps() -> None:
+    assert SandboxLimits().max_steps == 250_000
+
+    with pytest.raises(SandboxError) as exc_info:
+        execute_sandbox_script(
+            "while True:\n    pass",
+            ghidra_api={},
+            limits=SandboxLimits(max_steps=120, timeout_seconds=5.0),
+        )
+    msg = str(exc_info.value)
+    assert "steps=" in msg
+    assert "max_steps=120" in msg

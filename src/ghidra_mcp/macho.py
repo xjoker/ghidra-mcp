@@ -7,18 +7,29 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
+import plistlib
 import struct
+from typing import Any
+import uuid
 
 _FAT_MAGIC = 0xCAFEBABE
 _FAT_MAGIC_64 = 0xCAFEBABF
 _MAX_FAT_ARCHS = 64
 _MAX_SIGNATURE_BLOBS = 64
 _MAX_BLOB_READ_BYTES = 1024 * 1024
+_MAX_ENTITLEMENT_XML_BYTES = 64 * 1024
 
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
 CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xFADE7171
 CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xFADE7172
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+
+CS_ADHOC = 0x0002
+CS_KILL = 0x0200
+CS_LIBRARY_VALIDATION = 0x2000
+CS_RUNTIME = 0x10000
 
 _CPU_ARCH_ABI64 = 0x01000000
 _CPU_ARCH_ABI64_32 = 0x02000000
@@ -281,6 +292,85 @@ def select_slice(slices: list[FatSlice], requested: str) -> FatSlice:
     raise MachoError(f"胖二进制没有 {requested!r} 切片；可用切片：{available}")
 
 
+def _read_cstr(blob: bytes, offset: int, *, max_len: int = 1024) -> str | None:
+    if offset <= 0 or offset >= len(blob):
+        return None
+    end = blob.find(b"\x00", offset, min(len(blob), offset + max_len))
+    raw = blob[offset : end if end >= 0 else min(len(blob), offset + max_len)]
+    if not raw:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _json_safe_plist(value: Any, *, depth: int = 0) -> Any:
+    if depth > 32:
+        return "<truncated>"
+    if isinstance(value, dict):
+        return {str(k): _json_safe_plist(v, depth=depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_plist(item, depth=depth + 1) for item in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return f"<{len(value)} bytes>"
+    return value
+
+
+def _parse_entitlements_xml(raw: bytes) -> dict[str, Any] | None:
+    try:
+        parsed = plistlib.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return _json_safe_plist(parsed)
+
+
+def _empty_cs_flags() -> dict[str, bool]:
+    return {
+        "hardened_runtime": False,
+        "library_validation": False,
+        "adhoc": False,
+        "kill": False,
+    }
+
+
+def _parse_code_directory(blob: bytes) -> dict[str, object]:
+    if len(blob) < 40:
+        return {
+            "identifier": None,
+            "team_id": None,
+            "flags_raw": 0,
+            "flags": _empty_cs_flags(),
+        }
+    magic, _length, version, flags_raw, _hash_offset, ident_offset = struct.unpack_from(
+        ">IIIIII", blob, 0
+    )
+    if magic != CSMAGIC_CODEDIRECTORY:
+        return {
+            "identifier": None,
+            "team_id": None,
+            "flags_raw": 0,
+            "flags": _empty_cs_flags(),
+        }
+    identifier = _read_cstr(blob, ident_offset, max_len=1024)
+    team_id: str | None = None
+    if version >= 0x20200 and len(blob) >= 52:
+        team_offset = struct.unpack_from(">I", blob, 48)[0]
+        team_id = _read_cstr(blob, team_offset, max_len=256)
+    return {
+        "identifier": identifier,
+        "team_id": team_id,
+        "flags_raw": flags_raw,
+        "flags": {
+            "hardened_runtime": bool(flags_raw & CS_RUNTIME),
+            "library_validation": bool(flags_raw & CS_LIBRARY_VALIDATION),
+            "adhoc": bool(flags_raw & CS_ADHOC),
+            "kill": bool(flags_raw & CS_KILL),
+        },
+    }
+
+
 def read_code_signature(
     read: Reader, offset: int, size: int, *, max_entitlement_chars: int
 ) -> dict[str, object]:
@@ -292,8 +382,13 @@ def read_code_signature(
     result: dict[str, object] = {
         "present": size > 0,
         "size": size,
+        "identifier": None,
+        "team_id": None,
+        "flags_raw": 0,
+        "flags": _empty_cs_flags(),
         "blobs": [],
         "entitlements": None,
+        "entitlements_parsed": None,
         "entitlements_truncated": False,
         "der_entitlements_present": False,
     }
@@ -313,6 +408,7 @@ def read_code_signature(
     if len(index) < 8 * count:
         return result
     blobs: list[dict[str, object]] = []
+    cd_parsed = False
     for position in range(count):
         slot, blob_offset = struct.unpack_from(">II", index, position * 8)
         if blob_offset + 8 > length:
@@ -328,6 +424,19 @@ def read_code_signature(
                 "length": blob_length,
             }
         )
+        if (
+            blob_magic == CSMAGIC_CODEDIRECTORY
+            and not cd_parsed
+            and 40 <= blob_length <= length - blob_offset
+        ):
+            cd_len = min(blob_length, _MAX_BLOB_READ_BYTES)
+            cd_blob = read(offset + blob_offset, cd_len)
+            cd_info = _parse_code_directory(cd_blob)
+            result["identifier"] = cd_info["identifier"]
+            result["team_id"] = cd_info["team_id"]
+            result["flags_raw"] = cd_info["flags_raw"]
+            result["flags"] = cd_info["flags"]
+            cd_parsed = True
         if blob_magic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS:
             result["der_entitlements_present"] = True
         if (
@@ -342,8 +451,134 @@ def read_code_signature(
             result["entitlements_truncated"] = (
                 len(text) > max_entitlement_chars or wanted < blob_length - 8
             )
+            if not result["entitlements_truncated"]:
+                result["entitlements_parsed"] = _parse_entitlements_xml(payload)
     result["blobs"] = blobs
     return result
+
+
+def parse_code_signature(data: bytes, offset: int, size: int) -> dict[str, object]:
+    """纯 Python 解析 ``LC_CODE_SIGNATURE`` SuperBlob：CodeDirectory 与 XML Entitlements。"""
+
+    total_len = len(data)
+    if offset < 0 or size <= 0 or offset >= total_len:
+        return {
+            "present": False,
+            "size": max(size, 0),
+            "identifier": None,
+            "team_id": None,
+            "flags_raw": 0,
+            "flags": _empty_cs_flags(),
+            "blobs": [],
+            "entitlements_xml": None,
+            "entitlements": None,
+            "entitlements_truncated": False,
+            "der_entitlements_present": False,
+        }
+    bounded_size = min(size, total_len - offset)
+
+    def _read(pos: int, length: int) -> bytes:
+        if pos < 0 or length <= 0 or pos >= total_len:
+            return b""
+        return data[pos : min(pos + length, total_len)]
+
+    raw = read_code_signature(
+        _read, offset, bounded_size, max_entitlement_chars=_MAX_ENTITLEMENT_XML_BYTES
+    )
+    xml_text = raw["entitlements"]
+    entitlements_xml: str | None = None
+    entitlements_dict: dict[str, Any] | None = None
+    truncated = bool(raw["entitlements_truncated"])
+    if isinstance(xml_text, str):
+        xml_bytes = xml_text.encode("utf-8", errors="replace")
+        if len(xml_bytes) > _MAX_ENTITLEMENT_XML_BYTES:
+            xml_bytes = xml_bytes[:_MAX_ENTITLEMENT_XML_BYTES]
+            truncated = True
+        entitlements_xml = xml_bytes.decode("utf-8", errors="replace")
+        if not truncated:
+            entitlements_dict = (
+                raw["entitlements_parsed"]
+                if isinstance(raw["entitlements_parsed"], dict)
+                else _parse_entitlements_xml(xml_bytes)
+            )
+    return {
+        "present": bool(raw["present"]),
+        "size": int(raw["size"]),  # type: ignore[arg-type]
+        "identifier": raw["identifier"],
+        "team_id": raw["team_id"],
+        "flags_raw": raw["flags_raw"],
+        "flags": raw["flags"],
+        "blobs": raw["blobs"],
+        "entitlements_xml": entitlements_xml,
+        "entitlements": entitlements_dict,
+        "entitlements_truncated": truncated,
+        "der_entitlements_present": bool(raw["der_entitlements_present"]),
+    }
+
+
+def dylib_hijack_risks(
+    dylibs: list[dict[str, Any]],
+    rpaths: list[str],
+    code_signature: dict[str, Any] | None = None,
+) -> list[str]:
+    """检查 Mach-O 的 dylib 劫持风险（对称于 ELF ``rpath_risks``）。
+
+    综合 ``LC_LOAD_WEAK_DYLIB``、``LC_RPATH``、``@rpath/`` 导入与代码签名中的
+    ``hardened_runtime`` / ``library_validation`` 及 ``disable-library-validation`` 权限。
+    """
+
+    flags = (code_signature or {}).get("flags")
+    if not isinstance(flags, dict):
+        flags = {}
+    hardened_runtime = bool(flags.get("hardened_runtime", False))
+    library_validation = bool(flags.get("library_validation", False))
+
+    entitlements = (code_signature or {}).get("entitlements")
+    if not isinstance(entitlements, dict):
+        entitlements = (code_signature or {}).get("entitlements_parsed")
+    disable_lv = bool(
+        isinstance(entitlements, dict)
+        and entitlements.get("com.apple.security.cs.disable-library-validation")
+    )
+    has_lv = (library_validation or hardened_runtime) and not disable_lv
+
+    weak_dylibs: list[str] = []
+    rpath_imports: list[str] = []
+    for item in dylibs:
+        name = str(item.get("name", ""))
+        if not name:
+            continue
+        if item.get("kind") == "weak":
+            weak_dylibs.append(name)
+        if name.startswith("@rpath/"):
+            rpath_imports.append(name)
+
+    risks: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        if msg not in seen:
+            seen.add(msg)
+            risks.append(msg)
+
+    if not has_lv:
+        if disable_lv and (weak_dylibs or rpath_imports or rpaths):
+            _add("com.apple.security.cs.disable-library-validation disables library validation")
+        for name in weak_dylibs:
+            _add(f"weak dylib without library validation: {name}")
+        for name in rpath_imports:
+            _add(f"@rpath import without library validation: {name}")
+        if rpaths and not rpath_imports:
+            for rp in rpaths:
+                _add(f"LC_RPATH without library validation: {rp}")
+
+    for rp in rpaths:
+        if rp in {"/tmp", "/var/tmp"} or rp.startswith(("/tmp/", "/var/tmp/")):
+            _add(f"world-writable temp path in LC_RPATH: {rp}")
+        elif rp and not rp.startswith(("/", "@")):
+            _add(f"relative path in LC_RPATH: {rp}")
+
+    return risks
 
 
 _MH_MAGIC = 0xFEEDFACE
@@ -399,3 +634,152 @@ def read_macho_image(read: Reader, base: int, limit: int) -> MachoImage | None:
             signature = struct.unpack_from("<II", commands, position + 8)
         position += length
     return MachoImage(base, arch_name(cpu, sub), file_type, cryptid, signature)
+
+
+_MH_CIGAM = 0xCEFAEDFE
+_MH_CIGAM_64 = 0xCFFAEDFE
+
+
+def _lc_string(commands: bytes, position: int, length: int, str_offset: int) -> str | None:
+    if str_offset < 8 or str_offset >= length:
+        return None
+    start = position + str_offset
+    end_limit = position + length
+    nul = commands.find(b"\x00", start, end_limit)
+    raw = commands[start : nul if nul >= 0 else end_limit]
+    return raw.decode("utf-8", errors="replace") if raw else None
+
+
+def parse(
+    source: bytes | bytearray | memoryview | Path,
+    *,
+    slice_offset: int = 0,
+    slice_size: int | None = None,
+) -> dict[str, object]:
+    """纯 Python 解析 Mach-O（支持瘦二进制与胖二进制），含 ``code_signature`` 与 ``dylib_hijack_risks``。"""
+
+    data = source.read_bytes() if isinstance(source, Path) else bytes(source)
+    total_len = len(data)
+    fat_slices_out: list[dict[str, object]] = []
+    is_fat = False
+    base = slice_offset
+    limit = total_len - base if slice_size is None else min(slice_size, total_len - base)
+
+    if base == 0:
+        try:
+            fat = parse_fat_table(lambda off, n: data[off : off + n], total_len)
+        except MachoError:
+            fat = None
+        if fat:
+            is_fat = True
+            fat_slices_out = [
+                {"arch": item.arch, "offset": item.offset, "size": item.size} for item in fat
+            ]
+            chosen = fat[0]
+            base = chosen.offset
+            limit = chosen.size
+
+    if base < 0 or limit < 28 or base + 28 > total_len:
+        raise MachoError("不是有效的 Mach-O 文件")
+
+    raw_magic = struct.unpack_from("<I", data, base)[0]
+    if raw_magic == _MH_MAGIC:
+        order, is_64bit, hdr_size = "<", False, 28
+    elif raw_magic == _MH_MAGIC_64:
+        order, is_64bit, hdr_size = "<", True, 32
+    elif raw_magic == _MH_CIGAM:
+        order, is_64bit, hdr_size = ">", False, 28
+    elif raw_magic == _MH_CIGAM_64:
+        order, is_64bit, hdr_size = ">", True, 32
+    else:
+        raise MachoError("不支持的 Mach-O 魔数")
+
+    if base + hdr_size > total_len:
+        raise MachoError("Mach-O 头部被截断")
+
+    magic, cpu, sub, file_type, ncmds, sizeofcmds, flags = struct.unpack_from(
+        f"{order}IiiIIII", data, base
+    )
+    if not 0 <= sizeofcmds <= min(limit - hdr_size, _MAX_LOAD_COMMAND_BYTES):
+        raise MachoError("Mach-O 加载命令区越界")
+
+    commands = data[base + hdr_size : base + hdr_size + sizeofcmds]
+    if len(commands) < sizeofcmds:
+        raise MachoError("Mach-O 加载命令被截断")
+
+    dylibs: list[dict[str, object]] = []
+    rpaths: list[str] = []
+    install_name: str | None = None
+    uuid_text: str | None = None
+    encrypted = False
+    sig_offset: int | None = None
+    sig_size: int = 0
+
+    position = 0
+    for _ in range(ncmds):
+        if position + 8 > len(commands):
+            break
+        cmd, cmdsize = struct.unpack_from(f"{order}II", commands, position)
+        if cmdsize < 8 or position + cmdsize > len(commands):
+            break
+        if cmd in DYLIB_KINDS and cmdsize >= 24:
+            str_off, _ts, cur_ver, compat_ver = struct.unpack_from(
+                f"{order}IIII", commands, position + 8
+            )
+            name = _lc_string(commands, position, cmdsize, str_off)
+            if name:
+                dylibs.append(
+                    {
+                        "kind": DYLIB_KINDS[cmd],
+                        "name": name,
+                        "current_version": format_version(cur_ver),
+                        "compatibility_version": format_version(compat_ver),
+                    }
+                )
+        elif cmd == LC_ID_DYLIB and cmdsize >= 24:
+            str_off = struct.unpack_from(f"{order}I", commands, position + 8)[0]
+            install_name = _lc_string(commands, position, cmdsize, str_off)
+        elif cmd == LC_RPATH and cmdsize >= 12:
+            str_off = struct.unpack_from(f"{order}I", commands, position + 8)[0]
+            rp = _lc_string(commands, position, cmdsize, str_off)
+            if rp:
+                rpaths.append(rp)
+        elif cmd == LC_UUID and cmdsize >= 24:
+            uuid_text = str(uuid.UUID(bytes=commands[position + 8 : position + 24]))
+        elif cmd in {LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64} and cmdsize >= 20:
+            cryptid = struct.unpack_from(f"{order}I", commands, position + 16)[0]
+            if cryptid != 0:
+                encrypted = True
+        elif cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
+            sig_offset, sig_size = struct.unpack_from(f"{order}II", commands, position + 8)
+        position += cmdsize
+
+    if sig_offset is not None and sig_size > 0:
+        code_sig = parse_code_signature(data, base + sig_offset, sig_size)
+    else:
+        code_sig = parse_code_signature(b"", 0, 0)
+
+    risks = dylib_hijack_risks(dylibs, rpaths, code_sig)
+    return {
+        "is_fat": is_fat,
+        "fat_slices": fat_slices_out,
+        "header": {
+            "magic": f"0x{magic:08x}",
+            "cpu_type": cpu_type_name(cpu),
+            "cpu_subtype": arch_name(cpu, sub),
+            "arch": arch_name(cpu, sub),
+            "file_type": file_type_name(file_type),
+            "flags": flag_names(flags),
+            "flags_raw": f"0x{flags:08x}",
+            "is_64bit": is_64bit,
+            "load_command_count": ncmds,
+            "load_commands_size": sizeofcmds,
+        },
+        "uuid": uuid_text,
+        "install_name": install_name,
+        "dylibs": dylibs,
+        "rpaths": rpaths,
+        "encrypted": encrypted,
+        "code_signature": code_sig,
+        "dylib_hijack_risks": risks,
+    }

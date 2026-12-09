@@ -19,6 +19,7 @@ from .navigation import ToolInputError, unsigned_bytes
 
 _PSEUDO_SCAN_MAX_CANDIDATES = 65_536
 _MMAP_ARM64_SCAN_MAX_CANDIDATES = 4_194_304
+_MMAP_X86_SCAN_MAX_BYTES = 16 * 1024 * 1024
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
 _FAST_PROFILE_XREF_HINT = (
     "当前程序按 fast 档位分析，跳过了 Basic Constant Reference Analyzer，"
@@ -165,6 +166,60 @@ def _is_aarch64_program(program: Any) -> bool:
     if not callable(lang_id_fn):
         return False
     return "aarch64" in str(lang_id_fn()).lower()
+
+
+def _is_x86_64_program(program: Any) -> bool:
+    lang_id_fn = getattr(program, "getLanguageID", None)
+    if not callable(lang_id_fn):
+        return False
+    return str(lang_id_fn()).lower().startswith("x86:le:64")
+
+
+def _is_x86_32_program(program: Any) -> bool:
+    lang_id_fn = getattr(program, "getLanguageID", None)
+    if not callable(lang_id_fn):
+        return False
+    return str(lang_id_fn()).lower().startswith("x86:le:32")
+
+
+def _validate_x86_mmap_matches(
+    matches: list[dict[str, object]],
+    *,
+    api: Any,
+    listing: Any,
+    is_64bit: bool,
+) -> list[dict[str, object]]:
+    """用 Listing 校验 x86 mmap 扫描候选：确认指令起点、跳过指令中部误报。"""
+
+    get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    get_ins_containing = (
+        getattr(listing, "getInstructionContaining", None) if listing is not None else None
+    )
+    has_at = callable(get_ins_at)
+    has_containing = callable(get_ins_containing)
+    validated: list[dict[str, object]] = []
+    for item in matches:
+        from_text = str(item["from"])
+        cand_addr = api.toAddr(from_text) if listing is not None else None
+        if cand_addr is None or (not has_at and not has_containing):
+            validated.append({**item, "confidence": "unverified"})
+            continue
+        if is_64bit:
+            if has_at and get_ins_at(cand_addr) is not None:
+                validated.append({**item, "confidence": "exact"})
+            elif has_containing and get_ins_containing(cand_addr) is not None:
+                continue
+            else:
+                validated.append({**item, "confidence": "unverified"})
+        else:
+            ins = get_ins_containing(cand_addr) if has_containing else None
+            if ins is not None:
+                validated.append({**item, "from": str(ins.getAddress()), "confidence": "exact"})
+            elif has_at and get_ins_at(cand_addr) is not None:
+                validated.append({**item, "confidence": "exact"})
+            else:
+                validated.append({**item, "confidence": "unverified"})
+    return validated
 
 
 def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: Any) -> Any | None:
@@ -454,6 +509,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 raise ToolInputError("scan_start 与 scan_end 必须满足语言指令对齐")
             candidate_count = int(end.subtract(start)) // alignment + 1
             mmap_matches: list[dict[str, object]] | None = None
+            mmap_source: str | None = None
             if _is_aarch64_program(program):
                 if candidate_count > _MMAP_ARM64_SCAN_MAX_CANDIDATES:
                     raise ToolInputError(
@@ -469,6 +525,48 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         int(end.getOffset()),
                         limit=limit + 1,
                     )
+                    if mmap_matches is not None:
+                        mmap_source = "mmap_arm64_scan"
+            elif _is_x86_64_program(program):
+                if candidate_count > _MMAP_X86_SCAN_MAX_BYTES:
+                    raise ToolInputError(
+                        "x86_64 mmap 扫描范围最多包含 16777216 字节（闭区间，16 MiB）；"
+                        "更大范围请分块查询"
+                    )
+                mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+                if mirror is not None:
+                    raw_matches = memory_cache.scan_x86_64_rip_refs(
+                        mirror,
+                        int(resolved.getOffset()),
+                        int(start.getOffset()),
+                        int(end.getOffset()),
+                        limit=max((limit + 1) * 4, 256),
+                    )
+                    if raw_matches is not None:
+                        mmap_matches = _validate_x86_mmap_matches(
+                            raw_matches, api=api, listing=listing, is_64bit=True
+                        )
+                        mmap_source = "mmap_x86_64_scan"
+            elif _is_x86_32_program(program):
+                if candidate_count > _MMAP_X86_SCAN_MAX_BYTES:
+                    raise ToolInputError(
+                        "x86-32 mmap 扫描范围最多包含 16777216 字节（闭区间，16 MiB）；"
+                        "更大范围请分块查询"
+                    )
+                mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+                if mirror is not None:
+                    raw_matches = memory_cache.scan_x86_32_abs_refs(
+                        mirror,
+                        int(resolved.getOffset()),
+                        int(start.getOffset()),
+                        int(end.getOffset()),
+                        limit=max((limit + 1) * 4, 256),
+                    )
+                    if raw_matches is not None:
+                        mmap_matches = _validate_x86_mmap_matches(
+                            raw_matches, api=api, listing=listing, is_64bit=False
+                        )
+                        mmap_source = "mmap_x86_32_scan"
             if mmap_matches is None and candidate_count > _PSEUDO_SCAN_MAX_CANDIDATES:
                 raise ToolInputError(
                     "扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；"
@@ -498,7 +596,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "decoded_instructions": candidate_count,
                     "decode_failures": 0,
                     "complete": not scan_truncated,
-                    "source": "mmap_arm64_scan",
+                    "source": mmap_source or "mmap_arm64_scan",
                 }
             else:
                 pseudo = _new_pseudo_disassembler(program)

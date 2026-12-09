@@ -1,12 +1,15 @@
 """文件传输票据工具：字节只走普通 HTTP，MCP 只签发票据。"""
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 import shlex
+import struct
 from typing import Any, get_args
 
 from mcp.types import ToolAnnotations
 
-from .. import apk, archives, dyld, formats, ipa
+from .. import apk, archives, dyld, formats, ipa, macho, macos_app
 from ..files import (
     FileKind,
     FileStoreError,
@@ -84,6 +87,148 @@ def _iso(epoch: float) -> str:
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z")
     )
+
+
+_MAX_ASAR_HEADER_BYTES = 8 * 1024 * 1024
+_MAX_BUNDLE_MEMBERS = 10_000
+_PYINSTALLER_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
+
+
+def _inspect_asar(blob: Path, stored: StoredFile) -> dict[str, Any] | None:
+    """解析 Electron ASAR 头部并返回成员摘要；非 ASAR 返回 None。"""
+
+    try:
+        size = blob.stat().st_size
+        if size < 16:
+            return None
+        with blob.open("rb") as stream:
+            head = stream.read(16)
+            if len(head) < 16:
+                return None
+            p0, hdr_size, _p2, json_len = struct.unpack("<IIII", head)
+            if p0 != 4 or json_len == 0 or json_len > _MAX_ASAR_HEADER_BYTES:
+                return None
+            if hdr_size + 8 > size or json_len + 16 > size:
+                return None
+            raw_json = stream.read(json_len)
+        payload = json.loads(raw_json.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), dict):
+        return None
+
+    members: list[dict[str, Any]] = []
+    truncated = False
+
+    def _walk(node: dict[str, Any], prefix: str) -> None:
+        nonlocal truncated
+        for name, entry in sorted(node.items()):
+            if not isinstance(entry, dict):
+                continue
+            path = f"{prefix}/{name}" if prefix else str(name)
+            sub = entry.get("files")
+            if isinstance(sub, dict):
+                _walk(sub, path)
+            else:
+                if len(members) >= _MAX_BUNDLE_MEMBERS:
+                    truncated = True
+                    return
+                members.append(
+                    {
+                        "path": path,
+                        "size": int(entry.get("size", 0)) if isinstance(entry.get("size"), int) else 0,
+                        "unpacked": bool(entry.get("unpacked", False)),
+                    }
+                )
+
+    _walk(payload["files"], "")
+    return {
+        "bundle_type": "asar",
+        "file_id": stored.file_id,
+        "name": stored.name,
+        "total_members": len(members),
+        "truncated": truncated,
+        "members": members,
+    }
+
+
+def _inspect_pyinstaller(blob: Path, stored: StoredFile) -> dict[str, Any] | None:
+    """解析 PyInstaller CArchive Cookie 与 TOC 成员摘要；非 PyInstaller 返回 None。"""
+
+    try:
+        size = blob.stat().st_size
+        if size < 24:
+            return None
+        tail_len = min(size, 65_536)
+        with blob.open("rb") as stream:
+            stream.seek(size - tail_len)
+            tail = stream.read(tail_len)
+            idx = tail.rfind(_PYINSTALLER_MAGIC)
+            if idx < 0:
+                return None
+            cookie_pos = size - tail_len + idx
+            rem = size - cookie_pos
+            if rem >= 88:
+                pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", tail, idx + 8)
+            elif rem >= 24:
+                pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", tail, idx + 8)
+            else:
+                return None
+            archive_start = cookie_pos + rem - pkg_len
+            if (
+                pkg_len <= 0
+                or archive_start < 0
+                or toc_off < 0
+                or toc_len < 0
+                or toc_len > _MAX_ASAR_HEADER_BYTES
+                or archive_start + toc_off + toc_len > size
+            ):
+                return {
+                    "bundle_type": "pyinstaller",
+                    "file_id": stored.file_id,
+                    "name": stored.name,
+                    "pyver": pyver,
+                    "total_members": 0,
+                    "truncated": False,
+                    "members": [],
+                }
+            stream.seek(archive_start + toc_off)
+            toc_bytes = stream.read(toc_len)
+    except Exception:
+        return None
+
+    members: list[dict[str, Any]] = []
+    truncated = False
+    pos = 0
+    while pos + 18 <= len(toc_bytes):
+        entry_len, _dpos, dlen, ulen, cflag, typecode = struct.unpack_from(">iiiiBB", toc_bytes, pos)
+        if entry_len < 18 or pos + entry_len > len(toc_bytes):
+            break
+        raw_name = toc_bytes[pos + 18 : pos + entry_len].split(b"\x00", 1)[0]
+        name = raw_name.decode("utf-8", errors="replace")
+        if len(members) >= _MAX_BUNDLE_MEMBERS:
+            truncated = True
+            break
+        members.append(
+            {
+                "path": name,
+                "size": ulen,
+                "compressed_size": dlen,
+                "compressed": bool(cflag),
+                "type": chr(typecode) if 32 <= typecode < 127 else f"0x{typecode:02x}",
+            }
+        )
+        pos += entry_len
+
+    return {
+        "bundle_type": "pyinstaller",
+        "file_id": stored.file_id,
+        "name": stored.name,
+        "pyver": pyver,
+        "total_members": len(members),
+        "truncated": truncated,
+        "members": members,
+    }
 
 
 def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTransfer) -> None:
@@ -221,6 +366,21 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             "source": stored.source,
             "hint": _hint(stored),
         }
+        if stored.format.format == "macho_fat":
+            fat_slices = [
+                {"arch": item.arch, "offset": item.offset, "size": item.size}
+                for item in stored.format.slices
+            ]
+            if not fat_slices:
+                try:
+                    parsed_slices = macho.read_fat_slices(blob) or []
+                except macho.MachoError:
+                    parsed_slices = []
+                fat_slices = [
+                    {"arch": item.arch, "offset": item.offset, "size": item.size}
+                    for item in parsed_slices
+                ]
+            result["fat_slices"] = fat_slices
         if not stored.format.archive:
             return result
         try:
@@ -267,6 +427,37 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             return apk.inspect_apk(store.blob_path(stored.file_id))
         except archives.ArchiveError as error:
             raise ToolInputError(str(error)) from error
+
+    def bundle_inspect(file_id: str) -> dict[str, Any]:
+        stored = _stored(file_id)
+        blob = store.blob_path(stored.file_id)
+        fmt = stored.format.format
+        if fmt == "ipa":
+            return {"bundle_type": "ipa", **ipa_inspect(stored.file_id)}
+        if fmt in {"apk", "apk_set", "aab"}:
+            return {"bundle_type": "apk", **apk_inspect(stored.file_id)}
+        if (fmt == "zip" or stored.format.archive) and macos_app.is_macos_app_zip(blob):
+            try:
+                return macos_app.inspect_macos_app(blob)
+            except archives.ArchiveError as error:
+                raise ToolInputError(str(error)) from error
+            except macos_app.MacosAppError as error:
+                raise ToolInputError("无效的 macOS .app 归档：Info.plist 或结构解析失败") from error
+        if fmt == "asar" or stored.name.lower().endswith(".asar"):
+            asar_info = _inspect_asar(blob, stored)
+            if asar_info is not None:
+                return asar_info
+            raise ToolInputError("无效的 ASAR 归档：头部结构或 JSON 清单解析失败")
+        asar_info = _inspect_asar(blob, stored)
+        if asar_info is not None:
+            return asar_info
+        pyi_info = _inspect_pyinstaller(blob, stored)
+        if pyi_info is not None:
+            return pyi_info
+        raise ToolInputError(
+            "不支持的打包格式：bundle_inspect 仅支持 IPA、APK、"
+            "macOS .app zip、ASAR 与 PyInstaller 归档；普通文件或压缩包请改用 file_inspect"
+        )
 
     def dyld_cache_images(
         file_id: str,
@@ -465,6 +656,24 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             dyld_cache_images,
             annotations=ToolAnnotations(
                 readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+            execution_lane="control",
+        ),
+        ToolDefinition(
+            "bundle_inspect",
+            """按格式自动分派检查应用打包文件（IPA、APK、macOS .app zip、ASAR、PyInstaller）。
+
+输入输出与副作用：输入 file_id；IPA 自动转交 ipa_inspect，APK/AAB/APK 合集自动转交 apk_inspect，含 *.app/Contents/Info.plist 的 zip 转交 macOS .app 检查器（返回 Info.plist、主可执行文件签名/Entitlements/胖切片及 XPCServices/LoginItems/LaunchDaemons/PlugIns/Frameworks），ASAR 与 PyInstaller 返回成员摘要；不支持的格式返回明确错误并提示改用 file_inspect；只读，不启动 Ghidra。
+
+何时使用：需要统一检查移动端或桌面端打包应用的清单、签名、权限与组件结构时调用。
+""",
+            bundle_inspect,
+            group="internal",
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
                 destructiveHint=False,
                 idempotentHint=True,
                 openWorldHint=False,

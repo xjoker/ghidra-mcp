@@ -14,6 +14,7 @@ import logging
 import mmap
 import os
 from pathlib import Path
+import struct
 import sys
 import threading
 from time import monotonic
@@ -725,5 +726,370 @@ def scan_arm64_adrp_refs(
                 words_mv.release()
             if mv is not None:
                 mv.release()
+
+    return matches
+
+
+_X86_LEGACY_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3})
+_X86_1BYTE_IMM0_OPS = frozenset(
+    {
+        0x00, 0x01, 0x02, 0x03,  # ADD
+        0x08, 0x09, 0x0A, 0x0B,  # OR
+        0x10, 0x11, 0x12, 0x13,  # ADC
+        0x18, 0x19, 0x1A, 0x1B,  # SBB
+        0x20, 0x21, 0x22, 0x23,  # AND
+        0x28, 0x29, 0x2A, 0x2B,  # SUB
+        0x30, 0x31, 0x32, 0x33,  # XOR
+        0x38, 0x39, 0x3A, 0x3B,  # CMP
+        0x63,  # MOVSXD
+        0x84, 0x85,  # TEST
+        0x86, 0x87,  # XCHG
+        0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E,  # MOV / LEA
+        0xD0, 0xD1, 0xD2, 0xD3,  # SHIFT/ROTATE
+    }
+)
+_X86_2BYTE_IMM1_OPS = frozenset({0x70, 0xA4, 0xAC, 0xC2, 0xC4, 0xC5, 0xC6})
+_X86_2BYTE_IMM0_OPS = frozenset(
+    {
+        *range(0x10, 0x18),  # SSE MOVUPS/MOVSS/MOVSD/MOVLPS/UNPCK...
+        *range(0x28, 0x30),  # SSE MOVAPS/CVT/UCOMISS/COMISS...
+        *range(0x40, 0x50),  # CMOVcc
+        *range(0x51, 0x60),  # SSE arithmetic
+        *range(0x60, 0x70),  # SSE packed
+        0x74, 0x75, 0x76, 0x7E, 0x7F,  # PCMPEQ / MOVD / MOVQ / MOVDQA / MOVDQU
+        *range(0x90, 0xA0),  # SETcc
+        0xA3, 0xA5, 0xAB, 0xAD, 0xAF,  # BT/SHLD/BTS/SHRD/IMUL
+        0xB0, 0xB1, 0xB3, 0xB6, 0xB7, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,  # CMPXCHG/MOVZX/MOVSX/BSF/BSR
+        0xC0, 0xC1, 0xC7,  # XADD / CMPXCHG8B
+        *range(0xD0, 0x100),  # SSE2 packed ops
+    }
+)
+_X86_VEX_0F_IMM0_OPS = frozenset(
+    {
+        *range(0x10, 0x18),
+        *range(0x28, 0x30),
+        *range(0x51, 0x60),
+        *range(0x60, 0x70),
+        0x74, 0x75, 0x76, 0x7E, 0x7F,
+        *range(0xD0, 0x100),
+    }
+)
+_X86_CHUNK_SIZE = 65_536
+
+
+def _resolve_contiguous_segments(
+    mirror: MemoryMirror,
+    scan_start: int,
+    end_exclusive: int,
+    *,
+    extra_tail: int = 0,
+) -> list[tuple[int, int, int, int, str]] | None:
+    """解析覆盖 ``[scan_start, end_exclusive)`` 的镜像分段。
+
+    返回 ``(seg_pc_start, file_start, file_end, read_end, addr_template)`` 列表；
+    若区间存在未覆盖空洞返回 None。
+    """
+
+    parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
+    for blk in mirror.blocks:
+        s_val = _parse_hex_address(blk.start_text)
+        if s_val is None or blk.size <= 0:
+            continue
+        parsed_blocks.append((s_val, s_val + blk.size, blk))
+    if not parsed_blocks:
+        return None
+    parsed_blocks.sort(key=lambda item: item[0])
+
+    cur = scan_start
+    segments: list[tuple[int, int, int, int, str]] = []
+    for b_start, b_end, blk in parsed_blocks:
+        if b_end <= cur:
+            continue
+        if b_start > cur:
+            return None
+        seg_end = min(b_end, end_exclusive)
+        file_start = blk.file_offset + (cur - b_start)
+        file_end = blk.file_offset + (seg_end - b_start)
+        block_file_end = blk.file_offset + blk.size
+        read_end = min(block_file_end, file_end + extra_tail)
+        segments.append((cur, file_start, file_end, read_end, blk.start_text))
+        cur = seg_end
+        if cur >= end_exclusive:
+            break
+    if cur < end_exclusive or not segments:
+        return None
+    return segments
+
+
+def _walk_x86_prefixes(buf: bytes | memoryview, op_start: int) -> tuple[int, bool, bool]:
+    """从操作码起点向左扫描可选 REX 与最多 4 字节传统前缀。"""
+
+    pos = op_start
+    rex_w = False
+    if pos > 0 and 0x40 <= buf[pos - 1] <= 0x4F:
+        rex_w = bool(buf[pos - 1] & 0x08)
+        pos -= 1
+    has_66 = False
+    legacy_count = 0
+    while pos > 0 and legacy_count < 4 and buf[pos - 1] in _X86_LEGACY_PREFIXES:
+        if buf[pos - 1] == 0x66:
+            has_66 = True
+        pos -= 1
+        legacy_count += 1
+    return pos, has_66, rex_w
+
+
+def _decode_x86_64_ref_start(
+    buf: bytes | memoryview, disp_pos: int, needed_imm: int
+) -> tuple[int, str] | None:
+    """给定 disp32 起点与所需立即数长度，反推匹配的 x86_64 指令起点与引用类型。"""
+
+    if disp_pos < 1:
+        return None
+    prev = buf[disp_pos - 1]
+    if needed_imm == 0:
+        if prev == 0xE8:
+            return disp_pos - 1, "UNCONDITIONAL_CALL"
+        if prev == 0xE9:
+            return disp_pos - 1, "UNCONDITIONAL_JUMP"
+        if disp_pos >= 2 and buf[disp_pos - 2] == 0x0F and 0x80 <= prev <= 0x8F:
+            return disp_pos - 2, "CONDITIONAL_JUMP"
+
+    m_pos = disp_pos - 1
+    if (prev & 0xC7) != 0x05:
+        return None
+    reg = (prev >> 3) & 0x07
+
+    # 3-byte 0F 3A / 0F 38
+    if m_pos >= 3 and buf[m_pos - 3] == 0x0F:
+        esc = buf[m_pos - 2]
+        if esc == 0x3A and needed_imm == 1:
+            ins_start, _, _ = _walk_x86_prefixes(buf, m_pos - 3)
+            return ins_start, "DATA"
+        if esc == 0x38 and needed_imm == 0:
+            ins_start, _, _ = _walk_x86_prefixes(buf, m_pos - 3)
+            return ins_start, "DATA"
+
+    # 3-byte VEX: C4 <b1> <b2> <op> <ModRM>
+    if m_pos >= 4 and buf[m_pos - 4] == 0xC4:
+        mmmmm = buf[m_pos - 3] & 0x1F
+        op = buf[m_pos - 1]
+        if mmmmm == 3 and needed_imm == 1:
+            return m_pos - 4, "DATA"
+        if mmmmm == 2 and needed_imm == 0:
+            return m_pos - 4, "DATA"
+        if mmmmm == 1:
+            if op in _X86_2BYTE_IMM1_OPS and needed_imm == 1:
+                return m_pos - 4, "DATA"
+            if op in _X86_VEX_0F_IMM0_OPS and needed_imm == 0:
+                return m_pos - 4, "DATA"
+
+    # 2-byte VEX: C5 <b1> <op> <ModRM>
+    if m_pos >= 3 and buf[m_pos - 3] == 0xC5:
+        op = buf[m_pos - 1]
+        if op in _X86_2BYTE_IMM1_OPS and needed_imm == 1:
+            return m_pos - 3, "DATA"
+        if op in _X86_VEX_0F_IMM0_OPS and needed_imm == 0:
+            return m_pos - 3, "DATA"
+
+    # 2-byte 0F <op2>
+    if m_pos >= 2 and buf[m_pos - 2] == 0x0F:
+        op2 = buf[m_pos - 1]
+        if op2 == 0xBA and reg >= 4 and needed_imm == 1:
+            ins_start, _, _ = _walk_x86_prefixes(buf, m_pos - 2)
+            return ins_start, "DATA"
+        if op2 in _X86_2BYTE_IMM1_OPS and needed_imm == 1:
+            ins_start, _, _ = _walk_x86_prefixes(buf, m_pos - 2)
+            return ins_start, "DATA"
+        if op2 in _X86_2BYTE_IMM0_OPS and needed_imm == 0:
+            ins_start, _, _ = _walk_x86_prefixes(buf, m_pos - 2)
+            return ins_start, "DATA"
+
+    # 1-byte <op>
+    if m_pos >= 1:
+        op = buf[m_pos - 1]
+        ins_start, has_66, rex_w = _walk_x86_prefixes(buf, m_pos - 1)
+        if needed_imm == 0:
+            if op == 0xFF:
+                if reg in (2, 3):
+                    return ins_start, "COMPUTED_CALL"
+                if reg in (4, 5):
+                    return ins_start, "COMPUTED_JUMP"
+                if reg in (0, 1, 6):
+                    return ins_start, "DATA"
+            elif op in _X86_1BYTE_IMM0_OPS:
+                return ins_start, "DATA"
+            elif op in (0xF6, 0xF7) and reg >= 2:
+                return ins_start, "DATA"
+            elif op == 0xFE and reg in (0, 1):
+                return ins_start, "DATA"
+            elif op == 0x8F and reg == 0:
+                return ins_start, "DATA"
+        elif needed_imm == 1:
+            if op in (0x80, 0x83, 0xC0, 0xC1, 0x6B):
+                return ins_start, "DATA"
+            if op == 0xC6 and reg == 0:
+                return ins_start, "DATA"
+            if op == 0xF6 and reg in (0, 1):
+                return ins_start, "DATA"
+        elif needed_imm in (2, 4):
+            expected_imm = 2 if (has_66 and not rex_w) else 4
+            if needed_imm == expected_imm:
+                if op in (0x81, 0x69):
+                    return ins_start, "DATA"
+                if op == 0xC7 and reg == 0:
+                    return ins_start, "DATA"
+                if op == 0xF7 and reg in (0, 1):
+                    return ins_start, "DATA"
+
+    return None
+
+
+def scan_x86_64_rip_refs(
+    mirror: MemoryMirror,
+    target_addr: int,
+    scan_start: int,
+    scan_end: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]] | None:
+    """在只读 mmap 镜像上扫描 x86_64 direct rel32 与 RIP-relative ModRM 引用。
+
+    ``[scan_start, scan_end]`` 为闭区间指令起始地址；未覆盖返回 None，超出 ±2 GiB 直接 O(1) 返回 ``[]``。
+    """
+
+    mm = mirror.mapping
+    if mm is None:
+        return None
+    if scan_start < 0 or scan_end < scan_start:
+        return None
+    if limit <= 0:
+        return []
+    # O(1) ±2 GiB range pre-filter
+    if target_addr < scan_start - 0x80000000 or target_addr > scan_end + 0x80000000 + 16:
+        return []
+
+    segments = _resolve_contiguous_segments(mirror, scan_start, scan_end + 1, extra_tail=15)
+    if segments is None:
+        return None
+
+    addr_template = segments[0][4]
+    target_text = _format_hex_address(target_addr, addr_template)
+    matches: list[dict[str, object]] = []
+    seen_starts: set[int] = set()
+
+    for seg_pc_start, file_start, file_end, read_end, _ in segments:
+        buf = mm[file_start:read_end]
+        buf_len = len(buf)
+        if buf_len < 5:
+            continue
+        max_disp_pos = min(buf_len - 4, (file_end - file_start) + 11)
+        for chunk_lo in range(1, max_disp_pos + 1, _X86_CHUNK_SIZE):
+            chunk_hi = min(chunk_lo + _X86_CHUNK_SIZE, max_disp_pos + 1)
+            d_pc_lo = seg_pc_start + chunk_lo
+            d_pc_hi = seg_pc_start + chunk_hi - 1
+            disp_min = max(target_addr - (d_pc_hi + 8), -0x80000000)
+            disp_max = min(target_addr - (d_pc_lo + 4), 0x7FFFFFFF)
+            if disp_min > disp_max:
+                continue
+            hi_lo = disp_min >> 16
+            hi_hi = disp_max >> 16
+            candidate_offsets: list[int] = []
+            search_start = chunk_lo + 2
+            search_end = chunk_hi + 3
+            for hi16 in range(hi_lo, hi_hi + 1):
+                needle = struct.pack("<H", hi16 & 0xFFFF)
+                pos = search_start
+                while (found := buf.find(needle, pos, search_end)) >= 0:
+                    candidate_offsets.append(found - 2)
+                    pos = found + 1
+            if not candidate_offsets:
+                continue
+            candidate_offsets.sort()
+            for d in candidate_offsets:
+                disp32 = struct.unpack_from("<i", buf, d)[0]
+                needed_imm = target_addr - disp32 - (seg_pc_start + d + 4)
+                if needed_imm not in (0, 1, 2, 4):
+                    continue
+                if d + 4 + needed_imm > buf_len:
+                    continue
+                decoded = _decode_x86_64_ref_start(buf, d, needed_imm)
+                if decoded is None:
+                    continue
+                ins_off, ref_type = decoded
+                ins_pc = seg_pc_start + ins_off
+                if ins_pc < scan_start or ins_pc > scan_end or ins_pc in seen_starts:
+                    continue
+                seen_starts.add(ins_pc)
+                matches.append(
+                    {
+                        "from": _format_hex_address(ins_pc, addr_template),
+                        "to": target_text,
+                        "type": ref_type,
+                        "operand_index": -1,
+                        "primary": False,
+                        "direction": "to",
+                        "provenance": "mmap_x86_64_scan",
+                        "source": "mmap_x86_64_scan",
+                        "confidence": "inferred",
+                    }
+                )
+                if len(matches) >= limit:
+                    return matches
+
+    return matches
+
+
+def scan_x86_32_abs_refs(
+    mirror: MemoryMirror,
+    target_addr: int,
+    scan_start: int,
+    scan_end: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]] | None:
+    """在只读 mmap 镜像上用 bytes.find 扫描 x86-32 4 字节小端绝对地址引用。"""
+
+    mm = mirror.mapping
+    if mm is None:
+        return None
+    if scan_start < 0 or scan_end < scan_start:
+        return None
+    if limit <= 0:
+        return []
+    if target_addr < 0 or target_addr > 0xFFFFFFFF:
+        return []
+
+    segments = _resolve_contiguous_segments(mirror, scan_start, scan_end + 1, extra_tail=3)
+    if segments is None:
+        return None
+
+    addr_template = segments[0][4]
+    target_text = _format_hex_address(target_addr, addr_template)
+    needle = struct.pack("<I", target_addr)
+    matches: list[dict[str, object]] = []
+
+    for seg_pc_start, file_start, file_end, read_end, _ in segments:
+        cursor = file_start
+        while (found := mm.find(needle, cursor, read_end)) >= 0:
+            if found >= file_end:
+                break
+            hit_pc = seg_pc_start + (found - file_start)
+            matches.append(
+                {
+                    "from": _format_hex_address(hit_pc, addr_template),
+                    "to": target_text,
+                    "type": "DATA",
+                    "operand_index": -1,
+                    "primary": False,
+                    "direction": "to",
+                    "provenance": "mmap_x86_32_scan",
+                    "source": "mmap_x86_32_scan",
+                    "confidence": "inferred",
+                }
+            )
+            if len(matches) >= limit:
+                return matches
+            cursor = found + 1
 
     return matches

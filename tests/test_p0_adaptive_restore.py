@@ -434,3 +434,44 @@ def test_program_open_tool_restores_by_program_id_and_uses_adaptive_traits(tmp_p
     ] == 5
 
     workspace.close_all()
+
+
+def test_analysis_start_full_disables_decompiler_switch_on_giant_binary() -> None:
+    from types import SimpleNamespace
+
+    from ghidra_mcp.analyzers import DECOMPILER_SWITCH_ONE_TIME_ANALYZER
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.tools.operations import register_operation_tools
+
+    giant_prog = _FakeProgram(
+        fmt="Mac OS X Mach-O",
+        blocks=[_FakeBlock(80 * 1024 * 1024, initialized=True, execute=True)],
+    )
+
+    class _GiantWs:
+        def contains(self, pid: str) -> bool:
+            return pid == "giant-1"
+
+        def get(self, pid: str) -> object:
+            return SimpleNamespace(getCurrentProgram=lambda: giant_prog)
+
+        def analyzer_names(self, pid: str) -> list[str]:
+            return [DECOMPILER_SWITCH_ANALYZER, DECOMPILER_SWITCH_ONE_TIME_ANALYZER]
+
+    submitted: list[object] = []
+
+    class _FakeJobs:
+        def create_and_submit(self, pid: str, submit: object, plan: object) -> dict[str, str]:
+            submitted.append(plan)
+            return {"analysis_job_id": "job-giant", "program_id": pid, "status": "queued"}
+
+    reg = ToolRegistry(max_default_tools=None)
+    register_operation_tools(reg, _GiantWs(), _FakeJobs(), lambda _jid: None)  # type: ignore[arg-type]
+    analysis_start = reg.get("analysis_start").handler
+    analysis_start(program_id="giant-1", profile="full")
+
+    assert len(submitted) == 1
+    plan_analyzers = dict(submitted[0].analyzers)  # type: ignore[attr-defined]
+    assert plan_analyzers[DECOMPILER_SWITCH_ANALYZER] is False
+    assert plan_analyzers[DECOMPILER_SWITCH_ONE_TIME_ANALYZER] is False
+

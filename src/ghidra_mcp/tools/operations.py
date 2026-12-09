@@ -444,11 +444,24 @@ def register_operation_tools(
         profile: Literal["fast", "full"] = "fast",
         analyzers: dict[str, bool] | None = None,
     ) -> dict[str, str | None]:
+        traits = None
+        contains_fn = getattr(workspace, "contains", None)
+        get_fn = getattr(workspace, "get", None)
+        if callable(get_fn) and (not callable(contains_fn) or contains_fn(program_id)):
+            try:
+                api = get_fn(program_id)
+                get_program = getattr(api, "getCurrentProgram", None)
+                current_program = get_program() if callable(get_program) else None
+                if current_program is not None:
+                    traits = profiles.detect_program_traits(current_program)
+            except Exception:
+                traits = None
         try:
             plan = profiles.plan_for_profile(
                 profile,
                 analyzers,
                 _known_analyzers(program_id) if analyzers else (),
+                traits=traits,
             )
         except profiles.AnalyzerSelectionError as error:
             raise ToolInputError(str(error)) from error

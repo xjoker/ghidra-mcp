@@ -125,6 +125,12 @@ def sniff(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> formats.DetectedFo
 def loadable_members(path: Path, contains: str | None) -> list[ArchiveMember]:
     """成员名含 `contains`（不区分大小写）且看起来可加载的成员，按压缩包内顺序。"""
 
+    detected_archive = formats.detect_path(path)
+    if detected_archive.format in formats.EXTENDED_ARCHIVES:
+        from . import ext_archives
+
+        return ext_archives.loadable_members(path, detected_archive.format, contains=contains)
+
     needle = None if contains is None else contains.lower()
     found: list[ArchiveMember] = []
     with open_zip(path) as archive:
@@ -237,6 +243,10 @@ def extract(
     if not parent.format.archive:
         kind = parent.format.format
         raise ArchiveError(f"该文件不是 zip 压缩包（识别为 {kind}），没有可提取的成员")
+    if parent.format.format in formats.EXTENDED_ARCHIVES:
+        from . import ext_archives
+
+        return ext_archives.extract(store, parent, members, max_bytes=max_bytes)
     blob = store.blob_path(parent.file_id)
     wanted = list(dict.fromkeys(members))
     created: list[StoredFile] = []

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import bz2
 from dataclasses import dataclass
+import gzip
+import io
 import logging
+import lzma
 from pathlib import Path
 import re
 import struct
@@ -29,6 +33,16 @@ FormatName = Literal[
     "aar",
     "jar",
     "zip",
+    "tar",
+    "deb",
+    "rpm",
+    "pkg",
+    "asar",
+    "pyinstaller",
+    "7z",
+    "cab",
+    "msi",
+    "dmg",
     "unknown",
 ]
 FORMAT_NAMES: frozenset[str] = frozenset(get_args(FormatName))
@@ -37,7 +51,11 @@ FORMAT_NAMES: frozenset[str] = frozenset(get_args(FormatName))
 LOADABLE: frozenset[str] = frozenset(
     {"macho", "macho_fat", "elf", "pe", "dex", "dyld_cache", "gzf"}
 )
-ARCHIVES: frozenset[str] = frozenset({"apk", "apk_set", "aab", "ipa", "aar", "jar", "zip"})
+ZIP_ARCHIVES: frozenset[str] = frozenset({"apk", "apk_set", "aab", "ipa", "aar", "jar", "zip"})
+EXTENDED_ARCHIVES: frozenset[str] = frozenset(
+    {"tar", "deb", "rpm", "pkg", "asar", "pyinstaller", "7z", "cab", "msi", "dmg"}
+)
+ARCHIVES: frozenset[str] = ZIP_ARCHIVES | EXTENDED_ARCHIVES
 # .xapk、.apks、.apkm 把 base.apk 与拆分 APK 装在一个 zip 里，bundletool 的 .apks 放在 splits/ 下。
 _NESTED_APK = re.compile(r"(?:[^/]+/)?[^/]+\.apk")
 
@@ -180,11 +198,76 @@ UNKNOWN = DetectedFormat("unknown")
 # Ghidra 打包文件（.gzf，ItemSerializer）：Java 序列化流头，第 6 字节起是 8 字节魔数。
 _JAVA_STREAM = b"\xac\xed\x00\x05"
 _GZF_MAGIC = bytes.fromhex("2e30212634e92c20")
+_AR_MAGIC = b"!<arch>\n"
+_RPM_MAGIC = b"\xed\xab\xee\xdb"
+_XAR_MAGIC = b"xar!"
+_7Z_MAGIC = b"7z\xbc\xaf\x27\x1c"
+_CAB_MAGIC = b"MSCF\x00\x00\x00\x00"
+_MSI_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_PYINSTALLER_COOKIE = b"MEI\x0c\x0b\x0a\x0b\x0e"
+_DMG_KOLY_SIZE = 512
+_PYINSTALLER_TAIL_BYTES = 128 * 1024
+
+
+def _is_tar_header(buf: bytes) -> bool:
+    return len(buf) >= 265 and buf[257:263] in (b"ustar\x00", b"ustar ")
+
+
+def _detect_compressed_tar(head: bytes) -> DetectedFormat | None:
+    variant: str | None = None
+    sample = b""
+    try:
+        if head.startswith(b"\x1f\x8b\x08"):
+            variant = "gzip"
+            with gzip.GzipFile(fileobj=io.BytesIO(head)) as stream:
+                sample = stream.read(512)
+        elif head.startswith(b"\xfd7zXZ\x00"):
+            variant = "xz"
+            with lzma.LZMAFile(io.BytesIO(head)) as stream:
+                sample = stream.read(512)
+        elif len(head) >= 10 and head[:3] == b"BZh" and head[3:4] in b"123456789":
+            variant = "bzip2"
+            with bz2.BZ2File(io.BytesIO(head)) as stream:
+                sample = stream.read(512)
+    except Exception:
+        return None
+    if variant is not None and _is_tar_header(sample):
+        return DetectedFormat("tar", variant=variant)
+    return None
+
+
+def _is_asar(head: bytes, size: int) -> bool:
+    if len(head) < 26:
+        return False
+    p0, header_size, header_pickle_size, json_len = struct.unpack_from("<4I", head, 0)
+    if p0 != 4 or header_size < 12 or header_pickle_size < 4 or json_len < 10:
+        return False
+    if 16 + json_len > size or 8 + header_size > size:
+        return False
+    snippet = head[16 : min(len(head), 16 + json_len)]
+    return snippet.startswith(b"{") and b'"files"' in snippet
+
+
+def _has_pyinstaller_cookie(tail: bytes, total_size: int) -> bool:
+    pos = tail.rfind(_PYINSTALLER_COOKIE)
+    if pos < 0:
+        return False
+    remaining = len(tail) - pos
+    if remaining < 24:
+        return False
+    _, pkg_len, toc_pos, toc_len, _pyvers = struct.unpack_from(">8siiii", tail, pos)
+    if pkg_len <= 0 or pkg_len > total_size:
+        return False
+    if toc_pos < 0 or toc_len <= 0 or toc_pos + toc_len > pkg_len:
+        return False
+    return True
 
 
 def detect_bytes(head: bytes, size: int) -> DetectedFormat:
     """按开头字节识别单个文件；`size` 是完整长度（胖二进制切片按它校验）。zip 只报告为 zip。"""
 
+    if len(head) == size and _has_pyinstaller_cookie(head, size):
+        return DetectedFormat("pyinstaller")
     if head.startswith(b"dyld_v1"):
         magic = head[:16].split(b"\0")[0].decode("ascii", errors="replace")
         arch = magic.split()[-1] if len(magic.split()) > 1 else None
@@ -204,6 +287,29 @@ def detect_bytes(head: bytes, size: int) -> DetectedFormat:
         return DetectedFormat("zip")
     if head.startswith(_JAVA_STREAM) and head[6:14] == _GZF_MAGIC:
         return DetectedFormat("gzf")
+    if head.startswith(_AR_MAGIC) and head[8:21] == b"debian-binary":
+        return DetectedFormat("deb")
+    if magic4 == _RPM_MAGIC and len(head) >= 96:
+        return DetectedFormat("rpm")
+    if magic4 == _XAR_MAGIC and len(head) >= 28:
+        (hdr_size,) = struct.unpack_from(">H", head, 4)
+        if hdr_size >= 28:
+            return DetectedFormat("pkg")
+    if head.startswith(_7Z_MAGIC):
+        return DetectedFormat("7z")
+    if head.startswith(_CAB_MAGIC):
+        return DetectedFormat("cab")
+    if head.startswith(_MSI_MAGIC):
+        return DetectedFormat("msi")
+    if _is_tar_header(head):
+        return DetectedFormat("tar")
+    compressed_tar = _detect_compressed_tar(head)
+    if compressed_tar is not None:
+        return compressed_tar
+    if _is_asar(head, size):
+        return DetectedFormat("asar")
+    if len(head) == size and size >= _DMG_KOLY_SIZE and head[-_DMG_KOLY_SIZE : -_DMG_KOLY_SIZE + 4] == b"koly":
+        return DetectedFormat("dmg")
     return UNKNOWN
 
 
@@ -231,10 +337,26 @@ def detect_path(path: Path) -> DetectedFormat:
         with path.open("rb") as stream:
             head = stream.read(FILE_HEAD_BYTES)
             size = stream.seek(0, 2)
+            tail = b""
+            if size > len(head):
+                tail_start = max(0, size - _PYINSTALLER_TAIL_BYTES)
+                stream.seek(tail_start)
+                tail = stream.read(size - tail_start)
     except OSError as error:
         _LOGGER.warning("无法读取文件以识别格式 %s：%s", path, error)
         return UNKNOWN
     found = detect_bytes(head, size)
+    if tail:
+        if found.format in {"pe", "elf", "macho", "unknown"} and _has_pyinstaller_cookie(
+            tail, size
+        ):
+            return DetectedFormat("pyinstaller")
+        if (
+            found.format == "unknown"
+            and len(tail) >= _DMG_KOLY_SIZE
+            and tail[-_DMG_KOLY_SIZE : -_DMG_KOLY_SIZE + 4] == b"koly"
+        ):
+            return DetectedFormat("dmg")
     if found.format != "zip" or zip_directory_too_large(path):
         return found
     try:

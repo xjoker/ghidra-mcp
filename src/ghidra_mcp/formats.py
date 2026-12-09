@@ -104,7 +104,9 @@ _PE_MACHINES = {
     0x5064: "riscv64",
 }
 _PE_MAGICS = {0x10B: ("PE32", 32), 0x20B: ("PE32+", 64)}
+_IMAGE_FILE_SYSTEM = 0x1000
 _IMAGE_FILE_DLL = 0x2000
+_IMAGE_SUBSYSTEM_NATIVE = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,13 +389,24 @@ def _pe(head: bytes) -> DetectedFormat:
     (offset,) = struct.unpack_from("<I", head, 0x3C)
     if offset + 26 > len(head) or head[offset : offset + 4] != b"PE\0\0":
         return UNKNOWN
-    machine, characteristics, optional = struct.unpack_from("<H16xHH", head, offset + 4)
+    machine, size_of_opt, characteristics, optional = struct.unpack_from(
+        "<H14xHHH", head, offset + 4
+    )
     variant, bits = _PE_MAGICS.get(optional, (None, None))
+    subsystem: int | None = None
+    if variant is not None and size_of_opt >= 70 and offset + 24 + 70 <= len(head):
+        (subsystem,) = struct.unpack_from("<H", head, offset + 24 + 68)
+    if (characteristics & _IMAGE_FILE_SYSTEM) or subsystem == _IMAGE_SUBSYSTEM_NATIVE:
+        file_type = "sys"
+    elif characteristics & _IMAGE_FILE_DLL:
+        file_type = "dll"
+    else:
+        file_type = "exe"
     return DetectedFormat(
         "pe",
         arch=_PE_MACHINES.get(machine, f"machine_{machine:#x}"),
         bits=bits,
         endian="little",
-        file_type="dll" if characteristics & _IMAGE_FILE_DLL else "exe",
+        file_type=file_type,
         variant=variant,
     )

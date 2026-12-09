@@ -242,8 +242,8 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     )
 
     def _schedule_prewarm(program_id: str) -> None:
-        def _warm_memory_mirror() -> object:
-            if not workspace.contains(program_id):
+        def _warm_memory_mirror(cancel_event: threading.Event) -> object:
+            if cancel_event.is_set() or not workspace.contains(program_id):
                 return None
             existing = workspace.get_existing_memory_mirror(program_id)
             if existing is not None:
@@ -260,22 +260,35 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             ]
             return workspace.get_memory_mirror(program_id, api, blocks, unsigned_bytes)
 
-        def _warm_domain(domain: search_index.IndexDomain) -> Callable[[], object]:
-            def _run() -> object:
-                if not workspace.contains(program_id):
+        def _warm_domain(
+            domain: search_index.IndexDomain,
+        ) -> Callable[[threading.Event], object]:
+            def _run(cancel_event: threading.Event) -> object:
+                if cancel_event.is_set() or not workspace.contains(program_id):
                     return None
-                return search_index.ensure_search_index(workspace, program_id, domain=domain)
+                return search_index.ensure_search_index(
+                    workspace,
+                    program_id,
+                    domain=domain,
+                    cancel_event=cancel_event,
+                    read_lock_factory=lambda: program_locks.hold_read(program_id),
+                )
 
             return _run
 
         prewarm.schedule(
             program_id,
+            [("memory_mirror", _warm_memory_mirror)],
+            hold_read_lock=True,
+        )
+        prewarm.schedule(
+            program_id,
             [
-                ("memory_mirror", _warm_memory_mirror),
                 ("index:functions", _warm_domain("functions")),
                 ("index:symbols", _warm_domain("symbols")),
                 ("index:strings", _warm_domain("strings")),
             ],
+            hold_read_lock=False,
         )
 
     workspace.set_prewarm_hooks(prewarm_hook=_schedule_prewarm, cancel_hook=prewarm.cancel)

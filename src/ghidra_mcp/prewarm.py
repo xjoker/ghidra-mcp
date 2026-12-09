@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
+import inspect
 import logging
 import sys
 import threading
@@ -12,6 +13,23 @@ from time import monotonic
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _accepts_cancel_event(fn: Callable[..., object]) -> bool:
+    """判断预热回调是否接受一个位置参数（``cancel_event``）。"""
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            return True
+    return False
 
 
 def _ensure_jvm_context_class_loader() -> None:
@@ -59,9 +77,15 @@ class PreWarmCoordinator:
     def schedule(
         self,
         program_id: str,
-        tasks: Sequence[tuple[str, Callable[[], object]]],
+        tasks: Sequence[tuple[str, Callable[..., object]]],
+        *,
+        hold_read_lock: bool = True,
     ) -> bool:
-        """异步提交一组预热任务；至少新调度一个任务时返回 True。"""
+        """异步提交一组预热任务；至少新调度一个任务时返回 True。
+
+        当 ``hold_read_lock=False`` 时，协调器不在外层包裹 ``program_locks.hold_read``，
+        由任务自身按阶段细粒度加解锁（例如仅在 JVM 导出阶段持读锁，SQLite 建库前立即释放）。
+        """
 
         if not tasks:
             return False
@@ -75,6 +99,7 @@ class PreWarmCoordinator:
                     self._deduplicated += 1
                     continue
                 cancel_event = threading.Event()
+                accepts_cancel = _accepts_cancel_event(fn)
                 try:
                     future = self._executor.submit(
                         self._run_task,
@@ -82,6 +107,8 @@ class PreWarmCoordinator:
                         task_name,
                         fn,
                         cancel_event,
+                        hold_read_lock,
+                        accepts_cancel,
                     )
                 except RuntimeError:
                     return scheduled_any
@@ -105,8 +132,10 @@ class PreWarmCoordinator:
         self,
         program_id: str,
         task_name: str,
-        fn: Callable[[], object],
+        fn: Callable[..., object],
         cancel_event: threading.Event,
+        hold_read_lock: bool = True,
+        accepts_cancel: bool = False,
     ) -> None:
         key = (program_id, task_name)
         if cancel_event.is_set() or self._shutdown:
@@ -115,7 +144,7 @@ class PreWarmCoordinator:
 
         hold_read = (
             getattr(self._program_locks, "hold_read", None)
-            if self._program_locks is not None
+            if hold_read_lock and self._program_locks is not None
             else None
         )
         lock_ctx = hold_read(program_id) if callable(hold_read) else nullcontext()
@@ -127,7 +156,10 @@ class PreWarmCoordinator:
             started = monotonic()
             succeeded = False
             try:
-                fn()
+                if accepts_cancel:
+                    fn(cancel_event)
+                else:
+                    fn()
                 succeeded = True
             except Exception:
                 _LOGGER.warning(
@@ -143,7 +175,10 @@ class PreWarmCoordinator:
                     if entry is not None and entry[1] is cancel_event:
                         self._active.pop(key, None)
                     if succeeded:
-                        self._completed += 1
+                        if cancel_event.is_set() or self._shutdown:
+                            self._cancelled += 1
+                        else:
+                            self._completed += 1
                     else:
                         self._failed += 1
                     self._last_durations_ms[task_name] = elapsed_ms

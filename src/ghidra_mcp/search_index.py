@@ -12,7 +12,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 import logging
 import os
 from pathlib import Path
@@ -38,6 +39,91 @@ _AUTO_HEX_CONTAINS_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 IndexDomain = Literal["functions", "symbols", "strings"]
 _VALID_DOMAINS = frozenset({"functions", "symbols", "strings"})
+_SQLITE_PROGRESS_STEP = 2000
+
+
+class IndexBuildCancelled(Exception):
+    """搜索索引构建被 cancel_event 协作取消时抛出。"""
+
+
+def _is_sqlite_interrupted(exc: sqlite3.OperationalError) -> bool:
+    return "interrupted" in str(exc).lower()
+
+
+def _make_java_atomic_boolean(initial: bool = False) -> Any | None:
+    try:
+        import jpype
+
+        if not jpype.isJVMStarted():
+            return None
+        return jpype.JClass("java.util.concurrent.atomic.AtomicBoolean")(bool(initial))
+    except Exception:
+        return None
+
+
+@contextmanager
+def _bridge_cancel_event(
+    cancel_event: threading.Event | None,
+    java_cancelled: Any | None,
+) -> Iterator[None]:
+    """在 JVM 导出期间将 Python ``cancel_event`` 实时桥接到 Java ``AtomicBoolean``。"""
+
+    if cancel_event is None or java_cancelled is None:
+        yield
+        return
+    if cancel_event.is_set():
+        try:
+            java_cancelled.set(True)
+        except Exception:
+            pass
+        yield
+        return
+
+    stop = threading.Event()
+
+    def _watch() -> None:
+        while not stop.is_set():
+            if cancel_event.wait(timeout=0.02):
+                try:
+                    java_cancelled.set(True)
+                except Exception:
+                    pass
+                return
+
+    watcher = threading.Thread(
+        target=_watch,
+        name="ghidra-idx-cancel-bridge",
+        daemon=True,
+    )
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join(timeout=0.1)
+
+
+def _run_exporter(
+    exporter: Any,
+    domain: IndexDomain,
+    program: Any,
+    tsv_path: Path,
+    java_cancelled: Any | None,
+) -> int:
+    method_name = {
+        "functions": "exportFunctions",
+        "symbols": "exportSymbols",
+        "strings": "exportStrings",
+    }[domain]
+    method = getattr(exporter, method_name)
+    if java_cancelled is not None:
+        try:
+            result = method(program, str(tsv_path), java_cancelled)
+            return int(result) if result is not None else 0
+        except TypeError:
+            pass
+    result = method(program, str(tsv_path))
+    return int(result) if result is not None else 0
 
 
 def is_auto_hex_name(name: str) -> bool:
@@ -243,13 +329,14 @@ def _build_domain_on_conn(
     tsv_path: Path,
     *,
     expected_fn_count: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     _ensure_meta_table(conn)
     if domain == "functions":
-        conn.executescript(
+        conn.execute("DROP TABLE IF EXISTS functions_fts")
+        conn.execute("DROP TABLE IF EXISTS functions")
+        conn.execute(
             """
-            DROP TABLE IF EXISTS functions_fts;
-            DROP TABLE IF EXISTS functions;
             CREATE TABLE functions (
                 id INTEGER PRIMARY KEY,
                 entry_point TEXT NOT NULL,
@@ -258,23 +345,27 @@ def _build_domain_on_conn(
                 thunk INTEGER NOT NULL,
                 signature TEXT NOT NULL DEFAULT '',
                 is_auto_hex INTEGER NOT NULL DEFAULT 0
-            );
+            )
             """
         )
-        count = _import_functions(conn, tsv_path)
-        conn.executescript(
+        count = _import_functions(conn, tsv_path, cancel_event=cancel_event)
+        conn.execute("CREATE INDEX idx_functions_entry ON functions(entry_point)")
+        conn.execute(
+            "CREATE INDEX idx_functions_auto_hex_name ON functions(name) WHERE is_auto_hex = 1"
+        )
+        conn.execute(
             """
-            CREATE INDEX idx_functions_entry ON functions(entry_point);
-            CREATE INDEX idx_functions_auto_hex_name ON functions(name) WHERE is_auto_hex = 1;
             CREATE VIRTUAL TABLE functions_fts USING fts5(
                 name, content='functions', content_rowid='id', tokenize='trigram'
-            );
-            INSERT INTO functions_fts(functions_fts, rank) VALUES('automerge', 0);
-            INSERT INTO functions_fts(functions_fts, rank) VALUES('crisismerge', 2000);
-            INSERT INTO functions_fts(functions_fts, rank) VALUES('pgsz', 16384);
-            INSERT INTO functions_fts(rowid, name)
-                SELECT id, name FROM functions WHERE is_auto_hex = 0;
+            )
             """
+        )
+        conn.execute("INSERT INTO functions_fts(functions_fts, rank) VALUES('automerge', 0)")
+        conn.execute("INSERT INTO functions_fts(functions_fts, rank) VALUES('crisismerge', 2000)")
+        conn.execute("INSERT INTO functions_fts(functions_fts, rank) VALUES('pgsz', 16384)")
+        conn.execute(
+            "INSERT INTO functions_fts(rowid, name) "
+            "SELECT id, name FROM functions WHERE is_auto_hex = 0"
         )
         recorded_fn_count = expected_fn_count if expected_fn_count is not None else count
         conn.executemany(
@@ -287,10 +378,10 @@ def _build_domain_on_conn(
         return count
 
     if domain == "symbols":
-        conn.executescript(
+        conn.execute("DROP TABLE IF EXISTS symbols_fts")
+        conn.execute("DROP TABLE IF EXISTS symbols")
+        conn.execute(
             """
-            DROP TABLE IF EXISTS symbols_fts;
-            DROP TABLE IF EXISTS symbols;
             CREATE TABLE symbols (
                 id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -299,23 +390,27 @@ def _build_domain_on_conn(
                 source TEXT NOT NULL,
                 is_primary INTEGER NOT NULL,
                 is_auto_hex INTEGER NOT NULL DEFAULT 0
-            );
+            )
             """
         )
-        count = _import_symbols(conn, tsv_path)
-        conn.executescript(
+        count = _import_symbols(conn, tsv_path, cancel_event=cancel_event)
+        conn.execute("CREATE INDEX idx_symbols_addr ON symbols(address)")
+        conn.execute(
+            "CREATE INDEX idx_symbols_auto_hex_name ON symbols(name) WHERE is_auto_hex = 1"
+        )
+        conn.execute(
             """
-            CREATE INDEX idx_symbols_addr ON symbols(address);
-            CREATE INDEX idx_symbols_auto_hex_name ON symbols(name) WHERE is_auto_hex = 1;
             CREATE VIRTUAL TABLE symbols_fts USING fts5(
                 name, content='symbols', content_rowid='id', tokenize='trigram'
-            );
-            INSERT INTO symbols_fts(symbols_fts, rank) VALUES('automerge', 0);
-            INSERT INTO symbols_fts(symbols_fts, rank) VALUES('crisismerge', 2000);
-            INSERT INTO symbols_fts(symbols_fts, rank) VALUES('pgsz', 16384);
-            INSERT INTO symbols_fts(rowid, name)
-                SELECT id, name FROM symbols WHERE is_auto_hex = 0;
+            )
             """
+        )
+        conn.execute("INSERT INTO symbols_fts(symbols_fts, rank) VALUES('automerge', 0)")
+        conn.execute("INSERT INTO symbols_fts(symbols_fts, rank) VALUES('crisismerge', 2000)")
+        conn.execute("INSERT INTO symbols_fts(symbols_fts, rank) VALUES('pgsz', 16384)")
+        conn.execute(
+            "INSERT INTO symbols_fts(rowid, name) "
+            "SELECT id, name FROM symbols WHERE is_auto_hex = 0"
         )
         conn.executemany(
             "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
@@ -327,10 +422,10 @@ def _build_domain_on_conn(
         return count
 
     if domain == "strings":
-        conn.executescript(
+        conn.execute("DROP TABLE IF EXISTS strings_fts")
+        conn.execute("DROP TABLE IF EXISTS strings")
+        conn.execute(
             """
-            DROP TABLE IF EXISTS strings_fts;
-            DROP TABLE IF EXISTS strings;
             CREATE TABLE strings (
                 id INTEGER PRIMARY KEY,
                 address TEXT NOT NULL,
@@ -338,21 +433,21 @@ def _build_domain_on_conn(
                 data_type TEXT NOT NULL,
                 value TEXT NOT NULL,
                 unquoted TEXT NOT NULL
-            );
+            )
             """
         )
-        count = _import_strings(conn, tsv_path)
-        conn.executescript(
+        count = _import_strings(conn, tsv_path, cancel_event=cancel_event)
+        conn.execute(
             """
             CREATE VIRTUAL TABLE strings_fts USING fts5(
                 value, unquoted, content='strings', content_rowid='id', tokenize='trigram'
-            );
-            INSERT INTO strings_fts(strings_fts, rank) VALUES('automerge', 0);
-            INSERT INTO strings_fts(strings_fts, rank) VALUES('crisismerge', 2000);
-            INSERT INTO strings_fts(strings_fts, rank) VALUES('pgsz', 16384);
-            INSERT INTO strings_fts(strings_fts) VALUES('rebuild');
+            )
             """
         )
+        conn.execute("INSERT INTO strings_fts(strings_fts, rank) VALUES('automerge', 0)")
+        conn.execute("INSERT INTO strings_fts(strings_fts, rank) VALUES('crisismerge', 2000)")
+        conn.execute("INSERT INTO strings_fts(strings_fts, rank) VALUES('pgsz', 16384)")
+        conn.execute("INSERT INTO strings_fts(strings_fts) VALUES('rebuild')")
         conn.executemany(
             "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
             (
@@ -371,27 +466,52 @@ def build_domain_from_tsv(
     domain: IndexDomain,
     tsv_path: Path,
     expected_fn_count: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     """按域增量构建 SQLite 表与 FTS5 索引；首次创建时走临时文件原子替换。"""
 
     if domain not in _VALID_DOMAINS:
         raise ValueError(f"未知索引域：{domain}")
+    if cancel_event is not None and cancel_event.is_set():
+        raise IndexBuildCancelled("search index build cancelled before start")
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not db_path.is_file():
         tmp_path = db_path.with_name(f"{db_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         try:
-            conn = sqlite3.connect(str(tmp_path))
+            conn = sqlite3.connect(str(tmp_path), isolation_level=None)
             try:
                 _apply_build_pragmas(conn, exclusive=True)
+                if cancel_event is not None:
+                    conn.set_progress_handler(
+                        lambda: 1 if cancel_event.is_set() else 0,
+                        _SQLITE_PROGRESS_STEP,
+                    )
+                conn.execute("BEGIN")
                 count = _build_domain_on_conn(
-                    conn, domain, tsv_path, expected_fn_count=expected_fn_count
+                    conn,
+                    domain,
+                    tsv_path,
+                    expected_fn_count=expected_fn_count,
+                    cancel_event=cancel_event,
                 )
-                conn.commit()
+                conn.execute("COMMIT")
+                conn.set_progress_handler(None, 0)
                 conn.execute("PRAGMA locking_mode=NORMAL")
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                conn.commit()
+            except sqlite3.OperationalError as exc:
+                conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                if _is_sqlite_interrupted(exc):
+                    raise IndexBuildCancelled("search index build interrupted") from exc
+                raise
+            except IndexBuildCancelled:
+                conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
             finally:
                 conn.close()
             os.replace(tmp_path, db_path)
@@ -404,15 +524,38 @@ def build_domain_from_tsv(
                 except OSError:
                     pass
 
-    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    conn = sqlite3.connect(str(db_path), timeout=60.0, isolation_level=None)
     try:
         _apply_build_pragmas(conn, exclusive=False)
+        if cancel_event is not None:
+            conn.set_progress_handler(
+                lambda: 1 if cancel_event.is_set() else 0,
+                _SQLITE_PROGRESS_STEP,
+            )
+        conn.execute("BEGIN IMMEDIATE")
         count = _build_domain_on_conn(
-            conn, domain, tsv_path, expected_fn_count=expected_fn_count
+            conn,
+            domain,
+            tsv_path,
+            expected_fn_count=expected_fn_count,
+            cancel_event=cancel_event,
         )
-        conn.commit()
+        conn.execute("COMMIT")
+        conn.set_progress_handler(None, 0)
         invalidate_index()
         return count
+    except sqlite3.OperationalError as exc:
+        conn.set_progress_handler(None, 0)
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        if _is_sqlite_interrupted(exc):
+            raise IndexBuildCancelled("search index build interrupted") from exc
+        raise
+    except IndexBuildCancelled:
+        conn.set_progress_handler(None, 0)
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 
@@ -457,11 +600,18 @@ def build_sqlite_from_tsvs(
                 pass
 
 
-def _import_functions(conn: sqlite3.Connection, path: Path) -> int:
+def _import_functions(
+    conn: sqlite3.Connection,
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> int:
     count = 0
     batch: list[tuple[str, str, int, int, str, int]] = []
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        for line_idx, line in enumerate(handle):
+            if cancel_event is not None and (line_idx & 2047) == 0 and cancel_event.is_set():
+                raise IndexBuildCancelled("functions TSV import cancelled")
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 4:
                 continue
@@ -485,6 +635,8 @@ def _import_functions(conn: sqlite3.Connection, path: Path) -> int:
                 )
                 count += len(batch)
                 batch.clear()
+    if cancel_event is not None and cancel_event.is_set():
+        raise IndexBuildCancelled("functions TSV import cancelled")
     if batch:
         conn.executemany(
             "INSERT INTO functions(entry_point, name, external, thunk, signature, is_auto_hex) "
@@ -492,15 +644,21 @@ def _import_functions(conn: sqlite3.Connection, path: Path) -> int:
             batch,
         )
         count += len(batch)
-    conn.commit()
     return count
 
 
-def _import_symbols(conn: sqlite3.Connection, path: Path) -> int:
+def _import_symbols(
+    conn: sqlite3.Connection,
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> int:
     count = 0
     batch: list[tuple[str, str, str, str, int, int]] = []
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        for line_idx, line in enumerate(handle):
+            if cancel_event is not None and (line_idx & 2047) == 0 and cancel_event.is_set():
+                raise IndexBuildCancelled("symbols TSV import cancelled")
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 5:
                 continue
@@ -523,6 +681,8 @@ def _import_symbols(conn: sqlite3.Connection, path: Path) -> int:
                 )
                 count += len(batch)
                 batch.clear()
+    if cancel_event is not None and cancel_event.is_set():
+        raise IndexBuildCancelled("symbols TSV import cancelled")
     if batch:
         conn.executemany(
             "INSERT INTO symbols(name, address, type, source, is_primary, is_auto_hex) "
@@ -530,15 +690,21 @@ def _import_symbols(conn: sqlite3.Connection, path: Path) -> int:
             batch,
         )
         count += len(batch)
-    conn.commit()
     return count
 
 
-def _import_strings(conn: sqlite3.Connection, path: Path) -> int:
+def _import_strings(
+    conn: sqlite3.Connection,
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> int:
     count = 0
     batch: list[tuple[str, int, str, str, str]] = []
     with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        for line_idx, line in enumerate(handle):
+            if cancel_event is not None and (line_idx & 2047) == 0 and cancel_event.is_set():
+                raise IndexBuildCancelled("strings TSV import cancelled")
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 4:
                 continue
@@ -560,6 +726,8 @@ def _import_strings(conn: sqlite3.Connection, path: Path) -> int:
                 )
                 count += len(batch)
                 batch.clear()
+    if cancel_event is not None and cancel_event.is_set():
+        raise IndexBuildCancelled("strings TSV import cancelled")
     if batch:
         conn.executemany(
             "INSERT INTO strings(address, length, data_type, value, unquoted) "
@@ -567,7 +735,6 @@ def _import_strings(conn: sqlite3.Connection, path: Path) -> int:
             batch,
         )
         count += len(batch)
-    conn.commit()
     return count
 
 
@@ -592,9 +759,21 @@ def ensure_search_index(
     workspace: Any,
     program_id: str,
     domain: IndexDomain = "functions",
+    *,
+    cancel_event: threading.Event | None = None,
+    read_lock_factory: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> Path | None:
-    """按域懒构建持久化 SQLite 索引；不可用时返回 None（由调用方回退）。"""
+    """按域懒构建持久化 SQLite 索引；不可用或被取消时返回 None（由调用方回退）。
 
+    当传入 ``read_lock_factory`` 时，读锁仅在 Phase A（JVM TSV 导出）期间持有，
+    导出完成后立即释放，Phase B（SQLite 导入与 FTS5 重建）仅持 ``search_index_lock``，
+    绝不阻塞并发写者或程序关闭。
+    """
+
+    if domain not in _VALID_DOMAINS:
+        raise ValueError(f"未知索引域：{domain}")
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     path_fn = getattr(workspace, "search_index_path", None)
     lock_fn = getattr(workspace, "search_index_lock", None)
     if not callable(path_fn) or not callable(lock_fn):
@@ -604,9 +783,14 @@ def ensure_search_index(
         return None
 
     disk_budget = getattr(workspace, "disk_cache_budget", None)
-    program = workspace.get(program_id).getCurrentProgram()
-    expected_fn_count = _expected_function_count(program) if domain == "functions" else None
-    if _is_domain_ready(db_path, domain, expected_fn_count):
+    if read_lock_factory is None:
+        program = workspace.get(program_id).getCurrentProgram()
+        expected_fn_count = _expected_function_count(program) if domain == "functions" else None
+        if _is_domain_ready(db_path, domain, expected_fn_count):
+            if disk_budget is not None:
+                disk_budget.touch(db_path)
+            return db_path
+    elif domain != "functions" and _is_domain_ready(db_path, domain, expected_fn_count=None):
         if disk_budget is not None:
             disk_budget.touch(db_path)
         return db_path
@@ -615,29 +799,129 @@ def ensure_search_index(
     if exporter is None:
         return None
 
-    with lock_fn(program_id):
-        if _is_domain_ready(db_path, domain, expected_fn_count):
-            if disk_budget is not None:
-                disk_budget.touch(db_path)
-            return db_path
-        t0 = monotonic()
-        with tempfile.TemporaryDirectory(prefix="ghidra-mcp-idx-") as tmp_dir:
-            tsv_path = Path(tmp_dir) / f"{domain}.tsv"
-            if domain == "functions":
-                exporter.exportFunctions(program, str(tsv_path))
-            elif domain == "symbols":
-                exporter.exportSymbols(program, str(tsv_path))
-            elif domain == "strings":
-                exporter.exportStrings(program, str(tsv_path))
-            else:
-                raise ValueError(f"未知索引域：{domain}")
+    t0 = monotonic()
+    with tempfile.TemporaryDirectory(prefix="ghidra-mcp-idx-") as tmp_dir:
+        tsv_path = Path(tmp_dir) / f"{domain}.tsv"
+
+        if read_lock_factory is not None:
+            # Phase A (decoupled): hold ProgramLocks read lock ONLY during Ghidra/JVM TSV export.
+            # Never hold search_index_lock while acquiring read_lock_factory() to avoid lock-order
+            # inversion with foreground readers (ProgramLocks.hold_read -> search_index_lock).
+            with read_lock_factory():
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                contains_fn = getattr(workspace, "contains", None)
+                if callable(contains_fn) and not contains_fn(program_id):
+                    return None
+                program = workspace.get(program_id).getCurrentProgram()
+                expected_fn_count = (
+                    _expected_function_count(program) if domain == "functions" else None
+                )
+                if _is_domain_ready(db_path, domain, expected_fn_count):
+                    if disk_budget is not None:
+                        disk_budget.touch(db_path)
+                    return db_path
+                java_cancelled = (
+                    _make_java_atomic_boolean(cancel_event.is_set())
+                    if cancel_event is not None
+                    else None
+                )
+                with _bridge_cancel_event(cancel_event, java_cancelled):
+                    exported = _run_exporter(exporter, domain, program, tsv_path, java_cancelled)
+
+            # Phase A exited: ProgramLocks read lock is released immediately before SQLite/FTS5.
             t_export = monotonic() - t0
-            count = build_domain_from_tsv(
-                db_path,
-                domain=domain,
-                tsv_path=tsv_path,
-                expected_fn_count=expected_fn_count,
+            if exported < 0 or (cancel_event is not None and cancel_event.is_set()):
+                _LOGGER.info(
+                    "按域导出搜索索引已取消：program_id=%s domain=%s elapsed=%.2fs",
+                    program_id,
+                    domain,
+                    t_export,
+                )
+                return None
+
+            # Phase B: SQLite import + FTS5 build under search_index_lock only.
+            with lock_fn(program_id):
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                if _is_domain_ready(db_path, domain, expected_fn_count):
+                    if disk_budget is not None:
+                        disk_budget.touch(db_path)
+                    return db_path
+                try:
+                    count = build_domain_from_tsv(
+                        db_path,
+                        domain=domain,
+                        tsv_path=tsv_path,
+                        expected_fn_count=expected_fn_count,
+                        cancel_event=cancel_event,
+                    )
+                except IndexBuildCancelled:
+                    _LOGGER.info(
+                        "按域构建持久化搜索索引已取消：program_id=%s domain=%s elapsed=%.2fs",
+                        program_id,
+                        domain,
+                        monotonic() - t0,
+                    )
+                    return None
+                t_total = monotonic() - t0
+                if disk_budget is not None:
+                    disk_budget.touch(db_path)
+                    protected_paths = (
+                        workspace.active_disk_cache_paths()
+                        if callable(getattr(workspace, "active_disk_cache_paths", None))
+                        else (db_path,)
+                    )
+                    disk_budget.enforce(protected=protected_paths)
+                _LOGGER.info(
+                    "按域构建持久化搜索索引完成：program_id=%s domain=%s rows=%d export=%.2fs total=%.2fs",
+                    program_id,
+                    domain,
+                    count,
+                    t_export,
+                    t_total,
+                )
+            return db_path
+
+        with lock_fn(program_id):
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            if _is_domain_ready(db_path, domain, expected_fn_count):
+                if disk_budget is not None:
+                    disk_budget.touch(db_path)
+                return db_path
+            java_cancelled = (
+                _make_java_atomic_boolean(cancel_event.is_set())
+                if cancel_event is not None
+                else None
             )
+            with _bridge_cancel_event(cancel_event, java_cancelled):
+                exported = _run_exporter(exporter, domain, program, tsv_path, java_cancelled)
+            t_export = monotonic() - t0
+            if exported < 0 or (cancel_event is not None and cancel_event.is_set()):
+                _LOGGER.info(
+                    "按域导出搜索索引已取消：program_id=%s domain=%s elapsed=%.2fs",
+                    program_id,
+                    domain,
+                    t_export,
+                )
+                return None
+            try:
+                count = build_domain_from_tsv(
+                    db_path,
+                    domain=domain,
+                    tsv_path=tsv_path,
+                    expected_fn_count=expected_fn_count,
+                    cancel_event=cancel_event,
+                )
+            except IndexBuildCancelled:
+                _LOGGER.info(
+                    "按域构建持久化搜索索引已取消：program_id=%s domain=%s elapsed=%.2fs",
+                    program_id,
+                    domain,
+                    monotonic() - t0,
+                )
+                return None
             t_total = monotonic() - t0
             if disk_budget is not None:
                 disk_budget.touch(db_path)

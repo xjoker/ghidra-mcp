@@ -8,19 +8,27 @@ AST tree-walking interpreter — never calling ``eval()``, ``exec()``,
 from __future__ import annotations
 
 import ast
+import base64
+import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import contextvars
 from dataclasses import dataclass
+import functools
+import inspect
+import itertools
 import json
+import math
 import re
 try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
     import sre_parse as _re_parser  # type: ignore[no-redef]
+import struct
 import threading
 import time
 from typing import Any
+import zlib
 
 from .observability import record_sandbox_stats, span as obs_span
 
@@ -72,9 +80,55 @@ _ALLOWED_TEXT_ENCODINGS: frozenset[str] = frozenset(
 )
 _ALLOWED_TEXT_ERRORS: frozenset[str] = frozenset({"strict", "replace", "ignore"})
 
+_ALLOWED_IMPORT_MODULES: frozenset[str] = frozenset(
+    {
+        "json",
+        "re",
+        "math",
+        "struct",
+        "base64",
+        "zlib",
+        "collections",
+        "itertools",
+        "functools",
+        "ghidra",
+    }
+)
+
+_GHIDRA_KWARG_ALIASES: dict[str, str] = {
+    "query": "contains",
+    "target": "address",
+    "start_address": "address",
+    "count": "limit",
+}
+
+# kind -> (candidate_tool_names, query_param_name, default_extra_kwargs)
+_GHIDRA_SEARCH_ROUTES: dict[str, tuple[tuple[str, ...], str | None, dict[str, Any]]] = {
+    "functions": (("functions_list", "list_functions"), "contains", {}),
+    "strings": (("strings_list",), "contains", {}),
+    "symbols": (("symbols_list",), "contains", {}),
+    "objc_classes": (("objc_classes",), "contains", {}),
+    "swift_types": (("swift_types",), "contains", {}),
+    "imports": (("imports_exports_list", "imports_list"), "contains", {"kind": "imports"}),
+    "exports": (("imports_exports_list", "exports_list"), "contains", {"kind": "exports"}),
+    "imports_exports": (("imports_exports_list",), "contains", {}),
+    "memory": (("memory_search",), "hex_pattern", {}),
+    "rtti": (("rtti_classes",), "contains", {}),
+    "syscalls": (("linux_syscalls_list",), "contains", {}),
+    "jni_natives": (("jni_natives",), None, {}),
+    "data": (("data_list",), "contains_type", {}),
+    "blocks": (("memory_blocks_list",), None, {}),
+    "data_types": (("data_types_list",), "contains", {}),
+    "comments": (("comments_list",), None, {}),
+    "bookmarks": (("bookmarks_list",), None, {}),
+}
+
 _ALLOWED_AST_NODES: tuple[type[ast.AST], ...] = (
     ast.Module,
     ast.Expr,
+    ast.Import,
+    ast.ImportFrom,
+    ast.alias,
     ast.Assign,
     ast.AugAssign,
     ast.AnnAssign,
@@ -204,19 +258,119 @@ class _SafeBuiltin:
         return f"<sandbox builtin {self.name}>"
 
 
-class _ApiCallable:
-    __slots__ = ("name", "fn", "_evaluator")
+def _extract_callable_params(
+    fn: Callable[..., Any],
+    doc: str | None = None,
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Return ``(accepted_param_names, positional_param_names)`` for a callable.
 
-    def __init__(self, name: str, fn: Callable[..., Any], evaluator: _SandboxEvaluator) -> None:
+    Falls back to parsing the signature from ``doc`` when ``fn`` is a generic
+    ``(*args, **kwargs)`` proxy wrapper (as constructed by ``facade.py``).
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+
+    if sig is not None:
+        explicit: list[str] = []
+        positional: list[str] = []
+        for param in sig.parameters.values():
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+            explicit.append(param.name)
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                positional.append(param.name)
+        if explicit:
+            return frozenset(explicit), tuple(positional)
+
+    if isinstance(doc, str) and "(" in doc and ")" in doc:
+        start = doc.find("(")
+        depth = 0
+        end = -1
+        for idx in range(start, len(doc)):
+            ch = doc[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end > start:
+            sig_fragment = doc[start : end + 1]
+            try:
+                parsed = ast.parse(f"def _f{sig_fragment}: pass")
+                func_def = parsed.body[0]
+                if isinstance(func_def, ast.FunctionDef):
+                    args_node = func_def.args
+                    pos_names = [a.arg for a in args_node.posonlyargs] + [
+                        a.arg for a in args_node.args
+                    ]
+                    kwonly_names = [a.arg for a in args_node.kwonlyargs]
+                    all_names = pos_names + kwonly_names
+                    if all_names:
+                        return frozenset(all_names), tuple(pos_names)
+            except SyntaxError:
+                pass
+
+    return frozenset(), ()
+
+
+class _ApiCallable:
+    __slots__ = (
+        "name",
+        "fn",
+        "_evaluator",
+        "_accepted_params",
+        "_positional_params",
+        "_kwarg_aliases",
+    )
+
+    def __init__(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        evaluator: _SandboxEvaluator,
+        *,
+        doc: str | None = None,
+        kwarg_aliases: Mapping[str, str] | None = None,
+    ) -> None:
         self.name = name
         self.fn = fn
         self._evaluator = evaluator
+        self._accepted_params, self._positional_params = _extract_callable_params(fn, doc)
+        self._kwarg_aliases = dict(kwarg_aliases) if kwarg_aliases else {}
+
+    def _translate_kwargs(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not kwargs or not self._kwarg_aliases or not self._accepted_params:
+            return kwargs
+        positional_bound = set(self._positional_params[: len(args)])
+        translated = dict(kwargs)
+        for alias_key, canonical_key in self._kwarg_aliases.items():
+            if alias_key in translated and alias_key not in self._accepted_params:
+                if (
+                    canonical_key in self._accepted_params
+                    and canonical_key not in translated
+                    and canonical_key not in positional_bound
+                ):
+                    translated[canonical_key] = translated.pop(alias_key)
+        return translated
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._evaluator.check_timeout()
+        effective_kwargs = self._translate_kwargs(args, kwargs)
         t0 = time.monotonic()
         try:
-            return self.fn(*args, **kwargs)
+            return self.fn(*args, **effective_kwargs)
         finally:
             self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
 
@@ -240,23 +394,71 @@ class _BoundSafeMethod:
 
 
 class _Namespace:
-    __slots__ = ("_ns_name", "_entries")
+    __slots__ = ("_ns_name", "_entries", "_aliases")
 
-    def __init__(self, ns_name: str, entries: Mapping[str, _ApiCallable | _SafeBuiltin]) -> None:
+    def __init__(
+        self,
+        ns_name: str,
+        entries: Mapping[str, Any],
+        *,
+        aliases: Mapping[str, Any] | None = None,
+    ) -> None:
         self._ns_name = ns_name
         self._entries = dict(entries)
+        self._aliases = dict(aliases) if aliases else {}
 
-    def _lookup(self, attr: str) -> _ApiCallable | _SafeBuiltin:
+    def _lookup(self, attr: str) -> Any:
         if attr.startswith("_"):
             raise SandboxSecurityError(f"Access to private attribute '{attr}' is forbidden")
-        if attr not in self._entries:
-            raise SandboxError(
-                f"Unknown API '{self._ns_name}.{attr}'. Call help() to list available APIs."
-            )
-        return self._entries[attr]
+        if attr in self._entries:
+            return self._entries[attr]
+        if attr in self._aliases:
+            return self._aliases[attr]
+        raise SandboxError(
+            f"Unknown API '{self._ns_name}.{attr}'. Call help() to list available APIs."
+        )
 
     def __repr__(self) -> str:
         return f"<sandbox namespace {self._ns_name}>"
+
+
+class _SafeMatch:
+    """Safe wrapper around ``re.Match`` exposing only pure match accessors."""
+
+    __slots__ = ("_match",)
+
+    def __init__(self, match: re.Match[str]) -> None:
+        self._match = match
+
+    def __getitem__(self, key: int | str) -> Any:
+        return self._match[key]
+
+    def __bool__(self) -> bool:
+        return True
+
+    def _to_dict(self) -> dict[str, Any]:
+        return {
+            "match": self._match.group(0),
+            "groups": list(self._match.groups()),
+            "groupdict": self._match.groupdict(),
+            "span": [self._match.start(), self._match.end()],
+        }
+
+    def __repr__(self) -> str:
+        return f"<sandbox match span={self._match.span()!r} match={self._match.group(0)!r}>"
+
+
+class _SafeRegex:
+    """Safe wrapper around a ReDoS-validated compiled ``re.Pattern``."""
+
+    __slots__ = ("_pattern", "_evaluator")
+
+    def __init__(self, pattern: re.Pattern[str], evaluator: _SandboxEvaluator) -> None:
+        self._pattern = pattern
+        self._evaluator = evaluator
+
+    def __repr__(self) -> str:
+        return f"<sandbox regex {self._pattern.pattern!r}>"
 
 
 class _SafeType:
@@ -389,16 +591,47 @@ def _validate_ast(tree: ast.AST) -> None:
                 f"Disallowed syntax in sandbox: {type(node).__name__}"
             )
 
-        if isinstance(node, ast.Attribute):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _ALLOWED_IMPORT_MODULES:
+                    raise SandboxSecurityError(
+                        f"Importing module '{alias.name}' is forbidden in sandbox"
+                    )
+                if alias.asname is not None and alias.asname.startswith("__"):
+                    raise SandboxSecurityError(
+                        f"Import alias '{alias.asname}' starting with '__' is forbidden"
+                    )
+            return
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0 or node.module is None:
+                raise SandboxSecurityError("Relative imports are forbidden in sandbox")
+            if node.module not in _ALLOWED_IMPORT_MODULES:
+                raise SandboxSecurityError(
+                    f"Importing from module '{node.module}' is forbidden in sandbox"
+                )
+            for alias in node.names:
+                if alias.name == "*":
+                    raise SandboxSecurityError("Wildcard imports are forbidden in sandbox")
+                if alias.name.startswith("_"):
+                    raise SandboxSecurityError(
+                        f"Importing private name '{alias.name}' is forbidden in sandbox"
+                    )
+                if alias.asname is not None and alias.asname.startswith("__"):
+                    raise SandboxSecurityError(
+                        f"Import alias '{alias.asname}' starting with '__' is forbidden"
+                    )
+            return
+        elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_"):
                 raise SandboxSecurityError(
                     f"Access to private attribute '{node.attr}' is forbidden"
                 )
         elif isinstance(node, ast.Name):
             if node.id.startswith("__"):
-                raise SandboxSecurityError(
-                    f"Access to dunder name '{node.id}' is forbidden"
-                )
+                if not (node.id == "__import__" and isinstance(node.ctx, ast.Load)):
+                    raise SandboxSecurityError(
+                        f"Access to dunder name '{node.id}' is forbidden"
+                    )
         elif isinstance(node, ast.FunctionDef):
             if node.name.startswith("__"):
                 raise SandboxSecurityError(
@@ -465,17 +698,19 @@ def _to_json_safe(value: Any, *, _seen: set[int] | None = None, _depth: int = 0)
         return value
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
+    if isinstance(value, _SafeMatch):
+        return value._to_dict()
 
     if _seen is None:
         _seen = set()
 
     obj_id = id(value)
-    if isinstance(value, (list, tuple, set, dict)):
+    if isinstance(value, (list, tuple, set, dict, collections.deque)):
         if obj_id in _seen:
             return "<circular reference>"
         _seen.add(obj_id)
         try:
-            if isinstance(value, (list, tuple)):
+            if isinstance(value, (list, tuple, collections.deque)):
                 return [_to_json_safe(item, _seen=_seen, _depth=_depth + 1) for item in value]
             if isinstance(value, set):
                 items = [_to_json_safe(item, _seen=_seen, _depth=_depth + 1) for item in value]
@@ -611,21 +846,109 @@ class _SandboxEvaluator:
         self._api_docs = dict(api_docs) if api_docs else {}
 
         ghidra_entries = {
-            name: _ApiCallable(f"ghidra.{name}", fn, self)
+            name: _ApiCallable(
+                f"ghidra.{name}",
+                fn,
+                self,
+                doc=self._api_docs.get(name) or self._api_docs.get(f"ghidra.{name}"),
+                kwarg_aliases=_GHIDRA_KWARG_ALIASES,
+            )
             for name, fn in ghidra_api.items()
             if not name.startswith("_")
         }
+        ghidra_aliases = self._build_ghidra_aliases(ghidra_entries)
         triage_entries = {
             name: _ApiCallable(f"triage.{name}", fn, self)
             for name, fn in (triage_api or {}).items()
             if not name.startswith("_")
         }
-        self._ghidra_ns = _Namespace("ghidra", ghidra_entries)
+        self._ghidra_ns = _Namespace("ghidra", ghidra_entries, aliases=ghidra_aliases)
         self._triage_ns = _Namespace("triage", triage_entries)
 
         self._safe_methods = self._build_safe_methods()
         self._safe_type_methods: dict[type, dict[str, Callable[..., Any]]] = {}
+        self._importable_modules: dict[str, _Namespace] = {}
         self._builtins_scope = _Scope(self._build_builtins())
+
+    def _build_ghidra_aliases(
+        self, ghidra_entries: Mapping[str, _ApiCallable]
+    ) -> dict[str, Any]:
+        aliases: dict[str, Any] = {}
+        if "memory_search" in ghidra_entries and "search_memory" not in ghidra_entries:
+            aliases["search_memory"] = ghidra_entries["memory_search"]
+        if "decompile_function" in ghidra_entries and "decompile" not in ghidra_entries:
+            aliases["decompile"] = ghidra_entries["decompile_function"]
+
+        has_searchable = any(
+            candidate in ghidra_entries
+            for candidates, _, _ in _GHIDRA_SEARCH_ROUTES.values()
+            for candidate in candidates
+        )
+        if "search" not in ghidra_entries and has_searchable:
+
+            def _ghidra_search(
+                program_id: str,
+                kind: str,
+                query: str | None = None,
+                limit: int | None = None,
+                offset: int | None = None,
+                **extra: Any,
+            ) -> Any:
+                route = _GHIDRA_SEARCH_ROUTES.get(kind)
+                if route is None:
+                    supported = ", ".join(sorted(_GHIDRA_SEARCH_ROUTES))
+                    raise SandboxError(
+                        f"Unknown ghidra.search kind '{kind}'. Supported kinds: {supported}"
+                    )
+                candidates, query_param, default_extra = route
+                target_name: str | None = None
+                target_callable: _ApiCallable | None = None
+                for cand in candidates:
+                    if cand in ghidra_entries:
+                        target_name = cand
+                        target_callable = ghidra_entries[cand]
+                        break
+                if target_callable is None or target_name is None:
+                    raise SandboxError(
+                        f"No backing tool available for ghidra.search(kind='{kind}')"
+                    )
+
+                accepted = target_callable._accepted_params
+                call_kwargs = dict(extra)
+                if (
+                    "args" in call_kwargs
+                    and isinstance(call_kwargs["args"], Mapping)
+                    and "args" not in accepted
+                ):
+                    nested = dict(call_kwargs.pop("args"))
+                    for k, v in nested.items():
+                        call_kwargs.setdefault(k, v)
+
+                for k, v in default_extra.items():
+                    if not accepted or k in accepted or target_name == "imports_exports_list":
+                        call_kwargs.setdefault(k, v)
+
+                if not accepted or "program_id" in accepted:
+                    call_kwargs.setdefault("program_id", program_id)
+
+                if query is not None and query_param is not None:
+                    if (not accepted or query_param in accepted) and query_param not in call_kwargs:
+                        call_kwargs[query_param] = query
+
+                if limit is not None:
+                    if "max_results" in accepted and "limit" not in accepted:
+                        call_kwargs.setdefault("max_results", limit)
+                    elif not accepted or "limit" in accepted:
+                        call_kwargs.setdefault("limit", limit)
+
+                if offset is not None and (not accepted or "offset" in accepted):
+                    call_kwargs.setdefault("offset", offset)
+
+                return target_callable(**call_kwargs)
+
+            aliases["search"] = _SafeBuiltin("ghidra.search", _ghidra_search)
+
+        return aliases
 
     @property
     def steps(self) -> int:
@@ -739,6 +1062,52 @@ class _SandboxEvaluator:
                 )
             items.append(item)
         return items
+
+    def _exec_safe_re_sub(
+        self,
+        compiled: re.Pattern[str],
+        repl: str,
+        string: str,
+        count: int,
+    ) -> str:
+        if count < 0:
+            self._check_str_size(len(string))
+            self.check_timeout()
+            return string
+
+        chunks: list[str] = []
+        total_len = 0
+        last_end = 0
+        replacements = 0
+        has_backslash = "\\" in repl
+
+        for match in compiled.finditer(string):
+            self.check_timeout()
+            start, end = match.span()
+            prefix_len = start - last_end
+            if prefix_len > 0:
+                total_len += prefix_len
+                self._check_str_size(total_len)
+                chunks.append(string[last_end:start])
+
+            replacement = match.expand(repl) if has_backslash else repl
+            total_len += len(replacement)
+            self._check_str_size(total_len)
+            chunks.append(replacement)
+
+            last_end = end
+            replacements += 1
+            if count > 0 and replacements >= count:
+                break
+
+        if last_end < len(string):
+            tail_len = len(string) - last_end
+            total_len += tail_len
+            self._check_str_size(total_len)
+            chunks.append(string[last_end:])
+
+        self.check_timeout()
+        return "".join(chunks)
 
     def _build_safe_methods(self) -> dict[type, dict[str, Callable[..., Any]]]:
         def _str_replace(s: str, old: str, new: str, count: int = -1) -> str:
@@ -869,6 +1238,184 @@ class _SandboxEvaluator:
                 raise ValueError("byteorder must be either 'little' or 'big'")
             return n.to_bytes(length, byteorder, signed=bool(signed))
 
+        def _counter_update(c: collections.Counter[Any], *args: Any, **kwargs: Any) -> None:
+            if len(args) > 1:
+                raise TypeError(f"update expected at most 1 argument, got {len(args)}")
+            if args:
+                src = args[0]
+                if isinstance(src, Mapping):
+                    self._check_collection_size(len(c) + len(src))
+                    c.update(src)
+                else:
+                    items = self._bounded_materialize(src)
+                    self._check_collection_size(len(c) + len(items))
+                    c.update(items)
+            if kwargs:
+                self._check_collection_size(len(c) + len(kwargs))
+                c.update(kwargs)
+
+        def _counter_subtract(c: collections.Counter[Any], *args: Any, **kwargs: Any) -> None:
+            if len(args) > 1:
+                raise TypeError(f"subtract expected at most 1 argument, got {len(args)}")
+            if args:
+                src = args[0]
+                if isinstance(src, Mapping):
+                    self._check_collection_size(len(c) + len(src))
+                    c.subtract(src)
+                else:
+                    items = self._bounded_materialize(src)
+                    self._check_collection_size(len(c) + len(items))
+                    c.subtract(items)
+            if kwargs:
+                self._check_collection_size(len(c) + len(kwargs))
+                c.subtract(kwargs)
+
+        def _counter_elements(c: collections.Counter[Any]) -> list[Any]:
+            return self._bounded_materialize(c.elements())
+
+        def _deque_append(dq: collections.deque[Any], item: Any) -> None:
+            if dq.maxlen is None or len(dq) < dq.maxlen:
+                self._check_collection_size(len(dq) + 1)
+            dq.append(item)
+
+        def _deque_appendleft(dq: collections.deque[Any], item: Any) -> None:
+            if dq.maxlen is None or len(dq) < dq.maxlen:
+                self._check_collection_size(len(dq) + 1)
+            dq.appendleft(item)
+
+        def _deque_extend(dq: collections.deque[Any], iterable: Iterable[Any]) -> None:
+            extra = self._bounded_materialize(iterable)
+            if dq.maxlen is None:
+                self._check_collection_size(len(dq) + len(extra))
+            dq.extend(extra)
+
+        def _deque_extendleft(dq: collections.deque[Any], iterable: Iterable[Any]) -> None:
+            extra = self._bounded_materialize(iterable)
+            if dq.maxlen is None:
+                self._check_collection_size(len(dq) + len(extra))
+            dq.extendleft(extra)
+
+        def _match_group(m: _SafeMatch, *args: Any) -> Any:
+            return m._match.group(*args)
+
+        def _match_groups(m: _SafeMatch, default: Any = None) -> tuple[Any, ...]:
+            return m._match.groups(default)
+
+        def _match_groupdict(m: _SafeMatch, default: Any = None) -> dict[str, Any]:
+            return m._match.groupdict(default)
+
+        def _match_span(m: _SafeMatch, group: int | str = 0) -> tuple[int, int]:
+            return m._match.span(group)
+
+        def _match_start(m: _SafeMatch, group: int | str = 0) -> int:
+            return m._match.start(group)
+
+        def _match_end(m: _SafeMatch, group: int | str = 0) -> int:
+            return m._match.end(group)
+
+        def _regex_check_input(string: str) -> None:
+            if not isinstance(string, str):
+                raise TypeError("regex method expects a string")
+            if len(string) > _MAX_REGEX_INPUT_LEN:
+                raise SandboxError(
+                    f"Regex input length {len(string)} exceeds maximum allowed "
+                    f"({_MAX_REGEX_INPUT_LEN})"
+                )
+
+        def _regex_search(
+            rx: _SafeRegex, string: str, pos: int = 0, endpos: int | None = None
+        ) -> _SafeMatch | None:
+            self.check_timeout()
+            _regex_check_input(string)
+            m = (
+                rx._pattern.search(string, pos)
+                if endpos is None
+                else rx._pattern.search(string, pos, endpos)
+            )
+            self.check_timeout()
+            return _SafeMatch(m) if m is not None else None
+
+        def _regex_match(
+            rx: _SafeRegex, string: str, pos: int = 0, endpos: int | None = None
+        ) -> _SafeMatch | None:
+            self.check_timeout()
+            _regex_check_input(string)
+            m = (
+                rx._pattern.match(string, pos)
+                if endpos is None
+                else rx._pattern.match(string, pos, endpos)
+            )
+            self.check_timeout()
+            return _SafeMatch(m) if m is not None else None
+
+        def _regex_fullmatch(
+            rx: _SafeRegex, string: str, pos: int = 0, endpos: int | None = None
+        ) -> _SafeMatch | None:
+            self.check_timeout()
+            _regex_check_input(string)
+            m = (
+                rx._pattern.fullmatch(string, pos)
+                if endpos is None
+                else rx._pattern.fullmatch(string, pos, endpos)
+            )
+            self.check_timeout()
+            return _SafeMatch(m) if m is not None else None
+
+        def _regex_findall(
+            rx: _SafeRegex, string: str, pos: int = 0, endpos: int | None = None
+        ) -> list[Any]:
+            self.check_timeout()
+            _regex_check_input(string)
+            matches = (
+                rx._pattern.findall(string, pos)
+                if endpos is None
+                else rx._pattern.findall(string, pos, endpos)
+            )
+            self.check_timeout()
+            self._check_collection_size(len(matches))
+            return matches
+
+        def _regex_finditer(rx: _SafeRegex, string: str) -> _SandboxGenerator:
+            self.check_timeout()
+            _regex_check_input(string)
+
+            def _gen() -> Iterator[_SafeMatch]:
+                for m in rx._pattern.finditer(string):
+                    self.check_timeout()
+                    yield _SafeMatch(m)
+
+            return _SandboxGenerator(_gen())
+
+        def _regex_sub(rx: _SafeRegex, repl: Any, string: str, count: int = 0) -> str:
+            if not isinstance(repl, str):
+                raise TypeError("sub() replacement must be a string")
+            if not isinstance(count, int):
+                raise TypeError("sub() count must be an int")
+            self.check_timeout()
+            _regex_check_input(string)
+            self._check_str_size(len(repl))
+            return self._exec_safe_re_sub(rx._pattern, repl, string, count)
+
+        def _regex_split(rx: _SafeRegex, string: str, maxsplit: int = 0) -> list[str]:
+            self.check_timeout()
+            _regex_check_input(string)
+            parts = rx._pattern.split(string, maxsplit=maxsplit)
+            self.check_timeout()
+            self._check_collection_size(len(parts))
+            return parts
+
+        dict_methods: dict[str, Callable[..., Any]] = {
+            "get": dict.get,
+            "items": dict.items,
+            "keys": dict.keys,
+            "values": dict.values,
+            "pop": dict.pop,
+            "setdefault": _dict_setdefault,
+            "update": _dict_update,
+            "clear": dict.clear,
+            "copy": dict.copy,
+        }
+
         return {
             str: {
                 "lower": str.lower,
@@ -924,16 +1471,52 @@ class _SandboxEvaluator:
                 "reverse": list.reverse,
                 "copy": list.copy,
             },
-            dict: {
-                "get": dict.get,
-                "items": dict.items,
-                "keys": dict.keys,
-                "values": dict.values,
-                "pop": dict.pop,
-                "setdefault": _dict_setdefault,
-                "update": _dict_update,
-                "clear": dict.clear,
-                "copy": dict.copy,
+            dict: dict_methods,
+            collections.Counter: {
+                **dict_methods,
+                "most_common": collections.Counter.most_common,
+                "elements": _counter_elements,
+                "total": collections.Counter.total,
+                "update": _counter_update,
+                "subtract": _counter_subtract,
+            },
+            collections.defaultdict: dict_methods,
+            collections.OrderedDict: {
+                **dict_methods,
+                "move_to_end": collections.OrderedDict.move_to_end,
+                "popitem": collections.OrderedDict.popitem,
+            },
+            collections.deque: {
+                "append": _deque_append,
+                "appendleft": _deque_appendleft,
+                "pop": collections.deque.pop,
+                "popleft": collections.deque.popleft,
+                "extend": _deque_extend,
+                "extendleft": _deque_extendleft,
+                "rotate": collections.deque.rotate,
+                "reverse": collections.deque.reverse,
+                "clear": collections.deque.clear,
+                "copy": collections.deque.copy,
+                "count": collections.deque.count,
+                "index": collections.deque.index,
+                "remove": collections.deque.remove,
+            },
+            _SafeMatch: {
+                "group": _match_group,
+                "groups": _match_groups,
+                "groupdict": _match_groupdict,
+                "span": _match_span,
+                "start": _match_start,
+                "end": _match_end,
+            },
+            _SafeRegex: {
+                "search": _regex_search,
+                "match": _regex_match,
+                "fullmatch": _regex_fullmatch,
+                "findall": _regex_findall,
+                "finditer": _regex_finditer,
+                "sub": _regex_sub,
+                "split": _regex_split,
             },
             set: {
                 "add": _set_add,
@@ -1304,45 +1887,7 @@ class _SandboxEvaluator:
             _check_regex_input(string)
             self._check_str_size(len(repl))
             compiled = _compile_safe_regex(pattern, flags)
-
-            if count < 0:
-                self._check_str_size(len(string))
-                self.check_timeout()
-                return string
-
-            chunks: list[str] = []
-            total_len = 0
-            last_end = 0
-            replacements = 0
-            has_backslash = "\\" in repl
-
-            for match in compiled.finditer(string):
-                self.check_timeout()
-                start, end = match.span()
-                prefix_len = start - last_end
-                if prefix_len > 0:
-                    total_len += prefix_len
-                    self._check_str_size(total_len)
-                    chunks.append(string[last_end:start])
-
-                replacement = match.expand(repl) if has_backslash else repl
-                total_len += len(replacement)
-                self._check_str_size(total_len)
-                chunks.append(replacement)
-
-                last_end = end
-                replacements += 1
-                if count > 0 and replacements >= count:
-                    break
-
-            if last_end < len(string):
-                tail_len = len(string) - last_end
-                total_len += tail_len
-                self._check_str_size(total_len)
-                chunks.append(string[last_end:])
-
-            self.check_timeout()
-            return "".join(chunks)
+            return self._exec_safe_re_sub(compiled, repl, string, count)
 
         def _safe_json_loads(raw: str) -> Any:
             if not isinstance(raw, str):
@@ -1401,7 +1946,27 @@ class _SandboxEvaluator:
             },
         )
 
+        self._importable_modules = self._build_importable_modules(
+            json_ns=json_ns,
+            check_regex_input=_check_regex_input,
+            re_findall=_safe_re_findall,
+            re_sub=_safe_re_sub,
+        )
+
+        def _safe_import(
+            name: Any,
+            globals: Any = None,
+            locals: Any = None,
+            fromlist: Any = (),
+            level: int = 0,
+        ) -> _Namespace:
+            del globals, locals, fromlist
+            if not isinstance(level, int) or level != 0:
+                raise SandboxSecurityError("Relative imports are forbidden in sandbox")
+            return self._import_module(name)
+
         return {
+            "__import__": _SafeBuiltin("__import__", _safe_import),
             "ghidra": self._ghidra_ns,
             "triage": self._triage_ns,
             "json": json_ns,
@@ -1447,6 +2012,574 @@ class _SandboxEvaluator:
             "re_sub": _SafeBuiltin("re_sub", _safe_re_sub),
             "json_loads": json_loads_builtin,
             "json_dumps": json_dumps_builtin,
+        }
+
+    def _import_module(self, name: Any) -> _Namespace:
+        if not isinstance(name, str) or name not in self._importable_modules:
+            raise SandboxSecurityError(f"Importing module '{name}' is forbidden in sandbox")
+        return self._importable_modules[name]
+
+    def _build_importable_modules(
+        self,
+        *,
+        json_ns: _Namespace,
+        check_regex_input: Callable[[str], None],
+        re_findall: Callable[..., list[Any]],
+        re_sub: Callable[..., str],
+    ) -> dict[str, _Namespace]:
+        # ---- re --------------------------------------------------------
+        def _re_mod_search(pattern: str, string: str, flags: int = 0) -> _SafeMatch | None:
+            if not isinstance(pattern, str) or not isinstance(string, str):
+                raise TypeError("re.search() expects string pattern and string")
+            self.check_timeout()
+            check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+            m = compiled.search(string)
+            self.check_timeout()
+            return _SafeMatch(m) if m is not None else None
+
+        def _re_mod_match(pattern: str, string: str, flags: int = 0) -> _SafeMatch | None:
+            if not isinstance(pattern, str) or not isinstance(string, str):
+                raise TypeError("re.match() expects string pattern and string")
+            self.check_timeout()
+            check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+            m = compiled.match(string)
+            self.check_timeout()
+            return _SafeMatch(m) if m is not None else None
+
+        def _re_mod_fullmatch(pattern: str, string: str, flags: int = 0) -> _SafeMatch | None:
+            if not isinstance(pattern, str) or not isinstance(string, str):
+                raise TypeError("re.fullmatch() expects string pattern and string")
+            self.check_timeout()
+            check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+            m = compiled.fullmatch(string)
+            self.check_timeout()
+            return _SafeMatch(m) if m is not None else None
+
+        def _re_mod_finditer(pattern: str, string: str, flags: int = 0) -> _SandboxGenerator:
+            if not isinstance(pattern, str) or not isinstance(string, str):
+                raise TypeError("re.finditer() expects string pattern and string")
+            self.check_timeout()
+            check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+
+            def _gen() -> Iterator[_SafeMatch]:
+                for m in compiled.finditer(string):
+                    self.check_timeout()
+                    yield _SafeMatch(m)
+
+            return _SandboxGenerator(_gen())
+
+        def _re_mod_split(
+            pattern: str, string: str, maxsplit: int = 0, flags: int = 0
+        ) -> list[str]:
+            if not isinstance(pattern, str) or not isinstance(string, str):
+                raise TypeError("re.split() expects string pattern and string")
+            self.check_timeout()
+            check_regex_input(string)
+            compiled = _compile_safe_regex(pattern, flags)
+            parts = compiled.split(string, maxsplit=maxsplit)
+            self.check_timeout()
+            self._check_collection_size(len(parts))
+            return parts
+
+        def _re_mod_compile(pattern: str, flags: int = 0) -> _SafeRegex:
+            if not isinstance(pattern, str):
+                raise TypeError("re.compile() expects a string pattern")
+            return _SafeRegex(_compile_safe_regex(pattern, flags), self)
+
+        def _re_mod_escape(pattern: str) -> str:
+            if not isinstance(pattern, str):
+                raise TypeError("re.escape() expects a string")
+            self._check_str_size(len(pattern) * 2)
+            res = re.escape(pattern)
+            self._check_str_size(len(res))
+            return res
+
+        re_ns = _Namespace(
+            "re",
+            {
+                "search": _SafeBuiltin("re.search", _re_mod_search),
+                "match": _SafeBuiltin("re.match", _re_mod_match),
+                "fullmatch": _SafeBuiltin("re.fullmatch", _re_mod_fullmatch),
+                "findall": _SafeBuiltin("re.findall", re_findall),
+                "finditer": _SafeBuiltin("re.finditer", _re_mod_finditer),
+                "sub": _SafeBuiltin("re.sub", re_sub),
+                "split": _SafeBuiltin("re.split", _re_mod_split),
+                "compile": _SafeBuiltin("re.compile", _re_mod_compile),
+                "escape": _SafeBuiltin("re.escape", _re_mod_escape),
+                "IGNORECASE": re.IGNORECASE,
+                "I": re.I,
+                "MULTILINE": re.MULTILINE,
+                "M": re.M,
+                "DOTALL": re.DOTALL,
+                "S": re.S,
+                "ASCII": re.ASCII,
+                "A": re.A,
+                "VERBOSE": re.VERBOSE,
+                "X": re.X,
+            },
+        )
+
+        # ---- math ------------------------------------------------------
+        def _safe_factorial(n: int) -> int:
+            if not isinstance(n, int) or isinstance(n, bool):
+                raise TypeError("factorial() only accepts integral values")
+            if n < 0 or n > 1000:
+                raise SandboxError(f"math.factorial({n}) outside allowed range (0..1000)")
+            return math.factorial(n)
+
+        def _safe_comb(n: int, k: int) -> int:
+            if n > 1000 or k > 1000:
+                raise SandboxError("math.comb() arguments exceed maximum allowed (1000)")
+            return math.comb(n, k)
+
+        def _safe_perm(n: int, k: int | None = None) -> int:
+            if n > 1000 or (k is not None and k > 1000):
+                raise SandboxError("math.perm() arguments exceed maximum allowed (1000)")
+            return math.perm(n, k)
+
+        def _safe_prod(iterable: Iterable[Any], *, start: Any = 1) -> Any:
+            items = self._bounded_materialize(iterable)
+            acc = start
+            for item in items:
+                acc = acc * item
+                if isinstance(acc, int) and acc.bit_length() > 65_536:
+                    raise SandboxError("math.prod() integer result exceeds safe bit limit")
+            return acc
+
+        def _safe_fsum(iterable: Iterable[Any]) -> float:
+            return math.fsum(self._bounded_materialize(iterable))
+
+        math_ns = _Namespace(
+            "math",
+            {
+                "pi": math.pi,
+                "e": math.e,
+                "tau": math.tau,
+                "inf": math.inf,
+                "nan": math.nan,
+                "ceil": _SafeBuiltin("math.ceil", math.ceil),
+                "floor": _SafeBuiltin("math.floor", math.floor),
+                "trunc": _SafeBuiltin("math.trunc", math.trunc),
+                "fabs": _SafeBuiltin("math.fabs", math.fabs),
+                "sqrt": _SafeBuiltin("math.sqrt", math.sqrt),
+                "isqrt": _SafeBuiltin("math.isqrt", math.isqrt),
+                "pow": _SafeBuiltin("math.pow", math.pow),
+                "exp": _SafeBuiltin("math.exp", math.exp),
+                "log": _SafeBuiltin("math.log", math.log),
+                "log2": _SafeBuiltin("math.log2", math.log2),
+                "log10": _SafeBuiltin("math.log10", math.log10),
+                "sin": _SafeBuiltin("math.sin", math.sin),
+                "cos": _SafeBuiltin("math.cos", math.cos),
+                "tan": _SafeBuiltin("math.tan", math.tan),
+                "asin": _SafeBuiltin("math.asin", math.asin),
+                "acos": _SafeBuiltin("math.acos", math.acos),
+                "atan": _SafeBuiltin("math.atan", math.atan),
+                "atan2": _SafeBuiltin("math.atan2", math.atan2),
+                "hypot": _SafeBuiltin("math.hypot", math.hypot),
+                "degrees": _SafeBuiltin("math.degrees", math.degrees),
+                "radians": _SafeBuiltin("math.radians", math.radians),
+                "gcd": _SafeBuiltin("math.gcd", math.gcd),
+                "lcm": _SafeBuiltin("math.lcm", math.lcm),
+                "comb": _SafeBuiltin("math.comb", _safe_comb),
+                "perm": _SafeBuiltin("math.perm", _safe_perm),
+                "factorial": _SafeBuiltin("math.factorial", _safe_factorial),
+                "isnan": _SafeBuiltin("math.isnan", math.isnan),
+                "isinf": _SafeBuiltin("math.isinf", math.isinf),
+                "isfinite": _SafeBuiltin("math.isfinite", math.isfinite),
+                "isclose": _SafeBuiltin("math.isclose", math.isclose),
+                "copysign": _SafeBuiltin("math.copysign", math.copysign),
+                "fmod": _SafeBuiltin("math.fmod", math.fmod),
+                "modf": _SafeBuiltin("math.modf", math.modf),
+                "frexp": _SafeBuiltin("math.frexp", math.frexp),
+                "ldexp": _SafeBuiltin("math.ldexp", math.ldexp),
+                "prod": _SafeBuiltin("math.prod", _safe_prod),
+                "fsum": _SafeBuiltin("math.fsum", _safe_fsum),
+            },
+        )
+
+        # ---- struct ----------------------------------------------------
+        def _safe_struct_pack(fmt: str | bytes, *values: Any) -> bytes:
+            size = struct.calcsize(fmt)
+            self._check_str_size(size)
+            return struct.pack(fmt, *values)
+
+        def _safe_struct_unpack(fmt: str | bytes, buffer: bytes | bytearray) -> tuple[Any, ...]:
+            size = struct.calcsize(fmt)
+            self._check_str_size(size)
+            res = struct.unpack(fmt, buffer)
+            self._check_collection_size(len(res))
+            return res
+
+        def _safe_struct_unpack_from(
+            fmt: str | bytes, buffer: bytes | bytearray, offset: int = 0
+        ) -> tuple[Any, ...]:
+            size = struct.calcsize(fmt)
+            self._check_str_size(size)
+            res = struct.unpack_from(fmt, buffer, offset)
+            self._check_collection_size(len(res))
+            return res
+
+        def _safe_struct_iter_unpack(
+            fmt: str | bytes, buffer: bytes | bytearray
+        ) -> _SandboxGenerator:
+            size = struct.calcsize(fmt)
+            self._check_str_size(size)
+            it = struct.iter_unpack(fmt, buffer)
+
+            def _gen() -> Iterator[tuple[Any, ...]]:
+                for item in it:
+                    self._step()
+                    yield item
+
+            return _SandboxGenerator(_gen())
+
+        struct_ns = _Namespace(
+            "struct",
+            {
+                "pack": _SafeBuiltin("struct.pack", _safe_struct_pack),
+                "unpack": _SafeBuiltin("struct.unpack", _safe_struct_unpack),
+                "unpack_from": _SafeBuiltin("struct.unpack_from", _safe_struct_unpack_from),
+                "iter_unpack": _SafeBuiltin("struct.iter_unpack", _safe_struct_iter_unpack),
+                "calcsize": _SafeBuiltin("struct.calcsize", struct.calcsize),
+            },
+        )
+
+        # ---- base64 ----------------------------------------------------
+        def _wrap_b64(name: str, fn: Callable[..., bytes]) -> _SafeBuiltin:
+            def _wrapped(data: Any, *args: Any, **kwargs: Any) -> bytes:
+                if isinstance(data, (bytes, bytearray, str)):
+                    self._check_str_size(len(data))
+                out = fn(data, *args, **kwargs)
+                self._check_str_size(len(out))
+                return out
+
+            return _SafeBuiltin(f"base64.{name}", _wrapped)
+
+        base64_ns = _Namespace(
+            "base64",
+            {
+                "b64encode": _wrap_b64("b64encode", base64.b64encode),
+                "b64decode": _wrap_b64("b64decode", base64.b64decode),
+                "urlsafe_b64encode": _wrap_b64("urlsafe_b64encode", base64.urlsafe_b64encode),
+                "urlsafe_b64decode": _wrap_b64("urlsafe_b64decode", base64.urlsafe_b64decode),
+                "b32encode": _wrap_b64("b32encode", base64.b32encode),
+                "b32decode": _wrap_b64("b32decode", base64.b32decode),
+                "b16encode": _wrap_b64("b16encode", base64.b16encode),
+                "b16decode": _wrap_b64("b16decode", base64.b16decode),
+                "b85encode": _wrap_b64("b85encode", base64.b85encode),
+                "b85decode": _wrap_b64("b85decode", base64.b85decode),
+                "a85encode": _wrap_b64("a85encode", base64.a85encode),
+                "a85decode": _wrap_b64("a85decode", base64.a85decode),
+            },
+        )
+
+        # ---- zlib ------------------------------------------------------
+        def _safe_zlib_compress(data: bytes | bytearray, level: int = -1) -> bytes:
+            self._check_str_size(len(data))
+            out = zlib.compress(data, level)
+            self._check_str_size(len(out))
+            return out
+
+        def _safe_zlib_decompress(
+            data: bytes | bytearray, wbits: int = zlib.MAX_WBITS
+        ) -> bytes:
+            self._check_str_size(len(data))
+            decomp = zlib.decompressobj(wbits)
+            out = decomp.decompress(data, self._max_str_chars + 1)
+            if len(out) > self._max_str_chars or decomp.unconsumed_tail:
+                raise SandboxError(
+                    f"Decompressed zlib output exceeds maximum allowed ({self._max_str_chars} bytes)"
+                )
+            tail = decomp.flush()
+            if len(out) + len(tail) > self._max_str_chars:
+                raise SandboxError(
+                    f"Decompressed zlib output exceeds maximum allowed ({self._max_str_chars} bytes)"
+                )
+            return out + tail
+
+        def _safe_zlib_crc32(data: bytes | bytearray, value: int = 0) -> int:
+            self._check_str_size(len(data))
+            return zlib.crc32(data, value)
+
+        def _safe_zlib_adler32(data: bytes | bytearray, value: int = 1) -> int:
+            self._check_str_size(len(data))
+            return zlib.adler32(data, value)
+
+        zlib_ns = _Namespace(
+            "zlib",
+            {
+                "compress": _SafeBuiltin("zlib.compress", _safe_zlib_compress),
+                "decompress": _SafeBuiltin("zlib.decompress", _safe_zlib_decompress),
+                "crc32": _SafeBuiltin("zlib.crc32", _safe_zlib_crc32),
+                "adler32": _SafeBuiltin("zlib.adler32", _safe_zlib_adler32),
+                "MAX_WBITS": zlib.MAX_WBITS,
+                "DEFLATED": zlib.DEFLATED,
+            },
+        )
+
+        # ---- collections -----------------------------------------------
+        def _safe_counter(*args: Any, **kwargs: Any) -> collections.Counter[Any]:
+            if len(args) > 1:
+                raise TypeError(f"Counter expected at most 1 argument, got {len(args)}")
+            if args:
+                src = args[0]
+                if isinstance(src, Mapping):
+                    self._check_collection_size(len(src) + len(kwargs))
+                    return collections.Counter(src, **kwargs)
+                items = self._bounded_materialize(src)
+                self._check_collection_size(len(items) + len(kwargs))
+                return collections.Counter(items, **kwargs)
+            self._check_collection_size(len(kwargs))
+            return collections.Counter(**kwargs)
+
+        def _safe_defaultdict(
+            default_factory: Any = None, *args: Any, **kwargs: Any
+        ) -> collections.defaultdict[Any, Any]:
+            if default_factory is not None and not isinstance(
+                default_factory, _SANDBOX_CALLABLE_TYPES
+            ):
+                raise SandboxSecurityError(
+                    "defaultdict() default_factory must be a sandbox callable or None"
+                )
+            if len(args) > 1:
+                raise TypeError(f"defaultdict expected at most 2 arguments, got {len(args) + 1}")
+            out: collections.defaultdict[Any, Any] = collections.defaultdict(default_factory)
+            if args:
+                src = args[0]
+                if isinstance(src, Mapping):
+                    self._check_collection_size(len(src))
+                    out.update(src)
+                else:
+                    pairs = self._bounded_materialize(src)
+                    out.update(pairs)
+            if kwargs:
+                self._check_collection_size(len(out) + len(kwargs))
+                out.update(kwargs)
+            return out
+
+        def _safe_ordered_dict(*args: Any, **kwargs: Any) -> collections.OrderedDict[Any, Any]:
+            if len(args) > 1:
+                raise TypeError(f"OrderedDict expected at most 1 argument, got {len(args)}")
+            out: collections.OrderedDict[Any, Any] = collections.OrderedDict()
+            if args:
+                src = args[0]
+                if isinstance(src, Mapping):
+                    self._check_collection_size(len(src))
+                    out.update(src)
+                else:
+                    pairs = self._bounded_materialize(src)
+                    out.update(pairs)
+            if kwargs:
+                self._check_collection_size(len(out) + len(kwargs))
+                out.update(kwargs)
+            return out
+
+        def _safe_deque(
+            iterable: Iterable[Any] = (), maxlen: int | None = None
+        ) -> collections.deque[Any]:
+            if maxlen is not None:
+                if not isinstance(maxlen, int) or isinstance(maxlen, bool):
+                    raise TypeError("deque() maxlen must be an int or None")
+                if maxlen < 0:
+                    raise ValueError("maxlen must be non-negative")
+                self._check_collection_size(maxlen)
+            items = self._bounded_materialize(iterable)
+            return collections.deque(items, maxlen=maxlen)
+
+        collections_ns = _Namespace(
+            "collections",
+            {
+                "Counter": _SafeBuiltin("collections.Counter", _safe_counter),
+                "defaultdict": _SafeBuiltin("collections.defaultdict", _safe_defaultdict),
+                "OrderedDict": _SafeBuiltin("collections.OrderedDict", _safe_ordered_dict),
+                "deque": _SafeBuiltin("collections.deque", _safe_deque),
+            },
+        )
+
+        # ---- itertools -------------------------------------------------
+        def _wrap_iter(it: Iterator[Any]) -> _SandboxGenerator:
+            def _gen() -> Iterator[Any]:
+                for item in it:
+                    self._step()
+                    yield item
+
+            return _SandboxGenerator(_gen())
+
+        def _safe_islice(*args: Any) -> _SandboxGenerator:
+            return _wrap_iter(itertools.islice(*args))
+
+        def _safe_chain(*iterables: Iterable[Any]) -> _SandboxGenerator:
+            return _wrap_iter(itertools.chain(*iterables))
+
+        def _safe_zip_longest(*iterables: Iterable[Any], fillvalue: Any = None) -> _SandboxGenerator:
+            return _wrap_iter(itertools.zip_longest(*iterables, fillvalue=fillvalue))
+
+        def _safe_takewhile(predicate: Any, iterable: Iterable[Any]) -> _SandboxGenerator:
+            if not isinstance(predicate, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("takewhile() predicate must be a sandbox callable")
+            return _wrap_iter(itertools.takewhile(predicate, iterable))
+
+        def _safe_dropwhile(predicate: Any, iterable: Iterable[Any]) -> _SandboxGenerator:
+            if not isinstance(predicate, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("dropwhile() predicate must be a sandbox callable")
+            return _wrap_iter(itertools.dropwhile(predicate, iterable))
+
+        def _safe_filterfalse(predicate: Any, iterable: Iterable[Any]) -> _SandboxGenerator:
+            if predicate is not None and not isinstance(predicate, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("filterfalse() predicate must be a sandbox callable")
+            return _wrap_iter(itertools.filterfalse(predicate, iterable))
+
+        def _safe_groupby(iterable: Iterable[Any], key: Any = None) -> _SandboxGenerator:
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("groupby() key must be a sandbox callable")
+
+            def _gen() -> Iterator[tuple[Any, _SandboxGenerator]]:
+                for k, grp in itertools.groupby(iterable, key=key):
+                    self._step()
+                    yield k, _wrap_iter(grp)
+
+            return _SandboxGenerator(_gen())
+
+        def _safe_accumulate(
+            iterable: Iterable[Any], func: Any = None, *, initial: Any = None
+        ) -> _SandboxGenerator:
+            if func is not None and not isinstance(func, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("accumulate() func must be a sandbox callable")
+            if func is None:
+                return _wrap_iter(itertools.accumulate(iterable, initial=initial))
+            return _wrap_iter(itertools.accumulate(iterable, func, initial=initial))
+
+        def _safe_starmap(func: Any, iterable: Iterable[Any]) -> _SandboxGenerator:
+            if not isinstance(func, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("starmap() func must be a sandbox callable")
+            return _wrap_iter(itertools.starmap(func, iterable))
+
+        def _safe_compress(data: Iterable[Any], selectors: Iterable[Any]) -> _SandboxGenerator:
+            return _wrap_iter(itertools.compress(data, selectors))
+
+        def _safe_pairwise(iterable: Iterable[Any]) -> _SandboxGenerator:
+            return _wrap_iter(itertools.pairwise(iterable))
+
+        def _safe_repeat(obj: Any, times: int | None = None) -> _SandboxGenerator:
+            if times is None:
+                return _wrap_iter(itertools.repeat(obj))
+            return _wrap_iter(itertools.repeat(obj, times))
+
+        def _safe_count(start: int | float = 0, step: int | float = 1) -> _SandboxGenerator:
+            return _wrap_iter(itertools.count(start, step))
+
+        def _safe_cycle(iterable: Iterable[Any]) -> _SandboxGenerator:
+            items = self._bounded_materialize(iterable)
+            return _wrap_iter(itertools.cycle(items))
+
+        def _safe_product(*iterables: Iterable[Any], repeat: int = 1) -> _SandboxGenerator:
+            if not isinstance(repeat, int) or repeat < 0 or repeat > 32:
+                raise SandboxError("itertools.product() repeat outside allowed range (0..32)")
+            mats = [self._bounded_materialize(it) for it in iterables]
+            return _wrap_iter(itertools.product(*mats, repeat=repeat))
+
+        def _safe_permutations(iterable: Iterable[Any], r: int | None = None) -> _SandboxGenerator:
+            items = self._bounded_materialize(iterable)
+            return _wrap_iter(itertools.permutations(items, r))
+
+        def _safe_combinations(iterable: Iterable[Any], r: int) -> _SandboxGenerator:
+            items = self._bounded_materialize(iterable)
+            return _wrap_iter(itertools.combinations(items, r))
+
+        def _safe_combinations_with_replacement(
+            iterable: Iterable[Any], r: int
+        ) -> _SandboxGenerator:
+            items = self._bounded_materialize(iterable)
+            return _wrap_iter(itertools.combinations_with_replacement(items, r))
+
+        itertools_entries: dict[str, Any] = {
+            "islice": _SafeBuiltin("itertools.islice", _safe_islice),
+            "chain": _SafeBuiltin("itertools.chain", _safe_chain),
+            "zip_longest": _SafeBuiltin("itertools.zip_longest", _safe_zip_longest),
+            "takewhile": _SafeBuiltin("itertools.takewhile", _safe_takewhile),
+            "dropwhile": _SafeBuiltin("itertools.dropwhile", _safe_dropwhile),
+            "filterfalse": _SafeBuiltin("itertools.filterfalse", _safe_filterfalse),
+            "groupby": _SafeBuiltin("itertools.groupby", _safe_groupby),
+            "accumulate": _SafeBuiltin("itertools.accumulate", _safe_accumulate),
+            "starmap": _SafeBuiltin("itertools.starmap", _safe_starmap),
+            "compress": _SafeBuiltin("itertools.compress", _safe_compress),
+            "pairwise": _SafeBuiltin("itertools.pairwise", _safe_pairwise),
+            "repeat": _SafeBuiltin("itertools.repeat", _safe_repeat),
+            "count": _SafeBuiltin("itertools.count", _safe_count),
+            "cycle": _SafeBuiltin("itertools.cycle", _safe_cycle),
+            "product": _SafeBuiltin("itertools.product", _safe_product),
+            "permutations": _SafeBuiltin("itertools.permutations", _safe_permutations),
+            "combinations": _SafeBuiltin("itertools.combinations", _safe_combinations),
+            "combinations_with_replacement": _SafeBuiltin(
+                "itertools.combinations_with_replacement", _safe_combinations_with_replacement
+            ),
+        }
+        if hasattr(itertools, "batched"):
+            def _safe_batched(iterable: Iterable[Any], n: int) -> _SandboxGenerator:
+                return _wrap_iter(itertools.batched(iterable, n))
+
+            itertools_entries["batched"] = _SafeBuiltin("itertools.batched", _safe_batched)
+        itertools_ns = _Namespace("itertools", itertools_entries)
+
+        # ---- functools -------------------------------------------------
+        def _safe_reduce(func: Any, iterable: Iterable[Any], *initial: Any) -> Any:
+            if not isinstance(func, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("reduce() func must be a sandbox callable")
+            if len(initial) > 1:
+                raise TypeError(f"reduce expected at most 3 arguments, got {2 + len(initial)}")
+            it = iter(iterable)
+            if initial:
+                acc = initial[0]
+            else:
+                try:
+                    acc = next(it)
+                except StopIteration as exc:
+                    raise TypeError("reduce() of empty iterable with no initial value") from exc
+            for item in it:
+                self._step()
+                acc = func(acc, item)
+            return acc
+
+        def _safe_partial(func: Any, *p_args: Any, **p_kwargs: Any) -> _SafeBuiltin:
+            if not isinstance(func, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("partial() func must be a sandbox callable")
+
+            def _bound(*args: Any, **kwargs: Any) -> Any:
+                merged_kw = dict(p_kwargs)
+                merged_kw.update(kwargs)
+                return func(*p_args, *args, **merged_kw)
+
+            return _SafeBuiltin("functools.partial", _bound)
+
+        def _safe_cmp_to_key(mycmp: Any) -> _SafeBuiltin:
+            if not isinstance(mycmp, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("cmp_to_key() mycmp must be a sandbox callable")
+            return _SafeBuiltin("functools.cmp_to_key", functools.cmp_to_key(mycmp))
+
+        functools_ns = _Namespace(
+            "functools",
+            {
+                "reduce": _SafeBuiltin("functools.reduce", _safe_reduce),
+                "partial": _SafeBuiltin("functools.partial", _safe_partial),
+                "cmp_to_key": _SafeBuiltin("functools.cmp_to_key", _safe_cmp_to_key),
+            },
+        )
+
+        return {
+            "json": json_ns,
+            "re": re_ns,
+            "math": math_ns,
+            "struct": struct_ns,
+            "base64": base64_ns,
+            "zlib": zlib_ns,
+            "collections": collections_ns,
+            "itertools": itertools_ns,
+            "functools": functools_ns,
+            "ghidra": self._ghidra_ns,
         }
 
     def execute(self, tree: ast.Module) -> Any:
@@ -1583,6 +2716,36 @@ class _SandboxEvaluator:
             return
 
         if isinstance(stmt, ast.Pass):
+            return
+
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                mod = self._import_module(alias.name)
+                bind_name = alias.asname or alias.name
+                scope.set_local(bind_name, mod)
+            return
+
+        if isinstance(stmt, ast.ImportFrom):
+            if stmt.level != 0 or stmt.module is None:
+                raise SandboxSecurityError("Relative imports are forbidden in sandbox")
+            mod = self._import_module(stmt.module)
+            for alias in stmt.names:
+                if alias.name == "*":
+                    raise SandboxSecurityError("Wildcard imports are forbidden in sandbox")
+                if alias.name.startswith("_"):
+                    raise SandboxSecurityError(
+                        f"Importing private name '{alias.name}' is forbidden in sandbox"
+                    )
+                if alias.name in mod._entries:
+                    val = mod._entries[alias.name]
+                elif alias.name in mod._aliases:
+                    val = mod._aliases[alias.name]
+                else:
+                    raise ImportError(
+                        f"cannot import name '{alias.name}' from '{stmt.module}'"
+                    )
+                bind_name = alias.asname or alias.name
+                scope.set_local(bind_name, val)
             return
 
         if isinstance(stmt, ast.Break):
@@ -1837,7 +3000,7 @@ class _SandboxEvaluator:
             return expr.value
 
         if isinstance(expr, ast.Name):
-            if expr.id.startswith("__"):
+            if expr.id.startswith("__") and expr.id != "__import__":
                 raise SandboxSecurityError(f"Access to dunder name '{expr.id}' is forbidden")
             found, val = scope.get(expr.id)
             if not found:

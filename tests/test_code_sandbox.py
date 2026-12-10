@@ -752,3 +752,422 @@ result = {
         execute_sandbox_script("json.loads = 1", ghidra_api={})
 
 
+def test_allowed_safe_imports_and_dunder_import() -> None:
+    ghidra_api, _, _ = _sample_apis()
+    script = """
+import json
+import json as j
+import re
+import math
+import struct
+import base64
+import zlib
+import ghidra
+import ghidra as g
+from collections import Counter, defaultdict, OrderedDict, deque
+from itertools import islice, chain, groupby
+from functools import reduce, partial
+
+parsed = json.loads('{"x": 1}')
+dumped = j.dumps(parsed)
+m = re.search(r"0x([0-9a-f]+)", "addr=0xdeadbeef", re.IGNORECASE)
+rx = re.compile(r"\\d+")
+nums = rx.findall("a1 b22 c333")
+sq = math.isqrt(144)
+packed = struct.pack("<IH", 0x12345678, 0xABCD)
+unpacked = list(struct.unpack("<IH", packed))
+b64 = base64.b64encode(b"hello").decode("ascii")
+b64_back = base64.b64decode(b64).decode("ascii")
+comp = zlib.compress(b"ghidra" * 5)
+decomp = zlib.decompress(comp).decode("ascii")
+
+cnt = Counter(["a", "b", "a", "c", "a"])
+dd = defaultdict(list)
+dd["k"].append(42)
+od = OrderedDict([("first", 1), ("second", 2)])
+dq = deque([1, 2, 3], maxlen=3)
+dq.append(4)
+
+chained = list(islice(chain([1, 2], [3, 4, 5]), 4))
+reduced = reduce(lambda a, b: a + b, [1, 2, 3, 4])
+add10 = partial(lambda x, y: x + y, 10)
+dyn_math = __import__("math")
+
+funcs_a = ghidra.list_functions()
+funcs_b = g.list_functions()
+
+result = {
+    "parsed": parsed,
+    "dumped": dumped,
+    "re_group1": m.group(1),
+    "re_nums": nums,
+    "sq": sq,
+    "unpacked": unpacked,
+    "b64": b64,
+    "b64_back": b64_back,
+    "decomp": decomp,
+    "most_common": cnt.most_common(1),
+    "dd": dd,
+    "od": od,
+    "dq": dq,
+    "chained": chained,
+    "reduced": reduced,
+    "add10": add10(5),
+    "dyn_floor": dyn_math.floor(3.9),
+    "func_count_match": len(funcs_a) == len(funcs_b) == 6,
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api=ghidra_api)
+    assert out["ok"] is True
+    assert out["result"]["parsed"] == {"x": 1}
+    assert out["result"]["dumped"] == '{"x": 1}'
+    assert out["result"]["re_group1"] == "deadbeef"
+    assert out["result"]["re_nums"] == ["1", "22", "333"]
+    assert out["result"]["sq"] == 12
+    assert out["result"]["unpacked"] == [0x12345678, 0xABCD]
+    assert out["result"]["b64"] == "aGVsbG8="
+    assert out["result"]["b64_back"] == "hello"
+    assert out["result"]["decomp"] == "ghidra" * 5
+    assert out["result"]["most_common"] == [["a", 3]]
+    assert out["result"]["dd"] == {"k": [42]}
+    assert out["result"]["od"] == {"first": 1, "second": 2}
+    assert out["result"]["dq"] == [2, 3, 4]
+    assert out["result"]["chained"] == [1, 2, 3, 4]
+    assert out["result"]["reduced"] == 10
+    assert out["result"]["add10"] == 15
+    assert out["result"]["dyn_floor"] == 3
+    assert out["result"]["func_count_match"] is True
+    json.dumps(out)
+
+
+def test_from_ghidra_import_works() -> None:
+    ghidra_api, _, _ = _sample_apis()
+    out = execute_sandbox_script(
+        'from ghidra import decompile_function, decompile\n'
+        'result = [decompile_function("0x2000")["address"], decompile("0x3000")["address"]]',
+        ghidra_api=ghidra_api,
+    )
+    assert out["ok"] is True
+    assert out["result"] == ["0x2000", "0x3000"]
+
+
+@pytest.mark.parametrize(
+    "blocked_code",
+    [
+        "import os",
+        "import sys",
+        "import subprocess",
+        "import socket",
+        "import pathlib",
+        "import ctypes",
+        "import importlib",
+        "import builtins",
+        "import io",
+        "from os import path",
+        "from subprocess import Popen",
+        "from pathlib import Path",
+        "from builtins import eval",
+        "import json.decoder",
+        "from . import json",
+        "from json import *",
+        "from json import __class__",
+        "import json as __evil__",
+        '__import__("os")',
+        '__import__("subprocess")',
+        '__import__("sys")',
+        '__import__("socket")',
+        '__import__("pathlib")',
+        '__import__("ctypes")',
+        '__import__("importlib")',
+        '__import__("builtins")',
+        '__import__("io")',
+        '__import__("json", level=1)',
+        "__import__ = 1",
+        "import re\nre.__class__",
+        'import re\nre.search("(a+)+$", "a" * 28 + "!")',
+    ],
+)
+def test_unsafe_imports_and_import_escapes_are_blocked(blocked_code: str) -> None:
+    with pytest.raises(SandboxSecurityError):
+        execute_sandbox_script(blocked_code, ghidra_api={})
+
+
+def test_safe_module_resource_limits_enforced() -> None:
+    # Zip bomb protection on zlib.decompress
+    import zlib as _zlib
+
+    bomb = _zlib.compress(b"A" * 200_000)
+    with pytest.raises(SandboxError, match="Decompressed zlib output exceeds"):
+        execute_sandbox_script(
+            f"import zlib\nzlib.decompress(bytes.fromhex({bomb.hex()!r}))",
+            ghidra_api={},
+            limits=SandboxLimits(max_output_chars=1_000, max_collection_items=1_000),
+        )
+
+    # Struct pack size bomb protection
+    with pytest.raises(SandboxError, match="String length"):
+        execute_sandbox_script(
+            'import struct\nstruct.pack("1000000s", b"a")',
+            ghidra_api={},
+        )
+
+    # math.factorial DoS protection
+    with pytest.raises(SandboxError, match="outside allowed range"):
+        execute_sandbox_script("import math\nmath.factorial(5000)", ghidra_api={})
+
+
+def test_ghidra_kwarg_alias_translation() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def objc_classes(
+        program_id: str,
+        contains: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        payload = {"program_id": program_id, "contains": contains, "limit": limit, "offset": offset}
+        calls.append(("objc_classes", payload))
+        return payload
+
+    def references_list(
+        program_id: str,
+        address: str,
+        direction: str = "both",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        payload = {
+            "program_id": program_id,
+            "address": address,
+            "direction": direction,
+            "limit": limit,
+        }
+        calls.append(("references_list", payload))
+        return payload
+
+    def memory_read(
+        program_id: str,
+        address: str,
+        length: int = 64,
+    ) -> dict[str, Any]:
+        payload = {"program_id": program_id, "address": address, "length": length}
+        calls.append(("memory_read", payload))
+        return payload
+
+    def custom_query_fn(program_id: str, query: str, contains: str = "") -> dict[str, Any]:
+        return {"program_id": program_id, "query": query, "contains": contains}
+
+    ghidra_api = {
+        "objc_classes": objc_classes,
+        "references_list": references_list,
+        "memory_read": memory_read,
+        "custom_query_fn": custom_query_fn,
+    }
+
+    script = """
+r1 = ghidra.objc_classes("p1", query="Auth", count=15)
+r2 = ghidra.references_list("p1", target="0x401000", count=5)
+r3 = ghidra.memory_read("p1", start_address="0x402000", length=32)
+# Canonical params still work directly without interference
+r4 = ghidra.objc_classes("p1", contains="Net", limit=20)
+# If the tool itself accepts 'query', it is NOT rewritten to 'contains'
+r5 = ghidra.custom_query_fn("p1", query="keep-me")
+result = {"r1": r1, "r2": r2, "r3": r3, "r4": r4, "r5": r5}
+"""
+    out = execute_sandbox_script(script, ghidra_api=ghidra_api)
+    assert out["ok"] is True
+    assert out["result"]["r1"] == {
+        "program_id": "p1",
+        "contains": "Auth",
+        "limit": 15,
+        "offset": 0,
+    }
+    assert out["result"]["r2"] == {
+        "program_id": "p1",
+        "address": "0x401000",
+        "direction": "both",
+        "limit": 5,
+    }
+    assert out["result"]["r3"] == {
+        "program_id": "p1",
+        "address": "0x402000",
+        "length": 32,
+    }
+    assert out["result"]["r4"] == {
+        "program_id": "p1",
+        "contains": "Net",
+        "limit": 20,
+        "offset": 0,
+    }
+    assert out["result"]["r5"] == {
+        "program_id": "p1",
+        "query": "keep-me",
+        "contains": "",
+    }
+
+
+def test_ghidra_kwarg_alias_translation_via_facade_varargs_proxy() -> None:
+    """Verify alias translation also works for facade.py's (*args, **kw) proxy callables."""
+    seen: list[dict[str, Any]] = []
+
+    def _proxy(*args: Any, **kw: Any) -> dict[str, Any]:
+        payload = {"args": list(args), "kw": dict(kw)}
+        seen.append(payload)
+        return payload
+
+    api_docs = {
+        "objc_classes": "ghidra.objc_classes(program_id: str, contains: str | None = None, limit: int = 100) — list ObjC classes",
+        "references_list": "ghidra.references_list(program_id: str, address: str, limit: int = 100) — list xrefs",
+    }
+    out = execute_sandbox_script(
+        'r1 = ghidra.objc_classes("p1", query="Crypto", count=10)\n'
+        'r2 = ghidra.references_list("p1", target="0x1000")\n'
+        'result = [r1, r2]',
+        ghidra_api={"objc_classes": _proxy, "references_list": _proxy},
+        api_docs=api_docs,
+    )
+    assert out["ok"] is True
+    assert out["result"][0] == {"args": ["p1"], "kw": {"contains": "Crypto", "limit": 10}}
+    assert out["result"][1] == {"args": ["p1"], "kw": {"address": "0x1000"}}
+
+
+def test_ghidra_facade_convenience_aliases() -> None:
+    def memory_search(
+        program_id: str, hex_pattern: str, max_results: int = 50
+    ) -> dict[str, Any]:
+        return {"tool": "memory_search", "program_id": program_id, "hex_pattern": hex_pattern, "max_results": max_results}
+
+    def decompile_function(program_id: str, address: str) -> dict[str, Any]:
+        return {"tool": "decompile_function", "program_id": program_id, "address": address}
+
+    def functions_list(
+        program_id: str, contains: str | None = None, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        return {"tool": "functions_list", "program_id": program_id, "contains": contains, "limit": limit, "offset": offset}
+
+    def strings_list(
+        program_id: str, contains: str | None = None, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        return {"tool": "strings_list", "program_id": program_id, "contains": contains, "limit": limit}
+
+    def symbols_list(
+        program_id: str, contains: str | None = None, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        return {"tool": "symbols_list", "program_id": program_id, "contains": contains, "limit": limit}
+
+    def objc_classes(
+        program_id: str, contains: str | None = None, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        return {"tool": "objc_classes", "program_id": program_id, "contains": contains, "limit": limit}
+
+    def swift_types(
+        program_id: str, contains: str | None = None, limit: int = 50, offset: int = 0
+    ) -> dict[str, Any]:
+        return {"tool": "swift_types", "program_id": program_id, "contains": contains, "limit": limit}
+
+    def imports_exports_list(
+        program_id: str,
+        kind: str = "imports",
+        contains: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return {"tool": "imports_exports_list", "program_id": program_id, "kind": kind, "contains": contains, "limit": limit}
+
+    ghidra_api = {
+        "memory_search": memory_search,
+        "decompile_function": decompile_function,
+        "functions_list": functions_list,
+        "strings_list": strings_list,
+        "symbols_list": symbols_list,
+        "objc_classes": objc_classes,
+        "swift_types": swift_types,
+        "imports_exports_list": imports_exports_list,
+    }
+
+    script = """
+result = {
+    "search_memory": ghidra.search_memory("p1", hex_pattern="deadbeef", max_results=5),
+    "decompile_pos": ghidra.decompile("p1", "0x1000"),
+    "decompile_target": ghidra.decompile("p1", target="0x2000"),
+    "s_funcs": ghidra.search("p1", kind="functions", query="aes", limit=10),
+    "s_strings": ghidra.search("p1", kind="strings", query="token"),
+    "s_symbols": ghidra.search("p1", kind="symbols", query="init"),
+    "s_objc": ghidra.search("p1", kind="objc_classes", query="Login"),
+    "s_swift": ghidra.search("p1", kind="swift_types", query="Session"),
+    "s_imports": ghidra.search("p1", kind="imports", query="SSL"),
+    "s_exports": ghidra.search("p1", kind="exports", query="Main"),
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api=ghidra_api)
+    assert out["ok"] is True
+    res = out["result"]
+    assert res["search_memory"] == {
+        "tool": "memory_search",
+        "program_id": "p1",
+        "hex_pattern": "deadbeef",
+        "max_results": 5,
+    }
+    assert res["decompile_pos"] == {
+        "tool": "decompile_function",
+        "program_id": "p1",
+        "address": "0x1000",
+    }
+    assert res["decompile_target"] == {
+        "tool": "decompile_function",
+        "program_id": "p1",
+        "address": "0x2000",
+    }
+    assert res["s_funcs"] == {
+        "tool": "functions_list",
+        "program_id": "p1",
+        "contains": "aes",
+        "limit": 10,
+        "offset": 0,
+    }
+    assert res["s_strings"] == {
+        "tool": "strings_list",
+        "program_id": "p1",
+        "contains": "token",
+        "limit": 50,
+    }
+    assert res["s_symbols"] == {
+        "tool": "symbols_list",
+        "program_id": "p1",
+        "contains": "init",
+        "limit": 50,
+    }
+    assert res["s_objc"] == {
+        "tool": "objc_classes",
+        "program_id": "p1",
+        "contains": "Login",
+        "limit": 50,
+    }
+    assert res["s_swift"] == {
+        "tool": "swift_types",
+        "program_id": "p1",
+        "contains": "Session",
+        "limit": 50,
+    }
+    assert res["s_imports"] == {
+        "tool": "imports_exports_list",
+        "program_id": "p1",
+        "kind": "imports",
+        "contains": "SSL",
+        "limit": 50,
+    }
+    assert res["s_exports"] == {
+        "tool": "imports_exports_list",
+        "program_id": "p1",
+        "kind": "exports",
+        "contains": "Main",
+        "limit": 50,
+    }
+
+    with pytest.raises(SandboxError, match="Unknown ghidra.search kind"):
+        execute_sandbox_script(
+            'ghidra.search("p1", kind="nonexistent")',
+            ghidra_api=ghidra_api,
+        )
+
+
+

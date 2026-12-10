@@ -175,6 +175,8 @@ class AnalysisJobJournal:
             raise TypeError("analysis job journal 必须显式传入 pathlib.Path")
         self.path = path
         self._clock = clock
+        self._cache_lock = RLock()
+        self._cache: dict[str, dict[str, str | None]] = {}
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -237,6 +239,31 @@ class AnalysisJobJournal:
                 "ON analysis_jobs (program_id) WHERE status IN ('queued', 'running', 'cancelling')"
             )
             self._mark_active_interrupted_on(connection)
+            self._sync_cache_from_connection(connection)
+
+    def _sync_cache_from_connection(self, connection: sqlite3.Connection) -> None:
+        rows = connection.execute("SELECT * FROM analysis_jobs").fetchall()
+        snapshot = {str(row["analysis_job_id"]): self._payload(row) for row in rows}
+        with self._cache_lock:
+            self._cache = snapshot
+
+    def _cache_put(self, payload: dict[str, str | None], *, prune: bool = False) -> None:
+        job_id = str(payload["analysis_job_id"])
+        with self._cache_lock:
+            self._cache[job_id] = dict(payload)
+            if prune:
+                terminal = [
+                    item
+                    for item in self._cache.values()
+                    if item["status"] in TERMINAL_STATUSES
+                ]
+                if len(terminal) > 100:
+                    terminal.sort(
+                        key=lambda item: (item["finished_at"] or "", item["created_at"] or ""),
+                        reverse=True,
+                    )
+                    for stale in terminal[100:]:
+                        self._cache.pop(str(stale["analysis_job_id"]), None)
 
     @staticmethod
     def _payload(row: sqlite3.Row) -> dict[str, str | None]:
@@ -265,33 +292,43 @@ class AnalysisJobJournal:
             raise AnalysisJobBusyError(
                 "已有分析任务正在排队或运行（每个程序同一时间一个）"
             ) from error
-        return self._payload(row)
+        payload = self._payload(row)
+        self._cache_put(payload)
+        return dict(payload)
 
     def get(self, job_id: str) -> dict[str, str | None]:
-        with closing(self._connect()) as connection:
-            return self._payload(self._fetch(connection, job_id))
+        with self._cache_lock:
+            cached = self._cache.get(job_id)
+        if cached is None:
+            raise AnalysisJobNotFoundError(f"分析任务不存在：{job_id}")
+        return dict(cached)
 
     def active(self, program_id: str | None = None) -> dict[str, str | None] | None:
-        with closing(self._connect()) as connection:
-            row = connection.execute(
-                "SELECT * FROM analysis_jobs WHERE status IN ('queued', 'running', 'cancelling') "
-                "AND (? IS NULL OR program_id = ?) LIMIT 1",
-                (program_id, program_id),
-            ).fetchone()
-            return None if row is None else self._payload(row)
+        with self._cache_lock:
+            for item in self._cache.values():
+                if item["status"] in ACTIVE_STATUSES and (
+                    program_id is None or item["program_id"] == program_id
+                ):
+                    return dict(item)
+        return None
 
     def list_jobs(
         self, program_id: str | None = None, limit: int = 20
     ) -> list[dict[str, str | None]]:
         bounded = max(1, min(int(limit), 100))
-        with closing(self._connect()) as connection:
-            rows = connection.execute(
-                "SELECT * FROM analysis_jobs WHERE (? IS NULL OR program_id = ?) "
-                "ORDER BY CASE WHEN status IN ('queued', 'running', 'cancelling') THEN 0 ELSE 1 END, "
-                "created_at DESC LIMIT ?",
-                (program_id, program_id, bounded),
-            ).fetchall()
-            return [self._payload(row) for row in rows]
+        with self._cache_lock:
+            active_items: list[dict[str, str | None]] = []
+            other_items: list[dict[str, str | None]] = []
+            for item in self._cache.values():
+                if program_id is not None and item["program_id"] != program_id:
+                    continue
+                if item["status"] in ACTIVE_STATUSES:
+                    active_items.append(dict(item))
+                else:
+                    other_items.append(dict(item))
+        active_items.sort(key=lambda item: item["created_at"] or "", reverse=True)
+        other_items.sort(key=lambda item: item["created_at"] or "", reverse=True)
+        return (active_items + other_items)[:bounded]
 
     def _apply_transition(
         self,
@@ -322,7 +359,9 @@ class AnalysisJobJournal:
             )
             if target in TERMINAL_STATUSES:
                 self._prune(connection)
-        return self._payload(row)
+        payload = self._payload(row)
+        self._cache_put(payload, prune=(target in TERMINAL_STATUSES))
+        return dict(payload)
 
     def transition(
         self,
@@ -397,6 +436,7 @@ class AnalysisJobJournal:
     def mark_interrupted(self) -> None:
         with self._transaction() as connection:
             self._mark_active_interrupted_on(connection)
+            self._sync_cache_from_connection(connection)
 
     @staticmethod
     def _prune(connection: sqlite3.Connection) -> None:
@@ -444,6 +484,7 @@ class AnalysisJobManager:
         self._monitors: dict[str, Any] = {}
         self._worker_threads: dict[str, Any] = {}
         self._last_progress_at: dict[str, tuple[str, float]] = {}
+        self._progress_snapshots: dict[str, tuple[str | None, int | None, int | None]] = {}
         self._last_stage: dict[str, str] = {}
         self._stage_timings: dict[str, dict[str, float]] = {}
         self._active_stage_started: dict[str, tuple[str, float]] = {}
@@ -600,14 +641,11 @@ class AnalysisJobManager:
         job_id = str(active["analysis_job_id"])
         details = [f"analysis_job_id={job_id}", f"状态 {active['status']}"]
         with self._lock:
-            monitor = self._monitors.get(job_id)
-        if monitor is not None:
-            try:
-                msg = str(monitor.getMessage() or "").strip()
-                if msg:
-                    details.append(f"阶段 {msg[:60]}")
-            except Exception:
-                pass
+            snapshot = self._progress_snapshots.get(job_id)
+            last_stage = self._last_stage.get(job_id)
+        msg = str((snapshot[0] if snapshot is not None else last_stage) or "").strip()
+        if msg:
+            details.append(f"阶段 {msg[:60]}")
         elapsed = _elapsed_seconds(active.get("started_at"))
         if elapsed is not None:
             details.append(f"已耗时 {elapsed}s")
@@ -628,13 +666,15 @@ class AnalysisJobManager:
         else:
             job["kill_source"] = None
         job_id = str(job["analysis_job_id"])
+        now = monotonic()
         with self._lock:
             job["last_stage"] = self._last_stage.get(job_id)
             last_prog = self._last_progress_at.get(job_id)
-            monitor = self._monitors.get(job_id)
-            if job["status"] not in {"running", "cancelling"}:
-                job["stage_timings"] = self._top_stage_timings_locked(job_id, monotonic())
-                return job
+            snapshot = self._progress_snapshots.get(job_id)
+            stage_timings = self._top_stage_timings_locked(job_id, now)
+        if job["status"] not in {"running", "cancelling"}:
+            job["stage_timings"] = stage_timings
+            return job
 
         elapsed = _elapsed_seconds(job["started_at"])
         progress: dict[str, Any] = {
@@ -646,30 +686,21 @@ class AnalysisJobManager:
             "eta_seconds": None,
             "last_progress_at": None if last_prog is None else last_prog[0],
             "stalled_seconds": (
-                None if last_prog is None else round(max(0.0, monotonic() - last_prog[1]), 1)
+                None if last_prog is None else round(max(0.0, now - last_prog[1]), 1)
             ),
         }
-        if monitor is not None:
-            try:
-                msg_text = str(monitor.getMessage())
-                progress["message"] = msg_text
-                if msg_text:
-                    with self._lock:
-                        self._record_stage_sample_locked(job_id, msg_text, monotonic())
-                        job["last_stage"] = self._last_stage.get(job_id)
-                prog_val, max_val = int(monitor.getProgress()), int(monitor.getMaximum())
-                progress["progress"] = prog_val
-                progress["maximum"] = max_val
-                if elapsed is not None and elapsed > 0 and prog_val > 0:
-                    rate = round(prog_val / elapsed, 2)
-                    progress["rate_per_sec"] = rate
-                    if max_val > prog_val and rate > 0:
-                        progress["eta_seconds"] = round((max_val - prog_val) / rate, 1)
-            except Exception:
-                pass
+        if snapshot is not None:
+            msg_text, prog_val, max_val = snapshot
+            progress["message"] = msg_text
+            progress["progress"] = prog_val
+            progress["maximum"] = max_val
+            if elapsed is not None and elapsed > 0 and prog_val is not None and prog_val > 0:
+                rate = round(prog_val / elapsed, 2)
+                progress["rate_per_sec"] = rate
+                if max_val is not None and max_val > prog_val and rate > 0:
+                    progress["eta_seconds"] = round((max_val - prog_val) / rate, 1)
         job["progress"] = progress
-        with self._lock:
-            job["stage_timings"] = self._top_stage_timings_locked(job_id, monotonic())
+        job["stage_timings"] = stage_timings
         return job
 
     def status(self, job_id: str) -> dict[str, Any]:
@@ -742,13 +773,28 @@ class AnalysisJobManager:
                     self._forget_if_terminal(job_id, result)
                     return result
 
-    def publish_monitor(self, job_id: str, monitor: Any) -> None:
+    @staticmethod
+    def _sample_monitor(monitor: Any) -> tuple[str | None, int | None, int | None]:
+        msg_text: str | None = None
+        prog_val: int | None = None
+        max_val: int | None = None
         try:
-            initial_msg = str(monitor.getMessage() or "")
+            msg_text = str(monitor.getMessage())
         except Exception:
-            initial_msg = ""
+            pass
+        try:
+            prog_val = int(monitor.getProgress())
+            max_val = int(monitor.getMaximum())
+        except Exception:
+            pass
+        return msg_text, prog_val, max_val
+
+    def publish_monitor(self, job_id: str, monitor: Any) -> None:
+        msg_text, prog_val, max_val = self._sample_monitor(monitor)
+        initial_msg = (msg_text or "").strip()
         with self._lock:
             self._monitors[job_id] = monitor
+            self._progress_snapshots[job_id] = (msg_text, prog_val, max_val)
             if initial_msg:
                 self._record_stage_sample_locked(job_id, initial_msg, monotonic())
             if self._cancel_requested.setdefault(job_id, Event()).is_set():
@@ -789,9 +835,12 @@ class AnalysisJobManager:
         self, job_id: str, program_id: str, stop_event: Event
     ) -> Thread | None:
         stall_timeout = self._stall_timeout_seconds
-        if stall_timeout <= 0:
-            return None
-        poll_interval = min(self._stall_poll_interval_seconds, max(0.05, stall_timeout / 4.0))
+        if stall_timeout > 0:
+            poll_interval = min(
+                self._stall_poll_interval_seconds, max(0.05, stall_timeout / 4.0), 0.5
+            )
+        else:
+            poll_interval = min(self._stall_poll_interval_seconds, 0.5)
 
         def _watch() -> None:
             last_signature: tuple[str, int, int] | None = None
@@ -811,12 +860,16 @@ class AnalysisJobManager:
                 except Exception:
                     continue
                 now = monotonic()
-                if last_signature is None or sig != last_signature:
-                    last_signature, last_change_at = sig, now
-                    with self._lock:
+                with self._lock:
+                    self._progress_snapshots[job_id] = sig
+                    if last_signature is None or sig != last_signature:
                         self._last_progress_at[job_id] = (_now(), now)
                         if sig[0]:
                             self._record_stage_sample_locked(job_id, sig[0], now)
+                if last_signature is None or sig != last_signature:
+                    last_signature, last_change_at = sig, now
+                    continue
+                if stall_timeout <= 0:
                     continue
                 stalled_for = now - last_change_at
                 effective_limit = (
@@ -1061,6 +1114,7 @@ class AnalysisJobManager:
         self._cancel_requested.pop(job_id, None)
         self._cancel_reasons.pop(job_id, None)
         self._last_progress_at.pop(job_id, None)
+        self._progress_snapshots.pop(job_id, None)
         self._active_stage_started.pop(job_id, None)
         self._plans.pop(job_id, None)
         self._finalizing.discard(job_id)

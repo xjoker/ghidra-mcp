@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, Response
 
 from .files import (
@@ -20,6 +21,7 @@ from .files import (
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+_LOGGER = logging.getLogger(__name__)
 
 
 def _error(
@@ -91,6 +93,9 @@ def register_transfer_routes(app: FastMCP, transfer: FileTransfer) -> None:
             return _error(404, "not_found")
         except TicketError:
             return _error(401, "invalid_ticket", headers=_UNAUTHORIZED)
+        except ClientDisconnect:
+            _LOGGER.warning("Upload aborted by client (file_id=%s)", file_id)
+            return Response(status_code=499, headers=_NO_STORE)
         return JSONResponse(stored.to_json(), status_code=201, headers=_NO_STORE)
 
     @app.custom_route("/files/{file_id}", methods=["GET"], include_in_schema=False)

@@ -247,16 +247,32 @@ class GhidraToolExecutor:
                 self._state.notify_all()
 
 
+_FAST_CONTROL_TOOLS = frozenset(
+    {
+        "analysis_status",
+        "file_list",
+        "file_upload_create",
+        "file_download_create",
+    }
+)
+
+
 class ControlToolExecutor:
     """隔离短控制操作，避免同步处理阻塞 MCP 事件循环。
 
-    控制操作也会调用 Java（例如取消分析监视器），所以同样设置上下文类加载器。
+    控制操作也会调用 Java（例如取消分析监视器），所以常规通道同样设置上下文类加载器；
+    纯 Python 轻量状态/列表通道（``run_fast``）使用独立线程池且不触碰 JVM，
+    不会被慢归档提取或并发免锁扫描挤占。
     """
 
-    def __init__(self, *, max_workers: int = 4) -> None:
+    def __init__(self, *, max_workers: int = 8, fast_workers: int = 4) -> None:
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="ghidra-mcp-control",
+        )
+        self._fast_executor = ThreadPoolExecutor(
+            max_workers=max(1, fast_workers),
+            thread_name_prefix="ghidra-mcp-control-fast",
         )
 
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
@@ -266,8 +282,16 @@ class ControlToolExecutor:
         )
         return await asyncio.wrap_future(future)
 
+    async def run_fast(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+        ctx = contextvars.copy_context()
+        future = self._fast_executor.submit(
+            ctx.run, partial(function, *args, **kwargs)
+        )
+        return await asyncio.wrap_future(future)
+
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True)
+        self._fast_executor.shutdown(wait=True)
 
 
 def _program_id_argument(
@@ -725,13 +749,21 @@ class InternalToolRunner:
             record_sub_tool(name)
             record_lock_wait_ms(0.0)
             t_core = monotonic()
+            is_fast = name in _FAST_CONTROL_TOOLS
             with self._span(
                 "core.exec",
                 {"tool": name, "scope": tool.scope, "lane": tool.execution_lane},
             ):
                 try:
                     if self._control_executor is not None:
-                        result = await self._control_executor.run(tool.handler, **call_kwargs)
+                        if is_fast and hasattr(self._control_executor, "run_fast"):
+                            result = await self._control_executor.run_fast(
+                                tool.handler, **call_kwargs
+                            )
+                        else:
+                            result = await self._control_executor.run(tool.handler, **call_kwargs)
+                    elif is_fast:
+                        result = await asyncio.to_thread(partial(tool.handler, **call_kwargs))
                     else:
                         result = await asyncio.to_thread(
                             _on_worker(partial(tool.handler, **call_kwargs))
@@ -923,7 +955,10 @@ def _async_handler(
             return res, lane_mode, 0.0, (monotonic() - t0) * 1000.0
         if tool.execution_lane == "control":
             t0 = monotonic()
-            res = await control_executor.run(tool.handler, *args, **kwargs)
+            if tool.name in _FAST_CONTROL_TOOLS and hasattr(control_executor, "run_fast"):
+                res = await control_executor.run_fast(tool.handler, *args, **kwargs)
+            else:
+                res = await control_executor.run(tool.handler, *args, **kwargs)
             return res, "control", 0.0, (monotonic() - t0) * 1000.0
         if tool.scope == "workspace":
             t0 = monotonic()

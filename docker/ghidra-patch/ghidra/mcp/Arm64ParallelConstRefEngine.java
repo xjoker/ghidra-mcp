@@ -19,7 +19,6 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -39,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -73,7 +73,12 @@ public final class Arm64ParallelConstRefEngine {
 	private static final long PAC_ADDR_MASK = 0x0000FFFFFFFFFFFFL;
 	private static final int WARMUP_INSNS = 64;
 	private static final long SEMANTIC_CHUNK_BYTES = 256L * 1024L;
-	private static final long MAX_MAP_BYTES = 1024L * 1024L * 1024L;
+	private static final int READ_BUF_BYTES = 256 * 1024;
+	private static final int PTR_SLOT_PAGE_SHIFT = 16; // 64 KiB bulk pointer-slot pages
+	private static final int PTR_SLOT_PAGE_BYTES = 1 << PTR_SLOT_PAGE_SHIFT;
+	private static final long PTR_SLOT_PAGE_MASK = ~((long) PTR_SLOT_PAGE_BYTES - 1L);
+	private static final int PTR_SLOT_CACHE_SLOTS = 16;
+	private static final int PTR_SLOT_CACHE_MASK = PTR_SLOT_CACHE_SLOTS - 1;
 
 	private static final byte REG_INVALID = 0;
 	private static final byte REG_PAGE = 1;
@@ -160,6 +165,62 @@ public final class Arm64ParallelConstRefEngine {
 		}
 	}
 
+	private static final class PointerSlotReader {
+		private final FileChannel channel;
+		private final long fileSize;
+		private final long[] pageOffsets = new long[PTR_SLOT_CACHE_SLOTS];
+		private final int[] pageLengths = new int[PTR_SLOT_CACHE_SLOTS];
+		private final ByteBuffer[] pages = new ByteBuffer[PTR_SLOT_CACHE_SLOTS];
+		private final ByteBuffer fallbackBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+
+		PointerSlotReader(FileChannel channel, long fileSize) {
+			this.channel = channel;
+			this.fileSize = fileSize;
+			Arrays.fill(pageOffsets, -1L);
+		}
+
+		long readLongLE(long filePos) throws IOException {
+			long pageOff = filePos & PTR_SLOT_PAGE_MASK;
+			int offsetInPage = (int) (filePos - pageOff);
+			if (offsetInPage + 8 <= PTR_SLOT_PAGE_BYTES) {
+				int slot = (int) ((pageOff >>> PTR_SLOT_PAGE_SHIFT) & PTR_SLOT_CACHE_MASK);
+				ByteBuffer page = ensurePage(slot, pageOff);
+				if (offsetInPage + 8 > pageLengths[slot]) {
+					return 0L;
+				}
+				return page.getLong(offsetInPage);
+			}
+			// Rare unaligned 8-byte slot straddling a 64 KiB page boundary.
+			fallbackBuf.clear();
+			int got = readFullyAt(channel, fallbackBuf, filePos);
+			if (got != 8) {
+				return 0L;
+			}
+			fallbackBuf.flip();
+			return fallbackBuf.getLong();
+		}
+
+		private ByteBuffer ensurePage(int slot, long pageOff) throws IOException {
+			ByteBuffer page = pages[slot];
+			if (page != null && pageOffsets[slot] == pageOff) {
+				return page;
+			}
+			if (page == null) {
+				page = ByteBuffer.allocate(PTR_SLOT_PAGE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+				pages[slot] = page;
+			}
+			pageOffsets[slot] = -1L;
+			pageLengths[slot] = 0;
+			int toRead = (int) Math.min(PTR_SLOT_PAGE_BYTES, fileSize - pageOff);
+			page.clear();
+			page.limit(toRead);
+			int got = readFullyAt(channel, page, pageOff);
+			pageOffsets[slot] = pageOff;
+			pageLengths[slot] = got;
+			return page;
+		}
+	}
+
 	private static final class CsrTable {
 		final long[] keys;
 		final int[] rowptr;
@@ -243,6 +304,9 @@ public final class Arm64ParallelConstRefEngine {
 			try (FileChannel channel = FileChannel.open(binPath, StandardOpenOption.READ)) {
 				long fileSize = channel.size();
 				if (workerCount == 1 || slices.size() == 1) {
+					ByteBuffer readBuf =
+						ByteBuffer.allocate(READ_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+					PointerSlotReader ptrSlotReader = new PointerSlotReader(channel, fileSize);
 					for (ScanSlice slice : slices) {
 						if (monitor != null && monitor.isCancelled()) {
 							return new long[] { 0L, 0L };
@@ -251,6 +315,8 @@ public final class Arm64ParallelConstRefEngine {
 							channel,
 							fileSize,
 							slice,
+							readBuf,
+							ptrSlotReader,
 							funcEntries,
 							blockStarts,
 							blockEnds,
@@ -270,33 +336,58 @@ public final class Arm64ParallelConstRefEngine {
 					}
 				}
 				else {
-					ExecutorService pool = Executors.newFixedThreadPool(Math.min(workerCount, slices.size()));
+					int actualWorkers = Math.min(workerCount, slices.size());
+					ExecutorService pool = Executors.newFixedThreadPool(actualWorkers);
+					AtomicInteger nextSlice = new AtomicInteger(0);
 					try {
-						List<Future<EdgeChunk>> futures = new ArrayList<>(slices.size());
-						for (ScanSlice slice : slices) {
-							Callable<EdgeChunk> task = () -> scanSlice(
-								channel,
-								fileSize,
-								slice,
-								funcEntries,
-								blockStarts,
-								blockEnds,
-								blockFileOffsets,
-								blockIsPtrSlot,
-								monitor
-							);
+						List<Future<List<EdgeChunk>>> futures = new ArrayList<>(actualWorkers);
+						for (int w = 0; w < actualWorkers; w++) {
+							Callable<List<EdgeChunk>> task = () -> {
+								ByteBuffer readBuf =
+									ByteBuffer.allocate(READ_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+								PointerSlotReader ptrSlotReader = new PointerSlotReader(channel, fileSize);
+								List<EdgeChunk> workerChunks = new ArrayList<>();
+								while (true) {
+									if (monitor != null && monitor.isCancelled()) {
+										break;
+									}
+									int idx = nextSlice.getAndIncrement();
+									if (idx >= slices.size()) {
+										break;
+									}
+									EdgeChunk chunk = scanSlice(
+										channel,
+										fileSize,
+										slices.get(idx),
+										readBuf,
+										ptrSlotReader,
+										funcEntries,
+										blockStarts,
+										blockEnds,
+										blockFileOffsets,
+										blockIsPtrSlot,
+										monitor
+									);
+									if (chunk.hasIndirectSlots || chunk.size > 0) {
+										workerChunks.add(chunk);
+									}
+								}
+								return workerChunks;
+							};
 							futures.add(pool.submit(task));
 						}
-						for (Future<EdgeChunk> fut : futures) {
-							EdgeChunk chunk = fut.get();
+						for (Future<List<EdgeChunk>> fut : futures) {
+							List<EdgeChunk> workerChunks = fut.get();
 							if (monitor != null && monitor.isCancelled()) {
 								return new long[] { 0L, 0L };
 							}
-							if (chunk.hasIndirectSlots) {
-								hasIndirectSlots = true;
-							}
-							if (chunk.size > 0) {
-								chunks.add(chunk);
+							for (EdgeChunk chunk : workerChunks) {
+								if (chunk.hasIndirectSlots) {
+									hasIndirectSlots = true;
+								}
+								if (chunk.size > 0) {
+									chunks.add(chunk);
+								}
 							}
 						}
 					}
@@ -491,8 +582,7 @@ public final class Arm64ParallelConstRefEngine {
 		}
 		// Fixed-size semantic chunks aligned to 4-byte instructions, independent of thread count,
 		// so 1 thread and N threads always produce the exact same edge set.
-		long chunkBytes = Math.min(SEMANTIC_CHUNK_BYTES, MAX_MAP_BYTES - (WARMUP_INSNS * 4L));
-		chunkBytes = chunkBytes & ~3L;
+		long chunkBytes = SEMANTIC_CHUNK_BYTES & ~3L;
 
 		for (MirrorBlock blk : execBlocks) {
 			long alignedSize = blk.size & ~3L;
@@ -506,10 +596,25 @@ public final class Arm64ParallelConstRefEngine {
 		return slices;
 	}
 
+	private static int readFullyAt(FileChannel channel, ByteBuffer buf, long fileOffset)
+		throws IOException {
+		int total = 0;
+		while (buf.hasRemaining()) {
+			int n = channel.read(buf, fileOffset + total);
+			if (n <= 0) {
+				break;
+			}
+			total += n;
+		}
+		return total;
+	}
+
 	private static EdgeChunk scanSlice(
 		FileChannel channel,
 		long fileSize,
 		ScanSlice slice,
+		ByteBuffer readBuf,
+		PointerSlotReader ptrSlotReader,
 		long[] funcEntries,
 		long[] blockStarts,
 		long[] blockEnds,
@@ -519,134 +624,103 @@ public final class Arm64ParallelConstRefEngine {
 	) throws IOException {
 		EdgeChunk out = new EdgeChunk();
 		long warmupBytes = (long) WARMUP_INSNS * 4L;
-		long mapStartInBlock = Math.max(0L, slice.startOffsetInBlock - warmupBytes);
-		long mapFileOffset = slice.block.fileOffset + mapStartInBlock;
-		long mapLen = slice.endOffsetInBlock - mapStartInBlock;
-		if (mapLen <= 0 || mapFileOffset + mapLen > fileSize) {
+		long readStartInBlock = Math.max(0L, slice.startOffsetInBlock - warmupBytes);
+		long readFileOffset = slice.block.fileOffset + readStartInBlock;
+		long readLen = slice.endOffsetInBlock - readStartInBlock;
+		if (readLen <= 0 || readFileOffset + readLen > fileSize) {
 			return out;
 		}
-
-		MappedByteBuffer buf = channel.map(FileChannel.MapMode.READ_ONLY, mapFileOffset, mapLen);
-		buf.order(ByteOrder.LITTLE_ENDIAN);
 
 		long[] regVal = new long[32];
 		byte[] regState = new byte[32];
 
 		long emitStartPc = slice.block.start + slice.startOffsetInBlock;
-		long firstPc = slice.block.start + mapStartInBlock;
+		long firstPc = slice.block.start + readStartInBlock;
 		int funcIdx = findFirstAtOrAfter(funcEntries, firstPc);
 		int curFuncIdx = funcIdx - 1;
-		ByteBuffer ptrSlotBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
 
-		int insnCount = (int) (mapLen >>> 2);
-		for (int i = 0; i < insnCount; i++) {
-			if ((i & 0xFFFF) == 0 && monitor != null && monitor.isCancelled()) {
+		long bytesProcessed = 0L;
+		int insnGlobalIdx = 0;
+		while (bytesProcessed < readLen) {
+			if (monitor != null && monitor.isCancelled()) {
 				break;
 			}
-			long pc = firstPc + ((long) i << 2);
-			while (funcIdx < funcEntries.length && Long.compareUnsigned(funcEntries[funcIdx], pc) < 0) {
-				curFuncIdx = funcIdx;
-				funcIdx++;
+			int chunkLen = (int) Math.min(READ_BUF_BYTES, readLen - bytesProcessed);
+			readBuf.clear();
+			readBuf.limit(chunkLen);
+			int got = readFullyAt(channel, readBuf, readFileOffset + bytesProcessed);
+			if (got < 4) {
+				break;
 			}
-			if (funcIdx < funcEntries.length && funcEntries[funcIdx] == pc) {
-				Arrays.fill(regState, REG_INVALID);
-				curFuncIdx = funcIdx;
-				funcIdx++;
-			}
+			int insnCount = got >>> 2;
+			long chunkFirstPc = firstPc + bytesProcessed;
+			for (int i = 0; i < insnCount; i++, insnGlobalIdx++) {
+				if ((insnGlobalIdx & 0xFFFF) == 0 && monitor != null && monitor.isCancelled()) {
+					return out;
+				}
+				long pc = chunkFirstPc + ((long) i << 2);
+				while (funcIdx < funcEntries.length && Long.compareUnsigned(funcEntries[funcIdx], pc) < 0) {
+					curFuncIdx = funcIdx;
+					funcIdx++;
+				}
+				if (funcIdx < funcEntries.length && funcEntries[funcIdx] == pc) {
+					Arrays.fill(regState, REG_INVALID);
+					curFuncIdx = funcIdx;
+					funcIdx++;
+				}
 
-			boolean emit = Long.compareUnsigned(pc, emitStartPc) >= 0;
-			int w = buf.getInt(i << 2);
+				boolean emit = Long.compareUnsigned(pc, emitStartPc) >= 0;
+				int w = readBuf.getInt(i << 2);
 
-			// 1. ADRP Xd, #imm21
-			if ((w & 0x9F000000) == 0x90000000) {
-				int rd = w & 0x1F;
-				if (rd != 31) {
+				// 1. ADRP Xd, #imm21
+				if ((w & 0x9F000000) == 0x90000000) {
+					int rd = w & 0x1F;
+					if (rd != 31) {
+						int imm21 = (((w >>> 5) & 0x7FFFF) << 2) | ((w >>> 29) & 0x3);
+						long simm = ((long) imm21 << 43) >> 43;
+						regVal[rd] = (pc & ~0xFFFL) + (simm << 12);
+						regState[rd] = REG_PAGE;
+					}
+					continue;
+				}
+
+				// 2. ADR Xd, #imm21
+				if ((w & 0x9F000000) == 0x10000000) {
+					int rd = w & 0x1F;
 					int imm21 = (((w >>> 5) & 0x7FFFF) << 2) | ((w >>> 29) & 0x3);
 					long simm = ((long) imm21 << 43) >> 43;
-					regVal[rd] = (pc & ~0xFFFL) + (simm << 12);
-					regState[rd] = REG_PAGE;
-				}
-				continue;
-			}
-
-			// 2. ADR Xd, #imm21
-			if ((w & 0x9F000000) == 0x10000000) {
-				int rd = w & 0x1F;
-				int imm21 = (((w >>> 5) & 0x7FFFF) << 2) | ((w >>> 29) & 0x3);
-				long simm = ((long) imm21 << 43) >> 43;
-				long target = pc + simm;
-				if (rd != 31) {
-					regVal[rd] = target;
-					regState[rd] = REG_ADDR;
-				}
-				if (emit && isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
-					out.add(pc, target, KIND_DATA);
-				}
-				continue;
-			}
-
-			// 3. ADD Xd, Xn, #imm12{, LSL #12} (64-bit)
-			if ((w & 0xFF800000) == 0x91000000) {
-				int rd = w & 0x1F;
-				int rn = (w >>> 5) & 0x1F;
-				if (rn != 31 && regState[rn] != REG_INVALID) {
-					long imm = (w >>> 10) & 0xFFFL;
-					if ((w & 0x00400000) != 0) {
-						imm <<= 12;
-					}
-					long target = regVal[rn] + imm;
+					long target = pc + simm;
 					if (rd != 31) {
 						regVal[rd] = target;
 						regState[rd] = REG_ADDR;
 					}
-					if (emit) {
-						int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
-						if (blkIdx >= 0) {
-							out.add(pc, target, KIND_DATA);
-							maybeEmitPointerSlot(
-								channel,
-								fileSize,
-								ptrSlotBuf,
-								pc,
-								target,
-								blkIdx,
-								blockStarts,
-								blockEnds,
-								blockFileOffsets,
-								blockIsPtrSlot,
-								out
-							);
-						}
+					if (emit && isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
+						out.add(pc, target, KIND_DATA);
 					}
+					continue;
 				}
-				else if (rd != 31) {
-					regState[rd] = REG_INVALID;
-				}
-				continue;
-			}
 
-			// 4. LDR / STR unsigned offset
-			if ((w & 0x3B000000) == 0x39000000) {
-				int size = (w >>> 30) & 0x3;
-				int v = (w >>> 26) & 0x1;
-				int opc = (w >>> 22) & 0x3;
-				int scale = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
-				long offset = (long) ((w >>> 10) & 0xFFF) * scale;
-				int rn = (w >>> 5) & 0x1F;
-				int rt = w & 0x1F;
-				boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
-
-				if (rn != 31 && regState[rn] != REG_INVALID) {
-					long target = regVal[rn] + offset;
-					if (emit) {
-						int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
-						if (blkIdx >= 0) {
-							out.add(pc, target, isStore ? KIND_WRITE : KIND_READ);
-							if (!isStore) {
+				// 3. ADD Xd, Xn, #imm12{, LSL #12} (64-bit)
+				if ((w & 0xFF800000) == 0x91000000) {
+					int rd = w & 0x1F;
+					int rn = (w >>> 5) & 0x1F;
+					if (rn != 31 && regState[rn] != REG_INVALID) {
+						long imm = (w >>> 10) & 0xFFFL;
+						if ((w & 0x00400000) != 0) {
+							imm <<= 12;
+						}
+						long target = regVal[rn] + imm;
+						if (rd != 31) {
+							regVal[rd] = target;
+							regState[rd] = REG_ADDR;
+						}
+						if (emit) {
+							int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+							if (blkIdx >= 0) {
+								out.add(pc, target, KIND_DATA);
 								maybeEmitPointerSlot(
-									channel,
+									ptrSlotReader,
 									fileSize,
-									ptrSlotBuf,
 									pc,
 									target,
 									blkIdx,
@@ -659,123 +733,166 @@ public final class Arm64ParallelConstRefEngine {
 							}
 						}
 					}
-				}
-				if (!isStore && v == 0 && rt != 31) {
-					regState[rt] = REG_INVALID;
-				}
-				continue;
-			}
-
-			// 5. LDR literal (PC-relative)
-			if ((w & 0x3B000000) == 0x18000000) {
-				int imm19 = (w >>> 5) & 0x7FFFF;
-				long simm = ((long) imm19 << 45) >> 45;
-				long target = pc + (simm << 2);
-				int rt = w & 0x1F;
-				int v = (w >>> 26) & 0x1;
-				if (emit) {
-					int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
-					if (blkIdx >= 0) {
-						out.add(pc, target, KIND_READ);
-						maybeEmitPointerSlot(
-							channel,
-							fileSize,
-							ptrSlotBuf,
-							pc,
-							target,
-							blkIdx,
-							blockStarts,
-							blockEnds,
-							blockFileOffsets,
-							blockIsPtrSlot,
-							out
-						);
+					else if (rd != 31) {
+						regState[rd] = REG_INVALID;
 					}
+					continue;
 				}
-				if (v == 0 && rt != 31) {
-					regState[rt] = REG_INVALID;
-				}
-				continue;
-			}
 
-			// 6. BL imm26 -> emit KIND_CALL and clear caller-saved X0..X18, X30; keep X19..X28
-			if ((w & 0xFC000000) == 0x94000000) {
-				if (emit) {
-					long target = decodeBranchTarget(pc, w);
-					if (isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
-						out.add(pc, target, KIND_CALL);
+				// 4. LDR / STR unsigned offset
+				if ((w & 0x3B000000) == 0x39000000) {
+					int size = (w >>> 30) & 0x3;
+					int v = (w >>> 26) & 0x1;
+					int opc = (w >>> 22) & 0x3;
+					int scale = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
+					long offset = (long) ((w >>> 10) & 0xFFF) * scale;
+					int rn = (w >>> 5) & 0x1F;
+					int rt = w & 0x1F;
+					boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+
+					if (rn != 31 && regState[rn] != REG_INVALID) {
+						long target = regVal[rn] + offset;
+						if (emit) {
+							int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+							if (blkIdx >= 0) {
+								out.add(pc, target, isStore ? KIND_WRITE : KIND_READ);
+								if (!isStore) {
+									maybeEmitPointerSlot(
+										ptrSlotReader,
+										fileSize,
+										pc,
+										target,
+										blkIdx,
+										blockStarts,
+										blockEnds,
+										blockFileOffsets,
+										blockIsPtrSlot,
+										out
+									);
+								}
+							}
+						}
 					}
+					if (!isStore && v == 0 && rt != 31) {
+						regState[rt] = REG_INVALID;
+					}
+					continue;
 				}
-				clearCallerSaved(regState);
-				continue;
-			}
 
-			// 6b. BLR / BLRAA / BLRAB -> clear caller-saved X0..X18, X30; keep X19..X28
-			if ((w & 0xFEFFF800) == 0xD63F0000) {
-				clearCallerSaved(regState);
-				continue;
-			}
+				// 5. LDR literal (PC-relative)
+				if ((w & 0x3B000000) == 0x18000000) {
+					int imm19 = (w >>> 5) & 0x7FFFF;
+					long simm = ((long) imm19 << 45) >> 45;
+					long target = pc + (simm << 2);
+					int rt = w & 0x1F;
+					int v = (w >>> 26) & 0x1;
+					if (emit) {
+						int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+						if (blkIdx >= 0) {
+							out.add(pc, target, KIND_READ);
+							maybeEmitPointerSlot(
+								ptrSlotReader,
+								fileSize,
+								pc,
+								target,
+								blkIdx,
+								blockStarts,
+								blockEnds,
+								blockFileOffsets,
+								blockIsPtrSlot,
+								out
+							);
+						}
+					}
+					if (v == 0 && rt != 31) {
+						regState[rt] = REG_INVALID;
+					}
+					continue;
+				}
 
-			// 7. Unconditional branch B imm26 -> emit KIND_CALL only for verified external tail-call
-			//    to another function start; always clear all registers.
-			if ((w & 0xFC000000) == 0x14000000) {
-				if (emit) {
-					long target = decodeBranchTarget(pc, w);
-					if (target != pc) {
-						int targetFuncIdx = binarySearchUnsigned(funcEntries, target);
-						if (targetFuncIdx >= 0 && targetFuncIdx != curFuncIdx
-							&& isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
+				// 6. BL imm26 -> emit KIND_CALL and clear caller-saved X0..X18, X30; keep X19..X28
+				if ((w & 0xFC000000) == 0x94000000) {
+					if (emit) {
+						long target = decodeBranchTarget(pc, w);
+						if (isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
 							out.add(pc, target, KIND_CALL);
 						}
 					}
+					clearCallerSaved(regState);
+					continue;
 				}
-				Arrays.fill(regState, REG_INVALID);
-				continue;
-			}
 
-			// 7b. RET / ERET / BR -> clear all registers
-			if ((w & 0xFE000000) == 0xD6000000) {
-				Arrays.fill(regState, REG_INVALID);
-				continue;
-			}
+				// 6b. BLR / BLRAA / BLRAB -> clear caller-saved X0..X18, X30; keep X19..X28
+				if ((w & 0xFEFFF800) == 0xD63F0000) {
+					clearCallerSaved(regState);
+					continue;
+				}
 
-			// 8. MOV Xd, Xm (ORR Xd, XZR, Xm)
-			if ((w & 0xFFE0FFE0) == 0xAA0003E0) {
-				int rd = w & 0x1F;
-				int rm = (w >>> 16) & 0x1F;
-				if (rd != 31) {
-					if (rm != 31 && regState[rm] != REG_INVALID) {
-						regVal[rd] = regVal[rm];
-						regState[rd] = regState[rm];
+				// 7. Unconditional branch B imm26 -> emit KIND_CALL only for verified external tail-call
+				//    to another function start; always clear all registers.
+				if ((w & 0xFC000000) == 0x14000000) {
+					if (emit) {
+						long target = decodeBranchTarget(pc, w);
+						if (target != pc) {
+							int targetFuncIdx = binarySearchUnsigned(funcEntries, target);
+							if (targetFuncIdx >= 0 && targetFuncIdx != curFuncIdx
+								&& isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
+								out.add(pc, target, KIND_CALL);
+							}
+						}
 					}
-					else {
+					Arrays.fill(regState, REG_INVALID);
+					continue;
+				}
+
+				// 7b. RET / ERET / BR -> clear all registers
+				if ((w & 0xFE000000) == 0xD6000000) {
+					Arrays.fill(regState, REG_INVALID);
+					continue;
+				}
+
+				// 8. MOV Xd, Xm (ORR Xd, XZR, Xm)
+				if ((w & 0xFFE0FFE0) == 0xAA0003E0) {
+					int rd = w & 0x1F;
+					int rm = (w >>> 16) & 0x1F;
+					if (rd != 31) {
+						if (rm != 31 && regState[rm] != REG_INVALID) {
+							regVal[rd] = regVal[rm];
+							regState[rd] = regState[rm];
+						}
+						else {
+							regState[rd] = REG_INVALID;
+						}
+					}
+					continue;
+				}
+
+				// 9. LDP (GPR) invalidates Rt and Rt2
+				if ((w & 0x3E400000) == 0x28400000) {
+					int rt = w & 0x1F;
+					int rt2 = (w >>> 10) & 0x1F;
+					if (rt != 31) {
+						regState[rt] = REG_INVALID;
+					}
+					if (rt2 != 31) {
+						regState[rt2] = REG_INVALID;
+					}
+					continue;
+				}
+
+				// 10. Common GPR-writing instructions invalidate Rd to prevent stale register reuse
+				int top = w & 0x1F800000;
+				if (top == 0x12800000 || top == 0x11000000 || top == 0x51000000 || top == 0x12000000
+					|| (w & 0x0E000000) == 0x0A000000 || (w & 0x0E000000) == 0x0B000000) {
+					int rd = w & 0x1F;
+					if (rd != 31) {
 						regState[rd] = REG_INVALID;
 					}
 				}
-				continue;
 			}
-
-			// 9. LDP (GPR) invalidates Rt and Rt2
-			if ((w & 0x3E400000) == 0x28400000) {
-				int rt = w & 0x1F;
-				int rt2 = (w >>> 10) & 0x1F;
-				if (rt != 31) {
-					regState[rt] = REG_INVALID;
-				}
-				if (rt2 != 31) {
-					regState[rt2] = REG_INVALID;
-				}
-				continue;
-			}
-
-			// 10. Common GPR-writing instructions invalidate Rd to prevent stale register reuse
-			int top = w & 0x1F800000;
-			if (top == 0x12800000 || top == 0x11000000 || top == 0x51000000 || top == 0x12000000
-				|| (w & 0x0E000000) == 0x0A000000 || (w & 0x0E000000) == 0x0B000000) {
-				int rd = w & 0x1F;
-				if (rd != 31) {
-					regState[rd] = REG_INVALID;
-				}
+			bytesProcessed += got;
+			if (got < chunkLen) {
+				break;
 			}
 		}
 
@@ -783,9 +900,8 @@ public final class Arm64ParallelConstRefEngine {
 	}
 
 	private static void maybeEmitPointerSlot(
-		FileChannel channel,
+		PointerSlotReader ptrSlotReader,
 		long fileSize,
-		ByteBuffer ptrSlotBuf,
 		long pc,
 		long slotAddr,
 		int blkIdx,
@@ -807,13 +923,7 @@ public final class Arm64ParallelConstRefEngine {
 			return;
 		}
 		try {
-			ptrSlotBuf.clear();
-			int n = channel.read(ptrSlotBuf, filePos);
-			if (n != 8) {
-				return;
-			}
-			ptrSlotBuf.flip();
-			long raw = ptrSlotBuf.getLong();
+			long raw = ptrSlotReader.readLongLE(filePos);
 			if (raw == 0L) {
 				return;
 			}

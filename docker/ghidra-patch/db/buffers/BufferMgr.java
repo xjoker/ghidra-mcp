@@ -64,7 +64,7 @@ public class BufferMgr {
 		if (configured == null) {
 			return DEFAULT_CHECKPOINT_COUNT;
 		}
-		return Math.max(1, configured.intValue());
+		return Math.max(2, configured.intValue());
 	}
 
 	private static final String CACHE_FILE_PREFIX = "ghidra";

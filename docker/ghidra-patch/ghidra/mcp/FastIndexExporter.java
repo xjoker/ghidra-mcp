@@ -1,8 +1,17 @@
 package ghidra.mcp;
 
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.AbstractFloatDataType;
+import ghidra.program.model.data.AbstractIntegerDataType;
 import ghidra.program.model.data.AbstractStringDataType;
+import ghidra.program.model.data.BuiltInDataType;
 import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DefaultDataType;
+import ghidra.program.model.data.FunctionDefinition;
+import ghidra.program.model.data.Pointer;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.Undefined;
+import ghidra.program.model.data.Union;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.DataIterator;
@@ -19,6 +28,9 @@ import ghidra.program.model.symbol.SymbolIterator;
 import ghidra.program.model.symbol.SymbolType;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -194,6 +206,31 @@ public final class FastIndexExporter {
     }
 
     private static final int FAST_STRING_BUF_SIZE = 4096;
+    private static final byte DT_STRING_DEFINITELY_NO = -1;
+    private static final byte DT_STRING_AMBIGUOUS = 0;
+    private static final byte DT_STRING_DEFINITELY_YES = 1;
+
+    private static byte classifyStringDataType(DataType base) {
+        if (base == null) {
+            return DT_STRING_AMBIGUOUS;
+        }
+        if (base instanceof AbstractStringDataType) {
+            return DT_STRING_DEFINITELY_YES;
+        }
+        if (base instanceof Pointer
+                || base instanceof AbstractIntegerDataType
+                || base instanceof AbstractFloatDataType
+                || base instanceof Structure
+                || base instanceof Union
+                || base instanceof ghidra.program.model.data.Enum
+                || base instanceof FunctionDefinition
+                || base instanceof Undefined
+                || base instanceof DefaultDataType
+                || base instanceof BuiltInDataType) {
+            return DT_STRING_DEFINITELY_NO;
+        }
+        return DT_STRING_AMBIGUOUS;
+    }
 
     private static boolean isFastCStringType(String dtName) {
         if (dtName == null) {
@@ -205,28 +242,39 @@ public final class FastIndexExporter {
                 || "ds".equals(dtName);
     }
 
-    private static String tryReadFastCString(Memory memory, Data data, byte[] scratch) {
+    private static String tryReadFastCString(
+            Memory memory, Data data, byte[] scratch, CharsetDecoder utf8Decoder) {
         int len = data.getLength();
         if (len <= 0 || len > scratch.length) {
             return null;
         }
         try {
             int n = memory.getBytes(data.getMinAddress(), scratch, 0, len);
-            if (n <= 0) {
+            if (n != len) {
                 return null;
             }
             int end = n;
             while (end > 0 && scratch[end - 1] == 0) {
                 end--;
             }
-            // Reject embedded NUL or non-UTF8/control bytes so unusual encodings fall back cleanly.
+            boolean hasNonAscii = false;
+            // Reject embedded NUL or control bytes so unusual encodings fall back cleanly.
             for (int i = 0; i < end; i++) {
                 int b = scratch[i] & 0xFF;
                 if (b == 0 || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7F) {
                     return null;
                 }
+                if (b >= 0x80) {
+                    hasNonAscii = true;
+                }
             }
-            String decoded = new String(scratch, 0, end, StandardCharsets.UTF_8);
+            String decoded;
+            if (!hasNonAscii) {
+                decoded = new String(scratch, 0, end, StandardCharsets.US_ASCII);
+            } else {
+                utf8Decoder.reset();
+                decoded = utf8Decoder.decode(ByteBuffer.wrap(scratch, 0, end)).toString();
+            }
             StringBuilder sb = new StringBuilder(decoded.length() + 2);
             sb.append('"').append(decoded).append('"');
             return sb.toString();
@@ -247,9 +295,14 @@ public final class FastIndexExporter {
                         : "";
         boolean isDalvik = langId.contains("dalvik") || langId.contains("dex");
         IdentityHashMap<DataType, String> dtToStringCache = new IdentityHashMap<>();
-        IdentityHashMap<DataType, Boolean> dtIsStringCache = new IdentityHashMap<>();
+        IdentityHashMap<DataType, Byte> dtStringClassCache = new IdentityHashMap<>();
         IdentityHashMap<DataType, Boolean> dtIsFastCStringCache = new IdentityHashMap<>();
         byte[] scratch = new byte[FAST_STRING_BUF_SIZE];
+        CharsetDecoder utf8Decoder =
+                StandardCharsets.UTF_8
+                        .newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT);
 
         DataIterator iterator;
         if (isDalvik) {
@@ -277,18 +330,25 @@ public final class FastIndexExporter {
                 }
                 Data data = iterator.next();
                 DataType dataType = data.getDataType();
-                Boolean cachedIsAbstractString =
-                        dataType != null ? dtIsStringCache.get(dataType) : null;
-                boolean isString;
-                if (cachedIsAbstractString != null) {
-                    isString = cachedIsAbstractString || data.hasStringValue();
-                } else {
-                    DataType base = data.getBaseDataType();
-                    boolean isAbstractString = base instanceof AbstractStringDataType;
-                    if (dataType != null) {
-                        dtIsStringCache.put(dataType, isAbstractString);
+                byte stringClass;
+                if (dataType != null) {
+                    Byte cached = dtStringClassCache.get(dataType);
+                    if (cached != null) {
+                        stringClass = cached.byteValue();
+                    } else {
+                        stringClass = classifyStringDataType(data.getBaseDataType());
+                        dtStringClassCache.put(dataType, stringClass);
                     }
-                    isString = isAbstractString || data.hasStringValue();
+                } else {
+                    stringClass = DT_STRING_AMBIGUOUS;
+                }
+                boolean isString;
+                if (stringClass == DT_STRING_DEFINITELY_YES) {
+                    isString = true;
+                } else if (stringClass == DT_STRING_DEFINITELY_NO) {
+                    isString = false;
+                } else {
+                    isString = data.hasStringValue();
                 }
                 if (isString) {
                     String dtStr =
@@ -300,7 +360,8 @@ public final class FastIndexExporter {
                                     ? dtIsFastCStringCache.computeIfAbsent(
                                             dataType, dt -> isFastCStringType(dt.getName()))
                                     : Boolean.FALSE;
-                    String repr = fastOk ? tryReadFastCString(memory, data, scratch) : null;
+                    String repr =
+                            fastOk ? tryReadFastCString(memory, data, scratch, utf8Decoder) : null;
                     if (repr == null) {
                         repr = data.getDefaultValueRepresentation();
                     }

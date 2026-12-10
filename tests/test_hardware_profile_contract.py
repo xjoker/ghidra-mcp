@@ -23,9 +23,9 @@ def test_tier_s_4c_16g_profile() -> None:
 
     assert profile.effective_cpus == 4
     assert profile.jvm_xmx_gib == 8
-    assert profile.jvm_xms_gib == 4
-    assert profile.jvm_gc == "g1"
-    assert profile.jvm_parallel_gc_threads == 3
+    assert profile.jvm_xms_gib == 1
+    assert profile.jvm_gc == "zgc"
+    assert profile.jvm_parallel_gc_threads == 2
     assert profile.ghidra_cpu_override == 2
     assert profile.ghidra_buffer_mgr_mb == 262
     assert profile.tool_workers == 6
@@ -46,9 +46,11 @@ def test_tier_s_4c_16g_profile() -> None:
     assert profile.effective_analysis_weight(382) == 3
 
     args = profile.jvm_extra_args()
-    assert "-Xms4g" in args
-    assert "-XX:+UseG1GC" in args
-    assert "-XX:ParallelGCThreads=3" in args
+    assert "-Xms1g" in args
+    assert "-XX:+UseZGC" in args
+    assert "-XX:ZUncommitDelay=30" in args
+    assert "-XX:+UseCompactObjectHeaders" in args
+    assert "-XX:ParallelGCThreads=2" in args
     assert "-XX:+AlwaysPreTouch" not in args
     assert "-XX:ActiveProcessorCount=4" in args
     assert "-Dcpu.core.override=2" in args
@@ -69,9 +71,9 @@ def test_tier_m_16c_32g_profile() -> None:
     )
 
     assert profile.jvm_xmx_gib == 17
-    assert profile.jvm_xms_gib == 8
-    assert profile.jvm_gc == "g1"
-    assert profile.jvm_parallel_gc_threads == 10
+    assert profile.jvm_xms_gib == 1
+    assert profile.jvm_gc == "zgc"
+    assert profile.jvm_parallel_gc_threads == 4
     assert profile.ghidra_cpu_override == 8
     assert profile.ghidra_buffer_mgr_mb == 557
     assert profile.tool_workers == 12
@@ -91,9 +93,12 @@ def test_tier_m_16c_32g_profile() -> None:
     assert profile.tmpfs_staging_bytes == int(0.60 * 6 * _GIB)
 
     args = profile.jvm_extra_args()
-    assert "-XX:+AlwaysPreTouch" in args
-    assert "-XX:+UseG1GC" in args
-    assert "-XX:ParallelGCThreads=10" in args
+    assert "-Xms1g" in args
+    assert "-XX:+AlwaysPreTouch" not in args
+    assert "-XX:+UseZGC" in args
+    assert "-XX:ZUncommitDelay=30" in args
+    assert "-XX:+UseCompactObjectHeaders" in args
+    assert "-XX:ParallelGCThreads=4" in args
 
 
 def test_32c_64g_clamps_to_31g_avoiding_compressed_oops_dead_zone() -> None:
@@ -101,22 +106,24 @@ def test_32c_64g_clamps_to_31g_avoiding_compressed_oops_dead_zone() -> None:
 
     profile = build_hardware_profile(effective_cpus=32, memory_bytes=64 * _GIB)
 
-    # int(0.55 * 64) == 35, which falls in [32, 46) -> clamped to 31g with G1GC
+    # int(0.55 * 64) == 35, which falls in [32, 46) -> clamped to 31g with Generational ZGC
     assert profile.jvm_xmx_gib == 31
-    assert profile.jvm_xms_gib == 15
-    assert profile.jvm_gc == "g1"
-    assert profile.jvm_parallel_gc_threads == 16
+    assert profile.jvm_xms_gib == 1
+    assert profile.jvm_gc == "zgc"
+    assert profile.jvm_parallel_gc_threads == 8
     assert profile.tool_workers == 24
     assert profile.analysis_workers == 16
     assert profile.analysis_weight_budget == 24
     assert profile.decompiler_pool_max == 25
     assert profile.triage_decompile_workers == 16
     assert profile.engine_threads == 16
-    assert "-XX:+UseG1GC" in profile.jvm_extra_args()
-    assert "-XX:+UseZGC" not in profile.jvm_extra_args()
+    assert "-XX:+UseZGC" in profile.jvm_extra_args()
+    assert "-XX:ZUncommitDelay=30" in profile.jvm_extra_args()
+    assert "-XX:+AlwaysPreTouch" not in profile.jvm_extra_args()
+    assert "-XX:+UseG1GC" not in profile.jvm_extra_args()
 
 
-def test_tier_xl_64c_88g_profile_uses_g1_compressed_oops_to_avoid_zgc_shmem_bloat() -> None:
+def test_tier_xl_64c_88g_profile_uses_generational_zgc_without_idle_rss_lockin() -> None:
     from ghidra_mcp.hardware import build_hardware_profile, compute_tmpfs_staging_bytes
 
     mem = 88 * _GIB
@@ -129,8 +136,8 @@ def test_tier_xl_64c_88g_profile_uses_g1_compressed_oops_to_avoid_zgc_shmem_bloa
     )
 
     assert profile.jvm_xmx_gib == 31
-    assert profile.jvm_xms_gib == 15
-    assert profile.jvm_gc == "g1"
+    assert profile.jvm_xms_gib == 1
+    assert profile.jvm_gc == "zgc"
     assert profile.jvm_parallel_gc_threads == 16
     assert profile.jvm_conc_gc_threads == 6
     assert profile.ghidra_cpu_override == 32
@@ -153,11 +160,12 @@ def test_tier_xl_64c_88g_profile_uses_g1_compressed_oops_to_avoid_zgc_shmem_bloa
     assert profile.tmpfs_staging_bytes == int(0.60 * 20 * _GIB)
 
     args = profile.jvm_extra_args()
-    assert "-Xms15g" in args
-    assert "-XX:+AlwaysPreTouch" in args
-    assert "-XX:+UseG1GC" in args
-    assert "-XX:G1PeriodicGCInterval=60000" in args
-    assert "-XX:+UseZGC" not in args
+    assert "-Xms1g" in args
+    assert "-XX:+AlwaysPreTouch" not in args
+    assert "-XX:+UseZGC" in args
+    assert "-XX:ZUncommitDelay=30" in args
+    assert "-XX:+UseCompactObjectHeaders" in args
+    assert "-XX:+UseG1GC" not in args
     assert "-XX:ParallelGCThreads=16" in args
     assert "-XX:ActiveProcessorCount=64" in args
 

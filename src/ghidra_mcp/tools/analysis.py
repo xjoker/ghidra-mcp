@@ -176,14 +176,23 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     function = materialize_fn(program_id, addr_int)
             if function is None:
                 raise ToolInputError(f"地址未包含在函数中：{address}")
-        # fast 档位推迟了 Objective-C 消息解析：每个函数第一次反编译前按需解析，之后记住；
-        # 调用方可传 resolve_objc=False 跳过，或在超大程序首次超时后自动熔断跳过。
-        messages_resolved = (
-            workspace.resolve_objc_messages(program_id, function, timeout_seconds=timeout_seconds)
-            if resolve_objc
-            else False
-        )
         identity = _identity(function)
+        # 严禁在 decompile 共享读锁下触发按需 ObjC 写库解析（避免 97.9% 写锁护航）：
+        # 若程序处于 objc_messages=="pending" 且该函数尚未解析，跳过按需解析直接反编译；
+        # 调用方可用 analyzer_run 或 Arm64ObjcParallelResolver 显式解析。
+        messages_resolved = False
+        if resolve_objc:
+            objc_checker = getattr(workspace, "needs_objc_resolve", None)
+            pending_objc = False
+            if callable(objc_checker):
+                try:
+                    pending_objc = bool(objc_checker(program_id, identity["entry_point"]))
+                except TypeError:
+                    pending_objc = bool(objc_checker(program_id))
+            if not pending_objc:
+                messages_resolved = workspace.resolve_objc_messages(
+                    program_id, function, timeout_seconds=timeout_seconds
+                )
 
         def _run_decompile() -> str:
             with decompiled(
@@ -227,15 +236,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     return True
             except Exception:
                 pass
-        if not bound_args.get("resolve_objc", True):
-            return False
-        checker = getattr(workspace, "needs_objc_resolve", None)
-        if not callable(checker):
-            return False
-        try:
-            return bool(checker(program_id, address if isinstance(address, str) else None))
-        except TypeError:
-            return bool(checker(program_id))
+        return False
 
     decompile_function._requires_write_lock = _decompile_requires_write_lock  # type: ignore[attr-defined]
 

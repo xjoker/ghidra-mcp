@@ -415,8 +415,6 @@ class HardwareProfile:
         """生成 JVM 启动调优参数（不含 -Xmx，由 GhidraRuntime 独立拼装）。"""
 
         args: list[str] = [f"-Xms{self.jvm_xms_gib}g", "-XX:+UseCompactObjectHeaders"]
-        if self.effective_cpus >= 16:
-            args.append("-XX:+AlwaysPreTouch")
         if self.jvm_gc == "g1":
             args.extend(
                 [
@@ -431,6 +429,7 @@ class HardwareProfile:
             args.extend(
                 [
                     "-XX:+UseZGC",
+                    "-XX:ZUncommitDelay=30",
                     f"-XX:ParallelGCThreads={self.jvm_parallel_gc_threads}",
                     f"-XX:ConcGCThreads={self.jvm_conc_gc_threads}",
                 ]
@@ -515,16 +514,13 @@ def build_hardware_profile(
         jvm_xmx_gib = 31
     else:
         jvm_xmx_gib = _clamp(raw_xmx, 4, 64)
-    jvm_xms_gib = min(jvm_xmx_gib, max(1 if jvm_xmx_gib < 4 else 2, jvm_xmx_gib // 2))
+    jvm_xms_gib = 1
 
-    if jvm_xmx_gib <= 31:
-        jvm_gc = "g1"
-        jvm_parallel_gc_threads = _clamp(math.ceil(0.625 * cpus), 2, 16)
-        jvm_conc_gc_threads = _clamp(cpus // 10, 2, 8)
-    else:
-        jvm_gc = "zgc"
-        jvm_parallel_gc_threads = _clamp(cpus // 4, 4, 16)
-        jvm_conc_gc_threads = _clamp(cpus // 10, 2, 8)
+    # JDK 25 Generational ZGC + ZUncommitDelay=30 + 低 Xms，空闲 RSS 可自动归还至 ~1-2 GiB，
+    # 负载时动态扩容至 jvm_xmx_gib，避免 -Xms15g + -XX:+AlwaysPreTouch 锁死 16.7 GiB 空闲内存。
+    jvm_gc = "zgc"
+    jvm_parallel_gc_threads = _clamp(cpus // 4, 2, 16)
+    jvm_conc_gc_threads = _clamp(cpus // 10, 2, 8)
 
     ghidra_cpu_override = _clamp(cpus // 2, 2, 32)
     ghidra_buffer_mgr_mb = _clamp(int(jvm_xmx_gib * 1024 * 0.032), 64, 1536)

@@ -99,12 +99,18 @@ def build_default_registry(
     )
     triage_enabled = bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
     enabled_groups = ("triage",) if triage_enabled else ()
+    facade_kwargs: dict[str, Any] = {
+        "workspace": workspace,
+        "triage_plugin": triage_plugin,
+        "enabled_groups": enabled_groups,
+    }
+    facade_sig = inspect.signature(build_facade_registry)
+    if "file_store" in facade_sig.parameters:
+        facade_kwargs["file_store"] = transfer.store
     public_registry = build_facade_registry(
         internal_registry,
         runner,
-        workspace=workspace,
-        triage_plugin=triage_plugin,
-        enabled_groups=enabled_groups,
+        **facade_kwargs,
     )
     public_registry.internal_registry = internal_registry  # type: ignore[attr-defined]
     public_registry.internal_runner = runner  # type: ignore[attr-defined]

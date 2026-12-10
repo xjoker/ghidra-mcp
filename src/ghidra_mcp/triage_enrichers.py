@@ -129,7 +129,7 @@ def enrich_decompile_outline(
     try:
         blocks = _split_decompile_blocks(code, max_blocks=80)
         if len(blocks) < 2:
-            return raw_result
+            return base_result
         goal_text = (
             str(focus).strip()
             if has_focus
@@ -192,7 +192,7 @@ def enrich_decompile_outline(
         clean_outline = [
             {k: v for k, v in b.items() if k != "_snippet"} for b in outline[:20]
         ]
-        out = dict(raw_result)
+        out = dict(base_result)
         out["triage_outline"] = {
             "focus": goal_text,
             "total_blocks": len(blocks),
@@ -203,4 +203,4 @@ def enrich_decompile_outline(
         return out
     except Exception as exc:
         _LOGGER.debug("enrich_decompile_outline 降级跳过：%s", exc)
-        return raw_result
+        return base_result

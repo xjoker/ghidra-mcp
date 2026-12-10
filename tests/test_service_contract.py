@@ -270,3 +270,37 @@ def test_too_old_ghidra_error_reaches_mcp_client_without_install_path(
         for record in caplog.records
         if record.name == "ghidra_mcp.runtime"
     )
+
+
+def test_service_prewarm_schedules_single_pass_index_and_wires_close_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import service
+    from ghidra_mcp.config import Settings
+
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    scheduled: list[tuple[str, list[str], bool]] = []
+
+    orig_schedule = service.PreWarmCoordinator.schedule
+
+    def recording_schedule(self, program_id, tasks, *, hold_read_lock=True):
+        scheduled.append((program_id, [name for name, _fn in tasks], hold_read_lock))
+        return orig_schedule(self, program_id, tasks, hold_read_lock=hold_read_lock)
+
+    monkeypatch.setattr(service.PreWarmCoordinator, "schedule", recording_schedule)
+    svc = service.create_service(
+        Settings(install_dir=install_dir, storage_root=tmp_path / "projects", **HTTP),
+        pyghidra_module=FakePyGhidra(),
+    )
+    try:
+        assert svc.workspace._prewarm_hook is not None
+        assert svc.workspace._close_hook == svc.triage_plugin.clear_program
+        svc.workspace._prewarm_hook("prog-1")
+        # Memory mirror + single-pass index task (no 3-way concurrent ProgramDB contention).
+        assert scheduled == [
+            ("prog-1", ["memory_mirror"], True),
+            ("prog-1", ["index:all"], False),
+        ]
+    finally:
+        svc.shutdown()

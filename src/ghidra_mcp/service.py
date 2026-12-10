@@ -271,21 +271,19 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             ]
             return workspace.get_memory_mirror(program_id, api, blocks, unsigned_bytes)
 
-        def _warm_domain(
-            domain: search_index.IndexDomain,
-        ) -> Callable[[threading.Event], object]:
-            def _run(cancel_event: threading.Event) -> object:
+        def _warm_index_domains(cancel_event: threading.Event) -> object:
+            results: dict[str, object] = {}
+            for domain in ("functions", "symbols", "strings"):
                 if cancel_event.is_set() or not workspace.contains(program_id):
-                    return None
-                return search_index.ensure_search_index(
+                    break
+                results[domain] = search_index.ensure_search_index(
                     workspace,
                     program_id,
                     domain=domain,
                     cancel_event=cancel_event,
                     read_lock_factory=lambda: program_locks.hold_read(program_id),
                 )
-
-            return _run
+            return results
 
         prewarm.schedule(
             program_id,
@@ -294,11 +292,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         )
         prewarm.schedule(
             program_id,
-            [
-                ("index:functions", _warm_domain("functions")),
-                ("index:symbols", _warm_domain("symbols")),
-                ("index:strings", _warm_domain("strings")),
-            ],
+            [("index:all", _warm_index_domains)],
             hold_read_lock=False,
         )
 
@@ -328,6 +322,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             max_upload_bytes=settings.max_upload_bytes,
         )
         triage_plugin = TriagePlugin(TriagePluginConfig.from_env())
+        set_close_hook = getattr(workspace, "set_close_hook", None)
+        if callable(set_close_hook):
+            set_close_hook(triage_plugin.clear_program)
         registry = build_default_registry(
             workspace,
             analysis_jobs,

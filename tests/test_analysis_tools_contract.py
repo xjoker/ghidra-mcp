@@ -504,6 +504,7 @@ def test_resolve_objc_messages_preserves_caches_and_pops_only_target_decompile(
     tmp_path: Path,
 ) -> None:
     from contextlib import nullcontext
+    from types import SimpleNamespace
 
     from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
 
@@ -931,42 +932,200 @@ def test_p1_turbo_profile_fallback_covers_and_giant_code_disables(
     assert plan_map[CONDENSE_FILLER_BYTES_ANALYZER] is False
 
 
-def test_p1_debounced_save_worker_no_in_flight_leak_and_keeps_dirty_on_failure() -> None:
-    from ghidra_mcp.runtime import DebouncedSaveWorker
+def test_p0_decompile_never_escalates_write_lock_for_pending_objc_and_skips_on_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
 
-    flushed: list[str] = []
-    fail_once = {"p1": True}
+    resolve_calls = 0
 
-    def callback(pid: str) -> None:
-        if pid == "p1" and fail_once["p1"]:
-            fail_once["p1"] = False
-            raise OSError("disk full")
-        flushed.append(pid)
+    class PendingObjcWorkspace(FakeWorkspace):
+        def __init__(self) -> None:
+            self.need_seed = False
+            self.pending_objc = True
 
-    worker = DebouncedSaveWorker(callback, quiet_seconds=60.0, max_dirty_seconds=60.0)
+        def needs_seed_materialization(
+            self, _program_id: str, _address: str | None = None
+        ) -> bool:
+            return self.need_seed
+
+        def needs_objc_resolve(self, _program_id: str, _address: str | None = None) -> bool:
+            return self.pending_objc
+
+        def resolve_objc_messages(self, program_id: str, function: object, *, timeout_seconds: int):
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return True
+
+    monkeypatch.setattr(analysis, "_new_decompiler", FakeDecompiler)
+    ws = PendingObjcWorkspace()
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, ws)
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+    requires_write_lock = getattr(tool, "_requires_write_lock")
+
+    # Pending ObjC MUST NOT escalate to write lock.
+    assert requires_write_lock({"program_id": "program-1", "address": "00400010", "resolve_objc": True}) is False
+    # Seed materialization STILL escalates to write lock.
+    ws.need_seed = True
+    assert requires_write_lock({"program_id": "program-1", "address": "00400010", "resolve_objc": True}) is True
+    ws.need_seed = False
+
+    # While pending, decompile_function skips resolve_objc_messages so it stays read-only.
+    res = tool("program-1", "00400010", timeout_seconds=30, resolve_objc=True)
+    assert resolve_calls == 0
+    assert res["objc_messages_resolved"] is False
+
+    # Once already resolved (needs_objc_resolve=False), resolve_objc_messages runs read-only.
+    ws.pending_objc = False
+    res2 = tool("program-1", "00400010", timeout_seconds=30, resolve_objc=True)
+    assert resolve_calls == 1
+    assert res2["objc_messages_resolved"] is True
+
+
+def test_p1_flush_decompilers_uses_return_idle_without_stealing_in_use_slot(
+    tmp_path: Path,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    class DummyDecompiler:
+        def __init__(self) -> None:
+            self.flushed = 0
+            self.disposed = 0
+
+        def flushCache(self) -> None:
+            self.flushed += 1
+
+        def dispose(self) -> None:
+            self.disposed += 1
+
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            pass
+
+    ws = ProgramWorkspace(DummyRuntime(), project_location=tmp_path)
+    ws._programs["p1"] = _ProgramRecord(
+        path=tmp_path / "p1.bin",
+        context=nullcontext(None),
+        api=SimpleNamespace(getCurrentProgram=lambda: None),
+        project_key=(str(tmp_path), "p1"),
+        source={},
+    )
+    ws._programs["p2"] = _ProgramRecord(
+        path=tmp_path / "p2.bin",
+        context=nullcontext(None),
+        api=SimpleNamespace(getCurrentProgram=lambda: None),
+        project_key=(str(tmp_path), "p2"),
+        source={},
+    )
     try:
-        worker.schedule_save("p1")
-        worker.schedule_save("p2")
+        # Checkout + checkin an idle decompiler for p1.
+        assert ws.checkout_decompiler("p1", None) is None
+        d1 = DummyDecompiler()
+        assert ws.checkin_decompiler("p1", None, d1) is True
 
-        with pytest.raises(OSError, match="disk full"):
-            worker.flush_pending_saves()
+        # Checkout an active decompiler slot for p2 (in_use becomes 1).
+        assert ws.checkout_decompiler("p2", None) is None
+        assert ws._decompiler_pool.stats()["in_use"] == 1
+        assert ws._decompiler_pool.stats()["idle"] == 1
 
-        # p1 remains dirty, and p2 is NOT stranded in _in_flight.
-        assert worker.has_pending("p1") is True
-        assert worker.has_pending("p2") is True
-        assert worker._in_flight == set()
-
-        # Flushing p2 specifically must succeed without deadlocking.
-        assert worker.flush_pending_saves("p2") == 1
-        assert worker.has_pending("p2") is False
-        assert worker.has_pending("p1") is True
-
-        # Retrying flush now saves p1 cleanly.
-        assert worker.flush_pending_saves() == 1
-        assert worker.has_pending() is False
-        assert flushed == ["p2", "p1"]
+        # Flushing p1's idle decompiler MUST NOT decrement p2's in_use slot.
+        ws._flush_decompilers("p1")
+        assert d1.flushed == 1
+        assert d1.disposed == 0
+        assert ws._decompiler_pool.stats()["in_use"] == 1
+        assert ws._decompiler_pool.stats()["idle"] == 1
     finally:
-        worker.stop()
+        ws._decompiler_pool.dispose_all()
+
+
+def test_p1_centralized_generation_bump_xref_invalidation_and_close_hook(
+    tmp_path: Path,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ghidra_mcp import search_index
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    closed_ids: list[str] = []
+
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            self.analyzed = 0
+
+        def analyze(self, _program: object, **_kwargs: object) -> None:
+            self.analyzed += 1
+
+        def save(self, _api: object) -> None:
+            pass
+
+    ws = ProgramWorkspace(DummyRuntime(), project_location=tmp_path)
+    ws.set_close_hook(closed_ids.append)
+    api = SimpleNamespace(getCurrentProgram=lambda: SimpleNamespace(isChanged=lambda: False))
+    ws._programs["p-gen"] = _ProgramRecord(
+        path=tmp_path / "p.bin",
+        context=nullcontext(api),
+        api=api,
+        project_key=(str(tmp_path), "proj_gen"),
+        source={},
+    )
+    xref_path = ws.xref_cache_path("p-gen")
+    assert xref_path is not None
+    xref_path.write_bytes(b"stale-xrefs")
+
+    gen0 = search_index.get_program_generation("p-gen")
+    ws.invalidate_search_index("p-gen")
+    gen1 = search_index.get_program_generation("p-gen")
+    assert gen1 == gen0 + 1
+
+    ws.analyze("p-gen")
+    gen2 = search_index.get_program_generation("p-gen")
+    assert gen2 == gen1 + 1
+    assert not xref_path.exists()
+
+    ws.close("p-gen")
+    assert closed_ids == ["p-gen"]
+
+
+def test_p1_triage_enricher_preserves_cached_semantics_on_all_paths() -> None:
+    from types import SimpleNamespace
+
+    from ghidra_mcp.triage_enrichers import enrich_decompile_outline
+    from ghidra_mcp.triage_plugin import TriagePlugin, TriagePluginConfig
+
+    plugin = TriagePlugin(TriagePluginConfig(enabled=True, api_key="test-key"))
+    plugin.semantic_cache.put("p1", "0x401000", {"confidence": 0.9, "is_noise": False})
+    expected_tag = {"confidence": 0.9, "is_noise": False}
+
+    # Path 1: < 2 blocks -> returns base_result with cached_semantics preserved.
+    raw_short = {"entry_point": "0x401000", "c": "int f() { return 1; }", "truncated": False}
+    out_short = enrich_decompile_outline(plugin, "p1", raw_short, triage=True)
+    assert out_short["cached_semantics"] == expected_tag
+
+    # Path 2: evaluate_fast succeeds -> out preserves cached_semantics alongside triage_outline.
+    long_code = "\n".join(f"if (x == {i}) {{ do_work({i}); }}" for i in range(10))
+    raw_long = {"entry_point": "0x401000", "c": long_code, "truncated": True}
+    plugin.evaluate_fast = lambda _ctx, qs: SimpleNamespace(  # type: ignore[method-assign]
+        answers={k: {"score": 0.8, "confidence": 0.9} for k in qs},
+        input_tokens=10,
+        output_tokens=5,
+        requests_made=1,
+    )
+    out_ok = enrich_decompile_outline(plugin, "p1", raw_long, triage=True)
+    assert out_ok["cached_semantics"] == expected_tag
+    assert "triage_outline" in out_ok
+
+    # Path 3: evaluate_fast raises -> fail-open still preserves cached_semantics.
+    def _boom(_ctx: object, _qs: object) -> object:
+        raise RuntimeError("boom")
+
+    plugin.evaluate_fast = _boom  # type: ignore[method-assign]
+    out_err = enrich_decompile_outline(plugin, "p1", raw_long, triage=True)
+    assert out_err["cached_semantics"] == expected_tag
 
 
 def test_p1_analysis_job_flush_failure_transitions_to_failed_not_zombie(tmp_path: Path) -> None:

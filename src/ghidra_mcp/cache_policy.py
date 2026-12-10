@@ -329,6 +329,42 @@ class GlobalDecompilerPool:
             self._safe_dispose(to_dispose)
         return accepted
 
+    def return_idle(
+        self,
+        program_id: str,
+        max_instructions: int | None,
+        decompiler: Any,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """将未借出的空闲实例（如 flushCache 后）放回空闲池，不扣减 _in_use 计数。"""
+
+        ts = monotonic() if now is None else now
+        key = (program_id, max_instructions)
+        to_dispose: list[Any] = []
+        accepted = False
+        with self._cond:
+            to_dispose.extend(self._pop_expired_locked(ts))
+            while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
+                evicted = self._evict_oldest_idle_locked()
+                if evicted is not None:
+                    to_dispose.append(evicted)
+            if (self._in_use + len(self._idle)) < self._max_total:
+                entry_id = self._next_id
+                self._next_id += 1
+                self._idle[entry_id] = _PooledDecompiler(
+                    key=key, decompiler=decompiler, last_used=ts
+                )
+                self._by_key.setdefault(key, []).append(entry_id)
+                accepted = True
+            else:
+                to_dispose.append(decompiler)
+                self._evictions += 1
+            self._cond.notify_all()
+        if to_dispose:
+            self._safe_dispose(to_dispose)
+        return accepted
+
     def release_slot(self, decompiler: Any | None = None) -> None:
         """归还一个未入池（创建失败、反编译异常或程序已关闭）的活跃槽位。"""
 

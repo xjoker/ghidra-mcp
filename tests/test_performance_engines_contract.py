@@ -926,36 +926,14 @@ def test_ghidra_runtime_jvm_extra_args_deduplicates_xmx(tmp_path: Path) -> None:
     assert start_calls[0]["jvm_args"] == list(rt_pct.jvm_args)
 
 
-def test_debounced_save_worker_coalesces_and_flushes_synchronously(tmp_path: Path) -> None:
+def test_workspace_save_is_synchronous_without_debounced_save_worker(tmp_path: Path) -> None:
     from contextlib import nullcontext
-    import time
 
-    from ghidra_mcp.runtime import (
-        DebouncedSaveWorker,
-        GhidraRuntime,
-        ProgramWorkspace,
-        _ProgramRecord,
-    )
+    from ghidra_mcp import runtime as runtime_mod
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
 
-    # 1. Coalescing multiple rapid schedule_save calls into a single flush after quiet window.
-    flushed_ids: list[str] = []
-    worker = DebouncedSaveWorker(
-        flushed_ids.append,
-        quiet_seconds=0.05,
-        max_dirty_seconds=0.5,
-    )
-    try:
-        for _ in range(5):
-            worker.schedule_save("p1")
-            time.sleep(0.01)
-        deadline = time.monotonic() + 1.0
-        while not flushed_ids and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert flushed_ids == ["p1"]
-    finally:
-        worker.stop()
+    assert not hasattr(runtime_mod, "DebouncedSaveWorker")
 
-    # 2. Workspace opt-in defer_disk_save + synchronous flush on flush_pending_saves/close/close_all.
     class _Prog:
         def __init__(self, changed: bool) -> None:
             self._changed = changed
@@ -979,11 +957,7 @@ def test_debounced_save_worker_coalesces_and_flushes_synchronously(tmp_path: Pat
 
     runtime = _Runtime()
     ws = ProgramWorkspace(runtime, project_location=tmp_path)
-    p_dirty = _Prog(changed=True)
-    p_clean = _Prog(changed=False)
-    api_dirty = _Api(p_dirty)
-    api_clean = _Api(p_clean)
-
+    api_dirty = _Api(_Prog(changed=True))
     ws._programs["p_dirty"] = _ProgramRecord(
         path=tmp_path / "dirty.bin",
         context=nullcontext(api_dirty),
@@ -991,42 +965,15 @@ def test_debounced_save_worker_coalesces_and_flushes_synchronously(tmp_path: Pat
         project_key=(str(tmp_path), "proj_d"),
         source={},
     )
-    ws._programs["p_clean"] = _ProgramRecord(
-        path=tmp_path / "clean.bin",
-        context=nullcontext(api_clean),
-        api=api_clean,
-        project_key=(str(tmp_path), "proj_c"),
-        source={},
-    )
-
     try:
-        # Deferred save does not immediately write to disk.
         ws.save(
             "p_dirty",
             preserve_search_index=True,
             preserve_memory_mirror=True,
             preserve_decompilers=True,
             preserve_decompile_cache=True,
-            defer_disk_save=True,
         )
-        ws.save(
-            "p_clean",
-            preserve_search_index=True,
-            preserve_memory_mirror=True,
-            preserve_decompilers=True,
-            preserve_decompile_cache=True,
-            defer_disk_save=True,
-        )
-        assert len(runtime.saved_apis) == 0
-
-        # Synchronous flush writes p_dirty (isChanged=True) and skips p_clean (isChanged=False).
-        assert ws.flush_pending_saves("p_dirty") == 1
         assert runtime.saved_apis == [api_dirty]
-        assert ws.flush_pending_saves("p_clean") == 1
-        assert runtime.saved_apis == [api_dirty]
-
-        # Re-schedule p_dirty and close(): close flushes once and does not double-save.
-        ws.save("p_dirty", preserve_search_index=True, preserve_memory_mirror=True, defer_disk_save=True)
         ws.close("p_dirty")
         assert runtime.saved_apis == [api_dirty, api_dirty]
     finally:

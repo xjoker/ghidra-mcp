@@ -26,6 +26,7 @@ FileKind = Literal["upload", "export", "extracted"]
 TicketScope = Literal["upload", "download"]
 
 _FILE_ID = re.compile(r"[0-9a-f]{32}")
+_FILE_ID_PREFIX = re.compile(r"[0-9a-f]{8,31}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MAX_NAME_BYTES = 255
 _FLUSH_BYTES = 1024 * 1024
@@ -58,6 +59,14 @@ class UploadIntegrityError(FileStoreError):
 
 class TicketError(PermissionError):
     """票据未知、过期、作用域或文件不匹配；对外不区分原因。"""
+
+
+def _format_ambiguous_hex(matches: list[str], prefix: str) -> str:
+    shown_len = min(32, max(12, len(prefix) + 4))
+    shown = [m[:shown_len] for m in matches[:10]]
+    if len(matches) > 10:
+        shown.append(f"... 共 {len(matches)} 项")
+    return ", ".join(shown)
 
 
 def parse_file_id(value: str) -> FileId:
@@ -199,10 +208,46 @@ class FileStore:
     def _directory(self, file_id: str) -> Path:
         return self.root / parse_file_id(file_id)
 
+    def resolve_file_id(self, file_id: str) -> FileId:
+        """解析完整 32 位 file_id 或 >=8 位小写十六进制无歧义前缀。"""
+
+        if not isinstance(file_id, str):
+            raise InvalidFileIdError("file_id 必须是 32 位小写十六进制标识")
+        if _FILE_ID.fullmatch(file_id) is not None:
+            return FileId(file_id)
+        if _FILE_ID_PREFIX.fullmatch(file_id) is None:
+            raise InvalidFileIdError("file_id 必须是 32 位小写十六进制标识")
+        matches: list[str] = []
+        try:
+            entries = list(self.root.iterdir())
+        except FileNotFoundError:
+            entries = []
+        for entry in entries:
+            name = entry.name
+            if (
+                _FILE_ID.fullmatch(name) is None
+                or not name.startswith(file_id)
+                or not entry.is_dir()
+            ):
+                continue
+            if (entry / "meta.json").is_file() or (entry / "pending.json").is_file():
+                matches.append(name)
+        matches.sort()
+        if len(matches) == 1:
+            return FileId(matches[0])
+        if len(matches) > 1:
+            value = file_id
+            shown = _format_ambiguous_hex(matches, file_id)
+            raise FileStoreError(
+                f"file_id 前缀 {value!r} 存在歧义，匹配到多个文件：{shown}；"
+                "请提供更长的前缀或完整 32 位 file_id"
+            )
+        raise FileNotFoundInStoreError("文件不存在")
+
     def blob_path(self, file_id: str) -> Path:
         """字节所在路径，保留净化后的原文件名；待上传槽位返回其将来的路径。"""
 
-        directory = self._directory(file_id)
+        directory = self.root / self.resolve_file_id(file_id)
         for record in ("meta.json", "pending.json"):
             try:
                 name = json.loads((directory / record).read_text(encoding="utf-8"))["name"]
@@ -223,14 +268,15 @@ class FileStore:
         return file_id
 
     def get(self, file_id: str) -> StoredFile:
-        meta = self._directory(file_id) / "meta.json"
+        resolved = self.resolve_file_id(file_id)
+        meta = self.root / resolved / "meta.json"
         try:
             raw = json.loads(meta.read_text(encoding="utf-8"))
         except (FileNotFoundError, NotADirectoryError) as error:
             raise FileNotFoundInStoreError("文件不存在或上传尚未完成") from error
         detected = DetectedFormat.from_json(raw.pop("format", None))
         if detected is None:
-            detected = self._detect_once(file_id)
+            detected = self._detect_once(resolved)
         return StoredFile(**raw, format=detected)
 
     def _detect_once(self, file_id: str) -> DetectedFormat:
@@ -398,25 +444,30 @@ class FileStore:
     def find_extracted(self, parent_file_id: str, member: str) -> StoredFile | None:
         """该压缩包成员此前提取出的文件；用来让重复提取返回同一个文件。"""
 
+        try:
+            resolved_parent = self.resolve_file_id(parent_file_id)
+        except FileNotFoundInStoreError:
+            return None
         return next(
             (
                 item
                 for item in self.list()
-                if item.parent_file_id == parent_file_id and item.member == member
+                if item.parent_file_id == resolved_parent and item.member == member
             ),
             None,
         )
 
     def delete(self, file_id: str) -> None:
-        directory = self._directory(file_id)
+        resolved = self.resolve_file_id(file_id)
+        directory = self.root / resolved
         if not directory.is_dir():
             raise FileNotFoundInStoreError("文件不存在")
         tombstone = self.root / f".deleting-{directory.name}-{uuid4().hex}"
         with self._lock:
-            if file_id in self._inflight:
+            if resolved in self._inflight:
                 raise FileConflictError("文件正在上传")
             directory.rename(tombstone)
-            self._detected.pop(file_id, None)
+            self._detected.pop(resolved, None)
         shutil.rmtree(tombstone)
 
 

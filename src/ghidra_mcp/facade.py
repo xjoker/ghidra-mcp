@@ -11,6 +11,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from .files import FileStoreError
 from .registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
 from .server import InternalToolRunner
 from .tools.navigation import ToolInputError
@@ -83,6 +84,13 @@ _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     "comments": ("comments_list", None, "limit", "offset"),
     "bookmarks": ("bookmarks_list", None, "limit", "offset"),
     "tags": ("function_tags", "address", None, None),
+}
+
+_SEARCH_ALIASES: dict[str, tuple[str, str | None]] = {
+    "funcs": ("functions", None),
+    "objc": ("objc_classes", None),
+    "objc_protocols": ("objc_classes", "protocols"),
+    "objc_categories": ("objc_classes", "categories"),
 }
 
 # kind -> (internal_tool_name, target_param, supports_limit)
@@ -274,6 +282,47 @@ def build_facade_registry(
             return None
         return getattr(workspace, "file_store", None) or getattr(workspace, "_file_store", None)
 
+    def _maybe_resolve_program_id(pid: str | None) -> str | None:
+        if pid is None or workspace is None:
+            return pid
+        resolver = getattr(workspace, "resolve_program_id", None)
+        if callable(resolver):
+            return str(resolver(pid))
+        return pid
+
+    def _maybe_resolve_file_id(fid: str | None) -> str | None:
+        if fid is None:
+            return None
+        store = _resolve_file_store()
+        if store is None:
+            return fid
+        resolver = getattr(store, "resolve_file_id", None)
+        if callable(resolver):
+            try:
+                return str(resolver(fid))
+            except FileStoreError as exc:
+                raise ToolInputError(str(exc)) from exc
+        return fid
+
+    def _resolve_id_kwargs(call_kwargs: dict[str, Any]) -> None:
+        for key in ("program_id", "compare_program_id"):
+            val = call_kwargs.get(key)
+            if isinstance(val, str) and val:
+                call_kwargs[key] = _maybe_resolve_program_id(val)
+        for key in ("file_id", "parent_file_id"):
+            val = call_kwargs.get(key)
+            if isinstance(val, str) and val:
+                call_kwargs[key] = _maybe_resolve_file_id(val)
+
+    def _normalize_inspect_count(call_kwargs: dict[str, Any], internal_name: str) -> None:
+        if "count" not in call_kwargs:
+            return
+        params = _tool_params(internal_registry, internal_name)
+        if "count" not in params and "limit" in params:
+            count_val = call_kwargs.pop("count")
+            if "limit" not in call_kwargs:
+                call_kwargs["limit"] = count_val
+
     def _resolve_yara_target_path(program_id: str, store: Any | None) -> Path | None:
         if workspace is None:
             return None
@@ -310,6 +359,7 @@ def build_facade_registry(
     async def files(
         action: str,
         file_id: str | None = None,
+        paths: list[str] | None = None,
         goal: str | None = None,
         args: dict[str, Any] | None = None,
     ) -> Any:
@@ -324,6 +374,9 @@ def build_facade_registry(
         params = _tool_params(internal_registry, internal_name)
         if file_id is not None and "file_id" in params and "file_id" not in call_kwargs:
             call_kwargs["file_id"] = file_id
+        if paths is not None and "paths" in params and "paths" not in call_kwargs:
+            call_kwargs["paths"] = paths
+        _resolve_id_kwargs(call_kwargs)
 
         del goal
         return await runner.run_async(internal_name, call_kwargs)
@@ -332,6 +385,7 @@ def build_facade_registry(
     async def program(
         action: str,
         program_id: str | None = None,
+        file_id: str | None = None,
         args: dict[str, Any] | None = None,
     ) -> Any:
         if action == "help":
@@ -345,6 +399,9 @@ def build_facade_registry(
         params = _tool_params(internal_registry, internal_name)
         if program_id is not None and "program_id" in params and "program_id" not in call_kwargs:
             call_kwargs["program_id"] = program_id
+        if file_id is not None and "file_id" in params and "file_id" not in call_kwargs:
+            call_kwargs["file_id"] = file_id
+        _resolve_id_kwargs(call_kwargs)
         return await runner.run_async(internal_name, call_kwargs)
 
     # 3. search
@@ -364,6 +421,10 @@ def build_facade_registry(
                 {k: v[0] for k, v in _SEARCH_KINDS.items()},
                 param_name="kind",
             )
+        alias = _SEARCH_ALIASES.get(kind)
+        default_objc_kind: str | None = None
+        if alias is not None:
+            kind, default_objc_kind = alias
         spec = _SEARCH_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_SEARCH_KINDS))
@@ -372,12 +433,18 @@ def build_facade_registry(
         call_kwargs = _copy_args(args)
         triage_flag = call_kwargs.pop("triage", None)
         call_kwargs["program_id"] = program_id
+        if internal_name == "objc_classes":
+            if default_objc_kind is not None and "kind" not in call_kwargs:
+                call_kwargs["kind"] = default_objc_kind
+            elif call_kwargs.get("kind") in {"objc_classes", "objc"}:
+                call_kwargs["kind"] = "classes"
         if query is not None and query_param is not None and query_param not in call_kwargs:
             call_kwargs[query_param] = query
         if limit_param is not None and limit_param not in call_kwargs:
             call_kwargs[limit_param] = limit
         if offset_param is not None and offset_param not in call_kwargs:
             call_kwargs[offset_param] = offset
+        _resolve_id_kwargs(call_kwargs)
 
         del focus, triage_flag
         return await runner.run_async(internal_name, call_kwargs)
@@ -437,6 +504,7 @@ def build_facade_registry(
         params = _tool_params(internal_registry, internal_name)
         if "depth" in params and "depth" not in call_kwargs:
             call_kwargs["depth"] = depth
+        _resolve_id_kwargs(call_kwargs)
 
         del focus, triage
         return await runner.run_async(internal_name, call_kwargs)
@@ -449,8 +517,9 @@ def build_facade_registry(
         focus: str | None = None,
         triage: bool | None = None,
     ) -> Any:
+        resolved_program_id = _maybe_resolve_program_id(program_id) or program_id
         call_kwargs = {
-            "program_id": program_id,
+            "program_id": resolved_program_id,
             "address": address,
             "max_chars": max_chars,
         }
@@ -468,7 +537,7 @@ def build_facade_registry(
                     if focus is not None or triage is True or truncated or len(code_text) >= 16_000:
                         return enrich_fn(
                             triage_plugin,
-                            program_id,
+                            resolved_program_id,
                             raw,
                             focus=focus,
                             triage=triage,
@@ -496,12 +565,13 @@ def build_facade_registry(
             help_payload["supported"] = sorted({*help_payload["supported"], "binary"})
             return help_payload
         if kind == "binary":
+            resolved_program_id = _maybe_resolve_program_id(program_id) or program_id
             call_kwargs = _copy_args(args)
-            call_kwargs["program_id"] = program_id
+            call_kwargs["program_id"] = resolved_program_id
             fmt_label = ""
             if workspace is not None:
                 try:
-                    api = workspace.get(program_id)
+                    api = workspace.get(resolved_program_id)
                     fmt_label = str(api.getCurrentProgram().getExecutableFormat() or "").lower()
                 except Exception:
                     fmt_label = ""
@@ -524,6 +594,8 @@ def build_facade_registry(
             call_kwargs["program_id"] = program_id
             if target is not None and "contains" not in call_kwargs:
                 call_kwargs["contains"] = target
+            _normalize_inspect_count(call_kwargs, "symbols_list")
+            _resolve_id_kwargs(call_kwargs)
             return await runner.run_async("symbols_list", call_kwargs)
         spec = _INSPECT_KINDS.get(kind)
         if spec is None:
@@ -542,6 +614,8 @@ def build_facade_registry(
                     call_kwargs[target_param] = resolved_target
         if kind == "memory" and "length" not in call_kwargs:
             call_kwargs["length"] = 64
+        _normalize_inspect_count(call_kwargs, internal_name)
+        _resolve_id_kwargs(call_kwargs)
         return await runner.run_async(internal_name, call_kwargs)
 
     # 7. edit
@@ -559,6 +633,7 @@ def build_facade_registry(
             raise ToolInputError(f"未知 edit action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         call_kwargs["program_id"] = program_id
+        _resolve_id_kwargs(call_kwargs)
         return await runner.run_async(internal_name, call_kwargs)
 
     # 8. security_scan
@@ -571,6 +646,7 @@ def build_facade_registry(
         yara_rules: str | None = None,
         yara_file_id: str | None = None,
     ) -> Any:
+        resolved_program_id = _maybe_resolve_program_id(program_id) or program_id
         if engine == "yara":
             from . import yara_engine
 
@@ -579,10 +655,11 @@ def build_facade_registry(
             if rules_text is None and yara_file_id is not None:
                 if store is None:
                     raise ToolInputError("当前会话不支持通过 yara_file_id 读取规则，请直接传入 yara_rules")
-                rules_text = store.blob_path(yara_file_id).read_text(encoding="utf-8")
+                resolved_yara_id = _maybe_resolve_file_id(yara_file_id) or yara_file_id
+                rules_text = store.blob_path(resolved_yara_id).read_text(encoding="utf-8")
             if not rules_text:
                 raise ToolInputError("engine='yara' 必须提供 yara_rules 或 yara_file_id")
-            src_path = _resolve_yara_target_path(program_id, store)
+            src_path = _resolve_yara_target_path(resolved_program_id, store)
             if src_path is None:
                 raise ToolInputError("当前程序未保留磁盘源文件，无法运行 yara 扫描")
             try:
@@ -597,7 +674,7 @@ def build_facade_registry(
         if engine != "builtin":
             raise ToolInputError("engine 必须是 builtin 或 yara")
         call_kwargs: dict[str, Any] = {
-            "program_id": program_id,
+            "program_id": resolved_program_id,
             "categories": categories,
             "limit": limit,
             "triage": False,
@@ -636,7 +713,8 @@ def build_facade_registry(
                     bound = sig.bind(*args, **kw)
                     call_kw = dict(bound.arguments)
                 else:
-                    call_kw = kw
+                    call_kw = dict(kw)
+                _resolve_id_kwargs(call_kw)
                 return runner.run_sync(tool_name, call_kw)
 
             _proxy.__name__ = tool_name
@@ -663,8 +741,9 @@ def build_facade_registry(
                 "文件与安装包（IPA/APK/dyld shared cache）管理统一入口。\n\n"
                 "输入输出与副作用：按 action 路由到上传/下载票据、文件列表、归档检查、解压、IPA/APK 结构解析"
                 "与 dyld 镜像查询（action 支持 upload_create、download_create、list、inspect、delete、"
-                "extract、ipa_inspect、apk_inspect、dyld_cache_images、help）；可选 file_id 与 args 透传子参数；"
-                "对 ipa_inspect/apk_inspect 传 goal 时在锁外自动推荐最相关成员；upload_create/delete/extract 会修改文件区，其余只读。\n\n"
+                "extract、ipa_inspect、apk_inspect、dyld_cache_images、help）；可选顶层 file_id（支持 >=8 位无歧义前缀）、"
+                "paths（extract 时直接传入成员路径列表）与 args 透传子参数；upload_create/delete/extract 会修改文件区，其余只读。\n\n"
+                "示例：files(action='list')；files(action='extract', file_id='<id>', paths=['Payload/App.app/App'])。\n"
                 "何时使用：上传二进制、查看已上传文件、探索 IPA/APK/压缩包结构以决定打开哪个成员时调用；"
                 "不确定参数时传 action='help'。"
             ),
@@ -680,9 +759,12 @@ def build_facade_registry(
                 "输入输出与副作用：按 action 路由到打开/列出/查看信息/关闭程序、查询加载器、导出 C/头文件/GZF、"
                 "启停与查询后台分析任务及分析器（action 支持 open、list、info、close、loaders、export、"
                 "analysis_start、analysis_status、analysis_cancel、analyzers_list、analyzer_run、help）；"
-                "可选 program_id 与 args 透传子参数；open/close/analysis_start/analyzer_run 会变更会话或触发分析，其余只读。\n\n"
-                "何时使用：打开二进制、恢复重启前会话（action='list', args={'include_restorable': True}）、"
-                "查看分析进度或导出产物时调用；不确定参数时传 action='help'。"
+                "可选顶层 program_id、file_id（均支持 >=8 位无歧义前缀）与 args 透传子参数；"
+                "open/close/analysis_start/analyzer_run 会变更会话或触发分析，其余只读。\n\n"
+                "示例：program(action='open', file_id='<id>')；"
+                "program(action='analysis_start', program_id='<id>', args={'profile': 'fast'})；"
+                "program(action='list', args={'include_restorable': True})。\n"
+                "何时使用：打开二进制、恢复重启前会话、查看分析进度或导出产物时调用；不确定参数时传 action='help'。"
             ),
             handler=program,
             execution_lane="ghidra",

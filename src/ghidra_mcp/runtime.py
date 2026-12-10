@@ -58,6 +58,15 @@ def _format_version(version: tuple[int, int, int]) -> str:
 
 
 _VERSION = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[-._\s].*)?")
+_PROGRAM_ID_PREFIX = re.compile(r"[0-9a-f]{8,31}")
+
+
+def _format_ambiguous_program_ids(matches: list[str], prefix: str) -> str:
+    shown_len = min(32, max(12, len(prefix) + 4))
+    shown = [m[:shown_len] for m in matches[:10]]
+    if len(matches) > 10:
+        shown.append(f"... 共 {len(matches)} 项")
+    return ", ".join(shown)
 
 
 def _parse_version(text: str) -> tuple[int, int, int] | None:
@@ -1630,6 +1639,61 @@ class ProgramWorkspace:
                 self._invoke_prewarm(program_id)
         return OpenedProgram(program_id, False)
 
+    def _restorable_manifest_ids(self) -> list[str]:
+        if self.project_location is None or not self.project_location.is_dir():
+            return []
+        ids: list[str] = []
+        for manifest in sorted(self.project_location.glob("*.mcp_session.json")):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pid = data.get("program_id")
+            project_name = data.get("project_name")
+            if (
+                not isinstance(pid, str)
+                or not pid
+                or not isinstance(project_name, str)
+                or not project_name
+                or project_name in {".", ".."}
+                or Path(project_name).name != project_name
+            ):
+                continue
+            if not (self.project_location / f"{project_name}.gpr").is_file():
+                continue
+            ids.append(pid)
+        return ids
+
+    def resolve_program_id(self, program_id: str, *, include_restorable: bool = True) -> str:
+        """解析完整 program_id 或 >=8 位小写十六进制无歧义前缀。"""
+
+        if not isinstance(program_id, str) or not program_id:
+            return program_id
+        with self._lock:
+            if program_id in self._programs:
+                return program_id
+            open_ids = tuple(self._programs)
+        if _PROGRAM_ID_PREFIX.fullmatch(program_id) is None:
+            return program_id
+        candidates: set[str] = {pid for pid in open_ids if pid.startswith(program_id)}
+        if include_restorable:
+            for pid in self._restorable_manifest_ids():
+                if pid.startswith(program_id):
+                    candidates.add(pid)
+        matches = sorted(candidates)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            shown = _format_ambiguous_program_ids(matches, program_id)
+            raise WorkspaceError(
+                f"program_id 前缀 {program_id!r} 存在歧义，匹配到多个程序：{shown}；"
+                "请提供更长的前缀或完整 32 位 program_id"
+            )
+        return program_id
+
+    def _resolve_open_id(self, program_id: str) -> str:
+        return self.resolve_program_id(program_id, include_restorable=False)
+
     def _find_restorable_manifest(
         self, program_id: str
     ) -> tuple[str, dict[str, object] | None, str | None] | None:
@@ -1663,21 +1727,22 @@ class ProgramWorkspace:
         *,
         allow_explicitly_closed: bool,
     ) -> OpenedProgram:
+        resolved_id = self.resolve_program_id(program_id, include_restorable=True)
         with self._lock:
-            if program_id in self._programs:
-                return OpenedProgram(program_id, True)
-            if not allow_explicitly_closed and program_id in self._explicitly_closed:
+            if resolved_id in self._programs:
+                return OpenedProgram(resolved_id, True)
+            if not allow_explicitly_closed and resolved_id in self._explicitly_closed:
                 raise WorkspaceError(f"程序会话不存在：{program_id}")
-        found = self._find_restorable_manifest(program_id)
+        found = self._find_restorable_manifest(resolved_id)
         if found is None or self.project_location is None:
             raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}")
         project_name, source, fat_arch = found
         project_key = (str(self.project_location), project_name)
         with self._project_locks.hold("/".join(project_key)):
             with self._lock:
-                if program_id in self._programs:
-                    return OpenedProgram(program_id, True)
-                if not allow_explicitly_closed and program_id in self._explicitly_closed:
+                if resolved_id in self._programs:
+                    return OpenedProgram(resolved_id, True)
+                if not allow_explicitly_closed and resolved_id in self._explicitly_closed:
                     raise WorkspaceError(f"程序会话不存在：{program_id}")
                 existing = next(
                     (
@@ -1699,7 +1764,7 @@ class ProgramWorkspace:
             except FileNotFoundError as error:
                 raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}") from error
             with self._lock:
-                self._programs[program_id] = _ProgramRecord(
+                self._programs[resolved_id] = _ProgramRecord(
                     None,
                     context,
                     api,
@@ -1707,16 +1772,16 @@ class ProgramWorkspace:
                     fat_arch,
                     source,
                 )
-                self._explicitly_closed.discard(program_id)
+                self._explicitly_closed.discard(resolved_id)
             get_program = getattr(api, "getCurrentProgram", None)
             should_prewarm = False
             if callable(get_program):
                 current_program = get_program()
-                self._refresh_objc_pending_state(program_id, current_program)
+                self._refresh_objc_pending_state(resolved_id, current_program)
                 should_prewarm = self._is_program_analyzed(current_program)
             if should_prewarm:
-                self._invoke_prewarm(program_id)
-        return OpenedProgram(program_id, False)
+                self._invoke_prewarm(resolved_id)
+        return OpenedProgram(resolved_id, False)
 
     def restore_program(self, program_id: str) -> OpenedProgram:
         """从磁盘会话清单与 .gpr 项目直接恢复历史会话，不要求原始二进制仍存在于磁盘。"""
@@ -1728,16 +1793,17 @@ class ProgramWorkspace:
 
         if self.project_location is None:
             return False
+        resolved = self.resolve_program_id(program_id, include_restorable=True)
         try:
-            opened = self._restore_from_manifest(program_id, allow_explicitly_closed=False)
+            opened = self._restore_from_manifest(resolved, allow_explicitly_closed=False)
         except WorkspaceError:
             return False
         except Exception:
-            _LOGGER.warning("透明自动恢复程序会话 %s 失败", program_id, exc_info=True)
+            _LOGGER.warning("透明自动恢复程序会话 %s 失败", resolved, exc_info=True)
             return False
         if not opened.reused:
-            _LOGGER.info("已从磁盘透明自动恢复程序会话：%s", program_id)
-        return opened.program_id == program_id
+            _LOGGER.info("已从磁盘透明自动恢复程序会话：%s", resolved)
+        return opened.program_id == resolved
 
     @staticmethod
     def _write_session_manifest(
@@ -1781,14 +1847,15 @@ class ProgramWorkspace:
                     pass
 
     def get(self, program_id: str) -> Any:
+        resolved_id = self.resolve_program_id(program_id, include_restorable=True)
         with self._lock:
-            record = self._programs.get(program_id)
+            record = self._programs.get(resolved_id)
             if record is not None:
                 return record.api
-            explicitly_closed = program_id in self._explicitly_closed
-        if not explicitly_closed and self._try_auto_reopen(program_id):
+            explicitly_closed = resolved_id in self._explicitly_closed
+        if not explicitly_closed and self._try_auto_reopen(resolved_id):
             with self._lock:
-                record = self._programs.get(program_id)
+                record = self._programs.get(resolved_id)
                 if record is not None:
                     return record.api
         raise WorkspaceError(f"程序会话不存在：{program_id}")
@@ -1797,7 +1864,11 @@ class ProgramWorkspace:
         """仅查询 Python 会话表，不触碰 Program 或其他 Ghidra API。"""
 
         with self._lock:
-            return program_id in self._programs
+            if program_id in self._programs:
+                return True
+            if isinstance(program_id, str) and _PROGRAM_ID_PREFIX.fullmatch(program_id) is not None:
+                return sum(1 for pid in self._programs if pid.startswith(program_id)) == 1
+            return False
 
     def list_open(
         self, parent_file_id: str | None = None, *, include_restorable: bool = False
@@ -1867,13 +1938,15 @@ class ProgramWorkspace:
             }
 
     def source_of(self, program_id: str) -> dict[str, object] | None:
+        resolved_id = self._resolve_open_id(program_id)
         with self._lock:
             try:
-                return self._programs[program_id].source
+                return self._programs[resolved_id].source
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
 
     def describe(self, program_id: str) -> dict[str, object]:
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         program = self.get(program_id).getCurrentProgram()
         options = program.getOptions("Program Information")
         program_options = {
@@ -1915,6 +1988,7 @@ class ProgramWorkspace:
     def binary_size_bytes(self, program_id: str) -> int | None:
         """返回已打开程序对应二进制文件的字节大小；不可用时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             record = self._programs.get(program_id)
         if record is None or record.path is None:
@@ -1927,6 +2001,7 @@ class ProgramWorkspace:
     def executable_code_bytes(self, program_id: str) -> int | None:
         """返回已打开程序可执行且已初始化内存块的总字节数；不可用时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             record = self._programs.get(program_id)
         if record is None:
@@ -1940,27 +2015,28 @@ class ProgramWorkspace:
             return None
 
     def close(self, program_id: str) -> None:
+        resolved_id = self._resolve_open_id(program_id)
         with self._lock:
             try:
-                record = self._programs[program_id]
+                record = self._programs[resolved_id]
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
-        self._invoke_prewarm_cancel(program_id)
+        self._invoke_prewarm_cancel(resolved_id)
         # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
-        self._invalidate_objc_caches(program_id, refresh_objc_state=False)
+        self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
         get_program = getattr(record.api, "getCurrentProgram", None)
         current = get_program() if callable(get_program) else None
         if getattr(current, "isChanged", lambda: True)():
             self.runtime.save(record.api)
         with self._lock:
-            del self._programs[program_id]
-            self._explicitly_closed.add(program_id)
-            self._objc_pending_programs.discard(program_id)
-            self._objc_resolved_entries.pop(program_id, None)
-            self._seed_catalogs.pop(program_id, None)
-            self._program_analysis_profiles.pop(program_id, None)
-            self._materialized_seed_entries.pop(program_id, None)
-        self._invoke_close_hook(program_id)
+            del self._programs[resolved_id]
+            self._explicitly_closed.add(resolved_id)
+            self._objc_pending_programs.discard(resolved_id)
+            self._objc_resolved_entries.pop(resolved_id, None)
+            self._seed_catalogs.pop(resolved_id, None)
+            self._program_analysis_profiles.pop(resolved_id, None)
+            self._materialized_seed_entries.pop(resolved_id, None)
+        self._invoke_close_hook(resolved_id)
         record.context.__exit__(None, None, None)
 
     def _refresh_objc_pending_state(self, program_id: str, program: Any) -> None:
@@ -2058,6 +2134,7 @@ class ProgramWorkspace:
     def checkout_decompiler(self, program_id: str, max_instructions: int | None = None) -> Any | None:
         """尝试从全局有界池中借出一个已打开该程序的 DecompInterface；空则返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         return self._decompiler_pool.checkout(program_id, max_instructions)
 
     def checkin_decompiler(
@@ -2065,6 +2142,7 @@ class ProgramWorkspace:
     ) -> bool:
         """把健康的 DecompInterface 归还全局池；程序已关闭时释放槽位并返回 False（调用方应 dispose）。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             if program_id not in self._programs:
                 self._decompiler_pool.release_slot(None)
@@ -2079,6 +2157,7 @@ class ProgramWorkspace:
     def search_index_path(self, program_id: str) -> Path | None:
         """返回该程序会话对应的持久化 SQLite 搜索索引路径；无持久化项目目录时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             record = self._programs.get(program_id)
         if record is None:
@@ -2091,6 +2170,7 @@ class ProgramWorkspace:
     def memory_mirror_path(self, program_id: str) -> Path | None:
         """返回该程序会话对应的持久化 mmap 内存镜像路径；无持久化项目目录时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             record = self._programs.get(program_id)
         if record is None:
@@ -2103,6 +2183,7 @@ class ProgramWorkspace:
     def xref_cache_path(self, program_id: str) -> Path | None:
         """返回该程序会话对应的持久化 CSR 常量引用缓存路径；无持久化项目目录时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             record = self._programs.get(program_id)
         if record is None:
@@ -2115,6 +2196,7 @@ class ProgramWorkspace:
     def seed_catalog_path(self, program_id: str) -> Path | None:
         """返回该程序会话对应的持久化种子函数目录路径；无持久化项目目录时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             record = self._programs.get(program_id)
         if record is None:
@@ -2171,6 +2253,7 @@ class ProgramWorkspace:
     def load_seed_catalog(self, program_id: str) -> Any | None:
         """纯 Python 加载该程序的种子函数目录（绝不触碰 ProgramDB，可供免锁直读与懒物化使用）。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             cached = self._seed_catalogs.get(program_id)
             record = self._programs.get(program_id)
@@ -2213,6 +2296,7 @@ class ProgramWorkspace:
     ) -> bool:
         """纯 Python 快速判断反编译前是否可能需要写锁以懒物化种子函数（严禁触碰 Ghidra DB）。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             if program_id not in self._programs:
                 return False
@@ -2236,6 +2320,7 @@ class ProgramWorkspace:
     def materialize_seed_function(self, program_id: str, addr_int: int) -> Any | None:
         """在写锁回合下基于已验证的种子边界安全物化函数（严禁在读锁下调用）。"""
 
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         catalog = self.load_seed_catalog(program_id)
         if catalog is None:
             return None
@@ -2305,6 +2390,7 @@ class ProgramWorkspace:
         return paths
 
     def search_index_lock(self, program_id: str) -> RLock:
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             return self._search_index_locks.setdefault(program_id, RLock())
 
@@ -2317,6 +2403,7 @@ class ProgramWorkspace:
     def get_existing_memory_mirror(self, program_id: str) -> memory_cache.MemoryMirror | None:
         """不触碰 Ghidra API，返回已就绪的只读 mmap 内存镜像（支持后台分析期间豁免 program_busy）。"""
 
+        program_id = self._resolve_open_id(program_id)
         bin_path = self.memory_mirror_path(program_id)
         if bin_path is None:
             return None
@@ -2347,6 +2434,7 @@ class ProgramWorkspace:
     def has_existing_memory_mirror(self, program_id: str) -> bool:
         """快速判断是否已存在可安全无锁读取的持久化 mmap 内存镜像。"""
 
+        program_id = self._resolve_open_id(program_id)
         bin_path = self.memory_mirror_path(program_id)
         if bin_path is None:
             return False
@@ -2361,6 +2449,7 @@ class ProgramWorkspace:
     ) -> memory_cache.MemoryMirror | None:
         """获取该程序的零堆内存只读 mmap 镜像；无持久化项目目录时返回 None。"""
 
+        program_id = self._resolve_open_id(program_id)
         bin_path = self.memory_mirror_path(program_id)
         if bin_path is None:
             return None
@@ -2395,6 +2484,7 @@ class ProgramWorkspace:
     ) -> bool:
         """原地 pwrite 更新 mmap 内存镜像；文件不存在时直接返回 True（无需处理）。"""
 
+        program_id = self._resolve_open_id(program_id)
         bin_path = self.memory_mirror_path(program_id)
         if bin_path is None or not bin_path.is_file():
             return True
@@ -2404,6 +2494,7 @@ class ProgramWorkspace:
             return memory_cache.patch_memory_mirror(bin_path, block_start_text, offset_in_block, data)
 
     def invalidate_memory_mirror(self, program_id: str) -> None:
+        program_id = self._resolve_open_id(program_id)
         self._close_memory_mirror(program_id)
         bin_path = self.memory_mirror_path(program_id)
         if bin_path is not None:
@@ -2412,6 +2503,7 @@ class ProgramWorkspace:
     def invalidate_search_index(self, program_id: str) -> None:
         """标记持久化搜索索引失效并清理磁盘文件（程序全量重分析或结构变更后调用）。"""
 
+        program_id = self._resolve_open_id(program_id)
         search_index.bump_program_generation(program_id)
         path = self.search_index_path(program_id)
         if path is not None:
@@ -2426,6 +2518,7 @@ class ProgramWorkspace:
     def invalidate_xref_cache(self, program_id: str) -> None:
         """清理持久化常量引用缓存（.mcp_xrefs.bin）。"""
 
+        program_id = self._resolve_open_id(program_id)
         xref_path = self.xref_cache_path(program_id)
         if xref_path is not None:
             try:
@@ -2458,6 +2551,7 @@ class ProgramWorkspace:
     def cached_artifact(self, program_id: str, key: str, loader: Callable[[], Any]) -> Any:
         """按 (program_id, key) 缓存只读索引（全局字节预算 LRU + 空闲 TTL + singleflight）。"""
 
+        program_id = self._resolve_open_id(program_id)
         cache_key = (program_id, key)
         hit, cached = self._artifact_cache.get(cache_key)
         if hit:
@@ -2523,6 +2617,7 @@ class ProgramWorkspace:
         preserve_decompile_cache: bool = False,
         dispose_decompilers: bool = False,
     ) -> None:
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         if dispose_decompilers:
             self._dispose_decompilers(program_id)
         elif not preserve_decompilers:
@@ -2551,6 +2646,7 @@ class ProgramWorkspace:
     ) -> None:
         """单点重命名后的快速持久化：原地增量同步 SQLite FTS5，避免删库重建。"""
 
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         index_synced = True
         db_path = self.search_index_path(program_id)
         if db_path is not None and db_path.is_file():
@@ -2568,6 +2664,7 @@ class ProgramWorkspace:
         )
 
     def analyze(self, program_id: str, *, plan: AnalysisPlan | None = None) -> None:
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         self._invalidate_objc_caches(program_id, refresh_objc_state=False)
         self.invalidate_search_index(program_id)
         self.invalidate_xref_cache(program_id)
@@ -2608,6 +2705,7 @@ class ProgramWorkspace:
 
         from ghidra.program.model.address import AddressSet
 
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         program = self.get(program_id).getCurrentProgram()
         body = AddressSet()
         for function in function_addresses:
@@ -2639,6 +2737,7 @@ class ProgramWorkspace:
     def needs_objc_resolve(self, program_id: str, address: str | None = None) -> bool:
         """纯 Python 快速判断反编译前是否可能需要按需 ObjC 解析（严禁在获取 ProgramLocks 前触碰 Ghidra DB）。"""
 
+        program_id = self._resolve_open_id(program_id)
         with self._lock:
             if (
                 program_id not in self._programs
@@ -2655,6 +2754,7 @@ class ProgramWorkspace:
     def resolve_objc_messages(
         self, program_id: str, function: Any, *, timeout_seconds: int
     ) -> bool:
+        program_id = self.resolve_program_id(program_id, include_restorable=True)
         entry_text = str(function.getEntryPoint()) if hasattr(function, "getEntryPoint") else None
         norm_entry = _normalize_addr_key(entry_text)
         with self._lock:

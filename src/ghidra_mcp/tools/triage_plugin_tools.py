@@ -27,6 +27,44 @@ _TRIAGE_ACTIONS = frozenset({"evaluate", "filter", "classify", "help", "status",
 _MAX_DECOMPILE_BATCH = 50
 
 
+def _normalize_choices(choices: Any) -> dict[str, str]:
+    """规范化 classify/evaluate 的 choices：支持 {标签: 说明} 字典或非空字符串列表。"""
+
+    if isinstance(choices, Mapping):
+        normalized: dict[str, str] = {}
+        for k, v in choices.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            val = str(v).strip() if v is not None else ""
+            normalized[key] = val or key
+        if not 2 <= len(normalized) <= 255:
+            raise ToolInputError(
+                "classify 必须提供包含 2..255 个分类的 choices 字典，例如 {'crypto': '加解密逻辑', 'net': '网络通信'}"
+            )
+        return normalized
+    if isinstance(choices, (list, tuple)):
+        labels: list[str] = []
+        seen: set[str] = set()
+        for item in choices:
+            if not isinstance(item, str) or not item.strip():
+                raise ToolInputError(
+                    "classify 的 choices 列表元素必须为非空字符串，或直接传入 {标签: 说明} 字典"
+                )
+            label = item.strip()
+            if label not in seen:
+                seen.add(label)
+                labels.append(label)
+        if not 2 <= len(labels) <= 255:
+            raise ToolInputError(
+                "classify 必须提供 2..255 个不重复的分类标签，例如 {'crypto': '加解密逻辑', 'net': '网络通信'}"
+            )
+        return {label: label for label in labels}
+    raise ToolInputError(
+        "classify 必须提供包含 2..255 个分类的 choices 字典（如 {'crypto': '加解密逻辑', 'net': '网络通信'}）或字符串列表"
+    )
+
+
 def _adapt_runner(runner: Any | None) -> tuple[Callable[..., Any] | None, bool]:
     """适配各类内部工具执行器，返回 ``(call_tool, self_locking)``。"""
 
@@ -61,7 +99,8 @@ def _build_help_payload(plugin: TriagePlugin) -> dict[str, Any]:
             "classify": {
                 "required": ["args.choices", "(items OR program_id + decompile_addresses)"],
                 "optional": ["focus", "goal", "shared_context", "limit", "args(top_k)"],
-                "summary": "批量语义多分类：按 choices={标签: 说明} 一次归类最多 50 个函数或条目。",
+                "choices_format": "dict[str, str] 例如 {'crypto': '加解密/签名', 'net': '网络通信'}（也兼容 ['crypto', 'net'] 字符串列表）",
+                "summary": "批量语义多分类：按 args={'choices': {'标签': '说明', ...}} 一次归类最多 50 个函数或条目。",
             },
             "evaluate": {
                 "required": ["(preset + items/decompile_addresses) OR questions OR (items/decompile_addresses + goal/focus/args.question)"],
@@ -98,7 +137,14 @@ def build_triage_sandbox_api(
 ) -> dict[str, Callable[..., Any]]:
     """构造供 `ghidra_exec` 沙箱直接暴露的精简 `triage.*` 方法字典。"""
 
-    del workspace
+    def _resolve_program_id(program_id: str | None) -> str | None:
+        if program_id is None or workspace is None:
+            return program_id
+        resolver = getattr(workspace, "resolve_program_id", None)
+        if callable(resolver):
+            return str(resolver(program_id))
+        return program_id
+
     call_tool, runner_self_locking = _adapt_runner(runner)
 
     def _hold_read(program_id: str) -> Any:
@@ -154,26 +200,32 @@ def build_triage_sandbox_api(
         decompile_addresses: list[str] | None = None,
         question: str | None = None,
         mode: str = "noul",
-        choices: Mapping[str, str] | None = None,
+        choices: Mapping[str, str] | list[str] | tuple[str, ...] | None = None,
         rubric: list[str] | None = None,
         questions: Mapping[str, dict[str, Any]] | None = None,
         preset: str | None = None,
         focus: str | None = None,
         top_k: int = 50,
     ) -> dict[str, Any]:
-        merged_items = _merge_items_with_decompile(items, program_id, decompile_addresses)
+        resolved_pid = _resolve_program_id(program_id)
+        norm_choices = (
+            _normalize_choices(choices)
+            if isinstance(choices, (list, tuple))
+            else choices
+        )
+        merged_items = _merge_items_with_decompile(items, resolved_pid, decompile_addresses)
         eff_question = question or (focus if not preset and not questions else None)
         return plugin.evaluate_batch(
             shared_context=shared_context,
             items=merged_items or None,
             question=eff_question,
             mode=mode,
-            choices=choices,
+            choices=norm_choices,
             rubric=rubric,
             questions=questions,
             preset=preset,
             focus=focus,
-            program_id=program_id,
+            program_id=resolved_pid,
             top_k=top_k,
         )
 
@@ -190,7 +242,8 @@ def build_triage_sandbox_api(
         goal_text = str(goal or "").strip()
         if not goal_text:
             raise ToolInputError("filter 必须提供非空 goal")
-        merged_items = _merge_items_with_decompile(items, program_id, addresses)
+        resolved_pid = _resolve_program_id(program_id)
+        merged_items = _merge_items_with_decompile(items, resolved_pid, addresses)
         if not merged_items:
             raise ToolInputError("filter 必须提供非空 items 或 (program_id + addresses)")
         raw = plugin.evaluate_batch(
@@ -198,7 +251,7 @@ def build_triage_sandbox_api(
             items=merged_items,
             question=goal_text,
             mode="noul",
-            program_id=program_id,
+            program_id=resolved_pid,
             top_k=len(merged_items),
         )
         rows = raw.get("results") if isinstance(raw.get("results"), list) else []
@@ -223,7 +276,7 @@ def build_triage_sandbox_api(
         }
 
     def classify_items(
-        choices: Mapping[str, str],
+        choices: Mapping[str, str] | list[str] | tuple[str, ...],
         *,
         items: list[dict[str, Any]] | None = None,
         program_id: str | None = None,
@@ -232,9 +285,9 @@ def build_triage_sandbox_api(
         top_k: int = 50,
         shared_context: str | None = None,
     ) -> dict[str, Any]:
-        if not isinstance(choices, Mapping) or len(choices) < 2:
-            raise ToolInputError("classify 必须提供包含 2..255 个分类的 choices 字典")
-        merged_items = _merge_items_with_decompile(items, program_id, addresses)
+        normalized_choices = _normalize_choices(choices)
+        resolved_pid = _resolve_program_id(program_id)
+        merged_items = _merge_items_with_decompile(items, resolved_pid, addresses)
         if not merged_items:
             raise ToolInputError("classify 必须提供非空 items 或 (program_id + addresses)")
         prompt = str(focus or "").strip() or "Classify each item into the best matching category."
@@ -243,8 +296,8 @@ def build_triage_sandbox_api(
             items=merged_items,
             question=prompt,
             mode="choice",
-            choices=choices,
-            program_id=program_id,
+            choices=normalized_choices,
+            program_id=resolved_pid,
             top_k=max(1, int(top_k)),
         )
 
@@ -363,7 +416,7 @@ def register_triage_plugin_tools(
             description=(
                 "输入输出与副作用：内置 AI 批量逆向筛选/分类协处理器（gemini-decision-1 单次前向 0 output tokens）；"
                 "按 action 分发：filter（传 goal + items 或 program_id/decompile_addresses 最多 50 函数，并发反编译并只返回命中项）、"
-                "classify（传 args.choices 字典对最多 50 个函数/条目一次多分类）、"
+                "classify（传 args={'choices': {'标签': '说明', ...}} 字典，亦兼容 ['标签1', '标签2'] 字符串列表，对最多 50 个函数/条目一次多分类）、"
                 "evaluate（支持 preset 如 algo_protocol_id/fun_semantic_naming/struct_field_roles 或自定义 questions 批量研判）、"
                 "help（查看状态、参数与预设）；只读无写副作用。\n"
                 "何时使用：手头有 10~50 个候选函数/条目需要快速语义过滤或归类时调用（或在 ghidra_exec 中直接调 triage.filter / triage.classify），"

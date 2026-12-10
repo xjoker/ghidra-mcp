@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -97,134 +97,37 @@ class Ruleset:
     rules: tuple[MatrixRule, ...]
 
 
+def _usage(input_tokens: int = 0, output_tokens: int = 0, requests_made: int = 0) -> dict[str, int]:
+    return {"input_tokens": input_tokens, "output_tokens": output_tokens, "requests_made": requests_made}
+
+
 _BUILTIN_MOBILE_SECURITY = Ruleset(
     name="mobile_security",
-    description=(
-        "Default high-signal binary triage checklist for iOS/Android reverse engineering "
-        "and security review."
-    ),
-    rules=(
-        MatrixRule(
-            "anti_debug_active",
-            "anti_tamper",
-            "Does the binary evidence indicate active anti-debugging (such as ptrace "
-            "PT_DENY_ATTACH, sysctl P_TRACED, getppid, or exception-port debugger checks)?",
-        ),
-        MatrixRule(
-            "jailbreak_or_root_detection",
-            "anti_tamper",
-            "Does the binary evidence indicate jailbreak or root detection (checking Cydia, "
-            "Frida, Substrate, Magisk, su paths, or fork/sandbox escape probes)?",
-        ),
-        MatrixRule(
-            "frida_or_hook_detection",
-            "anti_tamper",
-            "Does the binary evidence indicate runtime instrumentation or hooking detection "
-            "(Frida, gum-js-loop, cycript, inline hook checks, or dyld image scanning)?",
-        ),
-        MatrixRule(
-            "dynamic_code_loading",
-            "execution",
-            "Does the binary evidence indicate dynamic code loading or runtime reflection "
-            "(dlopen, dlsym, DexClassLoader, NSClassFromString, or method swizzling)?",
-        ),
-        MatrixRule(
-            "custom_crypto_or_obfuscation",
-            "crypto",
-            "Does the binary evidence indicate custom cryptography, white-box crypto, "
-            "request signing, or heavy string/control-flow obfuscation?",
-        ),
-        MatrixRule(
-            "weak_crypto_primitives",
-            "crypto",
-            "Does the binary evidence indicate weak or legacy cryptographic primitives "
-            "(MD5, SHA1, RC4, DES, 3DES, or ECB mode) used outside benign checksums?",
-        ),
-        MatrixRule(
-            "hardcoded_secrets_or_keys",
-            "credentials",
-            "Does the binary evidence suggest hardcoded API keys, private keys, tokens, "
-            "or embedded signing secrets?",
-        ),
-        MatrixRule(
-            "tls_pinning_or_custom_trust",
-            "network",
-            "Does the binary evidence indicate custom TLS certificate pinning or custom "
-            "server trust evaluation logic?",
-        ),
-        MatrixRule(
-            "tls_verification_bypass",
-            "network",
-            "Does the binary evidence indicate potential TLS/SSL certificate verification "
-            "bypass or insecure cleartext HTTP endpoints?",
-        ),
-        MatrixRule(
-            "custom_network_protocol",
-            "network",
-            "Does the binary evidence indicate a custom binary/RPC network protocol, "
-            "WebSocket/QUIC framing, or non-standard C2-like transport?",
-        ),
-        MatrixRule(
-            "device_fingerprinting",
-            "privacy",
-            "Does the binary evidence indicate aggressive device fingerprinting (collecting "
-            "IDFA/IDFV, keychain persistence across reinstalls, sysctl hardware IDs, or "
-            "sensor/font enumeration)?",
-        ),
-        MatrixRule(
-            "sensitive_data_collection",
-            "privacy",
-            "Does the binary evidence indicate collection of sensitive user data such as "
-            "contacts, location, clipboard, photos, microphone, or installed app lists?",
-        ),
-        MatrixRule(
-            "third_party_tracking_sdks",
-            "privacy",
-            "Does the binary evidence show embedded third-party analytics, ad attribution, "
-            "or telemetry SDKs?",
-        ),
-        MatrixRule(
-            "payment_or_iap_logic",
-            "business_logic",
-            "Does the binary evidence contain in-app purchase, StoreKit, receipt validation, "
-            "wallet, or payment processing logic?",
-        ),
-        MatrixRule(
-            "auth_or_session_management",
-            "business_logic",
-            "Does the binary evidence contain authentication, OAuth/JWT token handling, "
-            "biometric auth (LocalAuthentication/Keychain), or session refresh logic?",
-        ),
-        MatrixRule(
-            "native_bridge_or_js_interface",
-            "attack_surface",
-            "Does the binary evidence expose WebView JavaScript bridges, custom URL scheme "
-            "handlers, or universal link deep-link routers?",
-        ),
-        MatrixRule(
-            "sql_or_local_storage",
-            "storage",
-            "Does the binary evidence use SQLite/CoreData/Realm/MMKV or custom encrypted "
-            "local storage for sensitive state?",
-        ),
-        MatrixRule(
-            "memory_corruption_primitives",
-            "attack_surface",
-            "Does the binary evidence import or use unsafe C memory/string primitives "
-            "(strcpy, sprintf, gets, memcpy patterns) or custom native parsers?",
-        ),
-        MatrixRule(
-            "binary_packing_or_encryption",
-            "anti_tamper",
-            "Does the binary header or metadata indicate FairPlay encryption, packed "
-            "sections, or anti-dump protections?",
-        ),
-        MatrixRule(
-            "debug_or_internal_backdoors",
-            "attack_surface",
-            "Does the binary evidence suggest leftover debug menus, test endpoints, "
-            "staging servers, or feature-flag override backdoors?",
-        ),
+    description="Default high-signal binary triage checklist for iOS/Android reverse engineering and security review.",
+    rules=tuple(
+        MatrixRule(*row)
+        for row in (
+            ("anti_debug_active", "anti_tamper", "Does the binary evidence indicate active anti-debugging (such as ptrace PT_DENY_ATTACH, sysctl P_TRACED, getppid, or exception-port debugger checks)?"),
+            ("jailbreak_or_root_detection", "anti_tamper", "Does the binary evidence indicate jailbreak or root detection (checking Cydia, Frida, Substrate, Magisk, su paths, or fork/sandbox escape probes)?"),
+            ("frida_or_hook_detection", "anti_tamper", "Does the binary evidence indicate runtime instrumentation or hooking detection (Frida, gum-js-loop, cycript, inline hook checks, or dyld image scanning)?"),
+            ("dynamic_code_loading", "execution", "Does the binary evidence indicate dynamic code loading or runtime reflection (dlopen, dlsym, DexClassLoader, NSClassFromString, or method swizzling)?"),
+            ("custom_crypto_or_obfuscation", "crypto", "Does the binary evidence indicate custom cryptography, white-box crypto, request signing, or heavy string/control-flow obfuscation?"),
+            ("weak_crypto_primitives", "crypto", "Does the binary evidence indicate weak or legacy cryptographic primitives (MD5, SHA1, RC4, DES, 3DES, or ECB mode) used outside benign checksums?"),
+            ("hardcoded_secrets_or_keys", "credentials", "Does the binary evidence suggest hardcoded API keys, private keys, tokens, or embedded signing secrets?"),
+            ("tls_pinning_or_custom_trust", "network", "Does the binary evidence indicate custom TLS certificate pinning or custom server trust evaluation logic?"),
+            ("tls_verification_bypass", "network", "Does the binary evidence indicate potential TLS/SSL certificate verification bypass or insecure cleartext HTTP endpoints?"),
+            ("custom_network_protocol", "network", "Does the binary evidence indicate a custom binary/RPC network protocol, WebSocket/QUIC framing, or non-standard C2-like transport?"),
+            ("device_fingerprinting", "privacy", "Does the binary evidence indicate aggressive device fingerprinting (collecting IDFA/IDFV, keychain persistence across reinstalls, sysctl hardware IDs, or sensor/font enumeration)?"),
+            ("sensitive_data_collection", "privacy", "Does the binary evidence indicate collection of sensitive user data such as contacts, location, clipboard, photos, microphone, or installed app lists?"),
+            ("third_party_tracking_sdks", "privacy", "Does the binary evidence show embedded third-party analytics, ad attribution, or telemetry SDKs?"),
+            ("payment_or_iap_logic", "business_logic", "Does the binary evidence contain in-app purchase, StoreKit, receipt validation, wallet, or payment processing logic?"),
+            ("auth_or_session_management", "business_logic", "Does the binary evidence contain authentication, OAuth/JWT token handling, biometric auth (LocalAuthentication/Keychain), or session refresh logic?"),
+            ("native_bridge_or_js_interface", "attack_surface", "Does the binary evidence expose WebView JavaScript bridges, custom URL scheme handlers, or universal link deep-link routers?"),
+            ("sql_or_local_storage", "storage", "Does the binary evidence use SQLite/CoreData/Realm/MMKV or custom encrypted local storage for sensitive state?"),
+            ("memory_corruption_primitives", "attack_surface", "Does the binary evidence import or use unsafe C memory/string primitives (strcpy, sprintf, gets, memcpy patterns) or custom native parsers?"),
+            ("binary_packing_or_encryption", "anti_tamper", "Does the binary header or metadata indicate FairPlay encryption, packed sections, or anti-dump protections?"),
+            ("debug_or_internal_backdoors", "attack_surface", "Does the binary evidence suggest leftover debug menus, test endpoints, staging servers, or feature-flag override backdoors?"),
+        )
     ),
 )
 
@@ -233,139 +136,26 @@ _BUILTIN_RULESETS: dict[str, Ruleset] = {_BUILTIN_MOBILE_SECURITY.name: _BUILTIN
 _EVIDENCE_SECTION_RE = re.compile(r"^===\s*([^=\n]+?)\s*===\s*$", re.MULTILINE)
 _UNGATED_PROBABILITY_CAP = 0.25
 
-# 内置 behavior_matrix 维度的原始静态证据门控：
-# 仅当 security_scan 对应分类有真实命中，或非 scan 证据（导入/库/字符串/ObjC 类/包信息）中存在匹配特征时，
-# 才视为 evidence_backed=True；否则封顶概率并禁止仅凭模型先验触发 triggered=True。
+# 内置 behavior_matrix 维度的原始静态证据门控
 _RULE_EVIDENCE_GATES: dict[str, tuple[tuple[str, ...], re.Pattern[str]]] = {
-    "anti_debug_active": (
-        ("anti_debug",),
-        re.compile(
-            r"ptrace|pt_deny_attach|p_traced|sysctl|getppid|task_get_exception_ports|"
-            r"tracerpid|prctl|amibeingdebugged|debugserver",
-            re.IGNORECASE,
-        ),
-    ),
-    "jailbreak_or_root_detection": (
-        ("environment_detection",),
-        re.compile(
-            r"cydia|substrate|substitute|libhooker|magisk|supersu|jailbreak|/bin/bash|"
-            r"/usr/sbin/sshd|/etc/apt|/sbin/su|/system/xbin/su|sileo|zebra|checkra1n|"
-            r"unc0ver|dopamine|palera1n|rootbeer|ro\.debuggable|test-keys",
-            re.IGNORECASE,
-        ),
-    ),
-    "frida_or_hook_detection": (
-        ("environment_detection",),
-        re.compile(
-            r"frida|gum-js-loop|gmain|linjector|cycript|mshook|substrate|dobby|fishhook|"
-            r"dyld_image|_dyld_get_image_name|xposed|lsposed|edxposed|inline.?hook|27042",
-            re.IGNORECASE,
-        ),
-    ),
-    "dynamic_code_loading": (
-        ("dynamic_loading",),
-        re.compile(
-            r"\bdlopen\b|\bdlsym\b|dexclassloader|pathclassloader|inmemorydexclassloader|"
-            r"nsclassfromstring|nsselectorfromstring|method_exchangeimplementations|"
-            r"class_replacemethod|objc_getclass|loadlibrary",
-            re.IGNORECASE,
-        ),
-    ),
-    "custom_crypto_or_obfuscation": (
-        ("crypto_constants", "weak_crypto"),
-        re.compile(
-            r"\baes\b|chacha|salsa|\brsa\b|ecdsa|ecdh|hmac|sha256|sha512|pbkdf|hkdf|"
-            r"cipher|encrypt|decrypt|cccrypt|evp_|seckey|whitebox|obfuscat|sign_request|x-sign",
-            re.IGNORECASE,
-        ),
-    ),
-    "weak_crypto_primitives": (
-        ("weak_crypto", "crypto_constants"),
-        re.compile(
-            r"\bmd5\b|cc_md5|\bsha1\b|cc_sha1|\brc4\b|\bdes\b|3des|des3|\becb\b|"
-            r"aes/ecb|kccoptionalecbmode",
-            re.IGNORECASE,
-        ),
-    ),
-    "hardcoded_secrets_or_keys": (
-        ("secrets",),
-        re.compile(
-            r"begin (?:rsa |ec |openssh )?private key|akia[0-9a-z]{16}|aiza[0-9a-z_-]{20}|"
-            r"sk_live_|ghp_|xox[baprs]-|api[_-]?key|secret[_-]?key|client[_-]?secret|"
-            r"access[_-]?token|password\s*=|passwd|eyj[a-z0-9_-]{10,}\.",
-            re.IGNORECASE,
-        ),
-    ),
-    "tls_pinning_or_custom_trust": (
-        ("tls_trust",),
-        re.compile(
-            r"sectrust|ssl_ctx|x509|certificat|pinning|pinned|nsurlsession|urlsession|"
-            r"afsecuritypolicy|trustkit|okhttp|certificatepinner|trustmanager|servertrust|"
-            r"didreceivechallenge|sslcontext|boringssl|cfnetwork|\btls\b",
-            re.IGNORECASE,
-        ),
-    ),
-    "tls_verification_bypass": (
-        ("tls_trust", "network_endpoints"),
-        re.compile(
-            r"sectrust|ssl_ctx|ssl_verify|x509|trustmanager|hostnameverifier|"
-            r"nsallowsarbitraryloads|allowinvalidcertificates|validatesdomainname|"
-            r"didreceivechallenge|http://|cleartext|nsurlsession|cfnetwork|boringssl|"
-            r"openssl|\btls\b|\bssl\b",
-            re.IGNORECASE,
-        ),
-    ),
-    "custom_network_protocol": (
-        ("network_endpoints",),
-        re.compile(
-            r"\bsocket\b|sendto|recvfrom|cfstream|nw_connection|websocket|ws://|wss://|"
-            r"quic|grpc|protobuf|http://|https://|nsurlsession|cfnetwork|curl_|okhttp|retrofit",
-            re.IGNORECASE,
-        ),
-    ),
-    "payment_or_iap_logic": (
-        (),
-        re.compile(
-            r"storekit|skpayment|skproduct|appstorereceipt|inappbilling|billingclient|"
-            r"\biap\b|purchase|receipt|alipay|wechatpay|wxpay|stripe|applepay|pkpayment|"
-            r"wallet|checkout",
-            re.IGNORECASE,
-        ),
-    ),
-    "auth_or_session_management": (
-        ("secrets",),
-        re.compile(
-            r"oauth|\bjwt\b|lacontext|localauthentication|secitem|keychain|biometric|"
-            r"touchid|faceid|refresh_token|access_token|session_token|bearer|login|signin|"
-            r"authenticate|credential|keystore",
-            re.IGNORECASE,
-        ),
-    ),
-    "native_bridge_or_js_interface": (
-        ("unsafe_api",),
-        re.compile(
-            r"wkwebview|uiwebview|wkscriptmessage|javascriptinterface|addjavascriptinterface|"
-            r"evaluatejavascript|jsbridge|openurl|universal.?link|applink|url.?scheme|"
-            r"deeplink|webkit",
-            re.IGNORECASE,
-        ),
-    ),
-    "sql_or_local_storage": (
-        (),
-        re.compile(
-            r"sqlite|sqlcipher|coredata|nsmanagedobject|realm|mmkv|leveldb|rocksdb|"
-            r"sharedpreferences|nsuserdefaults|roomdatabase|fmdb|keychain",
-            re.IGNORECASE,
-        ),
-    ),
-    "memory_corruption_primitives": (
-        ("unsafe_api",),
-        re.compile(
-            r"\bstrcpy\b|\bstrcat\b|\bsprintf\b|\bvsprintf\b|\bgets\b|\bscanf\b|"
-            r"\bsscanf\b|\bmemcpy\b|\bmemmove\b|\balloca\b|\bstrncpy\b",
-            re.IGNORECASE,
-        ),
-    ),
+    rule_id: (cats, re.compile(pat, re.IGNORECASE))
+    for rule_id, (cats, pat) in {
+        "anti_debug_active": (("anti_debug",), r"ptrace|pt_deny_attach|p_traced|sysctl|getppid|task_get_exception_ports|tracerpid|prctl|amibeingdebugged|debugserver"),
+        "jailbreak_or_root_detection": (("environment_detection",), r"cydia|substrate|substitute|libhooker|magisk|supersu|jailbreak|/bin/bash|/usr/sbin/sshd|/etc/apt|/sbin/su|/system/xbin/su|sileo|zebra|checkra1n|unc0ver|dopamine|palera1n|rootbeer|ro\.debuggable|test-keys"),
+        "frida_or_hook_detection": (("environment_detection",), r"frida|gum-js-loop|gmain|linjector|cycript|mshook|substrate|dobby|fishhook|dyld_image|_dyld_get_image_name|xposed|lsposed|edxposed|inline.?hook|27042"),
+        "dynamic_code_loading": (("dynamic_loading",), r"\bdlopen\b|\bdlsym\b|dexclassloader|pathclassloader|inmemorydexclassloader|nsclassfromstring|nsselectorfromstring|method_exchangeimplementations|class_replacemethod|objc_getclass|loadlibrary"),
+        "custom_crypto_or_obfuscation": (("crypto_constants", "weak_crypto"), r"\baes\b|chacha|salsa|\brsa\b|ecdsa|ecdh|hmac|sha256|sha512|pbkdf|hkdf|cipher|encrypt|decrypt|cccrypt|evp_|seckey|whitebox|obfuscat|sign_request|x-sign"),
+        "weak_crypto_primitives": (("weak_crypto", "crypto_constants"), r"\bmd5\b|cc_md5|\bsha1\b|cc_sha1|\brc4\b|\bdes\b|3des|des3|\becb\b|aes/ecb|kccoptionalecbmode"),
+        "hardcoded_secrets_or_keys": (("secrets",), r"begin (?:rsa |ec |openssh )?private key|akia[0-9a-z]{16}|aiza[0-9a-z_-]{20}|sk_live_|ghp_|xox[baprs]-|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|password\s*=|passwd|eyj[a-z0-9_-]{10,}\."),
+        "tls_pinning_or_custom_trust": (("tls_trust",), r"sectrust|ssl_ctx|x509|certificat|pinning|pinned|nsurlsession|urlsession|afsecuritypolicy|trustkit|okhttp|certificatepinner|trustmanager|servertrust|didreceivechallenge|sslcontext|boringssl|cfnetwork|\btls\b"),
+        "tls_verification_bypass": (("tls_trust", "network_endpoints"), r"sectrust|ssl_ctx|ssl_verify|x509|trustmanager|hostnameverifier|nsallowsarbitraryloads|allowinvalidcertificates|validatesdomainname|didreceivechallenge|http://|cleartext|nsurlsession|cfnetwork|boringssl|openssl|\btls\b|\bssl\b"),
+        "custom_network_protocol": (("network_endpoints",), r"\bsocket\b|sendto|recvfrom|cfstream|nw_connection|websocket|ws://|wss://|quic|grpc|protobuf|http://|https://|nsurlsession|cfnetwork|curl_|okhttp|retrofit"),
+        "payment_or_iap_logic": ((), r"storekit|skpayment|skproduct|appstorereceipt|inappbilling|billingclient|\biap\b|purchase|receipt|alipay|wechatpay|wxpay|stripe|applepay|pkpayment|wallet|checkout"),
+        "auth_or_session_management": (("secrets",), r"oauth|\bjwt\b|lacontext|localauthentication|secitem|keychain|biometric|touchid|faceid|refresh_token|access_token|session_token|bearer|login|signin|authenticate|credential|keystore"),
+        "native_bridge_or_js_interface": (("unsafe_api",), r"wkwebview|uiwebview|wkscriptmessage|javascriptinterface|addjavascriptinterface|evaluatejavascript|jsbridge|openurl|universal.?link|applink|url.?scheme|deeplink|webkit"),
+        "sql_or_local_storage": ((), r"sqlite|sqlcipher|coredata|nsmanagedobject|realm|mmkv|leveldb|rocksdb|sharedpreferences|nsuserdefaults|roomdatabase|fmdb|keychain"),
+        "memory_corruption_primitives": (("unsafe_api",), r"\bstrcpy\b|\bstrcat\b|\bsprintf\b|\bvsprintf\b|\bgets\b|\bscanf\b|\bsscanf\b|\bmemcpy\b|\bmemmove\b|\balloca\b|\bstrncpy\b"),
+    }.items()
 }
 
 
@@ -729,6 +519,31 @@ class DecisionClient:
         raise DecisionAPIError(f"Decisions API 调用失败：{last_error}")
 
 
+def _parse_rules_list(
+    raw_rules: Sequence[Any],
+    *,
+    default_category: str,
+    auto_id_prefix: str | None = None,
+    label: str = "规则集",
+) -> tuple[MatrixRule, ...]:
+    rules: list[MatrixRule] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(raw_rules):
+        if not isinstance(entry, dict):
+            raise ToolInputError(f"{label}中存在非对象规则项")
+        default_id = f"{auto_id_prefix}_{idx + 1}" if auto_id_prefix else ""
+        rule_id = str(entry.get("id", default_id)).strip()
+        category = str(entry.get("category", default_category)).strip() or default_category
+        instructions = str(entry.get("instructions", "")).strip()
+        if not rule_id or not instructions:
+            raise ToolInputError(f"{label}中每条规则必须包含非空 id 和 instructions")
+        if rule_id in seen:
+            raise ToolInputError(f"{label}中存在重复规则 id")
+        seen.add(rule_id)
+        rules.append(MatrixRule(id=rule_id, category=category, instructions=instructions))
+    return tuple(rules)
+
+
 def _parse_ruleset_dict(raw: Any, fallback_name: str) -> Ruleset:
     if not isinstance(raw, dict):
         raise ToolInputError("规则文件顶层必须是对象")
@@ -737,21 +552,7 @@ def _parse_ruleset_dict(raw: Any, fallback_name: str) -> Ruleset:
     raw_rules = raw.get("rules")
     if not isinstance(raw_rules, list) or not raw_rules:
         raise ToolInputError("规则集必须包含非空 rules 列表")
-    rules: list[MatrixRule] = []
-    seen: set[str] = set()
-    for entry in raw_rules:
-        if not isinstance(entry, dict):
-            raise ToolInputError("规则集中存在非对象规则项")
-        rule_id = str(entry.get("id", "")).strip()
-        category = str(entry.get("category", "general")).strip() or "general"
-        instructions = str(entry.get("instructions", "")).strip()
-        if not rule_id or not instructions:
-            raise ToolInputError("每条规则都必须包含非空 id 和 instructions")
-        if rule_id in seen:
-            raise ToolInputError("规则集存在重复规则 id")
-        seen.add(rule_id)
-        rules.append(MatrixRule(id=rule_id, category=category, instructions=instructions))
-    return Ruleset(name=name, description=description, rules=tuple(rules))
+    return Ruleset(name=name, description=description, rules=_parse_rules_list(raw_rules, default_category="general"))
 
 
 def list_rulesets(extra_dir: Path | None = None) -> dict[str, Ruleset | Path]:
@@ -783,21 +584,7 @@ def load_ruleset(name: str, *, extra_dir: Path | None = None) -> Ruleset:
 
 
 def parse_inline_rules(items: list[dict[str, Any]]) -> tuple[MatrixRule, ...]:
-    rules: list[MatrixRule] = []
-    seen: set[str] = set()
-    for idx, item in enumerate(items):
-        if not isinstance(item, dict):
-            raise ToolInputError("custom_rules 中每项必须是对象")
-        rule_id = str(item.get("id", f"custom_{idx + 1}")).strip()
-        category = str(item.get("category", "custom")).strip() or "custom"
-        instructions = str(item.get("instructions", "")).strip()
-        if not rule_id or not instructions:
-            raise ToolInputError("custom_rules 中每条规则必须包含非空 id 和 instructions")
-        if rule_id in seen:
-            raise ToolInputError("custom_rules 中存在重复规则 id")
-        seen.add(rule_id)
-        rules.append(MatrixRule(id=rule_id, category=category, instructions=instructions))
-    return tuple(rules)
+    return _parse_rules_list(items, default_category="custom", auto_id_prefix="custom", label="custom_rules")
 
 
 def _flatten_security_scan(scan: Any, *, max_items: int) -> list[dict[str, Any]]:
@@ -884,60 +671,27 @@ class ProgramSemanticCache:
                     bucket.popitem(last=False)
                 bucket[norm_key] = cleaned
 
-    def put_many(self, program_id: str, entries: Mapping[str, Mapping[str, Any]]) -> None:
-        if not program_id or not entries:
-            return
-        with self._lock:
-            for key, label in entries.items():
-                self.put(program_id, key, label)
-
     def get(self, program_id: str, key: str) -> dict[str, Any] | None:
         norm_key = str(key or "").strip()
         if not program_id or not norm_key:
             return None
         with self._lock:
             bucket = self._store.get(program_id)
-            if bucket is None:
-                return None
-            val = bucket.get(norm_key)
-            if val is None:
+            val = bucket.get(norm_key) if bucket is not None else None
+            if val is None or bucket is None:
                 return None
             bucket.move_to_end(norm_key)
             self._store.move_to_end(program_id)
             return dict(val)
 
-    def get_many(self, program_id: str, keys: Iterable[str]) -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
-        with self._lock:
-            bucket = self._store.get(program_id)
-            if bucket is None:
-                return out
-            for raw_key in keys:
-                k = str(raw_key or "").strip()
-                if not k:
-                    continue
-                val = bucket.get(k)
-                if val is not None:
-                    bucket.move_to_end(k)
-                    out[k] = dict(val)
-            if out:
-                self._store.move_to_end(program_id)
-        return out
-
     def stats(self, program_id: str) -> dict[str, int]:
         with self._lock:
             bucket = self._store.get(program_id)
-            if bucket is None:
-                return {"cached_labels": 0}
-            return {"cached_labels": len(bucket)}
+            return {"cached_labels": len(bucket) if bucket is not None else 0}
 
     def clear_program(self, program_id: str) -> None:
         with self._lock:
             self._store.pop(program_id, None)
-
-    def clear_all(self) -> None:
-        with self._lock:
-            self._store.clear()
 
 
 class FastEnricherCircuitBreaker:
@@ -958,27 +712,25 @@ class FastEnricherCircuitBreaker:
         self._consecutive_failures = 0
         self._opened_at = 0.0
 
+    def _refresh_locked(self, now: float | None = None) -> float:
+        if self._state == "open":
+            elapsed = (time.monotonic() if now is None else now) - self._opened_at
+            if elapsed >= self.cooldown_seconds:
+                self._state = "half_open"
+                return 0.0
+            return round(self.cooldown_seconds - elapsed, 2)
+        return 0.0
+
     @property
     def state(self) -> str:
         with self._lock:
-            if (
-                self._state == "open"
-                and (time.monotonic() - self._opened_at) >= self.cooldown_seconds
-            ):
-                self._state = "half_open"
+            self._refresh_locked()
             return self._state
 
     def allow_request(self) -> bool:
         with self._lock:
-            if self._state == "closed":
-                return True
-            if self._state == "open":
-                if (time.monotonic() - self._opened_at) >= self.cooldown_seconds:
-                    self._state = "half_open"
-                    return True
-                return False
-            # half_open 允许单次试探
-            return True
+            self._refresh_locked()
+            return self._state != "open"
 
     def record_success(self) -> None:
         with self._lock:
@@ -995,17 +747,9 @@ class FastEnricherCircuitBreaker:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            now = time.monotonic()
-            state = self._state
-            remaining = 0.0
-            if state == "open":
-                elapsed = now - self._opened_at
-                if elapsed >= self.cooldown_seconds:
-                    state = "half_open"
-                else:
-                    remaining = round(self.cooldown_seconds - elapsed, 2)
+            remaining = self._refresh_locked()
             return {
-                "state": state,
+                "state": self._state,
                 "consecutive_failures": self._consecutive_failures,
                 "timeout_seconds": self.timeout_seconds,
                 "cooldown_remaining_seconds": remaining,
@@ -1031,36 +775,24 @@ def _parse_hex_addr(raw: Any) -> int | None:
 
 
 def _resolve_xref_cache_path(workspace: Any, program_id: str) -> Path | None:
-    xref_path_fn = getattr(workspace, "xref_cache_path", None)
-    if callable(xref_path_fn):
+    for attr, suffix in (
+        ("xref_cache_path", None),
+        ("search_index_path", ".mcp_index.sqlite3"),
+        ("memory_mirror_path", ".mcp_mem.bin"),
+    ):
+        fn = getattr(workspace, attr, None)
+        if not callable(fn):
+            continue
         try:
-            path = xref_path_fn(program_id)
-            if path is not None:
-                return Path(path)
+            path = fn(program_id)
         except Exception:
-            pass
-    search_path_fn = getattr(workspace, "search_index_path", None)
-    if callable(search_path_fn):
-        try:
-            search_path = search_path_fn(program_id)
-            if search_path is not None:
-                text = str(search_path)
-                if text.endswith(".mcp_index.sqlite3"):
-                    return Path(text.removesuffix(".mcp_index.sqlite3") + ".mcp_xrefs.bin")
-                return Path(search_path).with_suffix(".mcp_xrefs.bin")
-        except Exception:
-            pass
-    mirror_path_fn = getattr(workspace, "memory_mirror_path", None)
-    if callable(mirror_path_fn):
-        try:
-            mirror_path = mirror_path_fn(program_id)
-            if mirror_path is not None:
-                text = str(mirror_path)
-                if text.endswith(".mcp_mem.bin"):
-                    return Path(text.removesuffix(".mcp_mem.bin") + ".mcp_xrefs.bin")
-                return Path(mirror_path).with_suffix(".mcp_xrefs.bin")
-        except Exception:
-            pass
+            continue
+        if path is None:
+            continue
+        if suffix is None:
+            return Path(path)
+        text = str(path)
+        return Path(text.removesuffix(suffix) + ".mcp_xrefs.bin") if text.endswith(suffix) else Path(path).with_suffix(".mcp_xrefs.bin")
     return None
 
 
@@ -1400,13 +1132,9 @@ class TriagePlugin:
         return res
 
     def status_summary(self) -> dict[str, object]:
-        env_proxy = bool(
-            os.environ.get("HTTPS_PROXY")
-            or os.environ.get("https_proxy")
-            or os.environ.get("HTTP_PROXY")
-            or os.environ.get("http_proxy")
-            or os.environ.get("ALL_PROXY")
-            or os.environ.get("all_proxy")
+        env_proxy = any(
+            os.environ.get(k)
+            for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
         )
         return {
             "enabled": self.enabled,
@@ -1567,7 +1295,7 @@ class TriagePlugin:
                 "fingerprints_used": False,
                 "stage2_refined_count": 0,
                 "ranked": [],
-                "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
+                "usage": _usage(),
             }
 
         unnamed_count = sum(
@@ -1725,11 +1453,7 @@ class TriagePlugin:
             "fingerprints_used": fingerprints_used,
             "stage2_refined_count": stage2_refined_count,
             "ranked": filtered_scored[:top_k],
-            "usage": {
-                "input_tokens": total_in,
-                "output_tokens": total_out,
-                "requests_made": total_reqs,
-            },
+            "usage": _usage(total_in, total_out, total_reqs),
         }
         if (
             candidates is None
@@ -1770,7 +1494,7 @@ class TriagePlugin:
                 "kept": [],
                 "needs_review": [],
                 "filtered_out": [],
-                "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
+                "usage": _usage(),
             }
 
         snippets_map = snippets or {}
@@ -1824,11 +1548,7 @@ class TriagePlugin:
             "kept": kept,
             "needs_review": needs_review,
             "filtered_out": filtered_out,
-            "usage": {
-                "input_tokens": total_in,
-                "output_tokens": total_out,
-                "requests_made": total_reqs,
-            },
+            "usage": _usage(total_in, total_out, total_reqs),
         }
 
     def enhance_security_scan(
@@ -1900,34 +1620,25 @@ class TriagePlugin:
         result = client.evaluate(evidence, questions)
         scan_counts, non_scan_text = _parse_evidence_sections(evidence)
 
-        all_rows: list[dict[str, Any]] = []
-        triggered: list[dict[str, Any]] = []
-        by_category: dict[str, dict[str, int]] = {}
+        raw_rows: list[dict[str, Any]] = []
         for rule in rules:
             ans = result.answers.get(rule.id, {})
             raw_prob = float(ans.get("noul", 0.0))
             conf = float(ans.get("confidence", 0.0))
             backed = _rule_has_raw_evidence(rule.id, scan_counts, non_scan_text)
             effective_prob = raw_prob if backed else min(raw_prob, _UNGATED_PROBABILITY_CAP)
-            is_hit = backed and effective_prob >= min_probability
             row: dict[str, Any] = {
                 "id": rule.id,
                 "category": rule.category,
                 "probability": round(effective_prob, 4),
                 "confidence": round(conf, 4),
                 "evidence_backed": backed,
-                "triggered": is_hit,
             }
             if not backed and raw_prob > effective_prob:
                 row["raw_probability"] = round(raw_prob, 4)
-            all_rows.append(row)
-            cat_bucket = by_category.setdefault(rule.category, {"total": 0, "triggered": 0})
-            cat_bucket["total"] += 1
-            if is_hit:
-                cat_bucket["triggered"] += 1
-                triggered.append(row)
+            raw_rows.append(row)
 
-        triggered.sort(key=lambda item: (item["probability"], item["confidence"]), reverse=True)
+        all_rows, triggered, by_category = self._tally_matrix_rows(raw_rows, min_probability)
         payload = {
             "program_id": program_id,
             "ruleset": loaded.name,
@@ -1939,11 +1650,7 @@ class TriagePlugin:
             "evidence_sources": sources,
             "skipped_sources": skipped,
             "cached": False,
-            "usage": {
-                "input_tokens": result.input_tokens,
-                "output_tokens": result.output_tokens,
-                "requests_made": result.requests_made,
-            },
+            "usage": _usage(result.input_tokens, result.output_tokens, result.requests_made),
         }
         if not custom_rules:
             if len(self._matrix_cache) >= 64:
@@ -1951,24 +1658,27 @@ class TriagePlugin:
             self._matrix_cache[(program_id, loaded.name)] = payload
         return payload
 
-    def _rethreshold_matrix(
-        self, cached: dict[str, Any], *, min_probability: float
-    ) -> dict[str, Any]:
+    @staticmethod
+    def _tally_matrix_rows(
+        rows: Sequence[Mapping[str, Any]], min_probability: float
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]]]:
         all_rows: list[dict[str, Any]] = []
         triggered: list[dict[str, Any]] = []
         by_category: dict[str, dict[str, int]] = {}
-        for item in cached["all_rules"]:
-            prob = float(item["probability"])
-            backed = bool(item.get("evidence_backed", True))
-            is_hit = backed and prob >= min_probability
+        for item in rows:
+            is_hit = bool(item.get("evidence_backed", True)) and float(item["probability"]) >= min_probability
             row = {**item, "triggered": is_hit}
             all_rows.append(row)
-            cat_bucket = by_category.setdefault(str(row["category"]), {"total": 0, "triggered": 0})
-            cat_bucket["total"] += 1
+            bucket = by_category.setdefault(str(row["category"]), {"total": 0, "triggered": 0})
+            bucket["total"] += 1
             if is_hit:
-                cat_bucket["triggered"] += 1
+                bucket["triggered"] += 1
                 triggered.append(row)
-        triggered.sort(key=lambda item: (item["probability"], item["confidence"]), reverse=True)
+        triggered.sort(key=lambda r: (r["probability"], r["confidence"]), reverse=True)
+        return all_rows, triggered, by_category
+
+    def _rethreshold_matrix(self, cached: dict[str, Any], *, min_probability: float) -> dict[str, Any]:
+        all_rows, triggered, by_category = self._tally_matrix_rows(cached["all_rules"], min_probability)
         return {
             **cached,
             "triggered_count": len(triggered),
@@ -1976,7 +1686,7 @@ class TriagePlugin:
             "by_category": by_category,
             "all_rules": all_rows,
             "cached": True,
-            "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
+            "usage": _usage(),
         }
 
     def _cache_preset_results(
@@ -2015,6 +1725,28 @@ class TriagePlugin:
                 continue
             for key in keys:
                 self.semantic_cache.put(program_id, key, label)
+
+    @staticmethod
+    def _run_chunks(
+        chunks: Sequence[tuple[int, list[dict[str, Any]]]],
+        worker: Callable[[tuple[int, list[dict[str, Any]]]], tuple[list[dict[str, Any]], int, int, int]],
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        rows: list[dict[str, Any]] = []
+        tin = tout = treq = 0
+        if len(chunks) == 1:
+            results_iter: Sequence[tuple[list[dict[str, Any]], int, int, int]] = (worker(chunks[0]),)
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(_BATCH_CONCURRENT_CHUNKS, len(chunks)),
+                thread_name_prefix="triage-batch",
+            ) as pool:
+                results_iter = list(pool.map(worker, chunks))
+        for rows_c, i_tok, o_tok, reqs in results_iter:
+            rows.extend(rows_c)
+            tin += i_tok
+            tout += o_tok
+            treq += reqs
+        return rows, _usage(tin, tout, treq)
 
     def evaluate_batch(
         self,
@@ -2074,27 +1806,7 @@ class TriagePlugin:
                 res = client.evaluate("\n".join(lines), preset_qs)
                 return postprocessor(res.answers), res.input_tokens, res.output_tokens, res.requests_made
 
-            all_rows: list[dict[str, Any]] = []
-            total_in = 0
-            total_out = 0
-            total_reqs = 0
-            if len(chunks) == 1:
-                rows_c, tin, tout, treq = _run_preset_chunk(chunks[0])
-                all_rows.extend(rows_c)
-                total_in += tin
-                total_out += tout
-                total_reqs += treq
-            else:
-                with ThreadPoolExecutor(
-                    max_workers=min(_BATCH_CONCURRENT_CHUNKS, len(chunks)),
-                    thread_name_prefix="triage-batch",
-                ) as pool:
-                    for rows_c, tin, tout, treq in pool.map(_run_preset_chunk, chunks):
-                        all_rows.extend(rows_c)
-                        total_in += tin
-                        total_out += tout
-                        total_reqs += treq
-
+            all_rows, usage = self._run_chunks(chunks, _run_preset_chunk)
             self._cache_preset_results(program_id, preset_name, all_rows)
             return {
                 "mode": "preset",
@@ -2103,11 +1815,7 @@ class TriagePlugin:
                 "evaluated": len(capped_items),
                 "chunks_executed": len(chunks),
                 "results": all_rows[:top_k],
-                "usage": {
-                    "input_tokens": total_in,
-                    "output_tokens": total_out,
-                    "requests_made": total_reqs,
-                },
+                "usage": usage,
             }
 
         if questions is not None:
@@ -2131,11 +1839,7 @@ class TriagePlugin:
                 "mode": "questions",
                 "evaluated": len(normalized_qs),
                 "answers": remapped_answers,
-                "usage": {
-                    "input_tokens": res.input_tokens,
-                    "output_tokens": res.output_tokens,
-                    "requests_made": res.requests_made,
-                },
+                "usage": _usage(res.input_tokens, res.output_tokens, res.requests_made),
             }
 
         if not items:
@@ -2193,26 +1897,7 @@ class TriagePlugin:
                 chunk_rows.append(row)
             return chunk_rows, res.input_tokens, res.output_tokens, res.requests_made
 
-        results: list[dict[str, Any]] = []
-        total_in = 0
-        total_out = 0
-        total_reqs = 0
-        if len(chunks) == 1:
-            rows_c, tin, tout, treq = _run_items_chunk(chunks[0])
-            results.extend(rows_c)
-            total_in += tin
-            total_out += tout
-            total_reqs += treq
-        else:
-            with ThreadPoolExecutor(
-                max_workers=min(_BATCH_CONCURRENT_CHUNKS, len(chunks)),
-                thread_name_prefix="triage-batch",
-            ) as pool:
-                for rows_c, tin, tout, treq in pool.map(_run_items_chunk, chunks):
-                    results.extend(rows_c)
-                    total_in += tin
-                    total_out += tout
-                    total_reqs += treq
+        results, usage = self._run_chunks(chunks, _run_items_chunk)
 
         if program_id:
             for row in results:
@@ -2243,11 +1928,7 @@ class TriagePlugin:
             "evaluated": len(capped_items),
             "chunks_executed": len(chunks),
             "results": results[:top_k],
-            "usage": {
-                "input_tokens": total_in,
-                "output_tokens": total_out,
-                "requests_made": total_reqs,
-            },
+            "usage": usage,
         }
 
     def patch_diff_triage(
@@ -2281,26 +1962,24 @@ class TriagePlugin:
             offset=0,
         )
         diff_summary = diff_result.get("summary", {})
-        added_count = int(diff_summary.get("added_count", 0))
-        removed_count = int(diff_summary.get("removed_count", 0))
-        modified_count = int(diff_summary.get("modified_count", 0))
         selected = list(diff_result.get("changes", []))
+        base_summary: dict[str, Any] = {
+            "added_count": int(diff_summary.get("added_count", 0)),
+            "removed_count": int(diff_summary.get("removed_count", 0)),
+            "modified_count": int(diff_summary.get("modified_count", 0)),
+            "matched_count": int(diff_summary.get("matched_count", 0)),
+            "by_match_method": dict(diff_summary.get("by_match_method", {})),
+            "evaluated": len(selected),
+        }
 
         if not selected:
             return {
                 "old_program_id": old_program_id,
                 "new_program_id": new_program_id,
-                "summary": {
-                    "added_count": added_count,
-                    "removed_count": removed_count,
-                    "modified_count": modified_count,
-                    "matched_count": int(diff_summary.get("matched_count", 0)),
-                    "by_match_method": dict(diff_summary.get("by_match_method", {})),
-                    "evaluated": 0,
-                },
+                "summary": base_summary,
                 "high_signal": [],
                 "all_changes": [],
-                "usage": {"input_tokens": 0, "output_tokens": 0, "requests_made": 0},
+                "usage": _usage(),
             }
 
         evaluated = self.evaluate_batch(
@@ -2319,28 +1998,15 @@ class TriagePlugin:
             if float(r.get("is_high_signal", 0.0)) >= 0.5
             or float(r.get("audit_priority", 0.0)) >= 3.5
             or r.get("change_nature")
-            in {
-                "security_vuln_fix",
-                "crypto_protocol_change",
-                "anti_tamper_hardening",
-                "new_attack_surface",
-            }
+            in {"security_vuln_fix", "crypto_protocol_change", "anti_tamper_hardening", "new_attack_surface"}
         ]
         return {
             "old_program_id": old_program_id,
             "new_program_id": new_program_id,
-            "summary": {
-                "added_count": added_count,
-                "removed_count": removed_count,
-                "modified_count": modified_count,
-                "matched_count": int(diff_summary.get("matched_count", 0)),
-                "by_match_method": dict(diff_summary.get("by_match_method", {})),
-                "evaluated": len(selected),
-                "high_signal_count": len(high_signal),
-            },
+            "summary": {**base_summary, "high_signal_count": len(high_signal)},
             "high_signal": high_signal,
             "all_changes": rows,
-            "usage": evaluated.get("usage", {"input_tokens": 0, "output_tokens": 0, "requests_made": 0}),
+            "usage": evaluated.get("usage", _usage()),
         }
 
 

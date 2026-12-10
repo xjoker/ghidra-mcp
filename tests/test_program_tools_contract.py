@@ -1,10 +1,12 @@
 from contextlib import contextmanager
 from pathlib import Path
+import threading
+import time
 
 import pytest
 
 from ghidra_mcp.registry import ToolRegistry
-from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
+from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, WorkspaceError
 
 
 class FakeCompilerSpec:
@@ -454,3 +456,101 @@ def test_deterministic_program_id_across_restarts_and_save_cache_invalidation(
     assert (id_a1, "symbols_index") not in ws1._artifact_cache
     assert (id_a1, "functions_index") not in ws1._artifact_cache
     assert (id_a1, "other_index") in ws1._artifact_cache
+
+
+def test_transparent_auto_reopen_after_restart_and_explicit_close_guard(
+    tmp_path: Path,
+) -> None:
+    install_dir = tmp_path / "ghidra"
+    install_dir.mkdir()
+    write_ghidra_version(install_dir)
+    binary = tmp_path / "sample.bin"
+    binary.write_bytes(b"sample-binary-for-reopen")
+    projects = tmp_path / "projects"
+
+    reopen_calls: list[tuple[Path, str]] = []
+
+    class RestorableFakePyGhidra(FakePyGhidra):
+        def __init__(self, delay_reopen: float = 0.0) -> None:
+            super().__init__()
+            self.delay_reopen = delay_reopen
+
+        @contextmanager
+        def _program_context_factory(self, binary_path: Path, **options: object):
+            self.open_options.append(options)
+            loc = options.get("project_location")
+            pname = options.get("project_name")
+            if isinstance(loc, Path) and isinstance(pname, str):
+                (loc / f"{pname}.gpr").write_text("<PROJECT/>", encoding="utf-8")
+            yield FakeAPI(binary_path)
+
+        @contextmanager
+        def _existing_project_context_factory(
+            self, *, project_location: Path, project_name: str
+        ):
+            if self.delay_reopen > 0:
+                time.sleep(self.delay_reopen)
+            reopen_calls.append((project_location, project_name))
+            yield FakeAPI(project_location / project_name)
+
+    # 1. Open a program in ws1 so .gpr and .mcp_session.json are persisted on disk.
+    ws1 = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=RestorableFakePyGhidra()),
+        project_location=projects,
+    )
+    program_id = ws1.open(binary, analyze=False)
+    ws1.close_all()
+
+    # 2. Simulate container restart: brand-new workspace pointing at the same project_location.
+    ws2 = ProgramWorkspace(
+        GhidraRuntime(
+            install_dir=install_dir, pyghidra_module=RestorableFakePyGhidra(delay_reopen=0.05)
+        ),
+        project_location=projects,
+    )
+    assert not ws2.contains(program_id)
+
+    # 3. Concurrent get() calls transparently auto-reopen ONCE without duplicate opens.
+    results: list[object] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(4)
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            results.append(ws2.get(program_id))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert not errors
+    assert len(results) == 4
+    assert len({id(api) for api in results}) == 1
+    assert len(reopen_calls) == 1
+    assert ws2.contains(program_id)
+    assert ws2.describe(program_id)["program_id"] == program_id
+
+    # 4. Explicitly closed programs MUST NOT be auto-reopened by get().
+    ws2.close(program_id)
+    assert not ws2.contains(program_id)
+    with pytest.raises(WorkspaceError, match="程序会话不存在"):
+        ws2.get(program_id)
+    assert len(reopen_calls) == 1
+
+    # 5. Explicitly re-opening clears the closed guard and makes get() work again.
+    reopened = ws2.restore_program(program_id)
+    assert reopened.program_id == program_id
+    assert reopened.reused is False
+    assert len(reopen_calls) == 2
+    assert ws2.get(program_id) is not None
+
+    # 6. Unknown program_id still raises WorkspaceError.
+    with pytest.raises(WorkspaceError, match="程序会话不存在"):
+        ws2.get("deadbeef" * 4)
+
+    ws2.close_all()

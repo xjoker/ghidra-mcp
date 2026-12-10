@@ -1366,6 +1366,7 @@ class ProgramWorkspace:
         self._prewarm_cancel_hook = prewarm_cancel_hook
         self._close_hook = close_hook
         self._programs: dict[str, _ProgramRecord] = {}
+        self._explicitly_closed: set[str] = set()
         self._lock = RLock()
         # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
         self._project_locks = ProgramLocks()
@@ -1601,6 +1602,7 @@ class ProgramWorkspace:
                     session_fat_arch,
                     session_source,
                 )
+                self._explicitly_closed.discard(program_id)
             get_program = getattr(api, "getCurrentProgram", None)
             should_prewarm = bool(analyze)
             if callable(get_program):
@@ -1655,12 +1657,17 @@ class ProgramWorkspace:
             return project_name, src, fat_arch
         return None
 
-    def restore_program(self, program_id: str) -> OpenedProgram:
-        """从磁盘会话清单与 .gpr 项目直接恢复历史会话，不要求原始二进制仍存在于磁盘。"""
-
+    def _restore_from_manifest(
+        self,
+        program_id: str,
+        *,
+        allow_explicitly_closed: bool,
+    ) -> OpenedProgram:
         with self._lock:
             if program_id in self._programs:
                 return OpenedProgram(program_id, True)
+            if not allow_explicitly_closed and program_id in self._explicitly_closed:
+                raise WorkspaceError(f"程序会话不存在：{program_id}")
         found = self._find_restorable_manifest(program_id)
         if found is None or self.project_location is None:
             raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}")
@@ -1670,6 +1677,8 @@ class ProgramWorkspace:
             with self._lock:
                 if program_id in self._programs:
                     return OpenedProgram(program_id, True)
+                if not allow_explicitly_closed and program_id in self._explicitly_closed:
+                    raise WorkspaceError(f"程序会话不存在：{program_id}")
                 existing = next(
                     (
                         existing_id
@@ -1698,6 +1707,7 @@ class ProgramWorkspace:
                     fat_arch,
                     source,
                 )
+                self._explicitly_closed.discard(program_id)
             get_program = getattr(api, "getCurrentProgram", None)
             should_prewarm = False
             if callable(get_program):
@@ -1707,6 +1717,27 @@ class ProgramWorkspace:
             if should_prewarm:
                 self._invoke_prewarm(program_id)
         return OpenedProgram(program_id, False)
+
+    def restore_program(self, program_id: str) -> OpenedProgram:
+        """从磁盘会话清单与 .gpr 项目直接恢复历史会话，不要求原始二进制仍存在于磁盘。"""
+
+        return self._restore_from_manifest(program_id, allow_explicitly_closed=True)
+
+    def _try_auto_reopen(self, program_id: str) -> bool:
+        """当 program_id 不在内存会话表但磁盘存在可恢复清单时，透明自动恢复（analyze=False）。"""
+
+        if self.project_location is None:
+            return False
+        try:
+            opened = self._restore_from_manifest(program_id, allow_explicitly_closed=False)
+        except WorkspaceError:
+            return False
+        except Exception:
+            _LOGGER.warning("透明自动恢复程序会话 %s 失败", program_id, exc_info=True)
+            return False
+        if not opened.reused:
+            _LOGGER.info("已从磁盘透明自动恢复程序会话：%s", program_id)
+        return opened.program_id == program_id
 
     @staticmethod
     def _write_session_manifest(
@@ -1751,10 +1782,16 @@ class ProgramWorkspace:
 
     def get(self, program_id: str) -> Any:
         with self._lock:
-            try:
-                return self._programs[program_id].api
-            except KeyError as error:
-                raise WorkspaceError(f"程序会话不存在：{program_id}") from error
+            record = self._programs.get(program_id)
+            if record is not None:
+                return record.api
+            explicitly_closed = program_id in self._explicitly_closed
+        if not explicitly_closed and self._try_auto_reopen(program_id):
+            with self._lock:
+                record = self._programs.get(program_id)
+                if record is not None:
+                    return record.api
+        raise WorkspaceError(f"程序会话不存在：{program_id}")
 
     def contains(self, program_id: str) -> bool:
         """仅查询 Python 会话表，不触碰 Program 或其他 Ghidra API。"""
@@ -1917,6 +1954,7 @@ class ProgramWorkspace:
             self.runtime.save(record.api)
         with self._lock:
             del self._programs[program_id]
+            self._explicitly_closed.add(program_id)
             self._objc_pending_programs.discard(program_id)
             self._objc_resolved_entries.pop(program_id, None)
             self._seed_catalogs.pop(program_id, None)

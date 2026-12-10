@@ -59,3 +59,33 @@ escape_hatch_prop = ""
 patch_marker = "ghidra-mcp patch:"
 reason = "Support batch-preloaded Swift demangled symbol outputs before analysis to avoid spawning one swift-demangle subprocess per symbol."
 upstream_pr_candidate = true
+
+[[overrides]]
+source = "ghidra/program/database/mem/MemoryMapDB.java"
+target_class = "ghidra.program.database.mem.MemoryMapDB"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Framework/SoftwareModeling/lib/SoftwareModeling.jar"
+escape_hatch_prop = ""
+patch_marker = "addrSetViews = new MemoryAddressSetViews();"
+reason = "Backport upstream Ghidra PR #10455: mark addrSetViews volatile and cache the rebuilt MemoryAddressSetViews instance to eliminate global synchronized rebuilds on every memory-set query."
+upstream_pr_candidate = false
+
+[[overrides]]
+source = "ghidra/app/plugin/core/analysis/OneShotAnalysisCommand.java"
+target_class = "ghidra.app.plugin.core.analysis.OneShotAnalysisCommand"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Features/Base/lib/Base.jar"
+escape_hatch_prop = ""
+patch_marker = "manager.removeListener(this);"
+reason = "Backport upstream Ghidra PR #9911 (12.2.1 OOM fix): release AddressSetView on completion/dispose and unregister the AutoAnalysisManagerListener when analysis ends."
+upstream_pr_candidate = false
+
+[[overrides]]
+source = "ghidra/app/plugin/core/disassembler/CallFixupAnalyzer.java"
+target_class = "ghidra.app.plugin.core.disassembler.CallFixupAnalyzer"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Features/Base/lib/Base.jar"
+escape_hatch_prop = ""
+patch_marker = "if (!repairedCallLocations.isEmpty() || !builtInAnalyzer)"
+reason = "Backport upstream Ghidra PR #10394: skip merging protectedLocations ranges into protectedLocs on empty built-in call-fixup repair batches."
+upstream_pr_candidate = false

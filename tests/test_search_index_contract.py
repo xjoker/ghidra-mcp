@@ -1,0 +1,562 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import nullcontext
+from pathlib import Path
+import sqlite3
+import threading
+import types
+from typing import Any
+
+import pytest
+
+from ghidra_mcp import memory_cache, search_index, xref_cache
+from ghidra_mcp.concurrency import ProgramLocks
+from ghidra_mcp.analysis_jobs import ProgramBusyError
+from ghidra_mcp.server import (
+    ControlToolExecutor,
+    GhidraToolExecutor,
+    InternalToolRunner,
+    _IN_BUSY_BYPASS,
+    _async_handler,
+    in_busy_bypass,
+)
+from ghidra_mcp.tools.listing import register_listing_tools as register_listing
+from ghidra_mcp.tools.navigation import register_navigation_tools as register_navigation
+from ghidra_mcp.tools.reverse import register_reverse_tools as register_reverse
+from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+
+
+# ---------------------------------------------------------------------------
+# P0-3: Busy-bypass context propagation & zero lockless ProgramDB reads
+# ---------------------------------------------------------------------------
+
+
+def test_internal_runner_sync_and_async_set_busy_bypass_in_both_branches() -> None:
+    seen: list[bool] = []
+
+    def reader(program_id: str) -> dict[str, Any]:
+        flag = in_busy_bypass()
+        seen.append(flag)
+        return {"program_id": program_id, "in_bypass": flag}
+
+    reader._can_bypass_program_busy = lambda bound: True  # type: ignore[attr-defined]
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            "fast_reader",
+            "快速读取。\n\n输入输出与副作用：只读。\n\n何时使用：测试。",
+            reader,
+        )
+    )
+
+    # 1. Busy branch (guard raises ProgramBusyError)
+    def busy_guard(pid: str) -> None:
+        raise ProgramBusyError(f"{pid} busy")
+
+    runner_busy = InternalToolRunner(registry, program_guard=busy_guard)
+    assert runner_busy.run_sync("fast_reader", {"program_id": "p1"})["in_bypass"] is True
+    assert in_busy_bypass() is False
+
+    res_async_busy = asyncio.run(runner_busy.run_async("fast_reader", {"program_id": "p1"}))
+    assert res_async_busy["in_bypass"] is True
+    assert in_busy_bypass() is False
+
+    # 2. Non-busy fast branch (guard succeeds, locks skipped via bypass)
+    executor = GhidraToolExecutor(max_workers=2)
+    control_executor = ControlToolExecutor(max_workers=2)
+    locks = ProgramLocks()
+    try:
+        runner_idle = InternalToolRunner(
+            registry,
+            executor=executor,
+            control_executor=control_executor,
+            program_locks=locks,
+            program_guard=lambda _pid: None,
+        )
+        assert runner_idle.run_sync("fast_reader", {"program_id": "p1"})["in_bypass"] is True
+        assert in_busy_bypass() is False
+
+        res_async_idle = asyncio.run(runner_idle.run_async("fast_reader", {"program_id": "p1"}))
+        assert res_async_idle["in_bypass"] is True
+        assert in_busy_bypass() is False
+
+        # 3. MCP _async_handler non-busy fast branch
+        wrapped = _async_handler(
+            registry.get("fast_reader"),  # type: ignore[arg-type]
+            executor,
+            control_executor,
+            locks,
+            lambda _pid: None,
+        )
+        res_mcp_idle = asyncio.run(wrapped(program_id="p1"))
+        assert res_mcp_idle["in_bypass"] is True
+        assert in_busy_bypass() is False
+    finally:
+        executor.shutdown()
+        control_executor.shutdown()
+
+    assert seen == [True, True, True, True, True]
+
+
+def test_strings_list_never_touches_program_db_in_busy_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_called = False
+
+    def fail_ensure(*_args: Any, **_kwargs: Any) -> Path | None:
+        nonlocal ensure_called
+        ensure_called = True
+        raise AssertionError("ensure_search_index must not be called during busy bypass")
+
+    monkeypatch.setattr("ghidra_mcp.tools.listing.ensure_search_index", fail_ensure)
+
+    bin_path = tmp_path / "prog.mcp_mem.bin"
+    meta_path = tmp_path / "prog.mcp_mem.meta.json"
+    payload = b"\x00\x00hello_mirror_string\x00\x00"
+    bin_path.write_bytes(payload)
+    mirror = memory_cache.MemoryMirror(
+        bin_path,
+        meta_path,
+        (memory_cache.MappedBlockMeta(start_text="00400000", size=len(payload), file_offset=0),),
+        len(payload),
+    )
+
+    class _MirrorOnlyWorkspace:
+        def __init__(self, active_mirror: memory_cache.MemoryMirror | None) -> None:
+            self._mirror = active_mirror
+
+        def search_index_path(self, _pid: str) -> Path:
+            return tmp_path / "missing.mcp_index.sqlite3"
+
+        def has_existing_memory_mirror(self, _pid: str) -> bool:
+            return self._mirror is not None
+
+        def get_existing_memory_mirror(self, _pid: str) -> memory_cache.MemoryMirror | None:
+            return self._mirror
+
+        def get(self, _pid: str) -> Any:
+            raise AssertionError("workspace.get must not be called during busy bypass")
+
+    try:
+        ws = _MirrorOnlyWorkspace(mirror)
+        reg = ToolRegistry()
+        register_listing(reg, ws)  # type: ignore[arg-type]
+        strings_list = reg.get("strings_list").handler  # type: ignore[union-attr]
+
+        token = _IN_BUSY_BYPASS.set(True)
+        try:
+            rows = strings_list("p1", contains="hello_mirror")
+            assert len(rows) == 1
+            assert rows[0]["value"] == "hello_mirror_string"
+
+            # Even if the mirror disappears mid-bypass, must return [] and NEVER touch ProgramDB.
+            ws._mirror = None
+            assert strings_list("p1", contains="hello_mirror") == []
+        finally:
+            _IN_BUSY_BYPASS.reset(token)
+        assert not ensure_called
+    finally:
+        mirror.close()
+
+
+def test_functions_list_does_not_touch_program_db_for_empty_signature_in_busy_bypass(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "prog.mcp_index.sqlite3"
+    tsv_path = tmp_path / "functions.tsv"
+    tsv_path.write_text("00401000\tmy_func\t0\t0\t\n", encoding="utf-8")
+    search_index.build_domain_from_tsv(db_path, domain="functions", tsv_path=tsv_path)
+
+    class _IndexOnlyWorkspace:
+        def search_index_path(self, _pid: str) -> Path:
+            return db_path
+
+        def get(self, _pid: str) -> Any:
+            raise AssertionError("workspace.get must not be called during busy bypass")
+
+    reg = ToolRegistry()
+    register_navigation(reg, _IndexOnlyWorkspace())  # type: ignore[arg-type]
+    functions_list = reg.get("functions_list").handler  # type: ignore[union-attr]
+
+    token = _IN_BUSY_BYPASS.set(True)
+    try:
+        rows = functions_list("p1")
+    finally:
+        _IN_BUSY_BYPASS.reset(token)
+
+    assert len(rows) == 1
+    assert rows[0]["name"] == "my_func"
+    assert rows[0]["signature"] == ""
+
+
+# ---------------------------------------------------------------------------
+# P1-7: Empty strings poisoning & adaptive hardware profile
+# ---------------------------------------------------------------------------
+
+
+def test_empty_strings_does_not_poison_unanalyzed_program(tmp_path: Path) -> None:
+    empty_tsv = tmp_path / "strings.tsv"
+    empty_tsv.write_text("", encoding="utf-8")
+
+    db_unanalyzed = tmp_path / "unanalyzed.sqlite3"
+    count = search_index.build_domain_from_tsv(
+        db_unanalyzed, domain="strings", tsv_path=empty_tsv, program_analyzed=False
+    )
+    assert count == 0
+    assert search_index._is_domain_ready(db_unanalyzed, "strings", None) is False
+    meta = search_index._read_meta(db_unanalyzed)
+    assert meta is not None
+    assert meta["strings_built"] == "0"
+    assert meta["strings_unanalyzed"] == "1"
+
+    # Analyzed program with genuinely 0 strings IS ready.
+    db_analyzed = tmp_path / "analyzed.sqlite3"
+    count2 = search_index.build_domain_from_tsv(
+        db_analyzed, domain="strings", tsv_path=empty_tsv, program_analyzed=True
+    )
+    assert count2 == 0
+    assert search_index._is_domain_ready(db_analyzed, "strings", None) is True
+
+
+def test_ensure_search_index_skips_empty_strings_for_unanalyzed_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "prog.mcp_index.sqlite3"
+    lock = threading.Lock()
+
+    class _FakeExporter:
+        @staticmethod
+        def exportStrings(_program: Any, tsv_path: str) -> int:
+            Path(tsv_path).write_text("", encoding="utf-8")
+            return 0
+
+    class _FakeWorkspace:
+        def search_index_path(self, _pid: str) -> Path:
+            return db_path
+
+        def search_index_lock(self, _pid: str) -> threading.Lock:
+            return lock
+
+        def analysis_state(self, _pid: str) -> dict[str, str | None]:
+            return {"analysis_profile": None}
+
+        def get(self, _pid: str) -> Any:
+            return types.SimpleNamespace(getCurrentProgram=lambda: object())
+
+    monkeypatch.setattr(search_index, "_load_exporter_class", lambda: _FakeExporter)
+
+    result = search_index.ensure_search_index(_FakeWorkspace(), "p1", domain="strings")
+    assert result is None
+    assert not db_path.exists()
+
+
+def test_sqlite_build_pragmas_use_hardware_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_profile = types.SimpleNamespace(
+        effective_cpus=6,
+        memory_bytes=4 * 1024**3,  # 4 GiB -> 2% = ~81 MiB
+        sqlite_threads=3,
+    )
+    monkeypatch.setattr("ghidra_mcp.hardware.current_hardware_profile", lambda: fake_profile)
+
+    assert search_index._sqlite_build_threads() == 3
+    assert search_index._sqlite_build_cache_kib() == int(4096 * 0.02) * 1024
+
+
+# ---------------------------------------------------------------------------
+# P2-14: SQLite pagination offset regression after deletions
+# ---------------------------------------------------------------------------
+
+
+def test_pagination_after_deletion_does_not_duplicate_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "paging.sqlite3"
+    fn_tsv = tmp_path / "functions.tsv"
+    fn_tsv.write_text(
+        "\n".join(
+            [
+                "00401000\tfn_a\t0\t0\tvoid fn_a()",
+                "00401010\tfn_b\t0\t0\tvoid fn_b()",
+                "00401020\tfn_c\t0\t0\tvoid fn_c()",
+                "00401030\tfn_d\t0\t0\tvoid fn_d()",
+                "00401040\tfn_e\t0\t0\tvoid fn_e()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sym_tsv = tmp_path / "symbols.tsv"
+    sym_tsv.write_text(
+        "\n".join(
+            [
+                "sym_a\t00401000\tFunction\tUSER_DEFINED\t1",
+                "sym_b\t00401010\tFunction\tUSER_DEFINED\t1",
+                "sym_c\t00401020\tFunction\tUSER_DEFINED\t1",
+                "sym_d\t00401030\tFunction\tUSER_DEFINED\t1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    str_tsv = tmp_path / "strings.tsv"
+    str_tsv.write_text(
+        "\n".join(
+            [
+                '00500000\t5\tstring\t"str_a"',
+                '00500010\t5\tstring\t"str_b"',
+                '00500020\t5\tstring\t"str_c"',
+                '00500030\t5\tstring\t"str_d"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    search_index.build_sqlite_from_tsvs(
+        db_path, functions_tsv=fn_tsv, symbols_tsv=sym_tsv, strings_tsv=str_tsv
+    )
+
+    # Delete the first function (id=1), creating a gap in primary keys.
+    assert search_index.delete_function(db_path, "00401000") is True
+
+    page1 = search_index.query_functions(db_path, offset=0, limit=2, contains=None)
+    page2 = search_index.query_functions(db_path, offset=2, limit=2, contains=None)
+    page3 = search_index.query_functions(db_path, offset=4, limit=2, contains=None)
+    names = [row["name"] for row in page1 + page2 + page3]
+    assert names == ["fn_b", "fn_c", "fn_d", "fn_e"]
+
+    # Also verify symbols and strings pagination when id=1 is removed.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("DELETE FROM symbols WHERE id = 1")
+        conn.execute("DELETE FROM strings WHERE id = 1")
+        conn.commit()
+    finally:
+        conn.close()
+    search_index.invalidate_index()
+
+    s_p1 = search_index.query_symbols(db_path, offset=0, limit=2, contains=None)
+    s_p2 = search_index.query_symbols(db_path, offset=2, limit=2, contains=None)
+    assert [r["name"] for r in s_p1 + s_p2] == ["sym_b", "sym_c", "sym_d"]
+
+    st_p1 = search_index.query_strings(
+        db_path,
+        offset=0,
+        limit=2,
+        contains=None,
+        match_mode="contains",
+        case_sensitive=True,
+        matcher=None,
+    )
+    st_p2 = search_index.query_strings(
+        db_path,
+        offset=2,
+        limit=2,
+        contains=None,
+        match_mode="contains",
+        case_sensitive=True,
+        matcher=None,
+    )
+    assert [r["value"] for r in st_p1 + st_p2] == ['"str_b"', '"str_c"', '"str_d"']
+
+
+# ---------------------------------------------------------------------------
+# P1-9: memory_cache short-read validation & refcounted mmap close lease
+# ---------------------------------------------------------------------------
+
+
+def test_memory_mirror_rejects_short_reads_and_cleans_up(tmp_path: Path) -> None:
+    bin_path = tmp_path / "prog.mcp_mem.bin"
+    meta_path = tmp_path / "prog.mcp_mem.meta.json"
+
+    class _Addr:
+        def __init__(self, val: int) -> None:
+            self.val = val
+
+        def add(self, off: int) -> _Addr:
+            return _Addr(self.val + off)
+
+        def __str__(self) -> str:
+            return f"{self.val:08x}"
+
+    block = types.SimpleNamespace(getStart=lambda: _Addr(0x400000), getSize=lambda: 16)
+    # Returns only 8 bytes when 16 were requested (short read).
+    api = types.SimpleNamespace(getBytes=lambda _addr, _size: b"\xaa" * 8)
+
+    with pytest.raises(OSError, match="Short read"):
+        memory_cache.build_or_open_memory_mirror(bin_path, api, [block], lambda b: bytes(b))
+
+    assert not bin_path.exists()
+    assert not meta_path.exists()
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_memory_mirror_lease_defers_close_until_active_reader_finishes(tmp_path: Path) -> None:
+    bin_path = tmp_path / "prog.mcp_mem.bin"
+    meta_path = tmp_path / "prog.mcp_mem.meta.json"
+    bin_path.write_bytes(b"0123456789abcdef")
+    mirror = memory_cache.MemoryMirror(
+        bin_path,
+        meta_path,
+        (memory_cache.MappedBlockMeta(start_text="00400000", size=16, file_offset=0),),
+        16,
+    )
+
+    entered = threading.Event()
+    allow_exit = threading.Event()
+    read_result: list[bytes] = []
+
+    def reader() -> None:
+        with mirror.lease() as mm:
+            assert mm is not None
+            entered.set()
+            allow_exit.wait(timeout=5.0)
+            read_result.append(mm[0:16])
+
+    t = threading.Thread(target=reader)
+    t.start()
+    assert entered.wait(timeout=5.0)
+
+    # Close while reader is active: must NOT close underlying mmap yet.
+    mirror.close()
+    assert mirror.mapping is None
+    assert mirror._closed is False
+    # New reader after close() sees None cleanly.
+    with mirror.lease() as mm_new:
+        assert mm_new is None
+
+    allow_exit.set()
+    t.join(timeout=5.0)
+    assert read_result == [b"0123456789abcdef"]
+    assert mirror._closed is True
+
+
+# ---------------------------------------------------------------------------
+# P1-4: memory_patch CSR xref cache invalidation & save-before-mirror-patch
+# ---------------------------------------------------------------------------
+
+
+def test_memory_patch_saves_before_patching_mirror_and_invalidates_xref_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xref_path = tmp_path / "prog.mcp_xrefs.bin"
+    xref_cache.write_xref_cache(xref_path, [(0x401000, 0x402000, xref_cache.KIND_DATA)])
+    assert xref_path.is_file()
+
+    order: list[str] = []
+
+    class _Addr:
+        def __init__(self, val: int) -> None:
+            self.val = val
+
+        def add(self, n: int) -> _Addr:
+            return _Addr(self.val + n)
+
+        def subtract(self, other: _Addr) -> int:
+            return self.val - other.val
+
+        def __str__(self) -> str:
+            return f"{self.val:08x}"
+
+    class _Block:
+        def getStart(self) -> _Addr:
+            return _Addr(0x400000)
+
+        def isInitialized(self) -> bool:
+            return True
+
+        def contains(self, _addr: _Addr) -> bool:
+            return True
+
+    class _Listing:
+        def getCodeUnitContaining(self, _addr: _Addr) -> None:
+            return None
+
+        def clearCodeUnits(self, *_args: Any) -> None:
+            pass
+
+    class _Memory:
+        def getBlock(self, _addr: _Addr) -> _Block:
+            return _Block()
+
+        def setBytes(self, _addr: _Addr, _data: bytes) -> None:
+            pass
+
+    class _Program:
+        def startTransaction(self, _desc: str) -> int:
+            return 1
+
+        def endTransaction(self, _tx: int, _commit: bool) -> None:
+            order.append("end_tx")
+
+        def canUndo(self) -> bool:
+            return False
+
+        def getMemory(self) -> _Memory:
+            return _Memory()
+
+        def getListing(self) -> _Listing:
+            return _Listing()
+
+    class _API:
+        def __init__(self) -> None:
+            self._prog = _Program()
+
+        def getCurrentProgram(self) -> _Program:
+            return self._prog
+
+        def toAddr(self, text: str) -> _Addr:
+            return _Addr(int(text, 16))
+
+        def getBytes(self, _addr: _Addr, length: int) -> bytes:
+            return b"\x90" * length
+
+    class _Workspace:
+        def __init__(self, *, fail_save: bool = False, patch_ok: bool = True) -> None:
+            self._api = _API()
+            self.fail_save = fail_save
+            self.patch_ok = patch_ok
+            self.invalidated_mirrors = 0
+
+        def get(self, _pid: str) -> _API:
+            return self._api
+
+        def xref_cache_path(self, _pid: str) -> Path:
+            return xref_path
+
+        def patch_memory_mirror(
+            self, _pid: str, _blk_start: str, _offset: int, _data: bytes
+        ) -> bool:
+            order.append("patch_mirror")
+            return self.patch_ok
+
+        def invalidate_memory_mirror(self, _pid: str) -> None:
+            order.append("invalidate_mirror")
+            self.invalidated_mirrors += 1
+
+        def save(self, _pid: str, **_kwargs: Any) -> None:
+            order.append("save")
+            if self.fail_save:
+                raise RuntimeError("disk full")
+
+    monkeypatch.setattr("ghidra_mcp.tools.reverse._redisassemble", lambda *_a: (True, []))
+
+    # Case 1: save succeeds -> save runs BEFORE patch_mirror, and .mcp_xrefs.bin is removed.
+    ws_ok = _Workspace(fail_save=False, patch_ok=True)
+    reg = ToolRegistry()
+    register_reverse(reg, ws_ok, transfer=types.SimpleNamespace(store=None))  # type: ignore[arg-type]
+    reg.get("memory_patch").handler("p1", "400010", bytes_hex="9090")  # type: ignore[union-attr]
+
+    assert order == ["end_tx", "save", "patch_mirror"]
+    assert not xref_path.exists()
+    assert ws_ok.invalidated_mirrors == 0
+
+    # Case 2: save fails -> patch_mirror is NEVER called, mirror IS invalidated.
+    order.clear()
+    ws_fail = _Workspace(fail_save=True, patch_ok=True)
+    reg2 = ToolRegistry()
+    register_reverse(reg2, ws_fail, transfer=types.SimpleNamespace(store=None))  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError):
+        reg2.get("memory_patch").handler("p1", "400010", bytes_hex="9090")  # type: ignore[union-attr]
+
+    assert order == ["end_tx", "save", "invalidate_mirror"]
+    assert ws_fail.invalidated_mirrors == 1

@@ -433,23 +433,58 @@ def register_reverse_tools(
         listing = program.getListing()
         get_start = getattr(block, "getStart", None)
         patch_fn = getattr(workspace, "patch_memory_mirror", None)
+        invalidate_mirror_fn = getattr(workspace, "invalidate_memory_mirror", None)
+
+        def _invalidate_mirror() -> None:
+            if callable(invalidate_mirror_fn):
+                try:
+                    invalidate_mirror_fn(program_id)
+                except Exception:
+                    pass
+
+        def _invalidate_xref_cache() -> None:
+            invalidate_xref_fn = getattr(workspace, "invalidate_xref_cache", None)
+            if callable(invalidate_xref_fn):
+                try:
+                    invalidate_xref_fn(program_id)
+                    return
+                except Exception:
+                    pass
+            from .. import xref_cache
+            from .listing import _resolve_xref_cache_path
+
+            xref_path = _resolve_xref_cache_path(workspace, program_id)
+            if xref_path is not None:
+                xref_cache.remove_xref_cache_file(xref_path)
 
         def _persist_patch() -> None:
+            try:
+                try:
+                    workspace.save(
+                        program_id,
+                        preserve_search_index=True,
+                        preserve_memory_mirror=True,
+                    )
+                except TypeError:
+                    workspace.save(program_id)
+            except BaseException:
+                _invalidate_mirror()
+                raise
+
+            _invalidate_xref_cache()
+
             patched_in_place = False
             if callable(get_start) and callable(patch_fn):
-                block_start = get_start()
-                patch_offset = int(start.subtract(block_start))
-                patched_in_place = bool(
-                    patch_fn(program_id, str(block_start), patch_offset, data)
-                )
-            try:
-                workspace.save(
-                    program_id,
-                    preserve_search_index=True,
-                    preserve_memory_mirror=patched_in_place,
-                )
-            except TypeError:
-                workspace.save(program_id)
+                try:
+                    block_start = get_start()
+                    patch_offset = int(start.subtract(block_start))
+                    patched_in_place = bool(
+                        patch_fn(program_id, str(block_start), patch_offset, data)
+                    )
+                except Exception:
+                    patched_in_place = False
+            if not patched_in_place:
+                _invalidate_mirror()
 
         with program_transaction(program, "Patch memory", persist=_persist_patch):
             first = listing.getCodeUnitContaining(start)

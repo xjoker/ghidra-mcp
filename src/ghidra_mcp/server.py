@@ -653,9 +653,11 @@ class InternalToolRunner:
                         "core.exec",
                         {"tool": name, "program_id": program_id, "bypassed": True},
                     ):
+                        token = _IN_BUSY_BYPASS.set(True)
                         try:
                             result = tool.handler(**call_kwargs)
                         finally:
+                            _IN_BUSY_BYPASS.reset(token)
                             record_core_ms((monotonic() - t_core) * 1000.0)
                 else:
                     is_read = _uses_read_lock(tool)
@@ -734,12 +736,18 @@ class InternalToolRunner:
                     guard(program_id)
                 except ProgramBusyError:
                     if _can_bypass_program_busy(tool, (), call_kwargs):
-                        if self._control_executor is not None:
-                            result = await self._control_executor.run(tool.handler, **call_kwargs)
-                        else:
-                            result = await asyncio.to_thread(
-                                _on_worker(partial(tool.handler, **call_kwargs))
-                            )
+                        token = _IN_BUSY_BYPASS.set(True)
+                        try:
+                            if self._control_executor is not None:
+                                result = await self._control_executor.run(
+                                    tool.handler, **call_kwargs
+                                )
+                            else:
+                                result = await asyncio.to_thread(
+                                    _on_worker(partial(tool.handler, **call_kwargs))
+                                )
+                        finally:
+                            _IN_BUSY_BYPASS.reset(token)
                         bypassed = True
                     else:
                         raise
@@ -749,12 +757,16 @@ class InternalToolRunner:
                         runner_exec: Any = self._control_executor or self._executor
                     else:
                         runner_exec = self._executor or self._control_executor
-                    if runner_exec is not None:
-                        result = await runner_exec.run(tool.handler, **call_kwargs)
-                    else:
-                        result = await asyncio.to_thread(
-                            _on_worker(partial(tool.handler, **call_kwargs))
-                        )
+                    token = _IN_BUSY_BYPASS.set(True)
+                    try:
+                        if runner_exec is not None:
+                            result = await runner_exec.run(tool.handler, **call_kwargs)
+                        else:
+                            result = await asyncio.to_thread(
+                                _on_worker(partial(tool.handler, **call_kwargs))
+                            )
+                    finally:
+                        _IN_BUSY_BYPASS.reset(token)
                 elif self._executor is not None and self._locks is not None:
                     result, _, _, _ = await _run_holding_turn(
                         self._executor,
@@ -867,7 +879,11 @@ def _async_handler(
         if _can_bypass_program_busy(tool, args, kwargs):
             t0 = monotonic()
             runner = control_executor if locks.is_held(program_id) else executor
-            res = await runner.run(tool.handler, *args, **kwargs)
+            token = _IN_BUSY_BYPASS.set(True)
+            try:
+                res = await runner.run(tool.handler, *args, **kwargs)
+            finally:
+                _IN_BUSY_BYPASS.reset(token)
             return res, "read", 0.0, (monotonic() - t0) * 1000.0
         return await _run_holding_turn(
             executor, locks, program_id, program_guard, tool, args, kwargs

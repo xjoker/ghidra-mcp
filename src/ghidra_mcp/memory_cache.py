@@ -8,6 +8,8 @@ Python 匿名堆占用近似 0 MB，由 Linux OS Page Cache 自动管理热点�
 from __future__ import annotations
 
 from array import array
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import logging
@@ -140,7 +142,7 @@ def find_byte_pattern(
 
 
 class MemoryMirror:
-    """单个程序的只读 mmap 内存镜像句柄。"""
+    """单个程序的只读 mmap 内存镜像句柄（带读者租约引用计数，防止并发 close 导致 SIGSEGV/ValueError）。"""
 
     def __init__(
         self,
@@ -159,26 +161,59 @@ class MemoryMirror:
             mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) if total_bytes > 0 else None
         )
         self._closed = False
+        self._closing = False
+        self._active_readers = 0
 
     @property
     def mapping(self) -> mmap.mmap | None:
-        return self._mmap
+        with self._lock:
+            if self._closing or self._closed:
+                return None
+            return self._mmap
+
+    def _finalize_close_locked(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._mmap is not None:
+            try:
+                self._mmap.close()
+            except Exception:
+                pass
+            self._mmap = None
+        try:
+            self._file.close()
+        except Exception:
+            pass
+
+    @contextmanager
+    def lease(self) -> Iterator[mmap.mmap | None]:
+        """获取只读 mmap 租约；租约活跃期间 ``close()`` 将延迟释放底层 mmap 与文件句柄。"""
+
+        with self._lock:
+            if self._closing or self._closed or self._mmap is None:
+                mm = None
+                acquired = False
+            else:
+                self._active_readers += 1
+                mm = self._mmap
+                acquired = True
+        try:
+            yield mm
+        finally:
+            if acquired:
+                with self._lock:
+                    self._active_readers -= 1
+                    if self._closing and self._active_readers == 0:
+                        self._finalize_close_locked()
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._closed or self._closing:
                 return
-            self._closed = True
-            if self._mmap is not None:
-                try:
-                    self._mmap.close()
-                except Exception:
-                    pass
-                self._mmap = None
-            try:
-                self._file.close()
-            except Exception:
-                pass
+            self._closing = True
+            if self._active_readers == 0:
+                self._finalize_close_locked()
 
 
 def _meta_path_for(bin_path: Path) -> Path:
@@ -260,22 +295,40 @@ def build_or_open_memory_mirror(
                 while pos < blk_size:
                     step = min(_READ_CHUNK_BYTES, blk_size - pos)
                     chunk = unsigned_bytes_fn(api.getBytes(blk_start.add(pos), step))
+                    if len(chunk) != step:
+                        raise OSError(
+                            f"Short read while materializing memory mirror block {start_text} "
+                            f"at +{pos}: expected {step} bytes, got {len(chunk)}"
+                        )
                     handle.write(chunk)
                     pos += step
                 file_offset += blk_size
-        tmp_meta.write_text(
-            json.dumps(
-                {
-                    "schema_version": _SCHEMA_VERSION,
-                    "total_bytes": file_offset,
-                    "blocks": meta_records,
-                },
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
+            handle.flush()
+        if tmp_bin.stat().st_size != file_offset:
+            raise OSError(
+                f"Materialized memory mirror size mismatch: expected {file_offset}, "
+                f"got {tmp_bin.stat().st_size}"
+            )
+        meta_json = json.dumps(
+            {
+                "schema_version": _SCHEMA_VERSION,
+                "total_bytes": file_offset,
+                "blocks": meta_records,
+            },
+            separators=(",", ":"),
         )
+        with tmp_meta.open("w", encoding="utf-8") as meta_handle:
+            meta_handle.write(meta_json)
+            meta_handle.flush()
         os.replace(tmp_bin, bin_path)
-        os.replace(tmp_meta, meta_path)
+        try:
+            os.replace(tmp_meta, meta_path)
+        except BaseException:
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         if disk_budget is not None:
             disk_budget.touch(bin_path)
             disk_budget.enforce(protected=(bin_path,))
@@ -381,28 +434,35 @@ def open_existing_memory_mirror(
         return None
 
 
+def _lease_mapping(mirror: Any) -> AbstractContextManager[mmap.mmap | None]:
+    lease_fn = getattr(mirror, "lease", None)
+    if callable(lease_fn):
+        return lease_fn()
+    return nullcontext(getattr(mirror, "mapping", None))
+
+
 def read_bytes_from_mirror(
     mirror: MemoryMirror, address_text: str, length: int
 ) -> tuple[str, bytes] | None:
     """从只读 mmap 镜像按地址读取字节（零 Ghidra API 调用）；跨块或越界返回 None。"""
 
-    mm = mirror.mapping
-    if mm is None:
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        target = _parse_hex_address(address_text)
+        if target is None:
+            return None
+        for blk in mirror.blocks:
+            start_val = _parse_hex_address(blk.start_text)
+            if start_val is None:
+                continue
+            if start_val <= target < start_val + blk.size:
+                offset = target - start_val
+                if offset + length > blk.size:
+                    return None
+                file_pos = blk.file_offset + offset
+                return _format_hex_address(target, blk.start_text), mm[file_pos : file_pos + length]
         return None
-    target = _parse_hex_address(address_text)
-    if target is None:
-        return None
-    for blk in mirror.blocks:
-        start_val = _parse_hex_address(blk.start_text)
-        if start_val is None:
-            continue
-        if start_val <= target < start_val + blk.size:
-            offset = target - start_val
-            if offset + length > blk.size:
-                return None
-            file_pos = blk.file_offset + offset
-            return _format_hex_address(target, blk.start_text), mm[file_pos : file_pos + length]
-    return None
 
 
 def search_bytes_in_mirror(
@@ -415,9 +475,28 @@ def search_bytes_in_mirror(
 ) -> dict[str, object] | None:
     """在只读 mmap 镜像上执行字节模式搜索（零 Ghidra API 调用，兼容分析期只读豁免）。"""
 
-    mm = mirror.mapping
-    if mm is None:
-        return None
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        return _search_bytes_in_mm(
+            mirror,
+            mm,
+            pattern,
+            start_address=start_address,
+            max_results=max_results,
+            scan_limit=scan_limit,
+        )
+
+
+def _search_bytes_in_mm(
+    mirror: MemoryMirror,
+    mm: mmap.mmap,
+    pattern: bytes | BytePattern,
+    *,
+    start_address: str | None,
+    max_results: int,
+    scan_limit: int,
+) -> dict[str, object] | None:
     if isinstance(pattern, bytes):
         exact_pattern: bytes | None = pattern
         compiled_pattern: BytePattern | None = None
@@ -551,9 +630,34 @@ def search_strings_in_mirror(
 ) -> list[dict[str, object]]:
     """在只读 mmap 镜像的非代码段中免锁搜索可打印 ASCII 字符串（分析期只读兜底）。"""
 
-    mm = mirror.mapping
-    if mm is None or limit <= 0:
+    if limit <= 0:
         return []
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return []
+        return _search_strings_in_mm(
+            mirror,
+            mm,
+            contains=contains,
+            match_mode=match_mode,
+            case_sensitive=case_sensitive,
+            matcher=matcher,
+            offset=offset,
+            limit=limit,
+        )
+
+
+def _search_strings_in_mm(
+    mirror: MemoryMirror,
+    mm: mmap.mmap,
+    *,
+    contains: str | None = None,
+    match_mode: str = "contains",
+    case_sensitive: bool = True,
+    matcher: Any | None = None,
+    offset: int = 0,
+    limit: int = 100,
+) -> list[dict[str, object]]:
     blocks = [b for b in mirror.blocks if b.size > 0]
 
     results: list[dict[str, object]] = []
@@ -655,9 +759,23 @@ def scan_arm64_adrp_refs(
     ``[scan_start, scan_end]`` 为闭区间指令起始地址（4 字节对齐）；若区间未被镜像块完整覆盖返回 None。
     """
 
-    mm = mirror.mapping
-    if mm is None:
-        return None
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        return _scan_arm64_adrp_refs_in_mm(
+            mirror, mm, target_addr, scan_start, scan_end, limit=limit
+        )
+
+
+def _scan_arm64_adrp_refs_in_mm(
+    mirror: MemoryMirror,
+    mm: mmap.mmap,
+    target_addr: int,
+    scan_start: int,
+    scan_end: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]] | None:
     if scan_start < 0 or scan_end < scan_start or (scan_start & 3) != 0 or (scan_end & 3) != 0:
         return None
 
@@ -1065,9 +1183,23 @@ def scan_x86_64_rip_refs(
     ``[scan_start, scan_end]`` 为闭区间指令起始地址；未覆盖返回 None，超出 ±2 GiB 直接 O(1) 返回 ``[]``。
     """
 
-    mm = mirror.mapping
-    if mm is None:
-        return None
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        return _scan_x86_64_rip_refs_in_mm(
+            mirror, mm, target_addr, scan_start, scan_end, limit=limit
+        )
+
+
+def _scan_x86_64_rip_refs_in_mm(
+    mirror: MemoryMirror,
+    mm: mmap.mmap,
+    target_addr: int,
+    scan_start: int,
+    scan_end: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]] | None:
     if scan_start < 0 or scan_end < scan_start:
         return None
     if limit <= 0:
@@ -1157,9 +1289,23 @@ def scan_x86_32_abs_refs(
 ) -> list[dict[str, object]] | None:
     """在只读 mmap 镜像上用 bytes.find 扫描 x86-32 4 字节小端绝对地址引用。"""
 
-    mm = mirror.mapping
-    if mm is None:
-        return None
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        return _scan_x86_32_abs_refs_in_mm(
+            mirror, mm, target_addr, scan_start, scan_end, limit=limit
+        )
+
+
+def _scan_x86_32_abs_refs_in_mm(
+    mirror: MemoryMirror,
+    mm: mmap.mmap,
+    target_addr: int,
+    scan_start: int,
+    scan_end: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, object]] | None:
     if scan_start < 0 or scan_end < scan_start:
         return None
     if limit <= 0:

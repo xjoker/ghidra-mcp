@@ -418,6 +418,10 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         db_path = existing_ready_index(workspace, program_id, domain="symbols")
         if db_path is None:
+            from ..server import in_busy_bypass
+
+            if in_busy_bypass():
+                return []
             db_path = ensure_search_index(workspace, program_id, domain="symbols")
         if db_path is not None:
             return query_symbols(db_path, offset=offset, limit=limit, contains=contains)
@@ -770,6 +774,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         offset=offset,
                         limit=limit,
                     )
+                return []
             db_path = ensure_search_index(workspace, program_id, domain="strings")
         if db_path is not None:
             return query_strings(

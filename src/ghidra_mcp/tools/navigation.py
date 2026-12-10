@@ -168,23 +168,33 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
         db_path = existing_ready_index(workspace, program_id, domain="functions")
         if db_path is None:
+            from ..server import in_busy_bypass
+
+            if in_busy_bypass():
+                return []
             db_path = ensure_search_index(workspace, program_id, domain="functions")
         if db_path is not None:
             rows = query_functions(db_path, offset=offset, limit=limit, contains=contains)
             missing_sig = [row for row in rows if not row.get("signature")]
             if missing_sig:
-                try:
-                    api = workspace.get(program_id)
-                    manager = api.getCurrentProgram().getFunctionManager()
+                from ..server import in_busy_bypass
+
+                if in_busy_bypass():
                     for row in missing_sig:
-                        addr = api.toAddr(str(row["entry_point"]))
-                        fn = manager.getFunctionAt(addr) if addr is not None else None
-                        row["signature"] = (
-                            str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
-                        )
-                except Exception:
-                    for row in missing_sig:
-                        row["signature"] = f"undefined {row['name']}()"
+                        row["signature"] = ""
+                else:
+                    try:
+                        api = workspace.get(program_id)
+                        manager = api.getCurrentProgram().getFunctionManager()
+                        for row in missing_sig:
+                            addr = api.toAddr(str(row["entry_point"]))
+                            fn = manager.getFunctionAt(addr) if addr is not None else None
+                            row["signature"] = (
+                                str(fn.getSignature()) if fn is not None else f"undefined {row['name']}()"
+                            )
+                    except Exception:
+                        for row in missing_sig:
+                            row["signature"] = f"undefined {row['name']}()"
             return rows
 
         def _scan_all() -> tuple[tuple[str, dict[str, object]], ...]:

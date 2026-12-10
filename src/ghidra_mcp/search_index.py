@@ -167,12 +167,27 @@ def _sqlite_mmap_bytes() -> int:
 
 
 def _sqlite_build_threads() -> int:
-    cpus = os.cpu_count() or 4
-    return min(8, max(2, cpus // 4))
+    from .hardware import current_hardware_profile
+
+    prof = current_hardware_profile()
+    return int(getattr(prof, "sqlite_threads", max(1, min(prof.effective_cpus, 8))))
+
+
+def _sqlite_build_cache_kib() -> int:
+    from .hardware import current_hardware_profile
+
+    prof = current_hardware_profile()
+    cache_mb = getattr(
+        prof,
+        "sqlite_cache_mb",
+        min(512, max(32, int(prof.memory_bytes // (1024**2) * 0.02))),
+    )
+    return max(32, int(cache_mb)) * 1024
 
 
 def _apply_build_pragmas(conn: sqlite3.Connection, *, exclusive: bool) -> None:
     threads = _sqlite_build_threads()
+    cache_kib = _sqlite_build_cache_kib()
     if exclusive:
         conn.execute("PRAGMA page_size=16384")
         conn.execute("PRAGMA synchronous=OFF")
@@ -182,7 +197,7 @@ def _apply_build_pragmas(conn: sqlite3.Connection, *, exclusive: bool) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
-    conn.execute(f"PRAGMA cache_size=-{_BUILD_CACHE_KIB}")
+    conn.execute(f"PRAGMA cache_size=-{cache_kib}")
     conn.execute(f"PRAGMA threads={threads}")
 
 
@@ -314,13 +329,38 @@ def _read_meta(db_path: Path) -> dict[str, str] | None:
         return None
 
 
+def _is_program_analyzed(workspace: Any, program_id: str, program: Any) -> bool | None:
+    state_fn = getattr(workspace, "analysis_state", None)
+    if callable(state_fn):
+        try:
+            state = state_fn(program_id)
+            if isinstance(state, dict) and "analysis_profile" in state:
+                return state.get("analysis_profile") is not None
+        except Exception:
+            pass
+    if program is not None and hasattr(program, "getOptions"):
+        try:
+            from . import analyzers
+
+            state = analyzers.read_state(program)
+            if isinstance(state, dict) and "analysis_profile" in state:
+                return state.get("analysis_profile") is not None
+        except Exception:
+            pass
+    return None
+
+
 def _is_domain_ready(
     db_path: Path, domain: IndexDomain, expected_fn_count: int | None
 ) -> bool:
     meta = _read_meta(db_path)
     if meta is None or meta.get("schema_version") != _SCHEMA_VERSION:
         return False
-    built_flag = meta.get(f"{domain}_built") == "1" or meta.get("built") == "1"
+    domain_flag = meta.get(f"{domain}_built")
+    if domain_flag is not None:
+        built_flag = domain_flag == "1"
+    else:
+        built_flag = meta.get("built") == "1"
     if not built_flag:
         return False
     if domain == "functions" and expected_fn_count is not None:
@@ -347,6 +387,7 @@ def _build_domain_on_conn(
     *,
     expected_fn_count: int | None = None,
     cancel_event: threading.Event | None = None,
+    program_analyzed: bool = True,
 ) -> int:
     _ensure_meta_table(conn)
     if domain == "functions":
@@ -465,13 +506,24 @@ def _build_domain_on_conn(
         conn.execute("INSERT INTO strings_fts(strings_fts, rank) VALUES('crisismerge', 2000)")
         conn.execute("INSERT INTO strings_fts(strings_fts, rank) VALUES('pgsz', 16384)")
         conn.execute("INSERT INTO strings_fts(strings_fts) VALUES('rebuild')")
-        conn.executemany(
-            "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
-            (
-                ("strings_built", "1"),
-                ("string_count", str(count)),
-            ),
-        )
+        if count == 0 and not program_analyzed:
+            conn.executemany(
+                "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
+                (
+                    ("strings_built", "0"),
+                    ("string_count", "0"),
+                    ("strings_unanalyzed", "1"),
+                ),
+            )
+        else:
+            conn.executemany(
+                "INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)",
+                (
+                    ("strings_built", "1"),
+                    ("string_count", str(count)),
+                    ("strings_unanalyzed", "0"),
+                ),
+            )
         return count
 
     raise ValueError(f"未知索引域：{domain}")
@@ -484,6 +536,7 @@ def build_domain_from_tsv(
     tsv_path: Path,
     expected_fn_count: int | None = None,
     cancel_event: threading.Event | None = None,
+    program_analyzed: bool = True,
 ) -> int:
     """按域增量构建 SQLite 表与 FTS5 索引；首次创建时走临时文件原子替换。"""
 
@@ -511,6 +564,7 @@ def build_domain_from_tsv(
                     tsv_path,
                     expected_fn_count=expected_fn_count,
                     cancel_event=cancel_event,
+                    program_analyzed=program_analyzed,
                 )
                 conn.execute("COMMIT")
                 conn.set_progress_handler(None, 0)
@@ -556,6 +610,7 @@ def build_domain_from_tsv(
             tsv_path,
             expected_fn_count=expected_fn_count,
             cancel_event=cancel_event,
+            program_analyzed=program_analyzed,
         )
         conn.execute("COMMIT")
         conn.set_progress_handler(None, 0)
@@ -800,9 +855,14 @@ def ensure_search_index(
         return None
 
     disk_budget = getattr(workspace, "disk_cache_budget", None)
+    program_analyzed = True
     if read_lock_factory is None:
         program = workspace.get(program_id).getCurrentProgram()
         expected_fn_count = _expected_function_count(program) if domain == "functions" else None
+        if domain == "strings":
+            analyzed_flag = _is_program_analyzed(workspace, program_id, program)
+            if analyzed_flag is not None:
+                program_analyzed = analyzed_flag
         if _is_domain_ready(db_path, domain, expected_fn_count):
             if disk_budget is not None:
                 disk_budget.touch(db_path)
@@ -834,6 +894,10 @@ def ensure_search_index(
                 expected_fn_count = (
                     _expected_function_count(program) if domain == "functions" else None
                 )
+                if domain == "strings":
+                    analyzed_flag = _is_program_analyzed(workspace, program_id, program)
+                    if analyzed_flag is not None:
+                        program_analyzed = analyzed_flag
                 if _is_domain_ready(db_path, domain, expected_fn_count):
                     if disk_budget is not None:
                         disk_budget.touch(db_path)
@@ -856,6 +920,12 @@ def ensure_search_index(
                     t_export,
                 )
                 return None
+            if domain == "strings" and exported == 0 and not program_analyzed:
+                _LOGGER.info(
+                    "跳过未分析程序的空 strings 索引写入：program_id=%s",
+                    program_id,
+                )
+                return None
 
             # Phase B: SQLite import + FTS5 build under search_index_lock only.
             with lock_fn(program_id):
@@ -866,13 +936,15 @@ def ensure_search_index(
                         disk_budget.touch(db_path)
                     return db_path
                 try:
-                    count = build_domain_from_tsv(
-                        db_path,
-                        domain=domain,
-                        tsv_path=tsv_path,
-                        expected_fn_count=expected_fn_count,
-                        cancel_event=cancel_event,
-                    )
+                    build_kwargs: dict[str, Any] = {
+                        "domain": domain,
+                        "tsv_path": tsv_path,
+                        "expected_fn_count": expected_fn_count,
+                        "cancel_event": cancel_event,
+                    }
+                    if not program_analyzed:
+                        build_kwargs["program_analyzed"] = False
+                    count = build_domain_from_tsv(db_path, **build_kwargs)
                 except IndexBuildCancelled:
                     _LOGGER.info(
                         "按域构建持久化搜索索引已取消：program_id=%s domain=%s elapsed=%.2fs",
@@ -923,14 +995,22 @@ def ensure_search_index(
                     t_export,
                 )
                 return None
-            try:
-                count = build_domain_from_tsv(
-                    db_path,
-                    domain=domain,
-                    tsv_path=tsv_path,
-                    expected_fn_count=expected_fn_count,
-                    cancel_event=cancel_event,
+            if domain == "strings" and exported == 0 and not program_analyzed:
+                _LOGGER.info(
+                    "跳过未分析程序的空 strings 索引写入：program_id=%s",
+                    program_id,
                 )
+                return None
+            try:
+                build_kwargs = {
+                    "domain": domain,
+                    "tsv_path": tsv_path,
+                    "expected_fn_count": expected_fn_count,
+                    "cancel_event": cancel_event,
+                }
+                if not program_analyzed:
+                    build_kwargs["program_analyzed"] = False
+                count = build_domain_from_tsv(db_path, **build_kwargs)
             except IndexBuildCancelled:
                 _LOGGER.info(
                     "按域构建持久化搜索索引已取消：program_id=%s domain=%s elapsed=%.2fs",
@@ -1227,8 +1307,8 @@ def query_functions(
     if contains is None or contains == "":
         rows = conn.execute(
             "SELECT entry_point, name, external, thunk, signature FROM functions "
-            "WHERE id > ? ORDER BY id LIMIT ?",
-            (offset, limit),
+            "ORDER BY id LIMIT ? OFFSET ?",
+            (limit, offset),
         ).fetchall()
     elif len(contains) >= 3:
         if _could_match_auto_hex(contains):
@@ -1284,8 +1364,8 @@ def query_symbols(
     if contains is None or contains == "":
         rows = conn.execute(
             "SELECT name, address, type, source, is_primary FROM symbols "
-            "WHERE id > ? ORDER BY id LIMIT ?",
-            (offset, limit),
+            "ORDER BY id LIMIT ? OFFSET ?",
+            (limit, offset),
         ).fetchall()
     elif len(contains) >= 3:
         if _could_match_auto_hex(contains):
@@ -1360,8 +1440,8 @@ def query_strings(
     if contains is None:
         rows = conn.execute(
             "SELECT address, length, data_type, value FROM strings "
-            "WHERE id > ? ORDER BY id LIMIT ?",
-            (offset, limit),
+            "ORDER BY id LIMIT ? OFFSET ?",
+            (limit, offset),
         ).fetchall()
         return [
             {

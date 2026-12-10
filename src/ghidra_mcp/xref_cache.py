@@ -434,3 +434,19 @@ def open_existing_xref_cache(path: Path | str) -> XrefCache | None:
     except Exception:
         _LOGGER.warning("Failed to open existing xref cache: %s", cache_path, exc_info=True)
         return None
+
+
+def remove_xref_cache_file(path: Path | str) -> bool:
+    """Removes a stale ``.mcp_xrefs.bin`` CSR cache file if present.
+
+    Returns ``True`` if a file existed and was removed, ``False`` otherwise.
+    """
+    cache_path = Path(path)
+    try:
+        cache_path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        _LOGGER.warning("Failed to remove stale xref cache: %s", cache_path, exc_info=True)
+        return False

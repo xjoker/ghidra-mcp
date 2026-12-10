@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -79,15 +80,25 @@ public final class Arm64ParallelConstRefEngine {
 	private static final byte REG_ADDR = 2;
 
 	private static final Set<String> POINTER_SLOT_BLOCKS = Set.of(
+		// Mach-O pointer-slot sections
 		"__got",
 		"__auth_got",
 		"__objc_selrefs",
 		"__objc_classrefs",
 		"__objc_superrefs",
+		"__objc_msgrefs",
 		"__cfstring",
 		"__la_symbol_ptr",
 		"__nl_symbol_ptr",
-		"__auth_ptr"
+		"__auth_ptr",
+		// ELF pointer-slot sections (Linux / Android .so)
+		".got",
+		".got.plt",
+		".plt.got",
+		".data.rel.ro",
+		// PE pointer-slot sections (Windows ARM64)
+		".idata",
+		".rdata"
 	);
 
 	private static final Pattern BLOCK_OBJ_PATTERN = Pattern.compile("\\{([^}]+)\\}");
@@ -416,7 +427,10 @@ public final class Arm64ParallelConstRefEngine {
 		if (blockName == null) {
 			return false;
 		}
-		return POINTER_SLOT_BLOCKS.contains(blockName);
+		if (POINTER_SLOT_BLOCKS.contains(blockName)) {
+			return true;
+		}
+		return POINTER_SLOT_BLOCKS.contains(blockName.toLowerCase(Locale.ROOT));
 	}
 
 	private static long parseHexAddress(String text) {

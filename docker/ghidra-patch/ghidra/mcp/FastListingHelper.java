@@ -174,14 +174,25 @@ public final class FastListingHelper {
     }
 
     /**
+     * Cursor-based paged instruction export: jumps directly to {@code cursorAddr}
+     * via {@code listing.getInstructions(cursorAddr, true)} without linear offset
+     * skipping, and returns {@code next_address} for O(1)-seek deep pagination.
+     */
+    public static String exportInstructionsPageJson(
+            Program program, Address cursorAddr, int limit) {
+        return exportInstructionsPageJson(program, cursorAddr, 0, limit);
+    }
+
+    /**
      * Paged instruction export matching instructions_list contract: computes
-     * effective_address, exact_start, skipped_bytes on the first instruction and
-     * skips `offset` instructions inside the JVM before serializing `limit` rows.
+     * effective_address, exact_start, skipped_bytes on the first instruction,
+     * skips {@code offset} instructions inside the JVM before serializing
+     * {@code limit} rows, and includes {@code next_address} for cursor-based pagination.
      */
     public static String exportInstructionsPageJson(
             Program program, Address startAddr, int offset, int limit) {
         if (program == null) {
-            return "{\"effective_address\":null,\"exact_start\":null,\"skipped_bytes\":null,\"instructions\":[]}";
+            return "{\"effective_address\":null,\"exact_start\":null,\"skipped_bytes\":null,\"next_address\":null,\"instructions\":[]}";
         }
         Listing listing = program.getListing();
         InstructionIterator iter =
@@ -190,10 +201,10 @@ public final class FastListingHelper {
                         : listing.getInstructions(startAddr, true);
 
         if (!iter.hasNext()) {
-            StringBuilder empty = new StringBuilder(96);
+            StringBuilder empty = new StringBuilder(120);
             empty.append("{\"effective_address\":null,\"exact_start\":");
             empty.append(startAddr == null ? "null" : "false");
-            empty.append(",\"skipped_bytes\":null,\"instructions\":[]}");
+            empty.append(",\"skipped_bytes\":null,\"next_address\":null,\"instructions\":[]}");
             return empty.toString();
         }
 
@@ -207,7 +218,7 @@ public final class FastListingHelper {
 
         int safeOffset = Math.max(0, offset);
         int safeLimit = Math.max(0, limit);
-        StringBuilder sb = new StringBuilder(Math.min(safeLimit, 1024) * 72 + 128);
+        StringBuilder sb = new StringBuilder(Math.min(safeLimit, 1024) * 72 + 160);
         sb.append("{\"effective_address\":");
         appendJsonString(sb, effective.toString());
         sb.append(",\"exact_start\":");
@@ -218,6 +229,7 @@ public final class FastListingHelper {
 
         int idx = 0;
         int collected = 0;
+        String nextAddress = null;
         if (safeLimit > 0) {
             if (idx >= safeOffset) {
                 appendInstructionCompactJson(sb, first, false);
@@ -238,8 +250,38 @@ public final class FastListingHelper {
                 }
                 idx++;
             }
+            if (collected == safeLimit) {
+                while (iter.hasNext()) {
+                    Instruction nextInsn = iter.next();
+                    if (nextInsn != null && nextInsn.getAddress() != null) {
+                        nextAddress = nextInsn.getAddress().toString();
+                        break;
+                    }
+                }
+            }
+        } else {
+            if (safeOffset == 0) {
+                nextAddress = effective.toString();
+            } else {
+                idx = 1;
+                while (iter.hasNext()) {
+                    Instruction nextInsn = iter.next();
+                    if (nextInsn == null) {
+                        continue;
+                    }
+                    if (idx >= safeOffset) {
+                        if (nextInsn.getAddress() != null) {
+                            nextAddress = nextInsn.getAddress().toString();
+                        }
+                        break;
+                    }
+                    idx++;
+                }
+            }
         }
-        sb.append("]}");
+        sb.append("],\"next_address\":");
+        appendJsonString(sb, nextAddress);
+        sb.append('}');
         return sb.toString();
     }
 

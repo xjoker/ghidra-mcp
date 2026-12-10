@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from threading import Event, RLock, Thread, Timer
+from threading import Condition, Event, RLock, Thread, Timer
 from time import monotonic
 from typing import Any, Iterator, Protocol
 from uuid import uuid4
@@ -175,6 +175,7 @@ class AnalysisJobJournal:
             raise TypeError("analysis job journal 必须显式传入 pathlib.Path")
         self.path = path
         self._clock = clock
+        self._write_lock = RLock()
         self._cache_lock = RLock()
         self._cache: dict[str, dict[str, str | None]] = {}
         self._initialize()
@@ -205,45 +206,53 @@ class AnalysisJobJournal:
         self._prune(connection)
 
     def _initialize(self) -> None:
-        with closing(self._connect()) as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-        with self._transaction() as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS analysis_jobs (
-                    analysis_job_id TEXT PRIMARY KEY,
-                    program_id TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (
-                        status IN (
-                            'queued', 'running', 'cancelling', 'completed',
-                            'failed', 'cancelled', 'interrupted'
-                        )
-                    ),
-                    created_at TEXT NOT NULL,
-                    started_at TEXT,
-                    finished_at TEXT,
-                    cancel_reason TEXT,
-                    error TEXT,
-                    log_tail TEXT,
-                    profile TEXT
+        with self._write_lock:
+            with closing(self._connect()) as connection:
+                connection.execute("PRAGMA journal_mode = WAL")
+            with self._transaction() as connection:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS analysis_jobs (
+                        analysis_job_id TEXT PRIMARY KEY,
+                        program_id TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN (
+                                'queued', 'running', 'cancelling', 'completed',
+                                'failed', 'cancelled', 'interrupted'
+                            )
+                        ),
+                        created_at TEXT NOT NULL,
+                        started_at TEXT,
+                        finished_at TEXT,
+                        cancel_reason TEXT,
+                        error TEXT,
+                        log_tail TEXT,
+                        profile TEXT
+                    )
+                    """
                 )
-                """
-            )
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(analysis_jobs)")}
-            for column in ("log_tail", "profile"):
-                if column not in columns:
-                    connection.execute(f"ALTER TABLE analysis_jobs ADD COLUMN {column} TEXT")
-            connection.execute("DROP INDEX IF EXISTS analysis_jobs_one_active")
-            connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS analysis_jobs_one_active_per_program "
-                "ON analysis_jobs (program_id) WHERE status IN ('queued', 'running', 'cancelling')"
-            )
-            self._mark_active_interrupted_on(connection)
-            self._sync_cache_from_connection(connection)
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(analysis_jobs)")
+                }
+                for column in ("log_tail", "profile"):
+                    if column not in columns:
+                        connection.execute(f"ALTER TABLE analysis_jobs ADD COLUMN {column} TEXT")
+                connection.execute("DROP INDEX IF EXISTS analysis_jobs_one_active")
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS analysis_jobs_one_active_per_program "
+                    "ON analysis_jobs (program_id) WHERE status IN ('queued', 'running', 'cancelling')"
+                )
+                self._mark_active_interrupted_on(connection)
+                snapshot = self._snapshot_from_connection(connection)
+            self._replace_cache(snapshot)
 
-    def _sync_cache_from_connection(self, connection: sqlite3.Connection) -> None:
+    def _snapshot_from_connection(
+        self, connection: sqlite3.Connection
+    ) -> dict[str, dict[str, str | None]]:
         rows = connection.execute("SELECT * FROM analysis_jobs").fetchall()
-        snapshot = {str(row["analysis_job_id"]): self._payload(row) for row in rows}
+        return {str(row["analysis_job_id"]): self._payload(row) for row in rows}
+
+    def _replace_cache(self, snapshot: dict[str, dict[str, str | None]]) -> None:
         with self._cache_lock:
             self._cache = snapshot
 
@@ -280,21 +289,22 @@ class AnalysisJobJournal:
 
     def create(self, program_id: str, profile: str | None = None) -> dict[str, str | None]:
         job_id = uuid4().hex
-        try:
-            with self._transaction() as connection:
-                connection.execute(
-                    "INSERT INTO analysis_jobs (analysis_job_id, program_id, status, created_at, profile) "
-                    "VALUES (?, ?, 'queued', ?, ?)",
-                    (job_id, program_id, self._clock(), profile),
-                )
-                row = self._fetch(connection, job_id)
-        except sqlite3.IntegrityError as error:
-            raise AnalysisJobBusyError(
-                "已有分析任务正在排队或运行（每个程序同一时间一个）"
-            ) from error
-        payload = self._payload(row)
-        self._cache_put(payload)
-        return dict(payload)
+        with self._write_lock:
+            try:
+                with self._transaction() as connection:
+                    connection.execute(
+                        "INSERT INTO analysis_jobs (analysis_job_id, program_id, status, created_at, profile) "
+                        "VALUES (?, ?, 'queued', ?, ?)",
+                        (job_id, program_id, self._clock(), profile),
+                    )
+                    row = self._fetch(connection, job_id)
+            except sqlite3.IntegrityError as error:
+                raise AnalysisJobBusyError(
+                    "已有分析任务正在排队或运行（每个程序同一时间一个）"
+                ) from error
+            payload = self._payload(row)
+            self._cache_put(payload)
+            return dict(payload)
 
     def get(self, job_id: str) -> dict[str, str | None]:
         with self._cache_lock:
@@ -343,25 +353,26 @@ class AnalysisJobJournal:
         if expected is not None:
             for status in expected:
                 self._validate_transition(status, target)
-        with self._transaction() as connection:
-            row = self._fetch(connection, job_id)
-            if expected is None:
-                self._validate_transition(str(row["status"]), target)
-            elif row["status"] not in expected:
-                return self._payload(row)
-            row = self._update(
-                connection,
-                job_id,
-                target,
-                cancel_reason=cancel_reason,
-                error=error,
-                log_tail=log_tail,
-            )
-            if target in TERMINAL_STATUSES:
-                self._prune(connection)
-        payload = self._payload(row)
-        self._cache_put(payload, prune=(target in TERMINAL_STATUSES))
-        return dict(payload)
+        with self._write_lock:
+            with self._transaction() as connection:
+                row = self._fetch(connection, job_id)
+                if expected is None:
+                    self._validate_transition(str(row["status"]), target)
+                elif row["status"] not in expected:
+                    return self._payload(row)
+                row = self._update(
+                    connection,
+                    job_id,
+                    target,
+                    cancel_reason=cancel_reason,
+                    error=error,
+                    log_tail=log_tail,
+                )
+                if target in TERMINAL_STATUSES:
+                    self._prune(connection)
+            payload = self._payload(row)
+            self._cache_put(payload, prune=(target in TERMINAL_STATUSES))
+            return dict(payload)
 
     def transition(
         self,
@@ -434,9 +445,11 @@ class AnalysisJobJournal:
         return self._fetch(connection, job_id)
 
     def mark_interrupted(self) -> None:
-        with self._transaction() as connection:
-            self._mark_active_interrupted_on(connection)
-            self._sync_cache_from_connection(connection)
+        with self._write_lock:
+            with self._transaction() as connection:
+                self._mark_active_interrupted_on(connection)
+                snapshot = self._snapshot_from_connection(connection)
+            self._replace_cache(snapshot)
 
     @staticmethod
     def _prune(connection: sqlite3.Connection) -> None:
@@ -450,6 +463,62 @@ class AnalysisJobJournal:
             )
             """
         )
+
+
+class _MonitorSampler:
+    """Coordinates bounded on-demand monitor refreshes with the stall watchdog thread."""
+
+    def __init__(self) -> None:
+        self._cond = Condition()
+        self._requested_gen = 0
+        self._completed_gen = 0
+        self._sampling = False
+        self._sampling_started_at = 0.0
+        self._stopped = False
+
+    def request_refresh(self, timeout: float = 0.05) -> None:
+        deadline = monotonic() + timeout
+        with self._cond:
+            if self._stopped:
+                return
+            if self._sampling and (monotonic() - self._sampling_started_at) >= timeout:
+                return
+            self._requested_gen += 1
+            target = self._requested_gen
+            self._cond.notify_all()
+            while self._completed_gen < target and not self._stopped:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return
+                self._cond.wait(timeout=remaining)
+
+    def wait_for_next_sample(self, poll_interval: float, stop_event: Event) -> int | None:
+        deadline = monotonic() + poll_interval
+        with self._cond:
+            while not self._stopped and not stop_event.is_set():
+                if self._requested_gen > self._completed_gen:
+                    self._sampling = True
+                    self._sampling_started_at = monotonic()
+                    return self._requested_gen
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    self._sampling = True
+                    self._sampling_started_at = monotonic()
+                    return self._requested_gen
+                self._cond.wait(timeout=remaining)
+            return None
+
+    def finish_sample(self, sample_gen: int) -> None:
+        with self._cond:
+            self._sampling = False
+            if sample_gen > self._completed_gen:
+                self._completed_gen = sample_gen
+            self._cond.notify_all()
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
 
 
 class AnalysisJobManager:
@@ -482,6 +551,7 @@ class AnalysisJobManager:
         self._cancel_reasons: dict[str, str] = {}
         self._plans: dict[str, AnalysisPlan | None] = {}
         self._monitors: dict[str, Any] = {}
+        self._samplers: dict[str, _MonitorSampler] = {}
         self._worker_threads: dict[str, Any] = {}
         self._last_progress_at: dict[str, tuple[str, float]] = {}
         self._progress_snapshots: dict[str, tuple[str | None, int | None, int | None]] = {}
@@ -703,8 +773,24 @@ class AnalysisJobManager:
         job["stage_timings"] = stage_timings
         return job
 
+    def _request_progress_refresh(self, job_id: str, *, timeout: float = 0.05) -> None:
+        with self._lock:
+            sampler = self._samplers.get(job_id)
+        if sampler is not None:
+            sampler.request_refresh(timeout=timeout)
+
+    def _stop_sampler(self, job_id: str) -> None:
+        with self._lock:
+            sampler = self._samplers.pop(job_id, None)
+        if sampler is not None:
+            sampler.stop()
+
     def status(self, job_id: str) -> dict[str, Any]:
-        return self._attach_live_progress(dict(self.journal.get(job_id)))
+        job = dict(self.journal.get(job_id))
+        if job["status"] in {"running", "cancelling"}:
+            self._request_progress_refresh(job_id)
+            job = dict(self.journal.get(job_id))
+        return self._attach_live_progress(job)
 
     def list_status(
         self, program_id: str | None = None, limit: int = 20
@@ -842,59 +928,77 @@ class AnalysisJobManager:
         else:
             poll_interval = min(self._stall_poll_interval_seconds, 0.5)
 
+        sampler = _MonitorSampler()
+        with self._lock:
+            self._samplers[job_id] = sampler
+
         def _watch() -> None:
             last_signature: tuple[str, int, int] | None = None
             last_change_at = monotonic()
-            while not stop_event.wait(poll_interval):
-                with self._lock:
-                    monitor = self._monitors.get(job_id)
-                if monitor is None:
-                    last_signature, last_change_at = None, monotonic()
-                    continue
-                try:
-                    sig = (
-                        str(monitor.getMessage() or ""),
-                        int(monitor.getProgress()),
-                        int(monitor.getMaximum()),
-                    )
-                except Exception:
-                    continue
-                now = monotonic()
-                with self._lock:
-                    self._progress_snapshots[job_id] = sig
-                    if last_signature is None or sig != last_signature:
-                        self._last_progress_at[job_id] = (_now(), now)
-                        if sig[0]:
-                            self._record_stage_sample_locked(job_id, sig[0], now)
-                if last_signature is None or sig != last_signature:
-                    last_signature, last_change_at = sig, now
-                    continue
-                if stall_timeout <= 0:
-                    continue
-                stalled_for = now - last_change_at
-                effective_limit = (
-                    max(stall_timeout, INDETERMINATE_STALL_MIN_SECONDS)
-                    if sig[2] <= 1 and stall_timeout >= 60.0
-                    else stall_timeout
-                )
-                if stalled_for >= effective_limit:
-                    _LOGGER.warning(
-                        "Analysis job %s (program=%s) stalled for %.1fs at %r (%d/%d); "
-                        "forcing cancel to preserve partial progress",
-                        job_id,
-                        program_id,
-                        stalled_for,
-                        sig[0],
-                        sig[1],
-                        sig[2],
-                    )
+            try:
+                while True:
+                    sample_gen = sampler.wait_for_next_sample(poll_interval, stop_event)
+                    if sample_gen is None:
+                        return
                     try:
-                        self.cancel(job_id, force=True, reason=STALL_CANCEL_REASON)
-                    except Exception:
-                        _LOGGER.exception(
-                            "Failed to force-cancel stalled analysis job %s", job_id
+                        with self._lock:
+                            monitor = self._monitors.get(job_id)
+                        if monitor is None:
+                            last_signature, last_change_at = None, monotonic()
+                            continue
+                        try:
+                            sig = (
+                                str(monitor.getMessage() or ""),
+                                int(monitor.getProgress()),
+                                int(monitor.getMaximum()),
+                            )
+                        except Exception:
+                            continue
+                        now = monotonic()
+                        with self._lock:
+                            if self._monitors.get(job_id) is not monitor:
+                                continue
+                            self._progress_snapshots[job_id] = sig
+                            if last_signature is None or sig != last_signature:
+                                self._last_progress_at[job_id] = (_now(), now)
+                                if sig[0]:
+                                    self._record_stage_sample_locked(job_id, sig[0], now)
+                    finally:
+                        sampler.finish_sample(sample_gen)
+                    if last_signature is None or sig != last_signature:
+                        last_signature, last_change_at = sig, now
+                        continue
+                    if stall_timeout <= 0:
+                        continue
+                    stalled_for = now - last_change_at
+                    effective_limit = (
+                        max(stall_timeout, INDETERMINATE_STALL_MIN_SECONDS)
+                        if sig[2] <= 1 and stall_timeout >= 60.0
+                        else stall_timeout
+                    )
+                    if stalled_for >= effective_limit:
+                        _LOGGER.warning(
+                            "Analysis job %s (program=%s) stalled for %.1fs at %r (%d/%d); "
+                            "forcing cancel to preserve partial progress",
+                            job_id,
+                            program_id,
+                            stalled_for,
+                            sig[0],
+                            sig[1],
+                            sig[2],
                         )
-                    return
+                        try:
+                            self.cancel(job_id, force=True, reason=STALL_CANCEL_REASON)
+                        except Exception:
+                            _LOGGER.exception(
+                                "Failed to force-cancel stalled analysis job %s", job_id
+                            )
+                        return
+            finally:
+                sampler.stop()
+                with self._lock:
+                    if self._samplers.get(job_id) is sampler:
+                        self._samplers.pop(job_id, None)
 
         thread = Thread(target=_watch, name=f"ghidra-stall-watchdog-{job_id[:8]}", daemon=True)
         thread.start()
@@ -994,6 +1098,7 @@ class AnalysisJobManager:
                         )
                     finally:
                         stall_stop.set()
+                        self._stop_sampler(job_id)
                         if watchdog is not None:
                             watchdog.cancel()
                         with self._lock:
@@ -1065,6 +1170,7 @@ class AnalysisJobManager:
             )
         finally:
             stall_stop.set()
+            self._stop_sampler(job_id)
             if watchdog is not None:
                 watchdog.cancel()
         self._forget_if_terminal(job_id, result)
@@ -1111,6 +1217,9 @@ class AnalysisJobManager:
         if job["status"] not in TERMINAL_STATUSES:
             return
         self._monitors.pop(job_id, None)
+        sampler = self._samplers.pop(job_id, None)
+        if sampler is not None:
+            sampler.stop()
         self._cancel_requested.pop(job_id, None)
         self._cancel_reasons.pop(job_id, None)
         self._last_progress_at.pop(job_id, None)

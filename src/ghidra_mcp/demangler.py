@@ -15,41 +15,14 @@ SCHEMES: frozenset[str] = frozenset({"auto", "swift", "msvc", "itanium", "rust"}
 _SWIFT_PREFIXES = ("$s", "$S", "_$s", "_$S", "_T")
 _RUST_LEGACY_HASH = re.compile(r"17h[0-9a-f]{16}E$")
 _RUST_ESCAPES: tuple[tuple[str, str], ...] = (
-    ("$SP$", "@"),
-    ("$BP$", "*"),
-    ("$RF$", "&"),
-    ("$LT$", "<"),
-    ("$GT$", ">"),
-    ("$LP$", "("),
-    ("$RP$", ")"),
-    ("$C$", ","),
-    ("$u20$", " "),
-    ("$u27$", "'"),
-    ("$u3b$", ";"),
-    ("$u5b$", "["),
-    ("$u5d$", "]"),
-    ("$u7b$", "{"),
-    ("$u7d$", "}"),
-    ("$u7e$", "~"),
-    ("..", "::"),
+    ("$SP$", "@"), ("$BP$", "*"), ("$RF$", "&"), ("$LT$", "<"), ("$GT$", ">"), ("$LP$", "("),
+    ("$RP$", ")"), ("$C$", ","), ("$u20$", " "), ("$u27$", "'"), ("$u3b$", ";"), ("$u5b$", "["),
+    ("$u5d$", "]"), ("$u7b$", "{"), ("$u7d$", "}"), ("$u7e$", "~"), ("..", "::"),
 )
 _ITANIUM_BUILTIN_TYPES: dict[str, str] = {
-    "v": "void",
-    "b": "bool",
-    "c": "char",
-    "a": "signed char",
-    "h": "unsigned char",
-    "s": "short",
-    "t": "unsigned short",
-    "i": "int",
-    "j": "unsigned int",
-    "l": "long",
-    "m": "unsigned long",
-    "x": "long long",
-    "y": "unsigned long long",
-    "f": "float",
-    "d": "double",
-    "e": "long double",
+    "v": "void", "b": "bool", "c": "char", "a": "signed char", "h": "unsigned char", "s": "short",
+    "t": "unsigned short", "i": "int", "j": "unsigned int", "l": "long", "m": "unsigned long",
+    "x": "long long", "y": "unsigned long long", "f": "float", "d": "double", "e": "long double",
     "w": "wchar_t",
 }
 
@@ -274,100 +247,70 @@ def _python_demangle_msvc(name: str) -> str | None:
 
     if not name.startswith("?"):
         return None
-    if name.startswith("??_7"):
-        owner, _, _ = name[4:].partition("@@")
-        parts = _msvc_split_qualified(owner)
-        if parts:
-            return f"{'::'.join(parts)}::`vftable'"
-        return None
-    if name.startswith("??_R4"):
-        owner, _, _ = name[5:].partition("@@")
-        parts = _msvc_split_qualified(owner)
-        if parts:
-            return f"{'::'.join(parts)}::`RTTI Complete Object Locator'"
-        return None
-    if name.startswith("??_R0"):
-        inner = name[5:]
-        if inner.startswith(("?AV", "?AU")):
-            inner = inner[3:]
-        owner, _, _ = inner.partition("@@")
-        parts = _msvc_split_qualified(owner)
-        if parts:
-            return f"{'::'.join(parts)} `RTTI Type Descriptor'"
-        return None
-    if name.startswith("??0"):
-        owner, _, _ = name[3:].partition("@@")
-        parts = _msvc_split_qualified(owner)
-        if parts:
-            return f"{'::'.join(parts)}::{parts[-1]}()"
-        return None
-    if name.startswith("??1"):
-        owner, _, _ = name[3:].partition("@@")
-        parts = _msvc_split_qualified(owner)
-        if parts:
-            return f"{'::'.join(parts)}::~{parts[-1]}()"
-        return None
+    specials = (
+        ("??_7", lambda p: f"{'::'.join(p)}::`vftable'"),
+        ("??_R4", lambda p: f"{'::'.join(p)}::`RTTI Complete Object Locator'"),
+        ("??_R0", lambda p: f"{'::'.join(p)} `RTTI Type Descriptor'"),
+        ("??0", lambda p: f"{'::'.join(p)}::{p[-1]}()"),
+        ("??1", lambda p: f"{'::'.join(p)}::~{p[-1]}()"),
+    )
+    for prefix, fmt in specials:
+        if name.startswith(prefix):
+            inner = name[len(prefix) :]
+            if prefix == "??_R0" and inner.startswith(("?AV", "?AU")):
+                inner = inner[3:]
+            parts = _msvc_split_qualified(inner.partition("@@")[0])
+            return fmt(parts) if parts else None
     head, sep, _ = name[1:].partition("@@")
-    if not sep or not head:
-        return None
-    parts = _msvc_split_qualified(head)
-    if not parts:
-        return None
-    return "::".join(parts)
+    parts = _msvc_split_qualified(head) if sep and head else []
+    return "::".join(parts) if parts else None
 
 
 def _ghidra_demangle_result(demangled_obj: Any, original: str) -> str | None:
     if demangled_obj is None:
         return None
     get_sig = getattr(demangled_obj, "getSignature", None)
-    text = str(get_sig(False)) if callable(get_sig) else str(demangled_obj)
-    text = text.strip()
-    if not text or text == original:
-        return None
-    return text
+    text = (str(get_sig(False)) if callable(get_sig) else str(demangled_obj)).strip()
+    return text if text and text != original else None
 
 
-def _ghidra_demangle_msvc(name: str) -> tuple[str | None, str]:
+def _ghidra_demangle(
+    name: str,
+    backends: tuple[tuple[str, str, str], ...],
+    fallback: Any,
+) -> tuple[str | None, str]:
     if _jvm_started():
-        try:
-            from ghidra.app.util.demangler.microsoft import MicrosoftDemangler
-
-            result = _ghidra_demangle_result(MicrosoftDemangler().demangle(name), name)
-            if result is not None:
-                return result, "ghidra-microsoft"
-        except Exception:
-            pass
-    return _python_demangle_msvc(name), "python-fallback"
-
-
-def _ghidra_demangle_itanium(name: str) -> tuple[str | None, str]:
-    if _jvm_started():
-        try:
-            from ghidra.app.util.demangler.gnu import GnuDemangler
-
-            result = _ghidra_demangle_result(GnuDemangler().demangle(name), name)
-            if result is not None:
-                return result, "ghidra-gnu"
-        except Exception:
-            pass
-    return _python_demangle_itanium(name), "python-fallback"
-
-
-def _ghidra_demangle_rust(name: str) -> tuple[str | None, str]:
-    if _jvm_started():
-        for module_name, class_name, backend in (
-            ("ghidra.app.util.demangler.rust", "RustDemangler", "ghidra-rust"),
-            ("ghidra.app.util.demangler.gnu", "GnuDemangler", "ghidra-gnu"),
-        ):
+        for module_name, class_name, backend in backends:
             try:
-                mod = __import__(module_name, fromlist=[class_name])
-                cls = getattr(mod, class_name)
+                cls = getattr(__import__(module_name, fromlist=[class_name]), class_name)
                 result = _ghidra_demangle_result(cls().demangle(name), name)
                 if result is not None:
                     return result, backend
             except Exception:
                 continue
-    return _python_demangle_rust(name), "python-fallback"
+    return fallback(name), "python-fallback"
+
+
+_NON_SWIFT_SCHEMES: dict[str, tuple[tuple[tuple[str, str, str], ...], Any, str]] = {
+    "msvc": (
+        (("ghidra.app.util.demangler.microsoft", "MicrosoftDemangler", "ghidra-microsoft"),),
+        _python_demangle_msvc,
+        "无法还原 MSVC 重整名",
+    ),
+    "itanium": (
+        (("ghidra.app.util.demangler.gnu", "GnuDemangler", "ghidra-gnu"),),
+        _python_demangle_itanium,
+        "无法还原 Itanium C++ 重整名",
+    ),
+    "rust": (
+        (
+            ("ghidra.app.util.demangler.rust", "RustDemangler", "ghidra-rust"),
+            ("ghidra.app.util.demangler.gnu", "GnuDemangler", "ghidra-gnu"),
+        ),
+        _python_demangle_rust,
+        "无法还原 Rust 重整名",
+    ),
+}
 
 
 def demangle_names(
@@ -418,37 +361,16 @@ def demangle_names(
                     "error": None,
                 }
             )
-        elif resolved_scheme == "msvc":
-            demangled, backend = _ghidra_demangle_msvc(stripped)
+        elif resolved_scheme in _NON_SWIFT_SCHEMES:
+            backends, fallback, err_msg = _NON_SWIFT_SCHEMES[resolved_scheme]
+            demangled, backend = _ghidra_demangle(stripped, backends, fallback)
             results.append(
                 {
                     "mangled": raw,
-                    "scheme": "msvc",
+                    "scheme": resolved_scheme,
                     "demangled": demangled,
                     "backend": backend if demangled is not None else "none",
-                    "error": None if demangled is not None else "无法还原 MSVC 重整名",
-                }
-            )
-        elif resolved_scheme == "itanium":
-            demangled, backend = _ghidra_demangle_itanium(stripped)
-            results.append(
-                {
-                    "mangled": raw,
-                    "scheme": "itanium",
-                    "demangled": demangled,
-                    "backend": backend if demangled is not None else "none",
-                    "error": None if demangled is not None else "无法还原 Itanium C++ 重整名",
-                }
-            )
-        elif resolved_scheme == "rust":
-            demangled, backend = _ghidra_demangle_rust(stripped)
-            results.append(
-                {
-                    "mangled": raw,
-                    "scheme": "rust",
-                    "demangled": demangled,
-                    "backend": backend if demangled is not None else "none",
-                    "error": None if demangled is not None else "无法还原 Rust 重整名",
+                    "error": None if demangled is not None else err_msg,
                 }
             )
         else:

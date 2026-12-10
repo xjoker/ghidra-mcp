@@ -29,12 +29,7 @@ _DEVICE_FAMILIES = {1: "iPhone", 2: "iPad", 3: "Apple TV", 4: "Apple Watch", 7: 
 _ENTITLEMENT_CHARS = 200_000
 _MAX_SIGNATURE_BUFFER_BYTES = 16 * 1024 * 1024
 _SIGNED_KINDS = frozenset({"main", "app_extension", "watch_app"})
-_BUNDLE_SUFFIX_KINDS = {
-    ".app": "app",
-    ".appex": "app_extension",
-    ".framework": "framework",
-    ".xpc": "xpc_service",
-}
+_BUNDLE_SUFFIX_KINDS = {".app": "app", ".appex": "app_extension", ".framework": "framework", ".xpc": "xpc_service"}
 _MAX_BUNDLES = 500
 # 二进制 plist 允许多处共享同一个对象：几百字节就能描述 2^60 个节点的树。转成 JSON 结构时
 # 节点数、字符数与深度都有上限，超出的部分换成 _TRUNCATED。
@@ -250,27 +245,18 @@ class _ForwardReader:
 def _read_signature(read: macho.Reader, image: macho.MachoImage) -> dict[str, Any] | None:
     if image.signature is None:
         return None
-    base = image.base
-    offset, size = image.signature
+    base, (offset, size) = image.base, image.signature
     if 0 < size <= _MAX_SIGNATURE_BUFFER_BYTES:
         blob = read(base + offset, size)
 
-        def buffered(position: int, length: int) -> bytes:
-            start = position - offset
-            if start < 0 or length <= 0:
-                return b""
-            return blob[start : start + length]
+        def reader(pos: int, n: int) -> bytes:
+            return b"" if pos < offset or n <= 0 else blob[pos - offset : pos - offset + n]
+    else:
 
-        return macho.read_code_signature(
-            buffered, offset, size, max_entitlement_chars=_ENTITLEMENT_CHARS
-        )
+        def reader(pos: int, n: int) -> bytes:
+            return read(base + pos, n)
 
-    def shifted(position: int, length: int) -> bytes:
-        return read(base + position, length)
-
-    return macho.read_code_signature(
-        shifted, offset, size, max_entitlement_chars=_ENTITLEMENT_CHARS
-    )
+    return macho.read_code_signature(reader, offset, size, max_entitlement_chars=_ENTITLEMENT_CHARS)
 
 
 class _Bundles:
@@ -332,26 +318,22 @@ def _component(
             images: list[macho.MachoImage] = []
             signature: dict[str, Any] | None = None
             if thin:
-                image = macho.read_macho_image(reader.read, 0, info.file_size)
-                if image is None:
-                    return None
-                images.append(image)
-                if want_signature and image.signature is not None:
-                    signature = _read_signature(reader.read, image)
+                ranges = [(0, info.file_size)]
             else:
                 try:
                     slices = macho.parse_fat_table(reader.read, info.file_size) or []
                 except macho.MachoError:
                     return None
-                for item in sorted(slices, key=lambda item: item.offset):
-                    image = macho.read_macho_image(reader.read, item.offset, item.size)
-                    if image is None:
-                        continue
-                    images.append(image)
-                    if want_signature and signature is None and image.signature is not None:
-                        signature = _read_signature(reader.read, image)
-                if not images:
-                    return None
+                ranges = [(item.offset, item.size) for item in sorted(slices, key=lambda s: s.offset)]
+            for off, sz in ranges:
+                image = macho.read_macho_image(reader.read, off, sz)
+                if image is None:
+                    continue
+                images.append(image)
+                if want_signature and signature is None and image.signature is not None:
+                    signature = _read_signature(reader.read, image)
+            if not images:
+                return None
     except MEMBER_READ_ERRORS:
         return None
     encrypted_archs = [image.arch for image in images if image.encrypted]

@@ -333,6 +333,26 @@ class DynamicSymbols:
     ifunc_count: int = 0
 
 
+def _read_linked_strtab(layout: Layout, section: Section) -> bytes:
+    if 0 <= section.link < len(layout.sections):
+        str_sec = layout.sections[section.link]
+        if str_sec.kind != SHT_NOBITS and str_sec.offset < layout.size and str_sec.size > 0:
+            return layout.read(
+                str_sec.offset, min(str_sec.size, _MAX_STRING_TABLE_BYTES, layout.size - str_sec.offset)
+            )
+    return b""
+
+
+def _iter_sym_rows(layout: Layout, data: bytes, count: int):
+    entry = 16 if layout.bits == 32 else 24
+    st = struct.Struct(layout.endian + ("IIIBBH" if layout.bits == 32 else "IBBHQQ"))
+    for row in st.iter_unpack(data[entry : count * entry]):
+        if layout.bits == 32:
+            yield row[0], row[3], row[4], row[5]  # name, info, other, shndx
+        else:
+            yield row[0], row[1], row[2], row[3]
+
+
 def _dynamic_symbols(layout: Layout, strings: bytes) -> DynamicSymbols:
     address = layout.dynamic.get(DT_SYMTAB)
     count, truncated = _symbol_count(layout) if address is not None else (0, False)
@@ -344,21 +364,14 @@ def _dynamic_symbols(layout: Layout, strings: bytes) -> DynamicSymbols:
     imported: list[str] = []
     exported = 0
     ifunc_count = 0
-    for index in range(1, count):  # 第 0 项是保留的空符号
-        row = data[index * entry : (index + 1) * entry]
-        if layout.bits == 32:
-            name, _value, _size, info, other, shndx = struct.unpack(layout.endian + "IIIBBH", row)
-        else:
-            name, info, other, shndx, _value, _size = struct.unpack(layout.endian + "IBBHQQ", row)
-        binding = info >> 4
-        sym_type = info & 0xF
-        if sym_type == STT_GNU_IFUNC:
+    for name, info, other, shndx in _iter_sym_rows(layout, data, count):
+        if (info & 0xF) == STT_GNU_IFUNC:
             ifunc_count += 1
         if shndx == SHN_UNDEF:
             text = _cstring(strings, name)
             if text:
                 imported.append(text)
-        elif binding in (STB_GLOBAL, STB_WEAK) and (other & 3) != STV_HIDDEN:
+        elif (info >> 4) in (STB_GLOBAL, STB_WEAK) and (other & 3) != STV_HIDDEN:
             exported += 1
     return DynamicSymbols(tuple(imported), exported, max(count - 1, 0), truncated, ifunc_count)
 
@@ -380,24 +393,14 @@ def _scan_symtab(layout: Layout) -> SymtabScan:
     entry = 16 if layout.bits == 32 else 24
     if section.size < entry or section.offset >= layout.size:
         return SymtabScan(True)
-    str_data = b""
-    if 0 <= section.link < len(layout.sections):
-        str_sec = layout.sections[section.link]
-        if str_sec.kind != SHT_NOBITS and str_sec.offset < layout.size:
-            str_len = min(str_sec.size, _MAX_STRING_TABLE_BYTES, layout.size - str_sec.offset)
-            str_data = layout.read(str_sec.offset, str_len)
+    str_data = _read_linked_strtab(layout, section)
     sym_len = min(section.size, _MAX_SYMTAB_BYTES, layout.size - section.offset)
     data = layout.read(section.offset, sym_len)
     count = min(len(data) // entry, _MAX_SYMBOLS)
     has_canary = False
     fortified: set[str] = set()
     ifunc_count = 0
-    for index in range(1, count):
-        row = data[index * entry : (index + 1) * entry]
-        if layout.bits == 32:
-            name, _value, _size, info, _other, _shndx = struct.unpack(layout.endian + "IIIBBH", row)
-        else:
-            name, info, _other, _shndx, _value, _size = struct.unpack(layout.endian + "IBBHQQ", row)
+    for name, info, _other, _shndx in _iter_sym_rows(layout, data, count):
         if (info & 0xF) == STT_GNU_IFUNC:
             ifunc_count += 1
         if str_data:
@@ -541,17 +544,12 @@ def _toolchain(
     compiler: str | None = None
     version: str | None = None
     for text in comments:
-        match = _CLANG_VERSION.search(text)
-        if match:
-            compiler, version = "clang", match.group(1)
-            break
-        match = _GCC_VERSION.search(text)
-        if match:
-            compiler, version = "gcc", match.group(1)
-            break
-        match = _RUSTC_VERSION.search(text)
-        if match:
-            compiler, version = "rustc", match.group(1)
+        for name, pattern in (("clang", _CLANG_VERSION), ("gcc", _GCC_VERSION), ("rustc", _RUSTC_VERSION)):
+            match = pattern.search(text)
+            if match:
+                compiler, version = name, match.group(1)
+                break
+        if compiler is not None:
             break
     if compiler is None and (
         go_build_id is not None or any(s.name in _GO_SECTIONS for s in layout.sections)
@@ -613,48 +611,25 @@ def _kernel_module(layout: Layout) -> dict[str, Any] | None:
         return None
     length = min(section.size, _MAX_MODINFO_BYTES, layout.size - section.offset)
     data = layout.read(section.offset, length)
-    vermagic: str | None = None
-    license_val: str | None = None
-    author: str | None = None
-    description: str | None = None
-    srcversion: str | None = None
-    depends: list[str] = []
-    alias: list[str] = []
-    parm: list[str] = []
+    out: dict[str, Any] = {
+        "is_lkm": True, "vermagic": None, "license": None, "author": None,
+        "description": None, "depends": [], "srcversion": None, "alias": [], "parm": [],
+    }
     for raw in data.split(b"\0"):
         if not raw:
             continue
-        entry = raw.decode("utf-8", errors="replace")
-        key, sep, value = entry.partition("=")
+        key, sep, value = raw.decode("utf-8", errors="replace").partition("=")
         if not sep:
             continue
-        if key == "vermagic":
-            vermagic = value
-        elif key == "license":
-            license_val = value
+        if key in ("vermagic", "license", "description", "srcversion"):
+            out[key] = value
         elif key == "author":
-            author = value if author is None else f"{author}, {value}"
-        elif key == "description":
-            description = value
-        elif key == "srcversion":
-            srcversion = value
+            out["author"] = value if out["author"] is None else f"{out['author']}, {value}"
         elif key == "depends":
-            depends.extend(part.strip() for part in value.split(",") if part.strip())
-        elif key == "alias":
-            alias.append(value)
-        elif key == "parm":
-            parm.append(value)
-    return {
-        "is_lkm": True,
-        "vermagic": vermagic,
-        "license": license_val,
-        "author": author,
-        "description": description,
-        "depends": depends,
-        "srcversion": srcversion,
-        "alias": alias,
-        "parm": parm,
-    }
+            out["depends"].extend(part.strip() for part in value.split(",") if part.strip())
+        elif key in ("alias", "parm"):
+            out[key].append(value)
+    return out
 
 
 def _rpath_risks(rpath: list[str], runpath: list[str]) -> list[str]:
@@ -726,24 +701,14 @@ def _flag_letters(flags: int) -> str:
 # ---- 汇总 ---------------------------------------------------------------------------------------
 
 
-def _pie_status(
-    layout: Layout,
-    *,
-    interpreter: str | None,
-    soname: str | None,
-) -> str:
+def _pie_status(layout: Layout, *, interpreter: str | None, soname: str | None) -> str:
     if layout.file_type != ET_DYN:
         return "no"
-    flags_1 = layout.dynamic.get(DT_FLAGS_1, 0)
-    if flags_1 & DF_1_PIE:
+    if layout.dynamic.get(DT_FLAGS_1, 0) & DF_1_PIE:
         return "pie"
     if soname is not None:
         return "dso"
-    if interpreter is not None:
-        return "pie"
-    if layout.entry == 0:
-        return "dso"
-    return "dso"
+    return "pie" if interpreter is not None else "dso"
 
 
 def _protections(
@@ -1007,18 +972,8 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
 
 
 _SEGMENT_NAMES = {
-    0: "NULL",
-    1: "LOAD",
-    2: "DYNAMIC",
-    3: "INTERP",
-    4: "NOTE",
-    5: "SHLIB",
-    6: "PHDR",
-    7: "TLS",
-    0x6474E550: "GNU_EH_FRAME",
-    0x6474E551: "GNU_STACK",
-    0x6474E552: "GNU_RELRO",
-    0x6474E553: "GNU_PROPERTY",
+    0: "NULL", 1: "LOAD", 2: "DYNAMIC", 3: "INTERP", 4: "NOTE", 5: "SHLIB", 6: "PHDR", 7: "TLS",
+    0x6474E550: "GNU_EH_FRAME", 0x6474E551: "GNU_STACK", 0x6474E552: "GNU_RELRO", 0x6474E553: "GNU_PROPERTY",
 }
 
 
@@ -1032,23 +987,11 @@ _MAX_EH_FRAME_BYTES = 64 * 1024 * 1024
 _MAX_SEED_SYMTAB_BYTES = 32 * 1024 * 1024
 STT_FUNC = 2
 
-_DW_EH_PE_OMIT = 0xFF
-_DW_EH_PE_ABSPTR = 0x00
-_DW_EH_PE_ULEB128 = 0x01
-_DW_EH_PE_UDATA2 = 0x02
-_DW_EH_PE_UDATA4 = 0x03
-_DW_EH_PE_UDATA8 = 0x04
-_DW_EH_PE_SLEB128 = 0x09
-_DW_EH_PE_SDATA2 = 0x0A
-_DW_EH_PE_SDATA4 = 0x0B
-_DW_EH_PE_SDATA8 = 0x0C
-
-_DW_EH_PE_PCREL = 0x10
-_DW_EH_PE_TEXTREL = 0x20
-_DW_EH_PE_DATAREL = 0x30
-_DW_EH_PE_FUNCREL = 0x40
-_DW_EH_PE_ALIGNED = 0x50
-_DW_EH_PE_INDIRECT = 0x80
+_DW_EH_PE_OMIT, _DW_EH_PE_ABSPTR = 0xFF, 0x00
+_DW_EH_PE_ULEB128, _DW_EH_PE_SLEB128 = 0x01, 0x09
+_DW_EH_PE_PCREL, _DW_EH_PE_TEXTREL, _DW_EH_PE_DATAREL = 0x10, 0x20, 0x30
+_DW_EH_PE_FUNCREL, _DW_EH_PE_ALIGNED, _DW_EH_PE_INDIRECT = 0x40, 0x50, 0x80
+_EH_FIXED_FMTS = {0x02: ("H", 2), 0x03: ("I", 4), 0x04: ("Q", 8), 0x0A: ("h", 2), 0x0B: ("i", 4), 0x0C: ("q", 8)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1107,71 +1050,31 @@ def _read_eh_pointer(
     if encoding == _DW_EH_PE_OMIT:
         return None, pos
     app = encoding & 0x70
-    if app == _DW_EH_PE_ALIGNED:
-        rem = pos % ptr_size
-        if rem:
-            pos += ptr_size - rem
+    if app == _DW_EH_PE_ALIGNED and (rem := pos % ptr_size):
+        pos += ptr_size - rem
     field_pos = pos
     fmt_code = encoding & 0x0F
 
-    raw_val: int | None
-    if fmt_code == _DW_EH_PE_ABSPTR:
-        if pos + ptr_size > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + ("Q" if ptr_size == 8 else "I"), data, pos)[0]
-        pos += ptr_size
-    elif fmt_code == _DW_EH_PE_ULEB128:
+    if fmt_code == _DW_EH_PE_ULEB128:
         raw_val, pos = _read_uleb128(data, pos, limit)
-    elif fmt_code == _DW_EH_PE_UDATA2:
-        if pos + 2 > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + "H", data, pos)[0]
-        pos += 2
-    elif fmt_code == _DW_EH_PE_UDATA4:
-        if pos + 4 > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + "I", data, pos)[0]
-        pos += 4
-    elif fmt_code == _DW_EH_PE_UDATA8:
-        if pos + 8 > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + "Q", data, pos)[0]
-        pos += 8
     elif fmt_code == _DW_EH_PE_SLEB128:
         raw_val, pos = _read_sleb128(data, pos, limit)
-    elif fmt_code == _DW_EH_PE_SDATA2:
-        if pos + 2 > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + "h", data, pos)[0]
-        pos += 2
-    elif fmt_code == _DW_EH_PE_SDATA4:
-        if pos + 4 > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + "i", data, pos)[0]
-        pos += 4
-    elif fmt_code == _DW_EH_PE_SDATA8:
-        if pos + 8 > limit:
-            return None, limit
-        raw_val = struct.unpack_from(endian + "q", data, pos)[0]
-        pos += 8
     else:
-        return None, limit
+        spec = (("Q" if ptr_size == 8 else "I"), ptr_size) if fmt_code == _DW_EH_PE_ABSPTR else _EH_FIXED_FMTS.get(fmt_code)
+        if spec is None or pos + spec[1] > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + spec[0], data, pos)[0]
+        pos += spec[1]
 
-    if raw_val is None:
+    if raw_val is None or (encoding & _DW_EH_PE_INDIRECT):
         return None, pos
-    if encoding & _DW_EH_PE_INDIRECT:
-        return None, pos
-    if app == 0x00 or app == _DW_EH_PE_ALIGNED:
-        return raw_val, pos
-    if app == _DW_EH_PE_PCREL:
-        return section_vaddr + field_pos + raw_val, pos
-    if app == _DW_EH_PE_TEXTREL:
-        return text_vaddr + raw_val, pos
-    if app == _DW_EH_PE_DATAREL:
-        return datarel_vaddr + raw_val, pos
-    if app == _DW_EH_PE_FUNCREL:
-        return raw_val, pos
-    return None, pos
+    base = {
+        0x00: 0, _DW_EH_PE_ALIGNED: 0, _DW_EH_PE_FUNCREL: 0,
+        _DW_EH_PE_PCREL: section_vaddr + field_pos,
+        _DW_EH_PE_TEXTREL: text_vaddr,
+        _DW_EH_PE_DATAREL: datarel_vaddr,
+    }.get(app)
+    return (None, pos) if base is None else (base + raw_val, pos)
 
 
 def _parse_eh_frame(
@@ -1189,8 +1092,13 @@ def _parse_eh_frame(
     cies: dict[int, int] = {}
     pos = 0
     total = len(data)
-    u32_fmt = endian + "I"
-    u64_fmt = endian + "Q"
+    u32_fmt, u64_fmt = endian + "I", endian + "Q"
+
+    def _eh_ptr(cur: int, lim: int, enc: int) -> tuple[int | None, int]:
+        return _read_eh_pointer(
+            data, cur, lim, enc, endian=endian, ptr_size=ptr_size,
+            section_vaddr=section_vaddr, text_vaddr=text_vaddr, datarel_vaddr=datarel_vaddr,
+        )
 
     while pos + 4 <= total:
         length = struct.unpack_from(u32_fmt, data, pos)[0]
@@ -1199,9 +1107,8 @@ def _parse_eh_frame(
         if length == 0xFFFFFFFF:
             if pos + 12 > total:
                 break
-            ext_len = struct.unpack_from(u64_fmt, data, pos + 4)[0]
             body = pos + 12
-            next_pos = body + ext_len
+            next_pos = body + struct.unpack_from(u64_fmt, data, pos + 4)[0]
         else:
             body = pos + 4
             next_pos = body + length
@@ -1211,7 +1118,6 @@ def _parse_eh_frame(
 
         cie_id = struct.unpack_from(u32_fmt, data, body)[0]
         if cie_id == 0:
-            # CIE
             fde_enc = _DW_EH_PE_ABSPTR
             cur = body + 4
             if cur < next_pos:
@@ -1220,15 +1126,10 @@ def _parse_eh_frame(
                 nul = data.find(b"\x00", cur, next_pos)
                 if nul >= 0:
                     aug = data[cur:nul]
-                    cur = nul + 1
-                    if version >= 4:
-                        cur += 2
+                    cur = nul + 1 + (2 if version >= 4 else 0)
                     _, cur = _read_uleb128(data, cur, next_pos)
                     _, cur = _read_sleb128(data, cur, next_pos)
-                    if version == 1:
-                        cur += 1
-                    else:
-                        _, cur = _read_uleb128(data, cur, next_pos)
+                    cur = (cur + 1) if version == 1 else _read_uleb128(data, cur, next_pos)[1]
                     if aug.startswith(b"z") and cur < next_pos:
                         aug_len, cur = _read_uleb128(data, cur, next_pos)
                         if aug_len is not None:
@@ -1240,59 +1141,18 @@ def _parse_eh_frame(
                                     cur += 1
                                 elif ch == ord("P"):
                                     p_enc = data[cur]
-                                    cur += 1
-                                    _, cur = _read_eh_pointer(
-                                        data,
-                                        cur,
-                                        aug_end,
-                                        p_enc,
-                                        endian=endian,
-                                        ptr_size=ptr_size,
-                                        section_vaddr=section_vaddr,
-                                        text_vaddr=text_vaddr,
-                                        datarel_vaddr=datarel_vaddr,
-                                    )
+                                    _, cur = _eh_ptr(cur + 1, aug_end, p_enc)
                                 elif ch == ord("R"):
                                     fde_enc = data[cur]
                                     cur += 1
-                                elif ch in (ord("S"), ord("B")):
-                                    continue
-                                else:
+                                elif ch not in (ord("S"), ord("B")):
                                     break
             cies[pos] = fde_enc
         else:
-            # FDE: cie_id 是相对 body 的向后偏移
-            cie_offset = body - cie_id
-            fde_enc = cies.get(cie_offset, _DW_EH_PE_ABSPTR)
-            cur = body + 4
-            init_loc, cur = _read_eh_pointer(
-                data,
-                cur,
-                next_pos,
-                fde_enc,
-                endian=endian,
-                ptr_size=ptr_size,
-                section_vaddr=section_vaddr,
-                text_vaddr=text_vaddr,
-                datarel_vaddr=datarel_vaddr,
-            )
-            addr_range, cur = _read_eh_pointer(
-                data,
-                cur,
-                next_pos,
-                fde_enc & 0x0F,
-                endian=endian,
-                ptr_size=ptr_size,
-                section_vaddr=section_vaddr,
-                text_vaddr=text_vaddr,
-                datarel_vaddr=datarel_vaddr,
-            )
-            if (
-                init_loc is not None
-                and addr_range is not None
-                and init_loc > 0
-                and addr_range > 0
-            ):
+            fde_enc = cies.get(body - cie_id, _DW_EH_PE_ABSPTR)
+            init_loc, cur = _eh_ptr(body + 4, next_pos, fde_enc)
+            addr_range, cur = _eh_ptr(cur, next_pos, fde_enc & 0x0F)
+            if init_loc is not None and addr_range is not None and init_loc > 0 and addr_range > 0:
                 results.append((init_loc, init_loc + addr_range))
 
         pos = next_pos
@@ -1305,12 +1165,7 @@ def _read_elf64_func_symbols(layout: Layout, section: Section) -> list[tuple[int
 
     if section.kind == SHT_NOBITS or section.size < 24 or section.offset >= layout.size:
         return []
-    str_data = b""
-    if 0 <= section.link < len(layout.sections):
-        str_sec = layout.sections[section.link]
-        if str_sec.kind != SHT_NOBITS and str_sec.offset < layout.size and str_sec.size > 0:
-            str_len = min(str_sec.size, _MAX_STRING_TABLE_BYTES, layout.size - str_sec.offset)
-            str_data = layout.read(str_sec.offset, str_len)
+    str_data = _read_linked_strtab(layout, section)
     sym_len = min(section.size, _MAX_SEED_SYMTAB_BYTES, layout.size - section.offset)
     sym_blob = layout.read(section.offset, sym_len)
     usable = (len(sym_blob) // 24) * 24

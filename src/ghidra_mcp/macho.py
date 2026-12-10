@@ -38,146 +38,53 @@ _ARCH_BY_CPU: dict[int, dict[int, str]] = {
     7: {3: "i386", 4: "i486", 5: "i586", 6: "i686"},
     7 | _CPU_ARCH_ABI64: {3: "x86_64", 8: "x86_64h"},
     12: {
-        5: "armv4t",
-        6: "armv6",
-        7: "armv5tej",
-        8: "xscale",
-        9: "armv7",
-        10: "armv7f",
-        11: "armv7s",
-        12: "armv7k",
-        13: "armv8",
-        14: "armv6m",
-        15: "armv7m",
-        16: "armv7em",
+        5: "armv4t", 6: "armv6", 7: "armv5tej", 8: "xscale", 9: "armv7", 10: "armv7f",
+        11: "armv7s", 12: "armv7k", 13: "armv8", 14: "armv6m", 15: "armv7m", 16: "armv7em",
     },
     12 | _CPU_ARCH_ABI64: {0: "arm64", 1: "arm64v8", 2: "arm64e"},
     12 | _CPU_ARCH_ABI64_32: {0: "arm64_32", 1: "arm64_32"},
 }
 
 _PLATFORMS = {
-    1: "macOS",
-    2: "iOS",
-    3: "tvOS",
-    4: "watchOS",
-    5: "bridgeOS",
-    6: "Mac Catalyst",
-    7: "iOS Simulator",
-    8: "tvOS Simulator",
-    9: "watchOS Simulator",
-    10: "DriverKit",
-    11: "visionOS",
-    12: "visionOS Simulator",
+    1: "macOS", 2: "iOS", 3: "tvOS", 4: "watchOS", 5: "bridgeOS", 6: "Mac Catalyst",
+    7: "iOS Simulator", 8: "tvOS Simulator", 9: "watchOS Simulator", 10: "DriverKit",
+    11: "visionOS", 12: "visionOS Simulator",
 }
 
 _FILE_TYPES = {
-    1: "object",
-    2: "execute",
-    3: "fvmlib",
-    4: "core",
-    5: "preload",
-    6: "dylib",
-    7: "dylinker",
-    8: "bundle",
-    9: "dylib_stub",
-    10: "dsym",
-    11: "kext_bundle",
-    12: "fileset",
+    1: "object", 2: "execute", 3: "fvmlib", 4: "core", 5: "preload", 6: "dylib",
+    7: "dylinker", 8: "bundle", 9: "dylib_stub", 10: "dsym", 11: "kext_bundle", 12: "fileset",
 }
 
 _FLAGS = (
-    (0x1, "NOUNDEFS"),
-    (0x2, "INCRLINK"),
-    (0x4, "DYLDLINK"),
-    (0x8, "BINDATLOAD"),
-    (0x10, "PREBOUND"),
-    (0x80, "TWOLEVEL"),
-    (0x8000, "WEAK_DEFINES"),
-    (0x10000, "BINDS_TO_WEAK"),
-    (0x20000, "ALLOW_STACK_EXECUTION"),
-    (0x40000, "ROOT_SAFE"),
-    (0x80000, "SETUID_SAFE"),
-    (0x100000, "NO_REEXPORTED_DYLIBS"),
-    (0x200000, "PIE"),
-    (0x400000, "DEAD_STRIPPABLE_DYLIB"),
-    (0x800000, "HAS_TLV_DESCRIPTORS"),
-    (0x1000000, "NO_HEAP_EXECUTION"),
-    (0x2000000, "APP_EXTENSION_SAFE"),
-    (0x8000000, "SIM_SUPPORT"),
+    (0x1, "NOUNDEFS"), (0x2, "INCRLINK"), (0x4, "DYLDLINK"), (0x8, "BINDATLOAD"),
+    (0x10, "PREBOUND"), (0x80, "TWOLEVEL"), (0x8000, "WEAK_DEFINES"), (0x10000, "BINDS_TO_WEAK"),
+    (0x20000, "ALLOW_STACK_EXECUTION"), (0x40000, "ROOT_SAFE"), (0x80000, "SETUID_SAFE"),
+    (0x100000, "NO_REEXPORTED_DYLIBS"), (0x200000, "PIE"), (0x400000, "DEAD_STRIPPABLE_DYLIB"),
+    (0x800000, "HAS_TLV_DESCRIPTORS"), (0x1000000, "NO_HEAP_EXECUTION"),
+    (0x2000000, "APP_EXTENSION_SAFE"), (0x8000000, "SIM_SUPPORT"),
 )
 
-LC_SEGMENT = 0x1
-LC_SYMTAB = 0x2
-LC_UNIXTHREAD = 0x5
-LC_DYSYMTAB = 0xB
-LC_LOAD_DYLIB = 0xC
-LC_ID_DYLIB = 0xD
-LC_LOAD_DYLINKER = 0xE
-LC_SEGMENT_64 = 0x19
-LC_UUID = 0x1B
-LC_CODE_SIGNATURE = 0x1D
-LC_LAZY_LOAD_DYLIB = 0x20
-LC_ENCRYPTION_INFO = 0x21
-LC_DYLD_INFO = 0x22
-LC_VERSION_MIN_MACOSX = 0x24
-LC_VERSION_MIN_IPHONEOS = 0x25
-LC_FUNCTION_STARTS = 0x26
-LC_MAIN_UNSIGNED = 0x28
-LC_DATA_IN_CODE = 0x29
-LC_SOURCE_VERSION = 0x2A
-LC_ENCRYPTION_INFO_64 = 0x2C
-LC_VERSION_MIN_TVOS = 0x2F
-LC_VERSION_MIN_WATCHOS = 0x30
-LC_BUILD_VERSION = 0x32
+LC_SEGMENT, LC_SYMTAB, LC_UNIXTHREAD, LC_DYSYMTAB = 0x1, 0x2, 0x5, 0xB
+LC_LOAD_DYLIB, LC_ID_DYLIB, LC_LOAD_DYLINKER, LC_SEGMENT_64 = 0xC, 0xD, 0xE, 0x19
+LC_UUID, LC_CODE_SIGNATURE, LC_LAZY_LOAD_DYLIB, LC_ENCRYPTION_INFO = 0x1B, 0x1D, 0x20, 0x21
+LC_DYLD_INFO, LC_VERSION_MIN_MACOSX, LC_VERSION_MIN_IPHONEOS = 0x22, 0x24, 0x25
+LC_FUNCTION_STARTS, LC_MAIN_UNSIGNED, LC_DATA_IN_CODE, LC_SOURCE_VERSION = 0x26, 0x28, 0x29, 0x2A
+LC_ENCRYPTION_INFO_64, LC_VERSION_MIN_TVOS, LC_VERSION_MIN_WATCHOS, LC_BUILD_VERSION = 0x2C, 0x2F, 0x30, 0x32
 LC_REQ_DYLD = 0x80000000
-LC_LOAD_WEAK_DYLIB = 0x18 | LC_REQ_DYLD
-LC_RPATH = 0x1C | LC_REQ_DYLD
-LC_REEXPORT_DYLIB = 0x1F | LC_REQ_DYLD
-LC_DYLD_INFO_ONLY = 0x22 | LC_REQ_DYLD
-LC_LOAD_UPWARD_DYLIB = 0x23 | LC_REQ_DYLD
-LC_MAIN = 0x28 | LC_REQ_DYLD
-LC_DYLD_EXPORTS_TRIE = 0x33 | LC_REQ_DYLD
-LC_DYLD_CHAINED_FIXUPS = 0x34 | LC_REQ_DYLD
+LC_LOAD_WEAK_DYLIB, LC_RPATH, LC_REEXPORT_DYLIB = 0x18 | LC_REQ_DYLD, 0x1C | LC_REQ_DYLD, 0x1F | LC_REQ_DYLD
+LC_DYLD_INFO_ONLY, LC_LOAD_UPWARD_DYLIB, LC_MAIN = 0x22 | LC_REQ_DYLD, 0x23 | LC_REQ_DYLD, 0x28 | LC_REQ_DYLD
+LC_DYLD_EXPORTS_TRIE, LC_DYLD_CHAINED_FIXUPS = 0x33 | LC_REQ_DYLD, 0x34 | LC_REQ_DYLD
 
 DYLIB_KINDS = {
-    LC_LOAD_DYLIB: "load",
-    LC_LOAD_WEAK_DYLIB: "weak",
-    LC_REEXPORT_DYLIB: "reexport",
-    LC_LAZY_LOAD_DYLIB: "lazy",
-    LC_LOAD_UPWARD_DYLIB: "upward",
+    LC_LOAD_DYLIB: "load", LC_LOAD_WEAK_DYLIB: "weak", LC_REEXPORT_DYLIB: "reexport",
+    LC_LAZY_LOAD_DYLIB: "lazy", LC_LOAD_UPWARD_DYLIB: "upward",
 }
 
 _LOAD_COMMAND_NAMES = {
-    LC_SEGMENT: "LC_SEGMENT",
-    LC_SYMTAB: "LC_SYMTAB",
-    LC_UNIXTHREAD: "LC_UNIXTHREAD",
-    LC_DYSYMTAB: "LC_DYSYMTAB",
-    LC_LOAD_DYLIB: "LC_LOAD_DYLIB",
-    LC_ID_DYLIB: "LC_ID_DYLIB",
-    LC_LOAD_DYLINKER: "LC_LOAD_DYLINKER",
-    LC_SEGMENT_64: "LC_SEGMENT_64",
-    LC_UUID: "LC_UUID",
-    LC_CODE_SIGNATURE: "LC_CODE_SIGNATURE",
-    LC_LAZY_LOAD_DYLIB: "LC_LAZY_LOAD_DYLIB",
-    LC_ENCRYPTION_INFO: "LC_ENCRYPTION_INFO",
-    LC_DYLD_INFO: "LC_DYLD_INFO",
-    LC_VERSION_MIN_MACOSX: "LC_VERSION_MIN_MACOSX",
-    LC_VERSION_MIN_IPHONEOS: "LC_VERSION_MIN_IPHONEOS",
-    LC_FUNCTION_STARTS: "LC_FUNCTION_STARTS",
-    LC_DATA_IN_CODE: "LC_DATA_IN_CODE",
-    LC_SOURCE_VERSION: "LC_SOURCE_VERSION",
-    LC_ENCRYPTION_INFO_64: "LC_ENCRYPTION_INFO_64",
-    LC_VERSION_MIN_TVOS: "LC_VERSION_MIN_TVOS",
-    LC_VERSION_MIN_WATCHOS: "LC_VERSION_MIN_WATCHOS",
-    LC_BUILD_VERSION: "LC_BUILD_VERSION",
-    LC_LOAD_WEAK_DYLIB: "LC_LOAD_WEAK_DYLIB",
-    LC_RPATH: "LC_RPATH",
-    LC_REEXPORT_DYLIB: "LC_REEXPORT_DYLIB",
-    LC_DYLD_INFO_ONLY: "LC_DYLD_INFO_ONLY",
-    LC_LOAD_UPWARD_DYLIB: "LC_LOAD_UPWARD_DYLIB",
-    LC_MAIN: "LC_MAIN",
-    LC_DYLD_EXPORTS_TRIE: "LC_DYLD_EXPORTS_TRIE",
-    LC_DYLD_CHAINED_FIXUPS: "LC_DYLD_CHAINED_FIXUPS",
+    val: name
+    for name, val in list(globals().items())
+    if name.startswith("LC_") and name not in {"LC_REQ_DYLD", "LC_MAIN_UNSIGNED"}
 }
 
 
@@ -192,13 +99,8 @@ def arch_name(cpu_type: int, cpu_subtype: int) -> str:
 
 
 _CPU_NAMES = {
-    7: "x86",
-    7 | _CPU_ARCH_ABI64: "x86_64",
-    12: "arm",
-    12 | _CPU_ARCH_ABI64: "arm64",
-    12 | _CPU_ARCH_ABI64_32: "arm64_32",
-    18: "ppc",
-    18 | _CPU_ARCH_ABI64: "ppc64",
+    7: "x86", 7 | _CPU_ARCH_ABI64: "x86_64", 12: "arm", 12 | _CPU_ARCH_ABI64: "arm64",
+    12 | _CPU_ARCH_ABI64_32: "arm64_32", 18: "ppc", 18 | _CPU_ARCH_ABI64: "ppc64",
 }
 
 
@@ -336,28 +238,14 @@ def _empty_cs_flags() -> dict[str, bool]:
 
 
 def _parse_code_directory(blob: bytes) -> dict[str, object]:
+    empty: dict[str, object] = {"identifier": None, "team_id": None, "flags_raw": 0, "flags": _empty_cs_flags()}
     if len(blob) < 40:
-        return {
-            "identifier": None,
-            "team_id": None,
-            "flags_raw": 0,
-            "flags": _empty_cs_flags(),
-        }
-    magic, _length, version, flags_raw, _hash_offset, ident_offset = struct.unpack_from(
-        ">IIIIII", blob, 0
-    )
+        return empty
+    magic, _length, version, flags_raw, _hash_offset, ident_offset = struct.unpack_from(">IIIIII", blob, 0)
     if magic != CSMAGIC_CODEDIRECTORY:
-        return {
-            "identifier": None,
-            "team_id": None,
-            "flags_raw": 0,
-            "flags": _empty_cs_flags(),
-        }
+        return empty
     identifier = _read_cstr(blob, ident_offset, max_len=1024)
-    team_id: str | None = None
-    if version >= 0x20200 and len(blob) >= 52:
-        team_offset = struct.unpack_from(">I", blob, 48)[0]
-        team_id = _read_cstr(blob, team_offset, max_len=256)
+    team_id = _read_cstr(blob, struct.unpack_from(">I", blob, 48)[0], max_len=256) if version >= 0x20200 and len(blob) >= 52 else None
     return {
         "identifier": identifier,
         "team_id": team_id,
@@ -601,6 +489,19 @@ class MachoImage:
         return bool(self.cryptid)
 
 
+def _iter_load_commands(commands: bytes, ncmds: int, order: str = "<"):
+    position = 0
+    end = len(commands)
+    for _ in range(ncmds):
+        if position + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{order}II", commands, position)
+        if cmdsize < 8 or position + cmdsize > end:
+            break
+        yield position, cmd, cmdsize
+        position += cmdsize
+
+
 def read_macho_image(read: Reader, base: int, limit: int) -> MachoImage | None:
     """解析 `base` 处的小端 Mach-O 头与加载命令；不是 Mach-O 或结构畸形返回 None，绝不抛出。
 
@@ -621,18 +522,11 @@ def read_macho_image(read: Reader, base: int, limit: int) -> MachoImage | None:
         return None
     cryptid: int | None = None
     signature: tuple[int, int] | None = None
-    position = 0
-    for _ in range(count):
-        if position + 8 > len(commands):
-            break
-        command, length = struct.unpack_from("<II", commands, position)
-        if length < 8 or position + length > len(commands):
-            break
+    for position, command, length in _iter_load_commands(commands, count):
         if command in {LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64} and length >= 20:
             cryptid = struct.unpack_from("<I", commands, position + 16)[0]
         elif command == LC_CODE_SIGNATURE and length >= 16:
             signature = struct.unpack_from("<II", commands, position + 8)
-        position += length
     return MachoImage(base, arch_name(cpu, sub), file_type, cryptid, signature)
 
 
@@ -715,17 +609,9 @@ def parse(
     sig_offset: int | None = None
     sig_size: int = 0
 
-    position = 0
-    for _ in range(ncmds):
-        if position + 8 > len(commands):
-            break
-        cmd, cmdsize = struct.unpack_from(f"{order}II", commands, position)
-        if cmdsize < 8 or position + cmdsize > len(commands):
-            break
+    for position, cmd, cmdsize in _iter_load_commands(commands, ncmds, order):
         if cmd in DYLIB_KINDS and cmdsize >= 24:
-            str_off, _ts, cur_ver, compat_ver = struct.unpack_from(
-                f"{order}IIII", commands, position + 8
-            )
+            str_off, _ts, cur_ver, compat_ver = struct.unpack_from(f"{order}IIII", commands, position + 8)
             name = _lc_string(commands, position, cmdsize, str_off)
             if name:
                 dylibs.append(
@@ -737,22 +623,18 @@ def parse(
                     }
                 )
         elif cmd == LC_ID_DYLIB and cmdsize >= 24:
-            str_off = struct.unpack_from(f"{order}I", commands, position + 8)[0]
-            install_name = _lc_string(commands, position, cmdsize, str_off)
+            install_name = _lc_string(commands, position, cmdsize, struct.unpack_from(f"{order}I", commands, position + 8)[0])
         elif cmd == LC_RPATH and cmdsize >= 12:
-            str_off = struct.unpack_from(f"{order}I", commands, position + 8)[0]
-            rp = _lc_string(commands, position, cmdsize, str_off)
+            rp = _lc_string(commands, position, cmdsize, struct.unpack_from(f"{order}I", commands, position + 8)[0])
             if rp:
                 rpaths.append(rp)
         elif cmd == LC_UUID and cmdsize >= 24:
             uuid_text = str(uuid.UUID(bytes=commands[position + 8 : position + 24]))
         elif cmd in {LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64} and cmdsize >= 20:
-            cryptid = struct.unpack_from(f"{order}I", commands, position + 16)[0]
-            if cryptid != 0:
+            if struct.unpack_from(f"{order}I", commands, position + 16)[0] != 0:
                 encrypted = True
         elif cmd == LC_CODE_SIGNATURE and cmdsize >= 16:
             sig_offset, sig_size = struct.unpack_from(f"{order}II", commands, position + 8)
-        position += cmdsize
 
     if sig_offset is not None and sig_size > 0:
         code_sig = parse_code_signature(data, base + sig_offset, sig_size)
@@ -945,34 +827,16 @@ def extract_macho_seeds(read: Reader, size: int) -> MachoSeedData | None:
     data_in_code_cmd: tuple[int, int] | None = None
     symtab_cmd: tuple[int, int, int, int] | None = None
 
-    position = 0
-    for _ in range(ncmds):
-        if position + 8 > len(commands):
-            break
-        cmd, cmdsize = struct.unpack_from(f"{order}II", commands, position)
-        if cmdsize < 8 or position + cmdsize > len(commands):
-            break
+    for position, cmd, cmdsize in _iter_load_commands(commands, ncmds, order):
         if cmd == LC_SEGMENT_64 and cmdsize >= 72:
-            segname_raw = commands[position + 8 : position + 24]
-            segname = segname_raw.split(b"\x00", 1)[0]
-            if segname == b"__TEXT":
-                vmaddr, vmsize, _fileoff, _filesize = struct.unpack_from(
-                    f"{order}QQQQ", commands, position + 24
-                )
-                text_vmaddr = vmaddr
-                text_vmsize = vmsize
+            if commands[position + 8 : position + 24].split(b"\x00", 1)[0] == b"__TEXT":
+                text_vmaddr, text_vmsize, _, _ = struct.unpack_from(f"{order}QQQQ", commands, position + 24)
         elif cmd == LC_FUNCTION_STARTS and cmdsize >= 16:
-            dataoff, datasize = struct.unpack_from(f"{order}II", commands, position + 8)
-            func_starts_cmd = (dataoff, datasize)
+            func_starts_cmd = struct.unpack_from(f"{order}II", commands, position + 8)
         elif cmd == LC_DATA_IN_CODE and cmdsize >= 16:
-            dataoff, datasize = struct.unpack_from(f"{order}II", commands, position + 8)
-            data_in_code_cmd = (dataoff, datasize)
+            data_in_code_cmd = struct.unpack_from(f"{order}II", commands, position + 8)
         elif cmd == LC_SYMTAB and cmdsize >= 24:
-            symoff, nsyms, stroff, strsize = struct.unpack_from(
-                f"{order}IIII", commands, position + 8
-            )
-            symtab_cmd = (symoff, nsyms, stroff, strsize)
-        position += cmdsize
+            symtab_cmd = struct.unpack_from(f"{order}IIII", commands, position + 8)
 
     image_base = text_vmaddr if text_vmaddr is not None else 0
 

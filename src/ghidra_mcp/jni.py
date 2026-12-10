@@ -427,7 +427,10 @@ def find_native_tables(image: MemoryImage) -> list[NativeTable]:
 
 # ---- JNI 类型声明 -------------------------------------------------------------------------------
 
-_JNI_TYPES = """
+_TYPES = ("Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double")
+_PRIM_TYPES = _TYPES[1:]
+_JNI_ARRAY_TYPEDEFS = "\n".join(f"typedef jarray j{t.lower()}Array;" for t in _TYPES)
+_JNI_TYPES = f"""
 typedef unsigned char jboolean;
 typedef signed char jbyte;
 typedef unsigned short jchar;
@@ -441,20 +444,12 @@ typedef void *jobject;
 typedef jobject jclass;
 typedef jobject jstring;
 typedef jobject jarray;
-typedef jarray jobjectArray;
-typedef jarray jbooleanArray;
-typedef jarray jbyteArray;
-typedef jarray jcharArray;
-typedef jarray jshortArray;
-typedef jarray jintArray;
-typedef jarray jlongArray;
-typedef jarray jfloatArray;
-typedef jarray jdoubleArray;
+{_JNI_ARRAY_TYPEDEFS}
 typedef jobject jthrowable;
 typedef jobject jweak;
 typedef void *jfieldID;
 typedef void *jmethodID;
-typedef union jvalue {
+typedef union jvalue {{
     jboolean z;
     jbyte b;
     jchar c;
@@ -464,23 +459,23 @@ typedef union jvalue {
     jfloat f;
     jdouble d;
     jobject l;
-} jvalue;
-typedef enum jobjectRefType {
+}} jvalue;
+typedef enum jobjectRefType {{
     JNIInvalidRefType = 0,
     JNILocalRefType = 1,
     JNIGlobalRefType = 2,
     JNIWeakGlobalRefType = 3
-} jobjectRefType;
-typedef struct JNINativeMethod {
+}} jobjectRefType;
+typedef struct JNINativeMethod {{
     char *name;
     char *signature;
     void *fnPtr;
-} JNINativeMethod;
+}} JNINativeMethod;
 struct JNINativeInterface;
 struct JNIInvokeInterface;
 typedef struct JNINativeInterface *JNIEnv;
 typedef struct JNIInvokeInterface *JavaVM;
-struct JNIInvokeInterface {
+struct JNIInvokeInterface {{
     void *reserved0;
     void *reserved1;
     void *reserved2;
@@ -489,195 +484,119 @@ struct JNIInvokeInterface {
     jint (*DetachCurrentThread)(JavaVM *vm);
     jint (*GetEnv)(JavaVM *vm, JNIEnv **penv, jint version);
     jint (*AttachCurrentThreadAsDaemon)(JavaVM *vm, JNIEnv **penv, void *args);
-};
+}};
 """
 
-# 函数表按 JNI 规范的顺序：4 个保留槽，之后每个函数一个槽。每组 Call*Method 在 Object、Boolean、
-# Byte、Char、Short、Int、Long、Float、Double、Void 之后各三个变体（`...`、`V` 即 va_list、`A` 即 jvalue 数组）。
-_TYPES = ("Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double")
-_C_RESULT = {
-    "Object": "jobject",
-    "Boolean": "jboolean",
-    "Byte": "jbyte",
-    "Char": "jchar",
-    "Short": "jshort",
-    "Int": "jint",
-    "Long": "jlong",
-    "Float": "jfloat",
-    "Double": "jdouble",
-    "Void": "void",
-}
-_ARRAY_C = {
-    "Boolean": "jboolean",
-    "Byte": "jbyte",
-    "Char": "jchar",
-    "Short": "jshort",
-    "Int": "jint",
-    "Long": "jlong",
-    "Float": "jfloat",
-    "Double": "jdouble",
-}
+# 236 槽 JNI 函数表规格（4 保留槽 + 普通槽 + 宏展开 @call/@fields/@arrays）
+_JNI_TABLE_SPEC = """
+jint|GetVersion|
+jclass|DefineClass|char *name, jobject loader, jbyte *buf, jsize len
+jclass|FindClass|char *name
+jmethodID|FromReflectedMethod|jobject method
+jfieldID|FromReflectedField|jobject field
+jobject|ToReflectedMethod|jclass cls, jmethodID methodID, jboolean isStatic
+jclass|GetSuperclass|jclass sub
+jboolean|IsAssignableFrom|jclass sub, jclass sup
+jobject|ToReflectedField|jclass cls, jfieldID fieldID, jboolean isStatic
+jint|Throw|jthrowable obj
+jint|ThrowNew|jclass clazz, char *msg
+jthrowable|ExceptionOccurred|
+void|ExceptionDescribe|
+void|ExceptionClear|
+void|FatalError|char *msg
+jint|PushLocalFrame|jint capacity
+jobject|PopLocalFrame|jobject result
+jobject|NewGlobalRef|jobject obj
+void|DeleteGlobalRef|jobject globalRef
+void|DeleteLocalRef|jobject localRef
+jboolean|IsSameObject|jobject ref1, jobject ref2
+jobject|NewLocalRef|jobject ref
+jint|EnsureLocalCapacity|jint capacity
+jobject|AllocObject|jclass clazz
+jobject|NewObject|jclass clazz, jmethodID methodID, ...
+jobject|NewObjectV|jclass clazz, jmethodID methodID, void *args
+jobject|NewObjectA|jclass clazz, jmethodID methodID, jvalue *args
+jclass|GetObjectClass|jobject obj
+jboolean|IsInstanceOf|jobject obj, jclass clazz
+jmethodID|GetMethodID|jclass clazz, char *name, char *sig
+@call|Call|jobject obj
+@call|CallNonvirtual|jobject obj, jclass clazz
+jfieldID|GetFieldID|jclass clazz, char *name, char *sig
+@fields||jobject obj
+jmethodID|GetStaticMethodID|jclass clazz, char *name, char *sig
+@call|CallStatic|jclass clazz
+jfieldID|GetStaticFieldID|jclass clazz, char *name, char *sig
+@fields|Static|jclass clazz
+jstring|NewString|jchar *unicodeChars, jsize len
+jsize|GetStringLength|jstring string
+jchar *|GetStringChars|jstring string, jboolean *isCopy
+void|ReleaseStringChars|jstring string, jchar *chars
+jstring|NewStringUTF|char *bytes
+jsize|GetStringUTFLength|jstring string
+char *|GetStringUTFChars|jstring string, jboolean *isCopy
+void|ReleaseStringUTFChars|jstring string, char *utf
+jsize|GetArrayLength|jarray array
+jobjectArray|NewObjectArray|jsize length, jclass elementClass, jobject initialElement
+jobject|GetObjectArrayElement|jobjectArray array, jsize index
+void|SetObjectArrayElement|jobjectArray array, jsize index, jobject value
+@arrays||
+jint|RegisterNatives|jclass clazz, JNINativeMethod *methods, jint nMethods
+jint|UnregisterNatives|jclass clazz
+jint|MonitorEnter|jobject obj
+jint|MonitorExit|jobject obj
+jint|GetJavaVM|JavaVM **vm
+void|GetStringRegion|jstring str, jsize start, jsize len, jchar *buf
+void|GetStringUTFRegion|jstring str, jsize start, jsize len, char *buf
+void *|GetPrimitiveArrayCritical|jarray array, jboolean *isCopy
+void|ReleasePrimitiveArrayCritical|jarray array, void *carray, jint mode
+jchar *|GetStringCritical|jstring string, jboolean *isCopy
+void|ReleaseStringCritical|jstring string, jchar *carray
+jweak|NewWeakGlobalRef|jobject obj
+void|DeleteWeakGlobalRef|jweak obj
+jboolean|ExceptionCheck|
+jobject|NewDirectByteBuffer|void *address, jlong capacity
+void *|GetDirectBufferAddress|jobject buf
+jlong|GetDirectBufferCapacity|jobject buf
+jobjectRefType|GetObjectRefType|jobject obj
+jobject|GetModule|jclass clazz
+jboolean|IsVirtualThread|jobject obj
+jlong|GetStringUTFLengthAsLong|jstring string
+"""
 
 
 def _slot(result: str, name: str, parameters: str) -> str:
-    separator = ", " if parameters else ""
-    return f"    {result} (*{name})(JNIEnv *env{separator}{parameters});"
-
-
-def _call_family(prefix: str, receiver: str) -> list[str]:
-    """Call<Type>Method 家族：每种返回类型三个槽。"""
-
-    lines: list[str] = []
-    for kind in (*_TYPES, "Void"):
-        result = _C_RESULT[kind]
-        base = f"{prefix}{kind}Method"
-        lines.append(_slot(result, base, f"{receiver}, jmethodID methodID, ..."))
-        lines.append(_slot(result, f"{base}V", f"{receiver}, jmethodID methodID, void *args"))
-        lines.append(_slot(result, f"{base}A", f"{receiver}, jmethodID methodID, jvalue *args"))
-    return lines
+    return f"    {result} (*{name})(JNIEnv *env{', ' + parameters if parameters else ''});"
 
 
 def _function_table() -> list[str]:
-    lines = [f"    void *reserved{index};" for index in range(4)]
-    add = lines.append
-    for line in (
-        _slot("jint", "GetVersion", ""),
-        _slot("jclass", "DefineClass", "char *name, jobject loader, jbyte *buf, jsize len"),
-        _slot("jclass", "FindClass", "char *name"),
-        _slot("jmethodID", "FromReflectedMethod", "jobject method"),
-        _slot("jfieldID", "FromReflectedField", "jobject field"),
-        _slot(
-            "jobject",
-            "ToReflectedMethod",
-            "jclass cls, jmethodID methodID, jboolean isStatic",
-        ),
-        _slot("jclass", "GetSuperclass", "jclass sub"),
-        _slot("jboolean", "IsAssignableFrom", "jclass sub, jclass sup"),
-        _slot("jobject", "ToReflectedField", "jclass cls, jfieldID fieldID, jboolean isStatic"),
-        _slot("jint", "Throw", "jthrowable obj"),
-        _slot("jint", "ThrowNew", "jclass clazz, char *msg"),
-        _slot("jthrowable", "ExceptionOccurred", ""),
-        _slot("void", "ExceptionDescribe", ""),
-        _slot("void", "ExceptionClear", ""),
-        _slot("void", "FatalError", "char *msg"),
-        _slot("jint", "PushLocalFrame", "jint capacity"),
-        _slot("jobject", "PopLocalFrame", "jobject result"),
-        _slot("jobject", "NewGlobalRef", "jobject obj"),
-        _slot("void", "DeleteGlobalRef", "jobject globalRef"),
-        _slot("void", "DeleteLocalRef", "jobject localRef"),
-        _slot("jboolean", "IsSameObject", "jobject ref1, jobject ref2"),
-        _slot("jobject", "NewLocalRef", "jobject ref"),
-        _slot("jint", "EnsureLocalCapacity", "jint capacity"),
-        _slot("jobject", "AllocObject", "jclass clazz"),
-        _slot("jobject", "NewObject", "jclass clazz, jmethodID methodID, ..."),
-        _slot("jobject", "NewObjectV", "jclass clazz, jmethodID methodID, void *args"),
-        _slot("jobject", "NewObjectA", "jclass clazz, jmethodID methodID, jvalue *args"),
-        _slot("jclass", "GetObjectClass", "jobject obj"),
-        _slot("jboolean", "IsInstanceOf", "jobject obj, jclass clazz"),
-        _slot("jmethodID", "GetMethodID", "jclass clazz, char *name, char *sig"),
-    ):
-        add(line)
-    lines += _call_family("Call", "jobject obj")
-    lines += _call_family("CallNonvirtual", "jobject obj, jclass clazz")
-    add(_slot("jfieldID", "GetFieldID", "jclass clazz, char *name, char *sig"))
-    for kind in _TYPES:
-        add(_slot(_C_RESULT[kind], f"Get{kind}Field", "jobject obj, jfieldID fieldID"))
-    for kind in _TYPES:
-        add(
-            _slot(
-                "void", f"Set{kind}Field", f"jobject obj, jfieldID fieldID, {_C_RESULT[kind]} value"
-            )
-        )
-    add(_slot("jmethodID", "GetStaticMethodID", "jclass clazz, char *name, char *sig"))
-    lines += _call_family("CallStatic", "jclass clazz")
-    add(_slot("jfieldID", "GetStaticFieldID", "jclass clazz, char *name, char *sig"))
-    for kind in _TYPES:
-        add(_slot(_C_RESULT[kind], f"GetStatic{kind}Field", "jclass clazz, jfieldID fieldID"))
-    for kind in _TYPES:
-        add(
-            _slot(
-                "void",
-                f"SetStatic{kind}Field",
-                f"jclass clazz, jfieldID fieldID, {_C_RESULT[kind]} value",
-            )
-        )
-    for line in (
-        _slot("jstring", "NewString", "jchar *unicodeChars, jsize len"),
-        _slot("jsize", "GetStringLength", "jstring string"),
-        _slot("jchar *", "GetStringChars", "jstring string, jboolean *isCopy"),
-        _slot("void", "ReleaseStringChars", "jstring string, jchar *chars"),
-        _slot("jstring", "NewStringUTF", "char *bytes"),
-        _slot("jsize", "GetStringUTFLength", "jstring string"),
-        _slot("char *", "GetStringUTFChars", "jstring string, jboolean *isCopy"),
-        _slot("void", "ReleaseStringUTFChars", "jstring string, char *utf"),
-        _slot("jsize", "GetArrayLength", "jarray array"),
-        _slot(
-            "jobjectArray",
-            "NewObjectArray",
-            "jsize length, jclass elementClass, jobject initialElement",
-        ),
-        _slot("jobject", "GetObjectArrayElement", "jobjectArray array, jsize index"),
-        _slot("void", "SetObjectArrayElement", "jobjectArray array, jsize index, jobject value"),
-    ):
-        add(line)
-    for kind, element in _ARRAY_C.items():
-        add(_slot(f"j{kind.lower()}Array", f"New{kind}Array", "jsize length"))
-    for kind, element in _ARRAY_C.items():
-        add(
-            _slot(
-                f"{element} *",
-                f"Get{kind}ArrayElements",
-                f"j{kind.lower()}Array array, jboolean *isCopy",
-            )
-        )
-    for kind, element in _ARRAY_C.items():
-        add(
-            _slot(
-                "void",
-                f"Release{kind}ArrayElements",
-                f"j{kind.lower()}Array array, {element} *elems, jint mode",
-            )
-        )
-    for kind, element in _ARRAY_C.items():
-        add(
-            _slot(
-                "void",
-                f"Get{kind}ArrayRegion",
-                f"j{kind.lower()}Array array, jsize start, jsize len, {element} *buf",
-            )
-        )
-    for kind, element in _ARRAY_C.items():
-        add(
-            _slot(
-                "void",
-                f"Set{kind}ArrayRegion",
-                f"j{kind.lower()}Array array, jsize start, jsize len, {element} *buf",
-            )
-        )
-    for line in (
-        _slot("jint", "RegisterNatives", "jclass clazz, JNINativeMethod *methods, jint nMethods"),
-        _slot("jint", "UnregisterNatives", "jclass clazz"),
-        _slot("jint", "MonitorEnter", "jobject obj"),
-        _slot("jint", "MonitorExit", "jobject obj"),
-        _slot("jint", "GetJavaVM", "JavaVM **vm"),
-        _slot("void", "GetStringRegion", "jstring str, jsize start, jsize len, jchar *buf"),
-        _slot("void", "GetStringUTFRegion", "jstring str, jsize start, jsize len, char *buf"),
-        _slot("void *", "GetPrimitiveArrayCritical", "jarray array, jboolean *isCopy"),
-        _slot("void", "ReleasePrimitiveArrayCritical", "jarray array, void *carray, jint mode"),
-        _slot("jchar *", "GetStringCritical", "jstring string, jboolean *isCopy"),
-        _slot("void", "ReleaseStringCritical", "jstring string, jchar *carray"),
-        _slot("jweak", "NewWeakGlobalRef", "jobject obj"),
-        _slot("void", "DeleteWeakGlobalRef", "jweak obj"),
-        _slot("jboolean", "ExceptionCheck", ""),
-        _slot("jobject", "NewDirectByteBuffer", "void *address, jlong capacity"),
-        _slot("void *", "GetDirectBufferAddress", "jobject buf"),
-        _slot("jlong", "GetDirectBufferCapacity", "jobject buf"),
-        _slot("jobjectRefType", "GetObjectRefType", "jobject obj"),
-        _slot("jobject", "GetModule", "jclass clazz"),
-        _slot("jboolean", "IsVirtualThread", "jobject obj"),
-        _slot("jlong", "GetStringUTFLengthAsLong", "jstring string"),
-    ):
-        add(line)
+    lines = [f"    void *reserved{i};" for i in range(4)]
+    for raw in _JNI_TABLE_SPEC.strip().splitlines():
+        head, mid, tail = raw.split("|")
+        if head == "@call":
+            for kind in (*_TYPES, "Void"):
+                res = "void" if kind == "Void" else f"j{kind.lower()}"
+                base = f"{mid}{kind}Method"
+                for suf, extra in (("", "..."), ("V", "void *args"), ("A", "jvalue *args")):
+                    lines.append(_slot(res, f"{base}{suf}", f"{tail}, jmethodID methodID, {extra}"))
+        elif head == "@fields":
+            for kind in _TYPES:
+                lines.append(_slot(f"j{kind.lower()}", f"Get{mid}{kind}Field", f"{tail}, jfieldID fieldID"))
+            for kind in _TYPES:
+                lines.append(_slot("void", f"Set{mid}{kind}Field", f"{tail}, jfieldID fieldID, j{kind.lower()} value"))
+        elif head == "@arrays":
+            for ret_fmt, name_fmt, param_fmt in (
+                ("j{lo}Array", "New{k}Array", "jsize length"),
+                ("{el} *", "Get{k}ArrayElements", "j{lo}Array array, jboolean *isCopy"),
+                ("void", "Release{k}ArrayElements", "j{lo}Array array, {el} *elems, jint mode"),
+                ("void", "Get{k}ArrayRegion", "j{lo}Array array, jsize start, jsize len, {el} *buf"),
+                ("void", "Set{k}ArrayRegion", "j{lo}Array array, jsize start, jsize len, {el} *buf"),
+            ):
+                for k in _PRIM_TYPES:
+                    lo = k.lower()
+                    el = f"j{lo}"
+                    lines.append(_slot(ret_fmt.format(lo=lo, el=el), name_fmt.format(k=k), param_fmt.format(lo=lo, el=el)))
+        else:
+            lines.append(_slot(head, mid, tail))
     return lines
 
 

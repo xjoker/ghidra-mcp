@@ -28,133 +28,40 @@ _MAX_HIJACK_RISKS = 50
 _MAX_WARNINGS = 64
 _GO_SCAN_BYTES = 4 * 1024 * 1024
 
-_IMAGE_FILE_RELOCS_STRIPPED = 0x0001
-_IMAGE_FILE_SYSTEM = 0x1000
-_IMAGE_FILE_DLL = 0x2000
-
-_IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA = 0x0020
-_IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040
-_IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY = 0x0080
-_IMAGE_DLLCHARACTERISTICS_NX_COMPAT = 0x0100
-_IMAGE_DLLCHARACTERISTICS_NO_SEH = 0x0400
-_IMAGE_DLLCHARACTERISTICS_APPCONTAINER = 0x1000
-_IMAGE_DLLCHARACTERISTICS_GUARD_CF = 0x4000
-
+_IMAGE_FILE_RELOCS_STRIPPED, _IMAGE_FILE_SYSTEM, _IMAGE_FILE_DLL = 0x0001, 0x1000, 0x2000
+_DLL_HIGH_ENTROPY_VA, _DLL_DYNAMIC_BASE, _DLL_FORCE_INTEGRITY = 0x0020, 0x0040, 0x0080
+_DLL_NX_COMPAT, _DLL_NO_SEH, _DLL_APPCONTAINER, _DLL_GUARD_CF = 0x0100, 0x0400, 0x1000, 0x4000
 _IMAGE_GUARD_CF_INSTRUMENTED = 0x00000100
-
-_IMAGE_SCN_MEM_EXECUTE = 0x20000000
-_IMAGE_SCN_MEM_READ = 0x40000000
-_IMAGE_SCN_MEM_WRITE = 0x80000000
-
+_SCN_EXEC, _SCN_READ, _SCN_WRITE = 0x20000000, 0x40000000, 0x80000000
 _IMAGE_SUBSYSTEM_NATIVE = 1
+
 _SUBSYSTEM_NAMES: dict[int, str] = {
-    0: "unknown",
-    1: "native",
-    2: "windows_gui",
-    3: "windows_cui",
-    5: "os2_cui",
-    7: "posix_cui",
-    8: "native_windows",
-    9: "windows_ce_gui",
-    10: "efi_application",
-    11: "efi_boot_service_driver",
-    12: "efi_runtime_driver",
-    13: "efi_rom",
-    14: "xbox",
-    16: "windows_boot_application",
+    0: "unknown", 1: "native", 2: "windows_gui", 3: "windows_cui", 5: "os2_cui", 7: "posix_cui",
+    8: "native_windows", 9: "windows_ce_gui", 10: "efi_application", 11: "efi_boot_service_driver",
+    12: "efi_runtime_driver", 13: "efi_rom", 14: "xbox", 16: "windows_boot_application",
 }
 
 _DEBUG_TYPES: dict[int, str] = {
-    0: "unknown",
-    1: "coff",
-    2: "codeview",
-    3: "fpo",
-    4: "misc",
-    5: "exception",
-    6: "fixup",
-    7: "omap_to_src",
-    8: "omap_from_src",
-    9: "borland",
-    10: "reserved10",
-    11: "clsid",
-    12: "vc_feature",
-    13: "pogo",
-    14: "iltcg",
-    15: "mpx",
-    16: "repro",
-    20: "ex_dllcharacteristics",
+    0: "unknown", 1: "coff", 2: "codeview", 3: "fpo", 4: "misc", 5: "exception", 6: "fixup",
+    7: "omap_to_src", 8: "omap_from_src", 9: "borland", 10: "reserved10", 11: "clsid",
+    12: "vc_feature", 13: "pogo", 14: "iltcg", 15: "mpx", 16: "repro", 20: "ex_dllcharacteristics",
 }
 
 _KNOWN_PACKER_SECTIONS: tuple[tuple[str, str], ...] = (
-    ("upx", "UPX"),
-    (".vmp", "VMProtect"),
-    ("vmp0", "VMProtect"),
-    ("vmp1", "VMProtect"),
-    (".themida", "Themida"),
-    ("themida", "Themida"),
-    (".aspack", "ASPack"),
-    ("aspack", "ASPack"),
-    (".adata", "ASPack"),
-    (".nsp", "NsPack"),
-    (".petite", "Petite"),
-    ("mpress", "MPRESS"),
+    ("upx", "UPX"), (".vmp", "VMProtect"), ("vmp0", "VMProtect"), ("vmp1", "VMProtect"),
+    (".themida", "Themida"), ("themida", "Themida"), (".aspack", "ASPack"), ("aspack", "ASPack"),
+    (".adata", "ASPack"), (".nsp", "NsPack"), (".petite", "Petite"), ("mpress", "MPRESS"),
     (".enigma", "Enigma"),
 )
 
 _KNOWN_SYSTEM_DLLS: frozenset[str] = frozenset(
-    {
-        "advapi32.dll",
-        "bcrypt.dll",
-        "bcryptprimitives.dll",
-        "clbcatq.dll",
-        "combase.dll",
-        "comctl32.dll",
-        "comdlg32.dll",
-        "crypt32.dll",
-        "cryptbase.dll",
-        "difxapi.dll",
-        "fltmgr.sys",
-        "gdi32.dll",
-        "gdi32full.dll",
-        "hal.dll",
-        "imagehlp.dll",
-        "imm32.dll",
-        "kernel32.dll",
-        "kernelbase.dll",
-        "lpk.dll",
-        "mscoree.dll",
-        "msctf.dll",
-        "msvcp140.dll",
-        "msvcrt.dll",
-        "ndis.sys",
-        "normaliz.dll",
-        "nsi.dll",
-        "ntdll.dll",
-        "ntoskrnl.exe",
-        "ole32.dll",
-        "oleaut32.dll",
-        "psapi.dll",
-        "rpcrt4.dll",
-        "sechost.dll",
-        "setupapi.dll",
-        "shcore.dll",
-        "shell32.dll",
-        "shlwapi.dll",
-        "ucrtbase.dll",
-        "user32.dll",
-        "usp10.dll",
-        "vcruntime140.dll",
-        "vcruntime140_1.dll",
-        "wdfldr.sys",
-        "win32u.dll",
-        "winhttp.dll",
-        "wininet.dll",
-        "wldap32.dll",
-        "wow64.dll",
-        "wow64cpu.dll",
-        "wow64win.dll",
-        "ws2_32.dll",
-    }
+    "advapi32.dll bcrypt.dll bcryptprimitives.dll clbcatq.dll combase.dll comctl32.dll comdlg32.dll "
+    "crypt32.dll cryptbase.dll difxapi.dll fltmgr.sys gdi32.dll gdi32full.dll hal.dll imagehlp.dll "
+    "imm32.dll kernel32.dll kernelbase.dll lpk.dll mscoree.dll msctf.dll msvcp140.dll msvcrt.dll "
+    "ndis.sys normaliz.dll nsi.dll ntdll.dll ntoskrnl.exe ole32.dll oleaut32.dll psapi.dll "
+    "rpcrt4.dll sechost.dll setupapi.dll shcore.dll shell32.dll shlwapi.dll ucrtbase.dll user32.dll "
+    "usp10.dll vcruntime140.dll vcruntime140_1.dll wdfldr.sys win32u.dll winhttp.dll wininet.dll "
+    "wldap32.dll wow64.dll wow64cpu.dll wow64win.dll ws2_32.dll".split()
 )
 
 _GO_PCLNTAB_MAGICS: tuple[bytes, ...] = (
@@ -259,24 +166,20 @@ def _parse_header(pe: pefile.PE) -> dict[str, object]:
     se_handler_table = int(getattr(lc_struct, "SEHandlerTable", 0)) if lc_struct is not None else 0
     se_handler_count = int(getattr(lc_struct, "SEHandlerCount", 0)) if lc_struct is not None else 0
 
-    seh_disabled = bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_NO_SEH)
-    safe_seh = (
-        bits == 32 and not seh_disabled and se_handler_table != 0 and se_handler_count > 0
-    )
-    cfg = bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_GUARD_CF) and bool(
-        guard_flags & _IMAGE_GUARD_CF_INSTRUMENTED
-    )
+    seh_disabled = bool(dll_characteristics & _DLL_NO_SEH)
+    safe_seh = bits == 32 and not seh_disabled and se_handler_table != 0 and se_handler_count > 0
+    cfg = bool(dll_characteristics & _DLL_GUARD_CF) and bool(guard_flags & _IMAGE_GUARD_CF_INSTRUMENTED)
 
     security_mitigations = {
-        "aslr": bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)
+        "aslr": bool(dll_characteristics & _DLL_DYNAMIC_BASE)
         and not bool(characteristics & _IMAGE_FILE_RELOCS_STRIPPED),
-        "high_entropy_va": bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA),
-        "dep_nx": bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_NX_COMPAT),
+        "high_entropy_va": bool(dll_characteristics & _DLL_HIGH_ENTROPY_VA),
+        "dep_nx": bool(dll_characteristics & _DLL_NX_COMPAT),
         "cfg": cfg,
         "safe_seh": safe_seh,
         "seh_disabled": seh_disabled,
-        "force_integrity": bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY),
-        "appcontainer": bool(dll_characteristics & _IMAGE_DLLCHARACTERISTICS_APPCONTAINER),
+        "force_integrity": bool(dll_characteristics & _DLL_FORCE_INTEGRITY),
+        "appcontainer": bool(dll_characteristics & _DLL_APPCONTAINER),
     }
 
     return {
@@ -298,14 +201,9 @@ def _parse_header(pe: pefile.PE) -> dict[str, object]:
 
 
 def _section_flags(characteristics: int) -> str:
-    flags = []
-    if characteristics & _IMAGE_SCN_MEM_READ:
-        flags.append("R")
-    if characteristics & _IMAGE_SCN_MEM_WRITE:
-        flags.append("W")
-    if characteristics & _IMAGE_SCN_MEM_EXECUTE:
-        flags.append("X")
-    return "".join(flags)
+    return "".join(
+        ch for bit, ch in ((_SCN_READ, "R"), (_SCN_WRITE, "W"), (_SCN_EXEC, "X")) if characteristics & bit
+    )
 
 
 def _match_packer_section(name: str) -> str | None:
@@ -328,8 +226,8 @@ def _parse_sections_and_packers(
     for index, section in enumerate(all_sections):
         name = _decode_bytes(section.Name) or ""
         chars = int(section.Characteristics)
-        executable = bool(chars & _IMAGE_SCN_MEM_EXECUTE)
-        writable = bool(chars & _IMAGE_SCN_MEM_WRITE)
+        executable = bool(chars & _SCN_EXEC)
+        writable = bool(chars & _SCN_WRITE)
         raw_offset = int(section.PointerToRawData)
         raw_size = int(section.SizeOfRawData)
         sample_end = min(len(data), raw_offset + min(raw_size, _MAX_ENTROPY_BYTES))
@@ -585,20 +483,15 @@ def _parse_debug(pe: pefile.PE) -> list[dict[str, object]]:
                     guid = str(
                         uuid.UUID(
                             fields=(
-                                int(detail.Signature_Data1),
-                                int(detail.Signature_Data2),
-                                int(detail.Signature_Data3),
-                                int(detail.Signature_Data4),
-                                int(detail.Signature_Data5),
-                                d6_val,
+                                int(detail.Signature_Data1), int(detail.Signature_Data2),
+                                int(detail.Signature_Data3), int(detail.Signature_Data4),
+                                int(detail.Signature_Data5), d6_val,
                             )
                         )
                     )
-                age = int(getattr(detail, "Age", 0))
-                pdb_path = _decode_bytes(getattr(detail, "PdbFileName", None))
             elif getattr(detail, "CvHeaderSignature", None) == 0x3031424E:
-                # 'NB10' little-endian uint32
                 signature = "NB10"
+            if signature is not None:
                 age = int(getattr(detail, "Age", 0))
                 pdb_path = _decode_bytes(getattr(detail, "PdbFileName", None))
 

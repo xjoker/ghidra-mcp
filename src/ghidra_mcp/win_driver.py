@@ -20,146 +20,58 @@ _MAX_DEVICE_NAMES = 64
 
 # 常见 WDK FILE_DEVICE_* 常量
 _DEVICE_TYPES: dict[int, str] = {
-    0x0001: "FILE_DEVICE_BEEP",
-    0x0002: "FILE_DEVICE_CD_ROM",
-    0x0003: "FILE_DEVICE_CD_ROM_FILE_SYSTEM",
-    0x0004: "FILE_DEVICE_CONTROLLER",
-    0x0005: "FILE_DEVICE_DATALINK",
-    0x0006: "FILE_DEVICE_DFS",
-    0x0007: "FILE_DEVICE_DISK",
-    0x0008: "FILE_DEVICE_DISK_FILE_SYSTEM",
-    0x0009: "FILE_DEVICE_FILE_SYSTEM",
-    0x000A: "FILE_DEVICE_INPORT_PORT",
-    0x000B: "FILE_DEVICE_KEYBOARD",
-    0x000C: "FILE_DEVICE_MAILSLOT",
-    0x000D: "FILE_DEVICE_MIDI_IN",
-    0x000E: "FILE_DEVICE_MIDI_OUT",
-    0x000F: "FILE_DEVICE_MOUSE",
-    0x0010: "FILE_DEVICE_MULTI_UNC_PROVIDER",
-    0x0011: "FILE_DEVICE_NAMED_PIPE",
-    0x0012: "FILE_DEVICE_NETWORK",
-    0x0013: "FILE_DEVICE_NETWORK_BROWSER",
-    0x0014: "FILE_DEVICE_NETWORK_FILE_SYSTEM",
-    0x0015: "FILE_DEVICE_NULL",
-    0x0016: "FILE_DEVICE_PARALLEL_PORT",
-    0x0017: "FILE_DEVICE_PHYSICAL_NETCARD",
-    0x0018: "FILE_DEVICE_PRINTER",
-    0x0019: "FILE_DEVICE_SCANNER",
-    0x001A: "FILE_DEVICE_SERIAL_MOUSE_PORT",
-    0x001B: "FILE_DEVICE_SERIAL_PORT",
-    0x001C: "FILE_DEVICE_SCREEN",
-    0x001D: "FILE_DEVICE_SOUND",
-    0x001E: "FILE_DEVICE_STREAMS",
-    0x001F: "FILE_DEVICE_TAPE",
-    0x0020: "FILE_DEVICE_TAPE_FILE_SYSTEM",
-    0x0021: "FILE_DEVICE_TRANSPORT",
-    0x0022: "FILE_DEVICE_UNKNOWN",
-    0x0023: "FILE_DEVICE_VIDEO",
-    0x0024: "FILE_DEVICE_VIRTUAL_DISK",
-    0x0025: "FILE_DEVICE_WAVE_IN",
-    0x0026: "FILE_DEVICE_WAVE_OUT",
-    0x0027: "FILE_DEVICE_8042_PORT",
-    0x0028: "FILE_DEVICE_NETWORK_REDIRECTOR",
-    0x0029: "FILE_DEVICE_BATTERY",
-    0x002A: "FILE_DEVICE_BUS_EXTENDER",
-    0x002B: "FILE_DEVICE_MODEM",
-    0x002C: "FILE_DEVICE_VDM",
-    0x002D: "FILE_DEVICE_MASS_STORAGE",
-    0x002E: "FILE_DEVICE_SMB",
-    0x002F: "FILE_DEVICE_KS",
-    0x0030: "FILE_DEVICE_CHANGER",
-    0x0031: "FILE_DEVICE_SMARTCARD",
-    0x0032: "FILE_DEVICE_ACPI",
-    0x0033: "FILE_DEVICE_DVD",
-    0x0034: "FILE_DEVICE_FULLSCREEN_VIDEO",
-    0x0035: "FILE_DEVICE_DFS_FILE_SYSTEM",
-    0x0036: "FILE_DEVICE_DFS_VOLUME",
-    0x0037: "FILE_DEVICE_SERENUM",
-    0x0038: "FILE_DEVICE_TERMSRV",
-    0x0039: "FILE_DEVICE_KSEC",
-    0x003A: "FILE_DEVICE_FIPS",
-    0x003B: "FILE_DEVICE_INFINIBAND",
-    0x003E: "FILE_DEVICE_VMBUS",
-    0x003F: "FILE_DEVICE_CRYPT_PROVIDER",
-    0x0040: "FILE_DEVICE_WPD",
-    0x0041: "FILE_DEVICE_BLUETOOTH",
-    0x0042: "FILE_DEVICE_MT_COMPOSITE",
-    0x0043: "FILE_DEVICE_MT_TRANSPORT",
-    0x0044: "FILE_DEVICE_BIOMETRIC",
-    0x0045: "FILE_DEVICE_PMI",
-    0x004D: "FILE_DEVICE_TPM",
+    0x01: "FILE_DEVICE_BEEP", 0x02: "FILE_DEVICE_CD_ROM", 0x03: "FILE_DEVICE_CD_ROM_FILE_SYSTEM",
+    0x04: "FILE_DEVICE_CONTROLLER", 0x05: "FILE_DEVICE_DATALINK", 0x06: "FILE_DEVICE_DFS",
+    0x07: "FILE_DEVICE_DISK", 0x08: "FILE_DEVICE_DISK_FILE_SYSTEM", 0x09: "FILE_DEVICE_FILE_SYSTEM",
+    0x0A: "FILE_DEVICE_INPORT_PORT", 0x0B: "FILE_DEVICE_KEYBOARD", 0x0C: "FILE_DEVICE_MAILSLOT",
+    0x0D: "FILE_DEVICE_MIDI_IN", 0x0E: "FILE_DEVICE_MIDI_OUT", 0x0F: "FILE_DEVICE_MOUSE",
+    0x10: "FILE_DEVICE_MULTI_UNC_PROVIDER", 0x11: "FILE_DEVICE_NAMED_PIPE", 0x12: "FILE_DEVICE_NETWORK",
+    0x13: "FILE_DEVICE_NETWORK_BROWSER", 0x14: "FILE_DEVICE_NETWORK_FILE_SYSTEM", 0x15: "FILE_DEVICE_NULL",
+    0x16: "FILE_DEVICE_PARALLEL_PORT", 0x17: "FILE_DEVICE_PHYSICAL_NETCARD", 0x18: "FILE_DEVICE_PRINTER",
+    0x19: "FILE_DEVICE_SCANNER", 0x1A: "FILE_DEVICE_SERIAL_MOUSE_PORT", 0x1B: "FILE_DEVICE_SERIAL_PORT",
+    0x1C: "FILE_DEVICE_SCREEN", 0x1D: "FILE_DEVICE_SOUND", 0x1E: "FILE_DEVICE_STREAMS",
+    0x1F: "FILE_DEVICE_TAPE", 0x20: "FILE_DEVICE_TAPE_FILE_SYSTEM", 0x21: "FILE_DEVICE_TRANSPORT",
+    0x22: "FILE_DEVICE_UNKNOWN", 0x23: "FILE_DEVICE_VIDEO", 0x24: "FILE_DEVICE_VIRTUAL_DISK",
+    0x25: "FILE_DEVICE_WAVE_IN", 0x26: "FILE_DEVICE_WAVE_OUT", 0x27: "FILE_DEVICE_8042_PORT",
+    0x28: "FILE_DEVICE_NETWORK_REDIRECTOR", 0x29: "FILE_DEVICE_BATTERY", 0x2A: "FILE_DEVICE_BUS_EXTENDER",
+    0x2B: "FILE_DEVICE_MODEM", 0x2C: "FILE_DEVICE_VDM", 0x2D: "FILE_DEVICE_MASS_STORAGE",
+    0x2E: "FILE_DEVICE_SMB", 0x2F: "FILE_DEVICE_KS", 0x30: "FILE_DEVICE_CHANGER",
+    0x31: "FILE_DEVICE_SMARTCARD", 0x32: "FILE_DEVICE_ACPI", 0x33: "FILE_DEVICE_DVD",
+    0x34: "FILE_DEVICE_FULLSCREEN_VIDEO", 0x35: "FILE_DEVICE_DFS_FILE_SYSTEM", 0x36: "FILE_DEVICE_DFS_VOLUME",
+    0x37: "FILE_DEVICE_SERENUM", 0x38: "FILE_DEVICE_TERMSRV", 0x39: "FILE_DEVICE_KSEC",
+    0x3A: "FILE_DEVICE_FIPS", 0x3B: "FILE_DEVICE_INFINIBAND", 0x3E: "FILE_DEVICE_VMBUS",
+    0x3F: "FILE_DEVICE_CRYPT_PROVIDER", 0x40: "FILE_DEVICE_WPD", 0x41: "FILE_DEVICE_BLUETOOTH",
+    0x42: "FILE_DEVICE_MT_COMPOSITE", 0x43: "FILE_DEVICE_MT_TRANSPORT", 0x44: "FILE_DEVICE_BIOMETRIC",
+    0x45: "FILE_DEVICE_PMI", 0x4D: "FILE_DEVICE_TPM",
 }
-
-_METHOD_NAMES: dict[int, str] = {
-    0: "METHOD_BUFFERED",
-    1: "METHOD_IN_DIRECT",
-    2: "METHOD_OUT_DIRECT",
-    3: "METHOD_NEITHER",
-}
-
-_ACCESS_NAMES: dict[int, str] = {
-    0: "FILE_ANY_ACCESS",
-    1: "FILE_READ_ACCESS",
-    2: "FILE_WRITE_ACCESS",
-    3: "FILE_READ_WRITE_ACCESS",
-}
-
-_IRP_MJ_NAMES: dict[int, str] = {
-    0x00: "IRP_MJ_CREATE",
-    0x01: "IRP_MJ_CREATE_NAMED_PIPE",
-    0x02: "IRP_MJ_CLOSE",
-    0x03: "IRP_MJ_READ",
-    0x04: "IRP_MJ_WRITE",
-    0x05: "IRP_MJ_QUERY_INFORMATION",
-    0x06: "IRP_MJ_SET_INFORMATION",
-    0x07: "IRP_MJ_QUERY_EA",
-    0x08: "IRP_MJ_SET_EA",
-    0x09: "IRP_MJ_FLUSH_BUFFERS",
-    0x0A: "IRP_MJ_QUERY_VOLUME_INFORMATION",
-    0x0B: "IRP_MJ_SET_VOLUME_INFORMATION",
-    0x0C: "IRP_MJ_DIRECTORY_CONTROL",
-    0x0D: "IRP_MJ_FILE_SYSTEM_CONTROL",
-    0x0E: "IRP_MJ_DEVICE_CONTROL",
-    0x0F: "IRP_MJ_INTERNAL_DEVICE_CONTROL",
-    0x10: "IRP_MJ_SHUTDOWN",
-    0x11: "IRP_MJ_LOCK_CONTROL",
-    0x12: "IRP_MJ_CLEANUP",
-    0x13: "IRP_MJ_CREATE_MAILSLOT",
-    0x14: "IRP_MJ_QUERY_SECURITY",
-    0x15: "IRP_MJ_SET_SECURITY",
-    0x16: "IRP_MJ_POWER",
-    0x17: "IRP_MJ_SYSTEM_CONTROL",
-    0x18: "IRP_MJ_DEVICE_CHANGE",
-    0x19: "IRP_MJ_QUERY_QUOTA",
-    0x1A: "IRP_MJ_SET_QUOTA",
-    0x1B: "IRP_MJ_PNP",
-}
-
-_IRP_MJ_MAXIMUM_FUNCTION = 0x1B
-_DEVICE_API_NAMES = frozenset(
-    {
-        "IoCreateDevice",
-        "IoCreateDeviceSecure",
-        "IoCreateSymbolicLink",
-        "IoCreateUnprotectedSymbolicLink",
-        "WdfDeviceInitAssignName",
-        "WdfDeviceCreateSymbolicLink",
-    }
+_METHOD_NAMES = {0: "METHOD_BUFFERED", 1: "METHOD_IN_DIRECT", 2: "METHOD_OUT_DIRECT", 3: "METHOD_NEITHER"}
+_ACCESS_NAMES = {0: "FILE_ANY_ACCESS", 1: "FILE_READ_ACCESS", 2: "FILE_WRITE_ACCESS", 3: "FILE_READ_WRITE_ACCESS"}
+_IRP_MJ_NAMES: dict[int, str] = dict(
+    enumerate(
+        (
+            "IRP_MJ_CREATE", "IRP_MJ_CREATE_NAMED_PIPE", "IRP_MJ_CLOSE", "IRP_MJ_READ", "IRP_MJ_WRITE",
+            "IRP_MJ_QUERY_INFORMATION", "IRP_MJ_SET_INFORMATION", "IRP_MJ_QUERY_EA", "IRP_MJ_SET_EA",
+            "IRP_MJ_FLUSH_BUFFERS", "IRP_MJ_QUERY_VOLUME_INFORMATION", "IRP_MJ_SET_VOLUME_INFORMATION",
+            "IRP_MJ_DIRECTORY_CONTROL", "IRP_MJ_FILE_SYSTEM_CONTROL", "IRP_MJ_DEVICE_CONTROL",
+            "IRP_MJ_INTERNAL_DEVICE_CONTROL", "IRP_MJ_SHUTDOWN", "IRP_MJ_LOCK_CONTROL", "IRP_MJ_CLEANUP",
+            "IRP_MJ_CREATE_MAILSLOT", "IRP_MJ_QUERY_SECURITY", "IRP_MJ_SET_SECURITY", "IRP_MJ_POWER",
+            "IRP_MJ_SYSTEM_CONTROL", "IRP_MJ_DEVICE_CHANGE", "IRP_MJ_QUERY_QUOTA", "IRP_MJ_SET_QUOTA",
+            "IRP_MJ_PNP",
+        )
+    )
 )
+_IRP_MJ_MAXIMUM_FUNCTION = 0x1B
+_DEVICE_API_NAMES = frozenset({
+    "IoCreateDevice", "IoCreateDeviceSecure", "IoCreateSymbolicLink",
+    "IoCreateUnprotectedSymbolicLink", "WdfDeviceInitAssignName", "WdfDeviceCreateSymbolicLink",
+})
 _MINIFILTER_IMPORTS = frozenset({"fltregisterfilter", "fltstartfiltering"})
 _WDF_IMPORTS = frozenset({"wdfversionbind", "wdfversionbindclass", "wdfdrivercreate"})
 _WDM_DLLS = frozenset({"ntoskrnl.exe", "hal.dll", "ndis.sys", "wdmsec.sys"})
-_WDM_IMPORTS = frozenset(
-    {
-        "iocreatedevice",
-        "iocreatedevicesecure",
-        "iocreatesymboliclink",
-        "iofcompleterequest",
-        "exallocatepool",
-        "exallocatepoolwithtag",
-        "exallocatepool2",
-    }
-)
+_WDM_IMPORTS = frozenset({
+    "iocreatedevice", "iocreatedevicesecure", "iocreatesymboliclink", "iofcompleterequest",
+    "exallocatepool", "exallocatepoolwithtag", "exallocatepool2",
+})
 _IOCTL_MNEMONICS = frozenset({"CMP", "SUB", "MOV", "ADD", "TEST", "XOR", "LEA"})
 _HEX_OFFSET_RE = re.compile(r"\+\s*0x([0-9a-fA-F]+)\b")
 _HEX_IMM_RE = re.compile(r"\b0x([0-9a-fA-F]{5,8})\b")
@@ -212,10 +124,22 @@ def _safe_iter(obj: Any) -> list[Any]:
         return out
 
 
+def _call(obj: Any, method: str, *args: Any, default: Any = None) -> Any:
+    fn = getattr(obj, method, None)
+    if not callable(fn):
+        return default
+    try:
+        return fn(*args)
+    except Exception:
+        return default
+
+
+def _name(obj: Any) -> str:
+    return str(_call(obj, "getName", default="") or "")
+
+
 def _addr_str(addr: Any) -> str | None:
-    if addr is None:
-        return None
-    return str(addr)
+    return None if addr is None else str(addr)
 
 
 def _detect_bits(program: Any, pe_report: dict[str, Any] | None) -> int:
@@ -223,67 +147,36 @@ def _detect_bits(program: Any, pe_report: dict[str, Any] | None) -> int:
         header = pe_report.get("header")
         if isinstance(header, dict) and header.get("bits") in (32, 64):
             return int(header["bits"])
-    get_ptr_size = getattr(program, "getDefaultPointerSize", None)
-    if callable(get_ptr_size):
-        try:
-            ptr_size = int(get_ptr_size())
-            if ptr_size == 4:
-                return 32
-            if ptr_size == 8:
-                return 64
-        except Exception:
-            pass
-    return 64
+    ptr_size = _call(program, "getDefaultPointerSize")
+    return 32 if ptr_size == 4 else 64
 
 
-def _collect_imports(
-    program: Any, pe_report: dict[str, Any] | None
-) -> tuple[set[str], set[str]]:
+def _collect_imports(program: Any, pe_report: dict[str, Any] | None) -> tuple[set[str], set[str]]:
     """收集导入 DLL 与函数名（小写），融合 PE 报告与 Ghidra 符号表。"""
 
     dlls: set[str] = set()
     funcs: set[str] = set()
 
-    if isinstance(pe_report, dict):
-        imports = pe_report.get("imports")
-        if isinstance(imports, dict):
-            for dll_entry in imports.get("dlls") or ():
-                if not isinstance(dll_entry, dict):
-                    continue
-                dll_name = str(dll_entry.get("name") or "").strip().lower()
-                if dll_name:
-                    dlls.add(dll_name)
-                for fn in dll_entry.get("functions") or ():
-                    if isinstance(fn, dict):
-                        fn_name = str(fn.get("name") or "").strip().lower()
-                        if fn_name:
-                            funcs.add(fn_name)
+    if isinstance(pe_report, dict) and isinstance(pe_report.get("imports"), dict):
+        for dll_entry in pe_report["imports"].get("dlls") or ():
+            if not isinstance(dll_entry, dict):
+                continue
+            if dll_name := str(dll_entry.get("name") or "").strip().lower():
+                dlls.add(dll_name)
+            for fn in dll_entry.get("functions") or ():
+                if isinstance(fn, dict) and (fn_name := str(fn.get("name") or "").strip().lower()):
+                    funcs.add(fn_name)
 
-    get_sym_table = getattr(program, "getSymbolTable", None)
-    if callable(get_sym_table):
-        sym_table = get_sym_table()
-        get_ext_syms = getattr(sym_table, "getExternalSymbols", None)
-        if callable(get_ext_syms):
-            for sym in _safe_iter(get_ext_syms()):
-                name = str(getattr(sym, "getName", lambda: "")() or "").strip().lower()
-                if name:
-                    funcs.add(name)
-                parent_ns = getattr(sym, "getParentNamespace", None)
-                if callable(parent_ns):
-                    ns = parent_ns()
-                    ns_name = str(getattr(ns, "getName", lambda: "")() or "").strip().lower()
-                    if ns_name and ns_name != "global":
-                        dlls.add(ns_name)
+    for sym in _safe_iter(_call(_call(program, "getSymbolTable"), "getExternalSymbols")):
+        if name := _name(sym).strip().lower():
+            funcs.add(name)
+        ns_name = _name(_call(sym, "getParentNamespace")).strip().lower()
+        if ns_name and ns_name != "global":
+            dlls.add(ns_name)
 
-    get_fm = getattr(program, "getFunctionManager", None)
-    if callable(get_fm):
-        fm = get_fm()
-        get_ext_fns = getattr(fm, "getExternalFunctions", None)
-        if callable(get_ext_fns):
-            for fn in _safe_iter(get_ext_fns()):
-                name = str(getattr(fn, "getName", lambda: "")() or "").strip().lower()
-                if name:
-                    funcs.add(name)
+    for fn in _safe_iter(_call(_call(program, "getFunctionManager"), "getExternalFunctions")):
+        if name := _name(fn).strip().lower():
+            funcs.add(name)
 
     return dlls, funcs
 
@@ -299,68 +192,26 @@ def _classify_driver_model(dlls: set[str], funcs: set[str]) -> str:
 
 
 def _all_functions(program: Any) -> list[Any]:
-    get_fm = getattr(program, "getFunctionManager", None)
-    if not callable(get_fm):
-        return []
-    fm = get_fm()
-    get_fns = getattr(fm, "getFunctions", None)
-    if not callable(get_fns):
-        return []
-    return _safe_iter(get_fns(True))
+    return _safe_iter(_call(_call(program, "getFunctionManager"), "getFunctions", True))
 
 
 def _func_info(func: Any) -> dict[str, object]:
-    name = str(getattr(func, "getName", lambda: "")() or "")
-    entry = getattr(func, "getEntryPoint", lambda: None)()
-    return {"name": name, "address": _addr_str(entry)}
+    return {"name": _name(func), "address": _addr_str(_call(func, "getEntryPoint"))}
 
 
 def _get_instructions_for_function(program: Any, func: Any) -> list[Any]:
-    get_listing = getattr(program, "getListing", None)
-    if not callable(get_listing):
-        return []
-    listing = get_listing()
-    get_insns = getattr(listing, "getInstructions", None)
-    if not callable(get_insns):
-        return []
-    body = getattr(func, "getBody", lambda: None)()
+    body = _call(func, "getBody")
     if body is None:
         return []
-    out: list[Any] = []
-    for insn in _safe_iter(get_insns(body, True)):
-        out.append(insn)
-        if len(out) >= _MAX_INSNS_PER_FUNC:
-            break
-    return out
+    return _safe_iter(_call(_call(program, "getListing"), "getInstructions", body, True))[:_MAX_INSNS_PER_FUNC]
 
 
 def _get_refs_from(program: Any, addr: Any) -> list[Any]:
-    if addr is None:
-        return []
-    get_rm = getattr(program, "getReferenceManager", None)
-    if not callable(get_rm):
-        return []
-    rm = get_rm()
-    get_from = getattr(rm, "getReferencesFrom", None)
-    if not callable(get_from):
-        return []
-    return _safe_iter(get_from(addr))
+    return [] if addr is None else _safe_iter(_call(_call(program, "getReferenceManager"), "getReferencesFrom", addr))
 
 
 def _get_function_at(program: Any, addr: Any) -> Any | None:
-    if addr is None:
-        return None
-    get_fm = getattr(program, "getFunctionManager", None)
-    if not callable(get_fm):
-        return None
-    fm = get_fm()
-    get_at = getattr(fm, "getFunctionAt", None)
-    if not callable(get_at):
-        return None
-    try:
-        return get_at(addr)
-    except Exception:
-        return None
+    return None if addr is None else _call(_call(program, "getFunctionManager"), "getFunctionAt", addr)
 
 
 def _is_security_cookie_init(name: str) -> bool:
@@ -453,25 +304,9 @@ def _resolve_driver_entry_and_unload(
 
 
 def _extract_string_at(program: Any, addr: Any) -> str | None:
-    if addr is None:
-        return None
-    get_listing = getattr(program, "getListing", None)
-    if not callable(get_listing):
-        return None
-    listing = get_listing()
-    get_data_at = getattr(listing, "getDataAt", None)
-    if not callable(get_data_at):
-        return None
-    try:
-        data = get_data_at(addr)
-    except Exception:
-        return None
-    if data is None:
-        return None
-    val = getattr(data, "getValue", lambda: None)()
-    if isinstance(val, str):
-        return val
-    return None
+    data = None if addr is None else _call(_call(program, "getListing"), "getDataAt", addr)
+    val = _call(data, "getValue")
+    return val if isinstance(val, str) else None
 
 
 def _collect_device_and_symlink_refs(
@@ -551,36 +386,17 @@ def _extract_scalar_values(insn: Any) -> list[int]:
     """从指令操作数中提取 32 位立即数，兼容 Ghidra Instruction 与测试 Mock。"""
 
     values: list[int] = []
-    num_ops_fn = getattr(insn, "getNumOperands", None)
-    get_op_objs = getattr(insn, "getOpObjects", None)
-    if callable(num_ops_fn) and callable(get_op_objs):
-        try:
-            num_ops = int(num_ops_fn())
-        except Exception:
-            num_ops = 0
-        for idx in range(num_ops):
-            for obj in _safe_iter(get_op_objs(idx)):
-                get_uval = getattr(obj, "getUnsignedValue", None)
-                if callable(get_uval):
-                    try:
-                        values.append(int(get_uval()))
-                        continue
-                    except Exception:
-                        pass
-                get_val = getattr(obj, "getValue", None)
-                if callable(get_val):
-                    try:
-                        values.append(int(get_val()) & 0xFFFFFFFF)
-                    except Exception:
-                        pass
-
+    num_ops = int(_call(insn, "getNumOperands", default=0) or 0)
+    for idx in range(num_ops):
+        for obj in _safe_iter(_call(insn, "getOpObjects", idx)):
+            uval = _call(obj, "getUnsignedValue")
+            if uval is not None:
+                values.append(int(uval))
+            elif (val := _call(obj, "getValue")) is not None:
+                values.append(int(val) & 0xFFFFFFFF)
     if not values:
-        text = str(insn)
-        for match in _HEX_IMM_RE.finditer(text):
-            try:
-                values.append(int(match.group(1), 16))
-            except ValueError:
-                pass
+        for match in _HEX_IMM_RE.finditer(str(insn)):
+            values.append(int(match.group(1), 16))
     return values
 
 

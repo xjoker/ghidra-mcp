@@ -35,75 +35,35 @@ _HASH_CHUNK = 1024 * 1024
 _EOCD_SCAN = 65_557
 _MAX_SIGNING_PAIRS = 64
 
-RES_STRING_POOL = 0x0001
-RES_XML = 0x0003
-RES_XML_START_NAMESPACE = 0x0100
-RES_XML_START_ELEMENT = 0x0102
-RES_XML_END_ELEMENT = 0x0103
-RES_XML_RESOURCE_MAP = 0x0180
-UTF8_FLAG = 0x100
-NO_INDEX = 0xFFFFFFFF
+RES_STRING_POOL, RES_XML = 0x0001, 0x0003
+RES_XML_START_NAMESPACE, RES_XML_START_ELEMENT, RES_XML_END_ELEMENT, RES_XML_RESOURCE_MAP = (
+    0x0100, 0x0102, 0x0103, 0x0180
+)
+UTF8_FLAG, NO_INDEX = 0x100, 0xFFFFFFFF
 
 TYPE_REFERENCE, TYPE_ATTRIBUTE, TYPE_STRING, TYPE_FLOAT = 0x01, 0x02, 0x03, 0x04
-TYPE_DIMENSION, TYPE_FRACTION, TYPE_INT_DEC, TYPE_INT_HEX, TYPE_BOOLEAN = (
-    0x05,
-    0x06,
-    0x10,
-    0x11,
-    0x12,
-)
+TYPE_DIMENSION, TYPE_FRACTION, TYPE_INT_DEC, TYPE_INT_HEX, TYPE_BOOLEAN = 0x05, 0x06, 0x10, 0x11, 0x12
 _ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
 # 属性资源 ID 到名称：混淆过的清单可能把字符串池里的属性名改乱，资源 ID 仍然可信。
 _ATTRIBUTE_IDS = {
-    0x01010001: "label",
-    0x01010003: "name",
-    0x01010006: "permission",
-    0x01010007: "readPermission",
-    0x01010008: "writePermission",
-    0x01010009: "protectionLevel",
-    0x0101000C: "hasCode",
-    0x0101000E: "enabled",
-    0x0101000F: "debuggable",
-    0x01010010: "exported",
-    0x01010011: "process",
-    0x01010018: "authorities",
-    0x0101001B: "grantUriPermissions",
-    0x0101001C: "priority",
-    0x01010024: "value",
-    0x01010025: "resource",
-    0x01010026: "mimeType",
-    0x01010027: "scheme",
-    0x01010028: "host",
-    0x01010029: "port",
-    0x0101002A: "path",
-    0x0101002B: "pathPrefix",
-    0x0101002C: "pathPattern",
-    0x01010202: "targetActivity",
-    0x0101020C: "minSdkVersion",
-    0x0101021B: "versionCode",
-    0x0101021C: "versionName",
-    0x01010270: "targetSdkVersion",
-    0x01010272: "testOnly",
-    0x01010280: "allowBackup",
-    0x010102B7: "installLocation",
-    0x010104EA: "extractNativeLibs",
-    0x010104EB: "fullBackupContent",
-    0x010104EC: "usesCleartextTraffic",
-    0x010104EE: "autoVerify",
-    0x01010527: "networkSecurityConfig",
-    0x01010572: "compileSdkVersion",
-    0x01010573: "compileSdkVersionCodename",
-    0x0101057A: "appComponentFactory",
-    0x01010603: "requestLegacyExternalStorage",
-    0x0101063E: "dataExtractionRules",
+    0x01010001: "label", 0x01010003: "name", 0x01010006: "permission", 0x01010007: "readPermission",
+    0x01010008: "writePermission", 0x01010009: "protectionLevel", 0x0101000C: "hasCode",
+    0x0101000E: "enabled", 0x0101000F: "debuggable", 0x01010010: "exported", 0x01010011: "process",
+    0x01010018: "authorities", 0x0101001B: "grantUriPermissions", 0x0101001C: "priority",
+    0x01010024: "value", 0x01010025: "resource", 0x01010026: "mimeType", 0x01010027: "scheme",
+    0x01010028: "host", 0x01010029: "port", 0x0101002A: "path", 0x0101002B: "pathPrefix",
+    0x0101002C: "pathPattern", 0x01010202: "targetActivity", 0x0101020C: "minSdkVersion",
+    0x0101021B: "versionCode", 0x0101021C: "versionName", 0x01010270: "targetSdkVersion",
+    0x01010272: "testOnly", 0x01010280: "allowBackup", 0x010102B7: "installLocation",
+    0x010104EA: "extractNativeLibs", 0x010104EB: "fullBackupContent", 0x010104EC: "usesCleartextTraffic",
+    0x010104EE: "autoVerify", 0x01010527: "networkSecurityConfig", 0x01010572: "compileSdkVersion",
+    0x01010573: "compileSdkVersionCodename", 0x0101057A: "appComponentFactory",
+    0x01010603: "requestLegacyExternalStorage", 0x0101063E: "dataExtractionRules",
 }
 _COMPONENT_TAGS = {
-    "activity": "activities",
-    "activity-alias": "activities",
-    "service": "services",
-    "receiver": "receivers",
-    "provider": "providers",
+    "activity": "activities", "activity-alias": "activities",
+    "service": "services", "receiver": "receivers", "provider": "providers",
 }
 _LEGACY_PROVIDER_SDK = 17
 _CLEARTEXT_DEFAULT_SDK = 28
@@ -179,24 +139,16 @@ class _StringPool:
     def _length(self, position: int, wide: bool) -> tuple[int, int]:
         """变长长度前缀：高位置位时用两个单位表示。返回 (长度, 前缀字节数)。"""
 
-        if wide:
-            if position + 2 > self._end:
-                raise AxmlError("字符串长度被截断")
-            first = struct.unpack_from("<H", self._data, position)[0]
-            if first & 0x8000:
-                if position + 4 > self._end:
-                    raise AxmlError("字符串长度被截断")
-                second = struct.unpack_from("<H", self._data, position + 2)[0]
-                return ((first & 0x7FFF) << 16) | second, 4
-            return first, 2
-        if position + 1 > self._end:
+        unit, high, shift = (2, 0x8000, 16) if wide else (1, 0x80, 8)
+        if position + unit > self._end:
             raise AxmlError("字符串长度被截断")
-        first = self._data[position]
-        if first & 0x80:
-            if position + 2 > self._end:
+        first = struct.unpack_from("<H", self._data, position)[0] if wide else self._data[position]
+        if first & high:
+            if position + unit * 2 > self._end:
                 raise AxmlError("字符串长度被截断")
-            return ((first & 0x7F) << 8) | self._data[position + 1], 2
-        return first, 1
+            second = struct.unpack_from("<H", self._data, position + 2)[0] if wide else self._data[position + 1]
+            return ((first & (high - 1)) << shift) | second, unit * 2
+        return first, unit
 
     def _utf16_at(self, position: int) -> str:
         length, prefix = self._length(position, True)
@@ -534,13 +486,8 @@ _DEX = re.compile(r"classes\d*\.dex")
 _V1_SIGNER = re.compile(r"META-INF/[^/]+\.(RSA|DSA|EC)", re.IGNORECASE)
 _SIGNING_MAGIC = b"APK Sig Block 42"
 _SIGNING_IDS = {
-    0x7109871A: "v2",
-    0xF05368C0: "v3",
-    0x1B93AD61: "v3.1",
-    0x6DFF800D: "source_stamp_v2",
-    0x2B09189E: "source_stamp_v1",
-    0x42726577: "verity_padding",
-    0x71777777: "google_play_frosting",
+    0x7109871A: "v2", 0xF05368C0: "v3", 0x1B93AD61: "v3.1", 0x6DFF800D: "source_stamp_v2",
+    0x2B09189E: "source_stamp_v1", 0x42726577: "verity_padding", 0x71777777: "google_play_frosting",
 }
 _SPLIT_HINT_META = ("com.android.vending.splits.required", "com.android.dynamic.apk.fused.modules")
 
@@ -657,15 +604,11 @@ def _signing_block(path: Path) -> dict[str, Any]:
     }
 
 
-def _signing(archive: zipfile.ZipFile, path: Path) -> dict[str, Any]:
-    names = archive.namelist()
+def _signing(names: list[str], path: Path) -> dict[str, Any]:
     block = _signing_block(path)
+    signers = [name for name in names if _V1_SIGNER.fullmatch(name)]
     return {
-        "v1": {
-            "present": any(_V1_SIGNER.fullmatch(name) for name in names),
-            "signer_files": [name for name in names if _V1_SIGNER.fullmatch(name)][:16],
-            "manifest": "META-INF/MANIFEST.MF" in names,
-        },
+        "v1": {"present": bool(signers), "signer_files": signers[:16], "manifest": "META-INF/MANIFEST.MF" in names},
         "signing_block": block,
         "v2": "v2" in block["schemes"],
         "v3": "v3" in block["schemes"] or "v3.1" in block["schemes"],
@@ -693,7 +636,8 @@ def inspect_apk(path: Path) -> dict[str, Any]:
     """APK 的清单摘要、原生库、DEX、签名与拆分提示。清单损坏时返回 manifest_error 而不是整体失败。"""
 
     with open_zip(path) as archive:
-        if "AndroidManifest.xml" not in archive.namelist():
+        names = archive.namelist()
+        if "AndroidManifest.xml" not in names:
             raise ApkError("压缩包内没有 AndroidManifest.xml；这不是 APK")
         manifest: dict[str, Any] | None = None
         manifest_error: str | None = None
@@ -703,14 +647,13 @@ def inspect_apk(path: Path) -> dict[str, Any]:
             )
         except (AxmlError, ArchiveError, struct.error, RecursionError) as error:
             manifest_error = str(error) if not isinstance(error, struct.error) else "结构字段被截断"
-        report = {
+        return {
             "manifest": manifest,
             "manifest_error": manifest_error,
             "native_libraries": _native_libraries(archive),
             "dex_files": _dex_files(archive),
-            "signing": _signing(archive, path),
+            "signing": _signing(names, path),
             "split_hints": _split_hints(archive, manifest),
-            "has_resources_arsc": "resources.arsc" in archive.namelist(),
-            "member_count": len(archive.infolist()),
+            "has_resources_arsc": "resources.arsc" in names,
+            "member_count": len(names),
         }
-    return report

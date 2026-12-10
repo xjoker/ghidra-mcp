@@ -22,71 +22,47 @@ _ITANIUM_VTABLE_PREFIXES = ("_ZTV", "__ZTV")
 _ITANIUM_TYPEINFO_PREFIXES = ("_ZTI", "__ZTI")
 
 
+def _call(obj: Any, method: str, *args: Any, default: Any = None) -> Any:
+    fn = getattr(obj, method, None)
+    if not callable(fn):
+        return default
+    try:
+        return fn(*args)
+    except Exception:
+        return default
+
+
 def _iter_symbols(symbol_table: Any) -> list[Any]:
-    get_all = getattr(symbol_table, "getAllSymbols", None)
-    if callable(get_all):
-        return list(get_all(True))
-    get_iter = getattr(symbol_table, "getSymbolIterator", None)
-    if callable(get_iter):
-        return list(get_iter(True))
+    for method in ("getAllSymbols", "getSymbolIterator"):
+        res = _call(symbol_table, method, True)
+        if res is not None:
+            return list(res)
     return []
 
 
 def _pointer_size(program: Any) -> int:
-    get_size = getattr(program, "getDefaultPointerSize", None)
-    if callable(get_size):
-        size = int(get_size())
+    for size in (
+        _call(program, "getDefaultPointerSize"),
+        _call(_call(_call(program, "getAddressFactory"), "getDefaultAddressSpace"), "getPointerSize"),
+    ):
         if size in (4, 8):
-            return size
-    factory = getattr(program, "getAddressFactory", None)
-    if callable(factory):
-        space = factory().getDefaultAddressSpace()
-        space_ptr = getattr(space, "getPointerSize", None)
-        if callable(space_ptr):
-            size = int(space_ptr())
-            if size in (4, 8):
-                return size
+            return int(size)
     return 8
 
 
 def _is_big_endian(program: Any, memory: Any) -> bool:
-    is_be = getattr(memory, "isBigEndian", None)
-    if callable(is_be):
-        return bool(is_be())
-    lang = getattr(program, "getLanguage", None)
-    if callable(lang):
-        lang_be = getattr(lang(), "isBigEndian", None)
-        if callable(lang_be):
-            return bool(lang_be())
+    for candidate in (memory, _call(program, "getLanguage")):
+        res = _call(candidate, "isBigEndian")
+        if res is not None:
+            return bool(res)
     return False
 
 
-def _default_address_space(program: Any) -> Any | None:
-    factory = getattr(program, "getAddressFactory", None)
-    if not callable(factory):
-        return None
-    af = factory()
-    get_space = getattr(af, "getDefaultAddressSpace", None)
-    return get_space() if callable(get_space) else None
-
-
 def _make_address(program: Any, value: int, *, reference: Any | None = None) -> Any | None:
-    if reference is not None:
-        get_new = getattr(reference, "getNewAddress", None)
-        if callable(get_new):
-            try:
-                return get_new(value)
-            except Exception:
-                pass
-    space = _default_address_space(program)
-    if space is not None:
-        get_addr = getattr(space, "getAddress", None)
-        if callable(get_addr):
-            try:
-                return get_addr(value)
-            except Exception:
-                pass
-    return None
+    if reference is not None and (addr := _call(reference, "getNewAddress", value)) is not None:
+        return addr
+    space = _call(_call(program, "getAddressFactory"), "getDefaultAddressSpace")
+    return _call(space, "getAddress", value)
 
 
 def _read_pointer(memory: Any, address: Any, ptr_size: int, big_endian: bool) -> int | None:
@@ -94,63 +70,41 @@ def _read_pointer(memory: Any, address: Any, ptr_size: int, big_endian: bool) ->
 
     if memory is None or address is None:
         return None
-    contains = getattr(memory, "contains", None)
-    if callable(contains) and not contains(address):
+    if _call(memory, "contains", address, default=True) is False:
         return None
-    # 优先使用 getBytes（与字节序解耦，避免有符号 int/long 扩展差异）
-    get_bytes = getattr(memory, "getBytes", None)
-    if callable(get_bytes):
+    if callable(getattr(memory, "getBytes", None)):
         buf = bytearray(ptr_size)
         try:
-            read_count = get_bytes(address, buf)
+            read_count = memory.getBytes(address, buf)
             if read_count is None or int(read_count) == ptr_size:
                 fmt = (">Q" if big_endian else "<Q") if ptr_size == 8 else (">I" if big_endian else "<I")
                 return int(struct.unpack(fmt, bytes(buf))[0])
         except Exception:
             pass
-    # 回退到 Ghidra Memory.getLong / getInt（需屏蔽 Java 有符号位）
-    try:
-        if ptr_size == 8:
-            get_long = getattr(memory, "getLong", None)
-            if callable(get_long):
-                return int(get_long(address)) & 0xFFFFFFFFFFFFFFFF
-        else:
-            get_int = getattr(memory, "getInt", None)
-            if callable(get_int):
-                return int(get_int(address)) & 0xFFFFFFFF
-    except Exception:
+    val = _call(memory, "getLong" if ptr_size == 8 else "getInt", address)
+    if val is None:
         return None
-    return None
+    return int(val) & (0xFFFFFFFFFFFFFFFF if ptr_size == 8 else 0xFFFFFFFF)
 
 
 def _is_executable_address(memory: Any, address: Any) -> bool:
     if memory is None or address is None:
         return False
-    get_block = getattr(memory, "getBlock", None)
-    if not callable(get_block):
+    if not callable(getattr(memory, "getBlock", None)):
         return True
-    block = get_block(address)
-    if block is None:
-        return False
-    is_exec = getattr(block, "isExecute", None)
-    return bool(is_exec()) if callable(is_exec) else True
+    block = memory.getBlock(address)
+    return False if block is None else bool(_call(block, "isExecute", default=True))
 
 
 def _parent_namespace_name(symbol: Any) -> str:
-    get_parent = getattr(symbol, "getParentNamespace", None)
-    if not callable(get_parent):
-        return ""
-    parent = get_parent()
+    parent = _call(symbol, "getParentNamespace")
     if parent is None:
         return ""
-    get_name = getattr(parent, "getName", None)
-    if not callable(get_name):
-        return ""
-    try:
-        ns = str(get_name(True))
-    except TypeError:
-        ns = str(get_name())
-    return "" if ns in _GLOBAL_NAMESPACES else ns
+    ns = _call(parent, "getName", True)
+    if ns is None:
+        ns = _call(parent, "getName", default="")
+    ns_str = str(ns or "")
+    return "" if ns_str in _GLOBAL_NAMESPACES else ns_str
 
 
 def _clean_msvc_class_name(raw_name: str, namespace: str) -> str:
@@ -344,47 +298,22 @@ def extract_rtti_classes(
         )
 
         if is_msvc_vftable or is_msvc_col:
-            class_name = _clean_msvc_class_name(raw_name, namespace)
-            key = ("msvc", class_name)
-            entry = records.setdefault(
-                key,
-                {
-                    "name": class_name,
-                    "abi": "msvc",
-                    "vtable_addr_obj": None,
-                    "vtable_address": None,
-                    "rtti_address": None,
-                    "symbol": raw_name,
-                },
-            )
-            if is_msvc_vftable:
-                entry["vtable_addr_obj"] = addr
-                entry["vtable_address"] = str(addr)
-                entry["symbol"] = raw_name
-                known_vtable_addrs.add(str(addr))
-            elif is_msvc_col and entry["rtti_address"] is None:
-                entry["rtti_address"] = str(addr)
+            abi, class_name, is_vtable = "msvc", _clean_msvc_class_name(raw_name, namespace), is_msvc_vftable
         elif is_itanium_vtable or is_itanium_typeinfo:
-            class_name = _clean_itanium_class_name(raw_name, namespace)
-            key = ("itanium", class_name)
-            entry = records.setdefault(
-                key,
-                {
-                    "name": class_name,
-                    "abi": "itanium",
-                    "vtable_addr_obj": None,
-                    "vtable_address": None,
-                    "rtti_address": None,
-                    "symbol": raw_name,
-                },
-            )
-            if is_itanium_vtable:
-                entry["vtable_addr_obj"] = addr
-                entry["vtable_address"] = str(addr)
-                entry["symbol"] = raw_name
-                known_vtable_addrs.add(str(addr))
-            elif is_itanium_typeinfo and entry["rtti_address"] is None:
-                entry["rtti_address"] = str(addr)
+            abi, class_name, is_vtable = "itanium", _clean_itanium_class_name(raw_name, namespace), is_itanium_vtable
+        else:
+            continue
+        entry = records.setdefault(
+            (abi, class_name),
+            {"name": class_name, "abi": abi, "vtable_addr_obj": None, "vtable_address": None, "rtti_address": None, "symbol": raw_name},
+        )
+        if is_vtable:
+            entry["vtable_addr_obj"] = addr
+            entry["vtable_address"] = str(addr)
+            entry["symbol"] = raw_name
+            known_vtable_addrs.add(str(addr))
+        elif entry["rtti_address"] is None:
+            entry["rtti_address"] = str(addr)
 
     needle = contains.strip().lower() if isinstance(contains, str) and contains.strip() else None
     all_classes: list[dict[str, object]] = []

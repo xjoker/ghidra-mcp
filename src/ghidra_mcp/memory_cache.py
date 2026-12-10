@@ -33,6 +33,7 @@ class MappedBlockMeta:
     start_text: str
     size: int
     file_offset: int
+    space_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +208,11 @@ class MemoryMirror:
                     if self._closing and self._active_readers == 0:
                         self._finalize_close_locked()
 
+    def read_bytes(self, address_text: str, length: int) -> tuple[str, bytes] | None:
+        """从当前只读 mmap 镜像按地址读取字节（支持显式地址空间前缀与非 overlay 优先匹配）。"""
+
+        return read_bytes_from_mirror(self, address_text, length)
+
     def close(self) -> None:
         with self._lock:
             if self._closed or self._closing:
@@ -221,7 +227,9 @@ def _meta_path_for(bin_path: Path) -> Path:
 
 
 def _load_valid_meta(
-    bin_path: Path, expected_blocks: list[tuple[str, int]]
+    bin_path: Path,
+    expected_blocks: list[tuple[str, int]],
+    expected_spaces: list[str] | None = None,
 ) -> tuple[tuple[MappedBlockMeta, ...], int] | None:
     meta_path = _meta_path_for(bin_path)
     if not bin_path.is_file() or not meta_path.is_file():
@@ -233,15 +241,27 @@ def _load_valid_meta(
         raw_blocks = payload.get("blocks", [])
         if len(raw_blocks) != len(expected_blocks):
             return None
+        spaces = (
+            expected_spaces
+            if expected_spaces is not None and len(expected_spaces) == len(expected_blocks)
+            else [""] * len(expected_blocks)
+        )
         parsed: list[MappedBlockMeta] = []
-        for item, (exp_start, exp_size) in zip(raw_blocks, expected_blocks, strict=True):
+        for item, (exp_start, exp_size), exp_space in zip(
+            raw_blocks, expected_blocks, spaces, strict=True
+        ):
             if item.get("start") != exp_start or int(item.get("size", -1)) != exp_size:
                 return None
+            raw_space = str(item.get("space_name", "") or "")
+            if raw_space and exp_space and raw_space != exp_space:
+                return None
+            resolved_space = raw_space or exp_space or _extract_space_from_text(exp_start)
             parsed.append(
                 MappedBlockMeta(
                     start_text=exp_start,
                     size=exp_size,
                     file_offset=int(item["file_offset"]),
+                    space_name=resolved_space,
                 )
             )
         total_bytes = int(payload["total_bytes"])
@@ -262,10 +282,16 @@ def build_or_open_memory_mirror(
 ) -> MemoryMirror:
     """打开已有持久化 mmap 镜像，或流式构建后原子落盘并打开。"""
 
-    expected = [(str(blk.getStart()), int(blk.getSize())) for blk in blocks]
+    expected: list[tuple[str, int]] = []
+    expected_spaces: list[str] = []
+    for blk in blocks:
+        blk_start = blk.getStart()
+        start_text = str(blk_start)
+        expected.append((start_text, int(blk.getSize())))
+        expected_spaces.append(_extract_space_name(blk_start, start_text))
     meta_path = _meta_path_for(bin_path)
 
-    existing = _load_valid_meta(bin_path, expected)
+    existing = _load_valid_meta(bin_path, expected, expected_spaces)
     if existing is not None:
         parsed_blocks, total_bytes = existing
         if disk_budget is not None:
@@ -281,15 +307,25 @@ def build_or_open_memory_mirror(
     file_offset = 0
     try:
         with tmp_bin.open("wb") as handle:
-            for blk in blocks:
+            for blk, space_name in zip(blocks, expected_spaces, strict=True):
                 blk_start = blk.getStart()
                 blk_size = int(blk.getSize())
                 start_text = str(blk_start)
-                meta_records.append(
-                    {"start": start_text, "size": blk_size, "file_offset": file_offset}
-                )
+                record: dict[str, object] = {
+                    "start": start_text,
+                    "size": blk_size,
+                    "file_offset": file_offset,
+                }
+                if space_name:
+                    record["space_name"] = space_name
+                meta_records.append(record)
                 parsed_blocks_list.append(
-                    MappedBlockMeta(start_text=start_text, size=blk_size, file_offset=file_offset)
+                    MappedBlockMeta(
+                        start_text=start_text,
+                        size=blk_size,
+                        file_offset=file_offset,
+                        space_name=space_name,
+                    )
                 )
                 pos = 0
                 while pos < blk_size:
@@ -386,22 +422,85 @@ def remove_memory_mirror_files(bin_path: Path) -> None:
             pass
 
 
-def _parse_hex_address(text: str) -> int | None:
+def _parse_address_with_space(text: str) -> tuple[str, int] | None:
     cleaned = text.strip()
     if not cleaned:
         return None
-    if ":" in cleaned:
-        _, _, cleaned = cleaned.rpartition(":")
+    space = ""
+    if "::" in cleaned:
+        space, _, cleaned = cleaned.rpartition("::")
+    elif ":" in cleaned:
+        space, _, cleaned = cleaned.rpartition(":")
     try:
-        value = int(cleaned, 16)
+        value = int(cleaned.strip(), 16)
     except ValueError:
         return None
-    return value if value >= 0 else None
+    return (space.strip(), value) if value >= 0 else None
+
+
+def _extract_space_from_text(text: str) -> str:
+    parsed = _parse_address_with_space(text)
+    return parsed[0] if parsed is not None else ""
+
+
+def _extract_space_name(blk_start: Any, start_text: str) -> str:
+    get_space = getattr(blk_start, "getAddressSpace", None)
+    if callable(get_space):
+        try:
+            space = get_space()
+            if space is not None:
+                get_name = getattr(space, "getName", None)
+                if callable(get_name):
+                    name = str(get_name()).strip()
+                    if name:
+                        return name
+        except Exception:
+            pass
+    return _extract_space_from_text(start_text)
+
+
+def _effective_block_space(blk: MappedBlockMeta) -> str:
+    if blk.space_name:
+        return blk.space_name
+    return _extract_space_from_text(blk.start_text)
+
+
+def _is_overlay_block(blk: MappedBlockMeta) -> bool:
+    if "::" in blk.start_text:
+        return True
+    eff_space = _effective_block_space(blk)
+    return bool(eff_space) and "overlay" in eff_space.lower()
+
+
+def _block_priority_for_unqualified(blk: MappedBlockMeta) -> int:
+    if _is_overlay_block(blk):
+        return 2
+    eff_space = _effective_block_space(blk)
+    if (
+        not eff_space
+        or eff_space.lower() in {"ram", "default", "mem", "flat"}
+        or ":" not in blk.start_text
+    ):
+        return 0
+    return 1
+
+
+def _parse_hex_address(text: str) -> int | None:
+    parsed = _parse_address_with_space(text)
+    return None if parsed is None else parsed[1]
 
 
 def _format_hex_address(value: int, template: str) -> str:
-    width = len(template.removeprefix("0x").removeprefix("0X"))
-    return f"{value:0{max(width, 1)}x}"
+    prefix = ""
+    offset_template = template
+    if "::" in template:
+        space, sep, offset_template = template.rpartition("::")
+        prefix = f"{space}{sep}"
+    elif ":" in template:
+        space, sep, offset_template = template.rpartition(":")
+        prefix = f"{space}{sep}"
+    width = len(offset_template.removeprefix("0x").removeprefix("0X"))
+    return f"{prefix}{value:0{max(width, 1)}x}"
 
 
 def open_existing_memory_mirror(
@@ -416,14 +515,18 @@ def open_existing_memory_mirror(
         payload = json.loads(meta_path.read_text(encoding="utf-8"))
         if payload.get("schema_version") != _SCHEMA_VERSION:
             return None
-        parsed: list[MappedBlockMeta] = [
-            MappedBlockMeta(
-                start_text=str(item["start"]),
-                size=int(item["size"]),
-                file_offset=int(item["file_offset"]),
+        parsed: list[MappedBlockMeta] = []
+        for item in payload.get("blocks", []):
+            raw_start = str(item["start"])
+            raw_space = str(item.get("space_name", "") or "") or _extract_space_from_text(raw_start)
+            parsed.append(
+                MappedBlockMeta(
+                    start_text=raw_start,
+                    size=int(item["size"]),
+                    file_offset=int(item["file_offset"]),
+                    space_name=raw_space,
+                )
             )
-            for item in payload.get("blocks", [])
-        ]
         total_bytes = int(payload["total_bytes"])
         if bin_path.stat().st_size != total_bytes:
             return None
@@ -446,23 +549,37 @@ def read_bytes_from_mirror(
 ) -> tuple[str, bytes] | None:
     """从只读 mmap 镜像按地址读取字节（零 Ghidra API 调用）；跨块或越界返回 None。"""
 
+    if length < 0:
+        return None
     with _lease_mapping(mirror) as mm:
         if mm is None:
             return None
-        target = _parse_hex_address(address_text)
-        if target is None:
+        parsed_query = _parse_address_with_space(address_text)
+        if parsed_query is None:
             return None
+        query_space, target = parsed_query
+        candidates: list[tuple[int, MappedBlockMeta, int]] = []
         for blk in mirror.blocks:
             start_val = _parse_hex_address(blk.start_text)
             if start_val is None:
                 continue
-            if start_val <= target < start_val + blk.size:
-                offset = target - start_val
-                if offset + length > blk.size:
-                    return None
-                file_pos = blk.file_offset + offset
-                return _format_hex_address(target, blk.start_text), mm[file_pos : file_pos + length]
-        return None
+            if not (start_val <= target < start_val + blk.size):
+                continue
+            if query_space:
+                if _effective_block_space(blk) != query_space:
+                    continue
+                candidates.append((0, blk, start_val))
+            else:
+                candidates.append((_block_priority_for_unqualified(blk), blk, start_val))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        _, blk, start_val = candidates[0]
+        offset = target - start_val
+        if offset + length > blk.size:
+            return None
+        file_pos = blk.file_offset + offset
+        return _format_hex_address(target, blk.start_text), mm[file_pos : file_pos + length]
 
 
 def search_bytes_in_mirror(
@@ -506,13 +623,17 @@ def _search_bytes_in_mm(
         compiled_pattern = pattern
         pat_len = pattern.length
     start_val: int | None = None
+    start_space = ""
     if start_address is not None:
-        start_val = _parse_hex_address(start_address)
-        if start_val is None:
+        parsed_start = _parse_address_with_space(start_address)
+        if parsed_start is None:
             return None
+        start_space, start_val = parsed_start
 
     parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
     for blk in mirror.blocks:
+        if start_space and _effective_block_space(blk) != start_space:
+            continue
         s_val = _parse_hex_address(blk.start_text)
         if s_val is None:
             return None
@@ -780,7 +901,10 @@ def _scan_arm64_adrp_refs_in_mm(
         return None
 
     parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
+    has_non_overlay = any(not _is_overlay_block(blk) and blk.size > 0 for blk in mirror.blocks)
     for blk in mirror.blocks:
+        if has_non_overlay and _is_overlay_block(blk):
+            continue
         s_val = _parse_hex_address(blk.start_text)
         if s_val is None:
             continue
@@ -1016,7 +1140,10 @@ def _resolve_contiguous_segments(
     """
 
     parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
+    has_non_overlay = any(not _is_overlay_block(blk) and blk.size > 0 for blk in mirror.blocks)
     for blk in mirror.blocks:
+        if has_non_overlay and _is_overlay_block(blk):
+            continue
         s_val = _parse_hex_address(blk.start_text)
         if s_val is None or blk.size <= 0:
             continue

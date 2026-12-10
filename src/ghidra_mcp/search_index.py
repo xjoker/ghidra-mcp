@@ -33,6 +33,8 @@ _THREAD_LOCAL = threading.local()
 _CONN_GENERATION_LOCK = threading.Lock()
 _CONN_GENERATION = 0
 _MAX_RO_CONNS_PER_THREAD = 4
+_PROGRAM_GEN_LOCK = threading.Lock()
+_PROGRAM_GENERATIONS: dict[str, int] = {}
 
 _AUTO_HEX_PREFIXES = ("FUN_", "LAB_", "DAT_", "PTR_", "SUB_", "switchD_")
 _AUTO_HEX_RE = re.compile(r"^(?:FUN_|LAB_|DAT_|PTR_|SUB_|switchD_)[0-9a-fA-F]+$")
@@ -265,6 +267,22 @@ def invalidate_index() -> int:
     with _CONN_GENERATION_LOCK:
         _CONN_GENERATION += 1
         return _CONN_GENERATION
+
+
+def bump_program_generation(program_id: str) -> int:
+    """递增指定程序的变更代次，使并发导出中的陈旧 TSV 在发布前自动丢弃。"""
+
+    with _PROGRAM_GEN_LOCK:
+        nxt = _PROGRAM_GENERATIONS.get(program_id, 0) + 1
+        _PROGRAM_GENERATIONS[program_id] = nxt
+        return nxt
+
+
+def get_program_generation(program_id: str) -> int:
+    """获取指定程序当前的变更代次（尚未变更时返回 0）。"""
+
+    with _PROGRAM_GEN_LOCK:
+        return _PROGRAM_GENERATIONS.get(program_id, 0)
 
 
 def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
@@ -537,6 +555,7 @@ def build_domain_from_tsv(
     expected_fn_count: int | None = None,
     cancel_event: threading.Event | None = None,
     program_analyzed: bool = True,
+    generation_check: Callable[[], bool] | None = None,
 ) -> int:
     """按域增量构建 SQLite 表与 FTS5 索引；首次创建时走临时文件原子替换。"""
 
@@ -544,6 +563,8 @@ def build_domain_from_tsv(
         raise ValueError(f"未知索引域：{domain}")
     if cancel_event is not None and cancel_event.is_set():
         raise IndexBuildCancelled("search index build cancelled before start")
+    if generation_check is not None and not generation_check():
+        raise IndexBuildCancelled("search index build aborted: program mutated concurrently")
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not db_path.is_file():
@@ -566,6 +587,10 @@ def build_domain_from_tsv(
                     cancel_event=cancel_event,
                     program_analyzed=program_analyzed,
                 )
+                if generation_check is not None and not generation_check():
+                    raise IndexBuildCancelled(
+                        "search index build aborted before commit: program mutated concurrently"
+                    )
                 conn.execute("COMMIT")
                 conn.set_progress_handler(None, 0)
                 conn.execute("PRAGMA locking_mode=NORMAL")
@@ -585,6 +610,10 @@ def build_domain_from_tsv(
                 raise
             finally:
                 conn.close()
+            if generation_check is not None and not generation_check():
+                raise IndexBuildCancelled(
+                    "search index build aborted before publish: program mutated concurrently"
+                )
             os.replace(tmp_path, db_path)
             invalidate_index()
             return count
@@ -612,6 +641,10 @@ def build_domain_from_tsv(
             cancel_event=cancel_event,
             program_analyzed=program_analyzed,
         )
+        if generation_check is not None and not generation_check():
+            raise IndexBuildCancelled(
+                "search index build aborted before commit: program mutated concurrently"
+            )
         conn.execute("COMMIT")
         conn.set_progress_handler(None, 0)
         invalidate_index()
@@ -630,6 +663,9 @@ def build_domain_from_tsv(
         raise
     finally:
         conn.close()
+
+
+_REAL_BUILD_DOMAIN_FROM_TSV = build_domain_from_tsv
 
 
 def build_sqlite_from_tsvs(
@@ -907,6 +943,7 @@ def ensure_search_index(
                     if cancel_event is not None
                     else None
                 )
+                gen_before = get_program_generation(program_id)
                 with _bridge_cancel_event(cancel_event, java_cancelled):
                     exported = _run_exporter(exporter, domain, program, tsv_path, java_cancelled)
 
@@ -920,6 +957,15 @@ def ensure_search_index(
                     t_export,
                 )
                 return None
+            if get_program_generation(program_id) != gen_before:
+                _LOGGER.info(
+                    "丢弃并发变更导致的陈旧搜索索引导出：program_id=%s domain=%s gen_before=%d gen_now=%d",
+                    program_id,
+                    domain,
+                    gen_before,
+                    get_program_generation(program_id),
+                )
+                return None
             if domain == "strings" and exported == 0 and not program_analyzed:
                 _LOGGER.info(
                     "跳过未分析程序的空 strings 索引写入：program_id=%s",
@@ -930,6 +976,15 @@ def ensure_search_index(
             # Phase B: SQLite import + FTS5 build under search_index_lock only.
             with lock_fn(program_id):
                 if cancel_event is not None and cancel_event.is_set():
+                    return None
+                if get_program_generation(program_id) != gen_before:
+                    _LOGGER.info(
+                        "丢弃并发变更导致的陈旧搜索索引发布：program_id=%s domain=%s gen_before=%d gen_now=%d",
+                        program_id,
+                        domain,
+                        gen_before,
+                        get_program_generation(program_id),
+                    )
                     return None
                 if _is_domain_ready(db_path, domain, expected_fn_count):
                     if disk_budget is not None:
@@ -944,6 +999,10 @@ def ensure_search_index(
                     }
                     if not program_analyzed:
                         build_kwargs["program_analyzed"] = False
+                    if build_domain_from_tsv is _REAL_BUILD_DOMAIN_FROM_TSV:
+                        build_kwargs["generation_check"] = (
+                            lambda: get_program_generation(program_id) == gen_before
+                        )
                     count = build_domain_from_tsv(db_path, **build_kwargs)
                 except IndexBuildCancelled:
                     _LOGGER.info(
@@ -984,6 +1043,7 @@ def ensure_search_index(
                 if cancel_event is not None
                 else None
             )
+            gen_before = get_program_generation(program_id)
             with _bridge_cancel_event(cancel_event, java_cancelled):
                 exported = _run_exporter(exporter, domain, program, tsv_path, java_cancelled)
             t_export = monotonic() - t0
@@ -993,6 +1053,15 @@ def ensure_search_index(
                     program_id,
                     domain,
                     t_export,
+                )
+                return None
+            if get_program_generation(program_id) != gen_before:
+                _LOGGER.info(
+                    "丢弃并发变更导致的陈旧搜索索引导出：program_id=%s domain=%s gen_before=%d gen_now=%d",
+                    program_id,
+                    domain,
+                    gen_before,
+                    get_program_generation(program_id),
                 )
                 return None
             if domain == "strings" and exported == 0 and not program_analyzed:
@@ -1010,6 +1079,10 @@ def ensure_search_index(
                 }
                 if not program_analyzed:
                     build_kwargs["program_analyzed"] = False
+                if build_domain_from_tsv is _REAL_BUILD_DOMAIN_FROM_TSV:
+                    build_kwargs["generation_check"] = (
+                        lambda: get_program_generation(program_id) == gen_before
+                    )
                 count = build_domain_from_tsv(db_path, **build_kwargs)
             except IndexBuildCancelled:
                 _LOGGER.info(

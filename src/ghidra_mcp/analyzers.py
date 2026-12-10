@@ -251,18 +251,21 @@ def _is_aarch64_le_language(language_id: str | None) -> bool:
     return len(parts) >= 2 and parts[0] == "AARCH64" and parts[1] == "LE"
 
 
-def turbo_supported(traits: ProgramTraits | None) -> bool:
-    """turbo 档位仅适用于已验证的小端 ARM64 Mach-O 且并行 CSR/ObjC/尾调用引擎齐备。"""
+_TURBO_FORMATS: frozenset[str] = frozenset({"macho", "elf", "pe"})
 
-    if traits is None or traits.format_kind != "macho":
+
+def turbo_supported(traits: ProgramTraits | None) -> bool:
+    """turbo 档位适用于已验证的小端 ARM64 Mach-O/ELF/PE 且并行 CSR 与尾调用引擎齐备（Mach-O 另需 ObjC 并行解析器）。"""
+
+    if traits is None or traits.format_kind not in _TURBO_FORMATS:
         return False
     if not _is_aarch64_le_language(traits.language_id):
         return False
-    return (
-        _parallel_const_ref_engine() is not None
-        and _parallel_objc_resolver() is not None
-        and _fast_flow_helper() is not None
-    )
+    if _parallel_const_ref_engine() is None or _fast_flow_helper() is None:
+        return False
+    if traits.format_kind == "macho":
+        return _parallel_objc_resolver() is not None
+    return True
 
 
 def plan_for_profile(

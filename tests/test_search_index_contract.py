@@ -560,3 +560,177 @@ def test_memory_patch_saves_before_patching_mirror_and_invalidates_xref_cache(
 
     assert order == ["end_tx", "save", "invalidate_mirror"]
     assert ws_fail.invalidated_mirrors == 1
+
+
+# ---------------------------------------------------------------------------
+# AddressSpace isolation in memory_cache.py
+# ---------------------------------------------------------------------------
+
+
+def test_memory_mirror_address_space_isolation_and_legacy_meta_compat(tmp_path: Path) -> None:
+    import json
+
+    bin_path = tmp_path / "spaces.mcp_mem.bin"
+    meta_path = tmp_path / "spaces.mcp_mem.meta.json"
+
+    class _Space:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def getName(self) -> str:
+            return self._name
+
+    class _Addr:
+        def __init__(self, val: int, text: str, space: str | None = None) -> None:
+            self.val = val
+            self._text = text
+            self._space = space
+
+        def add(self, off: int) -> _Addr:
+            return _Addr(self.val + off, self._text, self._space)
+
+        def getAddressSpace(self) -> Any:
+            return _Space(self._space) if self._space is not None else None
+
+        def __str__(self) -> str:
+            return self._text
+
+    # Overlay block placed BEFORE main RAM block at the exact same offset 0x1000.
+    ovl_bytes = b"OVL_DATA_BYTES!!"
+    ram_bytes = b"RAM_MAIN_BYTES!!"
+    blocks = [
+        types.SimpleNamespace(
+            getStart=lambda: _Addr(0x1000, "overlay::00001000", space=None),
+            getSize=lambda: len(ovl_bytes),
+        ),
+        types.SimpleNamespace(
+            getStart=lambda: _Addr(0x1000, "00001000", space="ram"),
+            getSize=lambda: len(ram_bytes),
+        ),
+    ]
+
+    def _get_bytes(addr: _Addr, size: int) -> bytes:
+        if addr._text.startswith("overlay::"):
+            return ovl_bytes[:size]
+        return ram_bytes[:size]
+
+    api = types.SimpleNamespace(getBytes=_get_bytes)
+    mirror = memory_cache.build_or_open_memory_mirror(bin_path, api, blocks, lambda b: bytes(b))
+    try:
+        assert mirror.blocks[0].space_name == "overlay"
+        assert mirror.blocks[1].space_name == "ram"
+
+        # Unqualified lookup prefers main RAM, so overlay never shadows RAM.
+        res_default = mirror.read_bytes("0x1000", 8)
+        assert res_default == ("00001000", b"RAM_MAIN")
+        assert memory_cache.read_bytes_from_mirror(mirror, "00001004", 4) == ("00001004", b"MAIN")
+
+        # Explicit space prefix matches ONLY blocks in that space.
+        res_ovl = mirror.read_bytes("overlay::0x1000", 8)
+        assert res_ovl == ("overlay::00001000", b"OVL_DATA")
+        res_ram = mirror.read_bytes("ram:0x1000", 8)
+        assert res_ram == ("00001000", b"RAM_MAIN")
+        assert mirror.read_bytes("other:0x1000", 4) is None
+    finally:
+        mirror.close()
+
+    # Verify backward compatibility with older .mcp_mem.meta.json lacking space_name.
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    for blk_entry in payload["blocks"]:
+        blk_entry.pop("space_name", None)
+    meta_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    reopened = memory_cache.open_existing_memory_mirror(bin_path)
+    assert reopened is not None
+    try:
+        assert reopened.blocks[0].space_name == "overlay"
+        assert reopened.blocks[1].space_name == ""
+        assert reopened.read_bytes("0x1000", 8) == ("00001000", b"RAM_MAIN")
+        assert reopened.read_bytes("overlay::0x1000", 8) == ("overlay::00001000", b"OVL_DATA")
+    finally:
+        reopened.close()
+
+    # build_or_open_memory_mirror also reuses legacy meta without rebuilding.
+    rebuilt = memory_cache.build_or_open_memory_mirror(
+        bin_path,
+        types.SimpleNamespace(getBytes=lambda *_a: (_ for _ in ()).throw(AssertionError("should reuse"))),
+        blocks,
+        lambda b: bytes(b),
+    )
+    try:
+        assert rebuilt.blocks[0].space_name == "overlay"
+        assert rebuilt.blocks[1].space_name == "ram"
+        assert rebuilt.read_bytes("ram:0x1000", 8) == ("00001000", b"RAM_MAIN")
+    finally:
+        rebuilt.close()
+
+
+# ---------------------------------------------------------------------------
+# Prewarm generation guard in search_index.py
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_search_index_aborts_stale_tsv_when_generation_bumped_mid_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prog_id = "prog-gen-guard-test"
+    gen0 = search_index.get_program_generation(prog_id)
+    assert search_index.bump_program_generation(prog_id) == gen0 + 1
+    assert search_index.get_program_generation(prog_id) == gen0 + 1
+
+    db_path_sync = tmp_path / "sync.mcp_index.sqlite3"
+    db_path_decoupled = tmp_path / "decoupled.mcp_index.sqlite3"
+    lock = threading.Lock()
+    should_bump = True
+
+    class _MutatingExporter:
+        @staticmethod
+        def exportFunctions(_program: Any, tsv_path: str) -> int:
+            Path(tsv_path).write_text("00401000\tstale_fn\t0\t0\tvoid stale_fn()\n", encoding="utf-8")
+            if should_bump:
+                search_index.bump_program_generation(prog_id)
+            return 1
+
+    class _FakeWorkspace:
+        def __init__(self, target_db: Path) -> None:
+            self._db = target_db
+
+        def search_index_path(self, _pid: str) -> Path:
+            return self._db
+
+        def search_index_lock(self, _pid: str) -> threading.Lock:
+            return lock
+
+        def get(self, _pid: str) -> Any:
+            return types.SimpleNamespace(getCurrentProgram=lambda: object())
+
+    monkeypatch.setattr(search_index, "_load_exporter_class", lambda: _MutatingExporter)
+
+    # 1. Synchronous path: mid-export bump aborts publishing stale TSV.
+    assert search_index.ensure_search_index(_FakeWorkspace(db_path_sync), prog_id, domain="functions") is None
+    assert not db_path_sync.exists()
+
+    # 2. Decoupled read_lock_factory path: mid-export bump aborts publishing stale TSV.
+    assert (
+        search_index.ensure_search_index(
+            _FakeWorkspace(db_path_decoupled),
+            prog_id,
+            domain="functions",
+            read_lock_factory=nullcontext,
+        )
+        is None
+    )
+    assert not db_path_decoupled.exists()
+
+    # 3. Without concurrent bump, publishing succeeds cleanly.
+    should_bump = False
+    published = search_index.ensure_search_index(
+        _FakeWorkspace(db_path_decoupled),
+        prog_id,
+        domain="functions",
+        read_lock_factory=nullcontext,
+    )
+    assert published == db_path_decoupled
+    assert db_path_decoupled.is_file()
+    rows = search_index.query_functions(db_path_decoupled, offset=0, limit=10, contains=None)
+    assert [r["name"] for r in rows] == ["stale_fn"]

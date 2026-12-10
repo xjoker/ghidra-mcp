@@ -626,3 +626,53 @@ def test_runtime_resolve_objc_messages_logs_warning_and_returns_false_on_error(
         "0x1000" in record.getMessage() and "objc resolver failed" in (record.exc_text or "")
         for record in caplog.records
     )
+
+
+def test_turbo_eligibility_supports_arm64_elf_and_pe_without_objc_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arm64_elf = analyzers.ProgramTraits("elf", 10 * 1024 * 1024, "AARCH64:LE:64:v8A")
+    arm64_pe = analyzers.ProgramTraits("pe", 10 * 1024 * 1024, "AARCH64:LE:64:v8A")
+    arm64_macho = analyzers.ProgramTraits("macho", 10 * 1024 * 1024, "AARCH64:LE:64:AppleSilicon")
+
+    # Arm64ParallelConstRefEngine + FastFlowHelper present, ObjC resolver ABSENT:
+    # ELF and PE ARM64-LE are turbo-eligible; Mach-O still requires ObjC resolver.
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: object())
+    monkeypatch.setattr(analyzers, "_fast_flow_helper", lambda: object())
+    monkeypatch.setattr(analyzers, "_parallel_objc_resolver", lambda: None)
+
+    assert analyzers.turbo_supported(arm64_elf) is True
+    assert analyzers.turbo_supported(arm64_pe) is True
+    assert analyzers.turbo_supported(arm64_macho) is False
+
+    elf_plan = analyzers.plan_for_profile("turbo", None, None, traits=arm64_elf)
+    pe_plan = analyzers.plan_for_profile("turbo", None, None, traits=arm64_pe)
+    macho_fallback = analyzers.plan_for_profile("turbo", None, None, traits=arm64_macho)
+    assert elf_plan.profile == "turbo"
+    assert dict(elf_plan.analyzers)[analyzers.REFERENCE_ANALYZER] is False
+    assert pe_plan.profile == "turbo"
+    assert dict(pe_plan.analyzers)[analyzers.REFERENCE_ANALYZER] is False
+    assert macho_fallback.profile == "fast"
+
+    # Unsupported architectures & formats transparently fall back to fast.
+    for unsupported in (
+        analyzers.ProgramTraits("elf", 10 * 1024 * 1024, "x86:LE:64:default"),
+        analyzers.ProgramTraits("pe", 10 * 1024 * 1024, "x86:LE:64:default"),
+        analyzers.ProgramTraits("elf", 10 * 1024 * 1024, "MIPS:BE:32:default"),
+        analyzers.ProgramTraits("other", 10 * 1024 * 1024, "Dalvik:LE:32:default"),
+        analyzers.ProgramTraits("elf", 10 * 1024 * 1024, "AARCH64:BE:64:v8A"),
+        analyzers.ProgramTraits("other", 10 * 1024 * 1024, "AARCH64:LE:64:v8A"),
+    ):
+        assert analyzers.turbo_supported(unsupported) is False
+        plan = analyzers.plan_for_profile("turbo", None, None, traits=unsupported)
+        assert plan.profile == "fast"
+
+    # Missing Arm64ParallelConstRefEngine or FastFlowHelper falls back to fast even for ARM64 ELF/PE.
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: None)
+    assert analyzers.turbo_supported(arm64_elf) is False
+    assert analyzers.turbo_supported(arm64_pe) is False
+
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: object())
+    monkeypatch.setattr(analyzers, "_fast_flow_helper", lambda: None)
+    assert analyzers.turbo_supported(arm64_elf) is False
+    assert analyzers.turbo_supported(arm64_pe) is False

@@ -51,6 +51,10 @@ def _name(value: str) -> str:
     return name
 
 
+def _bump_program_generation(program_id: str) -> None:
+    getattr(search_index, "bump_program_generation", lambda _pid: None)(program_id)
+
+
 def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def function_rename(program_id: str, address: str, name: str) -> dict[str, str]:
         api = workspace.get(program_id)
@@ -78,6 +82,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         with program_transaction(program, "Rename function", persist=_persist_fn_rename):
             function.setName(new_name, _user_defined_source())
+        _bump_program_generation(program_id)
         return {
             "entry_point": entry_point,
             "old_name": old_name,
@@ -110,6 +115,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         with program_transaction(program, "Rename symbol", persist=_persist_sym_rename):
             symbol.setName(new_name, _user_defined_source())
+        _bump_program_generation(program_id)
         return {
             "address": sym_addr,
             "old_name": old_name,
@@ -137,6 +143,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         with program_transaction(program, "Set comment", persist=_persist_comment):
             program.getListing().setComment(resolved, comment_type, text)
+        _bump_program_generation(program_id)
         return {"address": str(resolved), "kind": normalized_kind, "text": text}
 
     def function_create(program_id: str, address: str, name: str) -> dict[str, str]:
@@ -217,6 +224,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                     "thunk": bool(is_thunk()) if callable(is_thunk) else False,
                 }
             )
+        _bump_program_generation(program_id)
         return {"name": str(function.getName()), "entry_point": str(function.getEntryPoint())}
 
     def function_delete(program_id: str, address: str) -> dict[str, str]:
@@ -250,6 +258,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         with program_transaction(program, "Delete function", persist=_persist_fn_delete):
             api.removeFunction(function)
+        _bump_program_generation(program_id)
         return {"deleted": entry_point}
 
     def function_body_add(
@@ -280,6 +289,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             program, "Add function body range", persist=_persist_fn_body_add
         ):
             function.setBody(new_body)
+        _bump_program_generation(program_id)
         return {
             "entry_point": str(function.getEntryPoint()),
             "added_range": {"start": str(resolved_start), "end": str(resolved_end)},

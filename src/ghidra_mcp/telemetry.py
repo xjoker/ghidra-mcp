@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 from datetime import UTC, datetime
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from threading import Lock
+import queue
+from threading import Event, Lock, Thread
+import time
 from typing import Any
+import weakref
 
 _LOGGER = logging.getLogger("ghidra_mcp.server")
 
@@ -17,6 +21,9 @@ _MAX_LIST_ITEMS = 10
 _MAX_ERROR_CHARS = 512
 _DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 _DEFAULT_BACKUP_COUNT = 5
+_DEFAULT_QUEUE_MAXSIZE = 4096
+_WRITER_BATCH_SIZE = 128
+_STOP_SENTINEL = object()
 _APPROX_MAX_DEPTH = 6
 _APPROX_SAMPLE_LIMIT = 64
 _TIMING_KEYS = (
@@ -199,8 +206,15 @@ def summarize_result(result: Any) -> dict[str, Any]:
     return {"type": type(result).__name__}
 
 
+class _FlushRequest:
+    __slots__ = ("event",)
+
+    def __init__(self) -> None:
+        self.event = Event()
+
+
 class ToolTelemetry:
-    """将全部 MCP 工具的耗时、入参、出参摘要与错误落盘到轮转 JSONL，并同步输出精简日志。"""
+    """将全部 MCP 工具的耗时、入参、出参摘要与错误通过有界异步队列落盘到轮转 JSONL，并同步输出精简日志。"""
 
     def __init__(
         self,
@@ -209,11 +223,18 @@ class ToolTelemetry:
         enabled: bool = True,
         max_bytes: int = _DEFAULT_MAX_BYTES,
         backup_count: int = _DEFAULT_BACKUP_COUNT,
+        queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE,
     ) -> None:
         self.path = path
         self.enabled = bool(enabled)
-        self._lock = Lock()
+        self._state_lock = Lock()
+        self._stats_lock = Lock()
+        self._dropped = 0
+        self._closed = False
         self._handler: RotatingFileHandler | None = None
+        self._queue: queue.Queue[Any] | None = None
+        self._thread: Thread | None = None
+        self._atexit_callback: Any = None
         if self.enabled and path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
@@ -224,6 +245,86 @@ class ToolTelemetry:
             )
             handler.setFormatter(logging.Formatter("%(message)s"))
             self._handler = handler
+            self._queue = queue.Queue(maxsize=max(1, int(queue_maxsize)))
+            thread = Thread(
+                target=self._writer_loop,
+                name="ghidra-mcp-telemetry-writer",
+                daemon=True,
+            )
+            thread.start()
+            self._thread = thread
+
+            self_ref = weakref.ref(self)
+
+            def _atexit_flush() -> None:
+                instance = self_ref()
+                if instance is not None:
+                    instance.flush(timeout=2.0)
+
+            self._atexit_callback = _atexit_flush
+            atexit.register(_atexit_flush)
+
+    @property
+    def dropped(self) -> int:
+        with self._stats_lock:
+            return self._dropped
+
+    def _writer_loop(self) -> None:
+        q = self._queue
+        if q is None:
+            return
+        while True:
+            item = q.get()
+            lines: list[str] = []
+            flush_events: list[Event] = []
+            stop = False
+
+            def _classify(entry: Any) -> bool:
+                if entry is _STOP_SENTINEL:
+                    return True
+                if isinstance(entry, _FlushRequest):
+                    flush_events.append(entry.event)
+                elif isinstance(entry, str):
+                    lines.append(entry)
+                return False
+
+            if _classify(item):
+                stop = True
+
+            while not stop and len(lines) < _WRITER_BATCH_SIZE:
+                try:
+                    nxt = q.get_nowait()
+                except queue.Empty:
+                    break
+                if _classify(nxt):
+                    stop = True
+
+            handler = self._handler
+            if handler is not None and lines:
+                for line in lines:
+                    try:
+                        record = logging.LogRecord(
+                            name="ghidra_mcp.telemetry",
+                            level=logging.INFO,
+                            pathname="",
+                            lineno=0,
+                            msg=line,
+                            args=(),
+                            exc_info=None,
+                        )
+                        handler.emit(record)
+                    except Exception:
+                        pass
+                try:
+                    handler.flush()
+                except Exception:
+                    pass
+
+            for ev in flush_events:
+                ev.set()
+
+            if stop:
+                break
 
     def record(
         self,
@@ -280,26 +381,60 @@ class ToolTelemetry:
         except Exception:
             pass
 
-        if self._handler is not None:
+        q = self._queue
+        if q is not None and not self._closed:
             try:
                 line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-                record = logging.LogRecord(
-                    name="ghidra_mcp.telemetry",
-                    level=logging.INFO,
-                    pathname="",
-                    lineno=0,
-                    msg=line,
-                    args=(),
-                    exc_info=None,
-                )
-                with self._lock:
-                    if self._handler is not None:
-                        self._handler.emit(record)
+            except Exception:
+                return
+            try:
+                q.put_nowait(line)
+            except queue.Full:
+                with self._stats_lock:
+                    self._dropped += 1
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """等待异步写入线程将当前已入队的全部记录刷新到磁盘。"""
+
+        q = self._queue
+        thread = self._thread
+        if q is None or thread is None or not thread.is_alive():
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        request = _FlushRequest()
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            q.put(request, timeout=remaining)
+        except queue.Full:
+            return False
+        remaining = max(0.0, deadline - time.monotonic())
+        return request.event.wait(timeout=remaining)
+
+    def close(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            q = self._queue
+            thread = self._thread
+            self._thread = None
+            atexit_cb = self._atexit_callback
+            self._atexit_callback = None
+
+        if atexit_cb is not None:
+            try:
+                atexit.unregister(atexit_cb)
             except Exception:
                 pass
 
-    def close(self) -> None:
-        with self._lock:
+        if q is not None and thread is not None and thread.is_alive():
+            try:
+                q.put(_STOP_SENTINEL, timeout=2.0)
+            except queue.Full:
+                pass
+            thread.join(timeout=2.0)
+
+        with self._state_lock:
             handler = self._handler
             self._handler = None
         if handler is not None:

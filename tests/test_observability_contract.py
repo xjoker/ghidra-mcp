@@ -246,8 +246,9 @@ def test_observability_enabled_records_facade_timings_otel_spans_and_prometheus_
         assert structured["enriched"] is True
         holder.join(timeout=2.0)
 
-        # Flush OTel BatchSpanProcessor and close telemetry file handler buffers.
+        # Flush OTel BatchSpanProcessor and async telemetry writer queue.
         assert obs.force_flush(timeout_millis=5000) is True
+        assert telemetry.flush(timeout=2.0) is True
 
         # 1) Verify tool_calls.jsonl has real lock_wait_ms, core_ms, enrich_ms, sub_tool.
         assert telemetry_path.exists()
@@ -373,6 +374,7 @@ def test_ghidra_exec_records_sandbox_telemetry_without_altering_payload(
         assert payload["steps"] > 0
 
         assert obs.force_flush(timeout_millis=5000) is True
+        assert telemetry.flush(timeout=2.0) is True
 
         # Telemetry JSONL records sandbox_steps and sandbox_sub_calls.
         rows = [
@@ -639,4 +641,139 @@ def test_cgroup_memory_gauge_reads_v2_memory_current_and_falls_back_to_v1(
         assert "ghidra_mcp_cgroup_memory_bytes 9.87654321e+09" in text
     finally:
         obs.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. ToolTelemetry bounded async writer queue, flush(), and full-queue drop
+# ---------------------------------------------------------------------------
+
+
+def test_tool_telemetry_async_queue_is_non_blocking_and_flush_drains(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    telemetry_path = tmp_path / "telemetry" / "tool_calls.jsonl"
+    telemetry = ToolTelemetry(telemetry_path, enabled=True)
+    assert telemetry._handler is not None
+
+    entered_emit = Event()
+    release_emit = Event()
+    orig_emit = telemetry._handler.emit
+
+    def _blocking_emit(record: Any) -> None:
+        entered_emit.set()
+        release_emit.wait(timeout=5.0)
+        orig_emit(record)
+
+    monkeypatch.setattr(telemetry._handler, "emit", _blocking_emit)
+
+    try:
+        # First record wakes the writer thread and blocks inside _blocking_emit.
+        telemetry.record(
+            tool="inspect",
+            mode="read",
+            wait_ms=0.1,
+            run_ms=1.0,
+            args={"seq": 0},
+            result={"ok": True},
+        )
+        assert entered_emit.wait(timeout=2.0)
+
+        # Subsequent record() calls must return immediately without blocking on disk I/O.
+        t0 = time.monotonic()
+        for seq in range(1, 25):
+            telemetry.record(
+                tool="inspect",
+                mode="read",
+                wait_ms=0.1,
+                run_ms=1.0,
+                args={"seq": seq},
+                result={"ok": True},
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.2, f"record() blocked on slow disk I/O: {elapsed:.3f}s"
+        assert telemetry.dropped == 0
+
+        # While blocked, flush with a tiny timeout returns False without hanging.
+        assert telemetry.flush(timeout=0.02) is False
+
+        # Unblock disk writes and deterministically flush all queued records.
+        release_emit.set()
+        assert telemetry.flush(timeout=2.0) is True
+
+        rows = [
+            json.loads(line)
+            for line in telemetry_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(rows) == 25
+        assert [row["args"]["seq"] for row in rows] == list(range(25))
+    finally:
+        release_emit.set()
+        telemetry.close()
+
+
+def test_tool_telemetry_drops_newest_when_queue_full_without_blocking_or_raising(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    telemetry_path = tmp_path / "telemetry" / "tool_calls.jsonl"
+    queue_maxsize = 4
+    telemetry = ToolTelemetry(telemetry_path, enabled=True, queue_maxsize=queue_maxsize)
+    assert telemetry._handler is not None
+
+    entered_emit = Event()
+    release_emit = Event()
+    orig_emit = telemetry._handler.emit
+
+    def _blocking_emit(record: Any) -> None:
+        entered_emit.set()
+        release_emit.wait(timeout=5.0)
+        orig_emit(record)
+
+    monkeypatch.setattr(telemetry._handler, "emit", _blocking_emit)
+
+    try:
+        # 1st record is popped by the writer thread and blocks inside emit().
+        telemetry.record(
+            tool="inspect",
+            mode="read",
+            wait_ms=0.0,
+            run_ms=0.5,
+            args={"seq": 0},
+            result={"ok": True},
+        )
+        assert entered_emit.wait(timeout=2.0)
+
+        # Enqueue more items than queue_maxsize; overflow must drop newest without blocking/raising.
+        total_extra = 20
+        t0 = time.monotonic()
+        for seq in range(1, total_extra + 1):
+            telemetry.record(
+                tool="inspect",
+                mode="read",
+                wait_ms=0.0,
+                run_ms=0.5,
+                args={"seq": seq},
+                result={"ok": True},
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.2, f"full-queue record() stalled: {elapsed:.3f}s"
+        assert telemetry.dropped == total_extra - queue_maxsize
+
+        release_emit.set()
+        assert telemetry.flush(timeout=2.0) is True
+
+        rows = [
+            json.loads(line)
+            for line in telemetry_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        # 1 in-flight + queue_maxsize queued = 5 written; the newest 16 were dropped.
+        assert len(rows) == 1 + queue_maxsize
+        assert [row["args"]["seq"] for row in rows] == list(range(1 + queue_maxsize))
+        assert telemetry.dropped == total_extra - queue_maxsize
+    finally:
+        release_emit.set()
+        telemetry.close()
 

@@ -8,6 +8,7 @@ from typing import Any, BinaryIO, Literal
 
 from mcp.types import ToolAnnotations
 
+from .. import search_index
 from ..files import FileTransfer
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
@@ -20,6 +21,10 @@ from .writes import _address, _address_set, _name, _user_defined_source
 
 _MAX_PATCH_BYTES = 4096
 _MAX_ASSEMBLY_LINES = 256
+
+
+def _bump_program_generation(program_id: str) -> None:
+    getattr(search_index, "bump_program_generation", lambda _pid: None)(program_id)
 
 
 def _dummy_monitor() -> Any:
@@ -269,6 +274,7 @@ def register_reverse_tools(
             ),
         ):
             _apply_signature(program, function.getEntryPoint(), definition)
+        _bump_program_generation(program_id)
         return {
             "entry_point": str(function.getEntryPoint()),
             "old_signature": old_signature,
@@ -309,6 +315,7 @@ def register_reverse_tools(
                 if symbol.isParameter():
                     _commit_params(high)
                 _update_variable(symbol, renamed, retyped)
+        _bump_program_generation(program_id)
         return {
             "function": {
                 "name": str(function.getName()),
@@ -341,6 +348,7 @@ def register_reverse_tools(
             ),
         ):
             defined = _define_types(program, c_source, category)
+        _bump_program_generation(program_id)
         return {
             "types": [
                 {
@@ -394,6 +402,7 @@ def register_reverse_tools(
                     table.removeEquate(previous_name)
             equate = existing if existing is not None else table.createEquate(equate_name, value)
             equate.addReference(resolved, operand_index)
+        _bump_program_generation(program_id)
         return {
             "address": str(resolved),
             "operand_index": operand_index,
@@ -496,6 +505,7 @@ def register_reverse_tools(
             )
             program.getMemory().setBytes(start, data)
             redisassembled, instructions = _redisassemble(program, start, end)
+        _bump_program_generation(program_id)
         return {
             "address": str(start),
             "old_bytes": old.hex(),

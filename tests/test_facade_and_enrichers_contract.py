@@ -765,7 +765,7 @@ def test_five_mcp_prompts_registered_and_renderable(transfer, triage_enabled: bo
         text = "\n".join(getattr(m.content, "text", "") for m in rendered.messages)
         assert "p1" in text
         if triage_enabled:
-            assert "triage(" in text
+            assert "triage(" in text or "triage." in text
         else:
             assert "ghidra_exec" in text
 

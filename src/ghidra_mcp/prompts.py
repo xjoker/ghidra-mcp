@@ -23,9 +23,9 @@ def register_prompts(app: FastMCP, *, triage_enabled: bool = False) -> None:
         goal: str = "安全审计与核心业务逻辑定位",
     ) -> str:
         triage_step = (
-            f"1. 调用 `triage(action='behavior_matrix', program_id='{program_id}')` 获取全景行为画像；\n"
-            f"2. 调用 `security_scan(program_id='{program_id}')` 查看高置信安全发现（已自动锁外降噪）；\n"
-            f"3. 调用 `triage(action='rank_functions', program_id='{program_id}', goal='{goal}')` 锁定 Top 10 候选；\n"
+            f"1. 调用 `program(action='info', program_id='{program_id}')` 与 `security_scan(program_id='{program_id}')` 获取概览与安全线索；\n"
+            f"2. 调用 `search(program_id='{program_id}', kind='objc_classes' 或 'strings'/'functions')` 定位候选；\n"
+            f"3. 候选 > 10 时在 `ghidra_exec` 内调 `triage.filter('{goal}', program_id='{program_id}', addresses=addrs[:50])` 锁定 Top 5；\n"
             if triage_enabled
             else (
                 f"1. 调用 `program(action='info', program_id='{program_id}')` 与 `security_scan(program_id='{program_id}')` 获取概览与安全线索；\n"

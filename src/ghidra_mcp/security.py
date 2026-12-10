@@ -306,8 +306,9 @@ def extract_strings(
     limit: int = _MAX_STRINGS,
     *,
     stats: ExtractStats | None = None,
+    include_utf16le: bool = True,
 ) -> Iterator[tuple[int, str]]:
-    """从块字节里提取可打印 ASCII 串（长度 4-4096）与 UTF-16LE 宽串（4-2048 字符）：(地址, 文本)。"""
+    """从块字节里提取可打印 ASCII 串（长度 4-4096）与可选 UTF-16LE 宽串（4-2048 字符）：(地址, 文本)。"""
 
     produced = 0
     for block in blocks:
@@ -323,6 +324,8 @@ def extract_strings(
             if stats is not None:
                 stats.produced = produced
             yield block.start + match.start(), match.group().decode("ascii")
+        if not include_utf16le:
+            continue
         for match in _UTF16LE_PRINTABLE.finditer(view):
             if produced >= limit:
                 if stats is not None:
@@ -504,6 +507,84 @@ def match_strings(
             yield from _match_batch(clean, active, entropy_on)
 
 
+def scan_strings_in_blocks(
+    blocks: Iterable[Block],
+    *,
+    categories: frozenset[str] | None = None,
+    include_utf16le: bool = True,
+    stats: ExtractStats | None = None,
+) -> Iterator[Hit]:
+    """在内存块上扫描字符串规则；非 PE 且无高熵/IP 规则时走零提取字节锚点快路径。"""
+
+    active = tuple(
+        (rule, pattern)
+        for rule, pattern in _COMPILED_STRINGS
+        if _selected(rule.category, categories)
+    )
+    entropy_on = _selected(HIGH_ENTROPY["category"], categories)
+    if not active and not entropy_on:
+        return
+    can_fast_anchor = (
+        not include_utf16le
+        and not entropy_on
+        and all(rule.id != "network.ip_address" and rule.id in _RULE_ANCHORS for rule, _ in active)
+    )
+    if not can_fast_anchor:
+        try:
+            extracted = extract_strings(blocks, stats=stats, include_utf16le=include_utf16le)
+        except TypeError:
+            extracted = extract_strings(blocks, stats=stats)
+        yield from match_strings(extracted, categories=categories)
+        return
+
+    for block in blocks:
+        if not scannable_for_strings(block):
+            continue
+        data = block.data
+        view = data.view() if hasattr(data, "view") else data
+        raw_bytes = bytes(view) if not isinstance(view, (bytes, bytearray)) else view
+        n = len(raw_bytes)
+        spans: dict[tuple[int, int], set[int]] = {}
+        raw_lower: bytes | None = None
+        for rule_idx, (rule, _pattern) in enumerate(active):
+            ignore_case, anchors = _RULE_ANCHORS[rule.id]
+            if ignore_case:
+                if raw_lower is None:
+                    raw_lower = raw_bytes.lower()
+                haystack = raw_lower
+            else:
+                haystack = raw_bytes
+            for anchor in anchors:
+                ab = anchor.encode("ascii")
+                pos = haystack.find(ab)
+                while pos != -1:
+                    s = pos
+                    lim_l = max(0, pos - 4096)
+                    while s > lim_l and 0x20 <= raw_bytes[s - 1] <= 0x7E:
+                        s -= 1
+                    e = pos + len(ab)
+                    lim_r = min(n, s + 4096)
+                    while e < lim_r and 0x20 <= raw_bytes[e] <= 0x7E:
+                        e += 1
+                    if e - s >= 4:
+                        spans.setdefault((s, e), set()).add(rule_idx)
+                    pos = haystack.find(ab, e)
+        for (s, e), rule_indices in sorted(spans.items()):
+            text = raw_bytes[s:e].decode("ascii")
+            for rule_idx in sorted(rule_indices):
+                rule, pattern = active[rule_idx]
+                if _match_rule(rule, pattern, text):
+                    yield Hit(
+                        rule.id,
+                        rule.category,
+                        rule.severity,
+                        rule.title,
+                        "string",
+                        _clip(text),
+                        block.start + s,
+                    )
+
+
 def _valid_ip(text: str) -> bool:
     octets = text.partition(":")[0].split(".")
     values = [int(item) for item in octets]
@@ -526,13 +607,15 @@ def scan_constants(
     if not active:
         return
     for block in blocks:
+        data = block.data
         for rule in active:
             for label, pattern in rule.patterns:
-                position, found = block.data.find(pattern), 0
+                position, found = data.find(pattern), 0
+                plen = len(pattern)
                 while position != -1:
                     if per_pattern_cap is not None and found >= per_pattern_cap:
                         if extra_totals is not None:
-                            extra_totals[rule.id] += block.data.count(pattern, position)
+                            extra_totals[rule.id] += data.count(pattern, position)
                         break
                     yield Hit(
                         rule.id,
@@ -545,7 +628,7 @@ def scan_constants(
                         detail=f"块 {block.name}",
                     )
                     found += 1
-                    position = block.data.find(pattern, position + len(pattern))
+                    position = data.find(pattern, position + plen)
 
 
 # ---- 汇总 ---------------------------------------------------------------------------------------

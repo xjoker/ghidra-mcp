@@ -34,8 +34,10 @@ _CONN_GENERATION_LOCK = threading.Lock()
 _CONN_GENERATION = 0
 _MAX_RO_CONNS_PER_THREAD = 4
 
+_AUTO_HEX_PREFIXES = ("FUN_", "LAB_", "DAT_", "PTR_", "SUB_", "switchD_")
 _AUTO_HEX_RE = re.compile(r"^(?:FUN_|LAB_|DAT_|PTR_|SUB_|switchD_)[0-9a-fA-F]+$")
-_AUTO_HEX_CONTAINS_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_AUTO_HEX_PREFIX_QUERY_RE = re.compile(r"^(?:FUN_|LAB_|DAT_|PTR_|SUB_|switchD_)[0-9a-fA-F]*$")
+_AUTO_HEX_PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 IndexDomain = Literal["functions", "symbols", "strings"]
 _VALID_DOMAINS = frozenset({"functions", "symbols", "strings"})
@@ -131,7 +133,22 @@ def is_auto_hex_name(name: str) -> bool:
 
 
 def _could_match_auto_hex(contains: str) -> bool:
-    return bool(_AUTO_HEX_CONTAINS_RE.match(contains))
+    if not contains:
+        return True
+    if _AUTO_HEX_PURE_HEX_RE.match(contains):
+        return True
+    for prefix in _AUTO_HEX_PREFIXES:
+        if contains in prefix:
+            return True
+        for cut in range(len(prefix)):
+            tail = prefix[cut:]
+            if contains.startswith(tail) and _AUTO_HEX_PURE_HEX_RE.match(contains[len(tail) :]):
+                return True
+    return False
+
+
+def _prefix_upper_bound(prefix: str) -> str:
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
 
 
 def _escape_like(value: str) -> str:
@@ -1272,20 +1289,36 @@ def query_symbols(
         ).fetchall()
     elif len(contains) >= 3:
         if _could_match_auto_hex(contains):
-            like_pattern = f"%{_escape_like(contains)}%"
-            rows = conn.execute(
-                "SELECT name, address, type, source, is_primary FROM ("
-                "  SELECT s.id, s.name, s.address, s.type, s.source, s.is_primary "
-                "  FROM symbols s "
-                "  JOIN symbols_fts ON s.id = symbols_fts.rowid "
-                "  WHERE s.is_auto_hex = 0 AND symbols_fts MATCH ? AND instr(s.name, ?) > 0 "
-                "  UNION ALL "
-                "  SELECT id, name, address, type, source, is_primary "
-                "  FROM symbols "
-                "  WHERE is_auto_hex = 1 AND name LIKE ? ESCAPE '\\' AND instr(name, ?) > 0"
-                ") ORDER BY id LIMIT ? OFFSET ?",
-                (_fts_phrase(contains), contains, like_pattern, contains, limit, offset),
-            ).fetchall()
+            if _AUTO_HEX_PREFIX_QUERY_RE.match(contains):
+                upper = _prefix_upper_bound(contains)
+                rows = conn.execute(
+                    "SELECT name, address, type, source, is_primary FROM ("
+                    "  SELECT s.id, s.name, s.address, s.type, s.source, s.is_primary "
+                    "  FROM symbols s "
+                    "  JOIN symbols_fts ON s.id = symbols_fts.rowid "
+                    "  WHERE s.is_auto_hex = 0 AND symbols_fts MATCH ? AND instr(s.name, ?) > 0 "
+                    "  UNION ALL "
+                    "  SELECT id, name, address, type, source, is_primary "
+                    "  FROM symbols "
+                    "  WHERE is_auto_hex = 1 AND name >= ? AND name < ?"
+                    ") ORDER BY id LIMIT ? OFFSET ?",
+                    (_fts_phrase(contains), contains, contains, upper, limit, offset),
+                ).fetchall()
+            else:
+                like_pattern = f"%{_escape_like(contains)}%"
+                rows = conn.execute(
+                    "SELECT name, address, type, source, is_primary FROM ("
+                    "  SELECT s.id, s.name, s.address, s.type, s.source, s.is_primary "
+                    "  FROM symbols s "
+                    "  JOIN symbols_fts ON s.id = symbols_fts.rowid "
+                    "  WHERE s.is_auto_hex = 0 AND symbols_fts MATCH ? AND instr(s.name, ?) > 0 "
+                    "  UNION ALL "
+                    "  SELECT id, name, address, type, source, is_primary "
+                    "  FROM symbols "
+                    "  WHERE is_auto_hex = 1 AND name LIKE ? ESCAPE '\\' AND instr(name, ?) > 0"
+                    ") ORDER BY id LIMIT ? OFFSET ?",
+                    (_fts_phrase(contains), contains, like_pattern, contains, limit, offset),
+                ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT s.name, s.address, s.type, s.source, s.is_primary "

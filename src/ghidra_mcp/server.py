@@ -688,13 +688,10 @@ def build_server_instructions(*, triage_enabled: bool = False) -> str:
 
     triage_block = (
         "- **10 候选法则（Rule of 10）与批量决策最划算用法**：候选函数/类/配置键 > 10 个时，严禁串行逐个 `decompile` 或逐个小请求；"
-        "优先在 `ghidra_exec` 内一次收集候选并直接调 `triage.evaluate(program_id=pid, preset='algo_protocol_id', decompile_addresses=addrs[:30])` "
-        "或单次传大批量 `items`（服务端自动按 N×K<=1000 4 路并发分片，0 output tokens），只把 Top 5 返回主上下文。\n"
-        "- **零输出降噪（focus）**：在 `xrefs`、`search`、`decompile` 中传入 `focus='你的分析目标'`，"
-        "服务端会在释放程序锁后自动完成语义降噪与超大函数切片大纲。\n"
-        "- **服务端 AI 分诊（triage）**：未知二进制先调 `triage(action='behavior_matrix', program_id=...)`；"
-        "无符号/巨型二进制找入口用 `triage(action='rank_functions', program_id=..., goal=...)`；"
-        "新旧版本对比用 `triage(action='patch_diff', program_id=old, compare_program_id=new)`。\n"
+        "优先在 `ghidra_exec` 内一次收集候选并直接调 `triage.filter(goal, program_id=pid, addresses=addrs[:50])` "
+        "或 `triage.classify(choices, program_id=pid, addresses=addrs[:50])`（0 output tokens，最多 50 函数并发反编译筛选），只把 Top 5 返回主上下文。\n"
+        "- **超大函数大纲（focus）**：在 `decompile` 中传入 `focus='你的分析目标'`，"
+        "仅当伪代码 >= 16KB 或被截断时服务端自动分块导航，中小函数 0ms 直返。\n"
         if triage_enabled
         else (
             "- **10 候选法则（Rule of 10）**：候选函数/类/发现 > 10 个时，严禁串行逐个 `decompile`；"

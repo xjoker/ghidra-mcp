@@ -595,35 +595,61 @@ def register_triage_tools(
             wanted = frozenset(categories)
         program = workspace.get(program_id).getCurrentProgram()
         format_name = _format_of(program)
-        ptr_size_fn = getattr(program, "getDefaultPointerSize", None)
-        bits = int(ptr_size_fn()) * 8 if callable(ptr_size_fn) else None
-        sites = [
-            ImportSite(str(location.getLabel()), str(location.getLibraryName()), handle=location)
-            for location in _imports(program)
-        ]
-        image = _load_memory_image(program, workspace=workspace, program_id=program_id)
-        import_hits = [
-            _promote_deny_attach(program, hit)
-            for hit in security.match_imports(
-                sites, categories=wanted, format_kind=format_name, bits=bits
+        cat_key = ",".join(sorted(wanted)) if wanted is not None else "*"
+
+        def _compute_scan() -> tuple[security.ScanResult, bool, int, int, int]:
+            ptr_size_fn = getattr(program, "getDefaultPointerSize", None)
+            bits = int(ptr_size_fn()) * 8 if callable(ptr_size_fn) else None
+            sites = [
+                ImportSite(str(location.getLabel()), str(location.getLibraryName()), handle=location)
+                for location in _imports(program)
+            ]
+            image = _load_memory_image(program, workspace=workspace, program_id=program_id)
+            import_hits = [
+                _promote_deny_attach(program, hit)
+                for hit in security.match_imports(
+                    sites, categories=wanted, format_kind=format_name, bits=bits
+                )
+            ]
+            string_stats = security.ExtractStats()
+            extra_constant_totals: Counter[str] = Counter()
+            is_pe = "pe" in format_name.lower() or "portable executable" in format_name.lower()
+            string_hits = list(
+                security.scan_strings_in_blocks(
+                    image.blocks,
+                    categories=wanted,
+                    include_utf16le=is_pe,
+                    stats=string_stats,
+                )
             )
-        ]
-        string_stats = security.ExtractStats()
-        strings = security.extract_strings(image.blocks, stats=string_stats)
-        extra_constant_totals: Counter[str] = Counter()
-        result = security.collect(
-            [
-                *import_hits,
-                *security.match_strings(strings, categories=wanted),
-                *security.scan_constants(
+            const_hits = list(
+                security.scan_constants(
                     image.blocks,
                     categories=wanted,
                     per_pattern_cap=security.DEFAULT_PER_RULE_CAP,
                     extra_totals=extra_constant_totals,
-                ),
-            ],
-            extra_totals=extra_constant_totals,
-        )
+                )
+            )
+
+            scan_result = security.collect(
+                [*import_hits, *string_hits, *const_hits],
+                extra_totals=extra_constant_totals,
+            )
+            return (
+                scan_result,
+                string_stats.truncated,
+                sum(len(block.data) for block in image.blocks),
+                int(getattr(image, "skipped_blocks", 0)),
+                int(getattr(image, "skipped_bytes", 0)),
+            )
+
+        cached_artifact = getattr(workspace, "cached_artifact", None)
+        if callable(cached_artifact):
+            result, strings_truncated, bytes_scanned, skipped_blocks, skipped_bytes = cached_artifact(
+                program_id, f"security_scan:{cat_key}", _compute_scan
+            )
+        else:
+            result, strings_truncated, bytes_scanned, skipped_blocks, skipped_bytes = _compute_scan()
         end = offset + limit
         page = result.hits[offset:end]
         by_severity: dict[str, int] = {}
@@ -634,8 +660,6 @@ def register_triage_tools(
         state = workspace.analysis_state(program_id)
         analyzed = state.get("analysis_profile") is not None
         objc_pending = state.get("objc_messages") == "pending"
-        skipped_blocks = getattr(image, "skipped_blocks", 0)
-        skipped_bytes = getattr(image, "skipped_bytes", 0)
         warnings: list[str] = []
         if not analyzed:
             warnings.append(
@@ -651,7 +675,7 @@ def register_triage_tools(
                 f"内存扫描预算已满：跳过了 {skipped_blocks} 个内存块（{skipped_bytes} 字节），"
                 "部分字符串或加密常量可能未扫描"
             )
-        if string_stats.truncated:
+        if strings_truncated:
             warnings.append(
                 f"提取的可打印字符串达到上限（{security._MAX_STRINGS} 条），后续字符串未扫描"
             )
@@ -674,11 +698,11 @@ def register_triage_tools(
             "summary": {"by_severity": by_severity, "by_category": by_category},
             "rule_totals": result.totals,
             "per_rule_cap": security.DEFAULT_PER_RULE_CAP,
-            "bytes_scanned": sum(len(block.data) for block in image.blocks),
+            "bytes_scanned": bytes_scanned,
             "memory_truncated": skipped_blocks > 0,
             "memory_skipped_blocks": skipped_blocks,
             "memory_skipped_bytes": skipped_bytes,
-            "strings_truncated": string_stats.truncated,
+            "strings_truncated": strings_truncated,
             "warning": "；".join(warnings) if warnings else None,
             "findings": findings,
         }

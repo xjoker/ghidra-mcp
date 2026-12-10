@@ -27,6 +27,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
@@ -431,6 +432,7 @@ public final class FastFlowHelper {
 		}
 		else {
 			ExecutorService pool = Executors.newFixedThreadPool(Math.min(workerCount, slices.size()));
+			boolean fallbackToSerial = false;
 			try {
 				List<Future<TailCallSliceResult>> futures = new ArrayList<>(slices.size());
 				for (BlockSlice slice : slices) {
@@ -444,11 +446,17 @@ public final class FastFlowHelper {
 				}
 			}
 			catch (Exception ex) {
-				// Fall back to sequential generic scan if a worker fails unexpectedly.
-				return applyFastTailCallsGeneric(program, entries, monitor);
+				if (ex instanceof InterruptedException) {
+					Thread.currentThread().interrupt();
+				}
+				fallbackToSerial = true;
 			}
 			finally {
-				pool.shutdownNow();
+				shutdownAndAwaitTermination(pool);
+			}
+			if (fallbackToSerial) {
+				// Fall back to sequential generic scan only after parallel workers have fully exited.
+				return applyFastTailCallsGeneric(program, entries, monitor);
 			}
 		}
 
@@ -489,6 +497,32 @@ public final class FastFlowHelper {
 		}
 
 		return new int[] { marked, scanned };
+	}
+
+	private static void shutdownAndAwaitTermination(ExecutorService pool) {
+		pool.shutdownNow();
+		boolean interrupted = Thread.interrupted();
+		try {
+			if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+				pool.shutdownNow();
+				pool.awaitTermination(5, TimeUnit.SECONDS);
+			}
+		}
+		catch (InterruptedException ie) {
+			interrupted = true;
+			pool.shutdownNow();
+			try {
+				pool.awaitTermination(5, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException ignored) {
+				// Best-effort drain before returning.
+			}
+		}
+		finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
 	}
 
 	private static TailCallSliceResult scanArm64TailCallSlice(

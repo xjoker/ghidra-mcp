@@ -635,13 +635,25 @@ public class ConcurrentQ<I, R> {
 		while (!queue.isEmpty() && getInProgressCount() < maxInProgress) {
 			I item = queue.remove();
 			tracker.itemStarted();
-			CallbackCallable qCall = new CallbackCallable(item);
-			FutureTaskMonitor<I, R> task =
-				new FutureTaskMonitor<>(this, qCall, item, tracker.getNextID());
-			qCall.setFutureTask(task);
-			taskSet.add(task);
-			notifyTaskStarted(task);
-			threadPool.submit(task);
+			FutureTaskMonitor<I, R> task = null;
+			boolean submitted = false;
+			try {
+				CallbackCallable qCall = new CallbackCallable(item);
+				task = new FutureTaskMonitor<>(this, qCall, item, tracker.getNextID());
+				qCall.setFutureTask(task);
+				taskSet.add(task);
+				notifyTaskStarted(task);
+				threadPool.submit(task);
+				submitted = true;
+			}
+			finally {
+				if (!submitted) {
+					if (task != null) {
+						taskSet.remove(task);
+					}
+					tracker.inProgressItemCompletedOrCancelled();
+				}
+			}
 		}
 	}
 
@@ -665,24 +677,48 @@ public class ConcurrentQ<I, R> {
 	}
 
 	void itemProcessed(FutureTaskMonitor<I, R> task, QResult<I, R> result) {
-		if (itemListener != null) {
-			itemListener.itemProcessed(result);
-		}
-		lock.lock();
+		Throwable listenerError = null;
 		try {
-			taskSet.remove(task);
-			if (collectResults) {
-				resultList.add(result);
+			if (itemListener != null) {
+				itemListener.itemProcessed(result);
 			}
-			tracker.inProgressItemCompletedOrCancelled();
-			fillOpenProcessingSlots();
-
-			if (result.hasError() && unhandledException == null) {
-				unhandledException = result.getError();
-			}
+		}
+		catch (Throwable t) {
+			listenerError = t;
 		}
 		finally {
-			lock.unlock();
+			lock.lock();
+			try {
+				taskSet.remove(task);
+				if (collectResults) {
+					resultList.add(result);
+				}
+				if (result.hasError() && unhandledException == null) {
+					unhandledException = result.getError();
+				}
+				if (listenerError != null && unhandledException == null) {
+					unhandledException =
+						(listenerError instanceof Exception) ? (Exception) listenerError
+							: new RuntimeException(listenerError);
+				}
+				tracker.inProgressItemCompletedOrCancelled();
+				if (listenerError == null) {
+					fillOpenProcessingSlots();
+				}
+			}
+			finally {
+				lock.unlock();
+			}
+		}
+
+		if (listenerError != null) {
+			if (listenerError instanceof Error) {
+				throw (Error) listenerError;
+			}
+			if (listenerError instanceof RuntimeException) {
+				throw (RuntimeException) listenerError;
+			}
+			throw new RuntimeException(listenerError);
 		}
 
 		QProgressListener<I> listener = progressListener;

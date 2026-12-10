@@ -36,7 +36,7 @@ public final class PerfRegistry {
 
 	private static final int BUCKET_COUNT = 7;
 	private static final int MAX_SLOW_ENTRIES = 200;
-	private static final long SLOW_THRESHOLD_MS = 250L;
+	public static final long SLOW_THRESHOLD_MS = 250L;
 
 	private static volatile boolean enabled =
 		Boolean.parseBoolean(System.getProperty("ghidra.mcp.observability.enabled", "true"));
@@ -54,6 +54,7 @@ public final class PerfRegistry {
 
 	private static final Object SLOW_LOCK = new Object();
 	private static final HashMap<String, Long> slowestFunctions = new HashMap<>(256);
+	private static volatile long minSlowMs = 0L;
 
 	private PerfRegistry() {
 		// Utility class
@@ -65,6 +66,10 @@ public final class PerfRegistry {
 
 	public static void setEnabled(boolean value) {
 		enabled = value;
+	}
+
+	public static boolean shouldRecordSlow(long elapsedMs) {
+		return elapsedMs >= SLOW_THRESHOLD_MS && elapsedMs > minSlowMs;
 	}
 
 	/**
@@ -88,7 +93,7 @@ public final class PerfRegistry {
 		long millis = nanos / 1_000_000L;
 		histogram[bucketIndex(millis)].increment();
 
-		if (millis >= SLOW_THRESHOLD_MS) {
+		if (millis >= SLOW_THRESHOLD_MS && millis > minSlowMs) {
 			recordSlow(address, millis);
 		}
 	}
@@ -116,17 +121,30 @@ public final class PerfRegistry {
 	}
 
 	private static void recordSlow(String address, long millis) {
+		if (millis <= minSlowMs) {
+			return;
+		}
 		String key = (address == null || address.isEmpty()) ? "<unknown>" : address;
 		synchronized (SLOW_LOCK) {
+			if (millis <= minSlowMs) {
+				return;
+			}
 			Long existing = slowestFunctions.get(key);
 			if (existing != null) {
 				if (millis > existing.longValue()) {
 					slowestFunctions.put(key, millis);
+					if (slowestFunctions.size() >= MAX_SLOW_ENTRIES
+						&& existing.longValue() <= minSlowMs) {
+						recomputeMinSlowMsLocked();
+					}
 				}
 				return;
 			}
 			if (slowestFunctions.size() < MAX_SLOW_ENTRIES) {
 				slowestFunctions.put(key, millis);
+				if (slowestFunctions.size() >= MAX_SLOW_ENTRIES) {
+					recomputeMinSlowMsLocked();
+				}
 				return;
 			}
 			String minKey = null;
@@ -141,8 +159,27 @@ public final class PerfRegistry {
 			if (minKey != null && millis > minVal) {
 				slowestFunctions.remove(minKey);
 				slowestFunctions.put(key, millis);
+				recomputeMinSlowMsLocked();
+			}
+			else if (minVal != Long.MAX_VALUE) {
+				minSlowMs = minVal;
 			}
 		}
+	}
+
+	private static void recomputeMinSlowMsLocked() {
+		if (slowestFunctions.size() < MAX_SLOW_ENTRIES) {
+			minSlowMs = 0L;
+			return;
+		}
+		long minVal = Long.MAX_VALUE;
+		for (Long val : slowestFunctions.values()) {
+			long v = val.longValue();
+			if (v < minVal) {
+				minVal = v;
+			}
+		}
+		minSlowMs = (minVal == Long.MAX_VALUE) ? 0L : minVal;
 	}
 
 	/**
@@ -259,6 +296,7 @@ public final class PerfRegistry {
 		}
 		synchronized (SLOW_LOCK) {
 			slowestFunctions.clear();
+			minSlowMs = 0L;
 		}
 	}
 }

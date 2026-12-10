@@ -37,6 +37,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -70,7 +71,7 @@ public final class Arm64ParallelConstRefEngine {
 	private static final long ADDR_MASK = 0x00FFFFFFFFFFFFFFL;
 	private static final long PAC_ADDR_MASK = 0x0000FFFFFFFFFFFFL;
 	private static final int WARMUP_INSNS = 64;
-	private static final int MIN_SLICE_BYTES = 256 * 1024;
+	private static final long SEMANTIC_CHUNK_BYTES = 256L * 1024L;
 	private static final long MAX_MAP_BYTES = 1024L * 1024L * 1024L;
 
 	private static final byte REG_INVALID = 0;
@@ -161,16 +162,17 @@ public final class Arm64ParallelConstRefEngine {
 	}
 
 	/**
-	 * Scans executable blocks in {@code mirrorBinPath} using up to 32 threads and atomically
-	 * writes a bidirectional {@code GMCPXRF1} CSR xref cache to {@code outputXrefsPath}.
+	 * Scans executable blocks in {@code mirrorBinPath} using fixed thread-count-invariant
+	 * semantic chunks and atomically writes a bidirectional {@code GMCPXRF1} CSR xref cache
+	 * to {@code outputXrefsPath}. Never overwrites an existing cache if cancelled or aborted.
 	 *
 	 * @param program target program (used for block metadata and function entry boundaries)
 	 * @param mirrorBinPath path to {@code .mcp_mem.bin}
 	 * @param mirrorMetaJsonPath path to {@code .mcp_mem.meta.json}
 	 * @param outputXrefsPath destination path for {@code .mcp_xrefs.bin}
-	 * @param threads worker thread count (clamped to {@code [1, 32]})
+	 * @param threads worker thread count ({@code <= 0} adapts to {@code availableProcessors()})
 	 * @param monitor optional cancellation monitor
-	 * @return two-element array {@code [uniqueTargets, totalEdges]}
+	 * @return two-element array {@code [uniqueTargets, totalEdges]} (or {@code [0, 0]} if cancelled)
 	 * @throws Exception on I/O, parsing, or worker execution error
 	 */
 	public static long[] buildXrefCache(
@@ -181,7 +183,11 @@ public final class Arm64ParallelConstRefEngine {
 		int threads,
 		TaskMonitor monitor
 	) throws Exception {
-		int workerCount = Math.max(1, Math.min(threads, 32));
+		if (monitor != null && monitor.isCancelled()) {
+			return new long[] { 0L, 0L };
+		}
+		int availProcs = Math.max(1, Runtime.getRuntime().availableProcessors());
+		int workerCount = (threads <= 0) ? availProcs : Math.max(1, Math.min(threads, availProcs));
 		Path binPath = Path.of(mirrorBinPath);
 		Path metaPath = Path.of(mirrorMetaJsonPath);
 		Path outPath = Path.of(outputXrefsPath);
@@ -195,6 +201,9 @@ public final class Arm64ParallelConstRefEngine {
 
 		List<MirrorBlock> allBlocks = loadMirrorBlocks(program, metaPath);
 		long[] funcEntries = collectSortedFunctionEntries(program, monitor);
+		if (monitor != null && monitor.isCancelled()) {
+			return new long[] { 0L, 0L };
+		}
 
 		// Build sorted arrays for O(log B) block containment and pointer-slot lookup.
 		allBlocks.sort((a, b) -> Long.compareUnsigned(a.start, b.start));
@@ -203,7 +212,6 @@ public final class Arm64ParallelConstRefEngine {
 		long[] blockFileOffsets = new long[allBlocks.size()];
 		boolean[] blockIsPtrSlot = new boolean[allBlocks.size()];
 		List<MirrorBlock> execBlocks = new ArrayList<>();
-		long totalExecBytes = 0L;
 
 		for (int i = 0; i < allBlocks.size(); i++) {
 			MirrorBlock blk = allBlocks.get(i);
@@ -213,21 +221,20 @@ public final class Arm64ParallelConstRefEngine {
 			blockIsPtrSlot[i] = blk.pointerSlot;
 			if (blk.executable && blk.size >= 4) {
 				execBlocks.add(blk);
-				totalExecBytes += blk.size;
 			}
 		}
 
-		List<ScanSlice> slices = buildSlices(execBlocks, totalExecBytes, workerCount);
+		List<ScanSlice> slices = buildSlices(execBlocks);
 		List<EdgeChunk> chunks = new ArrayList<>();
 		boolean hasIndirectSlots = false;
 
-		if (!slices.isEmpty() && (monitor == null || !monitor.isCancelled())) {
+		if (!slices.isEmpty()) {
 			try (FileChannel channel = FileChannel.open(binPath, StandardOpenOption.READ)) {
 				long fileSize = channel.size();
 				if (workerCount == 1 || slices.size() == 1) {
 					for (ScanSlice slice : slices) {
 						if (monitor != null && monitor.isCancelled()) {
-							break;
+							return new long[] { 0L, 0L };
 						}
 						EdgeChunk chunk = scanSlice(
 							channel,
@@ -240,6 +247,9 @@ public final class Arm64ParallelConstRefEngine {
 							blockIsPtrSlot,
 							monitor
 						);
+						if (monitor != null && monitor.isCancelled()) {
+							return new long[] { 0L, 0L };
+						}
 						if (chunk.hasIndirectSlots) {
 							hasIndirectSlots = true;
 						}
@@ -268,6 +278,9 @@ public final class Arm64ParallelConstRefEngine {
 						}
 						for (Future<EdgeChunk> fut : futures) {
 							EdgeChunk chunk = fut.get();
+							if (monitor != null && monitor.isCancelled()) {
+								return new long[] { 0L, 0L };
+							}
 							if (chunk.hasIndirectSlots) {
 								hasIndirectSlots = true;
 							}
@@ -277,10 +290,14 @@ public final class Arm64ParallelConstRefEngine {
 						}
 					}
 					finally {
-						pool.shutdownNow();
+						shutdownAndAwaitTermination(pool);
 					}
 				}
 			}
+		}
+
+		if (monitor != null && monitor.isCancelled()) {
+			return new long[] { 0L, 0L };
 		}
 
 		int totalRaw = 0;
@@ -309,10 +326,40 @@ public final class Arm64ParallelConstRefEngine {
 		CsrTable toCsr = buildCsr(toKeysIn, toValsIn);
 		CsrTable fromCsr = buildCsr(fromKeysIn, fromValsIn);
 
+		if (monitor != null && monitor.isCancelled()) {
+			return new long[] { 0L, 0L };
+		}
+
 		int flags = FLAG_AARCH64_COMPLETE | (hasIndirectSlots ? FLAG_HAS_INDIRECT_SLOTS : 0);
 		writeCsrAtomic(outPath, flags, toCsr, fromCsr);
 
 		return new long[] { toCsr.keys.length, toCsr.edges.length };
+	}
+
+	private static void shutdownAndAwaitTermination(ExecutorService pool) {
+		pool.shutdownNow();
+		boolean interrupted = Thread.interrupted();
+		try {
+			if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+				pool.shutdownNow();
+				pool.awaitTermination(5, TimeUnit.SECONDS);
+			}
+		}
+		catch (InterruptedException ie) {
+			interrupted = true;
+			pool.shutdownNow();
+			try {
+				pool.awaitTermination(5, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException ignored) {
+				// Best-effort drain before closing channel.
+			}
+		}
+		finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
 	}
 
 	private static List<MirrorBlock> loadMirrorBlocks(Program program, Path metaPath)
@@ -412,28 +459,32 @@ public final class Arm64ParallelConstRefEngine {
 		if (count < entries.length) {
 			entries = Arrays.copyOf(entries, count);
 		}
+		// Sort strictly in unsigned ascending order to match Long.compareUnsigned lookups.
+		for (int i = 0; i < entries.length; i++) {
+			entries[i] ^= Long.MIN_VALUE;
+		}
 		Arrays.sort(entries);
+		for (int i = 0; i < entries.length; i++) {
+			entries[i] ^= Long.MIN_VALUE;
+		}
 		return entries;
 	}
 
-	private static List<ScanSlice> buildSlices(
-		List<MirrorBlock> execBlocks,
-		long totalExecBytes,
-		int workerCount
-	) {
+	private static List<ScanSlice> buildSlices(List<MirrorBlock> execBlocks) {
 		List<ScanSlice> slices = new ArrayList<>();
-		if (execBlocks.isEmpty() || totalExecBytes <= 0) {
+		if (execBlocks.isEmpty()) {
 			return slices;
 		}
-		long targetSlice = Math.max(MIN_SLICE_BYTES, (totalExecBytes + workerCount - 1) / workerCount);
-		targetSlice = (targetSlice + 3L) & ~3L;
-		targetSlice = Math.min(targetSlice, MAX_MAP_BYTES - (WARMUP_INSNS * 4L));
+		// Fixed-size semantic chunks aligned to 4-byte instructions, independent of thread count,
+		// so 1 thread and N threads always produce the exact same edge set.
+		long chunkBytes = Math.min(SEMANTIC_CHUNK_BYTES, MAX_MAP_BYTES - (WARMUP_INSNS * 4L));
+		chunkBytes = chunkBytes & ~3L;
 
 		for (MirrorBlock blk : execBlocks) {
 			long alignedSize = blk.size & ~3L;
 			long pos = 0L;
 			while (pos < alignedSize) {
-				long end = Math.min(alignedSize, pos + targetSlice);
+				long end = Math.min(alignedSize, pos + chunkBytes);
 				slices.add(new ScanSlice(blk, pos, end));
 				pos = end;
 			}
@@ -470,6 +521,7 @@ public final class Arm64ParallelConstRefEngine {
 		long emitStartPc = slice.block.start + slice.startOffsetInBlock;
 		long firstPc = slice.block.start + mapStartInBlock;
 		int funcIdx = findFirstAtOrAfter(funcEntries, firstPc);
+		int curFuncIdx = funcIdx - 1;
 		ByteBuffer ptrSlotBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
 
 		int insnCount = (int) (mapLen >>> 2);
@@ -479,10 +531,12 @@ public final class Arm64ParallelConstRefEngine {
 			}
 			long pc = firstPc + ((long) i << 2);
 			while (funcIdx < funcEntries.length && Long.compareUnsigned(funcEntries[funcIdx], pc) < 0) {
+				curFuncIdx = funcIdx;
 				funcIdx++;
 			}
 			if (funcIdx < funcEntries.length && funcEntries[funcIdx] == pc) {
 				Arrays.fill(regState, REG_INVALID);
+				curFuncIdx = funcIdx;
 				funcIdx++;
 			}
 
@@ -630,14 +684,43 @@ public final class Arm64ParallelConstRefEngine {
 				continue;
 			}
 
-			// 6. BL imm26 / BLR / BLRAA / BLRAB -> clear caller-saved X0..X18, X30; keep X19..X28
-			if ((w & 0xFC000000) == 0x94000000 || (w & 0xFEFFF800) == 0xD63F0000) {
+			// 6. BL imm26 -> emit KIND_CALL and clear caller-saved X0..X18, X30; keep X19..X28
+			if ((w & 0xFC000000) == 0x94000000) {
+				if (emit) {
+					long target = decodeBranchTarget(pc, w);
+					if (isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
+						out.add(pc, target, KIND_CALL);
+					}
+				}
 				clearCallerSaved(regState);
 				continue;
 			}
 
-			// 7. Unconditional branch B imm26 or RET/ERET/BR -> clear all registers
-			if ((w & 0xFC000000) == 0x14000000 || (w & 0xFE000000) == 0xD6000000) {
+			// 6b. BLR / BLRAA / BLRAB -> clear caller-saved X0..X18, X30; keep X19..X28
+			if ((w & 0xFEFFF800) == 0xD63F0000) {
+				clearCallerSaved(regState);
+				continue;
+			}
+
+			// 7. Unconditional branch B imm26 -> emit KIND_CALL only for verified external tail-call
+			//    to another function start; always clear all registers.
+			if ((w & 0xFC000000) == 0x14000000) {
+				if (emit) {
+					long target = decodeBranchTarget(pc, w);
+					if (target != pc) {
+						int targetFuncIdx = binarySearchUnsigned(funcEntries, target);
+						if (targetFuncIdx >= 0 && targetFuncIdx != curFuncIdx
+							&& isAddressInBlocks(target, blockStarts, blockEnds) >= 0) {
+							out.add(pc, target, KIND_CALL);
+						}
+					}
+				}
+				Arrays.fill(regState, REG_INVALID);
+				continue;
+			}
+
+			// 7b. RET / ERET / BR -> clear all registers
+			if ((w & 0xFE000000) == 0xD6000000) {
 				Arrays.fill(regState, REG_INVALID);
 				continue;
 			}
@@ -742,6 +825,31 @@ public final class Arm64ParallelConstRefEngine {
 			regState[r] = REG_INVALID;
 		}
 		regState[30] = REG_INVALID;
+	}
+
+	private static long decodeBranchTarget(long pc, int w) {
+		int imm26 = w & 0x03FFFFFF;
+		long simm = ((long) imm26 << 38) >> 38;
+		return pc + (simm << 2);
+	}
+
+	private static int binarySearchUnsigned(long[] sortedUnsigned, long target) {
+		int lo = 0;
+		int hi = sortedUnsigned.length - 1;
+		while (lo <= hi) {
+			int mid = (lo + hi) >>> 1;
+			int cmp = Long.compareUnsigned(sortedUnsigned[mid], target);
+			if (cmp < 0) {
+				lo = mid + 1;
+			}
+			else if (cmp > 0) {
+				hi = mid - 1;
+			}
+			else {
+				return mid;
+			}
+		}
+		return -1;
 	}
 
 	private static int findFirstAtOrAfter(long[] sortedUnsigned, long target) {

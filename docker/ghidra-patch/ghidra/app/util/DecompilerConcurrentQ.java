@@ -115,8 +115,13 @@ public class DecompilerConcurrentQ<I, R> {
 			}
 			finally {
 				if (observe) {
-					PerfRegistry.recordDecompile(String.valueOf(item),
-						System.nanoTime() - startNanos, failed);
+					long elapsedNanos = System.nanoTime() - startNanos;
+					long elapsedMs = elapsedNanos / 1_000_000L;
+					String itemLabel = (elapsedMs >= PerfRegistry.SLOW_THRESHOLD_MS
+						&& PerfRegistry.shouldRecordSlow(elapsedMs))
+							? String.valueOf(item)
+							: null;
+					PerfRegistry.recordDecompile(itemLabel, elapsedNanos, failed);
 				}
 			}
 		};
@@ -126,7 +131,8 @@ public class DecompilerConcurrentQ<I, R> {
 		Throwable cur = t;
 		int depth = 0;
 		while (cur != null && depth++ < 8) {
-			if (cur instanceof VirtualMachineError || cur instanceof CancelledException) {
+			if (cur instanceof VirtualMachineError || cur instanceof Error
+				|| cur instanceof InterruptedException || cur instanceof CancelledException) {
 				return true;
 			}
 			cur = cur.getCause();
@@ -244,8 +250,11 @@ public class DecompilerConcurrentQ<I, R> {
 					// the waitXyz() method do, which is to shutdown the queue.
 					Msg.error(this, "Unexpected exception getting Decompiler result", t);
 					queue.dispose();
-					if (t instanceof VirtualMachineError) {
-						throw (VirtualMachineError) t;
+					if (t instanceof Error) {
+						throw (Error) t;
+					}
+					if (t instanceof InterruptedException) {
+						Thread.currentThread().interrupt();
 					}
 					return;
 				}

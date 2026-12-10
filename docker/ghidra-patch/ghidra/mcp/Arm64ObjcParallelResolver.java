@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,6 +31,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressRange;
@@ -87,34 +89,97 @@ public final class Arm64ObjcParallelResolver {
 		}
 	}
 
+	private static final class ScanRangeResult {
+		final List<ResolvedCall> candidates;
+		final int scannedFunctions;
+		final int skippedLargeFunctions;
+
+		ScanRangeResult(
+			List<ResolvedCall> candidates,
+			int scannedFunctions,
+			int skippedLargeFunctions
+		) {
+			this.candidates = candidates;
+			this.scannedFunctions = scannedFunctions;
+			this.skippedLargeFunctions = skippedLargeFunctions;
+		}
+	}
+
+	private static Map<String, Object> buildStatsMap(
+		int resolvedCalls,
+		int scannedFunctions,
+		boolean applicable,
+		int skippedLargeFunctions
+	) {
+		Map<String, Object> stats = new LinkedHashMap<>(4);
+		stats.put("resolved_calls", Integer.valueOf(resolvedCalls));
+		stats.put("scanned_functions", Integer.valueOf(scannedFunctions));
+		stats.put("applicable", Boolean.valueOf(applicable));
+		stats.put("skipped_large_functions", Integer.valueOf(skippedLargeFunctions));
+		return stats;
+	}
+
 	/**
 	 * Resolves Objective-C selector names for {@code _objc_msgSend*} and {@code __objc_stubs}
 	 * call sites across all functions in {@code program}.
 	 *
 	 * @param program target program (caller must hold an open transaction for applying comments)
-	 * @param threads worker thread count (clamped to {@code [1, 32]})
+	 * @param threads worker thread count ({@code <= 0} adapts to {@code availableProcessors()})
 	 * @param monitor optional cancellation monitor
 	 * @return two-element array {@code [resolvedCalls, scannedFunctions]}
 	 * @throws Exception on worker execution error
 	 */
 	public static int[] resolve(Program program, int threads, TaskMonitor monitor) throws Exception {
-		int workerCount = Math.max(1, Math.min(threads, 32));
+		Map<String, Object> stats = resolveWithStats(program, threads, monitor);
+		int resolved = ((Integer) stats.get("resolved_calls")).intValue();
+		int scanned = ((Integer) stats.get("scanned_functions")).intValue();
+		return new int[] { resolved, scanned };
+	}
+
+	/**
+	 * Resolves Objective-C selector names and returns structured coverage statistics so callers
+	 * can distinguish non-ObjC binaries ({@code applicable=false}) from unanalyzed/cancelled runs
+	 * ({@code applicable=true, scanned_functions=0}) and real coverage.
+	 *
+	 * @param program target program (caller must hold an open transaction for applying comments)
+	 * @param threads worker thread count ({@code <= 0} adapts to {@code availableProcessors()})
+	 * @param monitor optional cancellation monitor
+	 * @return map containing {@code resolved_calls} (Integer), {@code scanned_functions} (Integer),
+	 *         {@code applicable} (Boolean), and {@code skipped_large_functions} (Integer)
+	 * @throws Exception on worker execution error
+	 */
+	public static Map<String, Object> resolveWithStats(
+		Program program,
+		int threads,
+		TaskMonitor monitor
+	) throws Exception {
+		if (monitor != null && monitor.isCancelled()) {
+			return buildStatsMap(0, 0, true, 0);
+		}
+		int availProcs = Math.max(1, Runtime.getRuntime().availableProcessors());
+		int workerCount = (threads <= 0) ? availProcs : Math.max(1, Math.min(threads, availProcs));
 		FunctionManager funcMgr = program.getFunctionManager();
 		Memory memory = program.getMemory();
 		Listing listing = program.getListing();
 		AddressSpace defaultSpace = program.getAddressFactory().getDefaultAddressSpace();
 
 		Map<Long, String> selrefMap = buildSelrefMap(memory, defaultSpace, monitor);
+		if (monitor != null && monitor.isCancelled()) {
+			return buildStatsMap(0, 0, true, 0);
+		}
 		Set<Long> msgSendTargets = new HashSet<>();
 		Map<Long, String> stubSelectorMap = new HashMap<>();
 		collectMsgSendAndStubs(program, memory, selrefMap, msgSendTargets, stubSelectorMap, monitor);
+		if (monitor != null && monitor.isCancelled()) {
+			return buildStatsMap(0, 0, true, 0);
+		}
 
 		List<Function> functions = new ArrayList<>(Math.max(16, funcMgr.getFunctionCount()));
 		FunctionIterator fnIt = funcMgr.getFunctions(true);
 		int collectIdx = 0;
 		while (fnIt.hasNext()) {
 			if ((collectIdx++ & 0x3FFF) == 0 && monitor != null && monitor.isCancelled()) {
-				return new int[] { 0, 0 };
+				return buildStatsMap(0, 0, true, 0);
 			}
 			Function fn = fnIt.next();
 			if (fn != null && !fn.isExternal()) {
@@ -123,37 +188,45 @@ public final class Arm64ObjcParallelResolver {
 		}
 
 		int totalFunctions = functions.size();
-		if (totalFunctions == 0 || (msgSendTargets.isEmpty() && stubSelectorMap.isEmpty())) {
-			return new int[] { 0, totalFunctions };
+		if (totalFunctions == 0) {
+			// Unanalyzed or functionless program: do not claim inapplicable or covered.
+			return buildStatsMap(0, 0, true, 0);
+		}
+		if (msgSendTargets.isEmpty() && stubSelectorMap.isEmpty()) {
+			// Program has analyzed functions but zero ObjC msgSend symbols/stubs -> not applicable.
+			return buildStatsMap(0, 0, false, 0);
 		}
 
 		// Phase B: parallel pre-filter and candidate extraction (read-only on Memory).
 		List<ResolvedCall> allCandidates = new ArrayList<>();
+		int scannedFunctions = 0;
+		int skippedLargeFunctions = 0;
 		if (workerCount == 1 || totalFunctions < 64) {
-			allCandidates.addAll(
-				scanFunctionRange(
-					functions,
-					0,
-					totalFunctions,
-					memory,
-					defaultSpace,
-					msgSendTargets,
-					stubSelectorMap,
-					selrefMap,
-					monitor
-				)
+			ScanRangeResult res = scanFunctionRange(
+				functions,
+				0,
+				totalFunctions,
+				memory,
+				defaultSpace,
+				msgSendTargets,
+				stubSelectorMap,
+				selrefMap,
+				monitor
 			);
+			allCandidates.addAll(res.candidates);
+			scannedFunctions += res.scannedFunctions;
+			skippedLargeFunctions += res.skippedLargeFunctions;
 		}
 		else {
 			int actualWorkers = Math.min(workerCount, totalFunctions);
 			ExecutorService pool = Executors.newFixedThreadPool(actualWorkers);
 			try {
-				List<Future<List<ResolvedCall>>> futures = new ArrayList<>(actualWorkers);
+				List<Future<ScanRangeResult>> futures = new ArrayList<>(actualWorkers);
 				int chunkSize = (totalFunctions + actualWorkers - 1) / actualWorkers;
 				for (int start = 0; start < totalFunctions; start += chunkSize) {
 					final int from = start;
 					final int to = Math.min(totalFunctions, start + chunkSize);
-					Callable<List<ResolvedCall>> task = () -> scanFunctionRange(
+					Callable<ScanRangeResult> task = () -> scanFunctionRange(
 						functions,
 						from,
 						to,
@@ -166,17 +239,23 @@ public final class Arm64ObjcParallelResolver {
 					);
 					futures.add(pool.submit(task));
 				}
-				for (Future<List<ResolvedCall>> fut : futures) {
-					allCandidates.addAll(fut.get());
+				for (Future<ScanRangeResult> fut : futures) {
+					ScanRangeResult res = fut.get();
+					allCandidates.addAll(res.candidates);
+					scannedFunctions += res.scannedFunctions;
+					skippedLargeFunctions += res.skippedLargeFunctions;
 				}
 			}
 			finally {
-				pool.shutdownNow();
+				shutdownAndAwaitTermination(pool);
 			}
 		}
 
-		if (allCandidates.isEmpty() || (monitor != null && monitor.isCancelled())) {
-			return new int[] { 0, totalFunctions };
+		if (monitor != null && monitor.isCancelled()) {
+			return buildStatsMap(0, 0, true, skippedLargeFunctions);
+		}
+		if (allCandidates.isEmpty()) {
+			return buildStatsMap(0, scannedFunctions, true, skippedLargeFunctions);
 		}
 
 		// Phase C: single ordered pass on ProgramDB (ascending call address).
@@ -185,7 +264,7 @@ public final class Arm64ObjcParallelResolver {
 		long lastAppliedOffset = Long.MIN_VALUE;
 		for (int i = 0; i < allCandidates.size(); i++) {
 			if ((i & 0x3FFF) == 0 && monitor != null && monitor.isCancelled()) {
-				break;
+				return buildStatsMap(resolved, 0, true, skippedLargeFunctions);
 			}
 			ResolvedCall rc = allCandidates.get(i);
 			if (i > 0 && rc.callOffset == lastAppliedOffset) {
@@ -211,7 +290,33 @@ public final class Arm64ObjcParallelResolver {
 			resolved++;
 		}
 
-		return new int[] { resolved, totalFunctions };
+		return buildStatsMap(resolved, scannedFunctions, true, skippedLargeFunctions);
+	}
+
+	private static void shutdownAndAwaitTermination(ExecutorService pool) {
+		pool.shutdownNow();
+		boolean interrupted = Thread.interrupted();
+		try {
+			if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+				pool.shutdownNow();
+				pool.awaitTermination(5, TimeUnit.SECONDS);
+			}
+		}
+		catch (InterruptedException ie) {
+			interrupted = true;
+			pool.shutdownNow();
+			try {
+				pool.awaitTermination(5, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException ignored) {
+				// Best-effort drain.
+			}
+		}
+		finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
 	}
 
 	private static Map<Long, String> buildSelrefMap(
@@ -451,7 +556,7 @@ public final class Arm64ObjcParallelResolver {
 		return "__stubs".equals(name) || "__auth_stubs".equals(name) || "__objc_stubs".equals(name);
 	}
 
-	private static List<ResolvedCall> scanFunctionRange(
+	private static ScanRangeResult scanFunctionRange(
 		List<Function> functions,
 		int fromIdx,
 		int toIdx,
@@ -463,6 +568,8 @@ public final class Arm64ObjcParallelResolver {
 		TaskMonitor monitor
 	) {
 		List<ResolvedCall> results = new ArrayList<>();
+		int scannedFunctions = 0;
+		int skippedLargeFunctions = 0;
 		long[] regVal = new long[32];
 		byte[] regState = new byte[32];
 		String[] regSel = new String[32];
@@ -477,11 +584,17 @@ public final class Arm64ObjcParallelResolver {
 				continue;
 			}
 
+			boolean skippedLarge = false;
+			boolean scannedAnyRange = false;
 			AddressRangeIterator rangeIt = body.getAddressRanges(true);
 			while (rangeIt.hasNext()) {
 				AddressRange range = rangeIt.next();
 				long rangeLen = range.getLength();
-				if (rangeLen < 4 || rangeLen > MAX_CONTIGUOUS_FUNC_BYTES) {
+				if (rangeLen > MAX_CONTIGUOUS_FUNC_BYTES) {
+					skippedLarge = true;
+					continue;
+				}
+				if (rangeLen < 4) {
 					continue;
 				}
 				int alignedLen = (int) (rangeLen & ~3L);
@@ -496,6 +609,7 @@ public final class Arm64ObjcParallelResolver {
 				catch (MemoryAccessException ex) {
 					continue;
 				}
+				scannedAnyRange = true;
 
 				ByteBuffer bb = ByteBuffer.wrap(bytes, 0, alignedLen).order(ByteOrder.LITTLE_ENDIAN);
 				long basePc = range.getMinAddress().getOffset();
@@ -642,8 +756,14 @@ public final class Arm64ObjcParallelResolver {
 					}
 				}
 			}
+			if (skippedLarge) {
+				skippedLargeFunctions++;
+			}
+			if (scannedAnyRange) {
+				scannedFunctions++;
+			}
 		}
-		return results;
+		return new ScanRangeResult(results, scannedFunctions, skippedLargeFunctions);
 	}
 
 	private static boolean containsObjcBranch(

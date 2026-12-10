@@ -4,8 +4,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import islice
 import json
+from pathlib import Path
 from typing import Any
 
+from .. import search_index
+from ..decompile_cache import (
+    decompile_cache_path,
+    get_cached_decompile,
+    put_cached_decompile,
+)
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace, _parse_addr_int
 from .navigation import ToolInputError
@@ -194,7 +201,22 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     program_id, function, timeout_seconds=timeout_seconds
                 )
 
+        search_path_fn = getattr(workspace, "search_index_path", None)
+        index_path = search_path_fn(program_id) if callable(search_path_fn) else None
+        decomp_db = decompile_cache_path(index_path) if isinstance(index_path, Path) else None
+        gen = search_index.get_program_generation(program_id)
+
         def _run_decompile() -> str:
+            if decomp_db is not None:
+                cached_text = get_cached_decompile(
+                    decomp_db,
+                    entry_point=identity["entry_point"],
+                    max_instructions=max_instructions,
+                    objc_resolved=messages_resolved,
+                    generation=gen,
+                )
+                if cached_text is not None:
+                    return cached_text
             with decompiled(
                 program,
                 function,
@@ -206,7 +228,17 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 decompiled_function = results.getDecompiledFunction()
                 if decompiled_function is None:
                     raise RuntimeError("反编译完成但没有生成 C 文本")
-                return str(decompiled_function.getC())
+                c_text = str(decompiled_function.getC())
+            if decomp_db is not None:
+                put_cached_decompile(
+                    decomp_db,
+                    entry_point=identity["entry_point"],
+                    max_instructions=max_instructions,
+                    objc_resolved=messages_resolved,
+                    generation=gen,
+                    c_text=c_text,
+                )
+            return c_text
 
         cached_loader = getattr(workspace, "cached_artifact", None)
         if callable(cached_loader):

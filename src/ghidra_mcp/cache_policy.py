@@ -470,7 +470,13 @@ class DiskCacheBudget:
     """管理持久化 SQLite 索引与 mmap 内存镜像的磁盘总量上限 + 最小剩余空间双阈值 LRU。"""
 
     _TOUCH_THROTTLE_SECONDS = 60.0
-    _PATTERNS = ("*.mcp_index.sqlite3", "*.mcp_mem.bin", "*.mcp_xrefs.bin", "*.mcp_seeds.json")
+    _PATTERNS = (
+        "*.mcp_index.sqlite3",
+        "*.mcp_decomp.sqlite3",
+        "*.mcp_mem.bin",
+        "*.mcp_xrefs.bin",
+        "*.mcp_seeds.json",
+    )
 
     def __init__(
         self,
@@ -501,7 +507,7 @@ class DiskCacheBudget:
     @staticmethod
     def _group_files(primary: Path) -> list[Path]:
         text = str(primary)
-        if text.endswith(".mcp_index.sqlite3"):
+        if text.endswith(".mcp_index.sqlite3") or text.endswith(".mcp_decomp.sqlite3"):
             return [primary, Path(f"{text}-wal"), Path(f"{text}-shm")]
         if text.endswith(".mcp_mem.bin"):
             return [primary, Path(text.removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")]

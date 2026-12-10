@@ -205,6 +205,16 @@ def register_program_tools(
         )
         if selected is not None:
             result["fat_arch"] = selected
+        load_seeds = getattr(workspace, "load_seed_catalog", None)
+        if callable(load_seeds):
+            try:
+                catalog = load_seeds(program_id)
+            except Exception:
+                catalog = None
+            if catalog is not None:
+                seed_functions = getattr(catalog, "functions", None)
+                if seed_functions is not None:
+                    result["seed_functions_count"] = len(seed_functions)
         if not analyze:
             return result
         active = analysis_jobs.active_job_for(program_id)

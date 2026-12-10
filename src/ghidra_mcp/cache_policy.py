@@ -3,8 +3,8 @@
 提供三类通用设施：
 1. ``GlobalDecompilerPool``：跨程序全局实例上限 + LRU 驱逐 + 空闲 TTL 自动回收（防 C++ 子进程撑爆 cgroup）。
 2. ``BoundedArtifactCache``：全局字节预算 LRU + 空闲 TTL 的 Python 只读对象缓存（防 Python 堆 OOM）。
-3. ``DiskCacheBudget``：持久化索引（``*.mcp_index.sqlite3``）、内存镜像（``*.mcp_mem.bin``）与
-   常量引用缓存（``*.mcp_xrefs.bin``）的总量上限 + 最小剩余磁盘空间双阈值 LRU 淘汰。
+3. ``DiskCacheBudget``：持久化索引（``*.mcp_index.sqlite3``）、内存镜像（``*.mcp_mem.bin``）、
+   常量引用缓存（``*.mcp_xrefs.bin``）与种子函数目录（``*.mcp_seeds.json``）的总量上限 + 最小剩余磁盘空间双阈值 LRU 淘汰。
 """
 
 from __future__ import annotations
@@ -533,7 +533,12 @@ class DiskCacheBudget:
         if self._root_dir is None or not self._root_dir.is_dir():
             return []
         groups: list[tuple[float, int, Path, list[Path]]] = []
-        for pattern in ("*.mcp_index.sqlite3", "*.mcp_mem.bin", "*.mcp_xrefs.bin"):
+        for pattern in (
+            "*.mcp_index.sqlite3",
+            "*.mcp_mem.bin",
+            "*.mcp_xrefs.bin",
+            "*.mcp_seeds.json",
+        ):
             for primary in self._root_dir.glob(pattern):
                 if not primary.is_file():
                     continue

@@ -278,6 +278,82 @@ def _normalize_addr_key(address: Any) -> str | None:
         return f"{prefix}{text}"
 
 
+def _parse_addr_int(address: Any) -> int | None:
+    """纯 Python 解析地址文本或整数为非负整数地址；不可解析时返回 None。"""
+
+    if isinstance(address, bool):
+        return None
+    if isinstance(address, int):
+        return address if address >= 0 else None
+    if address is None:
+        return None
+    text = str(address).strip().lower()
+    if not text:
+        return None
+    if ":" in text:
+        _, _, text = text.rpartition(":")
+        text = text.strip()
+    if text.startswith("0x"):
+        text = text[2:]
+    if not text:
+        return None
+    try:
+        return int(text, 16)
+    except ValueError:
+        return None
+
+
+def _import_seed_catalog() -> Any | None:
+    """惰性导入 seed_catalog 模块（缺失时返回 None，不影响无种子路径运行）。"""
+
+    try:
+        from . import seed_catalog
+
+        return seed_catalog
+    except ImportError:
+        return None
+
+
+def _resolve_entry_address(api: Any, program: Any, entry_int: int) -> Any | None:
+    """将整数入口地址解析为 Ghidra Address 对象。"""
+
+    to_addr = getattr(api, "toAddr", None)
+    if callable(to_addr):
+        for candidate in (f"0x{entry_int:x}", f"{entry_int:x}", entry_int):
+            try:
+                resolved = to_addr(candidate)
+            except Exception:
+                resolved = None
+            if resolved is not None:
+                return resolved
+    get_factory = getattr(program, "getAddressFactory", None)
+    if callable(get_factory):
+        try:
+            factory = get_factory()
+            space = factory.getDefaultAddressSpace() if factory is not None else None
+            if space is not None:
+                return space.getAddress(entry_int)
+        except Exception:
+            return None
+    return None
+
+
+def _run_materialize_commands(program: Any, entry_addr: Any) -> Any:
+    """在写事务内对种子入口执行反汇编与函数创建命令，并返回创建后的 Function。"""
+
+    from ghidra.app.cmd.disassemble import DisassembleCommand
+    from ghidra.app.cmd.function import CreateFunctionCmd
+
+    DisassembleCommand(entry_addr, None, True).applyTo(program)
+    CreateFunctionCmd(entry_addr).applyTo(program)
+    func_mgr = program.getFunctionManager()
+    get_at = getattr(func_mgr, "getFunctionAt", None)
+    fn = get_at(entry_addr) if callable(get_at) else None
+    if fn is not None:
+        return fn
+    return func_mgr.getFunctionContaining(entry_addr)
+
+
 @dataclass(frozen=True, slots=True)
 class ImportOptions:
     """导入新程序时覆盖 Ghidra 自动识别；`fat_slice` 由工作区按 `fat_arch` 解析得到。"""
@@ -1498,6 +1574,9 @@ class ProgramWorkspace:
         self._objc_resolve_skipped: set[str] = set()
         self._objc_pending_programs: set[str] = set()
         self._objc_resolved_entries: dict[str, set[str]] = {}
+        self._seed_catalogs: dict[str, Any] = {}
+        self._program_analysis_profiles: dict[str, str | None] = {}
+        self._materialized_seed_entries: dict[str, set[int]] = {}
         self._objc_build_locks: dict[str, RLock] = {}
         self._strings_build_locks: dict[str, RLock] = {}
         self._artifact_build_locks: tuple[RLock, ...] = tuple(RLock() for _ in range(64))
@@ -1699,6 +1778,10 @@ class ProgramWorkspace:
                     _LOGGER.debug("open 阶段预落盘 .mcp_mem.bin 失败（非致命）", exc_info=True)
                 if not should_prewarm:
                     should_prewarm = self._is_program_analyzed(current_program)
+            try:
+                self._extract_or_load_seed_catalog(program_id, binary)
+            except Exception:
+                _LOGGER.debug("open 阶段预提取 .mcp_seeds.json 失败（非致命）", exc_info=True)
             if effective_location is not None:
                 self._write_session_manifest(
                     effective_location,
@@ -2030,19 +2113,27 @@ class ProgramWorkspace:
             del self._programs[program_id]
             self._objc_pending_programs.discard(program_id)
             self._objc_resolved_entries.pop(program_id, None)
+            self._seed_catalogs.pop(program_id, None)
+            self._program_analysis_profiles.pop(program_id, None)
+            self._materialized_seed_entries.pop(program_id, None)
         record.context.__exit__(None, None, None)
 
     def _refresh_objc_pending_state(self, program_id: str, program: Any) -> None:
-        """在持有程序回合时同步纯 Python 的 _objc_pending_programs 状态表。"""
+        """在持有程序回合时同步纯 Python 的 _objc_pending_programs 与分析档位状态表。"""
 
         try:
-            is_pending = analyzers.read_state(program)["objc_messages"] == analyzers.OBJC_PENDING
+            state = analyzers.read_state(program)
+            is_pending = state["objc_messages"] == analyzers.OBJC_PENDING
+            profile = state.get("analysis_profile")
         except Exception:
             is_pending = False
+            profile = None
         with self._lock:
             if program_id not in self._programs:
                 self._objc_pending_programs.discard(program_id)
+                self._program_analysis_profiles.pop(program_id, None)
                 return
+            self._program_analysis_profiles[program_id] = profile
             if is_pending:
                 self._objc_pending_programs.add(program_id)
             else:
@@ -2166,8 +2257,183 @@ class ProgramWorkspace:
             return None
         return Path(location_text) / f"{project_name}.mcp_xrefs.bin"
 
+    def seed_catalog_path(self, program_id: str) -> Path | None:
+        """返回该程序会话对应的持久化种子函数目录路径；无持久化项目目录时返回 None。"""
+
+        with self._lock:
+            record = self._programs.get(program_id)
+        if record is None:
+            return None
+        location_text, project_name = record.project_key
+        if not location_text or location_text == "None":
+            return None
+        return Path(location_text) / f"{project_name}.mcp_seeds.json"
+
+    def _extract_or_load_seed_catalog(self, program_id: str, binary: Path) -> Any | None:
+        """打开本地二进制时最佳努力提取并持久化 .mcp_seeds.json（已存在且新鲜则跳过）。"""
+
+        seed_mod = _import_seed_catalog()
+        if seed_mod is None:
+            return None
+        try:
+            st = binary.stat()
+        except OSError:
+            return None
+        seed_path = self.seed_catalog_path(program_id)
+        if seed_path is not None and seed_path.is_file():
+            try:
+                existing = seed_mod.load_seed_catalog(seed_path)
+            except Exception:
+                existing = None
+            if (
+                existing is not None
+                and getattr(existing, "file_size", None) == st.st_size
+                and getattr(existing, "file_mtime_ns", None) == st.st_mtime_ns
+            ):
+                with self._lock:
+                    if program_id in self._programs:
+                        self._seed_catalogs[program_id] = existing
+                self.disk_cache_budget.touch(seed_path)
+                return existing
+        try:
+            catalog = seed_mod.extract_seed_catalog(binary)
+        except Exception:
+            _LOGGER.debug("提取二进制 %s 的种子函数目录失败（非致命）", binary, exc_info=True)
+            return None
+        if catalog is None:
+            return None
+        if seed_path is not None:
+            try:
+                seed_mod.save_seed_catalog(catalog, seed_path)
+                self.disk_cache_budget.touch(seed_path)
+            except Exception:
+                _LOGGER.debug("持久化 %s 失败（非致命）", seed_path, exc_info=True)
+        with self._lock:
+            if program_id in self._programs:
+                self._seed_catalogs[program_id] = catalog
+        return catalog
+
+    def load_seed_catalog(self, program_id: str) -> Any | None:
+        """纯 Python 加载该程序的种子函数目录（绝不触碰 ProgramDB，可供免锁直读与懒物化使用）。"""
+
+        with self._lock:
+            cached = self._seed_catalogs.get(program_id)
+            record = self._programs.get(program_id)
+        seed_path = self.seed_catalog_path(program_id)
+        if cached is not None:
+            if seed_path is not None and seed_path.is_file():
+                self.disk_cache_budget.touch(seed_path)
+            return cached
+        seed_mod = _import_seed_catalog()
+        if seed_mod is None:
+            return None
+        candidates: list[Path] = []
+        if seed_path is not None:
+            candidates.append(seed_path)
+        if record is not None:
+            location_text, project_name = record.project_key
+            if location_text and location_text != "None":
+                helper_path = getattr(seed_mod, "seed_catalog_path", None)
+                if callable(helper_path):
+                    alt = helper_path(Path(location_text) / f"{project_name}.rep")
+                    if alt not in candidates:
+                        candidates.append(alt)
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                catalog = seed_mod.load_seed_catalog(path)
+            except Exception:
+                catalog = None
+            if catalog is not None:
+                with self._lock:
+                    if program_id in self._programs:
+                        self._seed_catalogs[program_id] = catalog
+                self.disk_cache_budget.touch(path)
+                return catalog
+        return None
+
+    def needs_seed_materialization(
+        self, program_id: str, address: str | None = None
+    ) -> bool:
+        """纯 Python 快速判断反编译前是否可能需要写锁以懒物化种子函数（严禁触碰 Ghidra DB）。"""
+
+        with self._lock:
+            if program_id not in self._programs:
+                return False
+            profile = self._program_analysis_profiles.get(program_id)
+            materialized = self._materialized_seed_entries.get(program_id, ())
+        if profile not in (None, "turbo"):
+            return False
+        catalog = self.load_seed_catalog(program_id)
+        if catalog is None:
+            return False
+        if address is None:
+            return True
+        addr_int = _parse_addr_int(address)
+        if addr_int is None:
+            return False
+        seed = catalog.lookup_enclosing(addr_int)
+        if seed is None:
+            return False
+        return seed.entry not in materialized
+
+    def materialize_seed_function(self, program_id: str, addr_int: int) -> Any | None:
+        """在写锁回合下基于已验证的种子边界安全物化函数（严禁在读锁下调用）。"""
+
+        catalog = self.load_seed_catalog(program_id)
+        if catalog is None:
+            return None
+        seed = catalog.lookup_enclosing(addr_int)
+        if seed is None:
+            return None
+        api = self.get(program_id)
+        program = api.getCurrentProgram()
+        entry_addr = _resolve_entry_address(api, program, seed.entry)
+        if entry_addr is None:
+            return None
+        func_mgr = program.getFunctionManager()
+        existing = func_mgr.getFunctionContaining(entry_addr)
+        if existing is not None:
+            with self._lock:
+                self._materialized_seed_entries.setdefault(program_id, set()).add(seed.entry)
+            return existing
+        listing = program.getListing()
+        if listing.getDefinedDataContaining(entry_addr) is not None:
+            _LOGGER.debug(
+                "拒绝物化种子函数 0x%x：入口处存在已定义数据",
+                seed.entry,
+            )
+            return None
+        with program_transaction(program, f"Materialize seed function at 0x{seed.entry:x}"):
+            created = _run_materialize_commands(program, entry_addr)
+        if created is None:
+            return None
+        with self._lock:
+            self._materialized_seed_entries.setdefault(program_id, set()).add(seed.entry)
+        self._artifact_cache.pop_key((program_id, "functions_index"))
+        db_path = self.search_index_path(program_id)
+        if db_path is not None and db_path.is_file():
+            upsert_fn = getattr(search_index, "upsert_function", None) or getattr(
+                search_index, "insert_function", None
+            )
+            if callable(upsert_fn):
+                with self.search_index_lock(program_id):
+                    try:
+                        upsert_fn(
+                            db_path,
+                            str(created.getEntryPoint()),
+                            str(created.getName()),
+                            str(created.getSignature()) if hasattr(created, "getSignature") else "",
+                            bool(created.isExternal()) if hasattr(created, "isExternal") else False,
+                            bool(created.isThunk()) if hasattr(created, "isThunk") else False,
+                        )
+                    except Exception:
+                        _LOGGER.debug("增量更新物化函数 SQLite 索引失败（非致命）", exc_info=True)
+        return created
+
     def active_disk_cache_paths(self) -> list[Path]:
-        """返回当前全部已打开程序的持久化索引、mmap 镜像与引用缓存路径，防止被磁盘 LRU 误淘汰。"""
+        """返回当前全部已打开程序的持久化索引、mmap 镜像、引用缓存与种子目录路径，防止被磁盘 LRU 误淘汰。"""
 
         with self._lock:
             records = list(self._programs.values())
@@ -2180,6 +2446,7 @@ class ProgramWorkspace:
             paths.append(root / f"{project_name}.mcp_index.sqlite3")
             paths.append(root / f"{project_name}.mcp_mem.bin")
             paths.append(root / f"{project_name}.mcp_xrefs.bin")
+            paths.append(root / f"{project_name}.mcp_seeds.json")
         return paths
 
     def search_index_lock(self, program_id: str) -> RLock:

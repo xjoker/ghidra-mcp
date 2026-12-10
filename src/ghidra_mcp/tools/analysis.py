@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from ..registry import ToolDefinition, ToolRegistry
-from ..runtime import ProgramWorkspace
+from ..runtime import ProgramWorkspace, _parse_addr_int
 from .navigation import ToolInputError
 
 
@@ -124,7 +124,44 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             raise ToolInputError("max_instructions 必须在 1000 到 10000000 之间")
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
-        function = _function(api, address)
+        resolved = api.toAddr(address)
+        if resolved is None:
+            raise ToolInputError(f"无法解析地址：{address}")
+        function = api.getFunctionContaining(resolved)
+        if function is None:
+            addr_int = _parse_addr_int(address)
+            if addr_int is None:
+                get_offset = getattr(resolved, "getOffset", None)
+                if callable(get_offset):
+                    try:
+                        addr_int = int(get_offset())
+                    except Exception:
+                        addr_int = None
+            materialize_fn = getattr(workspace, "materialize_seed_function", None)
+            if addr_int is not None and callable(materialize_fn):
+                seed_checker = getattr(workspace, "needs_seed_materialization", None)
+                if callable(seed_checker):
+                    # 仅当 _decompile_requires_write_lock 已为该请求申请独占写锁时才允许就地物化，
+                    # 绝不在共享读锁下修改 ProgramDB。
+                    if bool(seed_checker(program_id, address)):
+                        function = materialize_fn(program_id, addr_int)
+                    else:
+                        load_seeds = getattr(workspace, "load_seed_catalog", None)
+                        catalog = load_seeds(program_id) if callable(load_seeds) else None
+                        seed = (
+                            catalog.lookup_enclosing(addr_int)
+                            if catalog is not None
+                            else None
+                        )
+                        if seed is not None:
+                            raise ToolInputError(
+                                f"地址未包含在函数中：{address}"
+                                "（检测到种子函数，但当前为只读并发锁，禁止就地物化；请先使用 function_create 或重新分析）"
+                            )
+                else:
+                    function = materialize_fn(program_id, addr_int)
+            if function is None:
+                raise ToolInputError(f"地址未包含在函数中：{address}")
         # fast 档位推迟了 Objective-C 消息解析：每个函数第一次反编译前按需解析，之后记住；
         # 调用方可传 resolve_objc=False 跳过，或在超大程序首次超时后自动熔断跳过。
         messages_resolved = (
@@ -165,15 +202,22 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         }
 
     def _decompile_requires_write_lock(bound_args: dict[str, Any]) -> bool:
-        if not bound_args.get("resolve_objc", True):
-            return False
         program_id = bound_args.get("program_id")
         if not isinstance(program_id, str):
+            return False
+        address = bound_args.get("address")
+        seed_checker = getattr(workspace, "needs_seed_materialization", None)
+        if callable(seed_checker):
+            try:
+                if bool(seed_checker(program_id, address if isinstance(address, str) else None)):
+                    return True
+            except Exception:
+                pass
+        if not bound_args.get("resolve_objc", True):
             return False
         checker = getattr(workspace, "needs_objc_resolve", None)
         if not callable(checker):
             return False
-        address = bound_args.get("address")
         try:
             return bool(checker(program_id, address if isinstance(address, str) else None))
         except TypeError:

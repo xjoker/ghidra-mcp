@@ -155,12 +155,28 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
     memory_read._can_bypass_program_busy = _memory_read_can_bypass_busy  # type: ignore[attr-defined]
 
+    def _load_seed_catalog(program_id: str) -> Any | None:
+        loader = getattr(workspace, "load_seed_catalog", None)
+        if not callable(loader):
+            return None
+        try:
+            return loader(program_id)
+        except Exception:
+            return None
+
+    def _is_program_busy(program_id: str) -> bool:
+        for attr in ("is_analyzing", "is_program_busy"):
+            checker = getattr(workspace, attr, None)
+            if callable(checker) and checker(program_id):
+                return True
+        return False
+
     def functions_list(
         program_id: str,
         offset: int = 0,
         limit: int = 100,
         contains: str | None = None,
-    ) -> list[dict[str, object]]:
+    ) -> list[dict[str, object]] | dict[str, object]:
         if offset < 0:
             raise ToolInputError("offset 不得小于 0")
         if not 1 <= limit <= 1000:
@@ -170,7 +186,27 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if db_path is None:
             from ..server import in_busy_bypass
 
-            if in_busy_bypass():
+            if in_busy_bypass() or _is_program_busy(program_id):
+                catalog = _load_seed_catalog(program_id)
+                if catalog is not None:
+                    seed_items, total = catalog.query(
+                        pattern=contains, offset=offset, limit=limit
+                    )
+                    return {
+                        "functions": [
+                            {
+                                "name": fn.name or f"sub_{fn.entry:x}",
+                                "address": f"0x{fn.entry:x}",
+                                "size": (fn.end - fn.entry) if fn.end is not None else None,
+                                "signature": "",
+                                "source": fn.source,
+                            }
+                            for fn in seed_items
+                        ],
+                        "total": total,
+                        "source": "seed_catalog",
+                        "approximate": True,
+                    }
                 return []
             db_path = ensure_search_index(workspace, program_id, domain="functions")
         if db_path is not None:
@@ -221,7 +257,11 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
     def _functions_list_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
         pid = bound_args.get("program_id")
-        return isinstance(pid, str) and existing_ready_index(workspace, pid, domain="functions") is not None
+        if not isinstance(pid, str):
+            return False
+        if existing_ready_index(workspace, pid, domain="functions") is not None:
+            return True
+        return _load_seed_catalog(pid) is not None
 
     functions_list._can_bypass_program_busy = _functions_list_can_bypass_busy  # type: ignore[attr-defined]
 

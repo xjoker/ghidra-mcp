@@ -516,7 +516,7 @@ class AnalysisJobManager:
 
     def _record_stage_sample_locked(self, job_id: str, stage: str, now: float) -> None:
         raw_stage = stage.strip()
-        if not raw_stage:
+        if not raw_stage or raw_stage in {"None", "null"}:
             return
         self._last_stage[job_id] = raw_stage
         stage_name = self._normalize_stage_bucket(raw_stage)

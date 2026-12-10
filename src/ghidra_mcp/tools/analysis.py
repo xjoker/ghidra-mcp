@@ -82,11 +82,23 @@ def decompiled(
     """借出或创建反编译器并产出完成的结果；健康实例归还复用池，异常或未池化时立即释放。"""
     checkout = getattr(workspace, "checkout_decompiler", None) if workspace is not None else None
     checkin = getattr(workspace, "checkin_decompiler", None) if workspace is not None else None
+    release_slot = (
+        getattr(workspace, "release_decompiler_slot", None) if workspace is not None else None
+    )
     pooled = program_id is not None and callable(checkout) and callable(checkin)
 
-    decompiler = checkout(program_id, max_instructions) if pooled else None
-    if decompiler is None:
-        decompiler = _configure_and_open_decompiler(program, max_instructions=max_instructions)
+    slot_acquired = False
+    decompiler = None
+    try:
+        if pooled:
+            decompiler = checkout(program_id, max_instructions)
+            slot_acquired = True
+        if decompiler is None:
+            decompiler = _configure_and_open_decompiler(program, max_instructions=max_instructions)
+    except BaseException:
+        if slot_acquired and callable(release_slot):
+            release_slot(None)
+        raise
 
     healthy = False
     try:
@@ -99,6 +111,8 @@ def decompiled(
         if pooled and healthy:
             if not checkin(program_id, max_instructions, decompiler):
                 decompiler.dispose()
+        elif slot_acquired and callable(release_slot):
+            release_slot(decompiler)
         else:
             decompiler.dispose()
 

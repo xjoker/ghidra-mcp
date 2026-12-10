@@ -1,5 +1,6 @@
 package ghidra.mcp;
 
+import ghidra.program.model.data.AbstractStringDataType;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.Data;
@@ -8,6 +9,7 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.mem.Memory;
 import ghidra.program.model.symbol.Symbol;
 import ghidra.program.model.symbol.SymbolIterator;
 import java.io.BufferedWriter;
@@ -15,6 +17,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.IdentityHashMap;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -142,11 +146,64 @@ public final class FastIndexExporter {
         return exportStrings(program, outputPath, null);
     }
 
+    private static final int FAST_STRING_BUF_SIZE = 4096;
+
+    private static boolean isFastCStringType(String dtName) {
+        if (dtName == null) {
+            return false;
+        }
+        return "string".equals(dtName)
+                || "string-utf8".equals(dtName)
+                || "TerminatedCString".equals(dtName)
+                || "ds".equals(dtName);
+    }
+
+    private static String tryReadFastCString(Memory memory, Data data, byte[] scratch) {
+        int len = data.getLength();
+        if (len <= 0 || len > scratch.length) {
+            return null;
+        }
+        try {
+            int n = memory.getBytes(data.getMinAddress(), scratch, 0, len);
+            if (n <= 0) {
+                return null;
+            }
+            int end = n;
+            while (end > 0 && scratch[end - 1] == 0) {
+                end--;
+            }
+            // Reject embedded NUL or non-UTF8/control bytes so unusual encodings fall back cleanly.
+            for (int i = 0; i < end; i++) {
+                int b = scratch[i] & 0xFF;
+                if (b == 0 || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7F) {
+                    return null;
+                }
+            }
+            String decoded = new String(scratch, 0, end, StandardCharsets.UTF_8);
+            StringBuilder sb = new StringBuilder(decoded.length() + 2);
+            sb.append('"').append(decoded).append('"');
+            return sb.toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     public static long exportStrings(
             Program program, String outputPath, AtomicBoolean cancelled) throws IOException {
         long count = 0;
         long scanned = 0;
         Listing listing = program.getListing();
+        Memory memory = program.getMemory();
+        String langId =
+                program.getLanguageID() != null
+                        ? program.getLanguageID().toString().toLowerCase(Locale.ROOT)
+                        : "";
+        boolean isDalvik = langId.contains("dalvik") || langId.contains("dex");
+        IdentityHashMap<DataType, String> dtToStringCache = new IdentityHashMap<>();
+        IdentityHashMap<DataType, Boolean> dtIsStringCache = new IdentityHashMap<>();
+        IdentityHashMap<DataType, Boolean> dtIsFastCStringCache = new IdentityHashMap<>();
+        byte[] scratch = new byte[FAST_STRING_BUF_SIZE];
+
         DataIterator iterator = listing.getDefinedData(true);
         try (BufferedWriter writer =
                 new BufferedWriter(
@@ -157,34 +214,65 @@ public final class FastIndexExporter {
                     return -1L;
                 }
                 Data data = iterator.next();
-                if (data.hasStringValue()) {
+                DataType dataType = data.getDataType();
+                Boolean cachedIsAbstractString =
+                        dataType != null ? dtIsStringCache.get(dataType) : null;
+                boolean isString;
+                if (cachedIsAbstractString != null) {
+                    isString = cachedIsAbstractString || data.hasStringValue();
+                } else {
+                    DataType base = data.getBaseDataType();
+                    boolean isAbstractString = base instanceof AbstractStringDataType;
+                    if (dataType != null) {
+                        dtIsStringCache.put(dataType, isAbstractString);
+                    }
+                    isString = isAbstractString || data.hasStringValue();
+                }
+                if (isString) {
+                    String dtStr =
+                            dataType != null
+                                    ? dtToStringCache.computeIfAbsent(dataType, DataType::toString)
+                                    : "";
+                    Boolean fastOk =
+                            dataType != null
+                                    ? dtIsFastCStringCache.computeIfAbsent(
+                                            dataType, dt -> isFastCStringType(dt.getName()))
+                                    : Boolean.FALSE;
+                    String repr = fastOk ? tryReadFastCString(memory, data, scratch) : null;
+                    if (repr == null) {
+                        repr = data.getDefaultValueRepresentation();
+                    }
                     writeEscaped(writer, data.getAddress().toString());
                     writer.write('\t');
                     writer.write(Integer.toString(data.getLength()));
                     writer.write('\t');
-                    writeEscaped(writer, data.getDataType().toString());
+                    writeEscaped(writer, dtStr);
                     writer.write('\t');
-                    writeEscaped(writer, data.getDefaultValueRepresentation());
+                    writeEscaped(writer, repr);
                     writer.write('\n');
                     count++;
                     continue;
                 }
                 // Issue #5 (Dalvik APK strings): DEX StringIDItem entries store the resolved
                 // string text in the plate comment rather than as a standard string data value.
-                DataType dataType = data.getDataType();
-                String dtName = dataType != null ? dataType.getName() : null;
-                if (dtName != null && dtName.contains("StringIDItem")) {
-                    String plate = listing.getComment(CommentType.PLATE, data.getMinAddress());
-                    if (plate != null && !plate.trim().isEmpty()) {
-                        writeEscaped(writer, data.getAddress().toString());
-                        writer.write('\t');
-                        writer.write(Integer.toString(plate.length()));
-                        writer.write('\t');
-                        writeEscaped(writer, dataType.toString());
-                        writer.write('\t');
-                        writeEscaped(writer, plate);
-                        writer.write('\n');
-                        count++;
+                if (isDalvik && dataType != null) {
+                    String dtName = dataType.getName();
+                    if (dtName != null && dtName.contains("StringIDItem")) {
+                        String plate =
+                                listing.getComment(CommentType.PLATE, data.getMinAddress());
+                        if (plate != null && !plate.trim().isEmpty()) {
+                            String dtStr =
+                                    dtToStringCache.computeIfAbsent(dataType, DataType::toString);
+                            writeEscaped(writer, data.getAddress().toString());
+                            writer.write('\t');
+                            writer.write(Integer.toString(plate.length()));
+                            writer.write('\t');
+                            writeEscaped(writer, dtStr);
+                            writer.write('\t');
+                            writeEscaped(writer, plate);
+                            writer.write('\n');
+                            count++;
+                        }
                     }
                 }
             }

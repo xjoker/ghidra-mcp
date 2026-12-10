@@ -2214,12 +2214,18 @@ class ProgramWorkspace:
     def checkin_decompiler(
         self, program_id: str, max_instructions: int | None, decompiler: Any
     ) -> bool:
-        """把健康的 DecompInterface 归还全局池；程序已关闭时返回 False（调用方应 dispose）。"""
+        """把健康的 DecompInterface 归还全局池；程序已关闭时释放槽位并返回 False（调用方应 dispose）。"""
 
         with self._lock:
             if program_id not in self._programs:
+                self._decompiler_pool.release_slot(None)
                 return False
         return self._decompiler_pool.checkin(program_id, max_instructions, decompiler)
+
+    def release_decompiler_slot(self, decompiler: Any | None = None) -> None:
+        """释放未归还池的活跃反编译器槽位（创建失败或反编译异常时调用）。"""
+
+        self._decompiler_pool.release_slot(decompiler)
 
     def search_index_path(self, program_id: str) -> Path | None:
         """返回该程序会话对应的持久化 SQLite 搜索索引路径；无持久化项目目录时返回 None。"""

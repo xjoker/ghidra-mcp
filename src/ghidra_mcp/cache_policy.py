@@ -1,11 +1,4 @@
-"""面向超大型目标的全局缓存过期与超量治理策略。
-
-提供三类通用设施：
-1. ``GlobalDecompilerPool``：跨程序全局实例上限 + LRU 驱逐 + 空闲 TTL 自动回收（防 C++ 子进程撑爆 cgroup）。
-2. ``BoundedArtifactCache``：全局字节预算 LRU + 空闲 TTL 的 Python 只读对象缓存（防 Python 堆 OOM）。
-3. ``DiskCacheBudget``：持久化索引（``*.mcp_index.sqlite3``）、内存镜像（``*.mcp_mem.bin``）、
-   常量引用缓存（``*.mcp_xrefs.bin``）与种子函数目录（``*.mcp_seeds.json``）的总量上限 + 最小剩余磁盘空间双阈值 LRU 淘汰。
-"""
+"""面向超大型目标的全局缓存过期与超量治理策略。"""
 
 from __future__ import annotations
 
@@ -54,37 +47,25 @@ class CacheLimits:
 
     @classmethod
     def from_env(cls) -> "CacheLimits":
-        profile = detect_hardware_profile()
+        p = detect_hardware_profile()
         return cls(
             decompiler_pool_max=_env_int(
-                "GHIDRA_MCP_DECOMPILER_POOL_MAX",
-                profile.decompiler_live_limit,
-                minimum=1,
-                maximum=64,
+                "GHIDRA_MCP_DECOMPILER_POOL_MAX", p.decompiler_live_limit, minimum=1, maximum=64
             ),
             decompiler_idle_seconds=_env_int(
                 "GHIDRA_MCP_DECOMPILER_IDLE_SECONDS", 300, minimum=10, maximum=86400
             ),
             artifact_cache_max_mb=_env_int(
-                "GHIDRA_MCP_CACHE_MAX_MB",
-                profile.artifact_cache_max_mb,
-                minimum=64,
-                maximum=65536,
+                "GHIDRA_MCP_CACHE_MAX_MB", p.artifact_cache_max_mb, minimum=64, maximum=65536
             ),
             artifact_idle_seconds=_env_int(
                 "GHIDRA_MCP_CACHE_IDLE_SECONDS", 1800, minimum=30, maximum=86400
             ),
             disk_index_max_gb=_env_int(
-                "GHIDRA_MCP_INDEX_MAX_GB",
-                profile.disk_index_max_gb,
-                minimum=1,
-                maximum=10000,
+                "GHIDRA_MCP_INDEX_MAX_GB", p.disk_index_max_gb, minimum=1, maximum=10000
             ),
             disk_min_free_gb=_env_int(
-                "GHIDRA_MCP_DISK_MIN_FREE_GB",
-                profile.disk_min_free_gb,
-                minimum=1,
-                maximum=1000,
+                "GHIDRA_MCP_DISK_MIN_FREE_GB", p.disk_min_free_gb, minimum=1, maximum=1000
             ),
         )
 
@@ -103,18 +84,15 @@ def estimate_bytes(obj: Any, *, _depth: int = 0) -> int:
     if _depth >= 3:
         return sys.getsizeof(obj)
     if isinstance(obj, (list, tuple)):
-        n = len(obj)
-        base = sys.getsizeof(obj)
+        n, base = len(obj), sys.getsizeof(obj)
         if n == 0:
             return base
         sample_count = min(n, 16)
         step = max(1, n // sample_count)
         sampled = [estimate_bytes(obj[i], _depth=_depth + 1) for i in range(0, n, step)][:sample_count]
-        avg = sum(sampled) / len(sampled)
-        return int(base + avg * n)
+        return int(base + (sum(sampled) / len(sampled)) * n)
     if isinstance(obj, dict):
-        n = len(obj)
-        base = sys.getsizeof(obj)
+        n, base = len(obj), sys.getsizeof(obj)
         if n == 0:
             return base
         sample_count = min(n, 16)
@@ -123,8 +101,7 @@ def estimate_bytes(obj: Any, *, _depth: int = 0) -> int:
             if idx >= sample_count:
                 break
             total += estimate_bytes(k, _depth=_depth + 1) + estimate_bytes(v, _depth=_depth + 1)
-        avg = total / sample_count
-        return int(base + avg * n)
+        return int(base + (total / sample_count) * n)
     return max(256, sys.getsizeof(obj))
 
 
@@ -136,7 +113,7 @@ class _PooledDecompiler:
 
 
 class GlobalDecompilerPool:
-    """跨程序全局有界 DecompInterface 池：总存活上限（创建中+借出+空闲）+ LRU 驱逐 + 空闲 TTL 回收。"""
+    """跨程序全局有界 DecompInterface 池：总存活上限 + LRU 驱逐 + 空闲 TTL 回收。"""
 
     def __init__(
         self, *, max_total: int | None = None, idle_seconds: float = 300.0
@@ -150,9 +127,7 @@ class GlobalDecompilerPool:
         self._idle_seconds = max(1.0, float(idle_seconds))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        # 当前已借出或正在创建的活跃实例槽位（总存活 = _in_use + len(_idle) <= _max_total）
         self._in_use = 0
-        # 按最近使用顺序保存全部空闲实例（队尾最新，队首最旧）
         self._idle: OrderedDict[int, _PooledDecompiler] = OrderedDict()
         self._by_key: dict[tuple[str, int | None], list[int]] = {}
         self._next_id = 1
@@ -172,11 +147,10 @@ class GlobalDecompilerPool:
                 while not self._stop_event.wait(interval_seconds):
                     self.reap_expired()
 
-            thread = threading.Thread(
+            self._reaper = threading.Thread(
                 target=_loop, name="ghidra-mcp-decompiler-reaper", daemon=True
             )
-            self._reaper = thread
-            thread.start()
+            self._reaper.start()
 
     def stop_reaper(self) -> None:
         self._stop_event.set()
@@ -188,6 +162,18 @@ class GlobalDecompilerPool:
             except Exception:
                 _LOGGER.warning("释放池化 DecompInterface 失败", exc_info=True)
 
+    def _unlink_idle_locked(self, entry_id: int, entry: _PooledDecompiler) -> Any:
+        bucket = self._by_key.get(entry.key)
+        if bucket is not None:
+            try:
+                bucket.remove(entry_id)
+            except ValueError:
+                pass
+            if not bucket:
+                self._by_key.pop(entry.key, None)
+        self._evictions += 1
+        return entry.decompiler
+
     def _pop_expired_locked(self, now: float) -> list[Any]:
         expired: list[Any] = []
         cutoff = now - self._idle_seconds
@@ -196,32 +182,14 @@ class GlobalDecompilerPool:
             if entry.last_used > cutoff:
                 break
             self._idle.pop(entry_id)
-            bucket = self._by_key.get(entry.key)
-            if bucket is not None:
-                try:
-                    bucket.remove(entry_id)
-                except ValueError:
-                    pass
-                if not bucket:
-                    self._by_key.pop(entry.key, None)
-            expired.append(entry.decompiler)
-            self._evictions += 1
+            expired.append(self._unlink_idle_locked(entry_id, entry))
         return expired
 
     def _evict_oldest_idle_locked(self) -> Any | None:
         if not self._idle:
             return None
         oldest_id, oldest = self._idle.popitem(last=False)
-        bucket = self._by_key.get(oldest.key)
-        if bucket is not None:
-            try:
-                bucket.remove(oldest_id)
-            except ValueError:
-                pass
-            if not bucket:
-                self._by_key.pop(oldest.key, None)
-        self._evictions += 1
-        return oldest.decompiler
+        return self._unlink_idle_locked(oldest_id, oldest)
 
     def reap_expired(self, *, now: float | None = None) -> int:
         ts = monotonic() if now is None else now
@@ -248,15 +216,10 @@ class GlobalDecompilerPool:
         chosen: Any | None = None
         with self._cond:
             while True:
-                ts = monotonic() if now is None else now
-                expired = self._pop_expired_locked(ts)
-                if expired:
-                    to_dispose.extend(expired)
-
+                to_dispose.extend(self._pop_expired_locked(monotonic() if now is None else now))
                 bucket = self._by_key.get(key)
                 while bucket:
-                    entry_id = bucket.pop()  # LIFO：优先复用最热实例
-                    entry = self._idle.pop(entry_id, None)
+                    entry = self._idle.pop(bucket.pop(), None)
                     if entry is not None:
                         chosen = entry.decompiler
                         break
@@ -267,7 +230,6 @@ class GlobalDecompilerPool:
                     self._hits += 1
                     break
 
-                # 未命中同键空闲实例：先驱逐其他空闲实例腾出存活槽位，再允许新建
                 while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
                     evicted = self._evict_oldest_idle_locked()
                     if evicted is not None:
@@ -293,12 +255,13 @@ class GlobalDecompilerPool:
             self._safe_dispose(to_dispose)
         return chosen
 
-    def checkin(
+    def _put_idle(
         self,
         program_id: str,
         max_instructions: int | None,
         decompiler: Any,
         *,
+        decrement_in_use: bool,
         now: float | None = None,
     ) -> bool:
         ts = monotonic() if now is None else now
@@ -307,7 +270,7 @@ class GlobalDecompilerPool:
         accepted = False
         with self._cond:
             to_dispose.extend(self._pop_expired_locked(ts))
-            if self._in_use > 0:
+            if decrement_in_use and self._in_use > 0:
                 self._in_use -= 1
             while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
                 evicted = self._evict_oldest_idle_locked()
@@ -316,9 +279,7 @@ class GlobalDecompilerPool:
             if (self._in_use + len(self._idle)) < self._max_total:
                 entry_id = self._next_id
                 self._next_id += 1
-                self._idle[entry_id] = _PooledDecompiler(
-                    key=key, decompiler=decompiler, last_used=ts
-                )
+                self._idle[entry_id] = _PooledDecompiler(key, decompiler, ts)
                 self._by_key.setdefault(key, []).append(entry_id)
                 accepted = True
             else:
@@ -328,6 +289,18 @@ class GlobalDecompilerPool:
         if to_dispose:
             self._safe_dispose(to_dispose)
         return accepted
+
+    def checkin(
+        self,
+        program_id: str,
+        max_instructions: int | None,
+        decompiler: Any,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        return self._put_idle(
+            program_id, max_instructions, decompiler, decrement_in_use=True, now=now
+        )
 
     def return_idle(
         self,
@@ -339,35 +312,11 @@ class GlobalDecompilerPool:
     ) -> bool:
         """将未借出的空闲实例（如 flushCache 后）放回空闲池，不扣减 _in_use 计数。"""
 
-        ts = monotonic() if now is None else now
-        key = (program_id, max_instructions)
-        to_dispose: list[Any] = []
-        accepted = False
-        with self._cond:
-            to_dispose.extend(self._pop_expired_locked(ts))
-            while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
-                evicted = self._evict_oldest_idle_locked()
-                if evicted is not None:
-                    to_dispose.append(evicted)
-            if (self._in_use + len(self._idle)) < self._max_total:
-                entry_id = self._next_id
-                self._next_id += 1
-                self._idle[entry_id] = _PooledDecompiler(
-                    key=key, decompiler=decompiler, last_used=ts
-                )
-                self._by_key.setdefault(key, []).append(entry_id)
-                accepted = True
-            else:
-                to_dispose.append(decompiler)
-                self._evictions += 1
-            self._cond.notify_all()
-        if to_dispose:
-            self._safe_dispose(to_dispose)
-        return accepted
+        return self._put_idle(
+            program_id, max_instructions, decompiler, decrement_in_use=False, now=now
+        )
 
     def release_slot(self, decompiler: Any | None = None) -> None:
-        """归还一个未入池（创建失败、反编译异常或程序已关闭）的活跃槽位。"""
-
         with self._cond:
             if self._in_use > 0:
                 self._in_use -= 1
@@ -378,10 +327,8 @@ class GlobalDecompilerPool:
     def dispose_program(self, program_id: str) -> int:
         to_dispose: list[Any] = []
         with self._cond:
-            keys = [k for k in self._by_key if k[0] == program_id]
-            for key in keys:
-                ids = self._by_key.pop(key, [])
-                for entry_id in ids:
+            for key in [k for k in self._by_key if k[0] == program_id]:
+                for entry_id in self._by_key.pop(key, []):
                     entry = self._idle.pop(entry_id, None)
                     if entry is not None:
                         to_dispose.append(entry.decompiler)
@@ -447,6 +394,12 @@ class BoundedArtifactCache:
             self._used_bytes -= entry.size_bytes
             self._evictions += 1
 
+    def _drop_keys_locked(self, keys: Iterable[tuple[str, str]]) -> None:
+        for key in keys:
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self._used_bytes -= existing.size_bytes
+
     def get(self, key: tuple[str, str], *, now: float | None = None) -> tuple[bool, Any]:
         ts = monotonic() if now is None else now
         with self._lock:
@@ -474,14 +427,12 @@ class BoundedArtifactCache:
             return False
         with self._lock:
             self._evict_expired_locked(ts)
-            existing = self._entries.pop(key, None)
-            if existing is not None:
-                self._used_bytes -= existing.size_bytes
+            self._drop_keys_locked((key,))
             while self._entries and self._used_bytes + size > self._max_bytes:
                 _, evicted = self._entries.popitem(last=False)
                 self._used_bytes -= evicted.size_bytes
                 self._evictions += 1
-            self._entries[key] = _ArtifactEntry(value=value, size_bytes=size, last_used=ts)
+            self._entries[key] = _ArtifactEntry(value, size, ts)
             self._used_bytes += size
         return True
 
@@ -491,25 +442,17 @@ class BoundedArtifactCache:
 
     def pop_key(self, key: tuple[str, str]) -> None:
         with self._lock:
-            existing = self._entries.pop(key, None)
-            if existing is not None:
-                self._used_bytes -= existing.size_bytes
+            self._drop_keys_locked((key,))
 
     def clear_prefix(self, program_id: str, prefix: str) -> None:
         with self._lock:
-            for key in [
-                k for k in self._entries if k[0] == program_id and k[1].startswith(prefix)
-            ]:
-                existing = self._entries.pop(key, None)
-                if existing is not None:
-                    self._used_bytes -= existing.size_bytes
+            self._drop_keys_locked(
+                [k for k in self._entries if k[0] == program_id and k[1].startswith(prefix)]
+            )
 
     def clear_program(self, program_id: str) -> None:
         with self._lock:
-            for key in [k for k in self._entries if k[0] == program_id]:
-                existing = self._entries.pop(key, None)
-                if existing is not None:
-                    self._used_bytes -= existing.size_bytes
+            self._drop_keys_locked([k for k in self._entries if k[0] == program_id])
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -527,6 +470,7 @@ class DiskCacheBudget:
     """管理持久化 SQLite 索引与 mmap 内存镜像的磁盘总量上限 + 最小剩余空间双阈值 LRU。"""
 
     _TOUCH_THROTTLE_SECONDS = 60.0
+    _PATTERNS = ("*.mcp_index.sqlite3", "*.mcp_mem.bin", "*.mcp_xrefs.bin", "*.mcp_seeds.json")
 
     def __init__(
         self,
@@ -546,8 +490,7 @@ class DiskCacheBudget:
         now = monotonic()
         key = str(path)
         with self._lock:
-            last = self._last_touch.get(key, 0.0)
-            if now - last < self._TOUCH_THROTTLE_SECONDS:
+            if now - self._last_touch.get(key, 0.0) < self._TOUCH_THROTTLE_SECONDS:
                 return
             self._last_touch[key] = now
         try:
@@ -561,31 +504,25 @@ class DiskCacheBudget:
         if text.endswith(".mcp_index.sqlite3"):
             return [primary, Path(f"{text}-wal"), Path(f"{text}-shm")]
         if text.endswith(".mcp_mem.bin"):
-            meta = Path(text.removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")
-            return [primary, meta]
+            return [primary, Path(text.removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")]
         return [primary]
 
     def _scan_groups(self) -> list[tuple[float, int, Path, list[Path]]]:
         if self._root_dir is None or not self._root_dir.is_dir():
             return []
         groups: list[tuple[float, int, Path, list[Path]]] = []
-        for pattern in (
-            "*.mcp_index.sqlite3",
-            "*.mcp_mem.bin",
-            "*.mcp_xrefs.bin",
-            "*.mcp_seeds.json",
-        ):
+        for pattern in self._PATTERNS:
             for primary in self._root_dir.glob(pattern):
                 if not primary.is_file():
                     continue
                 files = [p for p in self._group_files(primary) if p.is_file()]
                 try:
-                    stat = primary.stat()
-                    total_size = sum(p.stat().st_size for p in files)
+                    groups.append(
+                        (primary.stat().st_mtime, sum(p.stat().st_size for p in files), primary, files)
+                    )
                 except OSError:
                     continue
-                groups.append((stat.st_mtime, total_size, primary, files))
-        groups.sort(key=lambda item: item[0])  # 最久未访问在前
+        groups.sort(key=lambda item: item[0])
         return groups
 
     def enforce(self, *, protected: Iterable[Path] = ()) -> int:
@@ -602,9 +539,7 @@ class DiskCacheBudget:
                 free_bytes = self._min_free_bytes + 1
 
             for _, size, primary, files in groups:
-                over_budget = total_used > self._max_bytes
-                low_disk = free_bytes < self._min_free_bytes
-                if not over_budget and not low_disk:
+                if total_used <= self._max_bytes and free_bytes >= self._min_free_bytes:
                     break
                 if primary.resolve() in protected_resolved:
                     continue
@@ -628,15 +563,13 @@ class DiskCacheBudget:
         return evicted_groups
 
     def stats(self) -> dict[str, Any]:
+        base = {
+            "max_gb": round(self._max_bytes / (1024**3), 2),
+            "min_free_gb": round(self._min_free_bytes / (1024**3), 2),
+            "evictions": self._evictions,
+        }
         if self._root_dir is None or not self._root_dir.is_dir():
-            return {
-                "enabled": False,
-                "used_gb": 0.0,
-                "max_gb": round(self._max_bytes / (1024**3), 2),
-                "free_gb": 0.0,
-                "min_free_gb": round(self._min_free_bytes / (1024**3), 2),
-                "evictions": self._evictions,
-            }
+            return {"enabled": False, "used_gb": 0.0, "free_gb": 0.0, **base}
         groups = self._scan_groups()
         total_used = sum(size for _, size, _, _ in groups)
         try:
@@ -647,8 +580,6 @@ class DiskCacheBudget:
             "enabled": True,
             "files": len(groups),
             "used_gb": round(total_used / (1024**3), 3),
-            "max_gb": round(self._max_bytes / (1024**3), 2),
             "free_gb": round(free_bytes / (1024**3), 2),
-            "min_free_gb": round(self._min_free_bytes / (1024**3), 2),
-            "evictions": self._evictions,
+            **base,
         }

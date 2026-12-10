@@ -1,11 +1,4 @@
-"""自动分析的档位表、分析器选择，以及按需运行单个 Ghidra 分析器。
-
-档位是数据而不是分支：每个档位只声明要关闭的分析器。
-- “Objective-C Message Analyzer”在 21.8 MB Swift/ObjC 应用实测独占约 71% 耗时，推迟到反编译函数时按需解析。
-- “Decompiler Switch Analysis”、“Call-Fixup Installer”、“Basic Constant Reference Analyzer”、
-  “Create Address Tables”与“Stack”在 200–380 MB 大型 Mach-O 上分别导致数小时耗时、单函数卡死或
-  AddressSet 膨胀触发 64 GB 堆 OOM，因此 fast 档位一并关闭它们；需要时可通过 analyzer_run 按需补跑或改用 full 档位。
-"""
+"""自动分析的档位表、分析器选择，以及按需运行单个 Ghidra 分析器。"""
 
 from __future__ import annotations
 
@@ -37,7 +30,6 @@ APPLY_DATA_ARCHIVES_ANALYZER = "Apply Data Archives"
 CONDENSE_FILLER_BYTES_ANALYZER = "Condense Filler Bytes"
 REFERENCE_ANALYZER = "Reference"
 SWIFT_DEMANGLER = "Demangler Swift"
-# 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
 _SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
 DEFAULT_PROFILE = "fast"
 LARGE_BINARY_THRESHOLD_BYTES = 50 * 1024 * 1024
@@ -55,7 +47,6 @@ _FAST_DISABLED: frozenset[str] = frozenset(
         NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
     }
 )
-# 档位 -> 该档位关闭的分析器；其余分析器保持 Ghidra 默认。
 PROFILES: Mapping[str, frozenset[str]] = {
     "turbo": _FAST_DISABLED | frozenset({REFERENCE_ANALYZER}),
     "fast": _FAST_DISABLED,
@@ -63,11 +54,7 @@ PROFILES: Mapping[str, frozenset[str]] = {
 }
 _PROFILE_RANK: Mapping[str, int] = {"turbo": 0, "fast": 1, "full": 2}
 _FAST_PE_DISABLED: frozenset[str] = frozenset(
-    {
-        OBJC_MESSAGE_ANALYZER,
-        CREATE_ADDRESS_TABLES_ANALYZER,
-        SHARED_RETURN_CALLS_ANALYZER,
-    }
+    {OBJC_MESSAGE_ANALYZER, CREATE_ADDRESS_TABLES_ANALYZER, SHARED_RETURN_CALLS_ANALYZER}
 )
 _FAST_ELF_DISABLED: frozenset[str] = frozenset(
     {
@@ -77,29 +64,19 @@ _FAST_ELF_DISABLED: frozenset[str] = frozenset(
         SHARED_RETURN_CALLS_ANALYZER,
     }
 )
-# 超大型二进制（>= 50 MiB 代码节）在 fast 档位额外关闭的冗余扫描分析器（仅当程序选项中存在对应名称时生效）。
 _GIANT_FAST_EXTRA_DISABLED: frozenset[str] = frozenset(
-    {
-        EMBEDDED_MEDIA_ANALYZER,
-        APPLY_DATA_ARCHIVES_ANALYZER,
-        CONDENSE_FILLER_BYTES_ANALYZER,
-    }
+    {EMBEDDED_MEDIA_ANALYZER, APPLY_DATA_ARCHIVES_ANALYZER, CONDENSE_FILLER_BYTES_ANALYZER}
 )
 _FAST_SUB_OPTIONS: Mapping[str, object] = {
     f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Repair Flow Damage": False,
     f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks": False,
 }
-# 档位 -> 该档位覆盖的分析器子选项（Analyzers 选项表里的 "<Analyzer>.<Option>" 键）。
 PROFILE_SUB_OPTIONS: Mapping[str, Mapping[str, object]] = {
     "turbo": _FAST_SUB_OPTIONS,
     "fast": _FAST_SUB_OPTIONS,
-    "full": {
-        # Ghidra 默认单函数反编译超时为 60s；大型 Swift/ObjC/C++ 二进制中的超大跳转表或混淆函数
-        # 容易在 Decompiler Switch Analysis 中长时间卡死，将上限收紧为 5s 以避免单点阻塞整条分析流水线。
-        f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)": 5,
-    },
+    "full": {f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)": 5},
 }
-
+_TURBO_FORMATS: frozenset[str] = frozenset({"macho", "elf", "pe"})
 _STATE_OPTIONS = "ghidra-mcp"
 _ANALYZER_OPTIONS = "Analyzers"
 _RESOLVED_MAP = "ghidra-mcp.objc_messages_resolved"
@@ -155,37 +132,43 @@ class ProgramTraits:
 
 def _large_binary_threshold_bytes() -> int:
     raw = os.environ.get("GHIDRA_MCP_LARGE_BINARY_MB", "").strip()
-    if not raw:
-        return LARGE_BINARY_THRESHOLD_BYTES
-    try:
-        mb = float(raw)
-    except ValueError:
-        return LARGE_BINARY_THRESHOLD_BYTES
-    if mb <= 0:
-        return LARGE_BINARY_THRESHOLD_BYTES
-    return int(mb * 1024 * 1024)
+    if raw:
+        try:
+            mb = float(raw)
+            if mb > 0:
+                return int(mb * 1024 * 1024)
+        except ValueError:
+            pass
+    return LARGE_BINARY_THRESHOLD_BYTES
 
 
 def executable_code_bytes(program: Any) -> int | None:
     """汇总程序中所有已初始化且可执行内存块的字节数；不可用时返回 None。"""
 
-    if program is None:
-        return None
-    get_memory = getattr(program, "getMemory", None)
+    get_memory = getattr(program, "getMemory", None) if program is not None else None
     if not callable(get_memory):
         return None
     try:
         memory = get_memory()
-        if memory is None:
-            return None
-        get_blocks = getattr(memory, "getBlocks", None)
+        get_blocks = getattr(memory, "getBlocks", None) if memory is not None else None
         if not callable(get_blocks):
             return None
-        total = 0
-        for block in get_blocks():
-            if block.isInitialized() and block.isExecute():
-                total += int(block.getSize())
-        return total
+        return sum(
+            int(block.getSize())
+            for block in get_blocks()
+            if block.isInitialized() and block.isExecute()
+        )
+    except Exception:
+        return None
+
+
+def _safe_str_attr(obj: Any, method_name: str) -> str | None:
+    fn = getattr(obj, method_name, None)
+    if not callable(fn):
+        return None
+    try:
+        raw = fn()
+        return None if raw is None else str(raw)
     except Exception:
         return None
 
@@ -193,16 +176,7 @@ def executable_code_bytes(program: Any) -> int | None:
 def detect_program_traits(program: Any) -> ProgramTraits:
     """从 Ghidra Program 提取格式类别、可执行代码字节数与语言标识。"""
 
-    fmt_text = ""
-    get_fmt = getattr(program, "getExecutableFormat", None)
-    if callable(get_fmt):
-        try:
-            raw_fmt = get_fmt()
-            if raw_fmt is not None:
-                fmt_text = str(raw_fmt)
-        except Exception:
-            fmt_text = ""
-    fmt_lower = fmt_text.lower()
+    fmt_lower = (_safe_str_attr(program, "getExecutableFormat") or "").lower()
     if "mach-o" in fmt_lower or "macho" in fmt_lower:
         format_kind: Literal["pe", "elf", "macho", "other"] = "macho"
     elif _ELF_FORMAT_RE.search(fmt_lower) is not None:
@@ -211,30 +185,20 @@ def detect_program_traits(program: Any) -> ProgramTraits:
         format_kind = "pe"
     else:
         format_kind = "other"
-
-    code_bytes = executable_code_bytes(program)
-
-    language_id: str | None = None
-    get_lang = getattr(program, "getLanguageID", None)
-    if callable(get_lang):
-        try:
-            raw_lang = get_lang()
-            if raw_lang is not None:
-                language_id = str(raw_lang)
-        except Exception:
-            language_id = None
-
-    return ProgramTraits(format_kind=format_kind, code_bytes=code_bytes, language_id=language_id)
+    return ProgramTraits(
+        format_kind=format_kind,
+        code_bytes=executable_code_bytes(program),
+        language_id=_safe_str_attr(program, "getLanguageID"),
+    )
 
 
 def fast_disabled_analyzers(traits: ProgramTraits | None) -> frozenset[str]:
     """根据程序特征决定 fast 档位要关闭的分析器集合。"""
 
-    threshold = _large_binary_threshold_bytes()
     if (
         traits is None
         or traits.format_kind == "macho"
-        or (traits.code_bytes is not None and traits.code_bytes >= threshold)
+        or (traits.code_bytes is not None and traits.code_bytes >= _large_binary_threshold_bytes())
     ):
         return PROFILES["fast"]
     if traits.format_kind == "pe":
@@ -251,21 +215,18 @@ def _is_aarch64_le_language(language_id: str | None) -> bool:
     return len(parts) >= 2 and parts[0] == "AARCH64" and parts[1] == "LE"
 
 
-_TURBO_FORMATS: frozenset[str] = frozenset({"macho", "elf", "pe"})
-
-
 def turbo_supported(traits: ProgramTraits | None) -> bool:
     """turbo 档位适用于已验证的小端 ARM64 Mach-O/ELF/PE 且并行 CSR 与尾调用引擎齐备（Mach-O 另需 ObjC 并行解析器）。"""
 
-    if traits is None or traits.format_kind not in _TURBO_FORMATS:
+    if (
+        traits is None
+        or traits.format_kind not in _TURBO_FORMATS
+        or not _is_aarch64_le_language(traits.language_id)
+        or _parallel_const_ref_engine() is None
+        or _fast_flow_helper() is None
+    ):
         return False
-    if not _is_aarch64_le_language(traits.language_id):
-        return False
-    if _parallel_const_ref_engine() is None or _fast_flow_helper() is None:
-        return False
-    if traits.format_kind == "macho":
-        return _parallel_objc_resolver() is not None
-    return True
+    return _parallel_objc_resolver() is not None if traits.format_kind == "macho" else True
 
 
 def plan_for_profile(
@@ -278,46 +239,31 @@ def plan_for_profile(
     if profile not in PROFILES:
         raise AnalyzerSelectionError(f"profile 必须是 {' 或 '.join(sorted(PROFILES))}")
     known = () if known_analyzers is None else tuple(known_analyzers)
-    known_set = set(known)
-    effective_profile = profile
-    if profile == "turbo":
-        if turbo_supported(traits):
-            disabled = PROFILES["turbo"]
-            if (
-                traits is not None
-                and traits.code_bytes is not None
-                and traits.code_bytes >= _large_binary_threshold_bytes()
-            ):
-                giant_extra = (
-                    _GIANT_FAST_EXTRA_DISABLED
-                    if known_analyzers is None
-                    else (_GIANT_FAST_EXTRA_DISABLED & known_set)
-                )
-                if giant_extra:
-                    disabled = disabled | giant_extra
-        else:
-            effective_profile = "fast"
-    if effective_profile == "fast" and traits is not None:
-        disabled = fast_disabled_analyzers(traits)
-        if traits.code_bytes is not None and traits.code_bytes >= _large_binary_threshold_bytes():
-            giant_extra = (
-                _GIANT_FAST_EXTRA_DISABLED
-                if known_analyzers is None
-                else (_GIANT_FAST_EXTRA_DISABLED & known_set)
-            )
-            if giant_extra:
-                disabled = disabled | giant_extra
-    elif (
-        effective_profile == "full"
-        and traits is not None
+    effective_profile = "fast" if (profile == "turbo" and not turbo_supported(traits)) else profile
+    is_giant = (
+        traits is not None
         and traits.code_bytes is not None
         and traits.code_bytes >= _large_binary_threshold_bytes()
-    ):
-        # 超大型二进制（>=50 MiB 代码节）在 32 线程 ParallelDecompiler 下极易在 Decompiler Switch Analysis
-        # 触发 Java ConcurrentQ 死锁；full 档位默认跳过主分析器与 One Time 变体，仍允许 overrides 显式开启。
+    )
+
+    if effective_profile == "turbo":
+        disabled = PROFILES["turbo"]
+    elif effective_profile == "fast" and traits is not None:
+        disabled = fast_disabled_analyzers(traits)
+    elif effective_profile == "full" and is_giant:
         disabled = frozenset({DECOMPILER_SWITCH_ANALYZER, DECOMPILER_SWITCH_ONE_TIME_ANALYZER})
-    elif effective_profile != "turbo":
+    else:
         disabled = PROFILES[effective_profile]
+
+    if effective_profile in ("turbo", "fast") and is_giant:
+        giant_extra = (
+            _GIANT_FAST_EXTRA_DISABLED
+            if known_analyzers is None
+            else (_GIANT_FAST_EXTRA_DISABLED & set(known))
+        )
+        if giant_extra:
+            disabled = disabled | giant_extra
+
     effective = {name: False for name in sorted(disabled)}
     for name, enabled in (overrides or {}).items():
         effective[require_analyzer(name, known)] = bool(enabled)
@@ -329,9 +275,8 @@ def plan_for_profile(
         and DECOMPILER_SWITCH_ANALYZER not in disabled
     ):
         sub_opts[f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)"] = 5
-    sub_options = tuple(sorted(sub_opts.items()))
     return AnalysisPlan(
-        label, effective_profile, tuple(sorted(effective.items())), sub_options=sub_options
+        label, effective_profile, tuple(sorted(effective.items())), sub_options=tuple(sorted(sub_opts.items()))
     )
 
 
@@ -352,11 +297,8 @@ def covers(recorded: str | None, requested: str) -> bool:
         return True
     if "overrides" in parts[1:]:
         return False
-    recorded_rank = _PROFILE_RANK.get(base)
-    requested_rank = _PROFILE_RANK.get(requested)
-    if recorded_rank is None or requested_rank is None:
-        return False
-    return recorded_rank >= requested_rank
+    rec_rank, req_rank = _PROFILE_RANK.get(base), _PROFILE_RANK.get(requested)
+    return rec_rank is not None and req_rank is not None and rec_rank >= req_rank
 
 
 def _manager(program: Any) -> Any:
@@ -366,8 +308,6 @@ def _manager(program: Any) -> Any:
 
 
 def analyzer_names(program: Any) -> list[str]:
-    """Ghidra 把每个分析器注册为 Analyzers 选项里的一个布尔项；子选项带点号，没有对应分析器。"""
-
     manager = _manager(program)
     options = program.getOptions(_ANALYZER_OPTIONS)
     return sorted(
@@ -378,17 +318,15 @@ def analyzer_names(program: Any) -> list[str]:
 def list_analyzers(program: Any) -> list[dict[str, object]]:
     manager = _manager(program)
     options = program.getOptions(_ANALYZER_OPTIONS)
-    rows: list[dict[str, object]] = []
-    for name in analyzer_names(program):
-        analyzer = manager.getAnalyzer(name)
-        rows.append(
-            {
-                "name": name,
-                "enabled": bool(options.getBoolean(name, analyzer.getDefaultEnablement(program))),
-                "description": str(analyzer.getDescription()),
-            }
-        )
-    return rows
+    return [
+        {
+            "name": name,
+            "enabled": bool(options.getBoolean(name, analyzer.getDefaultEnablement(program))),
+            "description": str(analyzer.getDescription()),
+        }
+        for name in analyzer_names(program)
+        if (analyzer := manager.getAnalyzer(name)) is not None
+    ]
 
 
 def _objc_analyzer_applicable(program: Any) -> bool:
@@ -400,18 +338,14 @@ def _objc_analyzer_applicable(program: Any) -> bool:
 
 
 def apply_plan(program: Any, plan: AnalysisPlan) -> None:
-    """把档位的分析器开关与子选项写进程序的 Analyzers 选项，随后 Ghidra 的 initializeOptions 会读取它们。"""
+    """把档位的分析器开关与子选项写进程序的 Analyzers 选项。"""
 
     explicit = dict(plan.analyzers)
-    all_profile_analyzers: set[str] = set().union(*PROFILES.values(), _GIANT_FAST_EXTRA_DISABLED)
-    target_names = sorted(all_profile_analyzers | set(explicit))
+    target_names = sorted(set().union(*PROFILES.values(), _GIANT_FAST_EXTRA_DISABLED) | set(explicit))
     restore_names = [name for name in target_names if name not in explicit]
-    all_profile_sub_options: set[str] = set().union(
-        *(opts.keys() for opts in PROFILE_SUB_OPTIONS.values())
-    )
     plan_sub_options = dict(plan.sub_options)
     restore_sub_options = (
-        sorted(all_profile_sub_options - set(plan_sub_options))
+        sorted(set().union(*(opts.keys() for opts in PROFILE_SUB_OPTIONS.values())) - set(plan_sub_options))
         if plan.profile is not None
         else []
     )
@@ -430,10 +364,8 @@ def apply_plan(program: Any, plan: AnalysisPlan) -> None:
         for name in target_names:
             if name in explicit:
                 options.setBoolean(name, explicit[name])
-            elif manager is not None:
-                analyzer = manager.getAnalyzer(name)
-                if analyzer is not None:
-                    options.setBoolean(name, bool(analyzer.getDefaultEnablement(program)))
+            elif manager is not None and (analyzer := manager.getAnalyzer(name)) is not None:
+                options.setBoolean(name, bool(analyzer.getDefaultEnablement(program)))
         for opt_name, value in plan.sub_options:
             if opt_name not in existing_option_names:
                 continue
@@ -465,9 +397,7 @@ def record_plan(program: Any, plan: AnalysisPlan, *, partial: bool = False) -> N
             and enabled is False
         )
     }
-    label = (
-        f"{plan.label}+partial" if partial and not plan.label.endswith("+partial") else plan.label
-    )
+    label = f"{plan.label}+partial" if partial and not plan.label.endswith("+partial") else plan.label
     objc_state = (
         OBJC_PENDING
         if plan.defers_objc_messages and _objc_analyzer_applicable(program)
@@ -495,9 +425,7 @@ def _string(options: Any, key: str) -> str | None:
 def _resolved_map(program: Any, *, create: bool) -> Any:
     properties = program.getUsrPropertyManager()
     existing = properties.getVoidPropertyMap(_RESOLVED_MAP)
-    if existing is None and create:
-        return properties.createVoidPropertyMap(_RESOLVED_MAP)
-    return existing
+    return properties.createVoidPropertyMap(_RESOLVED_MAP) if (existing is None and create) else existing
 
 
 def run_analyzer(
@@ -509,11 +437,7 @@ def run_analyzer(
     persist: Callable[[], None] | None = None,
     after: Callable[[Any], None] | None = None,
 ) -> str:
-    """在 ``body`` 上直接调用分析器的 added()；body 为 None 表示整个已加载的内存。返回其日志。
-
-    不走 AutoAnalysisManager 的调度，因此不会顺带触发其他待处理分析。分析器实例带有按次缓存的
-    类元数据，结束后调用 analysisEnded 释放。
-    """
+    """在 ``body`` 上直接调用分析器的 added()；body 为 None 表示整个已加载的内存。返回其日志。"""
 
     from ghidra.app.util.importer import MessageLog
 
@@ -537,16 +461,11 @@ def run_analyzer(
 
 
 def remember_objc_resolved(program: Any, entry: Any) -> None:
-    """记录某个函数的 Objective-C 消息已解析（需在事务内调用）。"""
-
     _resolved_map(program, create=True).add(entry)
 
 
 def mark_objc_messages_resolved(program: Any) -> None:
-    """整个程序跑过 Objective-C 消息分析器后，不再需要按函数按需解析。"""
-
-    state = program.getOptions(_STATE_OPTIONS)
-    state.setString("objc_messages", OBJC_RESOLVED)
+    program.getOptions(_STATE_OPTIONS).setString("objc_messages", OBJC_RESOLVED)
 
 
 def objc_messages_resolved_for(program: Any, function: Any) -> bool:
@@ -560,8 +479,6 @@ def objc_messages_resolved_for(program: Any, function: Any) -> bool:
 
 
 def objc_resolution_available(program: Any) -> bool:
-    """程序以 fast 档位分析过且确实含 Objective-C：反编译前值得按需解析。"""
-
     if read_state(program)["objc_messages"] != OBJC_PENDING:
         return False
     analyzer = _manager(program).getAnalyzer(OBJC_MESSAGE_ANALYZER)
@@ -582,17 +499,13 @@ def resolve_objc_messages(
     if not objc_resolution_available(program):
         return False
     entry = function.getEntryPoint()
-
-    def remember(target: Any) -> None:
-        remember_objc_resolved(target, entry)
-
     run_analyzer(
         program,
         OBJC_MESSAGE_ANALYZER,
         function.getBody(),
         monitor,
         persist=persist,
-        after=remember,
+        after=lambda target: remember_objc_resolved(target, entry),
     )
     return True
 
@@ -600,23 +513,17 @@ def resolve_objc_messages(
 def _fast_flow_helper() -> Any | None:
     try:
         from ghidra.mcp import FastFlowHelper
+        return FastFlowHelper
     except ImportError:
         return None
-    return FastFlowHelper
 
 
 def run_fast_premark_noreturn(program: Any, monitor: Any) -> int | None:
-    """调用 ghidra.mcp.FastFlowHelper.premarkNoReturn 预标已知 noreturn 函数及 stub；不可用时返回 None。"""
-
     helper = _fast_flow_helper()
-    if helper is None:
-        return None
-    return int(helper.premarkNoReturn(program, monitor))
+    return None if helper is None else int(helper.premarkNoReturn(program, monitor))
 
 
 def run_fast_tail_calls(program: Any, monitor: Any, *, threads: int = 1) -> dict[str, int]:
-    """调用 ghidra.mcp.FastFlowHelper.applyFastTailCalls 标记无条件尾调用跳转；不可用时返回空字典。"""
-
     helper = _fast_flow_helper()
     if helper is None:
         return {}
@@ -634,9 +541,9 @@ def run_fast_tail_calls(program: Any, monitor: Any, *, threads: int = 1) -> dict
 def _parallel_const_ref_engine() -> Any | None:
     try:
         from ghidra.mcp import Arm64ParallelConstRefEngine
+        return Arm64ParallelConstRefEngine
     except ImportError:
         return None
-    return Arm64ParallelConstRefEngine
 
 
 def run_parallel_const_refs(
@@ -647,8 +554,6 @@ def run_parallel_const_refs(
     threads: int,
     monitor: Any,
 ) -> dict[str, int] | None:
-    """调用 ghidra.mcp.Arm64ParallelConstRefEngine.buildXrefCache 构建 ARM64 常量引用 CSR 缓存；不可用时返回 None。"""
-
     engine = _parallel_const_ref_engine()
     if engine is None:
         return None
@@ -666,9 +571,9 @@ def run_parallel_const_refs(
 def _parallel_objc_resolver() -> Any | None:
     try:
         from ghidra.mcp import Arm64ObjcParallelResolver
+        return Arm64ObjcParallelResolver
     except ImportError:
         return None
-    return Arm64ObjcParallelResolver
 
 
 def _extract_objc_resolver_stats(raw: Any) -> dict[str, int | bool] | None:
@@ -676,65 +581,52 @@ def _extract_objc_resolver_stats(raw: Any) -> dict[str, int | bool] | None:
         return None
     get_fn = getattr(raw, "get", None)
     if callable(get_fn):
-        resolved_val = get_fn("resolved_calls")
-        scanned_val = get_fn("scanned_functions")
-        applicable_val = get_fn("applicable")
-        skipped_val = get_fn("skipped_large_functions")
         stats: dict[str, int | bool] = {
-            "resolved_calls": 0 if resolved_val is None else int(resolved_val),
-            "scanned_functions": 0 if scanned_val is None else int(scanned_val),
+            "resolved_calls": 0 if (v := get_fn("resolved_calls")) is None else int(v),
+            "scanned_functions": 0 if (v := get_fn("scanned_functions")) is None else int(v),
         }
-        if applicable_val is not None:
-            stats["applicable"] = bool(applicable_val)
-        if skipped_val is not None:
-            stats["skipped_large_functions"] = int(skipped_val)
+        if (applicable := get_fn("applicable")) is not None:
+            stats["applicable"] = bool(applicable)
+        if (skipped := get_fn("skipped_large_functions")) is not None:
+            stats["skipped_large_functions"] = int(skipped)
         return stats
     return {"resolved_calls": int(raw[0]), "scanned_functions": int(raw[1])}
 
 
 def run_parallel_objc_resolver(
-    program: Any,
-    threads: int,
-    monitor: Any,
+    program: Any, threads: int, monitor: Any
 ) -> dict[str, int | bool] | None:
-    """调用 ghidra.mcp.Arm64ObjcParallelResolver 并行解析 ARM64 ObjC 消息调用；不可用时返回 None。"""
-
     resolver = _parallel_objc_resolver()
     if resolver is None:
         return None
     effective_threads = max(1, int(threads))
     resolve_with_stats = getattr(resolver, "resolveWithStats", None)
-    if callable(resolve_with_stats):
-        return _extract_objc_resolver_stats(resolve_with_stats(program, effective_threads, monitor))
-    counts = resolver.resolve(program, effective_threads, monitor)
-    return _extract_objc_resolver_stats(counts)
+    raw = (
+        resolve_with_stats(program, effective_threads, monitor)
+        if callable(resolve_with_stats)
+        else resolver.resolve(program, effective_threads, monitor)
+    )
+    return _extract_objc_resolver_stats(raw)
 
 
 def swift_symbol_names(program: Any) -> list[str]:
-    """按 AbstractDemanglerAnalyzer 的方式（getCleanSymbolName）列出程序里的 Swift 重整名。"""
-
     from ghidra.program.model.symbol import SymbolUtilities
 
-    names = []
-    for symbol in program.getSymbolTable().getAllSymbols(True):
-        name = str(symbol.getName())
-        if name.startswith(_SWIFT_PREFIXES):
-            names.append(str(SymbolUtilities.getCleanSymbolName(name, symbol.getAddress())))
-    return names
+    return [
+        str(SymbolUtilities.getCleanSymbolName(name, symbol.getAddress()))
+        for symbol in program.getSymbolTable().getAllSymbols(True)
+        if (name := str(symbol.getName())).startswith(_SWIFT_PREFIXES)
+    ]
 
 
 @contextmanager
 def swift_symbols_preloaded(program: Any) -> Iterator[list[str]]:
-    """分析前用一个 swift-demangle 进程还原全部 Swift 符号，交给打过补丁的 SwiftNativeDemangler。
-
-    上游 Ghidra 每个符号启动一个进程；补丁（docker/ghidra-patch）先查预载结果，查不到才照旧启动进程，
-    所以任何一步不可用时都只是退回上游行为。yield 的列表在退出时追加一行说明，写进分析日志。
-    """
+    """分析前用一个 swift-demangle 进程还原全部 Swift 符号，交给打过补丁的 SwiftNativeDemangler。"""
 
     notes: list[str] = []
     try:
         from ghidra.app.util.demangler.swift import SwiftDemangler, SwiftNativeDemangler
-    except ImportError:  # 没有 Swift 模块的 Ghidra 安装：照常分析
+    except ImportError:
         yield notes
         return
     if (

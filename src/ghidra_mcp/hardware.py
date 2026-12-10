@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import lru_cache
 import logging
 import math
@@ -13,21 +13,19 @@ import re
 import shutil
 
 _LOGGER = logging.getLogger(__name__)
-
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
 _DECOMPILER_PER_PROCESS_BYTES = 1200 * _MIB
 _CGROUP_UNLIMITED = 1 << 60
 _TMPFS_MIN_FREE_BYTES = 512 * _MIB
 _MOUNTINFO_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+_SUMMARY_EXCLUDED = frozenset(
+    {"tmpfs_dir", "disk_total_bytes", "disk_free_bytes", "disk_index_max_bytes", "disk_min_free_bytes"}
+)
 
 
 def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, value))
-
-
-def _unescape_mountinfo(path: str) -> str:
-    return _MOUNTINFO_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), path)
 
 
 def _read_text_quiet(path: Path) -> str | None:
@@ -41,9 +39,7 @@ def _cgroup_ancestors(root: Path, relpath: str) -> list[Path]:
     cleaned = relpath.strip().lstrip("/")
     if not cleaned:
         return [root]
-    current = root / cleaned
-    ancestors: list[Path] = []
-    root_str = str(root)
+    current, root_str, ancestors = root / cleaned, str(root), []
     while True:
         ancestors.append(current)
         if str(current) == root_str or current.parent == current:
@@ -62,11 +58,9 @@ def _parse_proc_cgroup(content: str) -> tuple[str | None, dict[str, str]]:
         hierarchy_id, controllers, relpath = parts
         if hierarchy_id == "0" and controllers == "":
             v2_path = relpath
-            continue
-        if controllers:
+        elif controllers:
             for controller in controllers.split(","):
-                controller = controller.strip()
-                if controller:
+                if controller := controller.strip():
                     v1_paths[controller] = relpath
     return v2_path, v1_paths
 
@@ -82,46 +76,37 @@ def _detect_affinity_cpus() -> int:
     return max(1, os.cpu_count() or 1)
 
 
+def _parse_cpu_ratio(quota_s: str, period_s: str) -> float | None:
+    try:
+        quota, period = int(quota_s), int(period_s)
+    except ValueError:
+        return None
+    return quota / period if quota > 0 and period > 0 else None
+
+
 def _detect_cgroup_v2_cpu(cgroup_root: Path, v2_relpath: str) -> float | None:
-    best: float | None = None
+    limits = []
     for directory in _cgroup_ancestors(cgroup_root, v2_relpath):
         text = _read_text_quiet(directory / "cpu.max")
-        if not text:
-            continue
-        tokens = text.strip().split()
-        if len(tokens) < 2 or tokens[0] == "max":
-            continue
-        try:
-            quota = int(tokens[0])
-            period = int(tokens[1])
-        except ValueError:
-            continue
-        if quota > 0 and period > 0:
-            limit = quota / period
-            best = limit if best is None else min(best, limit)
-    return best
+        tokens = text.strip().split() if text else []
+        if len(tokens) >= 2 and tokens[0] != "max":
+            if (ratio := _parse_cpu_ratio(tokens[0], tokens[1])) is not None:
+                limits.append(ratio)
+    return min(limits) if limits else None
 
 
 def _detect_cgroup_v1_cpu(cgroup_root: Path, v1_relpath: str) -> float | None:
-    best: float | None = None
+    limits = []
     for subsys in ("cpu", "cpu,cpuacct"):
         subsys_root = cgroup_root / subsys
         if not subsys_root.exists():
             continue
         for directory in _cgroup_ancestors(subsys_root, v1_relpath):
-            quota_text = _read_text_quiet(directory / "cpu.cfs_quota_us")
-            period_text = _read_text_quiet(directory / "cpu.cfs_period_us")
-            if not quota_text or not period_text:
-                continue
-            try:
-                quota = int(quota_text.strip())
-                period = int(period_text.strip())
-            except ValueError:
-                continue
-            if quota > 0 and period > 0:
-                limit = quota / period
-                best = limit if best is None else min(best, limit)
-    return best
+            q = _read_text_quiet(directory / "cpu.cfs_quota_us")
+            p = _read_text_quiet(directory / "cpu.cfs_period_us")
+            if q and p and (ratio := _parse_cpu_ratio(q.strip(), p.strip())) is not None:
+                limits.append(ratio)
+    return min(limits) if limits else None
 
 
 def detect_effective_cpus(
@@ -132,39 +117,30 @@ def detect_effective_cpus(
     """探测容器/宿主机有效 CPU 核数（亲和核数与 cgroup v2/v1 配额取最小值并向下取整）。"""
 
     candidates: list[float] = [float(_detect_affinity_cpus())]
-    cgroup_text = _read_text_quiet(proc_cgroup_path)
-    if cgroup_text:
+    if cgroup_text := _read_text_quiet(proc_cgroup_path):
         v2_path, v1_paths = _parse_proc_cgroup(cgroup_text)
-        if v2_path is not None:
-            v2_limit = _detect_cgroup_v2_cpu(cgroup_root, v2_path)
-            if v2_limit is not None:
-                candidates.append(v2_limit)
-        if "cpu" in v1_paths:
-            v1_limit = _detect_cgroup_v1_cpu(cgroup_root, v1_paths["cpu"])
-            if v1_limit is not None:
-                candidates.append(v1_limit)
-    c_eff = min(candidates)
-    return max(1, int(math.floor(c_eff + 1e-6)))
+        if v2_path is not None and (v2 := _detect_cgroup_v2_cpu(cgroup_root, v2_path)) is not None:
+            candidates.append(v2)
+        if "cpu" in v1_paths and (v1 := _detect_cgroup_v1_cpu(cgroup_root, v1_paths["cpu"])) is not None:
+            candidates.append(v1)
+    return max(1, int(math.floor(min(candidates) + 1e-6)))
 
 
 def _detect_host_memory_bytes(proc_meminfo_path: Path = Path("/proc/meminfo")) -> int:
-    meminfo = _read_text_quiet(proc_meminfo_path)
-    if meminfo:
+    if meminfo := _read_text_quiet(proc_meminfo_path):
         for line in meminfo.splitlines():
             if line.startswith("MemTotal:"):
                 tokens = line.split()
                 if len(tokens) >= 2:
                     try:
-                        kb = int(tokens[1])
-                        if kb > 0:
+                        if (kb := int(tokens[1])) > 0:
                             return kb * 1024
                     except ValueError:
                         pass
                 break
     if hasattr(os, "sysconf"):
         try:
-            page_size = int(os.sysconf("SC_PAGE_SIZE"))
-            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            page_size, phys_pages = int(os.sysconf("SC_PAGE_SIZE")), int(os.sysconf("SC_PHYS_PAGES"))
             if page_size > 0 and phys_pages > 0:
                 return page_size * phys_pages
         except (OSError, ValueError):
@@ -173,49 +149,41 @@ def _detect_host_memory_bytes(proc_meminfo_path: Path = Path("/proc/meminfo")) -
 
 
 def _parse_cgroup_memory_limit(text: str | None) -> int | None:
-    if not text:
-        return None
-    stripped = text.strip()
+    stripped = text.strip() if text else ""
     if not stripped or stripped == "max":
         return None
     try:
         value = int(stripped)
     except ValueError:
         return None
-    if value <= 0 or value >= _CGROUP_UNLIMITED:
-        return None
-    return value
+    return value if 0 < value < _CGROUP_UNLIMITED else None
 
 
 def _detect_cgroup_v2_memory(cgroup_root: Path, v2_relpath: str) -> int | None:
-    best: int | None = None
-    for directory in _cgroup_ancestors(cgroup_root, v2_relpath):
-        for filename in ("memory.max", "memory.high"):
-            limit = _parse_cgroup_memory_limit(_read_text_quiet(directory / filename))
-            if limit is not None:
-                best = limit if best is None else min(best, limit)
-    return best
+    limits = [
+        limit
+        for directory in _cgroup_ancestors(cgroup_root, v2_relpath)
+        for filename in ("memory.max", "memory.high")
+        if (limit := _parse_cgroup_memory_limit(_read_text_quiet(directory / filename))) is not None
+    ]
+    return min(limits) if limits else None
 
 
 def _detect_cgroup_v1_memory(cgroup_root: Path, v1_relpath: str) -> int | None:
     mem_root = cgroup_root / "memory"
     if not mem_root.exists():
         return None
-    best: int | None = None
+    limits: list[int] = []
     for directory in _cgroup_ancestors(mem_root, v1_relpath):
-        limit = _parse_cgroup_memory_limit(_read_text_quiet(directory / "memory.limit_in_bytes"))
-        if limit is not None:
-            best = limit if best is None else min(best, limit)
-        stat_text = _read_text_quiet(directory / "memory.stat")
-        if stat_text:
+        if (limit := _parse_cgroup_memory_limit(_read_text_quiet(directory / "memory.limit_in_bytes"))) is not None:
+            limits.append(limit)
+        if stat_text := _read_text_quiet(directory / "memory.stat"):
             for line in stat_text.splitlines():
                 if line.startswith("hierarchical_memory_limit "):
-                    _, _, raw = line.partition(" ")
-                    h_limit = _parse_cgroup_memory_limit(raw)
-                    if h_limit is not None:
-                        best = h_limit if best is None else min(best, h_limit)
+                    if (h_limit := _parse_cgroup_memory_limit(line.partition(" ")[2])) is not None:
+                        limits.append(h_limit)
                     break
-    return best
+    return min(limits) if limits else None
 
 
 def detect_effective_memory_bytes(
@@ -227,17 +195,12 @@ def detect_effective_memory_bytes(
     """探测容器/宿主机有效内存上限（字节）。"""
 
     candidates: list[int] = [_detect_host_memory_bytes(proc_meminfo_path)]
-    cgroup_text = _read_text_quiet(proc_cgroup_path)
-    if cgroup_text:
+    if cgroup_text := _read_text_quiet(proc_cgroup_path):
         v2_path, v1_paths = _parse_proc_cgroup(cgroup_text)
-        if v2_path is not None:
-            v2_limit = _detect_cgroup_v2_memory(cgroup_root, v2_path)
-            if v2_limit is not None:
-                candidates.append(v2_limit)
-        if "memory" in v1_paths:
-            v1_limit = _detect_cgroup_v1_memory(cgroup_root, v1_paths["memory"])
-            if v1_limit is not None:
-                candidates.append(v1_limit)
+        if v2_path is not None and (v2 := _detect_cgroup_v2_memory(cgroup_root, v2_path)) is not None:
+            candidates.append(v2)
+        if "memory" in v1_paths and (v1 := _detect_cgroup_v1_memory(cgroup_root, v1_paths["memory"])) is not None:
+            candidates.append(v1)
     return max(1, min(candidates))
 
 
@@ -247,26 +210,20 @@ def _parse_mountinfo_fstypes(mountinfo_text: str) -> list[tuple[str, str]]:
         left, sep, right = raw_line.partition(" - ")
         if not sep:
             continue
-        left_parts = left.split()
-        right_parts = right.split()
-        if len(left_parts) < 5 or not right_parts:
-            continue
-        mount_point = _unescape_mountinfo(left_parts[4])
-        fstype = right_parts[0]
-        mounts.append((mount_point, fstype))
+        left_parts, right_parts = left.split(), right.split()
+        if len(left_parts) >= 5 and right_parts:
+            mp = _MOUNTINFO_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), left_parts[4])
+            mounts.append((mp, right_parts[0]))
     return mounts
 
 
 def _fstype_for_path(path_str: str, mounts: list[tuple[str, str]]) -> str | None:
     normalized = os.path.normpath(path_str)
-    best_len = -1
-    best_fstype: str | None = None
+    best_len, best_fstype = -1, None
     for mount_point, fstype in mounts:
         mp = os.path.normpath(mount_point)
-        matched = normalized == mp or mp == "/" or normalized.startswith(mp + "/")
-        if matched and len(mp) > best_len:
-            best_len = len(mp)
-            best_fstype = fstype
+        if (normalized == mp or mp == "/" or normalized.startswith(mp + "/")) and len(mp) > best_len:
+            best_len, best_fstype = len(mp), fstype
     return best_fstype
 
 
@@ -287,20 +244,13 @@ def detect_tmpfs(
     """通过 /proc/self/mountinfo 验证真实可写 tmpfs 并计算双重钳制预算。"""
 
     mountinfo_text = _read_text_quiet(mountinfo_path)
-    if not mountinfo_text:
-        return None, 0
-    mounts = _parse_mountinfo_fstypes(mountinfo_text)
+    mounts = _parse_mountinfo_fstypes(mountinfo_text) if mountinfo_text else []
     if not mounts:
         return None, 0
 
     env = os.environ if environ is None else environ
-    candidates: list[str] = []
     configured = (env.get("GHIDRA_MCP_TMPFS_DIR") or "").strip()
-    if configured:
-        candidates.append(configured)
-    for default_dir in ("/dev/shm", "/tmp"):
-        if default_dir not in candidates:
-            candidates.append(default_dir)
+    candidates = list(dict.fromkeys(([configured] if configured else []) + ["/dev/shm", "/tmp"]))
 
     for candidate in candidates:
         cand_path = Path(candidate)
@@ -321,8 +271,7 @@ def detect_tmpfs(
         if budget > 0:
             return cand_path, budget
         _LOGGER.info(
-            "检测到 tmpfs %s 仅剩 %.0f MiB（< 512 MiB），自动回退至磁盘暂存；"
-            "建议容器配置 --shm-size=%dg",
+            "检测到 tmpfs %s 仅剩 %.0f MiB（< 512 MiB），自动回退至磁盘暂存；建议容器配置 --shm-size=%dg",
             cand_path,
             free_bytes / _MIB,
             max(2, int(round(0.20 * (memory_bytes / _GIB)))),
@@ -401,47 +350,37 @@ class HardwareProfile:
         return max(1, self.disk_min_free_bytes // _GIB)
 
     def effective_analysis_weight(self, size_mb: float) -> int:
-        if size_mb < 20:
-            raw = 1
-        elif size_mb < 80:
-            raw = 3
-        elif size_mb < 180:
-            raw = 8
-        else:
-            raw = 20
+        raw = 1 if size_mb < 20 else (3 if size_mb < 80 else (8 if size_mb < 180 else 20))
         return min(raw, self.analysis_weight_budget)
 
     def jvm_extra_args(self) -> tuple[str, ...]:
         """生成 JVM 启动调优参数（不含 -Xmx，由 GhidraRuntime 独立拼装）。"""
 
-        args: list[str] = [f"-Xms{self.jvm_xms_gib}g", "-XX:+UseCompactObjectHeaders"]
-        if self.jvm_gc == "g1":
-            args.extend(
-                [
-                    "-XX:+UseG1GC",
-                    "-XX:MaxGCPauseMillis=100",
-                    "-XX:G1HeapRegionSize=16m",
-                    "-XX:G1PeriodicGCInterval=60000",
-                    f"-XX:ParallelGCThreads={self.jvm_parallel_gc_threads}",
-                ]
-            )
-        else:
-            args.extend(
-                [
-                    "-XX:+UseZGC",
-                    "-XX:ZUncommitDelay=30",
-                    f"-XX:ParallelGCThreads={self.jvm_parallel_gc_threads}",
-                    f"-XX:ConcGCThreads={self.jvm_conc_gc_threads}",
-                ]
-            )
-        args.extend(
+        gc_args = (
             [
-                f"-XX:ActiveProcessorCount={self.effective_cpus}",
-                f"-Dcpu.core.override={self.ghidra_cpu_override}",
-                f"-Dghidra.mcp.db.cache.mb={self.ghidra_buffer_mgr_mb}",
-                "-Dghidra.mcp.db.checkpoints=2",
+                "-XX:+UseG1GC",
+                "-XX:MaxGCPauseMillis=100",
+                "-XX:G1HeapRegionSize=16m",
+                "-XX:G1PeriodicGCInterval=60000",
+                f"-XX:ParallelGCThreads={self.jvm_parallel_gc_threads}",
+            ]
+            if self.jvm_gc == "g1"
+            else [
+                "-XX:+UseZGC",
+                "-XX:ZUncommitDelay=30",
+                f"-XX:ParallelGCThreads={self.jvm_parallel_gc_threads}",
+                f"-XX:ConcGCThreads={self.jvm_conc_gc_threads}",
             ]
         )
+        args = [
+            f"-Xms{self.jvm_xms_gib}g",
+            "-XX:+UseCompactObjectHeaders",
+            *gc_args,
+            f"-XX:ActiveProcessorCount={self.effective_cpus}",
+            f"-Dcpu.core.override={self.ghidra_cpu_override}",
+            f"-Dghidra.mcp.db.cache.mb={self.ghidra_buffer_mgr_mb}",
+            "-Dghidra.mcp.db.checkpoints=2",
+        ]
         if self.tmpfs_dir is not None and self.tmpfs_staging_bytes > 0:
             args.append(f"-Djava.io.tmpdir={self.tmpfs_dir}")
         return tuple(args)
@@ -449,41 +388,20 @@ class HardwareProfile:
     def summary(self) -> dict[str, object]:
         """输出用于 /health?verbose=1 与启动日志的配额摘要（不暴露自定义宿主机路径）。"""
 
-        return {
-            "effective_cpus": self.effective_cpus,
-            "memory_bytes": self.memory_bytes,
-            "memory_gib": round(self.memory_gib, 2),
-            "jvm_xmx_gib": self.jvm_xmx_gib,
-            "jvm_xms_gib": self.jvm_xms_gib,
-            "jvm_gc": self.jvm_gc,
-            "jvm_parallel_gc_threads": self.jvm_parallel_gc_threads,
-            "jvm_conc_gc_threads": self.jvm_conc_gc_threads,
-            "ghidra_cpu_override": self.ghidra_cpu_override,
-            "ghidra_buffer_mgr_mb": self.ghidra_buffer_mgr_mb,
-            "tool_workers": self.tool_workers,
-            "analysis_workers": self.analysis_workers,
-            "analysis_weight_budget": self.analysis_weight_budget,
-            "native_budget_bytes": self.native_budget_bytes,
-            "native_budget_gib": round(self.native_budget_bytes / _GIB, 2),
-            "decompiler_pool_max": self.decompiler_pool_max,
-            "decompiler_live_limit": self.decompiler_live_limit,
-            "triage_decompile_workers": self.triage_decompile_workers,
-            "engine_threads": self.engine_threads,
-            "scan_threads": self.scan_threads,
-            "sqlite_mmap_bytes": self.sqlite_mmap_bytes,
-            "sqlite_ro_cache_kb": self.sqlite_ro_cache_kb,
-            "sqlite_build_cache_mb": self.sqlite_build_cache_mb,
-            "sqlite_cache_mb": self.sqlite_cache_mb,
-            "sqlite_threads": self.sqlite_threads,
-            "sqlite_domain_builders": self.sqlite_domain_builders,
-            "artifact_cache_max_mb": self.artifact_cache_max_mb,
-            "prewarm_workers": self.prewarm_workers,
-            "tmpfs_enabled": self.tmpfs_dir is not None and self.tmpfs_staging_bytes > 0,
-            "tmpfs_staging_bytes": self.tmpfs_staging_bytes,
-            "tmpfs_staging_mb": self.tmpfs_staging_bytes // _MIB,
-            "disk_index_max_gb": self.disk_index_max_gb,
-            "disk_min_free_gb": self.disk_min_free_gb,
+        data: dict[str, object] = {
+            f.name: getattr(self, f.name) for f in fields(self) if f.name not in _SUMMARY_EXCLUDED
         }
+        data.update(
+            {
+                "memory_gib": round(self.memory_gib, 2),
+                "native_budget_gib": round(self.native_budget_bytes / _GIB, 2),
+                "tmpfs_enabled": self.tmpfs_dir is not None and self.tmpfs_staging_bytes > 0,
+                "tmpfs_staging_mb": self.tmpfs_staging_bytes // _MIB,
+                "disk_index_max_gb": self.disk_index_max_gb,
+                "disk_min_free_gb": self.disk_min_free_gb,
+            }
+        )
+        return data
 
 
 def build_hardware_profile(
@@ -499,13 +417,9 @@ def build_hardware_profile(
 
     cpus = max(1, int(effective_cpus))
     mem_bytes = max(1, int(memory_bytes))
-    m_gib = mem_bytes / _GIB
-    m_mib = mem_bytes / _MIB
+    m_gib, m_mib = mem_bytes / _GIB, mem_bytes / _MIB
 
     raw_xmx = int(0.55 * m_gib)
-    # Linux cgroup 下 ZGC 基于 memfd/shmem 多重映射记账，在 <128 GiB 容器（如 88 GiB）上
-    # 48g 堆会膨胀至 ~69 GiB shmem 触发内核直接内存回收抖动；因此 <128 GiB 统一封顶 31g G1GC
-    #（享受 Compressed OOPs 且配合 G1PeriodicGCInterval 主动归还闲置内存），>=128 GiB 再启用 ZGC。
     if m_gib < 8.0:
         jvm_xmx_gib = _clamp(raw_xmx, 1, 31)
     elif m_gib < 128.0:
@@ -514,20 +428,6 @@ def build_hardware_profile(
         jvm_xmx_gib = 31
     else:
         jvm_xmx_gib = _clamp(raw_xmx, 4, 64)
-    jvm_xms_gib = 1
-
-    # JDK 25 Generational ZGC + ZUncommitDelay=30 + 低 Xms，空闲 RSS 可自动归还至 ~1-2 GiB，
-    # 负载时动态扩容至 jvm_xmx_gib，避免 -Xms15g + -XX:+AlwaysPreTouch 锁死 16.7 GiB 空闲内存。
-    jvm_gc = "zgc"
-    jvm_parallel_gc_threads = _clamp(cpus // 4, 2, 16)
-    jvm_conc_gc_threads = _clamp(cpus // 10, 2, 8)
-
-    ghidra_cpu_override = _clamp(cpus // 2, 2, 32)
-    ghidra_buffer_mgr_mb = _clamp(int(jvm_xmx_gib * 1024 * 0.032), 64, 1536)
-
-    tool_workers = scale_tool_workers(cpus)
-    analysis_workers = scale_analysis_workers(cpus)
-    analysis_weight_budget = _clamp(min(int(0.75 * cpus), int(0.55 * m_gib)), 3, 48)
 
     effective_tmpfs_dir = tmpfs_dir if tmpfs_staging_bytes > 0 else None
     effective_tmpfs_bytes = max(0, int(tmpfs_staging_bytes)) if effective_tmpfs_dir else 0
@@ -535,62 +435,45 @@ def build_hardware_profile(
         max(2 * _GIB, int(0.15 * mem_bytes)) if mem_bytes >= 8 * _GIB else int(0.25 * mem_bytes)
     )
     native_budget_bytes = max(
-        0,
-        mem_bytes - jvm_xmx_gib * _GIB - effective_tmpfs_bytes - os_and_nonheap_reserve,
+        0, mem_bytes - jvm_xmx_gib * _GIB - effective_tmpfs_bytes - os_and_nonheap_reserve
     )
-
     decompiler_pool_max = _clamp(min(cpus, int(0.40 * m_gib)), 4, 32)
-    decompiler_live_limit = max(
-        1, min(cpus, int(native_budget_bytes // _DECOMPILER_PER_PROCESS_BYTES), 32)
-    )
-    triage_decompile_workers = _clamp(min(decompiler_pool_max, cpus // 2), 2, 24)
-    engine_threads = _clamp(cpus // 2, 2, 32)
-    scan_threads = max(1, min(cpus, 16))
-
-    sqlite_mmap_bytes = _clamp(int(0.10 * mem_bytes), 256 * _MIB, 8 * _GIB)
-    sqlite_ro_cache_kb = _clamp(int(1024 * m_gib), 16384, 65536)
-    sqlite_build_cache_mb = _clamp(int(16 * m_gib), 128, 1536)
-    sqlite_cache_mb = _clamp(int(m_mib * 0.02), 32, 512)
-    sqlite_threads = max(1, min(cpus, 8))
-    sqlite_domain_builders = _clamp(cpus // 4, 1, 5)
-
-    artifact_cache_max_mb = _clamp(int(0.08 * m_mib), 512, 8192)
-    prewarm_workers = _clamp(cpus // 8, 1, 8)
 
     if disk_total_bytes > 0:
         disk_index_max_bytes = _clamp(int(disk_total_bytes * 0.35), 4 * _GIB, 200 * _GIB)
         disk_min_free_bytes = _clamp(int(disk_total_bytes * 0.08), 2 * _GIB, 32 * _GIB)
     else:
-        disk_index_max_bytes = 50 * _GIB
-        disk_min_free_bytes = 10 * _GIB
+        disk_index_max_bytes, disk_min_free_bytes = 50 * _GIB, 10 * _GIB
 
     return HardwareProfile(
         effective_cpus=cpus,
         memory_bytes=mem_bytes,
         jvm_xmx_gib=jvm_xmx_gib,
-        jvm_xms_gib=jvm_xms_gib,
-        jvm_gc=jvm_gc,
-        jvm_parallel_gc_threads=jvm_parallel_gc_threads,
-        jvm_conc_gc_threads=jvm_conc_gc_threads,
-        ghidra_cpu_override=ghidra_cpu_override,
-        ghidra_buffer_mgr_mb=ghidra_buffer_mgr_mb,
-        tool_workers=tool_workers,
-        analysis_workers=analysis_workers,
-        analysis_weight_budget=analysis_weight_budget,
+        jvm_xms_gib=1,
+        jvm_gc="zgc",
+        jvm_parallel_gc_threads=_clamp(cpus // 4, 2, 16),
+        jvm_conc_gc_threads=_clamp(cpus // 10, 2, 8),
+        ghidra_cpu_override=_clamp(cpus // 2, 2, 32),
+        ghidra_buffer_mgr_mb=_clamp(int(jvm_xmx_gib * 1024 * 0.032), 64, 1536),
+        tool_workers=scale_tool_workers(cpus),
+        analysis_workers=scale_analysis_workers(cpus),
+        analysis_weight_budget=_clamp(min(int(0.75 * cpus), int(0.55 * m_gib)), 3, 48),
         native_budget_bytes=native_budget_bytes,
         decompiler_pool_max=decompiler_pool_max,
-        decompiler_live_limit=decompiler_live_limit,
-        triage_decompile_workers=triage_decompile_workers,
-        engine_threads=engine_threads,
-        scan_threads=scan_threads,
-        sqlite_mmap_bytes=sqlite_mmap_bytes,
-        sqlite_ro_cache_kb=sqlite_ro_cache_kb,
-        sqlite_build_cache_mb=sqlite_build_cache_mb,
-        sqlite_cache_mb=sqlite_cache_mb,
-        sqlite_threads=sqlite_threads,
-        sqlite_domain_builders=sqlite_domain_builders,
-        artifact_cache_max_mb=artifact_cache_max_mb,
-        prewarm_workers=prewarm_workers,
+        decompiler_live_limit=max(
+            1, min(cpus, int(native_budget_bytes // _DECOMPILER_PER_PROCESS_BYTES), 32)
+        ),
+        triage_decompile_workers=_clamp(min(decompiler_pool_max, cpus // 2), 2, 24),
+        engine_threads=_clamp(cpus // 2, 2, 32),
+        scan_threads=max(1, min(cpus, 16)),
+        sqlite_mmap_bytes=_clamp(int(0.10 * mem_bytes), 256 * _MIB, 8 * _GIB),
+        sqlite_ro_cache_kb=_clamp(int(1024 * m_gib), 16384, 65536),
+        sqlite_build_cache_mb=_clamp(int(16 * m_gib), 128, 1536),
+        sqlite_cache_mb=_clamp(int(m_mib * 0.02), 32, 512),
+        sqlite_threads=max(1, min(cpus, 8)),
+        sqlite_domain_builders=_clamp(cpus // 4, 1, 5),
+        artifact_cache_max_mb=_clamp(int(0.08 * m_mib), 512, 8192),
+        prewarm_workers=_clamp(cpus // 8, 1, 8),
         tmpfs_dir=effective_tmpfs_dir,
         tmpfs_staging_bytes=effective_tmpfs_bytes,
         disk_total_bytes=max(0, int(disk_total_bytes)),

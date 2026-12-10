@@ -512,13 +512,13 @@ def test_decompile_function_uses_write_lock_only_when_objc_resolve_is_needed(
 
     async def exercise() -> None:
         nonlocal parallel_barrier
-        # 1. pending=True + resolve_objc=True -> exclusive write lock (never overlaps).
-        parallel_barrier = None
+        # 1. pending=True + resolve_objc=True -> still shared read lock (no write-lock convoy).
+        parallel_barrier = threading.Barrier(2)
         await asyncio.gather(
             tool.run({"program_id": "p1", "address": "00400010"}),
             tool.run({"program_id": "p1", "address": "00400010"}),
         )
-        assert probe.max_per_program["p1"] == 1
+        assert probe.max_per_program["p1"] == 2
 
         # 2. pending=True + resolve_objc=False -> shared read lock (runs in parallel).
         parallel_barrier = threading.Barrier(2)
@@ -537,14 +537,14 @@ def test_decompile_function_uses_write_lock_only_when_objc_resolve_is_needed(
         )
         assert probe.max_per_program["p1"] == 2
 
-        # Unresolved address still takes exclusive write lock.
+        # Unresolved address also stays on shared read lock (no write-lock convoy).
         probe.max_per_program["p1"] = 0
-        parallel_barrier = None
+        parallel_barrier = threading.Barrier(2)
         await asyncio.gather(
             tool.run({"program_id": "p1", "address": "00400020"}),
             tool.run({"program_id": "p1", "address": "00400020"}),
         )
-        assert probe.max_per_program["p1"] == 1
+        assert probe.max_per_program["p1"] == 2
 
         # 4. Once resolved / circuit-broken (pending=False) -> default resolve_objc=True runs in parallel.
         workspace.pending = False

@@ -163,15 +163,24 @@ def test_imports_resolve_acquires_sibling_read_lock_and_caches_exports_map(monke
     # 只扫描一次入口点并写入 exports_map 缓存
     assert len(entry_iters) == 1
     assert ("kit", "exports_map") in artifact_cache
-    # 兄弟会话读锁被成对获取并释放，且在返回前已全部释放
-    assert lock_events == [("enter", "kit"), ("exit", "kit")]
+    # 先释放主会话读锁再按个获取兄弟会话读锁，绝不同时持有两把 ProgramLocks
+    assert lock_events == [("enter", "app"), ("exit", "app"), ("enter", "kit"), ("exit", "kit")]
     assert not real_locks.is_held("kit")
 
     # 第二次调用复用缓存的 exports_map，不再遍历 Ghidra 符号表
     report2 = handler("app")
     assert report2["resolved_total"] == 2
     assert len(entry_iters) == 1
-    assert lock_events == [("enter", "kit"), ("exit", "kit"), ("enter", "kit"), ("exit", "kit")]
+    assert lock_events == [
+        ("enter", "app"),
+        ("exit", "app"),
+        ("enter", "kit"),
+        ("exit", "kit"),
+        ("enter", "app"),
+        ("exit", "app"),
+        ("enter", "kit"),
+        ("exit", "kit"),
+    ]
 
 
 def test_imports_resolve_skips_sibling_closed_while_acquiring_lock(monkeypatch) -> None:

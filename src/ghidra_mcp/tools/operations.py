@@ -5,6 +5,7 @@ from typing import Any, Callable, Literal
 from mcp.types import ToolAnnotations
 
 from .. import analyzers as profiles, memory_cache
+from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -111,6 +112,13 @@ def register_operation_tools(
             )
             if fast_res is not None:
                 return fast_res
+        from ..server import in_busy_bypass
+
+        if in_busy_bypass():
+            raise ProgramBusyError(
+                f"program_busy：程序 {program_id} 正在分析且内存镜像不可用或无法在镜像中完成检索；"
+                "请等待分析完成后重试"
+            )
         api = workspace.get(program_id)
         start_addr = _address(api, start_address) if start_address is not None else None
         results: list[str] = []

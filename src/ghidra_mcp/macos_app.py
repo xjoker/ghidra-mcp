@@ -169,6 +169,10 @@ def _build_report(
     }
 
 
+def _is_safe_executable_name(name: str) -> bool:
+    return bool(name) and "/" not in name and "\\" not in name and ".." not in name and "\x00" not in name
+
+
 def _inspect_macos_app_dir(path: Path) -> dict[str, object]:
     app_dir: Path | None = None
     if (path / "Contents" / "Info.plist").is_file():
@@ -182,15 +186,19 @@ def _inspect_macos_app_dir(path: Path) -> dict[str, object]:
         raise MacosAppError("目录中未找到 *.app/Contents/Info.plist")
 
     info_file = app_dir / "Contents" / "Info.plist"
-    raw_plist = info_file.read_bytes()[:_MAX_PLIST_BYTES]
+    with info_file.open("rb") as stream:
+        raw_plist = stream.read(_MAX_PLIST_BYTES)
     info_plist = _parse_plist_bytes(raw_plist)
 
     exec_name = info_plist.get("CFBundleExecutable")
     exec_info: dict[str, Any] | None = None
     if isinstance(exec_name, str) and exec_name:
+        if not _is_safe_executable_name(exec_name):
+            raise MacosAppError("非法的 CFBundleExecutable：禁止路径分隔符或路径穿越")
         exec_file = app_dir / "Contents" / "MacOS" / exec_name
         if exec_file.is_file():
-            exec_bytes = exec_file.read_bytes()[:_MAX_EXEC_BYTES]
+            with exec_file.open("rb") as stream:
+                exec_bytes = stream.read(_MAX_EXEC_BYTES)
             rel_exec = f"{app_dir.name}/Contents/MacOS/{exec_name}"
             exec_info = _inspect_executable_bytes(exec_bytes, rel_exec)
 
@@ -230,6 +238,8 @@ def inspect_macos_app(path: Path) -> dict[str, object]:
         exec_name = info_plist.get("CFBundleExecutable")
         exec_info: dict[str, Any] | None = None
         if isinstance(exec_name, str) and exec_name:
+            if not _is_safe_executable_name(exec_name):
+                raise MacosAppError("非法的 CFBundleExecutable：禁止路径分隔符或路径穿越")
             exec_member = str(PurePosixPath(app_root) / "Contents" / "MacOS" / exec_name)
             if exec_member in names:
                 exec_bytes = read_member(archive, exec_member, _MAX_EXEC_BYTES)

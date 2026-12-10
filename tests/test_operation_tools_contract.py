@@ -695,3 +695,45 @@ def test_memory_search_wildcard_pagination_with_next_address(
             monkeypatch.undo()
     finally:
         mirror.close()
+
+
+def test_memory_search_in_busy_bypass_raises_busy_instead_of_lockless_program_get(
+    monkeypatch,
+) -> None:
+    from ghidra_mcp import memory_cache, server
+    from ghidra_mcp.analysis_jobs import ProgramBusyError
+
+    get_calls: list[str] = []
+
+    class StrictNoGetWS(FakeWorkspace):
+        def __init__(self, mirror: object | None) -> None:
+            super().__init__()
+            self._mirror = mirror
+
+        def get_existing_memory_mirror(self, _pid: str):
+            return self._mirror
+
+        def get(self, program_id: str):
+            get_calls.append(program_id)
+            raise AssertionError("workspace.get() must not be called in busy bypass")
+
+    monkeypatch.setattr(server, "in_busy_bypass", lambda: True)
+
+    # Case 1: mirror is missing
+    ws_missing = StrictNoGetWS(mirror=None)
+    registry1 = ToolRegistry(max_default_tools=None)
+    _register(registry1, ws_missing)
+    search1 = {t.name: t.handler for t in registry1.enabled_tools()}["memory_search"]
+    with pytest.raises(ProgramBusyError):
+        search1("p", "90 91")
+    assert get_calls == []
+
+    # Case 2: mirror exists, but fast search returns None (e.g. unmapped start_address)
+    ws_fallback = StrictNoGetWS(mirror=object())
+    monkeypatch.setattr(memory_cache, "search_bytes_in_mirror", lambda *a, **kw: None)
+    registry2 = ToolRegistry(max_default_tools=None)
+    _register(registry2, ws_fallback)
+    search2 = {t.name: t.handler for t in registry2.enabled_tools()}["memory_search"]
+    with pytest.raises(ProgramBusyError):
+        search2("p", "90 91", start_address="00400000")
+    assert get_calls == []

@@ -265,12 +265,15 @@ def register_reverse_tools(
         program = api.getCurrentProgram()
         function = _function_at(api, address)
         old_signature = _prototype(function)
+        old_name = str(function.getName())
         definition = _parse_signature(program, function, text)
         with program_transaction(
             program,
             "Set function signature",
             persist=lambda: _save_with_options(
-                program_id, preserve_search_index=True, preserve_memory_mirror=True
+                program_id,
+                preserve_search_index=str(function.getName()) == old_name,
+                preserve_memory_mirror=True,
             ),
         ):
             _apply_signature(program, function.getEntryPoint(), definition)

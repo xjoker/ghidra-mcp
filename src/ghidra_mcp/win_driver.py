@@ -415,7 +415,11 @@ def _resolve_driver_entry_and_unload(
     # 若入口 RVA 对应函数尚未匹配，尝试按入口地址定位
     if driver_entry_fn is None and gs_wrapper is None and isinstance(pe_report, dict):
         header = pe_report.get("header")
-        entry_rva = header.get("entry_point_rva") if isinstance(header, dict) else None
+        entry_rva = (
+            (header.get("entry_rva") or header.get("entry_point_rva"))
+            if isinstance(header, dict)
+            else None
+        )
         get_base = getattr(program, "getImageBase", None)
         if isinstance(entry_rva, int) and entry_rva > 0 and callable(get_base):
             try:

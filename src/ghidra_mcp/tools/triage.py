@@ -500,37 +500,48 @@ def register_triage_tools(
             raise ToolInputError("offset 不得小于 0")
         if names is not None and (not names or len(names) > _MAX_NAMES):
             raise ToolInputError("names 必须是 1 到 1000 个符号名")
-        program = workspace.get(program_id).getCurrentProgram()
-        format_name = _format_of(program)
-        arch = _arch(program)
-        source, siblings, busy, exports_by_sibling = _siblings(
-            workspace, analysis_jobs, program_id, arch=arch
-        )
+        ensure_idle = getattr(analysis_jobs, "ensure_idle", None)
+        if callable(ensure_idle):
+            ensure_idle(program_id)
+        program_locks = getattr(analysis_jobs, "program_locks", None)
+        hold_read = getattr(program_locks, "hold_read", None)
         wanted = None if names is None else {item.strip() for item in names}
         entries: list[ImportEntry] = []
         truncated = False
-        for location in _imports(program):
-            row = _location_json(location)
-            if wanted is not None and not wanted & set(crossbinary.name_variants(str(row["name"]))):
-                continue
-            if len(entries) >= _MAX_IMPORTS:
-                truncated = True
-                break
-            entries.append(
-                ImportEntry(
-                    str(row["name"]),
-                    str(row["library"]),
-                    row["address"] or row["external_address"],
+        guard = hold_read(program_id) if callable(hold_read) else nullcontext()
+        with guard:
+            if callable(ensure_idle):
+                ensure_idle(program_id)
+            program = workspace.get(program_id).getCurrentProgram()
+            format_name = _format_of(program)
+            arch = _arch(program)
+            for location in _imports(program):
+                row = _location_json(location)
+                if wanted is not None and not wanted & set(
+                    crossbinary.name_variants(str(row["name"]))
+                ):
+                    continue
+                if len(entries) >= _MAX_IMPORTS:
+                    truncated = True
+                    break
+                entries.append(
+                    ImportEntry(
+                        str(row["name"]),
+                        str(row["library"]),
+                        row["address"] or row["external_address"],
+                    )
                 )
-            )
-        linked = _linked_libraries(program, format_name)
+            linked = _linked_libraries(program, format_name)
+        source, siblings, busy, exports_by_sibling = _siblings(
+            workspace, analysis_jobs, program_id, arch=arch
+        )
         resolutions = crossbinary.resolve_imports(
             entries,
             siblings,
             _export_lookup(
                 workspace,
                 exports_by_sibling,
-                program_locks=getattr(analysis_jobs, "program_locks", None),
+                program_locks=program_locks,
             ),
             frozenset(filter(None, map(crossbinary.library_key, linked))),
             arch,
@@ -785,6 +796,7 @@ def register_triage_tools(
 """,
             imports_resolve,
             annotations=_READ_ONLY,
+            scope="workspace",
         ),
         ToolDefinition(
             "security_scan",

@@ -29,13 +29,14 @@ class FakeAddress:
 
 class FakeFunction:
     def __init__(self) -> None:
+        self.name = "old_name"
         self.prototype = "int old_name(int a)"
 
     def getEntryPoint(self) -> FakeAddress:
         return FakeAddress(0x400010)
 
     def getName(self) -> str:
-        return "old_name"
+        return self.name
 
     def getSignature(self) -> str:
         return "fake-signature"
@@ -289,6 +290,34 @@ def test_function_signature_set_applies_parsed_signature_and_reports_both_protot
     assert applied == [("00400010", ("parsed", "long checkPin(char *pin)"))]
     assert workspace.saved == ["p"]
     assert _events(workspace)[-1] == ("end", True)
+
+
+def test_function_signature_set_invalidates_search_index_on_rename(setup) -> None:
+    workspace, tools, patch = setup
+    save_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def tracking_save(program_id: str, **kwargs: Any) -> None:
+        save_calls.append((program_id, kwargs))
+
+    workspace.save = tracking_save
+    patch.setattr(reverse, "_parse_signature", lambda program, function, text: ("parsed", text))
+
+    # 1) Same name -> preserve_search_index=True
+    def apply_same_name(program: Any, entry: Any, definition: Any) -> None:
+        workspace.api.function.prototype = "long old_name(char * pin)"
+
+    patch.setattr(reverse, "_apply_signature", apply_same_name)
+    tools["function_signature_set"].handler("p", "400010", "long old_name(char *pin)")
+    assert save_calls[-1][1]["preserve_search_index"] is True
+
+    # 2) Renamed -> preserve_search_index=False
+    def apply_rename(program: Any, entry: Any, definition: Any) -> None:
+        workspace.api.function.name = "checkPin"
+        workspace.api.function.prototype = "long checkPin(char * pin)"
+
+    patch.setattr(reverse, "_apply_signature", apply_rename)
+    tools["function_signature_set"].handler("p", "400010", "long checkPin(char *pin)")
+    assert save_calls[-1][1]["preserve_search_index"] is False
 
 
 def test_function_signature_set_rejects_bad_input_and_rolls_back(setup) -> None:

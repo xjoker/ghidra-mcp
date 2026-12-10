@@ -168,13 +168,13 @@ def _inspect_pyinstaller(blob: Path, stored: StoredFile) -> dict[str, Any] | Non
                 return None
             cookie_pos = size - tail_len + idx
             rem = size - cookie_pos
-            if rem >= 88:
-                pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", tail, idx + 8)
-            elif rem >= 24:
-                pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", tail, idx + 8)
-            else:
+            if rem < 24:
                 return None
-            archive_start = cookie_pos + rem - pkg_len
+            pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", tail, idx + 8)
+            cookie_size = 88 if rem >= 88 else 24
+            if cookie_size == 88 and (cookie_pos + 88) - pkg_len < 0:
+                cookie_size = 24
+            archive_start = (cookie_pos + cookie_size) - pkg_len
             if (
                 pkg_len <= 0
                 or archive_start < 0
@@ -434,8 +434,40 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         fmt = stored.format.format
         if fmt == "ipa":
             return {"bundle_type": "ipa", **ipa_inspect(stored.file_id)}
-        if fmt in {"apk", "apk_set", "aab"}:
+        if fmt == "apk":
             return {"bundle_type": "apk", **apk_inspect(stored.file_id)}
+        if fmt == "aab":
+            try:
+                members = archives.loadable_members(blob)
+                native_libs = archives.native_libraries(blob, bundle=True)
+            except archives.ArchiveError as error:
+                raise ToolInputError(str(error)) from error
+            return {
+                "bundle_type": "aab",
+                "file_id": stored.file_id,
+                "name": stored.name,
+                "native_libraries": native_libs,
+                "total_members": len(members),
+                "truncated": len(members) > _MAX_BUNDLE_MEMBERS,
+                "members": [item.to_json() for item in members[:_MAX_BUNDLE_MEMBERS]],
+                "hint": _hint(stored),
+            }
+        if fmt == "apk_set":
+            try:
+                nested = archives.nested_apks(blob)
+                members = archives.loadable_members(blob)
+            except archives.ArchiveError as error:
+                raise ToolInputError(str(error)) from error
+            return {
+                "bundle_type": "apk_set",
+                "file_id": stored.file_id,
+                "name": stored.name,
+                "apk_set": nested,
+                "total_members": len(members),
+                "truncated": len(members) > _MAX_BUNDLE_MEMBERS,
+                "members": [item.to_json() for item in members[:_MAX_BUNDLE_MEMBERS]],
+                "hint": _hint(stored),
+            }
         if (fmt == "zip" or stored.format.archive) and macos_app.is_macos_app_zip(blob):
             try:
                 return macos_app.inspect_macos_app(blob)

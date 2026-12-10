@@ -10,7 +10,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import demangler, rtti
+from .. import demangler, linux_syscalls, rtti
 from ..files import FileStore, FileStoreError, parse_file_id
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
@@ -548,12 +548,59 @@ def _collect_go_proposals(program: Any, limit: int) -> list[dict[str, object]]:
     return proposals
 
 
-def _syscall_table_for(program: Any) -> dict[int, str]:
-    lang_fn = getattr(program, "getLanguageID", None)
-    lang_text = str(lang_fn()).lower() if callable(lang_fn) else ""
-    if "aarch64" in lang_text or "arm64" in lang_text:
-        return _SYSCALL_NAMES_LINUX_ARM64
-    return _SYSCALL_NAMES_LINUX_X86_64
+_CONTROL_FLOW_MNEMONICS = frozenset(
+    {
+        "call",
+        "callq",
+        "ret",
+        "retn",
+        "retq",
+        "iret",
+        "iretq",
+        "jmp",
+        "bl",
+        "blr",
+        "blx",
+        "br",
+        "bx",
+        "b",
+        "cbz",
+        "cbnz",
+        "tbz",
+        "tbnz",
+        "jal",
+        "jalr",
+    }
+)
+
+
+def _is_control_flow_boundary(insn: Any, mnemonic: str) -> bool:
+    flow_fn = getattr(insn, "getFlowType", None)
+    if callable(flow_fn):
+        try:
+            flow = flow_fn()
+            if flow is not None and (
+                (callable(getattr(flow, "isCall", None)) and flow.isCall())
+                or (callable(getattr(flow, "isJump", None)) and flow.isJump())
+                or (callable(getattr(flow, "isConditional", None)) and flow.isConditional())
+                or (callable(getattr(flow, "isTerminal", None)) and flow.isTerminal())
+            ):
+                return True
+        except Exception:
+            pass
+    if mnemonic in _CONTROL_FLOW_MNEMONICS:
+        return True
+    if mnemonic.startswith(("j", "b.")) and mnemonic not in {"jcxz"}:
+        return True
+    return mnemonic in linux_syscalls._BARRIER_MNEMONICS and mnemonic not in _SYSCALL_MNEMONICS
+
+
+def _lookup_syscall_name(arch: str, number: int) -> str:
+    effective_arch = "x86_64" if arch == "unknown" else arch
+    meta = linux_syscalls.lookup_syscall(effective_arch, number)
+    if meta is not None and meta.get("name"):
+        return str(meta["name"])
+    return f"sys_{number}"
 
 
 def _collect_syscall_proposals(program: Any, limit: int) -> list[dict[str, object]]:
@@ -565,22 +612,30 @@ def _collect_syscall_proposals(program: Any, limit: int) -> list[dict[str, objec
     get_insns = getattr(listing, "getInstructions", None)
     if not callable(get_insns):
         return proposals
-    table = _syscall_table_for(program)
+    arch = linux_syscalls.detect_arch(program)
+    fm_fn = getattr(program, "getFunctionManager", None)
+    fm = fm_fn() if callable(fm_fn) else None
+    get_fn_containing = getattr(fm, "getFunctionContaining", None) if fm is not None else None
+    last_fn_key: str | None = None
     last_imm: int | None = None
     for insn in get_insns(True):
         if len(proposals) >= limit:
             break
+        if callable(get_fn_containing):
+            try:
+                fn = get_fn_containing(insn.getAddress())
+                fn_key = str(fn.getEntryPoint()) if fn is not None else None
+            except Exception:
+                fn_key = None
+            if fn_key != last_fn_key:
+                last_imm = None
+                last_fn_key = fn_key
         mnemonic = str(insn.getMnemonicString()).lower()
         text = str(insn)
-        if mnemonic in {"mov", "movz", "ldi"}:
-            match = re.search(r"(?:x8|w8|eax|rax|r7)\s*,\s*(?:#)?(0x[0-9a-fA-F]+|\d+)", text)
-            if match is not None:
-                last_imm = int(match.group(1), 0)
-                continue
         if mnemonic in _SYSCALL_MNEMONICS or (mnemonic == "int" and "0x80" in text.lower()):
             addr = str(insn.getAddress())
             if last_imm is not None:
-                sc_name = table.get(last_imm, f"sys_{last_imm}")
+                sc_name = _lookup_syscall_name(arch, last_imm)
                 comment = f"syscall #{last_imm} ({sc_name})"
             else:
                 comment = f"direct syscall ({mnemonic})"
@@ -594,6 +649,15 @@ def _collect_syscall_proposals(program: Any, limit: int) -> list[dict[str, objec
                 }
             )
             last_imm = None
+            continue
+        if _is_control_flow_boundary(insn, mnemonic):
+            last_imm = None
+            continue
+        if mnemonic in {"mov", "movz", "ldi"}:
+            match = re.search(r"(?:x8|w8|eax|rax|r7)\s*,\s*(?:#)?(0x[0-9a-fA-F]+|\d+)", text)
+            if match is not None:
+                last_imm = int(match.group(1), 0)
+                continue
     return proposals
 
 

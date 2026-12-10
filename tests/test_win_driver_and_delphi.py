@@ -436,6 +436,36 @@ def test_inspect_win_driver_wdm_x64_gs_wrapper_and_ioctls() -> None:
     assert "0xc0000010" not in ioctl_hexes
 
 
+def test_inspect_win_driver_stripped_entry_rva_resolves_driver_entry() -> None:
+    ioctl_code = _ctl_code(0x0022, 0x805, 0, 3)
+    dispatch_fn = _Func(
+        "FUN_140001200",
+        0x140001200,
+        insns=[_Insn(0x140001210, "CMP", f"CMP EAX, 0x{ioctl_code:08x}", scalars=[ioctl_code])],
+    )
+    stripped_entry = _Func(
+        "FUN_140001000",
+        0x140001000,
+        insns=[
+            _Insn(0x140001010, "MOV", "MOV qword ptr [RCX + 0xe0], RAX"),
+        ],
+    )
+    program = _MockDriverProgram(
+        bits=64,
+        functions=[stripped_entry, dispatch_fn],
+        ext_symbols=[_Symbol("IoCreateDevice", "ntoskrnl.exe")],
+        refs_from={0x140001010: [_Ref(0x140001200)]},
+    )
+    res = win_driver.inspect_win_driver(program, pe_report={"header": {"entry_rva": 0x1000}})
+    assert res["is_driver"] is True
+    assert res["driver_entry"] == {
+        "name": "FUN_140001000",
+        "address": "0000000140001000",
+        "wrapper": None,
+    }
+    assert any(item["ioctl_hex"] == f"0x{ioctl_code:08x}" for item in res["ioctls"])
+
+
 def test_inspect_win_driver_wdf_and_minifilter_models() -> None:
     wdf_ioctl = _ctl_code(0x0022, 0x810, 1, 3)
     wdf_dispatch = _Func(

@@ -1,0 +1,61 @@
+# Ghidra upstream patch governance manifest.
+#
+# Every `.java` file under `docker/ghidra-patch/` MUST either:
+#   1. Live under `ghidra/mcp/` (additive public-API helper, listed in `additive_helpers`), OR
+#   2. Be explicitly registered in `[[overrides]]` below with its target upstream class,
+#      Ghidra version, upstream jar, escape hatch or patch marker, and rationale.
+#
+# Verified by `scripts/verify_ghidra_patches.py` and `tests/test_ghidra_patch_governance.py`.
+
+ghidra_version = "12.2"
+additive_package_prefix = "ghidra/mcp/"
+
+additive_helpers = [
+    "ghidra/mcp/Arm64ObjcParallelResolver.java",
+    "ghidra/mcp/Arm64ParallelConstRefEngine.java",
+    "ghidra/mcp/FastDiffSnapshotExporter.java",
+    "ghidra/mcp/FastFlowHelper.java",
+    "ghidra/mcp/FastIndexExporter.java",
+    "ghidra/mcp/FastListingHelper.java",
+    "ghidra/mcp/PerfRegistry.java",
+]
+
+[[overrides]]
+source = "generic/concurrent/ConcurrentQ.java"
+target_class = "generic.concurrent.ConcurrentQ"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Framework/Generic/lib/Generic.jar"
+escape_hatch_prop = ""
+patch_marker = "upstream Ghidra called queue.removeAll(ArrayList), which is O(N^2)"
+reason = "Replace O(N^2) queue.removeAll(ArrayList) in cancelAllTasks with O(N) removal to prevent cancel/dispose hangs on 1M+ queued items."
+upstream_pr_candidate = true
+
+[[overrides]]
+source = "ghidra/app/util/DecompilerConcurrentQ.java"
+target_class = "ghidra.app.util.DecompilerConcurrentQ"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Features/Decompiler/lib/Decompiler.jar"
+escape_hatch_prop = "ghidra.mcp.patch.decompiler_q.disable"
+patch_marker = "PerfRegistry.recordDecompile"
+reason = "Isolate per-function non-fatal decompiler exceptions with a circuit breaker so one crash does not abort whole-program analysis, and record lock-free decompile metrics to PerfRegistry."
+upstream_pr_candidate = true
+
+[[overrides]]
+source = "db/buffers/BufferMgr.java"
+target_class = "db.buffers.BufferMgr"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Framework/DB/lib/DB.jar"
+escape_hatch_prop = "ghidra.mcp.patch.buffer_mgr.disable"
+patch_marker = "ghidra.mcp.db.checkpoints"
+reason = "Intercept DEFAULT_CACHE_SIZE in the 4-arg master constructor to apply -Dghidra.mcp.db.cache.mb, make checkpoint count configurable via -Dghidra.mcp.db.checkpoints, and expose read-only global cache stats."
+upstream_pr_candidate = true
+
+[[overrides]]
+source = "ghidra/app/util/demangler/swift/SwiftNativeDemangler.java"
+target_class = "ghidra.app.util.demangler.swift.SwiftNativeDemangler"
+ghidra_version = "12.2"
+upstream_jar = "Ghidra/Features/SwiftDemangler/lib/SwiftDemangler.jar"
+escape_hatch_prop = ""
+patch_marker = "ghidra-mcp patch:"
+reason = "Support batch-preloaded Swift demangled symbol outputs before analysis to avoid spawning one swift-demangle subprocess per symbol."
+upstream_pr_candidate = true

@@ -1,7 +1,7 @@
 """Swift 静态分析工具：swift_types 读取 Ghidra 解析的类型元数据，swift_demangle 调用原生 demangler。"""
 
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 import struct
 from typing import Any, Literal
@@ -28,6 +28,17 @@ _DESCRIPTOR_PREFIXES = ("nominal type descriptor for ", "protocol descriptor for
 
 
 # ---- Java 访问：保持在薄函数里，便于在没有 JVM 的测试中替换 ------------------------------------
+
+
+def _load_fast_listing_helper() -> Any | None:
+    try:
+        import jpype
+
+        if not jpype.isJVMStarted():
+            return None
+        return jpype.JClass("ghidra.mcp.FastListingHelper")
+    except Exception:
+        return None
 
 
 def _load_swift_metadata(workspace: ProgramWorkspace, program: Any) -> Any:
@@ -102,6 +113,8 @@ class _Image:
         self._mirror_mapping: Any | None = None
         self._block_ranges: list[tuple[int, int, int]] = []
         self._block_starts: list[int] = []
+        self._symbol_cache: dict[int, str | None] = {}
+        self._function_cache: dict[int, str | None] = {}
         if mirror is not None:
             mapping = getattr(mirror, "mapping", None)
             if mapping is not None:
@@ -213,20 +226,80 @@ class _Image:
             raw.append(byte)
         return raw.decode("utf-8", errors="replace") if raw else None
 
+    def prefetch_names(self, offsets: Iterable[int]) -> bool:
+        """通过 FastListingHelper 在单次 JNI 调用中批量解析符号名与函数名。"""
+        unique_offsets = list(
+            dict.fromkeys(
+                int(off)
+                for off in offsets
+                if off not in self._symbol_cache or off not in self._function_cache
+            )
+        )
+        if not unique_offsets:
+            return True
+        helper = _load_fast_listing_helper()
+        if helper is None:
+            return False
+        try:
+            try:
+                import jpype
+
+                j_offsets: Any = (
+                    jpype.JArray(jpype.JLong)(unique_offsets)
+                    if jpype.isJVMStarted()
+                    else unique_offsets
+                )
+            except Exception:
+                j_offsets = unique_offsets
+
+            both_fn = getattr(helper, "resolveSymbolAndFunctionNames", None)
+            if callable(both_fn):
+                resolved = both_fn(self.program, j_offsets)
+                if resolved is not None and len(resolved) == len(unique_offsets) * 2:
+                    for idx, off in enumerate(unique_offsets):
+                        sym = resolved[idx * 2]
+                        fn = resolved[idx * 2 + 1]
+                        self._symbol_cache[off] = None if sym is None else str(sym)
+                        self._function_cache[off] = None if fn is None else str(fn)
+                    return True
+
+            single_fn = getattr(helper, "resolveAddressNames", None)
+            if callable(single_fn):
+                resolved = single_fn(self.program, j_offsets)
+                if resolved is not None and len(resolved) == len(unique_offsets):
+                    for off, name in zip(unique_offsets, resolved, strict=True):
+                        if off not in self._symbol_cache:
+                            self._symbol_cache[off] = None if name is None else str(name)
+                    return True
+        except Exception:
+            return False
+        return False
+
     def symbol_name(self, offset: int) -> str | None:
+        if offset in self._symbol_cache:
+            return self._symbol_cache[offset]
         address = _address(self.api, offset)
         symbol = self.program.getSymbolTable().getPrimarySymbol(address)
         if symbol is not None:
-            return str(symbol.getName())
+            name = str(symbol.getName())
+            self._symbol_cache[offset] = name
+            return name
         # 链式 fixup 的绑定槽没有符号，只有指向外部位置的引用。
         for reference in self.program.getReferenceManager().getReferencesFrom(address):
             if reference.isExternalReference():
-                return str(reference.getExternalLocation().getLabel())
+                name = str(reference.getExternalLocation().getLabel())
+                self._symbol_cache[offset] = name
+                return name
+        self._symbol_cache[offset] = None
         return None
 
     def function_name(self, offset: int) -> str | None:
+        if offset in self._function_cache:
+            return self._function_cache[offset]
         function = self.program.getFunctionManager().getFunctionAt(_address(self.api, offset))
-        return None if function is None else str(function.getName(True))
+        name = None if function is None else str(function.getName(True))
+        self._function_cache[offset] = name
+        return name
 
 
 # ---- 延迟批量还原 -----------------------------------------------------------------------------
@@ -738,6 +811,50 @@ def _extract_conformance_record(image: _Image, types: _Types, conformance: Any) 
     return {"item": item, "demangles": demangles}
 
 
+def _collect_swift_name_offsets(
+    image: _Image,
+    descriptors: list[Any],
+    field_descriptors: Any,
+    conformances: list[Any],
+) -> set[int]:
+    """收集 Swift 元数据解析期间需要查询符号/函数名的全部地址，供单次 JNI 预取。"""
+    offsets: set[int] = set()
+    for descriptor in descriptors:
+        base = int(descriptor.getBase())
+        kind = _descriptor_kind(descriptor)
+        if kind == "class":
+            if int(descriptor.getSuperclassType()):
+                segments = _mangled_segments(image, image.relative(base + 20))
+                if segments and segments[0][0] == "indirect":
+                    offsets.add(int(segments[0][1]))
+            vtable = list(descriptor.getMethodDescriptors() or [])
+            overrides = list(descriptor.getMethodOverrideDescriptors() or [])
+            for method in vtable[:_MAX_METHODS]:
+                addr = image.relative(int(method.getBase()) + 4)
+                if addr is not None:
+                    offsets.add(addr)
+            for override in overrides[: max(0, _MAX_METHODS - len(vtable[:_MAX_METHODS]))]:
+                addr = image.relative(int(override.getBase()) + 8)
+                if addr is not None:
+                    offsets.add(addr)
+        field_descriptor = descriptor.getFieldDescriptor(field_descriptors)
+        for record in field_descriptor.getFieldRecords() if field_descriptor is not None else []:
+            segments = _mangled_segments(image, image.relative(int(record.getBase()) + 4))
+            if segments and segments[0][0] == "indirect":
+                offsets.add(int(segments[0][1]))
+    for conformance in conformances:
+        base = int(conformance.getBase())
+        raw_protocol = int(conformance.getProtocol())
+        if raw_protocol & 1:
+            offsets.add((base + raw_protocol) & ~1)
+        conf_kind = str(conformance.getConformanceFlags().getKind())
+        if "ObjC" not in conf_kind and "Indirect" in conf_kind:
+            type_addr = image.relative(base + 4)
+            if type_addr is not None:
+                offsets.add(type_addr)
+    return offsets
+
+
 def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def swift_types(
         program_id: str,
@@ -769,6 +886,10 @@ def register_swift_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             image = _Image(api, mirror=mirror)
             types = _build_types(image, metadata)
             field_descriptors = metadata.getFieldDescriptors()
+            if _load_fast_listing_helper() is not None:
+                image.prefetch_names(
+                    _collect_swift_name_offsets(image, descriptors, field_descriptors, conformances)
+                )
             return {
                 "sorted_types": tuple(
                     (

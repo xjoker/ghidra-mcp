@@ -409,7 +409,7 @@ class HardwareProfile:
     def jvm_extra_args(self) -> tuple[str, ...]:
         """生成 JVM 启动调优参数（不含 -Xmx，由 GhidraRuntime 独立拼装）。"""
 
-        args: list[str] = [f"-Xms{self.jvm_xms_gib}g"]
+        args: list[str] = [f"-Xms{self.jvm_xms_gib}g", "-XX:+UseCompactObjectHeaders"]
         if self.effective_cpus >= 16:
             args.append("-XX:+AlwaysPreTouch")
         if self.jvm_gc == "g1":
@@ -435,6 +435,7 @@ class HardwareProfile:
                 f"-XX:ActiveProcessorCount={self.effective_cpus}",
                 f"-Dcpu.core.override={self.ghidra_cpu_override}",
                 f"-Dghidra.mcp.db.cache.mb={self.ghidra_buffer_mgr_mb}",
+                "-Dghidra.mcp.db.checkpoints=2",
             ]
         )
         if self.tmpfs_dir is not None and self.tmpfs_staging_bytes > 0:

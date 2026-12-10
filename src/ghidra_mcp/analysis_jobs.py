@@ -465,11 +465,13 @@ class AnalysisJobManager:
         *,
         stall_timeout_seconds: float | None = None,
         stall_poll_interval_seconds: float = DEFAULT_STALL_POLL_INTERVAL_SECONDS,
+        observability: Any | None = None,
     ) -> None:
         self.journal = journal
         self.workspace = workspace
         self.program_locks = program_locks or ProgramLocks()
         self.weight_semaphore = weight_semaphore
+        self._observability = observability
         self._stall_timeout_seconds = (
             _default_stall_timeout_seconds()
             if stall_timeout_seconds is None
@@ -484,10 +486,62 @@ class AnalysisJobManager:
         self._worker_threads: dict[str, Any] = {}
         self._last_progress_at: dict[str, tuple[str, float]] = {}
         self._last_stage: dict[str, str] = {}
+        self._stage_timings: dict[str, dict[str, float]] = {}
+        self._active_stage_started: dict[str, tuple[str, float]] = {}
         self._timeouts: dict[str, int] = {}
         self._finalizing: set[str] = set()
         self._closing_programs: set[str] = set()
         self._shutdown = False
+
+    def _update_active_jobs_gauge_locked(self) -> None:
+        obs = self._observability
+        if obs is None:
+            return
+        setter = getattr(obs, "set_active_analysis_jobs", None)
+        if callable(setter):
+            try:
+                setter(len(self._cancel_requested))
+            except Exception:
+                pass
+
+    def _record_stage_sample_locked(self, job_id: str, stage: str, now: float) -> None:
+        stage_name = stage.strip()
+        if not stage_name:
+            return
+        self._last_stage[job_id] = stage_name
+        timings = self._stage_timings.setdefault(job_id, {})
+        prev = self._active_stage_started.get(job_id)
+        if prev is None:
+            self._active_stage_started[job_id] = (stage_name, now)
+            timings.setdefault(stage_name, 0.0)
+            return
+        prev_stage, prev_at = prev
+        if stage_name != prev_stage:
+            timings[prev_stage] = timings.get(prev_stage, 0.0) + max(0.0, now - prev_at)
+            timings.setdefault(stage_name, 0.0)
+            self._active_stage_started[job_id] = (stage_name, now)
+
+    def _top_stage_timings_locked(
+        self, job_id: str, now: float, *, limit: int = 10
+    ) -> dict[str, float]:
+        raw = self._stage_timings.get(job_id)
+        prev = self._active_stage_started.get(job_id)
+        if not raw and prev is None:
+            return {}
+        combined = dict(raw) if raw else {}
+        if prev is not None:
+            prev_stage, prev_at = prev
+            combined[prev_stage] = combined.get(prev_stage, 0.0) + max(0.0, now - prev_at)
+        ranked = sorted(combined.items(), key=lambda item: item[1], reverse=True)[:limit]
+        return {stage: round(duration, 3) for stage, duration in ranked}
+
+    def _finalize_stage_timings_locked(self, job_id: str, now: float) -> dict[str, float]:
+        prev = self._active_stage_started.pop(job_id, None)
+        if prev is not None:
+            prev_stage, prev_at = prev
+            timings = self._stage_timings.setdefault(job_id, {})
+            timings[prev_stage] = timings.get(prev_stage, 0.0) + max(0.0, now - prev_at)
+        return self._top_stage_timings_locked(job_id, now)
 
     def create(self, program_id: str, plan: AnalysisPlan | None = None) -> dict[str, str | None]:
         with self._lock:
@@ -541,6 +595,8 @@ class AnalysisJobManager:
         job_id = str(job["analysis_job_id"])
         self._cancel_requested[job_id] = Event()
         self._plans[job_id] = plan
+        self._stage_timings[job_id] = {}
+        self._update_active_jobs_gauge_locked()
         return job
 
     @contextmanager
@@ -616,6 +672,8 @@ class AnalysisJobManager:
             job["last_stage"] = self._last_stage.get(job_id)
             last_prog = self._last_progress_at.get(job_id)
         if job["status"] not in {"running", "cancelling"}:
+            with self._lock:
+                job["stage_timings"] = self._top_stage_timings_locked(job_id, monotonic())
             return job
         with self._lock:
             monitor = self._monitors.get(job_id)
@@ -641,7 +699,12 @@ class AnalysisJobManager:
         }
         if monitor is not None:
             try:
-                progress["message"] = str(monitor.getMessage())
+                msg_text = str(monitor.getMessage())
+                progress["message"] = msg_text
+                if msg_text:
+                    with self._lock:
+                        self._record_stage_sample_locked(job_id, msg_text, monotonic())
+                        job["last_stage"] = self._last_stage.get(job_id)
                 prog_val = int(monitor.getProgress())
                 max_val = int(monitor.getMaximum())
                 progress["progress"] = prog_val
@@ -654,6 +717,8 @@ class AnalysisJobManager:
             except Exception:
                 pass
         job["progress"] = progress
+        with self._lock:
+            job["stage_timings"] = self._top_stage_timings_locked(job_id, monotonic())
         return job
 
     def status(self, job_id: str) -> dict[str, Any]:
@@ -742,8 +807,15 @@ class AnalysisJobManager:
                     return result
 
     def publish_monitor(self, job_id: str, monitor: Any) -> None:
+        initial_msg = ""
+        try:
+            initial_msg = str(monitor.getMessage() or "")
+        except Exception:
+            initial_msg = ""
         with self._lock:
             self._monitors[job_id] = monitor
+            if initial_msg:
+                self._record_stage_sample_locked(job_id, initial_msg, monotonic())
             requested = self._cancel_requested.setdefault(job_id, Event())
             if requested.is_set():
                 monitor.cancel()
@@ -821,7 +893,7 @@ class AnalysisJobManager:
                     with self._lock:
                         self._last_progress_at[job_id] = (_now(), now)
                         if sig[0]:
-                            self._last_stage[job_id] = sig[0]
+                            self._record_stage_sample_locked(job_id, sig[0], now)
                     continue
                 stalled_for = now - last_change_at
                 # 无进度条的分析阶段（如 Shared Return Calls 全程 0/1）不会更新 progress，
@@ -951,8 +1023,27 @@ class AnalysisJobManager:
                         if watchdog is not None:
                             watchdog.cancel()
                         with self._lock:
-                            self._monitors.pop(job_id, None)
+                            monitor = self._monitors.pop(job_id, None)
                             self._worker_threads.pop(job_id, None)
+                        if monitor is not None:
+                            try:
+                                final_msg = str(monitor.getMessage() or "")
+                            except Exception:
+                                final_msg = ""
+                            if final_msg:
+                                with self._lock:
+                                    self._record_stage_sample_locked(
+                                        job_id, final_msg, monotonic()
+                                    )
+                        with self._lock:
+                            final_stages = self._finalize_stage_timings_locked(job_id, monotonic())
+                        if final_stages:
+                            _LOGGER.info(
+                                "Analysis job %s (program=%s) stage_timings: %s",
+                                job_id,
+                                program_id,
+                                final_stages,
+                            )
                     if requested.is_set():
                         raise AnalysisCancelled("自动分析已由客户端取消")
                 except AnalysisCancelled:
@@ -1032,6 +1123,10 @@ class AnalysisJobManager:
 
     def mark_interrupted(self) -> None:
         self.journal.mark_interrupted()
+        with self._lock:
+            self._cancel_requested.clear()
+            self._active_stage_started.clear()
+            self._update_active_jobs_gauge_locked()
 
     def request_shutdown(self) -> None:
         with self._lock:
@@ -1042,6 +1137,15 @@ class AnalysisJobManager:
         for monitor in monitors:
             monitor.cancel()
         self.journal.mark_interrupted()
+        with self._lock:
+            obs = self._observability
+            if obs is not None:
+                setter = getattr(obs, "set_active_analysis_jobs", None)
+                if callable(setter):
+                    try:
+                        setter(0)
+                    except Exception:
+                        pass
 
     def _forget_if_terminal(self, job_id: str, job: dict[str, str | None]) -> None:
         if job["status"] not in TERMINAL_STATUSES:
@@ -1056,5 +1160,11 @@ class AnalysisJobManager:
         self._cancel_requested.pop(job_id, None)
         self._cancel_reasons.pop(job_id, None)
         self._last_progress_at.pop(job_id, None)
+        self._active_stage_started.pop(job_id, None)
         self._plans.pop(job_id, None)
         self._finalizing.discard(job_id)
+        if len(self._stage_timings) > 200:
+            oldest_key = next(iter(self._stage_timings))
+            if oldest_key != job_id:
+                self._stage_timings.pop(oldest_key, None)
+        self._update_active_jobs_gauge_locked()

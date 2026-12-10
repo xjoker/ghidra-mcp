@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from itertools import chain, islice
+import json
 from pathlib import Path
 import re
 from typing import Any, Iterable, Literal
@@ -292,6 +293,17 @@ def _open_xref_cache(workspace: Any, program_id: str) -> Any | None:
         return None
 
 
+def _load_fast_listing_helper() -> Any | None:
+    try:
+        import jpype
+
+        if not jpype.isJVMStarted():
+            return None
+        return jpype.JClass("ghidra.mcp.FastListingHelper")
+    except Exception:
+        return None
+
+
 def _format_address_like(resolved: Any, offset: int) -> str:
     new_addr = getattr(resolved, "getNewAddress", None)
     if callable(new_addr):
@@ -318,8 +330,43 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         require_exact_start: bool = False,
     ) -> dict[str, object]:
         api = workspace.get(program_id)
-        listing = api.getCurrentProgram().getListing()
+        program = api.getCurrentProgram()
         requested = None if address is None else _address(api, address)
+        helper = _load_fast_listing_helper()
+        if helper is not None:
+            payload: dict[str, Any] | None = None
+            try:
+                page_fn = getattr(helper, "exportInstructionsPageJson", None)
+                if callable(page_fn):
+                    raw = page_fn(program, requested, int(offset), int(limit))
+                    if raw is not None:
+                        parsed = json.loads(str(raw))
+                        if isinstance(parsed, dict):
+                            payload = parsed
+            except Exception:
+                payload = None
+            if payload is not None:
+                effective_text = payload.get("effective_address")
+                exact_start = payload.get("exact_start")
+                skipped_bytes = payload.get("skipped_bytes")
+                if require_exact_start and exact_start is not True:
+                    next_address = "无" if effective_text is None else str(effective_text)
+                    raise ToolInputError(
+                        f"请求地址不是已定义指令起点；下一条已定义指令：{next_address}"
+                    )
+                _validate_page(offset=offset, limit=limit)
+                instruction_json = list(payload.get("instructions") or ())
+                return {
+                    "requested_address": None if requested is None else str(requested),
+                    "effective_address": None if effective_text is None else str(effective_text),
+                    "returned_start_address": (
+                        None if not instruction_json else str(instruction_json[0]["address"])
+                    ),
+                    "exact_start": exact_start,
+                    "skipped_bytes": skipped_bytes,
+                    "instructions": instruction_json,
+                }
+        listing = program.getListing()
         iterator = iter(
             listing.getInstructions(True)
             if requested is None

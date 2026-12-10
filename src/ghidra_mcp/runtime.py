@@ -21,13 +21,14 @@ from types import ModuleType
 from typing import Any, Callable, Iterable, Iterator
 from uuid import uuid4
 
-from . import analyzers, dyld, memory_cache, search_index, swift_demangler
+from . import analyzers, dyld, memory_cache, observability, search_index, swift_demangler
 from .analyzers import AnalysisPlan
 from .cache_policy import BoundedArtifactCache, CacheLimits, DiskCacheBudget, GlobalDecompilerPool
 from .concurrency import ProgramLocks
 from .config import jvm_heap_argument
 from .hardware import current_hardware_profile
 from .macho import FatSlice, MachoError, read_fat_slices, select_slice
+from .transaction import program_transaction
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -215,6 +216,21 @@ def _is_aarch64_program(program: Any) -> bool:
     return "aarch64" in str(lang_id_fn()).lower()
 
 
+def _is_macho_program(program: Any) -> bool:
+    try:
+        return analyzers.detect_program_traits(program).format_kind == "macho"
+    except Exception:
+        return False
+
+
+def _unsigned_bytes(raw: Any) -> bytes:
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    if isinstance(raw, memoryview):
+        return raw.tobytes()
+    return bytes(int(b) & 0xFF for b in raw)
+
+
 def _normalize_addr_key(address: Any) -> str | None:
     """将地址文本归一为小写无前导零十六进制键（保留非默认地址空间前缀），仅用纯 Python。"""
 
@@ -355,12 +371,74 @@ class GhidraRuntime:
         self._program_cache_paths_resolver: (
             Callable[[Any], tuple[Path | None, Path | None]] | None
         ) = None
+        self._memory_mirror_materializer: Callable[[Any], bool] | None = None
 
     def set_program_cache_paths_resolver(
         self,
         resolver: Callable[[Any], tuple[Path | None, Path | None]] | None,
     ) -> None:
         self._program_cache_paths_resolver = resolver
+
+    def set_memory_mirror_materializer(
+        self,
+        materializer: Callable[[Any], bool] | None,
+    ) -> None:
+        self._memory_mirror_materializer = materializer
+
+    def _materialize_memory_mirror(self, program: Any, mirror_bin_path: Path) -> bool:
+        """在构建 .mcp_xrefs.bin 前确保只读 mmap 内存镜像 (.mcp_mem.bin) 已落盘。"""
+
+        meta_path = memory_cache._meta_path_for(mirror_bin_path)
+        if mirror_bin_path.is_file() and meta_path.is_file():
+            return True
+        if self._memory_mirror_materializer is not None:
+            try:
+                self._memory_mirror_materializer(program)
+            except Exception:
+                _LOGGER.warning("通过工作区物化只读内存镜像失败，尝试直接构建", exc_info=True)
+            if mirror_bin_path.is_file() and meta_path.is_file():
+                return True
+        get_memory = getattr(program, "getMemory", None)
+        if not callable(get_memory):
+            return False
+        try:
+            memory = get_memory()
+            if memory is None:
+                return False
+            blocks = [
+                blk
+                for blk in memory.getBlocks()
+                if blk.isInitialized() and int(blk.getSize()) > 0
+            ]
+            if not blocks:
+                return False
+            api_obj: Any
+            try:
+                api_obj = self._flat_api(program)
+            except Exception:
+
+                class _MemoryBytesAdapter:
+                    def getBytes(self, addr: Any, length: int) -> bytes:
+                        buf = bytearray(length)
+                        read_len = memory.getBytes(addr, buf)
+                        if isinstance(read_len, int) and read_len < length:
+                            return bytes(buf[:read_len])
+                        return bytes(buf)
+
+                api_obj = _MemoryBytesAdapter()
+            mirror = memory_cache.build_or_open_memory_mirror(
+                mirror_bin_path,
+                api_obj,
+                blocks,
+                _unsigned_bytes,
+            )
+            mirror.close()
+        except Exception:
+            _LOGGER.warning(
+                "构建 .mcp_xrefs.bin 前物化只读内存镜像失败，跳过常量引用缓存构建", exc_info=True
+            )
+            return False
+        return mirror_bin_path.is_file() and meta_path.is_file()
 
     def _maybe_build_parallel_const_refs(
         self,
@@ -386,7 +464,8 @@ class GhidraRuntime:
             return
         meta_path = memory_cache._meta_path_for(mirror_bin_path)
         if not (mirror_bin_path.is_file() and meta_path.is_file()):
-            return
+            if not self._materialize_memory_mirror(program, mirror_bin_path):
+                return
         build_xrefs = getattr(analyzers, "run_parallel_const_refs", None)
         if not callable(build_xrefs):
             return
@@ -486,6 +565,12 @@ class GhidraRuntime:
             ensure_context_class_loader()
         except Exception:
             _LOGGER.warning("Could not set the context class loader", exc_info=True)
+        active_obs = observability.get_active_observability()
+        if active_obs is not None:
+            try:
+                active_obs.sync_jvm_perf_registry()
+            except Exception:
+                _LOGGER.debug("Could not sync JVM PerfRegistry enabled state", exc_info=True)
         return outcome["launcher"]
 
     def heap_max_mb(self) -> int | None:
@@ -578,7 +663,73 @@ class GhidraRuntime:
             log = self._monitored(work, publish_monitor, cancel_requested)
         if plan is not None:
             analyzers.record_plan(program, plan)
+            if (
+                plan.only is None
+                and plan.profile == "fast"
+                and not (cancel_requested is not None and cancel_requested())
+                and _is_aarch64_program(program)
+                and _is_macho_program(program)
+            ):
+                try:
+                    is_objc_pending = (
+                        analyzers.read_state(program).get("objc_messages")
+                        == analyzers.OBJC_PENDING
+                    )
+                except Exception:
+                    is_objc_pending = False
+                if is_objc_pending:
+                    self._maybe_run_parallel_objc_resolver(
+                        program,
+                        threads=current_hardware_profile().engine_threads,
+                        publish_monitor=publish_monitor,
+                        cancel_requested=cancel_requested,
+                    )
         return log
+
+    def _maybe_run_parallel_objc_resolver(
+        self,
+        program: Any,
+        *,
+        threads: int,
+        publish_monitor: Callable[[Any], None] | None = None,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> bool:
+        """fast 档位结束时对 ARM64 Mach-O 并行解析 ObjC 消息并标记为 resolved，释放后续并发反编译读锁。"""
+
+        resolve_fn = getattr(analyzers, "run_parallel_objc_resolver", None)
+        if not callable(resolve_fn):
+            return False
+        monitor = self.pyghidra.task_monitor(self.analysis_timeout_seconds)
+        if publish_monitor is not None:
+            publish_monitor(monitor)
+        elif cancel_requested is not None and cancel_requested():
+            cancel = getattr(monitor, "cancel", None)
+            if callable(cancel):
+                cancel()
+        try:
+            with program_transaction(program, "Resolve Objective-C messages (parallel)"):
+                stats = resolve_fn(program, threads, monitor)
+                is_cancelled = getattr(monitor, "isCancelled", None)
+                cancelled = (callable(is_cancelled) and bool(is_cancelled())) or (
+                    cancel_requested is not None and cancel_requested()
+                )
+                if stats is not None and not cancelled:
+                    analyzers.mark_objc_messages_resolved(program)
+                    _LOGGER.info(
+                        "Arm64ObjcParallelResolver 完成：解析 %d 处消息调用（扫描 %d 个函数）",
+                        stats.get("resolved_calls", 0),
+                        stats.get("scanned_functions", 0),
+                    )
+                    return True
+        except Exception:
+            _LOGGER.warning(
+                "Arm64ObjcParallelResolver 执行失败，保留按需 ObjC 解析状态", exc_info=True
+            )
+        finally:
+            cancel = getattr(monitor, "cancel", None)
+            if callable(cancel):
+                cancel()
+        return False
 
     def run_analyzer_on(
         self,
@@ -1235,6 +1386,9 @@ class ProgramWorkspace:
         set_resolver = getattr(self.runtime, "set_program_cache_paths_resolver", None)
         if callable(set_resolver):
             set_resolver(self._resolve_cache_paths_for_program)
+        set_materializer = getattr(self.runtime, "set_memory_mirror_materializer", None)
+        if callable(set_materializer):
+            set_materializer(self._materialize_memory_mirror_for_program)
 
     def set_prewarm_hooks(
         self,
@@ -1286,6 +1440,34 @@ class ProgramWorkspace:
                     if current is program or current == program:
                         return self.memory_mirror_path(program_id), self.xref_cache_path(program_id)
         return None, None
+
+    def _materialize_memory_mirror_for_program(self, program: Any) -> bool:
+        target_id: str | None = None
+        target_api: Any = None
+        with self._lock:
+            for program_id, record in self._programs.items():
+                get_program = getattr(record.api, "getCurrentProgram", None)
+                if callable(get_program):
+                    current = get_program()
+                    if current is program or current == program:
+                        target_id = program_id
+                        target_api = record.api
+                        break
+        if target_id is None or target_api is None:
+            return False
+        get_memory = getattr(program, "getMemory", None)
+        if not callable(get_memory):
+            return False
+        memory = get_memory()
+        if memory is None:
+            return False
+        blocks = [
+            blk for blk in memory.getBlocks() if blk.isInitialized() and int(blk.getSize()) > 0
+        ]
+        if not blocks:
+            return False
+        mirror = self.get_memory_mirror(target_id, target_api, blocks, _unsigned_bytes)
+        return mirror is not None
 
     def open(self, binary_path: Path, **options: Any) -> str:
         return self.open_program(binary_path, **options).program_id
@@ -1768,6 +1950,40 @@ class ProgramWorkspace:
 
         self._decompiler_pool.dispose_program(program_id)
 
+    def _flush_decompilers(self, program_id: str) -> None:
+        """刷新某程序池化 DecompInterface 的内部缓存以复用 C++ 子进程；不支持或失败时回退 dispose。"""
+
+        pool = self._decompiler_pool
+        extracted: list[tuple[tuple[str, int | None], Any]] = []
+        with pool._lock:
+            keys = [k for k in pool._by_key if k[0] == program_id]
+            for key in keys:
+                ids = pool._by_key.pop(key, [])
+                for entry_id in ids:
+                    entry = pool._idle.pop(entry_id, None)
+                    if entry is not None:
+                        extracted.append((key, entry.decompiler))
+        if not extracted:
+            return
+        to_dispose: list[Any] = []
+        for (_pid, max_instructions), decompiler in extracted:
+            flush_fn = getattr(decompiler, "flushCache", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except Exception:
+                    _LOGGER.warning(
+                        "刷新池化 DecompInterface 缓存失败，回退释放子进程", exc_info=True
+                    )
+                    to_dispose.append(decompiler)
+                else:
+                    if not self.checkin_decompiler(program_id, max_instructions, decompiler):
+                        to_dispose.append(decompiler)
+            else:
+                to_dispose.append(decompiler)
+        if to_dispose:
+            pool._safe_dispose(to_dispose)
+
     def checkout_decompiler(self, program_id: str, max_instructions: int | None = None) -> Any | None:
         """尝试从全局有界池中借出一个已打开该程序的 DecompInterface；空则返回 None。"""
 
@@ -2037,9 +2253,12 @@ class ProgramWorkspace:
         preserve_decompilers: bool = False,
         preserve_decompile_cache: bool = False,
         defer_disk_save: bool = False,
+        dispose_decompilers: bool = False,
     ) -> None:
-        if not preserve_decompilers:
+        if dispose_decompilers:
             self._dispose_decompilers(program_id)
+        elif not preserve_decompilers:
+            self._flush_decompilers(program_id)
         if not preserve_decompile_cache:
             self._artifact_cache.clear_prefix(program_id, "decompile:")
         self._artifact_cache.pop_key((program_id, "strings_index"))

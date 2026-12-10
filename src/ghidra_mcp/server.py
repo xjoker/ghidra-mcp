@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
+import contextvars
 from functools import partial, wraps
 from hashlib import sha256
 import hmac
@@ -29,6 +30,16 @@ from starlette.responses import JSONResponse, Response
 from .analysis_jobs import ProgramBusyError
 from .concurrency import ProgramLocks
 from .files import FileTransfer
+from .observability import (
+    ObservabilityManager,
+    get_active_observability,
+    record_core_ms,
+    record_enrich_ms,
+    record_lock_wait_ms,
+    record_sub_tool,
+    span as obs_span,
+    start_timing_scope,
+)
 from .prompts import register_prompts
 from .registry import ToolDefinition, ToolRegistry
 from .runtime import WorkspaceError, ensure_context_class_loader
@@ -220,8 +231,9 @@ class GhidraToolExecutor:
             if self._closing:
                 raise ExecutorClosedError("服务正在关闭，不再接受新的工具调用")
             self._in_flight += 1
+        ctx = contextvars.copy_context()
         try:
-            future = self._executor.submit(_on_worker(call))
+            future = self._executor.submit(ctx.run, _on_worker(call))
         except BaseException:
             self._finish(None)
             raise
@@ -248,7 +260,10 @@ class ControlToolExecutor:
         )
 
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
-        future = self._executor.submit(_on_worker(partial(function, *args, **kwargs)))
+        ctx = contextvars.copy_context()
+        future = self._executor.submit(
+            ctx.run, _on_worker(partial(function, *args, **kwargs))
+        )
         return await asyncio.wrap_future(future)
 
     def shutdown(self) -> None:
@@ -460,8 +475,9 @@ class PostUnlockCircuitBreaker:
         allowed, is_probe = self._allow_attempt()
         if not allowed:
             return raw_result
+        ctx = contextvars.copy_context()
         try:
-            future = self._executor.submit(enricher, raw_result)
+            future = self._executor.submit(ctx.run, enricher, raw_result)
             enriched = future.result(timeout=self.timeout_seconds)
         except (FutureTimeoutError, TimeoutError):
             self._record_failure(is_probe)
@@ -481,8 +497,9 @@ class PostUnlockCircuitBreaker:
         allowed, is_probe = self._allow_attempt()
         if not allowed:
             return raw_result
+        ctx = contextvars.copy_context()
         try:
-            future = self._executor.submit(enricher, raw_result)
+            future = self._executor.submit(ctx.run, enricher, raw_result)
             enriched = await asyncio.wait_for(
                 asyncio.wrap_future(future), timeout=self.timeout_seconds
             )
@@ -524,6 +541,7 @@ class InternalToolRunner:
         program_locks: ProgramLocks | None = None,
         program_guard: Callable[[str], None] | None = None,
         circuit_breaker: PostUnlockCircuitBreaker | None = None,
+        observability: ObservabilityManager | None = None,
     ) -> None:
         self.internal_registry = internal_registry
         self._executor = executor
@@ -531,6 +549,7 @@ class InternalToolRunner:
         self._locks = program_locks
         self._program_guard = program_guard
         self.circuit_breaker = circuit_breaker or PostUnlockCircuitBreaker()
+        self._observability = observability
 
     def bind_runtime(
         self,
@@ -539,6 +558,7 @@ class InternalToolRunner:
         control_executor: ControlToolExecutor | None = None,
         program_locks: ProgramLocks | None = None,
         program_guard: Callable[[str], None] | None = None,
+        observability: ObservabilityManager | None = None,
     ) -> None:
         if executor is not None:
             self._executor = executor
@@ -548,6 +568,14 @@ class InternalToolRunner:
             self._locks = program_locks
         if program_guard is not None:
             self._program_guard = program_guard
+        if observability is not None:
+            self._observability = observability
+
+    def _span(self, name: str, attributes: dict[str, Any] | None = None) -> Any:
+        obs = self._observability
+        if obs is not None:
+            return obs.span(name, attributes=attributes)
+        return obs_span(name, attributes=attributes)
 
     def _resolve_tool(self, name: str) -> ToolDefinition:
         tool = self.internal_registry.get(name)
@@ -565,13 +593,23 @@ class InternalToolRunner:
         tool = self._resolve_tool(name)
         call_kwargs = dict(kwargs or {})
         enricher = post_unlock_enricher or tool.post_unlock_enricher
+        record_sub_tool(name)
         try:
             ensure_context_class_loader()
         except Exception:  # noqa: BLE001
             pass
 
         if tool.execution_lane == "control" or tool.scope == "workspace":
-            result = tool.handler(**call_kwargs)
+            record_lock_wait_ms(0.0)
+            t_core = monotonic()
+            with self._span(
+                "core.exec",
+                {"tool": name, "scope": tool.scope, "lane": tool.execution_lane},
+            ):
+                try:
+                    result = tool.handler(**call_kwargs)
+                finally:
+                    record_core_ms((monotonic() - t_core) * 1000.0)
         else:
             program_id = _program_id_argument(tool, (), call_kwargs)
             guard = self._program_guard
@@ -581,13 +619,31 @@ class InternalToolRunner:
                     guard(program_id)
                 except ProgramBusyError:
                     if _can_bypass_program_busy(tool, (), call_kwargs):
-                        result = tool.handler(**call_kwargs)
+                        record_lock_wait_ms(0.0)
+                        t_core = monotonic()
+                        with self._span(
+                            "core.exec",
+                            {"tool": name, "program_id": program_id, "bypassed": True},
+                        ):
+                            try:
+                                result = tool.handler(**call_kwargs)
+                            finally:
+                                record_core_ms((monotonic() - t_core) * 1000.0)
                         bypassed = True
                     else:
                         raise
             if not bypassed:
                 if _can_bypass_program_busy(tool, (), call_kwargs):
-                    result = tool.handler(**call_kwargs)
+                    record_lock_wait_ms(0.0)
+                    t_core = monotonic()
+                    with self._span(
+                        "core.exec",
+                        {"tool": name, "program_id": program_id, "bypassed": True},
+                    ):
+                        try:
+                            result = tool.handler(**call_kwargs)
+                        finally:
+                            record_core_ms((monotonic() - t_core) * 1000.0)
                 else:
                     is_read = _uses_read_lock(tool)
                     if is_read:
@@ -596,6 +652,7 @@ class InternalToolRunner:
                             bound = _bind_arguments_with_defaults(tool, (), call_kwargs)
                             if write_checker(bound):
                                 is_read = False
+                    lock_mode = "read" if is_read else "write"
                     locks = self._locks
                     if locks is None:
                         lock_ctx: Any = nullcontext()
@@ -603,13 +660,35 @@ class InternalToolRunner:
                         lock_ctx = locks.hold_read(program_id)
                     else:
                         lock_ctx = locks.hold(program_id)
-                    with lock_ctx:
-                        if guard is not None:
-                            guard(program_id)
-                        result = tool.handler(**call_kwargs)
+                    with ExitStack() as stack:
+                        t_lock = monotonic()
+                        with self._span(
+                            "lock.wait",
+                            {"tool": name, "program_id": program_id, "mode": lock_mode},
+                        ):
+                            stack.enter_context(lock_ctx)
+                        record_lock_wait_ms((monotonic() - t_lock) * 1000.0)
+                        t_core = monotonic()
+                        with self._span(
+                            "core.exec",
+                            {"tool": name, "program_id": program_id, "mode": lock_mode},
+                        ):
+                            try:
+                                if guard is not None:
+                                    guard(program_id)
+                                result = tool.handler(**call_kwargs)
+                            finally:
+                                record_core_ms((monotonic() - t_core) * 1000.0)
 
         if enricher is not None:
-            return self.circuit_breaker.run_sync(enricher, result)
+            t_enrich = monotonic()
+            with self._span("enrich.post_unlock", {"tool": name}):
+                try:
+                    result = self.circuit_breaker.run_sync(enricher, result)
+                finally:
+                    record_enrich_ms((monotonic() - t_enrich) * 1000.0)
+            return result
+        record_enrich_ms(0.0)
         return result
 
     async def run_async(
@@ -735,6 +814,7 @@ def _async_handler(
     host_paths: tuple[str, ...] = (),
     telemetry: ToolTelemetry | None = None,
     circuit_breaker: PostUnlockCircuitBreaker | None = None,
+    observability: ObservabilityManager | None = None,
 ) -> Any:
     """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
 
@@ -789,34 +869,97 @@ def _async_handler(
                 else ("read" if _uses_read_lock(tool) else "write")
             )
         )
-        try:
-            result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
-        except Exception as error:
-            elapsed_ms = (monotonic() - t_start) * 1000.0
-            replacement = _client_safe_error(tool.name, error, host_paths)
-            reported = replacement if replacement is not None else error
-            recorder.record(
-                tool=tool.name,
-                mode=mode,
-                wait_ms=0.0,
-                run_ms=elapsed_ms,
-                args=bound_args,
-                error=reported,
+        obs = observability if observability is not None else get_active_observability()
+        with start_timing_scope() as scope:
+            span_ctx = (
+                obs.span(f"mcp.tool.{tool.name}", {"tool": tool.name, "mode": mode})
+                if obs is not None
+                else nullcontext(None)
             )
-            if replacement is None:
-                raise
-            raise replacement from error
-        if tool.post_unlock_enricher is not None:
-            result = await breaker.run_async(tool.post_unlock_enricher, result)
-        recorder.record(
-            tool=tool.name,
-            mode=mode,
-            wait_ms=wait_ms,
-            run_ms=run_ms,
-            args=bound_args,
-            result=result,
-        )
-        return result
+            with span_ctx as root_span:
+                try:
+                    result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
+                except Exception as error:
+                    elapsed_ms = (monotonic() - t_start) * 1000.0
+                    replacement = _client_safe_error(tool.name, error, host_paths)
+                    reported = replacement if replacement is not None else error
+                    effective_wait_ms = (
+                        scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0
+                    )
+                    timings = scope.to_timings_dict()
+                    if root_span is not None:
+                        try:
+                            root_span.set_attribute("error.type", type(reported).__name__)
+                        except Exception:
+                            pass
+                    recorder.record(
+                        tool=tool.name,
+                        mode=mode,
+                        wait_ms=effective_wait_ms,
+                        run_ms=elapsed_ms,
+                        args=bound_args,
+                        error=reported,
+                        timings=timings or None,
+                    )
+                    if obs is not None:
+                        obs.record_tool_call(
+                            tool=tool.name,
+                            mode=mode,
+                            status="error",
+                            duration_seconds=elapsed_ms / 1000.0,
+                            lock_wait_seconds=effective_wait_ms / 1000.0,
+                            core_seconds=(
+                                scope.core_ms / 1000.0 if scope.core_ms is not None else None
+                            ),
+                            enrich_seconds=(
+                                scope.enrich_ms / 1000.0 if scope.enrich_ms is not None else None
+                            ),
+                        )
+                    if replacement is None:
+                        raise
+                    raise replacement from error
+                if tool.post_unlock_enricher is not None:
+                    t_enrich = monotonic()
+                    enrich_span = (
+                        obs.span("enrich.post_unlock", {"tool": tool.name})
+                        if obs is not None
+                        else nullcontext(None)
+                    )
+                    with enrich_span:
+                        try:
+                            result = await breaker.run_async(tool.post_unlock_enricher, result)
+                        finally:
+                            record_enrich_ms((monotonic() - t_enrich) * 1000.0)
+                total_ms = (monotonic() - t_start) * 1000.0
+                effective_wait_ms = (
+                    scope.lock_wait_ms if scope.lock_wait_ms is not None else wait_ms
+                )
+                effective_core_ms = scope.core_ms if scope.core_ms is not None else run_ms
+                timings = scope.to_timings_dict()
+                timings.setdefault("lock_wait_ms", round(effective_wait_ms, 2))
+                timings.setdefault("core_ms", round(effective_core_ms, 2))
+                recorder.record(
+                    tool=tool.name,
+                    mode=mode,
+                    wait_ms=effective_wait_ms,
+                    run_ms=run_ms,
+                    args=bound_args,
+                    result=result,
+                    timings=timings,
+                )
+                if obs is not None:
+                    obs.record_tool_call(
+                        tool=tool.name,
+                        mode=mode,
+                        status="ok",
+                        duration_seconds=total_ms / 1000.0,
+                        lock_wait_seconds=effective_wait_ms / 1000.0,
+                        core_seconds=effective_core_ms / 1000.0,
+                        enrich_seconds=(
+                            scope.enrich_ms / 1000.0 if scope.enrich_ms is not None else None
+                        ),
+                    )
+                return result
 
     return wrapped
 
@@ -899,6 +1042,7 @@ def create_mcp_app(
     transfer: FileTransfer,
     host_paths: Iterable[Path | str | None] = (),
     telemetry: ToolTelemetry | None = None,
+    observability: ObservabilityManager | None = None,
     cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
     instructions: str | None = None,
     triage_enabled: bool = False,
@@ -952,6 +1096,7 @@ def create_mcp_app(
             control_executor=controls,
             program_locks=locks,
             program_guard=program_guard,
+            observability=observability,
         )
         breaker = internal_runner.circuit_breaker
     else:
@@ -971,6 +1116,7 @@ def create_mcp_app(
                 known_paths,
                 telemetry=telemetry,
                 circuit_breaker=breaker,
+                observability=observability,
             )
         )
 
@@ -986,6 +1132,14 @@ def create_mcp_app(
         if request.query_params.get("verbose") == "1" and cache_stats_provider is not None:
             return JSONResponse({**health_payload, "caches": cache_stats_provider()})
         return JSONResponse(health_payload)
+
+    @app.custom_route("/metrics", methods=["GET"], include_in_schema=False)
+    async def metrics(_request: Request) -> Response:
+        obs = observability if observability is not None else get_active_observability()
+        if obs is None or not obs.enabled:
+            return Response(status_code=404)
+        payload, content_type = obs.render_metrics()
+        return Response(content=payload, media_type=content_type)
 
     register_transfer_routes(app, transfer)
 

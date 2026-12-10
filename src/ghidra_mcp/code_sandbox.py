@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import dataclass
 import json
 import re
@@ -20,6 +21,8 @@ except ImportError:  # pragma: no cover - Python < 3.11 fallback
 import threading
 import time
 from typing import Any
+
+from .observability import record_sandbox_stats, span as obs_span
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +214,11 @@ class _ApiCallable:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._evaluator.check_timeout()
-        return self.fn(*args, **kwargs)
+        t0 = time.monotonic()
+        try:
+            return self.fn(*args, **kwargs)
+        finally:
+            self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
 
     def __repr__(self) -> str:
         return f"<sandbox api {self.name}>"
@@ -578,6 +585,8 @@ class _SandboxEvaluator:
         self._logs: list[str] = []
         self._log_chars = 0
         self._truncated = False
+        self._sub_tool_counts: dict[str, int] = {}
+        self._sub_tool_ms: dict[str, float] = {}
 
         self._ghidra_names = sorted(k for k in ghidra_api if not k.startswith("_"))
         self._triage_names = sorted(k for k in (triage_api or {}) if not k.startswith("_"))
@@ -614,6 +623,32 @@ class _SandboxEvaluator:
     def truncated(self) -> bool:
         with self._lock:
             return self._truncated
+
+    def record_api_call(self, name: str, elapsed_ms: float) -> None:
+        with self._lock:
+            self._sub_tool_counts[name] = self._sub_tool_counts.get(name, 0) + 1
+            self._sub_tool_ms[name] = self._sub_tool_ms.get(name, 0.0) + max(0.0, float(elapsed_ms))
+
+    @property
+    def total_sub_calls(self) -> int:
+        with self._lock:
+            return sum(self._sub_tool_counts.values())
+
+    def top_sub_tools(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            ranked = sorted(
+                self._sub_tool_ms.items(),
+                key=lambda item: item[1],
+                reverse=True,
+            )[: max(1, int(limit))]
+            return [
+                {
+                    "tool": tool_name,
+                    "count": self._sub_tool_counts.get(tool_name, 0),
+                    "ms": round(total_ms, 2),
+                }
+                for tool_name, total_ms in ranked
+            ]
 
     def _step(self) -> None:
         with self._lock:
@@ -1013,7 +1048,10 @@ class _SandboxEvaluator:
                     raise
 
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [pool.submit(_run_one, item) for item in item_list]
+                futures = [
+                    pool.submit(contextvars.copy_context().run, _run_one, item)
+                    for item in item_list
+                ]
                 try:
                     for idx, future in enumerate(futures):
                         results[idx] = future.result()
@@ -2118,8 +2156,26 @@ def execute_sandbox_script(
         parallel_workers=parallel_workers,
         limits=effective_limits,
     )
-    raw_result = evaluator.execute(tree)
-    evaluator.check_timeout()
+    with obs_span("sandbox.exec") as sandbox_span:
+        try:
+            raw_result = evaluator.execute(tree)
+            evaluator.check_timeout()
+        finally:
+            steps = evaluator.steps
+            total_sub_calls = evaluator.total_sub_calls
+            record_sandbox_stats(steps, total_sub_calls)
+            if sandbox_span is not None:
+                try:
+                    sandbox_span.set_attribute("sandbox.steps", steps)
+                    sandbox_span.set_attribute("sandbox.sub_calls", total_sub_calls)
+                    top_tools = evaluator.top_sub_tools(10)
+                    if top_tools:
+                        sandbox_span.set_attribute(
+                            "sandbox.top_sub_tools",
+                            json.dumps(top_tools, ensure_ascii=False, separators=(",", ":")),
+                        )
+                except Exception:
+                    pass
     elapsed_ms = round((time.monotonic() - start) * 1000.0, 3)
 
     return {

@@ -63,6 +63,7 @@ class Settings:
     auth_token: str | None = field(default=None, repr=False)
     transfer_ttl_seconds: int = 900
     max_upload_bytes: int = 4 * 1024**3
+    observability_enabled: bool = True
 
 
 _ALLOWED_KEYS = {
@@ -73,7 +74,7 @@ _ALLOWED_KEYS = {
         "tool_workers",
         "analysis_workers",
     },
-    "server": {"host", "port", "public_url"},
+    "server": {"host", "port", "public_url", "observability_enabled"},
     "storage": {"root", "input_root"},
     "transfer": {"ttl_seconds", "max_upload_bytes"},
 }
@@ -139,6 +140,18 @@ def _integer(value: object, *, key: str) -> int:
         return int(value)
     except (TypeError, ValueError) as error:
         raise ConfigurationError(f"{key} 必须是整数，实际为 {value!r}") from error
+
+
+def _boolean(value: object, *, key: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    raise ConfigurationError(f"{key} 必须是布尔值，实际为 {value!r}")
 
 
 def normalize_http_public_url(value: str | None) -> str:
@@ -288,6 +301,10 @@ def load_settings(
     )
     if not 1 <= max_upload_bytes <= 64 * 1024**3:
         raise ConfigurationError("transfer.max_upload_bytes 必须在 1 到 64 GiB 之间")
+    observability_enabled = _boolean(
+        value("GHIDRA_MCP_OBSERVABILITY_ENABLED", server, "observability_enabled", True),
+        key="server.observability_enabled",
+    )
 
     return Settings(
         install_dir=install_dir,
@@ -303,4 +320,5 @@ def load_settings(
         auth_token=auth_token,
         transfer_ttl_seconds=transfer_ttl_seconds,
         max_upload_bytes=max_upload_bytes,
+        observability_enabled=observability_enabled,
     )

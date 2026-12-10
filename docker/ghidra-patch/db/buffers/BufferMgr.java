@@ -56,6 +56,17 @@ public class BufferMgr {
 		return mb * 1024 * 1024;
 	}
 
+	private static int resolveDefaultCheckpointCount() {
+		if (Boolean.getBoolean("ghidra.mcp.patch.buffer_mgr.disable")) {
+			return DEFAULT_CHECKPOINT_COUNT;
+		}
+		Integer configured = Integer.getInteger("ghidra.mcp.db.checkpoints");
+		if (configured == null) {
+			return DEFAULT_CHECKPOINT_COUNT;
+		}
+		return Math.max(1, configured.intValue());
+	}
+
 	private static final String CACHE_FILE_PREFIX = "ghidra";
 	private static final String CACHE_FILE_EXT = ".cache";
 
@@ -164,7 +175,7 @@ public class BufferMgr {
 	 * @throws IOException if a cache file access error occurs
 	 */
 	public BufferMgr() throws IOException {
-		this(null, DEFAULT_BUFFER_SIZE, resolveDefaultCacheSize(), DEFAULT_CHECKPOINT_COUNT);
+		this(null, DEFAULT_BUFFER_SIZE, DEFAULT_CACHE_SIZE, DEFAULT_CHECKPOINT_COUNT);
 	}
 
 	/**
@@ -187,7 +198,7 @@ public class BufferMgr {
 	 * @throws IOException if source or cache file access error occurs
 	 */
 	public BufferMgr(BufferFile sourceFile) throws IOException {
-		this(sourceFile, DEFAULT_BUFFER_SIZE, resolveDefaultCacheSize(), DEFAULT_CHECKPOINT_COUNT);
+		this(sourceFile, DEFAULT_BUFFER_SIZE, DEFAULT_CACHE_SIZE, DEFAULT_CHECKPOINT_COUNT);
 	}
 
 	/**
@@ -228,9 +239,23 @@ public class BufferMgr {
 		}
 
 		// Set maximum
-		maxCheckpoints = maxUndos < 1 ? DEFAULT_CHECKPOINT_COUNT : (maxUndos + 1);
+		int defaultCheckpoints = resolveDefaultCheckpointCount();
+		if (maxUndos < 1) {
+			maxCheckpoints = defaultCheckpoints;
+		}
+		else if (maxUndos == DEFAULT_CHECKPOINT_COUNT &&
+			defaultCheckpoints != DEFAULT_CHECKPOINT_COUNT) {
+			maxCheckpoints = defaultCheckpoints;
+		}
+		else {
+			maxCheckpoints = maxUndos + 1;
+		}
 
 		// Compute cache size
+		if (approxCacheSize == DEFAULT_CACHE_SIZE &&
+			!Boolean.getBoolean("ghidra.mcp.patch.buffer_mgr.disable")) {
+			approxCacheSize = resolveDefaultCacheSize();
+		}
 		approxCacheSize =
 			approxCacheSize < MINIMUM_CACHE_SIZE ? MINIMUM_CACHE_SIZE : approxCacheSize;
 		maxCacheSize = (int) (approxCacheSize / bufferSize);
@@ -578,7 +603,17 @@ public class BufferMgr {
 	public void setMaxUndos(int maxUndos) {
 		synchronized (snapshotLock) {
 			synchronized (this) {
-				maxCheckpoints = maxUndos < 0 ? DEFAULT_CHECKPOINT_COUNT : (maxUndos + 1);
+				int defaultCheckpoints = resolveDefaultCheckpointCount();
+				if (maxUndos < 0) {
+					maxCheckpoints = defaultCheckpoints;
+				}
+				else if (maxUndos == DEFAULT_CHECKPOINT_COUNT &&
+					defaultCheckpoints != DEFAULT_CHECKPOINT_COUNT) {
+					maxCheckpoints = defaultCheckpoints;
+				}
+				else {
+					maxCheckpoints = maxUndos + 1;
+				}
 				while (checkpointHeads.size() > maxCheckpoints) {
 					packCheckpoints();
 				}
@@ -2081,6 +2116,29 @@ public class BufferMgr {
 
 	public long getCacheMisses() {
 		return cacheMisses;
+	}
+
+	/**
+	 * Return aggregate read-only cache statistics across all open BufferMgr instances.
+	 * @return {@code long[3]} containing {@code [openInstancesCount, totalCacheHits, totalCacheMisses]}
+	 */
+	public static long[] getGlobalCacheStats() {
+		BufferMgr[] snapshot;
+		synchronized (BufferMgr.class) {
+			if (openInstances == null || openInstances.isEmpty()) {
+				return new long[] { 0L, 0L, 0L };
+			}
+			snapshot = openInstances.toArray(new BufferMgr[openInstances.size()]);
+		}
+		long totalHits = 0L;
+		long totalMisses = 0L;
+		for (BufferMgr mgr : snapshot) {
+			if (mgr != null) {
+				totalHits += mgr.cacheHits;
+				totalMisses += mgr.cacheMisses;
+			}
+		}
+		return new long[] { snapshot.length, totalHits, totalMisses };
 	}
 
 	public int getLowBufferCount() {

@@ -3,11 +3,23 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import islice
+import json
 from typing import Any
 
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .navigation import ToolInputError
+
+
+def _load_fast_listing_helper() -> Any | None:
+    try:
+        import jpype
+
+        if not jpype.isJVMStarted():
+            return None
+        return jpype.JClass("ghidra.mcp.FastListingHelper")
+    except Exception:
+        return None
 
 
 def _new_decompiler() -> Any:
@@ -190,10 +202,56 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
 
     def control_flow_graph(program_id: str, address: str) -> dict[str, object]:
         api = workspace.get(program_id)
+        program = api.getCurrentProgram()
         function = _function(api, address)
+        helper = _load_fast_listing_helper()
+        if helper is not None:
+            payload: dict[str, Any] | None = None
+            try:
+                cfg_fn = getattr(helper, "exportInstructionCfgJson", None)
+                if callable(cfg_fn):
+                    raw = cfg_fn(program, function, 10_000)
+                    if raw is not None:
+                        parsed = json.loads(str(raw))
+                        if isinstance(parsed, dict):
+                            payload = parsed
+            except Exception:
+                payload = None
+            if payload is not None:
+                if payload.get("exceeded"):
+                    raise RuntimeError("函数指令超过 10000 条，拒绝生成过大的控制流图")
+                has_inferred_flow = bool(payload.get("has_inferred_flow"))
+                has_computed_flow = bool(payload.get("has_computed_flow"))
+                nodes = list(payload.get("nodes") or ())
+                edges = list(payload.get("edges") or ())
+                return {
+                    "function": _identity(function),
+                    "nodes": nodes,
+                    "edges": edges,
+                    "coverage": {
+                        "scope": "ghidra_function_body",
+                        "defined_instructions": int(
+                            payload.get("defined_instructions", len(nodes))
+                        ),
+                    },
+                    "incomplete": True,
+                    "incomplete_reasons": [
+                        "ghidra_function_body_only",
+                        *(
+                            ["non_default_flow_targets_are_inferred"]
+                            if has_inferred_flow
+                            else []
+                        ),
+                        *(
+                            ["computed_flow_targets_are_inferred"]
+                            if has_computed_flow
+                            else []
+                        ),
+                    ],
+                }
         instructions = list(
             islice(
-                api.getCurrentProgram().getListing().getInstructions(function.getBody(), True),
+                program.getListing().getInstructions(function.getBody(), True),
                 10_001,
             )
         )

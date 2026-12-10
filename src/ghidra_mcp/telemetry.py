@@ -17,6 +17,18 @@ _MAX_LIST_ITEMS = 10
 _MAX_ERROR_CHARS = 512
 _DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 _DEFAULT_BACKUP_COUNT = 5
+_APPROX_MAX_DEPTH = 6
+_APPROX_SAMPLE_LIMIT = 64
+_TIMING_KEYS = (
+    "lock_wait_ms",
+    "core_ms",
+    "enrich_ms",
+    "sub_tool",
+    "cache_hit",
+    "sandbox_steps",
+    "sandbox_sub_calls",
+)
+_TIMING_MS_KEYS = frozenset({"lock_wait_ms", "core_ms", "enrich_ms"})
 
 _SENSITIVE_KEY_PARTS = ("token", "secret", "password", "auth", "cookie", "api_key", "apikey")
 _SUMMARY_SCALAR_KEYS = (
@@ -110,11 +122,53 @@ def sanitize_args(bound_args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _approx_bytes(value: Any) -> int:
-    try:
-        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
-    except Exception:
-        return len(str(value).encode("utf-8", errors="ignore"))
+def _approx_bytes(value: Any, *, _depth: int = 0) -> int:
+    """无序列化的有界结构大小估算，避免在热路径上对大载荷执行二次 json.dumps。"""
+
+    if value is None:
+        return 4
+    if isinstance(value, bool):
+        return 4 if value else 5
+    if isinstance(value, int):
+        return 8
+    if isinstance(value, float):
+        return 10
+    if isinstance(value, str):
+        return len(value) + 2
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return len(value)
+    if _depth >= _APPROX_MAX_DEPTH:
+        return 64
+    if isinstance(value, dict):
+        total_items = len(value)
+        if total_items == 0:
+            return 2
+        sampled_bytes = 0
+        sampled = 0
+        for k, v in value.items():
+            if sampled >= _APPROX_SAMPLE_LIMIT:
+                break
+            key_size = len(k) + 2 if isinstance(k, str) else 12
+            sampled_bytes += key_size + 2 + _approx_bytes(v, _depth=_depth + 1)
+            sampled += 1
+        if total_items > sampled and sampled > 0:
+            sampled_bytes = int(sampled_bytes * (total_items / sampled))
+        return 2 + sampled_bytes
+    if isinstance(value, (list, tuple, set)):
+        total_items = len(value)
+        if total_items == 0:
+            return 2
+        sampled_bytes = 0
+        sampled = 0
+        for item in value:
+            if sampled >= _APPROX_SAMPLE_LIMIT:
+                break
+            sampled_bytes += 1 + _approx_bytes(item, _depth=_depth + 1)
+            sampled += 1
+        if total_items > sampled and sampled > 0:
+            sampled_bytes = int(sampled_bytes * (total_items / sampled))
+        return 2 + sampled_bytes
+    return 32
 
 
 def summarize_result(result: Any) -> dict[str, Any]:
@@ -152,13 +206,15 @@ class ToolTelemetry:
         self,
         path: Path | None = None,
         *,
+        enabled: bool = True,
         max_bytes: int = _DEFAULT_MAX_BYTES,
         backup_count: int = _DEFAULT_BACKUP_COUNT,
     ) -> None:
         self.path = path
+        self.enabled = bool(enabled)
         self._lock = Lock()
         self._handler: RotatingFileHandler | None = None
-        if path is not None:
+        if self.enabled and path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
                 path,
@@ -179,7 +235,10 @@ class ToolTelemetry:
         args: dict[str, Any],
         result: Any = None,
         error: BaseException | None = None,
+        timings: dict[str, Any] | None = None,
     ) -> None:
+        if not self.enabled:
+            return
         status = "error" if error is not None else "ok"
         safe_args = sanitize_args(args)
         entry: dict[str, Any] = {
@@ -191,6 +250,14 @@ class ToolTelemetry:
             "run_ms": round(run_ms, 2),
             "args": safe_args,
         }
+        if timings:
+            for key in _TIMING_KEYS:
+                if key in timings and timings[key] is not None:
+                    val = timings[key]
+                    if key in _TIMING_MS_KEYS and isinstance(val, (int, float)):
+                        entry[key] = round(float(val), 2)
+                    else:
+                        entry[key] = val
         if error is not None:
             entry["error_type"] = type(error).__name__
             entry["error"] = _clip_str(str(error), _MAX_ERROR_CHARS)

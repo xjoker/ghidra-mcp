@@ -32,6 +32,9 @@ STACK_ANALYZER = "Stack"
 SHARED_RETURN_CALLS_ANALYZER = "Shared Return Calls"
 NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER = "Non-Returning Functions - Discovered"
 NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER = "Non-Returning Functions - Known"
+EMBEDDED_MEDIA_ANALYZER = "Embedded Media"
+APPLY_DATA_ARCHIVES_ANALYZER = "Apply Data Archives"
+CONDENSE_FILLER_BYTES_ANALYZER = "Condense Filler Bytes"
 SWIFT_DEMANGLER = "Demangler Swift"
 # 与 Ghidra SwiftDemangler.isSwiftMangledSymbol 的前缀一致。
 _SWIFT_PREFIXES = ("$S", "$s", "_$S", "_$s", "_T")
@@ -68,6 +71,14 @@ _FAST_ELF_DISABLED: frozenset[str] = frozenset(
         CALL_FIXUP_ANALYZER,
         CREATE_ADDRESS_TABLES_ANALYZER,
         SHARED_RETURN_CALLS_ANALYZER,
+    }
+)
+# 超大型二进制（>= 50 MiB 代码节）在 fast 档位额外关闭的冗余扫描分析器（仅当程序选项中存在对应名称时生效）。
+_GIANT_FAST_EXTRA_DISABLED: frozenset[str] = frozenset(
+    {
+        EMBEDDED_MEDIA_ANALYZER,
+        APPLY_DATA_ARCHIVES_ANALYZER,
+        CONDENSE_FILLER_BYTES_ANALYZER,
     }
 )
 # 档位 -> 该档位覆盖的分析器子选项（Analyzers 选项表里的 "<Analyzer>.<Option>" 键）。
@@ -237,8 +248,13 @@ def plan_for_profile(
     if profile not in PROFILES:
         raise AnalyzerSelectionError(f"profile 必须是 {' 或 '.join(sorted(PROFILES))}")
     known = tuple(known_analyzers)
+    known_set = set(known)
     if profile == "fast" and traits is not None:
         disabled = fast_disabled_analyzers(traits)
+        if traits.code_bytes is not None and traits.code_bytes >= _large_binary_threshold_bytes():
+            giant_extra = _GIANT_FAST_EXTRA_DISABLED & known_set
+            if giant_extra:
+                disabled = disabled | giant_extra
     elif (
         profile == "full"
         and traits is not None
@@ -321,7 +337,7 @@ def apply_plan(program: Any, plan: AnalysisPlan) -> None:
     """把档位的分析器开关与子选项写进程序的 Analyzers 选项，随后 Ghidra 的 initializeOptions 会读取它们。"""
 
     explicit = dict(plan.analyzers)
-    all_profile_analyzers: set[str] = set().union(*PROFILES.values())
+    all_profile_analyzers: set[str] = set().union(*PROFILES.values(), _GIANT_FAST_EXTRA_DISABLED)
     target_names = sorted(all_profile_analyzers | set(explicit))
     restore_names = [name for name in target_names if name not in explicit]
     all_profile_sub_options: set[str] = set().union(
@@ -374,7 +390,14 @@ def record_plan(program: Any, plan: AnalysisPlan, *, partial: bool = False) -> N
         return
     state = program.getOptions(_STATE_OPTIONS)
     overrides = {
-        name: enabled for name, enabled in plan.analyzers if name not in PROFILES[plan.profile]
+        name: enabled
+        for name, enabled in plan.analyzers
+        if name not in PROFILES[plan.profile]
+        and not (
+            plan.profile == "fast"
+            and name in _GIANT_FAST_EXTRA_DISABLED
+            and enabled is False
+        )
     }
     label = (
         f"{plan.label}+partial" if partial and not plan.label.endswith("+partial") else plan.label

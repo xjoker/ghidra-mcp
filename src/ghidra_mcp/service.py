@@ -28,6 +28,7 @@ from .config import (
 )
 from .files import FileStore, FileTransfer, TransferTickets
 from .hardware import detect_hardware_profile
+from .observability import ObservabilityManager, set_active_observability
 from .prewarm import PreWarmCoordinator
 from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
 from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
@@ -95,6 +96,7 @@ class MCPService:
     control_executor: ControlToolExecutor
     storage_lock: StorageRootLock
     telemetry: ToolTelemetry | None = None
+    observability: ObservabilityManager | None = None
     triage_plugin: TriagePlugin | None = None
     prewarm: PreWarmCoordinator | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
@@ -153,6 +155,9 @@ class MCPService:
                         finally:
                             if self.telemetry is not None:
                                 self.telemetry.close()
+                            if self.observability is not None:
+                                self.observability.close()
+                                set_active_observability(None)
                             if self.triage_plugin is not None:
                                 self.triage_plugin.close()
                             self.storage_lock.release()
@@ -292,12 +297,20 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         )
 
     workspace.set_prewarm_hooks(prewarm_hook=_schedule_prewarm, cancel_hook=prewarm.cancel)
+    observability: ObservabilityManager | None = None
+    telemetry: ToolTelemetry | None = None
     try:
+        observability = ObservabilityManager(
+            enabled=settings.observability_enabled,
+            trace_path=workspace.project_location / "telemetry" / "traces.jsonl",
+        )
+        set_active_observability(observability)
         analysis_jobs = AnalysisJobManager(
             AnalysisJobJournal(workspace.project_location / "analysis_jobs.sqlite3"),
             workspace,
             program_locks,
             weight_semaphore=WeightedAnalysisSemaphore(hardware_profile.analysis_weight_budget),
+            observability=observability,
         )
         transfer = FileTransfer(
             store=FileStore(
@@ -317,7 +330,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             triage_plugin=triage_plugin,
             program_locks=program_locks,
         )
-        telemetry = ToolTelemetry(workspace.project_location / "telemetry" / "tool_calls.jsonl")
+        telemetry = ToolTelemetry(
+            workspace.project_location / "telemetry" / "tool_calls.jsonl",
+            enabled=settings.observability_enabled,
+        )
 
         def _cache_and_plugin_stats() -> dict[str, object]:
             stats = dict(workspace.cache_stats())
@@ -338,6 +354,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             program_guard=analysis_jobs.ensure_idle,
             transfer=transfer,
             telemetry=telemetry,
+            observability=observability,
             cache_stats_provider=_cache_and_plugin_stats,
             instructions=triage_plugin.server_instructions(),
             triage_enabled=triage_plugin.enabled,
@@ -362,6 +379,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             control_executor=control_executor,
             storage_lock=storage_lock,
             telemetry=telemetry,
+            observability=observability,
             triage_plugin=triage_plugin,
             prewarm=prewarm,
         )
@@ -374,5 +392,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             try:
                 control_executor.shutdown()
             finally:
+                if telemetry is not None:
+                    telemetry.close()
+                if observability is not None:
+                    observability.close()
+                    set_active_observability(None)
                 storage_lock.release()
         raise

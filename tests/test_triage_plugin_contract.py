@@ -237,8 +237,8 @@ def test_triage_plugin_rank_filter_matrix_and_security_scan_auto_enhance(
     assert matrix_cached["usage"]["requests_made"] == 0
 
     instructions = plugin.server_instructions()
-    assert "behavior_matrix" in instructions
-    assert "rank_functions" in instructions
+    assert "triage.filter" in instructions
+    assert "triage.classify" in instructions
     assert "evaluate" in instructions
     assert "triage(action=" in instructions
     ext = plugin.program_info_extension("p1")

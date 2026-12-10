@@ -242,18 +242,10 @@ def _build_triage_api(
     except ImportError:
         pass
 
-    # Wave 1 合并前的轻量回退，确保沙箱在独立 worktree 中也能暴露核心 triage.* 能力。
     api: dict[str, Callable[..., Any]] = {}
-    for attr, method_name in (
-        ("evaluate", "evaluate_batch"),
-        ("rank_functions", "rank_functions"),
-        ("filter_findings", "filter_findings"),
-        ("behavior_matrix", "behavior_matrix"),
-        ("patch_diff", "patch_diff_triage"),
-    ):
-        method = getattr(triage_plugin, method_name, None)
-        if callable(method):
-            api[attr] = method
+    method = getattr(triage_plugin, "evaluate_batch", None)
+    if callable(method):
+        api["evaluate"] = method
     return api or None
 
 
@@ -291,17 +283,8 @@ def build_facade_registry(
         if file_id is not None and "file_id" in params and "file_id" not in call_kwargs:
             call_kwargs["file_id"] = file_id
 
-        enricher: Callable[[Any], Any] | None = None
-        if goal and action in {"ipa_inspect", "apk_inspect"} and _triage_active(triage_plugin):
-            enrich_fn = _load_enricher("enrich_package_members")
-            if enrich_fn is not None:
-
-                def _enrich_pkg(raw: Any) -> Any:
-                    return enrich_fn(triage_plugin, action, raw, goal=goal)
-
-                enricher = _enrich_pkg
-
-        return runner.run_sync(internal_name, call_kwargs, post_unlock_enricher=enricher)
+        del goal
+        return runner.run_sync(internal_name, call_kwargs)
 
     # 2. program
     def program(
@@ -354,42 +337,8 @@ def build_facade_registry(
         if offset_param is not None and offset_param not in call_kwargs:
             call_kwargs[offset_param] = offset
 
-        enricher: Callable[[Any], Any] | None = None
-        if _triage_active(triage_plugin) and triage_flag is not False:
-            enrich_fn = _load_enricher("enrich_search_result")
-            hint_fn = _load_enricher("maybe_attach_triage_hint")
-            if enrich_fn is not None or hint_fn is not None:
-
-                def _enrich_search(raw: Any) -> Any:
-                    current = raw
-                    ran_enrich = False
-                    if enrich_fn is not None and (focus is not None or triage_flag is True):
-                        current = enrich_fn(
-                            triage_plugin,
-                            kind,
-                            program_id,
-                            current,
-                            focus=focus,
-                            triage=triage_flag,
-                            runner=runner,
-                        )
-                        ran_enrich = True
-                    if (
-                        not ran_enrich
-                        and hint_fn is not None
-                        and _looks_high_cardinality(current, limit)
-                    ):
-                        current = hint_fn(
-                            triage_plugin,
-                            f"search:{kind}",
-                            current,
-                            extra={"kind": kind, "limit": limit, "offset": offset},
-                        )
-                    return current
-
-                enricher = _enrich_search
-
-        return runner.run_sync(internal_name, call_kwargs, post_unlock_enricher=enricher)
+        del focus, triage_flag
+        return runner.run_sync(internal_name, call_kwargs)
 
     # 4. xrefs
     def xrefs(
@@ -445,29 +394,8 @@ def build_facade_registry(
         if supports_limit and "limit" not in call_kwargs:
             call_kwargs["limit"] = limit
 
-        enricher: Callable[[Any], Any] | None = None
-        if _triage_active(triage_plugin) and triage is not False:
-            enricher_name = {
-                "call_graph": "enrich_call_graph",
-                "references": "enrich_references",
-                "objc_xrefs": "enrich_objc_xrefs",
-            }.get(kind)
-            enrich_fn = _load_enricher(enricher_name) if enricher_name else None
-            if enrich_fn is not None:
-
-                def _enrich_xrefs(raw: Any) -> Any:
-                    return enrich_fn(
-                        triage_plugin,
-                        program_id,
-                        raw,
-                        focus=focus,
-                        triage=triage,
-                        runner=runner,
-                    )
-
-                enricher = _enrich_xrefs
-
-        return runner.run_sync(internal_name, call_kwargs, post_unlock_enricher=enricher)
+        del focus, triage
+        return runner.run_sync(internal_name, call_kwargs)
 
     # 5. decompile
     def decompile(
@@ -628,35 +556,8 @@ def build_facade_registry(
             "limit": limit,
             "triage": False,
         }
-        enricher: Callable[[Any], Any] | None = None
-        if _triage_active(triage_plugin):
-            should_triage = (
-                triage
-                if triage is not None
-                else bool(getattr(getattr(triage_plugin, "config", None), "auto_security_scan", False))
-            )
-            if should_triage:
-                enrich_fn = _load_enricher("enrich_security_scan")
-                if enrich_fn is not None:
-
-                    def _enrich_scan(raw: Any) -> Any:
-                        return enrich_fn(
-                            triage_plugin,
-                            program_id,
-                            raw,
-                            triage=triage,
-                            runner=runner,
-                        )
-
-                    enricher = _enrich_scan
-                elif callable(getattr(triage_plugin, "enhance_security_scan", None)):
-
-                    def _fallback_scan(raw: Any) -> Any:
-                        return triage_plugin.enhance_security_scan(program_id, raw)
-
-                    enricher = _fallback_scan
-
-        return runner.run_sync("security_scan", call_kwargs, post_unlock_enricher=enricher)
+        del triage
+        return runner.run_sync("security_scan", call_kwargs)
 
     # 9. ghidra_exec
     def ghidra_exec(
@@ -762,8 +663,7 @@ def build_facade_registry(
             description=(
                 "交叉引用、调用图、控制流图与跨库导入解析统一入口。\n\n"
                 "输入输出与副作用：输入 program_id、kind（references、objc_xrefs、call_graph、cfg、imports_resolve、help）、"
-                "target（地址/ObjC 选择子/符号名）、可选 focus（触发锁外调用链/引用降噪）、depth、limit、triage 与 args；"
-                "只读，锁外增强绝不阻塞程序锁。\n\n"
+                "target（地址/ObjC 选择子/符号名）、depth、limit 与 args；只读、毫秒级直返，不触发外部模型延迟。\n\n"
                 "何时使用：追踪谁引用了某字符串/地址/ObjC 选择子、查看函数上下游调用图、获取基本块 CFG 或把导入符号解析到兄弟框架/.so 时调用；"
                 "不确定参数时传 kind='help'。"
             ),
@@ -820,9 +720,9 @@ def build_facade_registry(
             name="security_scan",
             description=(
                 "规则驱动的一线安全扫描入口（反调试、越狱/Root、加密常量、弱算法、TLS、密钥与 URL）。\n\n"
-                "输入输出与副作用：输入 program_id、可选 categories、limit（默认 200）与 triage（true/false/null）；"
-                "在短读锁内完成规则扫描并立即释放锁，若启用服务端 AI 分诊则在锁外自动附加误报过滤与优先级摘要；只读，不修改程序。\n\n"
-                "何时使用：拿到未知 Mach-O/ELF 后做安全分诊、快速定位高危线索及其调用函数（referenced_from）时调用。"
+                "输入输出与副作用：输入 program_id、可选 categories、limit（默认 200）与 engine（builtin/yara）；"
+                "在短读锁内完成确定性规则扫描并立即释放锁，不触发外部模型延迟；只读，不修改程序。\n\n"
+                "何时使用：拿到未知 Mach-O/ELF/PE 后做安全分诊、快速定位高危线索及其调用函数（referenced_from）时调用。"
             ),
             handler=security_scan,
             execution_lane="ghidra",
@@ -834,15 +734,14 @@ def build_facade_registry(
             description=(
                 "服务端零逃逸 Python 沙箱代码模式（Code Mode）：1 次调用编排多步逆向流水线。\n\n"
                 "输入输出与副作用：输入 Python 脚本 code、timeout_seconds（1-120s，默认 30s）与 max_steps（1000-500000，默认 250000）；"
-                "沙箱内注入只读命名空间 ghidra（全部 66 项底层能力，经锁安全执行器调用）、triage（启用插件时可用）、"
+                "沙箱内注入只读命名空间 ghidra（全部 66 项底层能力，经锁安全执行器调用）、triage（启用插件时提供 filter/classify/evaluate）、"
                 "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
                 "返回 result 变量（或末表达式值）与日志；若脚本调用写入类 ghidra.* 方法则会产生相应程序写副作用。\n\n"
                 "何时使用：凡需多步过滤、跨表关联、并发反编译多个候选、多跳调用图探索或批量重命名/打标时，"
                 "优先用 ghidra_exec 在单轮内完成；多地址读取/反编译优先用内置 parallel() 并发而非串行 for 循环，"
                 "例：`res = parallel(lambda a: ghidra.decompile_function(program_id=pid, address=a), addrs[:12])`；"
-                "开启决策插件时可直接串联 triage.* 批量筛选（最高 5000 项自动并发分片、0 output tokens），"
-                "例：`addrs = [f['entry_point'] for f in ghidra.functions_list(program_id=pid, limit=30)]; "
-                "return triage.evaluate(program_id=pid, preset='algo_protocol_id', decompile_addresses=addrs)['results'][:5]`。"
+                "批量筛选/分类候选函数优先直接调 `triage.filter` / `triage.classify`（单次前向最多 50 函数并发反编译，不回灌大段伪代码），"
+                "例：`return triage.filter('AES/HMAC signing or key derivation', program_id=pid, addresses=addrs[:40])['matched'][:5]`。"
                 "执行 ghidra_exec(code='help()') 或 dir(ghidra) 查看全部可用 API。"
             ),
             handler=ghidra_exec,

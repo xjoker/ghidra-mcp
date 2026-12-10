@@ -1426,21 +1426,12 @@ class TriagePlugin:
         )
         if not self.enabled:
             return base
-        auto_note = (
-            "security_scan 已默认开启服务端自动 AI 分诊（返回 triage.kept / needs_review，传 triage=false 可跳过）。"
-            if self.config.auto_security_scan
-            else "security_scan 支持传 triage=true 开启服务端 AI 误报过滤。"
-        )
         return (
             f"{base}\n"
-            f"本服务已启用内置 AI 逆向协处理器（model={self.config.model}，单次前向 0 output tokens 并行评估）：{auto_note}\n"
-            "统一入口工具 `triage(action=...)` 支持：\n"
-            "1) `action='behavior_matrix'`：未知二进制全景行为画像（带缓存）；\n"
-            "2) `action='rank_functions'`：CSR 微指纹 + 两阶段低置信反编译漏斗排序（无符号 FUN_/Android .so 同样有效）；\n"
-            "3) `action='evaluate'`：通用批量研判与 6 大多头预设（module_clustering / algo_protocol_id / "
-            "fun_semantic_naming / struct_field_roles / callchain_denoise / patch_diff_triage）；\n"
-            "4) `action='filter_findings'`：批量安全扫描误报过滤；\n"
-            "5) `action='patch_diff'`：跨版本函数差异安全/协议/反调试高信号分诊。"
+            f"本服务已启用内置 AI 逆向协处理器（model={self.config.model}，单次前向 0 output tokens 并行评估），仅在两个高价值场景触发：\n"
+            "1) 超大/截断函数反编译大纲：`decompile(..., focus=...)` 仅当伪代码 >= 16KB 或被截断时自动分块导航，中小函数 0ms 直返；\n"
+            "2) 批量语义筛选/分类：`triage(action='filter'|'classify'|'evaluate')` 或在 `ghidra_exec` 沙箱直接调 "
+            "`triage.filter(goal, program_id=pid, addresses=addrs[:50])` / `triage.classify(choices, ...)`。"
         )
 
     def cached_matrix_summary(self, program_id: str, ruleset: str = "mobile_security") -> list[str] | None:
@@ -1468,8 +1459,8 @@ class TriagePlugin:
             ext["cached_behavior_triggered"] = triggered
         else:
             ext["hint"] = (
-                "可先调 triage(action='behavior_matrix', program_id=...) 获取全景行为画像，"
-                "或直接调 security_scan 获取自动分诊结果。"
+                "长函数反编译可传 focus 触发大纲导航；批量筛选候选函数可在 ghidra_exec 中直接调 "
+                "triage.filter(goal, program_id=pid, addresses=addrs[:50])。"
             )
         return ext
     def _require_client(self) -> DecisionClient:

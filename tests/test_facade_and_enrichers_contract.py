@@ -20,11 +20,7 @@ from ghidra_mcp.server import (
     PostUnlockCircuitBreaker,
     create_mcp_app,
 )
-from ghidra_mcp.triage_enrichers import (
-    enrich_call_graph,
-    enrich_decompile_outline,
-    enrich_package_members,
-)
+from ghidra_mcp.triage_enrichers import enrich_decompile_outline
 from ghidra_mcp.triage_plugin import (
     DecisionResult,
     ProgramSemanticCache,
@@ -248,10 +244,17 @@ def test_help_introspection_on_all_facade_tools_and_triage(transfer) -> None:
 
     triage_help = handlers["triage"](action="help")
     assert triage_help["tool"] == "triage"
-    assert {"rank_functions", "evaluate", "filter_findings", "behavior_matrix", "patch_diff"} <= set(
-        triage_help["actions"]
-    )
+    assert set(triage_help["actions"]) == {"evaluate", "filter", "classify", "help"}
     assert set(triage_help["presets"]) == set(PRESET_REGISTRY)
+
+    # status / presets aliases resolve cleanly to help payload
+    assert handlers["triage"](action="status")["tool"] == "triage"
+    assert handlers["triage"](action="presets")["presets"] == triage_help["presets"]
+
+    # Pruned low-value actions are rejected cleanly
+    for removed_action in ("rank_functions", "filter_findings", "behavior_matrix", "patch_diff"):
+        with pytest.raises(Exception, match="未知 triage action"):
+            handlers["triage"](action=removed_action, program_id="p1")
 
 
 # ---------------------------------------------------------------------------
@@ -621,40 +624,68 @@ def test_enrich_decompile_outline_on_large_code() -> None:
     assert 1 <= len(enriched["triage_outline"]["top_blocks"]) <= 5
 
 
-def test_enrich_package_members_for_apk_and_ipa() -> None:
-    plugin, _ = _make_plugin()
-    apk_raw = {
-        "native_libs": [
-            {"path": f"lib/arm64-v8a/libmod{i}.so", "size": 1000 * (i + 1)} for i in range(8)
-        ]
+def test_triage_filter_and_classify_facade_and_sandbox(transfer) -> None:
+    def _resolver(_inp: str, qs: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, q in qs.items():
+            if q.get("type") == "choice":
+                out[k] = {"type": "choice", "choice": "crypto", "confidence": 0.94}
+            else:
+                prob = 0.92 if k.endswith("_0") else 0.15
+                out[k] = {"type": "noul", "noul": prob, "confidence": 0.90}
+        return out
+
+    plugin, _ = _make_plugin(_resolver)
+    ws = _FakeWorkspace({"p1": [("0x1000", "aes_encrypt", "void()"), ("0x2000", "log_msg", "void()")]})
+    reg = build_default_registry(
+        ws,  # type: ignore[arg-type]
+        object(),
+        lambda _jid: None,
+        transfer,
+        triage_plugin=plugin,
+    )
+    handlers = {t.name: t.handler for t in reg.enabled_tools()}
+
+    filtered = handlers["triage"](
+        action="filter",
+        goal="performs AES encryption",
+        items=[{"name": "aes_encrypt"}, {"name": "log_msg"}],
+        args={"min_prob": 0.5},
+    )
+    assert filtered["total_evaluated"] == 2
+    assert filtered["matched_count"] == 1
+    assert filtered["matched"][0]["item"]["name"] == "aes_encrypt"
+
+    classified = handlers["triage"](
+        action="classify",
+        items=[{"name": "aes_encrypt"}],
+        args={"choices": {"crypto": "cryptographic routine", "ui": "UI glue"}},
+    )
+    assert classified["evaluated"] == 1
+    assert classified["results"][0]["choice"] == "crypto"
+
+    # Also verify triage.filter and triage.classify work directly inside ghidra_exec
+    script = """
+f = triage.filter("AES encryption", items=[{"name": "aes_encrypt"}, {"name": "log_msg"}], min_prob=0.5)
+c = triage.classify({"crypto": "crypto", "ui": "ui"}, items=[{"name": "aes_encrypt"}])
+result = {"matched": f["matched_count"], "choice": c["results"][0]["choice"]}
+"""
+    exec_res = handlers["ghidra_exec"](code=script, timeout_seconds=15.0)
+    assert exec_res["ok"] is True, exec_res
+    assert exec_res["result"] == {"matched": 1, "choice": "crypto"}
+
+
+def test_enrich_decompile_outline_skips_small_functions_even_with_focus() -> None:
+    plugin, client = _make_plugin()
+    small_raw = {
+        "name": "small_helper",
+        "address": "0x2000",
+        "c": "int small_helper(int x) { switch (x) { case 1: return 2; default: return 0; } }",
+        "truncated": False,
     }
-    apk_out = enrich_package_members(plugin, "apk_inspect", apk_raw, goal="find request signing")
-    assert len(apk_out["triage_recommended_members"]) == 5
-    assert apk_out["native_libs"] == apk_raw["native_libs"]
-
-    ipa_raw = {
-        "frameworks": [{"path": f"Frameworks/SDK{i}.framework/SDK{i}"} for i in range(7)],
-        "main_executable": {"path": "Payload/App.app/App"},
-    }
-    ipa_out = enrich_package_members(plugin, "ipa_inspect", ipa_raw, goal="find TLS pinning")
-    assert len(ipa_out["triage_recommended_members"]) == 5
-
-
-def test_enrich_call_graph_triggers_on_large_neighborhood_and_populates_semantic_cache() -> None:
-    plugin, _ = _make_plugin()
-    raw = {
-        "function": "handle_request",
-        "callees": [{"name": f"callee_{i}", "entry_point": f"0x20{i:02x}"} for i in range(14)],
-    }
-    enriched = enrich_call_graph(plugin, "p1", raw)
-    assert "triage" in enriched
-    assert enriched["triage"]["preset"] == "callchain_denoise"
-    assert enriched["triage"]["evaluated"] == 14
-    assert plugin.semantic_cache.stats("p1")["cached_labels"] > 0
-
-    # triage=False explicitly skips enrichment
-    skipped = enrich_call_graph(plugin, "p1", raw, triage=False)
-    assert "triage" not in skipped
+    out = enrich_decompile_outline(plugin, "p1", small_raw, focus="find crypto")
+    assert "triage_outline" not in out
+    assert client.calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -966,8 +997,8 @@ def test_evaluate_batch_auto_chunks_large_items_and_caches_semantics() -> None:
     assert cached is not None and cached["confidence"] == 0.88
 
 
-def test_enrichers_skip_short_decompile_and_small_refs_while_returning_cached_semantics() -> None:
-    from ghidra_mcp.triage_enrichers import enrich_decompile_outline, enrich_references
+def test_enrichers_skip_short_decompile_while_returning_cached_semantics() -> None:
+    from ghidra_mcp.triage_enrichers import enrich_decompile_outline
     from ghidra_mcp.triage_plugin import TriagePlugin, TriagePluginConfig
 
     api_calls = 0
@@ -981,7 +1012,7 @@ def test_enrichers_skip_short_decompile_and_small_refs_while_returning_cached_se
     plugin = _NeverCallPlugin(TriagePluginConfig(api_key="test-key", enabled=True))
     plugin.semantic_cache.put("p1", "0x1000", {"role": "crypto_signing", "confidence": 0.92})
 
-    # Short function (<6000 chars, no switch) with focus should skip API call but attach cached_semantics
+    # Short function (<16000 chars, not truncated) with focus should skip API call but attach cached_semantics
     short_res = enrich_decompile_outline(
         plugin,
         "p1",
@@ -991,16 +1022,6 @@ def test_enrichers_skip_short_decompile_and_small_refs_while_returning_cached_se
     assert api_calls == 0
     assert short_res["cached_semantics"]["role"] == "crypto_signing"
     assert "triage_outline" not in short_res
-
-    # Small refs (<6) with focus should skip API call
-    small_refs = enrich_references(
-        plugin,
-        "p1",
-        {"references": [{"from": "0x1000"}, {"from": "0x1004"}]},
-        focus="find caller",
-    )
-    assert api_calls == 0
-    assert "triage" not in small_refs
 
 
 def test_facade_xrefs_and_inspect_common_aliases() -> None:

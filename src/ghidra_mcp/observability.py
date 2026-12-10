@@ -25,6 +25,8 @@ from opentelemetry.trace import NoOpTracerProvider
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.exposition import generate_latest
 
+from .hardware import _parse_proc_cgroup, _read_text_quiet
+
 _DEFAULT_TRACE_MAX_BYTES = 50 * 1024 * 1024
 _DEFAULT_TRACE_BACKUP_COUNT = 3
 _DEFAULT_RESOURCE_SAMPLE_INTERVAL_SECONDS = 15.0
@@ -76,6 +78,57 @@ def _now_iso(timestamp_ns: int | None = None) -> str:
     else:
         dt = datetime.fromtimestamp(timestamp_ns / 1_000_000_000, tz=UTC)
     return dt.isoformat().replace("+00:00", "Z")
+
+
+def _parse_non_negative_int(text: str | None) -> int | None:
+    if not text:
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        value = int(stripped)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _current_cgroup_memory_bytes(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> int:
+    """获取当前 cgroup 内存占用（优先 v2 memory.current，回退 v1 memory.usage_in_bytes），
+    用于覆盖原生 C++ decompiler 子进程 RSS。"""
+
+    candidates: list[Path] = []
+    cgroup_text = _read_text_quiet(proc_cgroup_path)
+    if cgroup_text:
+        v2_path, v1_paths = _parse_proc_cgroup(cgroup_text)
+        if v2_path is not None:
+            rel = v2_path.strip().lstrip("/")
+            if rel:
+                candidates.append(cgroup_root / rel / "memory.current")
+            candidates.append(cgroup_root / "memory.current")
+        if "memory" in v1_paths:
+            rel = v1_paths["memory"].strip().lstrip("/")
+            if rel:
+                candidates.append(cgroup_root / "memory" / rel / "memory.usage_in_bytes")
+            candidates.append(cgroup_root / "memory" / "memory.usage_in_bytes")
+
+    # 兜底直接探测容器根目录挂点（兼容 cgroupns=private 或 /proc/self/cgroup 不可读场景）
+    for fallback in (
+        cgroup_root / "memory.current",
+        cgroup_root / "memory" / "memory.usage_in_bytes",
+    ):
+        if fallback not in candidates:
+            candidates.append(fallback)
+
+    for path in candidates:
+        value = _parse_non_negative_int(_read_text_quiet(path))
+        if value is not None:
+            return value
+    return 0
 
 
 def _current_process_rss_bytes() -> int:
@@ -381,6 +434,7 @@ class ObservabilityManager:
         self.tool_calls_total: Counter | None = None
         self.cache_events_total: Counter | None = None
         self.process_rss_bytes: Gauge | None = None
+        self.cgroup_memory_bytes: Gauge | None = None
         self.active_analysis_jobs: Gauge | None = None
         self.jvm_decompile_calls_total: Gauge | None = None
         self.jvm_decompile_failures_total: Gauge | None = None
@@ -452,6 +506,12 @@ class ObservabilityManager:
             "Current process resident set size in bytes.",
             registry=registry,
         )
+        self.cgroup_memory_bytes = Gauge(
+            "ghidra_mcp_cgroup_memory_bytes",
+            "Current cgroup memory usage in bytes (v2 memory.current / v1 memory.usage_in_bytes), "
+            "including native decompiler child processes.",
+            registry=registry,
+        )
         self.active_analysis_jobs = Gauge(
             "ghidra_mcp_active_analysis_jobs",
             "Number of currently active background analysis jobs.",
@@ -475,6 +535,7 @@ class ObservabilityManager:
 
         self.sync_jvm_perf_registry()
         self.sample_process_rss()
+        self.sample_cgroup_memory()
         if resource_sample_interval_seconds > 0:
             sampler = Thread(
                 target=self._resource_sampler_loop,
@@ -488,6 +549,7 @@ class ObservabilityManager:
     def _resource_sampler_loop(self, interval_seconds: float) -> None:
         while not self._stop_event.wait(interval_seconds):
             self.sample_process_rss()
+            self.sample_cgroup_memory()
 
     def span(
         self,
@@ -548,6 +610,13 @@ class ObservabilityManager:
         self.process_rss_bytes.set(rss)
         return rss
 
+    def sample_cgroup_memory(self) -> int:
+        if not self.enabled or self.cgroup_memory_bytes is None:
+            return 0
+        usage = _current_cgroup_memory_bytes()
+        self.cgroup_memory_bytes.set(usage)
+        return usage
+
     def sync_jvm_perf_registry(self) -> Any | None:
         """向 JVM 侧 PerfRegistry 传播 enabled 开关；JVM 未启动或类不可用时静默返回 None。"""
 
@@ -592,6 +661,7 @@ class ObservabilityManager:
         if not self.enabled or self.registry is None:
             return b"", CONTENT_TYPE_LATEST
         self.sample_process_rss()
+        self.sample_cgroup_memory()
         self._collect_jvm_perf_metrics()
         return generate_latest(self.registry), CONTENT_TYPE_LATEST
 

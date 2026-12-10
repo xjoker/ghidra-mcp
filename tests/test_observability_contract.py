@@ -579,3 +579,64 @@ def test_approx_bytes_handles_large_payloads_fast_without_json_dumps(
     assert dict_est > 1_000_000
     assert list_est > 200_000
     assert elapsed < 0.05, f"_approx_bytes too slow on large payloads: {elapsed:.4f}s"
+
+
+# ---------------------------------------------------------------------------
+# 6. cgroup v2 memory.current (and v1 fallback) gauge alongside process RSS
+# ---------------------------------------------------------------------------
+
+
+def test_cgroup_memory_gauge_reads_v2_memory_current_and_falls_back_to_v1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp import observability as obs_mod
+
+    # 1) cgroup v2 memory.current
+    v2_root = tmp_path / "cg_v2"
+    v2_leaf = v2_root / "kubepods.slice" / "pod1"
+    v2_leaf.mkdir(parents=True)
+    (v2_leaf / "memory.current").write_text("5368709120\n", encoding="utf-8")
+    v2_proc = tmp_path / "proc_cgroup_v2"
+    v2_proc.write_text("0::/kubepods.slice/pod1\n", encoding="utf-8")
+    assert (
+        obs_mod._current_cgroup_memory_bytes(proc_cgroup_path=v2_proc, cgroup_root=v2_root)
+        == 5368709120
+    )
+
+    # 2) cgroup v1 memory.usage_in_bytes fallback
+    v1_root = tmp_path / "cg_v1"
+    v1_leaf = v1_root / "memory" / "docker" / "cid1"
+    v1_leaf.mkdir(parents=True)
+    (v1_leaf / "memory.usage_in_bytes").write_text("2147483648\n", encoding="utf-8")
+    v1_proc = tmp_path / "proc_cgroup_v1"
+    v1_proc.write_text("6:memory:/docker/cid1\n", encoding="utf-8")
+    assert (
+        obs_mod._current_cgroup_memory_bytes(proc_cgroup_path=v1_proc, cgroup_root=v1_root)
+        == 2147483648
+    )
+
+    # 3) Missing cgroup files returns 0 cleanly
+    assert (
+        obs_mod._current_cgroup_memory_bytes(
+            proc_cgroup_path=tmp_path / "missing_proc",
+            cgroup_root=tmp_path / "missing_root",
+        )
+        == 0
+    )
+
+    # 4) ObservabilityManager exposes ghidra_mcp_cgroup_memory_bytes in /metrics alongside RSS
+    monkeypatch.setattr(obs_mod, "_current_cgroup_memory_bytes", lambda: 9876543210)
+    obs = ObservabilityManager(
+        enabled=True,
+        trace_path=None,
+        resource_sample_interval_seconds=0.0,
+    )
+    try:
+        payload, _ctype = obs.render_metrics()
+        text = payload.decode("utf-8")
+        assert "ghidra_mcp_process_rss_bytes" in text
+        assert "ghidra_mcp_cgroup_memory_bytes 9.87654321e+09" in text
+    finally:
+        obs.close()
+

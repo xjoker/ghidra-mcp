@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 
+from .hardware import current_hardware_profile
+
 ENVIRONMENT_VARIABLE = "GHIDRA_SWIFT_DEMANGLER"
 TIMEOUT_SECONDS = 30
 MIN_PARALLEL_CHUNK = 2_000
@@ -19,7 +21,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _default_max_workers() -> int:
-    return min(16, max(2, (os.cpu_count() or 4) // 2))
+    cpus = max(1, current_hardware_profile().effective_cpus)
+    return min(16, max(1, cpus // 2))
 
 
 def _split_chunks(

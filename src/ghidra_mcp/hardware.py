@@ -16,6 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _GIB = 1024 * 1024 * 1024
+_DECOMPILER_PER_PROCESS_BYTES = 1200 * _MIB
 _CGROUP_UNLIMITED = 1 << 60
 _TMPFS_MIN_FREE_BYTES = 512 * _MIB
 _MOUNTINFO_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
@@ -366,12 +367,16 @@ class HardwareProfile:
     tool_workers: int
     analysis_workers: int
     analysis_weight_budget: int
+    native_budget_bytes: int
     decompiler_pool_max: int
+    decompiler_live_limit: int
     triage_decompile_workers: int
     engine_threads: int
+    scan_threads: int
     sqlite_mmap_bytes: int
     sqlite_ro_cache_kb: int
     sqlite_build_cache_mb: int
+    sqlite_cache_mb: int
     sqlite_threads: int
     sqlite_domain_builders: int
     artifact_cache_max_mb: int
@@ -459,12 +464,17 @@ class HardwareProfile:
             "tool_workers": self.tool_workers,
             "analysis_workers": self.analysis_workers,
             "analysis_weight_budget": self.analysis_weight_budget,
+            "native_budget_bytes": self.native_budget_bytes,
+            "native_budget_gib": round(self.native_budget_bytes / _GIB, 2),
             "decompiler_pool_max": self.decompiler_pool_max,
+            "decompiler_live_limit": self.decompiler_live_limit,
             "triage_decompile_workers": self.triage_decompile_workers,
             "engine_threads": self.engine_threads,
+            "scan_threads": self.scan_threads,
             "sqlite_mmap_bytes": self.sqlite_mmap_bytes,
             "sqlite_ro_cache_kb": self.sqlite_ro_cache_kb,
             "sqlite_build_cache_mb": self.sqlite_build_cache_mb,
+            "sqlite_cache_mb": self.sqlite_cache_mb,
             "sqlite_threads": self.sqlite_threads,
             "sqlite_domain_builders": self.sqlite_domain_builders,
             "artifact_cache_max_mb": self.artifact_cache_max_mb,
@@ -497,13 +507,15 @@ def build_hardware_profile(
     # Linux cgroup 下 ZGC 基于 memfd/shmem 多重映射记账，在 <128 GiB 容器（如 88 GiB）上
     # 48g 堆会膨胀至 ~69 GiB shmem 触发内核直接内存回收抖动；因此 <128 GiB 统一封顶 31g G1GC
     #（享受 Compressed OOPs 且配合 G1PeriodicGCInterval 主动归还闲置内存），>=128 GiB 再启用 ZGC。
-    if m_gib < 128.0:
+    if m_gib < 8.0:
+        jvm_xmx_gib = _clamp(raw_xmx, 1, 31)
+    elif m_gib < 128.0:
         jvm_xmx_gib = _clamp(raw_xmx, 4, 31)
     elif 32 <= raw_xmx < 46:
         jvm_xmx_gib = 31
     else:
         jvm_xmx_gib = _clamp(raw_xmx, 4, 64)
-    jvm_xms_gib = max(2, jvm_xmx_gib // 2)
+    jvm_xms_gib = min(jvm_xmx_gib, max(1 if jvm_xmx_gib < 4 else 2, jvm_xmx_gib // 2))
 
     if jvm_xmx_gib <= 31:
         jvm_gc = "g1"
@@ -521,14 +533,29 @@ def build_hardware_profile(
     analysis_workers = scale_analysis_workers(cpus)
     analysis_weight_budget = _clamp(min(int(0.75 * cpus), int(0.55 * m_gib)), 3, 48)
 
+    effective_tmpfs_dir = tmpfs_dir if tmpfs_staging_bytes > 0 else None
+    effective_tmpfs_bytes = max(0, int(tmpfs_staging_bytes)) if effective_tmpfs_dir else 0
+    os_and_nonheap_reserve = (
+        max(2 * _GIB, int(0.15 * mem_bytes)) if mem_bytes >= 8 * _GIB else int(0.25 * mem_bytes)
+    )
+    native_budget_bytes = max(
+        0,
+        mem_bytes - jvm_xmx_gib * _GIB - effective_tmpfs_bytes - os_and_nonheap_reserve,
+    )
+
     decompiler_pool_max = _clamp(min(cpus, int(0.40 * m_gib)), 4, 32)
+    decompiler_live_limit = max(
+        1, min(cpus, int(native_budget_bytes // _DECOMPILER_PER_PROCESS_BYTES), 32)
+    )
     triage_decompile_workers = _clamp(min(decompiler_pool_max, cpus // 2), 2, 24)
     engine_threads = _clamp(cpus // 2, 2, 32)
+    scan_threads = max(1, min(cpus, 16))
 
     sqlite_mmap_bytes = _clamp(int(0.10 * mem_bytes), 256 * _MIB, 8 * _GIB)
     sqlite_ro_cache_kb = _clamp(int(1024 * m_gib), 16384, 65536)
     sqlite_build_cache_mb = _clamp(int(16 * m_gib), 128, 1536)
-    sqlite_threads = _clamp(cpus // 4, 2, 8)
+    sqlite_cache_mb = _clamp(int(m_mib * 0.02), 32, 512)
+    sqlite_threads = max(1, min(cpus, 8))
     sqlite_domain_builders = _clamp(cpus // 4, 1, 5)
 
     artifact_cache_max_mb = _clamp(int(0.08 * m_mib), 512, 8192)
@@ -540,9 +567,6 @@ def build_hardware_profile(
     else:
         disk_index_max_bytes = 50 * _GIB
         disk_min_free_bytes = 10 * _GIB
-
-    effective_tmpfs_dir = tmpfs_dir if tmpfs_staging_bytes > 0 else None
-    effective_tmpfs_bytes = max(0, int(tmpfs_staging_bytes)) if effective_tmpfs_dir else 0
 
     return HardwareProfile(
         effective_cpus=cpus,
@@ -557,12 +581,16 @@ def build_hardware_profile(
         tool_workers=tool_workers,
         analysis_workers=analysis_workers,
         analysis_weight_budget=analysis_weight_budget,
+        native_budget_bytes=native_budget_bytes,
         decompiler_pool_max=decompiler_pool_max,
+        decompiler_live_limit=decompiler_live_limit,
         triage_decompile_workers=triage_decompile_workers,
         engine_threads=engine_threads,
+        scan_threads=scan_threads,
         sqlite_mmap_bytes=sqlite_mmap_bytes,
         sqlite_ro_cache_kb=sqlite_ro_cache_kb,
         sqlite_build_cache_mb=sqlite_build_cache_mb,
+        sqlite_cache_mb=sqlite_cache_mb,
         sqlite_threads=sqlite_threads,
         sqlite_domain_builders=sqlite_domain_builders,
         artifact_cache_max_mb=artifact_cache_max_mb,

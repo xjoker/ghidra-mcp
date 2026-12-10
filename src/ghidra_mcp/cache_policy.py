@@ -3,8 +3,8 @@
 提供三类通用设施：
 1. ``GlobalDecompilerPool``：跨程序全局实例上限 + LRU 驱逐 + 空闲 TTL 自动回收（防 C++ 子进程撑爆 cgroup）。
 2. ``BoundedArtifactCache``：全局字节预算 LRU + 空闲 TTL 的 Python 只读对象缓存（防 Python 堆 OOM）。
-3. ``DiskCacheBudget``：持久化索引（``*.mcp_index.sqlite3``）与内存镜像（``*.mcp_mem.bin``）的
-   总量上限 + 最小剩余磁盘空间双阈值 LRU 淘汰。
+3. ``DiskCacheBudget``：持久化索引（``*.mcp_index.sqlite3``）、内存镜像（``*.mcp_mem.bin``）与
+   常量引用缓存（``*.mcp_xrefs.bin``）的总量上限 + 最小剩余磁盘空间双阈值 LRU 淘汰。
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ class CacheLimits:
         return cls(
             decompiler_pool_max=_env_int(
                 "GHIDRA_MCP_DECOMPILER_POOL_MAX",
-                profile.decompiler_pool_max,
+                profile.decompiler_live_limit,
                 minimum=1,
                 maximum=64,
             ),
@@ -136,12 +136,22 @@ class _PooledDecompiler:
 
 
 class GlobalDecompilerPool:
-    """跨程序全局有界 DecompInterface 池：硬上限 + LRU 驱逐 + 空闲 TTL 回收。"""
+    """跨程序全局有界 DecompInterface 池：总存活上限（创建中+借出+空闲）+ LRU 驱逐 + 空闲 TTL 回收。"""
 
-    def __init__(self, *, max_total: int = 24, idle_seconds: float = 300.0) -> None:
-        self._max_total = max(1, int(max_total))
+    def __init__(
+        self, *, max_total: int | None = None, idle_seconds: float = 300.0
+    ) -> None:
+        resolved_max = (
+            detect_hardware_profile().decompiler_live_limit
+            if max_total is None
+            else int(max_total)
+        )
+        self._max_total = max(1, resolved_max)
         self._idle_seconds = max(1.0, float(idle_seconds))
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        # 当前已借出或正在创建的活跃实例槽位（总存活 = _in_use + len(_idle) <= _max_total）
+        self._in_use = 0
         # 按最近使用顺序保存全部空闲实例（队尾最新，队首最旧）
         self._idle: OrderedDict[int, _PooledDecompiler] = OrderedDict()
         self._by_key: dict[tuple[str, int | None], list[int]] = {}
@@ -198,39 +208,89 @@ class GlobalDecompilerPool:
             self._evictions += 1
         return expired
 
+    def _evict_oldest_idle_locked(self) -> Any | None:
+        if not self._idle:
+            return None
+        oldest_id, oldest = self._idle.popitem(last=False)
+        bucket = self._by_key.get(oldest.key)
+        if bucket is not None:
+            try:
+                bucket.remove(oldest_id)
+            except ValueError:
+                pass
+            if not bucket:
+                self._by_key.pop(oldest.key, None)
+        self._evictions += 1
+        return oldest.decompiler
+
     def reap_expired(self, *, now: float | None = None) -> int:
         ts = monotonic() if now is None else now
-        with self._lock:
+        with self._cond:
             expired = self._pop_expired_locked(ts)
+            if expired:
+                self._cond.notify_all()
         if expired:
             self._safe_dispose(expired)
             _LOGGER.info("空闲 TTL 回收 %d 个 DecompInterface 子进程", len(expired))
         return len(expired)
 
     def checkout(
-        self, program_id: str, max_instructions: int | None = None, *, now: float | None = None
+        self,
+        program_id: str,
+        max_instructions: int | None = None,
+        *,
+        now: float | None = None,
+        timeout: float | None = None,
     ) -> Any | None:
-        ts = monotonic() if now is None else now
         key = (program_id, max_instructions)
-        expired: list[Any] = []
+        deadline = None if timeout is None else (monotonic() + max(0.0, float(timeout)))
+        to_dispose: list[Any] = []
         chosen: Any | None = None
-        with self._lock:
-            expired = self._pop_expired_locked(ts)
-            bucket = self._by_key.get(key)
-            while bucket:
-                entry_id = bucket.pop()  # LIFO：优先复用最热实例
-                entry = self._idle.pop(entry_id, None)
-                if entry is not None:
-                    chosen = entry.decompiler
+        with self._cond:
+            while True:
+                ts = monotonic() if now is None else now
+                expired = self._pop_expired_locked(ts)
+                if expired:
+                    to_dispose.extend(expired)
+
+                bucket = self._by_key.get(key)
+                while bucket:
+                    entry_id = bucket.pop()  # LIFO：优先复用最热实例
+                    entry = self._idle.pop(entry_id, None)
+                    if entry is not None:
+                        chosen = entry.decompiler
+                        break
+                if bucket is not None and not bucket:
+                    self._by_key.pop(key, None)
+                if chosen is not None:
+                    self._in_use += 1
+                    self._hits += 1
                     break
-            if bucket is not None and not bucket:
-                self._by_key.pop(key, None)
-            if chosen is not None:
-                self._hits += 1
-            else:
-                self._misses += 1
-        if expired:
-            self._safe_dispose(expired)
+
+                # 未命中同键空闲实例：先驱逐其他空闲实例腾出存活槽位，再允许新建
+                while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
+                    evicted = self._evict_oldest_idle_locked()
+                    if evicted is not None:
+                        to_dispose.append(evicted)
+
+                if (self._in_use + len(self._idle)) < self._max_total:
+                    self._in_use += 1
+                    self._misses += 1
+                    break
+
+                if deadline is not None:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        if to_dispose:
+                            self._cond.notify_all()
+                        raise TimeoutError(
+                            f"Decompiler pool exhausted (max_total={self._max_total}, in_use={self._in_use})"
+                        )
+                    self._cond.wait(timeout=remaining)
+                else:
+                    self._cond.wait()
+        if to_dispose:
+            self._safe_dispose(to_dispose)
         return chosen
 
     def checkin(
@@ -244,31 +304,44 @@ class GlobalDecompilerPool:
         ts = monotonic() if now is None else now
         key = (program_id, max_instructions)
         to_dispose: list[Any] = []
-        with self._lock:
+        accepted = False
+        with self._cond:
             to_dispose.extend(self._pop_expired_locked(ts))
-            while len(self._idle) >= self._max_total:
-                oldest_id, oldest = self._idle.popitem(last=False)
-                bucket = self._by_key.get(oldest.key)
-                if bucket is not None:
-                    try:
-                        bucket.remove(oldest_id)
-                    except ValueError:
-                        pass
-                    if not bucket:
-                        self._by_key.pop(oldest.key, None)
-                to_dispose.append(oldest.decompiler)
+            if self._in_use > 0:
+                self._in_use -= 1
+            while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
+                evicted = self._evict_oldest_idle_locked()
+                if evicted is not None:
+                    to_dispose.append(evicted)
+            if (self._in_use + len(self._idle)) < self._max_total:
+                entry_id = self._next_id
+                self._next_id += 1
+                self._idle[entry_id] = _PooledDecompiler(
+                    key=key, decompiler=decompiler, last_used=ts
+                )
+                self._by_key.setdefault(key, []).append(entry_id)
+                accepted = True
+            else:
+                to_dispose.append(decompiler)
                 self._evictions += 1
-            entry_id = self._next_id
-            self._next_id += 1
-            self._idle[entry_id] = _PooledDecompiler(key=key, decompiler=decompiler, last_used=ts)
-            self._by_key.setdefault(key, []).append(entry_id)
+            self._cond.notify_all()
         if to_dispose:
             self._safe_dispose(to_dispose)
-        return True
+        return accepted
+
+    def release_slot(self, decompiler: Any | None = None) -> None:
+        """归还一个未入池（创建失败、反编译异常或程序已关闭）的活跃槽位。"""
+
+        with self._cond:
+            if self._in_use > 0:
+                self._in_use -= 1
+            self._cond.notify_all()
+        if decompiler is not None:
+            self._safe_dispose((decompiler,))
 
     def dispose_program(self, program_id: str) -> int:
         to_dispose: list[Any] = []
-        with self._lock:
+        with self._cond:
             keys = [k for k in self._by_key if k[0] == program_id]
             for key in keys:
                 ids = self._by_key.pop(key, [])
@@ -276,24 +349,30 @@ class GlobalDecompilerPool:
                     entry = self._idle.pop(entry_id, None)
                     if entry is not None:
                         to_dispose.append(entry.decompiler)
+            if to_dispose:
+                self._cond.notify_all()
         if to_dispose:
             self._safe_dispose(to_dispose)
         return len(to_dispose)
 
     def dispose_all(self) -> int:
         self.stop_reaper()
-        with self._lock:
+        with self._cond:
             to_dispose = [entry.decompiler for entry in self._idle.values()]
             self._idle.clear()
             self._by_key.clear()
+            self._cond.notify_all()
         if to_dispose:
             self._safe_dispose(to_dispose)
         return len(to_dispose)
 
     def stats(self) -> dict[str, int]:
         with self._lock:
+            idle_count = len(self._idle)
             return {
-                "idle": len(self._idle),
+                "idle": idle_count,
+                "in_use": self._in_use,
+                "live": self._in_use + idle_count,
                 "max_total": self._max_total,
                 "idle_seconds": int(self._idle_seconds),
                 "hits": self._hits,
@@ -454,7 +533,7 @@ class DiskCacheBudget:
         if self._root_dir is None or not self._root_dir.is_dir():
             return []
         groups: list[tuple[float, int, Path, list[Path]]] = []
-        for pattern in ("*.mcp_index.sqlite3", "*.mcp_mem.bin"):
+        for pattern in ("*.mcp_index.sqlite3", "*.mcp_mem.bin", "*.mcp_xrefs.bin"):
             for primary in self._root_dir.glob(pattern):
                 if not primary.is_file():
                     continue

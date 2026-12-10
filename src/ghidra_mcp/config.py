@@ -9,10 +9,17 @@ from socket import inet_aton
 from typing import Mapping
 import os
 import re
+import shlex
 import tomllib
 from urllib.parse import urlsplit
 
-from .hardware import detect_effective_cpus, scale_analysis_workers, scale_tool_workers
+from .hardware import (
+    HardwareProfile,
+    detect_effective_cpus,
+    detect_hardware_profile,
+    scale_analysis_workers,
+    scale_tool_workers,
+)
 
 
 class ConfigurationError(ValueError):
@@ -30,12 +37,74 @@ def validate_http_auth_token(token: str | None) -> None:
 
 _HEAP_PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
 _HEAP_ABSOLUTE = re.compile(r"(\d+)([kKmMgGtT])")
+_JAVA_TOOL_XMX = re.compile(r"-Xmx(\d+[kKmMgGtT])")
+_JAVA_TOOL_MAX_RAM_PCT = re.compile(r"-XX:MaxRAMPercentage=(\d+(?:\.\d+)?)")
+
+
+def default_jvm_max_heap(profile: HardwareProfile | None = None) -> str:
+    """默认按 HardwareProfile 自适应预算计算 JVM 最大堆（为原生反编译器保留堆外内存）。"""
+
+    resolved = detect_hardware_profile() if profile is None else profile
+    return f"{resolved.jvm_xmx_gib}g"
+
+
+def java_tool_options_heap_override(environ: Mapping[str, str] | None = None) -> str | None:
+    """从 JAVA_TOOL_OPTIONS 中提取显式堆上限覆盖（-Xmx 或 -XX:MaxRAMPercentage）。"""
+
+    env = os.environ if environ is None else environ
+    raw = (env.get("JAVA_TOOL_OPTIONS") or "").strip()
+    if not raw:
+        return None
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    for token in reversed(tokens):
+        if (m := _JAVA_TOOL_XMX.fullmatch(token)) is not None:
+            candidate = m.group(1)
+            try:
+                jvm_heap_argument(candidate)
+            except ConfigurationError:
+                continue
+            return candidate
+        if (m := _JAVA_TOOL_MAX_RAM_PCT.fullmatch(token)) is not None:
+            candidate = f"{m.group(1)}%"
+            try:
+                jvm_heap_argument(candidate)
+            except ConfigurationError:
+                continue
+            return candidate
+    return None
+
+
+def resolve_jvm_max_heap(
+    configured: str,
+    *,
+    profile: HardwareProfile,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """将配置的 jvm_max_heap 解析为实际传给 JVM 的堆参数值。
+
+    - 显式配置（如 "24g"、"70%"）直接生效；
+    - 默认 "auto" 优先尊重 JAVA_TOOL_OPTIONS 中的 -Xmx / -XX:MaxRAMPercentage，
+      否则采用 HardwareProfile.jvm_xmx_gib，避免 MaxRAMPercentage=70 挤占原生反编译器内存。
+    """
+
+    text = configured.strip()
+    if text.lower() == "auto":
+        tool_override = java_tool_options_heap_override(environ)
+        if tool_override is not None:
+            return tool_override
+        return default_jvm_max_heap(profile)
+    return text
 
 
 def jvm_heap_argument(value: str) -> str:
-    """把 ghidra.jvm_max_heap 翻译成 JVM 参数：“70%” 是容器内存比例，“24g” 是绝对值。"""
+    """把 ghidra.jvm_max_heap 翻译成 JVM 参数："auto" 按硬件画像自适应，"70%" 为比例，"24g" 为绝对值。"""
 
     text = value.strip()
+    if text.lower() == "auto":
+        return f"-Xmx{detect_hardware_profile().jvm_xmx_gib}g"
     if (percent := _HEAP_PERCENT.fullmatch(text)) is not None:
         number = float(percent.group(1))
         if not 1 <= number <= 95:
@@ -45,14 +114,14 @@ def jvm_heap_argument(value: str) -> str:
         if int(absolute.group(1)) < 1:
             raise ConfigurationError("ghidra.jvm_max_heap 必须大于 0")
         return f"-Xmx{absolute.group(1)}{absolute.group(2)}"
-    raise ConfigurationError(f"ghidra.jvm_max_heap 必须形如 70% 或 24g，实际为 {value!r}")
+    raise ConfigurationError(f"ghidra.jvm_max_heap 必须形如 auto、70% 或 24g，实际为 {value!r}")
 
 
 @dataclass(frozen=True, slots=True)
 class Settings:
     install_dir: Path | None = None
     analysis_timeout_seconds: int = 3600
-    jvm_max_heap: str = "70%"
+    jvm_max_heap: str = "auto"
     tool_workers: int = 4
     analysis_workers: int = 2
     host: str = "127.0.0.1"
@@ -268,7 +337,7 @@ def load_settings(
     )
     if not 1 <= analysis_timeout_seconds <= 86400:
         raise ConfigurationError("ghidra.analysis_timeout_seconds 必须在 1 到 86400 之间")
-    jvm_max_heap = str(value("GHIDRA_MCP_JVM_MAX_HEAP", ghidra, "jvm_max_heap", "70%")).strip()
+    jvm_max_heap = str(value("GHIDRA_MCP_JVM_MAX_HEAP", ghidra, "jvm_max_heap", "auto")).strip()
     jvm_heap_argument(jvm_max_heap)
     tool_workers = _integer(
         value("GHIDRA_MCP_TOOL_WORKERS", ghidra, "tool_workers", default_tool_workers()),

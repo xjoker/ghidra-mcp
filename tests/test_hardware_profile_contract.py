@@ -37,7 +37,9 @@ def test_tier_s_4c_16g_profile() -> None:
     assert profile.sqlite_mmap_bytes == int(0.10 * mem)
     assert profile.sqlite_ro_cache_kb == 16384
     assert profile.sqlite_build_cache_mb == 256
-    assert profile.sqlite_threads == 2
+    assert profile.sqlite_cache_mb == 327
+    assert profile.sqlite_threads == 4
+    assert profile.scan_threads == 4
     assert profile.artifact_cache_max_mb == 1310
     assert profile.prewarm_workers == 1
     assert profile.tmpfs_staging_bytes == int(0.60 * 2 * _GIB)
@@ -81,7 +83,9 @@ def test_tier_m_16c_32g_profile() -> None:
     assert profile.sqlite_mmap_bytes == int(0.10 * mem)
     assert profile.sqlite_ro_cache_kb == 32768
     assert profile.sqlite_build_cache_mb == 512
-    assert profile.sqlite_threads == 4
+    assert profile.sqlite_cache_mb == 512
+    assert profile.sqlite_threads == 8
+    assert profile.scan_threads == 16
     assert profile.artifact_cache_max_mb == 2621
     assert profile.prewarm_workers == 2
     assert profile.tmpfs_staging_bytes == int(0.60 * 6 * _GIB)
@@ -140,7 +144,9 @@ def test_tier_xl_64c_88g_profile_uses_g1_compressed_oops_to_avoid_zgc_shmem_bloa
     assert profile.sqlite_mmap_bytes == 8 * _GIB
     assert profile.sqlite_ro_cache_kb == 65536
     assert profile.sqlite_build_cache_mb == 1408
+    assert profile.sqlite_cache_mb == 512
     assert profile.sqlite_threads == 8
+    assert profile.scan_threads == 16
     assert profile.sqlite_domain_builders == 5
     assert profile.artifact_cache_max_mb == 7208
     assert profile.prewarm_workers == 8
@@ -406,6 +412,7 @@ def test_service_exposes_hardware_summary_and_passes_jvm_extra_args_when_support
             jvm_extra_args: tuple[str, ...] = (),
         ) -> None:
             self.install_dir = install_dir
+            captured_runtime["jvm_max_heap"] = jvm_max_heap
             captured_runtime["jvm_extra_args"] = jvm_extra_args
 
     real_create_mcp_app = service.create_mcp_app
@@ -425,6 +432,7 @@ def test_service_exposes_hardware_summary_and_passes_jvm_extra_args_when_support
     )
     svc = service.create_service(settings)
     try:
+        assert captured_runtime["jvm_max_heap"] == f"{profile.jvm_xmx_gib}g"
         assert captured_runtime["jvm_extra_args"] == profile.jvm_extra_args()
         provider = captured_provider[-1]
         assert callable(provider)
@@ -487,5 +495,201 @@ def test_weighted_semaphore_backfills_small_job_past_queued_giant() -> None:
     t1.join(1)
     t2.join(1)
     t3.join(1)
+
+
+def test_hardware_profile_adaptive_fields_scale_from_2c_8g_to_64c_88g() -> None:
+    from ghidra_mcp.hardware import build_hardware_profile
+
+    tiny = build_hardware_profile(effective_cpus=1, memory_bytes=2 * _GIB)
+    assert tiny.scan_threads == 1
+    assert tiny.sqlite_threads == 1
+    assert tiny.sqlite_cache_mb == 40
+    assert tiny.decompiler_live_limit == 1
+
+    small = build_hardware_profile(effective_cpus=2, memory_bytes=8 * _GIB)
+    assert small.jvm_xmx_gib == 4
+    assert small.scan_threads == 2
+    assert small.sqlite_threads == 2
+    assert small.sqlite_cache_mb == 163
+    # 2-core / 8 GiB must not be forced to spawn 2 decompiler processes
+    assert small.decompiler_live_limit == 1
+
+    mid = build_hardware_profile(effective_cpus=4, memory_bytes=16 * _GIB)
+    assert mid.scan_threads == 4
+    assert mid.sqlite_threads == 4
+    assert mid.sqlite_cache_mb == 327
+    assert mid.decompiler_live_limit == 4
+
+    large = build_hardware_profile(effective_cpus=16, memory_bytes=32 * _GIB)
+    assert large.scan_threads == 16
+    assert large.sqlite_threads == 8
+    assert large.sqlite_cache_mb == 512
+    assert large.decompiler_live_limit == 8
+
+    xl = build_hardware_profile(effective_cpus=64, memory_bytes=88 * _GIB)
+    assert xl.scan_threads == 16
+    assert xl.sqlite_threads == 8
+    assert xl.sqlite_cache_mb == 512
+    assert xl.decompiler_live_limit == 32
+    summary = xl.summary()
+    assert summary["scan_threads"] == 16
+    assert summary["sqlite_cache_mb"] == 512
+    assert summary["decompiler_live_limit"] == 32
+    assert summary["native_budget_bytes"] == xl.native_budget_bytes
+
+
+def test_jvm_max_heap_unification_honors_profile_and_user_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp import config
+    from ghidra_mcp.hardware import build_hardware_profile
+
+    profile_88g = build_hardware_profile(effective_cpus=64, memory_bytes=88 * _GIB)
+    monkeypatch.setattr(config, "detect_hardware_profile", lambda: profile_88g)
+
+    # Default "auto" resolves to HardwareProfile.jvm_xmx_gib (31g on 88 GiB, not 70%)
+    assert config.jvm_heap_argument("auto") == "-Xmx31g"
+    assert config.resolve_jvm_max_heap("auto", profile=profile_88g, environ={}) == "31g"
+
+    # JAVA_TOOL_OPTIONS overrides "auto"
+    assert (
+        config.resolve_jvm_max_heap(
+            "auto",
+            profile=profile_88g,
+            environ={"JAVA_TOOL_OPTIONS": "-XX:+UseG1GC -Xmx40g"},
+        )
+        == "40g"
+    )
+    assert (
+        config.resolve_jvm_max_heap(
+            "auto",
+            profile=profile_88g,
+            environ={"JAVA_TOOL_OPTIONS": "-XX:MaxRAMPercentage=55"},
+        )
+        == "55%"
+    )
+
+    # Explicit GHIDRA_MCP_JVM_MAX_HEAP takes precedence over both profile and JAVA_TOOL_OPTIONS
+    assert (
+        config.resolve_jvm_max_heap(
+            "24g",
+            profile=profile_88g,
+            environ={"JAVA_TOOL_OPTIONS": "-Xmx40g"},
+        )
+        == "24g"
+    )
+    assert (
+        config.resolve_jvm_max_heap(
+            "60%",
+            profile=profile_88g,
+            environ={"JAVA_TOOL_OPTIONS": "-Xmx40g"},
+        )
+        == "60%"
+    )
+
+
+def test_global_decompiler_pool_enforces_total_live_cap_across_checkout_and_idle() -> None:
+    import threading
+
+    from ghidra_mcp.cache_policy import GlobalDecompilerPool
+
+    class _D:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    pool = GlobalDecompilerPool(max_total=2, idle_seconds=60.0)
+    d1, d2 = _D("d1"), _D("d2")
+
+    # Checkout 2 misses -> consumes both live slots
+    assert pool.checkout("p1", None) is None
+    assert pool.checkout("p2", None) is None
+    assert pool.stats()["in_use"] == 2
+    assert pool.stats()["live"] == 2
+
+    # 3rd checkout blocks while 2 are live; times out if nobody releases
+    with pytest.raises(TimeoutError):
+        pool.checkout("p3", None, timeout=0.05)
+
+    # Start a waiter on p3; once p1 checks in d1, p3 evicts idle d1 and gets a slot
+    waiter_result: list[object] = []
+    waiter_started = threading.Event()
+
+    def _wait_p3() -> None:
+        waiter_started.set()
+        waiter_result.append(pool.checkout("p3", None, timeout=2.0))
+
+    t = threading.Thread(target=_wait_p3)
+    t.start()
+    assert waiter_started.wait(1.0)
+    pool.checkin("p1", None, d1)
+    t.join(2.0)
+    assert not t.is_alive()
+    assert waiter_result == [None]
+    assert d1.disposed is True
+    assert pool.stats()["in_use"] == 2
+    assert pool.stats()["idle"] == 0
+
+    # release_slot frees a slot for failed/discarded decompilers
+    pool.release_slot(d2)
+    assert d2.disposed is True
+    assert pool.stats()["in_use"] == 1
+    pool.release_slot()
+    assert pool.stats()["in_use"] == 0
+
+
+def test_disk_cache_budget_includes_mcp_xrefs_bin_in_stats_and_lru_eviction(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from ghidra_mcp.cache_policy import DiskCacheBudget
+
+    old_xref = tmp_path / "old.mcp_xrefs.bin"
+    active_xref = tmp_path / "active.mcp_xrefs.bin"
+    old_xref.write_bytes(b"x" * (45 * 1024 * 1024))
+    active_xref.write_bytes(b"a" * (45 * 1024 * 1024))
+    os.utime(old_xref, (1000, 1000))
+    os.utime(active_xref, (2000, 2000))
+
+    budget = DiskCacheBudget(tmp_path, max_bytes=64 * 1024 * 1024, min_free_bytes=0)
+    assert budget.stats()["files"] == 2
+
+    evicted = budget.enforce(protected=(active_xref,))
+    assert evicted == 1
+    assert not old_xref.exists()
+    assert active_xref.exists()
+
+
+def test_swift_demangler_default_max_workers_uses_cgroup_aware_hardware_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp import swift_demangler
+    from ghidra_mcp.hardware import build_hardware_profile
+
+    monkeypatch.setattr(
+        swift_demangler,
+        "current_hardware_profile",
+        lambda: build_hardware_profile(effective_cpus=2, memory_bytes=8 * _GIB),
+    )
+    assert swift_demangler._default_max_workers() == 1
+
+    monkeypatch.setattr(
+        swift_demangler,
+        "current_hardware_profile",
+        lambda: build_hardware_profile(effective_cpus=8, memory_bytes=16 * _GIB),
+    )
+    assert swift_demangler._default_max_workers() == 4
+
+    monkeypatch.setattr(
+        swift_demangler,
+        "current_hardware_profile",
+        lambda: build_hardware_profile(effective_cpus=64, memory_bytes=88 * _GIB),
+    )
+    assert swift_demangler._default_max_workers() == 16
+
 
 

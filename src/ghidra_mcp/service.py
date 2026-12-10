@@ -24,6 +24,7 @@ from .config import (
     ConfigurationError,
     Settings,
     normalize_http_public_url,
+    resolve_jvm_max_heap,
     validate_http_auth_token,
 )
 from .files import FileStore, FileTransfer, TransferTickets
@@ -216,11 +217,16 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     validate_http_auth_token(settings.auth_token)
     public_url = normalize_http_public_url(settings.public_url)
     hardware_profile = detect_hardware_profile(storage_root=settings.storage_root)
-    _LOGGER.info("hardware profile: %s", hardware_profile.summary())
+    effective_jvm_max_heap = resolve_jvm_max_heap(settings.jvm_max_heap, profile=hardware_profile)
+    _LOGGER.info(
+        "hardware profile: %s (effective_jvm_max_heap=%s)",
+        hardware_profile.summary(),
+        effective_jvm_max_heap,
+    )
     runtime_kwargs: dict[str, Any] = {
         "pyghidra_module": pyghidra_module,
         "analysis_timeout_seconds": settings.analysis_timeout_seconds,
-        "jvm_max_heap": settings.jvm_max_heap,
+        "jvm_max_heap": effective_jvm_max_heap,
     }
     if "jvm_extra_args" in inspect.signature(GhidraRuntime.__init__).parameters:
         runtime_kwargs["jvm_extra_args"] = hardware_profile.jvm_extra_args()

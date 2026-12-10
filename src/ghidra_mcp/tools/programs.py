@@ -75,7 +75,7 @@ def register_program_tools(
         loader: str | None = None,
         fat_arch: str | None = None,
         dyld_image: str | None = None,
-        analysis_profile: Literal["fast", "full"] = "fast",
+        analysis_profile: Literal["turbo", "fast", "full"] = "fast",
         member: str | None = None,
         base_address: str | None = None,
     ) -> dict[str, object]:
@@ -239,7 +239,16 @@ def register_program_tools(
         get_program = getattr(api, "getCurrentProgram", None) if api is not None else None
         current_program = get_program() if callable(get_program) else None
         traits = analyzers.detect_program_traits(current_program) if current_program is not None else None
-        plan = analyzers.plan_for_profile(analysis_profile, None, (), traits=traits)
+        known_analyzers: list[str] | None = None
+        names_fn = getattr(workspace, "analyzer_names", None)
+        if callable(names_fn):
+            try:
+                detected_names = list(names_fn(program_id))
+                if detected_names:
+                    known_analyzers = detected_names
+            except Exception:
+                known_analyzers = None
+        plan = analyzers.plan_for_profile(analysis_profile, None, known_analyzers, traits=traits)
         try:
             job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
         except BaseException:

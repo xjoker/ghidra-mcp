@@ -687,3 +687,423 @@ def test_decompile_function_max_instructions_options_and_validation(
         lambda: (_ for _ in ()).throw(ImportError("no ghidra")),
     )
     assert tool("program-1", "00400010", max_instructions=50_000)["name"] == "worker"
+
+
+def test_p0_post_analysis_runs_when_pyghidra_cancels_monitor_and_uses_scan_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from ghidra_mcp import analyzers, runtime as runtime_mod
+    from ghidra_mcp.analyzers import AnalysisPlan
+    from ghidra_mcp.runtime import GhidraRuntime
+
+    monitors_created: list[object] = []
+    published_monitors: list[object] = []
+    seen_tail: list[tuple[bool, int]] = []
+    seen_xrefs: list[tuple[bool, int]] = []
+    seen_objc: list[tuple[bool, int]] = []
+
+    class DummyMonitor:
+        def __init__(self, timeout: int) -> None:
+            self.timeout = timeout
+            self.cancelled = False
+
+        def isCancelled(self) -> bool:
+            return self.cancelled
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    class DummyPyGhidra:
+        def task_monitor(self, timeout: int = 0) -> DummyMonitor:
+            m = DummyMonitor(timeout)
+            monitors_created.append(m)
+            return m
+
+        def analyze(self, _program: object, *, monitor: DummyMonitor) -> str:
+            # PyGhidra 3.2.0 cancels the analyze monitor on normal completion.
+            monitor.cancel()
+            return "ok"
+
+    class Arm64MachoProgram:
+        def getLanguageID(self) -> str:
+            return "AARCH64:LE:64:AppleSilicon"
+
+        def getExecutableFormat(self) -> str:
+            return "Mac OS X Mach-O"
+
+        def startTransaction(self, _desc: str) -> int:
+            return 1
+
+        def endTransaction(self, _tid: int, _commit: bool) -> None:
+            pass
+
+    rt = GhidraRuntime(tmp_path, pyghidra_module=DummyPyGhidra())
+    rt._launcher = object()
+
+    monkeypatch.setattr(
+        runtime_mod,
+        "current_hardware_profile",
+        lambda: SimpleNamespace(engine_threads=32, scan_threads=6),
+    )
+    monkeypatch.setattr(analyzers, "apply_plan", lambda _p, _plan: None)
+    monkeypatch.setattr(analyzers, "record_plan", lambda _p, _plan: None)
+    monkeypatch.setattr(analyzers, "read_state", lambda _p: {"objc_messages": analyzers.OBJC_PENDING})
+    monkeypatch.setattr(analyzers, "mark_objc_messages_resolved", lambda _p: None)
+    monkeypatch.setattr(analyzers, "run_fast_premark_noreturn", lambda _p, _m: 0)
+    monkeypatch.setattr(
+        analyzers,
+        "run_fast_tail_calls",
+        lambda _p, m, *, threads=1: seen_tail.append((m.isCancelled(), threads)) or {"marked": 1, "scanned": 2},
+    )
+    monkeypatch.setattr(
+        rt,
+        "_maybe_build_parallel_const_refs",
+        lambda _p, m, *, threads, mirror_bin_path, xref_cache_path: seen_xrefs.append(
+            (m.isCancelled(), threads)
+        ),
+    )
+    monkeypatch.setattr(
+        analyzers,
+        "run_parallel_objc_resolver",
+        lambda _p, threads, m: (
+            seen_objc.append((m.isCancelled(), threads))
+            or {"resolved_calls": 3, "scanned_functions": 10, "applicable": True}
+        ),
+    )
+
+    for profile in ("fast", "turbo"):
+        monitors_created.clear()
+        published_monitors.clear()
+        seen_tail.clear()
+        seen_xrefs.clear()
+        seen_objc.clear()
+        plan = AnalysisPlan(profile, profile, ())
+        rt.analyze(
+            Arm64MachoProgram(),
+            plan=plan,
+            publish_monitor=published_monitors.append,
+            cancel_requested=lambda: False,
+        )
+        assert seen_tail == [(False, 6)]
+        assert seen_xrefs == [(False, 6)]
+        assert seen_objc == [(False, 6)]
+        assert len(monitors_created) == 4  # analyze + tail + xrefs + objc
+        assert len(published_monitors) == 4
+        # Every phase monitor is cleaned up in finally.
+        assert all(m.isCancelled() for m in monitors_created)
+
+    # When cancel_requested() is True, post-analysis hooks must NOT run.
+    seen_tail.clear()
+    seen_xrefs.clear()
+    seen_objc.clear()
+    cancelled = {"flag": False}
+
+    class CancellingPyGhidra(DummyPyGhidra):
+        def analyze(self, _program: object, *, monitor: DummyMonitor) -> str:
+            cancelled["flag"] = True
+            monitor.cancel()
+            return "cancelled"
+
+    rt_cancel = GhidraRuntime(tmp_path, pyghidra_module=CancellingPyGhidra())
+    rt_cancel._launcher = object()
+    with pytest.raises(runtime_mod.AnalysisCancelled):
+        rt_cancel.analyze(
+            Arm64MachoProgram(),
+            plan=AnalysisPlan("fast", "fast", ()),
+            cancel_requested=lambda: cancelled["flag"],
+        )
+    assert seen_tail == []
+    assert seen_xrefs == []
+    assert seen_objc == []
+
+
+def test_p1_turbo_profile_fallback_covers_and_giant_code_disables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager
+    from ghidra_mcp.analyzers import (
+        APPLY_DATA_ARCHIVES_ANALYZER,
+        CONDENSE_FILLER_BYTES_ANALYZER,
+        EMBEDDED_MEDIA_ANALYZER,
+        REFERENCE_ANALYZER,
+        ProgramTraits,
+    )
+    from ghidra_mcp.tools.operations import register_operation_tools
+
+    arm64_macho = ProgramTraits("macho", 10 * 1024 * 1024, "AARCH64:LE:64:AppleSilicon")
+    giant_arm64_macho = ProgramTraits("macho", 60 * 1024 * 1024, "AARCH64:LE:64:AppleSilicon")
+    be_arm64_macho = ProgramTraits("macho", 10 * 1024 * 1024, "AARCH64:BE:64:v8A")
+    x86_pe = ProgramTraits("pe", 10 * 1024 * 1024, "x86:LE:64:default")
+
+    # Helpers available -> turbo stays turbo and disables Reference.
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: object())
+    monkeypatch.setattr(analyzers, "_parallel_objc_resolver", lambda: object())
+    monkeypatch.setattr(analyzers, "_fast_flow_helper", lambda: object())
+
+    turbo_plan = analyzers.plan_for_profile("turbo", None, None, traits=arm64_macho)
+    assert turbo_plan.profile == "turbo"
+    assert turbo_plan.label == "turbo"
+    assert dict(turbo_plan.analyzers)[REFERENCE_ANALYZER] is False
+
+    giant_turbo = analyzers.plan_for_profile("turbo", None, None, traits=giant_arm64_macho)
+    assert giant_turbo.profile == "turbo"
+    for extra in (EMBEDDED_MEDIA_ANALYZER, APPLY_DATA_ARCHIVES_ANALYZER, CONDENSE_FILLER_BYTES_ANALYZER):
+        assert dict(giant_turbo.analyzers)[extra] is False
+
+    # Unsupported architecture / format -> transparent fallback to fast.
+    be_plan = analyzers.plan_for_profile("turbo", None, None, traits=be_arm64_macho)
+    assert be_plan.profile == "fast"
+    assert be_plan.label == "fast"
+    assert REFERENCE_ANALYZER not in dict(be_plan.analyzers)
+
+    pe_plan = analyzers.plan_for_profile("turbo", None, None, traits=x86_pe)
+    assert pe_plan.profile == "fast"
+    assert pe_plan.label == "fast"
+
+    # Missing helper -> transparent fallback to fast.
+    monkeypatch.setattr(analyzers, "_parallel_objc_resolver", lambda: None)
+    fallback_plan = analyzers.plan_for_profile("turbo", None, None, traits=arm64_macho)
+    assert fallback_plan.profile == "fast"
+    assert fallback_plan.label == "fast"
+    assert REFERENCE_ANALYZER not in dict(fallback_plan.analyzers)
+
+    # covers() respects full > fast > turbo, partial, and overrides.
+    assert analyzers.covers("full", "full")
+    assert analyzers.covers("full", "fast")
+    assert analyzers.covers("full", "turbo")
+    assert analyzers.covers("fast", "fast")
+    assert analyzers.covers("fast", "turbo")
+    assert not analyzers.covers("fast", "full")
+    assert analyzers.covers("turbo", "turbo")
+    assert not analyzers.covers("turbo", "fast")
+    assert not analyzers.covers("turbo", "full")
+    assert analyzers.covers("fast+overrides", "fast")
+    assert analyzers.covers("turbo+overrides", "turbo")
+    assert not analyzers.covers("full+overrides", "fast")
+    assert not analyzers.covers("fast+overrides", "turbo")
+    assert not analyzers.covers("turbo+partial", "turbo")
+
+    # analysis_start passes available analyzers (or None) so giant-code disables apply.
+    class GiantBlock:
+        def isInitialized(self) -> bool:
+            return True
+
+        def isExecute(self) -> bool:
+            return True
+
+        def getSize(self) -> int:
+            return 60 * 1024 * 1024
+
+    class GiantProgram:
+        def getExecutableFormat(self) -> str:
+            return "Mac OS X Mach-O"
+
+        def getLanguageID(self) -> str:
+            return "AARCH64:LE:64:AppleSilicon"
+
+        def getMemory(self) -> object:
+            return SimpleNamespace(getBlocks=lambda: [GiantBlock()])
+
+    class GiantWorkspace:
+        def contains(self, pid: str) -> bool:
+            return pid == "p-giant"
+
+        def get(self, _pid: str) -> object:
+            return SimpleNamespace(getCurrentProgram=lambda: GiantProgram())
+
+        def analyzer_names(self, _pid: str) -> list[str]:
+            return [EMBEDDED_MEDIA_ANALYZER, APPLY_DATA_ARCHIVES_ANALYZER, CONDENSE_FILLER_BYTES_ANALYZER]
+
+    manager = AnalysisJobManager(AnalysisJobJournal(tmp_path / "jobs.sqlite3"), GiantWorkspace())
+    registry = ToolRegistry(max_default_tools=None)
+    register_operation_tools(registry, GiantWorkspace(), manager, lambda _jid: None)
+    start_tool = {t.name: t.handler for t in registry.enabled_tools()}["analysis_start"]
+    job = start_tool("p-giant", "fast")
+    submitted_plan = manager._plans[str(job["analysis_job_id"])]
+    plan_map = dict(submitted_plan.analyzers)
+    assert plan_map[EMBEDDED_MEDIA_ANALYZER] is False
+    assert plan_map[APPLY_DATA_ARCHIVES_ANALYZER] is False
+    assert plan_map[CONDENSE_FILLER_BYTES_ANALYZER] is False
+
+
+def test_p1_debounced_save_worker_no_in_flight_leak_and_keeps_dirty_on_failure() -> None:
+    from ghidra_mcp.runtime import DebouncedSaveWorker
+
+    flushed: list[str] = []
+    fail_once = {"p1": True}
+
+    def callback(pid: str) -> None:
+        if pid == "p1" and fail_once["p1"]:
+            fail_once["p1"] = False
+            raise OSError("disk full")
+        flushed.append(pid)
+
+    worker = DebouncedSaveWorker(callback, quiet_seconds=60.0, max_dirty_seconds=60.0)
+    try:
+        worker.schedule_save("p1")
+        worker.schedule_save("p2")
+
+        with pytest.raises(OSError, match="disk full"):
+            worker.flush_pending_saves()
+
+        # p1 remains dirty, and p2 is NOT stranded in _in_flight.
+        assert worker.has_pending("p1") is True
+        assert worker.has_pending("p2") is True
+        assert worker._in_flight == set()
+
+        # Flushing p2 specifically must succeed without deadlocking.
+        assert worker.flush_pending_saves("p2") == 1
+        assert worker.has_pending("p2") is False
+        assert worker.has_pending("p1") is True
+
+        # Retrying flush now saves p1 cleanly.
+        assert worker.flush_pending_saves() == 1
+        assert worker.has_pending() is False
+        assert flushed == ["p2", "p1"]
+    finally:
+        worker.stop()
+
+
+def test_p1_analysis_job_flush_failure_transitions_to_failed_not_zombie(tmp_path: Path) -> None:
+    from ghidra_mcp.analysis_jobs import AnalysisJobJournal, AnalysisJobManager
+
+    class FailingFlushWorkspace:
+        runtime = None
+
+        def contains(self, pid: str) -> bool:
+            return pid == "p1"
+
+        def flush_pending_saves(self, _pid: str) -> int:
+            raise OSError("save failed before analysis")
+
+    journal = AnalysisJobJournal(tmp_path / "zombie.sqlite3")
+    manager = AnalysisJobManager(journal, FailingFlushWorkspace())
+    job = manager.create("p1")
+    job_id = str(job["analysis_job_id"])
+
+    manager._run_holding_program(job_id, "p1")
+
+    final = journal.get(job_id)
+    assert final is not None
+    assert final["status"] == "failed"
+    assert final["error"] == "persistence_failed"
+    assert "save failed before analysis" in str(final["log_tail"] or "")
+    assert manager.active_job_for("p1") is None
+
+
+def test_p1_objc_parallel_resolver_never_overclaims_empty_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers
+    from ghidra_mcp.runtime import GhidraRuntime
+
+    marked: list[bool] = []
+
+    class DummyMonitor:
+        def isCancelled(self) -> bool:
+            return False
+
+        def cancel(self) -> None:
+            pass
+
+    class DummyPyGhidra:
+        def task_monitor(self, _timeout: int = 0) -> DummyMonitor:
+            return DummyMonitor()
+
+    class DummyProgram:
+        def startTransaction(self, _desc: str) -> int:
+            return 1
+
+        def endTransaction(self, _tid: int, _commit: bool) -> None:
+            pass
+
+    rt = GhidraRuntime(tmp_path, pyghidra_module=DummyPyGhidra())
+    rt._launcher = object()
+    monkeypatch.setattr(analyzers, "mark_objc_messages_resolved", lambda _p: marked.append(True))
+
+    # Empty {0, 0} -> must NOT mark resolved.
+    monkeypatch.setattr(
+        analyzers,
+        "run_parallel_objc_resolver",
+        lambda _p, _t, _m: {"resolved_calls": 0, "scanned_functions": 0},
+    )
+    assert rt._maybe_run_parallel_objc_resolver(DummyProgram(), threads=4) is False
+    assert marked == []
+
+    # applicable=True with scanned_functions=0 -> must NOT mark resolved.
+    monkeypatch.setattr(
+        analyzers,
+        "run_parallel_objc_resolver",
+        lambda _p, _t, _m: {"resolved_calls": 0, "scanned_functions": 0, "applicable": True},
+    )
+    assert rt._maybe_run_parallel_objc_resolver(DummyProgram(), threads=4) is False
+    assert marked == []
+
+    # applicable=False with scanned_functions=0 -> confirmed non-ObjC, mark resolved.
+    monkeypatch.setattr(
+        analyzers,
+        "run_parallel_objc_resolver",
+        lambda _p, _t, _m: {"resolved_calls": 0, "scanned_functions": 0, "applicable": False},
+    )
+    assert rt._maybe_run_parallel_objc_resolver(DummyProgram(), threads=4) is True
+    assert len(marked) == 1
+
+    # scanned_functions > 0 -> real coverage, mark resolved.
+    monkeypatch.setattr(
+        analyzers,
+        "run_parallel_objc_resolver",
+        lambda _p, _t, _m: {"resolved_calls": 0, "scanned_functions": 12, "applicable": True},
+    )
+    assert rt._maybe_run_parallel_objc_resolver(DummyProgram(), threads=4) is True
+    assert len(marked) == 2
+
+    # run_parallel_objc_resolver prefers resolveWithStats over legacy resolve.
+    monkeypatch.undo()
+
+    class FakeResolver:
+        @staticmethod
+        def resolveWithStats(_p: object, _t: int, _m: object) -> dict[str, object]:
+            return {
+                "resolved_calls": 5,
+                "scanned_functions": 20,
+                "applicable": True,
+                "skipped_large_functions": 1,
+            }
+
+        @staticmethod
+        def resolve(_p: object, _t: int, _m: object) -> list[int]:
+            raise AssertionError("should prefer resolveWithStats")
+
+    monkeypatch.setattr(analyzers, "_parallel_objc_resolver", lambda: FakeResolver)
+    assert analyzers.run_parallel_objc_resolver(DummyProgram(), 4, DummyMonitor()) == {
+        "resolved_calls": 5,
+        "scanned_functions": 20,
+        "applicable": True,
+        "skipped_large_functions": 1,
+    }
+
+
+def test_p2_unsigned_bytes_buffer_protocol_and_short_read_validation() -> None:
+    from array import array
+
+    from ghidra_mcp.runtime import _ValidatingBytesAdapter, _unsigned_bytes
+
+    signed = array("b", [-1, 0, 127, -128])
+    assert _unsigned_bytes(signed) == b"\xff\x00\x7f\x80"
+    assert _unsigned_bytes(memoryview(signed)) == b"\xff\x00\x7f\x80"
+    assert _unsigned_bytes([-1, 1, 255]) == b"\xff\x01\xff"
+
+    class ShortReader:
+        def getBytes(self, _addr: object, _length: int) -> bytes:
+            return b"\x01\x02"
+
+    adapter = _ValidatingBytesAdapter(ShortReader())
+    assert adapter.getBytes("0x1000", 2) == b"\x01\x02"
+    with pytest.raises(RuntimeError, match="Short memory read"):
+        adapter.getBytes("0x1000", 4)
+

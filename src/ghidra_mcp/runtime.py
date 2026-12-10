@@ -8,6 +8,7 @@ from hashlib import sha256
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -223,12 +224,37 @@ def _is_macho_program(program: Any) -> bool:
         return False
 
 
+def _parallel_scan_threads() -> int:
+    profile = current_hardware_profile()
+    return int(getattr(profile, "scan_threads", profile.engine_threads))
+
+
 def _unsigned_bytes(raw: Any) -> bytes:
-    if isinstance(raw, (bytes, bytearray)):
+    """把 Java byte[]（支持 buffer protocol）或整数序列零循环转为无符号 bytes。"""
+
+    if isinstance(raw, bytes):
+        return raw
+    if isinstance(raw, bytearray):
         return bytes(raw)
-    if isinstance(raw, memoryview):
-        return raw.tobytes()
-    return bytes(int(b) & 0xFF for b in raw)
+    try:
+        return memoryview(raw).cast("B").tobytes()
+    except (TypeError, ValueError):
+        return bytes(int(b) & 0xFF for b in raw)
+
+
+class _ValidatingBytesAdapter:
+    """包装 getBytes 提供者，快速转为无符号 bytes 并校验短读。"""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def getBytes(self, addr: Any, length: int) -> bytes:
+        data = _unsigned_bytes(self._inner.getBytes(addr, length))
+        if len(data) != length:
+            raise RuntimeError(f"Short memory read at {addr}: expected {length}, got {len(data)}")
+        return data
 
 
 def _normalize_addr_key(address: Any) -> str | None:
@@ -421,14 +447,16 @@ class GhidraRuntime:
                     def getBytes(self, addr: Any, length: int) -> bytes:
                         buf = bytearray(length)
                         read_len = memory.getBytes(addr, buf)
-                        if isinstance(read_len, int) and read_len < length:
-                            return bytes(buf[:read_len])
+                        if isinstance(read_len, int) and read_len != length:
+                            raise RuntimeError(
+                                f"Short memory read at {addr}: expected {length}, got {read_len}"
+                            )
                         return bytes(buf)
 
                 api_obj = _MemoryBytesAdapter()
             mirror = memory_cache.build_or_open_memory_mirror(
                 mirror_bin_path,
-                api_obj,
+                _ValidatingBytesAdapter(api_obj),
                 blocks,
                 _unsigned_bytes,
             )
@@ -582,6 +610,35 @@ class GhidraRuntime:
 
         return int(Runtime.getRuntime().maxMemory()) // 2**20
 
+    @contextmanager
+    def _phase_monitor(
+        self,
+        *,
+        deadline: float,
+        publish_monitor: Callable[[Any], None] | None,
+        cancel_requested: Callable[[], bool] | None,
+    ) -> Iterator[Any]:
+        """为单个后处理阶段创建独立 TaskMonitor，绑定取消信号与剩余超时预算。"""
+
+        remaining = (
+            max(1, int(math.ceil(deadline - monotonic())))
+            if self.analysis_timeout_seconds > 0
+            else self.analysis_timeout_seconds
+        )
+        monitor = self.pyghidra.task_monitor(remaining)
+        if publish_monitor is not None:
+            publish_monitor(monitor)
+        if cancel_requested is not None and cancel_requested():
+            cancel = getattr(monitor, "cancel", None)
+            if callable(cancel):
+                cancel()
+        try:
+            yield monitor
+        finally:
+            cancel = getattr(monitor, "cancel", None)
+            if callable(cancel):
+                cancel()
+
     def analyze(
         self,
         program: Any,
@@ -595,6 +652,15 @@ class GhidraRuntime:
         """按计划运行自动分析（或单个分析器）并返回 Ghidra 分析日志（可能为空）。"""
 
         self.ensure_started()
+        deadline = monotonic() + self.analysis_timeout_seconds
+
+        def _should_continue() -> bool:
+            if cancel_requested is not None and cancel_requested():
+                return False
+            if self.analysis_timeout_seconds > 0 and monotonic() >= deadline:
+                return False
+            return True
+
         if plan is not None and plan.only is not None:
             only = plan.only
 
@@ -618,8 +684,8 @@ class GhidraRuntime:
                 analyzers.apply_plan(program, plan)
 
             def work(monitor: Any) -> str:
-                is_fast = plan is not None and plan.profile == "fast"
-                if is_fast or plan is None or plan.only is None:
+                is_fast_like = plan is not None and plan.profile in ("fast", "turbo")
+                if is_fast_like or plan is None or plan.only is None:
                     premark = getattr(analyzers, "run_fast_premark_noreturn", None)
                     if callable(premark):
                         try:
@@ -629,44 +695,55 @@ class GhidraRuntime:
                                 "FastFlowHelper premarkNoReturn 失败，继续分析", exc_info=True
                             )
                 result = self.pyghidra.analyze(program, monitor=monitor)
-                is_cancelled = getattr(monitor, "isCancelled", None)
-                if is_fast and not (callable(is_cancelled) and is_cancelled()):
-                    threads = current_hardware_profile().engine_threads
+                # PyGhidra 3.2.0 在 analyze() 正常结束时会调用 monitor.cancel() 释放超时计时器，
+                # 因此不能再用 analyze 阶段的 monitor.isCancelled() 判断取消，而是按 cancel_requested
+                # 与剩余 deadline 门控，并为每个后处理阶段创建独立 TaskMonitor。
+                if is_fast_like and _should_continue():
+                    threads = _parallel_scan_threads()
                     tail_calls = getattr(analyzers, "run_fast_tail_calls", None)
                     if callable(tail_calls):
-                        try:
+                        with self._phase_monitor(
+                            deadline=deadline,
+                            publish_monitor=publish_monitor,
+                            cancel_requested=cancel_requested,
+                        ) as tail_monitor:
                             try:
-                                tail_calls(program, monitor, threads=threads)
-                            except TypeError:
-                                tail_calls(program, monitor)
-                        except Exception:
-                            _LOGGER.warning(
-                                "FastFlowHelper applyFastTailCalls 失败，继续分析", exc_info=True
+                                try:
+                                    tail_calls(program, tail_monitor, threads=threads)
+                                except TypeError:
+                                    tail_calls(program, tail_monitor)
+                            except Exception:
+                                _LOGGER.warning(
+                                    "FastFlowHelper applyFastTailCalls 失败，继续分析",
+                                    exc_info=True,
+                                )
+                    if _should_continue() and _is_aarch64_program(program):
+                        with self._phase_monitor(
+                            deadline=deadline,
+                            publish_monitor=publish_monitor,
+                            cancel_requested=cancel_requested,
+                        ) as xref_monitor:
+                            self._maybe_build_parallel_const_refs(
+                                program,
+                                xref_monitor,
+                                threads=threads,
+                                mirror_bin_path=mirror_bin_path,
+                                xref_cache_path=xref_cache_path,
                             )
-                    if not (callable(is_cancelled) and is_cancelled()) and _is_aarch64_program(
-                        program
-                    ):
-                        self._maybe_build_parallel_const_refs(
-                            program,
-                            monitor,
-                            threads=threads,
-                            mirror_bin_path=mirror_bin_path,
-                            xref_cache_path=xref_cache_path,
-                        )
                 return result
 
         if plan is None or plan.runs_swift_demangler:
             with analyzers.swift_symbols_preloaded(program) as notes:
-                log = self._monitored(work, publish_monitor, cancel_requested)
+                log = self._monitored(work, publish_monitor, cancel_requested, deadline=deadline)
             log = "\n".join([log, *notes]) if log else "\n".join(notes)
         else:
-            log = self._monitored(work, publish_monitor, cancel_requested)
+            log = self._monitored(work, publish_monitor, cancel_requested, deadline=deadline)
         if plan is not None:
             analyzers.record_plan(program, plan)
             if (
                 plan.only is None
-                and plan.profile == "fast"
-                and not (cancel_requested is not None and cancel_requested())
+                and plan.profile in ("fast", "turbo")
+                and _should_continue()
                 and _is_aarch64_program(program)
                 and _is_macho_program(program)
             ):
@@ -680,9 +757,10 @@ class GhidraRuntime:
                 if is_objc_pending:
                     self._maybe_run_parallel_objc_resolver(
                         program,
-                        threads=current_hardware_profile().engine_threads,
+                        threads=_parallel_scan_threads(),
                         publish_monitor=publish_monitor,
                         cancel_requested=cancel_requested,
+                        deadline=deadline,
                     )
         return log
 
@@ -693,42 +771,50 @@ class GhidraRuntime:
         threads: int,
         publish_monitor: Callable[[Any], None] | None = None,
         cancel_requested: Callable[[], bool] | None = None,
+        deadline: float | None = None,
     ) -> bool:
-        """fast 档位结束时对 ARM64 Mach-O 并行解析 ObjC 消息并标记为 resolved，释放后续并发反编译读锁。"""
+        """fast/turbo 档位结束时对 ARM64 Mach-O 并行解析 ObjC 消息并标记为 resolved，释放后续并发反编译读锁。"""
 
         resolve_fn = getattr(analyzers, "run_parallel_objc_resolver", None)
         if not callable(resolve_fn):
             return False
-        monitor = self.pyghidra.task_monitor(self.analysis_timeout_seconds)
-        if publish_monitor is not None:
-            publish_monitor(monitor)
-        elif cancel_requested is not None and cancel_requested():
-            cancel = getattr(monitor, "cancel", None)
-            if callable(cancel):
-                cancel()
-        try:
-            with program_transaction(program, "Resolve Objective-C messages (parallel)"):
-                stats = resolve_fn(program, threads, monitor)
-                is_cancelled = getattr(monitor, "isCancelled", None)
-                cancelled = (callable(is_cancelled) and bool(is_cancelled())) or (
-                    cancel_requested is not None and cancel_requested()
-                )
-                if stats is not None and not cancelled:
-                    analyzers.mark_objc_messages_resolved(program)
-                    _LOGGER.info(
-                        "Arm64ObjcParallelResolver 完成：解析 %d 处消息调用（扫描 %d 个函数）",
-                        stats.get("resolved_calls", 0),
-                        stats.get("scanned_functions", 0),
+        effective_deadline = (
+            monotonic() + self.analysis_timeout_seconds if deadline is None else deadline
+        )
+        with self._phase_monitor(
+            deadline=effective_deadline,
+            publish_monitor=publish_monitor,
+            cancel_requested=cancel_requested,
+        ) as monitor:
+            try:
+                with program_transaction(program, "Resolve Objective-C messages (parallel)"):
+                    stats = resolve_fn(program, threads, monitor)
+                    is_cancelled = getattr(monitor, "isCancelled", None)
+                    cancelled = (callable(is_cancelled) and bool(is_cancelled())) or (
+                        cancel_requested is not None and cancel_requested()
                     )
-                    return True
-        except Exception:
-            _LOGGER.warning(
-                "Arm64ObjcParallelResolver 执行失败，保留按需 ObjC 解析状态", exc_info=True
-            )
-        finally:
-            cancel = getattr(monitor, "cancel", None)
-            if callable(cancel):
-                cancel()
+                    if stats is not None and not cancelled:
+                        scanned_functions = int(stats.get("scanned_functions", 0))
+                        applicable = stats.get("applicable")
+                        if scanned_functions > 0 or applicable is False:
+                            analyzers.mark_objc_messages_resolved(program)
+                            _LOGGER.info(
+                                "Arm64ObjcParallelResolver 完成：解析 %d 处消息调用（扫描 %d 个函数，applicable=%s）",
+                                int(stats.get("resolved_calls", 0)),
+                                scanned_functions,
+                                applicable,
+                            )
+                            return True
+                        _LOGGER.info(
+                            "Arm64ObjcParallelResolver 未覆盖任何函数（scanned_functions=%d，applicable=%s），保留按需 ObjC 解析状态",
+                            scanned_functions,
+                            applicable,
+                        )
+                        return False
+            except Exception:
+                _LOGGER.warning(
+                    "Arm64ObjcParallelResolver 执行失败，保留按需 ObjC 解析状态", exc_info=True
+                )
         return False
 
     def run_analyzer_on(
@@ -800,8 +886,12 @@ class GhidraRuntime:
         work: Callable[[Any], str],
         publish_monitor: Callable[[Any], None] | None,
         cancel_requested: Callable[[], bool] | None,
+        *,
+        deadline: float | None = None,
     ) -> str:
-        deadline = monotonic() + self.analysis_timeout_seconds
+        effective_deadline = (
+            monotonic() + self.analysis_timeout_seconds if deadline is None else deadline
+        )
         monitor = self.pyghidra.task_monitor(self.analysis_timeout_seconds)
         if publish_monitor is not None:
             publish_monitor(monitor)
@@ -812,14 +902,14 @@ class GhidraRuntime:
         except BaseException:
             if cancel_requested is not None and cancel_requested():
                 raise AnalysisCancelled("自动分析已由客户端取消") from None
-            if monitor.isCancelled() and monotonic() >= deadline:
+            if monitor.isCancelled() and monotonic() >= effective_deadline:
                 raise TimeoutError(
                     f"Ghidra 自动分析超过 {self.analysis_timeout_seconds} 秒"
                 ) from None
             raise
         if cancel_requested is not None and cancel_requested():
             raise AnalysisCancelled("自动分析已由客户端取消")
-        if monitor.isCancelled() and monotonic() >= deadline:
+        if monitor.isCancelled() and monotonic() >= effective_deadline:
             raise TimeoutError(f"Ghidra 自动分析超过 {self.analysis_timeout_seconds} 秒")
         return log if isinstance(log, str) else ""
 
@@ -1238,60 +1328,89 @@ class DebouncedSaveWorker:
                 return bool(self._pending or self._in_flight)
             return program_id in self._pending or program_id in self._in_flight
 
+    def _restore_dirty_locked(
+        self,
+        program_id: str,
+        timestamps: tuple[float, float],
+        *,
+        reset_backoff: bool = False,
+    ) -> None:
+        restored = (monotonic(), monotonic()) if reset_backoff else timestamps
+        existing = self._pending.get(program_id)
+        if existing is None:
+            self._pending[program_id] = restored
+        else:
+            self._pending[program_id] = (
+                min(existing[0], restored[0]),
+                max(existing[1], restored[1]),
+            )
+
     def flush_pending_saves(self, program_id: str | None = None) -> int:
         """同步刷盘：指定 ``program_id`` 时仅刷该程序，否则刷清全部待刷盘程序。"""
 
         if program_id is not None:
-            should_flush = False
+            timestamps: tuple[float, float] | None = None
             with self._cond:
                 while program_id in self._in_flight:
                     self._cond.wait()
-                if program_id in self._pending:
-                    self._pending.pop(program_id, None)
-                    self._in_flight.add(program_id)
-                    should_flush = True
-            if not should_flush:
-                return 0
+                timestamps = self._pending.pop(program_id, None)
+                if timestamps is None:
+                    return 0
+                self._in_flight.add(program_id)
+            failed = False
             try:
                 self._flush_callback(program_id)
+            except BaseException:
+                failed = True
+                raise
             finally:
                 with self._cond:
+                    if failed:
+                        self._restore_dirty_locked(program_id, timestamps)
                     self._in_flight.discard(program_id)
                     self._cond.notify_all()
             return 1
 
         flushed = 0
         while True:
-            batch: list[str] = []
+            pid: str | None = None
+            timestamps = None
             with self._cond:
                 while self._in_flight:
                     self._cond.wait()
                 if not self._pending:
                     return flushed
-                batch = list(self._pending)
-                self._pending.clear()
-                self._in_flight.update(batch)
-            for pid in batch:
-                try:
-                    self._flush_callback(pid)
-                    flushed += 1
-                finally:
-                    with self._cond:
-                        self._in_flight.discard(pid)
-                        self._cond.notify_all()
+                pid = next(iter(self._pending))
+                timestamps = self._pending.pop(pid)
+                self._in_flight.add(pid)
+            failed = False
+            try:
+                self._flush_callback(pid)
+                flushed += 1
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                with self._cond:
+                    if failed and timestamps is not None:
+                        self._restore_dirty_locked(pid, timestamps)
+                    self._in_flight.discard(pid)
+                    self._cond.notify_all()
 
     def stop(self) -> None:
-        self.flush_pending_saves()
-        with self._cond:
-            self._stopped = True
-            thread = self._thread
-            self._cond.notify_all()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+        try:
+            self.flush_pending_saves()
+        finally:
+            with self._cond:
+                self._stopped = True
+                thread = self._thread
+                self._cond.notify_all()
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
 
     def _run(self) -> None:
         while True:
-            due: list[str] = []
+            due_item: tuple[str, tuple[float, float]] | None = None
             with self._cond:
                 while not self._stopped and not self._pending:
                     self._cond.wait()
@@ -1307,14 +1426,13 @@ class DebouncedSaveWorker:
                         first_dirty + self._max_dirty_seconds,
                     )
                     if now >= deadline:
-                        due.append(pid)
+                        timestamps = self._pending.pop(pid)
+                        self._in_flight.add(pid)
+                        due_item = (pid, timestamps)
+                        break
                     elif next_deadline is None or deadline < next_deadline:
                         next_deadline = deadline
-                if due:
-                    for pid in due:
-                        self._pending.pop(pid, None)
-                        self._in_flight.add(pid)
-                else:
+                if due_item is None:
                     if self._stopped:
                         return
                     wait_for = (
@@ -1322,15 +1440,19 @@ class DebouncedSaveWorker:
                     )
                     self._cond.wait(timeout=wait_for)
                     continue
-            for pid in due:
-                try:
-                    self._flush_callback(pid)
-                except Exception:
-                    _LOGGER.warning("延迟刷盘程序 %s 失败", pid, exc_info=True)
-                finally:
-                    with self._cond:
-                        self._in_flight.discard(pid)
-                        self._cond.notify_all()
+            pid, timestamps = due_item
+            failed = False
+            try:
+                self._flush_callback(pid)
+            except Exception:
+                failed = True
+                _LOGGER.warning("延迟刷盘程序 %s 失败", pid, exc_info=True)
+            finally:
+                with self._cond:
+                    if failed and not self._stopped:
+                        self._restore_dirty_locked(pid, timestamps, reset_backoff=True)
+                    self._in_flight.discard(pid)
+                    self._cond.notify_all()
 
 
 class ProgramWorkspace:
@@ -1466,7 +1588,12 @@ class ProgramWorkspace:
         ]
         if not blocks:
             return False
-        mirror = self.get_memory_mirror(target_id, target_api, blocks, _unsigned_bytes)
+        bytes_api = (
+            _ValidatingBytesAdapter(target_api)
+            if callable(getattr(target_api, "getBytes", None))
+            else target_api
+        )
+        mirror = self.get_memory_mirror(target_id, bytes_api, blocks, _unsigned_bytes)
         return mirror is not None
 
     def open(self, binary_path: Path, **options: Any) -> str:

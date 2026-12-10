@@ -946,71 +946,76 @@ class AnalysisJobManager:
         if job["status"] != "running":
             self._forget_if_terminal(job_id, job)
             return
-        flush_pending = getattr(self.workspace, "flush_pending_saves", None)
-        if callable(flush_pending):
-            flush_pending(program_id)
-        with self._lock:
-            requested = self._cancel_requested.setdefault(job_id, Event())
-            plan = self._plans.get(job_id)
-            timeout_seconds = self._timeouts.pop(job_id, None)
-        watchdog: Timer | None = None
-        if timeout_seconds is not None and timeout_seconds > 0:
-            watchdog = Timer(timeout_seconds, lambda: self.cancel(job_id, force=True))
-            watchdog.daemon = True
-            watchdog.start()
-        stall_stop = Event()
-        self._start_stall_watchdog(job_id, program_id, stall_stop)
-        try:
-            import jpype  # type: ignore[import-not-found]
-
-            if jpype.isJVMStarted():
-                with self._lock:
-                    self._worker_threads[job_id] = jpype.JClass("java.lang.Thread").currentThread()
-        except Exception:
-            pass
-        phase = "analysis"
+        phase = "persistence"
         result = job
         analysis_log: str | None = None
         partial_outcome: str | None = None
         timeout_exc: TimeoutError | None = None
-        preserve_search_index = plan is not None and plan.only == BASIC_CONSTANT_REFERENCE_ANALYZER
-
-        def persist() -> None:
-            nonlocal result
-            _save_workspace(
-                self.workspace,
-                program_id,
-                preserve_memory_mirror=True,
-                preserve_search_index=preserve_search_index,
-            )
-            invalidate = getattr(self.workspace, "_invalidate_objc_caches", None)
-            if callable(invalidate):
-                invalidate(program_id)
-            if partial_outcome == "cancelled":
-                with self._lock:
-                    cancel_reason = self._cancel_reasons.get(job_id, CLIENT_CANCEL_REASON)
-                result = self.journal.try_transition(
-                    job_id,
-                    {"running", "cancelling"},
-                    "cancelled",
-                    cancel_reason=cancel_reason,
-                    log_tail=_log_tail(analysis_log),
-                )
-            elif partial_outcome == "timeout":
-                tail_base = _failure_tail(timeout_exc) if timeout_exc is not None else None
-                result = self.journal.try_transition(
-                    job_id,
-                    {"running", "cancelling"},
-                    "failed",
-                    error="analysis_timeout",
-                    log_tail=_log_tail(_append_log(tail_base, analysis_log)),
-                )
-            else:
-                result = self.journal.try_transition(
-                    job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
-                )
-
+        watchdog: Timer | None = None
+        stall_stop = Event()
         try:
+            flush_pending = getattr(self.workspace, "flush_pending_saves", None)
+            if callable(flush_pending):
+                flush_pending(program_id)
+            phase = "analysis"
+            with self._lock:
+                requested = self._cancel_requested.setdefault(job_id, Event())
+                plan = self._plans.get(job_id)
+                timeout_seconds = self._timeouts.pop(job_id, None)
+            if timeout_seconds is not None and timeout_seconds > 0:
+                watchdog = Timer(timeout_seconds, lambda: self.cancel(job_id, force=True))
+                watchdog.daemon = True
+                watchdog.start()
+            self._start_stall_watchdog(job_id, program_id, stall_stop)
+            try:
+                import jpype  # type: ignore[import-not-found]
+
+                if jpype.isJVMStarted():
+                    with self._lock:
+                        self._worker_threads[job_id] = jpype.JClass(
+                            "java.lang.Thread"
+                        ).currentThread()
+            except Exception:
+                pass
+            preserve_search_index = (
+                plan is not None and plan.only == BASIC_CONSTANT_REFERENCE_ANALYZER
+            )
+
+            def persist() -> None:
+                nonlocal result
+                _save_workspace(
+                    self.workspace,
+                    program_id,
+                    preserve_memory_mirror=True,
+                    preserve_search_index=preserve_search_index,
+                )
+                invalidate = getattr(self.workspace, "_invalidate_objc_caches", None)
+                if callable(invalidate):
+                    invalidate(program_id)
+                if partial_outcome == "cancelled":
+                    with self._lock:
+                        cancel_reason = self._cancel_reasons.get(job_id, CLIENT_CANCEL_REASON)
+                    result = self.journal.try_transition(
+                        job_id,
+                        {"running", "cancelling"},
+                        "cancelled",
+                        cancel_reason=cancel_reason,
+                        log_tail=_log_tail(analysis_log),
+                    )
+                elif partial_outcome == "timeout":
+                    tail_base = _failure_tail(timeout_exc) if timeout_exc is not None else None
+                    result = self.journal.try_transition(
+                        job_id,
+                        {"running", "cancelling"},
+                        "failed",
+                        error="analysis_timeout",
+                        log_tail=_log_tail(_append_log(tail_base, analysis_log)),
+                    )
+                else:
+                    result = self.journal.try_transition(
+                        job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
+                    )
+
             api = self.workspace.get(program_id)
             program = api.getCurrentProgram()
             with program_transaction(
@@ -1116,6 +1121,10 @@ class AnalysisJobManager:
                 error=error,
                 log_tail=_failure_tail(exc),
             )
+        finally:
+            stall_stop.set()
+            if watchdog is not None:
+                watchdog.cancel()
         self._forget_if_terminal(job_id, result)
 
     @contextmanager

@@ -441,7 +441,7 @@ def register_operation_tools(
 
     def analysis_start(
         program_id: str,
-        profile: Literal["fast", "full"] = "fast",
+        profile: Literal["turbo", "fast", "full"] = "fast",
         analyzers: dict[str, bool] | None = None,
     ) -> dict[str, str | None]:
         traits = None
@@ -456,11 +456,24 @@ def register_operation_tools(
                     traits = profiles.detect_program_traits(current_program)
             except Exception:
                 traits = None
+        known_analyzers: list[str] | None
+        if analyzers:
+            known_analyzers = _known_analyzers(program_id)
+        else:
+            known_analyzers = None
+            names_fn = getattr(workspace, "analyzer_names", None)
+            if callable(names_fn):
+                try:
+                    detected_names = list(names_fn(program_id))
+                    if detected_names:
+                        known_analyzers = detected_names
+                except Exception:
+                    known_analyzers = None
         try:
             plan = profiles.plan_for_profile(
                 profile,
                 analyzers,
-                _known_analyzers(program_id) if analyzers else (),
+                known_analyzers,
                 traits=traits,
             )
         except profiles.AnalyzerSelectionError as error:

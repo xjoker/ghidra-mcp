@@ -12,6 +12,23 @@ The project source is licensed under Apache License 2.0. Ghidra, PyGhidra, the M
 
 This service is intended for controlled headless analysis, not as a multi-tenant sandbox. Ghidra parses untrusted binaries, and an HTTP token holder can invoke analysis and mutation tools. Use an isolated container, a dedicated persistent volume (optionally a read-only input mount), and minimal network access.
 
+## Benchmarks: Vanilla Ghidra 12.2 vs Patched Ghidra 12.2
+
+Measured on a 64-vCPU Linux host using the same JDK 25 runtime and the exact same official NSA `Ghidra 12.2` base JARs (`ghidra_12.2_PUBLIC_20261016.zip`), toggling only our overlay jar (`/opt/ghidra/Ghidra/patch/ghidra-mcp-patch.jar`, tracked in [`docker/ghidra-patch/patches.toml`](docker/ghidra-patch/patches.toml)) and JVM/DB tuning (Generational ZGC + configurable `BufferMgr` cache).
+
+| Benchmark / Patch Target | Vanilla Ghidra 12.2 | Patched Ghidra 12.2 | Speedup / Impact |
+| :--- | ---: | ---: | :--- |
+| **`ConcurrentQ.cancelAllTasks()`** (`50k` queued items, `Generic.jar`) | 2,518.57 ms ($O(N^2)$) | **11.07–11.66 ms** ($O(N)$) | **216–227× faster** *(500k: ~2h → 11.7 ms)* |
+| **`SwiftNativeDemangler`** (`200` Swift symbols, `SwiftDemangler.jar`) | 1,109.20 ms *(200 forks)* | **34.19 ms** *(batch preload)*<br>**6.68 ms / 1k** *(`libswiftCore.so`)* | **32.4× faster** *(in-process **>800×**)* |
+| **`MemoryMapDB` concurrent queries** (`16` threads × `20k`, PR #10455) | 11,562.48 ms *(global lock)* | **4,096.90 ms** *(volatile cache)* | **2.82× faster** *(incl. JPype overhead)* |
+| **Full Index Export** (`FastIndexExporter.java` vs Ghidra API) | 115.87 ms *(400 rows)* / mins *(300k+)* | **42.85 ms** *(400 rows)* / **2.33 s** *(82k rows)* | **2.7× (tiny) → 47–60× (large)** |
+| **43 MiB Go ELF `fast` Analysis** (`/usr/bin/containerd`) | **Timed out at 602.9 s** *(127% CPU, hung)* | **79.01 s** *(521.4% peak CPU)* | **>7.6× faster (unblocked)** |
+| **32-Way Concurrent `decompile`** (`43 MiB containerd`) | 9.47 s wall *(p95 8.65 s)* | **0.70 s wall** *(p95 614 ms)* | **13.5× wall / 14.1× p95** |
+| **3.55 GB DB Memory Footprint** (`233 MiB` Mach-O, `1.09M` fns) | 4 MiB DB cache / 16.7 GiB RSS (G1GC) | **256 MiB+ DB cache / 7.5 GiB RSS** (ZGC) | **-55% RSS / -58% cgroup** |
+| **Small 1.26 MiB C ELF Default Analysis** (`/usr/bin/bash`, 2,747 fns) | 50.26 s *(2,747 fns)* | 54.51 s *(2,747 fns)* | **~1.0× parity** *(zero regression)* |
+
+> **Scope note:** Small single-binary C ELFs without Swift/ObjC/concurrency/large-DB bottlenecks stay at ~1.0× parity with identical function counts. The overlay also backports upstream Ghidra stability fixes (`OneShotAnalysisCommand` PR #9911 OOM leak fix, `CallFixupAnalyzer` PR #10394) and isolates single-function decompiler crashes via a circuit breaker in `DecompilerConcurrentQ`.
+
 ## Container image
 
 The image is published for `linux/amd64` (the primary target) and `linux/arm64`; both come from one `Dockerfile`, and Docker picks the matching variant of a tag on its own. The repository contains a GitHub Actions workflow that, when a release tag `v<VERSION>` (matching the root `VERSION` file) is pushed, builds each architecture with `--no-cache` on a native runner, checks `/health` on each pushed image, merges them into one multi-arch manifest, verifies the merged candidate, and publishes versioned and `latest` tags to GHCR.

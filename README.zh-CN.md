@@ -12,6 +12,23 @@
 
 本服务适合受控环境中的 headless 静态分析，不是多租户沙箱。Ghidra 会解析不受信任二进制，HTTP token 持有者可以调用分析和写入工具。部署时应使用隔离容器、独立持久卷（可选只读输入挂载）和最小网络权限。
 
+## 性能基线：原版 Ghidra 12.2 vs 补丁版 Ghidra 12.2
+
+在 64 vCPU Linux 宿主机、相同 JDK 25 与同一份官方 NSA `Ghidra 12.2` 基础 JAR（`ghidra_12.2_PUBLIC_20261016.zip`）上，仅切换本项目补丁层（`/opt/ghidra/Ghidra/patch/ghidra-mcp-patch.jar`，清单见 [`docker/ghidra-patch/patches.toml`](docker/ghidra-patch/patches.toml)）与 JVM/DB 调优（Generational ZGC + 可配 `BufferMgr` 缓存）的纯引擎 A/B 实测结果：
+
+| 测试项 / 对应补丁 | 原版 Ghidra 12.2 | 补丁版 Ghidra 12.2 | 实测提升 |
+| :--- | ---: | ---: | :--- |
+| **`ConcurrentQ.cancelAllTasks()`**（50,000 任务，`Generic.jar`） | 2,518.57 ms ($O(N^2)$) | **11.07–11.66 ms** ($O(N)$) | **216×–227×** *（500k：~2 小时 → 11.7 ms）* |
+| **`SwiftNativeDemangler`**（200 个符号，`SwiftDemangler.jar`） | 1,109.20 ms *（200 次子进程）* | **34.19 ms** *（批量预载）*<br>**6.68 ms / 1,000 符号** *（`libswiftCore.so`）* | **32.4×** *（进程内 **>800×**）* |
+| **`MemoryMapDB` 16 线程并发查询**（320,000 次，PR #10455） | 11,562.48 ms *（全局锁重建）* | **4,096.90 ms** *（`volatile` 无锁视图）* | **2.82×** *（含 JPype 桥接开销）* |
+| **全程序索引导出**（`FastIndexExporter.java` vs 原生 API） | 115.87 ms *（400 条）* / 分钟级 *（30 万+）* | **42.85 ms** *（400 条）* / **2.33 s** *（8.2 万条）* | **2.7×（小表）→ 47×–60×（大表）** |
+| **43 MiB Go ELF `fast` 自动分析**（`/usr/bin/containerd`） | **602.9 s 超时卡死** *（127% 单核）* | **79.01 s 完成** *（峰值 521.4% CPU）* | **>7.6× 且消除卡死** |
+| **32 路并发反编译**（43 MiB `containerd`） | Wall 9.47 s *（p95 8.65 s）* | **Wall 0.70 s** *（p95 614 ms）* | **Wall 13.5× / p95 14.1×** |
+| **3.55 GB DB 常驻内存**（233 MiB Mach-O / 1.09M 函数） | 4 MiB DB 缓存 / 16.7 GiB RSS（G1GC） | **256 MiB+ DB 缓存 / 7.5 GiB RSS**（ZGC） | **RSS -55% / cgroup -58%** |
+| **小型 1.26 MiB C ELF 默认分析**（`/usr/bin/bash`，2,747 函数） | 50.26 s *（2,747 函数）* | 54.51 s *（2,747 函数）* | **~1.0× 持平** *（零回归）* |
+
+> **说明**：无 Swift/ObjC、无高并发、无大库缓存抖动的小型 C 程序保持 ~1.0× 持平且函数识别数完全一致。补丁层同时回移了上游 Ghidra 稳定性修复（`OneShotAnalysisCommand` PR #9911 内存泄漏修复、`CallFixupAnalyzer` PR #10394）并在 `DecompilerConcurrentQ` 中隔离单函数反编译崩溃。
+
 ## 容器镜像
 
 镜像发布 `linux/amd64`（主要目标）和 `linux/arm64` 两个架构，由同一个 `Dockerfile` 构建，拉取同一个 tag 时 Docker 会自动选择匹配的架构。仓库包含 GitHub Actions 发布流程：推送与根目录 `VERSION` 文件一致的发版 tag `v<VERSION>` 时，在各架构的原生 runner 上以 `--no-cache` 分别构建，对推送后的每个镜像核验 `/health`，合并为一个多架构 manifest 并核验合并后的候选，再向 GHCR 推送版本标签和 `latest`。

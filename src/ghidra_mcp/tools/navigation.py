@@ -209,13 +209,9 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             functions = (fn for fn in functions if contains in str(fn.getName()))
         return [_function_json(function) for function in islice(functions, offset, offset + limit)]
 
-    def _functions_list_can_bypass_busy(
-        program_id: str,
-        offset: int = 0,
-        limit: int = 100,
-        contains: str | None = None,
-    ) -> bool:
-        return existing_ready_index(workspace, program_id, domain="functions") is not None
+    def _functions_list_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        pid = bound_args.get("program_id")
+        return isinstance(pid, str) and existing_ready_index(workspace, pid, domain="functions") is not None
 
     functions_list._can_bypass_program_busy = _functions_list_can_bypass_busy  # type: ignore[attr-defined]
 

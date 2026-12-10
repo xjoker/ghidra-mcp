@@ -504,11 +504,22 @@ class AnalysisJobManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _normalize_stage_bucket(stage: str) -> str:
+        # 聚合带具体地址/函数名的动态阶段，保留 _last_stage 原文用于卡死定位。
+        if " : " in stage:
+            stage = stage.split(" : ", 1)[0].strip()
+        for prefix in ("Decompiling ", "Function "):
+            if stage.startswith(prefix):
+                return prefix.strip()
+        return stage
+
     def _record_stage_sample_locked(self, job_id: str, stage: str, now: float) -> None:
-        stage_name = stage.strip()
-        if not stage_name:
+        raw_stage = stage.strip()
+        if not raw_stage:
             return
-        self._last_stage[job_id] = stage_name
+        self._last_stage[job_id] = raw_stage
+        stage_name = self._normalize_stage_bucket(raw_stage)
         timings = self._stage_timings.setdefault(job_id, {})
         prev = self._active_stage_started.get(job_id)
         if prev is None:

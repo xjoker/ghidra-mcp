@@ -343,6 +343,17 @@ def _bind_arguments_with_defaults(
         return dict(kwargs)
 
 
+_IN_BUSY_BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ghidra_mcp_in_busy_bypass", default=False
+)
+
+
+def in_busy_bypass() -> bool:
+    """返回当前调用是否正处于后台分析期的免锁直读通道。"""
+
+    return bool(_IN_BUSY_BYPASS.get())
+
+
 def _can_bypass_program_busy(
     tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> bool:
@@ -625,9 +636,11 @@ class InternalToolRunner:
                             "core.exec",
                             {"tool": name, "program_id": program_id, "bypassed": True},
                         ):
+                            token = _IN_BUSY_BYPASS.set(True)
                             try:
                                 result = tool.handler(**call_kwargs)
                             finally:
+                                _IN_BUSY_BYPASS.reset(token)
                                 record_core_ms((monotonic() - t_core) * 1000.0)
                         bypassed = True
                     else:
@@ -844,7 +857,11 @@ def _async_handler(
             except ProgramBusyError:
                 if _can_bypass_program_busy(tool, args, kwargs):
                     t0 = monotonic()
-                    res = await control_executor.run(tool.handler, *args, **kwargs)
+                    token = _IN_BUSY_BYPASS.set(True)
+                    try:
+                        res = await control_executor.run(tool.handler, *args, **kwargs)
+                    finally:
+                        _IN_BUSY_BYPASS.reset(token)
                     return res, "read", 0.0, (monotonic() - t0) * 1000.0
                 raise
         if _can_bypass_program_busy(tool, args, kwargs):

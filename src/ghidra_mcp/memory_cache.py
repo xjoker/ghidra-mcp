@@ -14,6 +14,7 @@ import logging
 import mmap
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import threading
@@ -533,6 +534,112 @@ def search_bytes_in_mirror(
         "total_bytes": total_bytes,
         "next_address": None,
     }
+
+
+_PRINTABLE_ASCII_RE = re.compile(rb"[\x20-\x7e]{4,4096}")
+
+
+def search_strings_in_mirror(
+    mirror: MemoryMirror,
+    *,
+    contains: str | None = None,
+    match_mode: str = "contains",
+    case_sensitive: bool = True,
+    matcher: Any | None = None,
+    offset: int = 0,
+    limit: int = 100,
+) -> list[dict[str, object]]:
+    """在只读 mmap 镜像的非代码段中免锁搜索可打印 ASCII 字符串（分析期只读兜底）。"""
+
+    mm = mirror.mapping
+    if mm is None or limit <= 0:
+        return []
+    blocks = [b for b in mirror.blocks if b.size > 0]
+
+    results: list[dict[str, object]] = []
+    seen_matches = 0
+    target_count = offset + limit
+
+    use_fast_anchor = (
+        isinstance(contains, str)
+        and len(contains) > 0
+        and case_sensitive
+        and match_mode in {"contains", "exact", "prefix", "suffix"}
+        and contains.isascii()
+    )
+
+    if use_fast_anchor:
+        needle = contains.encode("ascii")  # type: ignore[union-attr]
+        nlen = len(needle)
+        for meta in blocks:
+            blk_start = _parse_hex_address(meta.start_text)
+            if blk_start is None:
+                continue
+            base = meta.file_offset
+            end = base + meta.size
+            pos = mm.find(needle, base, end)
+            while pos != -1:
+                s = pos
+                lim_l = max(base, pos - 4096)
+                while s > lim_l and 0x20 <= mm[s - 1] <= 0x7E:
+                    s -= 1
+                e = pos + nlen
+                lim_r = min(end, s + 4096)
+                while e < lim_r and 0x20 <= mm[e] <= 0x7E:
+                    e += 1
+                if e - s >= 4:
+                    text = mm[s:e].decode("ascii")
+                    if matcher is None or matcher(text):
+                        if seen_matches >= offset:
+                            results.append(
+                                {
+                                    "address": _format_hex_address(blk_start + (s - base), meta.start_text),
+                                    "length": e - s,
+                                    "data_type": "string",
+                                    "value": text,
+                                    "source": "mmap_during_analysis",
+                                }
+                            )
+                            if len(results) >= limit:
+                                return results
+                        seen_matches += 1
+                pos = mm.find(needle, e, end)
+        return results
+
+    chunk_bytes = 16 * 1024 * 1024
+    for meta in blocks:
+        blk_start = _parse_hex_address(meta.start_text)
+        if blk_start is None:
+            continue
+        base = meta.file_offset
+        end = base + meta.size
+        cursor = base
+        while cursor < end:
+            c_end = min(end, cursor + chunk_bytes)
+            buf = mm[cursor:c_end]
+            for m in _PRINTABLE_ASCII_RE.finditer(buf):
+                text = m.group().decode("ascii")
+                if matcher is not None and not matcher(text):
+                    continue
+                if seen_matches >= offset:
+                    results.append(
+                        {
+                            "address": _format_hex_address(
+                                blk_start + (cursor - base) + m.start(), meta.start_text
+                            ),
+                            "length": m.end() - m.start(),
+                            "data_type": "string",
+                            "value": text,
+                            "source": "mmap_during_analysis",
+                        }
+                    )
+                    if len(results) >= limit:
+                        return results
+                seen_matches += 1
+                if seen_matches >= target_count:
+                    return results
+            cursor = c_end
+    return results
 
 
 def scan_arm64_adrp_refs(

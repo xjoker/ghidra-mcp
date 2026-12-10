@@ -1659,3 +1659,56 @@ def test_references_list_allows_16mib_mmap_arm64_scan_window_and_rejects_above(
             )
     finally:
         mirror.close()
+
+
+def test_strings_list_bypasses_program_busy_via_memory_mirror(tmp_path) -> None:
+    from ghidra_mcp import memory_cache
+    from ghidra_mcp.analysis_jobs import ProgramBusyError
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.server import InternalToolRunner, _can_bypass_program_busy
+    from ghidra_mcp.tools import listing
+
+    mem_bin = tmp_path / "prog.mcp_mem.bin"
+    mem_meta = tmp_path / "prog.mcp_mem.meta.json"
+    payload = b"\x00\x00TI_SDK_2.2.50_release\x00\x00other_text_value\x00"
+    mem_bin.write_bytes(payload)
+    meta = memory_cache.MappedBlockMeta(
+        start_text="100000000",
+        size=len(payload),
+        file_offset=0,
+    )
+    mirror = memory_cache.MemoryMirror(mem_bin, mem_meta, (meta,), len(payload))
+
+    class _BusyWorkspace:
+        def search_index_path(self, _pid: str):
+            return None
+
+        def has_existing_memory_mirror(self, pid: str) -> bool:
+            return pid == "p1"
+
+        def get_existing_memory_mirror(self, pid: str):
+            return mirror if pid == "p1" else None
+
+        def get(self, _pid: str):
+            raise AssertionError("Must not touch ProgramDB during busy bypass!")
+
+    try:
+        reg = ToolRegistry(max_default_tools=None)
+        listing.register_listing_tools(reg, _BusyWorkspace())  # type: ignore[arg-type]
+        tool = reg._tools["strings_list"]
+        assert _can_bypass_program_busy(tool, (), {"program_id": "p1", "contains": "2.2.50"}) is True
+
+        def _always_busy(pid: str) -> None:
+            raise ProgramBusyError(f"busy {pid}")
+
+        runner = InternalToolRunner(reg, program_guard=_always_busy)
+        res = runner.run_sync(
+            "strings_list",
+            {"program_id": "p1", "contains": "2.2.50", "limit": 20, "offset": 0},
+        )
+        assert len(res) == 1
+        assert res[0]["value"] == "TI_SDK_2.2.50_release"
+        assert res[0]["source"] == "mmap_during_analysis"
+        assert res[0]["address"] == "100000002"
+    finally:
+        mirror.close()

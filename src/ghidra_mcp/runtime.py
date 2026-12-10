@@ -1566,6 +1566,10 @@ class ProgramWorkspace:
             if callable(get_program):
                 current_program = get_program()
                 self._refresh_objc_pending_state(program_id, current_program)
+                try:
+                    self._materialize_memory_mirror_for_program(current_program)
+                except Exception:
+                    _LOGGER.debug("open 阶段预落盘 .mcp_mem.bin 失败（非致命）", exc_info=True)
                 if not should_prewarm:
                     should_prewarm = self._is_program_analyzed(current_program)
             if effective_location is not None:

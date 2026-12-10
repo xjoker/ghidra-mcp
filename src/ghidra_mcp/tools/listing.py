@@ -754,6 +754,22 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         db_path = existing_ready_index(workspace, program_id, domain="strings")
         if db_path is None:
+            from .. import memory_cache
+            from ..server import in_busy_bypass
+
+            if in_busy_bypass():
+                mirror_getter = getattr(workspace, "get_existing_memory_mirror", None)
+                mirror = mirror_getter(program_id) if callable(mirror_getter) else None
+                if mirror is not None:
+                    return memory_cache.search_strings_in_mirror(
+                        mirror,
+                        contains=contains,
+                        match_mode=match_mode,
+                        case_sensitive=case_sensitive,
+                        matcher=matcher,
+                        offset=offset,
+                        limit=limit,
+                    )
             db_path = ensure_search_index(workspace, program_id, domain="strings")
         if db_path is not None:
             return query_strings(
@@ -809,23 +825,18 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         return _page(_iter_strings(), offset=offset, limit=limit)
 
-    def _symbols_list_can_bypass_busy(
-        program_id: str,
-        contains: str | None = None,
-        offset: int = 0,
-        limit: int = 100,
-    ) -> bool:
-        return existing_ready_index(workspace, program_id, domain="symbols") is not None
+    def _symbols_list_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        pid = bound_args.get("program_id")
+        return isinstance(pid, str) and existing_ready_index(workspace, pid, domain="symbols") is not None
 
-    def _strings_list_can_bypass_busy(
-        program_id: str,
-        contains: str | None = None,
-        offset: int = 0,
-        limit: int = 100,
-        match_mode: Literal["contains", "exact", "prefix", "suffix", "regex"] = "contains",
-        case_sensitive: bool = True,
-    ) -> bool:
-        return existing_ready_index(workspace, program_id, domain="strings") is not None
+    def _strings_list_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        pid = bound_args.get("program_id")
+        if not isinstance(pid, str):
+            return False
+        if existing_ready_index(workspace, pid, domain="strings") is not None:
+            return True
+        checker = getattr(workspace, "has_existing_memory_mirror", None)
+        return callable(checker) and bool(checker(pid))
 
     symbols_list._can_bypass_program_busy = _symbols_list_can_bypass_busy  # type: ignore[attr-defined]
     strings_list._can_bypass_program_busy = _strings_list_can_bypass_busy  # type: ignore[attr-defined]

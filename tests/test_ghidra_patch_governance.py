@@ -48,6 +48,9 @@ def test_verify_ghidra_patches_script_passes_cleanly() -> None:
         "ghidra.app.util.DecompilerConcurrentQ",
         "db.buffers.BufferMgr",
         "ghidra.app.util.demangler.swift.SwiftNativeDemangler",
+        "ghidra.program.database.mem.MemoryMapDB",
+        "ghidra.app.plugin.core.analysis.OneShotAnalysisCommand",
+        "ghidra.app.plugin.core.disassembler.CallFixupAnalyzer",
     }
     for entry in manifest["overrides"]:
         assert entry["ghidra_version"] == "12.2"

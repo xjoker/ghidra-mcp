@@ -322,7 +322,10 @@ def start_timing_scope() -> Iterator[RequestTimingScope]:
     try:
         yield scope
     finally:
-        _TIMING_SCOPE.reset(token)
+        try:
+            _TIMING_SCOPE.reset(token)
+        except ValueError:
+            pass
 
 
 def record_lock_wait_ms(ms: float) -> None:

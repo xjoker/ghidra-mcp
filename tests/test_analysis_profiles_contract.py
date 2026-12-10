@@ -51,7 +51,11 @@ EXPECTED_FAST_DISABLED = frozenset(
 
 
 def test_profile_table_is_data_fast_disables_heavy_analyzers() -> None:
-    assert analyzers.PROFILES == {"fast": EXPECTED_FAST_DISABLED, "full": frozenset()}
+    assert analyzers.PROFILES == {
+        "fast": EXPECTED_FAST_DISABLED,
+        "turbo": EXPECTED_FAST_DISABLED | {analyzers.REFERENCE_ANALYZER},
+        "full": frozenset(),
+    }
     assert NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER not in EXPECTED_FAST_DISABLED
     fast = analyzers.plan_for_profile("fast", None, KNOWN)
     full = analyzers.plan_for_profile("full", None, KNOWN)
@@ -100,7 +104,7 @@ def test_unknown_analyzer_is_an_error_listing_close_matches() -> None:
         analyzers.plan_for_profile("fast", {"Objective-C Message Analyser": True}, KNOWN)
     assert "Objective-C Message Analyzer" in str(caught.value)
     with pytest.raises(AnalyzerSelectionError, match="profile"):
-        analyzers.plan_for_profile("turbo", None, KNOWN)
+        analyzers.plan_for_profile("warp", None, KNOWN)
     with pytest.raises(AnalyzerSelectionError, match="未知分析器"):
         analyzers.plan_for_analyzer("nope", KNOWN)
 
@@ -427,7 +431,7 @@ def test_parallelism_and_heap_settings_parse_with_defaults_and_bounds(tmp_path: 
     }
     defaults = load_settings(config_path=None, dotenv_path=None, environ=env)
     assert (defaults.jvm_max_heap, defaults.tool_workers, defaults.analysis_workers) == (
-        "70%",
+        "auto",
         default_tool_workers(),
         default_analysis_workers(),
     )

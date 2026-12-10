@@ -657,7 +657,10 @@ class InternalToolRunner:
                         try:
                             result = tool.handler(**call_kwargs)
                         finally:
-                            _IN_BUSY_BYPASS.reset(token)
+                            try:
+                                _IN_BUSY_BYPASS.reset(token)
+                            except ValueError:
+                                pass
                             record_core_ms((monotonic() - t_core) * 1000.0)
                 else:
                     is_read = _uses_read_lock(tool)
@@ -747,7 +750,10 @@ class InternalToolRunner:
                                     _on_worker(partial(tool.handler, **call_kwargs))
                                 )
                         finally:
-                            _IN_BUSY_BYPASS.reset(token)
+                            try:
+                                _IN_BUSY_BYPASS.reset(token)
+                            except ValueError:
+                                pass
                         bypassed = True
                     else:
                         raise
@@ -766,7 +772,10 @@ class InternalToolRunner:
                                 _on_worker(partial(tool.handler, **call_kwargs))
                             )
                     finally:
-                        _IN_BUSY_BYPASS.reset(token)
+                        try:
+                            _IN_BUSY_BYPASS.reset(token)
+                        except ValueError:
+                            pass
                 elif self._executor is not None and self._locks is not None:
                     result, _, _, _ = await _run_holding_turn(
                         self._executor,
@@ -873,7 +882,10 @@ def _async_handler(
                     try:
                         res = await control_executor.run(tool.handler, *args, **kwargs)
                     finally:
-                        _IN_BUSY_BYPASS.reset(token)
+                        try:
+                            _IN_BUSY_BYPASS.reset(token)
+                        except ValueError:
+                            pass
                     return res, "read", 0.0, (monotonic() - t0) * 1000.0
                 raise
         if _can_bypass_program_busy(tool, args, kwargs):

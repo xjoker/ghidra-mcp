@@ -362,7 +362,7 @@ def test_runtime_fast_analyze_invokes_tail_calls_const_refs_and_prewarm_hooks(
 
     workspace.analyze(program_id, plan=AnalysisPlan("fast", "fast"))
 
-    expected_threads = current_hardware_profile().engine_threads
+    expected_threads = current_hardware_profile().scan_threads
     assert observed["tail_threads"] == expected_threads
     assert observed["const_refs"] == (mirror_path, meta_path, xref_path, expected_threads)
     assert prewarmed == [program_id]

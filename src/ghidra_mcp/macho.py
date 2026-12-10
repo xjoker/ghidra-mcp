@@ -783,3 +783,244 @@ def parse(
         "code_signature": code_sig,
         "dylib_hijack_risks": risks,
     }
+
+
+_MAX_FUNC_STARTS_BYTES = 64 * 1024 * 1024
+_MAX_DATA_IN_CODE_BYTES = 32 * 1024 * 1024
+_MAX_SEED_SYMS = 500_000
+_MAX_SEED_STRTAB_BYTES = 32 * 1024 * 1024
+_N_STAB = 0xE0
+_N_TYPE = 0x0E
+_N_SECT = 0x0E
+
+
+@dataclass(frozen=True, slots=True)
+class MachoSeedData:
+    """Mach-O 零 JVM 只读种子提取结果（纯按需 seek 读取）。"""
+
+    arch: str
+    image_base: int
+    functions: tuple[tuple[int, int | None, str, str], ...]
+    data_in_code: tuple[tuple[int, int], ...]
+
+
+def _select_seed_slice(slices: list[FatSlice]) -> FatSlice | None:
+    """胖二进制优先选 arm64/arm64e 切片，否则回退到首个 64 位切片。"""
+
+    for preferred in ("arm64", "arm64e", "arm64v8"):
+        for item in slices:
+            if item.arch == preferred:
+                return item
+    for item in slices:
+        if (item.cpu_type & _CPU_ARCH_ABI64) != 0:
+            return item
+    return None
+
+
+def _decode_uleb128_func_starts(blob: bytes, base_vmaddr: int) -> list[int]:
+    """解码 LC_FUNCTION_STARTS 的 ULEB128 增量偏移表。"""
+
+    entries: list[int] = []
+    pos = 0
+    length = len(blob)
+    offset = 0
+    while pos < length:
+        delta = 0
+        shift = 0
+        terminated = False
+        while pos < length:
+            byte = blob[pos]
+            pos += 1
+            delta |= (byte & 0x7F) << shift
+            if (byte & 0x80) == 0:
+                terminated = True
+                break
+            shift += 7
+            if shift > 63:
+                return entries
+        if not terminated or delta == 0:
+            break
+        offset += delta
+        entries.append(base_vmaddr + offset)
+    return entries
+
+
+def _parse_macho_symtab_names(
+    read: Reader,
+    *,
+    base: int,
+    limit: int,
+    order: str,
+    symoff: int,
+    nsyms: int,
+    stroff: int,
+    strsize: int,
+) -> dict[int, str]:
+    """有界读取 LC_SYMTAB，返回定义在节内的符号地址 -> 名称映射。"""
+
+    if nsyms <= 0 or strsize <= 0 or symoff <= 0 or stroff <= 0:
+        return {}
+    if symoff >= limit or stroff >= limit:
+        return {}
+    if strsize > _MAX_SEED_STRTAB_BYTES:
+        return {}
+    capped_syms = min(nsyms, _MAX_SEED_SYMS)
+    sym_bytes_len = min(capped_syms * 16, limit - symoff)
+    if sym_bytes_len < 16:
+        return {}
+    str_bytes_len = min(strsize, limit - stroff)
+    sym_blob = read(base + symoff, sym_bytes_len)
+    str_blob = read(base + stroff, str_bytes_len)
+    if len(sym_blob) < 16 or not str_blob:
+        return {}
+
+    nlist_struct = struct.Struct(f"{order}IBBHQ")
+    usable = (len(sym_blob) // 16) * 16
+    names: dict[int, str] = {}
+    for n_strx, n_type, _n_sect, _n_desc, n_value in nlist_struct.iter_unpack(sym_blob[:usable]):
+        if n_value == 0 or n_strx == 0 or n_strx >= len(str_blob):
+            continue
+        if (n_type & _N_STAB) != 0:
+            continue
+        if (n_type & _N_TYPE) != _N_SECT:
+            continue
+        if n_value in names:
+            continue
+        end = str_blob.find(b"\x00", n_strx, min(len(str_blob), n_strx + 1024))
+        raw = str_blob[n_strx : end if end >= 0 else min(len(str_blob), n_strx + 1024)]
+        if raw:
+            names[n_value] = raw.decode("utf-8", errors="replace")
+    return names
+
+
+def extract_macho_seeds(read: Reader, size: int) -> MachoSeedData | None:
+    """按需 seek 提取 64 位 Mach-O（瘦/胖）的函数起点、数据内嵌区与符号名。
+
+    非 Mach-O、非 64 位或结构畸形时返回 None，绝不整文件读取。
+    """
+
+    if size < 32:
+        return None
+
+    base = 0
+    limit = size
+    try:
+        fat = parse_fat_table(read, size)
+    except MachoError:
+        fat = None
+    if fat is not None:
+        chosen = _select_seed_slice(fat)
+        if chosen is None:
+            return None
+        base = chosen.offset
+        limit = chosen.size
+
+    if limit < 32 or base + 32 > size:
+        return None
+    header = read(base, 32)
+    if len(header) < 32:
+        return None
+
+    raw_magic = struct.unpack_from("<I", header, 0)[0]
+    if raw_magic == _MH_MAGIC_64:
+        order = "<"
+    elif raw_magic == _MH_CIGAM_64:
+        order = ">"
+    else:
+        return None
+
+    _magic, cpu, sub, _file_type, ncmds, sizeofcmds, _flags = struct.unpack_from(
+        f"{order}IiiIIII", header, 0
+    )
+    if not 0 <= sizeofcmds <= min(limit - 32, _MAX_LOAD_COMMAND_BYTES):
+        return None
+
+    commands = read(base + 32, sizeofcmds)
+    if len(commands) < sizeofcmds:
+        return None
+
+    text_vmaddr: int | None = None
+    text_vmsize: int = 0
+    func_starts_cmd: tuple[int, int] | None = None
+    data_in_code_cmd: tuple[int, int] | None = None
+    symtab_cmd: tuple[int, int, int, int] | None = None
+
+    position = 0
+    for _ in range(ncmds):
+        if position + 8 > len(commands):
+            break
+        cmd, cmdsize = struct.unpack_from(f"{order}II", commands, position)
+        if cmdsize < 8 or position + cmdsize > len(commands):
+            break
+        if cmd == LC_SEGMENT_64 and cmdsize >= 72:
+            segname_raw = commands[position + 8 : position + 24]
+            segname = segname_raw.split(b"\x00", 1)[0]
+            if segname == b"__TEXT":
+                vmaddr, vmsize, _fileoff, _filesize = struct.unpack_from(
+                    f"{order}QQQQ", commands, position + 24
+                )
+                text_vmaddr = vmaddr
+                text_vmsize = vmsize
+        elif cmd == LC_FUNCTION_STARTS and cmdsize >= 16:
+            dataoff, datasize = struct.unpack_from(f"{order}II", commands, position + 8)
+            func_starts_cmd = (dataoff, datasize)
+        elif cmd == LC_DATA_IN_CODE and cmdsize >= 16:
+            dataoff, datasize = struct.unpack_from(f"{order}II", commands, position + 8)
+            data_in_code_cmd = (dataoff, datasize)
+        elif cmd == LC_SYMTAB and cmdsize >= 24:
+            symoff, nsyms, stroff, strsize = struct.unpack_from(
+                f"{order}IIII", commands, position + 8
+            )
+            symtab_cmd = (symoff, nsyms, stroff, strsize)
+        position += cmdsize
+
+    image_base = text_vmaddr if text_vmaddr is not None else 0
+
+    sym_names: dict[int, str] = {}
+    if symtab_cmd is not None:
+        symoff, nsyms, stroff, strsize = symtab_cmd
+        sym_names = _parse_macho_symtab_names(
+            read,
+            base=base,
+            limit=limit,
+            order=order,
+            symoff=symoff,
+            nsyms=nsyms,
+            stroff=stroff,
+            strsize=strsize,
+        )
+
+    functions: list[tuple[int, int | None, str, str]] = []
+    if func_starts_cmd is not None:
+        dataoff, datasize = func_starts_cmd
+        if 0 < dataoff < limit and datasize > 0:
+            read_len = min(datasize, _MAX_FUNC_STARTS_BYTES, limit - dataoff)
+            blob = read(base + dataoff, read_len)
+            for addr in _decode_uleb128_func_starts(blob, image_base):
+                name = sym_names.get(addr) or f"FUN_{addr:x}"
+                functions.append((addr, None, name, "macho_func_starts"))
+    elif sym_names and text_vmaddr is not None and text_vmsize > 0:
+        text_end = text_vmaddr + text_vmsize
+        for addr, name in sym_names.items():
+            if text_vmaddr <= addr < text_end:
+                functions.append((addr, None, name, "macho_symtab"))
+
+    data_in_code: list[tuple[int, int]] = []
+    if data_in_code_cmd is not None:
+        dataoff, datasize = data_in_code_cmd
+        if 0 < dataoff < limit and datasize >= 8:
+            read_len = min(datasize, _MAX_DATA_IN_CODE_BYTES, limit - dataoff)
+            blob = read(base + dataoff, read_len)
+            usable = (len(blob) // 8) * 8
+            dic_struct = struct.Struct(f"{order}IHH")
+            for offset, length, _kind in dic_struct.iter_unpack(blob[:usable]):
+                if length > 0:
+                    start = image_base + offset
+                    data_in_code.append((start, start + length))
+
+    return MachoSeedData(
+        arch=arch_name(cpu, sub),
+        image_base=image_base,
+        functions=tuple(functions),
+        data_in_code=tuple(data_in_code),
+    )

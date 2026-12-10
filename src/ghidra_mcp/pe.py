@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -784,3 +786,224 @@ def inspect_pe_path(
         max_imports=max_imports,
         max_exports=max_exports,
     )
+
+
+# ---- 零 JVM 只读种子提取（PE32+ .pdata + Export Directory，纯按需 seek）------------------------
+
+Reader = Callable[[int, int], bytes]
+
+_PE32_PLUS_MAGIC = 0x20B
+_IMAGE_FILE_MACHINE_AMD64 = 0x8664
+_IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+_IMAGE_FILE_MACHINE_ARM64EC = 0xA641
+_MAX_SEED_SECTIONS = 256
+_MAX_PDATA_BYTES = 64 * 1024 * 1024
+_MAX_EXPORT_ENTRIES = 500_000
+
+
+@dataclass(frozen=True, slots=True)
+class _PeSection:
+    vaddr: int
+    vsize: int
+    raw_offset: int
+    raw_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class PeSeedData:
+    """PE32+ 零 JVM 只读种子提取结果（纯按需 seek 读取）。"""
+
+    arch: str
+    image_base: int
+    functions: tuple[tuple[int, int | None, str, str], ...]
+
+
+def _rva_to_file_offset(sections: list[_PeSection], rva: int) -> tuple[int, int] | None:
+    """将 RVA 映射为 (file_offset, max_readable_bytes_in_section)。"""
+
+    for sec in sections:
+        span = max(sec.vsize, sec.raw_size)
+        if sec.vaddr <= rva < sec.vaddr + span:
+            delta = rva - sec.vaddr
+            if delta < sec.raw_size:
+                return sec.raw_offset + delta, sec.raw_size - delta
+            return None
+    return None
+
+
+def _read_rva(
+    read: Reader, size: int, sections: list[_PeSection], rva: int, length: int
+) -> bytes:
+    if rva <= 0 or length <= 0:
+        return b""
+    mapped = _rva_to_file_offset(sections, rva)
+    if mapped is None:
+        return b""
+    file_off, avail = mapped
+    if file_off < 0 or file_off >= size:
+        return b""
+    wanted = min(length, avail, size - file_off)
+    if wanted <= 0:
+        return b""
+    return read(file_off, wanted)
+
+
+def _read_rva_cstring(
+    read: Reader, size: int, sections: list[_PeSection], rva: int, *, max_len: int = 512
+) -> str:
+    chunk = _read_rva(read, size, sections, rva, max_len)
+    if not chunk:
+        return ""
+    nul = chunk.find(b"\x00")
+    raw = chunk[:nul] if nul >= 0 else chunk
+    return raw.decode("utf-8", errors="replace") if raw else ""
+
+
+def extract_pe_seeds(read: Reader, size: int) -> PeSeedData | None:
+    """按需 seek 提取 PE32+ 的 .pdata（Exception Directory）与导出表符号。
+
+    非 PE32+ 或结构畸形返回 None，绝不整文件读取。
+    """
+
+    if size < 0x40:
+        return None
+    dos = read(0, 0x40)
+    if len(dos) < 0x40 or dos[:2] != b"MZ":
+        return None
+    e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+    if e_lfanew < 0x40 or e_lfanew + 24 > size:
+        return None
+
+    nt_coff = read(e_lfanew, 24)
+    if len(nt_coff) < 24 or nt_coff[:4] != b"PE\x00\x00":
+        return None
+    machine, num_sections, _ts, _sym_ptr, _num_syms, opt_size, _chars = struct.unpack_from(
+        "<HHIIIHH", nt_coff, 4
+    )
+    if opt_size < 112 or e_lfanew + 24 + opt_size > size:
+        return None
+
+    opt_read_len = min(opt_size, 4096)
+    opt = read(e_lfanew + 24, opt_read_len)
+    if len(opt) < 112:
+        return None
+    opt_magic = struct.unpack_from("<H", opt, 0)[0]
+    if opt_magic != _PE32_PLUS_MAGIC:
+        return None
+
+    image_base = struct.unpack_from("<Q", opt, 24)[0]
+    num_rva_and_sizes = struct.unpack_from("<I", opt, 108)[0]
+
+    def _dir_entry(index: int) -> tuple[int, int]:
+        if index >= num_rva_and_sizes:
+            return 0, 0
+        off = 112 + index * 8
+        if off + 8 > len(opt):
+            return 0, 0
+        return struct.unpack_from("<II", opt, off)
+
+    exp_rva, exp_size = _dir_entry(0)
+    exc_rva, exc_size = _dir_entry(3)
+
+    sec_table_off = e_lfanew + 24 + opt_size
+    capped_sections = min(num_sections, _MAX_SEED_SECTIONS)
+    sec_blob = read(sec_table_off, capped_sections * 40)
+    sections: list[_PeSection] = []
+    usable_secs = len(sec_blob) // 40
+    for idx in range(usable_secs):
+        vsize, vaddr, raw_size, raw_offset = struct.unpack_from(
+            "<IIII", sec_blob, idx * 40 + 8
+        )
+        sections.append(_PeSection(vaddr=vaddr, vsize=vsize, raw_offset=raw_offset, raw_size=raw_size))
+
+    # entry -> [end, name, source]
+    merged: dict[int, list[object]] = {}
+
+    # 1. Data Directory[3]: Exception Directory (.pdata)
+    if exc_rva > 0 and exc_size > 0:
+        pdata_blob = _read_rva(read, size, sections, exc_rva, min(exc_size, _MAX_PDATA_BYTES))
+        if machine in (_IMAGE_FILE_MACHINE_ARM64, _IMAGE_FILE_MACHINE_ARM64EC):
+            usable = (len(pdata_blob) // 8) * 8
+            for begin_rva, unwind_data in struct.iter_unpack("<II", pdata_blob[:usable]):
+                if begin_rva == 0:
+                    continue
+                flag = unwind_data & 0x3
+                end_va: int | None = None
+                if flag in (1, 2):
+                    func_len = ((unwind_data >> 2) & 0x7FF) * 4
+                    if func_len > 0:
+                        end_va = image_base + begin_rva + func_len
+                elif flag == 0 and unwind_data > 0:
+                    xdata_head = _read_rva(read, size, sections, unwind_data, 4)
+                    if len(xdata_head) == 4:
+                        word = struct.unpack_from("<I", xdata_head, 0)[0]
+                        func_len = (word & 0x3FFFF) * 4
+                        if func_len > 0:
+                            end_va = image_base + begin_rva + func_len
+                entry_va = image_base + begin_rva
+                if entry_va not in merged:
+                    merged[entry_va] = [end_va, "", "pe_pdata"]
+        else:
+            # x64 (0x8664) 等：12 字节 RUNTIME_FUNCTION(BeginAddress, EndAddress, UnwindData)
+            usable = (len(pdata_blob) // 12) * 12
+            for begin_rva, end_rva, _unwind in struct.iter_unpack("<III", pdata_blob[:usable]):
+                if begin_rva == 0 or end_rva <= begin_rva:
+                    continue
+                entry_va = image_base + begin_rva
+                end_va = image_base + end_rva
+                if entry_va not in merged:
+                    merged[entry_va] = [end_va, "", "pe_pdata"]
+
+    # 2. Data Directory[0]: Export Directory
+    if exp_rva > 0 and exp_size >= 40:
+        exp_dir = _read_rva(read, size, sections, exp_rva, 40)
+        if len(exp_dir) == 40:
+            (
+                _chars,
+                _ts,
+                _major,
+                _minor,
+                _dll_name_rva,
+                _base,
+                num_funcs,
+                num_names,
+                addr_funcs_rva,
+                addr_names_rva,
+                addr_ords_rva,
+            ) = struct.unpack("<IIHHIIIIIII", exp_dir)
+            capped_funcs = min(num_funcs, _MAX_EXPORT_ENTRIES)
+            capped_names = min(num_names, _MAX_EXPORT_ENTRIES)
+            if capped_funcs > 0 and capped_names > 0:
+                funcs_blob = _read_rva(read, size, sections, addr_funcs_rva, capped_funcs * 4)
+                names_blob = _read_rva(read, size, sections, addr_names_rva, capped_names * 4)
+                ords_blob = _read_rva(read, size, sections, addr_ords_rva, capped_names * 2)
+                actual_funcs = len(funcs_blob) // 4
+                actual_names = min(len(names_blob) // 4, len(ords_blob) // 2)
+                if actual_funcs > 0 and actual_names > 0:
+                    func_rvas = struct.unpack_from(f"<{actual_funcs}I", funcs_blob, 0)
+                    name_rvas = struct.unpack_from(f"<{actual_names}I", names_blob, 0)
+                    ord_indices = struct.unpack_from(f"<{actual_names}H", ords_blob, 0)
+                    exp_end = exp_rva + exp_size
+                    for i in range(actual_names):
+                        ord_idx = ord_indices[i]
+                        if ord_idx >= actual_funcs:
+                            continue
+                        func_rva = func_rvas[ord_idx]
+                        if func_rva == 0 or (exp_rva <= func_rva < exp_end):
+                            continue
+                        name = _read_rva_cstring(read, size, sections, name_rvas[i])
+                        if not name:
+                            continue
+                        entry_va = image_base + func_rva
+                        existing = merged.get(entry_va)
+                        if existing is None:
+                            merged[entry_va] = [None, name, "pe_export"]
+                        elif not existing[1]:
+                            existing[1] = name
+
+    functions = tuple(
+        (entry, info[0], str(info[1]) or f"FUN_{entry:x}", str(info[2]))
+        for entry, info in sorted(merged.items())
+    )
+    arch = _PE_MACHINES.get(machine, f"machine_{machine:#x}")
+    return PeSeedData(arch=arch, image_base=image_base, functions=functions)

@@ -1024,3 +1024,380 @@ _SEGMENT_NAMES = {
 
 def _segment_name(kind: int) -> str:
     return _SEGMENT_NAMES.get(kind, f"0x{kind:x}")
+
+
+# ---- 零 JVM 只读种子提取（.eh_frame + .symtab/.dynsym）------------------------------------------
+
+_MAX_EH_FRAME_BYTES = 64 * 1024 * 1024
+_MAX_SEED_SYMTAB_BYTES = 32 * 1024 * 1024
+STT_FUNC = 2
+
+_DW_EH_PE_OMIT = 0xFF
+_DW_EH_PE_ABSPTR = 0x00
+_DW_EH_PE_ULEB128 = 0x01
+_DW_EH_PE_UDATA2 = 0x02
+_DW_EH_PE_UDATA4 = 0x03
+_DW_EH_PE_UDATA8 = 0x04
+_DW_EH_PE_SLEB128 = 0x09
+_DW_EH_PE_SDATA2 = 0x0A
+_DW_EH_PE_SDATA4 = 0x0B
+_DW_EH_PE_SDATA8 = 0x0C
+
+_DW_EH_PE_PCREL = 0x10
+_DW_EH_PE_TEXTREL = 0x20
+_DW_EH_PE_DATAREL = 0x30
+_DW_EH_PE_FUNCREL = 0x40
+_DW_EH_PE_ALIGNED = 0x50
+_DW_EH_PE_INDIRECT = 0x80
+
+
+@dataclass(frozen=True, slots=True)
+class ElfSeedData:
+    """ELF64 零 JVM 只读种子提取结果（纯按需 seek 读取）。"""
+
+    arch: str
+    image_base: int
+    functions: tuple[tuple[int, int | None, str, str], ...]
+
+
+def _read_uleb128(data: bytes, pos: int, limit: int) -> tuple[int | None, int]:
+    result = 0
+    shift = 0
+    while pos < limit:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+        if shift > 63:
+            return None, pos
+    return None, pos
+
+
+def _read_sleb128(data: bytes, pos: int, limit: int) -> tuple[int | None, int]:
+    result = 0
+    shift = 0
+    while pos < limit:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if (byte & 0x80) == 0:
+            if shift < 64 and (byte & 0x40):
+                result |= -(1 << shift)
+            return result, pos
+        if shift > 64:
+            return None, pos
+    return None, pos
+
+
+def _read_eh_pointer(
+    data: bytes,
+    pos: int,
+    limit: int,
+    encoding: int,
+    *,
+    endian: str,
+    ptr_size: int,
+    section_vaddr: int,
+    text_vaddr: int,
+    datarel_vaddr: int,
+) -> tuple[int | None, int]:
+    if encoding == _DW_EH_PE_OMIT:
+        return None, pos
+    app = encoding & 0x70
+    if app == _DW_EH_PE_ALIGNED:
+        rem = pos % ptr_size
+        if rem:
+            pos += ptr_size - rem
+    field_pos = pos
+    fmt_code = encoding & 0x0F
+
+    raw_val: int | None
+    if fmt_code == _DW_EH_PE_ABSPTR:
+        if pos + ptr_size > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + ("Q" if ptr_size == 8 else "I"), data, pos)[0]
+        pos += ptr_size
+    elif fmt_code == _DW_EH_PE_ULEB128:
+        raw_val, pos = _read_uleb128(data, pos, limit)
+    elif fmt_code == _DW_EH_PE_UDATA2:
+        if pos + 2 > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + "H", data, pos)[0]
+        pos += 2
+    elif fmt_code == _DW_EH_PE_UDATA4:
+        if pos + 4 > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + "I", data, pos)[0]
+        pos += 4
+    elif fmt_code == _DW_EH_PE_UDATA8:
+        if pos + 8 > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + "Q", data, pos)[0]
+        pos += 8
+    elif fmt_code == _DW_EH_PE_SLEB128:
+        raw_val, pos = _read_sleb128(data, pos, limit)
+    elif fmt_code == _DW_EH_PE_SDATA2:
+        if pos + 2 > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + "h", data, pos)[0]
+        pos += 2
+    elif fmt_code == _DW_EH_PE_SDATA4:
+        if pos + 4 > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + "i", data, pos)[0]
+        pos += 4
+    elif fmt_code == _DW_EH_PE_SDATA8:
+        if pos + 8 > limit:
+            return None, limit
+        raw_val = struct.unpack_from(endian + "q", data, pos)[0]
+        pos += 8
+    else:
+        return None, limit
+
+    if raw_val is None:
+        return None, pos
+    if encoding & _DW_EH_PE_INDIRECT:
+        return None, pos
+    if app == 0x00 or app == _DW_EH_PE_ALIGNED:
+        return raw_val, pos
+    if app == _DW_EH_PE_PCREL:
+        return section_vaddr + field_pos + raw_val, pos
+    if app == _DW_EH_PE_TEXTREL:
+        return text_vaddr + raw_val, pos
+    if app == _DW_EH_PE_DATAREL:
+        return datarel_vaddr + raw_val, pos
+    if app == _DW_EH_PE_FUNCREL:
+        return raw_val, pos
+    return None, pos
+
+
+def _parse_eh_frame(
+    data: bytes,
+    *,
+    endian: str,
+    ptr_size: int,
+    section_vaddr: int,
+    text_vaddr: int,
+    datarel_vaddr: int,
+) -> list[tuple[int, int]]:
+    """解析 .eh_frame 中的 CIE/FDE，返回 (initial_location, end) 列表。"""
+
+    results: list[tuple[int, int]] = []
+    cies: dict[int, int] = {}
+    pos = 0
+    total = len(data)
+    u32_fmt = endian + "I"
+    u64_fmt = endian + "Q"
+
+    while pos + 4 <= total:
+        length = struct.unpack_from(u32_fmt, data, pos)[0]
+        if length == 0:
+            break
+        if length == 0xFFFFFFFF:
+            if pos + 12 > total:
+                break
+            ext_len = struct.unpack_from(u64_fmt, data, pos + 4)[0]
+            body = pos + 12
+            next_pos = body + ext_len
+        else:
+            body = pos + 4
+            next_pos = body + length
+
+        if next_pos > total or body + 4 > next_pos:
+            break
+
+        cie_id = struct.unpack_from(u32_fmt, data, body)[0]
+        if cie_id == 0:
+            # CIE
+            fde_enc = _DW_EH_PE_ABSPTR
+            cur = body + 4
+            if cur < next_pos:
+                version = data[cur]
+                cur += 1
+                nul = data.find(b"\x00", cur, next_pos)
+                if nul >= 0:
+                    aug = data[cur:nul]
+                    cur = nul + 1
+                    if version >= 4:
+                        cur += 2
+                    _, cur = _read_uleb128(data, cur, next_pos)
+                    _, cur = _read_sleb128(data, cur, next_pos)
+                    if version == 1:
+                        cur += 1
+                    else:
+                        _, cur = _read_uleb128(data, cur, next_pos)
+                    if aug.startswith(b"z") and cur < next_pos:
+                        aug_len, cur = _read_uleb128(data, cur, next_pos)
+                        if aug_len is not None:
+                            aug_end = min(next_pos, cur + aug_len)
+                            for ch in aug[1:]:
+                                if cur >= aug_end:
+                                    break
+                                if ch == ord("L"):
+                                    cur += 1
+                                elif ch == ord("P"):
+                                    p_enc = data[cur]
+                                    cur += 1
+                                    _, cur = _read_eh_pointer(
+                                        data,
+                                        cur,
+                                        aug_end,
+                                        p_enc,
+                                        endian=endian,
+                                        ptr_size=ptr_size,
+                                        section_vaddr=section_vaddr,
+                                        text_vaddr=text_vaddr,
+                                        datarel_vaddr=datarel_vaddr,
+                                    )
+                                elif ch == ord("R"):
+                                    fde_enc = data[cur]
+                                    cur += 1
+                                elif ch in (ord("S"), ord("B")):
+                                    continue
+                                else:
+                                    break
+            cies[pos] = fde_enc
+        else:
+            # FDE: cie_id 是相对 body 的向后偏移
+            cie_offset = body - cie_id
+            fde_enc = cies.get(cie_offset, _DW_EH_PE_ABSPTR)
+            cur = body + 4
+            init_loc, cur = _read_eh_pointer(
+                data,
+                cur,
+                next_pos,
+                fde_enc,
+                endian=endian,
+                ptr_size=ptr_size,
+                section_vaddr=section_vaddr,
+                text_vaddr=text_vaddr,
+                datarel_vaddr=datarel_vaddr,
+            )
+            addr_range, cur = _read_eh_pointer(
+                data,
+                cur,
+                next_pos,
+                fde_enc & 0x0F,
+                endian=endian,
+                ptr_size=ptr_size,
+                section_vaddr=section_vaddr,
+                text_vaddr=text_vaddr,
+                datarel_vaddr=datarel_vaddr,
+            )
+            if (
+                init_loc is not None
+                and addr_range is not None
+                and init_loc > 0
+                and addr_range > 0
+            ):
+                results.append((init_loc, init_loc + addr_range))
+
+        pos = next_pos
+
+    return results
+
+
+def _read_elf64_func_symbols(layout: Layout, section: Section) -> list[tuple[int, int | None, str]]:
+    """有界读取 64 位 ELF 符号表节中的 STT_FUNC / STT_GNU_IFUNC 定义。"""
+
+    if section.kind == SHT_NOBITS or section.size < 24 or section.offset >= layout.size:
+        return []
+    str_data = b""
+    if 0 <= section.link < len(layout.sections):
+        str_sec = layout.sections[section.link]
+        if str_sec.kind != SHT_NOBITS and str_sec.offset < layout.size and str_sec.size > 0:
+            str_len = min(str_sec.size, _MAX_STRING_TABLE_BYTES, layout.size - str_sec.offset)
+            str_data = layout.read(str_sec.offset, str_len)
+    sym_len = min(section.size, _MAX_SEED_SYMTAB_BYTES, layout.size - section.offset)
+    sym_blob = layout.read(section.offset, sym_len)
+    usable = (len(sym_blob) // 24) * 24
+    if usable < 24:
+        return []
+
+    sym_struct = struct.Struct(layout.endian + "IBBHQQ")
+    out: list[tuple[int, int | None, str]] = []
+    for st_name, st_info, _st_other, st_shndx, st_value, st_size in sym_struct.iter_unpack(
+        sym_blob[:usable]
+    ):
+        if st_shndx == SHN_UNDEF or st_value == 0:
+            continue
+        sym_type = st_info & 0xF
+        if sym_type not in (STT_FUNC, STT_GNU_IFUNC):
+            continue
+        name = _cstring(str_data, st_name) if str_data else ""
+        end = st_value + st_size if st_size > 0 else None
+        out.append((st_value, end, name))
+    return out
+
+
+def extract_elf_seeds(read: Reader, size: int) -> ElfSeedData | None:
+    """按需 seek 提取 64 位 ELF 的 .eh_frame 函数边界与 .symtab/.dynsym 符号。
+
+    非 ELF64 或结构畸形返回 None，绝不整文件读取。
+    """
+
+    try:
+        layout = _read_header(read, size)
+    except ElfError:
+        return None
+    if layout.bits != 64:
+        return None
+
+    load_vaddrs = [s.vaddr for s in layout.segments if s.kind == PT_LOAD]
+    image_base = min(load_vaddrs) if load_vaddrs else 0
+
+    text_sec = next((s for s in layout.sections if s.name == ".text"), None)
+    if text_sec is not None:
+        text_vaddr = text_sec.address
+    else:
+        exec_loads = [s.vaddr for s in layout.segments if s.kind == PT_LOAD and (s.flags & PF_X)]
+        text_vaddr = min(exec_loads) if exec_loads else image_base
+
+    got_sec = next((s for s in layout.sections if s.name in (".got", ".got.plt")), None)
+
+    # entry -> [end, name, source]
+    merged: dict[int, list[Any]] = {}
+
+    eh_sec = next(
+        (s for s in layout.sections if s.name == ".eh_frame" and s.kind != SHT_NOBITS and s.size > 0),
+        None,
+    )
+    if eh_sec is not None and eh_sec.offset < layout.size:
+        eh_len = min(eh_sec.size, _MAX_EH_FRAME_BYTES, layout.size - eh_sec.offset)
+        eh_blob = layout.read(eh_sec.offset, eh_len)
+        datarel_vaddr = got_sec.address if got_sec is not None else eh_sec.address
+        for start, end in _parse_eh_frame(
+            eh_blob,
+            endian=layout.endian,
+            ptr_size=8,
+            section_vaddr=eh_sec.address,
+            text_vaddr=text_vaddr,
+            datarel_vaddr=datarel_vaddr,
+        ):
+            existing = merged.get(start)
+            if existing is None or (existing[0] is None and end is not None):
+                merged[start] = [end, "", "elf_eh_frame"]
+
+    for kind, source in ((SHT_DYNSYM, "elf_dynsym"), (SHT_SYMTAB, "elf_symtab")):
+        for sec in layout.sections:
+            if sec.kind != kind:
+                continue
+            for entry, end, name in _read_elf64_func_symbols(layout, sec):
+                existing = merged.get(entry)
+                if existing is None:
+                    merged[entry] = [end, name, source]
+                else:
+                    if name and (not existing[1] or source == "elf_symtab"):
+                        existing[1] = name
+                    if existing[0] is None and end is not None:
+                        existing[0] = end
+
+    functions = tuple(
+        (entry, info[0], info[1] or f"FUN_{entry:x}", info[2])
+        for entry, info in sorted(merged.items())
+    )
+    arch = _ELF_MACHINES.get(layout.machine, f"machine_{layout.machine:#x}")
+    return ElfSeedData(arch=arch, image_base=image_base, functions=functions)

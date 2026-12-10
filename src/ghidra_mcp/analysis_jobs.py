@@ -482,6 +482,8 @@ class AnalysisJobManager:
         self._plans: dict[str, AnalysisPlan | None] = {}
         self._monitors: dict[str, Any] = {}
         self._worker_threads: dict[str, Any] = {}
+        self._last_progress_at: dict[str, tuple[str, float]] = {}
+        self._last_stage: dict[str, str] = {}
         self._timeouts: dict[str, int] = {}
         self._finalizing: set[str] = set()
         self._closing_programs: set[str] = set()
@@ -600,9 +602,21 @@ class AnalysisJobManager:
 
     def _attach_live_progress(self, job: dict[str, Any]) -> dict[str, Any]:
         job["progress"] = None
+        cancel_reason = job.get("cancel_reason")
+        if cancel_reason == STALL_CANCEL_REASON:
+            job["kill_source"] = "stall_watchdog"
+        elif cancel_reason == CLIENT_CANCEL_REASON:
+            job["kill_source"] = "client"
+        elif job.get("error") == "analysis_timeout":
+            job["kill_source"] = "timeout"
+        else:
+            job["kill_source"] = None
+        job_id = str(job["analysis_job_id"])
+        with self._lock:
+            job["last_stage"] = self._last_stage.get(job_id)
+            last_prog = self._last_progress_at.get(job_id)
         if job["status"] not in {"running", "cancelling"}:
             return job
-        job_id = str(job["analysis_job_id"])
         with self._lock:
             monitor = self._monitors.get(job_id)
         started = job["started_at"]
@@ -620,6 +634,10 @@ class AnalysisJobManager:
             "elapsed_seconds": elapsed,
             "rate_per_sec": None,
             "eta_seconds": None,
+            "last_progress_at": None if last_prog is None else last_prog[0],
+            "stalled_seconds": (
+                None if last_prog is None else round(max(0.0, monotonic() - last_prog[1]), 1)
+            ),
         }
         if monitor is not None:
             try:
@@ -800,6 +818,10 @@ class AnalysisJobManager:
                 if last_signature is None or sig != last_signature:
                     last_signature = sig
                     last_change_at = now
+                    with self._lock:
+                        self._last_progress_at[job_id] = (_now(), now)
+                        if sig[0]:
+                            self._last_stage[job_id] = sig[0]
                     continue
                 stalled_for = now - last_change_at
                 # 无进度条的分析阶段（如 Shared Return Calls 全程 0/1）不会更新 progress，
@@ -1033,5 +1055,6 @@ class AnalysisJobManager:
         self._monitors.pop(job_id, None)
         self._cancel_requested.pop(job_id, None)
         self._cancel_reasons.pop(job_id, None)
+        self._last_progress_at.pop(job_id, None)
         self._plans.pop(job_id, None)
         self._finalizing.discard(job_id)

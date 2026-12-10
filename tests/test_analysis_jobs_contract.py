@@ -880,6 +880,17 @@ def test_stall_watchdog_force_cancels_stalled_analysis_and_preserves_partial_pro
     finished = manager.get(job["analysis_job_id"])
     assert finished["status"] == "cancelled"
     assert finished["cancel_reason"] == STALL_CANCEL_REASON
+    status_view = manager.status(job["analysis_job_id"])
+    assert status_view["kill_source"] == "stall_watchdog"
+    assert status_view["last_stage"] == "Decompiling position"
     assert workspace.save_calls == 1
     assert "Decompiler Switch Analysis: 120.0s" in (finished["log_tail"] or "")
+
+
+def test_concurrentq_patch_avoids_quadratic_remove_all() -> None:
+    patch_path = Path("docker/ghidra-patch/generic/concurrent/ConcurrentQ.java")
+    src = patch_path.read_text(encoding="utf-8")
+    assert "queue.removeAll(nonStartedItems)" not in src
+    assert "queue.clear();" in src
+    assert "it.remove();" in src
 

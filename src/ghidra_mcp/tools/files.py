@@ -1,15 +1,13 @@
 """文件传输票据工具：字节只走普通 HTTP，MCP 只签发票据。"""
 
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import shlex
-import struct
 from typing import Any, get_args
 
 from mcp.types import ToolAnnotations
 
-from .. import apk, archives, dyld, formats, ipa, macho, macos_app
+from .. import apk, archives, dyld, ext_archives, formats, ipa, macho, macos_app
 from ..files import (
     FileKind,
     FileStoreError,
@@ -89,66 +87,25 @@ def _iso(epoch: float) -> str:
     )
 
 
-_MAX_ASAR_HEADER_BYTES = 8 * 1024 * 1024
 _MAX_BUNDLE_MEMBERS = 10_000
-_PYINSTALLER_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
 
 
 def _inspect_asar(blob: Path, stored: StoredFile) -> dict[str, Any] | None:
     """解析 Electron ASAR 头部并返回成员摘要；非 ASAR 返回 None。"""
 
     try:
-        size = blob.stat().st_size
-        if size < 16:
-            return None
-        with blob.open("rb") as stream:
-            head = stream.read(16)
-            if len(head) < 16:
-                return None
-            p0, hdr_size, _p2, json_len = struct.unpack("<IIII", head)
-            if p0 != 4 or json_len == 0 or json_len > _MAX_ASAR_HEADER_BYTES:
-                return None
-            if hdr_size + 8 > size or json_len + 16 > size:
-                return None
-            raw_json = stream.read(json_len)
-        payload = json.loads(raw_json.decode("utf-8"))
-    except Exception:
+        inspection, _ = ext_archives._inspect_asar_path(blob, max_bytes=ext_archives.DEFAULT_MAX_BYTES)
+    except archives.ArchiveError:
         return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("files"), dict):
-        return None
-
-    members: list[dict[str, Any]] = []
-    truncated = False
-
-    def _walk(node: dict[str, Any], prefix: str) -> None:
-        nonlocal truncated
-        for name, entry in sorted(node.items()):
-            if not isinstance(entry, dict):
-                continue
-            path = f"{prefix}/{name}" if prefix else str(name)
-            sub = entry.get("files")
-            if isinstance(sub, dict):
-                _walk(sub, path)
-            else:
-                if len(members) >= _MAX_BUNDLE_MEMBERS:
-                    truncated = True
-                    return
-                members.append(
-                    {
-                        "path": path,
-                        "size": int(entry.get("size", 0)) if isinstance(entry.get("size"), int) else 0,
-                        "unpacked": bool(entry.get("unpacked", False)),
-                    }
-                )
-
-    _walk(payload["files"], "")
+    entries = sorted(inspection.entries, key=lambda e: e.path)
+    shown = entries[:_MAX_BUNDLE_MEMBERS]
     return {
         "bundle_type": "asar",
         "file_id": stored.file_id,
         "name": stored.name,
-        "total_members": len(members),
-        "truncated": truncated,
-        "members": members,
+        "total_members": len(shown),
+        "truncated": len(entries) > _MAX_BUNDLE_MEMBERS,
+        "members": [{"path": e.path, "size": e.size_bytes, "unpacked": False} for e in shown],
     }
 
 
@@ -156,78 +113,25 @@ def _inspect_pyinstaller(blob: Path, stored: StoredFile) -> dict[str, Any] | Non
     """解析 PyInstaller CArchive Cookie 与 TOC 成员摘要；非 PyInstaller 返回 None。"""
 
     try:
-        size = blob.stat().st_size
-        if size < 24:
-            return None
-        tail_len = min(size, 65_536)
         with blob.open("rb") as stream:
-            stream.seek(size - tail_len)
-            tail = stream.read(tail_len)
-            idx = tail.rfind(_PYINSTALLER_MAGIC)
-            if idx < 0:
-                return None
-            cookie_pos = size - tail_len + idx
-            rem = size - cookie_pos
-            if rem < 24:
-                return None
-            pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", tail, idx + 8)
-            cookie_size = 88 if rem >= 88 else 24
-            if cookie_size == 88 and (cookie_pos + 88) - pkg_len < 0:
-                cookie_size = 24
-            archive_start = (cookie_pos + cookie_size) - pkg_len
-            if (
-                pkg_len <= 0
-                or archive_start < 0
-                or toc_off < 0
-                or toc_len < 0
-                or toc_len > _MAX_ASAR_HEADER_BYTES
-                or archive_start + toc_off + toc_len > size
-            ):
-                return {
-                    "bundle_type": "pyinstaller",
-                    "file_id": stored.file_id,
-                    "name": stored.name,
-                    "pyver": pyver,
-                    "total_members": 0,
-                    "truncated": False,
-                    "members": [],
-                }
-            stream.seek(archive_start + toc_off)
-            toc_bytes = stream.read(toc_len)
-    except Exception:
-        return None
-
-    members: list[dict[str, Any]] = []
-    truncated = False
-    pos = 0
-    while pos + 18 <= len(toc_bytes):
-        entry_len, _dpos, dlen, ulen, cflag, typecode = struct.unpack_from(">iiiiBB", toc_bytes, pos)
-        if entry_len < 18 or pos + entry_len > len(toc_bytes):
-            break
-        raw_name = toc_bytes[pos + 18 : pos + entry_len].split(b"\x00", 1)[0]
-        name = raw_name.decode("utf-8", errors="replace")
-        if len(members) >= _MAX_BUNDLE_MEMBERS:
-            truncated = True
-            break
-        members.append(
-            {
-                "path": name,
-                "size": ulen,
-                "compressed_size": dlen,
-                "compressed": bool(cflag),
-                "type": chr(typecode) if 32 <= typecode < 127 else f"0x{typecode:02x}",
-            }
+            _, _, _, pyver = ext_archives._locate_pyinstaller_cookie(stream, blob.stat().st_size)
+        inspection, _ = ext_archives._inspect_pyinstaller_path(
+            blob, max_bytes=ext_archives.DEFAULT_MAX_BYTES
         )
-        pos += entry_len
-
+    except (archives.ArchiveError, OSError):
+        return None
+    shown = inspection.entries[:_MAX_BUNDLE_MEMBERS]
     return {
         "bundle_type": "pyinstaller",
         "file_id": stored.file_id,
         "name": stored.name,
         "pyver": pyver,
-        "total_members": len(members),
-        "truncated": truncated,
-        "members": members,
+        "total_members": len(shown),
+        "truncated": len(inspection.entries) > _MAX_BUNDLE_MEMBERS,
+        "members": [
+            {"path": e.path, "size": e.size_bytes, "type": e.kind}
+            for e in shown
+        ],
     }
 
 
@@ -436,33 +340,21 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             return {"bundle_type": "ipa", **ipa_inspect(stored.file_id)}
         if fmt == "apk":
             return {"bundle_type": "apk", **apk_inspect(stored.file_id)}
-        if fmt == "aab":
+        if fmt in {"aab", "apk_set"}:
             try:
                 members = archives.loadable_members(blob)
-                native_libs = archives.native_libraries(blob, bundle=True)
+                extra = (
+                    {"native_libraries": archives.native_libraries(blob, bundle=True)}
+                    if fmt == "aab"
+                    else {"apk_set": archives.nested_apks(blob)}
+                )
             except archives.ArchiveError as error:
                 raise ToolInputError(str(error)) from error
             return {
-                "bundle_type": "aab",
+                "bundle_type": fmt,
                 "file_id": stored.file_id,
                 "name": stored.name,
-                "native_libraries": native_libs,
-                "total_members": len(members),
-                "truncated": len(members) > _MAX_BUNDLE_MEMBERS,
-                "members": [item.to_json() for item in members[:_MAX_BUNDLE_MEMBERS]],
-                "hint": _hint(stored),
-            }
-        if fmt == "apk_set":
-            try:
-                nested = archives.nested_apks(blob)
-                members = archives.loadable_members(blob)
-            except archives.ArchiveError as error:
-                raise ToolInputError(str(error)) from error
-            return {
-                "bundle_type": "apk_set",
-                "file_id": stored.file_id,
-                "name": stored.name,
-                "apk_set": nested,
+                **extra,
                 "total_members": len(members),
                 "truncated": len(members) > _MAX_BUNDLE_MEMBERS,
                 "members": [item.to_json() for item in members[:_MAX_BUNDLE_MEMBERS]],
@@ -498,10 +390,7 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
         offset: int = 0,
         limit: int = 200,
     ) -> dict[str, Any]:
-        if offset < 0:
-            raise ToolInputError("offset 不得小于 0")
-        if not 1 <= limit <= 1000:
-            raise ToolInputError("limit 必须在 1 到 1000 之间")
+        _page_bounds(offset, limit, 1000)
         subcache_ids = subcache_file_ids or []
         if len(subcache_ids) > 4096:
             raise ToolInputError("subcache_file_ids 最多 4096 个")

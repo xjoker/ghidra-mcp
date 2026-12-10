@@ -19,6 +19,7 @@ from ..runtime import ProgramWorkspace
 from .binary import (
     _DYLD_COMPONENT_FORMAT,
     _entry_name,
+    _extract_method_tuples,
     _load_objc_metadata,
     _own_image_entries,
     _own_image_ranges,
@@ -34,15 +35,9 @@ _PREVIEW_CHARS = 4000
 
 
 def _methods(method_list: Any) -> list[MethodModel]:
-    if method_list is None:
-        return []
     return [
-        MethodModel(
-            str(method.getName()),
-            str(method.getTypes() or ""),
-            hex(int(method.getImplementation())),
-        )
-        for method in method_list.getMethods()
+        MethodModel(name, types or "", impl)
+        for name, impl, types in _extract_method_tuples(method_list)
     ]
 
 
@@ -137,32 +132,27 @@ def export_objc_header(
             else None
         )
         # 只含 dyld 缓存里被一并导入的 libobjc 等组件时，限定到本镜像的元数据。
-        entries = {
-            kind: _own_image_entries(getter(), ranges)
-            for kind, getter in (
-                ("classes", metadata.getClasses),
-                ("protocols", metadata.getProtocols),
-                ("categories", metadata.getCategories),
-            )
-        }
         superclass_name = partial(_superclass_name, api)
 
         def read_offset(slot: int) -> int:
             return int(program.getMemory().getInt(api.toAddr(slot))) & 0xFFFFFFFF
 
-        protocols = [
-            _protocol_model(item)
-            for item in entries["protocols"]
-            if selected([_entry_name("protocols", item)], patterns)
-        ][:_MAX_ENTRIES]
-        classes = [
-            _class_model(item, superclass_name, read_offset)
-            for item in entries["classes"]
-            if selected([_entry_name("classes", item)], patterns)
-        ][:_MAX_ENTRIES]
+        def _collect(kind: str, raw: Any, build: Any) -> list[Any]:
+            return [
+                build(item)
+                for item in _own_image_entries(raw, ranges)
+                if selected([_entry_name(kind, item)], patterns)
+            ][:_MAX_ENTRIES]
+
+        protocols = _collect("protocols", metadata.getProtocols(), _protocol_model)
+        classes = _collect(
+            "classes",
+            metadata.getClasses(),
+            lambda item: _class_model(item, superclass_name, read_offset),
+        )
         categories = [
             model
-            for model in (_category_model(item) for item in entries["categories"])
+            for model in (_category_model(item) for item in _own_image_entries(metadata.getCategories(), ranges))
             if selected([model.class_name, model.name], patterns)
         ][:_MAX_ENTRIES]
     finally:

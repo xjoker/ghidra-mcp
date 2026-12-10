@@ -8,12 +8,12 @@ from typing import Any, Literal
 
 from mcp.types import ToolAnnotations
 
-from .. import swift_demangler
+from .. import memory_cache, swift_demangler
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .binary import _require_macho
-from .listing import _page
-from .navigation import ToolInputError, unsigned_bytes
+from .listing import _load_fast_listing_helper, _page, _try_get_memory_mirror
+from .navigation import ToolInputError
 
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -30,17 +30,6 @@ _DESCRIPTOR_PREFIXES = ("nominal type descriptor for ", "protocol descriptor for
 # ---- Java 访问：保持在薄函数里，便于在没有 JVM 的测试中替换 ------------------------------------
 
 
-def _load_fast_listing_helper() -> Any | None:
-    try:
-        import jpype
-
-        if not jpype.isJVMStarted():
-            return None
-        return jpype.JClass("ghidra.mcp.FastListingHelper")
-    except Exception:
-        return None
-
-
 def _load_swift_metadata(workspace: ProgramWorkspace, program: Any) -> Any:
     from ghidra.app.util.bin.format.swift import SwiftTypeMetadata
     from ghidra.app.util.importer import MessageLog
@@ -53,48 +42,6 @@ def _address(api: Any, offset: int) -> Any:
     import jpype
 
     return api.toAddr(jpype.JLong(offset) if jpype.isJVMStarted() else offset)
-
-
-def _parse_hex_address(text: str) -> int | None:
-    cleaned = text.strip()
-    if not cleaned:
-        return None
-    if ":" in cleaned:
-        _, _, cleaned = cleaned.rpartition(":")
-    try:
-        value = int(cleaned, 16)
-    except ValueError:
-        return None
-    return value if value >= 0 else None
-
-
-def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: Any) -> Any | None:
-    existing_fn = getattr(workspace, "get_existing_memory_mirror", None)
-    if callable(existing_fn):
-        mirror = existing_fn(program_id)
-        if mirror is not None:
-            return mirror
-    getter = getattr(workspace, "get_memory_mirror", None)
-    if not callable(getter):
-        return None
-    get_memory = getattr(program, "getMemory", None)
-    if callable(get_memory):
-        memory = get_memory()
-        get_blocks = getattr(memory, "getBlocks", None)
-        if callable(get_blocks):
-            blocks = [
-                block
-                for block in get_blocks()
-                if block.isInitialized() and int(block.getSize()) > 0
-            ]
-            try:
-                return getter(program_id, api, blocks, unsigned_bytes)
-            except TypeError:
-                pass
-    try:
-        return getter(program_id)
-    except TypeError:
-        return None
 
 
 class _Image:
@@ -120,7 +67,7 @@ class _Image:
             if mapping is not None:
                 ranges: list[tuple[int, int, int]] = []
                 for blk in getattr(mirror, "blocks", ()):
-                    start = _parse_hex_address(str(blk.start_text))
+                    start = memory_cache._parse_hex_address(str(blk.start_text))
                     size = int(blk.size)
                     if start is not None and size > 0:
                         ranges.append((start, start + size, int(blk.file_offset)))
@@ -525,102 +472,6 @@ def _method_json(
     name = item["function"]
     if isinstance(name, str) and name.startswith(("$s", "_$s")):
         demangling.want(item, "function_demangled", name)
-    return item
-
-
-def _methods(image: _Image, descriptor: Any, demangling: _Demangling) -> list[dict[str, object]]:
-    vtable = list(descriptor.getMethodDescriptors() or [])
-    overrides = list(descriptor.getMethodOverrideDescriptors() or [])
-    items = [
-        _method_json(
-            image,
-            method,
-            demangling,
-            field_offset=4,
-            kind=str(method.getFlags().getKind()),
-            instance=bool(method.getFlags().isInstance()),
-        )
-        for method in vtable[:_MAX_METHODS]
-    ]
-    items += [
-        _method_json(image, override, demangling, field_offset=8, kind="Override", instance=None)
-        for override in overrides[: max(0, _MAX_METHODS - len(items))]
-    ]
-    return items
-
-
-def _fields(
-    image: _Image, types: _Types, demangling: _Demangling, field_descriptor: Any
-) -> list[dict[str, object]]:
-    items = []
-    for record in field_descriptor.getFieldRecords() if field_descriptor is not None else []:
-        item: dict[str, object] = {
-            "name": str(record.getFieldName() or ""),
-            "is_var": bool(int(record.getFlags()) & 2),
-        }
-        _type_name(
-            image, types, demangling, item, "type", image.relative(int(record.getBase()) + 4)
-        )
-        items.append(item)
-    return items
-
-
-def _type_json(
-    image: _Image,
-    types: _Types,
-    demangling: _Demangling,
-    descriptor: Any,
-    field_descriptors: Any,
-    *,
-    include_fields: bool,
-    include_methods: bool,
-) -> dict[str, object]:
-    base = int(descriptor.getBase())
-    kind = _descriptor_kind(descriptor)
-    parent = types.reference(base)
-    item: dict[str, object] = {
-        "kind": kind,
-        "name": str(descriptor.getName()),
-        "qualified_name": None if parent is None else parent["qualified_name"],
-        "mangled_name": None if parent is None else parent["mangled_name"],
-        "descriptor": hex(base),
-        "generic_param_count": _generic_count(descriptor),
-    }
-    if kind == "class":
-        item["superclass"] = None
-        if int(descriptor.getSuperclassType()):
-            _type_name(image, types, demangling, item, "superclass", image.relative(base + 20))
-    if include_fields:
-        item["fields"] = _fields(
-            image, types, demangling, descriptor.getFieldDescriptor(field_descriptors)
-        )
-    if include_methods and kind == "class":
-        item["methods"] = _methods(image, descriptor, demangling)
-    if parent is not None:
-        demangling.want(item, "qualified_name_demangled", str(parent["mangled_name"]))
-    return item
-
-
-def _protocol_json(
-    image: _Image, types: _Types, protocol: Any, *, include_methods: bool
-) -> dict[str, object]:
-    base = int(protocol.getBase())
-    path = types.path(base)
-    item: dict[str, object] = {
-        "name": str(protocol.getName()),
-        "qualified_name": None if path is None else ".".join(name for name, _ in path),
-        "descriptor": hex(base),
-        "requirement_count": int(protocol.getNumRequirements()),
-    }
-    if include_methods:
-        item["requirements"] = [
-            {
-                "kind": str(requirement.getFlags().getKind()),
-                "instance": bool(requirement.getFlags().isInstance()),
-                "has_default_implementation": bool(int(requirement.getImpl())),
-            }
-            for requirement in list(protocol.getRequirements())[:_MAX_METHODS]
-        ]
     return item
 
 

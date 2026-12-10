@@ -343,12 +343,6 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         )
         wanted = None if contains is None else contains.lower()
         api = workspace.get(program_id)
-        builders = {
-            "classes": partial(_class_json, superclass_name=partial(_superclass_name, api)),
-            "protocols": _protocol_json,
-            "categories": _category_json,
-        }
-        build = builders[kind]
 
         def _build_index() -> tuple[tuple[str, dict[str, object]], ...]:
             metadata = _load_objc_metadata(workspace, program)
@@ -372,36 +366,18 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 metadata.close()
 
         cached_artifact = getattr(workspace, "cached_artifact", None)
-        if callable(cached_artifact):
-            indexed = cached_artifact(program_id, f"objc_index:{kind}:{int(own_only)}", _build_index)
-            named = (
-                record for lower_name, record in indexed if wanted is None or wanted in lower_name
-            )
-            return [
-                _render_objc_record(kind, record, include_methods, max_methods)
-                for record in _page(named, offset=offset, limit=limit)
-            ]
-
-        metadata = _load_objc_metadata(workspace, program)
-        try:
-            entries = {
-                "classes": metadata.getClasses,
-                "protocols": metadata.getProtocols,
-                "categories": metadata.getCategories,
-            }[kind]()
-            if own_only:
-                entries = _own_image_entries(entries, _own_image_ranges(program))
-            named = (
-                entry
-                for entry in entries
-                if wanted is None or wanted in _entry_name(kind, entry).lower()
-            )
-            return [
-                build(entry, include_methods, max_methods)
-                for entry in _page(named, offset=offset, limit=limit)
-            ]
-        finally:
-            metadata.close()
+        indexed = (
+            cached_artifact(program_id, f"objc_index:{kind}:{int(own_only)}", _build_index)
+            if callable(cached_artifact)
+            else _build_index()
+        )
+        named = (
+            record for lower_name, record in indexed if wanted is None or wanted in lower_name
+        )
+        return [
+            _render_objc_record(kind, record, include_methods, max_methods)
+            for record in _page(named, offset=offset, limit=limit)
+        ]
 
     definitions = (
         ToolDefinition(
@@ -464,40 +440,10 @@ def _entry_name(kind: str, entry: Any) -> str:
     return str(entry.getName() or "")
 
 
-def _method_list(method_list: Any, max_methods: int) -> tuple[list[dict[str, object]], bool]:
-    if method_list is None:
-        return [], False
-    methods = list(method_list.getMethods())
-    return (
-        [
-            {
-                "selector": str(method.getName()),
-                "implementation": hex(int(method.getImplementation())),
-                "types": str(method.getTypes()),
-            }
-            for method in methods[:max_methods]
-        ],
-        len(methods) > max_methods,
-    )
-
-
 def _protocol_names(protocol_list: Any) -> list[str]:
     if protocol_list is None:
         return []
     return [str(protocol.getName()) for protocol in protocol_list.getProtocols()]
-
-
-def _with_methods(
-    item: dict[str, object], lists: dict[str, Any], include_methods: bool, max_methods: int
-) -> dict[str, object]:
-    if not include_methods:
-        return item
-    truncated = False
-    for key, method_list in lists.items():
-        item[key], cut = _method_list(method_list, max_methods)
-        truncated = truncated or cut
-    item["methods_truncated"] = truncated
-    return item
 
 
 def _superclass_name(api: Any, superclass: Any) -> str | None:
@@ -510,64 +456,6 @@ def _superclass_name(api: Any, superclass: Any) -> str | None:
     program = api.getCurrentProgram()
     symbol = program.getSymbolTable().getPrimarySymbol(api.toAddr(superclass.getIndex()))
     return None if symbol is None else str(symbol.getName()).removeprefix("_OBJC_CLASS_$_")
-
-
-def _class_json(
-    entry: Any,
-    include_methods: bool,
-    max_methods: int,
-    *,
-    superclass_name: Callable[[Any], str | None],
-) -> dict[str, object]:
-    data = entry.getData()
-    metaclass = entry.getISA()
-    meta_data = None if metaclass is None else metaclass.getData()
-    item: dict[str, object] = {
-        "name": "" if data is None else str(data.getName() or ""),
-        "superclass": superclass_name(entry.getSuperClass()),
-        "protocols": [] if data is None else _protocol_names(data.getBaseProtocols()),
-    }
-    return _with_methods(
-        item,
-        {
-            "instance_methods": None if data is None else data.getBaseMethods(),
-            "class_methods": None if meta_data is None else meta_data.getBaseMethods(),
-        },
-        include_methods,
-        max_methods,
-    )
-
-
-def _protocol_json(entry: Any, include_methods: bool, max_methods: int) -> dict[str, object]:
-    return _with_methods(
-        {"name": str(entry.getName())},
-        {
-            "instance_methods": entry.getInstanceMethods(),
-            "class_methods": entry.getClassMethods(),
-            "optional_instance_methods": entry.getOptionalInstanceMethods(),
-            "optional_class_methods": entry.getOptionalClassMethods(),
-        },
-        include_methods,
-        max_methods,
-    )
-
-
-def _category_json(entry: Any, include_methods: bool, max_methods: int) -> dict[str, object]:
-    target = entry.getCls()
-    target_data = None if target is None else target.getData()
-    return _with_methods(
-        {
-            "name": str(entry.getName()),
-            "class": None if target_data is None else str(target_data.getName()),
-            "protocols": _protocol_names(entry.getProtocols()),
-        },
-        {
-            "instance_methods": entry.getInstanceMethods(),
-            "class_methods": entry.getClassMethods(),
-        },
-        include_methods,
-        max_methods,
-    )
 
 
 def _extract_method_tuples(method_list: Any) -> tuple[tuple[str, str, str], ...]:

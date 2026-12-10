@@ -112,6 +112,52 @@ def _detect_symbol_kind(name: str, blob_path: Path) -> str | None:
     return None
 
 
+def _import_first(*qualified_names: str) -> Any | None:
+    for mod_name in qualified_names:
+        pkg, _, cls = mod_name.rpartition(".")
+        try:
+            return getattr(__import__(pkg, fromlist=[cls]), cls)
+        except Exception:
+            continue
+    return None
+
+
+def _invoke_disable_calls(
+    target: Any | None,
+    label: str,
+    calls: tuple[tuple[str, tuple[Any, ...]], ...],
+    actions: list[str],
+) -> None:
+    if target is None:
+        return
+    for method_name, args in calls:
+        fn = getattr(target, method_name, None)
+        if callable(fn):
+            try:
+                fn(*args)
+                actions.append(f"{label}.{method_name}")
+            except Exception:
+                _LOGGER.debug("调用 %s.%s 失败", label, method_name, exc_info=True)
+
+
+def _disable_analyzer_options(
+    program: Any | None, option_names: tuple[str, ...], actions: list[str]
+) -> None:
+    if program is None or not callable(getattr(program, "getOptions", None)):
+        return
+    try:
+        options = program.getOptions("Analyzers")
+        if options is None or not callable(getattr(options, "setBoolean", None)):
+            return
+        contains_fn = getattr(options, "contains", None)
+        for opt_name in option_names:
+            if not callable(contains_fn) or contains_fn(opt_name):
+                options.setBoolean(opt_name, False)
+                actions.append(f"program_option:{opt_name}=False")
+    except Exception:
+        _LOGGER.debug("禁用程序分析器远程选项失败", exc_info=True)
+
+
 def _clear_pdb_remote_servers(
     program: Any | None,
     *,
@@ -119,78 +165,42 @@ def _clear_pdb_remote_servers(
     symbol_server_service: Any | None = None,
 ) -> list[str]:
     actions: list[str] = []
-
-    if pdb_plugin is None:
-        for mod_name in ("pdb.PdbPlugin", "ghidra.app.plugin.core.analysis.PdbPlugin"):
-            try:
-                pkg, _, cls = mod_name.rpartition(".")
-                pdb_plugin = getattr(__import__(pkg, fromlist=[cls]), cls)
-                break
-            except Exception:
-                continue
-
-    if pdb_plugin is not None:
-        for method_name, arg in (
-            ("saveSymbolServerServiceConfig", None),
-            ("setSymbolServerService", None),
+    _invoke_disable_calls(
+        pdb_plugin
+        if pdb_plugin is not None
+        else _import_first("pdb.PdbPlugin", "ghidra.app.plugin.core.analysis.PdbPlugin"),
+        "pdb_plugin",
+        (
+            ("saveSymbolServerServiceConfig", (None,)),
+            ("setSymbolServerService", (None,)),
             ("clearSymbolServers", ()),
-        ):
-            fn = getattr(pdb_plugin, method_name, None)
-            if callable(fn):
-                try:
-                    if arg == ():
-                        fn()
-                    else:
-                        fn(arg)
-                    actions.append(f"pdb_plugin.{method_name}")
-                except Exception:
-                    _LOGGER.debug("调用 %s 失败，继续执行其他离线策略", method_name, exc_info=True)
-
-    if symbol_server_service is None:
-        try:
-            from pdb.symbolserver import SymbolServerService
-
-            symbol_server_service = SymbolServerService
-        except Exception:
-            symbol_server_service = None
-
-    if symbol_server_service is not None:
-        for method_name, arg in (
-            ("setSymbolServers", []),
+        ),
+        actions,
+    )
+    _invoke_disable_calls(
+        symbol_server_service
+        if symbol_server_service is not None
+        else _import_first("pdb.symbolserver.SymbolServerService"),
+        "symbol_server_service",
+        (
+            ("setSymbolServers", ([],)),
             ("clearRemoteServers", ()),
             ("disableRemoteSearch", ()),
-        ):
-            fn = getattr(symbol_server_service, method_name, None)
-            if callable(fn):
-                try:
-                    if arg == ():
-                        fn()
-                    else:
-                        fn(arg)
-                    actions.append(f"symbol_server_service.{method_name}")
-                except Exception:
-                    _LOGGER.debug("调用 %s 失败", method_name, exc_info=True)
-
-    # 清除进程级符号服务器环境变量，防止任何下游尝试联网拉取 PDB。
+        ),
+        actions,
+    )
     for env_key in ("_NT_SYMBOL_PATH", "GHIDRA_PDB_SYMBOL_SERVERS"):
         if os.environ.get(env_key):
             os.environ[env_key] = ""
             actions.append(f"env.clear:{env_key}")
-
-    if program is not None and callable(getattr(program, "getOptions", None)):
-        try:
-            options = program.getOptions("Analyzers")
-            if options is not None and callable(getattr(options, "setBoolean", None)):
-                for opt_name in (
-                    f"{PDB_UNIVERSAL_ANALYZER_NAME}.Allow Remote Access",
-                    f"{PDB_UNIVERSAL_ANALYZER_NAME}.Search All",
-                ):
-                    if not callable(getattr(options, "contains", None)) or options.contains(opt_name):
-                        options.setBoolean(opt_name, False)
-                        actions.append(f"program_option:{opt_name}=False")
-        except Exception:
-            _LOGGER.debug("禁用程序 PDB 远程选项失败", exc_info=True)
-
+    _disable_analyzer_options(
+        program,
+        (
+            f"{PDB_UNIVERSAL_ANALYZER_NAME}.Allow Remote Access",
+            f"{PDB_UNIVERSAL_ANALYZER_NAME}.Search All",
+        ),
+        actions,
+    )
     return actions
 
 
@@ -200,11 +210,8 @@ def _disable_dwarf_debuginfod(
     dwarf_debuginfod: Any | None = None,
     external_debug_service: Any | None = None,
 ) -> list[str]:
-    actions: list[str] = []
-
-    # 1. 清空 DEBUGINFOD_URLS 环境变量与 JVM 系统属性，彻底阻断 debuginfod 外联。
+    actions: list[str] = ["env.clear:DEBUGINFOD_URLS"]
     os.environ["DEBUGINFOD_URLS"] = ""
-    actions.append("env.clear:DEBUGINFOD_URLS")
     try:
         from java.lang import System
 
@@ -212,76 +219,37 @@ def _disable_dwarf_debuginfod(
         actions.append("jvm.setProperty:DEBUGINFOD_URLS=")
     except Exception:
         pass
-
-    # 2. 显式禁用 Ghidra DWARF debuginfod / ExternalDebugFilesService 远程提供者。
-    if dwarf_debuginfod is None:
-        for mod_name in (
+    _invoke_disable_calls(
+        dwarf_debuginfod
+        if dwarf_debuginfod is not None
+        else _import_first(
             "ghidra.app.util.bin.format.dwarf.external.DebugInfoDProvider",
             "ghidra.app.util.bin.format.dwarf.external.HttpDebugInfoDProvider",
-        ):
-            try:
-                pkg, _, cls = mod_name.rpartition(".")
-                dwarf_debuginfod = getattr(__import__(pkg, fromlist=[cls]), cls)
-                break
-            except Exception:
-                continue
-
-    if dwarf_debuginfod is not None:
-        for method_name, arg in (
-            ("setEnabled", False),
-            ("setUrls", []),
-            ("clear", ()),
-        ):
-            fn = getattr(dwarf_debuginfod, method_name, None)
-            if callable(fn):
-                try:
-                    if arg == ():
-                        fn()
-                    else:
-                        fn(arg)
-                    actions.append(f"dwarf_debuginfod.{method_name}")
-                except Exception:
-                    _LOGGER.debug("调用 %s 失败", method_name, exc_info=True)
-
-    if external_debug_service is None:
-        try:
-            from ghidra.app.util.bin.format.dwarf.external import ExternalDebugFilesService
-
-            external_debug_service = ExternalDebugFilesService
-        except Exception:
-            external_debug_service = None
-
-    if external_debug_service is not None:
-        for method_name, arg in (
-            ("setSearchLocations", []),
+        ),
+        "dwarf_debuginfod",
+        (("setEnabled", (False,)), ("setUrls", ([],)), ("clear", ())),
+        actions,
+    )
+    _invoke_disable_calls(
+        external_debug_service
+        if external_debug_service is not None
+        else _import_first("ghidra.app.util.bin.format.dwarf.external.ExternalDebugFilesService"),
+        "external_debug_service",
+        (
+            ("setSearchLocations", ([],)),
             ("disableRemoteProviders", ()),
             ("clearRemoteSearchLocations", ()),
-        ):
-            fn = getattr(external_debug_service, method_name, None)
-            if callable(fn):
-                try:
-                    if arg == ():
-                        fn()
-                    else:
-                        fn(arg)
-                    actions.append(f"external_debug_service.{method_name}")
-                except Exception:
-                    _LOGGER.debug("调用 %s 失败", method_name, exc_info=True)
-
-    if program is not None and callable(getattr(program, "getOptions", None)):
-        try:
-            options = program.getOptions("Analyzers")
-            if options is not None and callable(getattr(options, "setBoolean", None)):
-                for opt_name in (
-                    f"{DWARF_ANALYZER_NAME}.Enable debuginfod",
-                    f"{DWARF_ANALYZER_NAME}.Allow Remote Debug Info",
-                ):
-                    if not callable(getattr(options, "contains", None)) or options.contains(opt_name):
-                        options.setBoolean(opt_name, False)
-                        actions.append(f"program_option:{opt_name}=False")
-        except Exception:
-            _LOGGER.debug("禁用程序 DWARF debuginfod 选项失败", exc_info=True)
-
+        ),
+        actions,
+    )
+    _disable_analyzer_options(
+        program,
+        (
+            f"{DWARF_ANALYZER_NAME}.Enable debuginfod",
+            f"{DWARF_ANALYZER_NAME}.Allow Remote Debug Info",
+        ),
+        actions,
+    )
     return actions
 
 
@@ -295,21 +263,17 @@ def disable_remote_symbol_servers(
 ) -> dict[str, object]:
     """强制零外网符号加载：清空 Ghidra PDB SymbolServer 远程地址并禁用 DWARF debuginfod。"""
 
-    pdb_actions = _clear_pdb_remote_servers(
-        program,
-        pdb_plugin=pdb_plugin,
-        symbol_server_service=symbol_server_service,
-    )
-    dwarf_actions = _disable_dwarf_debuginfod(
-        program,
-        dwarf_debuginfod=dwarf_debuginfod,
-        external_debug_service=external_debug_service,
-    )
     return {
         "pdb_remote_disabled": True,
         "dwarf_debuginfod_disabled": True,
-        "pdb_actions": pdb_actions,
-        "dwarf_actions": dwarf_actions,
+        "pdb_actions": _clear_pdb_remote_servers(
+            program, pdb_plugin=pdb_plugin, symbol_server_service=symbol_server_service
+        ),
+        "dwarf_actions": _disable_dwarf_debuginfod(
+            program,
+            dwarf_debuginfod=dwarf_debuginfod,
+            external_debug_service=external_debug_service,
+        ),
     }
 
 

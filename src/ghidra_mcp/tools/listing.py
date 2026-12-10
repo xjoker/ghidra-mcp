@@ -162,25 +162,21 @@ def _new_pseudo_disassembler(program: Any) -> Any:
     return PseudoDisassembler(program)
 
 
-def _is_aarch64_program(program: Any) -> bool:
+def _language_id(program: Any) -> str:
     lang_id_fn = getattr(program, "getLanguageID", None)
-    if not callable(lang_id_fn):
-        return False
-    return "aarch64" in str(lang_id_fn()).lower()
+    return str(lang_id_fn()).lower() if callable(lang_id_fn) else ""
+
+
+def _is_aarch64_program(program: Any) -> bool:
+    return "aarch64" in _language_id(program)
 
 
 def _is_x86_64_program(program: Any) -> bool:
-    lang_id_fn = getattr(program, "getLanguageID", None)
-    if not callable(lang_id_fn):
-        return False
-    return str(lang_id_fn()).lower().startswith("x86:le:64")
+    return _language_id(program).startswith("x86:le:64")
 
 
 def _is_x86_32_program(program: Any) -> bool:
-    lang_id_fn = getattr(program, "getLanguageID", None)
-    if not callable(lang_id_fn):
-        return False
-    return str(lang_id_fn()).lower().startswith("x86:le:32")
+    return _language_id(program).startswith("x86:le:32")
 
 
 def _validate_x86_mmap_matches(
@@ -233,10 +229,12 @@ def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: A
     if not callable(getter):
         return None
     get_memory = getattr(program, "getMemory", None)
-    if callable(get_memory):
+    memory = get_memory() if callable(get_memory) else None
+    get_blocks = getattr(memory, "getBlocks", None)
+    if callable(get_blocks):
         blocks = [
             block
-            for block in get_memory().getBlocks()
+            for block in get_blocks()
             if block.isInitialized() and int(block.getSize()) > 0
         ]
         try:
@@ -247,6 +245,18 @@ def _try_get_memory_mirror(workspace: Any, program_id: str, api: Any, program: A
         return getter(program_id)
     except TypeError:
         return None
+
+
+def _resolve_ready_index(workspace: Any, program_id: str, domain: str) -> tuple[Any | None, bool]:
+    """返回 (db_path, busy_bypassed)。优先复用就绪索引，繁忙绕过时不触发建索引。"""
+    db_path = existing_ready_index(workspace, program_id, domain=domain)
+    if db_path is not None:
+        return db_path, False
+    from ..server import in_busy_bypass
+
+    if in_busy_bypass():
+        return None, True
+    return ensure_search_index(workspace, program_id, domain=domain), False
 
 
 def _resolve_xref_cache_path(workspace: Any, program_id: str) -> Path | None:
@@ -415,14 +425,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100
     ) -> list[dict[str, object]]:
         _validate_page(offset=offset, limit=limit)
-
-        db_path = existing_ready_index(workspace, program_id, domain="symbols")
-        if db_path is None:
-            from ..server import in_busy_bypass
-
-            if in_busy_bypass():
-                return []
-            db_path = ensure_search_index(workspace, program_id, domain="symbols")
+        db_path, busy = _resolve_ready_index(workspace, program_id, "symbols")
+        if busy:
+            return []
         if db_path is not None:
             return query_symbols(db_path, offset=offset, limit=limit, contains=contains)
 
@@ -435,10 +440,8 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         cached_loader = getattr(workspace, "cached_artifact", None)
         if callable(cached_loader):
             entries = cached_loader(program_id, "symbols_index", _scan_all)
-            if contains is None:
-                return [row for _, row in entries[offset : offset + limit]]
-            matched = (row for name, row in entries if contains in name)
-            return _page(matched, offset=offset, limit=limit)
+            rows = (row for name, row in entries if contains is None or contains in name)
+            return _page(rows, offset=offset, limit=limit)
 
         program = workspace.get(program_id).getCurrentProgram()
         symbols = program.getSymbolTable().getAllSymbols(True)
@@ -561,63 +564,63 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             candidate_count = int(end.subtract(start)) // alignment + 1
             mmap_matches: list[dict[str, object]] | None = None
             mmap_source: str | None = None
+            mmap_spec: tuple[str, Callable[..., Any], int, bool | None] | None = None
             if _is_aarch64_program(program):
                 if candidate_count > _MMAP_ARM64_SCAN_MAX_CANDIDATES:
                     raise ToolInputError(
                         "ARM64 mmap 扫描范围最多包含 4194304 个对齐地址（闭区间，16 MiB）；"
                         "更大范围请分块查询"
                     )
-                mirror = _try_get_memory_mirror(workspace, program_id, api, program)
-                if mirror is not None:
-                    mmap_matches = memory_cache.scan_arm64_adrp_refs(
-                        mirror,
-                        int(resolved.getOffset()),
-                        int(start.getOffset()),
-                        int(end.getOffset()),
-                        limit=limit + 1,
-                    )
-                    if mmap_matches is not None:
-                        mmap_source = "mmap_arm64_scan"
+                mmap_spec = (
+                    "mmap_arm64_scan",
+                    memory_cache.scan_arm64_adrp_refs,
+                    limit + 1,
+                    None,
+                )
             elif _is_x86_64_program(program):
                 if candidate_count > _MMAP_X86_SCAN_MAX_BYTES:
                     raise ToolInputError(
                         "x86_64 mmap 扫描范围最多包含 16777216 字节（闭区间，16 MiB）；"
                         "更大范围请分块查询"
                     )
-                mirror = _try_get_memory_mirror(workspace, program_id, api, program)
-                if mirror is not None:
-                    raw_matches = memory_cache.scan_x86_64_rip_refs(
-                        mirror,
-                        int(resolved.getOffset()),
-                        int(start.getOffset()),
-                        int(end.getOffset()),
-                        limit=max((limit + 1) * 4, 256),
-                    )
-                    if raw_matches is not None:
-                        mmap_matches = _validate_x86_mmap_matches(
-                            raw_matches, api=api, listing=listing, is_64bit=True
-                        )
-                        mmap_source = "mmap_x86_64_scan"
+                mmap_spec = (
+                    "mmap_x86_64_scan",
+                    memory_cache.scan_x86_64_rip_refs,
+                    max((limit + 1) * 4, 256),
+                    True,
+                )
             elif _is_x86_32_program(program):
                 if candidate_count > _MMAP_X86_SCAN_MAX_BYTES:
                     raise ToolInputError(
                         "x86-32 mmap 扫描范围最多包含 16777216 字节（闭区间，16 MiB）；"
                         "更大范围请分块查询"
                     )
+                mmap_spec = (
+                    "mmap_x86_32_scan",
+                    memory_cache.scan_x86_32_abs_refs,
+                    max((limit + 1) * 4, 256),
+                    False,
+                )
+            if mmap_spec is not None:
+                src_name, scan_fn, scan_limit_arg, x86_64_flag = mmap_spec
                 mirror = _try_get_memory_mirror(workspace, program_id, api, program)
                 if mirror is not None:
-                    raw_matches = memory_cache.scan_x86_32_abs_refs(
+                    raw_matches = scan_fn(
                         mirror,
                         int(resolved.getOffset()),
                         int(start.getOffset()),
                         int(end.getOffset()),
-                        limit=max((limit + 1) * 4, 256),
+                        limit=scan_limit_arg,
                     )
                     if raw_matches is not None:
-                        mmap_matches = _validate_x86_mmap_matches(
-                            raw_matches, api=api, listing=listing, is_64bit=False
+                        mmap_matches = (
+                            raw_matches
+                            if x86_64_flag is None
+                            else _validate_x86_mmap_matches(
+                                raw_matches, api=api, listing=listing, is_64bit=x86_64_flag
+                            )
                         )
-                        mmap_source = "mmap_x86_32_scan"
+                        mmap_source = src_name
             if mmap_matches is None and candidate_count > _PSEUDO_SCAN_MAX_CANDIDATES:
                 raise ToolInputError(
                     "扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；"
@@ -756,26 +759,21 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             )
         )
 
-        db_path = existing_ready_index(workspace, program_id, domain="strings")
-        if db_path is None:
-            from .. import memory_cache
-            from ..server import in_busy_bypass
-
-            if in_busy_bypass():
-                mirror_getter = getattr(workspace, "get_existing_memory_mirror", None)
-                mirror = mirror_getter(program_id) if callable(mirror_getter) else None
-                if mirror is not None:
-                    return memory_cache.search_strings_in_mirror(
-                        mirror,
-                        contains=contains,
-                        match_mode=match_mode,
-                        case_sensitive=case_sensitive,
-                        matcher=matcher,
-                        offset=offset,
-                        limit=limit,
-                    )
-                return []
-            db_path = ensure_search_index(workspace, program_id, domain="strings")
+        db_path, busy = _resolve_ready_index(workspace, program_id, "strings")
+        if busy:
+            mirror_getter = getattr(workspace, "get_existing_memory_mirror", None)
+            mirror = mirror_getter(program_id) if callable(mirror_getter) else None
+            if mirror is not None:
+                return memory_cache.search_strings_in_mirror(
+                    mirror,
+                    contains=contains,
+                    match_mode=match_mode,
+                    case_sensitive=case_sensitive,
+                    matcher=matcher,
+                    offset=offset,
+                    limit=limit,
+                )
+            return []
         if db_path is not None:
             return query_strings(
                 db_path,
@@ -787,39 +785,11 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 matcher=matcher,
             )
 
-        def _scan_all() -> tuple[dict[str, object], ...]:
+        def _iter_defined_strings(filter_fn: Callable[[str], bool] | None = None) -> Iterable[dict[str, object]]:
             listing = workspace.get(program_id).getCurrentProgram().getListing()
-            items: list[dict[str, object]] = []
             for data in listing.getDefinedData(True):
                 value = _extract_string_value(data)
-                if value is None:
-                    continue
-                items.append(
-                    {
-                        "address": str(data.getAddress()),
-                        "length": int(data.getLength()),
-                        "data_type": str(data.getDataType()),
-                        "value": value,
-                    }
-                )
-            return tuple(items)
-
-        cached_loader = getattr(workspace, "cached_strings", None)
-        if callable(cached_loader):
-            rows = cached_loader(program_id, _scan_all)
-            if matcher is not None:
-                matched = (row for row in rows if matcher(str(row["value"])))
-                return _page(matched, offset=offset, limit=limit)
-            return list(rows[offset : offset + limit])
-
-        listing = workspace.get(program_id).getCurrentProgram().getListing()
-
-        def _iter_strings() -> Iterable[dict[str, object]]:
-            for data in listing.getDefinedData(True):
-                value = _extract_string_value(data)
-                if value is None:
-                    continue
-                if matcher is not None and not matcher(value):
+                if value is None or (filter_fn is not None and not filter_fn(value)):
                     continue
                 yield {
                     "address": str(data.getAddress()),
@@ -828,7 +798,13 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "value": value,
                 }
 
-        return _page(_iter_strings(), offset=offset, limit=limit)
+        cached_loader = getattr(workspace, "cached_strings", None)
+        if callable(cached_loader):
+            rows = cached_loader(program_id, lambda: tuple(_iter_defined_strings()))
+            matched = (row for row in rows if matcher is None or matcher(str(row["value"])))
+            return _page(matched, offset=offset, limit=limit)
+
+        return _page(_iter_defined_strings(matcher), offset=offset, limit=limit)
 
     def _symbols_list_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
         pid = bound_args.get("program_id")

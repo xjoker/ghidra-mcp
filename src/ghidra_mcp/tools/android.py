@@ -14,7 +14,8 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
 from .binary import _read_file_bytes
-from .navigation import ToolInputError, unsigned_bytes
+from .listing import _try_get_memory_mirror
+from .navigation import ToolInputError
 from .reverse import _apply_signature, _define_types, _parse_signature
 
 _MAX_INIT_ENTRIES = 256
@@ -197,27 +198,6 @@ class _MappedSlice:
         return self._mm[self._start + idx]
 
 
-def _resolve_memory_mirror(
-    workspace: ProgramWorkspace | None,
-    program_id: str | None,
-    init_blocks: list[Any],
-) -> Any | None:
-    if workspace is None or not program_id:
-        return None
-    mirror_getter = getattr(workspace, "get_memory_mirror", None)
-    if callable(mirror_getter):
-        api = workspace.get(program_id)
-        mirror = mirror_getter(program_id, api, init_blocks, unsigned_bytes)
-        if mirror is not None and mirror.mapping is not None:
-            return mirror
-    existing_getter = getattr(workspace, "get_existing_memory_mirror", None)
-    if callable(existing_getter):
-        mirror = existing_getter(program_id)
-        if mirror is not None and mirror.mapping is not None:
-            return mirror
-    return None
-
-
 def _memory_image(
     program: Any,
     *,
@@ -228,8 +208,12 @@ def _memory_image(
     init_blocks = [
         block for block in all_blocks if block.isInitialized() and int(block.getSize()) > 0
     ]
-    mirror = _resolve_memory_mirror(workspace, program_id, init_blocks)
-    if mirror is not None:
+    mirror = (
+        _try_get_memory_mirror(workspace, program_id, workspace.get(program_id), program)
+        if workspace is not None and program_id
+        else None
+    )
+    if mirror is not None and getattr(mirror, "mapping", None) is not None:
         mm = mirror.mapping
         meta_by_key = {(meta.start_text, meta.size): meta for meta in mirror.blocks}
         mapped_blocks: list[jni.Block] = []

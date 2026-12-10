@@ -175,30 +175,10 @@ def _selref_slots(
     return slots
 
 
-def _call_selector_strings(
-    workspace: ProgramWorkspace,
-    program: Any,
-    selector: str,
-    *,
-    mirror: Any | None = None,
-) -> list[Any]:
-    params = inspect.signature(_selector_strings).parameters
-    if "mirror" in params:
-        return _selector_strings(workspace, program, selector, mirror=mirror)
-    return _selector_strings(workspace, program, selector)
-
-
-def _call_selref_slots(
-    workspace: ProgramWorkspace,
-    program: Any,
-    strings: list[Any],
-    *,
-    mirror: Any | None = None,
-) -> list[Any]:
-    params = inspect.signature(_selref_slots).parameters
-    if "mirror" in params:
-        return _selref_slots(workspace, program, strings, mirror=mirror)
-    return _selref_slots(workspace, program, strings)
+def _call_with_mirror(fn: Any, *args: Any, mirror: Any | None = None) -> Any:
+    if "mirror" in inspect.signature(fn).parameters:
+        return fn(*args, mirror=mirror)
+    return fn(*args)
 
 
 # ---- 引用到调用点 -----------------------------------------------------------------------------
@@ -328,10 +308,6 @@ def _build_implementation_index(metadata: Any) -> dict[str, tuple[dict[str, obje
     return {sel: tuple(items) for sel, items in grouped.items()}
 
 
-def _implementations(metadata: Any, selector: str) -> list[dict[str, object]]:
-    return list(_build_implementation_index(metadata).get(selector, ()))
-
-
 def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def objc_xrefs(program_id: str, selector: str, limit: int = 100) -> dict[str, object]:
         if not selector or len(selector) > _MAX_SELECTOR_CHARS or "\x00" in selector:
@@ -342,8 +318,8 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         program = api.getCurrentProgram()
         _require_macho(program, "objc_xrefs")
         mirror = _try_get_memory_mirror(workspace, program_id, api, program)
-        strings = _call_selector_strings(workspace, program, selector, mirror=mirror)
-        slots = _call_selref_slots(workspace, program, strings, mirror=mirror)
+        strings = _call_with_mirror(_selector_strings, workspace, program, selector, mirror=mirror)
+        slots = _call_with_mirror(_selref_slots, workspace, program, strings, mirror=mirror)
         xref_cache_handle = _open_xref_cache(workspace, program_id)
         try:
             sites, data_refs = _call_sites(
@@ -369,37 +345,31 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
                 db_path, selector, limit=limit
             )
         else:
-            cached_artifact = getattr(workspace, "cached_artifact", None)
-            if callable(cached_artifact):
 
-                def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
-                    metadata = _load_objc_metadata(workspace, program)
-                    try:
-                        grouped = _build_implementation_index(metadata)
-                    finally:
-                        metadata.close()
-                    if db_path is not None and callable(lock_fn):
-                        try:
-                            with lock_fn(program_id):
-                                if not has_objc_selector_impls(db_path):
-                                    save_objc_selector_impls(db_path, grouped)
-                        except Exception:
-                            pass
-                    return grouped
-
-                all_impls = cached_artifact(program_id, "objc_selector_impls", _load_impl_index).get(
-                    selector, ()
-                )
-                implementations = list(all_impls[:limit])
-                implementations_truncated = len(all_impls) > limit
-            else:
+            def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
                 metadata = _load_objc_metadata(workspace, program)
                 try:
-                    all_impls = _implementations(metadata, selector)
+                    grouped = _build_implementation_index(metadata)
                 finally:
                     metadata.close()
-                implementations = all_impls[:limit]
-                implementations_truncated = len(all_impls) > limit
+                if db_path is not None and callable(lock_fn):
+                    try:
+                        with lock_fn(program_id):
+                            if not has_objc_selector_impls(db_path):
+                                save_objc_selector_impls(db_path, grouped)
+                    except Exception:
+                        pass
+                return grouped
+
+            cached_artifact = getattr(workspace, "cached_artifact", None)
+            impl_index = (
+                cached_artifact(program_id, "objc_selector_impls", _load_impl_index)
+                if callable(cached_artifact)
+                else _load_impl_index()
+            )
+            all_impls = impl_index.get(selector, ())
+            implementations = list(all_impls[:limit])
+            implementations_truncated = len(all_impls) > limit
         result: dict[str, object] = {
             "selector": selector,
             "selector_known": bool(strings),

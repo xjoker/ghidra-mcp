@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import importlib
 import inspect
+from pathlib import Path
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -259,13 +261,53 @@ def build_facade_registry(
     workspace: Any | None = None,
     triage_plugin: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
+    file_store: Any | None = None,
 ) -> ToolRegistry:
     """构建公开的 <=10 工具 AI-Native MCP 门面注册表（9 默认工具 + 1 可选 triage 工具）。"""
 
     public = ToolRegistry(enabled_groups=enabled_groups, max_default_tools=MAX_DEFAULT_TOOLS)
 
+    def _resolve_file_store() -> Any | None:
+        if file_store is not None:
+            return file_store
+        if workspace is None:
+            return None
+        return getattr(workspace, "file_store", None) or getattr(workspace, "_file_store", None)
+
+    def _resolve_yara_target_path(program_id: str, store: Any | None) -> Path | None:
+        if workspace is None:
+            return None
+        source_of = getattr(workspace, "source_of", None)
+        if callable(source_of) and store is not None:
+            try:
+                source = source_of(program_id)
+            except Exception:
+                source = None
+            if isinstance(source, dict) and source.get("file_id") and not source.get("member"):
+                blob_path_fn = getattr(store, "blob_path", None)
+                if callable(blob_path_fn):
+                    try:
+                        candidate = Path(blob_path_fn(str(source["file_id"])))
+                        if candidate.is_file():
+                            return candidate
+                    except Exception:
+                        pass
+        get_fn = getattr(workspace, "get", None)
+        if callable(get_fn):
+            try:
+                api = get_fn(program_id)
+                prog = api.getCurrentProgram()
+                exec_path = prog.getExecutablePath()
+                if exec_path:
+                    candidate = Path(str(exec_path))
+                    if candidate.is_file():
+                        return candidate
+            except Exception:
+                pass
+        return None
+
     # 1. files
-    def files(
+    async def files(
         action: str,
         file_id: str | None = None,
         goal: str | None = None,
@@ -284,10 +326,10 @@ def build_facade_registry(
             call_kwargs["file_id"] = file_id
 
         del goal
-        return runner.run_sync(internal_name, call_kwargs)
+        return await runner.run_async(internal_name, call_kwargs)
 
     # 2. program
-    def program(
+    async def program(
         action: str,
         program_id: str | None = None,
         args: dict[str, Any] | None = None,
@@ -303,10 +345,10 @@ def build_facade_registry(
         params = _tool_params(internal_registry, internal_name)
         if program_id is not None and "program_id" in params and "program_id" not in call_kwargs:
             call_kwargs["program_id"] = program_id
-        return runner.run_sync(internal_name, call_kwargs)
+        return await runner.run_async(internal_name, call_kwargs)
 
     # 3. search
-    def search(
+    async def search(
         program_id: str,
         kind: str,
         query: str | None = None,
@@ -338,10 +380,10 @@ def build_facade_registry(
             call_kwargs[offset_param] = offset
 
         del focus, triage_flag
-        return runner.run_sync(internal_name, call_kwargs)
+        return await runner.run_async(internal_name, call_kwargs)
 
     # 4. xrefs
-    def xrefs(
+    async def xrefs(
         program_id: str,
         kind: str,
         target: str | None = None,
@@ -373,7 +415,6 @@ def build_facade_registry(
         if spec is None:
             available = ", ".join(sorted(_XREFS_KINDS))
             raise ToolInputError(f"未知 xrefs kind={kind!r}；支持：{available}、help")
-        _ = depth  # 预留多跳深度参数；底层单跳查询保持稳定，多跳遍历推荐使用 ghidra_exec
         internal_name, target_param, supports_limit = spec
         call_kwargs = _copy_args(args)
         if default_direction is not None and "direction" not in call_kwargs:
@@ -393,12 +434,15 @@ def build_facade_registry(
                     call_kwargs[target_param] = resolved_target
         if supports_limit and "limit" not in call_kwargs:
             call_kwargs["limit"] = limit
+        params = _tool_params(internal_registry, internal_name)
+        if "depth" in params and "depth" not in call_kwargs:
+            call_kwargs["depth"] = depth
 
         del focus, triage
-        return runner.run_sync(internal_name, call_kwargs)
+        return await runner.run_async(internal_name, call_kwargs)
 
     # 5. decompile
-    def decompile(
+    async def decompile(
         program_id: str,
         address: str,
         max_chars: int = 24000,
@@ -433,10 +477,10 @@ def build_facade_registry(
 
                 enricher = _enrich_decompile
 
-        return runner.run_sync("decompile_function", call_kwargs, post_unlock_enricher=enricher)
+        return await runner.run_async("decompile_function", call_kwargs, post_unlock_enricher=enricher)
 
     # 6. inspect
-    def inspect_tool(
+    async def inspect_tool(
         program_id: str,
         kind: str,
         target: str | None = None,
@@ -471,7 +515,7 @@ def build_facade_registry(
                 raise ToolInputError(
                     "无法自动识别程序格式以执行 inspect(kind='binary')；请显式指定 pe、elf 或 macho"
                 )
-            result = runner.run_sync(target_internal, call_kwargs)
+            result = await runner.run_async(target_internal, call_kwargs)
             if isinstance(result, dict) and "format" not in result:
                 return {"format": fmt_key, **result}
             return result
@@ -480,7 +524,7 @@ def build_facade_registry(
             call_kwargs["program_id"] = program_id
             if target is not None and "contains" not in call_kwargs:
                 call_kwargs["contains"] = target
-            return runner.run_sync("symbols_list", call_kwargs)
+            return await runner.run_async("symbols_list", call_kwargs)
         spec = _INSPECT_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_INSPECT_KINDS))
@@ -498,10 +542,10 @@ def build_facade_registry(
                     call_kwargs[target_param] = resolved_target
         if kind == "memory" and "length" not in call_kwargs:
             call_kwargs["length"] = 64
-        return runner.run_sync(internal_name, call_kwargs)
+        return await runner.run_async(internal_name, call_kwargs)
 
     # 7. edit
-    def edit(
+    async def edit(
         program_id: str,
         action: str,
         args: dict[str, Any] | None = None,
@@ -515,10 +559,10 @@ def build_facade_registry(
             raise ToolInputError(f"未知 edit action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         call_kwargs["program_id"] = program_id
-        return runner.run_sync(internal_name, call_kwargs)
+        return await runner.run_async(internal_name, call_kwargs)
 
     # 8. security_scan
-    def security_scan(
+    async def security_scan(
         program_id: str,
         categories: list[str] | None = None,
         limit: int = 200,
@@ -530,21 +574,23 @@ def build_facade_registry(
         if engine == "yara":
             from . import yara_engine
 
+            store = _resolve_file_store()
             rules_text = yara_rules
             if rules_text is None and yara_file_id is not None:
-                store = getattr(workspace, "_file_store", None)
                 if store is None:
                     raise ToolInputError("当前会话不支持通过 yara_file_id 读取规则，请直接传入 yara_rules")
                 rules_text = store.blob_path(yara_file_id).read_text(encoding="utf-8")
             if not rules_text:
                 raise ToolInputError("engine='yara' 必须提供 yara_rules 或 yara_file_id")
-            path_getter = getattr(workspace, "open_paths", None)
-            src_path = path_getter().get(program_id) if callable(path_getter) else None
+            src_path = _resolve_yara_target_path(program_id, store)
             if src_path is None:
                 raise ToolInputError("当前程序未保留磁盘源文件，无法运行 yara 扫描")
             try:
-                return yara_engine.scan_path_with_yara(
-                    src_path, rules_text, max_matches=max(1, min(int(limit), 500))
+                return await asyncio.to_thread(
+                    yara_engine.scan_path_with_yara,
+                    src_path,
+                    rules_text,
+                    max_matches=max(1, min(int(limit), 500)),
                 )
             except yara_engine.YaraError as exc:
                 raise ToolInputError("YARA 规则编译或扫描失败") from exc
@@ -557,10 +603,10 @@ def build_facade_registry(
             "triage": False,
         }
         del triage
-        return runner.run_sync("security_scan", call_kwargs)
+        return await runner.run_async("security_scan", call_kwargs)
 
     # 9. ghidra_exec
-    def ghidra_exec(
+    async def ghidra_exec(
         code: str,
         timeout_seconds: float = 30.0,
         max_steps: int = 250_000,
@@ -601,7 +647,8 @@ def build_facade_registry(
         }
         triage_api = _build_triage_api(triage_plugin, workspace, runner)
         api_docs = _build_api_docs(internal_registry, triage_api)
-        return execute_fn(
+        return await asyncio.to_thread(
+            execute_fn,
             code,
             ghidra_api=ghidra_api,
             triage_api=triage_api,

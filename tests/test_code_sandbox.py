@@ -686,3 +686,69 @@ result = {"le": val_le, "be": val_be, "neg": neg, "back": back}
     with pytest.raises(SandboxError, match="exceeds maximum allowed"):
         execute_sandbox_script("int.from_bytes(bytes(33), 'big')", ghidra_api={})
 
+
+def test_parallel_enforces_sandbox_deadline_without_blocking_on_slow_workers() -> None:
+    import threading
+
+    unblock = threading.Event()
+
+    def slow_api(x: int) -> int:
+        unblock.wait(5.0)
+        return x
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(SandboxTimeoutError, match="timeout_seconds"):
+            execute_sandbox_script(
+                "result = parallel(ghidra.slow, [1, 2, 3], max_workers=3)",
+                ghidra_api={"slow": slow_api},
+                limits=SandboxLimits(timeout_seconds=0.12),
+            )
+        elapsed = time.monotonic() - start
+        # Must abort near the 0.12s deadline instead of waiting 5s for ThreadPoolExecutor.shutdown(wait=True).
+        assert elapsed < 1.0, f"parallel() blocked past deadline: {elapsed:.3f}s"
+    finally:
+        unblock.set()
+
+
+def test_safe_type_and_json_namespace() -> None:
+    script = """
+checks = [
+    type(1) is int,
+    type(True) is bool,
+    type(1.5) is float,
+    type("hi") is str,
+    type(b"hi") is bytes,
+    type([]) is list,
+    type({}) is dict,
+    type(set()) is set,
+    type((1,)) is tuple,
+    type(None) is type(None),
+    type(None) != dict,
+    isinstance(42, type(1)),
+]
+parsed = json.loads('{"a": [1, 2]}')
+dumped = json.dumps({"b": 2, "a": 1}, sort_keys=True)
+result = {
+    "checks": checks,
+    "parsed": parsed,
+    "dumped": dumped,
+    "json_dir": dir(json),
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api={})
+    assert out["ok"] is True
+    assert all(out["result"]["checks"])
+    assert out["result"]["parsed"] == {"a": [1, 2]}
+    assert out["result"]["dumped"] == '{"a": 1, "b": 2}'
+    assert out["result"]["json_dir"] == ["dumps", "loads"]
+
+    # 3-arg dynamic class creation must be rejected as a security error.
+    with pytest.raises(SandboxSecurityError, match="3-argument type"):
+        execute_sandbox_script('type("Evil", (), {})', ghidra_api={})
+
+    # Attribute mutation on json namespace must remain forbidden.
+    with pytest.raises(SandboxSecurityError):
+        execute_sandbox_script("json.loads = 1", ghidra_api={})
+
+

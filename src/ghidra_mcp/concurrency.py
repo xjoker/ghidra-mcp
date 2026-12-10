@@ -128,25 +128,77 @@ class ProgramLocks:
         with self._mutex:
             return program_id in self._slots
 
+    def _acquire_sync(
+        self,
+        program_id: str,
+        *,
+        is_read: bool,
+        timeout: float | None = None,
+    ) -> None:
+        arrived = Event()
+        waiter = arrived.set
+        acquired = (
+            self._try_acquire_read(program_id, waiter)
+            if is_read
+            else self._try_acquire(program_id, waiter)
+        )
+        if acquired:
+            return
+        if timeout is None:
+            arrived.wait()
+            return
+        if arrived.wait(timeout):
+            return
+        granted = False
+        wakes: list[Callable[[], None]] = []
+        with self._mutex:
+            slot = self._slots.get(program_id)
+            queue = (
+                None
+                if slot is None
+                else (slot.read_waiters if is_read else slot.write_waiters)
+            )
+            if queue is not None and waiter in queue:
+                queue.remove(waiter)
+                if (
+                    not is_read
+                    and slot is not None
+                    and not slot.writer
+                    and not slot.write_waiters
+                    and slot.read_waiters
+                ):
+                    wakes = list(slot.read_waiters)
+                    slot.read_waiters.clear()
+                    slot.readers += len(wakes)
+            else:
+                # 释放者已在超时瞬间把回合移交给本等待者：必须立刻释放转交下一位，绝不泄漏。
+                granted = True
+        for wake in wakes:
+            wake()
+        if granted:
+            if is_read:
+                self.release_read(program_id)
+            else:
+                self.release(program_id)
+        raise TimeoutError(
+            f"Timed out waiting for {'read' if is_read else 'write'} lock on program {program_id!r}"
+        )
+
     @contextmanager
-    def hold(self, program_id: str) -> Iterator[None]:
+    def hold(self, program_id: str, timeout: float | None = None) -> Iterator[None]:
         """线程侧获取独占写回合；回合由释放者直接移交，醒来即拥有。"""
 
-        arrived = Event()
-        if not self._try_acquire(program_id, arrived.set):
-            arrived.wait()
+        self._acquire_sync(program_id, is_read=False, timeout=timeout)
         try:
             yield
         finally:
             self.release(program_id)
 
     @contextmanager
-    def hold_read(self, program_id: str) -> Iterator[None]:
+    def hold_read(self, program_id: str, timeout: float | None = None) -> Iterator[None]:
         """线程侧获取共享读回合。"""
 
-        arrived = Event()
-        if not self._try_acquire_read(program_id, arrived.set):
-            arrived.wait()
+        self._acquire_sync(program_id, is_read=True, timeout=timeout)
         try:
             yield
         finally:

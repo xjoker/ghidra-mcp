@@ -285,26 +285,28 @@ class RequestTimingScope:
     cache_misses: int = 0
     sandbox_steps: int | None = None
     sandbox_sub_calls: int | None = None
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def to_timings_dict(self) -> dict[str, Any]:
-        timings: dict[str, Any] = {}
-        if self.lock_wait_ms is not None:
-            timings["lock_wait_ms"] = round(self.lock_wait_ms, 2)
-        if self.core_ms is not None:
-            timings["core_ms"] = round(self.core_ms, 2)
-        if self.enrich_ms is not None:
-            timings["enrich_ms"] = round(self.enrich_ms, 2)
-        if self.sub_tools:
-            timings["sub_tool"] = (
-                self.sub_tools[0] if len(self.sub_tools) == 1 else list(self.sub_tools)
-            )
-        if self.cache_hit is not None:
-            timings["cache_hit"] = self.cache_hit
-        if self.sandbox_steps is not None:
-            timings["sandbox_steps"] = self.sandbox_steps
-        if self.sandbox_sub_calls is not None:
-            timings["sandbox_sub_calls"] = self.sandbox_sub_calls
-        return timings
+        with self._lock:
+            timings: dict[str, Any] = {}
+            if self.lock_wait_ms is not None:
+                timings["lock_wait_ms"] = round(self.lock_wait_ms, 2)
+            if self.core_ms is not None:
+                timings["core_ms"] = round(self.core_ms, 2)
+            if self.enrich_ms is not None:
+                timings["enrich_ms"] = round(self.enrich_ms, 2)
+            if self.sub_tools:
+                timings["sub_tool"] = (
+                    self.sub_tools[0] if len(self.sub_tools) == 1 else list(self.sub_tools)
+                )
+            if self.cache_hit is not None:
+                timings["cache_hit"] = self.cache_hit
+            if self.sandbox_steps is not None:
+                timings["sandbox_steps"] = self.sandbox_steps
+            if self.sandbox_sub_calls is not None:
+                timings["sandbox_sub_calls"] = self.sandbox_sub_calls
+            return timings
 
 
 def current_timing_scope() -> RequestTimingScope | None:
@@ -331,35 +333,40 @@ def start_timing_scope() -> Iterator[RequestTimingScope]:
 def record_lock_wait_ms(ms: float) -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None:
-        scope.lock_wait_ms = (scope.lock_wait_ms or 0.0) + float(ms)
+        with scope._lock:
+            scope.lock_wait_ms = (scope.lock_wait_ms or 0.0) + float(ms)
 
 
 def record_core_ms(ms: float) -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None:
-        scope.core_ms = (scope.core_ms or 0.0) + float(ms)
+        with scope._lock:
+            scope.core_ms = (scope.core_ms or 0.0) + float(ms)
 
 
 def record_enrich_ms(ms: float) -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None:
-        scope.enrich_ms = (scope.enrich_ms or 0.0) + float(ms)
+        with scope._lock:
+            scope.enrich_ms = (scope.enrich_ms or 0.0) + float(ms)
 
 
 def record_sub_tool(name: str) -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None and name:
-        scope.sub_tools.append(name)
+        with scope._lock:
+            scope.sub_tools.append(name)
 
 
 def record_cache_hit(hit: bool = True, *, cache: str = "default") -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None:
-        if hit:
-            scope.cache_hits += 1
-        else:
-            scope.cache_misses += 1
-        scope.cache_hit = scope.cache_hits > 0
+        with scope._lock:
+            if hit:
+                scope.cache_hits += 1
+            else:
+                scope.cache_misses += 1
+            scope.cache_hit = scope.cache_hits > 0
     manager = _ACTIVE_OBSERVABILITY
     if manager is not None and manager.enabled:
         manager.record_cache_event(cache, "hit" if hit else "miss")
@@ -368,8 +375,9 @@ def record_cache_hit(hit: bool = True, *, cache: str = "default") -> None:
 def record_sandbox_stats(steps: int, sub_calls: int) -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None:
-        scope.sandbox_steps = int(steps)
-        scope.sandbox_sub_calls = int(sub_calls)
+        with scope._lock:
+            scope.sandbox_steps = int(steps)
+            scope.sandbox_sub_calls = int(sub_calls)
 
 
 def get_active_observability() -> ObservabilityManager | None:

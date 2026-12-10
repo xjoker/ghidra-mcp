@@ -719,17 +719,42 @@ class InternalToolRunner:
         tool = self._resolve_tool(name)
         call_kwargs = dict(kwargs or {})
         enricher = post_unlock_enricher or tool.post_unlock_enricher
+        delegated_to_sync = False
 
         if tool.execution_lane == "control":
-            if self._control_executor is not None:
-                result = await self._control_executor.run(tool.handler, **call_kwargs)
-            else:
-                result = await asyncio.to_thread(_on_worker(partial(tool.handler, **call_kwargs)))
+            record_sub_tool(name)
+            record_lock_wait_ms(0.0)
+            t_core = monotonic()
+            with self._span(
+                "core.exec",
+                {"tool": name, "scope": tool.scope, "lane": tool.execution_lane},
+            ):
+                try:
+                    if self._control_executor is not None:
+                        result = await self._control_executor.run(tool.handler, **call_kwargs)
+                    else:
+                        result = await asyncio.to_thread(
+                            _on_worker(partial(tool.handler, **call_kwargs))
+                        )
+                finally:
+                    record_core_ms((monotonic() - t_core) * 1000.0)
         elif tool.scope == "workspace":
-            if self._executor is not None:
-                result = await self._executor.run(tool.handler, **call_kwargs)
-            else:
-                result = await asyncio.to_thread(_on_worker(partial(tool.handler, **call_kwargs)))
+            record_sub_tool(name)
+            record_lock_wait_ms(0.0)
+            t_core = monotonic()
+            with self._span(
+                "core.exec",
+                {"tool": name, "scope": tool.scope, "lane": tool.execution_lane},
+            ):
+                try:
+                    if self._executor is not None:
+                        result = await self._executor.run(tool.handler, **call_kwargs)
+                    else:
+                        result = await asyncio.to_thread(
+                            _on_worker(partial(tool.handler, **call_kwargs))
+                        )
+                finally:
+                    record_core_ms((monotonic() - t_core) * 1000.0)
         else:
             program_id = _program_id_argument(tool, (), call_kwargs)
             guard = self._program_guard
@@ -739,21 +764,29 @@ class InternalToolRunner:
                     guard(program_id)
                 except ProgramBusyError:
                     if _can_bypass_program_busy(tool, (), call_kwargs):
-                        token = _IN_BUSY_BYPASS.set(True)
-                        try:
-                            if self._control_executor is not None:
-                                result = await self._control_executor.run(
-                                    tool.handler, **call_kwargs
-                                )
-                            else:
-                                result = await asyncio.to_thread(
-                                    _on_worker(partial(tool.handler, **call_kwargs))
-                                )
-                        finally:
+                        record_sub_tool(name)
+                        record_lock_wait_ms(0.0)
+                        t_core = monotonic()
+                        with self._span(
+                            "core.exec",
+                            {"tool": name, "program_id": program_id, "bypassed": True},
+                        ):
+                            token = _IN_BUSY_BYPASS.set(True)
                             try:
-                                _IN_BUSY_BYPASS.reset(token)
-                            except ValueError:
-                                pass
+                                if self._control_executor is not None:
+                                    result = await self._control_executor.run(
+                                        tool.handler, **call_kwargs
+                                    )
+                                else:
+                                    result = await asyncio.to_thread(
+                                        _on_worker(partial(tool.handler, **call_kwargs))
+                                    )
+                            finally:
+                                try:
+                                    _IN_BUSY_BYPASS.reset(token)
+                                except ValueError:
+                                    pass
+                                record_core_ms((monotonic() - t_core) * 1000.0)
                         bypassed = True
                     else:
                         raise
@@ -763,21 +796,30 @@ class InternalToolRunner:
                         runner_exec: Any = self._control_executor or self._executor
                     else:
                         runner_exec = self._executor or self._control_executor
-                    token = _IN_BUSY_BYPASS.set(True)
-                    try:
-                        if runner_exec is not None:
-                            result = await runner_exec.run(tool.handler, **call_kwargs)
-                        else:
-                            result = await asyncio.to_thread(
-                                _on_worker(partial(tool.handler, **call_kwargs))
-                            )
-                    finally:
+                    record_sub_tool(name)
+                    record_lock_wait_ms(0.0)
+                    t_core = monotonic()
+                    with self._span(
+                        "core.exec",
+                        {"tool": name, "program_id": program_id, "bypassed": True},
+                    ):
+                        token = _IN_BUSY_BYPASS.set(True)
                         try:
-                            _IN_BUSY_BYPASS.reset(token)
-                        except ValueError:
-                            pass
+                            if runner_exec is not None:
+                                result = await runner_exec.run(tool.handler, **call_kwargs)
+                            else:
+                                result = await asyncio.to_thread(
+                                    _on_worker(partial(tool.handler, **call_kwargs))
+                                )
+                        finally:
+                            try:
+                                _IN_BUSY_BYPASS.reset(token)
+                            except ValueError:
+                                pass
+                            record_core_ms((monotonic() - t_core) * 1000.0)
                 elif self._executor is not None and self._locks is not None:
-                    result, _, _, _ = await _run_holding_turn(
+                    record_sub_tool(name)
+                    result, _, wait_ms, run_ms = await _run_holding_turn(
                         self._executor,
                         self._locks,
                         program_id,
@@ -786,13 +828,24 @@ class InternalToolRunner:
                         (),
                         call_kwargs,
                     )
+                    record_lock_wait_ms(wait_ms)
+                    record_core_ms(run_ms)
                 else:
+                    delegated_to_sync = True
                     result = await asyncio.to_thread(
                         self.run_sync, name, call_kwargs, post_unlock_enricher=None
                     )
 
         if enricher is not None:
-            return await self.circuit_breaker.run_async(enricher, result)
+            t_enrich = monotonic()
+            with self._span("enrich.post_unlock", {"tool": name}):
+                try:
+                    result = await self.circuit_breaker.run_async(enricher, result)
+                finally:
+                    record_enrich_ms((monotonic() - t_enrich) * 1000.0)
+            return result
+        if not delegated_to_sync:
+            record_enrich_ms(0.0)
         return result
 
 
@@ -863,6 +916,11 @@ def _async_handler(
     async def dispatch(
         args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[Any, str, float, float]:
+        if inspect.iscoroutinefunction(tool.handler):
+            t0 = monotonic()
+            res = await tool.handler(*args, **kwargs)
+            lane_mode = "control" if tool.execution_lane == "control" else "workspace"
+            return res, lane_mode, 0.0, (monotonic() - t0) * 1000.0
         if tool.execution_lane == "control":
             t0 = monotonic()
             res = await control_executor.run(tool.handler, *args, **kwargs)

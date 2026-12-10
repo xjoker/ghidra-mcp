@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import Any
@@ -285,7 +286,7 @@ def register_triage_plugin_tools(
         program_locks=program_locks,
     )
 
-    def triage(
+    async def triage(
         action: str,
         program_id: str | None = None,
         goal: str | None = None,
@@ -312,7 +313,8 @@ def register_triage_plugin_tools(
         if act == "filter":
             eff_goal = (goal or focus or extra.get("question") or "").strip()
             addrs = decompile_addresses or extra.get("addresses")
-            return api["filter"](
+            return await asyncio.to_thread(
+                api["filter"],
                 eff_goal,
                 items=items,
                 program_id=program_id,
@@ -325,7 +327,8 @@ def register_triage_plugin_tools(
         if act == "classify":
             choices = extra.get("choices")
             addrs = decompile_addresses or extra.get("addresses")
-            return api["classify"](
+            return await asyncio.to_thread(
+                api["classify"],
                 choices,
                 items=items,
                 program_id=program_id,
@@ -336,7 +339,8 @@ def register_triage_plugin_tools(
             )
 
         # act == "evaluate"
-        return api["evaluate"](
+        return await asyncio.to_thread(
+            api["evaluate"],
             shared_context=shared_context,
             items=items,
             program_id=program_id,

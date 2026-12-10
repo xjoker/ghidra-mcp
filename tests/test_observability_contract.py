@@ -777,3 +777,47 @@ def test_tool_telemetry_drops_newest_when_queue_full_without_blocking_or_raising
         release_emit.set()
         telemetry.close()
 
+
+def test_request_timing_scope_is_thread_safe_under_parallel_updates() -> None:
+    import contextvars
+    from ghidra_mcp.observability import (
+        record_cache_hit,
+        record_core_ms,
+        record_enrich_ms,
+        record_lock_wait_ms,
+        record_sub_tool,
+        start_timing_scope,
+    )
+
+    workers = 8
+    iterations = 500
+    with start_timing_scope() as scope:
+        def _worker(worker_idx: int) -> None:
+            for _ in range(iterations):
+                record_lock_wait_ms(1.0)
+                record_core_ms(2.0)
+                record_enrich_ms(0.5)
+                record_sub_tool(f"tool_{worker_idx}")
+                record_cache_hit(True)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(contextvars.copy_context().run, _worker, idx)
+                for idx in range(workers)
+            ]
+            for fut in futures:
+                fut.result(timeout=10.0)
+
+        total = workers * iterations
+        assert scope.lock_wait_ms == pytest.approx(total * 1.0)
+        assert scope.core_ms == pytest.approx(total * 2.0)
+        assert scope.enrich_ms == pytest.approx(total * 0.5)
+        assert len(scope.sub_tools) == total
+        assert scope.cache_hits == total
+        assert scope.cache_hit is True
+        timings = scope.to_timings_dict()
+        assert timings["lock_wait_ms"] == pytest.approx(total * 1.0)
+        assert timings["core_ms"] == pytest.approx(total * 2.0)
+        assert timings["enrich_ms"] == pytest.approx(total * 0.5)
+
+

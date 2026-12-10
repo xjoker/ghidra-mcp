@@ -759,3 +759,142 @@ def test_mvcc_bypass_read_does_not_block_on_busy_program_lock_writer(transfer) -
     finally:
         release_writer.set()
         executor.shutdown()
+
+
+def test_program_locks_sync_timeout_withdraws_cleanly_and_wakes_queued_readers() -> None:
+    locks = ProgramLocks()
+    r1_in = threading.Event()
+    release_r1 = threading.Event()
+    r2_in = threading.Event()
+
+    def _first_reader() -> None:
+        with locks.hold_read("p"):
+            r1_in.set()
+            release_r1.wait(2.0)
+
+    def _second_reader() -> None:
+        with locks.hold_read("p"):
+            r2_in.set()
+
+    t_r1 = threading.Thread(target=_first_reader)
+    t_r1.start()
+    assert r1_in.wait(1.0)
+
+    # Queue a writer that will time out, plus a reader behind it.
+    writer_timed_out = threading.Event()
+
+    def _timeout_writer() -> None:
+        with pytest.raises(TimeoutError):
+            with locks.hold("p", timeout=0.05):
+                pass
+        writer_timed_out.set()
+
+    t_w = threading.Thread(target=_timeout_writer)
+    t_w.start()
+    time.sleep(0.01)
+
+    t_r2 = threading.Thread(target=_second_reader)
+    t_r2.start()
+    assert writer_timed_out.wait(1.0)
+    # Once the queued writer withdraws on timeout, the waiting reader enters immediately
+    # even before r1 releases.
+    assert r2_in.wait(1.0)
+    release_r1.set()
+    t_r1.join(timeout=2.0)
+    t_w.join(timeout=2.0)
+    t_r2.join(timeout=2.0)
+    assert not locks.is_held("p")
+
+    # Also verify hold_read times out cleanly when a writer holds the lock.
+    with locks.hold("p"):
+        with pytest.raises(TimeoutError):
+            with locks.hold_read("p", timeout=0.02):
+                pass
+    assert not locks.is_held("p")
+
+
+@pytest.mark.parametrize("is_read", [False, True])
+def test_program_locks_timeout_grant_race_never_leaks_lock(
+    monkeypatch: pytest.MonkeyPatch, is_read: bool
+) -> None:
+    import ghidra_mcp.concurrency as concurrency_mod
+
+    locks = ProgramLocks()
+    real_event_cls = threading.Event
+    holder_entered = threading.Event()
+    allow_holder_release = threading.Event()
+    holder_released = threading.Event()
+    next_waiter_entered = threading.Event()
+
+    # Holder holds exclusive write lock so the racing waiter (read or write) must queue.
+    def _holder() -> None:
+        with locks.hold("p"):
+            holder_entered.set()
+            allow_holder_release.wait(2.0)
+        holder_released.set()
+
+    t_holder = threading.Thread(target=_holder)
+    t_holder.start()
+    assert holder_entered.wait(1.0)
+
+    class _RacingEvent(real_event_cls):
+        def wait(self, timeout: float | None = None) -> bool:
+            if timeout is not None:
+                # Trigger holder release so ownership is granted right as wait() returns False.
+                allow_holder_release.set()
+                holder_released.wait(2.0)
+                return False
+            return super().wait(timeout)
+
+    monkeypatch.setattr(concurrency_mod, "Event", _RacingEvent)
+
+    # Queue a real waiter behind the racing waiter to prove ownership transfers cleanly.
+    def _next_waiter() -> None:
+        # Use real Event for the next waiter.
+        with locks.hold("p"):
+            next_waiter_entered.set()
+
+    racing_done = threading.Event()
+
+    def _racing_waiter() -> None:
+        with pytest.raises(TimeoutError):
+            ctx = locks.hold_read("p", timeout=0.05) if is_read else locks.hold("p", timeout=0.05)
+            with ctx:
+                raise AssertionError("timed-out waiter must not enter critical section")
+        racing_done.set()
+
+    t_race = threading.Thread(target=_racing_waiter)
+    t_race.start()
+    assert racing_done.wait(2.0)
+
+    monkeypatch.setattr(concurrency_mod, "Event", real_event_cls)
+    t_next = threading.Thread(target=_next_waiter)
+    t_next.start()
+    assert next_waiter_entered.wait(2.0)
+
+    t_holder.join(timeout=2.0)
+    t_race.join(timeout=2.0)
+    t_next.join(timeout=2.0)
+    assert not locks.is_held("p")
+
+
+def test_program_locks_timeout_stress_never_leaks() -> None:
+    locks = ProgramLocks()
+
+    def _hammer(idx: int) -> None:
+        for step in range(40):
+            try:
+                if (idx + step) % 2 == 0:
+                    with locks.hold("p", timeout=0.001):
+                        time.sleep(0.0005)
+                else:
+                    with locks.hold_read("p", timeout=0.001):
+                        time.sleep(0.0005)
+            except TimeoutError:
+                pass
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_hammer, range(8)))
+
+    assert not locks.is_held("p")
+

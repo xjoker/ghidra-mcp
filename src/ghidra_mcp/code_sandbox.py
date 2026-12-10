@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import contextvars
 from dataclasses import dataclass
 import json
@@ -242,11 +242,11 @@ class _BoundSafeMethod:
 class _Namespace:
     __slots__ = ("_ns_name", "_entries")
 
-    def __init__(self, ns_name: str, entries: dict[str, _ApiCallable]) -> None:
+    def __init__(self, ns_name: str, entries: Mapping[str, _ApiCallable | _SafeBuiltin]) -> None:
         self._ns_name = ns_name
-        self._entries = entries
+        self._entries = dict(entries)
 
-    def _lookup(self, attr: str) -> _ApiCallable:
+    def _lookup(self, attr: str) -> _ApiCallable | _SafeBuiltin:
         if attr.startswith("_"):
             raise SandboxSecurityError(f"Access to private attribute '{attr}' is forbidden")
         if attr not in self._entries:
@@ -257,6 +257,24 @@ class _Namespace:
 
     def __repr__(self) -> str:
         return f"<sandbox namespace {self._ns_name}>"
+
+
+class _SafeType:
+    """Read-only type descriptor for non-builtin sandbox values."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _SafeType) and self._name == other._name
+
+    def __hash__(self) -> int:
+        return hash(self._name)
+
+    def __repr__(self) -> str:
+        return f"<class '{self._name}'>"
 
 
 class _SandboxGenerator:
@@ -1047,18 +1065,34 @@ class _SandboxEvaluator:
                         return {"error": str(exc)}
                     raise
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [
-                    pool.submit(contextvars.copy_context().run, _run_one, item)
-                    for item in item_list
-                ]
-                try:
-                    for idx, future in enumerate(futures):
-                        results[idx] = future.result()
-                except Exception:
-                    for future in futures:
-                        future.cancel()
-                    raise
+            self.check_timeout()
+            pool = ThreadPoolExecutor(max_workers=workers)
+            futures = [
+                pool.submit(contextvars.copy_context().run, _run_one, item)
+                for item in item_list
+            ]
+            try:
+                for idx, future in enumerate(futures):
+                    remaining = self._deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise SandboxTimeoutError(
+                            f"Execution exceeded timeout_seconds limit "
+                            f"({self.limits.timeout_seconds}s)"
+                        )
+                    try:
+                        results[idx] = future.result(timeout=remaining)
+                    except (FutureTimeoutError, TimeoutError) as exc:
+                        raise SandboxTimeoutError(
+                            f"Execution exceeded timeout_seconds limit "
+                            f"({self.limits.timeout_seconds}s)"
+                        ) from exc
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
             return results
 
         def _safe_list(iterable: Iterable[Any] = ()) -> list[Any]:
@@ -1325,9 +1359,52 @@ class _SandboxEvaluator:
             self._check_str_size(len(dumped))
             return dumped
 
+        type_builtins: dict[type, _SafeBuiltin] = {
+            list: _SafeBuiltin("list", _safe_list, type_obj=list),
+            dict: _SafeBuiltin("dict", _safe_dict, type_obj=dict),
+            set: _SafeBuiltin("set", _safe_set, type_obj=set),
+            tuple: _SafeBuiltin("tuple", _safe_tuple, type_obj=tuple),
+            str: _SafeBuiltin("str", _safe_str, type_obj=str),
+            bytes: _SafeBuiltin("bytes", _safe_bytes, type_obj=bytes),
+            int: _SafeBuiltin("int", int, type_obj=int),
+            float: _SafeBuiltin("float", float, type_obj=float),
+            bool: _SafeBuiltin("bool", bool, type_obj=bool),
+        }
+        other_types: dict[str, _SafeType] = {}
+
+        def _safe_type(*args: Any, **kwargs: Any) -> Any:
+            if len(args) >= 3:
+                raise SandboxSecurityError(
+                    "Dynamic class creation via 3-argument type() is forbidden in sandbox"
+                )
+            if len(args) != 1 or kwargs:
+                raise TypeError(f"type() takes 1 argument in sandbox, got {len(args)}")
+            obj = args[0]
+            actual_type = type(obj)
+            builtin_type = type_builtins.get(actual_type)
+            if builtin_type is not None:
+                return builtin_type
+            type_name = actual_type.__name__
+            cached = other_types.get(type_name)
+            if cached is None:
+                cached = _SafeType(type_name)
+                other_types[type_name] = cached
+            return cached
+
+        json_loads_builtin = _SafeBuiltin("json_loads", _safe_json_loads)
+        json_dumps_builtin = _SafeBuiltin("json_dumps", _safe_json_dumps)
+        json_ns = _Namespace(
+            "json",
+            {
+                "loads": json_loads_builtin,
+                "dumps": json_dumps_builtin,
+            },
+        )
+
         return {
             "ghidra": self._ghidra_ns,
             "triage": self._triage_ns,
+            "json": json_ns,
             "parallel": _SafeBuiltin("parallel", _safe_parallel),
             "help": _SafeBuiltin("help", _safe_help),
             "dir": _SafeBuiltin("dir", _safe_dir),
@@ -1341,15 +1418,16 @@ class _SandboxEvaluator:
             "enumerate": _SafeBuiltin("enumerate", enumerate),
             "zip": _SafeBuiltin("zip", zip),
             "range": _SafeBuiltin("range", range),
-            "list": _SafeBuiltin("list", _safe_list, type_obj=list),
-            "dict": _SafeBuiltin("dict", _safe_dict, type_obj=dict),
-            "set": _SafeBuiltin("set", _safe_set, type_obj=set),
-            "tuple": _SafeBuiltin("tuple", _safe_tuple, type_obj=tuple),
-            "str": _SafeBuiltin("str", _safe_str, type_obj=str),
-            "bytes": _SafeBuiltin("bytes", _safe_bytes, type_obj=bytes),
-            "int": _SafeBuiltin("int", int, type_obj=int),
-            "float": _SafeBuiltin("float", float, type_obj=float),
-            "bool": _SafeBuiltin("bool", bool, type_obj=bool),
+            "list": type_builtins[list],
+            "dict": type_builtins[dict],
+            "set": type_builtins[set],
+            "tuple": type_builtins[tuple],
+            "str": type_builtins[str],
+            "bytes": type_builtins[bytes],
+            "int": type_builtins[int],
+            "float": type_builtins[float],
+            "bool": type_builtins[bool],
+            "type": _SafeBuiltin("type", _safe_type),
             "chr": _SafeBuiltin("chr", chr),
             "ord": _SafeBuiltin("ord", ord),
             "divmod": _SafeBuiltin("divmod", divmod),
@@ -1367,8 +1445,8 @@ class _SandboxEvaluator:
             "re_search": _SafeBuiltin("re_search", _safe_re_search),
             "re_findall": _SafeBuiltin("re_findall", _safe_re_findall),
             "re_sub": _SafeBuiltin("re_sub", _safe_re_sub),
-            "json_loads": _SafeBuiltin("json_loads", _safe_json_loads),
-            "json_dumps": _SafeBuiltin("json_dumps", _safe_json_dumps),
+            "json_loads": json_loads_builtin,
+            "json_dumps": json_dumps_builtin,
         }
 
     def execute(self, tree: ast.Module) -> Any:

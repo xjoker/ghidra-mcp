@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import atexit
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 from pathlib import Path
 import queue
 import re
@@ -28,6 +31,8 @@ _WRITER_BATCH_SIZE = 128
 _STOP_SENTINEL = object()
 _APPROX_MAX_DEPTH = 6
 _APPROX_SAMPLE_LIMIT = 64
+_LATENCY_RING_MAXLEN = 256
+_RECENT_ERRORS_MAXLEN = 50
 _TIMING_KEYS = (
     "lock_wait_ms",
     "core_ms",
@@ -241,6 +246,26 @@ class _FlushRequest:
         self.event = Event()
 
 
+@dataclass(slots=True)
+class _ToolMetricBucket:
+    calls: int = 0
+    errors: int = 0
+    latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=_LATENCY_RING_MAXLEN))
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return float(sorted_vals[int(k)])
+    return float(sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f))
+
+
 class ToolTelemetry:
     """将全部 MCP 工具的耗时、入参、出参摘要与错误通过有界异步队列落盘到轮转 JSONL，并同步输出精简日志。"""
 
@@ -257,7 +282,12 @@ class ToolTelemetry:
         self.enabled = bool(enabled)
         self._state_lock = Lock()
         self._stats_lock = Lock()
+        self._started_at = time.monotonic()
         self._dropped = 0
+        self._total_calls = 0
+        self._total_errors = 0
+        self._tool_metrics: dict[str, _ToolMetricBucket] = {}
+        self._recent_errors: deque[dict[str, Any]] = deque(maxlen=_RECENT_ERRORS_MAXLEN)
         self._closed = False
         self._handler: RotatingFileHandler | None = None
         self._queue: queue.Queue[Any] | None = None
@@ -369,14 +399,43 @@ class ToolTelemetry:
         if not self.enabled:
             return
         status = "error" if error is not None else "ok"
+        now_ts = _now_iso()
+        run_ms_val = round(max(0.0, float(run_ms)), 2)
+        error_code: str | None = None
+        redacted_error: str | None = None
+        if error is not None:
+            error_code = _format_error_code(error)
+            redacted_error = _format_error_log_msg(error)
+
+        with self._stats_lock:
+            self._total_calls += 1
+            bucket = self._tool_metrics.get(tool)
+            if bucket is None:
+                bucket = _ToolMetricBucket()
+                self._tool_metrics[tool] = bucket
+            bucket.calls += 1
+            bucket.latencies_ms.append(run_ms_val)
+            if error is not None:
+                self._total_errors += 1
+                bucket.errors += 1
+                self._recent_errors.appendleft(
+                    {
+                        "ts": now_ts,
+                        "tool": tool,
+                        "error_code": error_code or type(error).__name__,
+                        "error": redacted_error or "",
+                        "run_ms": run_ms_val,
+                    }
+                )
+
         safe_args = sanitize_args(args)
         entry: dict[str, Any] = {
-            "ts": _now_iso(),
+            "ts": now_ts,
             "tool": tool,
             "mode": mode,
             "status": status,
             "wait_ms": round(wait_ms, 2),
-            "run_ms": round(run_ms, 2),
+            "run_ms": run_ms_val,
             "args": safe_args,
         }
         if timings:
@@ -406,8 +465,8 @@ class ToolTelemetry:
                     wait_ms,
                     run_ms,
                     args_compact,
-                    _format_error_code(error),
-                    _format_error_log_msg(error),
+                    error_code or _format_error_code(error),
+                    redacted_error if redacted_error is not None else _format_error_log_msg(error),
                 )
             else:
                 _LOGGER.info(
@@ -433,6 +492,43 @@ class ToolTelemetry:
             except queue.Full:
                 with self._stats_lock:
                     self._dropped += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        """返回供实时监控面板消费的锁安全内存遥测快照（每工具调用/错误/分位耗时与最近错误环形缓冲）。"""
+
+        with self._stats_lock:
+            total_calls = self._total_calls
+            total_errors = self._total_errors
+            dropped = self._dropped
+            elapsed = max(0.001, time.monotonic() - self._started_at)
+            raw_buckets = [
+                (name, bucket.calls, bucket.errors, list(bucket.latencies_ms))
+                for name, bucket in self._tool_metrics.items()
+            ]
+            recent_errors = [dict(item) for item in self._recent_errors]
+
+        tools: dict[str, dict[str, Any]] = {}
+        for name, calls, errors, latencies in raw_buckets:
+            sorted_lat = sorted(latencies)
+            p50_ms = round(_percentile(sorted_lat, 50.0), 2) if sorted_lat else 0.0
+            p95_ms = round(_percentile(sorted_lat, 95.0), 2) if sorted_lat else 0.0
+            max_ms = round(sorted_lat[-1], 2) if sorted_lat else 0.0
+            tools[name] = {
+                "calls": calls,
+                "errors": errors,
+                "p50_ms": p50_ms,
+                "p95_ms": p95_ms,
+                "max_ms": max_ms,
+            }
+
+        return {
+            "total_calls": total_calls,
+            "total_errors": total_errors,
+            "dropped": dropped,
+            "qps": round(total_calls / elapsed, 2) if total_calls > 0 else 0.0,
+            "tools": tools,
+            "recent_errors": recent_errors,
+        }
 
     def flush(self, timeout: float = 2.0) -> bool:
         """等待异步写入线程将当前已入队的全部记录刷新到磁盘。"""

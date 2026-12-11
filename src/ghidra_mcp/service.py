@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import errno
@@ -12,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import threading
+import time
 from typing import Any, Iterator
 
 from mcp.server.fastmcp import FastMCP
@@ -27,15 +27,23 @@ from .config import (
     resolve_jvm_max_heap,
     validate_http_auth_token,
 )
+from .dashboard import collect_dashboard_snapshot
 from .files import FileStore, FileTransfer, TransferTickets
 from .hardware import detect_hardware_profile
 from .observability import ObservabilityManager, set_active_observability
 from .prewarm import PreWarmCoordinator
 from .runtime import SIGTERM_NOT_HANDLED, GhidraRuntime, ProgramWorkspace
-from .server import ControlToolExecutor, GhidraToolExecutor, create_mcp_app
+from .server import (
+    ControlToolExecutor,
+    GhidraToolExecutor,
+    _git_commit,
+    _runtime_version,
+    create_mcp_app,
+)
 from .telemetry import ToolTelemetry
 from .tools.navigation import unsigned_bytes
 from .triage_plugin import TriagePlugin, TriagePluginConfig
+from .unidbg_plugin import UnidbgPlugin, UnidbgPluginConfig
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,6 +107,7 @@ class MCPService:
     telemetry: ToolTelemetry | None = None
     observability: ObservabilityManager | None = None
     triage_plugin: TriagePlugin | None = None
+    unidbg_plugin: UnidbgPlugin | None = None
     prewarm: PreWarmCoordinator | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
@@ -161,6 +170,10 @@ class MCPService:
                                 set_active_observability(None)
                             if self.triage_plugin is not None:
                                 self.triage_plugin.close()
+                            if self.unidbg_plugin is not None:
+                                close_unidbg = getattr(self.unidbg_plugin, "close", None)
+                                if callable(close_unidbg):
+                                    close_unidbg()
                             self.storage_lock.release()
                             _LOGGER.info("shutdown: finished")
 
@@ -302,6 +315,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     workspace.set_prewarm_hooks(prewarm_hook=_schedule_prewarm, cancel_hook=prewarm.cancel)
     observability: ObservabilityManager | None = None
     telemetry: ToolTelemetry | None = None
+    triage_plugin: TriagePlugin | None = None
+    unidbg_plugin: UnidbgPlugin | None = None
+    started_at = time.time()
     try:
         observability = ObservabilityManager(
             enabled=settings.observability_enabled,
@@ -331,6 +347,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             max_upload_bytes=settings.max_upload_bytes,
         )
         triage_plugin = TriagePlugin(TriagePluginConfig.from_env())
+        unidbg_plugin = UnidbgPlugin(UnidbgPluginConfig.from_env())
+        unidbg_enabled = bool(
+            getattr(unidbg_plugin, "enabled", getattr(unidbg_plugin.config, "enabled", False))
+        )
         set_close_hook = getattr(workspace, "set_close_hook", None)
         if callable(set_close_hook):
             set_close_hook(triage_plugin.clear_program)
@@ -340,6 +360,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             lambda job_id: analysis_executor.submit(analysis_jobs.run, job_id),
             transfer,
             triage_plugin=triage_plugin,
+            unidbg_plugin=unidbg_plugin,
             program_locks=program_locks,
         )
         telemetry = ToolTelemetry(
@@ -350,9 +371,24 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         def _cache_and_plugin_stats() -> dict[str, object]:
             stats = dict(workspace.cache_stats())
             stats["triage_plugin"] = triage_plugin.status_summary()
+            stats["unidbg_plugin"] = unidbg_plugin.status_summary()
             stats["hardware"] = hardware_profile.summary()
             stats["prewarm"] = prewarm.stats()
             return stats
+
+        service_ref: list[MCPService | None] = [None]
+        resolved_version = _runtime_version()
+        resolved_git_commit = _git_commit()
+
+        def _dashboard_snapshot() -> dict[str, Any]:
+            return collect_dashboard_snapshot(
+                service=service_ref[0],
+                telemetry_snapshot=telemetry.snapshot() if telemetry is not None else None,
+                hardware_profile=hardware_profile,
+                started_at=started_at,
+                git_commit=resolved_git_commit,
+                version=resolved_version,
+            )
 
         app = create_mcp_app(
             registry,
@@ -360,6 +396,8 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             port=settings.port,
             auth_token=settings.auth_token,
             public_url=public_url,
+            version=resolved_version,
+            git_commit=resolved_git_commit,
             tool_executor=tool_executor,
             control_executor=control_executor,
             program_locks=program_locks,
@@ -368,8 +406,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             telemetry=telemetry,
             observability=observability,
             cache_stats_provider=_cache_and_plugin_stats,
+            dashboard_snapshot_provider=_dashboard_snapshot,
             instructions=triage_plugin.server_instructions(),
             triage_enabled=triage_plugin.enabled,
+            unidbg_enabled=unidbg_enabled,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -381,7 +421,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
                 workspace.input_root,
             ),
         )
-        return MCPService(
+        service = MCPService(
             settings=settings,
             app=app,
             workspace=workspace,
@@ -393,8 +433,11 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             telemetry=telemetry,
             observability=observability,
             triage_plugin=triage_plugin,
+            unidbg_plugin=unidbg_plugin,
             prewarm=prewarm,
         )
+        service_ref[0] = service
+        return service
     except BaseException:
         try:
             analysis_executor.shutdown()
@@ -409,5 +452,11 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
                 if observability is not None:
                     observability.close()
                     set_active_observability(None)
+                if triage_plugin is not None:
+                    triage_plugin.close()
+                if unidbg_plugin is not None:
+                    close_unidbg = getattr(unidbg_plugin, "close", None)
+                    if callable(close_unidbg):
+                        close_unidbg()
                 storage_lock.release()
         raise

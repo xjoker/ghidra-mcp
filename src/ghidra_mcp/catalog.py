@@ -28,8 +28,19 @@ from .tools.swift import register_swift_tools
 from .tools.symbols import register_symbol_tools
 from .tools.triage import register_triage_tools
 from .tools.triage_plugin_tools import register_triage_plugin_tools
+from .tools.unidbg_plugin_tools import register_unidbg_plugin_tools
 from .tools.windows import register_windows_tools
 from .tools.writes import register_write_tools
+
+
+def _unidbg_active(unidbg_plugin: Any | None) -> bool:
+    if unidbg_plugin is None:
+        return False
+    direct = getattr(unidbg_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(unidbg_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
 
 
 def build_internal_registry(
@@ -39,9 +50,10 @@ def build_internal_registry(
     transfer: FileTransfer,
     *,
     triage_plugin: Any | None = None,
+    unidbg_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
-    """注册全部 66 项底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
+    """注册全部底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
 
     _ = program_locks
     registry = ToolRegistry(enabled_groups=(), max_default_tools=None)
@@ -70,6 +82,16 @@ def build_internal_registry(
     register_diff_tools(registry, workspace, program_locks=program_locks)
     register_os_helper_tools(registry, workspace)
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
+    if _unidbg_active(unidbg_plugin):
+        program_open_tool = registry.get("program_open")
+        register_unidbg_plugin_tools(
+            registry,
+            workspace,
+            unidbg_plugin,
+            file_store=transfer.store,
+            program_open=program_open_tool.handler if program_open_tool is not None else None,
+            program_locks=program_locks,
+        )
     return registry
 
 
@@ -80,9 +102,10 @@ def build_default_registry(
     transfer: FileTransfer,
     *,
     triage_plugin: Any | None = None,
+    unidbg_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
-    """装配公开 <=10 工具 MCP 门面（9 默认工具 + 可选 1 个 group='triage' 工具）。"""
+    """装配公开 MCP 门面（9 默认工具 + 可选 group='triage' + 可选 group='unidbg' 工具）。"""
 
     internal_registry = build_internal_registry(
         workspace,
@@ -90,6 +113,7 @@ def build_default_registry(
         submit_analysis,
         transfer,
         triage_plugin=triage_plugin,
+        unidbg_plugin=unidbg_plugin,
         program_locks=program_locks,
     )
     runner = InternalToolRunner(
@@ -98,13 +122,21 @@ def build_default_registry(
         program_guard=getattr(analysis_jobs, "ensure_idle", None),
     )
     triage_enabled = bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
-    enabled_groups = ("triage",) if triage_enabled else ()
+    unidbg_enabled = _unidbg_active(unidbg_plugin)
+    groups: list[str] = []
+    if triage_enabled:
+        groups.append("triage")
+    if unidbg_enabled:
+        groups.append("unidbg")
+    enabled_groups = tuple(groups)
     facade_kwargs: dict[str, Any] = {
         "workspace": workspace,
         "triage_plugin": triage_plugin,
         "enabled_groups": enabled_groups,
     }
     facade_sig = inspect.signature(build_facade_registry)
+    if "unidbg_plugin" in facade_sig.parameters:
+        facade_kwargs["unidbg_plugin"] = unidbg_plugin
     if "file_store" in facade_sig.parameters:
         facade_kwargs["file_store"] = transfer.store
     public_registry = build_facade_registry(

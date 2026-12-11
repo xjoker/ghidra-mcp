@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 from threading import Condition, Lock
-from time import monotonic
+from time import monotonic, time as wall_time
 from typing import Any, Callable, Iterable
 
 from mcp.server.fastmcp import FastMCP
@@ -28,10 +28,11 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.types import CallToolResult, ContentBlock, TextContent
 import pydantic_core
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .analysis_jobs import ProgramBusyError
 from .concurrency import ProgramLocks
+from .dashboard import collect_dashboard_snapshot, render_dashboard_html
 from .files import FileTransfer
 from .hardware import current_hardware_profile
 from .observability import (
@@ -797,7 +798,19 @@ class InternalToolRunner:
         enricher = post_unlock_enricher or tool.post_unlock_enricher
         delegated_to_sync = False
 
-        if tool.execution_lane == "control":
+        if inspect.iscoroutinefunction(tool.handler):
+            record_sub_tool(name)
+            record_lock_wait_ms(0.0)
+            t_core = monotonic()
+            with self._span(
+                "core.exec",
+                {"tool": name, "scope": tool.scope, "lane": tool.execution_lane},
+            ):
+                try:
+                    result = await tool.handler(**call_kwargs)
+                finally:
+                    record_core_ms((monotonic() - t_core) * 1000.0)
+        elif tool.execution_lane == "control":
             record_sub_tool(name)
             record_lock_wait_ms(0.0)
             t_core = monotonic()
@@ -933,8 +946,10 @@ class InternalToolRunner:
         return result
 
 
-def build_server_instructions(*, triage_enabled: bool = False) -> str:
-    """面向所有 MCP 客户端的 10 工具 AI-Native 逆向工作流指南。"""
+def build_server_instructions(
+    *, triage_enabled: bool = False, unidbg_enabled: bool = False
+) -> str:
+    """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
 
     triage_block = (
         "- **10 候选法则（Rule of 10）与批量决策最划算用法**：候选函数/类/配置键 > 10 个时，严禁串行逐个 `decompile` 或逐个小请求；"
@@ -948,13 +963,21 @@ def build_server_instructions(*, triage_enabled: bool = False) -> str:
             "改用 `ghidra_exec` 在服务端一次脚本过滤、关联并并发反编译，把结果收敛到 Top 5。\n"
         )
     )
+    unidbg_block = (
+        "- **隔离动态仿真（emulate / emu.*）**：遇到加壳 `.init_array`/`JNI_OnLoad`、加密字符串或复杂原生签名算法时，"
+        "可调用 `emulate(action='unpack'|'call'|'batch_oracle'|'dump'|'trace'|'rules'|'status'|'help')` "
+        "或在 `ghidra_exec` 中使用 `emu.*` 进行锁外动态仿真与脱壳。\n"
+        if unidbg_enabled
+        else ""
+    )
     return (
-        "ghidra-mcp 10 工具 AI-Native 逆向工作流：\n"
+        "ghidra-mcp AI-Native 逆向工作流：\n"
         "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
         "`program(action='list', args={'include_restorable': True})` 恢复）→ 找加密/反调试/硬编码先用 "
         "`security_scan`（零拷贝毫秒级扫描），查导入 API 调用方先用 `xrefs(kind='call_graph')`，再按需 "
         "`search` / `xrefs` / `decompile` / `inspect`。\n"
         f"{triage_block}"
+        f"{unidbg_block}"
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 "
         "`parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / "
@@ -965,14 +988,18 @@ def build_server_instructions(*, triage_enabled: bool = False) -> str:
 
 
 def _select_server_instructions(
-    instructions: str | None, *, triage_enabled: bool
+    instructions: str | None, *, triage_enabled: bool, unidbg_enabled: bool = False
 ) -> str:
     if not instructions:
-        return build_server_instructions(triage_enabled=triage_enabled)
-    # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为 10 工具指南。
+        return build_server_instructions(
+            triage_enabled=triage_enabled, unidbg_enabled=unidbg_enabled
+        )
+    # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为新版指南。
     legacy_markers = ("triage_behavior_matrix", "strings_list", "triage_rank_functions")
     if any(marker in instructions for marker in legacy_markers):
-        return build_server_instructions(triage_enabled=triage_enabled)
+        return build_server_instructions(
+            triage_enabled=triage_enabled, unidbg_enabled=unidbg_enabled
+        )
     return instructions
 
 
@@ -1281,8 +1308,10 @@ def create_mcp_app(
     telemetry: ToolTelemetry | None = None,
     observability: ObservabilityManager | None = None,
     cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
+    dashboard_snapshot_provider: Callable[[], dict[str, Any]] | None = None,
     instructions: str | None = None,
     triage_enabled: bool = False,
+    unidbg_enabled: bool = False,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -1311,7 +1340,11 @@ def create_mcp_app(
         verifier = StaticTokenVerifier(auth_token)
     app = _GhidraFastMCP(
         "ghidra-mcp",
-        instructions=_select_server_instructions(instructions, triage_enabled=triage_enabled),
+        instructions=_select_server_instructions(
+            instructions,
+            triage_enabled=triage_enabled,
+            unidbg_enabled=unidbg_enabled,
+        ),
         host=host,
         port=port,
         auth=auth,
@@ -1357,10 +1390,14 @@ def create_mcp_app(
             )
         )
 
+    resolved_version = version or _runtime_version()
+    resolved_git_commit = git_commit or _git_commit()
+    app_started_at = wall_time()
+
     health_payload = {
         "status": "ok",
-        "version": version or _runtime_version(),
-        "git_commit": git_commit or _git_commit(),
+        "version": resolved_version,
+        "git_commit": resolved_git_commit,
         "schema_version": _schema_version(registry),
     }
 
@@ -1377,6 +1414,57 @@ def create_mcp_app(
             return Response(status_code=404)
         payload, content_type = obs.render_metrics()
         return Response(content=payload, media_type=content_type)
+
+    def _render_ui_response() -> HTMLResponse:
+        return HTMLResponse(
+            render_dashboard_html(),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.custom_route("/ui", methods=["GET"], include_in_schema=False)
+    async def dashboard_ui(_request: Request) -> Response:
+        return _render_ui_response()
+
+    @app.custom_route("/ui/", methods=["GET"], include_in_schema=False)
+    async def dashboard_ui_slash(_request: Request) -> Response:
+        return _render_ui_response()
+
+    async def _is_dashboard_authorized(request: Request) -> bool:
+        if verifier is None:
+            return True
+        raw_auth = request.headers.get("authorization")
+        if not raw_auth:
+            return False
+        scheme, _, token = raw_auth.strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return False
+        access = await verifier.verify_token(token.strip())
+        return access is not None
+
+    def _default_dashboard_snapshot() -> dict[str, Any]:
+        return collect_dashboard_snapshot(
+            service=None,
+            telemetry_snapshot=telemetry.snapshot() if telemetry is not None else None,
+            hardware_profile=current_hardware_profile(),
+            started_at=app_started_at,
+            git_commit=resolved_git_commit,
+            version=resolved_version,
+        )
+
+    @app.custom_route("/api/dashboard", methods=["GET"], include_in_schema=False)
+    async def api_dashboard(request: Request) -> Response:
+        if not await _is_dashboard_authorized(request):
+            return JSONResponse(
+                {"error": "unauthorized", "detail": "Bearer token required"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": 'Bearer realm="ghidra-mcp"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        provider = dashboard_snapshot_provider or _default_dashboard_snapshot
+        snapshot = await asyncio.to_thread(provider)
+        return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
     register_transfer_routes(app, transfer)
 

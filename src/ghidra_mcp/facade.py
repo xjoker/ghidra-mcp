@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from collections.abc import Callable
 import importlib
 import inspect
+import json
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -263,6 +266,16 @@ def _triage_active(triage_plugin: Any | None) -> bool:
     return bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
 
 
+def _unidbg_active(unidbg_plugin: Any | None) -> bool:
+    if unidbg_plugin is None:
+        return False
+    direct = getattr(unidbg_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(unidbg_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
 def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
     if isinstance(raw_result, list):
         return len(raw_result) >= max(1, limit)
@@ -276,7 +289,11 @@ def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
     return False
 
 
-def _build_api_docs(internal_registry: ToolRegistry, triage_api: dict[str, Callable[..., Any]] | None) -> dict[str, str]:
+def _build_api_docs(
+    internal_registry: ToolRegistry,
+    triage_api: dict[str, Callable[..., Any]] | None,
+    emu_api: dict[str, Callable[..., Any]] | None = None,
+) -> dict[str, str]:
     docs: dict[str, str] = {}
     for tool in internal_registry.all_tools():
         sig = str(inspect.signature(tool.handler))
@@ -288,7 +305,141 @@ def _build_api_docs(internal_registry: ToolRegistry, triage_api: dict[str, Calla
             except (TypeError, ValueError):
                 sig = "(...)"
             docs[f"triage.{name}"] = f"triage.{name}{sig}"
+    if emu_api:
+        for name, fn in emu_api.items():
+            try:
+                sig = str(inspect.signature(fn))
+            except (TypeError, ValueError):
+                sig = "(...)"
+            docs[f"emu.{name}"] = f"emu.{name}{sig}"
     return docs
+
+
+def _build_emu_api(
+    unidbg_plugin: Any | None,
+    workspace: Any,
+    file_store: Any | None,
+    runner: InternalToolRunner,
+) -> dict[str, Callable[..., Any]] | None:
+    if not _unidbg_active(unidbg_plugin):
+        return None
+    try:
+        module = importlib.import_module("ghidra_mcp.tools.unidbg_plugin_tools")
+        builder = getattr(module, "build_emu_sandbox_api", None)
+        if callable(builder):
+            def _open_program(**kw: Any) -> Any:
+                return runner.run_sync("program_open", kw)
+
+            return dict(
+                builder(
+                    unidbg_plugin,
+                    workspace,
+                    file_store=file_store,
+                    program_open=_open_program,
+                )
+            )
+    except ImportError:
+        pass
+    return None
+
+
+def _execute_sandbox_with_emu(
+    sandbox_mod: Any,
+    code: str,
+    *,
+    ghidra_api: dict[str, Callable[..., Any]],
+    triage_api: dict[str, Callable[..., Any]] | None,
+    emu_api: dict[str, Callable[..., Any]],
+    api_docs: dict[str, str],
+    limits: Any,
+) -> dict[str, Any]:
+    """Execute sandbox script with an additional read-only ``emu`` namespace when unidbg is enabled."""
+
+    sandbox_error_cls = getattr(sandbox_mod, "SandboxError")
+    validate_ast = getattr(sandbox_mod, "_validate_ast")
+    evaluator_cls = getattr(sandbox_mod, "_SandboxEvaluator")
+    namespace_cls = getattr(sandbox_mod, "_Namespace")
+    api_callable_cls = getattr(sandbox_mod, "_ApiCallable")
+    safe_builtin_cls = getattr(sandbox_mod, "_SafeBuiltin")
+    to_json_safe = getattr(sandbox_mod, "_to_json_safe")
+    obs_span_fn = getattr(sandbox_mod, "obs_span")
+    record_sandbox_stats_fn = getattr(sandbox_mod, "record_sandbox_stats")
+
+    if not isinstance(code, str):
+        raise sandbox_error_cls("code must be a string")
+    start = time.monotonic()
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        raise sandbox_error_cls(f"Syntax error in sandbox script: {exc}") from exc
+    validate_ast(tree)
+
+    evaluator = evaluator_cls(
+        ghidra_api=ghidra_api,
+        triage_api=triage_api,
+        api_docs=api_docs,
+        parallel_workers=8,
+        limits=limits,
+    )
+    emu_entries = {
+        name: api_callable_cls(
+            f"emu.{name}",
+            fn,
+            evaluator,
+            doc=api_docs.get(f"emu.{name}"),
+        )
+        for name, fn in emu_api.items()
+        if not name.startswith("_")
+    }
+    emu_ns = namespace_cls("emu", emu_entries)
+    evaluator._builtins_scope.values["emu"] = emu_ns
+    emu_names = sorted(emu_entries)
+
+    orig_help = evaluator._builtins_scope.values.get("help")
+    if orig_help is not None:
+        orig_help_fn = getattr(orig_help, "fn", orig_help)
+
+        def _help_with_emu(name: Any = None) -> list[str] | str:
+            if name is None:
+                base = orig_help_fn(None)
+                if isinstance(base, list):
+                    return sorted([*base, *(f"emu.{k}" for k in emu_names)])
+                return base
+            if isinstance(name, str) and name.startswith("emu.") and name in api_docs:
+                return api_docs[name]
+            return orig_help_fn(name)
+
+        evaluator._builtins_scope.values["help"] = safe_builtin_cls("help", _help_with_emu)
+
+    with obs_span_fn("sandbox.exec") as sandbox_span:
+        try:
+            raw_result = evaluator.execute(tree)
+            evaluator.check_timeout()
+        finally:
+            steps = evaluator.steps
+            total_sub_calls = evaluator.total_sub_calls
+            record_sandbox_stats_fn(steps, total_sub_calls)
+            if sandbox_span is not None:
+                try:
+                    sandbox_span.set_attribute("sandbox.steps", steps)
+                    sandbox_span.set_attribute("sandbox.sub_calls", total_sub_calls)
+                    top_tools = evaluator.top_sub_tools(10)
+                    if top_tools:
+                        sandbox_span.set_attribute(
+                            "sandbox.top_sub_tools",
+                            json.dumps(top_tools, ensure_ascii=False, separators=(",", ":")),
+                        )
+                except Exception:
+                    pass
+    elapsed_ms = round((time.monotonic() - start) * 1000.0, 3)
+    return {
+        "ok": True,
+        "result": to_json_safe(raw_result),
+        "logs": evaluator.logs,
+        "steps": evaluator.steps,
+        "elapsed_ms": elapsed_ms,
+        "truncated": evaluator.truncated,
+    }
 
 
 def _build_triage_api(
@@ -329,10 +480,11 @@ def build_facade_registry(
     *,
     workspace: Any | None = None,
     triage_plugin: Any | None = None,
+    unidbg_plugin: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
-    """构建公开的 <=10 工具 AI-Native MCP 门面注册表（9 默认工具 + 1 可选 triage 工具）。"""
+    """构建公开的 AI-Native MCP 门面注册表（9 默认工具 + 可选 triage / emulate 工具）。"""
 
     public = ToolRegistry(enabled_groups=enabled_groups, max_default_tools=MAX_DEFAULT_TOOLS)
 
@@ -869,14 +1021,37 @@ def build_facade_registry(
             tool.name: _make_proxy(tool.name, tool.handler) for tool in internal_registry.all_tools()
         }
         triage_api = _build_triage_api(triage_plugin, workspace, runner)
-        api_docs = _build_api_docs(internal_registry, triage_api)
+        emu_api = _build_emu_api(unidbg_plugin, workspace, _resolve_file_store(), runner)
+        api_docs = _build_api_docs(internal_registry, triage_api, emu_api)
+        limits_obj = limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds))
+        if emu_api:
+            if "emu_api" in inspect.signature(execute_fn).parameters:
+                return await asyncio.to_thread(
+                    execute_fn,
+                    code,
+                    ghidra_api=ghidra_api,
+                    triage_api=triage_api,
+                    emu_api=emu_api,
+                    api_docs=api_docs,
+                    limits=limits_obj,
+                )
+            return await asyncio.to_thread(
+                _execute_sandbox_with_emu,
+                sandbox_mod,
+                code,
+                ghidra_api=ghidra_api,
+                triage_api=triage_api,
+                emu_api=emu_api,
+                api_docs=api_docs,
+                limits=limits_obj,
+            )
         return await asyncio.to_thread(
             execute_fn,
             code,
             ghidra_api=ghidra_api,
             triage_api=triage_api,
             api_docs=api_docs,
-            limits=limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds)),
+            limits=limits_obj,
         )
 
     definitions = (
@@ -1036,4 +1211,81 @@ def build_facade_registry(
     )
     for definition in definitions:
         public.register(definition)
+
+    if _unidbg_active(unidbg_plugin):
+        async def emulate(
+            action: str,
+            target: str | None = None,
+            file_id: str | None = None,
+            program_id: str | None = None,
+            entry: str | None = None,
+            arch: str = "arm64",
+            platform: str = "android",
+            profile: str | None = None,
+            apk_path: str | None = None,
+            call_args: list[Any] | None = None,
+            batch_args: list[Any] | None = None,
+            rules: dict[str, Any] | None = None,
+            auto_stub: bool = True,
+            limits: dict[str, Any] | None = None,
+            open: bool = False,
+            sha256: str | None = None,
+            package_name: str | None = None,
+            timeout_seconds: float | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> Any:
+            call_kwargs: dict[str, Any] = {
+                "action": action,
+                "target": target,
+                "file_id": file_id,
+                "program_id": program_id,
+                "entry": entry,
+                "arch": arch,
+                "platform": platform,
+                "profile": profile,
+                "apk_path": apk_path,
+                "call_args": call_args,
+                "batch_args": batch_args,
+                "rules": rules,
+                "auto_stub": auto_stub,
+                "limits": limits,
+                "open": open,
+                "sha256": sha256,
+                "package_name": package_name,
+                "timeout_seconds": timeout_seconds,
+                "args": args,
+            }
+            _resolve_id_kwargs(call_kwargs)
+            if internal_registry.get("unidbg_emulate") is not None:
+                return await runner.run_async("unidbg_emulate", call_kwargs)
+            from .tools.unidbg_plugin_tools import _dispatch_unidbg_action
+
+            return await _dispatch_unidbg_action(
+                plugin=unidbg_plugin,
+                workspace=workspace,
+                file_store=_resolve_file_store(),
+                program_open=lambda **kw: runner.run_async("program_open", kw),
+                **call_kwargs,
+            )
+
+        public.register(
+            ToolDefinition(
+                name="emulate",
+                group="unidbg",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
+                    "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、"
+                    "batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令上限追踪）、"
+                    "rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、status（探测 worker 池状态）与 help；"
+                    "dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
+                    "何时使用：遇到加壳二进制、加密字符串或复杂原生签名算法需动态仿真验证时调用；"
+                    "亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"
+                ),
+                handler=emulate,
+                annotations=_MUTABLE_LIFECYCLE,
+            )
+        )
+
     return public

@@ -1021,7 +1021,15 @@ def _resolve_target_and_sha(
             local_path = fid_local
         if not resolved_apk_path and fid_apk:
             resolved_apk_path = fid_apk
-        if apk_local_path is None and fid_apk_local is not None:
+            if apk_local_path is None and fid_apk_local is not None:
+                apk_local_path = fid_apk_local
+        elif (
+            resolved_apk_path
+            and fid_apk
+            and resolved_apk_path == fid_apk
+            and apk_local_path is None
+            and fid_apk_local is not None
+        ):
             apk_local_path = fid_apk_local
         if not resolved_siblings and fid_siblings:
             resolved_siblings = fid_siblings
@@ -1060,7 +1068,15 @@ def _resolve_target_and_sha(
                 local_path = fid_local
             if not resolved_apk_path and fid_apk:
                 resolved_apk_path = fid_apk
-            if apk_local_path is None and fid_apk_local is not None:
+                if apk_local_path is None and fid_apk_local is not None:
+                    apk_local_path = fid_apk_local
+            elif (
+                resolved_apk_path
+                and fid_apk
+                and resolved_apk_path == fid_apk
+                and apk_local_path is None
+                and fid_apk_local is not None
+            ):
                 apk_local_path = fid_apk_local
             if not resolved_siblings and fid_siblings:
                 resolved_siblings = fid_siblings

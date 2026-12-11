@@ -4,6 +4,8 @@ from itertools import islice
 import re
 from typing import Any
 
+from mcp.types import ToolAnnotations
+
 from .. import memory_cache
 from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
@@ -490,6 +492,12 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 何时使用：在 ghidra_exec 或分析 OLLVM 孤立基本块、未定义函数区域、shellcode 或间接跳转目标时直接查看指令；查看已定义函数内指令分页改用 instructions_list。
 """,
             disassemble_range,
+            annotations=ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
         ToolDefinition(
             "functions_list",

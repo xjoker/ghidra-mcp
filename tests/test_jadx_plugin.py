@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 import httpx
@@ -421,8 +423,8 @@ def test_p0_2_read_routing_isolation_auto_load_and_unscoped_guards() -> None:
 
 
 def test_p0_4_inflight_counter_prevents_mid_query_eviction_and_returns_pool_saturated() -> None:
-    slow_started = asyncio.Event()
-    release_slow = asyncio.Event()
+    slow_started = threading.Event()
+    release_slow = threading.Event()
 
     def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -430,7 +432,8 @@ def test_p0_4_inflight_counter_prevents_mid_query_eviction_and_returns_pool_satu
                 return httpx.Response(200, json={"ok": True, "ready": True})
             if request.url.path == "/slow":
                 slow_started.set()
-                await release_slow.wait()
+                while not release_slow.is_set():
+                    await asyncio.sleep(0.005)
                 return httpx.Response(200, json={"ok": True, "kind": "slow"})
             if request.url.path == "/fast":
                 return httpx.Response(200, json={"ok": True, "kind": "fast"})
@@ -450,7 +453,7 @@ def test_p0_4_inflight_counter_prevents_mid_query_eviction_and_returns_pool_satu
         await plugin.load_file("/files/a/data/a.apk", sha256=sha_a)
 
         slow_task = asyncio.create_task(plugin.request("GET", "/slow", sha256=sha_a))
-        await slow_started.wait()
+        await asyncio.to_thread(slow_started.wait, 5.0)
 
         # Run a fast concurrent query on the same slot while slow_task is still in-flight
         fast_res = await plugin.request("GET", "/fast", sha256=sha_a)
@@ -544,12 +547,13 @@ def test_p0_4_async_202_poll_to_ready_and_rollback_on_failure() -> None:
         assert plugin.instances[0].pending_sha256 is None
         assert plugin.instances[0].generation == 1
 
-        # wait_ready=False returns warming immediately and tracks pending_sha256
+        # wait_ready=False returns warming immediately, tracks pending_sha256,
+        # and clears old loaded_sha256 so reads for sha_1 never hit the reloading slot
         r3 = await plugin.load_file("/files/f3/data/c.apk", sha256=sha_3, wait_ready=False)
         assert r3["ok"] is True
         assert r3["status"] == "warming"
         assert plugin.instances[0].pending_sha256 == sha_3
-        assert plugin.instances[0].loaded_sha256 == sha_1
+        assert plugin.instances[0].loaded_sha256 is None
 
         await plugin.aclose()
 
@@ -993,6 +997,7 @@ def test_docker_compose_delamain_hardening() -> None:
     assert "${GHIDRA_MCP_JADX_TOKEN:?GHIDRA_MCP_JADX_TOKEN must be set}" in text
     assert 'DELAMAIN_HEAP_PERCENT: "75"' in text
     assert "oom_detected" in text
+    assert "ghidra-sidecar-net" in text
 
 
 # --------------------------- Tool dispatch, zero-copy file_id & sandbox API tests
@@ -1163,3 +1168,316 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
     assert sandbox["native_surface"]()["native_method_count"] == 1
     assert "class Native" in sandbox["source"]("com.demo.Native")["response"]
     plugin.close()
+
+
+# --------------------------- Post-audit P0/P1 regression tests
+
+
+def test_p0_1_poll_load_ready_waits_for_busy_reload_pending_and_matching_input_paths() -> None:
+    """_poll_load_ready must NOT commit while busy=True, reload_pending=True, or old input_paths is returned."""
+
+    health_polls: list[dict[str, Any]] = [
+        # 1. Old APK still serving with busy=True
+        {
+            "status": "healthy",
+            "apk_loaded": True,
+            "load_state": "loaded",
+            "busy": True,
+            "input_paths": ["/files/f1/data/app.apk"],
+        },
+        # 2. busy=False, but analysis_lock.reload_pending=True
+        {
+            "status": "healthy",
+            "apk_loaded": True,
+            "load_state": "loaded",
+            "busy": False,
+            "analysis_lock": {"reload_pending": True},
+            "input_paths": ["/files/f1/data/app.apk"],
+        },
+        # 3. busy=False, reload_pending=False, but input_paths still reports old file_id f1 (same basename app.apk!)
+        {
+            "status": "healthy",
+            "apk_loaded": True,
+            "load_state": "loaded",
+            "busy": False,
+            "analysis_lock": {"reload_pending": False},
+            "input_paths": ["/files/f1/data/app.apk"],
+        },
+        # 4. Finally swapped to new file_id f2!
+        {
+            "status": "healthy",
+            "apk_loaded": True,
+            "load_state": "loaded",
+            "busy": False,
+            "analysis_lock": {"reload_pending": False},
+            "input_paths": ["/files/f2/data/app.apk"],
+            "apk_package": "com.new.app",
+        },
+    ]
+    poll_count = 0
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal poll_count
+            if request.url.path == "/load-file":
+                return httpx.Response(202, json={"dispatched": True, "ready": False})
+            if request.url.path == "/health":
+                payload = health_polls[min(poll_count, len(health_polls) - 1)]
+                poll_count += 1
+                return httpx.Response(200, json=payload)
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
+
+    async def run() -> None:
+        sha_new = "2" * 64
+        res = await plugin.load_file(
+            "/files/f2/data/app.apk",
+            sha256=sha_new,
+            wait_ready=True,
+            wait_seconds=5.0,
+        )
+        assert res["ok"] is True
+        assert poll_count == 4
+        assert plugin.instances[0].loaded_sha256 == sha_new
+        assert plugin.instances[0].package_name == "com.new.app"
+        await plugin.aclose()
+
+    asyncio.run(run())
+
+
+def test_p0_2_reload_timeout_clears_old_sha_protects_pending_slot_and_reconcile_self_heals(
+    tmp_path: Path,
+) -> None:
+    """Reload timeout clears old loaded_sha256, pending_sha256 marks slot busy, and _reconcile_input_paths self-heals."""
+
+    store = FileStore(tmp_path / "files")
+    stored_a = store.add_export("a.apk", lambda s: s.write(b"apk-a-bytes"))
+    stored_b = store.add_export("b.apk", lambda s: s.write(b"apk-b-bytes"))
+
+    b_ready = False
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/load-file":
+                body = json.loads(request.content.decode("utf-8"))
+                if "a.apk" in body["path"]:
+                    return httpx.Response(200, json={"ok": True, "ready": True, "apk_package": "com.old.a"})
+                return httpx.Response(202, json={"dispatched": True, "ready": False})
+            if request.url.path == "/health":
+                if not b_ready:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "healthy",
+                            "apk_loaded": True,
+                            "load_state": "loading",
+                            "busy": True,
+                            "input_paths": [f"/files/{stored_a.file_id}/data/a.apk"],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "healthy",
+                        "apk_loaded": True,
+                        "load_state": "loaded",
+                        "busy": False,
+                        "analysis_lock": {"reload_pending": False},
+                        "input_paths": [f"/files/{stored_b.file_id}/data/b.apk"],
+                    },
+                )
+            return httpx.Response(200, json={"ok": True})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+        file_store=store,
+    )
+
+    async def run() -> None:
+        nonlocal b_ready
+        # Load APK A
+        r_a = await plugin.load_file(f"/files/{stored_a.file_id}/data/a.apk", sha256=stored_a.sha256)
+        assert r_a["ok"] is True
+        assert plugin.instances[0].loaded_sha256 == stored_a.sha256
+        assert plugin.instances[0].package_name == "com.old.a"
+
+        # Start replacing with APK B, but timeout quickly while still loading
+        r_b = await plugin.load_file(
+            f"/files/{stored_b.file_id}/data/b.apk",
+            sha256=stored_b.sha256,
+            wait_ready=True,
+            wait_seconds=0.05,
+        )
+        assert r_b["ok"] is False
+        assert r_b["status"] == "warming"
+        # Old loaded_sha256 and package_name MUST be cleared immediately!
+        assert plugin.instances[0].loaded_sha256 is None
+        assert plugin.instances[0].package_name is None
+        assert plugin.instances[0].pending_sha256 == stored_b.sha256
+        assert plugin.instances[0].busy is True
+
+        # Reads for old APK A must NOT route to this slot
+        with pytest.raises(JadxInstanceError):
+            await plugin.request("GET", "/manifest", sha256=stored_a.sha256)
+
+        # A 3rd APK C must NOT steal the pending slot -> pool_saturated
+        sha_c = "c" * 64
+        r_c = await plugin.load_file("/files/fc/data/c.apk", sha256=sha_c)
+        assert r_c["ok"] is False
+        assert r_c["status"] == "pool_saturated"
+        assert plugin.instances[0].pending_sha256 == stored_b.sha256
+
+        # Once B finishes, _reconcile_input_paths self-heals even if loaded_sha256 had a stale value
+        b_ready = True
+        plugin.instances[0].pending_sha256 = None
+        plugin.instances[0].loaded_sha256 = stored_a.sha256
+        plugin.instances[0].loaded_path = f"/files/{stored_a.file_id}/data/a.apk"
+        hc = await plugin.health_check()
+        assert hc["instances"][0]["healthy"] is True
+        assert plugin.instances[0].loaded_sha256 == stored_b.sha256
+        assert plugin.instances[0].loaded_path == f"/files/{stored_b.file_id}/data/b.apk"
+
+        await plugin.aclose()
+
+    asyncio.run(run())
+
+
+def test_p1_3_cross_event_loop_concurrent_load_and_request_no_runtime_error() -> None:
+    """Concurrent load_file/request calls from two distinct event loops must never raise RuntimeError."""
+
+    transport_creations = 0
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        nonlocal transport_creations
+        transport_creations += 1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/load-file":
+                await asyncio.sleep(0.02)
+                return httpx.Response(202, json={"dispatched": True, "ready": False})
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"})
+            if request.url.path == "/manifest":
+                return httpx.Response(200, json={"content": "<manifest/>"})
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
+    sha = "d" * 64
+
+    def worker(idx: int) -> dict[str, Any]:
+        async def _inner() -> dict[str, Any]:
+            res = await plugin.load_file("/files/fd/data/d.apk", sha256=sha)
+            assert res["ok"] is True
+            req = await plugin.request("GET", "/manifest", sha256=sha)
+            assert req["ok"] is True
+            return req
+
+        return asyncio.run(_inner())
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(worker, i) for i in range(4)]
+        results = [f.result(timeout=10.0) for f in futures]
+
+    assert len(results) == 4
+    assert all(r["content"] == "<manifest/>" for r in results)
+    # Single persistent client created on the owner loop (zero client leaks across caller loops)
+    assert transport_creations == 1
+    plugin.close()
+
+
+def test_p1_5_503_apk_not_ready_clears_stale_sha_health_503_not_oom_and_instance_sha_agreement() -> None:
+    """503 apk_not_ready clears stale loaded_sha256; generic /health 503 != OOM; instance_id+sha256 validated."""
+
+    restarted = True
+    health_503_mode = False
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal restarted
+            if request.url.path == "/load-file":
+                restarted = False
+                return httpx.Response(200, json={"ok": True, "ready": True})
+            if request.url.path == "/health":
+                if health_503_mode:
+                    return httpx.Response(503, json={"error": "starting_up"})
+                if restarted:
+                    return httpx.Response(200, json={"status": "healthy", "apk_loaded": False, "load_state": "idle"})
+                return httpx.Response(200, json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"})
+            if request.url.path == "/manifest":
+                if restarted:
+                    return httpx.Response(503, json={"error": "apk_not_ready"})
+                return httpx.Response(200, json={"content": "<manifest ok='true'/>"})
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        transient_503_delays=(0.005,),
+    )
+
+    async def run() -> None:
+        nonlocal health_503_mode
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+
+        # Simulate stale loaded_sha256 after sidecar OOM restart (sidecar is now idle)
+        plugin.instances[0].loaded_sha256 = sha_a
+
+        # instance_id + mismatched sha256 MUST raise JadxInstanceError
+        with pytest.raises(JadxInstanceError):
+            await plugin.request("GET", "/manifest", instance_id="delamain-1", sha256=sha_b)
+
+        # Request hits 503 apk_not_ready -> probes /health (idle) -> clears stale loaded_sha256
+        r1 = await plugin.request("GET", "/manifest", sha256=sha_a)
+        assert r1["ok"] is False
+        assert r1["error"] == "apk_not_ready"
+        assert plugin.instances[0].loaded_sha256 is None
+
+        # Subsequent request with auto_load_path now auto-reloads cleanly!
+        r2 = await plugin.request(
+            "GET",
+            "/manifest",
+            sha256=sha_a,
+            auto_load_path="/files/fa/data/a.apk",
+        )
+        assert r2["ok"] is True
+        assert r2["content"] == "<manifest ok='true'/>"
+        assert plugin.instances[0].loaded_sha256 == sha_a
+
+        # Generic HTTP 503 on /health (without oom_detected/restart_required) MUST NOT mark slot as OOM
+        health_503_mode = True
+        hc = await plugin.health_check()
+        assert hc["instances"][0]["healthy"] is False
+        assert hc["instances"][0]["oom_detected"] is False
+        assert plugin.instances[0].oom_detected is False
+        assert plugin.instances[0].breaker.state == "closed"
+
+        await plugin.aclose()
+
+    asyncio.run(run())

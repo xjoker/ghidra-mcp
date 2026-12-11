@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -33,7 +33,7 @@ import random
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -60,6 +60,115 @@ DEFAULT_POLL_MAX_SECONDS = 0.5
 DEFAULT_TRANSIENT_503_DELAYS: tuple[float, ...] = (0.4, 0.8)
 _LATENCY_RING_SIZE = 256
 _INPUT_PATH_FILE_ID_RE = re.compile(r"/([^/]+)/data/[^/]+$")
+_T = TypeVar("_T")
+
+_OWNER_LOOP_LOCK = threading.Lock()
+_OWNER_LOOP: asyncio.AbstractEventLoop | None = None
+_OWNER_THREAD: threading.Thread | None = None
+
+
+def _get_owner_loop() -> asyncio.AbstractEventLoop:
+    """获取或延迟启动 JADX 插件专属后台事件循环，消除跨事件循环锁/客户端冲突。"""
+
+    global _OWNER_LOOP, _OWNER_THREAD
+    loop = _OWNER_LOOP
+    if loop is not None and not loop.is_closed() and loop.is_running():
+        return loop
+
+    with _OWNER_LOOP_LOCK:
+        loop = _OWNER_LOOP
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            return loop
+
+        ready = threading.Event()
+        holder: list[asyncio.AbstractEventLoop] = []
+
+        def _runner() -> None:
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+            holder.append(new_loop)
+            new_loop.call_soon(ready.set)
+            new_loop.run_forever()
+
+        thread = threading.Thread(
+            target=_runner,
+            name="jadx-plugin-owner-loop",
+            daemon=True,
+        )
+        thread.start()
+        ready.wait(timeout=5.0)
+        if not holder:
+            raise RuntimeError("启动 JADX 插件专属事件循环失败")
+        _OWNER_LOOP = holder[0]
+        _OWNER_THREAD = thread
+        return _OWNER_LOOP
+
+
+async def _hop_to_owner_loop(coro: Coroutine[Any, Any, _T]) -> _T:
+    owner_loop = _get_owner_loop()
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    if current_loop is owner_loop:
+        return await coro
+    cf_future = asyncio.run_coroutine_threadsafe(coro, owner_loop)
+    return await asyncio.wrap_future(cf_future)
+
+
+def run_coro_on_jadx_loop(
+    coro: Coroutine[Any, Any, _T],
+    *,
+    timeout: float | None = None,
+) -> _T:
+    """从同步上下文在 JADX 插件专属事件循环上执行协程并等待结果。"""
+
+    owner_loop = _get_owner_loop()
+    return asyncio.run_coroutine_threadsafe(coro, owner_loop).result(timeout=timeout)
+
+
+def _extract_file_id_from_path(path: str | None) -> str | None:
+    if not path:
+        return None
+    match = _INPUT_PATH_FILE_ID_RE.search(path.strip())
+    return match.group(1) if match else None
+
+
+def _input_paths_match_expected(
+    raw_paths: Any,
+    *,
+    expected_path: str | None = None,
+    expected_file_id: str | None = None,
+) -> bool:
+    """校验 Delamain `/health` 上报的 `input_paths` 是否匹配目标加载文件。
+
+    仅当 `raw_paths` 非空且提供了期望目标时才执行校验；若 `/health` 未返回 `input_paths` 则放行。
+    """
+
+    if not expected_path and not expected_file_id:
+        return True
+    if not isinstance(raw_paths, list):
+        return True
+    paths = [p.strip() for p in raw_paths if isinstance(p, str) and p.strip()]
+    if not paths:
+        return True
+
+    exp_clean = expected_path.strip() if expected_path else None
+    exp_fid = (expected_file_id or "").strip() or _extract_file_id_from_path(exp_clean)
+    exp_base = os.path.basename(exp_clean) if exp_clean else None
+
+    for candidate in paths:
+        if exp_clean and candidate == exp_clean:
+            return True
+        cand_fid = _extract_file_id_from_path(candidate)
+        if exp_fid:
+            if cand_fid is not None:
+                if cand_fid == exp_fid:
+                    return True
+                continue
+        if exp_base and os.path.basename(candidate) == exp_base:
+            return True
+    return False
 
 
 class JadxError(RuntimeError):
@@ -212,7 +321,7 @@ class JadxInstanceSlot:
 
     @property
     def busy(self) -> bool:
-        return self.inflight > 0 or self.reloading
+        return self.inflight > 0 or self.reloading or self.pending_sha256 is not None
 
 
 def _extract_identity_fields(
@@ -355,6 +464,9 @@ class JadxPlugin:
     async def aclose(self) -> None:
         """异步关闭全部槽位的持久化 HTTP 客户端。"""
 
+        await _hop_to_owner_loop(self._aclose_impl())
+
+    async def _aclose_impl(self) -> None:
         clients_to_close: list[httpx.AsyncClient] = []
         current_loop: asyncio.AbstractEventLoop | None = None
         try:
@@ -381,13 +493,28 @@ class JadxPlugin:
     def close(self) -> None:
         """同步关闭持久化 HTTP 客户端（供服务端退出钩子调用）。"""
 
+        owner_loop = _OWNER_LOOP
+        if owner_loop is not None and not owner_loop.is_closed() and owner_loop.is_running():
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is owner_loop:
+                owner_loop.create_task(self._aclose_impl())
+                return
+            try:
+                asyncio.run_coroutine_threadsafe(self._aclose_impl(), owner_loop).result(timeout=5.0)
+                return
+            except Exception:
+                _LOGGER.debug("通过专属事件循环关闭 Delamain HTTP 客户端失败", exc_info=True)
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
 
         if loop is not None and loop.is_running():
-            loop.create_task(self.aclose())
+            loop.create_task(self._aclose_impl())
             return
 
         with self._lock:
@@ -555,6 +682,7 @@ class JadxPlugin:
         - 省略 `sha256` 且未指定 `instance_id` 时，仅当恰好 1 个健康槽位已加载 APK 时返回该槽位，否则抛出 `JadxInstanceError`。
         """
 
+        norm_sha = _normalize_sha256(sha256)
         if instance_id is not None:
             slot = self._instances_by_id.get(instance_id)
             if slot is None:
@@ -562,9 +690,14 @@ class JadxPlugin:
             with self._lock:
                 if slot.oom_detected or not slot.breaker.allow_request():
                     raise JadxUnavailableError("指定的 Delamain/JADX 实例当前处于断路器熔断或 OOM 状态")
+                if norm_sha is not None and slot.loaded_sha256 != norm_sha:
+                    raise JadxInstanceError(
+                        f"指定的 Delamain 实例 {instance_id} 当前加载的 APK "
+                        f"({slot.loaded_sha256[:12] if slot.loaded_sha256 else 'none'}) "
+                        f"与目标 sha256 ({norm_sha[:12]}) 不匹配"
+                    )
             return slot
 
-        norm_sha = _normalize_sha256(sha256)
         with self._lock:
             healthy = [slot for slot in self._instances if self._is_slot_healthy_locked(slot)]
             if not healthy:
@@ -647,22 +780,37 @@ class JadxPlugin:
                     resolved_sha = None
 
         load_state = str(payload.get("load_state") or "").strip().lower()
-        is_loaded_now = load_state == "loaded" or (
-            payload.get("apk_loaded") is True and load_state not in {"loading", "warming"}
+        analysis_lock = payload.get("analysis_lock")
+        reload_pending = (
+            payload.get("reload_pending") is True
+            or (isinstance(analysis_lock, Mapping) and analysis_lock.get("reload_pending") is True)
+        )
+        is_busy = payload.get("busy") is True
+        is_loaded_now = (
+            not is_busy
+            and not reload_pending
+            and (
+                load_state == "loaded"
+                or (payload.get("apk_loaded") is True and load_state not in {"loading", "warming"})
+            )
         )
 
         with self._lock:
-            if slot.loaded_path is None:
+            if is_loaded_now and not slot.reloading:
                 slot.loaded_path = cleaned_path
-            if is_loaded_now and slot.pending_sha256 and not slot.reloading:
-                promoted = resolved_sha or slot.pending_sha256
-                slot.loaded_sha256 = promoted
-                slot.cached_sha256s.add(promoted)
-                slot.pending_sha256 = None
-                slot.generation += 1
-            elif resolved_sha and slot.loaded_sha256 is None and not slot.reloading and is_loaded_now:
-                slot.loaded_sha256 = resolved_sha
-                slot.cached_sha256s.add(resolved_sha)
+                if slot.pending_sha256:
+                    promoted = resolved_sha or slot.pending_sha256
+                    slot.loaded_sha256 = promoted
+                    slot.cached_sha256s.add(promoted)
+                    slot.pending_sha256 = None
+                    slot.generation += 1
+                elif resolved_sha:
+                    if slot.loaded_sha256 != resolved_sha:
+                        slot.loaded_sha256 = resolved_sha
+                        slot.generation += 1
+                    slot.cached_sha256s.add(resolved_sha)
+            elif slot.loaded_path is None:
+                slot.loaded_path = cleaned_path
 
     async def ensure_loaded(
         self,
@@ -675,6 +823,25 @@ class JadxPlugin:
     ) -> dict[str, Any]:
         """确保目标 APK 已在某个健康槽位加载就绪（已加载则快路径返回，否则等待加载完成）。"""
 
+        return await _hop_to_owner_loop(
+            self._ensure_loaded_impl(
+                path,
+                sha256=sha256,
+                mode=mode,
+                timeout_seconds=timeout_seconds,
+                wait_seconds=wait_seconds,
+            )
+        )
+
+    async def _ensure_loaded_impl(
+        self,
+        path: str,
+        *,
+        sha256: str | None = None,
+        mode: str = "replace",
+        timeout_seconds: float | None = None,
+        wait_seconds: float | None = None,
+    ) -> dict[str, Any]:
         if not self.config.enabled:
             raise ToolInputError(
                 "JADX/Delamain 插件未启用（需设置 GHIDRA_MCP_JADX_ENABLED=true 并配置 GHIDRA_MCP_JADX_URLS）"
@@ -698,7 +865,7 @@ class JadxPlugin:
                         "generation": sticky.generation,
                     }
 
-        return await self.load_file(
+        return await self._load_file_impl(
             path,
             sha256=norm_sha,
             mode=mode,
@@ -718,6 +885,28 @@ class JadxPlugin:
         wait_seconds: float | None = None,
     ) -> dict[str, Any]:
         """加载 APK/DEX/JAR 到粘性实例；同 `sha256` 并发请求自动 singleflight 去重。"""
+
+        return await _hop_to_owner_loop(
+            self._load_file_impl(
+                path,
+                sha256=sha256,
+                mode=mode,
+                timeout_seconds=timeout_seconds,
+                wait_ready=wait_ready,
+                wait_seconds=wait_seconds,
+            )
+        )
+
+    async def _load_file_impl(
+        self,
+        path: str,
+        *,
+        sha256: str | None = None,
+        mode: str = "replace",
+        timeout_seconds: float | None = None,
+        wait_ready: bool = True,
+        wait_seconds: float | None = None,
+    ) -> dict[str, Any]:
 
         if not self.config.enabled:
             raise ToolInputError(
@@ -796,8 +985,10 @@ class JadxPlugin:
         slot: JadxInstanceSlot,
         *,
         wait_seconds: float,
+        expected_path: str | None = None,
+        expected_file_id: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """轮询 `/health` 直至 `load_state == "loaded"` 或 `"failed"` / OOM / 超时。"""
+        """轮询 `/health` 直至 `load_state == "loaded"`（且非 busy/reload_pending 且匹配目标路径）或 `"failed"` / OOM / 超时。"""
 
         eff_wait = max(0.05, wait_seconds)
         start_wall = time.monotonic()
@@ -823,7 +1014,7 @@ class JadxPlugin:
             body = _safe_json_dict(resp)
             last_body = body
 
-            if resp.status_code == 503 or _is_oom_payload(body):
+            if _is_oom_payload(body):
                 self._mark_slot_oom(slot)
                 return "oom", body
 
@@ -832,10 +1023,27 @@ class JadxPlugin:
                 load_err = body.get("last_reload_error") or body.get("load_error")
                 if load_state == "failed" or load_err:
                     return "failed", body
-                if load_state == "loaded" or (
-                    body.get("apk_loaded") is True and load_state not in {"loading", "warming"}
+
+                analysis_lock = body.get("analysis_lock")
+                reload_pending = (
+                    body.get("reload_pending") is True
+                    or (isinstance(analysis_lock, Mapping) and analysis_lock.get("reload_pending") is True)
+                )
+                is_busy = body.get("busy") is True
+
+                if not is_busy and not reload_pending and (
+                    load_state == "loaded"
+                    or (body.get("apk_loaded") is True and load_state not in {"loading", "warming"})
                 ):
-                    return "loaded", body
+                    identity = body.get("apk_identity")
+                    ident_map = identity if isinstance(identity, Mapping) else {}
+                    raw_paths = ident_map.get("input_paths") or body.get("input_paths")
+                    if _input_paths_match_expected(
+                        raw_paths,
+                        expected_path=expected_path,
+                        expected_file_id=expected_file_id,
+                    ):
+                        return "loaded", body
 
             elapsed = max(time.monotonic() - start_wall, self._clock() - start_clock)
             if elapsed >= eff_wait:
@@ -867,68 +1075,84 @@ class JadxPlugin:
                         break
 
         if pending_slot is not None:
-            eff_wait = (
-                DEFAULT_LOAD_WAIT_SECONDS
-                if wait_seconds is None
-                else max(0.05, float(wait_seconds))
-            )
-            outcome, health_payload = await self._poll_load_ready(
-                pending_slot,
-                wait_seconds=eff_wait if wait_ready else 0.05,
-            )
-            if outcome == "loaded":
+            async with pending_slot.lock:
                 with self._lock:
-                    pending_slot.loaded_sha256 = norm_sha
-                    pending_slot.cached_sha256s.add(norm_sha)
-                    pending_slot.pending_sha256 = None
-                    pending_slot.loaded_path = pending_slot.loaded_path or path
-                    pending_slot.generation += 1
-                    pending_slot.last_used_ts = self._clock()
-                    pending_slot.warmup_status = "loaded"
-                if health_payload:
-                    self._update_slot_from_payload(pending_slot, health_payload)
-                return {
-                    "ok": True,
-                    "already_loaded": True,
-                    "instance_id": pending_slot.instance_id,
-                    "url": pending_slot.url,
-                    "sha256": pending_slot.loaded_sha256,
-                    "loaded_path": pending_slot.loaded_path or path,
-                    "package_name": pending_slot.package_name,
-                    "warmup_status": pending_slot.warmup_status,
-                    "generation": pending_slot.generation,
-                }
-            if outcome == "oom":
+                    if pending_slot.loaded_sha256 == norm_sha and not pending_slot.reloading:
+                        pending_slot.last_used_ts = self._clock()
+                        return {
+                            "ok": True,
+                            "already_loaded": True,
+                            "instance_id": pending_slot.instance_id,
+                            "url": pending_slot.url,
+                            "sha256": pending_slot.loaded_sha256,
+                            "loaded_path": pending_slot.loaded_path or path,
+                            "package_name": pending_slot.package_name,
+                            "warmup_status": pending_slot.warmup_status,
+                            "generation": pending_slot.generation,
+                        }
+                eff_wait = (
+                    DEFAULT_LOAD_WAIT_SECONDS
+                    if wait_seconds is None
+                    else max(0.05, float(wait_seconds))
+                )
+                outcome, health_payload = await self._poll_load_ready(
+                    pending_slot,
+                    wait_seconds=eff_wait if wait_ready else 0.05,
+                    expected_path=path,
+                )
+                if outcome == "loaded":
+                    with self._lock:
+                        pending_slot.loaded_sha256 = norm_sha
+                        pending_slot.cached_sha256s.add(norm_sha)
+                        pending_slot.pending_sha256 = None
+                        pending_slot.loaded_path = path
+                        pending_slot.generation += 1
+                        pending_slot.last_used_ts = self._clock()
+                        pending_slot.warmup_status = "loaded"
+                    if health_payload:
+                        self._update_slot_from_payload(pending_slot, health_payload)
+                    return {
+                        "ok": True,
+                        "already_loaded": True,
+                        "instance_id": pending_slot.instance_id,
+                        "url": pending_slot.url,
+                        "sha256": pending_slot.loaded_sha256,
+                        "loaded_path": pending_slot.loaded_path or path,
+                        "package_name": pending_slot.package_name,
+                        "warmup_status": pending_slot.warmup_status,
+                        "generation": pending_slot.generation,
+                    }
+                if outcome == "oom":
+                    return {
+                        "ok": False,
+                        "status": "oom",
+                        "instance_id": pending_slot.instance_id,
+                        "error": "oom_detected",
+                        "restart_required": True,
+                    }
+                if outcome == "failed":
+                    with self._lock:
+                        pending_slot.pending_sha256 = None
+                        pending_slot.warmup_status = "failed"
+                    return {
+                        "ok": False,
+                        "status": "load_failed",
+                        "instance_id": pending_slot.instance_id,
+                        "error": str(
+                            health_payload.get("last_reload_error")
+                            or health_payload.get("load_error")
+                            or "load_failed"
+                        ),
+                    }
                 return {
                     "ok": False,
-                    "status": "oom",
+                    "status": "warming",
+                    "retry_after": 3.0,
                     "instance_id": pending_slot.instance_id,
-                    "error": "oom_detected",
-                    "restart_required": True,
+                    "sha256": norm_sha,
+                    "loaded_path": path,
+                    "detail": health_payload,
                 }
-            if outcome == "failed":
-                with self._lock:
-                    pending_slot.pending_sha256 = None
-                    pending_slot.warmup_status = "failed"
-                return {
-                    "ok": False,
-                    "status": "load_failed",
-                    "instance_id": pending_slot.instance_id,
-                    "error": str(
-                        health_payload.get("last_reload_error")
-                        or health_payload.get("load_error")
-                        or "load_failed"
-                    ),
-                }
-            return {
-                "ok": False,
-                "status": "warming",
-                "retry_after": 3.0,
-                "instance_id": pending_slot.instance_id,
-                "sha256": norm_sha,
-                "loaded_path": path,
-                "detail": health_payload,
-            }
 
         slot = self._select_instance_for_load(norm_sha)
         if slot is None:
@@ -956,13 +1180,19 @@ class JadxPlugin:
                         "warmup_status": slot.warmup_status,
                         "generation": slot.generation,
                     }
-                if slot.inflight > 0 and slot.loaded_sha256 != norm_sha:
+                if (
+                    (slot.inflight > 0 and slot.loaded_sha256 != norm_sha)
+                    or (slot.pending_sha256 is not None and slot.pending_sha256 != norm_sha)
+                ):
                     return {
                         "ok": False,
                         "status": "pool_saturated",
                         "retry_after": 3.0,
                         "resident": self._resident_summary_locked(),
                     }
+                prev_pending_sha256 = slot.pending_sha256
+                prev_loaded_sha256 = slot.loaded_sha256
+                prev_package_name = slot.package_name
                 slot.reloading = True
                 slot.pending_sha256 = norm_sha
                 slot.warmup_status = "loading"
@@ -977,7 +1207,10 @@ class JadxPlugin:
                 )
                 if not res.get("ok"):
                     with self._lock:
-                        slot.pending_sha256 = None
+                        if res.get("http_status") == 409:
+                            slot.pending_sha256 = prev_pending_sha256
+                        else:
+                            slot.pending_sha256 = prev_pending_sha256
                     return res
 
                 http_status = res.get("http_status")
@@ -986,6 +1219,14 @@ class JadxPlugin:
                     or res.get("ready") is False
                     or (res.get("dispatched") is True and res.get("ready") is not True)
                 )
+
+                # Once replace load is accepted (202 / async reload started), immediately
+                # clear old loaded_sha256 & package_name so reads for the old APK NEVER
+                # route to a slot that is now loading/loaded with a new APK.
+                if mode == "replace" and is_async_202:
+                    with self._lock:
+                        slot.loaded_sha256 = None
+                        slot.package_name = None
 
                 if is_async_202 and not wait_ready:
                     with self._lock:
@@ -1008,6 +1249,7 @@ class JadxPlugin:
                     outcome, health_payload = await self._poll_load_ready(
                         slot,
                         wait_seconds=eff_wait,
+                        expected_path=path,
                     )
                     if outcome == "oom":
                         return {
@@ -1021,6 +1263,13 @@ class JadxPlugin:
                         with self._lock:
                             slot.pending_sha256 = None
                             slot.warmup_status = "failed"
+                            if (
+                                mode == "replace"
+                                and health_payload.get("apk_loaded") is True
+                                and prev_loaded_sha256 is not None
+                            ):
+                                slot.loaded_sha256 = prev_loaded_sha256
+                                slot.package_name = prev_package_name
                         return {
                             "ok": False,
                             "status": "load_failed",
@@ -1061,6 +1310,8 @@ class JadxPlugin:
                     slot.warmup_status = "loaded"
                 if health_payload:
                     self._update_slot_from_payload(slot, health_payload)
+                else:
+                    self._update_slot_from_payload(slot, res)
                 res.setdefault("sha256", slot.loaded_sha256)
                 res.setdefault("loaded_path", path)
                 res.setdefault("already_loaded", False)
@@ -1068,7 +1319,8 @@ class JadxPlugin:
                 return res
             except BaseException:
                 with self._lock:
-                    slot.pending_sha256 = None
+                    if slot.pending_sha256 == norm_sha:
+                        slot.pending_sha256 = prev_pending_sha256
                 raise
             finally:
                 with self._lock:
@@ -1088,6 +1340,31 @@ class JadxPlugin:
     ) -> dict[str, Any]:
         """向严格匹配目标 APK 的 Delamain 实例发起一次 REST 请求。"""
 
+        return await _hop_to_owner_loop(
+            self._request_impl(
+                method,
+                endpoint,
+                params=params,
+                json_body=json_body,
+                sha256=sha256,
+                instance_id=instance_id,
+                auto_load_path=auto_load_path,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+
+    async def _request_impl(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        sha256: str | None = None,
+        instance_id: str | None = None,
+        auto_load_path: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
         if not self.config.enabled:
             raise ToolInputError(
                 "JADX/Delamain 插件未启用（需设置 GHIDRA_MCP_JADX_ENABLED=true 并配置 GHIDRA_MCP_JADX_URLS）"
@@ -1099,7 +1376,7 @@ class JadxPlugin:
         if slot is None:
             assert norm_sha is not None
             if auto_load_path:
-                load_res = await self.ensure_loaded(
+                load_res = await self._ensure_loaded_impl(
                     auto_load_path,
                     sha256=norm_sha,
                     wait_seconds=timeout_seconds,
@@ -1124,6 +1401,35 @@ class JadxPlugin:
             json_body=json_body,
             timeout_seconds=timeout_seconds,
         )
+
+    async def _probe_and_clear_if_unloaded(self, slot: JadxInstanceSlot) -> None:
+        """收到 503 apk_not_ready 后探测 /health，若 sidecar 已重启为空闲则清除过期的 loaded_sha256。"""
+
+        try:
+            client = self._get_client(slot)
+            resp = await client.get(
+                "/health",
+                timeout=_build_httpx_timeout(DEFAULT_HEALTH_TIMEOUT_SECONDS),
+            )
+        except Exception:
+            return
+        health_body = _safe_json_dict(resp)
+        if _is_oom_payload(health_body):
+            self._mark_slot_oom(slot)
+            return
+        if resp.status_code != 200:
+            return
+        load_state = str(health_body.get("load_state") or "").strip().lower()
+        apk_loaded = health_body.get("apk_loaded")
+        is_busy = health_body.get("busy") is True
+        if load_state == "idle" or (apk_loaded is False and not is_busy):
+            with self._lock:
+                if not slot.reloading:
+                    slot.loaded_sha256 = None
+                    slot.delamain_input_hash = None
+                    slot.loaded_path = None
+                    slot.package_name = None
+                    slot.warmup_status = load_state or "idle"
 
     async def _send_to_slot(
         self,
@@ -1233,12 +1539,15 @@ class JadxPlugin:
             if status_code == 503:
                 self._record_metrics(elapsed_ms=elapsed_ms, failed=True)
                 body = _safe_json_dict(response)
+                err_code = body.get("error") or "service_busy_or_warming"
+                if err_code == "apk_not_ready":
+                    await self._probe_and_clear_if_unloaded(slot)
                 out: dict[str, Any] = {
                     "ok": False,
                     "status": "busy",
                     "http_status": 503,
                     "instance_id": slot.instance_id,
-                    "error": body.get("error") or "service_busy_or_warming",
+                    "error": err_code,
                     "latency_ms": round(elapsed_ms, 2),
                 }
                 if "retry_after" in body:
@@ -1335,6 +1644,20 @@ class JadxPlugin:
     ) -> dict[str, Any]:
         """并发探测全部实例的 `/health`（已加载时同步探测 `/index-stats`）并刷新槽位状态。"""
 
+        return await _hop_to_owner_loop(
+            self._health_check_impl(
+                timeout_seconds=timeout_seconds,
+                file_store=file_store,
+            )
+        )
+
+    async def _health_check_impl(
+        self,
+        *,
+        timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+        file_store: Any | None = None,
+    ) -> dict[str, Any]:
+
         probe_timeout = max(0.05, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
 
         async def _probe(slot: JadxInstanceSlot) -> dict[str, Any]:
@@ -1375,11 +1698,16 @@ class JadxPlugin:
                 info["http_status"] = health_resp.status_code
                 health_body = _safe_json_dict(health_resp)
 
-                if health_resp.status_code == 503 or _is_oom_payload(health_body):
+                if _is_oom_payload(health_body):
                     self._mark_slot_oom(slot)
                     info["healthy"] = False
                     info["oom_detected"] = True
                     info["reason"] = "oom_detected"
+                    if health_body:
+                        info["detail"] = health_body
+                elif health_resp.status_code == 503:
+                    info["healthy"] = False
+                    info["reason"] = str(health_body.get("error") or "service_unavailable")
                     if health_body:
                         info["detail"] = health_body
                 elif health_resp.status_code in {401, 403}:
@@ -1493,7 +1821,7 @@ class JadxPlugin:
                     slot_state = "misconfigured"
                 elif slot.breaker.state == "open":
                     slot_state = "open"
-                elif slot.inflight > 0 or slot.reloading:
+                elif slot.busy:
                     slot_state = "busy"
                 else:
                     slot_state = "idle"
@@ -1561,4 +1889,5 @@ __all__ = [
     "JadxPluginConfig",
     "JadxUnavailableError",
     "MAX_TIMEOUT_SECONDS",
+    "run_coro_on_jadx_loop",
 ]

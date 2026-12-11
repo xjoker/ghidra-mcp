@@ -162,7 +162,13 @@ _REGISTER_NATIVES_COMMENT_RE = re.compile(
 )
 
 _CODE_SEARCH_MAX_WAIT_SECONDS = 20.0
-_CODE_SEARCH_TERMINAL_STATES = frozenset({"done", "completed", "finished", "failed", "error", "cancelled"})
+_CODE_SEARCH_TERMINAL_STATES = frozenset(
+    {"done", "completed", "finished", "failed", "error", "cancelled", "timed_out"}
+)
+_NON_FALLBACK_STATUSES = frozenset(
+    {"ambiguous_overload", "timeout", "timed_out", "unauthorized", "conflict", "unavailable"}
+)
+_NON_FALLBACK_HTTP_CODES = frozenset({300, 401, 409, 503, 504})
 
 # ---- 专用后台事件循环线程（保证 sandbox 同步调用与持久 httpx/Lock 同环） --------------------
 
@@ -272,16 +278,38 @@ def _try_content_addressed_mount_path(
         by_sha_dir.mkdir(parents=True, exist_ok=True)
         alias_path = by_sha_dir / f"{eff_sha}{ext}"
         rel_target = f"../{stored.file_id}/data/{stored.name}"
-        if alias_path.is_symlink() and not alias_path.exists():
+        expected_target = (by_sha_dir / rel_target).resolve()
+
+        def _atomic_symlink() -> bool:
+            tmp_link = by_sha_dir / f".{eff_sha}{ext}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
-                alias_path.unlink()
+                tmp_link.unlink(missing_ok=True)
+                os.symlink(rel_target, tmp_link)
+                os.replace(tmp_link, alias_path)
+                return True
             except OSError:
-                return fallback
-        if not alias_path.exists() and not alias_path.is_symlink():
+                try:
+                    tmp_link.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
+
+        if alias_path.is_symlink():
+            need_replace = False
             try:
-                os.symlink(rel_target, alias_path)
-            except FileExistsError:
-                pass
+                current_link = os.readlink(alias_path)
+                if current_link != rel_target:
+                    if (by_sha_dir / current_link).resolve() != expected_target:
+                        need_replace = True
+                elif not alias_path.exists():
+                    need_replace = True
+            except OSError:
+                need_replace = True
+            if need_replace and not _atomic_symlink():
+                return fallback
+        elif not alias_path.exists():
+            if not _atomic_symlink():
+                return fallback
         if alias_path.exists():
             return f"{mount}/by-sha/{eff_sha}{ext}"
     except OSError:
@@ -334,12 +362,18 @@ def _resolve_file_target(
             raise ToolInputError(str(error)) from error
         stored = _walk_to_jadx_container(file_store, stored)
         mount = (plugin.config.files_mount or "/files").rstrip("/") or "/files"
-        stored_sha = getattr(stored, "sha256", None)
-        eff_sha = norm_sha or (
-            str(stored_sha).strip().lower()
-            if isinstance(stored_sha, str) and stored_sha.strip()
+        stored_sha_raw = getattr(stored, "sha256", None)
+        stored_sha = (
+            str(stored_sha_raw).strip().lower()
+            if isinstance(stored_sha_raw, str) and stored_sha_raw.strip()
             else None
         )
+        if stored_sha is not None:
+            if norm_sha is not None and norm_sha != stored_sha:
+                raise ToolInputError("传入的 sha256 与已存储文件的 sha256 不一致")
+            eff_sha = stored_sha
+        else:
+            eff_sha = norm_sha
         mount_path = _try_content_addressed_mount_path(file_store, stored, eff_sha, mount)
         return _ResolvedJadxTarget(
             mount_path=mount_path,
@@ -571,6 +605,17 @@ def _join_list_param(raw: Any) -> str | None:
 def _is_decompile_failure(payload: Any) -> bool:
     if not isinstance(payload, Mapping):
         return False
+    status_str = str(payload.get("status") or "").strip().lower()
+    if status_str in _NON_FALLBACK_STATUSES:
+        return False
+    http_status = payload.get("http_status") or payload.get("status_code")
+    if isinstance(http_status, int) and http_status in _NON_FALLBACK_HTTP_CODES:
+        return False
+    if payload.get("available_descriptors") is not None:
+        return False
+    err_text = str(payload.get("error") or "").strip().lower()
+    if "timeout" in err_text or "timed out" in err_text or "ambiguous" in err_text:
+        return False
     if payload.get("ok") is False:
         return True
     quality = str(payload.get("decompile_quality") or "").strip().lower()
@@ -587,6 +632,8 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
 
     by_symbol: dict[str, dict[str, Any]] = {}
     by_class_method: dict[tuple[str, str], dict[str, Any]] = {}
+    by_class_method_sig: dict[tuple[str, str, str], dict[str, Any]] = {}
+    by_method_sig: dict[tuple[str, str], list[dict[str, Any]]] = {}
     api = workspace.get(program_id)
     program = api.getCurrentProgram()
 
@@ -600,7 +647,8 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
             1000,
             None,
         )
-        for item in report.get("static", []) or []:
+        static_rows = report.get("static_exports") or report.get("static") or []
+        for item in static_rows:
             if not isinstance(item, Mapping):
                 continue
             sym_name = str(item.get("symbol") or item.get("name") or "").strip()
@@ -608,33 +656,47 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
             if sym_name:
                 rec = {
                     "native_address": addr,
-                    "native_name": sym_name,
+                    "native_name": str(item.get("function") or sym_name).strip(),
                     "source": "ghidra_static_export",
                 }
                 by_symbol.setdefault(sym_name, rec)
-                cls_name = str(item.get("class") or item.get("class_name") or "").strip()
+                cls_name = str(
+                    item.get("java_class") or item.get("class") or item.get("class_name") or ""
+                ).strip()
                 m_name = str(item.get("method") or item.get("method_name") or "").strip()
                 if cls_name and m_name:
                     by_class_method.setdefault((cls_name.replace("/", "."), m_name), rec)
-        for tbl in report.get("dynamic", []) or []:
+        dynamic_tables = report.get("registered_tables") or report.get("dynamic") or []
+        for tbl in dynamic_tables:
             if not isinstance(tbl, Mapping):
                 continue
-            cls_name = str(tbl.get("class") or tbl.get("class_name") or "").replace("/", ".").strip()
+            tbl_cls = str(tbl.get("class") or tbl.get("class_name") or "").replace("/", ".").strip()
             for entry in tbl.get("methods", []) or []:
                 if not isinstance(entry, Mapping):
                     continue
+                cls_name = (
+                    str(entry.get("class") or entry.get("class_name") or "").replace("/", ".").strip()
+                    or tbl_cls
+                )
                 m_name = str(entry.get("name") or "").strip()
-                addr = str(entry.get("address") or entry.get("fn_ptr") or "").strip()
+                sig = str(entry.get("signature") or "").strip()
+                addr = str(
+                    entry.get("implementation") or entry.get("address") or entry.get("fn_ptr") or ""
+                ).strip()
                 fn_name = str(entry.get("function") or entry.get("name") or "").strip()
-                if cls_name and m_name and addr:
-                    by_class_method.setdefault(
-                        (cls_name, m_name),
-                        {
-                            "native_address": addr,
-                            "native_name": fn_name or m_name,
-                            "source": "ghidra_dynamic_table",
-                        },
-                    )
+                if m_name and addr:
+                    dyn_rec: dict[str, Any] = {
+                        "native_address": addr,
+                        "native_name": fn_name or m_name,
+                        "source": "ghidra_dynamic_table",
+                    }
+                    if sig:
+                        dyn_rec["signature"] = sig
+                        by_method_sig.setdefault((m_name, sig), []).append(dyn_rec)
+                    if cls_name:
+                        by_class_method.setdefault((cls_name, m_name), dyn_rec)
+                        if sig:
+                            by_class_method_sig.setdefault((cls_name, m_name, sig), dyn_rec)
     except Exception:
         pass
 
@@ -675,16 +737,28 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
                 for match in _REGISTER_NATIVES_COMMENT_RE.finditer(comment):
                     cls_norm = match.group(1).strip().lstrip("L").rstrip(";").replace("/", ".")
                     m_name = match.group(2).strip()
-                    by_class_method[(cls_norm, m_name)] = {
+                    sig_norm = match.group(3).strip()
+                    rec_comment = {
                         "native_address": addr_str,
                         "native_name": fn_name,
                         "source": "unidbg_apply_unpack_comment",
-                        "signature": match.group(3).strip(),
+                        "signature": sig_norm,
                     }
+                    by_class_method[(cls_norm, m_name)] = rec_comment
+                    if sig_norm:
+                        by_class_method_sig[(cls_norm, m_name, sig_norm)] = rec_comment
     except Exception:
         pass
 
-    return {"by_symbol": by_symbol, "by_class_method": by_class_method}
+    unique_method_sig = {
+        k: recs[0] for k, recs in by_method_sig.items() if len(recs) == 1
+    }
+    return {
+        "by_symbol": by_symbol,
+        "by_class_method": by_class_method,
+        "by_class_method_sig": by_class_method_sig,
+        "by_method_sig": unique_method_sig,
+    }
 
 
 def _extract_native_methods_from_surface(surface: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -710,7 +784,8 @@ def _extract_native_methods_from_surface(surface: Mapping[str, Any]) -> list[dic
             or ""
         ).strip()
         jni_candidates: list[str] = []
-        for key in ("jni_short_name", "jni_long_name", "jni_symbol", "jni_name", "symbol"):
+        has_long_name = isinstance(item.get("jni_long_name"), str) and bool(item["jni_long_name"].strip())
+        for key in ("jni_long_name", "jni_short_name", "jni_symbol", "jni_name", "symbol"):
             val = item.get(key)
             if isinstance(val, str) and val.strip():
                 jni_candidates.append(val.strip())
@@ -730,6 +805,7 @@ def _extract_native_methods_from_surface(surface: Mapping[str, Any]) -> list[dic
                 "method_name": m_name,
                 "signature": sig or None,
                 "jni_candidates": list(dict.fromkeys(jni_candidates)),
+                "has_long_name": has_long_name,
             }
         )
     return out
@@ -935,23 +1011,30 @@ async def _dispatch_jadx_action(
             raise ToolInputError(
                 "call_graph 的 kind 必须是 callers_chain、callees_chain、method_callees 或 export"
             )
-        eff_cls = _pick(class_name, "class_name")
+        eff_cls = _pick(class_name, "class_name", _pick(None, "class"))
         if not isinstance(eff_cls, str) or not eff_cls.strip():
             raise ToolInputError("call_graph 动作必须提供非空 class_name")
-        params = {"class_name": eff_cls.strip()}
-        eff_method = _pick(method_name, "method_name")
-        if eff_kind == "method_callees":
-            if not isinstance(eff_method, str) or not eff_method.strip():
-                raise ToolInputError("call_graph(kind='method_callees') 必须提供非空 method_name")
-            params["method_name"] = eff_method.strip()
-        elif isinstance(eff_method, str) and eff_method.strip():
-            params["method_name"] = eff_method.strip()
+        eff_method = _pick(method_name, "method_name", _pick(None, "method"))
         eff_sig = _pick(method_signature, "method_signature")
-        if isinstance(eff_sig, str) and eff_sig.strip():
-            params["method_signature"] = eff_sig.strip()
-        eff_depth = _parse_optional_pos_int(_pick(None, "max_depth", _pick(None, "depth")), "max_depth")
-        if eff_depth is not None:
-            params["max_depth"] = eff_depth
+        eff_depth = _parse_optional_pos_int(_pick(None, "depth", _pick(None, "max_depth")), "depth")
+        if eff_kind == "export":
+            params = {"class": eff_cls.strip()}
+            if isinstance(eff_method, str) and eff_method.strip():
+                params["method"] = eff_method.strip()
+            if eff_depth is not None:
+                params["depth"] = eff_depth
+        else:
+            params = {"class_name": eff_cls.strip()}
+            if eff_kind == "method_callees":
+                if not isinstance(eff_method, str) or not eff_method.strip():
+                    raise ToolInputError("call_graph(kind='method_callees') 必须提供非空 method_name")
+                params["method_name"] = eff_method.strip()
+            elif isinstance(eff_method, str) and eff_method.strip():
+                params["method_name"] = eff_method.strip()
+            if isinstance(eff_sig, str) and eff_sig.strip():
+                params["method_signature"] = eff_sig.strip()
+            if eff_depth is not None:
+                params["depth"] = eff_depth
         eff_max_nodes = _parse_optional_pos_int(
             _pick(None, "max_nodes", _pick(limit, "limit", _pick(count, "count"))),
             "limit",
@@ -979,10 +1062,10 @@ async def _dispatch_jadx_action(
             raise ToolInputError("batch 的 kind 必须是 classes、methods 或 xrefs")
         params = {}
         if eff_kind == "classes":
-            joined = _join_list_param(_pick(None, "classes", _pick(None, "class_names")))
+            joined = _join_list_param(_pick(None, "class_names", _pick(None, "classes")))
             if not joined:
-                raise ToolInputError("batch(kind='classes') 必须在 args 中提供非空 classes 列表")
-            params["classes"] = joined
+                raise ToolInputError("batch(kind='classes') 必须在 args 中提供非空 class_names 或 classes 列表")
+            params["class_names"] = joined
         elif eff_kind == "methods":
             joined = _join_list_param(_pick(None, "methods", _pick(None, "targets")))
             if not joined:
@@ -1045,10 +1128,12 @@ async def _dispatch_jadx_action(
                 params["mode"] = "search"
             if isinstance(eff_query, str) and eff_query.strip():
                 params["query"] = eff_query.strip()
-            for k in ("name", "locale"):
-                v = _pick(None, k)
-                if isinstance(v, str) and v.strip():
-                    params[k] = v.strip()
+            str_key = _pick(None, "key", _pick(None, "name"))
+            if isinstance(str_key, str) and str_key.strip():
+                params["key"] = str_key.strip()
+            locale_val = _pick(None, "locale")
+            if isinstance(locale_val, str) and locale_val.strip():
+                params["locale"] = locale_val.strip()
         elif eff_kind == "resolve_id":
             res_id = _pick(None, "id", _pick(None, "resource_id", eff_query))
             res_name = _pick(None, "name")
@@ -1063,10 +1148,14 @@ async def _dispatch_jadx_action(
             if isinstance(res_type, str) and res_type.strip():
                 params["type"] = res_type.strip()
         elif eff_kind == "xml":
-            res_name = _pick(None, "resource", _pick(None, "name", _pick(None, "resource_name", eff_query)))
+            res_name = _pick(
+                None,
+                "file_name",
+                _pick(None, "resource", _pick(None, "name", _pick(None, "resource_name", eff_query))),
+            )
             if not isinstance(res_name, str) or not res_name.strip():
-                raise ToolInputError("resources(kind='xml') 必须提供 resource、name 或 query")
-            params["resource"] = res_name.strip()
+                raise ToolInputError("resources(kind='xml') 必须提供 file_name、resource、name 或 query")
+            params["file_name"] = res_name.strip()
             if eff_chunk is not None:
                 params["chunk"] = eff_chunk
         elif eff_kind == "config_strings":
@@ -1099,8 +1188,19 @@ async def _dispatch_jadx_action(
             timeout_seconds=eff_timeout,
             auto_load_path=resolved.mount_path,
         )
+        if isinstance(surface, Mapping) and surface.get("ok") is False:
+            out_err = dict(surface)
+            out_err.setdefault("program_id", resolved.program_id)
+            out_err.setdefault("file_id", resolved.file_id)
+            return out_err
+
         java_natives = _extract_native_methods_from_surface(surface)
-        ghidra_index: dict[str, Any] = {"by_symbol": {}, "by_class_method": {}}
+        ghidra_index: dict[str, Any] = {
+            "by_symbol": {},
+            "by_class_method": {},
+            "by_class_method_sig": {},
+            "by_method_sig": {},
+        }
         if resolved.program_id and workspace is not None:
             try:
                 contains_fn = getattr(workspace, "contains", None)
@@ -1110,36 +1210,56 @@ async def _dispatch_jadx_action(
                         _extract_ghidra_jni_index, workspace, resolved.program_id
                     )
             except Exception:
-                ghidra_index = {"by_symbol": {}, "by_class_method": {}}
+                ghidra_index = {
+                    "by_symbol": {},
+                    "by_class_method": {},
+                    "by_class_method_sig": {},
+                    "by_method_sig": {},
+                }
 
         by_symbol = ghidra_index["by_symbol"]
         by_class_method = ghidra_index["by_class_method"]
+        by_class_method_sig = ghidra_index.get("by_class_method_sig", {})
+        by_method_sig = ghidra_index.get("by_method_sig", {})
         resolved_bridges: list[dict[str, Any]] = []
         unresolved_java_natives: list[dict[str, Any]] = []
 
         for item in java_natives:
             cls_name = item["class_name"]
             m_name = item["method_name"]
+            item_sig = item["signature"]
             matched: dict[str, Any] | None = None
             matched_sym: str | None = None
 
+            # Pass 1: exact symbol match (jni_long_name is ordered before jni_short_name)
             for cand in item["jni_candidates"]:
                 if cand in by_symbol:
                     matched = by_symbol[cand]
                     matched_sym = cand
                     break
-                # 兼容重载修饰名（Java_pkg_Cls_method__...）
-                prefix = f"{cand}__"
-                for sym_key, sym_val in by_symbol.items():
-                    if sym_key.startswith(prefix):
-                        matched = sym_val
-                        matched_sym = sym_key
+
+            # Pass 2: prefix match for overloaded mangled exports only when no explicit jni_long_name was provided
+            if matched is None and not item.get("has_long_name"):
+                for cand in item["jni_candidates"]:
+                    prefix = f"{cand}__"
+                    for sym_key, sym_val in by_symbol.items():
+                        if sym_key.startswith(prefix):
+                            matched = sym_val
+                            matched_sym = sym_key
+                            break
+                    if matched is not None:
                         break
-                if matched is not None:
-                    break
+
+            if matched is None and item_sig and (cls_name, m_name, item_sig) in by_class_method_sig:
+                matched = by_class_method_sig[(cls_name, m_name, item_sig)]
+                matched_sym = item["jni_candidates"][0] if item["jni_candidates"] else None
 
             if matched is None and (cls_name, m_name) in by_class_method:
                 matched = by_class_method[(cls_name, m_name)]
+                matched_sym = item["jni_candidates"][0] if item["jni_candidates"] else None
+
+            if matched is None and item_sig and (m_name, item_sig) in by_method_sig:
+                matched = by_method_sig[(m_name, item_sig)]
                 matched_sym = item["jni_candidates"][0] if item["jni_candidates"] else None
 
             if matched is not None:
@@ -1147,7 +1267,7 @@ async def _dispatch_jadx_action(
                     {
                         "class_name": cls_name,
                         "method_name": m_name,
-                        "signature": matched.get("signature") or item["signature"],
+                        "signature": matched.get("signature") or item_sig,
                         "jni_symbol": matched_sym,
                         "native_address": matched.get("native_address"),
                         "native_name": matched.get("native_name"),
@@ -1159,7 +1279,7 @@ async def _dispatch_jadx_action(
                     {
                         "class_name": cls_name,
                         "method_name": m_name,
-                        "signature": item["signature"],
+                        "signature": item_sig,
                         "jni_candidates": item["jni_candidates"],
                     }
                 )
@@ -1178,7 +1298,7 @@ async def _dispatch_jadx_action(
                     plugin,
                     "GET",
                     "/callers-chain",
-                    params={"class_name": c, "max_depth": 4, "max_nodes": 20},
+                    params={"class_name": c, "depth": 4, "max_nodes": 20},
                     sha256=resolved.sha256,
                     instance_id=eff_instance_id,
                     timeout_seconds=min(eff_timeout or 10.0, 10.0),
@@ -1190,17 +1310,25 @@ async def _dispatch_jadx_action(
             callers_by_class: dict[str, Any] = {}
             for c, res in zip(top_classes, chain_results):
                 if isinstance(res, Mapping) and res.get("ok") is not False:
-                    callers_by_class[c] = res.get("callers") or res.get("chains") or res.get("paths") or res
+                    callers_by_class[c] = (
+                        res.get("layers")
+                        or res.get("callers")
+                        or res.get("chains")
+                        or res.get("paths")
+                        or res
+                    )
             for b in resolved_bridges:
                 c = b.get("class_name")
                 if isinstance(c, str) and c in callers_by_class:
                     b["java_callers"] = callers_by_class[c]
 
+        libs = surface.get("loaded_libraries") or surface.get("load_libraries") or surface.get("libraries") or []
         out_payload: dict[str, Any] = {
             "ok": True,
             "program_id": resolved.program_id,
             "file_id": resolved.file_id,
-            "load_libraries": surface.get("load_libraries") or surface.get("libraries") or [],
+            "loaded_libraries": libs,
+            "load_libraries": libs,
             "resolved_bridges": resolved_bridges[:eff_limit],
             "unresolved_java_natives": unresolved_java_natives[:eff_limit],
             "summary": {
@@ -1266,31 +1394,30 @@ async def _dispatch_jadx_action(
             )
 
         if eff_kind == "code":
-            body: dict[str, Any] = {"search_term": eff_query, "query": eff_query}
+            submit_params: dict[str, Any] = {
+                "search_term": eff_query,
+                "search_in": "code",
+            }
             eff_pkg = _pick(package, "package")
             if isinstance(eff_pkg, str) and eff_pkg.strip():
-                body["package"] = eff_pkg.strip()
+                submit_params["package"] = eff_pkg.strip()
             eff_excl = _pick(exclude, "exclude")
             if isinstance(eff_excl, str) and eff_excl.strip():
-                body["exclude"] = eff_excl.strip()
+                submit_params["exclude"] = eff_excl.strip()
             eff_mm = _pick(match_mode, "match_mode")
             if eff_mm is not None:
                 mm_norm = str(eff_mm).strip().lower()
                 if mm_norm not in _SEARCH_MATCH_MODES:
                     raise ToolInputError("match_mode 必须是 substring、exact、prefix 或 regex")
-                body["match_mode"] = mm_norm
+                submit_params["match_mode"] = mm_norm
             eff_offset = _parse_optional_non_neg_int(_pick(offset, "offset"), "offset")
-            if eff_offset is not None:
-                body["offset"] = eff_offset
             eff_count = _parse_optional_pos_int(_pick(count, "count", _pick(limit, "limit")), "count")
-            if eff_count is not None:
-                body["count"] = eff_count
 
             submitted = await _plugin_request(
                 plugin,
                 "POST",
                 "/submit-code-search",
-                json_body=body,
+                params=submit_params,
                 sha256=resolved.sha256,
                 instance_id=eff_instance_id,
                 timeout_seconds=eff_timeout,
@@ -1300,22 +1427,33 @@ async def _dispatch_jadx_action(
             if not ticket:
                 return submitted
             status_val = str(submitted.get("status") or "").strip().lower()
-            if status_val in _CODE_SEARCH_TERMINAL_STATES:
+            if status_val in {"failed", "error", "cancelled", "timed_out"}:
                 return submitted
+
+            poll_params: dict[str, Any] = {"ticket": str(ticket)}
+            if eff_offset is not None:
+                poll_params["offset"] = eff_offset
+            if eff_count is not None:
+                poll_params["count"] = eff_count
 
             pinned_instance = submitted.get("instance_id") or eff_instance_id
             wait_budget = min(eff_timeout if eff_timeout is not None else _CODE_SEARCH_MAX_WAIT_SECONDS, _CODE_SEARCH_MAX_WAIT_SECONDS)
             deadline = time.monotonic() + max(0.5, wait_budget)
             poll_interval = 0.15
             latest = dict(submitted)
-            while time.monotonic() < deadline:
-                await asyncio.sleep(poll_interval)
-                poll_interval = min(0.5, poll_interval * 1.5)
+            immediate_fetch = status_val in {"done", "completed", "finished"}
+            while True:
+                if not immediate_fetch:
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(poll_interval)
+                    poll_interval = min(0.5, poll_interval * 1.5)
+                immediate_fetch = False
                 polled = await _plugin_request(
                     plugin,
                     "GET",
                     "/code-search-status",
-                    params={"ticket": str(ticket)},
+                    params=poll_params,
                     sha256=resolved.sha256,
                     instance_id=pinned_instance,
                     timeout_seconds=min(10.0, max(1.0, deadline - time.monotonic() + 1.0)),
@@ -1323,8 +1461,16 @@ async def _dispatch_jadx_action(
                 latest = dict(polled)
                 latest.setdefault("ticket", str(ticket))
                 polled_state = str(polled.get("status") or "").strip().lower()
-                if polled_state in _CODE_SEARCH_TERMINAL_STATES or polled.get("done") is True:
+                if (
+                    "classes" in polled
+                    or polled.get("type") == "class-list"
+                    or polled_state in _CODE_SEARCH_TERMINAL_STATES
+                    or polled.get("done") is True
+                    or polled.get("ok") is False
+                ):
                     return latest
+                if time.monotonic() >= deadline:
+                    break
             latest.setdefault("ticket", str(ticket))
             latest.setdefault("status", "running")
             latest.setdefault(
@@ -1691,7 +1837,7 @@ def build_jadx_sandbox_api(
 
     def batch_source(classes: list[str] | str, **kwargs: Any) -> dict[str, Any]:
         extra_args = dict(kwargs.pop("args", None) or {})
-        extra_args["classes"] = classes
+        extra_args["class_names"] = classes
         return _call("batch", kind="classes", args=extra_args, **kwargs)
 
     def batch_methods(methods: list[str] | str, **kwargs: Any) -> dict[str, Any]:

@@ -936,3 +936,433 @@ def test_feedback_rows_40_41_42_46_and_prompts_jadx_enabled(transfer: Any) -> No
     prompt_names = [p.name for p in asyncio.run(app.list_prompts())]
     assert "android_jni_audit" in prompt_names
 
+
+def test_jadx_audit_p0_p1_protocol_jni_bridge_http300_and_by_sha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import os
+    from types import SimpleNamespace
+    from ghidra_mcp.files import FileStore
+    from ghidra_mcp.tools import android as android_mod
+    from ghidra_mcp.tools.jadx_plugin_tools import (
+        _dispatch_jadx_action,
+        _resolve_file_target,
+        build_jadx_sandbox_api,
+    )
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    store = FileStore(tmp_path / "files")
+    apk_bytes = b"PK\x03\x04audit-test-apk"
+    stored_apk = store.add_export("audit.apk", lambda s: s.write(apk_bytes))
+    apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+
+    recorded: list[tuple[str, str, dict[str, Any]]] = []
+    status_polls: dict[str, int] = {}
+
+    class _AuditStubPlugin:
+        def __init__(self) -> None:
+            self.config = JadxPluginConfig(
+                enabled=True, urls=("http://delamain-1:8650",), files_mount="/files"
+            )
+            self.enabled = True
+            self.native_surface_fail = False
+
+        def stats(self) -> dict[str, Any]:
+            return {"enabled": True, "instances_total": 1, "instances_healthy": 1}
+
+        async def request(
+            self,
+            method: str,
+            endpoint: str,
+            *,
+            params: Any = None,
+            json_body: Any = None,
+            sha256: str | None = None,
+            instance_id: str | None = None,
+            timeout_seconds: float | None = None,
+            auto_load_path: str | None = None,
+        ) -> dict[str, Any]:
+            recorded.append(
+                (method, endpoint, {"params": params, "json_body": json_body, "sha256": sha256})
+            )
+            if endpoint == "/submit-code-search":
+                term = (params or {}).get("search_term")
+                if term == "cache_hit":
+                    return {"ok": True, "ticket": "tkt-cache", "status": "done", "instance_id": "delamain-1"}
+                return {"ok": True, "ticket": "tkt-live", "status": "running", "instance_id": "delamain-1"}
+            if endpoint == "/code-search-status":
+                tkt = (params or {}).get("ticket", "")
+                status_polls[tkt] = status_polls.get(tkt, 0) + 1
+                if status_polls[tkt] > 1:
+                    return {"ok": False, "http_status": 404, "error": "one-time ticket consumed"}
+                # Delamain omits status on class-list response!
+                return {"ok": True, "type": "class-list", "classes": ["com.audit.Target"]}
+            if endpoint == "/method-source":
+                return {
+                    "ok": False,
+                    "http_status": 300,
+                    "status": "ambiguous_overload",
+                    "available_descriptors": ["(I)V", "(Ljava/lang/String;)V"],
+                }
+            if endpoint == "/smali-of-method":
+                raise AssertionError("Smali fallback must NOT run on HTTP 300 ambiguous_overload")
+            if endpoint == "/native-surface":
+                if self.native_surface_fail:
+                    return {"ok": False, "http_status": 503, "error": "delamain warming up"}
+                return {
+                    "ok": True,
+                    "loaded_libraries": ["sec_core"],
+                    "native_methods": [
+                        {
+                            "class_name": "com.audit.Native",
+                            "method_name": "foo",
+                            "signature": "(I)V",
+                            "jni_short_name": "Java_com_audit_Native_foo",
+                            "jni_long_name": "Java_com_audit_Native_foo__I",
+                        },
+                        {
+                            "class_name": "com.audit.Native",
+                            "method_name": "foo",
+                            "signature": "(Ljava/lang/String;)V",
+                            "jni_short_name": "Java_com_audit_Native_foo",
+                            "jni_long_name": "Java_com_audit_Native_foo__Ljava_lang_String_2",
+                        },
+                        {
+                            "class_name": "com.audit.Native",
+                            "method_name": "dynBar",
+                            "signature": "([B)[B",
+                        },
+                    ],
+                }
+            if endpoint == "/callers-chain":
+                return {"ok": True, "layers": [[{"class": "com.audit.Entry", "method": "run"}]]}
+            return {"ok": True, "endpoint": endpoint, "params": params}
+
+    plugin = _AuditStubPlugin()
+
+    # P0-1a: code search uses query params (not json_body), puts offset/count on poll, stops on class-list
+    r_live = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            file_store=store,
+            action="search",
+            kind="code",
+            query="secret",
+            package="com.audit",
+            offset=10,
+            count=25,
+            file_id=stored_apk.file_id,
+        )
+    )
+    assert r_live["classes"] == ["com.audit.Target"]
+    assert status_polls["tkt-live"] == 1
+    submit_call = next(m for meth, ep, m in recorded if ep == "/submit-code-search")
+    assert submit_call["json_body"] is None
+    assert submit_call["params"]["search_term"] == "secret"
+    assert submit_call["params"]["search_in"] == "code"
+    assert submit_call["params"]["package"] == "com.audit"
+    assert "offset" not in submit_call["params"]
+    assert "count" not in submit_call["params"]
+    poll_call = next(m for meth, ep, m in recorded if ep == "/code-search-status")
+    assert poll_call["params"] == {"ticket": "tkt-live", "offset": 10, "count": 25}
+
+    # P0-1b: cache hit (status=="done" on submit) still fetches /code-search-status once
+    r_cache = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            file_store=store,
+            action="search",
+            kind="code",
+            query="cache_hit",
+            file_id=stored_apk.file_id,
+        )
+    )
+    assert r_cache["classes"] == ["com.audit.Target"]
+    assert status_polls["tkt-cache"] == 1
+
+    # P0-2: 5 exact REST parameter fixes
+    r_batch = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            action="batch",
+            kind="classes",
+            args={"classes": ["com.a.A", "com.a.B"]},
+        )
+    )
+    assert r_batch["params"]["class_names"] == "com.a.A,com.a.B"
+    assert "classes" not in r_batch["params"]
+
+    sb = build_jadx_sandbox_api(plugin, file_store=store)
+    r_sb_batch = sb["batch_source"](["com.a.C"])
+    assert r_sb_batch["params"]["class_names"] == "com.a.C"
+
+    r_xml = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            action="resources",
+            kind="xml",
+            args={"resource": "res/xml/network_security_config.xml"},
+        )
+    )
+    assert r_xml["params"]["file_name"] == "res/xml/network_security_config.xml"
+    assert "resource" not in r_xml["params"]
+
+    r_str_get = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            action="resources",
+            kind="strings",
+            mode="get",
+            args={"name": "app_name"},
+        )
+    )
+    assert r_str_get["params"]["key"] == "app_name"
+    assert "name" not in r_str_get["params"]
+
+    r_cg_exp = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            action="call_graph",
+            kind="export",
+            class_name="com.audit.Native",
+            method_name="foo",
+            args={"max_depth": 3},
+        )
+    )
+    assert r_cg_exp["params"]["class"] == "com.audit.Native"
+    assert r_cg_exp["params"]["method"] == "foo"
+    assert r_cg_exp["params"]["depth"] == 3
+    assert "class_name" not in r_cg_exp["params"]
+    assert "method_name" not in r_cg_exp["params"]
+    assert "max_depth" not in r_cg_exp["params"]
+
+    asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            action="call_graph",
+            kind="callers_chain",
+            class_name="com.audit.Native",
+            args={"max_depth": 5},
+        )
+    )
+    cg_chain_params = recorded[-1][2]["params"]
+    assert cg_chain_params["depth"] == 5
+    assert "max_depth" not in cg_chain_params
+
+    # P1: source HTTP 300 preserves available_descriptors without Smali fallback
+    r_300 = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            action="source",
+            class_name="com.audit.Native",
+            method_name="foo",
+        )
+    )
+    assert r_300["status"] == "ambiguous_overload"
+    assert r_300["available_descriptors"] == ["(I)V", "(Ljava/lang/String;)V"]
+    assert "fallback_to_smali" not in r_300
+
+    # P1: by-sha mismatch rejection & symlink verification/atomic replace
+    with pytest.raises(ToolInputError, match="sha256"):
+        _resolve_file_target(
+            plugin=plugin,
+            file_store=store,
+            file_id=stored_apk.file_id,
+            sha256="0" * 64,
+        )
+
+    by_sha_dir = store.root / "by-sha"
+    by_sha_dir.mkdir(parents=True, exist_ok=True)
+    alias_path = by_sha_dir / f"{apk_sha}.apk"
+    other_file = store.add_export("other.apk", lambda s: s.write(b"PK\x03\x04other"))
+    alias_path.unlink(missing_ok=True)
+    os.symlink(f"../{other_file.file_id}/data/other.apk", alias_path)
+    resolved_target = _resolve_file_target(
+        plugin=plugin,
+        file_store=store,
+        file_id=stored_apk.file_id,
+    )
+    assert resolved_target.mount_path == f"/files/by-sha/{apk_sha}.apk"
+    assert os.readlink(alias_path) == f"../{stored_apk.file_id}/data/{stored_apk.name}"
+
+    # P1: jni_bridge reads static_exports + registered_tables, matches jni_long_name first,
+    # reads loaded_libraries + layers, sends depth, and propagates /native-surface ok=False
+    monkeypatch.setattr(android_mod, "_run_scan_jni", lambda *_a, **_kw: object())
+    monkeypatch.setattr(
+        android_mod,
+        "_natives_report",
+        lambda *_a, **_kw: {
+            "static_exports": [
+                {
+                    "symbol": "Java_com_audit_Native_foo__I",
+                    "address": "0x200100",
+                    "function": "Java_com_audit_Native_foo__I",
+                    "java_class": "com.audit.Native",
+                    "method": "foo",
+                },
+                {
+                    "symbol": "Java_com_audit_Native_foo__Ljava_lang_String_2",
+                    "address": "0x200200",
+                    "function": "Java_com_audit_Native_foo__Ljava_lang_String_2",
+                    "java_class": "com.audit.Native",
+                    "method": "foo",
+                },
+            ],
+            "registered_tables": [
+                {
+                    "table_address": "0x300000",
+                    "methods": [
+                        {
+                            "name": "dynBar",
+                            "signature": "([B)[B",
+                            "implementation": "0x200300",
+                            "function": "sub_200300",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    class _FakeWs:
+        def resolve_program_id(self, pid: str) -> str:
+            return pid
+
+        def contains(self, pid: str) -> bool:
+            return True
+
+        def source_of(self, pid: str) -> dict[str, Any]:
+            return {"file_id": stored_apk.file_id}
+
+        def get(self, pid: str) -> Any:
+            prog = SimpleNamespace(
+                getFunctionManager=lambda: SimpleNamespace(getFunctions=lambda _f: iter(())),
+                getListing=lambda: SimpleNamespace(getComment=lambda _t, _a: None),
+            )
+            return SimpleNamespace(getCurrentProgram=lambda: prog)
+
+    bridge = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            file_store=store,
+            workspace=_FakeWs(),
+            action="jni_bridge",
+            program_id="p_audit",
+        )
+    )
+    assert bridge["ok"] is True
+    assert bridge["loaded_libraries"] == ["sec_core"]
+    assert bridge["summary"]["resolved_count"] == 3
+    addrs_by_sig = {b["signature"]: b["native_address"] for b in bridge["resolved_bridges"]}
+    assert addrs_by_sig["(I)V"] == "0x200100"
+    assert addrs_by_sig["(Ljava/lang/String;)V"] == "0x200200"
+    assert addrs_by_sig["([B)[B"] == "0x200300"
+    assert bridge["resolved_bridges"][0]["java_callers"] == [[{"class": "com.audit.Entry", "method": "run"}]]
+    chain_calls = [m["params"] for _, ep, m in recorded if ep == "/callers-chain" and "max_nodes" in (m["params"] or {})]
+    assert chain_calls and chain_calls[-1]["depth"] == 4 and "max_depth" not in chain_calls[-1]
+
+    plugin.native_surface_fail = True
+    failed_bridge = asyncio.run(
+        _dispatch_jadx_action(
+            plugin=plugin,
+            file_store=store,
+            workspace=_FakeWs(),
+            action="jni_bridge",
+            program_id="p_audit",
+        )
+    )
+    assert failed_bridge["ok"] is False
+    assert failed_bridge["http_status"] == 503
+
+
+def test_disassemble_range_read_lock_and_rb141_rows_49_54_56(tmp_path: Path) -> None:
+    from ghidra_mcp.facade import build_facade_registry
+    from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+    from ghidra_mcp.server import _PARALLEL_READ_TOOLS, _uses_read_lock
+    from ghidra_mcp.tools.navigation import ToolInputError, register_navigation_tools
+
+    # P1: disassemble_range has readOnlyHint=True and uses shared read lock
+    nav_reg = ToolRegistry(enabled_groups=(), max_default_tools=None)
+    register_navigation_tools(nav_reg, workspace=object())  # type: ignore[arg-type]
+    dr_tool = nav_reg.get("disassemble_range")
+    assert dr_tool is not None
+    assert dr_tool.annotations is not None and dr_tool.annotations.readOnlyHint is True
+    assert "disassemble_range" in _PARALLEL_READ_TOOLS
+    assert _uses_read_lock(dr_tool) is True
+
+    # RB141 rows 49, 54, 56
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    class _Runner:
+        def __init__(self) -> None:
+            self._locks = None
+
+        async def run_async(self, name: str, kwargs: dict[str, Any], **_extra: Any) -> dict[str, Any]:
+            recorded.append((name, dict(kwargs)))
+            if name == "decompile_function" and kwargs.get("address") == "0xdead":
+                raise ToolInputError("地址未包含在函数中：0xdead")
+            return {"ok": True, "tool": name, "kwargs": dict(kwargs)}
+
+        def run_sync(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+            recorded.append((name, dict(kwargs)))
+            return {"ok": True, "tool": name, "kwargs": dict(kwargs)}
+
+    _desc = "输入输出与副作用：测试桩。\n何时使用：单元测试。"
+    internal = ToolRegistry(enabled_groups=(), max_default_tools=None)
+    internal.register(
+        ToolDefinition("decompile_function", _desc, lambda program_id, address, max_chars=24000, force=False: {})
+    )
+    internal.register(
+        ToolDefinition("references_list", _desc, lambda program_id, address, limit=50: {})
+    )
+    internal.register(
+        ToolDefinition("unidbg_emulate", _desc, lambda action, args=None, **kw: {})
+    )
+
+    public = build_facade_registry(
+        internal,
+        _Runner(),
+        unidbg_plugin=_make_unidbg(True, tmp_path),
+        enabled_groups=("unidbg",),
+    )
+    handlers = {t.name: t.handler for t in public.enabled_tools()}
+
+    # Row 56: xrefs(kind="help") works without program_id; kind="refs" aliases "references"
+    xr_help = asyncio.run(handlers["xrefs"](kind="help"))
+    assert xr_help["tool"] == "xrefs"
+    assert "references" in xr_help["supported"]
+
+    xr_refs = asyncio.run(handlers["xrefs"](program_id="p1", kind="refs", target="0x401000"))
+    assert xr_refs["tool"] == "references_list"
+    assert xr_refs["kwargs"]["address"] == "0x401000"
+
+    with pytest.raises(ToolInputError, match="program_id"):
+        asyncio.run(handlers["xrefs"](kind="refs", target="0x401000"))
+
+    # Row 54: decompile(force=True) on unassigned address gives actionable hint
+    with pytest.raises(ToolInputError) as exc_info:
+        asyncio.run(handlers["decompile"](program_id="p1", address="0xdead", force=True))
+    msg = str(exc_info.value)
+    assert "function_create" in msg
+    assert "ghidra.disassemble" in msg
+
+    # Row 49: emulate accepts top-level dump_address/dump_size/read_memory/capture_dirty
+    emu_res = asyncio.run(
+        handlers["emulate"](
+            action="dump",
+            target="/files/a.so",
+            dump_address="0x1000",
+            dump_size=256,
+            read_memory=[{"address": "0x2000", "size": 16}],
+            capture_dirty=True,
+        )
+    )
+    passed_args = emu_res["kwargs"]["args"]
+    assert passed_args["dump_address"] == "0x1000"
+    assert passed_args["dump_size"] == 256
+    assert passed_args["read_memory"] == [{"address": "0x2000", "size": 16}]
+    assert passed_args["capture_dirty"] is True
+
+

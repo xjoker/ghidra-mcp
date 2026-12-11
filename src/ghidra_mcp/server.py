@@ -348,6 +348,7 @@ _PARALLEL_READ_TOOLS = frozenset(
         "data_type_get",
         "data_types_list",
         "decompile_function",
+        "disassemble_range",
         "elf_info",
         "function_get",
         "function_tags",

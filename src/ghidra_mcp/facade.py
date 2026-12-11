@@ -766,8 +766,8 @@ def build_facade_registry(
 
     # 4. xrefs
     async def xrefs(
-        program_id: str,
-        kind: str,
+        program_id: str | None = None,
+        kind: str = "help",
         target: str | None = None,
         focus: str | None = None,
         depth: int = 1,
@@ -782,7 +782,10 @@ def build_facade_registry(
                 {k: v[0] for k, v in _XREFS_KINDS.items()},
                 param_name="kind",
             )
+        if program_id is None or not str(program_id).strip():
+            raise ToolInputError("xrefs 必须提供 program_id（仅 kind='help' 可省略）")
         _XREFS_ALIASES: dict[str, tuple[str, str | None]] = {
+            "refs": ("references", None),
             "to": ("references", "to"),
             "refs_to": ("references", "to"),
             "from": ("references", "from"),
@@ -875,7 +878,16 @@ def build_facade_registry(
 
                 enricher = _enrich_decompile
 
-        return await runner.run_async("decompile_function", call_kwargs, post_unlock_enricher=enricher)
+        try:
+            return await runner.run_async("decompile_function", call_kwargs, post_unlock_enricher=enricher)
+        except ToolInputError as exc:
+            if force and "地址未包含在函数中" in str(exc):
+                raise ToolInputError(
+                    "地址未包含在任何 Ghidra 函数中（force=True 仅绕过混淆门禁，无法反编译未建函数的地址）；"
+                    "请先调用 edit(action='function_create', args={'address': ...}) 创建函数，"
+                    "或在 ghidra_exec 中使用 ghidra.disassemble(program_id, address) 查看指令。"
+                ) from exc
+            raise
 
     # 6. inspect
     async def inspect_tool(
@@ -1363,8 +1375,21 @@ def build_facade_registry(
             sha256: str | None = None,
             package_name: str | None = None,
             timeout_seconds: float | None = None,
+            dump_address: str | int | None = None,
+            dump_size: int | None = None,
+            read_memory: list[dict[str, Any]] | None = None,
+            capture_dirty: bool | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
+            merged_args = _copy_args(args)
+            if dump_address is not None and "dump_address" not in merged_args:
+                merged_args["dump_address"] = dump_address
+            if dump_size is not None and "dump_size" not in merged_args:
+                merged_args["dump_size"] = dump_size
+            if read_memory is not None and "read_memory" not in merged_args:
+                merged_args["read_memory"] = read_memory
+            if capture_dirty is not None and "capture_dirty" not in merged_args:
+                merged_args["capture_dirty"] = capture_dirty
             call_kwargs: dict[str, Any] = {
                 "action": action,
                 "target": target,
@@ -1384,7 +1409,7 @@ def build_facade_registry(
                 "sha256": sha256,
                 "package_name": package_name,
                 "timeout_seconds": timeout_seconds,
-                "args": args,
+                "args": merged_args or None,
             }
             _resolve_id_kwargs(call_kwargs)
             if internal_registry.get("unidbg_emulate") is not None:

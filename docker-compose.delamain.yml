@@ -43,6 +43,8 @@ services:
   delamain-1:
     <<: *delamain-common
     container_name: delamain-1
+    networks:
+      - ghidra-sidecar-net
     volumes:
       - "${JADX_FILES_DIR:-./data/files}:/files:ro"
       - delamain-1-indices:/data/indices
@@ -52,11 +54,17 @@ services:
   delamain-2:
     <<: *delamain-common
     container_name: delamain-2
+    networks:
+      - ghidra-sidecar-net
     volumes:
       - "${JADX_FILES_DIR:-./data/files}:/files:ro"
       - delamain-2-indices:/data/indices
       - delamain-2-output:/data/output
       - delamain-2-home:/home/jadx
+
+networks:
+  ghidra-sidecar-net:
+    name: ghidra-sidecar-net
 
 volumes:
   delamain-1-indices:

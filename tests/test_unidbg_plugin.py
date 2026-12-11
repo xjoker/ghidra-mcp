@@ -2344,4 +2344,76 @@ def test_wave2_unidbg_auto_package_name_missing_jni_hint_and_jni_natives_jadx_hi
     assert "jni_bridge" in res_on["jadx_hint"]
 
 
+def test_explicit_apk_path_does_not_infer_package_name_from_different_parent_apk(
+    uds_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: 调用方显式指定不同的 apk_path 时，不得从原 program_id/file_id 的父 APK 推导 package_name。"""
+
+    from ghidra_mcp import apk as apk_mod
+
+    captured_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if path == "/health":
+            return 200, {"status": "ok"}
+        if path == "/v1/jobs" and body is not None:
+            captured_specs.append(body)
+            return 200, {"ok": True, "status": "ok"}
+        return 404, {}
+
+    store = FileStore(tmp_path / "files")
+    apk_bytes_path = tmp_path / "parent.apk"
+    with zipfile.ZipFile(apk_bytes_path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"PARENT_AXML")
+        zf.writestr("lib/arm64-v8a/libdemo.so", b"\x7fELF\x02\x01\x01" + bytes(11) + b"\xb7\x00" + bytes(44))
+    stored_apk = store.add_export("parent.apk", lambda s: s.write(apk_bytes_path.read_bytes()))
+
+    monkeypatch.setattr(
+        apk_mod,
+        "parse_axml",
+        lambda _raw: apk_mod.Element(name="manifest", attributes={"package": "com.parent.wrong"}),
+    )
+
+    class _FakeWorkspace:
+        def source_of(self, program_id: str) -> dict[str, Any] | None:
+            if program_id == "p_apk":
+                return {"file_id": stored_apk.file_id, "member": "lib/arm64-v8a/libdemo.so"}
+            return None
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    files_mount="/files",
+                    timeout_seconds=10.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            reg = ToolRegistry()
+            register_unidbg_plugin_tools(reg, _FakeWorkspace(), plugin, file_store=store)
+            tool = next(t for t in reg.all_tools() if t.name == "unidbg_emulate")
+
+            res = await tool.handler(
+                action="call",
+                program_id="p_apk",
+                apk_path="/files/custom_override.apk",
+                entry="Java_com_demo_App_sign",
+            )
+            assert res["ok"] is True
+            assert len(captured_specs) == 1
+            assert captured_specs[0]["apk_path"] == "/files/custom_override.apk"
+            assert "package_name" not in captured_specs[0]
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+
 

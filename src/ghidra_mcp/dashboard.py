@@ -67,6 +67,8 @@ _CLIENT_ERROR_TYPES = frozenset(
     {
         "toolinputerror",
         "sandboxsecurityerror",
+        "sandboxerror",
+        "programbusyerror",
         "nameerror",
         "typeerror",
         "valueerror",
@@ -75,6 +77,9 @@ _CLIENT_ERROR_TYPES = frozenset(
         "attributeerror",
         "tool_input_error",
         "sandbox_security_error",
+        "sandbox_error",
+        "program_busy_error",
+        "program_busy",
     }
 )
 
@@ -1736,6 +1741,7 @@ html, body {
 .section:last-child {
   border-bottom: none;
   flex: 1;
+  min-height: 0;
 }
 
 .section-head {
@@ -2033,7 +2039,8 @@ tbody tr:last-child td {
 .error-list {
   display: flex;
   flex-direction: column;
-  max-height: 280px;
+  flex: 1;
+  min-height: 280px;
   overflow-y: auto;
 }
 

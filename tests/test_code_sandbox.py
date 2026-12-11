@@ -1513,6 +1513,93 @@ def test_parallel_uses_shared_bounded_pool_and_handles_nesting() -> None:
     assert nested["result"] == [[2, 3], [4, 5]]
 
 
+def test_safe_hasattr_getattr_and_bytearray_builtins() -> None:
+    script = """
+has_ping = hasattr(ghidra, "ping")
+has_missing = hasattr(ghidra, "does_not_exist")
+has_private = hasattr(ghidra, "__dict__")
+has_tuple_cls = hasattr((), "__class__")
+has_str_upper = hasattr("abc", "upper")
+
+ping_fn = getattr(ghidra, "ping")
+fallback = getattr(ghidra, "does_not_exist", "fallback_val")
+upper_val = getattr("abc", "upper")()
+
+ba = bytearray(b"\\x01\\x02\\x03")
+ba.append(4)
+ba.extend(b"\\x05\\x06")
+ba[0] ^= 0xff
+ba[1:3] = b"\\xaa\\xbb"
+ba_hex = ba.hex()
+ba_fromhex = bytearray.fromhex("414243").decode("ascii")
+is_ba = isinstance(ba, bytearray)
+is_ba_tuple = isinstance(ba, (bytes, bytearray))
+
+result = {
+    "has_ping": has_ping,
+    "has_missing": has_missing,
+    "has_private": has_private,
+    "has_tuple_cls": has_tuple_cls,
+    "has_str_upper": has_str_upper,
+    "ping": ping_fn(),
+    "fallback": fallback,
+    "upper_val": upper_val,
+    "ba_hex": ba_hex,
+    "ba_fromhex": ba_fromhex,
+    "is_ba": is_ba,
+    "is_ba_tuple": is_ba_tuple,
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api={"ping": lambda: "pong"})
+    assert out["ok"] is True
+    assert out["result"] == {
+        "has_ping": True,
+        "has_missing": False,
+        "has_private": False,
+        "has_tuple_cls": False,
+        "has_str_upper": True,
+        "ping": "pong",
+        "fallback": "fallback_val",
+        "upper_val": "ABC",
+        "ba_hex": "feaabb040506",
+        "ba_fromhex": "ABC",
+        "is_ba": True,
+        "is_ba_tuple": True,
+    }
+
+    # getattr on private/dunder attributes MUST raise SandboxSecurityError even with default.
+    for malicious in (
+        'getattr((), "__class__")',
+        'getattr((), "__class__", None)',
+        'getattr(ghidra, "_entries", None)',
+        'getattr(ghidra, "__dict__")',
+    ):
+        with pytest.raises(SandboxSecurityError):
+            execute_sandbox_script(malicious, ghidra_api={"ping": lambda: "pong"})
+
+    # Non-string attribute names raise TypeError.
+    with pytest.raises(TypeError):
+        execute_sandbox_script("getattr(ghidra, 123)", ghidra_api={})
+    with pytest.raises(TypeError):
+        execute_sandbox_script("hasattr(ghidra, 123)", ghidra_api={})
+
+    # Missing attribute without default raises AttributeError (catchable in sandbox).
+    out_missing = execute_sandbox_script(
+        'try:\n    getattr("abc", "nope")\nexcept AttributeError:\n    result = "caught"',
+        ghidra_api={},
+    )
+    assert out_missing["ok"] is True
+    assert out_missing["result"] == "caught"
+
+    # bytearray respects memory size caps.
+    with pytest.raises(SandboxError):
+        execute_sandbox_script(
+            "x = bytearray(1024) * 10000",
+            ghidra_api={},
+        )
+
+
+
 
 
 

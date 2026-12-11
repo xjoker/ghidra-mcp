@@ -25,7 +25,9 @@ import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.VM;
+import com.github.unidbg.linux.android.dvm.array.ArrayObject;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
+import com.github.unidbg.linux.android.dvm.jni.ProxyDvmObject;
 import com.github.unidbg.memory.MemRegion;
 import com.github.unidbg.memory.Memory;
 import com.github.unidbg.memory.MemoryBlock;
@@ -35,6 +37,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 import unicorn.UnicornConst;
@@ -90,6 +93,8 @@ public class UniversalHarness {
     private static final int MAX_OUT_BUF_BYTES = 1024 * 1024;
     private static final int MAX_TOTAL_NATIVE_ARG_BYTES = 4 * 1024 * 1024;
     private static final int MAX_BATCH_ARGS = 256;
+    private static final int MAX_SETUP_CALLS = 64;
+    private static final int MAX_ARRAY_NESTING_DEPTH = 16;
     private static final int MAX_INDIRECT_BRANCH_SITES = 256;
     private static final int DEFAULT_MAX_HITS_PER_SITE = 64;
     private static final int MAX_HITS_PER_SITE_CAP = 256;
@@ -509,6 +514,150 @@ public class UniversalHarness {
                 executionPhase = "post_mod_init";
             }
 
+            // Capture registered natives right after JNI_OnLoad for smart JNI shorthand matching
+            List<RegisteredNative> registeredNatives = vm != null
+                    ? collectRegisteredNatives(vm, module)
+                    : Collections.emptyList();
+
+            // Optional stateful init-chain (setup_calls): executes sequentially in the SAME emulator
+            // right after JNI_OnLoad / __mod_init_func and before the main action.
+            JsonArray setupCalls = null;
+            if (spec.has("setup_calls") && !spec.get("setup_calls").isJsonNull()) {
+                if (!spec.get("setup_calls").isJsonArray()) {
+                    throw new IllegalArgumentException("setup_calls must be a JSON array");
+                }
+                setupCalls = spec.getAsJsonArray("setup_calls");
+                if (setupCalls.size() > MAX_SETUP_CALLS) {
+                    throw new IllegalArgumentException(
+                            "setup_calls exceeds maximum allowed calls (" + MAX_SETUP_CALLS + "): " + setupCalls.size()
+                    );
+                }
+            }
+            boolean stopOnSetupError = !spec.has("stop_on_setup_error")
+                    || spec.get("stop_on_setup_error").isJsonNull()
+                    || spec.get("stop_on_setup_error").getAsBoolean();
+
+            if (setupCalls != null) {
+                JsonArray setupResults = new JsonArray();
+                boolean setupFailed = false;
+                int failedSetupIndex = -1;
+                String failedSetupError = null;
+                Throwable failedSetupThrowable = null;
+
+                for (int i = 0; i < setupCalls.size(); i++) {
+                    if (timedOut.get() || insnLimitHit.get()
+                            || (indirectCollector != null && indirectCollector.isStopped())) {
+                        break;
+                    }
+                    JsonElement itemEl = setupCalls.get(i);
+                    JsonObject stepOut = new JsonObject();
+                    stepOut.addProperty("index", i);
+                    if (itemEl == null || !itemEl.isJsonObject()) {
+                        String msg = "setup_calls[" + i + "] must be a JSON object";
+                        stepOut.addProperty("entry", "");
+                        stepOut.addProperty("ok", false);
+                        stepOut.add("return_value", JsonNull.INSTANCE);
+                        stepOut.addProperty("error", msg);
+                        setupResults.add(stepOut);
+                        if (stopOnSetupError) {
+                            setupFailed = true;
+                            failedSetupIndex = i;
+                            failedSetupError = msg;
+                            break;
+                        }
+                        continue;
+                    }
+                    JsonObject callObj = itemEl.getAsJsonObject();
+                    String setupEntry = getString(callObj, "entry", null);
+                    stepOut.addProperty("entry", setupEntry != null ? setupEntry : "");
+                    if (setupEntry == null || setupEntry.isBlank()) {
+                        String msg = "setup_calls[" + i + "] missing required field: entry";
+                        stepOut.addProperty("ok", false);
+                        stepOut.add("return_value", JsonNull.INSTANCE);
+                        stepOut.addProperty("error", msg);
+                        setupResults.add(stepOut);
+                        if (stopOnSetupError) {
+                            setupFailed = true;
+                            failedSetupIndex = i;
+                            failedSetupError = msg;
+                            break;
+                        }
+                        continue;
+                    }
+                    JsonArray setupArgs;
+                    if (callObj.has("call_args") && callObj.get("call_args").isJsonArray()) {
+                        setupArgs = callObj.getAsJsonArray("call_args");
+                    } else if (callObj.has("args") && callObj.get("args").isJsonArray()) {
+                        setupArgs = callObj.getAsJsonArray("args");
+                    } else {
+                        setupArgs = new JsonArray();
+                    }
+                    boolean setupIsStatic = !callObj.has("is_static")
+                            || callObj.get("is_static").isJsonNull()
+                            || callObj.get("is_static").getAsBoolean();
+
+                    try {
+                        InvokeOutcome setupOutcome = invokeEntry(
+                                emulator, vm, module, platform, setupEntry, setupArgs,
+                                setupIsStatic, registeredNatives
+                        );
+                        stepOut.addProperty("ok", true);
+                        stepOut.add("return_value",
+                                setupOutcome.result != null ? setupOutcome.result : JsonNull.INSTANCE);
+                        if (setupOutcome.outBuffers != null && !setupOutcome.outBuffers.isEmpty()) {
+                            stepOut.add("out_buffers", setupOutcome.outBuffers);
+                        }
+                        stepOut.add("error", JsonNull.INSTANCE);
+                        setupResults.add(stepOut);
+                        if (vm != null) {
+                            registeredNatives = collectRegisteredNatives(vm, module);
+                        }
+                    } catch (Throwable setupErr) {
+                        String errMsg = safeMsg(setupErr);
+                        stepOut.addProperty("ok", false);
+                        stepOut.add("return_value", JsonNull.INSTANCE);
+                        stepOut.addProperty("error", errMsg);
+                        setupResults.add(stepOut);
+                        if (stopOnSetupError) {
+                            setupFailed = true;
+                            failedSetupIndex = i;
+                            failedSetupError = errMsg;
+                            failedSetupThrowable = setupErr;
+                            break;
+                        }
+                    }
+                }
+
+                response.add("setup_results", setupResults);
+                if (setupFailed) {
+                    executionPhase = "setup_fault";
+                    response.addProperty("execution_phase", executionPhase);
+                    if (vm != null) {
+                        response.add("registered_natives", extractRegisteredNatives(vm, module));
+                    }
+                    if (isIndirectBranchMode) {
+                        attachIndirectBranchTelemetry(response, indirectCollector);
+                    }
+                    if (faultCapture.captured || "unicorn2".equals(backendChoice)) {
+                        attachFaultTelemetry(response, emulator, module, faultCapture, failedSetupThrowable);
+                    }
+                    attachJniTelemetry(response, ruleJni);
+                    response.add("dirty_regions", new JsonArray());
+                    response.addProperty("dirty_regions_truncated", false);
+                    response.add("extracted_strings", new JsonArray());
+                    response.addProperty("insns_executed", insnCounter.get());
+                    response.addProperty("duration_ms", elapsedMs(startNs));
+                    response.addProperty("ok", false);
+                    response.addProperty("status", "setup_fault");
+                    response.addProperty("failed_setup_index", failedSetupIndex);
+                    response.addProperty("error", failedSetupError);
+                    return response;
+                }
+                if (!setupCalls.isEmpty()) {
+                    executionPhase = "post_setup";
+                }
+            }
+
             // Dispatch action
             if (!timedOut.get() && !insnLimitHit.get()
                     && (indirectCollector == null || !indirectCollector.isStopped())) {
@@ -521,7 +670,9 @@ public class UniversalHarness {
                         if (entry != null && !entry.isBlank()) {
                             JsonArray entryArgs = spec.has("args") && spec.get("args").isJsonArray()
                                     ? spec.getAsJsonArray("args") : new JsonArray();
-                            InvokeOutcome outcome = invokeEntry(emulator, vm, module, entry, entryArgs, isStatic);
+                            InvokeOutcome outcome = invokeEntry(
+                                    emulator, vm, module, platform, entry, entryArgs, isStatic, registeredNatives
+                            );
                             response.add("result", outcome.result);
                             if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) {
                                 response.add("out_buffers", outcome.outBuffers);
@@ -540,7 +691,9 @@ public class UniversalHarness {
                         JsonArray callArgs = spec.has("args") && spec.get("args").isJsonArray()
                                 ? spec.getAsJsonArray("args")
                                 : new JsonArray();
-                        InvokeOutcome outcome = invokeEntry(emulator, vm, module, entry, callArgs, isStatic);
+                        InvokeOutcome outcome = invokeEntry(
+                                emulator, vm, module, platform, entry, callArgs, isStatic, registeredNatives
+                        );
                         response.add("result", outcome.result);
                         if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) {
                             response.add("out_buffers", outcome.outBuffers);
@@ -568,7 +721,9 @@ public class UniversalHarness {
                             JsonArray rowArgs = item.isJsonArray() ? item.getAsJsonArray() : singleElementArray(item);
                             JsonObject rowOut = new JsonObject();
                             try {
-                                InvokeOutcome outcome = invokeEntry(emulator, vm, module, entry, rowArgs, isStatic);
+                                InvokeOutcome outcome = invokeEntry(
+                                        emulator, vm, module, platform, entry, rowArgs, isStatic, registeredNatives
+                                );
                                 rowOut.addProperty("ok", true);
                                 rowOut.add("result", outcome.result);
                                 if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) {
@@ -1003,17 +1158,17 @@ public class UniversalHarness {
         return "" + r + w + x;
     }
 
-    private static JsonArray extractRegisteredNatives(VM vm, Module module) {
-        JsonArray arr = new JsonArray();
+    private static List<RegisteredNative> collectRegisteredNatives(VM vm, Module module) {
+        List<RegisteredNative> list = new ArrayList<>();
         if (!(vm instanceof BaseVM baseVm)) {
-            return arr;
+            return list;
         }
         try {
             Field classMapField = BaseVM.class.getDeclaredField("classMap");
             classMapField.setAccessible(true);
             Object classMapObj = classMapField.get(baseVm);
             if (!(classMapObj instanceof Map<?, ?> classMap)) {
-                return arr;
+                return list;
             }
             Field nativesMapField = DvmClass.class.getDeclaredField("nativesMap");
             nativesMapField.setAccessible(true);
@@ -1036,20 +1191,28 @@ public class UniversalHarness {
                     int paren = key.indexOf('(');
                     String methodName = paren >= 0 ? key.substring(0, paren) : key;
                     String methodSig = paren >= 0 ? key.substring(paren) : "";
-                    JsonObject item = new JsonObject();
-                    item.addProperty("class", className);
-                    item.addProperty("method", methodName);
-                    item.addProperty("signature", methodSig);
-                    item.addProperty("fn_addr", String.format("0x%x", ptr.peer));
-                    if (module != null && ptr.peer >= module.base && ptr.peer < module.base + module.size) {
-                        item.addProperty("fn_offset", String.format("0x%x", ptr.peer - module.base));
-                    } else {
-                        item.add("fn_offset", JsonNull.INSTANCE);
-                    }
-                    arr.add(item);
+                    list.add(new RegisteredNative(className, methodName, methodSig, ptr.peer));
                 }
             }
         } catch (Throwable ignored) {
+        }
+        return list;
+    }
+
+    private static JsonArray extractRegisteredNatives(VM vm, Module module) {
+        JsonArray arr = new JsonArray();
+        for (RegisteredNative rn : collectRegisteredNatives(vm, module)) {
+            JsonObject item = new JsonObject();
+            item.addProperty("class", rn.className);
+            item.addProperty("method", rn.methodName);
+            item.addProperty("signature", rn.signature);
+            item.addProperty("fn_addr", String.format("0x%x", rn.fnAddr));
+            if (module != null && rn.fnAddr >= module.base && rn.fnAddr < module.base + module.size) {
+                item.addProperty("fn_offset", String.format("0x%x", rn.fnAddr - module.base));
+            } else {
+                item.add("fn_offset", JsonNull.INSTANCE);
+            }
+            arr.add(item);
         }
         return arr;
     }
@@ -1128,9 +1291,11 @@ public class UniversalHarness {
             Emulator<?> emulator,
             VM vm,
             Module module,
+            String platform,
             String entry,
             JsonArray rawArgs,
-            boolean isStaticDefault
+            boolean isStaticDefault,
+            List<RegisteredNative> registeredNatives
     ) {
         // JNI signature invocation: "com/example/Foo->bar(Ljava/lang/String;)Ljava/lang/String;"
         // Optional prefix: "instance:com/example/Foo->bar(...)..." or "static:..."
@@ -1144,43 +1309,185 @@ public class UniversalHarness {
             effectiveEntry = effectiveEntry.substring("static:".length()).trim();
         }
 
+        // 1. Explicit JNI arrow syntax: "class->method(sig)" or shorthand "class->method"
         if (vm != null && effectiveEntry.contains("->")) {
             int arrow = effectiveEntry.indexOf("->");
-            String className = effectiveEntry.substring(0, arrow).trim();
-            String methodSig = effectiveEntry.substring(arrow + 2).trim();
+            String className = effectiveEntry.substring(0, arrow).trim().replace('.', '/');
+            String methodPart = effectiveEntry.substring(arrow + 2).trim();
+            if (!methodPart.contains("(")) {
+                RegisteredNative matched = resolveRegisteredNative(
+                        registeredNatives, className, methodPart, effectiveEntry
+                );
+                if (matched == null) {
+                    throw new IllegalArgumentException(
+                            "No registered native matches JNI shorthand '" + effectiveEntry
+                                    + "' (registered count: " + registeredNatives.size() + ")"
+                    );
+                }
+                className = matched.className.replace('.', '/');
+                methodPart = matched.methodName + matched.signature;
+            }
             DvmClass dvmClass = vm.resolveClass(className);
             Object[] jniArgs = convertJniArgs(vm, rawArgs);
-            JsonElement ret = dispatchJniCall(emulator, dvmClass, methodSig, jniArgs, isStatic);
+            JsonElement ret = dispatchJniCall(emulator, dvmClass, methodPart, jniArgs, isStatic);
             return new InvokeOutcome(ret, null);
         }
 
-        // Native symbol or hex offset invocation
-        List<MemoryBlock> tempBlocks = new ArrayList<>();
-        List<OutBufferSpec> outBufSpecs = new ArrayList<>();
-        try {
-            Object[] nativeArgs = convertNativeArgs(emulator, vm, rawArgs, tempBlocks, outBufSpecs);
-            Number retVal;
-            if (effectiveEntry.startsWith("0x") || effectiveEntry.startsWith("0X")) {
-                long offset = Long.parseUnsignedLong(effectiveEntry.substring(2), 16);
-                retVal = module.callFunction(emulator, offset, nativeArgs);
-            } else {
-                Symbol sym = module.findSymbolByName(effectiveEntry, false);
-                if (sym == null) {
-                    throw new IllegalArgumentException("Symbol not found in target module: " + effectiveEntry);
-                }
-                retVal = sym.call(emulator, nativeArgs);
-            }
-            JsonElement retJson = serializeNativeReturn(emulator, retVal);
-            JsonArray outBuffersJson = readOutBuffers(outBufSpecs);
-            return new InvokeOutcome(retJson, outBuffersJson);
-        } finally {
-            for (MemoryBlock block : tempBlocks) {
-                try {
-                    block.free();
-                } catch (Throwable ignored) {
+        // 2. Smart hex address normalization (absolute VA vs iOS 0x100000000 rebase vs module-relative offset)
+        if (effectiveEntry.startsWith("0x") || effectiveEntry.startsWith("0X")) {
+            long addr = Long.parseUnsignedLong(effectiveEntry.substring(2), 16);
+            long targetVa = resolveHexTargetVa(addr, module, platform);
+            List<MemoryBlock> tempBlocks = new ArrayList<>();
+            List<OutBufferSpec> outBufSpecs = new ArrayList<>();
+            try {
+                Object[] nativeArgs = convertNativeArgs(emulator, vm, rawArgs, tempBlocks, outBufSpecs);
+                Number retVal = module.callFunction(emulator, targetVa - module.base, nativeArgs);
+                JsonElement retJson = serializeNativeReturn(emulator, retVal);
+                JsonArray outBuffersJson = readOutBuffers(outBufSpecs);
+                return new InvokeOutcome(retJson, outBuffersJson);
+            } finally {
+                for (MemoryBlock block : tempBlocks) {
+                    try {
+                        block.free();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
+
+        // 3. Exported native symbol lookup
+        Symbol sym = module.findSymbolByName(effectiveEntry, false);
+        if (sym != null) {
+            List<MemoryBlock> tempBlocks = new ArrayList<>();
+            List<OutBufferSpec> outBufSpecs = new ArrayList<>();
+            try {
+                Object[] nativeArgs = convertNativeArgs(emulator, vm, rawArgs, tempBlocks, outBufSpecs);
+                Number retVal = sym.call(emulator, nativeArgs);
+                JsonElement retJson = serializeNativeReturn(emulator, retVal);
+                JsonArray outBuffersJson = readOutBuffers(outBufSpecs);
+                return new InvokeOutcome(retJson, outBuffersJson);
+            } finally {
+                for (MemoryBlock block : tempBlocks) {
+                    try {
+                        block.free();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        // 4. Smart JNI dot-notation / shorthand auto-matching against registered_natives
+        if (vm != null) {
+            int paren = effectiveEntry.indexOf('(');
+            if (paren > 0) {
+                String beforeParen = effectiveEntry.substring(0, paren).trim();
+                String sigPart = effectiveEntry.substring(paren).trim();
+                int lastDot = beforeParen.lastIndexOf('.');
+                if (lastDot > 0) {
+                    String className = beforeParen.substring(0, lastDot).trim().replace('.', '/');
+                    String methodName = beforeParen.substring(lastDot + 1).trim();
+                    DvmClass dvmClass = vm.resolveClass(className);
+                    Object[] jniArgs = convertJniArgs(vm, rawArgs);
+                    JsonElement ret = dispatchJniCall(emulator, dvmClass, methodName + sigPart, jniArgs, isStatic);
+                    return new InvokeOutcome(ret, null);
+                }
+            } else {
+                String classQuery = null;
+                String methodQuery = effectiveEntry;
+                int lastDot = effectiveEntry.lastIndexOf('.');
+                if (lastDot > 0 && lastDot + 1 < effectiveEntry.length()) {
+                    classQuery = effectiveEntry.substring(0, lastDot).trim().replace('.', '/');
+                    methodQuery = effectiveEntry.substring(lastDot + 1).trim();
+                }
+                RegisteredNative matched = resolveRegisteredNative(
+                        registeredNatives, classQuery, methodQuery, effectiveEntry
+                );
+                if (matched != null) {
+                    DvmClass dvmClass = vm.resolveClass(matched.className.replace('.', '/'));
+                    Object[] jniArgs = convertJniArgs(vm, rawArgs);
+                    JsonElement ret = dispatchJniCall(
+                            emulator, dvmClass, matched.methodName + matched.signature, jniArgs, isStatic
+                    );
+                    return new InvokeOutcome(ret, null);
+                }
+            }
+        }
+
+        throw new IllegalArgumentException(
+                "Symbol not found in target module"
+                        + (vm != null ? " and no registered native matches" : "")
+                        + ": " + effectiveEntry
+        );
+    }
+
+    private static long resolveHexTargetVa(long addr, Module module, String platform) {
+        long modEnd = module.base + module.size;
+        if (Long.compareUnsigned(addr, module.base) >= 0 && Long.compareUnsigned(addr, modEnd) < 0) {
+            // Already an absolute VA within the loaded module
+            return addr;
+        }
+        if ("ios".equals(platform)
+                && Long.compareUnsigned(addr, 0x100000000L) >= 0
+                && Long.compareUnsigned(addr - 0x100000000L, module.size) < 0) {
+            // Standard 64-bit Mach-O __TEXT image base (0x100000000) -> rebase to module.base
+            return module.base + (addr - 0x100000000L);
+        }
+        if (addr >= 0L && Long.compareUnsigned(addr, module.size) < 0) {
+            // Module-relative offset
+            return module.base + addr;
+        }
+        return addr;
+    }
+
+    private static RegisteredNative resolveRegisteredNative(
+            List<RegisteredNative> registeredNatives,
+            String classQuery,
+            String methodQuery,
+            String rawEntry
+    ) {
+        if (registeredNatives == null || registeredNatives.isEmpty()
+                || methodQuery == null || methodQuery.isEmpty()) {
+            return null;
+        }
+        String normClass = (classQuery != null && !classQuery.isEmpty())
+                ? classQuery.replace('.', '/')
+                : null;
+        List<RegisteredNative> exactMatches = new ArrayList<>();
+        List<RegisteredNative> suffixMatches = new ArrayList<>();
+        for (RegisteredNative rn : registeredNatives) {
+            if (!methodQuery.equals(rn.methodName)) {
+                continue;
+            }
+            if (normClass == null) {
+                exactMatches.add(rn);
+            } else {
+                String rnClass = rn.className != null ? rn.className.replace('.', '/') : "";
+                if (rnClass.equals(normClass)) {
+                    exactMatches.add(rn);
+                } else if (rnClass.endsWith("/" + normClass)) {
+                    suffixMatches.add(rn);
+                }
+            }
+        }
+        List<RegisteredNative> matches = !exactMatches.isEmpty() ? exactMatches : suffixMatches;
+        if (matches.isEmpty()) {
+            return null;
+        }
+        if (matches.size() == 1) {
+            return matches.get(0);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < matches.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            RegisteredNative m = matches.get(i);
+            sb.append(m.className).append("->").append(m.methodName).append(m.signature);
+        }
+        throw new IllegalArgumentException(
+                "Ambiguous JNI entry '" + rawEntry + "' matches " + matches.size()
+                        + " registered natives. Specify full signature: [" + sb + "]"
+        );
     }
 
     private JsonElement dispatchJniCall(
@@ -1327,13 +1634,16 @@ public class UniversalHarness {
             if (el == null || el.isJsonNull()) {
                 out[i] = null;
             } else if (el.isJsonPrimitive()) {
-                if (el.getAsJsonPrimitive().isBoolean()) {
-                    out[i] = el.getAsBoolean();
-                } else if (el.getAsJsonPrimitive().isNumber()) {
-                    out[i] = el.getAsNumber();
+                JsonPrimitive prim = el.getAsJsonPrimitive();
+                if (prim.isBoolean()) {
+                    out[i] = prim.getAsBoolean();
+                } else if (prim.isNumber()) {
+                    out[i] = jsonPrimitiveToJavaValue(prim);
                 } else {
-                    out[i] = new StringObject(vm, el.getAsString());
+                    out[i] = new StringObject(vm, prim.getAsString());
                 }
+            } else if (el.isJsonArray()) {
+                out[i] = buildDvmObjectArray(vm, el.getAsJsonArray(), 0);
             } else if (el.isJsonObject()) {
                 JsonObject obj = el.getAsJsonObject();
                 String type = getString(obj, "type", "str").toLowerCase(Locale.ROOT);
@@ -1352,7 +1662,15 @@ public class UniversalHarness {
                         out[i] = new ByteArray(vm, extractByteArg(obj));
                         break;
                     case "jstring":
-                        out[i] = new StringObject(vm, val);
+                        out[i] = (obj.has("value") && obj.get("value").isJsonNull())
+                                ? null
+                                : new StringObject(vm, val);
+                        break;
+                    case "jobjectarray":
+                        out[i] = buildDvmObjectArray(vm, extractArrayElements(obj), 0);
+                        break;
+                    case "jstringarray":
+                        out[i] = buildDvmStringArray(vm, extractArrayElements(obj));
                         break;
                     case "int":
                         out[i] = Integer.decode(val);
@@ -1363,6 +1681,9 @@ public class UniversalHarness {
                     case "boolean":
                         out[i] = Boolean.parseBoolean(val);
                         break;
+                    case "null":
+                        out[i] = null;
+                        break;
                     default:
                         out[i] = new StringObject(vm, val);
                         break;
@@ -1372,6 +1693,118 @@ public class UniversalHarness {
             }
         }
         return out;
+    }
+
+    private ArrayObject buildDvmObjectArray(VM vm, JsonArray jsonArr, int depth) {
+        if (depth > MAX_ARRAY_NESTING_DEPTH) {
+            throw new IllegalArgumentException(
+                    "Nested JSON array exceeds maximum depth (" + MAX_ARRAY_NESTING_DEPTH + ")"
+            );
+        }
+        DvmObject<?>[] elements = new DvmObject<?>[jsonArr.size()];
+        for (int i = 0; i < jsonArr.size(); i++) {
+            elements[i] = boxToDvmObject(vm, jsonArr.get(i), depth);
+        }
+        return new ArrayObject(elements);
+    }
+
+    private ArrayObject buildDvmStringArray(VM vm, JsonArray jsonArr) {
+        DvmObject<?>[] elements = new DvmObject<?>[jsonArr.size()];
+        for (int i = 0; i < jsonArr.size(); i++) {
+            JsonElement el = jsonArr.get(i);
+            if (el == null || el.isJsonNull()) {
+                elements[i] = null;
+            } else if (el.isJsonPrimitive()) {
+                elements[i] = new StringObject(vm, el.getAsString());
+            } else if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                elements[i] = (obj.has("value") && obj.get("value").isJsonNull())
+                        ? null
+                        : new StringObject(vm, getString(obj, "value", el.toString()));
+            } else {
+                elements[i] = new StringObject(vm, el.toString());
+            }
+        }
+        return new ArrayObject(elements);
+    }
+
+    private DvmObject<?> boxToDvmObject(VM vm, JsonElement el, int depth) {
+        if (el == null || el.isJsonNull()) {
+            return null;
+        }
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isString()) {
+                return new StringObject(vm, prim.getAsString());
+            }
+            if (prim.isBoolean()) {
+                return ProxyDvmObject.createObject(vm, prim.getAsBoolean());
+            }
+            if (prim.isNumber()) {
+                return ProxyDvmObject.createObject(vm, jsonPrimitiveToJavaValue(prim));
+            }
+            return new StringObject(vm, prim.getAsString());
+        }
+        if (el.isJsonArray()) {
+            return buildDvmObjectArray(vm, el.getAsJsonArray(), depth + 1);
+        }
+        if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            String type = getString(obj, "type", "str").toLowerCase(Locale.ROOT);
+            String val = getString(obj, "value", "");
+            return switch (type) {
+                case "jbytearray" -> new ByteArray(vm, extractByteArg(obj));
+                case "hex" -> new ByteArray(vm, hexToBytes(val));
+                case "base64" -> new ByteArray(vm, Base64.getDecoder().decode(val));
+                case "bytes" -> new ByteArray(vm, val.getBytes(StandardCharsets.UTF_8));
+                case "jstring", "str", "string" -> (obj.has("value") && obj.get("value").isJsonNull())
+                        ? null
+                        : new StringObject(vm, val);
+                case "jobjectarray" -> buildDvmObjectArray(vm, extractArrayElements(obj), depth + 1);
+                case "jstringarray" -> buildDvmStringArray(vm, extractArrayElements(obj));
+                case "int" -> ProxyDvmObject.createObject(vm, Integer.decode(val));
+                case "long" -> ProxyDvmObject.createObject(vm, Long.decode(val));
+                case "boolean" -> ProxyDvmObject.createObject(vm, Boolean.parseBoolean(val));
+                case "null" -> null;
+                default -> new StringObject(vm, val);
+            };
+        }
+        return new StringObject(vm, el.toString());
+    }
+
+    private static JsonArray extractArrayElements(JsonObject obj) {
+        if (obj == null) {
+            return new JsonArray();
+        }
+        if (obj.has("elements") && obj.get("elements").isJsonArray()) {
+            return obj.getAsJsonArray("elements");
+        }
+        if (obj.has("value") && obj.get("value").isJsonArray()) {
+            return obj.getAsJsonArray("value");
+        }
+        return new JsonArray();
+    }
+
+    private static Object jsonPrimitiveToJavaValue(JsonPrimitive prim) {
+        if (prim.isBoolean()) {
+            return prim.getAsBoolean();
+        }
+        if (prim.isNumber()) {
+            String raw = prim.getAsString();
+            if (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0 || raw.indexOf('E') >= 0) {
+                return prim.getAsDouble();
+            }
+            try {
+                long lv = Long.parseLong(raw);
+                if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
+                    return (int) lv;
+                }
+                return lv;
+            } catch (NumberFormatException ignored) {
+                return prim.getAsDouble();
+            }
+        }
+        return prim.getAsString();
     }
 
     private Object[] convertNativeArgs(
@@ -1397,6 +1830,13 @@ public class UniversalHarness {
                 } else {
                     out[i] = el.getAsString();
                 }
+            } else if (el.isJsonArray()) {
+                if (vm != null) {
+                    ArrayObject arrObj = buildDvmObjectArray(vm, el.getAsJsonArray(), 0);
+                    out[i] = vm.addLocalObject(arrObj);
+                } else {
+                    out[i] = el.toString();
+                }
             } else if (el.isJsonObject()) {
                 JsonObject obj = el.getAsJsonObject();
                 String type = getString(obj, "type", "str").toLowerCase(Locale.ROOT);
@@ -1413,8 +1853,12 @@ public class UniversalHarness {
                         if (vm == null) {
                             throw new IllegalArgumentException("Native arg type 'jstring' requires Android Dalvik VM");
                         }
-                        StringObject strObj = new StringObject(vm, val);
-                        out[i] = vm.addLocalObject(strObj);
+                        if (obj.has("value") && obj.get("value").isJsonNull()) {
+                            out[i] = 0L;
+                        } else {
+                            StringObject strObj = new StringObject(vm, val);
+                            out[i] = vm.addLocalObject(strObj);
+                        }
                         break;
                     }
                     case "jbytearray": {
@@ -1424,6 +1868,22 @@ public class UniversalHarness {
                         byte[] bytes = extractByteArg(obj);
                         totalAllocated = checkNativeAllocCap(totalAllocated, bytes.length);
                         ByteArray arrObj = new ByteArray(vm, bytes);
+                        out[i] = vm.addLocalObject(arrObj);
+                        break;
+                    }
+                    case "jobjectarray": {
+                        if (vm == null) {
+                            throw new IllegalArgumentException("Native arg type 'jobjectarray' requires Android Dalvik VM");
+                        }
+                        ArrayObject arrObj = buildDvmObjectArray(vm, extractArrayElements(obj), 0);
+                        out[i] = vm.addLocalObject(arrObj);
+                        break;
+                    }
+                    case "jstringarray": {
+                        if (vm == null) {
+                            throw new IllegalArgumentException("Native arg type 'jstringarray' requires Android Dalvik VM");
+                        }
+                        ArrayObject arrObj = buildDvmStringArray(vm, extractArrayElements(obj));
                         out[i] = vm.addLocalObject(arrObj);
                         break;
                     }
@@ -2250,6 +2710,9 @@ public class UniversalHarness {
     }
 
     private record InvokeOutcome(JsonElement result, JsonArray outBuffers) {
+    }
+
+    private record RegisteredNative(String className, String methodName, String signature, long fnAddr) {
     }
 
     private record ResolvedReg(int ucRegConst, String regName) {

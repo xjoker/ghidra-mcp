@@ -363,49 +363,113 @@ def register_triage_plugin_tools(
         if act in {"help", "status", "presets"}:
             return _build_help_payload(triage_plugin)
 
+        eff_program_id = (
+            program_id
+            if isinstance(program_id, str) and program_id.strip()
+            else (
+                str(extra["program_id"]).strip()
+                if isinstance(extra.get("program_id"), str) and extra["program_id"].strip()
+                else program_id
+            )
+        )
+        eff_goal = (
+            goal
+            if isinstance(goal, str) and goal.strip()
+            else (
+                str(extra["goal"]).strip()
+                if isinstance(extra.get("goal"), str) and extra["goal"].strip()
+                else goal
+            )
+        )
+        eff_preset = (
+            preset
+            if isinstance(preset, str) and preset.strip()
+            else (
+                str(extra["preset"]).strip()
+                if isinstance(extra.get("preset"), str) and extra["preset"].strip()
+                else preset
+            )
+        )
+        eff_items = items if items else (extra.get("items") if isinstance(extra.get("items"), list) else items)
+        eff_questions = (
+            questions
+            if questions
+            else (extra.get("questions") if isinstance(extra.get("questions"), Mapping) else questions)
+        )
+        eff_shared_context = (
+            shared_context
+            if isinstance(shared_context, str) and shared_context.strip()
+            else (
+                str(extra["shared_context"])
+                if isinstance(extra.get("shared_context"), str) and extra["shared_context"].strip()
+                else shared_context
+            )
+        )
+        eff_decompile_addresses = (
+            decompile_addresses
+            or (
+                extra.get("decompile_addresses")
+                if isinstance(extra.get("decompile_addresses"), list)
+                else None
+            )
+            or extra.get("addresses")
+        )
+        eff_focus = (
+            focus
+            if isinstance(focus, str) and focus.strip()
+            else (
+                str(extra["focus"]).strip()
+                if isinstance(extra.get("focus"), str) and extra["focus"].strip()
+                else focus
+            )
+        )
+        eff_limit = (
+            int(extra["limit"])
+            if isinstance(extra.get("limit"), int) and not isinstance(extra.get("limit"), bool)
+            else limit
+        )
+
         if act == "filter":
-            eff_goal = (goal or focus or extra.get("question") or "").strip()
-            addrs = decompile_addresses or extra.get("addresses")
+            filter_goal = (eff_goal or eff_focus or extra.get("question") or "").strip()
             return await asyncio.to_thread(
                 api["filter"],
-                eff_goal,
-                items=items,
-                program_id=program_id,
-                addresses=addrs,
+                filter_goal,
+                items=eff_items,
+                program_id=eff_program_id,
+                addresses=eff_decompile_addresses,
                 min_prob=float(extra.get("min_prob", 0.5)),
-                top_k=int(extra.get("top_k", max(1, limit))),
-                shared_context=shared_context,
+                top_k=int(extra.get("top_k", max(1, eff_limit))),
+                shared_context=eff_shared_context,
             )
 
         if act == "classify":
             choices = extra.get("choices")
-            addrs = decompile_addresses or extra.get("addresses")
             return await asyncio.to_thread(
                 api["classify"],
                 choices,
-                items=items,
-                program_id=program_id,
-                addresses=addrs,
-                focus=focus or goal or extra.get("question"),
-                top_k=int(extra.get("top_k", max(1, limit))),
-                shared_context=shared_context,
+                items=eff_items,
+                program_id=eff_program_id,
+                addresses=eff_decompile_addresses,
+                focus=eff_focus or eff_goal or extra.get("question"),
+                top_k=int(extra.get("top_k", max(1, eff_limit))),
+                shared_context=eff_shared_context,
             )
 
         # act == "evaluate"
         return await asyncio.to_thread(
             api["evaluate"],
-            shared_context=shared_context,
-            items=items,
-            program_id=program_id,
-            decompile_addresses=decompile_addresses or extra.get("addresses"),
-            question=extra.get("question") or goal,
+            shared_context=eff_shared_context,
+            items=eff_items,
+            program_id=eff_program_id,
+            decompile_addresses=eff_decompile_addresses,
+            question=extra.get("question") or eff_goal,
             mode=str(extra.get("mode", "noul")),
             choices=extra.get("choices"),
             rubric=extra.get("rubric"),
-            questions=questions,
-            preset=preset,
-            focus=focus,
-            top_k=int(extra.get("top_k", max(1, limit))),
+            questions=eff_questions,
+            preset=eff_preset,
+            focus=eff_focus,
+            top_k=int(extra.get("top_k", max(1, eff_limit))),
         )
 
     registry.register(

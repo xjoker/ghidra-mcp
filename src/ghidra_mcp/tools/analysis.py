@@ -78,6 +78,46 @@ def _configure_and_open_decompiler(
 
 
 _DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS = 30.0
+_DECOMPILE_FALLBACK_MAX_INSNS = 120
+_DECOMPILE_FALLBACK_HINT = (
+    "反编译器遇到 OLLVM/异常指令失败，已自动降级返回反汇编清单；"
+    "可调用 inspect(kind='deobfuscate', target=...) 提取控制流/跳表，"
+    "或用 edit(action='apply_deobfuscation') 写回后重试反编译"
+)
+
+
+class _DecompileFailedError(RuntimeError):
+    """Internal RuntimeError subclass marking a decompiler failure eligible for fail-soft fallback."""
+
+
+def _collect_fallback_disassembly(
+    program: Any,
+    function: Any,
+    *,
+    limit: int = _DECOMPILE_FALLBACK_MAX_INSNS,
+) -> list[dict[str, str]]:
+    """Collect bounded disassembly [{address, text}] for fail-soft decompile fallback."""
+    try:
+        get_listing = getattr(program, "getListing", None)
+        get_body = getattr(function, "getBody", None)
+        if not callable(get_listing) or not callable(get_body):
+            return []
+        listing = get_listing()
+        body = get_body()
+        if listing is None or body is None:
+            return []
+        get_insns = getattr(listing, "getInstructions", None)
+        if not callable(get_insns):
+            return []
+        raw_insns = islice(get_insns(body, True), limit)
+        insns: list[dict[str, str]] = []
+        for insn in raw_insns:
+            get_addr = getattr(insn, "getAddress", None)
+            addr_text = str(get_addr()) if callable(get_addr) else str(getattr(insn, "address", ""))
+            insns.append({"address": addr_text, "text": str(insn)})
+        return insns
+    except Exception:
+        return []
 
 
 def _checkout_decompiler_bounded(
@@ -145,9 +185,14 @@ def decompiled(
 
     healthy = False
     try:
-        results = decompiler.decompileFunction(function, timeout_seconds, None)
+        try:
+            results = decompiler.decompileFunction(function, timeout_seconds, None)
+        except Exception as exc:
+            if isinstance(exc, _DecompileFailedError):
+                raise
+            raise _DecompileFailedError(f"反编译失败：{exc}") from exc
         if not results.decompileCompleted():
-            raise RuntimeError(f"反编译失败：{decompiler.getLastMessage()}")
+            raise _DecompileFailedError(f"反编译失败：{decompiler.getLastMessage()}")
         yield results
         healthy = True
     finally:
@@ -333,7 +378,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             ) as results:
                 decompiled_function = results.getDecompiledFunction()
                 if decompiled_function is None:
-                    raise RuntimeError("反编译完成但没有生成 C 文本")
+                    raise _DecompileFailedError("反编译完成但没有生成 C 文本")
                 c_text = str(decompiled_function.getC())
             if decomp_db is not None:
                 put_cached_decompile(
@@ -347,14 +392,34 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             return c_text
 
         cached_loader = getattr(workspace, "cached_artifact", None)
-        if callable(cached_loader):
-            cache_key = (
-                f"decompile:{identity['entry_point']}:{max_instructions}:"
-                f"{1 if messages_resolved else 0}:gen{gen}"
-            )
-            text = str(cached_loader(program_id, cache_key, _run_decompile))
-        else:
-            text = _run_decompile()
+        try:
+            if callable(cached_loader):
+                cache_key = (
+                    f"decompile:{identity['entry_point']}:{max_instructions}:"
+                    f"{1 if messages_resolved else 0}:gen{gen}"
+                )
+                text = str(cached_loader(program_id, cache_key, _run_decompile))
+            else:
+                text = _run_decompile()
+        except _DecompileFailedError as exc:
+            insns = _collect_fallback_disassembly(program, function)
+            if not insns:
+                raise
+            return {
+                **identity,
+                "function_name": identity["name"],
+                "address": identity["entry_point"],
+                "c": "",
+                "code": "",
+                "truncated": False,
+                "objc_messages_resolved": messages_resolved,
+                "decompile_status": "degraded_fallback",
+                "degraded": True,
+                "decompile_error": str(exc),
+                "disassembly": insns,
+                "instruction_count": len(insns),
+                "next_step_hint": _DECOMPILE_FALLBACK_HINT,
+            }
         return {
             **identity,
             "c": text[:max_chars],

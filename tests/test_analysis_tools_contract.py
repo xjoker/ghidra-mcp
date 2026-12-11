@@ -1346,3 +1346,81 @@ def test_decompiled_passes_bounded_timeout_to_checkout_decompiler(tmp_path: Path
         ws._decompiler_pool.dispose_all()
 
 
+def test_b8_decompile_fail_soft_fallback_on_ollvm_error_and_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ghidra_mcp.tools import analysis
+
+    class FailingResults:
+        def decompileCompleted(self) -> bool:
+            return False
+
+    class FailingDecompiler(FakeDecompiler):
+        def decompileFunction(
+            self, function: FakeFunction, timeout_seconds: int, monitor: object
+        ) -> FailingResults:
+            return FailingResults()
+
+        def getLastMessage(self) -> str:
+            return "Low-level Error: Bad instruction count exceeded: No pcode could be generated"
+
+    # Yield > 120 instructions to verify strict 120-instruction bound.
+    class ManyInsnListing:
+        def getInstructions(self, _body: set[str], forward: bool):
+            assert forward is True
+            for i in range(150):
+                addr = f"{0x400010 + i * 4:08x}"
+                yield type(
+                    "Insn",
+                    (),
+                    {
+                        "getAddress": (lambda _self, a=addr: a),
+                        "__str__": (lambda _self, idx=i: f"MOV X0, #{idx}"),
+                    },
+                )()
+
+    decompiler = FailingDecompiler()
+    monkeypatch.setattr(analysis, "_new_decompiler", lambda: decompiler)
+    monkeypatch.setattr(FakeProgram, "getListing", lambda _self: ManyInsnListing())
+
+    registry = ToolRegistry()
+    analysis.register_analysis_tools(registry, FakeWorkspace())
+    tool = {item.name: item.handler for item in registry.enabled_tools()}["decompile_function"]
+
+    out = tool("program-1", "00400010", 30)
+    assert decompiler.disposed is True
+    assert out["function_name"] == "worker"
+    assert out["address"] == "00400010"
+    assert out["decompile_status"] == "degraded_fallback"
+    assert out["degraded"] is True
+    assert out["code"] == ""
+    assert out["c"] == ""
+    assert "Bad instruction count exceeded" in out["decompile_error"]
+    assert out["instruction_count"] == 120
+    assert len(out["disassembly"]) == 120
+    assert out["disassembly"][0] == {"address": "00400010", "text": "MOV X0, #0"}
+    assert "deobfuscate" in out["next_step_hint"]
+
+    # Also handles direct exception raised by decompileFunction().
+    class RaisingDecompiler(FakeDecompiler):
+        def decompileFunction(
+            self, function: FakeFunction, timeout_seconds: int, monitor: object
+        ) -> FakeResults:
+            raise RuntimeError("Decompiler process crashed on OLLVM CFG")
+
+    raising_decompiler = RaisingDecompiler()
+    monkeypatch.setattr(analysis, "_new_decompiler", lambda: raising_decompiler)
+    out2 = tool("program-1", "00400010", 30)
+    assert raising_decompiler.disposed is True
+    assert out2["decompile_status"] == "degraded_fallback"
+    assert out2["degraded"] is True
+    assert "Decompiler process crashed" in out2["decompile_error"]
+    assert out2["instruction_count"] == 120
+
+    # When no disassembly can be extracted, still raises RuntimeError.
+    monkeypatch.setattr(FakeProgram, "getListing", lambda _self: None)
+    with pytest.raises(RuntimeError, match="Decompiler process crashed"):
+        tool("program-1", "00400010", 30)
+
+
+

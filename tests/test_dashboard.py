@@ -413,11 +413,12 @@ def test_render_dashboard_html_theme_tabs_plugins_and_error_filters() -> None:
     assert "plugin-card" in html
     assert "Quarantine" in html
 
-    # 4. Error severity filter pills & bounded scroll
+    # 4. Error severity filter pills & flex-filled scrollable error list
     assert 'data-err-filter="all"' in html
     assert 'data-err-filter="server"' in html
     assert 'data-err-filter="client"' in html
-    assert "max-height: 280px" in html
+    assert "min-height: 280px" in html
+    assert "max-height: 280px" not in html
     assert "severity-client" in html
     assert "badge-client" in html
 
@@ -511,10 +512,12 @@ def test_plugin_metrics_aggregation_from_telemetry_and_unidbg_stats() -> None:
 def test_recent_errors_severity_classification() -> None:
     telemetry_snap = {
         "total_calls": 20,
-        "total_errors": 10,
+        "total_errors": 12,
         "recent_errors": [
             {"ts": "2026-12-11T05:10:00Z", "tool": "ghidra_exec", "error_code": "ToolInputError", "message": "bad arg"},
             {"ts": "2026-12-11T05:10:01Z", "tool": "ghidra_exec", "error_code": "SandboxSecurityError", "message": "blocked"},
+            {"ts": "2026-12-11T05:10:01Z", "tool": "ghidra_exec", "error_code": "SandboxError", "message": "script err"},
+            {"ts": "2026-12-11T05:10:01Z", "tool": "decompile", "error_code": "ProgramBusyError", "message": "busy"},
             {"ts": "2026-12-11T05:10:02Z", "tool": "ghidra_exec", "error_code": "NameError", "message": "undef"},
             {"ts": "2026-12-11T05:10:03Z", "tool": "ghidra_exec", "error_code": "TypeError", "message": "bad type"},
             {"ts": "2026-12-11T05:10:04Z", "tool": "ghidra_exec", "error_code": "ValueError", "message": "bad val"},
@@ -528,12 +531,14 @@ def test_recent_errors_severity_classification() -> None:
 
     snap = collect_dashboard_snapshot(service=None, telemetry_snapshot=telemetry_snap)
     errs = snap["recent_errors"]
-    assert len(errs) == 10
+    assert len(errs) == 12
 
     by_code = {e["error_code"]: e["severity"] for e in errs}
     for client_code in (
         "ToolInputError",
         "SandboxSecurityError",
+        "SandboxError",
+        "ProgramBusyError",
         "NameError",
         "TypeError",
         "ValueError",

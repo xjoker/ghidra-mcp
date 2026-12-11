@@ -833,7 +833,7 @@ def _to_json_safe(value: Any, *, _seen: set[int] | None = None, _depth: int = 0)
         return "<max depth exceeded>"
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, bytes):
+    if isinstance(value, (bytes, bytearray)):
         return value.decode("utf-8", errors="replace")
     if isinstance(value, _SafeMatch):
         return value._to_dict()
@@ -1434,6 +1434,41 @@ class _SandboxEvaluator:
             self._check_str_size(len(res))
             return res
 
+        def _bytearray_append(ba: bytearray, item: int) -> None:
+            self._check_str_size(len(ba) + 1)
+            ba.append(item)
+
+        def _bytearray_extend(ba: bytearray, iterable: Iterable[int]) -> None:
+            if isinstance(iterable, (bytes, bytearray)):
+                self._check_str_size(len(ba) + len(iterable))
+                ba.extend(iterable)
+            else:
+                extra = self._bounded_materialize(iterable)
+                self._check_str_size(len(ba) + len(extra))
+                ba.extend(extra)
+
+        def _bytearray_insert(ba: bytearray, index: int, item: int) -> None:
+            self._check_str_size(len(ba) + 1)
+            ba.insert(index, item)
+
+        def _bytearray_replace(
+            ba: bytearray,
+            old: bytes | bytearray,
+            new: bytes | bytearray,
+            count: int = -1,
+        ) -> bytearray:
+            res = ba.replace(old, new, count)
+            self._check_str_size(len(res))
+            return res
+
+        def _bytearray_join(ba: bytearray, iterable: Iterable[bytes | bytearray]) -> bytearray:
+            parts = self._bounded_materialize(iterable)
+            est = sum(len(p) for p in parts if isinstance(p, (bytes, bytearray))) + len(ba) * max(
+                len(parts) - 1, 0
+            )
+            self._check_str_size(est)
+            return ba.join(parts)
+
         def _bytes_replace(b: bytes, old: bytes, new: bytes, count: int = -1) -> bytes:
             res = b.replace(old, new, count)
             self._check_str_size(len(res))
@@ -1849,6 +1884,36 @@ class _SandboxEvaluator:
                 "removeprefix": bytes.removeprefix,
                 "removesuffix": bytes.removesuffix,
             },
+            bytearray: {
+                "append": _bytearray_append,
+                "extend": _bytearray_extend,
+                "insert": _bytearray_insert,
+                "pop": bytearray.pop,
+                "remove": bytearray.remove,
+                "clear": bytearray.clear,
+                "reverse": bytearray.reverse,
+                "copy": bytearray.copy,
+                "hex": _bytes_hex,
+                "decode": _bytes_decode,
+                "find": bytearray.find,
+                "rfind": bytearray.rfind,
+                "index": bytearray.index,
+                "rindex": bytearray.rindex,
+                "count": bytearray.count,
+                "startswith": bytearray.startswith,
+                "endswith": bytearray.endswith,
+                "split": bytearray.split,
+                "rsplit": bytearray.rsplit,
+                "strip": bytearray.strip,
+                "lstrip": bytearray.lstrip,
+                "rstrip": bytearray.rstrip,
+                "replace": _bytearray_replace,
+                "join": _bytearray_join,
+                "lower": bytearray.lower,
+                "upper": bytearray.upper,
+                "removeprefix": bytearray.removeprefix,
+                "removesuffix": bytearray.removesuffix,
+            },
             int: {
                 "to_bytes": _int_to_bytes,
             },
@@ -2179,9 +2244,18 @@ class _SandboxEvaluator:
                 raise ValueError("byteorder must be either 'little' or 'big'")
             return int.from_bytes(raw, byteorder, signed=bool(signed))
 
+        def _safe_bytearray(*args: Any, **kwargs: Any) -> bytearray:
+            return bytearray(_safe_bytes(*args, **kwargs))
+
+        def _safe_bytearray_fromhex(hex_str: str) -> bytearray:
+            return bytearray(_safe_bytes_fromhex(hex_str))
+
         self._safe_type_methods = {
             bytes: {
                 "fromhex": _safe_bytes_fromhex,
+            },
+            bytearray: {
+                "fromhex": _safe_bytearray_fromhex,
             },
             int: {
                 "from_bytes": _safe_int_from_bytes,
@@ -2189,7 +2263,7 @@ class _SandboxEvaluator:
         }
 
         def _safe_isinstance(obj: Any, classinfo: Any) -> bool:
-            allowed_types = (bool, int, float, str, bytes, list, dict, set, tuple)
+            allowed_types = (bool, int, float, str, bytes, bytearray, list, dict, set, tuple)
 
             def _resolve(spec: Any) -> type | tuple[type, ...]:
                 if isinstance(spec, _SafeBuiltin) and spec.type_obj in allowed_types:
@@ -2309,6 +2383,27 @@ class _SandboxEvaluator:
             self._check_str_size(len(dumped))
             return dumped
 
+        def _safe_getattr(obj: Any, name: Any, *default: Any) -> Any:
+            if len(default) > 1:
+                raise TypeError(f"getattr expected at most 3 arguments, got {2 + len(default)}")
+            if not isinstance(name, str):
+                raise TypeError("attribute name must be string")
+            if name.startswith("_"):
+                raise SandboxSecurityError(f"Access to private attribute '{name}' is forbidden")
+            found = self._lookup_safe_attr(obj, name)
+            if found is not _MISSING_DEFAULT:
+                return found
+            if default:
+                return default[0]
+            raise AttributeError(f"'{type(obj).__name__}' object has no attribute '{name}'")
+
+        def _safe_hasattr(obj: Any, name: Any) -> bool:
+            if not isinstance(name, str):
+                raise TypeError("attribute name must be string")
+            if name.startswith("_"):
+                return False
+            return self._lookup_safe_attr(obj, name) is not _MISSING_DEFAULT
+
         type_builtins: dict[type, _SafeBuiltin] = {
             list: _SafeBuiltin("list", _safe_list, type_obj=list),
             dict: _SafeBuiltin("dict", _safe_dict, type_obj=dict),
@@ -2316,6 +2411,7 @@ class _SandboxEvaluator:
             tuple: _SafeBuiltin("tuple", _safe_tuple, type_obj=tuple),
             str: _SafeBuiltin("str", _safe_str, type_obj=str),
             bytes: _SafeBuiltin("bytes", _safe_bytes, type_obj=bytes),
+            bytearray: _SafeBuiltin("bytearray", _safe_bytearray, type_obj=bytearray),
             int: _SafeBuiltin("int", int, type_obj=int),
             float: _SafeBuiltin("float", float, type_obj=float),
             bool: _SafeBuiltin("bool", bool, type_obj=bool),
@@ -2394,10 +2490,13 @@ class _SandboxEvaluator:
             "tuple": type_builtins[tuple],
             "str": type_builtins[str],
             "bytes": type_builtins[bytes],
+            "bytearray": type_builtins[bytearray],
             "int": type_builtins[int],
             "float": type_builtins[float],
             "bool": type_builtins[bool],
             "type": _SafeBuiltin("type", _safe_type),
+            "getattr": _SafeBuiltin("getattr", _safe_getattr),
+            "hasattr": _SafeBuiltin("hasattr", _safe_hasattr),
             "chr": _SafeBuiltin("chr", chr),
             "ord": _SafeBuiltin("ord", ord),
             "divmod": _SafeBuiltin("divmod", divmod),
@@ -3756,7 +3855,7 @@ class _SandboxEvaluator:
 
         if isinstance(target, ast.Subscript):
             container = self._eval_expr(target.value, scope)
-            if not isinstance(container, (list, dict)):
+            if not isinstance(container, (list, dict, bytearray)):
                 raise SandboxSecurityError(
                     f"Subscript assignment not allowed on {type(container).__name__}"
                 )
@@ -3765,6 +3864,16 @@ class _SandboxEvaluator:
                 if key not in container:
                     self._check_collection_size(len(container) + 1)
                 container[key] = value
+            elif isinstance(container, bytearray):
+                if isinstance(key, slice):
+                    if isinstance(value, (bytes, bytearray)):
+                        replacement_bytes: bytes | bytearray = value
+                    else:
+                        replacement_bytes = bytes(self._bounded_materialize(value))
+                    self._check_str_size(len(container) + len(replacement_bytes))
+                    container[key] = replacement_bytes
+                else:
+                    container[key] = value
             else:
                 if isinstance(key, slice):
                     replacement = self._bounded_materialize(value)
@@ -3790,7 +3899,7 @@ class _SandboxEvaluator:
 
         if isinstance(stmt.target, ast.Subscript):
             container = self._eval_expr(stmt.target.value, scope)
-            if not isinstance(container, (list, dict)):
+            if not isinstance(container, (list, dict, bytearray)):
                 raise SandboxSecurityError(
                     f"Augmented subscript assignment not allowed on {type(container).__name__}"
                 )
@@ -3912,20 +4021,9 @@ class _SandboxEvaluator:
             obj = self._eval_expr(expr.value, scope)
             if isinstance(obj, _Namespace):
                 return obj._lookup(expr.attr)
-            if isinstance(obj, _SafeBuiltin) and obj.type_obj is not None:
-                cls_methods = self._safe_type_methods.get(obj.type_obj)
-                if cls_methods is not None and expr.attr in cls_methods:
-                    return _SafeBuiltin(f"{obj.name}.{expr.attr}", cls_methods[expr.attr])
-            if isinstance(obj, _SafeHash):
-                if expr.attr == "name":
-                    return obj._name
-                if expr.attr == "digest_size":
-                    return obj._hasher.digest_size
-                if expr.attr == "block_size":
-                    return obj._hasher.block_size
-            type_methods = self._safe_methods.get(type(obj))
-            if type_methods is not None and expr.attr in type_methods:
-                return _BoundSafeMethod(obj, expr.attr, type_methods[expr.attr])
+            found = self._lookup_safe_attr(obj, expr.attr)
+            if found is not _MISSING_DEFAULT:
+                return found
             raise SandboxSecurityError(
                 f"Attribute access '{type(obj).__name__}.{expr.attr}' is forbidden in sandbox"
             )
@@ -4088,11 +4186,36 @@ class _SandboxEvaluator:
 
         return _recurse(0, first_iter)
 
+    def _lookup_safe_attr(self, obj: Any, attr: str) -> Any:
+        if isinstance(obj, _Namespace):
+            if attr in obj._entries:
+                return obj._entries[attr]
+            if attr in obj._aliases:
+                return obj._aliases[attr]
+            return _MISSING_DEFAULT
+        if isinstance(obj, _SafeBuiltin) and obj.type_obj is not None:
+            cls_methods = self._safe_type_methods.get(obj.type_obj)
+            if cls_methods is not None and attr in cls_methods:
+                return _SafeBuiltin(f"{obj.name}.{attr}", cls_methods[attr])
+        if isinstance(obj, _SafeHash):
+            if attr == "name":
+                return obj._name
+            if attr == "digest_size":
+                return obj._hasher.digest_size
+            if attr == "block_size":
+                return obj._hasher.block_size
+        type_methods = self._safe_methods.get(type(obj))
+        if type_methods is not None and attr in type_methods:
+            return _BoundSafeMethod(obj, attr, type_methods[attr])
+        return _MISSING_DEFAULT
+
     def _apply_binop(self, op: ast.operator, left: Any, right: Any) -> Any:
         if isinstance(op, ast.Add):
             if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
                 self._check_collection_size(len(left) + len(right))
-            elif isinstance(left, (str, bytes)) and isinstance(right, (str, bytes)):
+            elif isinstance(left, (str, bytes, bytearray)) and isinstance(
+                right, (str, bytes, bytearray)
+            ):
                 self._check_str_size(len(left) + len(right))
             return left + right
         if isinstance(op, ast.Sub):
@@ -4104,10 +4227,10 @@ class _SandboxEvaluator:
             elif isinstance(right, (list, tuple)) and isinstance(left, int):
                 if left > 0:
                     self._check_collection_size(len(right) * left)
-            elif isinstance(left, (str, bytes)) and isinstance(right, int):
+            elif isinstance(left, (str, bytes, bytearray)) and isinstance(right, int):
                 if right > 0:
                     self._check_str_size(len(left) * right)
-            elif isinstance(right, (str, bytes)) and isinstance(left, int):
+            elif isinstance(right, (str, bytes, bytearray)) and isinstance(left, int):
                 if left > 0:
                     self._check_str_size(len(right) * left)
             return left * right

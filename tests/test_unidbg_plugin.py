@@ -1488,3 +1488,264 @@ def test_apk_dt_needed_sibling_extraction(tmp_path: Path, uds_dir: Path) -> None
 
     asyncio.run(_run())
 
+
+def test_health_check_parallel_bounded_timeout_with_slow_and_unreachable_workers(uds_dir: Path) -> None:
+    import time
+
+    async def _slow_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            await asyncio.sleep(5.0)
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    def _fast_handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        return 200, {"status": "ok", "worker": "fast"}
+
+    async def _run() -> None:
+        fast_worker = MockUdsWorkerServer(uds_dir / "w_fast.sock", _fast_handler)
+        await fast_worker.start()
+        slow_srv_1 = await asyncio.start_unix_server(_slow_handle, path=str(uds_dir / "w_slow1.sock"))
+        slow_srv_2 = await asyncio.start_unix_server(_slow_handle, path=str(uds_dir / "w_slow2.sock"))
+        # 未监听的死 socket 文件（模拟崩溃残留）
+        dead_sock = uds_dir / "w_dead.sock"
+        dead_sock.write_bytes(b"")
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=10.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            t0 = time.monotonic()
+            health = await plugin.health_check()
+            elapsed = time.monotonic() - t0
+
+            # 2 个 5s 慢节点 + 1 个死节点 + 1 个健康节点并发探测，应在 1.5s 内完成
+            assert elapsed < 1.5, f"parallel health_check took too long: {elapsed:.2f}s"
+            by_id = {w["worker_id"]: w for w in health["workers"]}
+            assert set(by_id.keys()) == {"w_fast", "w_slow1", "w_slow2", "w_dead"}
+            assert by_id["w_fast"]["healthy"] is True
+            assert by_id["w_slow1"]["healthy"] is False
+            assert by_id["w_slow2"]["healthy"] is False
+            assert by_id["w_dead"]["healthy"] is False
+            assert by_id["w_slow1"].get("reason")
+            assert by_id["w_dead"].get("reason")
+        finally:
+            slow_srv_1.close()
+            slow_srv_2.close()
+            await slow_srv_1.wait_closed()
+            await slow_srv_2.wait_closed()
+            (uds_dir / "w_slow1.sock").unlink(missing_ok=True)
+            (uds_dir / "w_slow2.sock").unlink(missing_ok=True)
+            dead_sock.unlink(missing_ok=True)
+            await fast_worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_setup_calls_validation_forwarding_and_help_docs(tmp_path: Path, uds_dir: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    stored_so = store.add_export("libsign.so", lambda s: s.write(_make_elf_header(bits=64, machine=183)))
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        return 200, {"ok": True, "status": "ok", "setup_results": []}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(enabled=True, socket_dir=uds_dir, timeout_seconds=5.0, queue_wait_seconds=1.0)
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin, file_store=store)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            setup_chain = [
+                {"entry": "com/example/Init->init(Ljava/lang/String;)V", "call_args": ["cfg"], "is_static": True},
+                {"entry": "0x1200", "args": [1, 2]},
+            ]
+            expected_forwarded = [
+                {"entry": "com/example/Init->init(Ljava/lang/String;)V", "call_args": ["cfg"], "is_static": True},
+                {"entry": "0x1200", "call_args": [1, 2]},
+            ]
+
+            # 1. call / batch_oracle / trace / resolve_indirect 均转发 setup_calls 与 stop_on_setup_error
+            await tool.handler(
+                action="call",
+                file_id=stored_so.file_id,
+                entry="Java_com_example_Sign_sign",
+                call_args=[["POST", "api.example.com", "/v1"]],
+                args={"setup_calls": setup_chain},
+            )
+            assert seen_specs[-1]["setup_calls"] == expected_forwarded
+            assert seen_specs[-1]["stop_on_setup_error"] is True
+
+            await tool.handler(
+                action="batch_oracle",
+                file_id=stored_so.file_id,
+                entry="0x2000",
+                batch_args=[["a"], ["b"]],
+                args={"setup_calls": setup_chain, "stop_on_setup_error": False},
+            )
+            assert seen_specs[-1]["setup_calls"] == expected_forwarded
+            assert seen_specs[-1]["stop_on_setup_error"] is False
+
+            await tool.handler(
+                action="trace",
+                file_id=stored_so.file_id,
+                entry="0x2000",
+                args={"setup_calls": setup_chain},
+            )
+            assert seen_specs[-1]["setup_calls"] == expected_forwarded
+            assert seen_specs[-1]["stop_on_setup_error"] is True
+
+            await tool.handler(
+                action="resolve_indirect",
+                file_id=stored_so.file_id,
+                br_offsets=["0x3000"],
+                args={"setup_calls": setup_chain, "stop_on_setup_error": False},
+            )
+            assert seen_specs[-1]["setup_calls"] == expected_forwarded
+            assert seen_specs[-1]["stop_on_setup_error"] is False
+
+            # 2. 参数校验拒绝非法输入
+            with pytest.raises(ToolInputError, match="setup_calls 必须为调用配置列表"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x2000",
+                    args={"setup_calls": "not-a-list"},
+                )
+            with pytest.raises(ToolInputError, match="最多支持 64"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x2000",
+                    args={"setup_calls": [{"entry": f"0x{i:x}"} for i in range(65)]},
+                )
+            with pytest.raises(ToolInputError, match="必须提供非空字符串 entry"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x2000",
+                    args={"setup_calls": [{"entry": "   "}]},
+                )
+            with pytest.raises(ToolInputError, match="call_args 必须为参数列表"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x2000",
+                    args={"setup_calls": [{"entry": "0x100", "call_args": "bad"}]},
+                )
+            with pytest.raises(ToolInputError, match="is_static 必须为布尔值"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x2000",
+                    args={"setup_calls": [{"entry": "0x100", "is_static": "yes"}]},
+                )
+            with pytest.raises(ToolInputError, match="stop_on_setup_error 必须为布尔值"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x2000",
+                    args={"setup_calls": [{"entry": "0x100"}], "stop_on_setup_error": "no"},
+                )
+
+            # 3. help 文档包含 setup_calls 与 jobjectArray 自动装箱说明
+            help_res = await tool.handler(action="help")
+            for act_name in ("call", "batch_oracle", "trace", "resolve_indirect"):
+                assert "args.setup_calls" in help_res["actions"][act_name]["optional"]
+                assert "args.stop_on_setup_error" in help_res["actions"][act_name]["optional"]
+            conventions = help_res.get("argument_conventions", {})
+            assert "setup_calls" in conventions
+            assert "jobjectArray" in conventions.get("jobjectArray_autoboxing", "")
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_triage_tool_args_fallback_for_goal_and_top_level_fields() -> None:
+    from ghidra_mcp.tools.triage_plugin_tools import register_triage_plugin_tools
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeTriagePlugin:
+        enabled = True
+
+        def evaluate_batch(self, **kwargs: Any) -> dict[str, Any]:
+            captured.append(dict(kwargs))
+            items = kwargs.get("items") or []
+            return {
+                "model": "fake-decision-1",
+                "results": [
+                    {"id": item.get("id", "0"), "probability": 0.9, "confidence": 0.95}
+                    for item in items
+                ],
+                "usage": {"input_tokens": 10},
+            }
+
+        def stats(self) -> dict[str, Any]:
+            return {"enabled": True}
+
+    def _fake_runner(tool_name: str, **kwargs: Any) -> dict[str, Any]:
+        assert tool_name == "decompile_function"
+        return {
+            "address": kwargs["address"],
+            "name": f"FUN_{kwargs['address']}",
+            "code": "int f() { return 1; }",
+        }
+
+    reg = ToolRegistry(enabled_groups=("triage",))
+    register_triage_plugin_tools(reg, workspace=None, triage_plugin=_FakeTriagePlugin(), runner=_fake_runner)
+    triage_tool = reg.get("triage")
+    assert triage_tool is not None
+
+    # 1. filter: 通过 args 传入 goal、program_id、decompile_addresses、shared_context
+    res_filter = asyncio.run(
+        triage_tool.handler(
+            action="filter",
+            args={
+                "goal": "find AES encryption routine",
+                "program_id": "prog_1234",
+                "decompile_addresses": ["0x1000", "0x2000"],
+                "shared_context": "Android JNI native library",
+            },
+        )
+    )
+    assert res_filter["goal"] == "find AES encryption routine"
+    assert res_filter["matched_count"] == 2
+    assert captured[-1]["program_id"] == "prog_1234"
+    assert captured[-1]["shared_context"] == "Android JNI native library"
+
+    # 2. evaluate: 通过 args 传入 preset、items、questions、focus
+    res_eval = asyncio.run(
+        triage_tool.handler(
+            action="evaluate",
+            args={
+                "program_id": "prog_5678",
+                "preset": "algo_protocol_id",
+                "items": [{"id": "fn1", "content": "void fn1() {}"}],
+                "questions": {"q1": {"prompt": "is crypto?"}},
+                "focus": "signing key derivation",
+            },
+        )
+    )
+    assert res_eval["model"] == "fake-decision-1"
+    assert captured[-1]["program_id"] == "prog_5678"
+    assert captured[-1]["preset"] == "algo_protocol_id"
+    assert captured[-1]["questions"] == {"q1": {"prompt": "is crypto?"}}
+    assert captured[-1]["focus"] == "signing key derivation"
+
+

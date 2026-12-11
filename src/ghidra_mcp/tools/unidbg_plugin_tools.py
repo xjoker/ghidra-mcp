@@ -58,6 +58,8 @@ _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
 _MAX_BR_OFFSETS = 256
 _MAX_HITS_PER_SITE = 4096
+_MAX_SETUP_CALLS = 64
+_SETUP_CALL_ACTIONS = frozenset({"call", "batch_oracle", "trace", "resolve_indirect"})
 _MAX_SIBLING_LIBS = 8
 _MAX_SIBLING_LIB_BYTES = 32 * 1024 * 1024
 _MAX_ELF_DYNAMIC_BYTES = 256 * 1024
@@ -138,13 +140,34 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             },
             "call": {
                 "required": ["(target OR file_id OR program_id)", "entry"],
-                "optional": ["call_args", "arch", "platform", "profile", "apk_path", "rules", "auto_stub", "limits"],
-                "summary": "调用指定 native 导出函数、JNI 方法或偏移地址并返回返回值与缺失 JNI 列表。",
+                "optional": [
+                    "call_args",
+                    "args.setup_calls",
+                    "args.stop_on_setup_error",
+                    "arch",
+                    "platform",
+                    "profile",
+                    "apk_path",
+                    "rules",
+                    "auto_stub",
+                    "limits",
+                ],
+                "summary": "调用指定 native 导出函数、JNI 方法或偏移地址并返回返回值与缺失 JNI 列表；支持 args.setup_calls 前置初始化链与嵌套 JSON 数组自动装箱为 jobjectArray。",
             },
             "batch_oracle": {
                 "required": ["(target OR file_id OR program_id)", "entry", "batch_args"],
-                "optional": ["arch", "platform", "profile", "apk_path", "rules", "auto_stub", "limits"],
-                "summary": "批量输入多组参数调用同一目标函数（适用于签名/加密预言机差分测试）。",
+                "optional": [
+                    "args.setup_calls",
+                    "args.stop_on_setup_error",
+                    "arch",
+                    "platform",
+                    "profile",
+                    "apk_path",
+                    "rules",
+                    "auto_stub",
+                    "limits",
+                ],
+                "summary": "批量输入多组参数调用同一目标函数（适用于签名/加密预言机差分测试）；支持 args.setup_calls 前置初始化链。",
             },
             "dump": {
                 "required": ["target OR file_id OR program_id"],
@@ -155,6 +178,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                 "required": ["(target OR file_id OR program_id)", "entry"],
                 "optional": [
                     "call_args",
+                    "args.setup_calls",
+                    "args.stop_on_setup_error",
                     "trace_mode",
                     "br_offsets",
                     "br_regs",
@@ -166,7 +191,7 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "auto_stub",
                     "limits(max_insns,timeout_ms)",
                 ],
-                "summary": "启用 Unicorn2 后端执行带指令上限的轻量追踪（支持 trace_mode 与定向 br_offsets）。",
+                "summary": "启用 Unicorn2 后端执行带指令上限的轻量追踪（支持 trace_mode、定向 br_offsets 与 args.setup_calls）。",
             },
             "resolve_indirect": {
                 "required": ["(target OR file_id OR program_id)", "br_offsets(1..256)"],
@@ -174,6 +199,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "br_regs",
                     "entry",
                     "call_args",
+                    "args.setup_calls",
+                    "args.stop_on_setup_error",
                     "max_hits_per_site",
                     "arch",
                     "platform",
@@ -183,7 +210,7 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "auto_stub",
                     "limits",
                 ],
-                "summary": "在 Unicorn2 后端针对指定 br_offsets 注册单指令钩子，动态采集间接跳转目标 observed_edges，可回灌 edit(action='apply_deobfuscation')。",
+                "summary": "在 Unicorn2 后端针对指定 br_offsets 注册单指令钩子，动态采集间接跳转目标 observed_edges，可回灌 edit(action='apply_deobfuscation')；支持 args.setup_calls。",
             },
             "rules": {
                 "required": [],
@@ -205,6 +232,18 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                 "optional": [],
                 "summary": "返回 unidbg_emulate 参数说明与插件统计。",
             },
+        },
+        "argument_conventions": {
+            "setup_calls": (
+                "可选 args.setup_calls（列表，最多 64 项，每项为 {entry, call_args?, is_static?}）与 "
+                "args.stop_on_setup_error（bool，默认 True）；在 call/batch_oracle/trace/resolve_indirect "
+                "主动作之前，于同一 Emulator 实例内按序执行（紧随 JNI_OnLoad 之后），实现单请求内有状态初始化且零跨请求污染。"
+            ),
+            "jobjectArray_autoboxing": (
+                "call_args 中的嵌套 JSON 数组（如 ['POST', 'host', '/api']）会自动递归装箱为 JNI jobjectArray"
+                "（String[]/Object[]）；亦支持显式描述符 {type: 'jobjectarray'|'jstringarray', elements: [...]} "
+                "与 {type: 'jbytearray', value_b64|value_hex|value}。"
+            ),
         },
     }
 
@@ -1074,6 +1113,47 @@ def _normalize_max_hits_per_site(raw: Any) -> int | None:
     return raw
 
 
+def _normalize_setup_calls(raw: Any) -> list[dict[str, Any]] | None:
+    """校验并规范化单请求前置初始化调用链（最多 64 项）。"""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ToolInputError("setup_calls 必须为调用配置列表（最多 64 项）")
+    if len(raw) > _MAX_SETUP_CALLS:
+        raise ToolInputError("setup_calls 最多支持 64 条前置初始化调用")
+    if not raw:
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise ToolInputError("setup_calls 元素必须为包含 entry 的 JSON 对象")
+        raw_entry = item.get("entry")
+        if not isinstance(raw_entry, str) or not raw_entry.strip():
+            raise ToolInputError("setup_calls 每项必须提供非空字符串 entry")
+        entry_spec: dict[str, Any] = {"entry": raw_entry.strip()}
+        raw_call_args = item.get("call_args") if "call_args" in item else item.get("args")
+        if raw_call_args is not None:
+            if not isinstance(raw_call_args, Sequence) or isinstance(raw_call_args, (str, bytes)):
+                raise ToolInputError("setup_calls 元素的 call_args 必须为参数列表")
+            entry_spec["call_args"] = list(raw_call_args)
+        if "is_static" in item and item["is_static"] is not None:
+            if not isinstance(item["is_static"], bool):
+                raise ToolInputError("setup_calls 元素的 is_static 必须为布尔值")
+            entry_spec["is_static"] = item["is_static"]
+        normalized.append(entry_spec)
+    return normalized
+
+
+def _normalize_stop_on_setup_error(raw: Any) -> bool:
+    if raw is None:
+        return True
+    if not isinstance(raw, bool):
+        raise ToolInputError("stop_on_setup_error 必须为布尔值")
+    return raw
+
+
 def _build_job_spec(
     *,
     action: str,
@@ -1095,6 +1175,8 @@ def _build_job_spec(
     br_regs: Mapping[str, str] | None = None,
     max_hits_per_site: int | None = None,
     trace_mode: str | None = None,
+    setup_calls: Sequence[Mapping[str, Any]] | None = None,
+    stop_on_setup_error: bool | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "action": action,
@@ -1114,6 +1196,9 @@ def _build_job_spec(
         spec["args"] = list(call_args)
     if batch_args is not None:
         spec["batch_args"] = list(batch_args)
+    if setup_calls:
+        spec["setup_calls"] = [dict(item) for item in setup_calls]
+        spec["stop_on_setup_error"] = True if stop_on_setup_error is None else bool(stop_on_setup_error)
     if br_offsets is not None:
         spec["br_offsets"] = list(br_offsets)
     if br_regs:
@@ -1311,6 +1396,8 @@ async def _dispatch_unidbg_action(
     br_regs: dict[str, Any] | None = None,
     max_hits_per_site: int | None = None,
     trace_mode: str | None = None,
+    setup_calls: list[dict[str, Any]] | None = None,
+    stop_on_setup_error: bool | None = None,
     args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     act = str(action or "").strip().lower()
@@ -1368,6 +1455,20 @@ async def _dispatch_unidbg_action(
     norm_br_regs: dict[str, str] | None = None
     norm_max_hits: int | None = None
     norm_trace_mode: str | None = None
+    norm_setup_calls: list[dict[str, Any]] | None = None
+    norm_stop_on_setup_error: bool | None = None
+
+    if act in _SETUP_CALL_ACTIONS:
+        eff_setup_calls_raw = setup_calls if setup_calls is not None else extra.get("setup_calls")
+        eff_stop_on_setup_error_raw = (
+            stop_on_setup_error
+            if stop_on_setup_error is not None
+            else extra.get("stop_on_setup_error")
+        )
+        if eff_setup_calls_raw is not None:
+            norm_setup_calls = _normalize_setup_calls(eff_setup_calls_raw)
+        if eff_stop_on_setup_error_raw is not None or norm_setup_calls:
+            norm_stop_on_setup_error = _normalize_stop_on_setup_error(eff_stop_on_setup_error_raw)
 
     if act == "resolve_indirect":
         norm_br_offsets = _normalize_br_offsets(eff_br_offsets_raw, required=True)
@@ -1442,6 +1543,8 @@ async def _dispatch_unidbg_action(
         br_regs=norm_br_regs,
         max_hits_per_site=norm_max_hits,
         trace_mode=norm_trace_mode,
+        setup_calls=norm_setup_calls,
+        stop_on_setup_error=norm_stop_on_setup_error,
     )
 
     # 严格锁外：此处绝不持有任何 ProgramLocks！

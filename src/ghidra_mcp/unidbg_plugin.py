@@ -1035,11 +1035,12 @@ class UnidbgPlugin:
             raise last_error
         raise UnidbgUnavailableError("当前无可用 unidbg worker")
 
-    async def health_check(self, *, timeout_seconds: float = 3.0) -> dict[str, Any]:
-        """并发探测已发现 worker 的 /health 端点并汇总池状态。"""
+    async def health_check(self, *, timeout_seconds: float = 1.0) -> dict[str, Any]:
+        """并发探测已发现 worker 的 /health 端点并汇总池状态（单节点硬超时上限默认 1.0s）。"""
 
         slots = self.discover_workers()
         results: list[dict[str, Any]] = []
+        probe_timeout = max(0.05, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
 
         async def _probe(slot: _WorkerSlot) -> dict[str, Any]:
             info: dict[str, Any] = {
@@ -1051,9 +1052,13 @@ class UnidbgPlugin:
                 info["healthy"] = False
                 info["reason"] = "circuit_breaker_open"
                 return info
+
+            async def _do_get() -> httpx.Response:
+                async with self._build_client(slot, probe_timeout) as client:
+                    return await client.get("/health")
+
             try:
-                async with self._build_client(slot, timeout_seconds) as client:
-                    resp = await client.get("/health")
+                resp = await asyncio.wait_for(_do_get(), timeout=probe_timeout)
                 info["http_status"] = resp.status_code
                 info["healthy"] = resp.status_code == 200
                 if resp.status_code == 200:
@@ -1069,7 +1074,23 @@ class UnidbgPlugin:
             return info
 
         if slots:
-            results = list(await asyncio.gather(*(_probe(slot) for slot in slots)))
+            raw_results = await asyncio.gather(
+                *(_probe(slot) for slot in slots),
+                return_exceptions=True,
+            )
+            for slot, item in zip(slots, raw_results):
+                if isinstance(item, dict):
+                    results.append(item)
+                else:
+                    results.append(
+                        {
+                            "worker_id": slot.worker_id,
+                            "busy": slot.busy,
+                            "breaker": slot.breaker.status(),
+                            "healthy": False,
+                            "reason": type(item).__name__,
+                        }
+                    )
         return {
             "stats": self.stats(),
             "workers": results,

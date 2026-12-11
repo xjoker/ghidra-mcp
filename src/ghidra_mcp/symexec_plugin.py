@@ -27,6 +27,7 @@ import time
 from typing import Any, TypeVar
 
 import httpx
+from .audit_log import record_sidecar_audit
 
 from .tools.navigation import ToolInputError
 from .unidbg_plugin import (
@@ -556,6 +557,18 @@ class SymExecPlugin:
             is_failed = result.get("ok") is False
             result.setdefault("ok", not is_failed)
             self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=is_failed)
+            wall_end = time.time()
+            record_sidecar_audit(
+                engine="symexec",
+                target=slot.worker_id,
+                operation=clean_action,
+                started_at=wall_end - (elapsed_ms / 1000.0),
+                ended_at=wall_end,
+                request_payload=request_body,
+                response_payload=result,
+                status="error" if is_failed else "ok",
+                http_status=response.status_code,
+            )
             return result
 
         elapsed_ms = (self._clock() - started) * 1000.0

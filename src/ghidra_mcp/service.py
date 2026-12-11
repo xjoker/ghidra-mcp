@@ -18,6 +18,7 @@ from mcp.server.fastmcp import FastMCP
 
 from . import search_index
 from .analysis_jobs import AnalysisJobJournal, AnalysisJobManager
+from .audit_log import AuditLogConfig, FullAuditLogger, set_active_audit_logger
 from .catalog import build_default_registry
 from .concurrency import ProgramLocks, WeightedAnalysisSemaphore
 from .config import (
@@ -108,6 +109,7 @@ class MCPService:
     storage_lock: StorageRootLock
     telemetry: ToolTelemetry | None = None
     observability: ObservabilityManager | None = None
+    audit_logger: FullAuditLogger | None = None
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
     jadx_plugin: JadxPlugin | None = None
@@ -169,6 +171,9 @@ class MCPService:
                         finally:
                             if self.telemetry is not None:
                                 self.telemetry.close()
+                            if self.audit_logger is not None:
+                                self.audit_logger.close()
+                                set_active_audit_logger(None)
                             if self.observability is not None:
                                 self.observability.close()
                                 set_active_observability(None)
@@ -326,6 +331,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
 
     workspace.set_prewarm_hooks(prewarm_hook=_schedule_prewarm, cancel_hook=prewarm.cancel)
     observability: ObservabilityManager | None = None
+    audit_logger: FullAuditLogger | None = None
     telemetry: ToolTelemetry | None = None
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
@@ -338,6 +344,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             trace_path=workspace.project_location / "telemetry" / "traces.jsonl",
         )
         set_active_observability(observability)
+        audit_logger = FullAuditLogger(
+            AuditLogConfig.from_env(storage_root=workspace.project_location)
+        )
+        set_active_audit_logger(audit_logger)
         analysis_jobs = AnalysisJobManager(
             AnalysisJobJournal(workspace.project_location / "analysis_jobs.sqlite3"),
             workspace,
@@ -460,6 +470,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             storage_lock=storage_lock,
             telemetry=telemetry,
             observability=observability,
+            audit_logger=audit_logger,
             triage_plugin=triage_plugin,
             unidbg_plugin=unidbg_plugin,
             jadx_plugin=jadx_plugin,
@@ -479,6 +490,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             finally:
                 if telemetry is not None:
                     telemetry.close()
+                if audit_logger is not None:
+                    audit_logger.close()
+                    set_active_audit_logger(None)
                 if observability is not None:
                     observability.close()
                     set_active_observability(None)

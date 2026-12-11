@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 import httpx
+from .audit_log import record_sidecar_audit
 
 from .tools.navigation import ToolInputError
 
@@ -832,9 +833,21 @@ class UnidbgPlugin:
             return copy.deepcopy(shared)
 
         assert wait_future is not None
+        wall_start = time.time()
         try:
             result = await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
         except BaseException as exc:
+            record_sidecar_audit(
+                engine="unidbg",
+                target=str(payload.get("action") or "job"),
+                operation=str(payload.get("action") or "execute_job"),
+                started_at=wall_start,
+                ended_at=time.time(),
+                request_payload=payload,
+                status="error",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
             with self._lock:
                 if self._inflight.get(cache_key) is wait_future:
                     self._inflight.pop(cache_key, None)
@@ -843,6 +856,18 @@ class UnidbgPlugin:
                 # 防止无等待者时 asyncio 报告 "Future exception was never retrieved"
                 wait_future.exception()
             raise
+
+        record_sidecar_audit(
+            engine="unidbg",
+            target=str(result.get("worker_id") or "pool"),
+            operation=str(payload.get("action") or "execute_job"),
+            started_at=wall_start,
+            ended_at=time.time(),
+            request_payload=payload,
+            response_payload=result,
+            status="ok" if result.get("ok") else "error",
+            http_status=result.get("http_status") if isinstance(result.get("http_status"), int) else None,
+        )
 
         if result.get("ok") is True and not result.get("quarantined"):
             self._cache_put(cache_key, result)

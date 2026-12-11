@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import mmap
 import struct
 import sys
+import time
 
 from .apihash_floss import compute_hash
 from .arm64_imm import (
@@ -364,7 +365,12 @@ def _scan_arm64_words(
             )
         )
 
+    deadline = time.monotonic() + 30.0
     for idx, word in enumerate(words):
+        if (idx & 0x3FFF) == 0:
+            time.sleep(0)
+            if idx > 0 and time.monotonic() >= deadline:
+                break
         pc = base_address + idx * 4
         if labels and pc in labels:
             regs.clear()

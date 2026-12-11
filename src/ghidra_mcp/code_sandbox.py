@@ -32,6 +32,7 @@ import json
 import math
 import os
 import re
+from .audit_log import record_sandbox_step_audit
 try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
@@ -458,10 +459,38 @@ class _ApiCallable:
         self._evaluator.check_timeout()
         effective_kwargs = self._translate_kwargs(args, kwargs)
         t0 = time.monotonic()
+        wall_start = time.time()
+        step_idx = int(getattr(self._evaluator, "steps", 0))
         try:
-            return self.fn(*args, **effective_kwargs)
-        finally:
+            result = self.fn(*args, **effective_kwargs)
+        except BaseException as exc:
+            wall_end = time.time()
             self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
+            record_sandbox_step_audit(
+                step_index=step_idx,
+                tool=self.name,
+                started_at=wall_start,
+                ended_at=wall_end,
+                args=args,
+                kwargs=effective_kwargs,
+                status="error",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+            raise
+        wall_end = time.time()
+        self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
+        record_sandbox_step_audit(
+            step_index=step_idx,
+            tool=self.name,
+            started_at=wall_start,
+            ended_at=wall_end,
+            args=args,
+            kwargs=effective_kwargs,
+            output=result,
+            status="ok",
+        )
+        return result
 
     def __repr__(self) -> str:
         return f"<sandbox api {self.name}>"

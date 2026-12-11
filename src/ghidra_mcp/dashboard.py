@@ -1795,6 +1795,11 @@ def collect_dashboard_snapshot(
             "jadx": jadx_status,
             "symexec": symexec_status,
         },
+        "audit_io": (
+            service.audit_logger.stats()
+            if service is not None and getattr(service, "audit_logger", None) is not None
+            else {"enabled": False}
+        ),
         "recent_errors": telemetry["recent_errors"],
     }
 

@@ -31,6 +31,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .analysis_jobs import ProgramBusyError
+from .audit_log import audit_call_context, get_active_audit_logger
 from .concurrency import ProgramLocks
 from .dashboard import collect_dashboard_snapshot, render_dashboard_html
 from .files import FileTransfer
@@ -1110,6 +1111,7 @@ def _async_handler(
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
         bound_args = _bind_arguments(tool, args, kwargs)
         t_start = monotonic()
+        wall_start = wall_time()
         mode = (
             "control"
             if tool.execution_lane == "control"
@@ -1120,6 +1122,7 @@ def _async_handler(
             )
         )
         obs = observability if observability is not None else get_active_observability()
+        audit = get_active_audit_logger()
         with start_timing_scope() as scope:
             span_ctx = (
                 obs.span(f"mcp.tool.{tool.name}", {"tool": tool.name, "mode": mode})
@@ -1127,89 +1130,132 @@ def _async_handler(
                 else nullcontext(None)
             )
             with span_ctx as root_span:
-                try:
-                    result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
-                except Exception as error:
-                    elapsed_ms = (monotonic() - t_start) * 1000.0
-                    replacement = _client_safe_error(tool.name, error, host_paths)
-                    reported = replacement if replacement is not None else error
+                trace_id_hex: str | None = None
+                if root_span is not None:
+                    try:
+                        sc = root_span.get_span_context()
+                        if sc is not None and getattr(sc, "trace_id", 0):
+                            trace_id_hex = f"{sc.trace_id:032x}"
+                    except Exception:
+                        trace_id_hex = None
+                call_ctx = (
+                    audit_call_context(trace_id=trace_id_hex, tool=tool.name)
+                    if audit is not None and audit.enabled
+                    else nullcontext("")
+                )
+                with call_ctx as audit_call_id:
+                    try:
+                        result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
+                    except Exception as error:
+                        elapsed_ms = (monotonic() - t_start) * 1000.0
+                        wall_end = wall_time()
+                        replacement = _client_safe_error(tool.name, error, host_paths)
+                        reported = replacement if replacement is not None else error
+                        effective_wait_ms = (
+                            scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0
+                        )
+                        timings = scope.to_timings_dict()
+                        if root_span is not None:
+                            try:
+                                root_span.set_attribute("error.type", type(reported).__name__)
+                            except Exception:
+                                pass
+                        recorder.record(
+                            tool=tool.name,
+                            mode=mode,
+                            wait_ms=effective_wait_ms,
+                            run_ms=elapsed_ms,
+                            args=bound_args,
+                            error=reported,
+                            timings=timings or None,
+                        )
+                        if audit is not None and audit.enabled:
+                            audit.record_mcp_tool(
+                                call_id=audit_call_id,
+                                tool=tool.name,
+                                mode=mode,
+                                started_at=wall_start,
+                                ended_at=wall_end,
+                                inputs=bound_args,
+                                status="error",
+                                error_type=type(reported).__name__,
+                                error_message=str(reported),
+                                timing=timings or None,
+                                trace_id=trace_id_hex,
+                            )
+                        if obs is not None:
+                            obs.record_tool_call(
+                                tool=tool.name,
+                                mode=mode,
+                                status="error",
+                                duration_seconds=elapsed_ms / 1000.0,
+                                lock_wait_seconds=effective_wait_ms / 1000.0,
+                                core_seconds=(
+                                    scope.core_ms / 1000.0 if scope.core_ms is not None else None
+                                ),
+                                enrich_seconds=(
+                                    scope.enrich_ms / 1000.0 if scope.enrich_ms is not None else None
+                                ),
+                            )
+                        if replacement is None:
+                            raise
+                        raise replacement from error
+                    if tool.post_unlock_enricher is not None:
+                        t_enrich = monotonic()
+                        enrich_span = (
+                            obs.span("enrich.post_unlock", {"tool": tool.name})
+                            if obs is not None
+                            else nullcontext(None)
+                        )
+                        with enrich_span:
+                            try:
+                                result = await breaker.run_async(tool.post_unlock_enricher, result)
+                            finally:
+                                record_enrich_ms((monotonic() - t_enrich) * 1000.0)
+                    total_ms = (monotonic() - t_start) * 1000.0
+                    wall_end = wall_time()
                     effective_wait_ms = (
-                        scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0
+                        scope.lock_wait_ms if scope.lock_wait_ms is not None else wait_ms
                     )
+                    effective_core_ms = scope.core_ms if scope.core_ms is not None else run_ms
                     timings = scope.to_timings_dict()
-                    if root_span is not None:
-                        try:
-                            root_span.set_attribute("error.type", type(reported).__name__)
-                        except Exception:
-                            pass
+                    timings.setdefault("lock_wait_ms", round(effective_wait_ms, 2))
+                    timings.setdefault("core_ms", round(effective_core_ms, 2))
                     recorder.record(
                         tool=tool.name,
                         mode=mode,
                         wait_ms=effective_wait_ms,
-                        run_ms=elapsed_ms,
+                        run_ms=run_ms,
                         args=bound_args,
-                        error=reported,
-                        timings=timings or None,
+                        result=result,
+                        timings=timings,
                     )
+                    if audit is not None and audit.enabled:
+                        audit.record_mcp_tool(
+                            call_id=audit_call_id,
+                            tool=tool.name,
+                            mode=mode,
+                            started_at=wall_start,
+                            ended_at=wall_end,
+                            inputs=bound_args,
+                            outputs=result,
+                            status="ok",
+                            timing=timings,
+                            trace_id=trace_id_hex,
+                        )
                     if obs is not None:
                         obs.record_tool_call(
                             tool=tool.name,
                             mode=mode,
-                            status="error",
-                            duration_seconds=elapsed_ms / 1000.0,
+                            status="ok",
+                            duration_seconds=total_ms / 1000.0,
                             lock_wait_seconds=effective_wait_ms / 1000.0,
-                            core_seconds=(
-                                scope.core_ms / 1000.0 if scope.core_ms is not None else None
-                            ),
+                            core_seconds=effective_core_ms / 1000.0,
                             enrich_seconds=(
                                 scope.enrich_ms / 1000.0 if scope.enrich_ms is not None else None
                             ),
                         )
-                    if replacement is None:
-                        raise
-                    raise replacement from error
-                if tool.post_unlock_enricher is not None:
-                    t_enrich = monotonic()
-                    enrich_span = (
-                        obs.span("enrich.post_unlock", {"tool": tool.name})
-                        if obs is not None
-                        else nullcontext(None)
-                    )
-                    with enrich_span:
-                        try:
-                            result = await breaker.run_async(tool.post_unlock_enricher, result)
-                        finally:
-                            record_enrich_ms((monotonic() - t_enrich) * 1000.0)
-                total_ms = (monotonic() - t_start) * 1000.0
-                effective_wait_ms = (
-                    scope.lock_wait_ms if scope.lock_wait_ms is not None else wait_ms
-                )
-                effective_core_ms = scope.core_ms if scope.core_ms is not None else run_ms
-                timings = scope.to_timings_dict()
-                timings.setdefault("lock_wait_ms", round(effective_wait_ms, 2))
-                timings.setdefault("core_ms", round(effective_core_ms, 2))
-                recorder.record(
-                    tool=tool.name,
-                    mode=mode,
-                    wait_ms=effective_wait_ms,
-                    run_ms=run_ms,
-                    args=bound_args,
-                    result=result,
-                    timings=timings,
-                )
-                if obs is not None:
-                    obs.record_tool_call(
-                        tool=tool.name,
-                        mode=mode,
-                        status="ok",
-                        duration_seconds=total_ms / 1000.0,
-                        lock_wait_seconds=effective_wait_ms / 1000.0,
-                        core_seconds=effective_core_ms / 1000.0,
-                        enrich_seconds=(
-                            scope.enrich_ms / 1000.0 if scope.enrich_ms is not None else None
-                        ),
-                    )
-                return result
+                    return result
 
     return wrapped
 
@@ -1494,6 +1540,11 @@ def create_mcp_app(
             version=resolved_version,
         )
 
+    _dash_cache_snapshot: list[dict[str, Any] | None] = [None]
+    _dash_cache_ts: list[float] = [0.0]
+    _dash_refresh_task: list[asyncio.Task[Any] | None] = [None]
+    _DASH_CACHE_TTL_S = 1.5
+
     @app.custom_route("/api/dashboard", methods=["GET"], include_in_schema=False)
     async def api_dashboard(request: Request) -> Response:
         if not await _is_dashboard_authorized(request):
@@ -1506,7 +1557,26 @@ def create_mcp_app(
                 },
             )
         provider = dashboard_snapshot_provider or _default_dashboard_snapshot
-        snapshot = await asyncio.to_thread(provider)
+        now = monotonic()
+        cached = _dash_cache_snapshot[0]
+        if cached is not None and (now - _dash_cache_ts[0]) < _DASH_CACHE_TTL_S:
+            return JSONResponse(cached, headers={"Cache-Control": "no-store"})
+
+        async def _refresh() -> dict[str, Any]:
+            snap = await asyncio.to_thread(provider)
+            _dash_cache_snapshot[0] = snap
+            _dash_cache_ts[0] = monotonic()
+            return snap
+
+        # If we already have a cached snapshot, refresh asynchronously in background
+        # so polling clients NEVER stall behind a heavy workspace operation!
+        if cached is not None:
+            task = _dash_refresh_task[0]
+            if task is None or task.done():
+                _dash_refresh_task[0] = asyncio.create_task(_refresh())
+            return JSONResponse(cached, headers={"Cache-Control": "no-store"})
+
+        snapshot = await _refresh()
         return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
     register_transfer_routes(app, transfer)

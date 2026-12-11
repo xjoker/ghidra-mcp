@@ -37,6 +37,7 @@ from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import httpx
+from .audit_log import record_sidecar_audit
 
 from .tools.navigation import ToolInputError
 from .unidbg_plugin import (
@@ -1646,6 +1647,18 @@ class JadxPlugin:
             result.setdefault("http_status", status_code)
             result.setdefault("instance_id", slot.instance_id)
             result.setdefault("latency_ms", round(elapsed_ms, 2))
+            wall_end = time.time()
+            record_sidecar_audit(
+                engine="jadx",
+                target=slot.instance_id,
+                operation=f"{method.upper()} {endpoint}",
+                started_at=wall_end - (elapsed_ms / 1000.0),
+                ended_at=wall_end,
+                request_payload={"params": dict(params or {}), "body": dict(json_body or {})},
+                response_payload=result,
+                status="ok" if result.get("ok") else "error",
+                http_status=status_code,
+            )
             return result
         finally:
             with self._lock:

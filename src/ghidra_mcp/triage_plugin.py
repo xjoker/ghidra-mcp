@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any
 
+from .audit_log import record_sidecar_audit
 import httpx
 
 from . import search_index
@@ -477,6 +478,7 @@ class DecisionClient:
         req_timeout = _build_httpx_timeout(eff_timeout)
         eff_retries = _MAX_RETRIES if max_retries is None else max(1, int(max_retries))
         deadline = time.monotonic() + eff_timeout
+        wall_start = time.time()
         last_error: Exception | None = None
         for attempt in range(eff_retries):
             try:
@@ -513,6 +515,17 @@ class DecisionClient:
                 data = response.json()
             except ValueError as exc:
                 raise DecisionAPIError("Decisions API 返回非 JSON 响应") from exc
+            record_sidecar_audit(
+                engine="triage",
+                target=self.model,
+                operation="decisions_evaluate",
+                started_at=wall_start,
+                ended_at=time.time(),
+                request_payload=body,
+                response_payload=data,
+                status="ok",
+                http_status=response.status_code,
+            )
             if not isinstance(data, dict):
                 raise DecisionAPIError("Decisions API 响应顶层必须是 JSON 对象")
             return data

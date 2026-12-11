@@ -54,7 +54,8 @@ _LC_SEGMENT_64 = 0x19
 _LC_DYLD_CHAINED_FIXUPS = 0x80000034
 _VM_PROT_EXECUTE = 0x4
 _MAX_LOAD_COMMAND_BYTES = 1024 * 1024
-_MAX_CHAINED_FIXUPS_BYTES = 256 * 1024
+MAX_CHAINED_FIXUPS_BYTES = 32 * 1024 * 1024
+_MAX_CHAINED_FIXUPS_BYTES = MAX_CHAINED_FIXUPS_BYTES
 
 # Objective-C 2 method_list_t 常量 (objc-runtime-new.h)
 METHOD_LIST_IS_SMALL_FLAG = 0x80000000
@@ -106,6 +107,7 @@ class ChainedFixupContext:
     read_bytes: Callable[[int, int], bytes | None]
     mapped_ranges: tuple[tuple[int, int], ...] = ()
     image_base: int = 0
+    slide: int = 0
     pointer_format: int | None = None
     big_endian: bool = False
     segment_formats: tuple[ChainedSegmentFormat, ...] = ()
@@ -287,8 +289,8 @@ def parse_macho_chained_fixups_from_memory(
     mapped_ranges: Sequence[tuple[int, int]],
     *,
     image_base: int = 0,
-) -> tuple[int | None, int | None, tuple[ChainedSegmentFormat, ...], tuple[tuple[int, int], ...]]:
-    """直接从只读内存中的 Mach-O 头解析 ``__TEXT`` 基址、可执行段与 ``LC_DYLD_CHAINED_FIXUPS``。"""
+) -> tuple[int | None, int | None, tuple[ChainedSegmentFormat, ...], tuple[tuple[int, int], ...], int]:
+    """直接从只读内存中的 Mach-O 头解析 ``__TEXT`` 基址、可执行段、``slide`` 与 ``LC_DYLD_CHAINED_FIXUPS``。"""
 
     probe_vas: list[int] = []
     if image_base > 0:
@@ -320,11 +322,11 @@ def parse_macho_chained_fixups_from_memory(
             break
 
     if header_va is None:
-        return None, None, (), ()
+        return None, None, (), (), 0
 
     commands = read_bytes(header_va + 32, sizeofcmds)
     if commands is None or len(commands) < sizeofcmds:
-        return None, None, (), ()
+        return None, None, (), (), 0
 
     raw_segments: list[tuple[str, int, int, int, int, int]] = []
     fixups_dataoff: int | None = None
@@ -358,6 +360,9 @@ def parse_macho_chained_fixups_from_memory(
     exec_ranges: list[tuple[int, int]] = []
     linkedit_info: tuple[int, int, int] | None = None
     for segname, vmaddr, vmsize, fileoff, filesize, initprot in raw_segments:
+        if segname == "__PAGEZERO":
+            segment_ranges.append((vmaddr, (vmaddr + vmsize) & _U64_MASK if vmsize > 0 else vmaddr))
+            continue
         slid_start = (vmaddr + slide) & _U64_MASK
         slid_end = (slid_start + vmsize) & _U64_MASK if vmsize > 0 else slid_start
         segment_ranges.append((slid_start, slid_end))
@@ -372,7 +377,12 @@ def parse_macho_chained_fixups_from_memory(
         linkedit_va, linkedit_fileoff, _linkedit_filesize = linkedit_info
         if fixups_dataoff >= linkedit_fileoff:
             fixup_va = linkedit_va + (fixups_dataoff - linkedit_fileoff)
-            blob = read_bytes(fixup_va, min(fixups_datasize, _MAX_CHAINED_FIXUPS_BYTES))
+            read_len = min(fixups_datasize, MAX_CHAINED_FIXUPS_BYTES)
+            if mapped_ranges:
+                seg_rem = _segment_remaining(mapped_ranges, fixup_va)
+                if seg_rem > 0:
+                    read_len = min(read_len, seg_rem)
+            blob = read_bytes(fixup_va, read_len)
             if blob:
                 segment_formats = parse_chained_fixups_segments(
                     blob,
@@ -382,13 +392,14 @@ def parse_macho_chained_fixups_from_memory(
                 if segment_formats:
                     default_format = segment_formats[0].pointer_format
 
-    return resolved_base, default_format, segment_formats, tuple(exec_ranges)
+    return resolved_base, default_format, segment_formats, tuple(exec_ranges), slide
 
 
 def decode_chained_pointer_candidates(
     raw_value: int,
     *,
     image_base: int = 0,
+    slide: int = 0,
     mapped_ranges: Sequence[tuple[int, int]] = (),
     pointer_format: int | None = None,
 ) -> list[int]:
@@ -413,9 +424,10 @@ def decode_chained_pointer_candidates(
             return candidates  # bind 条目，非本地 VA
         target = raw & _LOW36_MASK
         high8 = (raw >> 36) & 0xFF
-        _add(target | (high8 << 56))
+        slid_target = (target + slide) & _U64_MASK
+        _add(slid_target | (high8 << 56))
         if high8:
-            _add(target)
+            _add(slid_target)
         return candidates
 
     if pointer_format == DYLD_CHAINED_PTR_64_OFFSET:
@@ -445,18 +457,19 @@ def decode_chained_pointer_candidates(
         else:
             target43 = raw & _LOW43_MASK
             high8 = (raw >> 43) & 0xFF
+            slid_target43 = (target43 + slide) & _U64_MASK
             if pointer_format in _ARM64E_OFFSET_FORMATS:
                 if image_base:
                     _add((image_base + target43) | (high8 << 56))
                     if high8:
                         _add(image_base + target43)
-                _add(target43 | (high8 << 56))
+                _add(slid_target43 | (high8 << 56))
                 if high8:
-                    _add(target43)
+                    _add(slid_target43)
             else:
-                _add(target43 | (high8 << 56))
+                _add(slid_target43 | (high8 << 56))
                 if high8:
-                    _add(target43)
+                    _add(slid_target43)
                 if image_base:
                     _add((image_base + target43) | (high8 << 56))
                     if high8:
@@ -475,17 +488,26 @@ def decode_chained_pointer_candidates(
 
     if bit63 == 0:
         # DYLD_CHAINED_PTR_64 / DYLD_CHAINED_PTR_64_OFFSET / unauth ARM64E rebase
+        if slide:
+            _add((low36 + slide) & _U64_MASK)
         _add(low36)
         if image_base:
             _add(image_base + low36)
+        if slide:
+            _add((low43 + slide) & _U64_MASK)
         _add(low43)
         if image_base:
             _add(image_base + low43)
+        if slide:
+            _add((low48 + slide) & _U64_MASK)
         _add(low48)
     elif bit62 == 0:
         # ARM64E auth rebase (auth=1, bind=0, low32 offset) 或 PAC 签名指针
         if image_base:
             _add(image_base + (raw & _LOW32_MASK))
+        if slide:
+            _add((low48 + slide) & _U64_MASK)
+            _add((low36 + slide) & _U64_MASK)
         _add(low48)
         _add(low36)
 
@@ -496,6 +518,7 @@ def decode_chained_pointer(
     raw_value: int,
     *,
     image_base: int = 0,
+    slide: int = 0,
     mapped_ranges: Sequence[tuple[int, int]] = (),
     pointer_format: int | None = None,
 ) -> int | None:
@@ -504,6 +527,7 @@ def decode_chained_pointer(
     candidates = decode_chained_pointer_candidates(
         raw_value,
         image_base=image_base,
+        slide=slide,
         mapped_ranges=mapped_ranges,
         pointer_format=pointer_format,
     )
@@ -529,6 +553,7 @@ def _resolve_cstring_from_pointer(
     candidates = decode_chained_pointer_candidates(
         raw_ptr,
         image_base=ctx.image_base,
+        slide=ctx.slide,
         mapped_ranges=ctx.mapped_ranges,
         pointer_format=ctx.pointer_format_for(slot_va),
     )
@@ -548,6 +573,7 @@ def _resolve_imp_from_pointer(
     candidates = decode_chained_pointer_candidates(
         raw_ptr,
         image_base=ctx.image_base,
+        slide=ctx.slide,
         mapped_ranges=ctx.mapped_ranges,
         pointer_format=ctx.pointer_format_for(slot_va),
     )
@@ -688,6 +714,7 @@ def parse_method_list(
     candidates = decode_chained_pointer_candidates(
         raw_ptr,
         image_base=ctx.image_base,
+        slide=ctx.slide,
         mapped_ranges=ctx.mapped_ranges,
         pointer_format=ctx.pointer_format_for(slot_va),
     )
@@ -769,6 +796,7 @@ def build_context_from_program(
     api: Any = None,
     mirror: Any = None,
     image_base: int | None = None,
+    slide: int | None = None,
     pointer_format: int | None = None,
     segment_formats: Sequence[ChainedSegmentFormat] = (),
     exec_ranges: Sequence[tuple[int, int]] = (),
@@ -783,31 +811,37 @@ def build_context_from_program(
         resolved_exec: tuple[tuple[int, int], ...],
     ) -> ChainedFixupContext:
         eff_base = base
+        eff_slide = 0 if slide is None else slide
         eff_fmt = pointer_format
         eff_segs = tuple(segment_formats)
         eff_exec = resolved_exec
         if eff_fmt is None and not eff_segs:
-            mem_base, mem_fmt, mem_segs, mem_exec = parse_macho_chained_fixups_from_memory(
-                read_fn, ranges, image_base=eff_base
+            mem_base, mem_fmt, mem_segs, mem_exec, mem_slide = (
+                parse_macho_chained_fixups_from_memory(read_fn, ranges, image_base=eff_base)
             )
             if image_base is None and mem_base is not None:
                 eff_base = mem_base
+            if slide is None:
+                eff_slide = mem_slide
             if mem_fmt is not None:
                 eff_fmt = mem_fmt
             if mem_segs:
                 eff_segs = mem_segs
             if not eff_exec and mem_exec:
                 eff_exec = mem_exec
-        elif not eff_exec:
-            _mem_base, _mem_fmt, _mem_segs, mem_exec = parse_macho_chained_fixups_from_memory(
-                read_fn, ranges, image_base=eff_base
+        elif not eff_exec or slide is None:
+            _mem_base, _mem_fmt, _mem_segs, mem_exec, mem_slide = (
+                parse_macho_chained_fixups_from_memory(read_fn, ranges, image_base=eff_base)
             )
-            if mem_exec:
+            if not eff_exec and mem_exec:
                 eff_exec = mem_exec
+            if slide is None:
+                eff_slide = mem_slide
         return ChainedFixupContext(
             read_bytes=read_fn,
             mapped_ranges=ranges,
             image_base=eff_base,
+            slide=eff_slide,
             pointer_format=eff_fmt,
             big_endian=big_endian,
             segment_formats=eff_segs,

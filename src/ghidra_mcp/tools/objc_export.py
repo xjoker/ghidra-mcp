@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 from functools import partial
 from typing import Any
 
+from .. import objc_chained
 from ..objc_header import (
     CategoryModel,
     ClassModel,
@@ -18,7 +19,9 @@ from ..objc_header import (
 from ..runtime import ProgramWorkspace
 from .binary import (
     _DYLD_COMPONENT_FORMAT,
+    _build_chained_fixup_context,
     _entry_name,
+    _extract_class_methods,
     _extract_method_tuples,
     _load_objc_metadata,
     _own_image_entries,
@@ -34,11 +37,12 @@ _PREVIEW_LINES = 40
 _PREVIEW_CHARS = 4000
 
 
+def _method_models_from_tuples(methods: tuple[tuple[str, str, str], ...]) -> list[MethodModel]:
+    return [MethodModel(name, types or "", impl) for name, impl, types in methods]
+
+
 def _methods(method_list: Any) -> list[MethodModel]:
-    return [
-        MethodModel(name, types or "", impl)
-        for name, impl, types in _extract_method_tuples(method_list)
-    ]
+    return _method_models_from_tuples(_extract_method_tuples(method_list))
 
 
 def _properties(property_list: Any) -> list[PropertyModel]:
@@ -64,18 +68,25 @@ def _ivars(ivar_list: Any, read_offset: Any) -> list[IvarModel]:
     return rows
 
 
-def _class_model(entry: Any, superclass_name: Any, read_offset: Any) -> ClassModel:
+def _class_model(
+    entry: Any,
+    superclass_name: Any,
+    read_offset: Any,
+    chained_ctx: objc_chained.ChainedFixupContext | None = None,
+) -> ClassModel:
     data = entry.getData()
     metaclass = entry.getISA()
     meta = None if metaclass is None else metaclass.getData()
+    inst_methods, _inst_status = _extract_class_methods(data, chained_ctx)
+    cls_methods, _cls_status = _extract_class_methods(meta, chained_ctx)
     return ClassModel(
         name="" if data is None else str(data.getName() or ""),
         superclass=superclass_name(entry.getSuperClass()),
         protocols=[] if data is None else _protocol_names(data.getBaseProtocols()),
         ivars=[] if data is None else _ivars(data.getInstanceVariables(), read_offset),
         properties=[] if data is None else _properties(data.getBaseProperties()),
-        instance_methods=[] if data is None else _methods(data.getBaseMethods()),
-        class_methods=[] if meta is None else _methods(meta.getBaseMethods()),
+        instance_methods=_method_models_from_tuples(inst_methods),
+        class_methods=_method_models_from_tuples(cls_methods),
     )
 
 
@@ -125,6 +136,7 @@ def export_objc_header(
     program = api.getCurrentProgram()
     _require_macho(program, "program_export 的 objc_header")
     metadata = _load_objc_metadata(workspace, program)
+    chained_ctx = _build_chained_fixup_context(workspace, program_id, api, program)
     try:
         ranges = (
             _own_image_ranges(program)
@@ -148,7 +160,7 @@ def export_objc_header(
         classes = _collect(
             "classes",
             metadata.getClasses(),
-            lambda item: _class_model(item, superclass_name, read_offset),
+            lambda item: _class_model(item, superclass_name, read_offset, chained_ctx),
         )
         categories = [
             model

@@ -1,11 +1,12 @@
 """Objective-C 调用关系：谁发送了某个选择子，以及谁实现了它。"""
 
 import inspect
+import struct
 from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import analyzers, memory_cache
+from .. import analyzers, memory_cache, objc_chained
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import (
@@ -13,7 +14,13 @@ from ..search_index import (
     query_objc_selector_impls,
     save_objc_selector_impls,
 )
-from .binary import _load_objc_metadata, _require_macho
+from .binary import (
+    _build_chained_fixup_context,
+    _extract_class_methods,
+    _extract_method_tuples,
+    _load_objc_metadata,
+    _require_macho,
+)
 from .listing import _open_xref_cache, _try_get_memory_mirror
 from .navigation import ToolInputError
 
@@ -175,6 +182,62 @@ def _selref_slots(
     return slots
 
 
+def _chained_selref_slots(
+    program: Any,
+    strings: list[Any],
+    chained_ctx: objc_chained.ChainedFixupContext | None,
+) -> list[Any]:
+    """当 __objc_selrefs 槽位携带未修复 chained-fixup 标签时，按指针解码回退匹配选择子槽位。"""
+
+    if not strings or chained_ctx is None:
+        return []
+    get_ptr_size = getattr(program, "getDefaultPointerSize", None)
+    if callable(get_ptr_size):
+        try:
+            if int(get_ptr_size()) != 8:
+                return []
+        except Exception:
+            return []
+    try:
+        blocks = _blocks_named(program, "__objc_selrefs")
+    except Exception:
+        return []
+    if not blocks:
+        return []
+
+    target_vas = {_address_offset(string_addr) for string_addr in strings}
+    fmt = ">Q" if chained_ctx.big_endian else "<Q"
+    slots: list[Any] = []
+    for block in blocks:
+        get_start = getattr(block, "getStart", None)
+        get_size = getattr(block, "getSize", None)
+        if not callable(get_start) or not callable(get_size):
+            continue
+        start_addr = get_start()
+        start_va = _address_offset(start_addr)
+        size = int(get_size())
+        if size < 8:
+            continue
+        raw = chained_ctx.read_bytes(start_va, size)
+        if not raw or len(raw) < 8:
+            continue
+        for off in range(0, len(raw) - 7, 8):
+            (raw_ptr,) = struct.unpack_from(fmt, raw, off)
+            if raw_ptr == 0:
+                continue
+            slot_va = start_va + off
+            candidates = objc_chained.decode_chained_pointer_candidates(
+                raw_ptr,
+                image_base=chained_ctx.image_base,
+                slide=chained_ctx.slide,
+                mapped_ranges=chained_ctx.mapped_ranges,
+                pointer_format=chained_ctx.pointer_format_for(slot_va),
+            )
+            if any(va in target_vas for va in candidates):
+                slots.append(_address_from_offset(program, start_addr, slot_va))
+    return slots
+
+
 def _call_with_mirror(fn: Any, *args: Any, mirror: Any | None = None) -> Any:
     if "mirror" in inspect.signature(fn).parameters:
         return fn(*args, mirror=mirror)
@@ -272,18 +335,26 @@ def _call_sites(
     return _sort_refs(sites), _sort_refs(data_refs)
 
 
-def _build_implementation_index(metadata: Any) -> dict[str, tuple[dict[str, object], ...]]:
+def _build_implementation_index(
+    metadata: Any,
+    *,
+    chained_ctx: objc_chained.ChainedFixupContext | None = None,
+) -> dict[str, tuple[dict[str, object], ...]]:
     """一次性构建 selector -> 实现列表的纯 Python 倒排索引，避免每次 objc_xrefs 跨 JNI 扫全表。"""
 
     grouped: dict[str, list[dict[str, object]]] = {}
 
-    def collect(owner: str, kind: str, method_list: Any, category: str | None = None) -> None:
-        for method in [] if method_list is None else method_list.getMethods():
-            sel = str(method.getName())
+    def collect_tuples(
+        owner: str,
+        kind: str,
+        methods: tuple[tuple[str, str, str], ...],
+        category: str | None = None,
+    ) -> None:
+        for sel, impl_hex, _types in methods:
             entry: dict[str, object] = {
                 "class": owner,
                 "kind": kind,
-                "address": hex(int(method.getImplementation())),
+                "address": impl_hex,
             }
             if category is not None:
                 entry["category"] = category
@@ -294,17 +365,19 @@ def _build_implementation_index(metadata: Any) -> dict[str, tuple[dict[str, obje
         if data is None:
             continue
         owner = str(data.getName())
-        collect(owner, "instance", data.getBaseMethods())
+        inst_methods, _inst_status = _extract_class_methods(data, chained_ctx)
+        collect_tuples(owner, "instance", inst_methods)
         meta = cls.getISA()
         meta_data = None if meta is None else meta.getData()
-        collect(owner, "class", None if meta_data is None else meta_data.getBaseMethods())
+        cls_methods, _cls_status = _extract_class_methods(meta_data, chained_ctx)
+        collect_tuples(owner, "class", cls_methods)
     for category in metadata.getCategories():
         target = category.getCls()
         target_data = None if target is None else target.getData()
         owner = "" if target_data is None else str(target_data.getName())
         name = str(category.getName())
-        collect(owner, "instance", category.getInstanceMethods(), name)
-        collect(owner, "class", category.getClassMethods(), name)
+        collect_tuples(owner, "instance", _extract_method_tuples(category.getInstanceMethods()), name)
+        collect_tuples(owner, "class", _extract_method_tuples(category.getClassMethods()), name)
     return {sel: tuple(items) for sel, items in grouped.items()}
 
 
@@ -318,8 +391,22 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         program = api.getCurrentProgram()
         _require_macho(program, "objc_xrefs")
         mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+        chained_ctx_loaded = False
+        chained_ctx: objc_chained.ChainedFixupContext | None = None
+
+        def _get_chained_ctx() -> objc_chained.ChainedFixupContext | None:
+            nonlocal chained_ctx_loaded, chained_ctx
+            if not chained_ctx_loaded:
+                chained_ctx = _build_chained_fixup_context(
+                    workspace, program_id, api, program, mirror=mirror
+                )
+                chained_ctx_loaded = True
+            return chained_ctx
+
         strings = _call_with_mirror(_selector_strings, workspace, program, selector, mirror=mirror)
         slots = _call_with_mirror(_selref_slots, workspace, program, strings, mirror=mirror)
+        if strings and not slots:
+            slots = _chained_selref_slots(program, strings, _get_chained_ctx())
         xref_cache_handle = _open_xref_cache(workspace, program_id)
         try:
             sites, data_refs = _call_sites(
@@ -349,7 +436,7 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
                 metadata = _load_objc_metadata(workspace, program)
                 try:
-                    grouped = _build_implementation_index(metadata)
+                    grouped = _build_implementation_index(metadata, chained_ctx=_get_chained_ctx())
                 finally:
                     metadata.close()
                 if db_path is not None and callable(lock_fn):

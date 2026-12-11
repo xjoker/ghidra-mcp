@@ -468,6 +468,14 @@ def _superclass_name(api: Any, superclass: Any) -> str | None:
     return None if symbol is None else str(symbol.getName()).removeprefix("_OBJC_CLASS_$_")
 
 
+def _method_types_str(method: Any) -> str:
+    getter = getattr(method, "getTypes", None)
+    if not callable(getter):
+        return ""
+    value = getter()
+    return "" if value is None else str(value)
+
+
 def _extract_method_tuples(method_list: Any) -> tuple[tuple[str, str, str], ...]:
     if method_list is None:
         return ()
@@ -475,10 +483,27 @@ def _extract_method_tuples(method_list: Any) -> tuple[tuple[str, str, str], ...]
         (
             str(method.getName()),
             hex(int(method.getImplementation())),
-            str(method.getTypes()),
+            _method_types_str(method),
         )
         for method in method_list.getMethods()
     )
+
+
+def _program_image_base(program: Any) -> int | None:
+    img_base_fn = getattr(program, "getImageBase", None)
+    if not callable(img_base_fn):
+        return None
+    try:
+        img_base_obj = img_base_fn()
+        if img_base_obj is None:
+            return None
+        off_fn = getattr(img_base_obj, "getOffset", None)
+        if not callable(off_fn):
+            return None
+        val = int(off_fn()) & 0xFFFFFFFFFFFFFFFF
+        return val if val > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _chained_fixup_header_hints(
@@ -486,15 +511,16 @@ def _chained_fixup_header_hints(
 ) -> tuple[
     int | None,
     int | None,
+    int | None,
     tuple[objc_chained.ChainedSegmentFormat, ...],
     tuple[tuple[int, int], ...],
 ]:
-    """从 Mach-O 头安全提取 ``__TEXT`` 镜像基址、可执行段与 ``LC_DYLD_CHAINED_FIXUPS`` 段格式。"""
+    """从 Mach-O 头安全提取加载基址、``slide``、可执行段与 ``LC_DYLD_CHAINED_FIXUPS`` 段格式。"""
 
-    image_base: int | None = None
+    program_base = _program_image_base(program)
+    text_vmaddr: int | None = None
     pointer_format: int | None = None
-    segment_ranges: list[tuple[int, int]] = []
-    exec_ranges: list[tuple[int, int]] = []
+    raw_segments: list[tuple[str, int, int, bool]] = []
     fixups_raw: bytes | None = None
     try:
         with _open_macho_header(program) as header:
@@ -505,14 +531,17 @@ def _chained_fixup_header_hints(
                     vm_addr_fn = getattr(command, "getVMaddress", None)
                     vm_size_fn = getattr(command, "getVMsize", None)
                     init_prot_fn = getattr(command, "getInitProtection", None)
+                    seg_name = str(seg_name_fn()) if callable(seg_name_fn) else ""
                     vm_addr = int(vm_addr_fn()) if callable(vm_addr_fn) else 0
                     vm_size = int(vm_size_fn()) if callable(vm_size_fn) else 0
-                    segment_ranges.append((vm_addr, vm_addr + vm_size if vm_size > 0 else vm_addr))
-                    if image_base is None and callable(seg_name_fn) and callable(vm_addr_fn):
-                        if str(seg_name_fn()) == "__TEXT":
-                            image_base = vm_addr
-                    if callable(init_prot_fn) and vm_size > 0 and (int(init_prot_fn()) & 0x4) != 0:
-                        exec_ranges.append((vm_addr, vm_addr + vm_size))
+                    is_exec = (
+                        callable(init_prot_fn)
+                        and vm_size > 0
+                        and (int(init_prot_fn()) & 0x4) != 0
+                    )
+                    raw_segments.append((seg_name, vm_addr, vm_size, is_exec))
+                    if text_vmaddr is None and seg_name == "__TEXT" and callable(vm_addr_fn):
+                        text_vmaddr = vm_addr
                 elif command_type == macho.LC_DYLD_CHAINED_FIXUPS and fixups_raw is None:
                     off_fn = getattr(command, "getLinkerDataOffset", None) or getattr(
                         command, "getDataOffset", None
@@ -524,47 +553,79 @@ def _chained_fixup_header_hints(
                         data_off = int(off_fn())
                         data_size = int(size_fn())
                         if data_off >= 0 and data_size > 0:
-                            fixups_raw = _read_file_bytes(program, data_off, min(data_size, 262144))
+                            fixups_raw = _read_file_bytes(
+                                program,
+                                data_off,
+                                min(data_size, objc_chained.MAX_CHAINED_FIXUPS_BYTES),
+                            )
     except Exception:  # noqa: BLE001 - 无原始文件字节或非标准头时降级为内存头/启发式解码
         pass
+
+    slide: int | None
+    if text_vmaddr is not None and program_base is not None:
+        slide = program_base - text_vmaddr
+        effective_image_base: int | None = program_base
+    elif text_vmaddr is not None:
+        slide = 0
+        effective_image_base = text_vmaddr
+    else:
+        slide = None
+        effective_image_base = program_base
+
+    applied_slide = slide or 0
+    segment_ranges: list[tuple[int, int]] = []
+    exec_ranges: list[tuple[int, int]] = []
+    for seg_name, vm_addr, vm_size, is_exec in raw_segments:
+        if seg_name == "__PAGEZERO":
+            slid_start = vm_addr
+        else:
+            slid_start = (vm_addr + applied_slide) & 0xFFFFFFFFFFFFFFFF
+        slid_end = (slid_start + vm_size) & 0xFFFFFFFFFFFFFFFF if vm_size > 0 else slid_start
+        segment_ranges.append((slid_start, slid_end))
+        if is_exec and vm_size > 0:
+            exec_ranges.append((slid_start, slid_end))
 
     segment_formats: tuple[objc_chained.ChainedSegmentFormat, ...] = ()
     if fixups_raw:
         segment_formats = objc_chained.parse_chained_fixups_segments(
             fixups_raw,
-            image_base=image_base or 0,
+            image_base=effective_image_base or 0,
             segment_ranges=segment_ranges,
         )
         if segment_formats:
             pointer_format = segment_formats[0].pointer_format
         else:
             pointer_format = objc_chained.parse_chained_fixups_pointer_format(fixups_raw)
-    return image_base, pointer_format, segment_formats, tuple(exec_ranges)
+    return effective_image_base, slide, pointer_format, segment_formats, tuple(exec_ranges)
 
 
 def _build_chained_fixup_context(
-    workspace: ProgramWorkspace, program_id: str, api: Any, program: Any
+    workspace: ProgramWorkspace,
+    program_id: str,
+    api: Any,
+    program: Any,
+    *,
+    mirror: Any | None = None,
 ) -> objc_chained.ChainedFixupContext | None:
-    existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
-    mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
-    image_base, pointer_format, segment_formats, exec_ranges = _chained_fixup_header_hints(program)
+    if mirror is None:
+        existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
+        mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
+    image_base, slide, pointer_format, segment_formats, exec_ranges = _chained_fixup_header_hints(
+        program
+    )
     return objc_chained.build_context_from_program(
         program,
         api=api,
         mirror=mirror,
         image_base=image_base,
+        slide=slide,
         pointer_format=pointer_format,
         segment_formats=segment_formats,
         exec_ranges=exec_ranges,
     )
 
 
-def _methods_look_unfixed(
-    methods: tuple[tuple[str, str, str], ...],
-    chained_ctx: objc_chained.ChainedFixupContext | None,
-) -> bool:
-    if chained_ctx is None or not chained_ctx.mapped_ranges:
-        return False
+def _methods_have_hard_corruption(methods: tuple[tuple[str, str, str], ...]) -> bool:
     for selector, impl_hex, types in methods:
         if not selector or selector == "None" or not objc_chained.is_plausible_selector(selector):
             return True
@@ -576,6 +637,19 @@ def _methods_look_unfixed(
             return True
         if impl >= (1 << 48):
             return True
+    return False
+
+
+def _methods_look_unfixed(
+    methods: tuple[tuple[str, str, str], ...],
+    chained_ctx: objc_chained.ChainedFixupContext | None,
+) -> bool:
+    if chained_ctx is None or not chained_ctx.mapped_ranges:
+        return False
+    if _methods_have_hard_corruption(methods):
+        return True
+    for _selector, impl_hex, _types in methods:
+        impl = int(impl_hex, 16)
         if impl != 0 and not chained_ctx.contains_exec(impl):
             return True
     return False
@@ -660,7 +734,9 @@ def _extract_class_methods(
     raw_candidates = _raw_base_methods_candidates(data, method_list, chained_ctx)
     if not raw_candidates:
         if suspicious:
-            return (), "invalid_or_unfixed"
+            if _methods_have_hard_corruption(ghidra_methods):
+                return (), "invalid_or_unfixed"
+            return ghidra_methods, "ok"
         return (), "empty"
 
     saw_zero = False

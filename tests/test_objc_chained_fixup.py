@@ -1197,3 +1197,616 @@ def test_f1_rejects_bogus_0x11222c600_and_recovers_true_0x11122C600(monkeypatch)
     assert result[0]["instance_methods"] == [
         {"selector": "handleSecurePayment:", "implementation": hex(true_imp), "types": "v24@0:8@16"}
     ]
+
+
+# ---- 5. Phase 0: 32 MiB fixup 上限、image_base slide、objc_xrefs 与 objc_export 接入 ----------
+
+
+def _build_large_chained_fixups_blob(
+    *,
+    padding_bytes: int,
+    data_pointer_format: int,
+    data_seg_offset: int,
+) -> bytes:
+    """构造超过 256 KiB 的 LC_DYLD_CHAINED_FIXUPS 表，把 __DATA 段描述放在高偏移处。"""
+
+    starts_offset = 28
+    seg_count = 3  # __TEXT(0), __DATA_CONST(1), __DATA(2)
+    base_rel = 4 + seg_count * 4  # 16
+    seg1_rel = base_rel
+    # 第 1 段放一个较大的结构 + 填充，把第 2 段 (__DATA) 推到 > 512 KiB 之外
+    seg1_header = struct.pack(
+        "<IHHQIH", 22 + padding_bytes, 0x4000, DYLD_CHAINED_PTR_64_OFFSET, 0x4000, 0, 16
+    )
+    seg1_blob = seg1_header + (b"\xff\xff" * (padding_bytes // 2))
+    seg2_rel = seg1_rel + len(seg1_blob)
+    seg2_blob = struct.pack(
+        "<IHHQIHH", 24, 0x4000, data_pointer_format, data_seg_offset, 0, 4, 0xFFFF
+    )
+    header = struct.pack("<7I", 0, starts_offset, 0, 0, 0, 1, 0)
+    starts_in_image = struct.pack("<4I", seg_count, 0, seg1_rel, seg2_rel)
+    return header + starts_in_image + seg1_blob + seg2_blob
+
+
+def test_large_chained_fixups_beyond_256kib_is_not_truncated(monkeypatch) -> None:
+    import ghidra_mcp.tools.binary as binary
+    from ghidra_mcp.objc_chained import (
+        DYLD_CHAINED_PTR_ARM64E_USERLAND24,
+        MAX_CHAINED_FIXUPS_BYTES,
+        build_context_from_program,
+    )
+
+    assert MAX_CHAINED_FIXUPS_BYTES == 32 * 1024 * 1024
+
+    # 600 KiB 的 fixups 表，__DATA 的 starts_in_segment 位于 > 512 KiB 处
+    large_blob = _build_large_chained_fixups_blob(
+        padding_bytes=520 * 1024,
+        data_pointer_format=DYLD_CHAINED_PTR_ARM64E_USERLAND24,
+        data_seg_offset=0x8000,
+    )
+    assert len(large_blob) > 512 * 1024
+
+    # 1. 验证 binary._chained_fixup_header_hints 不再在 64 KiB / 256 KiB 处截断
+    class _SegCmd:
+        def __init__(self, name: str, vmaddr: int, vmsize: int, prot: int) -> None:
+            self._name, self._vmaddr, self._vmsize, self._prot = name, vmaddr, vmsize, prot
+
+        def getCommandType(self) -> int:
+            return LC_SEGMENT_64
+
+        def getSegmentName(self) -> str:
+            return self._name
+
+        def getVMaddress(self) -> int:
+            return self._vmaddr
+
+        def getVMsize(self) -> int:
+            return self._vmsize
+
+        def getInitProtection(self) -> int:
+            return self._prot
+
+    class _FixupCmd:
+        def getCommandType(self) -> int:
+            return LC_DYLD_CHAINED_FIXUPS - (1 << 32)
+
+        def getLinkerDataOffset(self) -> int:
+            return 0
+
+        def getLinkerDataSize(self) -> int:
+            return len(large_blob)
+
+    @contextmanager
+    def _open_header(_program: Any):
+        yield type(
+            "Hdr",
+            (),
+            {
+                "getLoadCommands": lambda _s: [
+                    _SegCmd("__TEXT", IMAGE_BASE, 0x4000, 5),
+                    _SegCmd("__DATA_CONST", IMAGE_BASE + 0x4000, 0x4000, 3),
+                    _SegCmd("__DATA", IMAGE_BASE + 0x8000, 0x4000, 3),
+                    _FixupCmd(),
+                ]
+            },
+        )()
+
+    monkeypatch.setattr(binary, "_open_macho_header", _open_header)
+    monkeypatch.setattr(
+        binary, "_read_file_bytes", lambda _p, off, size: large_blob[off : off + size]
+    )
+    fake_prog = type("P", (), {"getImageBase": lambda _s: _FakeAddr(IMAGE_BASE)})()
+    _base, _slide, _fmt, seg_formats, _exec = binary._chained_fixup_header_hints(fake_prog)
+    by_idx = {seg.segment_index: seg for seg in seg_formats}
+    assert 2 in by_idx
+    assert by_idx[2].pointer_format == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+
+    # 2. 验证 objc_chained.parse_macho_chained_fixups_from_memory 同样不截断 > 512 KiB 的表
+    linkedit_size = (len(large_blob) + 0x4000) & ~0xFFF
+    img = FlatImage(base=IMAGE_BASE, size=0x10000 + linkedit_size)
+    linkedit_va = IMAGE_BASE + 0x10000
+    img.write(linkedit_va + 0x100, large_blob)
+    load_cmds = b"".join(
+        [
+            _pack_lc_segment_64("__TEXT", IMAGE_BASE, 0x4000, 0, 0x4000, initprot=5),
+            _pack_lc_segment_64("__DATA_CONST", IMAGE_BASE + 0x4000, 0x4000, 0x4000, 0x4000, initprot=3),
+            _pack_lc_segment_64("__DATA", IMAGE_BASE + 0x8000, 0x4000, 0x8000, 0x4000, initprot=3),
+            _pack_lc_segment_64("__LINKEDIT", linkedit_va, linkedit_size, 0x10000, linkedit_size, initprot=1),
+            struct.pack("<IIII", LC_DYLD_CHAINED_FIXUPS, 16, 0x10100, len(large_blob)),
+        ]
+    )
+    mach_hdr = struct.pack(
+        "<IiiIIIII", 0xFEEDFACF, 0x0100000C, 2, 2, 5, len(load_cmds), 0x200085, 0
+    )
+    img.write(IMAGE_BASE, mach_hdr + load_cmds)
+
+    ctx = build_context_from_program(_FakeProgram(img), mirror=_FakeMemoryMirror(img))
+    assert ctx is not None
+    assert ctx.pointer_format_for(IMAGE_BASE + 0x8020) == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+
+
+def test_decode_chained_pointer_applies_image_base_slide_consistently() -> None:
+    from ghidra_mcp.objc_chained import DYLD_CHAINED_PTR_ARM64E_USERLAND24
+
+    # 1. 重基址 App：__TEXT vmaddr = 0x100000000，Ghidra 加载在 0x200000000 (slide = +0x100000000)
+    text_vmaddr = 0x100000000
+    loaded_base = 0x200000000
+    slide = loaded_base - text_vmaddr
+    ranges = ((loaded_base, loaded_base + 0x20000),)
+    offset = 0x8420
+    unslid_va = text_vmaddr + offset
+    slid_va = loaded_base + offset
+
+    # DYLD_CHAINED_PTR_64: target 是 unslid vmaddr，必须加 slide
+    raw_ptr64 = _encode_ptr64(unslid_va, next_delta=5)
+    assert (
+        decode_chained_pointer(
+            raw_ptr64,
+            image_base=loaded_base,
+            slide=slide,
+            mapped_ranges=ranges,
+            pointer_format=DYLD_CHAINED_PTR_64,
+        )
+        == slid_va
+    )
+
+    # DYLD_CHAINED_PTR_64_OFFSET: target 是 runtimeOffset，加 loaded_base
+    raw_ptr64_off = _encode_ptr64_offset(unslid_va, image_base=text_vmaddr, next_delta=3)
+    assert (
+        decode_chained_pointer(
+            raw_ptr64_off,
+            image_base=loaded_base,
+            slide=slide,
+            mapped_ranges=ranges,
+            pointer_format=DYLD_CHAINED_PTR_64_OFFSET,
+        )
+        == slid_va
+    )
+
+    # DYLD_CHAINED_PTR_ARM64E: unauth target 是 unslid vmaddr（加 slide），auth target32 是 offset（加 loaded_base）
+    raw_arm64e_unauth = _encode_arm64e_unauth_rebase(unslid_va, next_delta=2)
+    raw_arm64e_auth = _encode_arm64e_auth_rebase(unslid_va, image_base=text_vmaddr)
+    assert (
+        decode_chained_pointer(
+            raw_arm64e_unauth,
+            image_base=loaded_base,
+            slide=slide,
+            mapped_ranges=ranges,
+            pointer_format=DYLD_CHAINED_PTR_ARM64E,
+        )
+        == slid_va
+    )
+    assert (
+        decode_chained_pointer(
+            raw_arm64e_auth,
+            image_base=loaded_base,
+            slide=slide,
+            mapped_ranges=ranges,
+            pointer_format=DYLD_CHAINED_PTR_ARM64E,
+        )
+        == slid_va
+    )
+
+    # DYLD_CHAINED_PTR_ARM64E_USERLAND / USERLAND24: unauth & auth 均为 runtimeOffset
+    raw_userland_unauth = _encode_arm64e_unauth_rebase(offset, next_delta=2)
+    for fmt in (DYLD_CHAINED_PTR_ARM64E_USERLAND, DYLD_CHAINED_PTR_ARM64E_USERLAND24):
+        assert (
+            decode_chained_pointer(
+                raw_userland_unauth,
+                image_base=loaded_base,
+                slide=slide,
+                mapped_ranges=ranges,
+                pointer_format=fmt,
+            )
+            == slid_va
+        )
+        assert (
+            decode_chained_pointer(
+                raw_arm64e_auth,
+                image_base=loaded_base,
+                slide=slide,
+                mapped_ranges=ranges,
+                pointer_format=fmt,
+            )
+            == slid_va
+        )
+
+    # 启发式模式 (pointer_format=None) 同样支持 slide
+    assert (
+        decode_chained_pointer(raw_ptr64, image_base=loaded_base, slide=slide, mapped_ranges=ranges)
+        == slid_va
+    )
+    assert (
+        decode_chained_pointer(
+            raw_ptr64_off, image_base=loaded_base, slide=slide, mapped_ranges=ranges
+        )
+        == slid_va
+    )
+
+    # 2. Dylib 场景：__TEXT vmaddr = 0x0，Ghidra 加载在 0x180000000 (slide = +0x180000000)
+    dylib_base = 0x180000000
+    dylib_ranges = ((dylib_base, dylib_base + 0x20000),)
+    raw_dylib_ptr64 = _encode_ptr64(offset, next_delta=1)
+    assert (
+        decode_chained_pointer(
+            raw_dylib_ptr64,
+            image_base=dylib_base,
+            slide=dylib_base,
+            mapped_ranges=dylib_ranges,
+            pointer_format=DYLD_CHAINED_PTR_64,
+        )
+        == dylib_base + offset
+    )
+
+
+def test_objc_classes_handles_rebased_macho_slide_for_ptr64(monkeypatch) -> None:
+    """Mach-O __TEXT vmaddr (0x100000000) 与 Ghidra image_base (0x200000000) 不同时，slide 正确解码 PTR_64。"""
+    import ghidra_mcp.tools.binary as binary
+    from ghidra_mcp.tools.binary import register_binary_tools
+
+    text_vmaddr = 0x100000000
+    loaded_base = 0x200000000
+    slide = loaded_base - text_vmaddr
+
+    img = FlatImage(base=loaded_base, size=0x20000)
+    sel_va = img.write_cstr(loaded_base + 0x2000, "slidSelector:")
+    types_va = img.write_cstr(loaded_base + 0x2040, "v24@0:8@16")
+    imp_va = loaded_base + 0x1200
+
+    # 经典 64 位方法表，所有指针以未滑动的 unslid vmaddr 编码为 DYLD_CHAINED_PTR_64
+    list_va = loaded_base + 0x6000
+    img.write(
+        list_va,
+        struct.pack("<II", 24, 1)
+        + struct.pack(
+            "<QQQ",
+            _encode_ptr64(sel_va - slide, next_delta=1),
+            _encode_ptr64(types_va - slide, next_delta=1),
+            _encode_ptr64(imp_va - slide, next_delta=0),
+        ),
+    )
+    ro_va = _write_class_ro(img, loaded_base + 0x7000, _encode_ptr64(list_va - slide, next_delta=2))
+    classes = [_FakeObjcClass(_FakeClassData("SlidClass", class_ro_va=ro_va, ghidra_methods=None))]
+
+    fixups_blob = _build_chained_fixups_blob(DYLD_CHAINED_PTR_64)
+
+    class _SegCmd:
+        def __init__(self, name: str, vmaddr: int, vmsize: int, prot: int) -> None:
+            self._name, self._vmaddr, self._vmsize, self._prot = name, vmaddr, vmsize, prot
+
+        def getCommandType(self) -> int:
+            return LC_SEGMENT_64
+
+        def getSegmentName(self) -> str:
+            return self._name
+
+        def getVMaddress(self) -> int:
+            return self._vmaddr
+
+        def getVMsize(self) -> int:
+            return self._vmsize
+
+        def getInitProtection(self) -> int:
+            return self._prot
+
+    class _FixupCmd:
+        def getCommandType(self) -> int:
+            return LC_DYLD_CHAINED_FIXUPS - (1 << 32)
+
+        def getLinkerDataOffset(self) -> int:
+            return 0
+
+        def getLinkerDataSize(self) -> int:
+            return len(fixups_blob)
+
+    @contextmanager
+    def _open_header(_program: Any):
+        yield type(
+            "Hdr",
+            (),
+            {
+                "getLoadCommands": lambda _s: [
+                    _SegCmd("__TEXT", text_vmaddr, 0x4000, 5),
+                    _SegCmd("__DATA", text_vmaddr + 0x4000, 0x1C000, 3),
+                    _FixupCmd(),
+                ]
+            },
+        )()
+
+    monkeypatch.setattr(binary, "_open_macho_header", _open_header)
+    monkeypatch.setattr(
+        binary, "_read_file_bytes", lambda _p, off, size: fixups_blob[off : off + size]
+    )
+    monkeypatch.setattr(binary, "_load_objc_metadata", lambda _w, _p: _FakeMetadata(classes))
+
+    registry = ToolRegistry()
+    register_binary_tools(registry, _FakeWorkspace(_FakeProgram(img), mirror=_FakeMemoryMirror(img)))
+    tools = {t.name: t for t in registry.enabled_tools()}
+
+    result = tools["objc_classes"].handler("p1")
+    assert len(result) == 1
+    assert result[0]["method_list_status"] == "chained_fallback"
+    assert result[0]["instance_methods"] == [
+        {"selector": "slidSelector:", "implementation": hex(imp_va), "types": "v24@0:8@16"}
+    ]
+
+
+def test_objc_xrefs_recovers_chained_implementations_and_selrefs(monkeypatch) -> None:
+    """objc_xrefs 在 iOS 15+ chained-fixup 二进制中通过 objc_chained 回退恢复实现与 selref 槽位。"""
+    import ghidra_mcp.tools.binary as binary
+    import ghidra_mcp.tools.objc as objc
+
+    img = FlatImage(base=IMAGE_BASE, size=0x20000)
+    sel_va = img.write_cstr(IMAGE_BASE + 0x2000, "unlockVault:")
+    types_va = img.write_cstr(IMAGE_BASE + 0x2040, "v24@0:8@16")
+    inst_imp = IMAGE_BASE + 0x1100
+    cls_imp = IMAGE_BASE + 0x1180
+
+    # __objc_selrefs 槽位存放带高位 next_delta 的 chained-fixup 指针
+    selref_va = img.write_u64(IMAGE_BASE + 0x3000, _encode_ptr64_offset(sel_va, next_delta=3))
+
+    # 实例方法与类方法均使用相对方法列表
+    inst_list_va = IMAGE_BASE + 0x6000
+    e0 = inst_list_va + 8
+    img.write(
+        inst_list_va,
+        struct.pack("<II", METHOD_LIST_IS_SMALL_FLAG | METHOD_LIST_DIRECT_SELECTOR_FLAG | 12, 1)
+        + struct.pack("<iii", sel_va - e0, types_va - (e0 + 4), inst_imp - (e0 + 8)),
+    )
+    cls_list_va = IMAGE_BASE + 0x6100
+    ce0 = cls_list_va + 8
+    img.write(
+        cls_list_va,
+        struct.pack("<II", METHOD_LIST_IS_SMALL_FLAG | 12, 1)
+        + struct.pack("<iii", selref_va - ce0, types_va - (ce0 + 4), cls_imp - (ce0 + 8)),
+    )
+    ro_va = _write_class_ro(img, IMAGE_BASE + 0x7000, _encode_ptr64_offset(inst_list_va))
+    meta_va = _write_class_ro(img, IMAGE_BASE + 0x7100, _encode_ptr64_offset(cls_list_va))
+
+    classes = [
+        _FakeObjcClass(
+            _FakeClassData("ChainedVault", class_ro_va=ro_va, ghidra_methods=None),
+            _FakeClassData("ChainedVault", class_ro_va=meta_va, ghidra_methods=None),
+        )
+    ]
+
+    class _XrefAddr(_FakeAddr):
+        def __str__(self) -> str:
+            return f"{self._offset:016x}"
+
+        def add(self, delta: int) -> _XrefAddr:
+            return _XrefAddr(self._offset + delta)
+
+        def getNewAddress(self, offset: int) -> _XrefAddr:
+            return _XrefAddr(offset)
+
+    class _NamedBlock(_FakeBlock):
+        def __init__(self, name: str, start: int, size: int, *, execute: bool = False) -> None:
+            super().__init__(start, size, initialized=True)
+            self._name = name
+            self._execute = execute
+
+        def getName(self) -> str:
+            return self._name
+
+        def getStart(self) -> _XrefAddr:
+            return _XrefAddr(self._start)
+
+        def isExecute(self) -> bool:
+            return self._execute
+
+    text_blk = _NamedBlock("__text", IMAGE_BASE, 0x2000, execute=True)
+    selref_blk = _NamedBlock("__objc_selrefs", IMAGE_BASE + 0x3000, 0x100, execute=False)
+
+    class _XrefMemory(_FakeMemory):
+        def getBlocks(self) -> list[_FakeBlock]:
+            return [text_blk, selref_blk, _NamedBlock("__DATA", img.base + 0x4000, 0x1C000)]
+
+        def getBlock(self, addr: _FakeAddr) -> _FakeBlock | None:
+            off = addr.getOffset()
+            if IMAGE_BASE <= off < IMAGE_BASE + 0x2000:
+                return text_blk
+            if IMAGE_BASE + 0x3000 <= off < IMAGE_BASE + 0x3100:
+                return selref_blk
+            return None
+
+    caller_va = IMAGE_BASE + 0x1400
+
+    class _XrefProgram(_FakeProgram):
+        def __init__(self) -> None:
+            super().__init__(img)
+            self._memory = _XrefMemory(img)
+
+        def getDefaultPointerSize(self) -> int:
+            return 8
+
+        def getReferenceManager(self) -> Any:
+            return type(
+                "RefMgr",
+                (),
+                {
+                    "getReferencesTo": lambda _s, addr: (
+                        [type("Ref", (), {"getFromAddress": lambda _r: _XrefAddr(caller_va)})()]
+                        if addr.getOffset() == selref_va
+                        else []
+                    )
+                },
+            )()
+
+        def getFunctionManager(self) -> Any:
+            return type(
+                "FnMgr",
+                (),
+                {
+                    "getFunctionContaining": lambda _s, addr: (
+                        type(
+                            "Fn",
+                            (),
+                            {
+                                "getName": lambda _f: "triggerUnlock",
+                                "getEntryPoint": lambda _f: _XrefAddr(IMAGE_BASE + 0x13E0),
+                            },
+                        )()
+                        if addr.getOffset() == caller_va
+                        else None
+                    )
+                },
+            )()
+
+    fixups_blob = _build_chained_fixups_blob(DYLD_CHAINED_PTR_64_OFFSET)
+
+    class _SegCmd:
+        def getCommandType(self) -> int:
+            return LC_SEGMENT_64
+
+        def getSegmentName(self) -> str:
+            return "__TEXT"
+
+        def getVMaddress(self) -> int:
+            return IMAGE_BASE
+
+    class _FixupCmd:
+        def getCommandType(self) -> int:
+            return LC_DYLD_CHAINED_FIXUPS - (1 << 32)
+
+        def getLinkerDataOffset(self) -> int:
+            return 0
+
+        def getLinkerDataSize(self) -> int:
+            return len(fixups_blob)
+
+    @contextmanager
+    def _open_header(_program: Any):
+        yield type("Hdr", (), {"getLoadCommands": lambda _s: [_SegCmd(), _FixupCmd()]})()
+
+    monkeypatch.setattr(binary, "_open_macho_header", _open_header)
+    monkeypatch.setattr(
+        binary, "_read_file_bytes", lambda _p, off, size: fixups_blob[off : off + size]
+    )
+    monkeypatch.setattr(objc, "_load_objc_metadata", lambda _w, _p: _FakeMetadata(classes))
+    monkeypatch.setattr(objc, "_selector_strings", lambda _w, _p, _s, mirror=None: [_XrefAddr(sel_va)])
+    # _selref_slots 模拟精确字节匹配失败（因为槽位带高位 chained 标签），触发 _chained_selref_slots 回退
+    monkeypatch.setattr(objc, "_selref_slots", lambda _w, _p, _s, mirror=None: [])
+
+    program = _XrefProgram()
+    mirror = _FakeMemoryMirror(img)
+    registry = ToolRegistry()
+    objc.register_objc_tools(registry, _FakeWorkspace(program, mirror=mirror))
+    tool = {t.name: t for t in registry.enabled_tools()}["objc_xrefs"]
+
+    res = tool.handler("p1", "unlockVault:")
+    assert res["selector_known"] is True
+    assert res["selrefs"] == [f"{selref_va:016x}"]
+    assert res["call_sites"] == [
+        {
+            "address": f"{caller_va:016x}",
+            "via": "selref",
+            "function": "triggerUnlock",
+            "function_entry": f"{IMAGE_BASE + 0x13E0:016x}",
+        }
+    ]
+    assert res["implementations"] == [
+        {"class": "ChainedVault", "kind": "instance", "address": hex(inst_imp)},
+        {"class": "ChainedVault", "kind": "class", "address": hex(cls_imp)},
+    ]
+
+
+def test_objc_export_recovers_chained_relative_methods(monkeypatch) -> None:
+    """objc_export (export_objc_header) 通过 objc_chained 回退导出相对方法列表，并兼容普通类。"""
+    import ghidra_mcp.tools.binary as binary
+    import ghidra_mcp.tools.objc_export as objc_export
+
+    img = FlatImage(base=IMAGE_BASE, size=0x20000)
+    inst_sel = img.write_cstr(IMAGE_BASE + 0x2000, "signPayload:")
+    inst_types = img.write_cstr(IMAGE_BASE + 0x2040, "B24@0:8@16")
+    inst_imp = IMAGE_BASE + 0x1100
+    inst_list_va = IMAGE_BASE + 0x6000
+    e0 = inst_list_va + 8
+    img.write(
+        inst_list_va,
+        struct.pack("<II", METHOD_LIST_IS_SMALL_FLAG | METHOD_LIST_DIRECT_SELECTOR_FLAG | 12, 1)
+        + struct.pack("<iii", inst_sel - e0, inst_types - (e0 + 4), inst_imp - (e0 + 8)),
+    )
+
+    cls_sel = img.write_cstr(IMAGE_BASE + 0x2080, "defaultSigner")
+    cls_types = img.write_cstr(IMAGE_BASE + 0x20C0, "@16@0:8")
+    cls_imp = IMAGE_BASE + 0x1180
+    cls_list_va = IMAGE_BASE + 0x6100
+    ce0 = cls_list_va + 8
+    img.write(
+        cls_list_va,
+        struct.pack("<II", METHOD_LIST_IS_SMALL_FLAG | METHOD_LIST_DIRECT_SELECTOR_FLAG | 12, 1)
+        + struct.pack("<iii", cls_sel - ce0, cls_types - (ce0 + 4), cls_imp - (ce0 + 8)),
+    )
+
+    ro_chained = _write_class_ro(img, IMAGE_BASE + 0x7000, _encode_ptr64_offset(inst_list_va))
+    meta_chained = _write_class_ro(img, IMAGE_BASE + 0x7100, _encode_ptr64_offset(cls_list_va))
+    ro_normal = _write_class_ro(img, IMAGE_BASE + 0x7200, 0)
+
+    class _ExportClassData(_FakeClassData):
+        def getInstanceVariables(self) -> None:
+            return None
+
+        def getBaseProperties(self) -> None:
+            return None
+
+    classes = [
+        _FakeObjcClass(
+            _ExportClassData("ChainedSigner", class_ro_va=ro_chained, ghidra_methods=None),
+            _ExportClassData("ChainedSigner", class_ro_va=meta_chained, ghidra_methods=None),
+        ),
+        _FakeObjcClass(
+            _ExportClassData(
+                "ClassicHelper",
+                class_ro_va=ro_normal,
+                ghidra_methods=[_FakeMethod("ping", IMAGE_BASE + 0x1500, "v16@0:8")],
+            )
+        ),
+    ]
+
+    fixups_blob = _build_chained_fixups_blob(DYLD_CHAINED_PTR_64_OFFSET)
+
+    class _SegCmd:
+        def getCommandType(self) -> int:
+            return LC_SEGMENT_64
+
+        def getSegmentName(self) -> str:
+            return "__TEXT"
+
+        def getVMaddress(self) -> int:
+            return IMAGE_BASE
+
+    class _FixupCmd:
+        def getCommandType(self) -> int:
+            return LC_DYLD_CHAINED_FIXUPS - (1 << 32)
+
+        def getLinkerDataOffset(self) -> int:
+            return 0
+
+        def getLinkerDataSize(self) -> int:
+            return len(fixups_blob)
+
+    @contextmanager
+    def _open_header(_program: Any):
+        yield type("Hdr", (), {"getLoadCommands": lambda _s: [_SegCmd(), _FixupCmd()]})()
+
+    class _ExportProgram(_FakeProgram):
+        def getName(self) -> str:
+            return "SignerApp"
+
+    monkeypatch.setattr(binary, "_open_macho_header", _open_header)
+    monkeypatch.setattr(
+        binary, "_read_file_bytes", lambda _p, off, size: fixups_blob[off : off + size]
+    )
+    monkeypatch.setattr(objc_export, "_load_objc_metadata", lambda _w, _p: _FakeMetadata(classes))
+
+    workspace = _FakeWorkspace(_ExportProgram(img), mirror=_FakeMemoryMirror(img))
+    text, stats = objc_export.export_objc_header(workspace, "p1", None)
+
+    assert stats["classes"] == 2
+    assert stats["methods"] == 3
+    assert "@interface ChainedSigner" in text
+    assert "signPayload:" in text
+    assert "defaultSigner" in text
+    assert "@interface ClassicHelper" in text
+    assert "ping" in text

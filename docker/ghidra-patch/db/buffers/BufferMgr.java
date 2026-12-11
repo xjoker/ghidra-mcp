@@ -44,6 +44,7 @@ public class BufferMgr {
 	public static final int DEFAULT_CHECKPOINT_COUNT = 10;
 	public static final int DEFAULT_CACHE_SIZE = 4 * 1024 * 1024;
 	private static final int MINIMUM_CACHE_SIZE = 64 * 1024;
+	private static final long MIN_REBALANCED_CACHE_BYTES = 32L * 1024L * 1024L;
 
 	private static int resolveDefaultCacheSize() {
 		int mb = Integer.getInteger("ghidra.mcp.db.cache.mb", 4);
@@ -54,6 +55,17 @@ public class BufferMgr {
 			mb = 1536;
 		}
 		return mb * 1024 * 1024;
+	}
+
+	private static long resolveGlobalCacheBudgetBytes() {
+		if (Boolean.getBoolean("ghidra.mcp.patch.buffer_mgr.disable")) {
+			return 0L;
+		}
+		int totalMb = Integer.getInteger("ghidra.mcp.db.cache.total.mb", 0);
+		if (totalMb <= 0) {
+			return 0L;
+		}
+		return ((long) totalMb) * 1024L * 1024L;
 	}
 
 	private static int resolveDefaultCheckpointCount() {
@@ -77,7 +89,8 @@ public class BufferMgr {
 	private static HashSet<BufferMgr> openInstances;
 
 	private int maxCheckpoints; // minimum = 2
-	private int maxCacheSize; // in memory buffer count (minimum 64KB equivalent)
+	private final long perInstanceCacheCapBytes;
+	private volatile int maxCacheSize; // in memory buffer count (minimum 64KB equivalent)
 
 	private int currentCheckpoint = -1;
 
@@ -258,6 +271,7 @@ public class BufferMgr {
 		}
 		approxCacheSize =
 			approxCacheSize < MINIMUM_CACHE_SIZE ? MINIMUM_CACHE_SIZE : approxCacheSize;
+		perInstanceCacheCapBytes = approxCacheSize;
 		maxCacheSize = (int) (approxCacheSize / bufferSize);
 
 		// Setup baseline - checkpoint 0
@@ -328,30 +342,38 @@ public class BufferMgr {
 	 * BufferMgr instances are properly disposed when the VM shuts-down.
 	 * @param bufMgr new instance
 	 */
-	private static synchronized void addInstance(BufferMgr bufMgr) {
+	private static void addInstance(BufferMgr bufMgr) {
+		BufferMgr[] snapshot = null;
+		synchronized (BufferMgr.class) {
+			if (openInstances == null) {
 
-		if (openInstances == null) {
+				openInstances = new HashSet<>();
 
-			openInstances = new HashSet<>();
-
-			Runnable cleanupTask = () -> {
-				BufferMgr[] instanceList;
-				synchronized (BufferMgr.class) {
-					instanceList = openInstances.toArray(new BufferMgr[openInstances.size()]);
-				}
-				for (BufferMgr bufferMgr : instanceList) {
-					try {
-						bufferMgr.dispose(true);
+				Runnable cleanupTask = () -> {
+					BufferMgr[] instanceList;
+					synchronized (BufferMgr.class) {
+						instanceList = openInstances.toArray(new BufferMgr[openInstances.size()]);
 					}
-					catch (Throwable t) {
-						// Ignore errors
+					for (BufferMgr bufferMgr : instanceList) {
+						try {
+							bufferMgr.dispose(true);
+						}
+						catch (Throwable t) {
+							// Ignore errors
+						}
 					}
-				}
-			};
-			ShutdownHookRegistry.addShutdownHook(cleanupTask,
-				ShutdownPriority.DISPOSE_FILE_HANDLES);
+				};
+				ShutdownHookRegistry.addShutdownHook(cleanupTask,
+					ShutdownPriority.DISPOSE_FILE_HANDLES);
+			}
+			openInstances.add(bufMgr);
+			if (resolveGlobalCacheBudgetBytes() > 0L) {
+				snapshot = openInstances.toArray(new BufferMgr[openInstances.size()]);
+			}
 		}
-		openInstances.add(bufMgr);
+		if (snapshot != null) {
+			rebalanceInstances(snapshot);
+		}
 	}
 
 	/**
@@ -374,9 +396,85 @@ public class BufferMgr {
 	/**
 	 * Remove a BufferMgr instance after it has been disposed.
 	 * @param bufMgr disposed instance
+	 * @return remaining open instances if global cache budget rebalancing is enabled, else null
 	 */
-	private static synchronized void removeInstance(BufferMgr bufMgr) {
-		openInstances.remove(bufMgr);
+	private static synchronized BufferMgr[] removeInstance(BufferMgr bufMgr) {
+		if (openInstances == null) {
+			return null;
+		}
+		boolean removed = openInstances.remove(bufMgr);
+		if (!removed || openInstances.isEmpty() || resolveGlobalCacheBudgetBytes() <= 0L) {
+			return null;
+		}
+		return openInstances.toArray(new BufferMgr[openInstances.size()]);
+	}
+
+	private static int getOpenInstanceCount() {
+		synchronized (BufferMgr.class) {
+			return openInstances == null ? 0 : openInstances.size();
+		}
+	}
+
+	private static void rebalanceInstances(BufferMgr[] snapshot) {
+		long totalBudgetBytes = resolveGlobalCacheBudgetBytes();
+		if (totalBudgetBytes <= 0L || snapshot == null || snapshot.length == 0) {
+			return;
+		}
+		for (BufferMgr mgr : snapshot) {
+			if (mgr != null) {
+				mgr.rebalanceCacheLimit(totalBudgetBytes);
+			}
+		}
+	}
+
+	private synchronized void rebalanceCacheLimit(long totalBudgetBytes) {
+		if (cacheFile == null || bufferTable == null || cacheHead == null || cacheTail == null ||
+			corruptedState) {
+			return;
+		}
+		int instanceCount = Math.max(1, getOpenInstanceCount());
+		long targetBytes = totalBudgetBytes / instanceCount;
+		long floorBytes = Math.min(MIN_REBALANCED_CACHE_BYTES, perInstanceCacheCapBytes);
+		if (targetBytes < floorBytes) {
+			targetBytes = floorBytes;
+		}
+		if (targetBytes > perInstanceCacheCapBytes) {
+			targetBytes = perInstanceCacheCapBytes;
+		}
+		if (targetBytes < MINIMUM_CACHE_SIZE) {
+			targetBytes = MINIMUM_CACHE_SIZE;
+		}
+		int newMaxCacheSize = (int) Math.max(1L, targetBytes / bufferSize);
+		maxCacheSize = newMaxCacheSize;
+		trimCacheToLimit();
+	}
+
+	private void trimCacheToLimit() {
+		while (cacheSize > maxCacheSize && !freeBuffers.isEmpty()) {
+			freeBuffers.pop();
+			--cacheSize;
+			if (buffersOnHand > 0) {
+				--buffersOnHand;
+			}
+		}
+		while (cacheSize > maxCacheSize) {
+			BufferNode oldNode = cacheTail.prevCached;
+			if (oldNode == null || oldNode.id == HEAD) {
+				break;
+			}
+			try {
+				unloadCachedNode(oldNode);
+			}
+			catch (IOException e) {
+				Msg.warn(this, "Failed to trim buffer cache during global budget rebalance", e);
+				break;
+			}
+			removeFromCache(oldNode);
+			--cacheSize;
+		}
+		if (lowWaterMark > cacheSize) {
+			lowWaterMark = cacheSize;
+		}
 	}
 
 	/**
@@ -449,6 +547,7 @@ public class BufferMgr {
 	 */
 	public void dispose(boolean keepRecoveryData) {
 
+		BufferMgr[] remainingInstances = null;
 		synchronized (snapshotLock) {
 
 			stopPreCache();
@@ -508,8 +607,11 @@ public class BufferMgr {
 				baselineCheckpointHead = null;
 				hasNonUndoableChanges = false;
 
-				removeInstance(this);
+				remainingInstances = removeInstance(this);
 			}
+		}
+		if (remainingInstances != null) {
+			rebalanceInstances(remainingInstances);
 		}
 	}
 
@@ -720,7 +822,10 @@ public class BufferMgr {
 	 * @param buf buffer to be returned.
 	 */
 	private void returnFreeBuffer(DataBuffer buf) {
-
+		if (cacheSize > maxCacheSize) {
+			--cacheSize;
+			return;
+		}
 		++buffersOnHand;
 		freeBuffers.push(buf);
 	}

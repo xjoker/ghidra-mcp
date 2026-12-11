@@ -155,7 +155,9 @@ public class ConcurrentQ<I, R> {
 	private final boolean collectResults;
 	private final boolean jobsReportProgress;
 
-	private QMonitorAdapter monitorAdapter;
+	private static final int ADD_ITERATOR_BATCH_SIZE = 64;
+
+	private volatile QMonitorAdapter monitorAdapter;
 	private Exception unhandledException;
 	private ProgressTracker tracker;
 
@@ -275,21 +277,41 @@ public class ConcurrentQ<I, R> {
 
 	/**
 	 * Adds the items of the given iterator to this queue for concurrent processing.
+	 * Items are enqueued in bounded batches with cancellation checks between batches so
+	 * {@link QMonitorAdapter#cancelled()} -> {@link #cancelAllTasks(boolean)} is never blocked
+	 * across large iterators.
 	 * @param iterator an iterator from which the items to be scheduled for concurrent processing
 	 * 	      will be taken.
 	 */
 	public void add(Iterator<I> iterator) {
-		lock.lock();
-		try {
-			while (iterator.hasNext()) {
-				queue.add(iterator.next());
-				tracker.itemsAdded(1);
+		List<I> batch = new ArrayList<>(ADD_ITERATOR_BATCH_SIZE);
+		while (!isCancelClearsAllRequested() && iterator.hasNext()) {
+			batch.clear();
+			while (batch.size() < ADD_ITERATOR_BATCH_SIZE && !isCancelClearsAllRequested() &&
+				iterator.hasNext()) {
+				batch.add(iterator.next());
+			}
+			if (batch.isEmpty()) {
+				break;
+			}
+			lock.lock();
+			try {
+				if (isCancelClearsAllRequested()) {
+					return;
+				}
+				queue.addAll(batch);
+				tracker.itemsAdded(batch.size());
 				fillOpenProcessingSlots();
 			}
+			finally {
+				lock.unlock();
+			}
 		}
-		finally {
-			lock.unlock();
-		}
+	}
+
+	private boolean isCancelClearsAllRequested() {
+		QMonitorAdapter adapter = monitorAdapter;
+		return adapter != null && adapter.cancelClearsAllJobs && adapter.isCancelled();
 	}
 
 	/**
@@ -850,7 +872,7 @@ public class ConcurrentQ<I, R> {
 	 */
 	private class QMonitorAdapter implements QProgressListener<I>, CancelledListener {
 
-		private TaskMonitor monitor;
+		private volatile TaskMonitor monitor;
 		public final boolean cancelClearsAllJobs;
 
 		QMonitorAdapter(TaskMonitor monitor, boolean cancelClearsAll) {
@@ -858,6 +880,11 @@ public class ConcurrentQ<I, R> {
 			cancelClearsAllJobs = cancelClearsAll;
 			addProgressListener(this);
 			monitor.addCancelledListener(this);
+		}
+
+		boolean isCancelled() {
+			TaskMonitor m = monitor;
+			return m != null && m.isCancelled();
 		}
 
 		@Override

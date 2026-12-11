@@ -27,7 +27,7 @@ ghidra_version = "12.2"
 upstream_jar = "Ghidra/Framework/Generic/lib/Generic.jar"
 escape_hatch_prop = ""
 patch_marker = "upstream Ghidra called queue.removeAll(ArrayList), which is O(N^2)"
-reason = "Replace O(N^2) queue.removeAll(ArrayList) in cancelAllTasks with O(N) removal to prevent cancel/dispose hangs on 1M+ queued items."
+reason = "Replace O(N^2) queue.removeAll(ArrayList) in cancelAllTasks with O(N) removal to prevent cancel/dispose hangs on 1M+ queued items, and batch add(Iterator) with cancellation checks so QMonitorAdapter.cancelled() -> cancelAllTasks(true) is never blocked."
 upstream_pr_candidate = true
 
 [[overrides]]
@@ -47,7 +47,7 @@ ghidra_version = "12.2"
 upstream_jar = "Ghidra/Framework/DB/lib/DB.jar"
 escape_hatch_prop = "ghidra.mcp.patch.buffer_mgr.disable"
 patch_marker = "ghidra.mcp.db.checkpoints"
-reason = "Intercept DEFAULT_CACHE_SIZE in the 4-arg master constructor to apply -Dghidra.mcp.db.cache.mb, make checkpoint count configurable via -Dghidra.mcp.db.checkpoints, and expose read-only global cache stats."
+reason = "Intercept DEFAULT_CACHE_SIZE in the 4-arg master constructor to apply -Dghidra.mcp.db.cache.mb, support dynamic global cache budgeting via -Dghidra.mcp.db.cache.total.mb with safe buffer trimming on rebalance, make checkpoint count configurable via -Dghidra.mcp.db.checkpoints, and expose read-only global cache stats."
 upstream_pr_candidate = true
 
 [[overrides]]

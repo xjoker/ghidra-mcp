@@ -380,3 +380,168 @@ def test_render_dashboard_html_self_contained_no_external_cdn() -> None:
     assert not re.search(r"@import\s+url\s*\(\s*[\"']?https?://", html, re.IGNORECASE)
     assert "http://" not in html.lower()
     assert "https://" not in html.lower()
+
+
+def test_render_dashboard_html_theme_tabs_plugins_and_error_filters() -> None:
+    html = render_dashboard_html()
+
+    # 1. Brightened dark theme + light theme toggle
+    assert "--bg-canvas: #111622;" in html
+    assert "--bg-surface: #182030;" in html
+    assert "--text-primary: #f1f5f9;" in html
+    assert "--text-muted: #94a3b8;" in html
+    assert '[data-theme="light"]' in html
+    assert 'id="btn-theme"' in html
+    assert "ghidra_mcp_dashboard_theme" in html
+
+    # 2. Program filter tabs (Active default), search, bounded scroll, crisp badges
+    assert 'data-prog-tab="active"' in html
+    assert 'data-prog-tab="restorable"' in html
+    assert 'data-prog-tab="all"' in html
+    assert 'id="programs-search"' in html
+    assert "max-height: 420px" in html
+    assert "IN USE" in html
+    assert "LOADING" in html
+    assert "ON DISK" in html
+    assert "Active Programs (In Use)" in html
+    assert "On Disk (Restorable)" in html
+    assert "Running Jobs" in html
+    assert "Completed" in html
+
+    # 3. Side-by-side plugin cards
+    assert "plugins-grid" in html
+    assert "plugin-card" in html
+    assert "Quarantine" in html
+
+    # 4. Error severity filter pills & bounded scroll
+    assert 'data-err-filter="all"' in html
+    assert 'data-err-filter="server"' in html
+    assert 'data-err-filter="client"' in html
+    assert "max-height: 280px" in html
+    assert "severity-client" in html
+    assert "badge-client" in html
+
+
+def test_plugin_metrics_aggregation_from_telemetry_and_unidbg_stats() -> None:
+    class _StatsOnlyUnidbg:
+        def __init__(self) -> None:
+            self.enabled = True
+
+        def stats(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "pool",
+                "workers_total": 4,
+                "workers_healthy": 3,
+                "workers_busy": 2,
+                "workers_open_breaker": 1,
+                "quarantined_samples": 2,
+                "total_jobs": 25,
+                "failed_jobs": 5,
+                "avg_latency_ms": 142.5,
+            }
+
+    class _MockTelemetry:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "total_calls": 60,
+                "total_errors": 4,
+                "qps": 1.5,
+                "tools": {
+                    "triage": {
+                        "calls": 10,
+                        "errors": 1,
+                        "p50_ms": 100.0,
+                        "p95_ms": 240.0,
+                        "max_ms": 310.0,
+                    },
+                    "triage_filter": {
+                        "calls": 30,
+                        "errors": 1,
+                        "avg_ms": 60.0,
+                        "p50_ms": 55.0,
+                        "p95_ms": 180.0,
+                        "max_ms": 220.0,
+                    },
+                    "unidbg_emulate": {
+                        "calls": 20,
+                        "errors": 2,
+                        "p50_ms": 120.0,
+                        "p95_ms": 480.0,
+                        "max_ms": 600.0,
+                    },
+                },
+                "recent_errors": [],
+            }
+
+    service = SimpleNamespace(
+        triage_plugin=_MockTriagePlugin(enabled=True, model="qwen3-32b"),
+        unidbg_plugin=_StatsOnlyUnidbg(),
+        telemetry=_MockTelemetry(),
+    )
+
+    snap = collect_dashboard_snapshot(service=service)
+
+    triage = snap["plugins"]["triage"]
+    assert triage["model"] == "qwen3-32b"
+    assert triage["breaker_state"] == "closed"
+    assert triage["rulesets_count"] == 2
+    assert triage["presets_count"] == 1
+    assert triage["calls"] == 40
+    assert triage["errors"] == 2
+    assert triage["success_rate"] == 95.0
+    # Weighted avg: (10 * 100.0 + 30 * 60.0) / 40 = 70.0
+    assert triage["avg_latency_ms"] == 70.0
+    assert triage["p95_latency_ms"] == 240.0
+
+    unidbg = snap["plugins"]["unidbg"]
+    assert unidbg["status"] == "CONNECTED"
+    assert unidbg["total_jobs"] == 25
+    assert unidbg["failed_jobs"] == 5
+    assert unidbg["success_rate"] == 80.0
+    assert unidbg["avg_latency_ms"] == 142.5
+    assert unidbg["p95_latency_ms"] == 480.0
+    assert unidbg["quarantined_samples"] == 2
+    assert unidbg["workers_total"] == 4
+    assert unidbg["workers_healthy"] == 3
+    assert unidbg["workers_busy"] == 2
+    assert len(unidbg["worker_slots"]) == 4
+
+
+def test_recent_errors_severity_classification() -> None:
+    telemetry_snap = {
+        "total_calls": 20,
+        "total_errors": 10,
+        "recent_errors": [
+            {"ts": "2026-12-11T05:10:00Z", "tool": "ghidra_exec", "error_code": "ToolInputError", "message": "bad arg"},
+            {"ts": "2026-12-11T05:10:01Z", "tool": "ghidra_exec", "error_code": "SandboxSecurityError", "message": "blocked"},
+            {"ts": "2026-12-11T05:10:02Z", "tool": "ghidra_exec", "error_code": "NameError", "message": "undef"},
+            {"ts": "2026-12-11T05:10:03Z", "tool": "ghidra_exec", "error_code": "TypeError", "message": "bad type"},
+            {"ts": "2026-12-11T05:10:04Z", "tool": "ghidra_exec", "error_code": "ValueError", "message": "bad val"},
+            {"ts": "2026-12-11T05:10:05Z", "tool": "ghidra_exec", "error_code": "KeyError", "message": "missing"},
+            {"ts": "2026-12-11T05:10:06Z", "tool": "ghidra_exec", "error_code": "SyntaxError", "message": "syntax"},
+            {"ts": "2026-12-11T05:10:07Z", "tool": "ghidra_exec", "error_code": "AttributeError", "message": "no attr"},
+            {"ts": "2026-12-11T05:10:08Z", "tool": "decompile", "error_code": "TIMEOUT", "message": "timed out"},
+            {"ts": "2026-12-11T05:10:09Z", "tool": "program_open", "error_code": "RuntimeError", "message": "jvm crash"},
+        ],
+    }
+
+    snap = collect_dashboard_snapshot(service=None, telemetry_snapshot=telemetry_snap)
+    errs = snap["recent_errors"]
+    assert len(errs) == 10
+
+    by_code = {e["error_code"]: e["severity"] for e in errs}
+    for client_code in (
+        "ToolInputError",
+        "SandboxSecurityError",
+        "NameError",
+        "TypeError",
+        "ValueError",
+        "KeyError",
+        "SyntaxError",
+        "AttributeError",
+    ):
+        assert by_code[client_code] == "client"
+
+    assert by_code["TIMEOUT"] == "server"
+    assert by_code["RuntimeError"] == "server"

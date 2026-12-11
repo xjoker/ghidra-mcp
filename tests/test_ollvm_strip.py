@@ -7,6 +7,7 @@ import pytest
 from ghidra_mcp.ollvm_strip import (
     BasicBlockNode,
     InstructionNode,
+    scan_function_mba,
     simplify_linear_mba,
     strip_ollvm_cfg,
 )
@@ -584,4 +585,365 @@ def test_strip_empty_cfg() -> None:
     assert res.real_blocks == ()
     assert res.recovered_edges == ()
     assert res.compression_ratio == 1.0
+    assert res.indirect_branches == ()
+    assert res.obfuscation_pattern == "none"
+
+
+# ---------------------------------------------------------------------------
+# 6. ARM64 Indirect-Branch Encrypted Jump Table Recovery (FUN_0070571c pattern)
+# ---------------------------------------------------------------------------
+
+
+def test_arm64_indirect_branch_encrypted_jump_table_fun_0070571c() -> None:
+    """Exact FUN_0070571c pattern: adrp + add + csel + ldr + mov/movk + add + br."""
+    table_base = 0x927360
+    magic = 0x12B22E54
+    target_eq = 0x705800  # offset 0x80 (x10 when eq)
+    target_ne = 0x705900  # offset 0x128 (x9 when ne)
+    mask64 = 0xFFFFFFFFFFFFFFFF
+
+    # Encrypted 64-bit table entries: (entry + magic) & 2^64 == target
+    enc_eq = ((target_eq - magic) & mask64).to_bytes(8, "little")
+    enc_ne = ((target_ne - magic) & mask64).to_bytes(8, "little")
+
+    mock_mem = {
+        table_base + 0x80: enc_eq,
+        table_base + 0x128: enc_ne,
+    }
+
+    blocks = [
+        BasicBlockNode(
+            address=0x70571C,
+            end_address=0x70574C,
+            successors=(),
+            instructions=(
+                _ins(0x70571C, "MOV", "w9, #0x128"),
+                _ins(0x705720, "MOV", "w10, #0x80"),
+                _ins(0x705724, "ADRP", "x22, 0x927000"),
+                _ins(0x705728, "ADD", "x22, x22, #0x360"),
+                _ins(0x70572C, "CMP", "w0, #0"),
+                _ins(0x705730, "CSEL", "x8, x10, x9, eq"),
+                _ins(0x705734, "LDR", "x8, [x22, x8]"),
+                _ins(0x705738, "MOV", "w9, #0x2e54"),
+                _ins(0x70573C, "MOVK", "w9, #0x12b2, LSL #16"),
+                _ins(0x705740, "ADD", "x8, x8, x9"),
+                _ins(0x705744, "BR", "x8"),
+            ),
+        ),
+        BasicBlockNode(
+            address=target_eq,
+            end_address=target_eq + 8,
+            successors=(),
+            instructions=(
+                _ins(target_eq, "ADD", "w0, w0, #1"),
+                _ins(target_eq + 4, "RET"),
+            ),
+        ),
+        BasicBlockNode(
+            address=target_ne,
+            end_address=target_ne + 8,
+            successors=(),
+            instructions=(
+                _ins(target_ne, "SUB", "w0, w0, #1"),
+                _ins(target_ne + 4, "RET"),
+            ),
+        ),
+    ]
+
+    res = strip_ollvm_cfg(blocks, memory=mock_mem)
+    d = res.to_dict()
+
+    assert res.obfuscation_pattern == "indirect_jump_table"
+    assert d["obfuscation_pattern"] == "indirect_jump_table"
+    assert len(res.indirect_branches) == 1
+
+    site = res.indirect_branches[0]
+    assert site.br_addr == 0x705744
+    assert site.table_base == table_base
+    assert site.magic == magic
+    assert site.op == "add"
+    assert site.resolved_targets == (target_eq, target_ne)
+
+    site_d = d["indirect_branches"][0]
+    assert site_d["br_addr"] == "0x705744"
+    assert site_d["table_base"] == "0x927360"
+    assert site_d["magic"] == "0x12b22e54"
+    assert site_d["op"] == "add"
+    assert site_d["resolved_targets"] == ["0x705800", "0x705900"]
+
+    edges = {(e.src, e.dst, e.status, e.condition, e.reason) for e in res.recovered_edges}
+    assert (0x70571C, target_eq, "conditional", "eq", "indirect_jump_table") in edges
+    assert (0x70571C, target_ne, "conditional", "ne", "indirect_jump_table") in edges
+    assert "B_70571c -->|eq| B_705800" in res.mermaid
+    assert "B_70571c -->|ne| B_705900" in res.mermaid
+
+
+def test_arm64_indirect_branch_hoisted_base_and_bounded_scan() -> None:
+    """Table base hoisted to entry block + dynamic index bounded scan with EOR magic."""
+    table_base = 0x800400
+    magic = 0x5A5A5A5A
+    targets = [0x710100, 0x710140, 0x710180]
+    # Pack 3 valid entries followed by zeros (invalid targets terminate scan)
+    table_blob = b"".join((t ^ magic).to_bytes(8, "little") for t in targets) + b"\x00" * 32
+
+    blocks = [
+        BasicBlockNode(
+            address=0x710000,
+            end_address=0x710010,
+            successors=(0x710020,),
+            instructions=(
+                _ins(0x710000, "ADRP", "x22, 0x800000"),
+                _ins(0x710004, "ADD", "x22, x22, #0x400"),
+                _ins(0x710008, "B", "0x710020"),
+            ),
+        ),
+        BasicBlockNode(
+            address=0x710020,
+            end_address=0x710038,
+            successors=(),
+            instructions=(
+                _ins(0x710020, "LDR", "x8, [x22, x0, LSL #3]"),
+                _ins(0x710024, "MOVZ", "w9, #0x5a5a"),
+                _ins(0x710028, "MOVK", "w9, #0x5a5a, LSL #16"),
+                _ins(0x71002C, "EOR", "x8, x8, x9"),
+                _ins(0x710030, "BR", "x8"),
+            ),
+        ),
+        BasicBlockNode(address=0x710100, end_address=0x710108, successors=(), instructions=(_ins(0x710100, "RET"),)),
+        BasicBlockNode(address=0x710140, end_address=0x710148, successors=(), instructions=(_ins(0x710140, "RET"),)),
+        BasicBlockNode(address=0x710180, end_address=0x710188, successors=(), instructions=(_ins(0x710180, "RET"),)),
+    ]
+
+    res = strip_ollvm_cfg(blocks, memory={table_base: table_blob})
+    assert res.obfuscation_pattern == "indirect_jump_table"
+    assert len(res.indirect_branches) == 1
+    site = res.indirect_branches[0]
+    assert site.table_base == table_base
+    assert site.magic == magic
+    assert site.op == "eor"
+    assert list(site.resolved_targets) == targets
+    recovered_dsts = {e.dst for e in res.recovered_edges if e.src == 0x710020}
+    assert recovered_dsts == set(targets)
+
+
+# ---------------------------------------------------------------------------
+# 7. Function-Level MBA Scanner & inspect(kind="deobfuscate") Ergonomics
+# ---------------------------------------------------------------------------
+
+
+def test_scan_function_mba_detects_and_simplifies_patterns() -> None:
+    blocks = [
+        BasicBlockNode(
+            address=0x8DD084,
+            end_address=0x8DD0C0,
+            successors=(),
+            instructions=(
+                # Pattern 1: (w0 ^ w1) + 2*(w0 & w1) -> w0 + w1
+                _ins(0x8DD084, "EOR", "w8, w0, w1"),
+                _ins(0x8DD088, "AND", "w9, w0, w1"),
+                _ins(0x8DD08C, "ADD", "w8, w8, w9, LSL #1"),
+                # Pattern 2: (w2 | w3) + (w2 & w3) -> w2 + w3
+                _ins(0x8DD090, "ORR", "w10, w2, w3"),
+                _ins(0x8DD094, "AND", "w11, w2, w3"),
+                _ins(0x8DD098, "ADD", "w10, w10, w11"),
+                # Pattern 3: (w4 | w5) - (w4 ^ w5) -> w4 & w5
+                _ins(0x8DD09C, "ORR", "w12, w4, w5"),
+                _ins(0x8DD0A0, "EOR", "w13, w4, w5"),
+                _ins(0x8DD0A4, "SUB", "w12, w12, w13"),
+                _ins(0x8DD0A8, "RET"),
+            ),
+        )
+    ]
+
+    res = scan_function_mba(blocks)
+    assert res["mode"] == "mba"
+    assert res["mba_count"] == 3
+    simplified_by_addr = {s["address"]: s["simplified"] for s in res["sites"]}
+    assert simplified_by_addr["0x8dd08c"] == "w0 + w1"
+    assert simplified_by_addr["0x8dd098"] == "w2 + w3"
+    assert simplified_by_addr["0x8dd0a4"] == "w4 & w5"
+    assert all(s["verified"] is True for s in res["sites"])
+
+
+def test_inspect_deobfuscate_target_fallback_and_mba_function_scan() -> None:
+    """Verify inspect(kind='deobfuscate', target=...) works for cfg and function-level mba."""
+    import asyncio
+    from ghidra_mcp.catalog import build_default_registry
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    table_base = 0x927360
+    magic = 0x12B22E54
+    target_eq = 0x705800
+    target_ne = 0x705900
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    mem_blobs = {
+        table_base + 0x80: ((target_eq - magic) & mask64).to_bytes(8, "little"),
+        table_base + 0x128: ((target_ne - magic) & mask64).to_bytes(8, "little"),
+    }
+
+    class _FakeAddr:
+        def __init__(self, off: int) -> None:
+            self._off = off
+
+        def getOffset(self) -> int:
+            return self._off
+
+        def __str__(self) -> str:
+            return f"0x{self._off:x}"
+
+    class _FakeMemBlock:
+        def __init__(self, start: int, end: int, execute: bool) -> None:
+            self._start = start
+            self._end = end
+            self._execute = execute
+
+        def isExecute(self) -> bool:
+            return self._execute
+
+        def getStart(self) -> _FakeAddr:
+            return _FakeAddr(self._start)
+
+        def getEnd(self) -> _FakeAddr:
+            return _FakeAddr(self._end)
+
+    class _FakeMemory:
+        def getBlocks(self) -> list[_FakeMemBlock]:
+            return [_FakeMemBlock(0x700000, 0x900000, True)]
+
+        def getBytes(self, addr_obj: _FakeAddr, buf: bytearray) -> int:
+            off = addr_obj.getOffset()
+            blob = mem_blobs.get(off)
+            if blob is None or len(blob) < len(buf):
+                return 0
+            buf[:] = blob[: len(buf)]
+            return len(buf)
+
+    class _FakeFunc:
+        def __init__(self, entry: int, blocks: list[BasicBlockNode]) -> None:
+            self._entry = entry
+            self._blocks = blocks
+
+        def getEntryPoint(self) -> _FakeAddr:
+            return _FakeAddr(self._entry)
+
+        def getBody(self) -> object:
+            return object()
+
+        def getBasicBlocks(self) -> list[BasicBlockNode]:
+            return self._blocks
+
+    ibr_func = _FakeFunc(
+        0x70571C,
+        [
+            BasicBlockNode(
+                address=0x70571C,
+                end_address=0x70574C,
+                successors=(),
+                instructions=(
+                    _ins(0x70571C, "MOV", "w9, #0x128"),
+                    _ins(0x705720, "MOV", "w10, #0x80"),
+                    _ins(0x705724, "ADRP", "x22, 0x927000"),
+                    _ins(0x705728, "ADD", "x22, x22, #0x360"),
+                    _ins(0x705730, "CSEL", "x8, x10, x9, eq"),
+                    _ins(0x705734, "LDR", "x8, [x22, x8]"),
+                    _ins(0x705738, "MOV", "w9, #0x2e54"),
+                    _ins(0x70573C, "MOVK", "w9, #0x12b2, LSL #16"),
+                    _ins(0x705740, "ADD", "x8, x8, x9"),
+                    _ins(0x705744, "BR", "x8"),
+                ),
+            ),
+            BasicBlockNode(address=target_eq, end_address=target_eq + 4, successors=(), instructions=(_ins(target_eq, "RET"),)),
+            BasicBlockNode(address=target_ne, end_address=target_ne + 4, successors=(), instructions=(_ins(target_ne, "RET"),)),
+        ],
+    )
+
+    mba_func = _FakeFunc(
+        0x8DD084,
+        [
+            BasicBlockNode(
+                address=0x8DD084,
+                end_address=0x8DD09C,
+                successors=(),
+                instructions=(
+                    _ins(0x8DD084, "EOR", "w8, w0, w1"),
+                    _ins(0x8DD088, "AND", "w9, w0, w1"),
+                    _ins(0x8DD08C, "ADD", "w8, w8, w9, LSL #1"),
+                    _ins(0x8DD090, "RET"),
+                ),
+            )
+        ],
+    )
+
+    class _FakeProgram:
+        def getListing(self) -> None:
+            return None
+
+        def getMemory(self) -> _FakeMemory:
+            return _FakeMemory()
+
+    class _FakeApi:
+        def __init__(self) -> None:
+            self._prog = _FakeProgram()
+
+        def getCurrentProgram(self) -> _FakeProgram:
+            return self._prog
+
+        def toAddr(self, value: str) -> _FakeAddr:
+            return _FakeAddr(int(str(value).strip(), 16))
+
+        def getFunctionContaining(self, addr: _FakeAddr) -> _FakeFunc | None:
+            if addr.getOffset() == 0x70571C:
+                return ibr_func
+            if addr.getOffset() == 0x8DD084:
+                return mba_func
+            return None
+
+    class _FakeWorkspace:
+        def __init__(self) -> None:
+            self._api = _FakeApi()
+
+        def get(self, _program_id: str) -> _FakeApi:
+            return self._api
+
+    from types import SimpleNamespace
+
+    fake_transfer = SimpleNamespace(store=None, tickets=None, public_base_url="http://127.0.0.1:8000")
+    reg = build_default_registry(_FakeWorkspace(), object(), lambda _jid: None, fake_transfer)  # type: ignore[arg-type]
+    inspect_tool = {t.name: t.handler for t in reg.enabled_tools()}["inspect"]
+
+    # 1. inspect(kind="deobfuscate", target="0x70571c") without args -> defaults to mode="cfg"
+    cfg_res = asyncio.run(
+        inspect_tool(program_id="p1", kind="deobfuscate", target="0x70571c")
+    )
+    assert cfg_res["obfuscation_pattern"] == "indirect_jump_table"
+    assert len(cfg_res["indirect_branches"]) == 1
+    assert cfg_res["indirect_branches"][0]["resolved_targets"] == ["0x705800", "0x705900"]
+
+    # 2. inspect(kind="deobfuscate", args={"target": "0x70571c", "mode": "cfg"})
+    cfg_res_args_target = asyncio.run(
+        inspect_tool(
+            program_id="p1",
+            kind="deobfuscate",
+            args={"target": "0x70571c", "mode": "cfg"},
+        )
+    )
+    assert cfg_res_args_target["obfuscation_pattern"] == "indirect_jump_table"
+
+    # 3. inspect(kind="deobfuscate", target="0x8dd084", args={"mode": "mba"}) -> function-level MBA scan!
+    mba_scan_res = asyncio.run(
+        inspect_tool(
+            program_id="p1",
+            kind="deobfuscate",
+            target="0x8dd084",
+            args={"mode": "mba"},
+        )
+    )
+    assert mba_scan_res["mode"] == "mba"
+    assert mba_scan_res["function_address"] == "0x8dd084"
+    assert mba_scan_res["mba_count"] == 1
+    assert mba_scan_res["sites"][0]["simplified"] == "w0 + w1"
+
+    # 4. mode="mba" with neither expression nor address/target still raises ToolInputError
+    with pytest.raises(ToolInputError, match="必须提供非空 expression"):
+        asyncio.run(inspect_tool(program_id="p1", kind="deobfuscate", args={"mode": "mba"}))
 

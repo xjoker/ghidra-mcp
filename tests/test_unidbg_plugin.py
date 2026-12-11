@@ -7,8 +7,10 @@ from collections.abc import Callable, Iterator
 from http import HTTPStatus
 import json
 from pathlib import Path
+import struct
 import tempfile
 from typing import Any
+import zipfile
 
 import pytest
 
@@ -16,6 +18,7 @@ from ghidra_mcp.files import FileStore
 from ghidra_mcp.registry import ToolRegistry
 from ghidra_mcp.tools.navigation import ToolInputError
 from ghidra_mcp.tools.unidbg_plugin_tools import (
+    _sniff_binary_target,
     build_emu_sandbox_api,
     register_unidbg_plugin_tools,
 )
@@ -539,5 +542,281 @@ def test_abrupt_socket_drop_quarantines_poison_sample(uds_dir: Path) -> None:
         finally:
             await w1.stop()
             await w2.stop()
+
+    asyncio.run(_run())
+
+
+# ------------------------------------------------------------------ binary header sniffing & arch auto-correction
+
+
+def _make_elf_header(*, bits: int, machine: int, endian: str = "<") -> bytes:
+    ei_class = 1 if bits == 32 else 2
+    ei_data = 1 if endian == "<" else 2
+    e_ident = b"\x7fELF" + bytes([ei_class, ei_data, 1, 0]) + b"\x00" * 8
+    return e_ident + struct.pack(f"{endian}HH", 3, machine) + b"\x00" * 32
+
+
+def test_sniff_binary_target_elf_and_macho(tmp_path: Path) -> None:
+    arm32_le = tmp_path / "arm32_le.so"
+    arm32_le.write_bytes(_make_elf_header(bits=32, machine=40, endian="<"))
+    assert _sniff_binary_target(arm32_le) == ("arm32", "android")
+
+    arm32_be = tmp_path / "arm32_be.so"
+    arm32_be.write_bytes(_make_elf_header(bits=32, machine=40, endian=">"))
+    assert _sniff_binary_target(arm32_be) == ("arm32", "android")
+
+    arm64_le = tmp_path / "arm64_le.so"
+    arm64_le.write_bytes(_make_elf_header(bits=64, machine=183, endian="<"))
+    assert _sniff_binary_target(arm64_le) == ("arm64", "android")
+
+    x86_64_elf = tmp_path / "x86_64.so"
+    x86_64_elf.write_bytes(_make_elf_header(bits=64, machine=62, endian="<"))
+    assert _sniff_binary_target(x86_64_elf) == (None, None)
+
+    for idx, magic in enumerate(
+        (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+    ):
+        macho = tmp_path / f"macho_{idx}.bin"
+        macho.write_bytes(magic + b"\x00" * 28)
+        assert _sniff_binary_target(macho) == ("arm64", "ios")
+
+    tiny = tmp_path / "tiny.bin"
+    tiny.write_bytes(b"\x7fE")
+    assert _sniff_binary_target(tiny) == (None, None)
+    assert _sniff_binary_target(tmp_path / "missing.bin") == (None, None)
+
+
+def test_arch_and_platform_auto_detection_and_correction(tmp_path: Path, uds_dir: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    arm32_bytes = _make_elf_header(bits=32, machine=40)
+    arm64_bytes = _make_elf_header(bits=64, machine=183)
+    macho_bytes = b"\xcf\xfa\xed\xfe" + b"\x00" * 28
+
+    stored_arm32 = store.add_export("v9530_libtiny.so", lambda s: s.write(arm32_bytes))
+    stored_arm64 = store.add_export("libtiny64.so", lambda s: s.write(arm64_bytes))
+    stored_macho = store.add_export("AppBinary", lambda s: s.write(macho_bytes))
+
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        return 200, {"ok": True, "status": "ok", "echo_arch": body["arch"], "echo_platform": body["platform"]}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(enabled=True, socket_dir=uds_dir, timeout_seconds=5.0, queue_wait_seconds=1.0)
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin, file_store=store)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            # 1. 省略 arch（默认 auto）在 32-bit ELF 上自动识别为 arm32，无纠偏字段
+            r_auto = await tool.handler(action="unpack", file_id=stored_arm32.file_id)
+            assert r_auto["ok"] is True
+            assert seen_specs[-1]["arch"] == "arm32"
+            assert seen_specs[-1]["platform"] == "android"
+            assert "arch_auto_corrected" not in r_auto
+
+            # 2. 显式传 arch="arm64" 但目标是 32-bit ELF -> 自动纠偏为 arm32 并记录 arch_auto_corrected
+            r_corr32 = await tool.handler(
+                action="unpack",
+                file_id=stored_arm32.file_id,
+                arch="arm64",
+                platform="android",
+            )
+            assert r_corr32["ok"] is True
+            assert seen_specs[-1]["arch"] == "arm32"
+            assert r_corr32["arch_auto_corrected"] == {"requested": "arm64", "detected": "arm32"}
+            assert "platform_auto_corrected" not in r_corr32
+
+            # 3. 显式传 arch="arm32" 但目标是 64-bit ELF -> 自动纠偏为 arm64
+            r_corr64 = await tool.handler(
+                action="unpack",
+                file_id=stored_arm64.file_id,
+                arch="arm32",
+            )
+            assert r_corr64["ok"] is True
+            assert seen_specs[-1]["arch"] == "arm64"
+            assert r_corr64["arch_auto_corrected"] == {"requested": "arm32", "detected": "arm64"}
+
+            # 4. 64-bit Mach-O：自动嗅探 ios + profile=ios_default；显式传 platform="android" 自动纠偏为 ios
+            r_macho_auto = await tool.handler(action="unpack", file_id=stored_macho.file_id, arch=None, platform="auto")
+            assert r_macho_auto["ok"] is True
+            assert seen_specs[-1]["arch"] == "arm64"
+            assert seen_specs[-1]["platform"] == "ios"
+            assert seen_specs[-1]["profile"] == "ios_default"
+            assert "platform_auto_corrected" not in r_macho_auto
+
+            r_macho_corr = await tool.handler(
+                action="unpack",
+                file_id=stored_macho.file_id,
+                arch="arm64",
+                platform="android",
+            )
+            assert r_macho_corr["ok"] is True
+            assert seen_specs[-1]["platform"] == "ios"
+            assert r_macho_corr["platform_auto_corrected"] == {"requested": "android", "detected": "ios"}
+
+            # 5. 非法 arch 仍拒绝
+            with pytest.raises(ToolInputError, match="不支持的 arch"):
+                await tool.handler(action="unpack", file_id=stored_arm64.file_id, arch="x86_64")
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+# ------------------------------------------------------------------ archive-member program_id resolution tests
+
+
+class _MockProgramWorkspace:
+    """模拟 ProgramWorkspace：同时包含已打开会话与磁盘可恢复（restorable）会话。"""
+
+    def __init__(
+        self,
+        *,
+        open_sources: dict[str, dict[str, Any]],
+        restorable_entries: list[dict[str, Any]],
+    ) -> None:
+        self._open_sources = open_sources
+        self._restorable_entries = restorable_entries
+
+    def resolve_program_id(self, program_id: str, *, include_restorable: bool = True) -> str:
+        all_ids = list(self._open_sources.keys())
+        if include_restorable:
+            all_ids.extend(e["program_id"] for e in self._restorable_entries)
+        if program_id in all_ids:
+            return program_id
+        matches = [pid for pid in all_ids if pid.startswith(program_id)]
+        if len(matches) == 1:
+            return matches[0]
+        raise KeyError(program_id)
+
+    def source_of(self, program_id: str) -> dict[str, Any]:
+        if program_id not in self._open_sources:
+            raise RuntimeError(f"程序会话未打开：{program_id}")
+        return self._open_sources[program_id]
+
+    def list_open(
+        self, parent_file_id: str | None = None, *, include_restorable: bool = False
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = [
+            {"program_id": pid, "name": pid, "source": src, "state": "active"}
+            for pid, src in self._open_sources.items()
+        ]
+        if include_restorable:
+            items.extend(self._restorable_entries)
+        return items
+
+
+def test_archive_member_program_id_open_and_restorable(tmp_path: Path, uds_dir: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    arm64_so = _make_elf_header(bits=64, machine=183) + b"ARM64_TINY_PAYLOAD"
+    arm32_so = _make_elf_header(bits=32, machine=40) + b"ARM32_TINY_PAYLOAD"
+
+    # 构造真实 APK（ZIP）并写入 FileStore
+    apk_tmp = tmp_path / "sample.apk"
+    with zipfile.ZipFile(apk_tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", b"manifest")
+        zf.writestr("lib/arm64-v8a/libtiny.so", arm64_so)
+        zf.writestr("lib/armeabi-v7a/libtiny.so", arm32_so)
+    apk_bytes = apk_tmp.read_bytes()
+    apk_stored = store.add_export("sample.apk", lambda s: s.write(apk_bytes))
+
+    open_pid = "7b0cf5ba111122223333444455556666"
+    restorable_pid = "9f1ae3cd7777888899990000aaaabbbb"
+    workspace = _MockProgramWorkspace(
+        open_sources={
+            open_pid: {"file_id": apk_stored.file_id, "member": "lib/arm64-v8a/libtiny.so"},
+        },
+        restorable_entries=[
+            {
+                "program_id": restorable_pid,
+                "name": "libtiny.so",
+                "source": {"file_id": apk_stored.file_id, "member": "lib/armeabi-v7a/libtiny.so"},
+                "state": "restorable",
+            }
+        ],
+    )
+
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        return 200, {"ok": True, "status": "ok", "target": body["target"]}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    files_mount="/files",
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(
+                registry,
+                workspace=workspace,
+                unidbg_plugin=plugin,
+                file_store=store,
+            )
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            expected_apk_mount = f"/files/{apk_stored.file_id}/data/{apk_stored.name}"
+
+            # 1. 已打开的归档成员 program_id（64-bit）：自动提取到 FileStore，target 指向 /files/...，自动填 apk_path
+            r_open = await tool.handler(action="unpack", program_id=open_pid[:10])
+            assert r_open["ok"] is True
+            spec1 = seen_specs[-1]
+            assert spec1["arch"] == "arm64"
+            assert spec1["platform"] == "android"
+            assert spec1["apk_path"] == expected_apk_mount
+            assert spec1["target"].startswith("/files/")
+            assert spec1["target"].endswith("libtiny.so")
+            # 确认提取文件确实存在于 FileStore root 下，可被容器 /files 挂载读取
+            rel_extracted_1 = spec1["target"].removeprefix("/files/")
+            assert (store.root / rel_extracted_1).read_bytes() == arm64_so
+
+            # 2. 再次调用同一 open program_id：幂等复用已提取文件且显式 apk_path 不被覆盖
+            r_open_again = await tool.handler(
+                action="unpack",
+                program_id=open_pid,
+                apk_path="/files/custom/override.apk",
+            )
+            assert r_open_again["ok"] is True
+            spec2 = seen_specs[-1]
+            assert spec2["target"] == spec1["target"]
+            assert spec2["apk_path"] == "/files/custom/override.apk"
+
+            # 3. 未打开的 restorable 归档成员 program_id（32-bit + 前缀匹配 + 显式 arch="arm64" 自动纠偏为 arm32）
+            r_restorable = await tool.handler(
+                action="unpack",
+                program_id=restorable_pid[:12],
+                arch="arm64",
+            )
+            assert r_restorable["ok"] is True
+            spec3 = seen_specs[-1]
+            assert spec3["arch"] == "arm32"
+            assert spec3["platform"] == "android"
+            assert spec3["apk_path"] == expected_apk_mount
+            assert spec3["target"].startswith("/files/")
+            assert spec3["target"] != spec1["target"]
+            rel_extracted_3 = spec3["target"].removeprefix("/files/")
+            assert (store.root / rel_extracted_3).read_bytes() == arm32_so
+            assert r_restorable["arch_auto_corrected"] == {"requested": "arm64", "detected": "arm32"}
+        finally:
+            await worker.stop()
 
     asyncio.run(_run())

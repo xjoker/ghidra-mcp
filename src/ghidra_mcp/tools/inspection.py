@@ -588,45 +588,122 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         address: str | None = None,
         expression: str | None = None,
         mode: str = "cfg",
+        target: str | None = None,
     ) -> dict[str, Any]:
         mode_norm = str(mode).strip().lower()
+        resolved_addr: str | None = None
+        if address is not None and str(address).strip():
+            resolved_addr = str(address).strip()
+        elif target is not None and str(target).strip():
+            resolved_addr = str(target).strip()
+
         if mode_norm == "mba":
-            if expression is None or not str(expression).strip():
-                raise ToolInputError("mode='mba' 必须提供非空 expression")
-            try:
-                return ollvm_strip.simplify_linear_mba(expression)
-            except ValueError as exc:
-                raise ToolInputError("无法解析或化简 MBA 表达式") from exc
+            if expression is not None and str(expression).strip():
+                try:
+                    return ollvm_strip.simplify_linear_mba(expression)
+                except ValueError as exc:
+                    raise ToolInputError("无法解析或化简 MBA 表达式") from exc
+            if resolved_addr is not None:
+                api = workspace.get(program_id)
+                program = api.getCurrentProgram()
+                function = _function(api, resolved_addr)
+                blocks = _extract_basic_blocks_for_strip(program, function)
+                res = ollvm_strip.scan_function_mba(blocks)
+                get_entry = getattr(function, "getEntryPoint", None)
+                res["function_address"] = (
+                    str(get_entry()) if callable(get_entry) else resolved_addr
+                )
+                return res
+            raise ToolInputError("mode='mba' 必须提供非空 expression 或函数 address")
 
         if mode_norm == "cfg":
-            if address is None or not str(address).strip():
+            if resolved_addr is None:
                 raise ToolInputError("mode='cfg' 必须提供函数 address")
             api = workspace.get(program_id)
             program = api.getCurrentProgram()
-            function = _function(api, address)
+            function = _function(api, resolved_addr)
             blocks = _extract_basic_blocks_for_strip(program, function)
+            mirror = _get_memory_mirror(workspace, program_id)
+            get_mem = getattr(program, "getMemory", None)
+            mem = get_mem() if callable(get_mem) else None
+            mem_blocks = (
+                list(mem.getBlocks())
+                if mem is not None and callable(getattr(mem, "getBlocks", None))
+                else None
+            )
+
             bss_guards: set[int] = set()
             xc = _open_xref_cache(workspace, program_id)
             if xc is not None:
                 try:
-                    get_mem = getattr(program, "getMemory", None)
-                    mem = get_mem() if callable(get_mem) else None
-                    mem_blocks = (
-                        list(mem.getBlocks())
-                        if mem is not None and callable(getattr(mem, "getBlocks", None))
-                        else None
-                    )
                     report = ollvm_radar.find_zero_write_bss_guards(
                         xc,
                         memory_blocks=mem_blocks,
-                        mirror=_get_memory_mirror(workspace, program_id),
+                        mirror=mirror,
                     )
                     bss_guards = {g.address for g in report.guards}
                 except Exception:
                     bss_guards = set()
                 finally:
                     xc.close()
-            return ollvm_strip.strip_ollvm_cfg(blocks, zero_write_bss_guards=bss_guards).to_dict()
+
+            # Build read-only memory accessor for ARM64/ARM32 indirect-branch jump table recovery
+            def _read_mem_ro(addr_int: int, size: int) -> bytes | None:
+                addr_hex = f"0x{addr_int:x}"
+                if mirror is not None:
+                    read_fn = getattr(mirror, "read_bytes", None)
+                    if callable(read_fn):
+                        try:
+                            mirrored = read_fn(addr_hex, size)
+                            if mirrored is not None:
+                                raw = bytes(mirrored[1])
+                                if len(raw) == size:
+                                    return raw
+                        except Exception:
+                            pass
+                if mem is not None:
+                    get_bytes = getattr(mem, "getBytes", None)
+                    if callable(get_bytes):
+                        try:
+                            addr_obj = api.toAddr(addr_hex)
+                            if addr_obj is not None:
+                                buf = bytearray(size)
+                                try:
+                                    count = get_bytes(addr_obj, buf)
+                                    if isinstance(count, int):
+                                        return bytes(buf[:count]) if count == size else None
+                                    return bytes(buf) if len(buf) == size else None
+                                except TypeError:
+                                    raw = get_bytes(addr_obj, size)
+                                    return bytes(raw) if raw is not None and len(raw) == size else None
+                        except Exception:
+                            return None
+                return None
+
+            exec_ranges: list[tuple[int, int]] = []
+            if mem_blocks:
+                for blk in mem_blocks:
+                    is_exec_fn = getattr(blk, "isExecute", None)
+                    if callable(is_exec_fn):
+                        try:
+                            if not is_exec_fn():
+                                continue
+                        except Exception:
+                            continue
+                    start_fn = getattr(blk, "getStart", None)
+                    end_fn = getattr(blk, "getEnd", None)
+                    if callable(start_fn) and callable(end_fn):
+                        lo = _parse_int_address(start_fn())
+                        hi = _parse_int_address(end_fn())
+                        if lo is not None and hi is not None and hi >= lo:
+                            exec_ranges.append((lo, hi + 1))
+
+            return ollvm_strip.strip_ollvm_cfg(
+                blocks,
+                zero_write_bss_guards=bss_guards,
+                memory=_read_mem_ro,
+                valid_target_ranges=exec_ranges or None,
+            ).to_dict()
 
         value = mode
         raise ToolInputError(f"不支持的 deobfuscate 模式：{value}（支持 cfg、mba）")

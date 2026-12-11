@@ -16,12 +16,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import inspect
 from pathlib import Path
+import struct
 from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from .. import archives
+from ..archives import ArchiveError
+from ..files import FileStoreError
 from .navigation import ToolInputError
 from ..registry import ToolDefinition, ToolRegistry
 from ..unidbg_plugin import UnidbgPlugin
@@ -38,6 +43,24 @@ _UNIDBG_ACTIONS = frozenset(
 _SUPPORTED_ARCHES = frozenset({"arm64", "arm32"})
 _SUPPORTED_PLATFORMS = frozenset({"android", "ios"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list"})
+_MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
+_ELF_MAGIC = b"\x7fELF"
+_ELFCLASS32 = 1
+_ELFCLASS64 = 2
+_ELFDATA2LSB = 1
+_ELFDATA2MSB = 2
+_EM_ARM = 40
+_EM_AARCH64 = 183
+_MACHO_64_OR_FAT_MAGICS = frozenset(
+    {
+        b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64 (little-endian)
+        b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64 (big-endian)
+        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+        b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
+        b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
+    }
+)
 
 
 def _run_coro_sync(coro: Any) -> Any:
@@ -59,8 +82,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             "unpack": {
                 "required": ["target OR file_id OR program_id"],
                 "optional": [
-                    "arch(arm64|arm32)",
-                    "platform(android|ios)",
+                    "arch(auto|arm64|arm32)",
+                    "platform(auto|android|ios)",
                     "profile",
                     "apk_path",
                     "rules",
@@ -195,6 +218,187 @@ def _ingest_outbox_files(
     return ingested
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedTarget:
+    target: str
+    sha256: str | None = None
+    local_path: Path | None = None
+    apk_path: str | None = None
+
+
+def _sniff_binary_target(path: Path) -> tuple[str | None, str | None]:
+    """轻量嗅探目标二进制头部，返回 `(arch, platform)`；无法识别时返回 `(None, None)`。"""
+
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(20)
+    except OSError:
+        return None, None
+    if len(head) < 4:
+        return None, None
+
+    magic = head[:4]
+    if magic == _ELF_MAGIC:
+        if len(head) < 20:
+            return None, None
+        ei_class = head[4]
+        ei_data = head[5]
+        if ei_data == _ELFDATA2LSB:
+            endian = "<"
+        elif ei_data == _ELFDATA2MSB:
+            endian = ">"
+        else:
+            return None, None
+        e_machine = struct.unpack(f"{endian}H", head[18:20])[0]
+        if ei_class == _ELFCLASS32 and e_machine == _EM_ARM:
+            return "arm32", "android"
+        if ei_class == _ELFCLASS64 and e_machine == _EM_AARCH64:
+            return "arm64", "android"
+        return None, None
+
+    if magic in _MACHO_64_OR_FAT_MAGICS:
+        return "arm64", "ios"
+
+    return None, None
+
+
+def _lookup_program_source(
+    workspace: Any,
+    program_id: str,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """按 program_id（含前缀）依次查询已打开会话、可恢复会话清单与元数据钩子。"""
+
+    raw_pid = program_id.strip()
+    if not raw_pid:
+        return None, None
+
+    resolved_pid = raw_pid
+    resolver = getattr(workspace, "resolve_program_id", None)
+    if callable(resolver):
+        try:
+            resolved_pid = str(resolver(raw_pid, include_restorable=True))
+        except TypeError:
+            try:
+                resolved_pid = str(resolver(raw_pid))
+            except Exception:
+                resolved_pid = raw_pid
+        except Exception:
+            resolved_pid = raw_pid
+
+    # 1. 优先查询已打开会话
+    source_of = getattr(workspace, "source_of", None)
+    if callable(source_of):
+        try:
+            src = source_of(resolved_pid)
+        except Exception:
+            src = None
+        if isinstance(src, Mapping):
+            return src, None
+
+    # 2. 查询全部会话（含磁盘上尚未打开的 restorable 清单）
+    for list_attr in ("list_open", "list_programs"):
+        list_fn = getattr(workspace, list_attr, None)
+        if not callable(list_fn):
+            continue
+        try:
+            entries = list_fn(include_restorable=True)
+        except TypeError:
+            try:
+                entries = list_fn()
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+            continue
+
+        exact_match: Mapping[str, Any] | None = None
+        prefix_matches: list[Mapping[str, Any]] = []
+        for item in entries:
+            if not isinstance(item, Mapping):
+                continue
+            item_pid = str(item.get("program_id") or "").strip()
+            if not item_pid:
+                continue
+            if item_pid == resolved_pid or item_pid == raw_pid:
+                exact_match = item
+                break
+            if item_pid.startswith(raw_pid):
+                prefix_matches.append(item)
+
+        matched = exact_match or (prefix_matches[0] if len(prefix_matches) == 1 else None)
+        if matched is not None:
+            src = matched.get("source") if isinstance(matched.get("source"), Mapping) else None
+            return src, matched
+
+    # 3. 兼容自定义 / mock workspace 的元数据查询接口
+    info_fn = getattr(workspace, "get_program_metadata", None) or getattr(
+        workspace, "program_metadata", None
+    )
+    if callable(info_fn):
+        try:
+            meta = info_fn(resolved_pid)
+        except Exception:
+            meta = None
+        if isinstance(meta, Mapping):
+            src = meta.get("source") if isinstance(meta.get("source"), Mapping) else None
+            return src, meta
+
+    return None, None
+
+
+def _extract_archive_member(file_store: Any, parent: Any, member: str) -> Any:
+    """将归档（APK/ZIP/IPA 等）内的成员安全提取并缓存在 FileStore 中，供 sidecar /files 挂载读取。"""
+
+    find_extracted = getattr(file_store, "find_extracted", None)
+    if callable(find_extracted):
+        existing = find_extracted(parent.file_id, member)
+        if existing is not None:
+            return existing
+    try:
+        extracted = archives.extract(
+            file_store,
+            parent,
+            [member],
+            max_bytes=_MAX_ARCHIVE_MEMBER_EXTRACT_BYTES,
+        )
+    except ArchiveError as exc:
+        raise ToolInputError(f"无法提取归档成员 '{member}'") from exc
+    if not extracted:
+        raise ToolInputError(f"无法提取归档成员 '{member}'")
+    return extracted[0].stored
+
+
+def _resolve_local_target_path(
+    *,
+    resolved_target: str,
+    mount: str,
+    file_store: Any | None,
+) -> Path | None:
+    """尝试将 sidecar 目标路径映射回宿主机可读路径以执行头部嗅探。"""
+
+    if not resolved_target:
+        return None
+    prefix = f"{mount}/"
+    if resolved_target.startswith(prefix) and file_store is not None and hasattr(file_store, "root"):
+        rel = resolved_target[len(prefix) :]
+        if rel:
+            try:
+                store_root = Path(file_store.root).resolve()
+                candidate = (store_root / rel).resolve()
+                if candidate.is_relative_to(store_root) and candidate.is_file():
+                    return candidate
+            except OSError:
+                pass
+    try:
+        direct = Path(resolved_target)
+        if direct.is_file():
+            return direct
+    except OSError:
+        pass
+    return None
+
+
 def _resolve_target_and_sha(
     *,
     plugin: UnidbgPlugin,
@@ -204,65 +408,194 @@ def _resolve_target_and_sha(
     file_id: str | None,
     program_id: str | None,
     sha256: str | None,
-) -> tuple[str, str | None]:
-    """解析 sidecar 侧的 target 路径与样本 sha256（无锁只读查询）。"""
+    apk_path: str | None = None,
+    member: str | None = None,
+) -> _ResolvedTarget:
+    """解析 sidecar 侧的 target 路径、样本 sha256、宿主机路径与自动推导的 apk_path（无锁只读/幂等提取）。"""
 
+    mount = plugin.config.files_mount.rstrip("/")
     resolved_target = str(target or "").strip()
     resolved_sha = str(sha256 or "").strip().lower() or None
+    resolved_apk_path = str(apk_path or "").strip() or None
+    local_path: Path | None = None
+
+    def _mount_path(stored: Any) -> str:
+        return f"{mount}/{stored.file_id}/data/{stored.name}"
+
+    def _blob_path(stored_file_id: str) -> Path | None:
+        if file_store is None:
+            return None
+        blob_fn = getattr(file_store, "blob_path", None)
+        if not callable(blob_fn):
+            return None
+        try:
+            candidate = Path(blob_fn(stored_file_id))
+            return candidate if candidate.is_file() else None
+        except Exception:
+            return None
+
+    def _resolve_from_file_id(
+        fid: str,
+        mem: str | None,
+    ) -> tuple[str, str | None, Path | None, str | None]:
+        stored = file_store.get(fid.strip())
+        if mem:
+            inferred_apk = _mount_path(stored)
+            extracted = _extract_archive_member(file_store, stored, mem)
+            return (
+                _mount_path(extracted),
+                extracted.sha256,
+                _blob_path(extracted.file_id),
+                inferred_apk,
+            )
+        inferred_apk: str | None = None
+        parent_id = getattr(stored, "parent_file_id", None)
+        if isinstance(parent_id, str) and parent_id.strip():
+            try:
+                parent = file_store.get(parent_id)
+                if getattr(getattr(parent, "format", None), "archive", False):
+                    inferred_apk = _mount_path(parent)
+            except Exception:
+                pass
+        return (
+            _mount_path(stored),
+            stored.sha256,
+            _blob_path(stored.file_id),
+            inferred_apk,
+        )
+
+    norm_member = str(member).strip() if isinstance(member, str) and member.strip() else None
 
     if file_id and file_store is not None:
-        stored = file_store.get(str(file_id).strip())
-        if not resolved_sha:
-            resolved_sha = stored.sha256
+        fid_target, fid_sha, fid_local, fid_apk = _resolve_from_file_id(str(file_id), norm_member)
+        if not resolved_sha and fid_sha:
+            resolved_sha = fid_sha
         if not resolved_target:
-            mount = plugin.config.files_mount.rstrip("/")
-            resolved_target = f"{mount}/{stored.file_id}/data/{stored.name}"
+            resolved_target = fid_target
+        if local_path is None and fid_local is not None:
+            local_path = fid_local
+        if not resolved_apk_path and fid_apk:
+            resolved_apk_path = fid_apk
 
-    if program_id and workspace is not None and (not resolved_target or not resolved_sha):
-        resolved_pid = str(program_id).strip()
-        resolver = getattr(workspace, "resolve_program_id", None)
-        if callable(resolver):
-            resolved_pid = str(resolver(resolved_pid))
-        info_fn = getattr(workspace, "get_program_metadata", None) or getattr(
-            workspace, "program_metadata", None
+    if program_id and workspace is not None and (not resolved_target or not resolved_sha or local_path is None):
+        source, meta = _lookup_program_source(workspace, str(program_id))
+        if isinstance(meta, Mapping) and not resolved_sha and isinstance(meta.get("sha256"), str):
+            resolved_sha = meta["sha256"].strip().lower() or None
+
+        src_file_id = (
+            source.get("file_id")
+            if isinstance(source, Mapping) and isinstance(source.get("file_id"), str)
+            else (meta.get("file_id") if isinstance(meta, Mapping) and isinstance(meta.get("file_id"), str) else None)
         )
-        meta: Any = None
-        if callable(info_fn):
+        src_member_raw = (
+            source.get("member")
+            if isinstance(source, Mapping) and isinstance(source.get("member"), str)
+            else (meta.get("member") if isinstance(meta, Mapping) and isinstance(meta.get("member"), str) else None)
+        )
+        src_member = src_member_raw.strip() if isinstance(src_member_raw, str) and src_member_raw.strip() else None
+
+        if src_file_id and file_store is not None:
             try:
-                meta = info_fn(resolved_pid)
-            except Exception:
-                meta = None
-        if isinstance(meta, Mapping):
-            if not resolved_sha and isinstance(meta.get("sha256"), str):
-                resolved_sha = meta["sha256"].strip().lower()
-            if not resolved_target and isinstance(meta.get("file_id"), str) and file_store is not None:
-                try:
-                    stored = file_store.get(meta["file_id"])
-                    mount = plugin.config.files_mount.rstrip("/")
-                    resolved_target = f"{mount}/{stored.file_id}/data/{stored.name}"
-                except Exception:
-                    pass
-            if not resolved_target and isinstance(meta.get("name"), str) and meta["name"].strip():
-                mount = plugin.config.files_mount.rstrip("/")
-                resolved_target = f"{mount}/{meta['name'].strip()}"
+                fid_target, fid_sha, fid_local, fid_apk = _resolve_from_file_id(src_file_id, src_member)
+            except FileStoreError as exc:
+                raise ToolInputError(
+                    f"无法从文件存储解析 program_id='{program_id}' 对应的源文件"
+                ) from exc
+            if not resolved_sha and fid_sha:
+                resolved_sha = fid_sha
+            if not resolved_target:
+                resolved_target = fid_target
+            if local_path is None and fid_local is not None:
+                local_path = fid_local
+            if not resolved_apk_path and fid_apk:
+                resolved_apk_path = fid_apk
+        elif isinstance(source, Mapping) and isinstance(source.get("binary_path"), str) and source["binary_path"].strip():
+            binary_path = source["binary_path"].strip()
+            if not resolved_target:
+                resolved_target = binary_path
+            if local_path is None:
+                candidate = Path(binary_path)
+                if candidate.is_file():
+                    local_path = candidate
+        elif not resolved_target and isinstance(meta, Mapping) and isinstance(meta.get("name"), str) and meta["name"].strip():
+            resolved_target = f"{mount}/{meta['name'].strip()}"
 
     if not resolved_target:
         raise ToolInputError("必须提供 target、file_id 或有效的 program_id")
-    return resolved_target, resolved_sha
+
+    if local_path is None:
+        local_path = _resolve_local_target_path(
+            resolved_target=resolved_target,
+            mount=mount,
+            file_store=file_store,
+        )
+
+    return _ResolvedTarget(
+        target=resolved_target,
+        sha256=resolved_sha,
+        local_path=local_path,
+        apk_path=resolved_apk_path,
+    )
 
 
-def _validate_arch_platform(arch: str, platform: str) -> tuple[str, str]:
-    norm_arch = str(arch or "arm64").strip().lower()
-    if norm_arch not in _SUPPORTED_ARCHES:
-        value = norm_arch
-        available = ", ".join(sorted(_SUPPORTED_ARCHES))
-        raise ToolInputError(f"不支持的 arch '{value}'，可选：{available}")
-    norm_platform = str(platform or "android").strip().lower()
-    if norm_platform not in _SUPPORTED_PLATFORMS:
-        value = norm_platform
-        available = ", ".join(sorted(_SUPPORTED_PLATFORMS))
-        raise ToolInputError(f"不支持的 platform '{value}'，可选：{available}")
-    return norm_arch, norm_platform
+def _parse_requested_arch_platform(
+    arch: str | None,
+    platform: str | None,
+) -> tuple[str | None, str | None]:
+    """校验并规范化调用方请求的 arch / platform；省略、None 或 'auto' 返回 None 表示自动嗅探。"""
+
+    raw_arch = str(arch or "").strip().lower()
+    if not raw_arch or raw_arch == "auto":
+        requested_arch: str | None = None
+    elif raw_arch in _SUPPORTED_ARCHES:
+        requested_arch = raw_arch
+    else:
+        available = ", ".join(sorted(_SUPPORTED_ARCHES | {"auto"}))
+        raise ToolInputError(f"不支持的 arch，可选：{available}")
+
+    raw_platform = str(platform or "").strip().lower()
+    if not raw_platform or raw_platform == "auto":
+        requested_platform: str | None = None
+    elif raw_platform in _SUPPORTED_PLATFORMS:
+        requested_platform = raw_platform
+    else:
+        available = ", ".join(sorted(_SUPPORTED_PLATFORMS | {"auto"}))
+        raise ToolInputError(f"不支持的 platform，可选：{available}")
+
+    return requested_arch, requested_platform
+
+
+def _resolve_arch_platform(
+    *,
+    requested_arch: str | None,
+    requested_platform: str | None,
+    local_path: Path | None,
+) -> tuple[str, str, dict[str, str] | None, dict[str, str] | None]:
+    """结合二进制头嗅探解析最终 (arch, platform) 及可能发生的自动纠偏记录。"""
+
+    detected_arch, detected_platform = (
+        _sniff_binary_target(local_path) if local_path is not None else (None, None)
+    )
+
+    arch_auto_corrected: dict[str, str] | None = None
+    if requested_arch is None:
+        eff_arch = detected_arch or "arm64"
+    elif detected_arch is not None and detected_arch != requested_arch:
+        eff_arch = detected_arch
+        arch_auto_corrected = {"requested": requested_arch, "detected": detected_arch}
+    else:
+        eff_arch = requested_arch
+
+    platform_auto_corrected: dict[str, str] | None = None
+    if requested_platform is None:
+        eff_platform = detected_platform or "android"
+    elif detected_platform is not None and detected_platform != requested_platform:
+        eff_platform = detected_platform
+        platform_auto_corrected = {"requested": requested_platform, "detected": detected_platform}
+    else:
+        eff_platform = requested_platform
+
+    return eff_arch, eff_platform, arch_auto_corrected, platform_auto_corrected
 
 
 def _build_job_spec(
@@ -381,8 +714,8 @@ async def _dispatch_unidbg_action(
     file_id: str | None = None,
     program_id: str | None = None,
     entry: str | None = None,
-    arch: str = "arm64",
-    platform: str = "android",
+    arch: str | None = "auto",
+    platform: str | None = "auto",
     profile: str | None = None,
     apk_path: str | None = None,
     call_args: list[Any] | None = None,
@@ -434,8 +767,19 @@ async def _dispatch_unidbg_action(
         if not isinstance(eff_batch_args, Sequence) or isinstance(eff_batch_args, (str, bytes)) or not eff_batch_args:
             raise ToolInputError("batch_oracle 操作必须提供非空 batch_args 参数列表")
 
-    norm_arch, norm_platform = _validate_arch_platform(arch, platform)
-    resolved_target, resolved_sha = _resolve_target_and_sha(
+    raw_arch_input = arch
+    if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
+        raw_arch_input = str(extra["arch"])
+    raw_platform_input = platform
+    if (not raw_platform_input or str(raw_platform_input).strip().lower() == "auto") and extra.get("platform"):
+        raw_platform_input = str(extra["platform"])
+
+    requested_arch, requested_platform = _parse_requested_arch_platform(
+        raw_arch_input,
+        raw_platform_input,
+    )
+    resolved = await asyncio.to_thread(
+        _resolve_target_and_sha,
         plugin=plugin,
         workspace=workspace,
         file_store=file_store,
@@ -443,15 +787,22 @@ async def _dispatch_unidbg_action(
         file_id=file_id or (str(extra["file_id"]) if extra.get("file_id") else None),
         program_id=program_id,
         sha256=sha256 or (str(extra["sha256"]) if extra.get("sha256") else None),
+        apk_path=apk_path or (str(extra["apk_path"]) if extra.get("apk_path") else None),
+        member=str(extra["member"]) if extra.get("member") else None,
+    )
+    norm_arch, norm_platform, arch_auto_corrected, platform_auto_corrected = _resolve_arch_platform(
+        requested_arch=requested_arch,
+        requested_platform=requested_platform,
+        local_path=resolved.local_path,
     )
 
     spec = _build_job_spec(
         action=act,
-        target=resolved_target,
+        target=resolved.target,
         arch=norm_arch,
         platform=norm_platform,
         profile=profile or (str(extra["profile"]) if extra.get("profile") else None),
-        apk_path=apk_path or (str(extra["apk_path"]) if extra.get("apk_path") else None),
+        apk_path=resolved.apk_path,
         entry=eff_entry,
         call_args=eff_call_args if isinstance(eff_call_args, Sequence) and not isinstance(eff_call_args, (str, bytes)) else None,
         batch_args=eff_batch_args if isinstance(eff_batch_args, Sequence) and not isinstance(eff_batch_args, (str, bytes)) else None,
@@ -465,10 +816,14 @@ async def _dispatch_unidbg_action(
     # 严格锁外：此处绝不持有任何 ProgramLocks！
     result = await plugin.execute_job(
         spec,
-        sha256=resolved_sha,
+        sha256=resolved.sha256,
         package_name=package_name or (str(extra["package_name"]) if extra.get("package_name") else None),
         timeout_seconds=timeout_seconds,
     )
+    if arch_auto_corrected is not None:
+        result["arch_auto_corrected"] = arch_auto_corrected
+    if platform_auto_corrected is not None:
+        result["platform_auto_corrected"] = platform_auto_corrected
 
     if act in {"dump", "unpack"} and not result.get("quarantined"):
         ingested = await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, result)
@@ -568,8 +923,8 @@ def register_unidbg_plugin_tools(
         file_id: str | None = None,
         program_id: str | None = None,
         entry: str | None = None,
-        arch: str = "arm64",
-        platform: str = "android",
+        arch: str | None = "auto",
+        platform: str | None = "auto",
         profile: str | None = None,
         apk_path: str | None = None,
         call_args: list[Any] | None = None,

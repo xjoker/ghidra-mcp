@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -60,6 +60,7 @@ _STACK_SLOT_RE = re.compile(
 _CALL_MNEMONICS = frozenset({"BL", "BLR", "BLRAA", "BLRAB", "CALL"})
 _RET_MNEMONICS = frozenset({"RET", "RETAA", "RETAB", "RETN"})
 _UNCOND_BRANCH_MNEMONICS = frozenset({"B", "JMP"})
+_INDIRECT_BRANCH_MNEMONICS = frozenset({"BR", "BRAA", "BRAB", "BRAAZ", "BRABZ"})
 _NOP_MNEMONICS = frozenset({"NOP", "HINT", "BTI"})
 _CMP_MNEMONICS = frozenset({"CMP", "CMN", "SUBS", "ADDS", "TST", "ANDS", "TEST"})
 _LOAD_MNEMONICS = frozenset(
@@ -252,6 +253,32 @@ class RealBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class IndirectBranchSite:
+    """Recovered indirect-branch jump table site (e.g. ARM64 ``BR <reg>``)."""
+
+    br_addr: int
+    block_addr: int
+    target_reg: str
+    table_base: int | None
+    magic: int | None
+    op: str | None  # "add" | "sub" | "eor" | "base_add" | "direct" | None
+    resolved_targets: tuple[int, ...] = ()
+    offsets: tuple[int, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "br_addr": f"0x{self.br_addr:x}",
+            "block_addr": f"0x{self.block_addr:x}",
+            "target_reg": self.target_reg,
+            "table_base": f"0x{self.table_base:x}" if self.table_base is not None else None,
+            "magic": f"0x{self.magic:x}" if self.magic is not None else None,
+            "op": self.op,
+            "resolved_targets": [f"0x{t:x}" for t in self.resolved_targets],
+            "offsets": [f"0x{o:x}" for o in self.offsets],
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StrippedCfgResult:
     """Read-only OLLVM CFF/BCF stripping and real-CFG reconstruction result."""
 
@@ -267,6 +294,8 @@ class StrippedCfgResult:
     retained_instruction_count: int
     compression_ratio: float
     mermaid: str
+    indirect_branches: tuple[IndirectBranchSite, ...] = ()
+    obfuscation_pattern: str = "none"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -280,6 +309,8 @@ class StrippedCfgResult:
             },
             "real_blocks": [b.to_dict() for b in self.real_blocks],
             "recovered_edges": [e.to_dict() for e in self.recovered_edges],
+            "indirect_branches": [s.to_dict() for s in self.indirect_branches],
+            "obfuscation_pattern": self.obfuscation_pattern,
             "original_block_count": self.original_block_count,
             "real_block_count": len(self.real_blocks),
             "original_instruction_count": self.original_instruction_count,
@@ -1486,6 +1517,819 @@ def _is_pure_state_glue_block(
 
 
 # ---------------------------------------------------------------------------
+# ARM64 / ARM32 Indirect-Branch Encrypted Jump Table Recovery (Read-Only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _TableLoadExpr:
+    """Symbolic expression representing a load from a jump table plus optional magic arithmetic."""
+
+    table_base: int
+    entry_size: int  # 8 for LDR xN, 4 for LDR wN / LDRSW
+    signed: bool
+    index_expr: int | _CondState | None
+    index_shift: int = 0
+    magic: int | None = None
+    op: str = "direct"  # "direct" | "add" | "sub" | "eor" | "base_add"
+
+
+def _is_64bit_arm_reg(token: str) -> bool:
+    s = token.strip().lower()
+    return s.startswith("x") and len(s) >= 2 and (s[1:].isdigit() or s == "xzr")
+
+
+def _parse_indexed_mem_operand(
+    operand: str,
+) -> tuple[str | None, str | None, int | None, int]:
+    """Parse ARM64 memory operand ``[base, idx, lsl #s]`` / ``[base, #off]`` / ``[base]``.
+
+    Returns ``(base_canon_reg, index_canon_reg, imm_offset, index_shift)``.
+    """
+    s = operand.strip()
+    lower = s.lower()
+    for prefix in ("qword ptr ", "dword ptr ", "word ptr ", "byte ptr "):
+        if lower.startswith(prefix):
+            s = s[len(prefix) :].strip()
+            break
+    if not (s.startswith("[") and s.endswith("]")):
+        return None, None, None, 0
+    inner = s[1:-1].strip()
+    parts = [p.strip() for p in inner.split(",") if p.strip()]
+    if not parts:
+        return None, None, None, 0
+    base = _canon_reg(parts[0])
+    if base is None:
+        return None, None, None, 0
+    if len(parts) == 1:
+        return base, None, 0, 0
+    # Second operand: either immediate offset or index register
+    imm = _parse_int(parts[1])
+    if imm is not None:
+        return base, None, imm, 0
+    idx_reg = _canon_reg(parts[1])
+    if idx_reg is None:
+        return base, None, None, 0
+    shift = 0
+    if len(parts) >= 3:
+        ext_tok = parts[2].strip().upper()
+        for kw in ("LSL", "SXTW", "UXTW", "SXTX"):
+            if ext_tok.startswith(kw):
+                rest = ext_tok[len(kw) :].strip()
+                if rest:
+                    parsed_shift = _parse_int(rest)
+                    if parsed_shift is not None and 0 <= parsed_shift <= 4:
+                        shift = parsed_shift
+                break
+    return base, idx_reg, None, shift
+
+
+def _make_memory_reader(
+    memory: Any,
+) -> Callable[[int, int], bytes | None] | None:
+    """Adapt a callable, MemoryMirror, Ghidra Memory, or dict into ``(addr, size) -> bytes | None``."""
+    if memory is None:
+        return None
+    if callable(memory):
+        return memory
+
+    if isinstance(memory, dict):
+        # Support dict[int, bytes] (base_addr -> blob) or dict[int, int] (byte/word map)
+        sorted_blobs = sorted(
+            (k, v) for k, v in memory.items() if isinstance(v, (bytes, bytearray))
+        )
+
+        def _read_dict(addr: int, size: int) -> bytes | None:
+            for base, blob in sorted_blobs:
+                if base <= addr and addr + size <= base + len(blob):
+                    off = addr - base
+                    return bytes(blob[off : off + size])
+            return None
+
+        return _read_dict
+
+    read_bytes_fn = getattr(memory, "read_bytes", None)
+    if callable(read_bytes_fn):
+
+        def _read_mirror(addr: int, size: int) -> bytes | None:
+            try:
+                res = read_bytes_fn(f"0x{addr:x}", size)
+                if res is None:
+                    return None
+                if isinstance(res, tuple) and len(res) >= 2:
+                    raw = bytes(res[1])
+                else:
+                    raw = bytes(res)
+                return raw if len(raw) == size else None
+            except Exception:
+                return None
+
+        return _read_mirror
+
+    get_bytes_fn = getattr(memory, "getBytes", None)
+    if callable(get_bytes_fn):
+
+        def _read_ghidra_mem(addr: int, size: int) -> bytes | None:
+            try:
+                buf = bytearray(size)
+                count = get_bytes_fn(addr, buf)
+                if isinstance(count, int):
+                    return bytes(buf[:count]) if count == size else None
+                return bytes(buf) if len(buf) == size else None
+            except TypeError:
+                try:
+                    raw = get_bytes_fn(addr, size)
+                    return bytes(raw) if raw is not None and len(raw) == size else None
+                except Exception:
+                    return None
+            except Exception:
+                return None
+
+        return _read_ghidra_mem
+
+    return None
+
+
+def _compute_block_exit_state(
+    block: BasicBlockNode,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Fast single-pass summary of ``ADRP+ADD``/``ADR`` bases and ``MOV``/``MOVK`` constants."""
+    addr_base: dict[str, int] = {}
+    consts: dict[str, int] = {}
+
+    for raw in block.instructions:
+        insn = _coerce_instruction(raw)
+        mn = insn.mnemonic.upper()
+        ops = _split_operands(insn.operands)
+
+        if mn in ("ADRP", "ADR") and len(ops) >= 2:
+            dst = _canon_reg(ops[0])
+            addr = _parse_int(ops[1])
+            if addr is None:
+                m = _DAT_ADDR_RE.search(ops[1])
+                if m is not None:
+                    addr = int(m.group(1), 16)
+            if dst is not None:
+                if addr is not None:
+                    addr_base[dst] = addr
+                else:
+                    addr_base.pop(dst, None)
+                consts.pop(dst, None)
+            continue
+
+        if mn in ("MOVZ", "MOV") and len(ops) >= 2:
+            dst = _canon_reg(ops[0])
+            if dst is None:
+                continue
+            mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+            imm = _parse_int(ops[1])
+            if imm is not None:
+                shift = _parse_shift(ops, 2)
+                consts[dst] = (imm << shift) & mask
+                addr_base.pop(dst, None)
+            elif _is_zero_reg(ops[1]):
+                consts[dst] = 0
+                addr_base.pop(dst, None)
+            else:
+                src = _canon_reg(ops[1])
+                if src is not None and src in addr_base:
+                    addr_base[dst] = addr_base[src]
+                    consts.pop(dst, None)
+                elif src is not None and src in consts:
+                    consts[dst] = consts[src]
+                    addr_base.pop(dst, None)
+                else:
+                    addr_base.pop(dst, None)
+                    consts.pop(dst, None)
+            continue
+
+        if mn == "MOVN" and len(ops) >= 2:
+            dst = _canon_reg(ops[0])
+            imm = _parse_int(ops[1])
+            if dst is not None and imm is not None:
+                mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+                shift = _parse_shift(ops, 2)
+                consts[dst] = (~(imm << shift)) & mask
+                addr_base.pop(dst, None)
+            continue
+
+        if mn == "MOVK" and len(ops) >= 2:
+            dst = _canon_reg(ops[0])
+            imm = _parse_int(ops[1])
+            if dst is not None and imm is not None:
+                mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+                shift = _parse_shift(ops, 2)
+                cur = consts.get(dst, 0)
+                clear_mask = (~(0xFFFF << shift)) & mask
+                consts[dst] = ((cur & clear_mask) | ((imm & 0xFFFF) << shift)) & mask
+                addr_base.pop(dst, None)
+            continue
+
+        if mn == "ADD" and len(ops) >= 3:
+            dst = _canon_reg(ops[0])
+            lhs = _canon_reg(ops[1])
+            imm = _parse_int(ops[2])
+            if dst is not None and lhs is not None and lhs in addr_base and imm is not None:
+                shift = _parse_shift(ops, 3)
+                addr_base[dst] = (addr_base[lhs] + (imm << shift)) & _MASK64
+                consts.pop(dst, None)
+                continue
+
+        if mn in _CALL_MNEMONICS:
+            # Caller-saved ARM64 regs x0..x17 clobbered; callee-saved x19..x28 preserved
+            for r_idx in range(18):
+                rk = f"r{r_idx}"
+                addr_base.pop(rk, None)
+                consts.pop(rk, None)
+            continue
+
+        if ops and mn not in _UNCOND_BRANCH_MNEMONICS and mn not in _RET_MNEMONICS and mn not in _STORE_MNEMONICS:
+            dst = _canon_reg(ops[0])
+            if dst is not None:
+                addr_base.pop(dst, None)
+                consts.pop(dst, None)
+
+    return addr_base, consts
+
+
+def _block_has_indirect_branch(block: BasicBlockNode) -> bool:
+    for raw in block.instructions:
+        insn = _coerce_instruction(raw)
+        mn = insn.mnemonic.upper()
+        if mn in _INDIRECT_BRANCH_MNEMONICS:
+            return True
+        if mn == "BX":
+            ops = _split_operands(insn.operands)
+            if ops and ops[0].strip().lower() != "lr":
+                return True
+        if mn == "ADD":
+            ops = _split_operands(insn.operands)
+            if ops and ops[0].strip().lower() == "pc":
+                return True
+    return False
+
+
+def _apply_table_arithmetic(entry: int, magic: int | None, op: str) -> int:
+    if op in ("add", "base_add") and magic is not None:
+        return (entry + magic) & _MASK64
+    if op == "sub" and magic is not None:
+        return (entry - magic) & _MASK64
+    if op == "eor" and magic is not None:
+        return (entry ^ magic) & _MASK64
+    return entry & _MASK64
+
+
+def _analyze_indirect_branches(
+    blocks: Sequence[BasicBlockNode],
+    block_map: dict[int, BasicBlockNode],
+    ordered_addrs: Sequence[int],
+    preds: dict[int, list[int]],
+    entry_addr: int,
+    memory_reader: Callable[[int, int], bytes | None] | None,
+    valid_target_ranges: Sequence[tuple[int, int]] | None,
+    max_table_entries: int = 64,
+) -> tuple[list[IndirectBranchSite], dict[int, list[Edge]]]:
+    """Detect and resolve ARM64/ARM32 indirect-branch encrypted jump tables (read-only)."""
+    candidate_blocks = [block_map[a] for a in ordered_addrs if _block_has_indirect_branch(block_map[a])]
+    if not candidate_blocks:
+        return [], {}
+
+    # Compute valid target ranges (function body + optional executable ranges)
+    func_min = min(b.address for b in blocks)
+    func_max = max(b.end_address for b in blocks)
+    ranges: list[tuple[int, int]] = [(func_min, func_max)]
+    if valid_target_ranges:
+        for lo, hi in valid_target_ranges:
+            if hi > lo:
+                ranges.append((int(lo), int(hi)))
+
+    def _is_valid_target(target: int) -> bool:
+        if target == 0 or (target & 0x3) != 0:
+            return False
+        if target in block_map:
+            return True
+        return any(lo <= target < hi for lo, hi in ranges)
+
+    # Precompute exit state for entry block + immediate predecessors of candidate blocks
+    needed_exit_addrs: set[int] = {entry_addr}
+    for blk in candidate_blocks:
+        for p in preds.get(blk.address, ()):
+            needed_exit_addrs.add(p)
+
+    exit_addr_map: dict[int, dict[str, int]] = {}
+    exit_const_map: dict[int, dict[str, int]] = {}
+    for a in needed_exit_addrs:
+        if a in block_map:
+            ab, co = _compute_block_exit_state(block_map[a])
+            exit_addr_map[a] = ab
+            exit_const_map[a] = co
+
+    entry_addr_base = exit_addr_map.get(entry_addr, {})
+    entry_consts = exit_const_map.get(entry_addr, {})
+
+    sites: list[IndirectBranchSite] = []
+    ibr_edges_by_block: dict[int, list[Edge]] = defaultdict(list)
+
+    for blk in candidate_blocks:
+        # Seed from entry block (callee-saved hoisted bases), then overlay immediate predecessor(s)
+        reg_addr: dict[str, int] = dict(entry_addr_base) if blk.address != entry_addr else {}
+        reg_vals: dict[str, int | _CondState] = (
+            dict(entry_consts) if blk.address != entry_addr else {}
+        )
+        p_list = preds.get(blk.address, [])
+        if len(p_list) == 1:
+            reg_addr.update(exit_addr_map.get(p_list[0], {}))
+            reg_vals.update(exit_const_map.get(p_list[0], {}))
+        elif len(p_list) > 1:
+            # Overlay keys that all predecessors agree on
+            first_ab = exit_addr_map.get(p_list[0], {})
+            for rk, rv in first_ab.items():
+                if all(exit_addr_map.get(p, {}).get(rk) == rv for p in p_list[1:]):
+                    reg_addr[rk] = rv
+            first_co = exit_const_map.get(p_list[0], {})
+            for rk, rv in first_co.items():
+                if all(exit_const_map.get(p, {}).get(rk) == rv for p in p_list[1:]):
+                    reg_vals[rk] = rv
+
+        # Track computed table pointer: reg -> (table_base, index_expr, index_shift)
+        reg_indexed_ptr: dict[str, tuple[int, int | _CondState | None, int]] = {}
+        # Track loaded table entry (possibly with magic arithmetic): reg -> _TableLoadExpr
+        reg_table_load: dict[str, _TableLoadExpr] = {}
+
+        insns = [_coerce_instruction(raw) for raw in blk.instructions]
+        for insn in insns:
+            mn = insn.mnemonic.upper()
+            ops = _split_operands(insn.operands)
+
+            # ADRP / ADR
+            if mn in ("ADRP", "ADR") and len(ops) >= 2:
+                dst = _canon_reg(ops[0])
+                addr = _parse_int(ops[1])
+                if addr is None:
+                    m = _DAT_ADDR_RE.search(ops[1])
+                    if m is not None:
+                        addr = int(m.group(1), 16)
+                if dst is not None:
+                    if addr is not None:
+                        reg_addr[dst] = addr
+                    else:
+                        reg_addr.pop(dst, None)
+                    reg_vals.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                continue
+
+            # MOVZ / MOV
+            if mn in ("MOVZ", "MOV") and len(ops) >= 2:
+                dst = _canon_reg(ops[0])
+                if dst is None:
+                    continue
+                mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+                imm = _parse_int(ops[1])
+                if imm is not None:
+                    shift = _parse_shift(ops, 2)
+                    reg_vals[dst] = (imm << shift) & mask
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                elif _is_zero_reg(ops[1]):
+                    reg_vals[dst] = 0
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                else:
+                    src = _canon_reg(ops[1])
+                    if src is not None:
+                        if src in reg_table_load:
+                            reg_table_load[dst] = reg_table_load[src]
+                        else:
+                            reg_table_load.pop(dst, None)
+                        if src in reg_addr:
+                            reg_addr[dst] = reg_addr[src]
+                        else:
+                            reg_addr.pop(dst, None)
+                        if src in reg_vals:
+                            reg_vals[dst] = reg_vals[src]
+                        else:
+                            reg_vals.pop(dst, None)
+                        if src in reg_indexed_ptr:
+                            reg_indexed_ptr[dst] = reg_indexed_ptr[src]
+                        else:
+                            reg_indexed_ptr.pop(dst, None)
+                continue
+
+            # MOVN
+            if mn == "MOVN" and len(ops) >= 2:
+                dst = _canon_reg(ops[0])
+                imm = _parse_int(ops[1])
+                if dst is not None and imm is not None:
+                    mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+                    shift = _parse_shift(ops, 2)
+                    reg_vals[dst] = (~(imm << shift)) & mask
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                continue
+
+            # MOVK
+            if mn == "MOVK" and len(ops) >= 2:
+                dst = _canon_reg(ops[0])
+                imm = _parse_int(ops[1])
+                if dst is not None and imm is not None:
+                    mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+                    shift = _parse_shift(ops, 2)
+                    cur = reg_vals.get(dst)
+                    base_cur = cur if isinstance(cur, int) else 0
+                    clear_mask = (~(0xFFFF << shift)) & mask
+                    reg_vals[dst] = ((base_cur & clear_mask) | ((imm & 0xFFFF) << shift)) & mask
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                continue
+
+            # CSEL dst, rn, rm, cond
+            if mn == "CSEL" and len(ops) >= 4:
+                dst = _canon_reg(ops[0])
+                rn = _canon_reg(ops[1])
+                rm = _canon_reg(ops[2])
+                cond = ops[3].strip().lower()
+                if dst is not None:
+                    v_true = 0 if _is_zero_reg(ops[1]) else reg_vals.get(rn) if rn else None
+                    v_false = 0 if _is_zero_reg(ops[2]) else reg_vals.get(rm) if rm else None
+                    t_int = v_true if isinstance(v_true, int) else None
+                    f_int = v_false if isinstance(v_false, int) else None
+                    reg_vals[dst] = _CondState(t_int, f_int, cond)
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                continue
+
+            # LDR / LDRSW / LDUR: check for jump table load
+            if mn in ("LDR", "LDRSW", "LDUR") and len(ops) >= 2:
+                dst = _canon_reg(ops[0])
+                if dst is None:
+                    continue
+                is_64 = _is_64bit_arm_reg(ops[0])
+                if mn == "LDRSW":
+                    entry_size, signed = 4, True
+                elif is_64:
+                    entry_size, signed = 8, False
+                else:
+                    entry_size, signed = 4, False
+
+                base_r, idx_r, imm_off, idx_shift = _parse_indexed_mem_operand(ops[1])
+                new_tload: _TableLoadExpr | None = None
+
+                if base_r is not None and base_r in reg_addr:
+                    tbase = reg_addr[base_r]
+                    if idx_r is not None:
+                        idx_expr = reg_vals.get(idx_r)
+                        new_tload = _TableLoadExpr(
+                            table_base=tbase,
+                            entry_size=entry_size,
+                            signed=signed,
+                            index_expr=idx_expr,
+                            index_shift=idx_shift,
+                        )
+                    elif imm_off is not None:
+                        new_tload = _TableLoadExpr(
+                            table_base=tbase,
+                            entry_size=entry_size,
+                            signed=signed,
+                            index_expr=imm_off,
+                            index_shift=0,
+                        )
+                elif base_r is not None and base_r in reg_indexed_ptr and idx_r is None:
+                    tbase, idx_expr, ptr_shift = reg_indexed_ptr[base_r]
+                    if imm_off:
+                        tbase = (tbase + imm_off) & _MASK64
+                    new_tload = _TableLoadExpr(
+                        table_base=tbase,
+                        entry_size=entry_size,
+                        signed=signed,
+                        index_expr=idx_expr,
+                        index_shift=ptr_shift,
+                    )
+
+                # Update destination AFTER reading operands (handles ldr x8, [x22, x8]!)
+                if new_tload is not None:
+                    reg_table_load[dst] = new_tload
+                else:
+                    reg_table_load.pop(dst, None)
+                reg_vals.pop(dst, None)
+                reg_addr.pop(dst, None)
+                reg_indexed_ptr.pop(dst, None)
+                continue
+
+            # ADD / SUB / EOR: ADRP+ADD, table_base+idx, or table_entry (+|-|^) magic
+            if mn in ("ADD", "SUB", "EOR") and len(ops) >= 3:
+                dst_tok = ops[0].strip().lower()
+                dst = _canon_reg(ops[0])
+                lhs_r = _canon_reg(ops[1])
+                rhs_r = _canon_reg(ops[2])
+                rhs_imm = _parse_int(ops[2])
+                shift = _parse_shift(ops, 3)
+
+                # Check if ADD pc, ... (ARM32 indirect branch)
+                is_arm32_pc_add = mn == "ADD" and dst_tok == "pc"
+
+                # Case A: ADRP + ADD immediate -> table base address
+                if mn == "ADD" and lhs_r is not None and lhs_r in reg_addr and rhs_imm is not None:
+                    if dst is not None:
+                        reg_addr[dst] = (reg_addr[lhs_r] + (rhs_imm << shift)) & _MASK64
+                        reg_vals.pop(dst, None)
+                        reg_indexed_ptr.pop(dst, None)
+                        reg_table_load.pop(dst, None)
+                    continue
+
+                # Case B: table_load (+|-|^) magic_const  OR  table_load + table_base
+                lhs_tl = reg_table_load.get(lhs_r) if lhs_r is not None else None
+                rhs_tl = reg_table_load.get(rhs_r) if rhs_r is not None else None
+                updated_tl: _TableLoadExpr | None = None
+
+                if lhs_tl is not None:
+                    magic_v: int | None = None
+                    op_kind = mn.lower()
+                    if rhs_imm is not None:
+                        magic_v = rhs_imm << shift
+                    elif rhs_r is not None:
+                        rv = reg_vals.get(rhs_r)
+                        if isinstance(rv, int):
+                            magic_v = rv << shift
+                        elif rhs_r in reg_addr and mn == "ADD":
+                            magic_v = reg_addr[rhs_r]
+                            op_kind = "base_add"
+                    if magic_v is not None:
+                        updated_tl = _TableLoadExpr(
+                            table_base=lhs_tl.table_base,
+                            entry_size=lhs_tl.entry_size,
+                            signed=lhs_tl.signed,
+                            index_expr=lhs_tl.index_expr,
+                            index_shift=lhs_tl.index_shift,
+                            magic=magic_v,
+                            op=op_kind,
+                        )
+                elif rhs_tl is not None and mn in ("ADD", "EOR"):
+                    magic_v = None
+                    op_kind = mn.lower()
+                    if lhs_r is not None:
+                        lv = reg_vals.get(lhs_r)
+                        if isinstance(lv, int):
+                            magic_v = lv
+                        elif lhs_r in reg_addr and mn == "ADD":
+                            magic_v = reg_addr[lhs_r]
+                            op_kind = "base_add"
+                    if magic_v is not None:
+                        updated_tl = _TableLoadExpr(
+                            table_base=rhs_tl.table_base,
+                            entry_size=rhs_tl.entry_size,
+                            signed=rhs_tl.signed,
+                            index_expr=rhs_tl.index_expr,
+                            index_shift=rhs_tl.index_shift,
+                            magic=magic_v,
+                            op=op_kind,
+                        )
+
+                if is_arm32_pc_add and updated_tl is not None:
+                    # Treat as indirect branch site directly
+                    tload = updated_tl
+                    resolved_pairs = _resolve_table_load_targets(
+                        tload,
+                        memory_reader,
+                        _is_valid_target,
+                        max_entries=max_table_entries,
+                    )
+                    resolved_targets = tuple(dict.fromkeys(t for t, _, _ in resolved_pairs))
+                    resolved_offsets = tuple(dict.fromkeys(o for _, o, _ in resolved_pairs))
+                    sites.append(
+                        IndirectBranchSite(
+                            br_addr=insn.address,
+                            block_addr=blk.address,
+                            target_reg="pc",
+                            table_base=tload.table_base,
+                            magic=tload.magic,
+                            op=tload.op,
+                            resolved_targets=resolved_targets,
+                            offsets=resolved_offsets,
+                        )
+                    )
+                    _append_ibr_edges(blk.address, resolved_pairs, ibr_edges_by_block)
+                    continue
+
+                if updated_tl is not None and dst is not None:
+                    reg_table_load[dst] = updated_tl
+                    reg_vals.pop(dst, None)
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    continue
+
+                # Case C: ADD dst, table_base_reg, idx_reg (for subsequent LDR dst, [dst])
+                if mn == "ADD" and dst is not None and lhs_r is not None and rhs_r is not None:
+                    if lhs_r in reg_addr:
+                        reg_indexed_ptr[dst] = (reg_addr[lhs_r], reg_vals.get(rhs_r), shift)
+                        reg_table_load.pop(dst, None)
+                        reg_vals.pop(dst, None)
+                        reg_addr.pop(dst, None)
+                        continue
+                    if rhs_r in reg_addr:
+                        reg_indexed_ptr[dst] = (reg_addr[rhs_r], reg_vals.get(lhs_r), shift)
+                        reg_table_load.pop(dst, None)
+                        reg_vals.pop(dst, None)
+                        reg_addr.pop(dst, None)
+                        continue
+
+                # Case D: constant folding
+                if dst is not None:
+                    lv = reg_vals.get(lhs_r) if lhs_r is not None else None
+                    rv = rhs_imm if rhs_imm is not None else (reg_vals.get(rhs_r) if rhs_r is not None else None)
+                    mask = _MASK64 if _is_64bit_arm_reg(ops[0]) else _MASK32
+                    if isinstance(lv, int) and isinstance(rv, int):
+                        rv_s = rv << shift
+                        if mn == "ADD":
+                            reg_vals[dst] = (lv + rv_s) & mask
+                        elif mn == "SUB":
+                            reg_vals[dst] = (lv - rv_s) & mask
+                        else:
+                            reg_vals[dst] = (lv ^ rv_s) & mask
+                    else:
+                        reg_vals.pop(dst, None)
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+                continue
+
+            # Indirect branch: ARM64 BR / BRAA / BRAB or ARM32 BX <reg>
+            is_ibr = mn in _INDIRECT_BRANCH_MNEMONICS or (
+                mn == "BX" and ops and ops[0].strip().lower() != "lr"
+            )
+            if is_ibr and ops:
+                br_reg_tok = ops[0].strip().lower()
+                br_reg = _canon_reg(ops[0])
+                tload = reg_table_load.get(br_reg) if br_reg is not None else None
+                if tload is not None:
+                    resolved_pairs = _resolve_table_load_targets(
+                        tload,
+                        memory_reader,
+                        _is_valid_target,
+                        max_entries=max_table_entries,
+                    )
+                    resolved_targets = tuple(dict.fromkeys(t for t, _, _ in resolved_pairs))
+                    resolved_offsets = tuple(dict.fromkeys(o for _, o, _ in resolved_pairs))
+                    sites.append(
+                        IndirectBranchSite(
+                            br_addr=insn.address,
+                            block_addr=blk.address,
+                            target_reg=br_reg_tok,
+                            table_base=tload.table_base,
+                            magic=tload.magic,
+                            op=tload.op,
+                            resolved_targets=resolved_targets,
+                            offsets=resolved_offsets,
+                        )
+                    )
+                    _append_ibr_edges(blk.address, resolved_pairs, ibr_edges_by_block)
+                else:
+                    # Record unresolved indirect branch site for visibility
+                    sites.append(
+                        IndirectBranchSite(
+                            br_addr=insn.address,
+                            block_addr=blk.address,
+                            target_reg=br_reg_tok,
+                            table_base=None,
+                            magic=None,
+                            op=None,
+                            resolved_targets=(),
+                            offsets=(),
+                        )
+                    )
+                continue
+
+            # Calls clobber caller-saved regs
+            if mn in _CALL_MNEMONICS:
+                for r_idx in range(18):
+                    rk = f"r{r_idx}"
+                    reg_vals.pop(rk, None)
+                    reg_addr.pop(rk, None)
+                    reg_indexed_ptr.pop(rk, None)
+                    reg_table_load.pop(rk, None)
+                continue
+
+            # Any other instruction writing a register invalidates it
+            if (
+                ops
+                and mn not in _UNCOND_BRANCH_MNEMONICS
+                and mn not in _RET_MNEMONICS
+                and mn not in _STORE_MNEMONICS
+                and mn not in _CMP_MNEMONICS
+            ):
+                dst = _canon_reg(ops[0])
+                if dst is not None:
+                    reg_vals.pop(dst, None)
+                    reg_addr.pop(dst, None)
+                    reg_indexed_ptr.pop(dst, None)
+                    reg_table_load.pop(dst, None)
+
+    return sites, dict(ibr_edges_by_block)
+
+
+def _resolve_table_load_targets(
+    tload: _TableLoadExpr,
+    memory_reader: Callable[[int, int], bytes | None] | None,
+    is_valid_target: Callable[[int], bool],
+    *,
+    max_entries: int = 64,
+) -> list[tuple[int, int, str | None]]:
+    """Read jump table entries from memory and return ``[(target, offset, condition), ...]``."""
+    if memory_reader is None:
+        return []
+
+    candidate_offsets: list[tuple[int, str | None]] = []
+    explicit_offsets = True
+
+    if isinstance(tload.index_expr, int):
+        candidate_offsets.append((tload.index_expr << tload.index_shift, None))
+    elif isinstance(tload.index_expr, _CondState):
+        if tload.index_expr.true_val is not None:
+            candidate_offsets.append(
+                (tload.index_expr.true_val << tload.index_shift, tload.index_expr.condition)
+            )
+        if tload.index_expr.false_val is not None:
+            candidate_offsets.append(
+                (
+                    tload.index_expr.false_val << tload.index_shift,
+                    _negate_cond(tload.index_expr.condition),
+                )
+            )
+    else:
+        explicit_offsets = False
+        stride = (1 << tload.index_shift) if tload.index_shift > 0 else tload.entry_size
+        limit = max(1, min(int(max_entries), 64))
+        for i in range(limit):
+            candidate_offsets.append((i * stride, None))
+
+    results: list[tuple[int, int, str | None]] = []
+    invalid_streak = 0
+    for off, cond in candidate_offsets[: max(1, min(int(max_entries), 64))]:
+        entry_addr = (tload.table_base + off) & _MASK64
+        raw = memory_reader(entry_addr, tload.entry_size)
+        if raw is None or len(raw) != tload.entry_size:
+            if not explicit_offsets and results:
+                break
+            continue
+        entry_val = int.from_bytes(raw, "little", signed=tload.signed)
+        target = _apply_table_arithmetic(entry_val, tload.magic, tload.op)
+        if is_valid_target(target):
+            results.append((target, off, cond))
+            invalid_streak = 0
+        else:
+            if not explicit_offsets:
+                invalid_streak += 1
+                if results and invalid_streak >= 2:
+                    break
+                if not results and invalid_streak >= 4:
+                    break
+
+    return results
+
+
+def _append_ibr_edges(
+    block_addr: int,
+    resolved_pairs: Sequence[tuple[int, int, str | None]],
+    ibr_edges_by_block: dict[int, list[Edge]],
+) -> None:
+    if not resolved_pairs:
+        return
+    if len(resolved_pairs) == 1:
+        target, _off, cond = resolved_pairs[0]
+        ibr_edges_by_block[block_addr].append(
+            Edge(
+                src=block_addr,
+                dst=target,
+                status="conditional" if cond is not None else "resolved",
+                condition=cond,
+                reason="indirect_jump_table",
+            )
+        )
+        return
+    seen: set[tuple[int, str | None]] = set()
+    for target, off, cond in resolved_pairs:
+        lbl = cond if cond is not None else f"off=0x{off:x}"
+        key = (target, lbl)
+        if key in seen:
+            continue
+        seen.add(key)
+        ibr_edges_by_block[block_addr].append(
+            Edge(
+                src=block_addr,
+                dst=target,
+                status="conditional",
+                condition=lbl,
+                reason="indirect_jump_table",
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
 # Mermaid Renderer
 # ---------------------------------------------------------------------------
 
@@ -1496,6 +2340,7 @@ def _render_mermaid(
 ) -> str:
     lines: list[str] = ["flowchart TD"]
     real_addrs = {b.address for b in real_blocks}
+    emitted_extra: set[int] = set()
 
     for blk in real_blocks:
         node_id = f"B_{blk.address:x}"
@@ -1521,16 +2366,23 @@ def _render_mermaid(
             lines.append(f"  {src_id} -.->|{lbl}| {unk_id}")
         elif edge.status == "bcf_pruned":
             dst_id = f"B_{edge.dst:x}"
-            if edge.dst not in real_addrs:
+            if edge.dst not in real_addrs and edge.dst not in emitted_extra:
+                emitted_extra.add(edge.dst)
                 lines.append(f'  {dst_id}["0x{edge.dst:x} (pruned)"]')
             lbl = f"bcf_pruned ({edge.condition})" if edge.condition else "bcf_pruned"
             lines.append(f"  {src_id} -.->|{lbl}| {dst_id}")
         elif edge.status == "conditional":
             dst_id = f"B_{edge.dst:x}"
+            if edge.dst not in real_addrs and edge.dst not in emitted_extra:
+                emitted_extra.add(edge.dst)
+                lines.append(f'  {dst_id}["0x{edge.dst:x}"]')
             lbl = edge.condition or "cond"
             lines.append(f"  {src_id} -->|{lbl}| {dst_id}")
         else:
             dst_id = f"B_{edge.dst:x}"
+            if edge.dst not in real_addrs and edge.dst not in emitted_extra:
+                emitted_extra.add(edge.dst)
+                lines.append(f'  {dst_id}["0x{edge.dst:x}"]')
             lines.append(f"  {src_id} --> {dst_id}")
 
     return "\n".join(lines)
@@ -1545,6 +2397,9 @@ def strip_ollvm_cfg(
     blocks: Sequence[BasicBlockNode],
     *,
     zero_write_bss_guards: set[int] | Iterable[int] | None = None,
+    memory: Any = None,
+    valid_target_ranges: Sequence[tuple[int, int]] | None = None,
+    max_table_entries: int = 64,
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only).
 
@@ -1556,6 +2411,15 @@ def strip_ollvm_cfg(
         Optional set of zero-write ``.bss`` global addresses (e.g. from
         :func:`~ghidra_mcp.ollvm_radar.find_zero_write_bss_guards`) used to
         fold Bogus Control Flow (BCF) dead branches.
+    memory:
+        Optional read-only memory accessor (callable ``(addr, size) -> bytes | None``,
+        ``MemoryMirror``, Ghidra ``Memory``, or ``dict[int, bytes]``) used to resolve
+        ARM64/ARM32 indirect-branch encrypted jump tables.
+    valid_target_ranges:
+        Optional sequence of ``(start_addr, end_addr_exclusive)`` executable ranges
+        used to validate decoded indirect-branch jump table targets.
+    max_table_entries:
+        Upper bound on table entries read per indirect-branch site (capped at 64).
     """
     guards: set[int] = set(zero_write_bss_guards) if zero_write_bss_guards is not None else set()
 
@@ -1573,6 +2437,8 @@ def strip_ollvm_cfg(
             retained_instruction_count=0,
             compression_ratio=1.0,
             mermaid="flowchart TD",
+            indirect_branches=(),
+            obfuscation_pattern="none",
         )
 
     block_map: dict[int, BasicBlockNode] = {b.address: b for b in blocks}
@@ -1986,6 +2852,41 @@ def strip_ollvm_cfg(
                         )
                     )
 
+    # Recover indirect-branch encrypted jump tables (ARM64 BR / ARM32 BX)
+    memory_reader = _make_memory_reader(memory)
+    indirect_sites, ibr_edges_by_block = _analyze_indirect_branches(
+        blocks,
+        block_map,
+        ordered_addrs,
+        preds,
+        entry_addr,
+        memory_reader,
+        valid_target_ranges,
+        max_table_entries=max_table_entries,
+    )
+
+    # Merge recovered indirect-branch edges (deduplicating against existing edges)
+    existing_edge_keys = {(e.src, e.dst) for e in recovered_edges}
+    for rb in real_blocks:
+        for edge in ibr_edges_by_block.get(rb.address, ()):
+            if (edge.src, edge.dst) not in existing_edge_keys:
+                existing_edge_keys.add((edge.src, edge.dst))
+                recovered_edges.append(edge)
+
+    has_cff = dispatcher is not None
+    has_ibr = bool(indirect_sites)
+    has_bcf = any(e.status == "bcf_pruned" for e in recovered_edges)
+    if has_cff and has_ibr:
+        obfuscation_pattern = "hybrid"
+    elif has_ibr:
+        obfuscation_pattern = "indirect_jump_table"
+    elif has_cff:
+        obfuscation_pattern = "cff"
+    elif has_bcf:
+        obfuscation_pattern = "bcf"
+    else:
+        obfuscation_pattern = "none"
+
     orig_insn_count = sum(len(b.instructions) for b in blocks)
     kept_insn_count = sum(len(rb.instructions) for rb in real_blocks)
     if orig_insn_count == 0:
@@ -2010,7 +2911,12 @@ def strip_ollvm_cfg(
         retained_instruction_count=kept_insn_count,
         compression_ratio=compression_ratio,
         mermaid=mermaid,
+        indirect_branches=tuple(indirect_sites),
+        obfuscation_pattern=obfuscation_pattern,
     )
+
+
+strip_ollvm_function = strip_ollvm_cfg
 
 
 # ---------------------------------------------------------------------------
@@ -2305,4 +3211,281 @@ def simplify_linear_mba(expr: str) -> dict[str, Any]:
         "verified": verified,
         "variables": variables,
         "equivalent_vectors": equivalent_vectors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public API 3: Function-Level Linear MBA Scanner (Read-Only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _SymExpr:
+    expr: str
+    variables: frozenset[str]
+    op_count: int
+    start_addr: int
+    has_bitwise: bool
+
+
+def _count_ast_ops(expr: str) -> int:
+    tree = ast.parse(expr, mode="eval")
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.UnaryOp)):
+            count += 1
+    return count
+
+
+def _mba_var_name(token: str, canon: str) -> str:
+    s = token.strip().lower()
+    if s.isidentifier():
+        return s
+    return canon
+
+
+def scan_function_mba(
+    blocks: Sequence[BasicBlockNode],
+    *,
+    max_sites: int = 64,
+) -> dict[str, Any]:
+    """Scan a function's basic blocks for linear MBA instruction sequences and simplify them.
+
+    Tracks lightweight symbolic bitwise/arithmetic expressions per basic block
+    (supporting ARM64 ``EOR``/``AND``/``ORR``/``BIC``/``ORN``/``EON``/``MVN``/``NEG``/
+    ``ADD``/``SUB``/``LSL`` and x86 equivalents), verifies candidates with
+    :func:`simplify_linear_mba`, and returns strictly simplified sites.
+    """
+    total_insns = 0
+    sites: list[dict[str, Any]] = []
+    cap = max(1, min(int(max_sites), 256))
+
+    for blk in blocks:
+        insns = [_coerce_instruction(raw) for raw in blk.instructions]
+        total_insns += len(insns)
+        sym: dict[str, _SymExpr] = {}
+        block_sites: list[dict[str, Any]] = []
+
+        def _get_operand_sym(tok: str, insn_addr: int) -> _SymExpr | None:
+            if _is_zero_reg(tok):
+                return _SymExpr("0", frozenset(), 0, insn_addr, False)
+            imm = _parse_int(tok)
+            if imm is not None:
+                if -65536 <= imm <= 65536:
+                    return _SymExpr(str(imm), frozenset(), 0, insn_addr, False)
+                return None
+            cr = _canon_reg(tok)
+            if cr is None:
+                return None
+            existing = sym.get(cr)
+            if existing is not None:
+                return existing
+            vname = _mba_var_name(tok, cr)
+            return _SymExpr(vname, frozenset({vname}), 0, insn_addr, False)
+
+        for insn in insns:
+            mn = insn.mnemonic.upper()
+            ops = _split_operands(insn.operands)
+            if not ops:
+                continue
+
+            new_sym: _SymExpr | None = None
+            dst_reg: str | None = None
+            dst_tok = ops[0].strip().lower()
+
+            if mn in ("MOV", "MOVZ") and len(ops) >= 2:
+                dst_reg = _canon_reg(ops[0])
+                if dst_reg is not None:
+                    src_s = _get_operand_sym(ops[1], insn.address)
+                    if src_s is not None and src_s.op_count <= 16:
+                        sym[dst_reg] = src_s
+                    else:
+                        sym.pop(dst_reg, None)
+                continue
+
+            if mn in ("MVN", "NOT") and len(ops) >= 1:
+                dst_reg = _canon_reg(ops[0])
+                src_tok = ops[1] if len(ops) >= 2 else ops[0]
+                src_s = _get_operand_sym(src_tok, insn.address)
+                if dst_reg is not None and src_s is not None and src_s.op_count < 16:
+                    new_sym = _SymExpr(
+                        expr=f"(~{src_s.expr})",
+                        variables=src_s.variables,
+                        op_count=src_s.op_count + 1,
+                        start_addr=src_s.start_addr,
+                        has_bitwise=True,
+                    )
+
+            elif mn in ("NEG", "NEGS") and len(ops) >= 1:
+                dst_reg = _canon_reg(ops[0])
+                src_tok = ops[1] if len(ops) >= 2 else ops[0]
+                src_s = _get_operand_sym(src_tok, insn.address)
+                if dst_reg is not None and src_s is not None and src_s.op_count < 16:
+                    new_sym = _SymExpr(
+                        expr=f"(-{src_s.expr})",
+                        variables=src_s.variables,
+                        op_count=src_s.op_count + 1,
+                        start_addr=src_s.start_addr,
+                        has_bitwise=src_s.has_bitwise,
+                    )
+
+            elif mn in ("LSL", "SHL") and len(ops) >= 2:
+                dst_reg = _canon_reg(ops[0])
+                if len(ops) >= 3:
+                    src_tok, sh_tok = ops[1], ops[2]
+                else:
+                    src_tok, sh_tok = ops[0], ops[1]
+                src_s = _get_operand_sym(src_tok, insn.address)
+                sh_val = _parse_int(sh_tok)
+                if (
+                    dst_reg is not None
+                    and src_s is not None
+                    and sh_val is not None
+                    and 1 <= sh_val <= 3
+                    and src_s.op_count < 16
+                ):
+                    mult = 1 << sh_val
+                    new_sym = _SymExpr(
+                        expr=f"({mult} * {src_s.expr})",
+                        variables=src_s.variables,
+                        op_count=src_s.op_count + 1,
+                        start_addr=src_s.start_addr,
+                        has_bitwise=src_s.has_bitwise,
+                    )
+
+            elif mn in (
+                "ADD", "ADDS", "SUB", "SUBS",
+                "AND", "ANDS", "ORR", "OR", "EOR", "XOR",
+                "BIC", "BICS", "ORN", "EON",
+                "MUL",
+            ) and len(ops) >= 2:
+                dst_reg = _canon_reg(ops[0])
+                if len(ops) >= 3:
+                    lhs_tok, rhs_tok = ops[1], ops[2]
+                    shift = _parse_shift(ops, 3)
+                else:
+                    lhs_tok, rhs_tok = ops[0], ops[1]
+                    shift = 0
+
+                lhs_s = _get_operand_sym(lhs_tok, insn.address)
+                rhs_s = _get_operand_sym(rhs_tok, insn.address)
+                if (
+                    dst_reg is not None
+                    and lhs_s is not None
+                    and rhs_s is not None
+                    and (lhs_s.op_count + rhs_s.op_count) < 16
+                ):
+                    combined_vars = lhs_s.variables | rhs_s.variables
+                    if len(combined_vars) <= 3:
+                        rhs_expr = rhs_s.expr
+                        extra_ops = 0
+                        if 1 <= shift <= 3:
+                            rhs_expr = f"({1 << shift} * {rhs_expr})"
+                            extra_ops = 1
+                        start_a = min(lhs_s.start_addr, rhs_s.start_addr)
+                        base_ops = lhs_s.op_count + rhs_s.op_count + extra_ops + 1
+                        has_bw = lhs_s.has_bitwise or rhs_s.has_bitwise
+
+                        if mn in ("ADD", "ADDS"):
+                            new_sym = _SymExpr(f"({lhs_s.expr} + {rhs_expr})", combined_vars, base_ops, start_a, has_bw)
+                        elif mn in ("SUB", "SUBS"):
+                            new_sym = _SymExpr(f"({lhs_s.expr} - {rhs_expr})", combined_vars, base_ops, start_a, has_bw)
+                        elif mn in ("AND", "ANDS"):
+                            new_sym = _SymExpr(f"({lhs_s.expr} & {rhs_expr})", combined_vars, base_ops, start_a, True)
+                        elif mn in ("ORR", "OR"):
+                            new_sym = _SymExpr(f"({lhs_s.expr} | {rhs_expr})", combined_vars, base_ops, start_a, True)
+                        elif mn in ("EOR", "XOR"):
+                            new_sym = _SymExpr(f"({lhs_s.expr} ^ {rhs_expr})", combined_vars, base_ops, start_a, True)
+                        elif mn in ("BIC", "BICS"):
+                            new_sym = _SymExpr(f"({lhs_s.expr} & (~{rhs_expr}))", combined_vars, base_ops + 1, start_a, True)
+                        elif mn == "ORN":
+                            new_sym = _SymExpr(f"({lhs_s.expr} | (~{rhs_expr}))", combined_vars, base_ops + 1, start_a, True)
+                        elif mn == "EON":
+                            new_sym = _SymExpr(f"({lhs_s.expr} ^ (~{rhs_expr}))", combined_vars, base_ops + 1, start_a, True)
+                        elif mn == "MUL":
+                            # Only linear if at least one side is a constant
+                            if not lhs_s.variables or not rhs_s.variables:
+                                new_sym = _SymExpr(f"({lhs_s.expr} * {rhs_expr})", combined_vars, base_ops, start_a, has_bw)
+            else:
+                # Non-MBA instruction: invalidate destination register (or caller-saved on call)
+                if mn in _CALL_MNEMONICS:
+                    sym.clear()
+                elif (
+                    mn not in _UNCOND_BRANCH_MNEMONICS
+                    and mn not in _RET_MNEMONICS
+                    and mn not in _STORE_MNEMONICS
+                    and mn not in _CMP_MNEMONICS
+                    and _extract_cond_branch(mn) is None
+                ):
+                    inv_reg = _canon_reg(ops[0])
+                    if inv_reg is not None:
+                        sym.pop(inv_reg, None)
+                continue
+
+            if dst_reg is None:
+                continue
+
+            if new_sym is None:
+                sym.pop(dst_reg, None)
+                continue
+
+            sym[dst_reg] = new_sym
+
+            # Attempt linear MBA simplification when expression has >=2 ops and bitwise involvement
+            if (
+                new_sym.has_bitwise
+                and new_sym.op_count >= 2
+                and 1 <= len(new_sym.variables) <= 3
+            ):
+                try:
+                    res = simplify_linear_mba(new_sym.expr)
+                except ValueError:
+                    continue
+                if not res.get("verified"):
+                    continue
+                orig_ops = _count_ast_ops(new_sym.expr)
+                simp_ops = _count_ast_ops(res["simplified"])
+                if simp_ops < orig_ops:
+                    site = {
+                        "address": f"0x{insn.address:x}",
+                        "start_address": f"0x{new_sym.start_addr:x}",
+                        "block_address": f"0x{blk.address:x}",
+                        "dst_reg": dst_tok,
+                        "original": new_sym.expr,
+                        "simplified": res["simplified"],
+                        "verified": True,
+                        "variables": res["variables"],
+                        "equivalent_vectors": res["equivalent_vectors"],
+                        "original_ops": orig_ops,
+                        "simplified_ops": simp_ops,
+                        "_start_int": new_sym.start_addr,
+                        "_end_int": insn.address,
+                    }
+                    # Replace any earlier intermediate site in this block subsumed by this expression
+                    block_sites = [
+                        prev
+                        for prev in block_sites
+                        if not (
+                            prev["_start_int"] >= new_sym.start_addr
+                            and prev["_end_int"] < insn.address
+                            and prev["dst_reg"] == dst_tok
+                        )
+                    ]
+                    block_sites.append(site)
+
+        for s in block_sites:
+            s.pop("_start_int", None)
+            s.pop("_end_int", None)
+            sites.append(s)
+            if len(sites) >= cap:
+                break
+        if len(sites) >= cap:
+            break
+
+    return {
+        "mode": "mba",
+        "scanned_blocks": len(blocks),
+        "scanned_instructions": total_insns,
+        "mba_count": len(sites),
+        "sites": sites,
     }

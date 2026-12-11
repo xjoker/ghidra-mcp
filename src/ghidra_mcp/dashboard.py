@@ -63,6 +63,36 @@ _MAX_PROGRAMS = 200
 _MAX_JOBS = 100
 _MAX_TOOLS = 64
 
+_CLIENT_ERROR_TYPES = frozenset(
+    {
+        "toolinputerror",
+        "sandboxsecurityerror",
+        "nameerror",
+        "typeerror",
+        "valueerror",
+        "keyerror",
+        "syntaxerror",
+        "attributeerror",
+        "tool_input_error",
+        "sandbox_security_error",
+    }
+)
+
+
+def _classify_error_severity(error_code: str) -> str:
+    """Classify an error code/type as 'client' (caller/sandbox input error) or 'server'."""
+
+    normalized = (error_code or "").strip().lower()
+    if not normalized:
+        return "server"
+    if normalized in _CLIENT_ERROR_TYPES:
+        return "client"
+    # Handle qualified names like "ghidra_mcp.errors.ToolInputError"
+    leaf = normalized.rsplit(".", 1)[-1]
+    if leaf in _CLIENT_ERROR_TYPES:
+        return "client"
+    return "server"
+
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -617,12 +647,57 @@ def _collect_decompiler_pool(service: Any, hardware_profile: Any = None) -> dict
     }
 
 
+def _aggregate_plugin_tool_metrics(
+    tools: Sequence[Mapping[str, Any]],
+    prefix: str,
+) -> dict[str, Any]:
+    """Aggregate calls, errors, success rate, avg and p95 latency for tools matching prefix."""
+
+    calls = 0
+    errors = 0
+    weighted_avg_sum = 0.0
+    weighted_calls = 0
+    max_p95 = 0.0
+    prefix_under = f"{prefix}_"
+
+    for item in tools:
+        tool_name = str(item.get("tool") or "").lower()
+        if tool_name != prefix and not tool_name.startswith(prefix_under):
+            continue
+        t_calls = int(item.get("calls", 0) or 0)
+        t_errors = int(item.get("errors", 0) or 0)
+        calls += t_calls
+        errors += t_errors
+        avg_ms = item.get("avg_ms")
+        if not isinstance(avg_ms, (int, float)):
+            avg_ms = item.get("p50_ms", 0.0)
+        if t_calls > 0 and isinstance(avg_ms, (int, float)):
+            weighted_avg_sum += float(avg_ms) * t_calls
+            weighted_calls += t_calls
+        p95_ms = item.get("p95_ms", 0.0)
+        if isinstance(p95_ms, (int, float)) and float(p95_ms) > max_p95:
+            max_p95 = float(p95_ms)
+
+    avg_latency_ms = round(weighted_avg_sum / weighted_calls, 1) if weighted_calls > 0 else 0.0
+    p95_latency_ms = round(max_p95, 1) if max_p95 > 0 else 0.0
+    success_rate = round(((calls - errors) / calls) * 100.0, 1) if calls > 0 else None
+    return {
+        "calls": calls,
+        "errors": errors,
+        "success_rate": success_rate,
+        "avg_latency_ms": avg_latency_ms,
+        "p95_latency_ms": p95_latency_ms,
+    }
+
+
 def _collect_triage_plugin(
     service: Any,
+    telemetry_tools: Sequence[Mapping[str, Any]] = (),
     *,
     secret_literals: tuple[str, ...],
     host_roots: tuple[str, ...],
 ) -> dict[str, Any]:
+    t_metrics = _aggregate_plugin_tool_metrics(telemetry_tools, "triage")
     plugin = getattr(service, "triage_plugin", None)
     if plugin is None:
         return {
@@ -637,6 +712,11 @@ def _collect_triage_plugin(
             "rulesets_count": 0,
             "presets_count": 0,
             "hit_rate": None,
+            "calls": t_metrics["calls"],
+            "errors": t_metrics["errors"],
+            "success_rate": t_metrics["success_rate"],
+            "avg_latency_ms": t_metrics["avg_latency_ms"],
+            "p95_latency_ms": t_metrics["p95_latency_ms"],
         }
 
     summary: Mapping[str, Any] = {}
@@ -688,6 +768,13 @@ def _collect_triage_plugin(
     if isinstance(hits, (int, float)) and isinstance(misses, (int, float)) and (hits + misses) > 0:
         hit_rate = round((float(hits) / float(hits + misses)) * 100.0, 1)
 
+    calls = t_metrics["calls"]
+    errors = t_metrics["errors"]
+    if calls == 0 and isinstance(summary.get("calls"), (int, float)):
+        calls = int(summary["calls"])
+        errors = int(summary.get("errors", 0) or 0)
+    success_rate = round(((calls - errors) / calls) * 100.0, 1) if calls > 0 else None
+
     return {
         "name": "triage",
         "label": "Triage Decision Engine",
@@ -700,15 +787,22 @@ def _collect_triage_plugin(
         "rulesets_count": len(rulesets) if isinstance(rulesets, Sequence) else 0,
         "presets_count": len(presets) if isinstance(presets, Sequence) else 0,
         "hit_rate": hit_rate,
+        "calls": calls,
+        "errors": errors,
+        "success_rate": success_rate,
+        "avg_latency_ms": t_metrics["avg_latency_ms"],
+        "p95_latency_ms": t_metrics["p95_latency_ms"],
     }
 
 
 def _collect_unidbg_plugin(
     service: Any,
+    telemetry_tools: Sequence[Mapping[str, Any]] = (),
     *,
     secret_literals: tuple[str, ...],
     host_roots: tuple[str, ...],
 ) -> dict[str, Any]:
+    u_metrics = _aggregate_plugin_tool_metrics(telemetry_tools, "unidbg")
     plugin = getattr(service, "unidbg_plugin", None) or getattr(service, "unidbg", None)
     if plugin is None:
         return {
@@ -722,20 +816,27 @@ def _collect_unidbg_plugin(
             "workers_healthy": 0,
             "workers_busy": 0,
             "worker_slots": [],
+            "quarantined_samples": 0,
+            "total_jobs": u_metrics["calls"],
+            "failed_jobs": u_metrics["errors"],
+            "avg_latency_ms": u_metrics["avg_latency_ms"],
+            "p95_latency_ms": u_metrics["p95_latency_ms"],
+            "success_rate": u_metrics["success_rate"],
             "hit_rate": None,
-            "calls": 0,
-            "errors": 0,
+            "calls": u_metrics["calls"],
+            "errors": u_metrics["errors"],
         }
 
-    summary: Mapping[str, Any] = {}
-    for fn_name in ("status_summary", "stats", "status"):
+    summary: dict[str, Any] = {}
+    for fn_name in ("stats", "status_summary", "status"):
         fn = getattr(plugin, fn_name, None)
         if callable(fn):
             try:
                 raw = fn()
                 if isinstance(raw, Mapping):
-                    summary = raw
-                    break
+                    for k, v in raw.items():
+                        if k not in summary:
+                            summary[k] = v
             except Exception:
                 continue
 
@@ -826,6 +927,53 @@ def _collect_unidbg_plugin(
     elif hits + misses > 0:
         hit_rate = round((hits / (hits + misses)) * 100.0, 1)
 
+    quarantined_samples = int(summary.get("quarantined_samples", 0) or 0)
+    raw_total_jobs = summary.get("total_jobs")
+    raw_failed_jobs = summary.get("failed_jobs")
+    raw_calls = summary.get("calls", summary.get("total_calls"))
+    raw_errors = summary.get("errors", summary.get("total_errors"))
+
+    total_jobs = int(
+        raw_total_jobs
+        if isinstance(raw_total_jobs, (int, float))
+        else (raw_calls if isinstance(raw_calls, (int, float)) else u_metrics["calls"])
+        or 0
+    )
+    failed_jobs = int(
+        raw_failed_jobs
+        if isinstance(raw_failed_jobs, (int, float))
+        else (raw_errors if isinstance(raw_errors, (int, float)) else u_metrics["errors"])
+        or 0
+    )
+    calls = int(
+        raw_calls
+        if isinstance(raw_calls, (int, float))
+        else (total_jobs if total_jobs > 0 else u_metrics["calls"])
+        or 0
+    )
+    errors = int(
+        raw_errors
+        if isinstance(raw_errors, (int, float))
+        else (failed_jobs if total_jobs > 0 else u_metrics["errors"])
+        or 0
+    )
+
+    raw_avg_lat = summary.get("avg_latency_ms")
+    if isinstance(raw_avg_lat, (int, float)) and float(raw_avg_lat) > 0:
+        avg_latency_ms = round(float(raw_avg_lat), 1)
+    else:
+        avg_latency_ms = u_metrics["avg_latency_ms"]
+
+    p95_latency_ms = u_metrics["p95_latency_ms"]
+    if total_jobs > 0:
+        success_rate: float | None = round(
+            (max(0, total_jobs - failed_jobs) / total_jobs) * 100.0, 1
+        )
+    elif calls > 0:
+        success_rate = round((max(0, calls - errors) / calls) * 100.0, 1)
+    else:
+        success_rate = None
+
     return {
         "name": "unidbg",
         "label": "Unidbg Sidecar Pool",
@@ -837,9 +985,15 @@ def _collect_unidbg_plugin(
         "workers_healthy": workers_healthy,
         "workers_busy": workers_busy,
         "worker_slots": worker_slots,
+        "quarantined_samples": quarantined_samples,
+        "total_jobs": total_jobs,
+        "failed_jobs": failed_jobs,
+        "avg_latency_ms": avg_latency_ms,
+        "p95_latency_ms": p95_latency_ms,
+        "success_rate": success_rate,
         "hit_rate": hit_rate,
-        "calls": int(summary.get("calls", summary.get("total_calls", 0)) or 0),
-        "errors": int(summary.get("errors", summary.get("total_errors", 0)) or 0),
+        "calls": calls,
+        "errors": errors,
     }
 
 
@@ -914,12 +1068,18 @@ def _normalize_telemetry(
         p50 = data.get("p50_ms")
         p95 = data.get("p95_ms")
         max_ms = data.get("max_ms")
+        avg_ms = data.get("avg_ms", data.get("avg_latency_ms"))
         if p50 is None and sorted_lat:
             p50 = _percentile(sorted_lat, 50.0)
         if p95 is None and sorted_lat:
             p95 = _percentile(sorted_lat, 95.0)
         if max_ms is None and sorted_lat:
             max_ms = sorted_lat[-1]
+        if avg_ms is None:
+            if sorted_lat:
+                avg_ms = sum(sorted_lat) / len(sorted_lat)
+            elif p50 is not None:
+                avg_ms = p50
 
         err_rate = round((errors / calls) * 100.0, 2) if calls > 0 else 0.0
         tools_out.append(
@@ -933,6 +1093,7 @@ def _normalize_telemetry(
                 "calls": calls,
                 "errors": errors,
                 "error_rate": err_rate,
+                "avg_ms": round(float(avg_ms or 0.0), 1),
                 "p50_ms": round(float(p50 or 0.0), 1),
                 "p95_ms": round(float(p95 or 0.0), 1),
                 "max_ms": round(float(max_ms or 0.0), 1),
@@ -985,6 +1146,7 @@ def _normalize_telemetry(
                     "ts": ts,
                     "tool": tool,
                     "error_code": code,
+                    "severity": _classify_error_severity(code),
                     "message": msg,
                 }
             )
@@ -1072,16 +1234,6 @@ def collect_dashboard_snapshot(
     )
     program_limits = _collect_program_limits(service)
     decompiler_pool = _collect_decompiler_pool(service, hardware_profile)
-    triage_status = _collect_triage_plugin(
-        service,
-        secret_literals=secret_literals,
-        host_roots=host_roots,
-    )
-    unidbg_status = _collect_unidbg_plugin(
-        service,
-        secret_literals=secret_literals,
-        host_roots=host_roots,
-    )
     telemetry = _normalize_telemetry(
         service,
         telemetry_snapshot,
@@ -1089,8 +1241,22 @@ def collect_dashboard_snapshot(
         secret_literals=secret_literals,
         host_roots=host_roots,
     )
+    triage_status = _collect_triage_plugin(
+        service,
+        telemetry["tools"],
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+    unidbg_status = _collect_unidbg_plugin(
+        service,
+        telemetry["tools"],
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
 
     active_jobs = sum(1 for j in jobs if j["status"] in {"running", "queued", "cancelling"})
+    completed_jobs = sum(1 for j in jobs if j["status"] == "completed")
+    failed_jobs = sum(1 for j in jobs if j["status"] == "failed")
     # Overall engine health indicator
     if triage_status["status"] == "BREAKER OPEN" or unidbg_status["status"] == "BREAKER OPEN":
         engine_status = "degraded"
@@ -1134,6 +1300,8 @@ def collect_dashboard_snapshot(
             "restorable_programs": restorable_programs,
             "max_open_programs": program_limits["max_open"],
             "active_jobs": active_jobs,
+            "completed_jobs": completed_jobs,
+            "failed_jobs": failed_jobs,
             "total_jobs": len(jobs),
             "qps": telemetry["qps"],
             "total_calls": telemetry["total_calls"],
@@ -1157,32 +1325,63 @@ def collect_dashboard_snapshot(
 # ---------------------------------------------------------------------------
 
 _DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GHIDRA-MCP // ENGINE MONITOR</title>
 <style>
-:root {
-  --bg-canvas: #090b10;
-  --bg-surface: #11151d;
-  --bg-surface-alt: #0d1017;
-  --bg-row-hover: rgba(255, 255, 255, 0.03);
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text-primary: #e6edf3;
-  --text-secondary: #8b949e;
-  --text-muted: #5b6573;
-  --status-ok: #10b981;
-  --status-ok-bg: rgba(16, 185, 129, 0.12);
-  --status-busy: #f59e0b;
-  --status-busy-bg: rgba(245, 158, 11, 0.12);
-  --status-err: #f43f5e;
-  --status-err-bg: rgba(244, 63, 94, 0.13);
-  --accent: #06b6d4;
-  --accent-bg: rgba(6, 182, 212, 0.12);
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #111622;
+  --bg-surface: #182030;
+  --bg-surface-alt: #141b29;
+  --bg-row-hover: rgba(226, 232, 240, 0.06);
+  --border-hairline: rgba(226, 232, 240, 0.14);
+  --border-strong: rgba(226, 232, 240, 0.26);
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --track-bg: rgba(226, 232, 240, 0.12);
+  --badge-muted-bg: rgba(226, 232, 240, 0.11);
+  --status-ok: #34d399;
+  --status-ok-bg: rgba(52, 211, 153, 0.16);
+  --status-busy: #fbbf24;
+  --status-busy-bg: rgba(251, 191, 36, 0.16);
+  --status-err: #fb7185;
+  --status-err-bg: rgba(251, 113, 133, 0.16);
+  --status-client: #fbbf24;
+  --status-client-bg: rgba(245, 158, 11, 0.14);
+  --status-client-border: rgba(245, 158, 11, 0.35);
+  --accent: #22d3ee;
+  --accent-bg: rgba(34, 211, 238, 0.15);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #f1f5f9;
+  --bg-row-hover: rgba(15, 23, 42, 0.04);
+  --border-hairline: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.24);
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --track-bg: rgba(15, 23, 42, 0.10);
+  --badge-muted-bg: rgba(15, 23, 42, 0.07);
+  --status-ok: #059669;
+  --status-ok-bg: rgba(5, 150, 105, 0.12);
+  --status-busy: #b45309;
+  --status-busy-bg: rgba(217, 119, 6, 0.13);
+  --status-err: #e11d48;
+  --status-err-bg: rgba(225, 29, 72, 0.11);
+  --status-client: #92400e;
+  --status-client-bg: rgba(217, 119, 6, 0.11);
+  --status-client-border: rgba(217, 119, 6, 0.32);
+  --accent: #0284c7;
+  --accent-bg: rgba(2, 132, 199, 0.12);
 }
 
 *, *::before, *::after {
@@ -1208,6 +1407,10 @@ html, body {
 
 .num {
   font-variant-numeric: tabular-nums;
+}
+
+.text-muted {
+  color: var(--text-muted);
 }
 
 /* Workbench Shell */
@@ -1245,13 +1448,13 @@ html, body {
   border-radius: 50%;
   background: var(--status-ok);
   flex-shrink: 0;
-  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.45);
   animation: pulse-ok 2.2s infinite;
 }
 
 .pulse-dot.busy {
   background: var(--status-busy);
-  box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45);
+  box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.45);
   animation: pulse-busy 1.6s infinite;
 }
 
@@ -1261,15 +1464,15 @@ html, body {
 }
 
 @keyframes pulse-ok {
-  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45); }
-  70% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+  0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.45); }
+  70% { box-shadow: 0 0 0 7px rgba(52, 211, 153, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
 }
 
 @keyframes pulse-busy {
-  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45); }
-  70% { box-shadow: 0 0 0 7px rgba(245, 158, 11, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+  0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.45); }
+  70% { box-shadow: 0 0 0 7px rgba(251, 191, 36, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
 }
 
 .brand-title {
@@ -1318,6 +1521,7 @@ html, body {
   cursor: pointer;
   border-right: 1px solid var(--border-hairline);
   transition: background 0.12s, color 0.12s;
+  white-space: nowrap;
 }
 
 .seg-btn:last-child {
@@ -1332,6 +1536,7 @@ html, body {
 .seg-btn.active {
   color: var(--accent);
   background: var(--accent-bg);
+  font-weight: 600;
 }
 
 .ctrl-btn {
@@ -1348,6 +1553,7 @@ html, body {
   align-items: center;
   gap: 5px;
   transition: border-color 0.12s, background 0.12s;
+  white-space: nowrap;
 }
 
 .ctrl-btn:hover {
@@ -1356,7 +1562,7 @@ html, body {
 }
 
 .ctrl-btn.authed {
-  border-color: rgba(16, 185, 129, 0.35);
+  border-color: var(--status-ok);
   color: var(--status-ok);
 }
 
@@ -1385,8 +1591,8 @@ html, body {
 }
 
 .banner.error-banner {
-  border-bottom-color: rgba(244, 63, 94, 0.35);
-  background: rgba(244, 63, 94, 0.06);
+  border-bottom-color: var(--status-err);
+  background: var(--status-err-bg);
 }
 
 .banner-msg {
@@ -1404,7 +1610,8 @@ html, body {
   gap: 6px;
 }
 
-.auth-input {
+.auth-input,
+.filter-input {
   background: var(--bg-canvas);
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
@@ -1412,11 +1619,26 @@ html, body {
   font-size: 12px;
   padding: 4px 8px;
   border-radius: 3px;
-  width: 240px;
   outline: none;
 }
 
-.auth-input:focus {
+.auth-input {
+  width: 240px;
+}
+
+.filter-input {
+  width: 190px;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.auth-input::placeholder,
+.filter-input::placeholder {
+  color: var(--text-muted);
+}
+
+.auth-input:focus,
+.filter-input:focus {
   border-color: var(--accent);
 }
 
@@ -1450,6 +1672,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
 }
 
 .kpi-value {
@@ -1485,7 +1708,7 @@ html, body {
 .workspace {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
+  grid-template-columns: minmax(0, 1.45fr) minmax(420px, 1fr);
   min-height: 0;
 }
 
@@ -1519,9 +1742,11 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 9px 18px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
 }
 
 .section-title {
@@ -1538,16 +1763,44 @@ html, body {
   color: var(--text-muted);
 }
 
+.section-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 18px;
+  background: var(--bg-surface-alt);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
+}
+
 /* Tables */
 .table-wrap {
   width: 100%;
   overflow-x: auto;
 }
 
+.table-scroll-programs {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.table-scroll-tools {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
   text-align: left;
+}
+
+thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-surface);
 }
 
 th {
@@ -1586,7 +1839,7 @@ tbody tr:last-child td {
 .empty-row {
   text-align: center;
   color: var(--text-muted);
-  padding: 24px 14px;
+  padding: 22px 14px;
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -1621,6 +1874,11 @@ tbody tr:last-child td {
   background: var(--status-err-bg);
 }
 
+.badge-client {
+  color: var(--status-client);
+  background: var(--status-client-bg);
+}
+
 .badge-accent {
   color: var(--accent);
   background: var(--accent-bg);
@@ -1628,7 +1886,7 @@ tbody tr:last-child td {
 
 .badge-muted {
   color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--badge-muted-bg);
 }
 
 /* Inline Analysis Progress */
@@ -1638,7 +1896,7 @@ tbody tr:last-child td {
 
 .prog-track {
   height: 5px;
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--track-bg);
   border-radius: 2px;
   overflow: hidden;
   margin-bottom: 3px;
@@ -1682,40 +1940,70 @@ tbody tr:last-child td {
   height: 14px;
 }
 
-/* Plugins Rail */
-.plugin-row {
-  padding: 12px 18px;
-  border-bottom: 1px solid var(--border-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+/* Plugins Side-by-Side Grid */
+.plugins-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.plugin-row:last-child {
-  border-bottom: none;
+.plugin-card {
+  padding: 12px 16px;
+  border-right: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.plugin-card:last-child {
+  border-right: none;
 }
 
 .plugin-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .plugin-name {
   font-weight: 600;
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.plugin-meta {
+.plugin-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+
+.plugin-kv {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.plugin-kv-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.plugin-kv-val {
   font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .slot-dots {
@@ -1745,14 +2033,22 @@ tbody tr:last-child td {
 .error-list {
   display: flex;
   flex-direction: column;
+  max-height: 280px;
+  overflow-y: auto;
 }
 
 .error-item {
-  padding: 9px 18px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--status-err);
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.error-item.severity-client {
+  border-left-color: var(--status-client-border);
+  opacity: 0.9;
 }
 
 .error-item:last-child {
@@ -1771,6 +2067,10 @@ tbody tr:last-child td {
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .error-ts {
@@ -1801,7 +2101,7 @@ tbody tr:last-child td {
   gap: 10px;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 1180px) {
   .kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1817,12 +2117,23 @@ tbody tr:last-child td {
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 640px) {
   .kpi-strip {
     grid-template-columns: 1fr;
   }
-  .auth-input {
-    width: 160px;
+  .plugins-grid {
+    grid-template-columns: 1fr;
+  }
+  .plugin-card {
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .plugin-card:last-child {
+    border-bottom: none;
+  }
+  .auth-input,
+  .filter-input {
+    width: 150px;
   }
 }
 </style>
@@ -1842,10 +2153,13 @@ tbody tr:last-child td {
         <button class="seg-btn" data-interval="5000">5s</button>
         <button class="seg-btn" data-interval="0">Paused</button>
       </div>
-      <button id="btn-refresh" class="ctrl-btn" title="Refresh now (shortcut: R)">
+      <button id="btn-theme" class="ctrl-btn" type="button" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+        Light
+      </button>
+      <button id="btn-refresh" class="ctrl-btn" type="button" title="Refresh now (shortcut: R)">
         Refresh <span class="kbd">R</span>
       </button>
-      <button id="btn-auth" class="ctrl-btn" title="Configure Bearer token">
+      <button id="btn-auth" class="ctrl-btn" type="button" title="Configure Bearer token">
         Auth
       </button>
     </div>
@@ -1863,14 +2177,14 @@ tbody tr:last-child td {
 
   <section class="kpi-strip" aria-label="Key Performance Indicators">
     <div class="kpi-tile">
-      <div class="kpi-label"><span>Programs</span><span id="kpi-prog-cap" class="mono">cap --</span></div>
-      <div id="kpi-prog-val" class="kpi-value">-- / --</div>
-      <div class="kpi-sub"><span>active / restorable</span></div>
+      <div class="kpi-label"><span>Active Programs (In Use)</span><span id="kpi-prog-cap" class="mono">cap --</span></div>
+      <div id="kpi-prog-val" class="kpi-value">0</div>
+      <div class="kpi-sub"><span id="kpi-prog-restorable">0 On Disk (Restorable)</span></div>
     </div>
     <div class="kpi-tile">
-      <div class="kpi-label"><span>Analysis Jobs</span><span id="kpi-jobs-total" class="mono">0 recent</span></div>
+      <div class="kpi-label"><span>Running Jobs</span><span id="kpi-jobs-total" class="mono">0 total</span></div>
       <div id="kpi-jobs-val" class="kpi-value">0</div>
-      <div class="kpi-sub"><span>running / queued</span></div>
+      <div class="kpi-sub"><span id="kpi-jobs-completed">0 Completed</span></div>
     </div>
     <div class="kpi-tile">
       <div class="kpi-label"><span>Memory (RSS / Limit)</span><span id="kpi-mem-pct" class="mono">0%</span></div>
@@ -1896,10 +2210,18 @@ tbody tr:last-child td {
     <div class="primary-pane">
       <section class="section">
         <div class="section-head">
-          <span class="section-title">Active Programs &amp; Analysis Jobs</span>
-          <span id="programs-meta" class="section-meta">0 programs</span>
+          <span class="section-title">Programs &amp; Analysis Jobs</span>
+          <span id="programs-meta" class="section-meta">0 active, 0 on disk</span>
         </div>
-        <div class="table-wrap">
+        <div class="section-toolbar">
+          <div class="seg-group" id="program-tabs" role="tablist" aria-label="Program filter tabs">
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-prog-tab="active" id="tab-prog-active">Active (0)</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-prog-tab="restorable" id="tab-prog-restorable">Restorable (0)</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-prog-tab="all" id="tab-prog-all">All (0)</button>
+          </div>
+          <input id="programs-search" class="filter-input" type="search" placeholder="Search name or ID..." aria-label="Search programs">
+        </div>
+        <div class="table-wrap table-scroll-programs">
           <table>
             <thead>
               <tr>
@@ -1923,7 +2245,7 @@ tbody tr:last-child td {
           <span class="section-title">Tool Latency &amp; Throughput</span>
           <span id="tools-meta" class="section-meta">0 tools</span>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap table-scroll-tools">
           <table>
             <thead>
               <tr>
@@ -1950,7 +2272,7 @@ tbody tr:last-child td {
           <span class="section-title">Plugins &amp; Sidecars</span>
           <span id="plugins-meta" class="section-meta">2 modules</span>
         </div>
-        <div id="plugins-container">
+        <div id="plugins-container" class="plugins-grid">
           <div class="empty-row">Loading plugin status...</div>
         </div>
       </section>
@@ -1958,7 +2280,11 @@ tbody tr:last-child td {
       <section class="section">
         <div class="section-head">
           <span class="section-title">Live Error Feed</span>
-          <span id="errors-meta" class="section-meta">0 recent</span>
+          <div class="seg-group" id="error-filters" role="group" aria-label="Filter errors by severity">
+            <button type="button" class="seg-btn active" data-err-filter="all" id="err-pill-all">All (0)</button>
+            <button type="button" class="seg-btn" data-err-filter="server" id="err-pill-server">Server (0)</button>
+            <button type="button" class="seg-btn" data-err-filter="client" id="err-pill-client">Client (0)</button>
+          </div>
         </div>
         <div id="errors-container" class="error-list">
           <div class="empty-row">No recent errors.</div>
@@ -1978,18 +2304,42 @@ tbody tr:last-child td {
   "use strict";
 
   const TOKEN_KEY = "ghidra_mcp_dashboard_token";
+  const THEME_KEY = "ghidra_mcp_dashboard_theme";
   const state = {
     intervalMs: 2000,
     timerId: null,
     inFlight: false,
     failCount: 0,
     qpsHistory: [],
+    programTab: "active",
+    programSearch: "",
+    errorFilter: "all",
+    lastSnapshot: null,
+    theme: (function () {
+      try {
+        const saved = window.localStorage.getItem(THEME_KEY);
+        return saved === "light" ? "light" : "dark";
+      } catch (_) {
+        return "dark";
+      }
+    })(),
     token: (function () {
       try { return window.localStorage.getItem(TOKEN_KEY) || ""; } catch (_) { return ""; }
     })()
   };
 
   const $ = function (id) { return document.getElementById(id); };
+
+  function applyTheme(theme) {
+    state.theme = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const btn = $("btn-theme");
+    if (btn) {
+      btn.textContent = state.theme === "dark" ? "Light" : "Dark";
+      btn.setAttribute("aria-pressed", state.theme === "light" ? "true" : "false");
+    }
+    try { window.localStorage.setItem(THEME_KEY, state.theme); } catch (_) {}
+  }
 
   function esc(str) {
     return String(str == null ? "" : str)
@@ -2045,12 +2395,18 @@ tbody tr:last-child td {
     return m ? m[1] : String(iso).slice(0, 19);
   }
 
+  function isJobActive(job) {
+    if (!job) return false;
+    const st = String(job.status || "").toLowerCase();
+    return st === "running" || st === "queued" || st === "cancelling";
+  }
+
   function renderMemBarSvg(pct) {
     const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
     const color = clamped >= 85 ? "var(--status-err)" : (clamped >= 68 ? "var(--status-busy)" : "var(--status-ok)");
     return (
       '<svg width="100%" height="6" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">' +
-      '<rect x="0" y="0" width="100" height="6" rx="2" fill="rgba(255,255,255,0.07)"></rect>' +
+      '<rect x="0" y="0" width="100" height="6" rx="2" fill="var(--track-bg)"></rect>' +
       '<rect x="0" y="0" width="' + clamped.toFixed(1) + '" height="6" rx="2" fill="' + color + '"></rect>' +
       "</svg>"
     );
@@ -2069,7 +2425,7 @@ tbody tr:last-child td {
     }).join(" ");
     return (
       '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + " " + h + '" aria-hidden="true">' +
-      '<polyline fill="none" stroke="var(--accent)" stroke-width="1.4" points="' + pts + '"></polyline>' +
+      '<polyline fill="none" stroke="var(--accent)" stroke-width="1.5" points="' + pts + '"></polyline>' +
       "</svg>"
     );
   }
@@ -2081,8 +2437,8 @@ tbody tr:last-child td {
     const w50 = Math.min(100, (Math.max(0, p50) / denom) * 100);
     return (
       '<svg class="lat-svg" viewBox="0 0 100 12" preserveAspectRatio="none" aria-hidden="true">' +
-      '<rect x="0" y="4" width="100" height="4" rx="1" fill="rgba(255,255,255,0.06)"></rect>' +
-      '<rect x="0" y="4" width="' + wMax.toFixed(1) + '" height="4" rx="1" fill="rgba(245,158,11,0.35)"></rect>' +
+      '<rect x="0" y="4" width="100" height="4" rx="1" fill="var(--track-bg)"></rect>' +
+      '<rect x="0" y="4" width="' + wMax.toFixed(1) + '" height="4" rx="1" fill="var(--status-busy-bg)"></rect>' +
       '<rect x="0" y="3" width="' + w95.toFixed(1) + '" height="6" rx="1" fill="var(--accent)"></rect>' +
       '<rect x="0" y="2" width="' + Math.max(1.2, w50).toFixed(1) + '" height="8" rx="1" fill="var(--status-ok)"></rect>' +
       "</svg>"
@@ -2126,16 +2482,22 @@ tbody tr:last-child td {
     }
   }
 
-  function stateBadge(st) {
+  function programStateBadge(st, job) {
     const s = String(st || "active").toLowerCase();
-    if (s === "analyzing" || s === "running" || s === "queued") {
-      return '<span class="badge badge-busy">' + esc(s) + "</span>";
+    if (s === "analyzing" || isJobActive(job) || s === "running" || s === "queued" || s === "cancelling") {
+      return '<span class="badge badge-busy">LOADING</span>';
     }
-    if (s === "active" || s === "completed") {
-      return '<span class="badge badge-ok">' + esc(s) + "</span>";
+    if (s === "active") {
+      return '<span class="badge badge-ok">IN USE</span>';
+    }
+    if (s === "restorable") {
+      return '<span class="badge badge-muted">ON DISK</span>';
+    }
+    if (s === "completed") {
+      return '<span class="badge badge-ok">COMPLETED</span>';
     }
     if (s === "failed" || s === "error") {
-      return '<span class="badge badge-err">' + esc(s) + "</span>";
+      return '<span class="badge badge-err">FAILED</span>';
     }
     return '<span class="badge badge-muted">' + esc(s) + "</span>";
   }
@@ -2155,7 +2517,253 @@ tbody tr:last-child td {
     return '<span class="badge badge-muted">DISABLED</span>';
   }
 
+  function renderProgramsSection(data) {
+    const kpi = data.kpi || {};
+    const programs = Array.isArray(data.programs) ? data.programs : [];
+    const jobs = Array.isArray(data.analysis_jobs) ? data.analysis_jobs : [];
+
+    const activeList = programs.filter(function (p) {
+      return String(p.state || "").toLowerCase() !== "restorable";
+    });
+    const restorableList = programs.filter(function (p) {
+      return String(p.state || "").toLowerCase() === "restorable";
+    });
+
+    $("tab-prog-active").textContent = "Active (" + activeList.length + ")";
+    $("tab-prog-restorable").textContent = "Restorable (" + restorableList.length + ")";
+    $("tab-prog-all").textContent = "All (" + programs.length + ")";
+    $("programs-meta").textContent =
+      activeList.length + " in use, " + restorableList.length + " on disk, " + (kpi.active_jobs || 0) + " running";
+
+    let filtered = programs;
+    if (state.programTab === "active") {
+      filtered = activeList;
+    } else if (state.programTab === "restorable") {
+      filtered = restorableList;
+    }
+
+    const q = (state.programSearch || "").trim().toLowerCase();
+    if (q) {
+      filtered = filtered.filter(function (p) {
+        const name = String(p.name || "").toLowerCase();
+        const pid = String(p.program_id || p.short_id || "").toLowerCase();
+        const arch = String(p.fat_arch || "").toLowerCase();
+        return name.indexOf(q) !== -1 || pid.indexOf(q) !== -1 || arch.indexOf(q) !== -1;
+      });
+    }
+
+    const seenPids = {};
+    programs.forEach(function (p) {
+      if (p.program_id) seenPids[p.program_id] = true;
+    });
+
+    const orphanJobs = jobs.filter(function (j) {
+      if (j.program_id && seenPids[j.program_id]) return false;
+      if (state.programTab === "restorable") return false;
+      if (state.programTab === "active" && !isJobActive(j)) return false;
+      if (q) {
+        const jid = String(j.job_id || j.short_job_id || "").toLowerCase();
+        const pid = String(j.program_id || j.short_program_id || "").toLowerCase();
+        return jid.indexOf(q) !== -1 || pid.indexOf(q) !== -1;
+      }
+      return true;
+    });
+
+    const pTbody = $("programs-tbody");
+    if (filtered.length === 0 && orphanJobs.length === 0) {
+      const emptyMsg = q
+        ? "No programs match search filter."
+        : (state.programTab === "active"
+            ? "No active programs in memory. Switch to Restorable or All to browse on-disk programs."
+            : "No programs in this view.");
+      pTbody.innerHTML = '<tr><td colspan="6" class="empty-row">' + esc(emptyMsg) + "</td></tr>";
+      return;
+    }
+
+    const rows = filtered.map(function (p) {
+      const pState = String(p.state || "active").toLowerCase();
+      const j = p.job;
+      let progHtml = '<span class="mono text-muted">--</span>';
+      let elapsedHtml = "--";
+
+      if (pState !== "restorable" && j) {
+        if (isJobActive(j)) {
+          const pct = j.percent != null ? Math.max(0, Math.min(100, Number(j.percent))) : (j.status === "running" ? 15 : 0);
+          const stageTxt = j.stage || j.message || j.status || "analyzing";
+          progHtml =
+            '<div class="prog-cell">' +
+            '<div class="prog-track"><div class="prog-fill busy" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+            '<div class="prog-stage" title="' + esc(stageTxt) + '">' + esc(stageTxt) + " (" + pct.toFixed(0) + "%)</div>" +
+            "</div>";
+          elapsedHtml = fmtElapsed(j.elapsed_seconds);
+        } else if (j.status === "failed") {
+          const failTxt = j.stage || j.message || "analysis failed";
+          progHtml = '<span class="badge badge-err">FAILED</span> <span class="mono text-muted" title="' + esc(failTxt) + '">' + esc(failTxt) + "</span>";
+          elapsedHtml = fmtElapsed(j.elapsed_seconds);
+        } else if (j.status === "completed") {
+          progHtml = '<span class="mono text-muted">analyzed</span>';
+          elapsedHtml = fmtElapsed(j.elapsed_seconds);
+        }
+      }
+
+      return (
+        "<tr>" +
+        '<td class="cell-trunc" title="' + esc(p.name) + '">' + esc(p.name) +
+        (p.fat_arch ? ' <span class="badge badge-muted">' + esc(p.fat_arch) + "</span>" : "") + "</td>" +
+        '<td class="mono">' + esc(p.short_id || (p.program_id || "").slice(0, 8)) + "</td>" +
+        "<td>" + programStateBadge(pState, pState === "restorable" ? null : j) + "</td>" +
+        "<td>" + lockBadge(p.lock_status, p.lock_readers) + "</td>" +
+        "<td>" + progHtml + "</td>" +
+        '<td class="mono">' + esc(elapsedHtml) + "</td>" +
+        "</tr>"
+      );
+    });
+
+    orphanJobs.forEach(function (j) {
+      let progHtml = '<span class="mono text-muted">' + esc(j.status || "--") + "</span>";
+      if (isJobActive(j)) {
+        const pct = j.percent != null ? Math.max(0, Math.min(100, Number(j.percent))) : (j.status === "running" ? 15 : 0);
+        const stageTxt = j.stage || j.message || j.status || "";
+        progHtml =
+          '<div class="prog-cell">' +
+          '<div class="prog-track"><div class="prog-fill busy" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+          '<div class="prog-stage" title="' + esc(stageTxt) + '">' + esc(stageTxt) + " (" + pct.toFixed(0) + "%)</div>" +
+          "</div>";
+      }
+      rows.push(
+        "<tr>" +
+        '<td class="cell-trunc">job:' + esc(j.short_job_id || j.job_id || "--") + "</td>" +
+        '<td class="mono">' + esc(j.short_program_id || (j.program_id || "").slice(0, 8) || "--") + "</td>" +
+        "<td>" + programStateBadge(j.status, j) + "</td>" +
+        "<td>" + lockBadge("idle", 0) + "</td>" +
+        "<td>" + progHtml + "</td>" +
+        '<td class="mono">' + esc(fmtElapsed(j.elapsed_seconds)) + "</td>" +
+        "</tr>"
+      );
+    });
+
+    pTbody.innerHTML = rows.join("");
+  }
+
+  function renderErrorsSection(data) {
+    const errors = Array.isArray(data.recent_errors) ? data.recent_errors : [];
+    const serverErrs = errors.filter(function (e) { return (e.severity || "server") !== "client"; });
+    const clientErrs = errors.filter(function (e) { return e.severity === "client"; });
+
+    $("err-pill-all").textContent = "All (" + errors.length + ")";
+    $("err-pill-server").textContent = "Server (" + serverErrs.length + ")";
+    $("err-pill-client").textContent = "Client (" + clientErrs.length + ")";
+
+    let filtered = errors;
+    if (state.errorFilter === "server") {
+      filtered = serverErrs;
+    } else if (state.errorFilter === "client") {
+      filtered = clientErrs;
+    }
+
+    const errEl = $("errors-container");
+    if (filtered.length === 0) {
+      const msg = errors.length === 0 ? "No recent errors." : "No " + state.errorFilter + " errors.";
+      errEl.innerHTML = '<div class="empty-row">' + esc(msg) + "</div>";
+      return;
+    }
+
+    errEl.innerHTML = filtered.map(function (e) {
+      const sev = e.severity === "client" ? "client" : "server";
+      const badgeCls = sev === "client" ? "badge-client" : "badge-err";
+      const itemCls = sev === "client" ? "error-item severity-client" : "error-item severity-server";
+      return (
+        '<div class="' + itemCls + '">' +
+          '<div class="error-head">' +
+            '<span class="error-tool">' +
+              esc(e.tool) +
+              ' <span class="badge ' + badgeCls + '">' + esc(e.error_code || "ERROR") + "</span>" +
+              ' <span class="badge badge-muted">' + esc(sev) + "</span>" +
+            "</span>" +
+            '<span class="error-ts">' + esc(fmtTimeShort(e.ts)) + "</span>" +
+          "</div>" +
+          '<div class="error-msg">' + esc(e.message || "") + "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderKv(label, value, title) {
+    return (
+      '<div class="plugin-kv">' +
+        '<span class="plugin-kv-label">' + esc(label) + "</span>" +
+        '<span class="plugin-kv-val" title="' + esc(title != null ? title : value) + '">' + esc(value) + "</span>" +
+      "</div>"
+    );
+  }
+
+  function renderPluginsSection(data) {
+    const plugins = data.plugins || {};
+    const triage = plugins.triage || { label: "Triage Decision Engine", status: "DISABLED" };
+    const unidbg = plugins.unidbg || { label: "Unidbg Sidecar Pool", status: "DISABLED" };
+
+    const tCalls = Number(triage.calls || 0);
+    const tErrors = Number(triage.errors || 0);
+    const tSuccess = triage.success_rate != null ? Number(triage.success_rate).toFixed(1) + "%" : "--";
+    const tLat = tCalls > 0
+      ? fmtMs(triage.avg_latency_ms) + " / " + fmtMs(triage.p95_latency_ms)
+      : "-- / --";
+    const tBreaker = String(triage.breaker_state || "closed").toUpperCase() +
+      (triage.consecutive_failures > 0 ? " (" + triage.consecutive_failures + "f)" : "");
+    const tRules = String(triage.rulesets_count || 0) + " / " + String(triage.presets_count || 0);
+
+    const uWorkersTotal = Number(unidbg.workers_total || 0);
+    const uWorkersHealthy = Number(unidbg.workers_healthy || 0);
+    const uWorkersBusy = Number(unidbg.workers_busy || 0);
+    const uJobs = Number(unidbg.total_jobs != null ? unidbg.total_jobs : (unidbg.calls || 0));
+    const uFailed = Number(unidbg.failed_jobs != null ? unidbg.failed_jobs : (unidbg.errors || 0));
+    const uSuccess = unidbg.success_rate != null ? Number(unidbg.success_rate).toFixed(1) + "%" : "--";
+    const uLat = Number(unidbg.avg_latency_ms || 0) > 0 ? fmtMs(unidbg.avg_latency_ms) : "--";
+    const uQuarantine = Number(unidbg.quarantined_samples || 0);
+    const uBreaker = String(unidbg.breaker_state || "closed").toUpperCase();
+
+    const slots = Array.isArray(unidbg.worker_slots) ? unidbg.worker_slots : [];
+    const slotsHtml = slots.length > 0
+      ? '<div class="slot-dots" aria-label="Worker slots">' + slots.map(function (s) {
+          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+
+    $("plugins-container").innerHTML =
+      '<div class="plugin-card">' +
+        '<div class="plugin-top">' +
+          '<span class="plugin-name" title="' + esc(triage.label || "Triage Decision Engine") + '">' + esc(triage.label || "Triage Decision Engine") + "</span>" +
+          pluginBadge(triage.status) +
+        "</div>" +
+        '<div class="plugin-kv-grid">' +
+          renderKv("Model", triage.model || "--") +
+          renderKv("Breaker", tBreaker) +
+          renderKv("Calls / Err", tCalls + " / " + tErrors) +
+          renderKv("Success", tSuccess) +
+          renderKv("Avg / P95", tLat) +
+          renderKv("Rules / Presets", tRules) +
+        "</div>" +
+      "</div>" +
+      '<div class="plugin-card">' +
+        '<div class="plugin-top">' +
+          '<span class="plugin-name" title="' + esc(unidbg.label || "Unidbg Sidecar Pool") + '">' + esc(unidbg.label || "Unidbg Sidecar Pool") + "</span>" +
+          pluginBadge(unidbg.status) +
+        "</div>" +
+        '<div class="plugin-kv-grid">' +
+          renderKv("Workers", uWorkersHealthy + "/" + uWorkersTotal + (uWorkersBusy > 0 ? " (" + uWorkersBusy + " busy)" : "")) +
+          renderKv("Breaker", uBreaker) +
+          renderKv("Jobs / Fail", uJobs + " / " + uFailed) +
+          renderKv("Success", uSuccess) +
+          renderKv("Avg Latency", uLat) +
+          renderKv("Quarantine", String(uQuarantine)) +
+        "</div>" +
+        slotsHtml +
+      "</div>";
+  }
+
   function renderSnapshot(data) {
+    state.lastSnapshot = data;
     const engine = data.engine || {};
     const sys = data.system || {};
     const kpi = data.kpi || {};
@@ -2166,11 +2774,15 @@ tbody tr:last-child td {
     $("meta-uptime").textContent = "up " + fmtUptime(engine.uptime_seconds);
 
     // KPIs
-    $("kpi-prog-val").textContent = String(kpi.active_programs || 0) + " / " + String(kpi.restorable_programs || 0);
+    $("kpi-prog-val").textContent = String(kpi.active_programs || 0);
     $("kpi-prog-cap").textContent = kpi.max_open_programs ? ("cap " + kpi.max_open_programs) : "cap --";
+    $("kpi-prog-restorable").textContent = String(kpi.restorable_programs || 0) + " On Disk (Restorable)";
 
     $("kpi-jobs-val").textContent = String(kpi.active_jobs || 0);
-    $("kpi-jobs-total").textContent = String(kpi.total_jobs || 0) + " recent";
+    $("kpi-jobs-total").textContent = String(kpi.total_jobs || 0) + " total";
+    const completedN = Number(kpi.completed_jobs || 0);
+    const failedN = Number(kpi.failed_jobs || 0);
+    $("kpi-jobs-completed").textContent = completedN + " Completed" + (failedN > 0 ? (" / " + failedN + " Failed") : "");
 
     $("kpi-mem-val").textContent = fmtBytes(sys.rss_bytes) + " / " + fmtBytes(sys.memory_total_bytes);
     $("kpi-mem-pct").textContent = Number(sys.rss_percent || 0).toFixed(1) + "%";
@@ -2187,62 +2799,10 @@ tbody tr:last-child td {
     $("kpi-dec-val").textContent = String(dec.active || 0) + " / " + String(dec.idle || 0) + " / " + String(dec.limit || 0);
     $("kpi-dec-hit").textContent = "hit " + Number(dec.hit_rate || 0).toFixed(0) + "%";
 
-    // Programs & Jobs table
-    const programs = Array.isArray(data.programs) ? data.programs : [];
-    const jobs = Array.isArray(data.analysis_jobs) ? data.analysis_jobs : [];
-    $("programs-meta").textContent = programs.length + " programs, " + (kpi.active_jobs || 0) + " active jobs";
-    const pTbody = $("programs-tbody");
-    if (programs.length === 0 && jobs.length === 0) {
-      pTbody.innerHTML = '<tr><td colspan="6" class="empty-row">No open or restorable programs.</td></tr>';
-    } else {
-      const seenPids = {};
-      const rows = programs.map(function (p) {
-        if (p.program_id) seenPids[p.program_id] = true;
-        const j = p.job;
-        let progHtml = '<span class="mono" style="color:var(--text-muted)">--</span>';
-        let elapsedHtml = "--";
-        if (j) {
-          const pct = j.percent != null ? Math.max(0, Math.min(100, Number(j.percent))) : (j.status === "running" ? 15 : 0);
-          const fillCls = j.status === "failed" ? "err" : (j.status === "completed" ? "ok" : "busy");
-          const stageTxt = j.stage || j.message || j.status || "";
-          progHtml =
-            '<div class="prog-cell">' +
-            '<div class="prog-track"><div class="prog-fill ' + fillCls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
-            '<div class="prog-stage" title="' + esc(stageTxt) + '">' + esc(stageTxt) + "</div>" +
-            "</div>";
-          elapsedHtml = fmtElapsed(j.elapsed_seconds);
-        }
-        return (
-          "<tr>" +
-          '<td class="cell-trunc" title="' + esc(p.name) + '">' + esc(p.name) +
-          (p.fat_arch ? ' <span class="badge badge-muted">' + esc(p.fat_arch) + "</span>" : "") + "</td>" +
-          '<td class="mono">' + esc(p.short_id || (p.program_id || "").slice(0, 8)) + "</td>" +
-          "<td>" + stateBadge(p.state) + "</td>" +
-          "<td>" + lockBadge(p.lock_status, p.lock_readers) + "</td>" +
-          "<td>" + progHtml + "</td>" +
-          '<td class="mono">' + esc(elapsedHtml) + "</td>" +
-          "</tr>"
-        );
-      });
-      jobs.forEach(function (j) {
-        if (j.program_id && seenPids[j.program_id]) return;
-        const pct = j.percent != null ? Math.max(0, Math.min(100, Number(j.percent))) : (j.status === "running" ? 15 : 0);
-        const fillCls = j.status === "failed" ? "err" : (j.status === "completed" ? "ok" : "busy");
-        const stageTxt = j.stage || j.message || j.status || "";
-        rows.push(
-          "<tr>" +
-          '<td class="cell-trunc">job:' + esc(j.short_job_id || j.job_id || "--") + "</td>" +
-          '<td class="mono">' + esc(j.short_program_id || (j.program_id || "").slice(0, 8) || "--") + "</td>" +
-          "<td>" + stateBadge(j.status) + "</td>" +
-          "<td>" + lockBadge("idle", 0) + "</td>" +
-          '<td><div class="prog-cell"><div class="prog-track"><div class="prog-fill ' + fillCls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
-          '<div class="prog-stage" title="' + esc(stageTxt) + '">' + esc(stageTxt) + "</div></div></td>" +
-          '<td class="mono">' + esc(fmtElapsed(j.elapsed_seconds)) + "</td>" +
-          "</tr>"
-        );
-      });
-      pTbody.innerHTML = rows.join("");
-    }
+    // Sections
+    renderProgramsSection(data);
+    renderPluginsSection(data);
+    renderErrorsSection(data);
 
     // Tools table
     const tools = Array.isArray(data.tools) ? data.tools : [];
@@ -2256,7 +2816,7 @@ tbody tr:last-child td {
         const errPct = Number(t.error_rate || 0);
         const errBadge = errPct > 0
           ? '<span class="badge badge-err">' + errPct.toFixed(1) + "%</span>"
-          : '<span class="mono" style="color:var(--text-muted)">0.0%</span>';
+          : '<span class="mono text-muted">0.0%</span>';
         return (
           "<tr>" +
           '<td class="mono cell-trunc" title="' + esc(t.tool) + '">' + esc(t.tool) + "</td>" +
@@ -2267,62 +2827,6 @@ tbody tr:last-child td {
           '<td class="lat-bar-cell">' + renderLatencyBarSvg(t.p50_ms, t.p95_ms, t.max_ms, scaleMax) + "</td>" +
           "<td>" + errBadge + "</td>" +
           "</tr>"
-        );
-      }).join("");
-    }
-
-    // Plugins & Sidecars
-    const plugins = data.plugins || {};
-    const triage = plugins.triage || { label: "Triage Decision Engine", status: "DISABLED" };
-    const unidbg = plugins.unidbg || { label: "Unidbg Sidecar Pool", status: "DISABLED" };
-
-    const triageMeta = [];
-    if (triage.model) triageMeta.push("model=" + triage.model);
-    if (triage.rulesets_count) triageMeta.push("rulesets=" + triage.rulesets_count);
-    if (triage.hit_rate != null) triageMeta.push("hit=" + Number(triage.hit_rate).toFixed(0) + "%");
-    if (triage.consecutive_failures > 0) triageMeta.push("fail=" + triage.consecutive_failures);
-
-    const unidbgMeta = [];
-    unidbgMeta.push("workers=" + (unidbg.workers_healthy || 0) + "/" + (unidbg.workers_total || 0));
-    if (unidbg.workers_busy > 0) unidbgMeta.push("busy=" + unidbg.workers_busy);
-    if (unidbg.hit_rate != null) unidbgMeta.push("hit=" + Number(unidbg.hit_rate).toFixed(0) + "%");
-    if (unidbg.calls > 0) unidbgMeta.push("calls=" + unidbg.calls);
-
-    const slots = Array.isArray(unidbg.worker_slots) ? unidbg.worker_slots : [];
-    const slotsHtml = slots.length > 0
-      ? '<div class="slot-dots" aria-label="Worker slots">' + slots.map(function (s) {
-          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
-          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
-        }).join("") + "</div>"
-      : "";
-
-    $("plugins-container").innerHTML =
-      '<div class="plugin-row">' +
-        '<div class="plugin-top"><span class="plugin-name">' + esc(triage.label || "Triage Decision Engine") + "</span>" + pluginBadge(triage.status) + "</div>" +
-        '<div class="plugin-meta">' + (triageMeta.length ? triageMeta.map(esc).join(" &middot; ") : "inactive") + "</div>" +
-      "</div>" +
-      '<div class="plugin-row">' +
-        '<div class="plugin-top"><span class="plugin-name">' + esc(unidbg.label || "Unidbg Sidecar Pool") + "</span>" + pluginBadge(unidbg.status) + "</div>" +
-        '<div class="plugin-meta">' + unidbgMeta.map(esc).join(" &middot; ") + "</div>" +
-        slotsHtml +
-      "</div>";
-
-    // Live Error Feed
-    const errors = Array.isArray(data.recent_errors) ? data.recent_errors : [];
-    $("errors-meta").textContent = errors.length + " recent";
-    const errEl = $("errors-container");
-    if (errors.length === 0) {
-      errEl.innerHTML = '<div class="empty-row">No recent errors.</div>';
-    } else {
-      errEl.innerHTML = errors.map(function (e) {
-        return (
-          '<div class="error-item">' +
-            '<div class="error-head">' +
-              '<span class="error-tool">' + esc(e.tool) + ' <span class="badge badge-err">' + esc(e.error_code || "ERROR") + "</span></span>" +
-              '<span class="error-ts">' + esc(fmtTimeShort(e.ts)) + "</span>" +
-            "</div>" +
-            '<div class="error-msg">' + esc(e.message || "") + "</div>" +
-          "</div>"
         );
       }).join("");
     }
@@ -2380,14 +2884,45 @@ tbody tr:last-child td {
   }
 
   // Controls wiring
-  document.querySelectorAll(".seg-btn").forEach(function (btn) {
+  document.querySelectorAll("[data-interval]").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      document.querySelectorAll(".seg-btn").forEach(function (b) { b.classList.remove("active"); });
+      document.querySelectorAll("[data-interval]").forEach(function (b) { b.classList.remove("active"); });
       btn.classList.add("active");
       state.intervalMs = Number(btn.getAttribute("data-interval") || 0);
       state.failCount = 0;
       scheduleNext();
       if (state.intervalMs > 0) fetchSnapshot();
+    });
+  });
+
+  $("btn-theme").addEventListener("click", function () {
+    applyTheme(state.theme === "dark" ? "light" : "dark");
+  });
+
+  document.querySelectorAll("[data-prog-tab]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll("[data-prog-tab]").forEach(function (b) {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
+      btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
+      state.programTab = btn.getAttribute("data-prog-tab") || "active";
+      if (state.lastSnapshot) renderProgramsSection(state.lastSnapshot);
+    });
+  });
+
+  $("programs-search").addEventListener("input", function (ev) {
+    state.programSearch = ev.target.value || "";
+    if (state.lastSnapshot) renderProgramsSection(state.lastSnapshot);
+  });
+
+  document.querySelectorAll("[data-err-filter]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll("[data-err-filter]").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+      state.errorFilter = btn.getAttribute("data-err-filter") || "all";
+      if (state.lastSnapshot) renderErrorsSection(state.lastSnapshot);
     });
   });
 
@@ -2443,6 +2978,7 @@ tbody tr:last-child td {
     }
   });
 
+  applyTheme(state.theme);
   updateAuthButton();
   fetchSnapshot();
 })();

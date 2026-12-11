@@ -1,0 +1,2458 @@
+"""Real-time read-only operational monitoring dashboard & metrics aggregator for ghidra-mcp.
+
+Zero external runtime or frontend CDN dependencies: renders a self-contained HTML5/CSS/JS
+engineering telemetry workbench and collects lock-safe runtime snapshots.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+import math
+import os
+from pathlib import Path
+import re
+import resource
+import sys
+import time
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Secret & host-path redaction helpers
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_KEY_PARTS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "auth",
+    "cookie",
+    "api_key",
+    "apikey",
+    "credential",
+    "private_key",
+)
+
+_BEARER_SECRET_RE = re.compile(r"\b(Bearer|Basic)\s+\S+", re.IGNORECASE)
+_KV_SECRET_RE = re.compile(
+    r"\b([A-Za-z0-9_.-]*(?:token|secret|password|passwd|auth|cookie|api_key|apikey)[A-Za-z0-9_.-]*)"
+    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)",
+    re.IGNORECASE,
+)
+_ENV_TOKEN_RE = re.compile(
+    r"\b(GHIDRA_MCP_[A-Z0-9_]*(?:TOKEN|KEY|SECRET|PASSWORD)[A-Z0-9_]*)\s*=\s*\S+",
+    re.IGNORECASE,
+)
+
+# Host filesystem path patterns (POSIX absolute paths, Windows drive/UNC paths, home paths, file://).
+_FILE_URI_RE = re.compile(r"file://[^\s'\",;)\]}]+", re.IGNORECASE)
+_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\",;)\]}]*")
+_UNC_PATH_RE = re.compile(r"\\\\[^\s'\",;)\]}]+")
+_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])~[A-Za-z0-9_.-]*/[^\s'\",;)\]}]*")
+_POSIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:\-])/(?:Users|home|tmp|var|opt|srv|data|workspace|root|mnt|private|etc|usr|Volumes|media|proc|sys|run|app|files|outbox)(?:/[^\s'\",;)\]}]*)?"
+)
+_GENERIC_ABS_POSIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:\-/])/[A-Za-z0-9._-]+/[A-Za-z0-9._/\-]+"
+)
+
+_MAX_MESSAGE_CHARS = 240
+_MAX_RECENT_ERRORS = 40
+_MAX_PROGRAMS = 200
+_MAX_JOBS = 100
+_MAX_TOOLS = 64
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lower = key.lower()
+    return any(part in lower for part in _SENSITIVE_KEY_PARTS)
+
+
+def _collect_secret_literals(service: Any) -> tuple[str, ...]:
+    """Gather configured secret literals (tokens/API keys) to scrub from any output string."""
+
+    secrets: set[str] = set()
+    settings = getattr(service, "settings", None)
+    if settings is not None:
+        for attr in ("auth_token", "triage_api_key", "api_key"):
+            val = getattr(settings, attr, None)
+            if isinstance(val, str) and len(val.strip()) >= 4:
+                secrets.add(val.strip())
+
+    triage = getattr(service, "triage_plugin", None)
+    triage_cfg = getattr(triage, "config", None) if triage is not None else None
+    if triage_cfg is not None:
+        for attr in ("api_key", "auth_token", "token"):
+            val = getattr(triage_cfg, attr, None)
+            if isinstance(val, str) and len(val.strip()) >= 4:
+                secrets.add(val.strip())
+
+    for env_key, env_val in os.environ.items():
+        upper = env_key.upper()
+        if any(
+            marker in upper
+            for marker in ("TOKEN", "SECRET", "API_KEY", "APIKEY", "PASSWORD", "PASSWD")
+        ):
+            cleaned = env_val.strip()
+            if len(cleaned) >= 4:
+                secrets.add(cleaned)
+
+    return tuple(sorted(secrets, key=len, reverse=True))
+
+
+def _collect_host_roots(service: Any, hardware_profile: Any) -> tuple[str, ...]:
+    """Gather configured host filesystem roots so they are never leaked in snapshots."""
+
+    candidates: list[Any] = []
+    settings = getattr(service, "settings", None)
+    if settings is not None:
+        for attr in ("install_dir", "storage_root", "input_root", "rules_dir"):
+            candidates.append(getattr(settings, attr, None))
+    workspace = getattr(service, "workspace", None)
+    if workspace is not None:
+        for attr in ("project_location", "input_root"):
+            candidates.append(getattr(workspace, attr, None))
+    if hardware_profile is not None:
+        candidates.append(getattr(hardware_profile, "tmpfs_dir", None))
+
+    forms: set[str] = set()
+    for item in candidates:
+        if item is None:
+            continue
+        try:
+            p = Path(item)
+        except TypeError:
+            continue
+        for raw in (str(p), os.path.abspath(p)):
+            cleaned = raw.rstrip("/\\")
+            if cleaned and len(cleaned) > 1:
+                forms.add(cleaned)
+        try:
+            resolved = str(p.resolve()).rstrip("/\\")
+            if resolved and len(resolved) > 1:
+                forms.add(resolved)
+        except (OSError, RuntimeError):
+            pass
+
+    return tuple(sorted(forms, key=len, reverse=True))
+
+
+def _redact_text(
+    value: Any,
+    *,
+    secret_literals: tuple[str, ...] = (),
+    host_roots: tuple[str, ...] = (),
+    max_chars: int = _MAX_MESSAGE_CHARS,
+) -> str:
+    """Scrub secrets and host filesystem paths from free-form text."""
+
+    if value is None:
+        return ""
+    text = " ".join(str(value).split())
+    if not text:
+        return ""
+
+    for secret in secret_literals:
+        if secret in text:
+            text = text.replace(secret, "<redacted>")
+
+    text = _BEARER_SECRET_RE.sub(r"\1 <redacted>", text)
+    text = _ENV_TOKEN_RE.sub(r"\1=<redacted>", text)
+    text = _KV_SECRET_RE.sub(r"\1\2<redacted>", text)
+
+    for root in host_roots:
+        if root in text:
+            text = text.replace(root, "<path>")
+
+    text = _FILE_URI_RE.sub("<path>", text)
+    text = _WINDOWS_PATH_RE.sub("<path>", text)
+    text = _UNC_PATH_RE.sub("<path>", text)
+    text = _HOME_PATH_RE.sub("<path>", text)
+    text = _POSIX_PATH_RE.sub("<path>", text)
+    text = _GENERIC_ABS_POSIX_RE.sub("<path>", text)
+
+    if len(text) > max_chars:
+        return text[: max(0, max_chars - 3)] + "..."
+    return text
+
+
+def _safe_program_name(
+    raw_name: Any,
+    *,
+    secret_literals: tuple[str, ...] = (),
+    host_roots: tuple[str, ...] = (),
+) -> str:
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return "unnamed"
+    cleaned = raw_name.strip()
+    # If a path was somehow placed into a program name, keep only the basename.
+    if "/" in cleaned or "\\" in cleaned:
+        cleaned = cleaned.replace("\\", "/").rsplit("/", 1)[-1] or "unnamed"
+    return _redact_text(
+        cleaned,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+        max_chars=96,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Host / process resource readers (pure stdlib, lock-free)
+# ---------------------------------------------------------------------------
+
+
+def _read_process_rss_bytes() -> int:
+    """Read current process RSS in bytes via /proc/self/status or resource.getrusage."""
+
+    try:
+        status_text = Path("/proc/self/status").read_text(encoding="utf-8", errors="replace")
+        for line in status_text.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    kb = int(parts[1])
+                    if kb > 0:
+                        return kb * 1024
+                break
+    except (OSError, ValueError):
+        pass
+
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        rss = int(usage.ru_maxrss)
+        if rss > 0:
+            # macOS reports ru_maxrss in bytes; Linux reports KiB.
+            return rss if sys.platform == "darwin" else rss * 1024
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    return 0
+
+
+def _read_system_memory_bytes(hardware_profile: Any = None) -> tuple[int, int | None]:
+    """Return (total_bytes, available_bytes_or_None) without touching external deps."""
+
+    total_bytes = 0
+    if hardware_profile is not None:
+        raw_mem = getattr(hardware_profile, "memory_bytes", None)
+        if isinstance(raw_mem, (int, float)) and raw_mem > 0:
+            total_bytes = int(raw_mem)
+
+    avail_bytes: int | None = None
+    try:
+        meminfo = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        for line in meminfo.splitlines():
+            if line.startswith("MemTotal:") and total_bytes <= 0:
+                parts = line.split()
+                if len(parts) >= 2:
+                    total_bytes = int(parts[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    avail_bytes = int(parts[1]) * 1024
+    except (OSError, ValueError):
+        pass
+
+    if total_bytes <= 0 and hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                total_bytes = page_size * phys_pages
+        except (OSError, ValueError):
+            pass
+
+    return max(0, total_bytes), avail_bytes
+
+
+def _read_loadavg() -> tuple[float, float, float] | None:
+    try:
+        la = os.getloadavg()
+        return (round(float(la[0]), 2), round(float(la[1]), 2), round(float(la[2]), 2))
+    except (OSError, AttributeError):
+        return None
+
+
+def _compute_uptime_seconds(started_at: float | None) -> float:
+    if started_at is None:
+        return 0.0
+    try:
+        val = float(started_at)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val < 0:
+        return 0.0
+    # Epoch seconds (> 1e9) vs monotonic seconds.
+    now = time.time() if val > 1_000_000_000 else time.monotonic()
+    return round(max(0.0, now - val), 1)
+
+
+# ---------------------------------------------------------------------------
+# Lock-safe subsystem collectors
+# ---------------------------------------------------------------------------
+
+
+def _inspect_program_locks(service: Any) -> dict[str, dict[str, Any]]:
+    """Non-blocking snapshot of ProgramLocks state per program_id."""
+
+    locks = getattr(service, "program_locks", None)
+    if locks is None:
+        workspace = getattr(service, "workspace", None)
+        locks = getattr(workspace, "_program_locks", None) if workspace is not None else None
+    if locks is None:
+        jobs = getattr(service, "analysis_jobs", None)
+        locks = getattr(jobs, "_locks", None) if jobs is not None else None
+    if locks is None:
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    mutex = getattr(locks, "_mutex", None)
+    slots = getattr(locks, "_slots", None)
+    if mutex is not None and isinstance(slots, dict):
+        try:
+            with mutex:
+                for pid, slot in slots.items():
+                    writer = bool(getattr(slot, "writer", False))
+                    readers = int(getattr(slot, "readers", 0) or 0)
+                    r_wait = len(getattr(slot, "read_waiters", ()) or ())
+                    w_wait = len(getattr(slot, "write_waiters", ()) or ())
+                    if writer:
+                        state = "write"
+                    elif readers > 0:
+                        state = "read"
+                    elif w_wait > 0 or r_wait > 0:
+                        state = "queued"
+                    else:
+                        state = "idle"
+                    result[str(pid)] = {
+                        "state": state,
+                        "readers": readers,
+                        "writer": writer,
+                        "read_waiters": r_wait,
+                        "write_waiters": w_wait,
+                    }
+        except Exception:
+            return {}
+    return result
+
+
+def _collect_jobs(
+    service: Any,
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    manager = getattr(service, "analysis_jobs", None)
+    if manager is None:
+        return []
+    list_status = getattr(manager, "list_status", None)
+    if not callable(list_status):
+        return []
+    try:
+        raw_jobs = list_status(limit=_MAX_JOBS)
+    except Exception:
+        return []
+    if not isinstance(raw_jobs, Sequence):
+        return []
+
+    jobs: list[dict[str, Any]] = []
+    for item in raw_jobs[:_MAX_JOBS]:
+        if not isinstance(item, Mapping):
+            continue
+        job_id = str(item.get("analysis_job_id") or item.get("job_id") or "")
+        program_id = str(item.get("program_id") or "")
+        status = str(item.get("status") or "unknown").lower()
+        prog_obj = item.get("progress")
+        progress_val: int | None = None
+        maximum_val: int | None = None
+        pct: float | None = None
+        elapsed_s: float | None = None
+        eta_s: float | None = None
+        message = ""
+
+        if isinstance(prog_obj, Mapping):
+            raw_p = prog_obj.get("progress")
+            raw_m = prog_obj.get("maximum")
+            if isinstance(raw_p, (int, float)):
+                progress_val = int(raw_p)
+            if isinstance(raw_m, (int, float)) and raw_m > 0:
+                maximum_val = int(raw_m)
+            if progress_val is not None and maximum_val is not None and maximum_val > 0:
+                pct = round(max(0.0, min(100.0, (progress_val / maximum_val) * 100.0)), 1)
+            raw_elapsed = prog_obj.get("elapsed_seconds")
+            if isinstance(raw_elapsed, (int, float)):
+                elapsed_s = round(max(0.0, float(raw_elapsed)), 1)
+            raw_eta = prog_obj.get("eta_seconds")
+            if isinstance(raw_eta, (int, float)):
+                eta_s = round(max(0.0, float(raw_eta)), 1)
+            message = _redact_text(
+                prog_obj.get("message") or "",
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=140,
+            )
+
+        if pct is None:
+            if status == "completed":
+                pct = 100.0
+            elif status == "queued":
+                pct = 0.0
+
+        stage = _redact_text(
+            item.get("last_stage") or item.get("stage") or "",
+            secret_literals=secret_literals,
+            host_roots=host_roots,
+            max_chars=96,
+        )
+        error_text = _redact_text(
+            item.get("error") or "",
+            secret_literals=secret_literals,
+            host_roots=host_roots,
+            max_chars=160,
+        )
+
+        jobs.append(
+            {
+                "job_id": job_id,
+                "short_job_id": job_id[:8] if job_id else "",
+                "program_id": program_id,
+                "short_program_id": program_id[:8] if program_id else "",
+                "status": status,
+                "stage": stage or None,
+                "message": message or None,
+                "progress": progress_val,
+                "maximum": maximum_val,
+                "percent": pct,
+                "elapsed_seconds": elapsed_s,
+                "eta_seconds": eta_s,
+                "error": error_text or None,
+            }
+        )
+    return jobs
+
+
+def _collect_programs(
+    service: Any,
+    lock_map: Mapping[str, Mapping[str, Any]],
+    jobs: Sequence[Mapping[str, Any]],
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Return (programs_list, active_count, restorable_count) without blocking on JVM."""
+
+    workspace = getattr(service, "workspace", None)
+    if workspace is None:
+        return [], 0, 0
+
+    raw_programs: list[Mapping[str, Any]] = []
+    list_open = getattr(workspace, "list_open", None)
+    if callable(list_open):
+        try:
+            res = list_open(include_restorable=True)
+            if isinstance(res, Sequence):
+                raw_programs = [p for p in res if isinstance(p, Mapping)]
+        except TypeError:
+            try:
+                res = list_open()
+                if isinstance(res, Sequence):
+                    raw_programs = [p for p in res if isinstance(p, Mapping)]
+            except Exception:
+                raw_programs = []
+        except Exception:
+            raw_programs = []
+
+    # Map latest job per program_id (preferring active jobs over terminal ones).
+    job_by_pid: dict[str, Mapping[str, Any]] = {}
+    for job in jobs:
+        pid = str(job.get("program_id") or "")
+        if not pid:
+            continue
+        existing = job_by_pid.get(pid)
+        if existing is None:
+            job_by_pid[pid] = job
+        else:
+            cur_active = job.get("status") in {"running", "queued", "cancelling"}
+            prev_active = existing.get("status") in {"running", "queued", "cancelling"}
+            if cur_active and not prev_active:
+                job_by_pid[pid] = job
+
+    active_count = 0
+    restorable_count = 0
+    out: list[dict[str, Any]] = []
+    locks_obj = getattr(service, "program_locks", None)
+    for entry in raw_programs[:_MAX_PROGRAMS]:
+        pid = str(entry.get("program_id") or "")
+        state = str(entry.get("state") or "active").lower()
+        if state == "restorable":
+            restorable_count += 1
+        else:
+            active_count += 1
+
+        lock_info = lock_map.get(pid)
+        if lock_info is not None:
+            lock_state = str(lock_info.get("state", "idle"))
+            lock_readers = int(lock_info.get("readers", 0))
+        elif locks_obj is not None and pid:
+            lock_readers = 0
+            try:
+                if callable(getattr(locks_obj, "is_write_held", None)) and locks_obj.is_write_held(
+                    pid
+                ):
+                    lock_state = "write"
+                elif callable(getattr(locks_obj, "is_held", None)) and locks_obj.is_held(pid):
+                    lock_state = "read"
+                    lock_readers = 1
+                else:
+                    lock_state = "idle"
+            except Exception:
+                lock_state = "idle"
+        else:
+            lock_state = "idle"
+            lock_readers = 0
+
+        job = job_by_pid.get(pid)
+        display_state = state
+        if job is not None and job.get("status") in {"running", "queued", "cancelling"}:
+            display_state = "analyzing"
+
+        out.append(
+            {
+                "program_id": pid,
+                "short_id": pid[:8] if pid else "",
+                "name": _safe_program_name(
+                    entry.get("name"),
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                ),
+                "state": display_state,
+                "fat_arch": str(entry["fat_arch"]) if entry.get("fat_arch") else None,
+                "lock_status": lock_state,
+                "lock_readers": lock_readers,
+                "job": (
+                    {
+                        "job_id": job.get("short_job_id"),
+                        "status": job.get("status"),
+                        "stage": job.get("stage"),
+                        "message": job.get("message"),
+                        "percent": job.get("percent"),
+                        "elapsed_seconds": job.get("elapsed_seconds"),
+                        "eta_seconds": job.get("eta_seconds"),
+                    }
+                    if job is not None
+                    else None
+                ),
+            }
+        )
+
+    # Sort: analyzing first, then active, then restorable.
+    order = {"analyzing": 0, "active": 1, "restorable": 2}
+    out.sort(key=lambda p: (order.get(p["state"], 3), p["name"].lower()))
+    return out, active_count, restorable_count
+
+
+def _collect_decompiler_pool(service: Any, hardware_profile: Any = None) -> dict[str, Any]:
+    default_limit = int(getattr(hardware_profile, "decompiler_live_limit", 0) or 0)
+    pool_stats: Mapping[str, Any] | None = None
+
+    workspace = getattr(service, "workspace", None)
+    if workspace is not None:
+        cache_stats_fn = getattr(workspace, "cache_stats", None)
+        if callable(cache_stats_fn):
+            try:
+                cs = cache_stats_fn()
+                if isinstance(cs, Mapping) and isinstance(cs.get("decompiler_pool"), Mapping):
+                    pool_stats = cs["decompiler_pool"]
+            except Exception:
+                pool_stats = None
+
+        if pool_stats is None:
+            pool = getattr(workspace, "_decompiler_pool", None)
+            stats_fn = getattr(pool, "stats", None) if pool is not None else None
+            if callable(stats_fn):
+                try:
+                    raw = stats_fn()
+                    if isinstance(raw, Mapping):
+                        pool_stats = raw
+                except Exception:
+                    pool_stats = None
+
+    if pool_stats is None:
+        return {
+            "active": 0,
+            "idle": 0,
+            "live": 0,
+            "limit": default_limit,
+            "hits": 0,
+            "misses": 0,
+            "hit_rate": 0.0,
+            "evictions": 0,
+            "recycled": 0,
+        }
+
+    active = int(pool_stats.get("in_use", pool_stats.get("active", 0)) or 0)
+    idle = int(pool_stats.get("idle", 0) or 0)
+    live = int(pool_stats.get("live", active + idle) or 0)
+    limit = int(pool_stats.get("max_total", pool_stats.get("limit", default_limit)) or 0)
+    hits = int(pool_stats.get("hits", 0) or 0)
+    misses = int(pool_stats.get("misses", 0) or 0)
+    total_lookups = hits + misses
+    hit_rate = round((hits / total_lookups) * 100.0, 1) if total_lookups > 0 else 0.0
+
+    return {
+        "active": active,
+        "idle": idle,
+        "live": live,
+        "limit": limit,
+        "hits": hits,
+        "misses": misses,
+        "hit_rate": hit_rate,
+        "evictions": int(pool_stats.get("evictions", 0) or 0),
+        "recycled": int(pool_stats.get("recycled", 0) or 0),
+    }
+
+
+def _collect_triage_plugin(
+    service: Any,
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> dict[str, Any]:
+    plugin = getattr(service, "triage_plugin", None)
+    if plugin is None:
+        return {
+            "name": "triage",
+            "label": "Triage Decision Engine",
+            "enabled": False,
+            "status": "DISABLED",
+            "model": None,
+            "breaker_state": "closed",
+            "consecutive_failures": 0,
+            "cooldown_remaining_seconds": 0.0,
+            "rulesets_count": 0,
+            "presets_count": 0,
+            "hit_rate": None,
+        }
+
+    summary: Mapping[str, Any] = {}
+    summary_fn = getattr(plugin, "status_summary", None)
+    if callable(summary_fn):
+        try:
+            raw = summary_fn()
+            if isinstance(raw, Mapping):
+                summary = raw
+        except Exception:
+            summary = {}
+
+    enabled = bool(summary.get("enabled", getattr(plugin, "enabled", False)))
+    cb = summary.get("circuit_breaker")
+    if not isinstance(cb, Mapping):
+        cb_obj = getattr(plugin, "circuit_breaker", None)
+        cb_fn = getattr(cb_obj, "status", None) if cb_obj is not None else None
+        if callable(cb_fn):
+            try:
+                raw_cb = cb_fn()
+                if isinstance(raw_cb, Mapping):
+                    cb = raw_cb
+            except Exception:
+                cb = {}
+    cb_map: Mapping[str, Any] = cb if isinstance(cb, Mapping) else {}
+    breaker_state = str(cb_map.get("state", "closed")).lower()
+    consecutive_failures = int(cb_map.get("consecutive_failures", 0) or 0)
+    cooldown = round(float(cb_map.get("cooldown_remaining_seconds", 0.0) or 0.0), 1)
+
+    if not enabled:
+        status = "DISABLED"
+    elif breaker_state == "open":
+        status = "BREAKER OPEN"
+    else:
+        status = "CONNECTED"
+
+    model_raw = summary.get("model")
+    model = (
+        _redact_text(model_raw, secret_literals=secret_literals, host_roots=host_roots, max_chars=64)
+        if model_raw
+        else None
+    )
+    rulesets = summary.get("rulesets")
+    presets = summary.get("presets")
+
+    hit_rate: float | None = None
+    hits = summary.get("cache_hits")
+    misses = summary.get("cache_misses")
+    if isinstance(hits, (int, float)) and isinstance(misses, (int, float)) and (hits + misses) > 0:
+        hit_rate = round((float(hits) / float(hits + misses)) * 100.0, 1)
+
+    return {
+        "name": "triage",
+        "label": "Triage Decision Engine",
+        "enabled": enabled,
+        "status": status,
+        "model": model,
+        "breaker_state": breaker_state,
+        "consecutive_failures": consecutive_failures,
+        "cooldown_remaining_seconds": cooldown,
+        "rulesets_count": len(rulesets) if isinstance(rulesets, Sequence) else 0,
+        "presets_count": len(presets) if isinstance(presets, Sequence) else 0,
+        "hit_rate": hit_rate,
+    }
+
+
+def _collect_unidbg_plugin(
+    service: Any,
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> dict[str, Any]:
+    plugin = getattr(service, "unidbg_plugin", None) or getattr(service, "unidbg", None)
+    if plugin is None:
+        return {
+            "name": "unidbg",
+            "label": "Unidbg Sidecar Pool",
+            "enabled": False,
+            "status": "DISABLED",
+            "breaker_state": "closed",
+            "consecutive_failures": 0,
+            "workers_total": 0,
+            "workers_healthy": 0,
+            "workers_busy": 0,
+            "worker_slots": [],
+            "hit_rate": None,
+            "calls": 0,
+            "errors": 0,
+        }
+
+    summary: Mapping[str, Any] = {}
+    for fn_name in ("status_summary", "stats", "status"):
+        fn = getattr(plugin, fn_name, None)
+        if callable(fn):
+            try:
+                raw = fn()
+                if isinstance(raw, Mapping):
+                    summary = raw
+                    break
+            except Exception:
+                continue
+
+    enabled = bool(summary.get("enabled", getattr(plugin, "enabled", False)))
+    cb = summary.get("circuit_breaker")
+    if not isinstance(cb, Mapping):
+        cb_obj = getattr(plugin, "circuit_breaker", None)
+        cb_fn = getattr(cb_obj, "status", None) if cb_obj is not None else None
+        if callable(cb_fn):
+            try:
+                raw_cb = cb_fn()
+                if isinstance(raw_cb, Mapping):
+                    cb = raw_cb
+            except Exception:
+                cb = {}
+    cb_map: Mapping[str, Any] = cb if isinstance(cb, Mapping) else {}
+    breaker_state = str(cb_map.get("state", "closed")).lower()
+    consecutive_failures = int(cb_map.get("consecutive_failures", 0) or 0)
+
+    raw_workers = summary.get("workers")
+    worker_slots: list[dict[str, Any]] = []
+    if isinstance(raw_workers, Sequence) and not isinstance(raw_workers, (str, bytes)):
+        for idx, w in enumerate(raw_workers[:32]):
+            if isinstance(w, Mapping):
+                w_state = str(w.get("state") or w.get("status") or "idle").lower()
+                if w_state in {"busy", "running", "active"}:
+                    slot_state = "busy"
+                elif w_state in {"down", "unhealthy", "error", "dead", "offline"}:
+                    slot_state = "down"
+                else:
+                    slot_state = "idle"
+                w_name = _redact_text(
+                    w.get("id") or w.get("name") or f"w{idx + 1}",
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=24,
+                )
+                worker_slots.append({"id": w_name, "state": slot_state})
+            elif isinstance(w, str):
+                worker_slots.append({"id": f"w{idx + 1}", "state": "idle"})
+
+    workers_total = int(
+        summary.get("workers_total", summary.get("pool_size", len(worker_slots))) or 0
+    )
+    workers_busy = int(
+        summary.get(
+            "workers_busy",
+            sum(1 for s in worker_slots if s["state"] == "busy"),
+        )
+        or 0
+    )
+    workers_healthy = int(
+        summary.get(
+            "workers_healthy",
+            sum(1 for s in worker_slots if s["state"] != "down")
+            if worker_slots
+            else workers_total,
+        )
+        or 0
+    )
+
+    # Synthesize slot dots if counts were provided without an explicit worker list.
+    if not worker_slots and workers_total > 0:
+        capped_total = min(workers_total, 32)
+        busy_n = min(workers_busy, capped_total)
+        healthy_n = min(workers_healthy, capped_total)
+        idle_n = max(0, healthy_n - busy_n)
+        down_n = max(0, capped_total - healthy_n)
+        for i in range(busy_n):
+            worker_slots.append({"id": f"w{i + 1}", "state": "busy"})
+        for i in range(idle_n):
+            worker_slots.append({"id": f"w{busy_n + i + 1}", "state": "idle"})
+        for i in range(down_n):
+            worker_slots.append({"id": f"w{busy_n + idle_n + i + 1}", "state": "down"})
+
+    if not enabled:
+        status = "DISABLED"
+    elif breaker_state == "open":
+        status = "BREAKER OPEN"
+    else:
+        status = "CONNECTED"
+
+    hits = int(summary.get("cache_hits", summary.get("hits", 0)) or 0)
+    misses = int(summary.get("cache_misses", summary.get("misses", 0)) or 0)
+    hit_rate: float | None = None
+    if isinstance(summary.get("hit_rate"), (int, float)):
+        hit_rate = round(float(summary["hit_rate"]), 1)
+    elif hits + misses > 0:
+        hit_rate = round((hits / (hits + misses)) * 100.0, 1)
+
+    return {
+        "name": "unidbg",
+        "label": "Unidbg Sidecar Pool",
+        "enabled": enabled,
+        "status": status,
+        "breaker_state": breaker_state,
+        "consecutive_failures": consecutive_failures,
+        "workers_total": workers_total,
+        "workers_healthy": workers_healthy,
+        "workers_busy": workers_busy,
+        "worker_slots": worker_slots,
+        "hit_rate": hit_rate,
+        "calls": int(summary.get("calls", summary.get("total_calls", 0)) or 0),
+        "errors": int(summary.get("errors", summary.get("total_errors", 0)) or 0),
+    }
+
+
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return float(sorted_vals[int(k)])
+    return float(sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f))
+
+
+def _normalize_telemetry(
+    service: Any,
+    telemetry_snapshot: dict[str, Any] | None,
+    uptime_seconds: float,
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> dict[str, Any]:
+    raw: Mapping[str, Any] = {}
+    if isinstance(telemetry_snapshot, Mapping):
+        raw = telemetry_snapshot
+    else:
+        telemetry_obj = getattr(service, "telemetry", None)
+        if telemetry_obj is not None:
+            for attr in ("snapshot", "dashboard_snapshot", "stats"):
+                fn = getattr(telemetry_obj, attr, None)
+                if callable(fn):
+                    try:
+                        res = fn()
+                        if isinstance(res, Mapping):
+                            raw = res
+                            break
+                    except Exception:
+                        continue
+
+    tools_out: list[dict[str, Any]] = []
+    raw_tools = raw.get("tools")
+    if isinstance(raw_tools, Mapping):
+        tool_items = [
+            (str(name), data)
+            for name, data in raw_tools.items()
+            if isinstance(data, Mapping)
+        ]
+    elif isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
+        tool_items = [
+            (str(item.get("tool") or item.get("name") or "unknown"), item)
+            for item in raw_tools
+            if isinstance(item, Mapping)
+        ]
+    else:
+        tool_items = []
+
+    sum_calls = 0
+    sum_errors = 0
+    for tool_name, data in tool_items[:_MAX_TOOLS]:
+        calls = int(data.get("calls", data.get("count", 0)) or 0)
+        errors = int(data.get("errors", data.get("error_count", 0)) or 0)
+        sum_calls += calls
+        sum_errors += errors
+
+        latencies = data.get("latencies_ms")
+        sorted_lat: list[float] = []
+        if isinstance(latencies, Sequence) and not isinstance(latencies, (str, bytes)):
+            sorted_lat = sorted(float(v) for v in latencies if isinstance(v, (int, float)))
+
+        p50 = data.get("p50_ms")
+        p95 = data.get("p95_ms")
+        max_ms = data.get("max_ms")
+        if p50 is None and sorted_lat:
+            p50 = _percentile(sorted_lat, 50.0)
+        if p95 is None and sorted_lat:
+            p95 = _percentile(sorted_lat, 95.0)
+        if max_ms is None and sorted_lat:
+            max_ms = sorted_lat[-1]
+
+        err_rate = round((errors / calls) * 100.0, 2) if calls > 0 else 0.0
+        tools_out.append(
+            {
+                "tool": _redact_text(
+                    tool_name,
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=64,
+                ),
+                "calls": calls,
+                "errors": errors,
+                "error_rate": err_rate,
+                "p50_ms": round(float(p50 or 0.0), 1),
+                "p95_ms": round(float(p95 or 0.0), 1),
+                "max_ms": round(float(max_ms or 0.0), 1),
+            }
+        )
+
+    tools_out.sort(key=lambda t: (-t["calls"], -t["p95_ms"], t["tool"]))
+
+    total_calls = int(raw.get("total_calls", sum_calls) or 0)
+    total_errors = int(raw.get("total_errors", sum_errors) or 0)
+    error_rate = round((total_errors / total_calls) * 100.0, 2) if total_calls > 0 else 0.0
+
+    raw_qps = raw.get("qps")
+    if isinstance(raw_qps, (int, float)) and math.isfinite(float(raw_qps)):
+        qps = round(max(0.0, float(raw_qps)), 2)
+    elif uptime_seconds > 0 and total_calls > 0:
+        qps = round(total_calls / uptime_seconds, 2)
+    else:
+        qps = 0.0
+
+    raw_errors = raw.get("recent_errors")
+    if not isinstance(raw_errors, Sequence) or isinstance(raw_errors, (str, bytes)):
+        raw_errors = raw.get("errors")
+    recent_errors: list[dict[str, Any]] = []
+    if isinstance(raw_errors, Sequence) and not isinstance(raw_errors, (str, bytes)):
+        for err in raw_errors[:_MAX_RECENT_ERRORS]:
+            if not isinstance(err, Mapping):
+                continue
+            ts = str(err.get("ts") or err.get("timestamp") or "")
+            tool = _redact_text(
+                err.get("tool") or "unknown",
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=64,
+            )
+            code = _redact_text(
+                err.get("error_code") or err.get("error_type") or err.get("code") or "ERROR",
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=48,
+            )
+            msg = _redact_text(
+                err.get("message") or err.get("error") or "",
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=180,
+            )
+            recent_errors.append(
+                {
+                    "ts": ts,
+                    "tool": tool,
+                    "error_code": code,
+                    "message": msg,
+                }
+            )
+
+    return {
+        "total_calls": total_calls,
+        "total_errors": total_errors,
+        "error_rate": error_rate,
+        "qps": qps,
+        "dropped": int(raw.get("dropped", 0) or 0),
+        "tools": tools_out,
+        "recent_errors": recent_errors,
+    }
+
+
+def _collect_program_limits(service: Any) -> dict[str, int]:
+    workspace = getattr(service, "workspace", None)
+    if workspace is None:
+        return {"max_open": 0, "evictions": 0}
+    cache_stats_fn = getattr(workspace, "cache_stats", None)
+    if callable(cache_stats_fn):
+        try:
+            cs = cache_stats_fn()
+            if isinstance(cs, Mapping) and isinstance(cs.get("programs"), Mapping):
+                p = cs["programs"]
+                return {
+                    "max_open": int(p.get("max_open", 0) or 0),
+                    "evictions": int(p.get("evictions", 0) or 0),
+                }
+        except Exception:
+            pass
+    return {
+        "max_open": int(getattr(workspace, "_max_open_programs", 0) or 0),
+        "evictions": int(getattr(workspace, "_program_evictions", 0) or 0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public API: collect_dashboard_snapshot
+# ---------------------------------------------------------------------------
+
+
+def collect_dashboard_snapshot(
+    service: Any = None,
+    telemetry_snapshot: dict[str, Any] | None = None,
+    hardware_profile: Any = None,
+    started_at: float | None = None,
+    git_commit: str = "unknown",
+    version: str = "0.0.0",
+) -> dict[str, Any]:
+    """Collect a lock-safe, redacted, JSON-serializable operational dashboard snapshot.
+
+    Never acquires JVM locks or ProgramLocks write locks; degrades gracefully when
+    optional components (plugins, telemetry, hardware_profile) are absent.
+    """
+
+    secret_literals = _collect_secret_literals(service)
+    host_roots = _collect_host_roots(service, hardware_profile)
+
+    uptime_seconds = _compute_uptime_seconds(started_at)
+    rss_bytes = _read_process_rss_bytes()
+    sys_total_bytes, sys_avail_bytes = _read_system_memory_bytes(hardware_profile)
+    rss_pct = (
+        round(min(100.0, (rss_bytes / sys_total_bytes) * 100.0), 1)
+        if sys_total_bytes > 0 and rss_bytes > 0
+        else 0.0
+    )
+    loadavg = _read_loadavg()
+    effective_cpus = int(
+        getattr(hardware_profile, "effective_cpus", 0) or os.cpu_count() or 1
+    )
+
+    lock_map = _inspect_program_locks(service)
+    jobs = _collect_jobs(
+        service,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+    programs, active_programs, restorable_programs = _collect_programs(
+        service,
+        lock_map,
+        jobs,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+    program_limits = _collect_program_limits(service)
+    decompiler_pool = _collect_decompiler_pool(service, hardware_profile)
+    triage_status = _collect_triage_plugin(
+        service,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+    unidbg_status = _collect_unidbg_plugin(
+        service,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+    telemetry = _normalize_telemetry(
+        service,
+        telemetry_snapshot,
+        uptime_seconds,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+
+    active_jobs = sum(1 for j in jobs if j["status"] in {"running", "queued", "cancelling"})
+    # Overall engine health indicator
+    if triage_status["status"] == "BREAKER OPEN" or unidbg_status["status"] == "BREAKER OPEN":
+        engine_status = "degraded"
+    elif active_jobs > 0 or decompiler_pool["active"] > 0:
+        engine_status = "busy"
+    else:
+        engine_status = "healthy"
+
+    safe_version = _redact_text(
+        version or "0.0.0",
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+        max_chars=32,
+    )
+    safe_commit = _redact_text(
+        git_commit or "unknown",
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+        max_chars=32,
+    )
+
+    return {
+        "generated_at": _now_iso(),
+        "engine": {
+            "status": engine_status,
+            "version": safe_version,
+            "git_commit": safe_commit,
+            "uptime_seconds": uptime_seconds,
+        },
+        "system": {
+            "rss_bytes": rss_bytes,
+            "memory_total_bytes": sys_total_bytes,
+            "memory_available_bytes": sys_avail_bytes,
+            "rss_percent": rss_pct,
+            "effective_cpus": effective_cpus,
+            "loadavg": list(loadavg) if loadavg is not None else None,
+            "jvm_xmx_gib": int(getattr(hardware_profile, "jvm_xmx_gib", 0) or 0),
+        },
+        "kpi": {
+            "active_programs": active_programs,
+            "restorable_programs": restorable_programs,
+            "max_open_programs": program_limits["max_open"],
+            "active_jobs": active_jobs,
+            "total_jobs": len(jobs),
+            "qps": telemetry["qps"],
+            "total_calls": telemetry["total_calls"],
+            "total_errors": telemetry["total_errors"],
+            "error_rate": telemetry["error_rate"],
+        },
+        "decompiler_pool": decompiler_pool,
+        "programs": programs,
+        "analysis_jobs": jobs,
+        "tools": telemetry["tools"],
+        "plugins": {
+            "triage": triage_status,
+            "unidbg": unidbg_status,
+        },
+        "recent_errors": telemetry["recent_errors"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public API: render_dashboard_html
+# ---------------------------------------------------------------------------
+
+_DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GHIDRA-MCP // ENGINE MONITOR</title>
+<style>
+:root {
+  --bg-canvas: #090b10;
+  --bg-surface: #11151d;
+  --bg-surface-alt: #0d1017;
+  --bg-row-hover: rgba(255, 255, 255, 0.03);
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #e6edf3;
+  --text-secondary: #8b949e;
+  --text-muted: #5b6573;
+  --status-ok: #10b981;
+  --status-ok-bg: rgba(16, 185, 129, 0.12);
+  --status-busy: #f59e0b;
+  --status-busy-bg: rgba(245, 158, 11, 0.12);
+  --status-err: #f43f5e;
+  --status-err-bg: rgba(244, 63, 94, 0.13);
+  --accent: #06b6d4;
+  --accent-bg: rgba(6, 182, 212, 0.12);
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Workbench Shell */
+.shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* Top Telemetry Bar */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  flex-wrap: wrap;
+}
+
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--status-ok);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  animation: pulse-ok 2.2s infinite;
+}
+
+.pulse-dot.busy {
+  background: var(--status-busy);
+  box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45);
+  animation: pulse-busy 1.6s infinite;
+}
+
+.pulse-dot.error {
+  background: var(--status-err);
+  animation: none;
+}
+
+@keyframes pulse-ok {
+  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45); }
+  70% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+
+@keyframes pulse-busy {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.45); }
+  70% { box-shadow: 0 0 0 7px rgba(245, 158, 11, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+
+.brand-title {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.meta-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 2px 7px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 3px;
+  background: var(--bg-canvas);
+  white-space: nowrap;
+}
+
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.seg-group {
+  display: inline-flex;
+  border: 1px solid var(--border-hairline);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 4px 8px;
+  cursor: pointer;
+  border-right: 1px solid var(--border-hairline);
+  transition: background 0.12s, color 0.12s;
+}
+
+.seg-btn:last-child {
+  border-right: none;
+}
+
+.seg-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-row-hover);
+}
+
+.seg-btn.active {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.ctrl-btn {
+  appearance: none;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-hairline);
+  border-radius: 3px;
+  padding: 4px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.ctrl-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-row-hover);
+}
+
+.ctrl-btn.authed {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: var(--status-ok);
+}
+
+.kbd {
+  font-size: 10px;
+  color: var(--text-muted);
+  border: 1px solid var(--border-hairline);
+  border-radius: 2px;
+  padding: 0 3px;
+}
+
+/* Inline Auth / Status Banner (zero blocking modals) */
+.banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 20px;
+  background: var(--bg-surface-alt);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
+}
+
+.banner.visible {
+  display: flex;
+}
+
+.banner.error-banner {
+  border-bottom-color: rgba(244, 63, 94, 0.35);
+  background: rgba(244, 63, 94, 0.06);
+}
+
+.banner-msg {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.banner.error-banner .banner-msg {
+  color: var(--status-err);
+}
+
+.auth-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auth-input {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 3px;
+  width: 240px;
+  outline: none;
+}
+
+.auth-input:focus {
+  border-color: var(--accent);
+}
+
+/* KPI Strip (single hairline grid, no nested cards) */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.kpi-tile {
+  padding: 12px 18px;
+  border-right: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.kpi-tile:last-child {
+  border-right: none;
+}
+
+.kpi-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.kpi-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-sub {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kpi-bar-wrap {
+  margin-top: 2px;
+  height: 6px;
+  width: 100%;
+}
+
+/* Main Split Grid */
+.workspace {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
+  min-height: 0;
+}
+
+.primary-pane {
+  border-right: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rail-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-surface-alt);
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+
+.section:last-child {
+  border-bottom: none;
+  flex: 1;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 18px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.section-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Tables */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+th {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+td {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  vertical-align: middle;
+  color: var(--text-primary);
+}
+
+tbody tr:hover {
+  background: var(--bg-row-hover);
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.cell-trunc {
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.empty-row {
+  text-align: center;
+  color: var(--text-muted);
+  padding: 24px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Badges & Pills */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.badge-ok {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+}
+
+.badge-busy {
+  color: var(--status-busy);
+  background: var(--status-busy-bg);
+}
+
+.badge-err {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+
+.badge-accent {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.badge-muted {
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+/* Inline Analysis Progress */
+.prog-cell {
+  min-width: 170px;
+}
+
+.prog-track {
+  height: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  border-radius: 2px;
+  overflow: hidden;
+  margin-bottom: 3px;
+}
+
+.prog-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.prog-fill.busy {
+  background: var(--status-busy);
+}
+
+.prog-fill.ok {
+  background: var(--status-ok);
+}
+
+.prog-fill.err {
+  background: var(--status-err);
+}
+
+.prog-stage {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+/* Latency Bars */
+.lat-bar-cell {
+  min-width: 140px;
+}
+
+.lat-svg {
+  display: block;
+  width: 100%;
+  height: 14px;
+}
+
+/* Plugins Rail */
+.plugin-row {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plugin-row:last-child {
+  border-bottom: none;
+}
+
+.plugin-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.plugin-name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.plugin-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.slot-dots {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.slot-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--status-ok);
+}
+
+.slot-dot.busy {
+  background: var(--status-busy);
+}
+
+.slot-dot.down {
+  background: var(--status-err);
+}
+
+/* Live Error Feed */
+.error-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.error-item {
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.error-item:last-child {
+  border-bottom: none;
+}
+
+.error-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.error-tool {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.error-ts {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.error-msg {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+/* Status Footer */
+.footer {
+  padding: 6px 20px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+@media (max-width: 1080px) {
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi-tile {
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+  .primary-pane {
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+}
+
+@media (max-width: 600px) {
+  .kpi-strip {
+    grid-template-columns: 1fr;
+  }
+  .auth-input {
+    width: 160px;
+  }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand-group">
+      <span id="pulse-dot" class="pulse-dot" title="Engine status"></span>
+      <span class="brand-title">GHIDRA-MCP // ENGINE MONITOR</span>
+      <span id="meta-version" class="meta-pill">v--</span>
+      <span id="meta-uptime" class="meta-pill">up --</span>
+    </div>
+    <div class="topbar-controls">
+      <div class="seg-group" role="group" aria-label="Auto refresh interval">
+        <button class="seg-btn active" data-interval="2000">2s</button>
+        <button class="seg-btn" data-interval="5000">5s</button>
+        <button class="seg-btn" data-interval="0">Paused</button>
+      </div>
+      <button id="btn-refresh" class="ctrl-btn" title="Refresh now (shortcut: R)">
+        Refresh <span class="kbd">R</span>
+      </button>
+      <button id="btn-auth" class="ctrl-btn" title="Configure Bearer token">
+        Auth
+      </button>
+    </div>
+  </header>
+
+  <div id="auth-banner" class="banner">
+    <span id="auth-banner-msg" class="banner-msg">Bearer token for /api/dashboard (stored locally in browser).</span>
+    <form id="auth-form" class="auth-form">
+      <input id="auth-input" class="auth-input" type="password" placeholder="Paste Bearer token..." autocomplete="off">
+      <button type="submit" class="ctrl-btn">Save</button>
+      <button type="button" id="btn-auth-clear" class="ctrl-btn">Clear</button>
+      <button type="button" id="btn-auth-close" class="ctrl-btn">Close</button>
+    </form>
+  </div>
+
+  <section class="kpi-strip" aria-label="Key Performance Indicators">
+    <div class="kpi-tile">
+      <div class="kpi-label"><span>Programs</span><span id="kpi-prog-cap" class="mono">cap --</span></div>
+      <div id="kpi-prog-val" class="kpi-value">-- / --</div>
+      <div class="kpi-sub"><span>active / restorable</span></div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-label"><span>Analysis Jobs</span><span id="kpi-jobs-total" class="mono">0 recent</span></div>
+      <div id="kpi-jobs-val" class="kpi-value">0</div>
+      <div class="kpi-sub"><span>running / queued</span></div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-label"><span>Memory (RSS / Limit)</span><span id="kpi-mem-pct" class="mono">0%</span></div>
+      <div id="kpi-mem-val" class="kpi-value">-- / --</div>
+      <div id="kpi-mem-bar" class="kpi-bar-wrap"></div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-label"><span>Throughput &amp; Errors</span><span id="kpi-err-rate" class="mono">0.0% err</span></div>
+      <div id="kpi-qps-val" class="kpi-value">0.00 qps</div>
+      <div class="kpi-sub">
+        <span id="kpi-calls-val">0 calls</span>
+        <span id="kpi-sparkline"></span>
+      </div>
+    </div>
+    <div class="kpi-tile">
+      <div class="kpi-label"><span>Decompiler Pool</span><span id="kpi-dec-hit" class="mono">hit --%</span></div>
+      <div id="kpi-dec-val" class="kpi-value">0 / 0 / 0</div>
+      <div class="kpi-sub"><span>active / idle / limit</span></div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <div class="primary-pane">
+      <section class="section">
+        <div class="section-head">
+          <span class="section-title">Active Programs &amp; Analysis Jobs</span>
+          <span id="programs-meta" class="section-meta">0 programs</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Program</th>
+                <th>ID</th>
+                <th>State</th>
+                <th>Lock</th>
+                <th>Analysis Progress</th>
+                <th>Elapsed</th>
+              </tr>
+            </thead>
+            <tbody id="programs-tbody">
+              <tr><td colspan="6" class="empty-row">Waiting for telemetry...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <span class="section-title">Tool Latency &amp; Throughput</span>
+          <span id="tools-meta" class="section-meta">0 tools</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tool</th>
+                <th>Calls</th>
+                <th>p50</th>
+                <th>p95</th>
+                <th>Max</th>
+                <th>Latency Distribution</th>
+                <th>Err %</th>
+              </tr>
+            </thead>
+            <tbody id="tools-tbody">
+              <tr><td colspan="7" class="empty-row">No tool invocations recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <aside class="rail-pane">
+      <section class="section">
+        <div class="section-head">
+          <span class="section-title">Plugins &amp; Sidecars</span>
+          <span id="plugins-meta" class="section-meta">2 modules</span>
+        </div>
+        <div id="plugins-container">
+          <div class="empty-row">Loading plugin status...</div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <span class="section-title">Live Error Feed</span>
+          <span id="errors-meta" class="section-meta">0 recent</span>
+        </div>
+        <div id="errors-container" class="error-list">
+          <div class="empty-row">No recent errors.</div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span id="footer-sys">CPU: -- | Load: --</span>
+    <span id="footer-sync">Last sync: --</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const TOKEN_KEY = "ghidra_mcp_dashboard_token";
+  const state = {
+    intervalMs: 2000,
+    timerId: null,
+    inFlight: false,
+    failCount: 0,
+    qpsHistory: [],
+    token: (function () {
+      try { return window.localStorage.getItem(TOKEN_KEY) || ""; } catch (_) { return ""; }
+    })()
+  };
+
+  const $ = function (id) { return document.getElementById(id); };
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!isFinite(n) || n <= 0) return "0 B";
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let idx = 0;
+    let val = n;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx += 1;
+    }
+    return val.toFixed(val >= 100 ? 0 : 1) + " " + units[idx];
+  }
+
+  function fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (d > 0) return d + "d " + String(h).padStart(2, "0") + "h " + String(m).padStart(2, "0") + "m";
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+  }
+
+  function fmtElapsed(sec) {
+    if (sec == null || !isFinite(Number(sec))) return "--";
+    const n = Number(sec);
+    if (n < 60) return n.toFixed(1) + "s";
+    const m = Math.floor(n / 60);
+    const r = Math.floor(n % 60);
+    return m + "m " + String(r).padStart(2, "0") + "s";
+  }
+
+  function fmtMs(ms) {
+    const n = Number(ms || 0);
+    if (!isFinite(n)) return "--";
+    if (n >= 1000) return (n / 1000).toFixed(2) + "s";
+    return n.toFixed(1) + "ms";
+  }
+
+  function fmtTimeShort(iso) {
+    if (!iso) return "--:--:--";
+    const m = String(iso).match(/T(\d{2}:\d{2}:\d{2})/);
+    return m ? m[1] : String(iso).slice(0, 19);
+  }
+
+  function renderMemBarSvg(pct) {
+    const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+    const color = clamped >= 85 ? "var(--status-err)" : (clamped >= 68 ? "var(--status-busy)" : "var(--status-ok)");
+    return (
+      '<svg width="100%" height="6" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">' +
+      '<rect x="0" y="0" width="100" height="6" rx="2" fill="rgba(255,255,255,0.07)"></rect>' +
+      '<rect x="0" y="0" width="' + clamped.toFixed(1) + '" height="6" rx="2" fill="' + color + '"></rect>' +
+      "</svg>"
+    );
+  }
+
+  function renderSparklineSvg(values) {
+    if (!values || values.length < 2) return "";
+    const maxVal = Math.max.apply(null, values.concat([0.1]));
+    const w = 68;
+    const h = 16;
+    const step = w / Math.max(1, values.length - 1);
+    const pts = values.map(function (v, i) {
+      const x = (i * step).toFixed(1);
+      const y = (h - 2 - (Math.max(0, v) / maxVal) * (h - 4)).toFixed(1);
+      return x + "," + y;
+    }).join(" ");
+    return (
+      '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + " " + h + '" aria-hidden="true">' +
+      '<polyline fill="none" stroke="var(--accent)" stroke-width="1.4" points="' + pts + '"></polyline>' +
+      "</svg>"
+    );
+  }
+
+  function renderLatencyBarSvg(p50, p95, maxMs, scaleMax) {
+    const denom = Math.max(1, scaleMax || 1);
+    const wMax = Math.min(100, (Math.max(0, maxMs) / denom) * 100);
+    const w95 = Math.min(100, (Math.max(0, p95) / denom) * 100);
+    const w50 = Math.min(100, (Math.max(0, p50) / denom) * 100);
+    return (
+      '<svg class="lat-svg" viewBox="0 0 100 12" preserveAspectRatio="none" aria-hidden="true">' +
+      '<rect x="0" y="4" width="100" height="4" rx="1" fill="rgba(255,255,255,0.06)"></rect>' +
+      '<rect x="0" y="4" width="' + wMax.toFixed(1) + '" height="4" rx="1" fill="rgba(245,158,11,0.35)"></rect>' +
+      '<rect x="0" y="3" width="' + w95.toFixed(1) + '" height="6" rx="1" fill="var(--accent)"></rect>' +
+      '<rect x="0" y="2" width="' + Math.max(1.2, w50).toFixed(1) + '" height="8" rx="1" fill="var(--status-ok)"></rect>' +
+      "</svg>"
+    );
+  }
+
+  function updateAuthButton() {
+    const btn = $("btn-auth");
+    if (state.token) {
+      btn.classList.add("authed");
+      btn.textContent = "Auth: Set";
+    } else {
+      btn.classList.remove("authed");
+      btn.textContent = "Auth";
+    }
+  }
+
+  function showBanner(msg, isError) {
+    const banner = $("auth-banner");
+    const msgEl = $("auth-banner-msg");
+    msgEl.textContent = msg;
+    banner.classList.add("visible");
+    if (isError) {
+      banner.classList.add("error-banner");
+    } else {
+      banner.classList.remove("error-banner");
+    }
+  }
+
+  function hideBanner() {
+    $("auth-banner").classList.remove("visible", "error-banner");
+  }
+
+  function setPulse(status) {
+    const dot = $("pulse-dot");
+    dot.classList.remove("busy", "error");
+    if (status === "error" || status === "degraded") {
+      dot.classList.add("error");
+    } else if (status === "busy") {
+      dot.classList.add("busy");
+    }
+  }
+
+  function stateBadge(st) {
+    const s = String(st || "active").toLowerCase();
+    if (s === "analyzing" || s === "running" || s === "queued") {
+      return '<span class="badge badge-busy">' + esc(s) + "</span>";
+    }
+    if (s === "active" || s === "completed") {
+      return '<span class="badge badge-ok">' + esc(s) + "</span>";
+    }
+    if (s === "failed" || s === "error") {
+      return '<span class="badge badge-err">' + esc(s) + "</span>";
+    }
+    return '<span class="badge badge-muted">' + esc(s) + "</span>";
+  }
+
+  function lockBadge(lockStatus, readers) {
+    const ls = String(lockStatus || "idle").toLowerCase();
+    if (ls === "write") return '<span class="badge badge-busy">WRITE</span>';
+    if (ls === "read") return '<span class="badge badge-accent">READ(' + esc(readers || 1) + ")</span>";
+    if (ls === "queued") return '<span class="badge badge-busy">QUEUED</span>';
+    return '<span class="badge badge-muted">IDLE</span>';
+  }
+
+  function pluginBadge(status) {
+    const s = String(status || "DISABLED").toUpperCase();
+    if (s === "CONNECTED") return '<span class="badge badge-ok">CONNECTED</span>';
+    if (s === "BREAKER OPEN") return '<span class="badge badge-err">BREAKER OPEN</span>';
+    return '<span class="badge badge-muted">DISABLED</span>';
+  }
+
+  function renderSnapshot(data) {
+    const engine = data.engine || {};
+    const sys = data.system || {};
+    const kpi = data.kpi || {};
+    const dec = data.decompiler_pool || {};
+
+    setPulse(engine.status || "healthy");
+    $("meta-version").textContent = "v" + (engine.version || "0.0.0") + " @ " + String(engine.git_commit || "unknown").slice(0, 8);
+    $("meta-uptime").textContent = "up " + fmtUptime(engine.uptime_seconds);
+
+    // KPIs
+    $("kpi-prog-val").textContent = String(kpi.active_programs || 0) + " / " + String(kpi.restorable_programs || 0);
+    $("kpi-prog-cap").textContent = kpi.max_open_programs ? ("cap " + kpi.max_open_programs) : "cap --";
+
+    $("kpi-jobs-val").textContent = String(kpi.active_jobs || 0);
+    $("kpi-jobs-total").textContent = String(kpi.total_jobs || 0) + " recent";
+
+    $("kpi-mem-val").textContent = fmtBytes(sys.rss_bytes) + " / " + fmtBytes(sys.memory_total_bytes);
+    $("kpi-mem-pct").textContent = Number(sys.rss_percent || 0).toFixed(1) + "%";
+    $("kpi-mem-bar").innerHTML = renderMemBarSvg(sys.rss_percent);
+
+    const qps = Number(kpi.qps || 0);
+    state.qpsHistory.push(qps);
+    if (state.qpsHistory.length > 24) state.qpsHistory.shift();
+    $("kpi-qps-val").textContent = qps.toFixed(2) + " qps";
+    $("kpi-calls-val").textContent = String(kpi.total_calls || 0) + " calls";
+    $("kpi-err-rate").textContent = Number(kpi.error_rate || 0).toFixed(1) + "% err";
+    $("kpi-sparkline").innerHTML = renderSparklineSvg(state.qpsHistory);
+
+    $("kpi-dec-val").textContent = String(dec.active || 0) + " / " + String(dec.idle || 0) + " / " + String(dec.limit || 0);
+    $("kpi-dec-hit").textContent = "hit " + Number(dec.hit_rate || 0).toFixed(0) + "%";
+
+    // Programs & Jobs table
+    const programs = Array.isArray(data.programs) ? data.programs : [];
+    const jobs = Array.isArray(data.analysis_jobs) ? data.analysis_jobs : [];
+    $("programs-meta").textContent = programs.length + " programs, " + (kpi.active_jobs || 0) + " active jobs";
+    const pTbody = $("programs-tbody");
+    if (programs.length === 0 && jobs.length === 0) {
+      pTbody.innerHTML = '<tr><td colspan="6" class="empty-row">No open or restorable programs.</td></tr>';
+    } else {
+      const seenPids = {};
+      const rows = programs.map(function (p) {
+        if (p.program_id) seenPids[p.program_id] = true;
+        const j = p.job;
+        let progHtml = '<span class="mono" style="color:var(--text-muted)">--</span>';
+        let elapsedHtml = "--";
+        if (j) {
+          const pct = j.percent != null ? Math.max(0, Math.min(100, Number(j.percent))) : (j.status === "running" ? 15 : 0);
+          const fillCls = j.status === "failed" ? "err" : (j.status === "completed" ? "ok" : "busy");
+          const stageTxt = j.stage || j.message || j.status || "";
+          progHtml =
+            '<div class="prog-cell">' +
+            '<div class="prog-track"><div class="prog-fill ' + fillCls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+            '<div class="prog-stage" title="' + esc(stageTxt) + '">' + esc(stageTxt) + "</div>" +
+            "</div>";
+          elapsedHtml = fmtElapsed(j.elapsed_seconds);
+        }
+        return (
+          "<tr>" +
+          '<td class="cell-trunc" title="' + esc(p.name) + '">' + esc(p.name) +
+          (p.fat_arch ? ' <span class="badge badge-muted">' + esc(p.fat_arch) + "</span>" : "") + "</td>" +
+          '<td class="mono">' + esc(p.short_id || (p.program_id || "").slice(0, 8)) + "</td>" +
+          "<td>" + stateBadge(p.state) + "</td>" +
+          "<td>" + lockBadge(p.lock_status, p.lock_readers) + "</td>" +
+          "<td>" + progHtml + "</td>" +
+          '<td class="mono">' + esc(elapsedHtml) + "</td>" +
+          "</tr>"
+        );
+      });
+      jobs.forEach(function (j) {
+        if (j.program_id && seenPids[j.program_id]) return;
+        const pct = j.percent != null ? Math.max(0, Math.min(100, Number(j.percent))) : (j.status === "running" ? 15 : 0);
+        const fillCls = j.status === "failed" ? "err" : (j.status === "completed" ? "ok" : "busy");
+        const stageTxt = j.stage || j.message || j.status || "";
+        rows.push(
+          "<tr>" +
+          '<td class="cell-trunc">job:' + esc(j.short_job_id || j.job_id || "--") + "</td>" +
+          '<td class="mono">' + esc(j.short_program_id || (j.program_id || "").slice(0, 8) || "--") + "</td>" +
+          "<td>" + stateBadge(j.status) + "</td>" +
+          "<td>" + lockBadge("idle", 0) + "</td>" +
+          '<td><div class="prog-cell"><div class="prog-track"><div class="prog-fill ' + fillCls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+          '<div class="prog-stage" title="' + esc(stageTxt) + '">' + esc(stageTxt) + "</div></div></td>" +
+          '<td class="mono">' + esc(fmtElapsed(j.elapsed_seconds)) + "</td>" +
+          "</tr>"
+        );
+      });
+      pTbody.innerHTML = rows.join("");
+    }
+
+    // Tools table
+    const tools = Array.isArray(data.tools) ? data.tools : [];
+    $("tools-meta").textContent = tools.length + " tools";
+    const tTbody = $("tools-tbody");
+    if (tools.length === 0) {
+      tTbody.innerHTML = '<tr><td colspan="7" class="empty-row">No tool invocations recorded yet.</td></tr>';
+    } else {
+      const scaleMax = Math.max.apply(null, tools.map(function (t) { return Number(t.max_ms || t.p95_ms || 1); }).concat([10]));
+      tTbody.innerHTML = tools.map(function (t) {
+        const errPct = Number(t.error_rate || 0);
+        const errBadge = errPct > 0
+          ? '<span class="badge badge-err">' + errPct.toFixed(1) + "%</span>"
+          : '<span class="mono" style="color:var(--text-muted)">0.0%</span>';
+        return (
+          "<tr>" +
+          '<td class="mono cell-trunc" title="' + esc(t.tool) + '">' + esc(t.tool) + "</td>" +
+          '<td class="mono">' + esc(t.calls) + "</td>" +
+          '<td class="mono">' + esc(fmtMs(t.p50_ms)) + "</td>" +
+          '<td class="mono">' + esc(fmtMs(t.p95_ms)) + "</td>" +
+          '<td class="mono">' + esc(fmtMs(t.max_ms)) + "</td>" +
+          '<td class="lat-bar-cell">' + renderLatencyBarSvg(t.p50_ms, t.p95_ms, t.max_ms, scaleMax) + "</td>" +
+          "<td>" + errBadge + "</td>" +
+          "</tr>"
+        );
+      }).join("");
+    }
+
+    // Plugins & Sidecars
+    const plugins = data.plugins || {};
+    const triage = plugins.triage || { label: "Triage Decision Engine", status: "DISABLED" };
+    const unidbg = plugins.unidbg || { label: "Unidbg Sidecar Pool", status: "DISABLED" };
+
+    const triageMeta = [];
+    if (triage.model) triageMeta.push("model=" + triage.model);
+    if (triage.rulesets_count) triageMeta.push("rulesets=" + triage.rulesets_count);
+    if (triage.hit_rate != null) triageMeta.push("hit=" + Number(triage.hit_rate).toFixed(0) + "%");
+    if (triage.consecutive_failures > 0) triageMeta.push("fail=" + triage.consecutive_failures);
+
+    const unidbgMeta = [];
+    unidbgMeta.push("workers=" + (unidbg.workers_healthy || 0) + "/" + (unidbg.workers_total || 0));
+    if (unidbg.workers_busy > 0) unidbgMeta.push("busy=" + unidbg.workers_busy);
+    if (unidbg.hit_rate != null) unidbgMeta.push("hit=" + Number(unidbg.hit_rate).toFixed(0) + "%");
+    if (unidbg.calls > 0) unidbgMeta.push("calls=" + unidbg.calls);
+
+    const slots = Array.isArray(unidbg.worker_slots) ? unidbg.worker_slots : [];
+    const slotsHtml = slots.length > 0
+      ? '<div class="slot-dots" aria-label="Worker slots">' + slots.map(function (s) {
+          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+
+    $("plugins-container").innerHTML =
+      '<div class="plugin-row">' +
+        '<div class="plugin-top"><span class="plugin-name">' + esc(triage.label || "Triage Decision Engine") + "</span>" + pluginBadge(triage.status) + "</div>" +
+        '<div class="plugin-meta">' + (triageMeta.length ? triageMeta.map(esc).join(" &middot; ") : "inactive") + "</div>" +
+      "</div>" +
+      '<div class="plugin-row">' +
+        '<div class="plugin-top"><span class="plugin-name">' + esc(unidbg.label || "Unidbg Sidecar Pool") + "</span>" + pluginBadge(unidbg.status) + "</div>" +
+        '<div class="plugin-meta">' + unidbgMeta.map(esc).join(" &middot; ") + "</div>" +
+        slotsHtml +
+      "</div>";
+
+    // Live Error Feed
+    const errors = Array.isArray(data.recent_errors) ? data.recent_errors : [];
+    $("errors-meta").textContent = errors.length + " recent";
+    const errEl = $("errors-container");
+    if (errors.length === 0) {
+      errEl.innerHTML = '<div class="empty-row">No recent errors.</div>';
+    } else {
+      errEl.innerHTML = errors.map(function (e) {
+        return (
+          '<div class="error-item">' +
+            '<div class="error-head">' +
+              '<span class="error-tool">' + esc(e.tool) + ' <span class="badge badge-err">' + esc(e.error_code || "ERROR") + "</span></span>" +
+              '<span class="error-ts">' + esc(fmtTimeShort(e.ts)) + "</span>" +
+            "</div>" +
+            '<div class="error-msg">' + esc(e.message || "") + "</div>" +
+          "</div>"
+        );
+      }).join("");
+    }
+
+    // Footer
+    const la = Array.isArray(sys.loadavg) ? sys.loadavg.map(function (v) { return Number(v).toFixed(2); }).join(" ") : "--";
+    $("footer-sys").textContent =
+      "CPU: " + (sys.effective_cpus || "--") + " cores | Load: " + la +
+      (sys.jvm_xmx_gib ? " | JVM Xmx: " + sys.jvm_xmx_gib + " GiB" : "");
+    $("footer-sync").textContent = "Last sync: " + fmtTimeShort(data.generated_at);
+  }
+
+  function scheduleNext() {
+    if (state.timerId !== null) {
+      clearTimeout(state.timerId);
+      state.timerId = null;
+    }
+    if (state.intervalMs <= 0) return;
+    const backoff = state.failCount > 0 ? Math.min(30000, state.intervalMs * Math.pow(2, Math.min(state.failCount, 4))) : state.intervalMs;
+    state.timerId = setTimeout(fetchSnapshot, backoff);
+  }
+
+  async function fetchSnapshot() {
+    if (state.inFlight) return;
+    state.inFlight = true;
+    try {
+      const headers = { "Accept": "application/json" };
+      if (state.token) {
+        headers["Authorization"] = "Bearer " + state.token;
+      }
+      const res = await fetch("/api/dashboard", { headers: headers, cache: "no-store" });
+      if (res.status === 401 || res.status === 403) {
+        state.failCount += 1;
+        setPulse("error");
+        showBanner("Authentication required (" + res.status + "). Enter Bearer token to access /api/dashboard.", true);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error("HTTP " + res.status);
+      }
+      const payload = await res.json();
+      state.failCount = 0;
+      if ($("auth-banner").classList.contains("error-banner")) {
+        hideBanner();
+      }
+      renderSnapshot(payload);
+    } catch (err) {
+      state.failCount += 1;
+      setPulse("error");
+      $("footer-sync").textContent = "Sync error (" + (err && err.message ? err.message : "network") + "), retrying...";
+    } finally {
+      state.inFlight = false;
+      scheduleNext();
+    }
+  }
+
+  // Controls wiring
+  document.querySelectorAll(".seg-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll(".seg-btn").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+      state.intervalMs = Number(btn.getAttribute("data-interval") || 0);
+      state.failCount = 0;
+      scheduleNext();
+      if (state.intervalMs > 0) fetchSnapshot();
+    });
+  });
+
+  $("btn-refresh").addEventListener("click", function () {
+    state.failCount = 0;
+    fetchSnapshot();
+  });
+
+  $("btn-auth").addEventListener("click", function () {
+    const banner = $("auth-banner");
+    if (banner.classList.contains("visible")) {
+      hideBanner();
+    } else {
+      $("auth-input").value = state.token;
+      showBanner("Bearer token for /api/dashboard (stored locally in browser).", false);
+      $("auth-input").focus();
+    }
+  });
+
+  $("auth-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    state.token = ($("auth-input").value || "").trim();
+    try {
+      if (state.token) {
+        window.localStorage.setItem(TOKEN_KEY, state.token);
+      } else {
+        window.localStorage.removeItem(TOKEN_KEY);
+      }
+    } catch (_) {}
+    updateAuthButton();
+    hideBanner();
+    state.failCount = 0;
+    fetchSnapshot();
+  });
+
+  $("btn-auth-clear").addEventListener("click", function () {
+    state.token = "";
+    $("auth-input").value = "";
+    try { window.localStorage.removeItem(TOKEN_KEY); } catch (_) {}
+    updateAuthButton();
+  });
+
+  $("btn-auth-close").addEventListener("click", hideBanner);
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.key === "r" || ev.key === "R") {
+      ev.preventDefault();
+      state.failCount = 0;
+      fetchSnapshot();
+    }
+  });
+
+  updateAuthButton();
+  fetchSnapshot();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def render_dashboard_html() -> str:
+    """Return self-contained HTML5 + CSS + vanilla JS operational dashboard (zero external CDNs)."""
+
+    return _DASHBOARD_HTML

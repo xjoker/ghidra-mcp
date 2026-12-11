@@ -484,7 +484,13 @@ def test_elf_info_clears_the_thumb_bit_of_arm32_constructors(monkeypatch) -> Non
 
     entry = elf_tool(monkeypatch, program).handler("p1")["init"]["init_array"]["entries"][0]
 
-    assert entry == {"index": 0, "address": "00101200", "function": "thumb_init"}
+    assert entry == {
+        "index": 0,
+        "address": "00101200",
+        "function": "thumb_init",
+        "isa_mode": "thumb",
+        "interworking_address": "0x101201",
+    }
 
 
 def test_elf_info_uses_loaded_addresses_for_executables(monkeypatch) -> None:

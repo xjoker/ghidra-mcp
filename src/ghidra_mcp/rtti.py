@@ -50,6 +50,26 @@ def _pointer_size(program: Any) -> int:
     return 8
 
 
+def _is_arm32(program: Any, ptr_size: int | None = None) -> bool:
+    """判断目标程序是否为 32 位 ARM（支持 Thumb interworking bit0）。"""
+
+    size = ptr_size if ptr_size is not None else _pointer_size(program)
+    if size != 4:
+        return False
+    language = _call(program, "getLanguage")
+    processor = _call(language, "getProcessor")
+    if processor is not None:
+        return str(processor).strip().upper() == "ARM"
+    lang_id = _call(program, "getLanguageID") or _call(language, "getLanguageID")
+    if lang_id is not None:
+        lid = str(lang_id).strip().upper()
+        if lid.startswith(("AARCH64", "ARM64")):
+            return False
+        if lid == "ARM" or lid.startswith("ARM:") or "THUMB" in lid:
+            return True
+    return False
+
+
 def _is_big_endian(program: Any, memory: Any) -> bool:
     for candidate in (memory, _call(program, "getLanguage")):
         res = _call(candidate, "isBigEndian")
@@ -161,12 +181,17 @@ def _resolve_target(
     symbol_table: Any,
     target_val: int,
     reference_addr: Any,
+    *,
+    clear_thumb_bit: bool = False,
 ) -> tuple[Any | None, str | None, bool]:
     """将指针值解析为 (target_address, name, is_valid_code_target)。"""
 
     if target_val == 0:
         return None, None, False
-    target_addr = _make_address(program, target_val, reference=reference_addr)
+    lookup_val = target_val & ~1 if clear_thumb_bit else target_val
+    if lookup_val == 0:
+        return None, None, False
+    target_addr = _make_address(program, lookup_val, reference=reference_addr)
     if target_addr is None:
         return None, None, False
     if function_manager is not None:
@@ -196,6 +221,7 @@ def _scan_vtable_methods(
     big_endian: bool,
     max_methods: int,
     known_vtable_addrs: set[str],
+    is_arm32: bool = False,
 ) -> tuple[list[dict[str, object]], str | None]:
     """从重定位内存扫描虚表槽，返回 (methods, inferred_rtti_address)。"""
 
@@ -206,7 +232,15 @@ def _scan_vtable_methods(
         # Itanium C++ ABI: slot 0 = offset-to-top, slot 1 = typeinfo pointer, slot 2+ = virtual methods.
         slot0 = _read_pointer(memory, vtable_addr, ptr_size, big_endian)
         _, _, slot0_is_code = (
-            _resolve_target(program, memory, function_manager, symbol_table, slot0, vtable_addr)
+            _resolve_target(
+                program,
+                memory,
+                function_manager,
+                symbol_table,
+                slot0,
+                vtable_addr,
+                clear_thumb_bit=is_arm32,
+            )
             if slot0 is not None
             else (None, None, False)
         )
@@ -242,19 +276,31 @@ def _scan_vtable_methods(
         if ptr_val is None or ptr_val == 0:
             break
         target_addr, name, is_valid = _resolve_target(
-            program, memory, function_manager, symbol_table, ptr_val, vtable_addr
+            program,
+            memory,
+            function_manager,
+            symbol_table,
+            ptr_val,
+            vtable_addr,
+            clear_thumb_bit=is_arm32,
         )
         if not is_valid or target_addr is None or name is None:
             break
-        methods.append(
-            {
-                "index": method_idx,
-                "slot_address": str(slot_addr),
-                "target_address": str(target_addr),
-                "name": name,
-                "demangled": _demangle_method_name(name),
-            }
-        )
+        method_entry: dict[str, object] = {
+            "index": method_idx,
+            "slot_address": str(slot_addr),
+            "target_address": str(target_addr),
+            "name": name,
+            "demangled": _demangle_method_name(name),
+        }
+        if is_arm32:
+            is_thumb = bool(ptr_val & 1)
+            entry_val = ptr_val & ~1
+            method_entry["isa_mode"] = "thumb" if is_thumb else "arm"
+            method_entry["interworking_address"] = (
+                hex(entry_val | 1) if is_thumb else hex(entry_val)
+            )
+        methods.append(method_entry)
     return methods, inferred_rtti
 
 
@@ -276,6 +322,7 @@ def extract_rtti_classes(
     )
     ptr_size = _pointer_size(program)
     big_endian = _is_big_endian(program, memory)
+    is_arm32 = _is_arm32(program, ptr_size)
 
     symbols = _iter_symbols(symbol_table)
     records: dict[tuple[str, str], dict[str, Any]] = {}
@@ -341,6 +388,7 @@ def extract_rtti_classes(
                 big_endian=big_endian,
                 max_methods=max_methods,
                 known_vtable_addrs=known_vtable_addrs,
+                is_arm32=is_arm32,
             )
         rtti_address = entry["rtti_address"] or inferred_rtti
         item: dict[str, object] = {

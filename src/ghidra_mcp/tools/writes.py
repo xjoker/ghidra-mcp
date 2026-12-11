@@ -68,7 +68,100 @@ def _address_offset(resolved: Any) -> int | None:
         return None
 
 
-def _validate_function_create_target(program: Any, resolved: Any, address: str) -> None:
+def _is_arm32_thumb_target(program: Any) -> bool:
+    """判断目标程序是否为 32 位 ARM（支持 Thumb interworking 奇地址）。"""
+
+    get_ptr_size = getattr(program, "getDefaultPointerSize", None)
+    ptr_size = int(get_ptr_size()) if callable(get_ptr_size) else None
+    if ptr_size is not None and ptr_size != 4:
+        return False
+
+    get_language = getattr(program, "getLanguage", None)
+    language = get_language() if callable(get_language) else None
+    get_proc = getattr(language, "getProcessor", None) if language is not None else None
+    if callable(get_proc):
+        proc = str(get_proc()).strip().upper()
+        if proc == "ARM":
+            return True if ptr_size is None else ptr_size == 4
+        return False
+
+    lang_id = None
+    for candidate in (program, language):
+        if candidate is None:
+            continue
+        get_lid = getattr(candidate, "getLanguageID", None)
+        if callable(get_lid):
+            lang_id = get_lid()
+            if lang_id is not None:
+                break
+    if lang_id is not None:
+        lid = str(lang_id).strip().upper()
+        if lid.startswith(("AARCH64", "ARM64")):
+            return False
+        if lid == "ARM" or lid.startswith("ARM:") or "THUMB" in lid:
+            return True if ptr_size is None else ptr_size == 4
+    return False
+
+
+def _align_thumb_address(api: Any, program: Any, resolved: Any, aligned_offset: int) -> Any:
+    """将 ARM32 Thumb 奇地址对齐到偶数入口地址（offset & ~1）。"""
+
+    get_new = getattr(resolved, "getNewAddress", None)
+    if callable(get_new):
+        return get_new(aligned_offset)
+    subtract = getattr(resolved, "subtract", None)
+    if callable(subtract):
+        return subtract(1)
+    to_addr = getattr(api, "toAddr", None)
+    if callable(to_addr):
+        addr = to_addr(f"0x{aligned_offset:x}")
+        if addr is not None:
+            return addr
+    get_af = getattr(program, "getAddressFactory", None)
+    if callable(get_af):
+        space = get_af().getDefaultAddressSpace()
+        return space.getAddress(aligned_offset)
+    return resolved
+
+
+def _set_thumb_tmode(program: Any, address: Any) -> bool:
+    """在 ARM32 Thumb 入口地址设置 ProgramContext 的 TMode=1；mock 缺少接口时静默跳过。"""
+
+    get_ctx = getattr(program, "getProgramContext", None)
+    if not callable(get_ctx):
+        return False
+    ctx = get_ctx()
+    if ctx is None:
+        return False
+    get_reg = getattr(ctx, "getRegister", None)
+    set_val = getattr(ctx, "setValue", None)
+    if not callable(get_reg) or not callable(set_val):
+        return False
+    tmode = get_reg("TMode")
+    if tmode is None:
+        return False
+    value: Any = 1
+    try:
+        from java.math import BigInteger
+
+        value = BigInteger.ONE
+    except Exception:
+        value = 1
+    try:
+        set_val(tmode, address, address, value)
+        return True
+    except TypeError:
+        if value != 1:
+            set_val(tmode, address, address, 1)
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _validate_function_create_target(
+    program: Any, resolved: Any, address: str, *, thumb_mode: bool = False
+) -> None:
     """校验 function_create 目标地址位于已初始化可执行段且满足架构指令对齐。"""
 
     get_memory = getattr(program, "getMemory", None)
@@ -104,10 +197,11 @@ def _validate_function_create_target(program: Any, resolved: Any, address: str) 
         get_align = getattr(language, "getInstructionAlignment", None)
         if callable(get_align):
             alignment = int(get_align())
-            if alignment > 1:
+            effective_alignment = min(alignment, 2) if thumb_mode else alignment
+            if effective_alignment > 1:
                 offset = _address_offset(resolved)
-                if offset is not None and offset % alignment != 0:
-                    reason = f"需要 {alignment} 字节对齐，当前偏移 0x{offset:x}"
+                if offset is not None and offset % effective_alignment != 0:
+                    reason = f"需要 {effective_alignment} 字节对齐，当前偏移 0x{offset:x}"
                     raise ToolInputError(
                         f"地址未按指令对齐（{reason}），"
                         f"不能创建函数：{address}"
@@ -207,14 +301,25 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
     def function_create(program_id: str, address: str, name: str) -> dict[str, str]:
         api = workspace.get(program_id)
+        program = api.getCurrentProgram()
         resolved = _address(api, address)
+        raw_offset = _address_offset(resolved)
+        is_thumb_interworking = (
+            _is_arm32_thumb_target(program)
+            and raw_offset is not None
+            and (raw_offset & 1) == 1
+        )
+        aligned_offset = (raw_offset & ~1) if (is_thumb_interworking and raw_offset is not None) else raw_offset
+        if is_thumb_interworking and aligned_offset is not None:
+            resolved = _align_thumb_address(api, program, resolved, aligned_offset)
         if api.getFunctionAt(resolved) is not None:
             raise ToolInputError(f"地址已有函数：{address}")
         get_containing = getattr(api, "getFunctionContaining", None)
         if callable(get_containing) and get_containing(resolved) is not None:
             raise ToolInputError(f"地址位于已有函数内部，不能创建重叠函数：{address}")
-        program = api.getCurrentProgram()
-        _validate_function_create_target(program, resolved, address)
+        _validate_function_create_target(
+            program, resolved, address, thumb_mode=is_thumb_interworking
+        )
         new_name = _name(name)
         created_meta: dict[str, Any] = {}
 
@@ -253,6 +358,8 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 workspace.save(program_id)
 
         with program_transaction(program, "Create function", persist=_persist_fn_create):
+            if is_thumb_interworking:
+                _set_thumb_tmode(program, resolved)
             function = api.createFunction(resolved, new_name)
             if function is None:
                 get_insn = getattr(api, "getInstructionAt", None)
@@ -285,7 +392,14 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 }
             )
         _bump_program_generation(program_id)
-        return {"name": str(function.getName()), "entry_point": str(function.getEntryPoint())}
+        result: dict[str, str] = {
+            "name": str(function.getName()),
+            "entry_point": str(function.getEntryPoint()),
+        }
+        if is_thumb_interworking and aligned_offset is not None:
+            result["isa_mode"] = "thumb"
+            result["interworking_address"] = hex(aligned_offset | 1)
+        return result
 
     def function_delete(program_id: str, address: str) -> dict[str, str]:
         api = workspace.get(program_id)

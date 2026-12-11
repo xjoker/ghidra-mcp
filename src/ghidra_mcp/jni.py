@@ -284,6 +284,8 @@ class NativeMethod:
     signature: str
     descriptor: MethodDescriptor
     implementation: int  # 已清除 Thumb 标记
+    isa_mode: str | None = None  # ARM32: "thumb" | "arm"；其他架构为 None
+    interworking_address: int | None = None  # ARM32: 保留 bit0 的原始函数指针；其他架构为 None
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,13 +403,24 @@ def scan_native_tables(image: MemoryImage) -> NativeTableScan:
                 if len(tables) >= _MAX_TABLES:
                     return NativeTableScan(tuple(tables), True)
                 name, signature, descriptor = found
+                raw_fn_ptr = words[cursor + 2]
+                impl_addr = lookup.code_address(raw_fn_ptr)
+                if image.clear_low_bit:
+                    is_thumb = bool(raw_fn_ptr & 1)
+                    isa_mode: str | None = "thumb" if is_thumb else "arm"
+                    interworking_addr: int | None = impl_addr | 1 if is_thumb else impl_addr
+                else:
+                    isa_mode = None
+                    interworking_addr = None
                 methods.append(
                     NativeMethod(
                         block.start + skip + cursor * stride,
                         name,
                         signature,
                         descriptor,
-                        lookup.code_address(words[cursor + 2]),
+                        impl_addr,
+                        isa_mode=isa_mode,
+                        interworking_address=interworking_addr,
                     )
                 )
                 cursor += 3

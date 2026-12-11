@@ -83,12 +83,26 @@ def _init_entries(program: Any, report: elf.ElfReport) -> dict[str, Any]:
 
     memory = program.getMemory()
     word = report.layout.bits // 8
-    mask = ~1 if _is_arm32(program) else ~0
+    arm32 = _is_arm32(program)
+    mask = ~1 if arm32 else ~0
     result: dict[str, Any] = {}
     for key, vaddr in (("init", report.init), ("fini", report.fini)):
         if vaddr is not None:
-            address = _loaded_address(program, report, vaddr)
-            result[key] = {"address": str(address), "function": _function_name(program, address)}
+            aligned_vaddr = vaddr & mask
+            address = _loaded_address(program, report, aligned_vaddr)
+            item: dict[str, Any] = {
+                "address": str(address),
+                "function": _function_name(program, address),
+            }
+            if arm32:
+                is_thumb = bool(vaddr & 1)
+                get_offset = getattr(address, "getOffset", None)
+                entry_offset = int(get_offset()) if callable(get_offset) else aligned_vaddr
+                item["isa_mode"] = "thumb" if is_thumb else "arm"
+                item["interworking_address"] = (
+                    hex(entry_offset | 1) if is_thumb else hex(entry_offset)
+                )
+            result[key] = item
     for name, table in report.init_tables.items():
         entries = []
         for index in range(min(table.count, _MAX_INIT_ENTRIES)):
@@ -98,14 +112,19 @@ def _init_entries(program: Any, report: elf.ElfReport) -> dict[str, Any]:
             except Exception:  # noqa: BLE001 - 槽位不在已初始化内存里
                 entries.append({"index": index, "address": None, "function": None})
                 continue
-            target = _address_at(program, (raw & ((1 << (word * 8)) - 1)) & mask)
-            entries.append(
-                {
-                    "index": index,
-                    "address": str(target),
-                    "function": _function_name(program, target),
-                }
-            )
+            unsigned_raw = raw & ((1 << (word * 8)) - 1)
+            aligned = unsigned_raw & mask
+            target = _address_at(program, aligned)
+            entry: dict[str, Any] = {
+                "index": index,
+                "address": str(target),
+                "function": _function_name(program, target),
+            }
+            if arm32:
+                is_thumb = bool(unsigned_raw & 1)
+                entry["isa_mode"] = "thumb" if is_thumb else "arm"
+                entry["interworking_address"] = hex(aligned | 1) if is_thumb else hex(aligned)
+            entries.append(entry)
         result[name] = {
             "count": table.count,
             "entries": entries,
@@ -484,7 +503,7 @@ def _static_row(
 
 def _method_row(program: Any, method: jni.NativeMethod) -> dict[str, Any]:
     implementation = _label(program, method.implementation)
-    return {
+    row: dict[str, Any] = {
         "name": method.name,
         "signature": method.signature,
         "java_arguments": [jni.java_type(item) for item in method.descriptor.arguments],
@@ -493,6 +512,11 @@ def _method_row(program: Any, method: jni.NativeMethod) -> dict[str, Any]:
         "function": implementation["function"],
         "entry_address": str(_address_at(program, method.entry_address)),
     }
+    if method.isa_mode is not None:
+        row["isa_mode"] = method.isa_mode
+    if method.interworking_address is not None:
+        row["interworking_address"] = hex(method.interworking_address)
+    return row
 
 
 def _natives_report(

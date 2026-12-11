@@ -1468,5 +1468,51 @@ return {"encoded": encoded, "decoded": decoded}
         execute_sandbox_script('import json\njson.dumps({"a": 1}, default=ghidra)', ghidra_api={})
 
 
+def test_parallel_uses_shared_bounded_pool_and_handles_nesting() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from ghidra_mcp import code_sandbox
+
+    seen_threads: set[int] = set()
+    lock = threading.Lock()
+
+    def work(x: int) -> int:
+        with lock:
+            seen_threads.add(threading.get_ident())
+        time.sleep(0.005)
+        return x * 2
+
+    pool_before = code_sandbox._get_sandbox_pool()
+    assert 8 <= code_sandbox._SANDBOX_POOL_MAX_WORKERS <= 32
+    assert pool_before._max_workers == code_sandbox._SANDBOX_POOL_MAX_WORKERS
+
+    # Run 6 concurrent sandbox scripts each invoking parallel()
+    def _run_script(offset: int) -> list[int]:
+        out = execute_sandbox_script(
+            f"result = parallel(ghidra.work, list(range({offset}, {offset + 6})), max_workers=4)",
+            ghidra_api={"work": work},
+        )
+        assert out["ok"] is True
+        return out["result"]
+
+    with ThreadPoolExecutor(max_workers=6) as outer:
+        results = list(outer.map(_run_script, [0, 10, 20, 30, 40, 50]))
+
+    assert results[0] == [0, 2, 4, 6, 8, 10]
+    assert results[-1] == [100, 102, 104, 106, 108, 110]
+    assert code_sandbox._get_sandbox_pool() is pool_before
+    assert len(pool_before._threads) <= code_sandbox._SANDBOX_POOL_MAX_WORKERS
+    assert len(seen_threads) <= code_sandbox._SANDBOX_POOL_MAX_WORKERS
+
+    # Nested parallel() inside a parallel() worker must not deadlock
+    nested = execute_sandbox_script(
+        "result = parallel(lambda row: parallel(lambda x: x + 1, row, max_workers=2), [[1, 2], [3, 4]], max_workers=2)",
+        ghidra_api={},
+    )
+    assert nested["ok"] is True
+    assert nested["result"] == [[2, 3], [4, 5]]
+
+
+
 
 

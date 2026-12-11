@@ -8,12 +8,19 @@ AST tree-walking interpreter — never calling ``eval()``, ``exec()``,
 from __future__ import annotations
 
 import ast
+import atexit
 import base64
 import binascii
 import bisect
 import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeoutError,
+    wait as futures_wait,
+)
 import contextvars
 from dataclasses import dataclass
 import functools
@@ -23,6 +30,7 @@ import inspect
 import itertools
 import json
 import math
+import os
 import re
 try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
@@ -70,6 +78,38 @@ _TIMEOUT_CHECK_STRIDE = 256
 _MAX_HASH_INPUT_BYTES = 1_048_576
 _MAX_MEMORY_READ_BYTES = 1_048_576
 _MAX_COPY_DEPTH = 64
+
+_SANDBOX_POOL_LOCK = threading.Lock()
+_SANDBOX_POOL: ThreadPoolExecutor | None = None
+_SANDBOX_POOL_MAX_WORKERS: int = max(8, min(32, os.cpu_count() or 8))
+
+
+def _shutdown_sandbox_pool() -> None:
+    global _SANDBOX_POOL
+    with _SANDBOX_POOL_LOCK:
+        pool = _SANDBOX_POOL
+        _SANDBOX_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_sandbox_pool)
+
+
+def _get_sandbox_pool() -> ThreadPoolExecutor:
+    global _SANDBOX_POOL
+    pool = _SANDBOX_POOL
+    if pool is not None:
+        return pool
+    with _SANDBOX_POOL_LOCK:
+        pool = _SANDBOX_POOL
+        if pool is None:
+            pool = ThreadPoolExecutor(
+                max_workers=_SANDBOX_POOL_MAX_WORKERS,
+                thread_name_prefix="ghidra-sandbox",
+            )
+            _SANDBOX_POOL = pool
+        return pool
 
 _ALLOWED_HASH_ALGORITHMS: frozenset[str] = frozenset(
     {
@@ -1900,11 +1940,22 @@ class _SandboxEvaluator:
             item_list = self._bounded_materialize(items)
             if not item_list:
                 return []
-            workers = max(1, min(int(max_workers), self.parallel_workers, 16, len(item_list)))
+            workers = max(
+                1,
+                min(
+                    int(max_workers),
+                    self.parallel_workers,
+                    16,
+                    _SANDBOX_POOL_MAX_WORKERS,
+                    len(item_list),
+                ),
+            )
             results: list[Any] = [None] * len(item_list)
 
             def _run_one(item: Any) -> Any:
                 self.check_timeout()
+                prev_in_worker = getattr(self._thread_local, "in_parallel_worker", False)
+                self._thread_local.in_parallel_worker = True
                 try:
                     return fn(item)
                 except SandboxError:
@@ -1913,35 +1964,56 @@ class _SandboxEvaluator:
                     if ignore_errors:
                         return {"error": str(exc)}
                     raise
+                finally:
+                    self._thread_local.in_parallel_worker = prev_in_worker
+
+            if workers == 1 or getattr(self._thread_local, "in_parallel_worker", False):
+                for idx, item in enumerate(item_list):
+                    results[idx] = _run_one(item)
+                return results
 
             self.check_timeout()
-            pool = ThreadPoolExecutor(max_workers=workers)
-            futures = [
-                pool.submit(contextvars.copy_context().run, _run_one, item)
-                for item in item_list
-            ]
+            pool = _get_sandbox_pool()
+            in_flight: dict[Future[Any], int] = {}
+            next_idx = 0
+            total = len(item_list)
+
+            def _submit_up_to_limit() -> None:
+                nonlocal next_idx
+                while next_idx < total and len(in_flight) < workers:
+                    fut = pool.submit(
+                        contextvars.copy_context().run, _run_one, item_list[next_idx]
+                    )
+                    in_flight[fut] = next_idx
+                    next_idx += 1
+
             try:
-                for idx, future in enumerate(futures):
+                _submit_up_to_limit()
+                while in_flight:
                     remaining = self._deadline - time.monotonic()
                     if remaining <= 0.0:
                         raise SandboxTimeoutError(
                             f"Execution exceeded timeout_seconds limit "
                             f"({self.limits.timeout_seconds}s)"
                         )
-                    try:
-                        results[idx] = future.result(timeout=remaining)
-                    except (FutureTimeoutError, TimeoutError) as exc:
+                    done, _ = futures_wait(
+                        in_flight,
+                        timeout=remaining,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if not done:
                         raise SandboxTimeoutError(
                             f"Execution exceeded timeout_seconds limit "
                             f"({self.limits.timeout_seconds}s)"
-                        ) from exc
+                        )
+                    for fut in done:
+                        idx = in_flight.pop(fut)
+                        results[idx] = fut.result()
+                    _submit_up_to_limit()
             except BaseException:
-                for future in futures:
-                    future.cancel()
-                pool.shutdown(wait=False, cancel_futures=True)
+                for fut in in_flight:
+                    fut.cancel()
                 raise
-            else:
-                pool.shutdown(wait=True)
             return results
 
         def _safe_list(iterable: Iterable[Any] = ()) -> list[Any]:

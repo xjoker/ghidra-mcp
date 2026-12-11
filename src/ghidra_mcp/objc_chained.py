@@ -500,6 +500,23 @@ def _extract_image_base(program: Any, mapped_ranges: Sequence[tuple[int, int]]) 
     return 0
 
 
+def _mirror_block_start_int(blk: Any) -> int | None:
+    start_int = getattr(blk, "start_int", None)
+    if start_int is not None:
+        return int(start_int) & _U64_MASK
+    start_text = str(getattr(blk, "start_text", "") or "").strip()
+    if not start_text:
+        return None
+    if "::" in start_text:
+        start_text = start_text.rpartition("::")[2]
+    elif ":" in start_text:
+        start_text = start_text.rpartition(":")[2]
+    try:
+        return int(start_text, 16) & _U64_MASK
+    except ValueError:
+        return None
+
+
 def build_context_from_program(
     program: Any,
     *,
@@ -513,11 +530,15 @@ def build_context_from_program(
     # 1. 优先使用已存在的 MemoryMirror（纯 Python mmap，零 JVM 往返）
     if mirror is not None and callable(getattr(mirror, "read_bytes", None)):
         blocks = getattr(mirror, "blocks", ()) or ()
-        ranges = tuple(
-            (int(blk.start_int), int(blk.start_int) + int(blk.size))
-            for blk in blocks
-            if int(getattr(blk, "size", 0)) > 0 and not _is_overlay_mirror_block(blk)
-        )
+        parsed_ranges: list[tuple[int, int]] = []
+        for blk in blocks:
+            size = int(getattr(blk, "size", 0) or 0)
+            if size <= 0 or _is_overlay_mirror_block(blk):
+                continue
+            start_val = _mirror_block_start_int(blk)
+            if start_val is not None:
+                parsed_ranges.append((start_val, start_val + size))
+        ranges = tuple(parsed_ranges)
         if ranges:
             base = image_base if image_base is not None else _extract_image_base(program, ranges)
 

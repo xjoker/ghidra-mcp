@@ -722,3 +722,24 @@ def test_objc_classes_fallback_works_without_memory_mirror(monkeypatch) -> None:
     assert result[0]["instance_methods"] == [
         {"selector": "fromProgramMemory", "implementation": hex(imp), "types": "v16@0:8"}
     ]
+
+
+def test_build_context_from_real_mapped_block_meta() -> None:
+    from ghidra_mcp.memory_cache import MappedBlockMeta
+    from ghidra_mcp.objc_chained import build_context_from_program
+
+    class _RealMetaMirror:
+        def __init__(self) -> None:
+            self.blocks = (
+                MappedBlockMeta(start_text="100000000", size=0x2000, file_offset=0, space_name="ram"),
+                MappedBlockMeta(start_text="OTHER::0000", size=0x100, file_offset=0, space_name="OTHER"),
+            )
+
+        def read_bytes(self, address_text: str, length: int) -> tuple[str, bytes] | None:
+            return (address_text, b"\x00" * length)
+
+    ctx = build_context_from_program(object(), mirror=_RealMetaMirror())
+    assert ctx is not None
+    assert ctx.mapped_ranges == ((0x100000000, 0x100002000),)
+    assert ctx.image_base == 0x100000000
+    assert ctx.read_bytes(0x100000000, 4) == b"\x00\x00\x00\x00"

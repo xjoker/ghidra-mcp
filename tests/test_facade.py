@@ -903,3 +903,21 @@ def test_edit_description_documents_phase_fair_rwlock_concurrency() -> None:
     edit_doc = inspect.getdoc(handlers["edit"]) or ""
     assert "ProgramLocks" in edit_doc
     assert "FIFO" in edit_doc
+
+
+def test_search_kind_immediate_pops_redundant_split_immediate_arg() -> None:
+    handlers, _, recorded = _build_recording_facade()
+
+    asyncio.run(
+        handlers["search"](
+            program_id="p1",
+            kind="immediate",
+            query="0x01affaec",
+            limit=10,
+            args={"split_immediate": True},
+        )
+    )
+    assert recorded[-1] == (
+        "memory_search_immediate",
+        {"program_id": "p1", "value": "0x01affaec", "limit": 10, "offset": 0, "window": 8},
+    )

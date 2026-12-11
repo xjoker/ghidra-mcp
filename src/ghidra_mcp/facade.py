@@ -515,7 +515,8 @@ def build_facade_registry(
         internal_name, query_param, limit_param, offset_param = spec
         call_kwargs = _copy_args(args)
         triage_flag = call_kwargs.pop("triage", None)
-        if kind == "memory" and call_kwargs.pop("split_immediate", False):
+        split_immediate = bool(call_kwargs.pop("split_immediate", False))
+        if kind == "memory" and split_immediate:
             if query is not None or call_kwargs.get("value") is not None:
                 internal_name, query_param, limit_param, offset_param = _SEARCH_KINDS["immediate"]
                 if "value" not in call_kwargs and "hex_pattern" in call_kwargs:

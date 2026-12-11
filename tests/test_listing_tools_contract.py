@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -748,6 +749,65 @@ def test_references_list_omits_hint_for_from_nonempty_or_full_profile(
         register_listing_tools(reg, ProfileWorkspace(profile))
         tool = {item.name: item.handler for item in reg.enabled_tools()}["references_list"]
         assert "hint" not in tool("program-1", "00400010", direction="to")
+
+
+def test_references_list_fast_profile_arm64_and_xref_cache_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import xref_cache
+    from ghidra_mcp.tools.listing import (
+        _FAST_PROFILE_ARM64_XREF_HINT,
+        _FAST_PROFILE_XREF_CACHE_HINT,
+        register_listing_tools,
+    )
+
+    monkeypatch.setattr(FakeReferenceManager, "getReferencesFrom", lambda _self, _addr: [])
+    monkeypatch.setattr(FakeReferenceManager, "getReferencesTo", lambda _self, _addr: [])
+
+    class Arm64Program(FakeProgram):
+        def getLanguageID(self) -> str:
+            return "AARCH64:LE:64:v8A"
+
+    class Arm64Api(FakeAPI):
+        def __init__(self) -> None:
+            self._program = Arm64Program()
+
+        def getCurrentProgram(self):
+            return self._program
+
+    class Arm64FastWorkspace(FakeWorkspace):
+        def __init__(self, xref_path: Path | None = None) -> None:
+            self._api = Arm64Api()
+            self._xref_path = xref_path
+
+        def get(self, program_id: str) -> FakeAPI:
+            assert program_id == "program-1"
+            return self._api
+
+        def analysis_state(self, _program_id: str) -> dict[str, str | None]:
+            return {"analysis_profile": "fast", "objc_messages": "pending"}
+
+        def xref_cache_path(self, _program_id: str) -> Path | None:
+            return self._xref_path
+
+    # 1. ARM64 without .mcp_xrefs.bin -> ARM64-specific hint (does not steer to profile="full")
+    reg1 = ToolRegistry()
+    register_listing_tools(reg1, Arm64FastWorkspace(xref_path=None))
+    tool1 = {item.name: item.handler for item in reg1.enabled_tools()}["references_list"]
+    res1 = tool1("program-1", "00400010", direction="to")
+    assert res1["hint"] == _FAST_PROFILE_ARM64_XREF_HINT
+    assert 'analysis_start(profile="full")' not in str(res1["hint"])
+
+    # 2. ARM64 with .mcp_xrefs.bin queried and empty -> xref-cache hint (avoids full-program rerun)
+    xref_path = tmp_path / "prog.mcp_xrefs.bin"
+    xref_cache.write_xref_cache(xref_path, [(0x00409999, 0x00401000, xref_cache.KIND_DATA)])
+    reg2 = ToolRegistry()
+    register_listing_tools(reg2, Arm64FastWorkspace(xref_path=xref_path))
+    tool2 = {item.name: item.handler for item in reg2.enabled_tools()}["references_list"]
+    res2 = tool2("program-1", "00400010", direction="to")
+    assert res2["coverage"]["mode"] == "listing_and_xref_cache"
+    assert res2["hint"] == _FAST_PROFILE_XREF_CACHE_HINT
+    assert 'analysis_start(profile="full")' not in str(res2["hint"])
 
 
 def test_strings_list_match_modes_and_case_sensitivity(transfer) -> None:

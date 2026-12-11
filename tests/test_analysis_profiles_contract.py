@@ -676,3 +676,113 @@ def test_turbo_eligibility_supports_arm64_elf_and_pe_without_objc_resolver(
     monkeypatch.setattr(analyzers, "_fast_flow_helper", lambda: None)
     assert analyzers.turbo_supported(arm64_elf) is False
     assert analyzers.turbo_supported(arm64_pe) is False
+
+
+def test_run_analyzer_arm64_basic_const_ref_fast_path_and_targeted_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    import sys
+    from ghidra_mcp import analyzers, memory_cache
+
+    mirror_bin = tmp_path / "prog.mcp_mem.bin"
+    mirror_meta = memory_cache._meta_path_for(mirror_bin)
+    xref_bin = tmp_path / "prog.mcp_xrefs.bin"
+    mirror_bin.write_bytes(b"\x00" * 16)
+    mirror_meta.write_text("{}", encoding="utf-8")
+
+    engine_calls: list[tuple[object, ...]] = []
+    added_calls: list[object] = []
+
+    class FakeArm64Engine:
+        @staticmethod
+        def buildXrefCache(program, mirror_path, meta_path, output_path, threads, monitor):
+            engine_calls.append((program, mirror_path, meta_path, output_path, threads, monitor))
+            return [7, 19]
+
+    class FakeAnalyzer:
+        def canAnalyze(self, _program) -> bool:
+            return True
+
+        def added(self, _program, targets, _monitor, _log) -> bool:
+            added_calls.append(targets)
+            return True
+
+        def analysisEnded(self, _program) -> None:
+            pass
+
+    class FakeManager:
+        def getAnalyzer(self, _name: str):
+            return FakeAnalyzer()
+
+        def initializeOptions(self) -> None:
+            pass
+
+    class FakeMemory:
+        def getLoadedAndInitializedAddressSet(self):
+            return "FULL_MEM"
+
+    class FakeProg:
+        def __init__(self, lang: str) -> None:
+            self._lang = lang
+
+        def getLanguageID(self) -> str:
+            return self._lang
+
+        def getMemory(self):
+            return FakeMemory()
+
+        def startTransaction(self, _desc: str) -> int:
+            return 1
+
+        def endTransaction(self, _tx: int, _commit: bool) -> None:
+            pass
+
+    importer_mod = types.ModuleType("ghidra.app.util.importer")
+    importer_mod.MessageLog = lambda: "ghidra-log"
+    monkeypatch.setitem(sys.modules, "ghidra.app.util.importer", importer_mod)
+    monkeypatch.setattr(analyzers, "_manager", lambda _prog: FakeManager())
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: FakeArm64Engine)
+
+    # 1. ARM64 + body=None + mirror/xref paths -> fast parallel engine path
+    arm64_prog = FakeProg("AARCH64:LE:64:v8A")
+    log = analyzers.run_analyzer(
+        arm64_prog,
+        analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+        None,
+        object(),
+        mirror_bin_path=mirror_bin,
+        xref_cache_path=xref_bin,
+        threads=4,
+    )
+    assert "Arm64ParallelConstRefEngine" in log
+    assert "unique_targets=7" in log
+    assert len(engine_calls) == 1
+    assert added_calls == []
+
+    # 2. ARM64 + targeted body (addresses=[...]) -> still runs Ghidra analyzer.added
+    log_targeted = analyzers.run_analyzer(
+        arm64_prog,
+        analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+        "TARGET_BODY",
+        object(),
+        mirror_bin_path=mirror_bin,
+        xref_cache_path=xref_bin,
+    )
+    assert log_targeted == "ghidra-log"
+    assert added_calls == ["TARGET_BODY"]
+    assert len(engine_calls) == 1
+
+    # 3. Non-ARM64 + body=None -> still runs Ghidra analyzer.added
+    x86_prog = FakeProg("x86:LE:64:default")
+    log_x86 = analyzers.run_analyzer(
+        x86_prog,
+        analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+        None,
+        object(),
+        mirror_bin_path=mirror_bin,
+        xref_cache_path=xref_bin,
+    )
+    assert log_x86 == "ghidra-log"
+    assert added_calls == ["TARGET_BODY", "FULL_MEM"]
+    assert len(engine_calls) == 1

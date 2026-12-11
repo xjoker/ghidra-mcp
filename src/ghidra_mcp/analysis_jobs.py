@@ -16,7 +16,7 @@ from time import monotonic
 from typing import Any, Iterator, Protocol
 from uuid import uuid4
 
-from . import analyzers
+from . import analyzers, memory_cache
 from .analyzers import BASIC_CONSTANT_REFERENCE_ANALYZER, AnalysisPlan
 from .concurrency import ProgramLocks, WeightedAnalysisSemaphore
 from .runtime import AnalysisCancelled, WorkspaceError
@@ -549,6 +549,7 @@ class AnalysisJobManager:
         self._lock = RLock()
         self._cancel_requested: dict[str, Event] = {}
         self._cancel_reasons: dict[str, str] = {}
+        self._force_cancelled: set[str] = set()
         self._plans: dict[str, AnalysisPlan | None] = {}
         self._monitors: dict[str, Any] = {}
         self._samplers: dict[str, _MonitorSampler] = {}
@@ -826,6 +827,8 @@ class AnalysisJobManager:
                 if job_id in self._finalizing:
                     return job
                 self._cancel_requested.setdefault(job_id, Event()).set()
+                if force:
+                    self._force_cancelled.add(job_id)
                 effective_reason = self._cancel_reasons.setdefault(job_id, reason)
                 monitor = self._monitors.get(job_id)
                 worker_thread = self._worker_threads.get(job_id)
@@ -851,9 +854,11 @@ class AnalysisJobManager:
                 )
                 if result["status"] == "cancelling":
                     if monitor is not None:
-                        monitor.cancel()
-                    if force:
-                        self._interrupt_worker(worker_thread)
+                        try:
+                            monitor.cancel()
+                        except Exception:
+                            pass
+                    self._interrupt_worker(worker_thread)
                     return result
                 if result["status"] in TERMINAL_STATUSES:
                     self._forget_if_terminal(job_id, result)
@@ -1004,6 +1009,92 @@ class AnalysisJobManager:
         thread.start()
         return thread
 
+    def _try_arm64_parallel_const_refs(
+        self,
+        job_id: str,
+        program_id: str,
+        program: Any,
+        requested: Event,
+        timeout_seconds: int | None,
+    ) -> str | None:
+        """ARM64 全量 Basic Constant Reference Analyzer 走并行引擎直写 .mcp_xrefs.bin，避免数十分钟阻塞。"""
+
+        if not analyzers.is_arm64_parallel_const_ref_supported(program):
+            return None
+        mirror_path_fn = getattr(self.workspace, "memory_mirror_path", None)
+        xref_path_fn = getattr(self.workspace, "xref_cache_path", None)
+        if not callable(mirror_path_fn) or not callable(xref_path_fn):
+            return None
+        mirror_bin_path = mirror_path_fn(program_id)
+        xref_cache_path = xref_path_fn(program_id)
+        if mirror_bin_path is None or xref_cache_path is None:
+            return None
+        mirror_bin_path = Path(mirror_bin_path)
+        xref_cache_path = Path(xref_cache_path)
+        meta_path = memory_cache._meta_path_for(mirror_bin_path)
+        if not (mirror_bin_path.is_file() and meta_path.is_file()):
+            materialize = getattr(self.workspace.runtime, "_materialize_memory_mirror", None)
+            if not callable(materialize) or not materialize(program, mirror_bin_path):
+                return None
+
+        monitor: Any | None = None
+        pyghidra = getattr(self.workspace.runtime, "pyghidra", None)
+        task_monitor = getattr(pyghidra, "task_monitor", None) if pyghidra is not None else None
+        if callable(task_monitor):
+            effective_timeout = (
+                timeout_seconds
+                if timeout_seconds is not None and timeout_seconds > 0
+                else getattr(self.workspace.runtime, "analysis_timeout_seconds", 300)
+            )
+            monitor = task_monitor(effective_timeout)
+        else:
+            class _LocalCancelMonitor:
+                def __init__(self) -> None:
+                    self._cancelled = Event()
+
+                def cancel(self) -> None:
+                    self._cancelled.set()
+
+                def isCancelled(self) -> bool:
+                    return self._cancelled.is_set()
+
+                def getMessage(self) -> str:
+                    return "Arm64ParallelConstRefEngine"
+
+                def getProgress(self) -> int:
+                    return 0
+
+                def getMaximum(self) -> int:
+                    return 0
+
+            monitor = _LocalCancelMonitor()
+
+        self.publish_monitor(job_id, monitor)
+        try:
+            if requested.is_set():
+                monitor.cancel()
+                raise AnalysisCancelled("自动分析已由客户端取消")
+            log = analyzers.run_analyzer(
+                program,
+                BASIC_CONSTANT_REFERENCE_ANALYZER,
+                None,
+                monitor,
+                mirror_bin_path=mirror_bin_path,
+                xref_cache_path=xref_cache_path,
+            )
+        except BaseException:
+            if requested.is_set():
+                raise AnalysisCancelled("自动分析已由客户端取消") from None
+            raise
+        finally:
+            try:
+                monitor.cancel()
+            except Exception:
+                pass
+        if requested.is_set():
+            raise AnalysisCancelled("自动分析已由客户端取消")
+        return log
+
     def _run_holding_program(self, job_id: str, program_id: str) -> None:
         job = self.journal.try_transition(job_id, {"queued"}, "running")
         if job["status"] != "running":
@@ -1026,7 +1117,11 @@ class AnalysisJobManager:
                 plan = self._plans.get(job_id)
                 timeout_seconds = self._timeouts.pop(job_id, None)
             if timeout_seconds is not None and timeout_seconds > 0:
-                watchdog = Timer(timeout_seconds, lambda: self.cancel(job_id, force=True))
+                is_only_plan = plan is not None and plan.only is not None
+                watchdog = Timer(
+                    timeout_seconds,
+                    lambda: self.cancel(job_id, force=is_only_plan),
+                )
                 watchdog.daemon = True
                 watchdog.start()
             self._start_stall_watchdog(job_id, program_id, stall_stop)
@@ -1043,6 +1138,34 @@ class AnalysisJobManager:
             preserve_search_index = (
                 plan is not None and plan.only == BASIC_CONSTANT_REFERENCE_ANALYZER
             )
+
+            program = self.workspace.get(program_id).getCurrentProgram()
+            if plan is not None and plan.only == BASIC_CONSTANT_REFERENCE_ANALYZER:
+                try:
+                    fast_log = self._try_arm64_parallel_const_refs(
+                        job_id, program_id, program, requested, timeout_seconds
+                    )
+                finally:
+                    if analyzers.is_arm64_parallel_const_ref_supported(program):
+                        with self._lock:
+                            self._monitors.pop(job_id, None)
+                if fast_log is not None:
+                    stall_stop.set()
+                    self._stop_sampler(job_id)
+                    if watchdog is not None:
+                        watchdog.cancel()
+                    with self._lock:
+                        self._worker_threads.pop(job_id, None)
+                        self._finalize_stage_timings_locked(job_id, monotonic())
+                    with self._finalize(job_id, requested):
+                        result = self.journal.try_transition(
+                            job_id,
+                            {"running"},
+                            "completed",
+                            log_tail=_log_tail(fast_log),
+                        )
+                    self._forget_if_terminal(job_id, result)
+                    return
 
             def persist() -> None:
                 nonlocal result
@@ -1079,7 +1202,6 @@ class AnalysisJobManager:
                         job_id, {"running"}, "completed", log_tail=_log_tail(analysis_log)
                     )
 
-            program = self.workspace.get(program_id).getCurrentProgram()
             with program_transaction(
                 program,
                 "Run analysis",
@@ -1124,6 +1246,15 @@ class AnalysisJobManager:
                     if requested.is_set():
                         raise AnalysisCancelled("自动分析已由客户端取消")
                 except AnalysisCancelled:
+                    with self._lock:
+                        force_cancelled = job_id in self._force_cancelled
+                        cancel_reason = self._cancel_reasons.get(job_id, CLIENT_CANCEL_REASON)
+                    if (plan is not None and plan.only is not None) or (
+                        force_cancelled and cancel_reason != STALL_CANCEL_REASON
+                    ):
+                        # 单分析器取消或客户端强制取消：回滚未提交事务并跳过耗时的全库保存，
+                        # 避免 cancelling -> cancelled 持写锁卡死数分钟。
+                        raise
                     partial_outcome = "cancelled"
                     analysis_log = _append_log(analysis_log, _capture_task_times(program))
                     _record_partial_profile(program, plan)
@@ -1146,7 +1277,11 @@ class AnalysisJobManager:
             with self._lock:
                 cancel_reason = self._cancel_reasons.get(job_id, CLIENT_CANCEL_REASON)
             result = self.journal.try_transition(
-                job_id, {"running", "cancelling"}, "cancelled", cancel_reason=cancel_reason
+                job_id,
+                {"running", "cancelling"},
+                "cancelled",
+                cancel_reason=cancel_reason,
+                log_tail=_log_tail(analysis_log),
             )
         except TimeoutError as exc:
             error = "analysis_timeout" if phase == "analysis" else "persistence_failed"
@@ -1173,6 +1308,8 @@ class AnalysisJobManager:
             self._stop_sampler(job_id)
             if watchdog is not None:
                 watchdog.cancel()
+            with self._lock:
+                self._worker_threads.pop(job_id, None)
         self._forget_if_terminal(job_id, result)
 
     @contextmanager
@@ -1193,6 +1330,7 @@ class AnalysisJobManager:
         self.journal.mark_interrupted()
         with self._lock:
             self._cancel_requested.clear()
+            self._force_cancelled.clear()
             self._active_stage_started.clear()
             self._update_active_jobs_gauge_locked()
 
@@ -1222,6 +1360,7 @@ class AnalysisJobManager:
             sampler.stop()
         self._cancel_requested.pop(job_id, None)
         self._cancel_reasons.pop(job_id, None)
+        self._force_cancelled.discard(job_id)
         self._last_progress_at.pop(job_id, None)
         self._progress_snapshots.pop(job_id, None)
         self._active_stage_started.pop(job_id, None)

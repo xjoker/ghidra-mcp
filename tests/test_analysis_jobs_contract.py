@@ -894,3 +894,166 @@ def test_concurrentq_patch_avoids_quadratic_remove_all() -> None:
     assert "queue.clear();" in src
     assert "it.remove();" in src
 
+
+def test_cancel_only_analyzer_rolls_back_without_saving(tmp_path: Path) -> None:
+    from ghidra_mcp import analyzers
+
+    workspace = FakeWorkspace("blocking")
+    manager, _ = _manager(tmp_path, workspace)
+    plan = analyzers.AnalysisPlan(
+        label=f"analyzer:{analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER}",
+        profile=None,
+        only=analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+    )
+    job = manager.create("program-1", plan=plan)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(manager.run, job["analysis_job_id"])
+        assert workspace.runtime.published.wait(1)
+        manager.cancel(job["analysis_job_id"])
+        workspace.runtime.release.set()
+        future.result(timeout=1)
+
+    finished = manager.get(job["analysis_job_id"])
+    assert finished["status"] == "cancelled"
+    assert workspace.save_calls == 0
+    assert workspace.program.events[-1] == ("end", False)
+
+
+def test_force_cancel_full_profile_rolls_back_without_saving(tmp_path: Path) -> None:
+    from ghidra_mcp import analyzers
+
+    workspace = FakeWorkspace("blocking")
+    manager, _ = _manager(tmp_path, workspace)
+    plan = analyzers.AnalysisPlan(label="full", profile="full")
+    job = manager.create("program-1", plan=plan)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(manager.run, job["analysis_job_id"])
+        assert workspace.runtime.published.wait(1)
+        manager.cancel(job["analysis_job_id"], force=True)
+        workspace.runtime.release.set()
+        future.result(timeout=1)
+
+    finished = manager.get(job["analysis_job_id"])
+    assert finished["status"] == "cancelled"
+    assert workspace.save_calls == 0
+    assert workspace.program.events[-1] == ("end", False)
+
+
+def test_cancel_always_interrupts_worker_thread_even_without_force(tmp_path: Path) -> None:
+    class FakeWorkerThread:
+        def __init__(self) -> None:
+            self.interrupt_calls = 0
+
+        def interrupt(self) -> None:
+            self.interrupt_calls += 1
+
+    workspace = FakeWorkspace("blocking")
+    manager, _ = _manager(tmp_path, workspace)
+    job = manager.create("program-1")
+    worker = FakeWorkerThread()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(manager.run, job["analysis_job_id"])
+        assert workspace.runtime.published.wait(1)
+        with manager._lock:
+            manager._worker_threads[str(job["analysis_job_id"])] = worker
+        cancelled = manager.cancel(job["analysis_job_id"], force=False)
+        workspace.runtime.release.set()
+        future.result(timeout=1)
+
+    assert cancelled["status"] == "cancelling"
+    assert workspace.runtime.monitor.cancel_calls == 1
+    assert worker.interrupt_calls == 1
+    assert manager.get(job["analysis_job_id"])["status"] == "cancelled"
+
+
+def test_arm64_basic_const_ref_only_job_routes_to_parallel_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers, memory_cache
+
+    mirror_bin = tmp_path / "prog.mcp_mem.bin"
+    mirror_meta = memory_cache._meta_path_for(mirror_bin)
+    xref_bin = tmp_path / "prog.mcp_xrefs.bin"
+    mirror_bin.write_bytes(b"\x00" * 16)
+    mirror_meta.write_text("{}", encoding="utf-8")
+
+    engine_calls: list[tuple[object, ...]] = []
+
+    class FakeArm64Engine:
+        @staticmethod
+        def buildXrefCache(program, mirror_path, meta_path, output_path, threads, monitor):
+            engine_calls.append((program, mirror_path, meta_path, output_path, threads, monitor))
+            return [42, 128]
+
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: FakeArm64Engine)
+
+    class Arm64Program(FakeProgram):
+        def getLanguageID(self) -> str:
+            return "AARCH64:LE:64:v8A"
+
+    class Arm64Workspace(FakeWorkspace):
+        def __init__(self) -> None:
+            super().__init__()
+            self.program = Arm64Program()
+            self.api = FakeAPI(self.program)
+
+        def memory_mirror_path(self, _program_id: str) -> Path:
+            return mirror_bin
+
+        def xref_cache_path(self, _program_id: str) -> Path:
+            return xref_bin
+
+    workspace = Arm64Workspace()
+
+    def _fail_analyze(*_args, **_kwargs):
+        raise AssertionError("ARM64 Basic Constant Reference Analyzer should bypass slow Ghidra analyze()")
+
+    workspace.runtime.analyze = _fail_analyze  # type: ignore[assignment]
+    manager, _ = _manager(tmp_path, workspace)
+    plan = analyzers.AnalysisPlan(
+        label=f"analyzer:{analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER}",
+        profile=None,
+        only=analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+    )
+    job = manager.create("program-1", plan=plan)
+    manager.run(job["analysis_job_id"])
+
+    done = manager.get(job["analysis_job_id"])
+    assert done["status"] == "completed"
+    assert len(engine_calls) == 1
+    assert engine_calls[0][3] == str(xref_bin)
+    assert "Arm64ParallelConstRefEngine" in (done["log_tail"] or "")
+    assert "unique_targets=42" in (done["log_tail"] or "")
+    assert workspace.save_calls == 0
+
+
+def test_non_arm64_basic_const_ref_only_job_uses_standard_analyzer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp import analyzers
+
+    monkeypatch.setattr(analyzers, "_parallel_const_ref_engine", lambda: object())
+
+    class X86Program(FakeProgram):
+        def getLanguageID(self) -> str:
+            return "x86:LE:64:default"
+
+    workspace = FakeWorkspace()
+    workspace.program = X86Program()
+    workspace.api = FakeAPI(workspace.program)
+    manager, _ = _manager(tmp_path, workspace)
+    plan = analyzers.AnalysisPlan(
+        label=f"analyzer:{analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER}",
+        profile=None,
+        only=analyzers.BASIC_CONSTANT_REFERENCE_ANALYZER,
+    )
+    job = manager.create("program-1", plan=plan)
+    manager.run(job["analysis_job_id"])
+
+    done = manager.get(job["analysis_job_id"])
+    assert done["status"] == "completed"
+    assert workspace.save_calls == 1
+

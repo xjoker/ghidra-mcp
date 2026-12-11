@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Literal
 
-from .. import memory_cache
+from .. import analyzers, memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import (
@@ -27,6 +27,16 @@ _FAST_PROFILE_XREF_HINT = (
     "部分数据/常量交叉引用可能缺失；可调用 "
     'analyzer_run(analyzer="Basic Constant Reference Analyzer") 补跑，'
     '或运行 analysis_start(profile="full")。'
+)
+_FAST_PROFILE_XREF_CACHE_HINT = (
+    "已查询 ARM64 常量引用缓存（.mcp_xrefs.bin）且未命中，无需全程序补跑 "
+    "Basic Constant Reference Analyzer；若怀疑存在动态/间接引用，可用 "
+    "search_range / pseudo_disassemble 扫描，或对特定函数传入 addresses 参数定向运行。"
+)
+_FAST_PROFILE_ARM64_XREF_HINT = (
+    "当前 ARM64 程序按 fast 档位分析且尚未生成 .mcp_xrefs.bin 常量引用缓存；"
+    '可调用 analyzer_run(analyzer="Basic Constant Reference Analyzer") '
+    "通过 ARM64 并行引擎快速构建 .mcp_xrefs.bin，或对特定函数传入 addresses 参数定向运行。"
 )
 
 
@@ -737,7 +747,12 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 state = state_reader(program_id)
                 profile = state.get("analysis_profile") if isinstance(state, dict) else None
                 if isinstance(profile, str) and profile.startswith("fast"):
-                    result["hint"] = _FAST_PROFILE_XREF_HINT
+                    if xref_cache_used:
+                        result["hint"] = _FAST_PROFILE_XREF_CACHE_HINT
+                    elif analyzers.is_arm64_program(program):
+                        result["hint"] = _FAST_PROFILE_ARM64_XREF_HINT
+                    else:
+                        result["hint"] = _FAST_PROFILE_XREF_HINT
         return result
 
     def strings_list(

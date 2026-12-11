@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 import json
 import os
+from pathlib import Path
 import re
 from time import monotonic
 from typing import Any, Literal
 
-from . import swift_demangler
+from . import memory_cache, swift_demangler
 from .transaction import program_transaction
 
 OBJC_MESSAGE_ANALYZER = "Objective-C Message Analyzer"
@@ -213,6 +214,18 @@ def _is_aarch64_le_language(language_id: str | None) -> bool:
         return False
     parts = language_id.upper().split(":")
     return len(parts) >= 2 and parts[0] == "AARCH64" and parts[1] == "LE"
+
+
+def is_arm64_program(program: Any) -> bool:
+    """程序是否为小端 ARM64（AARCH64:LE）。"""
+
+    return _is_aarch64_le_language(_safe_str_attr(program, "getLanguageID"))
+
+
+def is_arm64_parallel_const_ref_supported(program: Any) -> bool:
+    """小端 ARM64 程序且 Arm64ParallelConstRefEngine 可用时，可走并行常量引用缓存快路径。"""
+
+    return _parallel_const_ref_engine() is not None and is_arm64_program(program)
 
 
 def turbo_supported(traits: ProgramTraits | None) -> bool:
@@ -436,8 +449,51 @@ def run_analyzer(
     *,
     persist: Callable[[], None] | None = None,
     after: Callable[[Any], None] | None = None,
+    mirror_bin_path: Any | None = None,
+    xref_cache_path: Any | None = None,
+    threads: int | None = None,
 ) -> str:
-    """在 ``body`` 上直接调用分析器的 added()；body 为 None 表示整个已加载的内存。返回其日志。"""
+    """在 ``body`` 上直接调用分析器的 added()；body 为 None 表示整个已加载的内存。返回其日志。
+
+    对小端 ARM64 程序全量运行 ``Basic Constant Reference Analyzer``（``body is None``）时，
+    若 ``Arm64ParallelConstRefEngine`` 与只读内存镜像路径齐备，则直接构建 ``.mcp_xrefs.bin``，
+    避免落入 Ghidra 缓慢的单线程/无上限符号传播分析器。
+    """
+
+    if (
+        name == BASIC_CONSTANT_REFERENCE_ANALYZER
+        and body is None
+        and mirror_bin_path is not None
+        and xref_cache_path is not None
+        and is_arm64_parallel_const_ref_supported(program)
+    ):
+        mirror_path = Path(mirror_bin_path)
+        meta_path = memory_cache._meta_path_for(mirror_path)
+        if mirror_path.is_file() and meta_path.is_file():
+            effective_threads = (
+                max(1, int(threads))
+                if threads is not None
+                else max(1, min(os.cpu_count() or 1, 8))
+            )
+            counts = run_parallel_const_refs(
+                program,
+                mirror_path,
+                meta_path,
+                Path(xref_cache_path),
+                effective_threads,
+                monitor,
+            )
+            if counts is not None:
+                if after is not None:
+                    after(program)
+                if persist is not None:
+                    persist()
+                return (
+                    f"Arm64ParallelConstRefEngine: built {Path(xref_cache_path).name} "
+                    f"(unique_targets={counts['unique_targets']}, "
+                    f"total_edges={counts['total_edges']}); "
+                    f"skipped slow Ghidra {name}"
+                )
 
     from ghidra.app.util.importer import MessageLog
 

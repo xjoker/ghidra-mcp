@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Literal
 
-from .. import analyzers, memory_cache
+from .. import analyzers, arm64_imm, memory_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import (
@@ -834,8 +834,211 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         checker = getattr(workspace, "has_existing_memory_mirror", None)
         return callable(checker) and bool(checker(pid))
 
+    def _memory_search_immediate_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        pid = bound_args.get("program_id")
+        if not isinstance(pid, str):
+            return False
+        checker = getattr(workspace, "has_existing_memory_mirror", None)
+        return callable(checker) and bool(checker(pid))
+
+    def _read_block_chunk(api: Any, block: Any, start_obj: Any, rel_off: int, length: int) -> bytes:
+        get_bytes = getattr(api, "getBytes", None)
+        if callable(get_bytes):
+            chunk_addr = start_obj.add(rel_off) if rel_off and callable(getattr(start_obj, "add", None)) else start_obj
+            return unsigned_bytes(get_bytes(chunk_addr, length))
+        blk_get_bytes = getattr(block, "getBytes", None)
+        if callable(blk_get_bytes):
+            buf = bytearray(length)
+            chunk_addr = start_obj.add(rel_off) if rel_off and callable(getattr(start_obj, "add", None)) else start_obj
+            read = blk_get_bytes(chunk_addr, buf)
+            return bytes(buf[: int(read)]) if isinstance(read, int) else unsigned_bytes(read)
+        return b""
+
+    def _resolve_function_name(api: Any, program: Any, addr_text: str) -> str | None:
+        get_fm = getattr(program, "getFunctionManager", None)
+        to_addr = getattr(api, "toAddr", None)
+        if not callable(get_fm) or not callable(to_addr):
+            return None
+        try:
+            fm = get_fm()
+            if fm is None:
+                return None
+            resolved = to_addr(addr_text)
+            if resolved is None:
+                return None
+            fn = fm.getFunctionContaining(resolved)
+            return None if fn is None else str(fn.getName())
+        except Exception:
+            return None
+
+    def memory_search_immediate(
+        program_id: str,
+        value: str | int,
+        limit: int = 50,
+        offset: int = 0,
+        window: int = 8,
+    ) -> dict[str, Any]:
+        _validate_page(offset=offset, limit=limit)
+        if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= 64:
+            raise ToolInputError("window 必须在 1 到 64 之间")
+        try:
+            target = arm64_imm.parse_immediate_value(value)
+        except ValueError as error:
+            raise ToolInputError(str(error)) from error
+
+        from ..server import in_busy_bypass
+
+        if in_busy_bypass():
+            mirror_getter = getattr(workspace, "get_existing_memory_mirror", None)
+            mirror = mirror_getter(program_id) if callable(mirror_getter) else None
+            hits = (
+                arm64_imm.scan_mirror_arm64_immediates(mirror, target, window=window) or []
+                if mirror is not None
+                else []
+            )
+            page_hits = hits[offset : offset + limit]
+            return {
+                "value": hex(target),
+                "matches": [
+                    {
+                        "address": hit.address,
+                        "end_address": hit.end_address,
+                        "register": hit.register,
+                        "instructions": list(hit.instructions),
+                        "function": None,
+                    }
+                    for hit in page_hits
+                ],
+                "total": len(hits),
+                "limit": limit,
+                "offset": offset,
+            }
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+
+        get_memory = getattr(program, "getMemory", None)
+        memory = get_memory() if callable(get_memory) else None
+        get_blocks = getattr(memory, "getBlocks", None) if memory is not None else None
+        raw_blocks = list(get_blocks()) if callable(get_blocks) else None
+
+        all_hits: list[arm64_imm.Arm64ImmMatch] = []
+        if raw_blocks is not None:
+            exec_blocks = []
+            for block in raw_blocks:
+                is_init = getattr(block, "isInitialized", None)
+                is_exec = getattr(block, "isExecute", None)
+                size = int(block.getSize())
+                if (
+                    size >= 4
+                    and (not callable(is_init) or bool(is_init()))
+                    and (not callable(is_exec) or bool(is_exec()))
+                ):
+                    exec_blocks.append(block)
+
+            needles = arm64_imm.build_start_needles(target)
+            fallback_blocks: list[tuple[Any, Any, int, int, str]] = []
+            if mirror is not None and exec_blocks:
+                with memory_cache._lease_mapping(mirror) as mm:
+                    for block in exec_blocks:
+                        start_obj = block.getStart()
+                        start_text = str(start_obj)
+                        size = int(block.getSize())
+                        get_off = getattr(start_obj, "getOffset", None)
+                        start_val = (
+                            int(get_off())
+                            if callable(get_off)
+                            else memory_cache._parse_hex_address(start_text)
+                        )
+                        if start_val is None:
+                            continue
+                        space_name = memory_cache._extract_space_name(start_obj, start_text)
+                        meta = (
+                            arm64_imm.find_mirror_block_for(
+                                mirror, start_val=start_val, size=size, space_name=space_name
+                            )
+                            if mm is not None
+                            else None
+                        )
+                        if mm is not None and meta is not None:
+                            all_hits.extend(
+                                arm64_imm.scan_buffer_arm64_immediates(
+                                    mm,
+                                    buf_start=meta.file_offset,
+                                    buf_end=meta.file_offset + meta.size,
+                                    base_address=start_val,
+                                    address_template=meta.start_text,
+                                    target=target,
+                                    window=window,
+                                    needles=needles,
+                                )
+                            )
+                        else:
+                            fallback_blocks.append((block, start_obj, start_val, size, start_text))
+            else:
+                for block in exec_blocks:
+                    start_obj = block.getStart()
+                    start_text = str(start_obj)
+                    size = int(block.getSize())
+                    get_off = getattr(start_obj, "getOffset", None)
+                    start_val = (
+                        int(get_off())
+                        if callable(get_off)
+                        else memory_cache._parse_hex_address(start_text)
+                    )
+                    if start_val is not None:
+                        fallback_blocks.append((block, start_obj, start_val, size, start_text))
+
+            chunk_size = 4 * 1024 * 1024
+            overlap = window * 4
+            for block, start_obj, start_val, size, start_text in fallback_blocks:
+                rel = 0
+                while rel < size:
+                    step_len = min(chunk_size, size - rel)
+                    read_len = min(size - rel, step_len + overlap)
+                    raw = _read_block_chunk(api, block, start_obj, rel, read_len)
+                    if not raw:
+                        break
+                    chunk_hits = arm64_imm.scan_buffer_arm64_immediates(
+                        raw,
+                        buf_start=0,
+                        buf_end=len(raw),
+                        base_address=start_val + rel,
+                        address_template=start_text,
+                        target=target,
+                        window=window,
+                        needles=needles,
+                    )
+                    cutoff = start_val + rel + step_len
+                    all_hits.extend(hit for hit in chunk_hits if hit.start_offset < cutoff)
+                    rel += step_len
+        elif mirror is not None:
+            all_hits = arm64_imm.scan_mirror_arm64_immediates(mirror, target, window=window) or []
+
+        all_hits.sort(key=lambda item: item.start_offset)
+        total = len(all_hits)
+        page_hits = all_hits[offset : offset + limit]
+        return {
+            "value": hex(target),
+            "matches": [
+                {
+                    "address": hit.address,
+                    "end_address": hit.end_address,
+                    "register": hit.register,
+                    "instructions": list(hit.instructions),
+                    "function": _resolve_function_name(api, program, hit.address),
+                }
+                for hit in page_hits
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
     symbols_list._can_bypass_program_busy = _symbols_list_can_bypass_busy  # type: ignore[attr-defined]
     strings_list._can_bypass_program_busy = _strings_list_can_bypass_busy  # type: ignore[attr-defined]
+    memory_search_immediate._can_bypass_program_busy = _memory_search_immediate_can_bypass_busy  # type: ignore[attr-defined]
 
     definitions = (
         ToolDefinition(
@@ -879,6 +1082,17 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 何时使用：从文本线索定位行为和引用时调用；搜索任意原始字节模式时不应使用本工具。
 """,
             strings_list,
+        ),
+        ToolDefinition(
+            "memory_search_immediate",
+            """在可执行内存块中零拷贝搜索 ARM64 拆分立即数（MOVZ/MOVN + MOVK）构造的 32/64 位常量。
+
+输入输出与副作用：输入程序会话、无符号 32/64 位常量（支持 int、0x 十六进制或纯十六进制串）、分页参数（limit/offset）及前向指令追踪窗口（window，默认 8）；优先复用只读 mmap 镜像并回退到 Ghidra 内存块读取，返回命中地址范围、寄存器、解码指令序列、所属函数与总数；只读。
+
+何时使用：在 ARM64 二进制中定位被编译器拆分到多条 MOVZ/MOVN+MOVK 指令中的魔数、哈希种子或常量时调用；搜索连续原始字节串时改用 memory_search。
+""",
+            memory_search_immediate,
+            group="internal",
         ),
     )
     for definition in definitions:

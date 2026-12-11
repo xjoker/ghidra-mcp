@@ -1170,4 +1170,293 @@ result = {
         )
 
 
+def test_pure_compute_stdlib_modules_and_hashlib_verification() -> None:
+    import hashlib as _hashlib
+
+    script = """
+import hashlib
+import binascii
+import string
+import heapq
+import bisect
+import copy
+from typing import Any, Dict, List, Optional, Tuple, cast
+
+dyn_hashlib = __import__("hashlib")
+
+# hashlib + str.encode
+payload = "ghidra-sbox-table".encode("utf-8")
+h = hashlib.sha256(payload[:6])
+h_copy = h.copy()
+h.update(payload[6:])
+h_copy.update(b"-alt")
+md5_hex = dyn_hashlib.md5(payload).hexdigest()
+new_sha1 = hashlib.new("sha1", payload).hexdigest()
+b2 = hashlib.blake2b(payload, digest_size=16).hexdigest()
+
+# binascii
+hexlified = binascii.hexlify(b"AB").decode("ascii")
+unhexlified = binascii.unhexlify("4142").decode("ascii")
+b64_bin = binascii.b2a_base64(b"hi", newline=False).decode("ascii")
+b64_back = binascii.a2b_base64(b64_bin).decode("ascii")
+crc = binascii.crc32(b"hello")
+
+# string
+cap = string.capwords("hello world")
+is_hex = all(c in string.hexdigits for c in "deadBEEF09")
+
+# typing annotations + runtime alias + cast
+AddrMap = Dict[str, int]
+def annotated(items: List[Optional[int]]) -> Tuple[int, Any]:
+    return (len(items), cast(int, 7))
+
+# heapq
+heap = [5, 1, 4, 2]
+heapq.heapify(heap)
+heapq.heappush(heap, 0)
+smallest = heapq.heappop(heap)
+top2 = heapq.nlargest(2, heap)
+merged = list(heapq.merge([1, 4], [2, 3]))
+
+# bisect
+arr = [10, 20, 30, 40]
+idx = bisect.bisect_left(arr, 25)
+bisect.insort(arr, 25)
+
+# copy
+orig = {"a": [1, 2], "b": {"x": 3}}
+shallow = copy.copy(orig)
+deep = copy.deepcopy(orig)
+deep["a"].append(99)
+
+result = {
+    "sha256": h.hexdigest(),
+    "sha256_copy_diff": h_copy.hexdigest() != h.hexdigest(),
+    "hash_meta": [h.name, h.digest_size, h.block_size],
+    "md5": md5_hex,
+    "sha1": new_sha1,
+    "blake2b_len": len(b2),
+    "binascii": [hexlified, unhexlified, b64_bin, b64_back, crc],
+    "string": [cap, is_hex, string.digits],
+    "typing": annotated([1, None, 3]),
+    "heapq": [smallest, top2, merged],
+    "bisect": [idx, arr],
+    "copy_isolated": orig["a"] == [1, 2] and deep["a"] == [1, 2, 99] and shallow["a"] == [1, 2],
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api={})
+    assert out["ok"] is True
+    res = out["result"]
+    assert res["sha256"] == _hashlib.sha256(b"ghidra-sbox-table").hexdigest()
+    assert res["sha256_copy_diff"] is True
+    assert res["hash_meta"] == ["sha256", 32, 64]
+    assert res["md5"] == _hashlib.md5(b"ghidra-sbox-table").hexdigest()
+    assert res["sha1"] == _hashlib.sha1(b"ghidra-sbox-table").hexdigest()
+    assert res["blake2b_len"] == 32
+    assert res["binascii"][:4] == ["4142", "AB", "aGk=", "hi"]
+    assert res["string"] == ["Hello World", True, "0123456789"]
+    assert res["typing"] == [3, 7]
+    assert res["heapq"] == [0, [5, 4], [1, 2, 3, 4]]
+    assert res["bisect"] == [2, [10, 20, 25, 30, 40]]
+    assert res["copy_isolated"] is True
+    json.dumps(out)
+
+
+def test_new_stdlib_modules_security_and_resource_bounds() -> None:
+    # inspect and other dangerous modules stay blocked
+    for blocked in (
+        "import inspect",
+        '__import__("inspect")',
+        "import hashlib\nhashlib.sha256(b'a').__class__",
+        'import hashlib\nhashlib.new("shake_256", b"a")',
+        "from typing import Any\nAny.__class__",
+        "import copy\ncopy.copy(ghidra)",
+        "import copy\ncopy.deepcopy(ghidra)",
+        'b"abc".decode("utf-7")',
+        '"abc".encode("utf-7")',
+        '"abc".encode("utf-8", errors="namereplace")',
+    ):
+        with pytest.raises(SandboxSecurityError):
+            execute_sandbox_script(blocked, ghidra_api={"ping": lambda: "pong"})
+
+    # string.Formatter and hashlib.file_digest are not exposed
+    with pytest.raises(SandboxError, match="Unknown API"):
+        execute_sandbox_script("import string\nstring.Formatter()", ghidra_api={})
+    with pytest.raises(SandboxError, match="Unknown API"):
+        execute_sandbox_script("import hashlib\nhashlib.file_digest", ghidra_api={})
+
+    # hashlib cumulative input cap (1 MiB) is enforced
+    with pytest.raises(SandboxError, match="Hash input size"):
+        execute_sandbox_script(
+            'import hashlib\nh = hashlib.sha256()\nchunk = b"A" * 65536\n'
+            "for _ in range(20):\n    h.update(chunk)",
+            ghidra_api={},
+        )
+
+    # heapq / bisect enforce max_collection_items
+    with pytest.raises(SandboxError, match="max_collection_items"):
+        execute_sandbox_script(
+            "import heapq\nh = [1] * 50\nheapq.heappush(h, 2)",
+            ghidra_api={},
+            limits=SandboxLimits(max_collection_items=50),
+        )
+    with pytest.raises(SandboxError, match="max_collection_items"):
+        execute_sandbox_script(
+            "import bisect\na = [1] * 50\nbisect.insort(a, 2)",
+            ghidra_api={},
+            limits=SandboxLimits(max_collection_items=50),
+        )
+
+
+def test_memory_read_bytes_and_bytes_coercion_from_memory_read() -> None:
+    import hashlib as _hashlib
+
+    def memory_read(program_id: str, address: str, length: int = 64) -> dict[str, Any]:
+        if address == "0x1000":
+            data = b"ELF\x00hello\x00world\x00"[:length]
+            return {"address": address, "length": len(data), "hex": data.hex()}
+        return {"address": address, "length": 4, "bytes": [0xDE, 0xAD, 0xBE, 0xEF]}
+
+    script = """
+import hashlib
+
+raw1 = ghidra.memory_read_bytes("p1", "0x1000", 16)
+raw2 = ghidra.memory_read_bytes("p1", 0x1000, size=10)
+raw3 = ghidra.memory_read_bytes("p1", start_address="0x2000", count=4)
+raw_from_dict = bytes(ghidra.memory_read("p1", "0x1000", 16))
+raw_from_bytes_list = bytes(ghidra.memory_read("p1", "0x2000", 4))
+
+parts = [p.decode("ascii") for p in raw1.rstrip(b"\\x00").split(b"\\x00")]
+digest = hashlib.sha256(raw1).hexdigest()
+
+result = {
+    "is_bytes": [isinstance(raw1, bytes), isinstance(raw_from_dict, bytes)],
+    "eq": raw1 == raw_from_dict,
+    "raw2_hex": raw2.hex(),
+    "raw3_hex": raw3.hex(),
+    "raw_list_hex": raw_from_bytes_list.hex(),
+    "parts": parts,
+    "digest": digest,
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api={"memory_read": memory_read})
+    assert out["ok"] is True
+    res = out["result"]
+    assert res["is_bytes"] == [True, True]
+    assert res["eq"] is True
+    assert res["raw2_hex"] == b"ELF\x00hello\x00".hex()
+    assert res["raw3_hex"] == "deadbeef"
+    assert res["raw_list_hex"] == "deadbeef"
+    assert res["parts"] == ["ELF", "hello", "world"]
+    assert res["digest"] == _hashlib.sha256(b"ELF\x00hello\x00world\x00").hexdigest()
+
+    # Cap matching memory_read (1..1_048_576)
+    with pytest.raises(SandboxError, match="outside allowed range"):
+        execute_sandbox_script(
+            'ghidra.memory_read_bytes("p1", "0x1000", 0)',
+            ghidra_api={"memory_read": memory_read},
+        )
+    with pytest.raises(SandboxError, match="outside allowed range"):
+        execute_sandbox_script(
+            'ghidra.memory_read_bytes("p1", "0x1000", 1_048_577)',
+            ghidra_api={"memory_read": memory_read},
+        )
+
+
+def test_ghidra_kwarg_aliases_for_memory_search_and_list_tools() -> None:
+    def memory_search(
+        program_id: str,
+        hex_pattern: str,
+        max_results: int = 100,
+        start_address: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "program_id": program_id,
+            "hex_pattern": hex_pattern,
+            "max_results": max_results,
+            "start_address": start_address,
+        }
+
+    def functions_list(
+        program_id: str,
+        contains: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return {
+            "program_id": program_id,
+            "contains": contains,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def memory_read(program_id: str, address: str, length: int = 64) -> dict[str, Any]:
+        return {"program_id": program_id, "address": address, "length": length}
+
+    ghidra_api = {
+        "memory_search": memory_search,
+        "functions_list": functions_list,
+        "memory_read": memory_read,
+    }
+    script = """
+result = {
+    "ms_pattern_limit_addr": ghidra.memory_search("p1", pattern="deadbeef", limit=5, address="0x1000"),
+    "ms_pos_limit": ghidra.memory_search("p1", "cafebabe", limit=3),
+    "fn_max_results_filter": ghidra.functions_list("p1", filter="aes", max_results=20),
+    "mr_addr_size": ghidra.memory_read("p1", addr="0x2000", size=32),
+}
+"""
+    out = execute_sandbox_script(script, ghidra_api=ghidra_api)
+    assert out["ok"] is True
+    assert out["result"]["ms_pattern_limit_addr"] == {
+        "program_id": "p1",
+        "hex_pattern": "deadbeef",
+        "max_results": 5,
+        "start_address": "0x1000",
+    }
+    assert out["result"]["ms_pos_limit"] == {
+        "program_id": "p1",
+        "hex_pattern": "cafebabe",
+        "max_results": 3,
+        "start_address": None,
+    }
+    assert out["result"]["fn_max_results_filter"] == {
+        "program_id": "p1",
+        "contains": "aes",
+        "limit": 20,
+        "offset": 0,
+    }
+    assert out["result"]["mr_addr_size"] == {
+        "program_id": "p1",
+        "address": "0x2000",
+        "length": 32,
+    }
+
+
+def test_top_level_return_with_multi_import_and_json_dumps_kwargs() -> None:
+    ghidra_api, triage_api, _ = _sample_apis()
+    script = """
+import json, re, ghidra, triage
+funcs = ghidra.list_functions()
+m = re.search(r"0x([0-9a-f]+)", funcs[1]["address"])
+scored = triage.evaluate({"address": funcs[1]["address"], "c_code": "AES"})
+payload = {"addr": m.group(0), "score": scored["score"], "label": "中文"}
+encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str)
+decoded = json.loads(encoded.encode("utf-8"))
+return {"encoded": encoded, "decoded": decoded}
+"""
+    out = execute_sandbox_script(script, ghidra_api=ghidra_api, triage_api=triage_api)
+    assert out["ok"] is True
+    assert out["result"]["decoded"] == {"addr": "0x2000", "label": "中文", "score": 80}
+    assert '"中文"' in out["result"]["encoded"]
+    assert ", " not in out["result"]["encoded"]
+
+    # Security checks on json.dumps kwargs
+    with pytest.raises(SandboxError, match="indent exceeds"):
+        execute_sandbox_script('import json\njson.dumps({"a": 1}, indent=100)', ghidra_api={})
+    with pytest.raises(SandboxSecurityError, match="sandbox callable"):
+        execute_sandbox_script('import json\njson.dumps({"a": 1}, default=ghidra)', ghidra_api={})
+
+
+
 

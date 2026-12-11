@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import ast
 import base64
+import binascii
+import bisect
 import collections
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import contextvars
 from dataclasses import dataclass
 import functools
+import hashlib
+import heapq
 import inspect
 import itertools
 import json
@@ -24,6 +28,7 @@ try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
     import sre_parse as _re_parser  # type: ignore[no-redef]
+import string
 import struct
 import threading
 import time
@@ -62,6 +67,26 @@ _MAX_FORMAT_WIDTH = 10_000
 _MAX_POW_EXPONENT = 1_000
 _MAX_LSHIFT_BITS = 1_024
 _TIMEOUT_CHECK_STRIDE = 256
+_MAX_HASH_INPUT_BYTES = 1_048_576
+_MAX_MEMORY_READ_BYTES = 1_048_576
+_MAX_COPY_DEPTH = 64
+
+_ALLOWED_HASH_ALGORITHMS: frozenset[str] = frozenset(
+    {
+        "md5",
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "blake2b",
+        "blake2s",
+    }
+)
 
 _ALLOWED_EXCEPT_TYPES: dict[str, type[Exception]] = {
     "Exception": Exception,
@@ -91,15 +116,34 @@ _ALLOWED_IMPORT_MODULES: frozenset[str] = frozenset(
         "collections",
         "itertools",
         "functools",
+        "hashlib",
+        "binascii",
+        "string",
+        "typing",
+        "heapq",
+        "bisect",
+        "copy",
         "ghidra",
+        "triage",
     }
 )
 
-_GHIDRA_KWARG_ALIASES: dict[str, str] = {
-    "query": "contains",
-    "target": "address",
-    "start_address": "address",
-    "count": "limit",
+_GHIDRA_KWARG_ALIASES: dict[str, tuple[str, ...]] = {
+    "query": ("contains", "hex_pattern"),
+    "pattern": ("hex_pattern", "contains"),
+    "hex": ("hex_pattern",),
+    "bytes_hex": ("hex_pattern",),
+    "filter": ("contains",),
+    "search": ("contains",),
+    "target": ("address", "start_address"),
+    "addr": ("address", "start_address"),
+    "start_address": ("address",),
+    "address": ("start_address",),
+    "count": ("limit", "max_results", "length"),
+    "max_results": ("limit",),
+    "limit": ("max_results",),
+    "size": ("length",),
+    "num_bytes": ("length",),
 }
 
 # kind -> (candidate_tool_names, query_param_name, default_extra_kwargs)
@@ -340,13 +384,16 @@ class _ApiCallable:
         evaluator: _SandboxEvaluator,
         *,
         doc: str | None = None,
-        kwarg_aliases: Mapping[str, str] | None = None,
+        kwarg_aliases: Mapping[str, str | tuple[str, ...]] | None = None,
     ) -> None:
         self.name = name
         self.fn = fn
         self._evaluator = evaluator
         self._accepted_params, self._positional_params = _extract_callable_params(fn, doc)
-        self._kwarg_aliases = dict(kwarg_aliases) if kwarg_aliases else {}
+        self._kwarg_aliases: dict[str, tuple[str, ...]] = {}
+        if kwarg_aliases:
+            for k, v in kwarg_aliases.items():
+                self._kwarg_aliases[k] = (v,) if isinstance(v, str) else tuple(v)
 
     def _translate_kwargs(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -355,14 +402,16 @@ class _ApiCallable:
             return kwargs
         positional_bound = set(self._positional_params[: len(args)])
         translated = dict(kwargs)
-        for alias_key, canonical_key in self._kwarg_aliases.items():
+        for alias_key, canonical_keys in self._kwarg_aliases.items():
             if alias_key in translated and alias_key not in self._accepted_params:
-                if (
-                    canonical_key in self._accepted_params
-                    and canonical_key not in translated
-                    and canonical_key not in positional_bound
-                ):
-                    translated[canonical_key] = translated.pop(alias_key)
+                for canonical_key in canonical_keys:
+                    if (
+                        canonical_key in self._accepted_params
+                        and canonical_key not in translated
+                        and canonical_key not in positional_bound
+                    ):
+                        translated[canonical_key] = translated.pop(alias_key)
+                        break
         return translated
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -459,6 +508,54 @@ class _SafeRegex:
 
     def __repr__(self) -> str:
         return f"<sandbox regex {self._pattern.pattern!r}>"
+
+
+class _SafeHash:
+    """Safe wrapper around a hashlib hash object with cumulative input size cap."""
+
+    __slots__ = ("_hasher", "_name", "_bytes_fed", "_max_bytes", "_evaluator")
+
+    def __init__(
+        self,
+        hasher: Any,
+        name: str,
+        evaluator: _SandboxEvaluator,
+        *,
+        bytes_fed: int = 0,
+        max_bytes: int = _MAX_HASH_INPUT_BYTES,
+    ) -> None:
+        self._hasher = hasher
+        self._name = name
+        self._bytes_fed = bytes_fed
+        self._max_bytes = max_bytes
+        self._evaluator = evaluator
+
+    def __repr__(self) -> str:
+        return f"<sandbox hash {self._name}>"
+
+
+class _SafeTypingForm:
+    """Opaque typing annotation placeholder supporting subscript and union syntax."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getitem__(self, item: Any) -> _SafeTypingForm:
+        del item
+        return _SafeTypingForm(f"{self._name}[...]")
+
+    def __or__(self, other: Any) -> _SafeTypingForm:
+        del other
+        return _SafeTypingForm("Union[...]")
+
+    def __ror__(self, other: Any) -> _SafeTypingForm:
+        del other
+        return _SafeTypingForm("Union[...]")
+
+    def __repr__(self) -> str:
+        return f"<sandbox typing.{self._name}>"
 
 
 class _SafeType:
@@ -878,6 +975,88 @@ class _SandboxEvaluator:
             aliases["search_memory"] = ghidra_entries["memory_search"]
         if "decompile_function" in ghidra_entries and "decompile" not in ghidra_entries:
             aliases["decompile"] = ghidra_entries["decompile_function"]
+        if "memory_read" in ghidra_entries and "memory_read_bytes" not in ghidra_entries:
+            memory_read_callable = ghidra_entries["memory_read"]
+
+            def _ghidra_memory_read_bytes(
+                program_id: str,
+                address: str | int | None = None,
+                length: int = 64,
+                **extra: Any,
+            ) -> bytes:
+                if address is None:
+                    for key in ("start_address", "target", "addr"):
+                        if key in extra:
+                            address = extra.pop(key)
+                            break
+                if address is None:
+                    raise TypeError("memory_read_bytes() missing required argument: 'address'")
+                for key in ("size", "count", "num_bytes"):
+                    if key in extra:
+                        length = extra.pop(key)
+                        break
+                if extra:
+                    unexpected = next(iter(extra))
+                    raise TypeError(
+                        f"memory_read_bytes() got an unexpected keyword argument '{unexpected}'"
+                    )
+                if isinstance(address, int) and not isinstance(address, bool):
+                    address = hex(address)
+                if not isinstance(length, int) or isinstance(length, bool):
+                    raise TypeError("memory_read_bytes() length must be an int")
+                if not 1 <= length <= _MAX_MEMORY_READ_BYTES:
+                    raise SandboxError(
+                        f"memory_read_bytes() length {length} outside allowed range "
+                        f"(1..{_MAX_MEMORY_READ_BYTES})"
+                    )
+                res = memory_read_callable(program_id, address, length)
+                if isinstance(res, (bytes, bytearray)):
+                    raw = bytes(res)
+                elif isinstance(res, Mapping):
+                    if "hex" in res and isinstance(res["hex"], str):
+                        hex_str = res["hex"]
+                        if len(hex_str) > _MAX_MEMORY_READ_BYTES * 2:
+                            raise SandboxError(
+                                f"memory_read_bytes() returned data exceeding "
+                                f"{_MAX_MEMORY_READ_BYTES} bytes"
+                            )
+                        raw = bytes.fromhex(hex_str)
+                    elif "bytes" in res:
+                        bval = res["bytes"]
+                        if isinstance(bval, (bytes, bytearray)):
+                            raw = bytes(bval)
+                        elif isinstance(bval, str):
+                            if len(bval) > _MAX_MEMORY_READ_BYTES * 2:
+                                raise SandboxError(
+                                    f"memory_read_bytes() returned data exceeding "
+                                    f"{_MAX_MEMORY_READ_BYTES} bytes"
+                                )
+                            raw = bytes.fromhex(bval)
+                        elif isinstance(bval, (list, tuple)):
+                            if len(bval) > _MAX_MEMORY_READ_BYTES:
+                                raise SandboxError(
+                                    f"memory_read_bytes() returned data exceeding "
+                                    f"{_MAX_MEMORY_READ_BYTES} bytes"
+                                )
+                            raw = bytes(bval)
+                        else:
+                            raise SandboxError("memory_read() returned unsupported 'bytes' payload")
+                    else:
+                        raise SandboxError("memory_read() did not return 'hex' or 'bytes' data")
+                else:
+                    raise SandboxError(
+                        f"memory_read() returned unsupported type '{type(res).__name__}'"
+                    )
+                if len(raw) > _MAX_MEMORY_READ_BYTES:
+                    raise SandboxError(
+                        f"memory_read_bytes() returned {len(raw)} bytes, exceeding maximum allowed "
+                        f"({_MAX_MEMORY_READ_BYTES})"
+                    )
+                return raw
+
+            aliases["memory_read_bytes"] = _SafeBuiltin(
+                "ghidra.memory_read_bytes", _ghidra_memory_read_bytes
+            )
 
         has_searchable = any(
             candidate in ghidra_entries
@@ -1194,6 +1373,69 @@ class _SandboxEvaluator:
                 result.update(items)
             return result
 
+        def _str_encode(
+            s: str, encoding: str = "utf-8", errors: str = "strict"
+        ) -> bytes:
+            if not isinstance(encoding, str):
+                raise TypeError("encode() encoding must be a str")
+            if not isinstance(errors, str):
+                raise TypeError("encode() errors must be a str")
+            enc_norm = encoding.lower()
+            if enc_norm not in _ALLOWED_TEXT_ENCODINGS:
+                raise SandboxSecurityError(
+                    f"Encoding '{encoding}' is not allowed in sandbox"
+                )
+            if errors not in _ALLOWED_TEXT_ERRORS:
+                raise SandboxSecurityError(
+                    f"Error handler '{errors}' is not allowed in sandbox"
+                )
+            self._check_str_size(len(s))
+            res = s.encode(enc_norm, errors=errors)
+            self._check_str_size(len(res))
+            return res
+
+        def _bytes_replace(b: bytes, old: bytes, new: bytes, count: int = -1) -> bytes:
+            res = b.replace(old, new, count)
+            self._check_str_size(len(res))
+            return res
+
+        def _bytes_join(b: bytes, iterable: Iterable[bytes]) -> bytes:
+            parts = self._bounded_materialize(iterable)
+            est = sum(len(p) for p in parts if isinstance(p, (bytes, bytearray))) + len(b) * max(
+                len(parts) - 1, 0
+            )
+            self._check_str_size(est)
+            return b.join(parts)
+
+        def _hash_update(h: _SafeHash, data: Any) -> None:
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError("hash update() expects bytes or bytearray")
+            new_total = h._bytes_fed + len(data)
+            if new_total > h._max_bytes:
+                raise SandboxError(
+                    f"Hash input size {new_total} exceeds maximum allowed ({h._max_bytes} bytes)"
+                )
+            self.check_timeout()
+            h._hasher.update(data)
+            h._bytes_fed = new_total
+
+        def _hash_digest(h: _SafeHash) -> bytes:
+            self.check_timeout()
+            return h._hasher.digest()
+
+        def _hash_hexdigest(h: _SafeHash) -> str:
+            self.check_timeout()
+            return h._hasher.hexdigest()
+
+        def _hash_copy(h: _SafeHash) -> _SafeHash:
+            return _SafeHash(
+                h._hasher.copy(),
+                h._name,
+                self,
+                bytes_fed=h._bytes_fed,
+                max_bytes=h._max_bytes,
+            )
+
         def _bytes_hex(b: bytes, *args: Any) -> str:
             self._check_str_size(len(b) * 2)
             res = b.hex(*args)
@@ -1457,6 +1699,7 @@ class _SandboxEvaluator:
                 "rjust": _str_pad("rjust"),
                 "removeprefix": str.removeprefix,
                 "removesuffix": str.removesuffix,
+                "encode": _str_encode,
             },
             list: {
                 "append": _list_append,
@@ -1518,6 +1761,12 @@ class _SandboxEvaluator:
                 "sub": _regex_sub,
                 "split": _regex_split,
             },
+            _SafeHash: {
+                "update": _hash_update,
+                "digest": _hash_digest,
+                "hexdigest": _hash_hexdigest,
+                "copy": _hash_copy,
+            },
             set: {
                 "add": _set_add,
                 "update": _set_update,
@@ -1543,9 +1792,22 @@ class _SandboxEvaluator:
                 "decode": _bytes_decode,
                 "find": bytes.find,
                 "rfind": bytes.rfind,
+                "index": bytes.index,
+                "rindex": bytes.rindex,
                 "count": bytes.count,
                 "startswith": bytes.startswith,
                 "endswith": bytes.endswith,
+                "split": bytes.split,
+                "rsplit": bytes.rsplit,
+                "strip": bytes.strip,
+                "lstrip": bytes.lstrip,
+                "rstrip": bytes.rstrip,
+                "replace": _bytes_replace,
+                "join": _bytes_join,
+                "lower": bytes.lower,
+                "upper": bytes.upper,
+                "removeprefix": bytes.removeprefix,
+                "removesuffix": bytes.removesuffix,
             },
             int: {
                 "to_bytes": _int_to_bytes,
@@ -1618,6 +1880,13 @@ class _SandboxEvaluator:
                 methods = set(self._safe_methods.get(obj.type_obj, ()))
                 methods.update(self._safe_type_methods.get(obj.type_obj, ()))
                 return sorted(k for k in methods if not k.startswith("_"))
+            if isinstance(obj, _SafeHash):
+                if expr.attr == "name":
+                    return obj._name
+                if expr.attr == "digest_size":
+                    return obj._hasher.digest_size
+                if expr.attr == "block_size":
+                    return obj._hasher.block_size
             type_methods = self._safe_methods.get(type(obj))
             if type_methods is not None:
                 return sorted(k for k in type_methods if not k.startswith("_"))
@@ -1788,6 +2057,37 @@ class _SandboxEvaluator:
             if isinstance(source, (bytes, bytearray)):
                 self._check_str_size(len(source))
                 return bytes(source)
+            if isinstance(source, Mapping):
+                if "hex" in source and isinstance(source["hex"], str):
+                    hex_str = source["hex"]
+                    if len(hex_str) > _MAX_MEMORY_READ_BYTES * 2:
+                        raise SandboxError(
+                            f"bytes() hex payload exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES} bytes)"
+                        )
+                    raw = bytes.fromhex(hex_str)
+                    if len(raw) > _MAX_MEMORY_READ_BYTES:
+                        raise SandboxError(
+                            f"bytes() payload exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES} bytes)"
+                        )
+                    return raw
+                if "bytes" in source:
+                    bval = source["bytes"]
+                    if isinstance(bval, (bytes, bytearray)):
+                        if len(bval) > _MAX_MEMORY_READ_BYTES:
+                            raise SandboxError(
+                                f"bytes() payload exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES} bytes)"
+                            )
+                        return bytes(bval)
+                    if isinstance(bval, str):
+                        if len(bval) > _MAX_MEMORY_READ_BYTES * 2:
+                            raise SandboxError(
+                                f"bytes() hex payload exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES} bytes)"
+                            )
+                        return bytes.fromhex(bval)
+                    if isinstance(bval, (list, tuple)):
+                        items = self._bounded_materialize(bval)
+                        self._check_str_size(len(items))
+                        return bytes(items)
             items = self._bounded_materialize(source)
             self._check_str_size(len(items))
             return bytes(items)
@@ -1889,18 +2189,54 @@ class _SandboxEvaluator:
             compiled = _compile_safe_regex(pattern, flags)
             return self._exec_safe_re_sub(compiled, repl, string, count)
 
-        def _safe_json_loads(raw: str) -> Any:
-            if not isinstance(raw, str):
-                raise TypeError("json_loads() expects a string")
+        def _safe_json_loads(raw: str | bytes | bytearray) -> Any:
+            if not isinstance(raw, (str, bytes, bytearray)):
+                raise TypeError("json_loads() expects a string or bytes")
             self._check_str_size(len(raw))
             parsed = json.loads(raw)
             self._check_nested_collection_size(parsed)
             return parsed
 
         def _safe_json_dumps(
-            obj: Any, *, indent: int | None = None, sort_keys: bool = False
+            obj: Any,
+            *,
+            indent: int | str | None = None,
+            sort_keys: bool = False,
+            ensure_ascii: bool = True,
+            separators: tuple[str, str] | list[str] | None = None,
+            default: Any = None,
         ) -> str:
-            dumped = json.dumps(_to_json_safe(obj), indent=indent, sort_keys=sort_keys)
+            if indent is not None:
+                if isinstance(indent, bool):
+                    raise TypeError("json.dumps() indent must be an int, str, or None")
+                if isinstance(indent, int):
+                    if indent > 16:
+                        raise SandboxError("json.dumps() indent exceeds maximum allowed (16)")
+                elif isinstance(indent, str):
+                    if len(indent) > 16:
+                        raise SandboxError("json.dumps() indent string exceeds maximum allowed (16)")
+                else:
+                    raise TypeError("json.dumps() indent must be an int, str, or None")
+            sep_tuple: tuple[str, str] | None = None
+            if separators is not None:
+                if (
+                    not isinstance(separators, (tuple, list))
+                    or len(separators) != 2
+                    or not all(isinstance(s, str) for s in separators)
+                ):
+                    raise TypeError("json.dumps() separators must be a 2-tuple of strings")
+                if any(len(s) > 16 for s in separators):
+                    raise SandboxError("json.dumps() separator exceeds maximum allowed length (16)")
+                sep_tuple = (separators[0], separators[1])
+            if default is not None and not isinstance(default, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("json.dumps() default must be a sandbox callable")
+            dumped = json.dumps(
+                _to_json_safe(obj),
+                indent=indent,
+                sort_keys=bool(sort_keys),
+                ensure_ascii=bool(ensure_ascii),
+                separators=sep_tuple,
+            )
             self._check_str_size(len(dumped))
             return dumped
 
@@ -2569,6 +2905,416 @@ class _SandboxEvaluator:
             },
         )
 
+        # ---- hashlib ---------------------------------------------------
+        def _make_hash(
+            alg: str,
+            data: Any = b"",
+            *,
+            digest_size: int | None = None,
+            key: bytes | None = None,
+        ) -> _SafeHash:
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError(f"{alg}() expects bytes or bytearray")
+            if len(data) > _MAX_HASH_INPUT_BYTES:
+                raise SandboxError(
+                    f"Hash input size {len(data)} exceeds maximum allowed "
+                    f"({_MAX_HASH_INPUT_BYTES} bytes)"
+                )
+            self.check_timeout()
+            if alg in ("blake2b", "blake2s"):
+                max_digest = 64 if alg == "blake2b" else 32
+                kwargs: dict[str, Any] = {}
+                if digest_size is not None:
+                    if (
+                        not isinstance(digest_size, int)
+                        or isinstance(digest_size, bool)
+                        or not 1 <= digest_size <= max_digest
+                    ):
+                        raise ValueError(
+                            f"{alg}() digest_size must be an int between 1 and {max_digest}"
+                        )
+                    kwargs["digest_size"] = digest_size
+                if key is not None:
+                    if not isinstance(key, (bytes, bytearray)) or len(key) > max_digest:
+                        raise ValueError(
+                            f"{alg}() key must be bytes with length <= {max_digest}"
+                        )
+                    kwargs["key"] = bytes(key)
+                ctor = hashlib.blake2b if alg == "blake2b" else hashlib.blake2s
+                hasher = ctor(data, **kwargs)
+            else:
+                hasher = hashlib.new(alg, data)
+            return _SafeHash(hasher, alg, self, bytes_fed=len(data))
+
+        def _wrap_hash_ctor(alg: str) -> _SafeBuiltin:
+            if alg in ("blake2b", "blake2s"):
+
+                def _blake(
+                    data: Any = b"",
+                    *,
+                    digest_size: int | None = None,
+                    key: bytes | None = None,
+                ) -> _SafeHash:
+                    return _make_hash(alg, data, digest_size=digest_size, key=key)
+
+                return _SafeBuiltin(f"hashlib.{alg}", _blake)
+
+            def _ctor(data: Any = b"") -> _SafeHash:
+                return _make_hash(alg, data)
+
+            return _SafeBuiltin(f"hashlib.{alg}", _ctor)
+
+        def _safe_hashlib_new(name: Any, data: Any = b"") -> _SafeHash:
+            if not isinstance(name, str):
+                raise TypeError("hashlib.new() algorithm name must be a string")
+            alg = name.lower().replace("-", "_")
+            if alg not in _ALLOWED_HASH_ALGORITHMS:
+                raise SandboxSecurityError(
+                    f"Hash algorithm '{name}' is not allowed in sandbox"
+                )
+            return _make_hash(alg, data)
+
+        hashlib_entries: dict[str, Any] = {
+            alg: _wrap_hash_ctor(alg) for alg in sorted(_ALLOWED_HASH_ALGORITHMS)
+        }
+        hashlib_entries["new"] = _SafeBuiltin("hashlib.new", _safe_hashlib_new)
+        hashlib_entries["algorithms_guaranteed"] = set(_ALLOWED_HASH_ALGORITHMS)
+        hashlib_ns = _Namespace("hashlib", hashlib_entries)
+
+        # ---- binascii --------------------------------------------------
+        def _safe_hexlify(data: Any, *args: Any) -> bytes:
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError("hexlify() expects bytes or bytearray")
+            self._check_str_size(len(data) * 2)
+            out = binascii.hexlify(data, *args)
+            self._check_str_size(len(out))
+            return out
+
+        def _safe_unhexlify(hexstr: Any) -> bytes:
+            if not isinstance(hexstr, (str, bytes, bytearray)):
+                raise TypeError("unhexlify() expects str, bytes, or bytearray")
+            self._check_str_size(len(hexstr))
+            out = binascii.unhexlify(hexstr)
+            self._check_str_size(len(out))
+            return out
+
+        def _safe_b2a_base64(data: Any, *, newline: bool = True) -> bytes:
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError("b2a_base64() expects bytes or bytearray")
+            self._check_str_size(len(data))
+            out = binascii.b2a_base64(data, newline=bool(newline))
+            self._check_str_size(len(out))
+            return out
+
+        def _safe_a2b_base64(data: Any, *, strict_mode: bool = False) -> bytes:
+            if not isinstance(data, (str, bytes, bytearray)):
+                raise TypeError("a2b_base64() expects str, bytes, or bytearray")
+            self._check_str_size(len(data))
+            out = binascii.a2b_base64(data, strict_mode=bool(strict_mode))
+            self._check_str_size(len(out))
+            return out
+
+        def _safe_binascii_crc32(data: Any, value: int = 0) -> int:
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError("crc32() expects bytes or bytearray")
+            self._check_str_size(len(data))
+            return binascii.crc32(data, value)
+
+        def _safe_binascii_crc_hqx(data: Any, value: int) -> int:
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError("crc_hqx() expects bytes or bytearray")
+            self._check_str_size(len(data))
+            return binascii.crc_hqx(data, value)
+
+        binascii_ns = _Namespace(
+            "binascii",
+            {
+                "hexlify": _SafeBuiltin("binascii.hexlify", _safe_hexlify),
+                "b2a_hex": _SafeBuiltin("binascii.b2a_hex", _safe_hexlify),
+                "unhexlify": _SafeBuiltin("binascii.unhexlify", _safe_unhexlify),
+                "a2b_hex": _SafeBuiltin("binascii.a2b_hex", _safe_unhexlify),
+                "b2a_base64": _SafeBuiltin("binascii.b2a_base64", _safe_b2a_base64),
+                "a2b_base64": _SafeBuiltin("binascii.a2b_base64", _safe_a2b_base64),
+                "crc32": _SafeBuiltin("binascii.crc32", _safe_binascii_crc32),
+                "crc_hqx": _SafeBuiltin("binascii.crc_hqx", _safe_binascii_crc_hqx),
+            },
+        )
+
+        # ---- string ----------------------------------------------------
+        def _safe_capwords(s: str, sep: str | None = None) -> str:
+            if not isinstance(s, str):
+                raise TypeError("string.capwords() expects a string")
+            self._check_str_size(len(s))
+            res = string.capwords(s, sep=sep)
+            self._check_str_size(len(res))
+            return res
+
+        string_ns = _Namespace(
+            "string",
+            {
+                "ascii_letters": string.ascii_letters,
+                "ascii_lowercase": string.ascii_lowercase,
+                "ascii_uppercase": string.ascii_uppercase,
+                "digits": string.digits,
+                "hexdigits": string.hexdigits,
+                "octdigits": string.octdigits,
+                "punctuation": string.punctuation,
+                "printable": string.printable,
+                "whitespace": string.whitespace,
+                "capwords": _SafeBuiltin("string.capwords", _safe_capwords),
+            },
+        )
+
+        # ---- typing ----------------------------------------------------
+        typing_names = (
+            "Any",
+            "Optional",
+            "Union",
+            "List",
+            "Dict",
+            "Set",
+            "FrozenSet",
+            "Tuple",
+            "Callable",
+            "Iterable",
+            "Iterator",
+            "Sequence",
+            "Mapping",
+            "MutableMapping",
+            "MutableSequence",
+            "MutableSet",
+            "Final",
+            "Literal",
+            "NamedTuple",
+            "TypeAlias",
+            "TypeVar",
+            "ClassVar",
+            "Annotated",
+            "Self",
+            "Never",
+            "NoReturn",
+            "Protocol",
+            "TypedDict",
+            "Generic",
+        )
+        typing_entries: dict[str, Any] = {
+            tname: _SafeTypingForm(tname) for tname in typing_names
+        }
+        typing_entries["cast"] = _SafeBuiltin("typing.cast", lambda _typ, val: val)
+        typing_ns = _Namespace("typing", typing_entries)
+
+        # ---- heapq -----------------------------------------------------
+        def _safe_heappush(heap: list[Any], item: Any) -> None:
+            if not isinstance(heap, list):
+                raise TypeError("heap argument must be a list")
+            self._check_collection_size(len(heap) + 1)
+            heapq.heappush(heap, item)
+
+        def _safe_heappop(heap: list[Any]) -> Any:
+            if not isinstance(heap, list):
+                raise TypeError("heap argument must be a list")
+            return heapq.heappop(heap)
+
+        def _safe_heappushpop(heap: list[Any], item: Any) -> Any:
+            if not isinstance(heap, list):
+                raise TypeError("heap argument must be a list")
+            return heapq.heappushpop(heap, item)
+
+        def _safe_heapreplace(heap: list[Any], item: Any) -> Any:
+            if not isinstance(heap, list):
+                raise TypeError("heap argument must be a list")
+            return heapq.heapreplace(heap, item)
+
+        def _safe_heapify(x: list[Any]) -> None:
+            if not isinstance(x, list):
+                raise TypeError("heap argument must be a list")
+            self._check_collection_size(len(x))
+            heapq.heapify(x)
+
+        def _safe_nlargest(n: int, iterable: Iterable[Any], key: Any = None) -> list[Any]:
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("nlargest() key must be a sandbox callable")
+            items = self._bounded_materialize(iterable)
+            return heapq.nlargest(n, items, key=key)
+
+        def _safe_nsmallest(n: int, iterable: Iterable[Any], key: Any = None) -> list[Any]:
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("nsmallest() key must be a sandbox callable")
+            items = self._bounded_materialize(iterable)
+            return heapq.nsmallest(n, items, key=key)
+
+        def _safe_heap_merge(
+            *iterables: Iterable[Any], key: Any = None, reverse: bool = False
+        ) -> _SandboxGenerator:
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("heapq.merge() key must be a sandbox callable")
+            return _wrap_iter(heapq.merge(*iterables, key=key, reverse=reverse))
+
+        heapq_ns = _Namespace(
+            "heapq",
+            {
+                "heappush": _SafeBuiltin("heapq.heappush", _safe_heappush),
+                "heappop": _SafeBuiltin("heapq.heappop", _safe_heappop),
+                "heappushpop": _SafeBuiltin("heapq.heappushpop", _safe_heappushpop),
+                "heapreplace": _SafeBuiltin("heapq.heapreplace", _safe_heapreplace),
+                "heapify": _SafeBuiltin("heapq.heapify", _safe_heapify),
+                "nlargest": _SafeBuiltin("heapq.nlargest", _safe_nlargest),
+                "nsmallest": _SafeBuiltin("heapq.nsmallest", _safe_nsmallest),
+                "merge": _SafeBuiltin("heapq.merge", _safe_heap_merge),
+            },
+        )
+
+        # ---- bisect ----------------------------------------------------
+        def _safe_bisect_left(
+            a: Any, x: Any, lo: int = 0, hi: int | None = None, *, key: Any = None
+        ) -> int:
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("bisect_left() key must be a sandbox callable")
+            return bisect.bisect_left(a, x, lo, hi, key=key)
+
+        def _safe_bisect_right(
+            a: Any, x: Any, lo: int = 0, hi: int | None = None, *, key: Any = None
+        ) -> int:
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("bisect_right() key must be a sandbox callable")
+            return bisect.bisect_right(a, x, lo, hi, key=key)
+
+        def _safe_insort_left(
+            a: list[Any], x: Any, lo: int = 0, hi: int | None = None, *, key: Any = None
+        ) -> None:
+            if not isinstance(a, list):
+                raise TypeError("insort_left() expects a list")
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("insort_left() key must be a sandbox callable")
+            self._check_collection_size(len(a) + 1)
+            bisect.insort_left(a, x, lo, hi, key=key)
+
+        def _safe_insort_right(
+            a: list[Any], x: Any, lo: int = 0, hi: int | None = None, *, key: Any = None
+        ) -> None:
+            if not isinstance(a, list):
+                raise TypeError("insort_right() expects a list")
+            if key is not None and not isinstance(key, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("insort_right() key must be a sandbox callable")
+            self._check_collection_size(len(a) + 1)
+            bisect.insort_right(a, x, lo, hi, key=key)
+
+        bisect_ns = _Namespace(
+            "bisect",
+            {
+                "bisect_left": _SafeBuiltin("bisect.bisect_left", _safe_bisect_left),
+                "bisect_right": _SafeBuiltin("bisect.bisect_right", _safe_bisect_right),
+                "bisect": _SafeBuiltin("bisect.bisect", _safe_bisect_right),
+                "insort_left": _SafeBuiltin("bisect.insort_left", _safe_insort_left),
+                "insort_right": _SafeBuiltin("bisect.insort_right", _safe_insort_right),
+                "insort": _SafeBuiltin("bisect.insort", _safe_insort_right),
+            },
+        )
+
+        # ---- copy ------------------------------------------------------
+        def _safe_shallow_copy(obj: Any) -> Any:
+            if obj is None or isinstance(obj, (bool, int, float, str, bytes, tuple)):
+                return obj
+            if isinstance(obj, list):
+                self._check_collection_size(len(obj))
+                return list(obj)
+            if isinstance(obj, collections.Counter):
+                self._check_collection_size(len(obj))
+                return collections.Counter(obj)
+            if isinstance(obj, collections.defaultdict):
+                self._check_collection_size(len(obj))
+                return collections.defaultdict(obj.default_factory, obj)
+            if isinstance(obj, collections.OrderedDict):
+                self._check_collection_size(len(obj))
+                return collections.OrderedDict(obj)
+            if isinstance(obj, dict):
+                self._check_collection_size(len(obj))
+                return dict(obj)
+            if isinstance(obj, set):
+                self._check_collection_size(len(obj))
+                return set(obj)
+            if isinstance(obj, collections.deque):
+                self._check_collection_size(len(obj))
+                return collections.deque(obj, maxlen=obj.maxlen)
+            raise SandboxSecurityError(
+                f"copy.copy() is not allowed on object of type '{type(obj).__name__}'"
+            )
+
+        def _safe_deep_copy(obj: Any) -> Any:
+            memo: dict[int, Any] = {}
+            total_items = 0
+
+            def _clone(val: Any, depth: int) -> Any:
+                nonlocal total_items
+                if depth > _MAX_COPY_DEPTH:
+                    raise SandboxError(
+                        f"copy.deepcopy() exceeded maximum nesting depth ({_MAX_COPY_DEPTH})"
+                    )
+                if val is None or isinstance(val, (bool, int, float, str, bytes)):
+                    return val
+                obj_id = id(val)
+                if obj_id in memo:
+                    return memo[obj_id]
+                self._step()
+                if isinstance(val, list):
+                    total_items += len(val)
+                    self._check_collection_size(total_items)
+                    out_list: list[Any] = []
+                    memo[obj_id] = out_list
+                    for item in val:
+                        out_list.append(_clone(item, depth + 1))
+                    return out_list
+                if isinstance(val, tuple):
+                    total_items += len(val)
+                    self._check_collection_size(total_items)
+                    out_tuple = tuple(_clone(item, depth + 1) for item in val)
+                    memo[obj_id] = out_tuple
+                    return out_tuple
+                if isinstance(val, set):
+                    total_items += len(val)
+                    self._check_collection_size(total_items)
+                    out_set: set[Any] = set()
+                    memo[obj_id] = out_set
+                    for item in val:
+                        out_set.add(_clone(item, depth + 1))
+                    return out_set
+                if isinstance(val, collections.deque):
+                    total_items += len(val)
+                    self._check_collection_size(total_items)
+                    out_dq: collections.deque[Any] = collections.deque(maxlen=val.maxlen)
+                    memo[obj_id] = out_dq
+                    for item in val:
+                        out_dq.append(_clone(item, depth + 1))
+                    return out_dq
+                if isinstance(val, dict):
+                    total_items += len(val)
+                    self._check_collection_size(total_items)
+                    if isinstance(val, collections.Counter):
+                        out_dict: dict[Any, Any] = collections.Counter()
+                    elif isinstance(val, collections.defaultdict):
+                        out_dict = collections.defaultdict(val.default_factory)
+                    elif isinstance(val, collections.OrderedDict):
+                        out_dict = collections.OrderedDict()
+                    else:
+                        out_dict = {}
+                    memo[obj_id] = out_dict
+                    for k, v in val.items():
+                        out_dict[_clone(k, depth + 1)] = _clone(v, depth + 1)
+                    return out_dict
+                raise SandboxSecurityError(
+                    f"copy.deepcopy() is not allowed on object of type '{type(val).__name__}'"
+                )
+
+            return _clone(obj, 0)
+
+        copy_ns = _Namespace(
+            "copy",
+            {
+                "copy": _SafeBuiltin("copy.copy", _safe_shallow_copy),
+                "deepcopy": _SafeBuiltin("copy.deepcopy", _safe_deep_copy),
+            },
+        )
+
         return {
             "json": json_ns,
             "re": re_ns,
@@ -2579,7 +3325,15 @@ class _SandboxEvaluator:
             "collections": collections_ns,
             "itertools": itertools_ns,
             "functools": functools_ns,
+            "hashlib": hashlib_ns,
+            "binascii": binascii_ns,
+            "string": string_ns,
+            "typing": typing_ns,
+            "heapq": heapq_ns,
+            "bisect": bisect_ns,
+            "copy": copy_ns,
             "ghidra": self._ghidra_ns,
+            "triage": self._triage_ns,
         }
 
     def execute(self, tree: ast.Module) -> Any:
@@ -3093,6 +3847,13 @@ class _SandboxEvaluator:
                 cls_methods = self._safe_type_methods.get(obj.type_obj)
                 if cls_methods is not None and expr.attr in cls_methods:
                     return _SafeBuiltin(f"{obj.name}.{expr.attr}", cls_methods[expr.attr])
+            if isinstance(obj, _SafeHash):
+                if expr.attr == "name":
+                    return obj._name
+                if expr.attr == "digest_size":
+                    return obj._hasher.digest_size
+                if expr.attr == "block_size":
+                    return obj._hasher.block_size
             type_methods = self._safe_methods.get(type(obj))
             if type_methods is not None and expr.attr in type_methods:
                 return _BoundSafeMethod(obj, expr.attr, type_methods[expr.attr])

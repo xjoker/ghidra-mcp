@@ -253,7 +253,22 @@ def test_singleflight_reload_dedup_coalesces_concurrent_loads() -> None:
 
     results = asyncio.run(run())
     assert load_count == 1
-    assert all(r["ok"] is True and r["instance_id"] == "delamain-1" for r in results)
+    assert all(r["ok"] is True for r in results)
+    assert len({r["instance_id"] for r in results}) == 1
+
+
+def test_rendezvous_routing_preserves_persistent_cache_affinity_across_restarts() -> None:
+    cfg = JadxPluginConfig(
+        enabled=True,
+        urls=("http://delamain-1:8650", "http://delamain-2:8650"),
+    )
+    plugin_before = JadxPlugin(cfg)
+    plugin_after = JadxPlugin(cfg)
+
+    for sample_sha in ("1" * 64, "2" * 64, "a" * 64, "b" * 64, "c" * 64):
+        slot_before = plugin_before._select_instance(sample_sha).instance_id
+        slot_after = plugin_after._select_instance(sample_sha).instance_id
+        assert slot_before == slot_after
 
 
 # ------------------------------------------------------- Circuit breaker rules

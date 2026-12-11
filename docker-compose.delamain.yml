@@ -46,6 +46,7 @@ services:
       - "${JADX_FILES_DIR:-./data/files}:/files:ro"
       - delamain-1-indices:/data/indices
       - delamain-1-output:/data/output
+      - delamain-1-home:/home/jadx
 
   delamain-2:
     <<: *delamain-common
@@ -54,9 +55,12 @@ services:
       - "${JADX_FILES_DIR:-./data/files}:/files:ro"
       - delamain-2-indices:/data/indices
       - delamain-2-output:/data/output
+      - delamain-2-home:/home/jadx
 
 volumes:
   delamain-1-indices:
   delamain-1-output:
+  delamain-1-home:
   delamain-2-indices:
   delamain-2-output:
+  delamain-2-home:

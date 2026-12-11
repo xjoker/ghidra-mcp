@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 import copy
 from dataclasses import dataclass, field
+import hashlib
 import logging
 import os
 import threading
@@ -322,9 +323,17 @@ class JadxPlugin:
                     idle_sticky = [slot for slot in sticky if not slot.busy]
                     return idle_sticky[0] if idle_sticky else sticky[0]
 
-            # 2. Empty idle healthy instance (loaded_sha256 is None)
+            # 2. Empty idle healthy instance (loaded_sha256 is None).
+            # When sha256 is known, use deterministic rendezvous hashing so the
+            # same APK returns to the exact instance holding its persistent
+            # /data/indices + /data/output fast_restore cache across restarts.
             empty_idle = [slot for slot in healthy if slot.loaded_sha256 is None and not slot.busy]
             if empty_idle:
+                if norm_sha and len(empty_idle) > 1:
+                    return max(
+                        empty_idle,
+                        key=lambda s: hashlib.sha256(f"{norm_sha}:{s.instance_id}".encode("utf-8")).digest(),
+                    )
                 return empty_idle[0]
 
             # 3. LRU idle healthy instance (evict oldest loaded APK)

@@ -295,6 +295,7 @@ class IndirectBranchSite:
     offsets: tuple[int, ...] = ()
     advisory: bool = False
     unresolved_reason: str | None = None
+    chained_fixup_decoded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -307,6 +308,7 @@ class IndirectBranchSite:
             "resolved_targets": [f"0x{t:x}" for t in self.resolved_targets],
             "offsets": [f"0x{o:x}" for o in self.offsets],
             "advisory": self.advisory,
+            "chained_fixup_decoded": self.chained_fixup_decoded,
         }
         if self.unresolved_reason is not None:
             out["unresolved_reason"] = self.unresolved_reason
@@ -2667,6 +2669,80 @@ def _collect_backward_paths(
     return paths or [[target_addr]]
 
 
+def _try_decode_chained_fixup_target(
+    raw_u64: int,
+    valid_ranges: Sequence[tuple[int, int]],
+    image_base: int | None = None,
+    *,
+    is_valid_target: Callable[[int], bool] | None = None,
+) -> int | None:
+    """Decode an iOS/macOS ``LC_DYLD_CHAINED_FIXUPS`` 64-bit rebase pointer.
+
+    Only triggers when ``raw_u64`` has high metadata bits set (``raw_u64 >> 36 != 0``),
+    is a rebase rather than a bind (bit 63 == 0), and is not already a valid target.
+    Tries standard Apple chained-fixup rebase formats in order and returns the first
+    candidate that falls strictly within a valid executable/function target range.
+    """
+    u64 = raw_u64 & _MASK64
+    if (u64 >> 36) == 0 or (u64 >> 63) != 0:
+        return None
+
+    def _default_valid(cand: int) -> bool:
+        if cand == 0 or (cand & 0x3) != 0:
+            return False
+        return any(lo <= cand < hi for lo, hi in valid_ranges)
+
+    check = is_valid_target if is_valid_target is not None else _default_valid
+    if check(u64):
+        return None
+
+    bases: list[int] = []
+    if image_base is not None and image_base > 0:
+        bases.append(int(image_base))
+    for lo, _hi in valid_ranges:
+        aligned_4g = int(lo) & ~((1 << 32) - 1)
+        if aligned_4g > 0 and aligned_4g not in bases:
+            bases.append(aligned_4g)
+
+    # (a) DYLD_CHAINED_PTR_64: low 36 bits hold the unslid VM target address
+    low36 = u64 & ((1 << 36) - 1)
+    if check(low36):
+        return low36
+
+    # (b) DYLD_CHAINED_PTR_64_OFFSET: low 36 bits hold offset from image_base
+    for base in bases:
+        cand = (base + low36) & _MASK64
+        if check(cand):
+            return cand
+
+    # (c) DYLD_CHAINED_PTR_ARM64E_USERLAND / ARM64E rebase formats:
+    #     - 34-bit offset from image_base (USERLAND24 / fmt6)
+    #     - 32-bit offset from image_base (ARM64E auth rebase with diversity in bits [47:32])
+    #     - 43-bit target / offset when bit 62 == 0 (non-authenticated ARM64E rebase)
+    low34 = u64 & ((1 << 34) - 1)
+    for base in bases:
+        cand = (base + low34) & _MASK64
+        if check(cand):
+            return cand
+
+    low32 = u64 & ((1 << 32) - 1)
+    for base in bases:
+        cand = (base + low32) & _MASK64
+        if check(cand):
+            return cand
+
+    if ((u64 >> 62) & 1) == 0:
+        low43 = u64 & ((1 << 43) - 1)
+        if check(low43):
+            return low43
+        for base in bases:
+            cand = (base + low43) & _MASK64
+            if check(cand):
+                return cand
+
+    return None
+
+
 def _analyze_indirect_branches(
     blocks: Sequence[BasicBlockNode],
     block_map: dict[int, BasicBlockNode],
@@ -2680,6 +2756,7 @@ def _analyze_indirect_branches(
     arch: str = "arm64",
     max_hops: int = 5,
     max_paths: int = 16,
+    image_base: int | None = None,
 ) -> tuple[list[IndirectBranchSite], dict[int, list[Edge]]]:
     """Detect and resolve ARM64/ARM32/Thumb indirect-branch jump tables via bounded cross-block slicing."""
     candidate_blocks = [block_map[a] for a in ordered_addrs if _block_has_indirect_branch(block_map[a])]
@@ -2760,6 +2837,7 @@ def _analyze_indirect_branches(
             chosen_tload: _TableLoadExpr | None = None
             any_advisory = False
             any_concrete = False
+            any_chained_fixup = False
             unresolved_reasons: list[str] = []
 
             for ev in obs_list:
@@ -2770,13 +2848,17 @@ def _analyze_indirect_branches(
                     if memory_reader is None:
                         unresolved_reasons.append("no_memory_reader")
                         continue
-                    resolved_pairs = _resolve_table_load_targets(
+                    resolved_pairs, used_chained_fixup = _resolve_table_load_targets(
                         ev.tload,
                         memory_reader,
                         _is_valid_target,
                         max_entries=max_table_entries,
+                        valid_ranges=ranges,
+                        image_base=image_base,
                     )
                     if resolved_pairs:
+                        if used_chained_fixup:
+                            any_chained_fixup = True
                         if is_advisory:
                             any_advisory = True
                         else:
@@ -2820,6 +2902,7 @@ def _analyze_indirect_branches(
                     offsets=resolved_offsets,
                     advisory=site_advisory,
                     unresolved_reason=site_unresolved_reason,
+                    chained_fixup_decoded=any_chained_fixup,
                 )
             )
             if all_pairs:
@@ -2851,10 +2934,12 @@ def _resolve_table_load_targets(
     is_valid_target: Callable[[int], bool],
     *,
     max_entries: int = 64,
-) -> list[tuple[int, int, str | None]]:
-    """Read jump table entries from memory and return ``[(target, offset, condition), ...]``."""
+    valid_ranges: Sequence[tuple[int, int]] = (),
+    image_base: int | None = None,
+) -> tuple[list[tuple[int, int, str | None]], bool]:
+    """Read jump table entries from memory and return ``([(target, offset, condition), ...], chained_fixup_decoded)``."""
     if memory_reader is None:
-        return []
+        return [], False
 
     candidate_offsets: list[tuple[int, str | None]] = []
     explicit_offsets = True
@@ -2881,6 +2966,7 @@ def _resolve_table_load_targets(
             candidate_offsets.append((i * stride, None))
 
     results: list[tuple[int, int, str | None]] = []
+    used_chained_fixup = False
     invalid_streak = 0
     for off, cond in candidate_offsets[: max(1, min(int(max_entries), 64))]:
         entry_addr = (tload.table_base + off) & _MASK64
@@ -2899,7 +2985,27 @@ def _resolve_table_load_targets(
                     break
             continue
         target = _apply_table_arithmetic(entry_val, tload.magic, tload.op)
-        if is_valid_target(target):
+        valid = is_valid_target(target)
+        if not valid and tload.entry_size == 8:
+            raw_u64 = int.from_bytes(raw, "little", signed=False)
+            decoded = _try_decode_chained_fixup_target(
+                raw_u64,
+                valid_ranges,
+                image_base,
+                is_valid_target=is_valid_target,
+            )
+            if decoded is not None:
+                if tload.op == "direct" or tload.magic is None:
+                    target = decoded
+                    valid = True
+                    used_chained_fixup = True
+                elif tload.op in ("add", "sub", "base_add"):
+                    shifted = _apply_table_arithmetic(decoded, tload.magic, tload.op)
+                    if is_valid_target(shifted):
+                        target = shifted
+                        valid = True
+                        used_chained_fixup = True
+        if valid:
             results.append((target, off, cond))
             invalid_streak = 0
         else:
@@ -2910,7 +3016,7 @@ def _resolve_table_load_targets(
                 if not results and invalid_streak >= 4:
                     break
 
-    return results
+    return results, used_chained_fixup
 
 
 def _append_ibr_edges(
@@ -3028,6 +3134,7 @@ def strip_ollvm_cfg(
     memory: Any = None,
     valid_target_ranges: Sequence[tuple[int, int]] | None = None,
     max_table_entries: int = 64,
+    image_base: int | None = None,
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only).
 
@@ -3099,6 +3206,7 @@ def strip_ollvm_cfg(
         valid_target_ranges,
         max_table_entries=max_table_entries,
         arch=arch,
+        image_base=image_base,
     )
 
     # Augment CFG adjacency with non-advisory resolved indirect targets before SCC/dispatcher ranking

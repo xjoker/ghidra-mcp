@@ -1749,3 +1749,264 @@ def test_triage_tool_args_fallback_for_goal_and_top_level_fields() -> None:
     assert captured[-1]["focus"] == "signing key derivation"
 
 
+# ------------------------------------------------------------------ RB129/RB130/RB131 fixes tests
+
+
+def test_arch_aliases_mapping() -> None:
+    from ghidra_mcp.tools.unidbg_plugin_tools import _parse_requested_arch_platform
+
+    for alias in ("arm", "armv7", "armv7a", "armeabi", "armeabi-v7a", "thumb", "thumb2", "ARMv7"):
+        req_arch, req_plat = _parse_requested_arch_platform(alias, "android")
+        assert req_arch == "arm32", alias
+        assert req_plat == "android"
+
+    for alias in ("aarch64", "arm64-v8a", "arm64e", "AARCH64"):
+        req_arch, req_plat = _parse_requested_arch_platform(alias, "auto")
+        assert req_arch == "arm64", alias
+        assert req_plat is None
+
+    with pytest.raises(ToolInputError, match="不支持的 arch"):
+        _parse_requested_arch_platform("mips64", "android")
+
+
+def test_backend_fallback_sets_top_level_degraded_true(uds_dir: Path) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any] | None]:
+        assert isinstance(body, dict)
+        calls.append(body)
+        backend = str(body.get("backend") or "dynarmic")
+        if body.get("entry") == "drop_once" and backend != "unicorn2":
+            return 0, None
+        if body.get("entry") == "crash_once" and backend != "unicorn2":
+            return 200, {"ok": False, "status": "segfault", "message": "dynarmic segfault"}
+        return 200, {"ok": True, "status": "ok", "backend_used": backend}
+
+    async def _run() -> None:
+        w1 = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await w1.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            # 1. Socket drop on dynarmic -> fallback to unicorn2 -> degraded=True + backend_fallback
+            r_drop = await plugin.execute_job(
+                {"action": "call", "target": "/files/libfoo.so", "entry": "drop_once"}
+            )
+            assert r_drop["ok"] is True
+            assert r_drop["degraded"] is True
+            assert r_drop["backend_fallback"] == {
+                "from": "dynarmic",
+                "to": "unicorn2",
+                "reason": "worker_crash",
+            }
+            assert r_drop["backend_used"] == "unicorn2"
+
+            # 2. Structured crash response on dynarmic -> fallback to unicorn2 -> degraded=True
+            r_crash = await plugin.execute_job(
+                {"action": "call", "target": "/files/libfoo.so", "entry": "crash_once"}
+            )
+            assert r_crash["ok"] is True
+            assert r_crash["degraded"] is True
+            assert r_crash["backend_fallback"] == {
+                "from": "dynarmic",
+                "to": "unicorn2",
+                "reason": "worker_crash",
+            }
+
+            # 3. Clean dynarmic run -> no degraded flag
+            r_clean = await plugin.execute_job(
+                {"action": "call", "target": "/files/libfoo.so", "entry": "clean_fn"}
+            )
+            assert r_clean["ok"] is True
+            assert "degraded" not in r_clean
+            assert "backend_fallback" not in r_clean
+        finally:
+            await w1.stop()
+
+    asyncio.run(_run())
+
+
+def test_observation_dump_options_forwarding_rebase_and_help_descriptors(
+    tmp_path: Path, uds_dir: Path
+) -> None:
+    store = FileStore(tmp_path / "store")
+    stored_so = store.add_export("libobs.so", lambda s: s.write(_make_elf_header(bits=64, machine=183)))
+    seen_specs: list[dict[str, Any]] = []
+
+    class _FakeAddr:
+        def __init__(self, offset: int) -> None:
+            self._offset = offset
+
+        def getOffset(self) -> int:
+            return self._offset
+
+    class _FakeProg:
+        def getImageBase(self) -> _FakeAddr:
+            return _FakeAddr(0x100000)
+
+    class _OpenProgramWorkspace(_MockProgramWorkspace):
+        def contains(self, program_id: str) -> bool:
+            return program_id in self._open_sources
+
+        def get(self, program_id: str) -> _FakeProg:
+            assert program_id in self._open_sources
+            return _FakeProg()
+
+    pid = "prog_obs_1234"
+    workspace = _OpenProgramWorkspace(
+        open_sources={pid: {"file_id": stored_so.file_id}},
+        restorable_entries=[],
+    )
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        return 200, {"ok": True, "status": "ok"}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(enabled=True, socket_dir=uds_dir, timeout_seconds=5.0, queue_wait_seconds=1.0)
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(
+                registry,
+                workspace=workspace,
+                unidbg_plugin=plugin,
+                file_store=store,
+            )
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            # 1. capture_dirty + read_memory (auto-rebase Ghidra VA 0x104560 -> 0x4560, keep relative 0x200)
+            r_call = await tool.handler(
+                action="call",
+                program_id=pid,
+                entry="0x1000",
+                arch="aarch64",
+                capture_dirty=True,
+                read_memory=[
+                    {"address": "0x104560", "size": 32},
+                    {"address": 0x200, "size": 16},
+                ],
+            )
+            assert r_call["ok"] is True
+            spec_call = seen_specs[-1]
+            assert spec_call["arch"] == "arm64"
+            assert spec_call["capture_dirty"] is True
+            assert spec_call["read_memory"] == [
+                {"address": "0x4560", "size": 32},
+                {"address": "0x200", "size": 16},
+            ]
+
+            # 2. trace_include_init + max_trace_entries (forwarded inside limits)
+            r_trace = await tool.handler(
+                action="trace",
+                file_id=stored_so.file_id,
+                entry="0x1000",
+                trace_include_init=True,
+                max_trace_entries=4096,
+                limits={"max_insns": 50000},
+            )
+            assert r_trace["ok"] is True
+            spec_trace = seen_specs[-1]
+            assert spec_trace["trace_include_init"] is True
+            assert spec_trace["limits"]["max_trace_entries"] == 4096
+            assert spec_trace["limits"]["max_insns"] == 50000
+
+            # 3. dump_address / dump_size aliases mapped to address / size on dump action
+            r_dump = await tool.handler(
+                action="dump",
+                file_id=stored_so.file_id,
+                dump_address="0x40001000",
+                dump_size=2048,
+            )
+            assert r_dump["ok"] is True
+            spec_dump = seen_specs[-1]
+            assert spec_dump["address"] == "0x40001000"
+            assert spec_dump["size"] == 2048
+
+            # Also works via args dict
+            r_dump_args = await tool.handler(
+                action="dump",
+                file_id=stored_so.file_id,
+                args={"dump_address": "0x5000", "dump_size": 512},
+            )
+            assert r_dump_args["ok"] is True
+            assert seen_specs[-1]["address"] == "0x5000"
+            assert seen_specs[-1]["size"] == 512
+
+            # 4. Validation errors
+            with pytest.raises(ToolInputError, match="capture_dirty 必须为布尔值"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x1000",
+                    args={"capture_dirty": "yes"},
+                )
+            with pytest.raises(ToolInputError, match="最多支持 16"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x1000",
+                    read_memory=[{"address": f"0x{i:x}", "size": 4} for i in range(17)],
+                )
+            with pytest.raises(ToolInputError, match="1 到 65536"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_so.file_id,
+                    entry="0x1000",
+                    read_memory=[{"address": "0x100", "size": 65537}],
+                )
+            with pytest.raises(ToolInputError, match="trace_include_init 必须为布尔值"):
+                await tool.handler(
+                    action="trace",
+                    file_id=stored_so.file_id,
+                    entry="0x1000",
+                    args={"trace_include_init": 1},
+                )
+            with pytest.raises(ToolInputError, match="1 到 16384"):
+                await tool.handler(
+                    action="trace",
+                    file_id=stored_so.file_id,
+                    entry="0x1000",
+                    max_trace_entries=16385,
+                )
+
+            # 5. help descriptor table completeness
+            help_res = await tool.handler(action="help")
+            descriptors = help_res.get("call_args_descriptors")
+            assert isinstance(descriptors, dict)
+            for key in (
+                "jni_env",
+                "jstring",
+                "jbytearray",
+                "jintarray",
+                "jobjectarray",
+                "jstringarray",
+                "out_buf",
+                "nested_array_autoboxing",
+            ):
+                assert key in descriptors, f"missing descriptor: {key}"
+            conventions = help_res.get("argument_conventions", {})
+            assert "capture_dirty" in conventions
+            assert "read_memory" in conventions
+            assert "dump_address" in help_res["actions"]["dump"]["optional"]
+            assert "dump_size" in help_res["actions"]["dump"]["optional"]
+            assert "trace_include_init" in help_res["actions"]["trace"]["optional"]
+            assert "max_trace_entries" in help_res["actions"]["trace"]["optional"]
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+

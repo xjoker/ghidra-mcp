@@ -610,7 +610,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         _bump_program_generation(program_id)
         return {"address": str(resolved), "kind": normalized_kind, "text": text}
 
-    def function_create(program_id: str, address: str, name: str) -> dict[str, str]:
+    def function_create(
+        program_id: str, address: str, name: str | None = None
+    ) -> dict[str, str]:
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         resolved = _address(api, address)
@@ -631,7 +633,15 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         _validate_function_create_target(
             program, resolved, address, thumb_mode=is_thumb_interworking
         )
-        new_name = _name(name)
+        if name is None or not name.strip():
+            resolved_offset = _address_offset(resolved)
+            new_name = (
+                f"FUN_{resolved_offset:08x}"
+                if resolved_offset is not None
+                else f"FUN_{resolved}"
+            )
+        else:
+            new_name = _name(name)
         created_meta: dict[str, Any] = {}
 
         def _persist_fn_create() -> None:
@@ -1388,9 +1398,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         ),
         ToolDefinition(
             "function_create",
-            """在尚无函数的入口地址创建命名函数。
+            """在尚无函数的入口地址创建函数（name 可选，留空时自动生成 FUN_<addr>）。
 
-输入输出与副作用：输入程序会话、入口地址和名称；返回新函数名称与入口；事务失败自动回滚。
+输入输出与副作用：输入程序会话、入口地址和可选名称；返回新函数名称与入口；事务失败自动回滚。
 
 何时使用：分析遗漏但已确认代码入口时调用；入口已有函数时改用 function_rename。
 """,

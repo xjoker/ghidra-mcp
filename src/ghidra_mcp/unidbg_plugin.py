@@ -1017,6 +1017,7 @@ class UnidbgPlugin:
                 return result
 
             if used_unicorn2_fallback:
+                result["degraded"] = True
                 result["backend_fallback"] = {
                     "from": "dynarmic",
                     "to": "unicorn2",

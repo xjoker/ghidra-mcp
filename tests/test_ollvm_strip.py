@@ -1283,3 +1283,111 @@ def test_scan_function_mba_rejects_unhandled_shifts_and_nonlinear() -> None:
     assert res["sites"][0]["address"] == "0x5024"
     assert res["sites"][0]["simplified"] == "w4 + 65536"
 
+
+# ---------------------------------------------------------------------------
+# 8. iOS LC_DYLD_CHAINED_FIXUPS 64-bit Rebase Jump-Table Decoding (RB132)
+# ---------------------------------------------------------------------------
+
+
+def test_try_decode_chained_fixup_target_formats_and_guards() -> None:
+    from ghidra_mcp.ollvm_strip import _try_decode_chained_fixup_target
+
+    valid_ranges = [(0x100004000, 0x100004400)]
+
+    # (a) DYLD_CHAINED_PTR_64: low 36 bits hold full unslid target, next=1 in bits [62:51]
+    raw_ptr64 = (1 << 51) | 0x100004100
+    assert _try_decode_chained_fixup_target(raw_ptr64, valid_ranges, None) == 0x100004100
+
+    # (b) DYLD_CHAINED_PTR_64_OFFSET (fmt6): low 36 bits hold offset from 0x100000000
+    raw_offset = (2 << 51) | 0x4200
+    assert _try_decode_chained_fixup_target(raw_offset, valid_ranges, None) == 0x100004200
+    assert _try_decode_chained_fixup_target(raw_offset, valid_ranges, 0x100000000) == 0x100004200
+
+    # (c) DYLD_CHAINED_PTR_ARM64E_USERLAND: 34-bit offset / auth rebase with diversity / 43-bit non-auth
+    raw_arm64e_auth = (1 << 62) | (3 << 51) | (0xBEEF << 32) | 0x4280
+    assert _try_decode_chained_fixup_target(raw_arm64e_auth, valid_ranges, 0x100000000) == 0x100004280
+    raw_arm64e_userland43 = (1 << 51) | 0x100004300
+    assert _try_decode_chained_fixup_target(raw_arm64e_userland43, valid_ranges, None) == 0x100004300
+
+    # Guards: bind bit (bit 63 == 1) MUST NOT decode
+    raw_bind = (1 << 63) | (1 << 51) | 0x4200
+    assert _try_decode_chained_fixup_target(raw_bind, valid_ranges, 0x100000000) is None
+
+    # Guards: plain pointer without high metadata bits (raw >> 36 == 0) MUST return None
+    assert _try_decode_chained_fixup_target(0x100004100, valid_ranges, 0x100000000) is None
+
+    # Guards: out-of-range or misaligned candidate MUST return None
+    raw_out_of_range = (1 << 51) | 0x99900
+    assert _try_decode_chained_fixup_target(raw_out_of_range, valid_ranges, 0x100000000) is None
+    raw_misaligned = (1 << 51) | 0x4102
+    assert _try_decode_chained_fixup_target(raw_misaligned, valid_ranges, 0x100000000) is None
+
+
+def test_arm64_ios_chained_fixups_fmt6_jump_table_decoding() -> None:
+    """iOS Mach-O LC_DYLD_CHAINED_FIXUPS fmt6 64-bit jump table slots decode to valid targets."""
+    image_base = 0x100000000
+    table_base = 0x100080200
+    target_eq = 0x100004100
+    target_ne = 0x100004200
+
+    # DYLD_CHAINED_PTR_64_OFFSET (fmt6): bit 63 = 0 (rebase), next in bits [62:51], offset in [35:0]
+    slot_eq = ((1 << 51) | (target_eq - image_base)).to_bytes(8, "little")
+    slot_ne = ((2 << 51) | (target_ne - image_base)).to_bytes(8, "little")
+
+    mock_mem = {
+        table_base + 0x0: slot_eq,
+        table_base + 0x8: slot_ne,
+    }
+
+    blocks = [
+        BasicBlockNode(
+            address=0x100004000,
+            end_address=0x100004030,
+            successors=(),
+            instructions=(
+                _ins(0x100004000, "MOV", "w9, #0x8"),
+                _ins(0x100004004, "MOV", "w10, #0x0"),
+                _ins(0x100004008, "ADRP", "x22, 0x100080000"),
+                _ins(0x10000400C, "ADD", "x22, x22, #0x200"),
+                _ins(0x100004010, "CMP", "w0, #0"),
+                _ins(0x100004014, "CSEL", "x8, x10, x9, eq"),
+                _ins(0x100004018, "LDR", "x8, [x22, x8]"),
+                _ins(0x10000401C, "BR", "x8"),
+            ),
+        ),
+        BasicBlockNode(
+            address=target_eq,
+            end_address=target_eq + 8,
+            successors=(),
+            instructions=(
+                _ins(target_eq, "ADD", "w0, w0, #1"),
+                _ins(target_eq + 4, "RET"),
+            ),
+        ),
+        BasicBlockNode(
+            address=target_ne,
+            end_address=target_ne + 8,
+            successors=(),
+            instructions=(
+                _ins(target_ne, "SUB", "w0, w0, #1"),
+                _ins(target_ne + 4, "RET"),
+            ),
+        ),
+    ]
+
+    # Works even when image_base is omitted (auto-inferred 4 GiB base 0x100000000 from valid_ranges)
+    res = strip_ollvm_cfg(blocks, memory=mock_mem)
+    assert res.obfuscation_pattern == "indirect_jump_table"
+    assert len(res.indirect_branches) == 1
+    site = res.indirect_branches[0]
+    assert site.br_addr == 0x10000401C
+    assert site.table_base == table_base
+    assert site.resolved_targets == (target_eq, target_ne)
+    assert site.chained_fixup_decoded is True
+    assert res.to_dict()["indirect_branches"][0]["chained_fixup_decoded"] is True
+
+    edges = {(e.src, e.dst, e.status, e.condition, e.reason) for e in res.recovered_edges}
+    assert (0x100004000, target_eq, "conditional", "eq", "indirect_jump_table") in edges
+    assert (0x100004000, target_ne, "conditional", "ne", "indirect_jump_table") in edges
+
+

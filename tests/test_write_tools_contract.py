@@ -337,3 +337,41 @@ def test_function_create_and_delete_sync_sqlite_in_place_and_preserve_index(
     assert search_index.delete_function(db_path, "00400030") is True
     assert search_index.query_functions(db_path, offset=0, limit=10, contains="verify_token") == []
     assert search_index._read_meta(db_path)["function_count"] == "1"
+
+
+def test_function_create_auto_generates_name_when_omitted_or_blank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = FakeWorkspace()
+    tools = _tools(workspace, monkeypatch)
+
+    # 1. Omitted name (defaults to None) -> FUN_<addr:08x>
+    assert tools["function_create"]("program-1", "00400030") == {
+        "name": "FUN_00400030",
+        "entry_point": "00400030",
+    }
+    # 2. Explicit name=None -> FUN_<addr:08x>
+    assert tools["function_create"]("program-1", "00400034", None) == {
+        "name": "FUN_00400034",
+        "entry_point": "00400034",
+    }
+    # 3. Whitespace-only name -> FUN_<addr:08x>
+    assert tools["function_create"]("program-1", "00400038", "   ") == {
+        "name": "FUN_00400038",
+        "entry_point": "00400038",
+    }
+    # 4. Address with getOffset() (real Ghidra Address interface, including 64-bit iOS VA)
+    class OffsetAddress(FakeAddress):
+        def getOffset(self) -> int:
+            return int(str(self), 16)
+
+    monkeypatch.setattr(
+        workspace.api,
+        "toAddr",
+        lambda address: OffsetAddress(address),
+    )
+    assert tools["function_create"]("program-1", "100004010", None) == {
+        "name": "FUN_100004010",
+        "entry_point": "100004010",
+    }
+

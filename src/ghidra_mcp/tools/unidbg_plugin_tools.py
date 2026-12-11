@@ -52,6 +52,18 @@ _UNIDBG_ACTIONS = frozenset(
     }
 )
 _SUPPORTED_ARCHES = frozenset({"arm64", "arm32"})
+_ARCH_ALIASES: dict[str, str] = {
+    "arm": "arm32",
+    "armv7": "arm32",
+    "armv7a": "arm32",
+    "armeabi": "arm32",
+    "armeabi-v7a": "arm32",
+    "thumb": "arm32",
+    "thumb2": "arm32",
+    "aarch64": "arm64",
+    "arm64-v8a": "arm64",
+    "arm64e": "arm64",
+}
 _SUPPORTED_PLATFORMS = frozenset({"android", "ios"})
 _SUPPORTED_BACKENDS = frozenset({"dynarmic", "unicorn2"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list"})
@@ -59,6 +71,9 @@ _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
 _MAX_BR_OFFSETS = 256
 _MAX_HITS_PER_SITE = 4096
 _MAX_SETUP_CALLS = 64
+_MAX_READ_MEMORY_ENTRIES = 16
+_MAX_READ_MEMORY_SIZE = 65536
+_MAX_TRACE_ENTRIES = 16384
 _SETUP_CALL_ACTIONS = frozenset({"call", "batch_oracle", "trace", "resolve_indirect"})
 _MAX_SIBLING_LIBS = 8
 _MAX_SIBLING_LIB_BYTES = 32 * 1024 * 1024
@@ -132,6 +147,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "rules",
                     "auto_stub",
                     "limits",
+                    "capture_dirty",
+                    "read_memory",
                     "open",
                     "sha256",
                     "package_name",
@@ -144,6 +161,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "call_args",
                     "args.setup_calls",
                     "args.stop_on_setup_error",
+                    "capture_dirty",
+                    "read_memory",
                     "arch",
                     "platform",
                     "profile",
@@ -171,7 +190,22 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             },
             "dump": {
                 "required": ["target OR file_id OR program_id"],
-                "optional": ["entry", "call_args", "address", "size", "open", "arch", "platform", "profile", "rules", "limits"],
+                "optional": [
+                    "entry",
+                    "call_args",
+                    "address",
+                    "size",
+                    "dump_address",
+                    "dump_size",
+                    "capture_dirty",
+                    "read_memory",
+                    "open",
+                    "arch",
+                    "platform",
+                    "profile",
+                    "rules",
+                    "limits",
+                ],
                 "summary": "执行后将内存转储写入共享 outbox；自动通过 file_store.add_export 入库并返回 file_id（open=True 时可直接打开）。",
             },
             "trace": {
@@ -181,17 +215,21 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "args.setup_calls",
                     "args.stop_on_setup_error",
                     "trace_mode",
+                    "trace_include_init",
+                    "max_trace_entries",
                     "br_offsets",
                     "br_regs",
                     "max_hits_per_site",
+                    "capture_dirty",
+                    "read_memory",
                     "arch",
                     "platform",
                     "profile",
                     "rules",
                     "auto_stub",
-                    "limits(max_insns,timeout_ms)",
+                    "limits(max_insns,max_trace_entries,timeout_ms)",
                 ],
-                "summary": "启用 Unicorn2 后端执行带指令上限的轻量追踪（支持 trace_mode、定向 br_offsets 与 args.setup_calls）。",
+                "summary": "启用 Unicorn2 后端执行带指令上限的轻量追踪（支持 trace_mode、trace_include_init、定向 br_offsets 与 args.setup_calls）。",
             },
             "resolve_indirect": {
                 "required": ["(target OR file_id OR program_id)", "br_offsets(1..256)"],
@@ -233,6 +271,40 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                 "summary": "返回 unidbg_emulate 参数说明与插件统计。",
             },
         },
+        "call_args_descriptors": {
+            "jni_env": {
+                "shape": {"type": "jni_env"},
+                "description": "自动传入当前 Emulator 的 JNIEnv* 指针（用于以 0x... 偏移直接调用 JNI 函数实现）。",
+            },
+            "jstring": {
+                "shape": {"type": "jstring", "value": "hello"},
+                "description": "显式构造 JNI jstring 参数（普通 JSON 字符串也会按需自动包装）。",
+            },
+            "jbytearray": {
+                "shape": {"type": "jbytearray", "value_b64": "AQID"},
+                "description": "构造 JNI jbyteArray（byte[]），支持 value_b64 / value_hex / value。",
+            },
+            "jintarray": {
+                "shape": {"type": "jintarray", "values": [1, 2, 3]},
+                "description": "构造 JNI jintArray（int[]）。",
+            },
+            "jobjectarray": {
+                "shape": {"type": "jobjectarray", "elements": ["a", {"type": "jbytearray", "value_hex": "deadbeef"}]},
+                "description": "显式构造 JNI jobjectArray（Object[]），支持嵌套元素递归装箱。",
+            },
+            "jstringarray": {
+                "shape": {"type": "jstringarray", "elements": ["POST", "host", "/api"]},
+                "description": "显式构造 JNI String[]（jobjectArray）。",
+            },
+            "out_buf": {
+                "shape": {"type": "out_buf", "size": 64},
+                "description": "在仿真器堆上分配可写输出缓冲区，调用结束后自动回读其字节内容。",
+            },
+            "nested_array_autoboxing": {
+                "shape": ["POST", "host", "/api"],
+                "description": "call_args 中的嵌套 JSON 数组会自动递归装箱为 JNI jobjectArray（String[]/Object[]）。",
+            },
+        },
         "argument_conventions": {
             "setup_calls": (
                 "可选 args.setup_calls（列表，最多 64 项，每项为 {entry, call_args?, is_static?}）与 "
@@ -243,6 +315,13 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                 "call_args 中的嵌套 JSON 数组（如 ['POST', 'host', '/api']）会自动递归装箱为 JNI jobjectArray"
                 "（String[]/Object[]）；亦支持显式描述符 {type: 'jobjectarray'|'jstringarray', elements: [...]} "
                 "与 {type: 'jbytearray', value_b64|value_hex|value}。"
+            ),
+            "capture_dirty": (
+                "可选 capture_dirty（bool）：开启后在执行期间捕获目标模块脏内存页与变更摘要。"
+            ),
+            "read_memory": (
+                "可选 read_memory（列表，最多 16 项，每项 {address, size}，单次 size 1..65536 字节）："
+                "执行结束后读取指定内存区间；若已打开 program_id，会自动减去 image_base 将 Ghidra VA 换算为模块相对偏移。"
             ),
         },
     }
@@ -988,6 +1067,8 @@ def _parse_requested_arch_platform(
     """校验并规范化调用方请求的 arch / platform；省略、None 或 'auto' 返回 None 表示自动嗅探。"""
 
     raw_arch = str(arch or "").strip().lower()
+    if raw_arch in _ARCH_ALIASES:
+        raw_arch = _ARCH_ALIASES[raw_arch]
     if not raw_arch or raw_arch == "auto":
         requested_arch: str | None = None
     elif raw_arch in _SUPPORTED_ARCHES:
@@ -1154,6 +1235,95 @@ def _normalize_stop_on_setup_error(raw: Any) -> bool:
     return raw
 
 
+def _parse_memory_address(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise ToolInputError("read_memory 元素的 address 必须为非负整数或十六进制地址字符串")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ToolInputError("read_memory 元素的 address 不得为负数")
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ToolInputError("read_memory 元素的 address 不得为空字符串")
+        try:
+            val = int(text, 0)
+        except ValueError:
+            raise ToolInputError("read_memory 元素的 address 必须为非负整数或十六进制地址字符串") from None
+        if val < 0:
+            raise ToolInputError("read_memory 元素的 address 不得为负数")
+        return val
+    raise ToolInputError("read_memory 元素的 address 必须为非负整数或十六进制地址字符串")
+
+
+def _normalize_read_memory(raw: Any) -> list[dict[str, Any]] | None:
+    """校验并规范化 read_memory 区间列表（最多 16 项，单次 size 1..65536 字节）。"""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ToolInputError("read_memory 必须为包含 address 与 size 的对象列表（最多 16 项）")
+    if len(raw) > _MAX_READ_MEMORY_ENTRIES:
+        raise ToolInputError("read_memory 最多支持 16 个内存读取区间")
+    if not raw:
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise ToolInputError("read_memory 元素必须为包含 address 与 size 的 JSON 对象")
+        if "address" not in item or item["address"] is None:
+            raise ToolInputError("read_memory 元素必须提供 address")
+        addr_val = _parse_memory_address(item["address"])
+        raw_size = item.get("size")
+        if (
+            isinstance(raw_size, bool)
+            or not isinstance(raw_size, int)
+            or not (1 <= raw_size <= _MAX_READ_MEMORY_SIZE)
+        ):
+            raise ToolInputError("read_memory 元素的 size 必须为 1 到 65536 之间的整数")
+        normalized.append({"address": f"0x{addr_val:x}", "size": raw_size})
+    return normalized
+
+
+def _rebase_read_memory_for_program(
+    read_memory: list[dict[str, Any]] | None,
+    workspace: Any,
+    program_id: str | None,
+) -> tuple[list[dict[str, Any]] | None, int]:
+    """若 read_memory 传入 Ghidra VA（>= image_base），自动减去 image_base 转为模块相对偏移。"""
+
+    if not read_memory or not program_id:
+        return read_memory, 0
+    image_base = _lookup_program_image_base(workspace, program_id)
+    if image_base <= 0:
+        return read_memory, 0
+
+    rebased: list[dict[str, Any]] = []
+    rebased_count = 0
+    for item in read_memory:
+        addr_str = str(item["address"])
+        try:
+            val = int(addr_str, 16)
+        except ValueError:
+            rebased.append(dict(item))
+            continue
+        if val >= image_base:
+            rebased.append({"address": hex(val - image_base), "size": item["size"]})
+            rebased_count += 1
+        else:
+            rebased.append(dict(item))
+    return rebased, rebased_count
+
+
+def _normalize_max_trace_entries(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= _MAX_TRACE_ENTRIES):
+        raise ToolInputError("max_trace_entries 必须为 1 到 16384 之间的整数")
+    return raw
+
+
 def _build_job_spec(
     *,
     action: str,
@@ -1177,6 +1347,11 @@ def _build_job_spec(
     trace_mode: str | None = None,
     setup_calls: Sequence[Mapping[str, Any]] | None = None,
     stop_on_setup_error: bool | None = None,
+    capture_dirty: bool | None = None,
+    read_memory: Sequence[Mapping[str, Any]] | None = None,
+    trace_include_init: bool | None = None,
+    dump_address: str | int | None = None,
+    dump_size: int | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "action": action,
@@ -1207,6 +1382,12 @@ def _build_job_spec(
         spec["max_hits_per_site"] = max_hits_per_site
     if trace_mode:
         spec["trace_mode"] = trace_mode
+    if capture_dirty is not None:
+        spec["capture_dirty"] = capture_dirty
+    if read_memory:
+        spec["read_memory"] = [dict(item) for item in read_memory]
+    if trace_include_init is not None:
+        spec["trace_include_init"] = trace_include_init
     if isinstance(rules, Mapping) and rules:
         spec["rules"] = dict(rules)
     if isinstance(limits, Mapping) and limits:
@@ -1226,6 +1407,11 @@ def _build_job_spec(
     for passthrough in ("address", "size", "module", "jni_class", "jni_method"):
         if passthrough in extra and extra[passthrough] is not None:
             spec[passthrough] = extra[passthrough]
+    if action == "dump":
+        if "address" not in spec and dump_address is not None:
+            spec["address"] = dump_address
+        if "size" not in spec and dump_size is not None:
+            spec["size"] = dump_size
     return spec
 
 
@@ -1398,6 +1584,12 @@ async def _dispatch_unidbg_action(
     trace_mode: str | None = None,
     setup_calls: list[dict[str, Any]] | None = None,
     stop_on_setup_error: bool | None = None,
+    capture_dirty: bool | None = None,
+    read_memory: list[dict[str, Any]] | None = None,
+    trace_include_init: bool | None = None,
+    max_trace_entries: int | None = None,
+    dump_address: str | int | None = None,
+    dump_size: int | None = None,
     args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     act = str(action or "").strip().lower()
@@ -1494,6 +1686,53 @@ async def _dispatch_unidbg_action(
             program_id,
         )
 
+    eff_capture_dirty_raw = capture_dirty if capture_dirty is not None else extra.get("capture_dirty")
+    norm_capture_dirty: bool | None = None
+    if eff_capture_dirty_raw is not None:
+        if not isinstance(eff_capture_dirty_raw, bool):
+            raise ToolInputError("capture_dirty 必须为布尔值")
+        norm_capture_dirty = eff_capture_dirty_raw
+
+    eff_read_memory_raw = read_memory if read_memory is not None else extra.get("read_memory")
+    norm_read_memory = _normalize_read_memory(eff_read_memory_raw)
+    if norm_read_memory and program_id:
+        norm_read_memory, _ = _rebase_read_memory_for_program(
+            norm_read_memory,
+            workspace,
+            program_id,
+        )
+
+    eff_trace_include_init_raw = (
+        trace_include_init if trace_include_init is not None else extra.get("trace_include_init")
+    )
+    norm_trace_include_init: bool | None = None
+    if eff_trace_include_init_raw is not None:
+        if not isinstance(eff_trace_include_init_raw, bool):
+            raise ToolInputError("trace_include_init 必须为布尔值")
+        norm_trace_include_init = eff_trace_include_init_raw
+
+    base_limits = (
+        dict(limits)
+        if isinstance(limits, Mapping)
+        else (dict(extra["limits"]) if isinstance(extra.get("limits"), Mapping) else {})
+    )
+    eff_max_trace_entries_raw = (
+        max_trace_entries
+        if max_trace_entries is not None
+        else (
+            extra.get("max_trace_entries")
+            if extra.get("max_trace_entries") is not None
+            else base_limits.get("max_trace_entries")
+        )
+    )
+    norm_max_trace_entries = _normalize_max_trace_entries(eff_max_trace_entries_raw)
+    if norm_max_trace_entries is not None:
+        base_limits["max_trace_entries"] = norm_max_trace_entries
+    eff_limits: dict[str, Any] | None = base_limits if base_limits else None
+
+    eff_dump_address = dump_address if dump_address is not None else extra.get("dump_address")
+    eff_dump_size = dump_size if dump_size is not None else extra.get("dump_size")
+
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
         raw_arch_input = str(extra["arch"])
@@ -1535,7 +1774,7 @@ async def _dispatch_unidbg_action(
         batch_args=eff_batch_args if isinstance(eff_batch_args, Sequence) and not isinstance(eff_batch_args, (str, bytes)) else None,
         rules=rules if isinstance(rules, Mapping) else (extra.get("rules") if isinstance(extra.get("rules"), Mapping) else None),
         auto_stub=auto_stub,
-        limits=limits if isinstance(limits, Mapping) else (extra.get("limits") if isinstance(extra.get("limits"), Mapping) else None),
+        limits=eff_limits,
         extra=extra,
         outbox_dir=plugin.config.outbox_dir,
         sibling_libs=resolved.sibling_libs or None,
@@ -1545,6 +1784,11 @@ async def _dispatch_unidbg_action(
         trace_mode=norm_trace_mode,
         setup_calls=norm_setup_calls,
         stop_on_setup_error=norm_stop_on_setup_error,
+        capture_dirty=norm_capture_dirty,
+        read_memory=norm_read_memory,
+        trace_include_init=norm_trace_include_init,
+        dump_address=eff_dump_address,
+        dump_size=eff_dump_size,
     )
 
     # 严格锁外：此处绝不持有任何 ProgramLocks！
@@ -1709,6 +1953,12 @@ def register_unidbg_plugin_tools(
         br_regs: dict[str, Any] | None = None,
         max_hits_per_site: int | None = None,
         trace_mode: str | None = None,
+        capture_dirty: bool | None = None,
+        read_memory: list[dict[str, Any]] | None = None,
+        trace_include_init: bool | None = None,
+        max_trace_entries: int | None = None,
+        dump_address: str | int | None = None,
+        dump_size: int | None = None,
         args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _dispatch_unidbg_action(
@@ -1738,6 +1988,12 @@ def register_unidbg_plugin_tools(
             br_regs=br_regs,
             max_hits_per_site=max_hits_per_site,
             trace_mode=trace_mode,
+            capture_dirty=capture_dirty,
+            read_memory=read_memory,
+            trace_include_init=trace_include_init,
+            max_trace_entries=max_trace_entries,
+            dump_address=dump_address,
+            dump_size=dump_size,
             args=args,
         )
 

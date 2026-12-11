@@ -1,6 +1,6 @@
 """程序会话生命周期工具。"""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Callable, Literal
 
@@ -14,6 +14,222 @@ from ..runtime import RAW_BINARY_LOADER, ImportOptions, ProgramWorkspace
 from .navigation import ToolInputError
 
 _HEX_ADDRESS = re.compile(r"(?:0x)?([0-9a-f]{1,16})")
+_TEXT_SNIFF_BYTES = 4096
+_KNOWN_BINARY_MAGICS: tuple[bytes, ...] = (
+    b"\x7fELF",  # ELF
+    b"\xfe\xed\xfa\xce",  # Mach-O 32 BE
+    b"\xfe\xed\xfa\xcf",  # Mach-O 64 BE
+    b"\xce\xfa\xed\xfe",  # Mach-O 32 LE
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64 LE
+    b"\xca\xfe\xba\xbe",  # Mach-O Fat / Java class
+    b"\xbe\xba\xfe\xca",  # Mach-O Fat swapped
+    b"\xca\xfe\xba\xbf",  # Mach-O Fat 64
+    b"\xbf\xba\xfe\xca",  # Mach-O Fat 64 swapped
+    b"MZ",  # PE / DOS
+    b"dex\n",  # Android DEX
+    b"dey\n",  # Android ODEX
+    b"vdex",  # Android VDEX
+    b"\x00asm",  # WebAssembly
+    b"!<arch>\n",  # Unix ar / static library
+    b"dyld_v1",  # Apple dyld_shared_cache
+    b"PK\x03\x04",  # ZIP / APK / IPA / JAR
+    b"PK\x05\x06",  # Empty ZIP
+    b"PK\x07\x08",  # Spanned ZIP
+    b"\xac\xed\x00\x05",  # Ghidra GZF / Java serialized stream
+    b"bplist",  # Apple binary plist
+    b"\x1f\x8b",  # gzip
+    b"\xfd7zXZ\x00",  # xz
+    b"BZh",  # bzip2
+    b"\x28\xb5\x2f\xfd",  # zstd
+    b"7z\xbc\xaf\x27\x1c",  # 7-Zip
+    b"\xed\xab\xee\xdb",  # RPM
+    b"xar!",  # XAR / PKG
+    b"MSCF",  # CAB
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",  # MSI / OLE
+    b"SQLite format 3\x00",  # SQLite
+    b"BC\xc0\xde",  # LLVM bitcode
+    b"\xde\xc0\x17\x0b",  # LLVM bitcode wrapper
+)
+_PLAIN_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".json",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".txt",
+        ".md",
+        ".markdown",
+        ".xml",
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".plist",
+        ".strings",
+        ".py",
+        ".rb",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".m",
+        ".mm",
+        ".swift",
+        ".java",
+        ".kt",
+        ".go",
+        ".rs",
+        ".sql",
+        ".svg",
+        ".map",
+        ".env",
+        ".properties",
+        ".gradle",
+        ".xcconfig",
+        ".pbxproj",
+        ".entitlements",
+        ".pem",
+        ".crt",
+        ".pub",
+        ".asc",
+    }
+)
+_MARKUP_PREFIXES: tuple[str, ...] = (
+    "<?xml",
+    "<!doctype",
+    "<html",
+    "<plist",
+    "<svg",
+    "<manifest",
+    "<script",
+    "<head",
+    "<body",
+    "<div",
+)
+_CODE_MARKERS: tuple[str, ...] = (
+    "=>",
+    "function ",
+    "const ",
+    "let ",
+    "var ",
+    "export ",
+    "import ",
+    "module.exports",
+    '":',
+)
+
+
+def _has_known_binary_magic(head: bytes) -> bool:
+    if any(head.startswith(magic) for magic in _KNOWN_BINARY_MAGICS):
+        return True
+    if len(head) >= 265 and head[257:263] in (b"ustar\x00", b"ustar "):
+        return True
+    return False
+
+
+def _decode_utf8_prefix(sample: bytes, *, truncated: bool) -> str | None:
+    try:
+        return sample.decode("utf-8")
+    except UnicodeDecodeError:
+        if not truncated:
+            return None
+        # 4096 字节截断可能正好落在多字节 UTF-8 字符中间；回退最多 3 字节重试。
+        for trim in (1, 2, 3):
+            if len(sample) <= trim:
+                break
+            try:
+                return sample[:-trim].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+
+
+def _read_sniff_head(target: Path) -> bytes:
+    """读取文件前 4096 字节供纯文本嗅探；不可读或非普通文件时返回空字节。"""
+
+    try:
+        if not target.is_file():
+            return b""
+        with target.open("rb") as handle:
+            return handle.read(_TEXT_SNIFF_BYTES)
+    except OSError:
+        return b""
+
+
+def _sniff_plain_text_reason(head: bytes, display_name: str) -> str | None:
+    """分析文件头部字节，判断其是否为非可执行纯文本文件；若是则返回简短原因。"""
+
+    if not head or b"\x00" in head or _has_known_binary_magic(head):
+        return None
+    has_bom = head.startswith(b"\xef\xbb\xbf")
+    sample = head[3:] if has_bom else head
+    if not sample:
+        return None
+    text = _decode_utf8_prefix(sample, truncated=len(head) == _TEXT_SNIFF_BYTES)
+    if text is None or not text:
+        return None
+    printable_count = sum(1 for ch in text if ch in "\t\n\r\f\v" or ch.isprintable())
+    if printable_count / len(text) < 0.95:
+        return None
+    ext = PurePosixPath(display_name).suffix.lower()
+    if ext in _PLAIN_TEXT_EXTENSIONS:
+        return f"检测到 {ext} UTF-8 纯文本内容"
+    stripped = text.lstrip()
+    lowered = stripped.lower()
+    if has_bom:
+        return "检测到 UTF-8 BOM 纯文本内容"
+    if stripped.startswith(("{", "[")) and any(tok in stripped for tok in ('"', ":", ",")):
+        return "检测到 UTF-8 JSON 纯文本内容"
+    if any(lowered.startswith(prefix) for prefix in _MARKUP_PREFIXES):
+        return "检测到 UTF-8 XML/HTML 纯文本内容"
+    if stripped.startswith("#!"):
+        return "检测到脚本纯文本内容"
+    if ("\n" in text or "\r" in text) and (
+        len(stripped) >= 16 or sum(1 for line in text.splitlines() if line.strip()) >= 2
+    ):
+        return "检测到多行 UTF-8 纯文本内容"
+    if len(stripped) >= 12 and any(marker in stripped for marker in _CODE_MARKERS):
+        return "检测到脚本/代码纯文本内容"
+    if len(stripped) >= 24 and any(ch in text for ch in (" ", "\t")):
+        return "检测到 UTF-8 纯文本内容"
+    return None
+
+
+def _reject_plain_text_if_auto_loader(
+    target: Path,
+    *,
+    display_name: str,
+    requested: ImportOptions,
+) -> None:
+    """自动识别模式下拒绝将纯文本文件当作原始二进制导入 Ghidra。"""
+
+    if requested.loader == RAW_BINARY_LOADER:
+        return
+    head = _read_sniff_head(target)
+    name = PurePosixPath(display_name).name or "input"
+    reason = _sniff_plain_text_reason(head, name)
+    if reason is None:
+        return
+    raise ToolInputError(
+        f"拒绝自动导入纯文本文件 {name}（{reason}）：program_open 默认仅用于可执行文件或二进制镜像，"
+        "不自动将纯文本文件按原始字节导入；若确需按原始二进制导入，"
+        '请显式指定 loader="BinaryLoader" 与 language_id（可选 base_address）'
+    )
 
 
 def _parse_base_address(value: str) -> str:
@@ -34,6 +250,10 @@ def register_program_tools(
     *,
     triage_plugin: Any | None = None,
 ) -> None:
+    set_file_store = getattr(workspace, "set_file_store", None)
+    if callable(set_file_store):
+        set_file_store(transfer.store)
+
     def _resolve(file_id: str, member: str | None) -> StoredFile:
         """file_id 指向的存储文件；给了 member 时先把该成员提取为存储文件（幂等）。"""
 
@@ -168,6 +388,14 @@ def register_program_tools(
                 raise ToolInputError(
                     "Ghidra 的 GzfLoader 只认 .gzf 结尾的文件名：重新上传时把 filename 设为 *.gzf"
                 )
+            display_name = (
+                PurePosixPath(member).name if member is not None else stored.name
+            ) or blob.name
+            _reject_plain_text_if_auto_loader(
+                blob,
+                display_name=display_name,
+                requested=requested,
+            )
             opened = workspace.open_program(
                 blob,
                 analyze=False,
@@ -186,8 +414,21 @@ def register_program_tools(
             assert binary_path is not None
             if workspace.input_root is None:
                 raise ToolInputError("binary_path 需要配置 GHIDRA_MCP_INPUT_ROOT；请改用 file_id")
+            candidate = Path(binary_path)
+            try:
+                resolved_candidate = candidate.resolve()
+                inside_root = resolved_candidate.is_relative_to(workspace.input_root)
+            except OSError:
+                resolved_candidate = None
+                inside_root = False
+            if resolved_candidate is not None and inside_root:
+                _reject_plain_text_if_auto_loader(
+                    resolved_candidate,
+                    display_name=candidate.name,
+                    requested=requested,
+                )
             opened = workspace.open_program(
-                Path(binary_path), analyze=False, import_options=requested
+                candidate, analyze=False, import_options=requested
             )
             result = {
                 "program_id": opened.program_id,
@@ -404,7 +645,7 @@ def register_program_tools(
             "program_list",
             """列出当前进程拥有的程序会话；传 include_restorable=true 时同时列出磁盘上可经 program_open 秒级复用的历史项目。
 
-输入输出与副作用：输入可选 parent_file_id（压缩包的 file_id）与 include_restorable（默认 false）；返回程序会话标识、来源 source（{file_id, member} 或 {binary_path}）与胖二进制切片（include_restorable=true 时附带 state="active"/"restorable"），不含任何服务端存储路径；只读。
+输入输出与副作用：输入可选 parent_file_id（压缩包的 file_id）与 include_restorable（默认 false）；返回程序会话标识 program_id、程序名称 name、来源 source（{file_id, member} 或 {binary_path}）与胖二进制切片（include_restorable=true 时附带 state="active"/"restorable"），不含任何服务端存储路径；只读。
 
 何时使用：恢复上下文、重启后发现磁盘可恢复项目或选择目标程序时调用；想看某个 IPA 或 APK 已打开了哪些组件时带 parent_file_id；需要程序架构详情时改用 program_info。
 """,
@@ -442,7 +683,7 @@ def register_program_tools(
             "program_delete",
             """永久删除程序的 Ghidra 项目文件与全部磁盘 sidecar 缓存（保留 FileStore 中的原始二进制）。
 
-输入输出与副作用：输入程序会话标识 program_id（支持已打开或磁盘可恢复历史会话的完整 ID 或无歧义十六进制前缀）与 force（默认 false）；若程序有活跃分析任务则拒绝并提示先取消分析；若程序当前处于打开状态且 force=false 则拒绝并提示先关闭或传 force=true；force=true 时先安全关闭会话，再在项目锁下删除 .gpr、.rep/、.lock/.lock~、会话清单及全部 .mcp_* 缓存，返回 program_id、deleted=true、removed_paths 与 freed_bytes；不会删除 FileStore 中的源二进制文件。
+输入输出与副作用：输入程序会话标识 program_id（支持已打开或磁盘可恢复历史会话的完整 ID 或无歧义十六进制前缀）与 force（默认 false）；若程序有活跃分析任务则拒绝并提示先取消分析；若程序当前处于打开状态且 force=false 则拒绝并提示先关闭或传 force=true；force=true 时先安全关闭会话，再在项目锁下删除 .gpr、.rep/、.lock/.lock~、会话清单及全部 .mcp_* 缓存，返回 program_id、deleted=true、removed_paths 与 freed_bytes；不会删除 FileStore 中的源二进制文件。示例：`program_delete(program_id="<id>", force=True)` 可在单次调用中强制关闭已打开会话并清理磁盘项目。
 
 何时使用：需要清理陈旧 Ghidra 项目、回收磁盘空间或丢弃损坏的缓存以重建项目时调用；仅需释放内存会话而保留磁盘项目时改用 program_close。
 """,

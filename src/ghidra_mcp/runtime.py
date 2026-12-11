@@ -428,6 +428,22 @@ class _ProgramRecord:
     fat_arch: str | None = None
     source: dict[str, object] | None = None
     last_used: float = field(default_factory=monotonic)
+    name: str | None = None
+
+
+def _extract_program_name(program: Any) -> str | None:
+    """安全提取 Ghidra Program 名称（仅用于打开/恢复阶段缓存，绝不在全局锁内调用）。"""
+
+    if program is None:
+        return None
+    get_name = getattr(program, "getName", None)
+    if not callable(get_name):
+        return None
+    try:
+        raw = str(get_name()).strip()
+    except Exception:
+        return None
+    return raw or None
 
 
 def _is_project_lock_exception(error: BaseException) -> bool:
@@ -1404,12 +1420,14 @@ class ProgramWorkspace:
         program_idle_seconds: float | None = None,
         program_locks: ProgramLocks | None = None,
         is_analysis_active: Callable[[str], bool] | None = None,
+        file_store: Any | None = None,
     ) -> None:
         self.runtime = runtime
         self.project_location = project_location.resolve() if project_location is not None else None
         self.input_root = input_root.resolve() if input_root is not None else None
         if self.project_location is not None:
             self.project_location.mkdir(parents=True, exist_ok=True)
+        self._file_store: Any | None = file_store
         self._prewarm_hook = prewarm_hook
         self._prewarm_cancel_hook = prewarm_cancel_hook
         self._close_hook = close_hook
@@ -1874,6 +1892,14 @@ class ProgramWorkspace:
                 program_id = uuid4().hex
             session_source = source if source is not None else {"binary_path": str(binary_path)}
             session_fat_arch = None if resolved is None else resolved.fat_arch
+            get_program = getattr(api, "getCurrentProgram", None)
+            current_program = get_program() if callable(get_program) else None
+            session_name = self._derive_program_name(
+                _extract_program_name(current_program),
+                session_source,
+                project_name,
+                binary_path=binary,
+            )
             with self._lock:
                 self._programs[program_id] = _ProgramRecord(
                     binary,
@@ -1882,12 +1908,11 @@ class ProgramWorkspace:
                     project_key,
                     session_fat_arch,
                     session_source,
+                    name=session_name,
                 )
                 self._explicitly_closed.discard(program_id)
-            get_program = getattr(api, "getCurrentProgram", None)
             should_prewarm = bool(analyze)
-            if callable(get_program):
-                current_program = get_program()
+            if current_program is not None:
                 self._refresh_objc_pending_state(program_id, current_program)
                 try:
                     self._materialize_memory_mirror_for_program(current_program)
@@ -1906,6 +1931,7 @@ class ProgramWorkspace:
                     program_id=program_id,
                     source=session_source,
                     fat_arch=session_fat_arch,
+                    name=session_name,
                 )
             if should_prewarm:
                 self._invoke_prewarm(program_id)
@@ -1990,7 +2016,7 @@ class ProgramWorkspace:
 
     def _find_restorable_manifest(
         self, program_id: str
-    ) -> tuple[str, dict[str, object] | None, str | None] | None:
+    ) -> tuple[str, dict[str, object] | None, str | None, str | None] | None:
         if self.project_location is None or not self.project_location.is_dir():
             return None
         for manifest in sorted(self.project_location.glob("*.mcp_session.json")):
@@ -2012,7 +2038,9 @@ class ProgramWorkspace:
                 continue
             src = data.get("source") if isinstance(data.get("source"), dict) else None
             fat_arch = data.get("fat_arch") if isinstance(data.get("fat_arch"), str) else None
-            return project_name, src, fat_arch
+            raw_name = data.get("name")
+            manifest_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+            return project_name, src, fat_arch, manifest_name
         return None
 
     def _restore_from_manifest(
@@ -2032,7 +2060,7 @@ class ProgramWorkspace:
         found = self._find_restorable_manifest(resolved_id)
         if found is None or self.project_location is None:
             raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}")
-        project_name, source, fat_arch = found
+        project_name, source, fat_arch, manifest_name = found
         project_key = (str(self.project_location), project_name)
         if self._max_open_programs > 0:
             self.evict_lru_programs(reserve=1)
@@ -2068,6 +2096,13 @@ class ProgramWorkspace:
                 )
             except FileNotFoundError as error:
                 raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}") from error
+            get_program = getattr(api, "getCurrentProgram", None)
+            current_program = get_program() if callable(get_program) else None
+            restored_name = self._derive_program_name(
+                _extract_program_name(current_program) or manifest_name,
+                source,
+                project_name,
+            )
             with self._lock:
                 self._programs[resolved_id] = _ProgramRecord(
                     None,
@@ -2076,12 +2111,11 @@ class ProgramWorkspace:
                     project_key,
                     fat_arch,
                     source,
+                    name=restored_name,
                 )
                 self._explicitly_closed.discard(resolved_id)
-            get_program = getattr(api, "getCurrentProgram", None)
             should_prewarm = False
-            if callable(get_program):
-                current_program = get_program()
+            if current_program is not None:
                 self._refresh_objc_pending_state(resolved_id, current_program)
                 should_prewarm = self._is_program_analyzed(current_program)
             if should_prewarm:
@@ -2110,6 +2144,52 @@ class ProgramWorkspace:
             _LOGGER.info("已从磁盘透明自动恢复程序会话：%s", resolved)
         return opened.program_id == resolved
 
+    def set_file_store(self, file_store: Any | None) -> None:
+        """注入可选 FileStore，用于为缺少 name 字段的旧版会话清单派生原始文件名。"""
+
+        self._file_store = file_store
+
+    def _derive_program_name(
+        self,
+        explicit_name: str | None,
+        source: dict[str, object] | None,
+        project_name: str,
+        *,
+        binary_path: Path | None = None,
+    ) -> str:
+        """为会话派生稳定的客户端可见程序名（不含宿主机绝对路径）。"""
+
+        if isinstance(explicit_name, str) and explicit_name.strip():
+            return explicit_name.strip()
+        if isinstance(source, dict):
+            member = source.get("member")
+            if isinstance(member, str) and member.strip():
+                base = PurePosixPath(member.strip()).name
+                if base:
+                    return base
+            filename = source.get("filename")
+            if isinstance(filename, str) and filename.strip():
+                base = PurePosixPath(filename.strip()).name
+                if base:
+                    return base
+            raw_binary = source.get("binary_path")
+            if isinstance(raw_binary, str) and raw_binary.strip():
+                base = Path(raw_binary.strip()).name
+                if base:
+                    return base
+            file_id = source.get("file_id")
+            if isinstance(file_id, str) and file_id.strip() and self._file_store is not None:
+                try:
+                    stored = self._file_store.get(file_id.strip())
+                except Exception:
+                    stored = None
+                stored_name = getattr(stored, "name", None)
+                if isinstance(stored_name, str) and stored_name.strip():
+                    return stored_name.strip()
+        if binary_path is not None and binary_path.name:
+            return binary_path.name
+        return project_name
+
     @staticmethod
     def _write_session_manifest(
         location: Path,
@@ -2118,6 +2198,7 @@ class ProgramWorkspace:
         program_id: str,
         source: dict[str, object] | None,
         fat_arch: str | None,
+        name: str | None = None,
     ) -> None:
         """持久化不含宿主机路径的客户端可见会话清单，供重启后 program_list(include_restorable=True) 发现。"""
 
@@ -2131,6 +2212,8 @@ class ProgramWorkspace:
             "project_name": project_name,
             "source": safe_source,
         }
+        if isinstance(name, str) and name.strip():
+            payload["name"] = name.strip()
         if fat_arch is not None:
             payload["fat_arch"] = fat_arch
         manifest = location / f"{project_name}.mcp_session.json"
@@ -2196,18 +2279,38 @@ class ProgramWorkspace:
             )
 
         with self._lock:
-            active_ids: set[str] = set()
-            items: list[dict[str, Any]] = []
-            for program_id, record in self._programs.items():
-                if not _matches_parent(record.source):
-                    continue
-                active_ids.add(program_id)
-                entry: dict[str, Any] = {"program_id": program_id, "source": record.source}
-                if record.fat_arch is not None:
-                    entry["fat_arch"] = record.fat_arch
-                if include_restorable:
-                    entry["state"] = "active"
-                items.append(entry)
+            active_snapshots = [
+                (
+                    program_id,
+                    record.name,
+                    record.source,
+                    record.project_key[1],
+                    record.path,
+                    record.fat_arch,
+                )
+                for program_id, record in self._programs.items()
+                if _matches_parent(record.source)
+            ]
+
+        active_ids: set[str] = set()
+        items: list[dict[str, Any]] = []
+        for program_id, cached_name, source, project_name, binary_path, fat_arch in active_snapshots:
+            active_ids.add(program_id)
+            entry: dict[str, Any] = {
+                "program_id": program_id,
+                "name": self._derive_program_name(
+                    cached_name,
+                    source,
+                    project_name,
+                    binary_path=binary_path,
+                ),
+                "source": source,
+            }
+            if fat_arch is not None:
+                entry["fat_arch"] = fat_arch
+            if include_restorable:
+                entry["state"] = "active"
+            items.append(entry)
 
         if not include_restorable or self.project_location is None or not self.project_location.is_dir():
             return items
@@ -2226,8 +2329,10 @@ class ProgramWorkspace:
             src = data.get("source") if isinstance(data.get("source"), dict) else None
             if not _matches_parent(src):
                 continue
+            manifest_name = data.get("name") if isinstance(data.get("name"), str) else None
             restorable: dict[str, Any] = {
                 "program_id": pid,
+                "name": self._derive_program_name(manifest_name, src, project_name),
                 "source": src,
                 "state": "restorable",
             }

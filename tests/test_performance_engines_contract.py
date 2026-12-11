@@ -600,6 +600,7 @@ def test_program_list_include_restorable_discovers_closed_projects(tmp_path: Pat
     assert restorable == [
         {
             "program_id": "deadbeef" * 4,
+            "name": "App",
             "source": {"file_id": "a" * 32, "member": "Payload/App.app/App"},
             "state": "restorable",
         }

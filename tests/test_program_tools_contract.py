@@ -194,6 +194,7 @@ def test_program_tools_cover_open_list_info_and_close(
     assert tools["program_list"].handler() == [
         {
             "program_id": program_id,
+            "name": "sample.bin",
             "source": {"binary_path": str(binary)},
         }
     ]

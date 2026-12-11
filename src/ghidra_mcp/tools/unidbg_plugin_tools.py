@@ -1217,7 +1217,8 @@ def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
         fn = getattr(workspace, attr, None)
         if callable(fn):
             try:
-                prog = fn(pid)
+                rec = fn(pid)
+                prog = getattr(rec, "program", rec)
                 if prog is not None and hasattr(prog, "getImageBase"):
                     base = prog.getImageBase()
                     if base is not None and hasattr(base, "getOffset"):

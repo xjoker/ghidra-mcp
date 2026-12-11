@@ -743,3 +743,457 @@ def test_build_context_from_real_mapped_block_meta() -> None:
     assert ctx.mapped_ranges == ((0x100000000, 0x100002000),)
     assert ctx.image_base == 0x100000000
     assert ctx.read_bytes(0x100000000, 4) == b"\x00\x00\x00\x00"
+
+
+# ---- 4. Apple <mach-o/fixup-chains.h> 精确位域、内存头解析与 F1 (0x11222c600 vs 0x11122C600) ----
+
+
+def _encode_arm64e_unauth_rebase(
+    target43: int,
+    *,
+    high8: int = 0,
+    next_delta: int = 1,
+) -> int:
+    return (
+        ((next_delta & 0x7FF) << 51)
+        | ((high8 & 0xFF) << 43)
+        | (target43 & 0x7FFFFFFFFFF)
+    )
+
+
+def _encode_arm64e_bind24(
+    ordinal: int,
+    *,
+    auth: bool = False,
+    next_delta: int = 1,
+) -> int:
+    return (
+        ((1 if auth else 0) << 63)
+        | (1 << 62)
+        | ((next_delta & 0x7FF) << 51)
+        | (ordinal & 0xFFFFFF)
+    )
+
+
+def _build_multi_segment_fixups_blob(
+    seg_specs: list[tuple[int, int, int]],
+) -> bytes:
+    """构造多段 dyld_chained_fixups_header；seg_specs 为 [(pointer_format, seg_offset, page_count), ...]。"""
+
+    starts_offset = 28
+    seg_count = len(seg_specs)
+    seg_info_offsets: list[int] = []
+    seg_chunks = bytearray()
+    base_rel = 4 + seg_count * 4
+    for pointer_format, seg_offset, page_count in seg_specs:
+        if pointer_format == 0:
+            seg_info_offsets.append(0)
+            continue
+        seg_info_offsets.append(base_rel + len(seg_chunks))
+        # dyld_chained_starts_in_segment: size(4) + page_size(2) + pointer_format(2) +
+        # segment_offset(8) + max_valid_pointer(4) + page_count(2) + page_start[1](2) = 24
+        seg_chunks.extend(
+            struct.pack("<IHHQIHH", 24, 0x4000, pointer_format, seg_offset, 0, page_count, 0xFFFF)
+        )
+    header = struct.pack("<7I", 0, starts_offset, 0, 0, 0, 1, 0)
+    starts_in_image = struct.pack(f"<{1 + seg_count}I", seg_count, *seg_info_offsets)
+    return header + starts_in_image + bytes(seg_chunks)
+
+
+def _pack_lc_segment_64(
+    name: str,
+    vmaddr: int,
+    vmsize: int,
+    fileoff: int,
+    filesize: int,
+    initprot: int,
+) -> bytes:
+    name_bytes = name.encode("ascii")[:16].ljust(16, b"\x00")
+    return struct.pack(
+        "<II16sQQQQIIII",
+        LC_SEGMENT_64,
+        72,
+        name_bytes,
+        vmaddr,
+        vmsize,
+        fileoff,
+        filesize,
+        initprot,
+        initprot,
+        0,
+        0,
+    )
+
+
+def test_apple_fixup_chains_enum_values_and_arm64e_userland24_bitfields() -> None:
+    from ghidra_mcp.objc_chained import (
+        DYLD_CHAINED_PTR_64_KERNEL_CACHE,
+        DYLD_CHAINED_PTR_ARM64E_FIRMWARE,
+        DYLD_CHAINED_PTR_ARM64E_KERNEL,
+        DYLD_CHAINED_PTR_ARM64E_OFFSET,
+        DYLD_CHAINED_PTR_ARM64E_USERLAND24,
+    )
+
+    # 严格对齐 Apple <mach-o/fixup-chains.h> 枚举值
+    assert DYLD_CHAINED_PTR_ARM64E == 1
+    assert DYLD_CHAINED_PTR_64 == 2
+    assert DYLD_CHAINED_PTR_64_OFFSET == 6
+    assert DYLD_CHAINED_PTR_ARM64E_OFFSET == 7
+    assert DYLD_CHAINED_PTR_ARM64E_KERNEL == 7
+    assert DYLD_CHAINED_PTR_64_KERNEL_CACHE == 8
+    assert DYLD_CHAINED_PTR_ARM64E_USERLAND == 9
+    assert DYLD_CHAINED_PTR_ARM64E_FIRMWARE == 10
+    assert DYLD_CHAINED_PTR_ARM64E_USERLAND24 == 12
+
+    true_va = 0x11122C600
+    runtime_off = true_va - IMAGE_BASE  # 0x1122C600
+    wide_ranges = ((IMAGE_BASE, 0x113000000),)
+
+    # 1. DYLD_CHAINED_PTR_64 (2): target=vmaddr (36-bit), high8 (TBI)
+    raw_ptr64 = _encode_ptr64(true_va, next_delta=9, high8=0xAB)
+    assert (
+        decode_chained_pointer(
+            raw_ptr64,
+            image_base=IMAGE_BASE,
+            mapped_ranges=wide_ranges,
+            pointer_format=DYLD_CHAINED_PTR_64,
+        )
+        == true_va
+    )
+
+    # 2. DYLD_CHAINED_PTR_64_OFFSET (6): target=runtimeOffset (36-bit)
+    raw_ptr64_off = _encode_ptr64_offset(true_va, image_base=IMAGE_BASE, next_delta=4)
+    assert (
+        decode_chained_pointer(
+            raw_ptr64_off,
+            image_base=IMAGE_BASE,
+            mapped_ranges=wide_ranges,
+            pointer_format=DYLD_CHAINED_PTR_64_OFFSET,
+        )
+        == true_va
+    )
+
+    # 3. DYLD_CHAINED_PTR_ARM64E (1): unauth target=vmaddr (43-bit), auth target=offset (32-bit)
+    raw_arm64e_unauth = _encode_arm64e_unauth_rebase(true_va, next_delta=3)
+    raw_arm64e_auth = _encode_arm64e_auth_rebase(true_va, image_base=IMAGE_BASE, diversity=0xBEEF)
+    assert (
+        decode_chained_pointer(
+            raw_arm64e_unauth,
+            image_base=IMAGE_BASE,
+            mapped_ranges=wide_ranges,
+            pointer_format=DYLD_CHAINED_PTR_ARM64E,
+        )
+        == true_va
+    )
+    assert (
+        decode_chained_pointer(
+            raw_arm64e_auth,
+            image_base=IMAGE_BASE,
+            mapped_ranges=wide_ranges,
+            pointer_format=DYLD_CHAINED_PTR_ARM64E,
+        )
+        == true_va
+    )
+
+    # 4. DYLD_CHAINED_PTR_ARM64E_USERLAND (9) & USERLAND24 (12): unauth/auth 均为 runtimeOffset
+    raw_userland_unauth = _encode_arm64e_unauth_rebase(runtime_off, next_delta=2)
+    for fmt in (DYLD_CHAINED_PTR_ARM64E_USERLAND, DYLD_CHAINED_PTR_ARM64E_USERLAND24):
+        assert (
+            decode_chained_pointer(
+                raw_userland_unauth,
+                image_base=IMAGE_BASE,
+                mapped_ranges=wide_ranges,
+                pointer_format=fmt,
+            )
+            == true_va
+        )
+        assert (
+            decode_chained_pointer(
+                raw_arm64e_auth,
+                image_base=IMAGE_BASE,
+                mapped_ranges=wide_ranges,
+                pointer_format=fmt,
+            )
+            == true_va
+        )
+        # 24-bit ordinal bind (auth=0 和 auth=1) 必须被拒绝
+        assert (
+            decode_chained_pointer(
+                _encode_arm64e_bind24(0x123456, auth=False),
+                image_base=IMAGE_BASE,
+                mapped_ranges=wide_ranges,
+                pointer_format=fmt,
+            )
+            is None
+        )
+        assert (
+            decode_chained_pointer(
+                _encode_arm64e_bind24(0x123456, auth=True),
+                image_base=IMAGE_BASE,
+                mapped_ranges=wide_ranges,
+                pointer_format=fmt,
+            )
+            is None
+        )
+
+
+def test_build_context_parses_in_memory_macho_chained_fixups_per_segment() -> None:
+    from ghidra_mcp.objc_chained import (
+        DYLD_CHAINED_PTR_ARM64E_USERLAND24,
+        build_context_from_program,
+    )
+
+    img = FlatImage(base=IMAGE_BASE, size=0x20000)
+    text_va = IMAGE_BASE
+    data_const_va = IMAGE_BASE + 0x8000
+    data_va = IMAGE_BASE + 0xC000
+    linkedit_va = IMAGE_BASE + 0x10000
+
+    fixups_blob = _build_multi_segment_fixups_blob(
+        [
+            (0, 0, 0),  # __TEXT
+            (DYLD_CHAINED_PTR_ARM64E_USERLAND24, 0x8000, 1),  # __DATA_CONST
+            (DYLD_CHAINED_PTR_64_OFFSET, 0xC000, 1),  # __DATA
+            (0, 0, 0),  # __LINKEDIT
+        ]
+    )
+    fixups_fileoff = 0x10200
+    img.write(linkedit_va + 0x200, fixups_blob)
+
+    load_cmds = b"".join(
+        [
+            _pack_lc_segment_64("__TEXT", text_va, 0x8000, 0, 0x8000, initprot=5),
+            _pack_lc_segment_64("__DATA_CONST", data_const_va, 0x4000, 0x8000, 0x4000, initprot=3),
+            _pack_lc_segment_64("__DATA", data_va, 0x4000, 0xC000, 0x4000, initprot=3),
+            _pack_lc_segment_64("__LINKEDIT", linkedit_va, 0x10000, 0x10000, 0x10000, initprot=1),
+            struct.pack("<IIII", LC_DYLD_CHAINED_FIXUPS, 16, fixups_fileoff, len(fixups_blob)),
+        ]
+    )
+    mach_hdr = struct.pack(
+        "<IiiIIIII",
+        0xFEEDFACF,
+        0x0100000C,
+        2,
+        2,
+        5,
+        len(load_cmds),
+        0x200085,
+        0,
+    )
+    img.write(text_va, mach_hdr + load_cmds)
+
+    # pointer_format=None 时，build_context_from_program 自动从内存 Mach-O 头提取每段格式与可执行段
+    ctx = build_context_from_program(_FakeProgram(img), mirror=_FakeMemoryMirror(img))
+    assert ctx is not None
+    assert ctx.image_base == IMAGE_BASE
+    assert ctx.pointer_format == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+    assert ctx.pointer_format_for(data_const_va + 0x20) == DYLD_CHAINED_PTR_ARM64E_USERLAND24
+    assert ctx.pointer_format_for(data_va + 0x20) == DYLD_CHAINED_PTR_64_OFFSET
+    assert ctx.exec_ranges == ((text_va, text_va + 0x8000),)
+    assert ctx.contains_exec(text_va + 0x1000) is True
+    assert ctx.contains_exec(data_va + 0x100) is False
+
+
+class _MultiSegmentImage:
+    """支持稀疏高地址段（如 0x11122C600 与 0x11222c600）的只读模拟镜像。"""
+
+    def __init__(self, segments: list[tuple[int, int, bool]]) -> None:
+        self._segments: list[tuple[int, bytearray, bool]] = [
+            (start, bytearray(size), is_exec) for start, size, is_exec in segments
+        ]
+
+    @property
+    def base(self) -> int:
+        return self._segments[0][0]
+
+    @property
+    def ranges(self) -> tuple[tuple[int, int], ...]:
+        return tuple((start, start + len(buf)) for start, buf, _ in self._segments)
+
+    @property
+    def exec_ranges(self) -> tuple[tuple[int, int], ...]:
+        return tuple((start, start + len(buf)) for start, buf, is_exec in self._segments if is_exec)
+
+    def write(self, va: int, data: bytes) -> int:
+        for start, buf, _ in self._segments:
+            if start <= va and va + len(data) <= start + len(buf):
+                off = va - start
+                buf[off : off + len(data)] = data
+                return va
+        raise AssertionError(f"address {hex(va)} out of segments")
+
+    def write_cstr(self, va: int, text: str) -> int:
+        return self.write(va, text.encode("utf-8") + b"\x00")
+
+    def write_u64(self, va: int, value: int) -> int:
+        return self.write(va, struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF))
+
+    def read_bytes(self, va: int, length: int) -> bytes | None:
+        for start, buf, _ in self._segments:
+            if start <= va and va + length <= start + len(buf):
+                off = va - start
+                return bytes(buf[off : off + length])
+        return None
+
+
+def test_f1_rejects_bogus_0x11222c600_and_recovers_true_0x11122C600(monkeypatch) -> None:
+    """回归 F1：拒绝偏移错位 16 MiB 的伪造 0x11222c600 候选，精确恢复 0x11122C600 真实方法列表。"""
+    import ghidra_mcp.tools.binary as binary
+    from ghidra_mcp.objc_chained import DYLD_CHAINED_PTR_ARM64E_USERLAND24
+    from ghidra_mcp.tools.binary import register_binary_tools
+
+    text_va = IMAGE_BASE
+    true_list_va = 0x11122C600
+    bogus_list_va = 0x11222C600  # +0x01000000 (16 MiB) 错位地址
+
+    img = _MultiSegmentImage(
+        [
+            (text_va, 0x10000, True),  # __TEXT (executable)
+            (0x111220000, 0x20000, False),  # __DATA_CONST (含真实 class_ro_t 与 method_list_t)
+            (0x112220000, 0x20000, False),  # __DATA (含 0x11222c600 错位垃圾数据)
+        ]
+    )
+
+    # 在 0x11122C600 放置真实的相对方法列表（selector 在 __TEXT，IMP 在 __TEXT 可执行段）
+    true_sel = img.write_cstr(text_va + 0x4000, "handleSecurePayment:")
+    true_types = img.write_cstr(text_va + 0x4040, "v24@0:8@16")
+    true_imp = text_va + 0x2400
+    e0 = true_list_va + 8
+    img.write(
+        true_list_va,
+        struct.pack("<II", METHOD_LIST_IS_SMALL_FLAG | METHOD_LIST_DIRECT_SELECTOR_FLAG | 12, 1)
+        + struct.pack("<iii", true_sel - e0, true_types - (e0 + 4), true_imp - (e0 + 8)),
+    )
+
+    # 在 0x11222c600 放置看似合法头但指向非可执行数据段 IMP 的伪造方法列表
+    bogus_sel = img.write_cstr(0x11222C700, "not a selector!!")  # 含空格，非合法 ObjC selector
+    bogus_imp = 0x11222C800  # 落在不可执行的 __DATA 段内
+    be0 = bogus_list_va + 8
+    img.write(
+        bogus_list_va,
+        struct.pack("<II", METHOD_LIST_IS_SMALL_FLAG | METHOD_LIST_DIRECT_SELECTOR_FLAG | 12, 1)
+        + struct.pack("<iii", bogus_sel - be0, 0, bogus_imp - (be0 + 8)),
+    )
+
+    # class_ro_t 位于 __DATA_CONST，其 +0x20 原始槽位编码了指向 0x11122C600 的 ARM64E_USERLAND24 指针
+    class_ro_va = 0x111228000
+    raw_true_ptr = _encode_arm64e_unauth_rebase(true_list_va - IMAGE_BASE, next_delta=2)
+    img.write_u64(class_ro_va + CLASS_RO_BASE_METHODS_OFFSET_64, raw_true_ptr)
+
+    # 1. 直接验证 parse_method_list 拒绝 bogus_list_va 并接受 true_list_va
+    direct_ctx = ChainedFixupContext(
+        read_bytes=img.read_bytes,
+        mapped_ranges=img.ranges,
+        image_base=IMAGE_BASE,
+        pointer_format=DYLD_CHAINED_PTR_ARM64E_USERLAND24,
+        exec_ranges=img.exec_ranges,
+    )
+    assert parse_method_list(direct_ctx, bogus_list_va).status == "invalid_or_unfixed"
+    good_res = parse_method_list(direct_ctx, raw_true_ptr, slot_va=class_ro_va + 0x20)
+    assert good_res.status == "chained_fallback"
+    assert good_res.decoded_address == true_list_va
+    assert good_res.methods == (("handleSecurePayment:", hex(true_imp), "v24@0:8@16"),)
+
+    # 2. 端到端验证 objc_classes：即使 Ghidra 误解码出 0x11222c600 并返回非可执行 IMP / 垃圾选择子，
+    #    binary.py 仍能从 class_ro_t + 0x20 原始槽位恢复 0x11122C600 的真实方法列表
+    class _BogusClassData(_FakeClassData):
+        def getBaseMethodsPointer(self) -> int:
+            return bogus_list_va
+
+    ghidra_bogus_methods = [_FakeMethod("bad selector", bogus_imp, "v16@0:8")]
+    classes = [
+        _FakeObjcClass(
+            _BogusClassData(
+                "PaymentController",
+                class_ro_va=class_ro_va,
+                ghidra_methods=ghidra_bogus_methods,
+            )
+        )
+    ]
+
+    fixups_blob = _build_multi_segment_fixups_blob(
+        [
+            (0, 0, 0),
+            (DYLD_CHAINED_PTR_ARM64E_USERLAND24, 0x11220000, 8),
+            (DYLD_CHAINED_PTR_ARM64E_USERLAND24, 0x12220000, 8),
+        ]
+    )
+
+    class _SegCmd:
+        def __init__(self, name: str, vmaddr: int, vmsize: int, prot: int) -> None:
+            self._name, self._vmaddr, self._vmsize, self._prot = name, vmaddr, vmsize, prot
+
+        def getCommandType(self) -> int:
+            return LC_SEGMENT_64
+
+        def getSegmentName(self) -> str:
+            return self._name
+
+        def getVMaddress(self) -> int:
+            return self._vmaddr
+
+        def getVMsize(self) -> int:
+            return self._vmsize
+
+        def getInitProtection(self) -> int:
+            return self._prot
+
+    class _FixupCmd:
+        def getCommandType(self) -> int:
+            return LC_DYLD_CHAINED_FIXUPS - (1 << 32)
+
+        def getLinkerDataOffset(self) -> int:
+            return 0
+
+        def getLinkerDataSize(self) -> int:
+            return len(fixups_blob)
+
+    class _Header:
+        def getLoadCommands(self) -> list[Any]:
+            return [
+                _SegCmd("__TEXT", text_va, 0x10000, 5),
+                _SegCmd("__DATA_CONST", 0x111220000, 0x20000, 3),
+                _SegCmd("__DATA", 0x112220000, 0x20000, 3),
+                _FixupCmd(),
+            ]
+
+    @contextmanager
+    def _open_header(_program: Any):
+        yield _Header()
+
+    class _MultiMirror:
+        def __init__(self) -> None:
+            self.blocks = tuple(
+                _FakeMirrorBlock(start, end - start) for start, end in img.ranges
+            )
+
+        def read_bytes(self, address_text: str, length: int) -> tuple[str, bytes] | None:
+            raw = img.read_bytes(int(address_text, 16), length)
+            return None if raw is None else (address_text, raw)
+
+    metadata = _FakeMetadata(classes)
+    monkeypatch.setattr(binary, "_open_macho_header", _open_header)
+    monkeypatch.setattr(
+        binary, "_read_file_bytes", lambda _p, off, size: fixups_blob[off : off + size]
+    )
+    monkeypatch.setattr(binary, "_load_objc_metadata", lambda _w, _p: metadata)
+
+    program = type(
+        "MultiProg",
+        (),
+        {
+            "getExecutableFormat": lambda _s: "Mac OS X Mach-O",
+            "getImageBase": lambda _s: _FakeAddr(IMAGE_BASE),
+        },
+    )()
+    registry = ToolRegistry()
+    register_binary_tools(registry, _FakeWorkspace(program, mirror=_MultiMirror()))
+    tools = {t.name: t for t in registry.enabled_tools()}
+
+    result = tools["objc_classes"].handler("p1")
+    assert len(result) == 1
+    assert result[0]["name"] == "PaymentController"
+    assert result[0]["method_list_status"] == "chained_fallback"
+    assert result[0]["instance_methods"] == [
+        {"selector": "handleSecurePayment:", "implementation": hex(true_imp), "types": "v24@0:8@16"}
+    ]

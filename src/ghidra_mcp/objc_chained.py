@@ -23,13 +23,17 @@ from typing import Any, Literal
 DYLD_CHAINED_PTR_ARM64E = 1
 DYLD_CHAINED_PTR_64 = 2
 DYLD_CHAINED_PTR_64_OFFSET = 6
-DYLD_CHAINED_PTR_ARM64E_USERLAND = 7
-DYLD_CHAINED_PTR_ARM64E_FIRMWARE = 8
+DYLD_CHAINED_PTR_ARM64E_OFFSET = 7
+DYLD_CHAINED_PTR_ARM64E_KERNEL = 7
+DYLD_CHAINED_PTR_64_KERNEL_CACHE = 8
+DYLD_CHAINED_PTR_ARM64E_USERLAND = 9
+DYLD_CHAINED_PTR_ARM64E_FIRMWARE = 10
 DYLD_CHAINED_PTR_ARM64E_USERLAND24 = 12
 
 _ARM64E_FORMATS = frozenset(
     {
         DYLD_CHAINED_PTR_ARM64E,
+        DYLD_CHAINED_PTR_ARM64E_KERNEL,
         DYLD_CHAINED_PTR_ARM64E_USERLAND,
         DYLD_CHAINED_PTR_ARM64E_FIRMWARE,
         DYLD_CHAINED_PTR_ARM64E_USERLAND24,
@@ -37,10 +41,20 @@ _ARM64E_FORMATS = frozenset(
 )
 _ARM64E_OFFSET_FORMATS = frozenset(
     {
+        DYLD_CHAINED_PTR_ARM64E_KERNEL,
         DYLD_CHAINED_PTR_ARM64E_USERLAND,
         DYLD_CHAINED_PTR_ARM64E_USERLAND24,
     }
 )
+
+# Mach-O 头部与加载命令常量（用于直接从内存解析 LC_DYLD_CHAINED_FIXUPS）
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_CIGAM_64 = 0xCFFAEDFE
+_LC_SEGMENT_64 = 0x19
+_LC_DYLD_CHAINED_FIXUPS = 0x80000034
+_VM_PROT_EXECUTE = 0x4
+_MAX_LOAD_COMMAND_BYTES = 1024 * 1024
+_MAX_CHAINED_FIXUPS_BYTES = 256 * 1024
 
 # Objective-C 2 method_list_t 常量 (objc-runtime-new.h)
 METHOD_LIST_IS_SMALL_FLAG = 0x80000000
@@ -75,6 +89,17 @@ class MethodListParseResult:
 
 
 @dataclass(frozen=True)
+class ChainedSegmentFormat:
+    """单个 Mach-O 段的 ``LC_DYLD_CHAINED_FIXUPS`` 指针格式描述。"""
+
+    segment_index: int
+    segment_offset: int
+    pointer_format: int
+    start_va: int = 0
+    end_va: int = 0
+
+
+@dataclass(frozen=True)
 class ChainedFixupContext:
     """只读内存访问与段范围上下文。"""
 
@@ -83,6 +108,8 @@ class ChainedFixupContext:
     image_base: int = 0
     pointer_format: int | None = None
     big_endian: bool = False
+    segment_formats: tuple[ChainedSegmentFormat, ...] = ()
+    exec_ranges: tuple[tuple[int, int], ...] = ()
 
     def contains(self, va: int, size: int = 1) -> bool:
         if va <= 0 or size < 0:
@@ -91,6 +118,20 @@ class ChainedFixupContext:
             return True
         end = va + size
         return any(start <= va and end <= seg_end for start, seg_end in self.mapped_ranges)
+
+    def contains_exec(self, va: int) -> bool:
+        if va <= 0:
+            return False
+        if self.exec_ranges:
+            return any(start <= va < end for start, end in self.exec_ranges)
+        return self.contains(va, 1)
+
+    def pointer_format_for(self, slot_va: int | None = None) -> int | None:
+        if slot_va is not None and self.segment_formats:
+            for seg in self.segment_formats:
+                if seg.start_va > 0 and seg.end_va > seg.start_va and seg.start_va <= slot_va < seg.end_va:
+                    return seg.pointer_format
+        return self.pointer_format
 
     def read_u32(self, va: int) -> int | None:
         raw = self.read_bytes(va, 4)
@@ -155,32 +196,47 @@ def _va_in_ranges(va: int, mapped_ranges: Sequence[tuple[int, int]]) -> bool:
     return any(start <= va < end for start, end in mapped_ranges)
 
 
-def _is_plausible_selector(text: str | None) -> bool:
-    if not text:
+def is_plausible_selector(text: str | None) -> bool:
+    """校验字符串是否为合法可打印 ASCII Objective-C 选择子（不含空白与控制字符）。"""
+
+    if not text or len(text) > 512:
+        return False
+    if not all(0x21 <= ord(ch) < 0x7F for ch in text):
+        return False
+    return any(("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in text)
+
+
+def is_plausible_types(text: str | None) -> bool:
+    if text is None or len(text) > 512:
         return False
     return all(0x20 <= ord(ch) < 0x7F for ch in text)
 
 
-def _is_plausible_types(text: str | None) -> bool:
-    if text is None:
-        return False
-    return all(0x20 <= ord(ch) < 0x7F for ch in text)
+_is_plausible_selector = is_plausible_selector
+_is_plausible_types = is_plausible_types
 
 
-def parse_chained_fixups_pointer_format(data: bytes) -> int | None:
-    """从 ``LC_DYLD_CHAINED_FIXUPS`` 数据块提取首个有效段的 ``pointer_format``。"""
+def parse_chained_fixups_segments(
+    data: bytes,
+    *,
+    image_base: int = 0,
+    segment_ranges: Sequence[tuple[int, int]] = (),
+) -> tuple[ChainedSegmentFormat, ...]:
+    """从 ``LC_DYLD_CHAINED_FIXUPS`` 数据块提取各段的 ``pointer_format`` 与地址范围。"""
 
     if len(data) < 28:
-        return None
+        return ()
     fixups_version, starts_offset = struct.unpack_from("<II", data, 0)
     if fixups_version != 0 or starts_offset + 4 > len(data):
-        return None
+        return ()
     (seg_count,) = struct.unpack_from("<I", data, starts_offset)
     if seg_count == 0 or seg_count > 64:
-        return None
+        return ()
     offsets_end = starts_offset + 4 + seg_count * 4
     if offsets_end > len(data):
-        return None
+        return ()
+
+    segments: list[ChainedSegmentFormat] = []
     for index in range(seg_count):
         (seg_info_off,) = struct.unpack_from("<I", data, starts_offset + 4 + index * 4)
         if seg_info_off == 0:
@@ -188,10 +244,145 @@ def parse_chained_fixups_pointer_format(data: bytes) -> int | None:
         seg_pos = starts_offset + seg_info_off
         if seg_pos + 8 > len(data):
             continue
-        _size, _page_size, pointer_format = struct.unpack_from("<IHH", data, seg_pos)
-        if pointer_format != 0:
-            return int(pointer_format)
-    return None
+        if seg_pos + 22 <= len(data):
+            _size, page_size, pointer_format, segment_offset, _max_ptr, page_count = (
+                struct.unpack_from("<IHHQIH", data, seg_pos)
+            )
+        else:
+            _size, page_size, pointer_format = struct.unpack_from("<IHH", data, seg_pos)
+            segment_offset = 0
+            page_count = 0
+        if pointer_format == 0:
+            continue
+
+        start_va = image_base + segment_offset if image_base > 0 else 0
+        end_va = start_va + page_count * page_size if (start_va > 0 and page_count > 0 and page_size > 0) else 0
+        if index < len(segment_ranges):
+            seg_start, seg_end = segment_ranges[index]
+            if seg_start > 0 and seg_end > seg_start:
+                start_va = seg_start
+                end_va = seg_end
+
+        segments.append(
+            ChainedSegmentFormat(
+                segment_index=index,
+                segment_offset=int(segment_offset),
+                pointer_format=int(pointer_format),
+                start_va=start_va,
+                end_va=end_va,
+            )
+        )
+    return tuple(segments)
+
+
+def parse_chained_fixups_pointer_format(data: bytes) -> int | None:
+    """从 ``LC_DYLD_CHAINED_FIXUPS`` 数据块提取首个有效段的 ``pointer_format``。"""
+
+    segments = parse_chained_fixups_segments(data)
+    return segments[0].pointer_format if segments else None
+
+
+def parse_macho_chained_fixups_from_memory(
+    read_bytes: Callable[[int, int], bytes | None],
+    mapped_ranges: Sequence[tuple[int, int]],
+    *,
+    image_base: int = 0,
+) -> tuple[int | None, int | None, tuple[ChainedSegmentFormat, ...], tuple[tuple[int, int], ...]]:
+    """直接从只读内存中的 Mach-O 头解析 ``__TEXT`` 基址、可执行段与 ``LC_DYLD_CHAINED_FIXUPS``。"""
+
+    probe_vas: list[int] = []
+    if image_base > 0:
+        probe_vas.append(image_base)
+    for start, _end in mapped_ranges[:4]:
+        if start > 0 and start not in probe_vas:
+            probe_vas.append(start)
+
+    header_va: int | None = None
+    order = "<"
+    ncmds = 0
+    sizeofcmds = 0
+    for candidate_va in probe_vas:
+        hdr = read_bytes(candidate_va, 32)
+        if hdr is None or len(hdr) < 32:
+            continue
+        raw_magic = struct.unpack_from("<I", hdr, 0)[0]
+        if raw_magic == _MH_MAGIC_64:
+            order = "<"
+        elif raw_magic == _MH_CIGAM_64:
+            order = ">"
+        else:
+            continue
+        _magic, _cpu, _sub, _ftype, ncmds, sizeofcmds, _flags = struct.unpack_from(
+            f"{order}IiiIIII", hdr, 0
+        )
+        if 0 < sizeofcmds <= _MAX_LOAD_COMMAND_BYTES:
+            header_va = candidate_va
+            break
+
+    if header_va is None:
+        return None, None, (), ()
+
+    commands = read_bytes(header_va + 32, sizeofcmds)
+    if commands is None or len(commands) < sizeofcmds:
+        return None, None, (), ()
+
+    raw_segments: list[tuple[str, int, int, int, int, int]] = []
+    fixups_dataoff: int | None = None
+    fixups_datasize = 0
+    text_vmaddr: int | None = None
+
+    pos = 0
+    end = len(commands)
+    for _ in range(ncmds):
+        if pos + 8 > end:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{order}II", commands, pos)
+        if cmdsize < 8 or pos + cmdsize > end:
+            break
+        if cmd == _LC_SEGMENT_64 and cmdsize >= 72:
+            raw_name, vmaddr, vmsize, fileoff, filesize, _maxprot, initprot = struct.unpack_from(
+                f"{order}16sQQQQII", commands, pos + 8
+            )
+            segname = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            raw_segments.append((segname, vmaddr, vmsize, fileoff, filesize, initprot))
+            if segname == "__TEXT" and text_vmaddr is None:
+                text_vmaddr = vmaddr
+        elif cmd == _LC_DYLD_CHAINED_FIXUPS and cmdsize >= 16:
+            fixups_dataoff, fixups_datasize = struct.unpack_from(f"{order}II", commands, pos + 8)
+        pos += cmdsize
+
+    slide = (header_va - text_vmaddr) if text_vmaddr is not None else 0
+    resolved_base = header_va if text_vmaddr is not None else None
+
+    segment_ranges: list[tuple[int, int]] = []
+    exec_ranges: list[tuple[int, int]] = []
+    linkedit_info: tuple[int, int, int] | None = None
+    for segname, vmaddr, vmsize, fileoff, filesize, initprot in raw_segments:
+        slid_start = (vmaddr + slide) & _U64_MASK
+        slid_end = (slid_start + vmsize) & _U64_MASK if vmsize > 0 else slid_start
+        segment_ranges.append((slid_start, slid_end))
+        if (initprot & _VM_PROT_EXECUTE) != 0 and vmsize > 0:
+            exec_ranges.append((slid_start, slid_end))
+        if segname == "__LINKEDIT":
+            linkedit_info = (slid_start, fileoff, filesize)
+
+    segment_formats: tuple[ChainedSegmentFormat, ...] = ()
+    default_format: int | None = None
+    if fixups_dataoff is not None and fixups_datasize > 0 and linkedit_info is not None:
+        linkedit_va, linkedit_fileoff, _linkedit_filesize = linkedit_info
+        if fixups_dataoff >= linkedit_fileoff:
+            fixup_va = linkedit_va + (fixups_dataoff - linkedit_fileoff)
+            blob = read_bytes(fixup_va, min(fixups_datasize, _MAX_CHAINED_FIXUPS_BYTES))
+            if blob:
+                segment_formats = parse_chained_fixups_segments(
+                    blob,
+                    image_base=resolved_base or image_base,
+                    segment_ranges=segment_ranges,
+                )
+                if segment_formats:
+                    default_format = segment_formats[0].pointer_format
+
+    return resolved_base, default_format, segment_formats, tuple(exec_ranges)
 
 
 def decode_chained_pointer_candidates(
@@ -223,6 +414,8 @@ def decode_chained_pointer_candidates(
         target = raw & _LOW36_MASK
         high8 = (raw >> 36) & 0xFF
         _add(target | (high8 << 56))
+        if high8:
+            _add(target)
         return candidates
 
     if pointer_format == DYLD_CHAINED_PTR_64_OFFSET:
@@ -234,6 +427,8 @@ def decode_chained_pointer_candidates(
         high8 = (raw >> 36) & 0xFF
         if image_base:
             _add((image_base + target) | (high8 << 56))
+            if high8:
+                _add(image_base + target)
         return candidates
 
     if pointer_format in _ARM64E_FORMATS:
@@ -242,7 +437,7 @@ def decode_chained_pointer_candidates(
         auth = (raw >> 63) & 1
         bind = (raw >> 62) & 1
         if bind:
-            return candidates  # bind 条目
+            return candidates  # bind 条目（含 USERLAND24 24-bit ordinal bind）
         if auth:
             target32 = raw & _LOW32_MASK
             if image_base:
@@ -253,11 +448,19 @@ def decode_chained_pointer_candidates(
             if pointer_format in _ARM64E_OFFSET_FORMATS:
                 if image_base:
                     _add((image_base + target43) | (high8 << 56))
+                    if high8:
+                        _add(image_base + target43)
                 _add(target43 | (high8 << 56))
+                if high8:
+                    _add(target43)
             else:
                 _add(target43 | (high8 << 56))
+                if high8:
+                    _add(target43)
                 if image_base:
                     _add((image_base + target43) | (high8 << 56))
+                    if high8:
+                        _add(image_base + target43)
         return candidates
 
     # 2. 未提供 pointer_format 时的启发式解码（同时兼容普通指针、PAC 与 chained fixup）
@@ -316,6 +519,44 @@ def read_class_ro_base_methods_pointer(ctx: ChainedFixupContext, class_ro_va: in
     return ctx.read_u64(slot_va)
 
 
+def _resolve_cstring_from_pointer(
+    ctx: ChainedFixupContext,
+    raw_ptr: int,
+    *,
+    slot_va: int | None,
+    validator: Callable[[str | None], bool],
+) -> str | None:
+    candidates = decode_chained_pointer_candidates(
+        raw_ptr,
+        image_base=ctx.image_base,
+        mapped_ranges=ctx.mapped_ranges,
+        pointer_format=ctx.pointer_format_for(slot_va),
+    )
+    for va in candidates:
+        text = ctx.read_cstring(va)
+        if validator(text):
+            return text
+    return None
+
+
+def _resolve_imp_from_pointer(
+    ctx: ChainedFixupContext,
+    raw_ptr: int,
+    *,
+    slot_va: int | None,
+) -> int | None:
+    candidates = decode_chained_pointer_candidates(
+        raw_ptr,
+        image_base=ctx.image_base,
+        mapped_ranges=ctx.mapped_ranges,
+        pointer_format=ctx.pointer_format_for(slot_va),
+    )
+    for va in candidates:
+        if ctx.contains_exec(va):
+            return va
+    return None
+
+
 def _parse_method_list_at_va(ctx: ChainedFixupContext, list_va: int) -> MethodListParseResult | None:
     if not ctx.contains(list_va, 8):
         return None
@@ -355,82 +596,74 @@ def _parse_method_list_at_va(ctx: ChainedFixupContext, list_va: int) -> MethodLi
             name_target = (entry_va + name_off) & _U64_MASK
             if is_direct_sel:
                 selector = ctx.read_cstring(name_target)
+                if not is_plausible_selector(selector):
+                    return None
             else:
                 raw_sel_ptr = ctx.read_u64(name_target)
                 if raw_sel_ptr is None or raw_sel_ptr == 0:
                     return None
-                sel_va = decode_chained_pointer(
+                selector = _resolve_cstring_from_pointer(
+                    ctx,
                     raw_sel_ptr,
-                    image_base=ctx.image_base,
-                    mapped_ranges=ctx.mapped_ranges,
-                    pointer_format=ctx.pointer_format,
+                    slot_va=name_target,
+                    validator=is_plausible_selector,
                 )
-                if sel_va is None:
+                if selector is None:
                     return None
-                selector = ctx.read_cstring(sel_va)
-
-            if not _is_plausible_selector(selector):
-                return None
 
             if types_off == 0:
                 types_str = ""
             else:
                 types_target = (entry_va + 4 + types_off) & _U64_MASK
                 types_str = ctx.read_cstring(types_target)
-                if not _is_plausible_types(types_str):
+                if not is_plausible_types(types_str):
                     return None
 
             if imp_off == 0:
                 imp_va = 0
             else:
                 imp_va = (entry_va + 8 + imp_off) & _U64_MASK
-                if not ctx.contains(imp_va, 1):
+                if not ctx.contains_exec(imp_va):
                     return None
 
             methods.append((selector, hex(imp_va), types_str or ""))
     else:
         entry_fmt = ">QQQ" if ctx.big_endian else "<QQQ"
         for idx in range(count):
+            entry_va = list_va + 8 + idx * METHOD_LIST_CLASSIC_ENTSIZE
             raw_name, raw_types, raw_imp = struct.unpack_from(
                 entry_fmt, body, idx * METHOD_LIST_CLASSIC_ENTSIZE
             )
             if raw_name == 0:
                 return None
-            name_va = decode_chained_pointer(
+            selector = _resolve_cstring_from_pointer(
+                ctx,
                 raw_name,
-                image_base=ctx.image_base,
-                mapped_ranges=ctx.mapped_ranges,
-                pointer_format=ctx.pointer_format,
+                slot_va=entry_va,
+                validator=is_plausible_selector,
             )
-            if name_va is None:
-                return None
-            selector = ctx.read_cstring(name_va)
-            if not _is_plausible_selector(selector):
+            if selector is None:
                 return None
 
             if raw_types == 0:
                 types_str = ""
             else:
-                types_va = decode_chained_pointer(
+                types_str = _resolve_cstring_from_pointer(
+                    ctx,
                     raw_types,
-                    image_base=ctx.image_base,
-                    mapped_ranges=ctx.mapped_ranges,
-                    pointer_format=ctx.pointer_format,
+                    slot_va=entry_va + 8,
+                    validator=is_plausible_types,
                 )
-                if types_va is None:
-                    return None
-                types_str = ctx.read_cstring(types_va)
-                if not _is_plausible_types(types_str):
+                if types_str is None:
                     return None
 
             if raw_imp == 0:
                 imp_va = 0
             else:
-                decoded_imp = decode_chained_pointer(
+                decoded_imp = _resolve_imp_from_pointer(
+                    ctx,
                     raw_imp,
-                    image_base=ctx.image_base,
-                    mapped_ranges=ctx.mapped_ranges,
-                    pointer_format=ctx.pointer_format,
+                    slot_va=entry_va + 16,
                 )
                 if decoded_imp is None:
                     return None
@@ -441,7 +674,12 @@ def _parse_method_list_at_va(ctx: ChainedFixupContext, list_va: int) -> MethodLi
     return MethodListParseResult(tuple(methods), "chained_fallback", decoded_address=list_va)
 
 
-def parse_method_list(ctx: ChainedFixupContext, raw_ptr: int) -> MethodListParseResult:
+def parse_method_list(
+    ctx: ChainedFixupContext,
+    raw_ptr: int,
+    *,
+    slot_va: int | None = None,
+) -> MethodListParseResult:
     """按原始 ``baseMethods`` 指针解码并解析 Objective-C 方法列表。"""
 
     if raw_ptr == 0:
@@ -451,17 +689,25 @@ def parse_method_list(ctx: ChainedFixupContext, raw_ptr: int) -> MethodListParse
         raw_ptr,
         image_base=ctx.image_base,
         mapped_ranges=ctx.mapped_ranges,
-        pointer_format=ctx.pointer_format,
+        pointer_format=ctx.pointer_format_for(slot_va),
     )
     if not candidates:
         return MethodListParseResult(
             (), "invalid_or_unfixed", decoded_address=None, reason="pointer_out_of_mapped_segments"
         )
 
+    empty_fallback: MethodListParseResult | None = None
     for va in candidates:
         parsed = _parse_method_list_at_va(ctx, va)
-        if parsed is not None:
+        if parsed is None:
+            continue
+        if parsed.status == "chained_fallback":
             return parsed
+        if empty_fallback is None:
+            empty_fallback = parsed
+
+    if empty_fallback is not None:
+        return empty_fallback
 
     return MethodListParseResult(
         (),
@@ -524,8 +770,49 @@ def build_context_from_program(
     mirror: Any = None,
     image_base: int | None = None,
     pointer_format: int | None = None,
+    segment_formats: Sequence[ChainedSegmentFormat] = (),
+    exec_ranges: Sequence[tuple[int, int]] = (),
 ) -> ChainedFixupContext | None:
     """从 ``MemoryMirror`` 或 Ghidra ``program.getMemory()`` 构建只读解码上下文。"""
+
+    def _finalize(
+        read_fn: Callable[[int, int], bytes | None],
+        ranges: tuple[tuple[int, int], ...],
+        base: int,
+        big_endian: bool,
+        resolved_exec: tuple[tuple[int, int], ...],
+    ) -> ChainedFixupContext:
+        eff_base = base
+        eff_fmt = pointer_format
+        eff_segs = tuple(segment_formats)
+        eff_exec = resolved_exec
+        if eff_fmt is None and not eff_segs:
+            mem_base, mem_fmt, mem_segs, mem_exec = parse_macho_chained_fixups_from_memory(
+                read_fn, ranges, image_base=eff_base
+            )
+            if image_base is None and mem_base is not None:
+                eff_base = mem_base
+            if mem_fmt is not None:
+                eff_fmt = mem_fmt
+            if mem_segs:
+                eff_segs = mem_segs
+            if not eff_exec and mem_exec:
+                eff_exec = mem_exec
+        elif not eff_exec:
+            _mem_base, _mem_fmt, _mem_segs, mem_exec = parse_macho_chained_fixups_from_memory(
+                read_fn, ranges, image_base=eff_base
+            )
+            if mem_exec:
+                eff_exec = mem_exec
+        return ChainedFixupContext(
+            read_bytes=read_fn,
+            mapped_ranges=ranges,
+            image_base=eff_base,
+            pointer_format=eff_fmt,
+            big_endian=big_endian,
+            segment_formats=eff_segs,
+            exec_ranges=eff_exec,
+        )
 
     # 1. 优先使用已存在的 MemoryMirror（纯 Python mmap，零 JVM 往返）
     if mirror is not None and callable(getattr(mirror, "read_bytes", None)):
@@ -546,13 +833,7 @@ def build_context_from_program(
                 res = mirror.read_bytes(f"{va:x}", length)
                 return None if res is None else res[1]
 
-            return ChainedFixupContext(
-                read_bytes=_read_from_mirror,
-                mapped_ranges=ranges,
-                image_base=base,
-                pointer_format=pointer_format,
-                big_endian=False,
-            )
+            return _finalize(_read_from_mirror, ranges, base, False, tuple(exec_ranges))
 
     # 2. 回退到 Ghidra program.getMemory() 只读接口
     memory = _call_safe(program, "getMemory")
@@ -561,6 +842,7 @@ def build_context_from_program(
 
     raw_blocks = _call_safe(memory, "getBlocks")
     ranges_list: list[tuple[int, int]] = []
+    block_exec_ranges: list[tuple[int, int]] = []
     if raw_blocks is not None:
         for blk in raw_blocks:
             if _call_safe(blk, "isInitialized", default=True) is False:
@@ -576,6 +858,8 @@ def build_context_from_program(
                 continue
             start_int = int(start_off) & _U64_MASK
             ranges_list.append((start_int, start_int + size))
+            if _call_safe(blk, "isExecute", default=False) is True:
+                block_exec_ranges.append((start_int, start_int + size))
 
     ranges_tuple = tuple(ranges_list)
     if not ranges_tuple:
@@ -625,10 +909,5 @@ def build_context_from_program(
                 pass
         return None
 
-    return ChainedFixupContext(
-        read_bytes=_read_from_memory,
-        mapped_ranges=ranges_tuple,
-        image_base=base,
-        pointer_format=pointer_format,
-        big_endian=big_endian,
-    )
+    resolved_exec = tuple(exec_ranges) if exec_ranges else tuple(block_exec_ranges)
+    return _finalize(_read_from_memory, ranges_tuple, base, big_endian, resolved_exec)

@@ -481,22 +481,39 @@ def _extract_method_tuples(method_list: Any) -> tuple[tuple[str, str, str], ...]
     )
 
 
-def _chained_fixup_header_hints(program: Any) -> tuple[int | None, int | None]:
-    """从 Mach-O 头安全提取 ``__TEXT`` 镜像基址与 ``LC_DYLD_CHAINED_FIXUPS`` 指针格式。"""
+def _chained_fixup_header_hints(
+    program: Any,
+) -> tuple[
+    int | None,
+    int | None,
+    tuple[objc_chained.ChainedSegmentFormat, ...],
+    tuple[tuple[int, int], ...],
+]:
+    """从 Mach-O 头安全提取 ``__TEXT`` 镜像基址、可执行段与 ``LC_DYLD_CHAINED_FIXUPS`` 段格式。"""
 
     image_base: int | None = None
     pointer_format: int | None = None
+    segment_ranges: list[tuple[int, int]] = []
+    exec_ranges: list[tuple[int, int]] = []
+    fixups_raw: bytes | None = None
     try:
         with _open_macho_header(program) as header:
             for command in header.getLoadCommands():
                 command_type = int(command.getCommandType()) & 0xFFFFFFFF
-                if command_type == macho.LC_SEGMENT_64 and image_base is None:
+                if command_type == macho.LC_SEGMENT_64:
                     seg_name_fn = getattr(command, "getSegmentName", None)
                     vm_addr_fn = getattr(command, "getVMaddress", None)
-                    if callable(seg_name_fn) and callable(vm_addr_fn):
+                    vm_size_fn = getattr(command, "getVMsize", None)
+                    init_prot_fn = getattr(command, "getInitProtection", None)
+                    vm_addr = int(vm_addr_fn()) if callable(vm_addr_fn) else 0
+                    vm_size = int(vm_size_fn()) if callable(vm_size_fn) else 0
+                    segment_ranges.append((vm_addr, vm_addr + vm_size if vm_size > 0 else vm_addr))
+                    if image_base is None and callable(seg_name_fn) and callable(vm_addr_fn):
                         if str(seg_name_fn()) == "__TEXT":
-                            image_base = int(vm_addr_fn())
-                elif command_type == macho.LC_DYLD_CHAINED_FIXUPS and pointer_format is None:
+                            image_base = vm_addr
+                    if callable(init_prot_fn) and vm_size > 0 and (int(init_prot_fn()) & 0x4) != 0:
+                        exec_ranges.append((vm_addr, vm_addr + vm_size))
+                elif command_type == macho.LC_DYLD_CHAINED_FIXUPS and fixups_raw is None:
                     off_fn = getattr(command, "getLinkerDataOffset", None) or getattr(
                         command, "getDataOffset", None
                     )
@@ -507,11 +524,22 @@ def _chained_fixup_header_hints(program: Any) -> tuple[int | None, int | None]:
                         data_off = int(off_fn())
                         data_size = int(size_fn())
                         if data_off >= 0 and data_size > 0:
-                            raw = _read_file_bytes(program, data_off, min(data_size, 65536))
-                            pointer_format = objc_chained.parse_chained_fixups_pointer_format(raw)
-    except Exception:  # noqa: BLE001 - 无原始文件字节或非标准头时降级为启发式解码
+                            fixups_raw = _read_file_bytes(program, data_off, min(data_size, 262144))
+    except Exception:  # noqa: BLE001 - 无原始文件字节或非标准头时降级为内存头/启发式解码
         pass
-    return image_base, pointer_format
+
+    segment_formats: tuple[objc_chained.ChainedSegmentFormat, ...] = ()
+    if fixups_raw:
+        segment_formats = objc_chained.parse_chained_fixups_segments(
+            fixups_raw,
+            image_base=image_base or 0,
+            segment_ranges=segment_ranges,
+        )
+        if segment_formats:
+            pointer_format = segment_formats[0].pointer_format
+        else:
+            pointer_format = objc_chained.parse_chained_fixups_pointer_format(fixups_raw)
+    return image_base, pointer_format, segment_formats, tuple(exec_ranges)
 
 
 def _build_chained_fixup_context(
@@ -519,13 +547,15 @@ def _build_chained_fixup_context(
 ) -> objc_chained.ChainedFixupContext | None:
     existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
     mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
-    image_base, pointer_format = _chained_fixup_header_hints(program)
+    image_base, pointer_format, segment_formats, exec_ranges = _chained_fixup_header_hints(program)
     return objc_chained.build_context_from_program(
         program,
         api=api,
         mirror=mirror,
         image_base=image_base,
         pointer_format=pointer_format,
+        segment_formats=segment_formats,
+        exec_ranges=exec_ranges,
     )
 
 
@@ -535,8 +565,10 @@ def _methods_look_unfixed(
 ) -> bool:
     if chained_ctx is None or not chained_ctx.mapped_ranges:
         return False
-    for selector, impl_hex, _types in methods:
-        if not selector or selector == "None":
+    for selector, impl_hex, types in methods:
+        if not selector or selector == "None" or not objc_chained.is_plausible_selector(selector):
+            return True
+        if types and types != "None" and not objc_chained.is_plausible_types(types):
             return True
         try:
             impl = int(impl_hex, 16)
@@ -544,25 +576,27 @@ def _methods_look_unfixed(
             return True
         if impl >= (1 << 48):
             return True
-        if impl != 0 and not chained_ctx.contains(impl, 1):
+        if impl != 0 and not chained_ctx.contains_exec(impl):
             return True
     return False
 
 
-def _raw_base_methods_pointer(
+def _raw_base_methods_candidates(
     data: Any,
     method_list: Any,
     chained_ctx: objc_chained.ChainedFixupContext,
-) -> int | None:
-    for attr in ("getBaseMethodsPointer", "getBaseMethodsAddress"):
-        getter = getattr(data, attr, None)
-        if callable(getter):
-            try:
-                value = getter()
-                if value is not None:
-                    return int(value) & 0xFFFFFFFFFFFFFFFF
-            except Exception:
-                pass
+) -> list[tuple[int, int | None]]:
+    """按可信度收集 ``baseMethods`` 原始槽位候选：优先读取 ``class_ro_t + 0x20`` 原始内存。"""
+
+    candidates: list[tuple[int, int | None]] = []
+    seen_ptrs: set[int] = set()
+
+    def _add(raw_ptr: int, slot_va: int | None) -> None:
+        if raw_ptr not in seen_ptrs:
+            seen_ptrs.add(raw_ptr)
+            candidates.append((raw_ptr, slot_va))
+
+    # 1. 直接从 class_ro_t + 0x20 读取原始 8 字节槽位（避免被 Ghidra 误解码的缓存指针误导）
     for attr in ("getIndex", "getBase"):
         getter = getattr(data, attr, None)
         if callable(getter):
@@ -571,9 +605,22 @@ def _raw_base_methods_pointer(
                 if class_ro_va != 0:
                     raw = objc_chained.read_class_ro_base_methods_pointer(chained_ctx, class_ro_va)
                     if raw is not None:
-                        return raw
+                        _add(raw, class_ro_va + objc_chained.CLASS_RO_BASE_METHODS_OFFSET_64)
+                        break
             except Exception:
                 pass
+
+    # 2. 回退到 data / method_list 暴露的指针属性
+    for attr in ("getBaseMethodsPointer", "getBaseMethodsAddress"):
+        getter = getattr(data, attr, None)
+        if callable(getter):
+            try:
+                value = getter()
+                if value is not None:
+                    _add(int(value) & 0xFFFFFFFFFFFFFFFF, None)
+            except Exception:
+                pass
+
     if method_list is not None:
         for attr in ("getIndex", "getBase"):
             getter = getattr(method_list, attr, None)
@@ -581,10 +628,11 @@ def _raw_base_methods_pointer(
                 try:
                     value = int(getter()) & 0xFFFFFFFFFFFFFFFF
                     if value != 0:
-                        return value
+                        _add(value, None)
                 except Exception:
                     pass
-    return None
+
+    return candidates
 
 
 def _extract_class_methods(
@@ -609,16 +657,29 @@ def _extract_class_methods(
     if chained_ctx is None:
         return (ghidra_methods, "ok") if ghidra_methods else ((), "empty")
 
-    raw_ptr = _raw_base_methods_pointer(data, method_list, chained_ctx)
-    if raw_ptr is None:
+    raw_candidates = _raw_base_methods_candidates(data, method_list, chained_ctx)
+    if not raw_candidates:
         if suspicious:
             return (), "invalid_or_unfixed"
         return (), "empty"
-    if raw_ptr == 0:
-        return (), "empty"
 
-    parsed = objc_chained.parse_method_list(chained_ctx, raw_ptr)
-    return parsed.methods, parsed.status
+    saw_zero = False
+    empty_result: objc_chained.MethodListParseResult | None = None
+    for raw_ptr, slot_va in raw_candidates:
+        if raw_ptr == 0:
+            saw_zero = True
+            continue
+        parsed = objc_chained.parse_method_list(chained_ctx, raw_ptr, slot_va=slot_va)
+        if parsed.status == "chained_fallback":
+            return parsed.methods, parsed.status
+        if parsed.status == "empty" and empty_result is None:
+            empty_result = parsed
+
+    if empty_result is not None:
+        return empty_result.methods, empty_result.status
+    if saw_zero and not suspicious and len(raw_candidates) == 1:
+        return (), "empty"
+    return (), "invalid_or_unfixed"
 
 
 def _combine_method_list_status(

@@ -125,6 +125,7 @@ def _item_label(item: Mapping[str, Any], idx: int) -> str:
 # ---------------------------------------------------------------------------
 
 _CALLCHAIN_NOISE_ROLES = frozenset({"arc_memory_glue", "logging_analytics", "error_guard", "ui_helper"})
+_OBFUSCATED_KINDS = frozenset({"ollvm_cff", "custom_vm", "packed_or_encrypted"})
 
 _PRESET_SPECS: dict[str, dict[str, Any]] = {
     "module_clustering": {
@@ -342,6 +343,48 @@ _PRESET_SPECS: dict[str, dict[str, Any]] = {
         "sort_key": lambda r: (r["audit_priority"], r["is_high_signal"], r["confidence"]),
         "reverse": True,
     },
+    "obfuscation_kind": {
+        "prefix": "ob",
+        "focus_fmt": " Deobfuscation focus: {focus}.",
+        "description": "2-head obfuscation classification (normal switch, OLLVM CFF, custom VM, packed) and deobfuscation budget priority.",
+        "heads": (
+            ("kind", "obfuscation_kind", "choice", "Classify the obfuscation or control-flow kind of function [{idx}] ({label}).{focus}", {
+                "normal_switch": "Legitimate protocol state machine, parser, command dispatcher, or compiler-generated switch table without obfuscation.",
+                "ollvm_cff": "OLLVM control-flow flattening (CFF) with a dispatcher loop and randomized/hashed state variable updates.",
+                "custom_vm": "Custom bytecode VM interpreter loop fetching virtual opcodes and dispatching to handler routines.",
+                "packed_or_encrypted": "Self-modifying code, runtime decryption/unpacking stub, or encrypted payload loader.",
+            }),
+            ("prio", "deobf_priority_score", "score", "Rate how worthy function [{idx}] ({label}) is of manual/automated deobfuscation budget.{focus}", (
+                "Not obfuscated or pure noise (normal switch/parser or boilerplate); skip deobfuscation.",
+                "Low priority: mild obfuscation or peripheral helper unlikely to hold core secrets.",
+                "Medium priority: moderately obfuscated logic worth simplifying if on the target call path.",
+                "High priority: strongly flattened CFF or packed stub likely protecting security/protocol logic.",
+                "Critical priority: core custom VM interpreter or heavily protected crypto/anti-tamper engine; prioritize immediately.",
+            )),
+        ),
+        "derive": lambda r: {"is_obfuscated": r["obfuscation_kind"] in _OBFUSCATED_KINDS},
+        "sort_key": lambda r: (r["deobf_priority_score"], 1 if r["is_obfuscated"] else 0, r["confidence"]),
+        "reverse": True,
+    },
+    "vm_handler_semantics": {
+        "prefix": "vh",
+        "focus_fmt": " VM focus: {focus}.",
+        "description": "2-head VM handler semantic classification (6 categories) and non-trivial semantic work gate.",
+        "heads": (
+            ("sem", "handler_kind", "choice", "Classify the primary semantic category of VM handler slice [{idx}] ({label}).{focus}", {
+                "arith_logic": "Arithmetic, bitwise logic, shift, rotate, multiply/divide, or flag-computing VM instruction.",
+                "mem_access": "Virtual register/stack load, store, pointer dereference, array indexing, or buffer copy.",
+                "control_flow": "Virtual jump, conditional branch, call/return, comparison-driven PC update, or loop control.",
+                "jni_or_ext_call": "JNI bridge, ObjC/Swift runtime call, libc/syscall, or external native function invocation.",
+                "crypto_or_hash": "Cryptographic primitive, S-box/table lookup, hash round, XOR-keyed transform, or checksum.",
+                "dispatcher_glue": "Pure bytecode fetch, PC increment, NOP, handler-table jump, or dispatcher bookkeeping glue.",
+            }),
+            ("work", "is_non_trivial", "noul", "Does VM handler slice [{idx}] ({label}) perform non-trivial semantic work (not empty dispatcher glue, NOP, or pure PC bookkeeping)?{focus}", None),
+        ),
+        "derive": lambda r: {"is_noise": r["handler_kind"] == "dispatcher_glue" and r["is_non_trivial"] < 0.5},
+        "sort_key": lambda r: (r["is_non_trivial"], 0 if r["handler_kind"] == "dispatcher_glue" else 1, r["confidence"]),
+        "reverse": True,
+    },
 }
 
 
@@ -406,6 +449,8 @@ build_fun_semantic_naming_preset = PRESET_REGISTRY["fun_semantic_naming"]["build
 build_struct_field_roles_preset = PRESET_REGISTRY["struct_field_roles"]["builder"]
 build_callchain_denoise_preset = PRESET_REGISTRY["callchain_denoise"]["builder"]
 build_patch_diff_triage_preset = PRESET_REGISTRY["patch_diff_triage"]["builder"]
+build_obfuscation_kind_preset = PRESET_REGISTRY["obfuscation_kind"]["builder"]
+build_vm_handler_semantics_preset = PRESET_REGISTRY["vm_handler_semantics"]["builder"]
 
 
 def list_presets() -> dict[str, dict[str, Any]]:

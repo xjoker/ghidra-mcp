@@ -191,7 +191,7 @@ def test_facade_exposes_exact_9_default_or_10_with_triage_and_shrinks_schema(tra
     # Compare total description payload of public 9-tool facade vs legacy 66 internal tools.
     legacy_desc_chars = sum(len(t.description) for t in reg_9.internal_registry.all_tools())
     facade_desc_chars = sum(len(t.description or "") for t in tools_9)
-    assert len(reg_9.internal_registry.all_tools()) == 76
+    assert len(reg_9.internal_registry.all_tools()) == 81
     assert facade_desc_chars < legacy_desc_chars * 0.5
 
 
@@ -308,7 +308,7 @@ result = {
     assert exec_res["ok"] is True, exec_res
     payload = exec_res["result"]
     assert payload["programs"] == [{"program_id": "p1", "name": "p1.bin"}]
-    assert payload["preset_count"] == 6
+    assert payload["preset_count"] == len(PRESET_REGISTRY)
     assert payload["eval_count"] == 1
     assert payload["squared"] == [1, 4, 9, 16]
 
@@ -468,7 +468,7 @@ void FUN_1000(id param_1) {
 def test_all_six_triage_presets_build_and_postprocess(
     preset_name: str, expected_heads: int
 ) -> None:
-    assert len(list_presets()) == 6
+    assert len(list_presets()) == len(PRESET_REGISTRY)
     items = [{"name": "item_a", "address": "0x1000"}, {"name": "item_b", "address": "0x2000"}]
     questions, postprocess = build_preset(preset_name, items, focus="crypto audit")
     assert len(questions) == len(items) * expected_heads

@@ -95,6 +95,9 @@ _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     "comments": ("comments_list", None, "limit", "offset"),
     "bookmarks": ("bookmarks_list", None, "limit", "offset"),
     "tags": ("function_tags", "address", None, None),
+    "ollvm": ("ollvm_scan", "obf_type", "limit", "offset"),
+    "magic_tables": ("magic_tables_scan", None, None, None),
+    "computed_const": ("const_prop_search", "value", "limit", "offset"),
 }
 
 _SEARCH_ALIASES: dict[str, tuple[str, str | None]] = {
@@ -127,6 +130,8 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "demangle": ("demangle_symbols", "names", False),
     "swift_demangle": ("swift_demangle", "names", False),
     "data_type": ("data_type_get", "path", True),
+    "falsify": ("artifact_falsify", "target", True),
+    "deobfuscate": ("ollvm_deobfuscate", "address", True),
 }
 
 _EDIT_ACTIONS: dict[str, str] = {
@@ -920,7 +925,7 @@ def build_facade_registry(
                 "程序内全域检索统一入口（自动复用 SQLite 亚毫秒索引与 ARM64 零拷贝 mmap）。\n\n"
                 "输入输出与副作用：输入 program_id、kind（functions、strings、symbols、memory、immediate、"
                 "imports_exports、objc_classes、swift_types、rtti、syscalls、jni_natives、data、blocks、"
-                "data_types、comments、bookmarks、tags、help）、"
+                "data_types、comments、bookmarks、tags、ollvm、magic_tables、computed_const、help）、"
                 "可选 query（自动映射到各子工具的 contains/hex_pattern/value/contains_type/address）、focus（触发锁外语义降噪/聚类）、"
                 "limit、offset 与 args；常用 kind 专属 args：immediate 支持 window（1-64，默认 8）与 value；"
                 "memory 支持 hex_pattern、max_results、start_address、split_immediate（True 时路由到 immediate 的 ARM64 "
@@ -967,7 +972,7 @@ def build_facade_registry(
             description=(
                 "底层细节检查统一入口（函数元信息、指令、P-code、原始内存、Mach-O/ELF 头、Swift demangle 等）。\n\n"
                 "输入输出与副作用：输入 program_id、kind（function、instructions、pcode、memory、data、variables、"
-                "macho、elf、swift_demangle、data_type、help）、可选 target（地址/符号名/类型路径）与 args；只读，不修改程序。\n\n"
+                "macho、elf、swift_demangle、data_type、falsify、deobfuscate、help）、可选 target（地址/符号名/类型路径）与 args；只读，不修改程序。\n\n"
                 "何时使用：需要核对精确机器指令、P-code、原始内存字节、数据结构、Mach-O/ELF 加载命令与签名权限或还原 Swift 修饰名时调用；"
                 "不确定参数时传 kind='help'。"
             ),

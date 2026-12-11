@@ -1,8 +1,10 @@
 """数据、注释、变量、中间表示与标记的只读检查工具。"""
 
 from itertools import islice
+from pathlib import Path
 from typing import Any, Iterable
 
+from .. import arm64_imm, const_prop, falsify, magic_tables, memory_cache, ollvm_radar, ollvm_strip, xref_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .navigation import ToolInputError
@@ -53,6 +55,186 @@ def _is_parameter(variable: Any) -> bool:
     from ghidra.program.model.listing import Parameter
 
     return isinstance(variable, Parameter)
+
+
+def _get_memory_mirror(workspace: Any, program_id: str) -> Any | None:
+    for method_name in ("get_memory_mirror", "get_existing_memory_mirror"):
+        getter = getattr(workspace, method_name, None)
+        if callable(getter):
+            try:
+                mirror = getter(program_id)
+                if mirror is not None:
+                    return mirror
+            except Exception:
+                continue
+    return None
+
+
+def _open_xref_cache(workspace: Any, program_id: str) -> xref_cache.XrefCache | None:
+    getter = getattr(workspace, "xref_cache_path", None)
+    if not callable(getter):
+        return None
+    try:
+        path = getter(program_id)
+    except Exception:
+        return None
+    if path is None:
+        return None
+    resolved = Path(path)
+    if not resolved.is_file():
+        return None
+    try:
+        return xref_cache.XrefCache(resolved)
+    except Exception:
+        return None
+
+
+def _parse_int_address(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    get_offset = getattr(value, "getOffset", None)
+    if callable(get_offset):
+        try:
+            return int(get_offset())
+        except Exception:
+            pass
+    text = str(value).strip()
+    if not text:
+        return None
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    try:
+        return int(text, 16 if not text.lower().startswith("0x") else 0)
+    except ValueError:
+        try:
+            return int(text, 0)
+        except ValueError:
+            return None
+
+
+def _read_program_bytes(
+    workspace: Any, program_id: str, api: Any, program: Any, address: str, length: int
+) -> bytes:
+    mirror = _get_memory_mirror(workspace, program_id)
+    if mirror is not None:
+        read_bytes_fn = getattr(mirror, "read_bytes", None)
+        if callable(read_bytes_fn):
+            try:
+                mirrored = read_bytes_fn(address, length)
+                if mirrored is not None:
+                    return bytes(mirrored[1])
+            except Exception:
+                pass
+    addr_obj = _address(api, address)
+    get_memory = getattr(program, "getMemory", None)
+    memory = get_memory() if callable(get_memory) else None
+    if memory is not None:
+        get_bytes = getattr(memory, "getBytes", None)
+        if callable(get_bytes):
+            buf = bytearray(length)
+            try:
+                count = get_bytes(addr_obj, buf)
+                if isinstance(count, int):
+                    return bytes(buf[: max(0, count)])
+                return bytes(buf)
+            except TypeError:
+                raw = get_bytes(addr_obj, length)
+                return bytes(raw)
+    raise ToolInputError(f"无法从程序内存读取地址：{address}")
+
+
+def _extract_basic_blocks_for_strip(
+    program: Any, function: Any
+) -> list[ollvm_strip.BasicBlockNode]:
+    """Build ollvm_strip.BasicBlockNode list from Ghidra BasicBlockModel or listing fallback."""
+    body = function.getBody()
+    listing = program.getListing()
+
+    # 1. Preferred path: real Ghidra BasicBlockModel
+    try:
+        from ghidra.program.model.block import BasicBlockModel
+        from ghidra.util.task import TaskMonitor
+
+        model = BasicBlockModel(program)
+        code_blocks = model.getCodeBlocksContaining(body, TaskMonitor.DUMMY)
+        nodes: list[ollvm_strip.BasicBlockNode] = []
+        while code_blocks.hasNext():
+            block = code_blocks.next()
+            start_int = int(block.getMinAddress().getOffset())
+            end_int = int(block.getMaxAddress().getOffset()) + 1
+            succs: list[int] = []
+            dests = block.getDestinations(TaskMonitor.DUMMY)
+            while dests.hasNext():
+                ref = dests.next()
+                dest_addr = ref.getDestinationAddress()
+                if dest_addr is not None and body.contains(dest_addr):
+                    succs.append(int(dest_addr.getOffset()))
+            insns: list[ollvm_strip.InstructionNode] = []
+            for insn in listing.getInstructions(block, True):
+                insn_addr = int(insn.getAddress().getOffset())
+                mnemonic = str(insn.getMnemonicString())
+                full_text = str(insn)
+                operands = full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else ""
+                insns.append(
+                    ollvm_strip.InstructionNode(
+                        address=insn_addr,
+                        mnemonic=mnemonic,
+                        operands=operands,
+                        text=full_text,
+                    )
+                )
+            nodes.append(
+                ollvm_strip.BasicBlockNode(
+                    address=start_int,
+                    end_address=end_int,
+                    successors=tuple(succs),
+                    instructions=tuple(insns),
+                )
+            )
+        return nodes
+    except ImportError:
+        pass
+
+    # 2. Fallback path for test doubles or lightweight Python wrappers
+    get_blocks = getattr(function, "getBasicBlocks", None)
+    if callable(get_blocks):
+        raw_blocks = list(get_blocks())
+        if raw_blocks and isinstance(raw_blocks[0], ollvm_strip.BasicBlockNode):
+            return raw_blocks
+
+    insns_list: list[ollvm_strip.InstructionNode] = []
+    if listing is not None and callable(getattr(listing, "getInstructions", None)):
+        for insn in listing.getInstructions(body, True):
+            addr_val = _parse_int_address(insn.getAddress()) or 0
+            mnemonic_fn = getattr(insn, "getMnemonicString", None)
+            full_text = str(insn)
+            if callable(mnemonic_fn):
+                mnemonic = str(mnemonic_fn())
+                operands = full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else ""
+            else:
+                parts = full_text.split(None, 1)
+                mnemonic = parts[0] if parts else ""
+                operands = parts[1] if len(parts) > 1 else ""
+            insns_list.append(
+                ollvm_strip.InstructionNode(
+                    address=addr_val,
+                    mnemonic=mnemonic,
+                    operands=operands,
+                    text=full_text,
+                )
+            )
+    if not insns_list:
+        return []
+    start_addr = insns_list[0].address
+    end_addr = insns_list[-1].address + 4
+    return [
+        ollvm_strip.BasicBlockNode(
+            address=start_addr,
+            end_address=end_addr,
+            successors=(),
+            instructions=tuple(insns_list),
+        )
+    ]
 
 
 def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
@@ -157,6 +339,292 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             for item in _page(values, offset, limit)
         ]
 
+    def ollvm_scan(
+        program_id: str,
+        min_score: int = 30,
+        obf_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ToolInputError("offset 不得小于 0，limit 必须在 1 到 1000 之间")
+        if isinstance(min_score, bool) or not isinstance(min_score, int) or not 0 <= min_score <= 100:
+            raise ToolInputError("min_score 必须在 0 到 100 之间")
+        obf_norm: str | None = None
+        sort_by = "overall"
+        if obf_type is not None:
+            obf_norm = str(obf_type).strip().lower()
+            if obf_norm not in {"cff", "bcf", "mba", "overall", "size"}:
+                value = obf_type
+                raise ToolInputError(f"无效的 obf_type：{value}（支持 cff、bcf、mba、overall、size）")
+            sort_by = obf_norm
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        mirror = _get_memory_mirror(workspace, program_id)
+        source: Any = mirror if mirror is not None else b""
+
+        get_fm = getattr(program, "getFunctionManager", None)
+        fm = get_fm() if callable(get_fm) else None
+        functions = fm.getFunctions(True) if fm is not None and callable(getattr(fm, "getFunctions", None)) else ()
+
+        get_mem = getattr(program, "getMemory", None)
+        mem = get_mem() if callable(get_mem) else None
+        blocks = list(mem.getBlocks()) if mem is not None and callable(getattr(mem, "getBlocks", None)) else None
+
+        xc = _open_xref_cache(workspace, program_id)
+        try:
+            if obf_norm in {"cff", "bcf", "mba"}:
+                raw = ollvm_radar.scan_program_ollvm(
+                    source,
+                    functions,
+                    xref_cache=xc,
+                    memory_blocks=blocks,
+                    min_score=0,
+                    sort_by=sort_by,
+                    limit=100_000,
+                    offset=0,
+                )
+                score_key = f"{obf_norm}_score"
+                filtered = [
+                    item
+                    for item in raw.get("findings", [])
+                    if int(item.get(score_key, 0)) >= min_score
+                ]
+                raw["findings"] = filtered[offset : offset + limit]
+                raw["total"] = len(filtered)
+                raw["limit"] = limit
+                raw["offset"] = offset
+                raw["obf_type"] = obf_norm
+                return raw
+            return ollvm_radar.scan_program_ollvm(
+                source,
+                functions,
+                xref_cache=xc,
+                memory_blocks=blocks,
+                min_score=min_score,
+                sort_by=sort_by,
+                limit=limit,
+                offset=offset,
+            )
+        finally:
+            if xc is not None:
+                xc.close()
+
+    def magic_tables_scan(
+        program_id: str,
+        min_cluster_size: int = 5,
+        min_anchor_ratio: float = 0.7,
+    ) -> dict[str, Any]:
+        if isinstance(min_cluster_size, bool) or not isinstance(min_cluster_size, int) or min_cluster_size < 2:
+            raise ToolInputError("min_cluster_size 必须是大于等于 2 的整数")
+        if (
+            isinstance(min_anchor_ratio, bool)
+            or not isinstance(min_anchor_ratio, (int, float))
+            or not 0.0 <= float(min_anchor_ratio) <= 1.0
+        ):
+            raise ToolInputError("min_anchor_ratio 必须在 0.0 到 1.0 之间")
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        mirror = _get_memory_mirror(workspace, program_id)
+        load_seed = getattr(workspace, "load_seed_catalog", None)
+        seed_catalog = load_seed(program_id) if callable(load_seed) else None
+        return magic_tables.scan_program_magic_tables(
+            program,
+            mirror=mirror,
+            seed_catalog=seed_catalog,
+            min_cluster_size=min_cluster_size,
+            min_anchor_ratio=float(min_anchor_ratio),
+        )
+
+    def const_prop_search(
+        program_id: str,
+        value: str | int | None = None,
+        candidate_names: list[str] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ToolInputError("offset 不得小于 0，limit 必须在 1 到 1000 之间")
+
+        api = workspace.get(program_id)
+        _ = api.getCurrentProgram()
+        mirror = _get_memory_mirror(workspace, program_id)
+        source: Any = mirror if mirror is not None else b""
+        hits = const_prop.scan_arm64_computed_constants(source)
+        index = const_prop.ComputedConstIndex(hits)
+
+        result: dict[str, Any] = {"limit": limit, "offset": offset}
+        if value is not None:
+            try:
+                matched = index.query(value)
+            except ValueError as exc:
+                raise ToolInputError(f"无效常量值：{value}") from exc
+            result["value"] = value
+            result["matches"] = [h.to_dict() for h in matched[offset : offset + limit]]
+            result["total"] = len(matched)
+        elif not candidate_names:
+            result["matches"] = [h.to_dict() for h in hits[offset : offset + limit]]
+            result["total"] = len(hits)
+
+        if candidate_names:
+            hash_matches = index.match_hashes(candidate_names)
+            result["candidate_count"] = len(candidate_names)
+            result["hash_matches"] = [m.to_dict() for m in hash_matches[offset : offset + limit]]
+            if "total" not in result:
+                result["total"] = len(hash_matches)
+
+        return result
+
+    def artifact_falsify(
+        program_id: str,
+        kind: str,
+        target: str | None = None,
+        value: str | int | None = None,
+        length: int = 128,
+        matrix_a: list[list[int]] | None = None,
+        vector_b: list[int] | None = None,
+    ) -> dict[str, Any]:
+        kind_norm = str(kind).strip().lower()
+        if kind_norm == "blob":
+            if target is None or not str(target).strip():
+                raise ToolInputError("kind='blob' 必须提供 target 地址")
+            if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= 1_048_576:
+                raise ToolInputError("length 必须在 1 到 1048576 之间")
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            data = _read_program_bytes(workspace, program_id, api, program, str(target), length)
+            direct_xrefs = 0
+            addr_obj = _address(api, str(target))
+            addr_int = _parse_int_address(addr_obj)
+            xc = _open_xref_cache(workspace, program_id)
+            if xc is not None:
+                try:
+                    if addr_int is not None:
+                        direct_xrefs = len(xc.query_to(addr_int))
+                finally:
+                    xc.close()
+            else:
+                get_rm = getattr(program, "getReferenceManager", None)
+                rm = get_rm() if callable(get_rm) else None
+                if rm is not None and callable(getattr(rm, "getReferencesTo", None)):
+                    try:
+                        direct_xrefs = sum(1 for _ in rm.getReferencesTo(addr_obj))
+                    except Exception:
+                        direct_xrefs = 0
+            return falsify.falsify_blob(data, address=str(target), direct_xrefs=direct_xrefs)
+
+        if kind_norm == "constant":
+            const_val = value if value is not None else target
+            if const_val is None or (isinstance(const_val, str) and not const_val.strip()):
+                raise ToolInputError("kind='constant' 必须提供 value")
+            try:
+                parsed = arm64_imm.parse_immediate_value(const_val)
+            except ValueError as exc:
+                value = const_val
+                raise ToolInputError(f"无效常量值：{value}") from exc
+            api = workspace.get(program_id)
+            _ = api.getCurrentProgram()
+            mirror = _get_memory_mirror(workspace, program_id)
+            raw_hits = 0
+            split_imm_hits = 0
+            hash_hits = 0
+            if mirror is not None:
+                width = 4 if parsed <= 0xFFFFFFFF else 8
+                needles = {
+                    parsed.to_bytes(width, "little"),
+                    parsed.to_bytes(width, "big"),
+                }
+                for needle in needles:
+                    try:
+                        search_res = memory_cache.search_bytes_in_mirror(
+                            mirror,
+                            needle,
+                            start_address=None,
+                            max_results=16,
+                            scan_limit=100_000,
+                        )
+                        if isinstance(search_res, dict):
+                            raw_hits += len(search_res.get("matches", ()))
+                    except Exception:
+                        pass
+                try:
+                    imm_hits = arm64_imm.scan_mirror_arm64_immediates(mirror, parsed) or []
+                    split_imm_hits = len(imm_hits)
+                except Exception:
+                    split_imm_hits = 0
+                try:
+                    cp_hits = const_prop.scan_arm64_computed_constants(mirror)
+                    hash_hits = len(const_prop.ComputedConstIndex(cp_hits).query(parsed))
+                except Exception:
+                    hash_hits = 0
+            return falsify.falsify_constant(
+                const_val,
+                raw_hits=raw_hits,
+                split_imm_hits=split_imm_hits,
+                hash_hits=hash_hits,
+            )
+
+        if kind_norm == "gf256":
+            if matrix_a is None or vector_b is None:
+                raise ToolInputError("kind='gf256' 必须提供 matrix_a 和 vector_b")
+            try:
+                return falsify.solve_gf256_linear_system(matrix_a, vector_b)
+            except ValueError as exc:
+                raise ToolInputError("GF(256) 线性方程组参数无效") from exc
+
+        value = kind
+        raise ToolInputError(f"不支持的 falsify 类型：{value}（支持 blob、constant、gf256）")
+
+    def ollvm_deobfuscate(
+        program_id: str,
+        address: str | None = None,
+        expression: str | None = None,
+        mode: str = "cfg",
+    ) -> dict[str, Any]:
+        mode_norm = str(mode).strip().lower()
+        if mode_norm == "mba":
+            if expression is None or not str(expression).strip():
+                raise ToolInputError("mode='mba' 必须提供非空 expression")
+            try:
+                return ollvm_strip.simplify_linear_mba(expression)
+            except ValueError as exc:
+                raise ToolInputError("无法解析或化简 MBA 表达式") from exc
+
+        if mode_norm == "cfg":
+            if address is None or not str(address).strip():
+                raise ToolInputError("mode='cfg' 必须提供函数 address")
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            function = _function(api, address)
+            blocks = _extract_basic_blocks_for_strip(program, function)
+            bss_guards: set[int] = set()
+            xc = _open_xref_cache(workspace, program_id)
+            if xc is not None:
+                try:
+                    get_mem = getattr(program, "getMemory", None)
+                    mem = get_mem() if callable(get_mem) else None
+                    mem_blocks = (
+                        list(mem.getBlocks())
+                        if mem is not None and callable(getattr(mem, "getBlocks", None))
+                        else None
+                    )
+                    report = ollvm_radar.find_zero_write_bss_guards(
+                        xc,
+                        memory_blocks=mem_blocks,
+                        mirror=_get_memory_mirror(workspace, program_id),
+                    )
+                    bss_guards = {g.address for g in report.guards}
+                except Exception:
+                    bss_guards = set()
+                finally:
+                    xc.close()
+            return ollvm_strip.strip_ollvm_cfg(blocks, zero_write_bss_guards=bss_guards).to_dict()
+
+        value = mode
+        raise ToolInputError(f"不支持的 deobfuscate 模式：{value}（支持 cfg、mba）")
+
     definitions = (
         ToolDefinition(
             "data_list",
@@ -197,6 +665,36 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "bookmarks_list",
             """分页列出程序书签。\n\n输入输出与副作用：输入程序会话和分页参数；返回地址、类型、分类与说明；只读。\n\n何时使用：浏览人工标记的待办和关注点时调用；程序注释应使用 comments_list。\n""",
             bookmarks_list,
+        ),
+        ToolDefinition(
+            "ollvm_scan",
+            """零反编译扫描程序中的 OLLVM 混淆函数（CFF/BCF/MBA）与零写 BSS 守卫。\n\n输入输出与副作用：输入程序会话、最低分阈值、可选混淆类型（cff/bcf/mba/overall/size）与分页参数；返回按混淆度排序的函数列表与反编译护盾建议；只读。\n\n何时使用：快速定位高混淆函数并避开超大 CFF 函数反编译卡死时调用。\n""",
+            ollvm_scan,
+            group="internal",
+        ),
+        ToolDefinition(
+            "magic_tables_scan",
+            """扫描程序常量数据段中的魔数偏移函数指针表（Magic Offset Tables）。\n\n输入输出与副作用：输入程序会话、最小簇大小与最小锚点命中率；返回恢复出的魔数、指针表区间与目标函数条目；只读。\n\n何时使用：排查混淆分发器或跳转表把函数地址编码为 base+magic 偏移时调用。\n""",
+            magic_tables_scan,
+            group="internal",
+        ),
+        ToolDefinition(
+            "const_prop_search",
+            """扫描 ARM64 寄存器级计算常量（MOVZ/MOVK/ADD/SUB/ORR/EOR）并支持哈希名反查。\n\n输入输出与副作用：输入程序会话、可选常量值或候选名称列表与分页参数；返回命中的计算指令链与哈希匹配结果；只读。\n\n何时使用：查找被拆解或经算术/位运算拼接的魔数、状态常量或 API 哈希值时调用。\n""",
+            const_prop_search,
+            group="internal",
+        ),
+        ToolDefinition(
+            "artifact_falsify",
+            """对数据块、常量或 GF(256) 线性系统执行可证伪判定与止损分析。\n\n输入输出与副作用：输入程序会话、判定类型（blob/constant/gf256）及对应目标地址、常量值或矩阵参数；返回确定性证据与止损结论；只读。\n\n何时使用：判断高熵数据是否被引用、常量是否纯运行期合成或求解 GF(256) 线性方程时调用。\n""",
+            artifact_falsify,
+            group="internal",
+        ),
+        ToolDefinition(
+            "ollvm_deobfuscate",
+            """对 OLLVM 扁平化函数做 CFG 还原或对线性 MBA 表达式做代数化简。\n\n输入输出与副作用：输入程序会话、模式（cfg 或 mba）以及函数地址或表达式文本；返回去平坦化后的真实基本块/恢复边/Mermaid 图或化简表达式；只读。\n\n何时使用：反编译被 OLLVM 扁平化或线性 MBA 干扰、需要直接恢复真实控制流或等价算式时调用。\n""",
+            ollvm_deobfuscate,
+            group="internal",
         ),
     )
     for definition in definitions:

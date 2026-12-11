@@ -1213,7 +1213,7 @@ def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
     if not pid:
         return 0
     # 1. Open program fast path
-    for attr in ("get_program", "program_for", "resolve_program"):
+    for attr in ("get", "get_program", "program_for", "resolve_program"):
         fn = getattr(workspace, attr, None)
         if callable(fn):
             try:

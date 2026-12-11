@@ -354,12 +354,14 @@ def register_program_tools(
         normalized_id = program_id.strip()
         try:
             resolved_id = workspace.resolve_program_id(normalized_id, include_restorable=True)
-        except Exception as error:
-            raise ToolInputError(str(error)) from error
+        except ToolInputError:
+            raise
+        except KeyError as error:
+            raise ToolInputError(f"程序会话不存在：{program_id}") from error
         has_active = getattr(analysis_jobs, "has_active_for", None)
         if callable(has_active) and has_active(resolved_id):
             raise ToolInputError(
-                f"程序 {resolved_id} 正在进行自动分析，无法删除；"
+                f"程序 {program_id} 正在进行自动分析，无法删除；"
                 "请先调用 analysis_cancel 取消分析并等待终态后再删除"
             )
         if force and workspace.contains(resolved_id):

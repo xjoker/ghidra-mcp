@@ -2405,7 +2405,7 @@ class ProgramWorkspace:
                 analysis_active = True
             if analysis_active:
                 raise ToolInputError(
-                    f"程序 {resolved_id} 正在进行自动分析，无法删除；"
+                    f"程序 {program_id} 正在进行自动分析，无法删除；"
                     "请先调用 analysis_cancel 取消分析并等待终态后再删除"
                 )
 
@@ -2428,7 +2428,7 @@ class ProgramWorkspace:
                     analysis_active = True
                 if analysis_active:
                     raise ToolInputError(
-                        f"程序 {resolved_id} 正在进行自动分析，无法删除；"
+                        f"程序 {program_id} 正在进行自动分析，无法删除；"
                         "请先调用 analysis_cancel 取消分析并等待终态后再删除"
                     )
             with self._lock:

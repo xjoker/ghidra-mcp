@@ -884,7 +884,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         try:
             target = arm64_imm.parse_immediate_value(value)
         except ValueError as error:
-            raise ToolInputError(str(error)) from error
+            raise ToolInputError(
+                f"无效立即数：{value!r}（仅支持无符号 32/64 位十六进制或十进制整数）"
+            ) from error
 
         from ..server import in_busy_bypass
 

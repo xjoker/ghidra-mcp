@@ -85,15 +85,16 @@ def _validate_function_create_target(program: Any, resolved: Any, address: str) 
             is_exec = bool(is_exec_fn()) if callable(is_exec_fn) else True
             if not is_init or not is_exec:
                 get_name = getattr(block, "getName", None)
-                block_name = str(get_name()) if callable(get_name) else "<unknown>"
+                name = str(get_name()) if callable(get_name) else "<unknown>"
                 is_read_fn = getattr(block, "isRead", None)
                 is_write_fn = getattr(block, "isWrite", None)
                 r = "r" if (callable(is_read_fn) and is_read_fn()) else "-"
                 w = "w" if (callable(is_write_fn) and is_write_fn()) else "-"
                 x = "x" if is_exec else "-"
                 init_label = "已初始化" if is_init else "未初始化"
+                reason = f"rwx={r}{w}{x}，{init_label}"
                 raise ToolInputError(
-                    f"地址位于非可执行/未初始化段 {block_name}（rwx={r}{w}{x}，{init_label}），"
+                    f"地址位于非可执行/未初始化段 {name}（{reason}），"
                     f"不能创建函数：{address}"
                 )
 
@@ -106,8 +107,9 @@ def _validate_function_create_target(program: Any, resolved: Any, address: str) 
             if alignment > 1:
                 offset = _address_offset(resolved)
                 if offset is not None and offset % alignment != 0:
+                    reason = f"需要 {alignment} 字节对齐，当前偏移 0x{offset:x}"
                     raise ToolInputError(
-                        f"地址未按指令对齐（需要 {alignment} 字节对齐，当前偏移 0x{offset:x}），"
+                        f"地址未按指令对齐（{reason}），"
                         f"不能创建函数：{address}"
                     )
 

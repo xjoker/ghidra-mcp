@@ -114,7 +114,8 @@ def _mul(rd: int, rn: int, rm: int, *, sf: int = 0) -> int:
 
 def _and_imm1(rd: int, rn: int, *, sf: int = 0, set_flags: bool = False) -> int:
     opc = 3 if set_flags else 0
-    return (sf << 31) | (opc << 29) | 0x12000000 | ((rn & 0x1F) << 5) | (rd & 0x1F)
+    n_bit = 1 if sf else 0
+    return (sf << 31) | (opc << 29) | 0x12000000 | (n_bit << 22) | ((rn & 0x1F) << 5) | (rd & 0x1F)
 
 
 def _logical_reg(opc: int, n_bit: int, rd: int, rn: int, rm: int, *, sf: int = 0) -> int:
@@ -649,6 +650,44 @@ def test_scan_arm64_supports_seed_catalog_and_ghidra_function_manager() -> None:
 # ---------------------------------------------------------------------------
 # Tests: 3. Decompiler Choke Shield
 # ---------------------------------------------------------------------------
+
+
+def test_bcf_64bit_and_imm1_and_tbnz_bit32_distinction() -> None:
+    """64-bit AND Xd, Xn, #1 (sf=1, N=1) triggers BCF opaque predicate; TBNZ #32 (b5=1, b40=0) does not."""
+    base_va = 0x60000
+
+    # Function 1: 64-bit SUB #1 + MUL + AND X3, X2, #1 + CBZ X3 -> 1 opaque predicate
+    insns_64: list[int] = [
+        _sub_imm(1, 0, 1, sf=1),
+        _mul(2, 0, 1, sf=1),
+        _and_imm1(3, 2, sf=1, set_flags=False),
+    ]
+    pc = base_va + len(insns_64) * 4
+    insns_64.append(_cbz(pc, pc + 8, 3, sf=1))
+    insns_64.extend([_NOP, _RET])
+    code_64 = _pack(insns_64)
+
+    # Function 2: SUB #1 + MUL + TBNZ X2, #32 (bit 32, NOT bit 0) -> 0 opaque predicates
+    insns_b32: list[int] = [
+        _sub_imm(1, 0, 1, sf=1),
+        _mul(2, 0, 1, sf=1),
+    ]
+    pc2 = base_va + len(insns_b32) * 4
+    insns_b32.append(_tbnz(pc2, pc2 + 8, 2, bit=32))
+    insns_b32.extend([_NOP, _NOP, _RET])
+    code_b32 = _pack(insns_b32)
+
+    f64 = scan_arm64_ollvm_functions(
+        code_64, [(base_va, base_va + len(code_64), "bcf_64")], base_address=base_va
+    )[0]
+    fb32 = scan_arm64_ollvm_functions(
+        code_b32, [(base_va, base_va + len(code_b32), "tbnz_bit32")], base_address=base_va
+    )[0]
+
+    assert f64.opaque_predicate_count == 1
+    assert f64.bcf_score >= 40
+    assert fb32.opaque_predicate_count == 0
+    assert fb32.bcf_score == 0
 
 
 def test_should_shield_decompile_decisions() -> None:

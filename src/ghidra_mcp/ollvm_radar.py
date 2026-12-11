@@ -65,7 +65,7 @@ _CBZ_BASE = 0x34000000
 _TBZ_MASK = 0x7E000000
 _TBZ_BASE = 0x36000000
 # TBZ/TBNZ testing bit #0 specifically (b5=0, b40=0)
-_TBZ_BIT0_MASK = 0x7EF80000
+_TBZ_BIT0_MASK = 0xFEF80000
 
 # Conditional select (CSEL / CSINC / CSINV / CSNEG)
 _CSEL_MASK = 0x3FE00800
@@ -97,8 +97,8 @@ _SUB_IMM_UNSHIFTED_BASE = 0x51000000
 # MUL (MADD Rd, Rn, Rm, XZR/WZR)
 _MUL_MASK = 0x7FE0FC00
 _MUL_BASE = 0x1B007C00
-# AND / ANDS (TST) Rd, Rn, #1 (N=0, immr=0, imms=0)
-_AND_IMM1_MASK = 0x1FFFFC00
+# AND / ANDS (TST) Rd, Rn, #1 (immr=0, imms=0; N==sf: 0 for 32-bit, 1 for 64-bit)
+_AND_IMM1_MASK = 0x1FBFFC00
 _AND_IMM1_BASE = 0x12000000
 
 # MBA bitwise / arithmetic primitives
@@ -1100,8 +1100,8 @@ def _scan_arm64_function_words(
 
         # --- 12. Logical (immediate): AND/ORR/EOR/ANDS ---
         if (word & _LOGICAL_IMM_MASK) == _LOGICAL_IMM_BASE:
-            # Check for AND/TST #1 (BCF opaque predicate)
-            if (word & _AND_IMM1_MASK) == _AND_IMM1_BASE:
+            # Check for AND/TST #1 (BCF opaque predicate): N must equal sf
+            if (word & _AND_IMM1_MASK) == _AND_IMM1_BASE and ((word >> 31) & 1) == ((word >> 22) & 1):
                 opc = (word >> 29) & 0x3
                 if opc == 0 or opc == 3:
                     last_and1_idx = idx

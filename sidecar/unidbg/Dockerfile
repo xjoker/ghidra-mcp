@@ -4,7 +4,7 @@
 FROM maven:3.9.9-eclipse-temurin-21 AS unidbg-upstream
 
 ARG UNIDBG_GIT_REPO=https://github.com/zhkl0228/unidbg.git
-ARG UNIDBG_GIT_REF=5d875ee0
+ARG UNIDBG_GIT_REF=5d875ee0c6d4250664a2a01705cf94e76c4c3951
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \

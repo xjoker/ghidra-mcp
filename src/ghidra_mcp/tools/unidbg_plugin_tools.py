@@ -1212,21 +1212,26 @@ def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
     pid = str(program_id).strip()
     if not pid:
         return 0
-    # 1. Open program fast path
-    for attr in ("get", "get_program", "program_for", "resolve_program"):
-        fn = getattr(workspace, attr, None)
-        if callable(fn):
-            try:
-                rec = fn(pid)
-                prog = getattr(rec, "program", rec)
-                if prog is not None and hasattr(prog, "getImageBase"):
-                    base = prog.getImageBase()
-                    if base is not None and hasattr(base, "getOffset"):
-                        val = int(base.getOffset())
-                        if val > 0:
-                            return val
-            except Exception:
-                pass
+    # 1. Open program fast path (FlatProgramAPI or Program)
+    contains_fn = getattr(workspace, "contains", None)
+    if not callable(contains_fn) or contains_fn(pid):
+        for attr in ("get", "get_program", "program_for", "resolve_program"):
+            fn = getattr(workspace, attr, None)
+            if callable(fn):
+                try:
+                    rec = fn(pid)
+                    if rec is not None and callable(getattr(rec, "getCurrentProgram", None)):
+                        prog = rec.getCurrentProgram()
+                    else:
+                        prog = getattr(rec, "program", rec)
+                    if prog is not None and hasattr(prog, "getImageBase"):
+                        base = prog.getImageBase()
+                        if base is not None and hasattr(base, "getOffset"):
+                            val = int(base.getOffset())
+                            if val > 0:
+                                return val
+                except Exception:
+                    pass
     # 2. Restorable metadata fallback
     try:
         _, meta = _lookup_program_source(workspace, pid)

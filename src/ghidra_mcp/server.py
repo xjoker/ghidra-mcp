@@ -952,6 +952,7 @@ def build_server_instructions(
     triage_enabled: bool = False,
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
+    symexec_enabled: bool = False,
 ) -> str:
     """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
 
@@ -982,6 +983,13 @@ def build_server_instructions(
         if jadx_enabled
         else ""
     )
+    symexec_block = (
+        "- **有界符号执行与反混淆（sym_analyze / sym.*）**：遇到 MBA 算术混淆、不透明谓词、算术间接跳转（`br`）或指令追踪切片时，"
+        "可调用 `sym_analyze(action='simplify_mba'|'prove_opaque'|'solve_path'|'slice_trace'|'solve_indirect'|'solve_constraints'|'status'|'help')` "
+        "或在 `ghidra_exec` 中使用 `sym.*`（`sym.simplify_mba` / `sym.prove_opaque` / `sym.solve_path` / `sym.slice_trace` / `sym.solve_indirect` / `sym.solve_constraints` / `sym.status`）进行锁外 Z3+Capstone 符号求解与等价性证明。\n"
+        if symexec_enabled
+        else ""
+    )
     return (
         "ghidra-mcp AI-Native 逆向工作流：\n"
         "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
@@ -991,6 +999,7 @@ def build_server_instructions(
         f"{triage_block}"
         f"{unidbg_block}"
         f"{jadx_block}"
+        f"{symexec_block}"
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 "
         "`parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / "
@@ -1006,12 +1015,14 @@ def _select_server_instructions(
     triage_enabled: bool,
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
+    symexec_enabled: bool = False,
 ) -> str:
     if not instructions:
         return build_server_instructions(
             triage_enabled=triage_enabled,
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
+            symexec_enabled=symexec_enabled,
         )
     # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为新版指南。
     legacy_markers = ("triage_behavior_matrix", "strings_list", "triage_rank_functions")
@@ -1020,6 +1031,7 @@ def _select_server_instructions(
             triage_enabled=triage_enabled,
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
+            symexec_enabled=symexec_enabled,
         )
     return instructions
 
@@ -1334,6 +1346,7 @@ def create_mcp_app(
     triage_enabled: bool = False,
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
+    symexec_enabled: bool = False,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -1367,6 +1380,7 @@ def create_mcp_app(
             triage_enabled=triage_enabled,
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
+            symexec_enabled=symexec_enabled,
         ),
         host=host,
         port=port,
@@ -1378,6 +1392,7 @@ def create_mcp_app(
         triage_enabled=triage_enabled,
         unidbg_enabled=unidbg_enabled,
         jadx_enabled=jadx_enabled,
+        symexec_enabled=symexec_enabled,
     )
     if program_guard is not None and program_locks is None:
         raise ValueError(

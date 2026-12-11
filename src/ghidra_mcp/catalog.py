@@ -28,6 +28,7 @@ from .tools.swift import register_swift_tools
 from .tools.symbols import register_symbol_tools
 from .tools.triage import register_triage_tools
 from .tools.jadx_plugin_tools import register_jadx_plugin_tools
+from .tools.symexec_plugin_tools import register_symexec_plugin_tools
 from .tools.triage_plugin_tools import register_triage_plugin_tools
 from .tools.unidbg_plugin_tools import register_unidbg_plugin_tools
 from .tools.windows import register_windows_tools
@@ -54,6 +55,16 @@ def _jadx_active(jadx_plugin: Any | None) -> bool:
     return bool(getattr(cfg, "enabled", False))
 
 
+def _symexec_active(symexec_plugin: Any | None) -> bool:
+    if symexec_plugin is None:
+        return False
+    direct = getattr(symexec_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(symexec_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
 def build_internal_registry(
     workspace: ProgramWorkspace,
     analysis_jobs: Any,
@@ -63,6 +74,7 @@ def build_internal_registry(
     triage_plugin: Any | None = None,
     unidbg_plugin: Any | None = None,
     jadx_plugin: Any | None = None,
+    symexec_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
     """注册全部底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
@@ -111,6 +123,12 @@ def build_internal_registry(
             file_store=transfer.store,
             workspace=workspace,
         )
+    if _symexec_active(symexec_plugin):
+        register_symexec_plugin_tools(
+            registry,
+            plugin=symexec_plugin,
+            workspace=workspace,
+        )
     return registry
 
 
@@ -123,9 +141,10 @@ def build_default_registry(
     triage_plugin: Any | None = None,
     unidbg_plugin: Any | None = None,
     jadx_plugin: Any | None = None,
+    symexec_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
-    """装配公开 MCP 门面（9 默认工具 + 可选 group='triage' + 可选 group='unidbg' + 可选 group='jadx' 工具）。"""
+    """装配公开 MCP 门面（9 默认工具 + 可选 group='triage' / 'unidbg' / 'jadx' / 'symexec' 工具）。"""
 
     internal_registry = build_internal_registry(
         workspace,
@@ -135,6 +154,7 @@ def build_default_registry(
         triage_plugin=triage_plugin,
         unidbg_plugin=unidbg_plugin,
         jadx_plugin=jadx_plugin,
+        symexec_plugin=symexec_plugin,
         program_locks=program_locks,
     )
     runner = InternalToolRunner(
@@ -145,6 +165,7 @@ def build_default_registry(
     triage_enabled = bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
     unidbg_enabled = _unidbg_active(unidbg_plugin)
     jadx_enabled = _jadx_active(jadx_plugin)
+    symexec_enabled = _symexec_active(symexec_plugin)
     groups: list[str] = []
     if triage_enabled:
         groups.append("triage")
@@ -152,6 +173,8 @@ def build_default_registry(
         groups.append("unidbg")
     if jadx_enabled:
         groups.append("jadx")
+    if symexec_enabled:
+        groups.append("symexec")
     enabled_groups = tuple(groups)
     facade_kwargs: dict[str, Any] = {
         "workspace": workspace,
@@ -163,6 +186,8 @@ def build_default_registry(
         facade_kwargs["unidbg_plugin"] = unidbg_plugin
     if "jadx_plugin" in facade_sig.parameters:
         facade_kwargs["jadx_plugin"] = jadx_plugin
+    if "symexec_plugin" in facade_sig.parameters:
+        facade_kwargs["symexec_plugin"] = symexec_plugin
     if "file_store" in facade_sig.parameters:
         facade_kwargs["file_store"] = transfer.store
     public_registry = build_facade_registry(

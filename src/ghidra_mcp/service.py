@@ -43,6 +43,7 @@ from .server import (
 from .telemetry import ToolTelemetry
 from .tools.navigation import unsigned_bytes
 from .jadx_plugin import JadxPlugin, JadxPluginConfig
+from .symexec_plugin import SymExecPlugin, SymExecPluginConfig
 from .triage_plugin import TriagePlugin, TriagePluginConfig
 from .unidbg_plugin import UnidbgPlugin, UnidbgPluginConfig
 
@@ -110,6 +111,7 @@ class MCPService:
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
     jadx_plugin: JadxPlugin | None = None
+    symexec_plugin: SymExecPlugin | None = None
     prewarm: PreWarmCoordinator | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
@@ -180,6 +182,10 @@ class MCPService:
                                 close_jadx = getattr(self.jadx_plugin, "close", None)
                                 if callable(close_jadx):
                                     close_jadx()
+                            if self.symexec_plugin is not None:
+                                close_symexec = getattr(self.symexec_plugin, "close", None)
+                                if callable(close_symexec):
+                                    close_symexec()
                             self.storage_lock.release()
                             _LOGGER.info("shutdown: finished")
 
@@ -324,6 +330,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
     jadx_plugin: JadxPlugin | None = None
+    symexec_plugin: SymExecPlugin | None = None
     started_at = time.time()
     try:
         observability = ObservabilityManager(
@@ -362,6 +369,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         jadx_enabled = bool(
             getattr(jadx_plugin, "enabled", getattr(jadx_plugin.config, "enabled", False))
         )
+        symexec_plugin = SymExecPlugin(SymExecPluginConfig.from_env())
+        symexec_enabled = bool(
+            getattr(symexec_plugin, "enabled", getattr(symexec_plugin.config, "enabled", False))
+        )
         set_close_hook = getattr(workspace, "set_close_hook", None)
         if callable(set_close_hook):
             set_close_hook(triage_plugin.clear_program)
@@ -373,6 +384,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             triage_plugin=triage_plugin,
             unidbg_plugin=unidbg_plugin,
             jadx_plugin=jadx_plugin,
+            symexec_plugin=symexec_plugin,
             program_locks=program_locks,
         )
         telemetry = ToolTelemetry(
@@ -385,6 +397,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             stats["triage_plugin"] = triage_plugin.status_summary()
             stats["unidbg_plugin"] = unidbg_plugin.status_summary()
             stats["jadx_plugin"] = jadx_plugin.status_summary()
+            stats["symexec_plugin"] = symexec_plugin.status_summary()
             stats["hardware"] = hardware_profile.summary()
             stats["prewarm"] = prewarm.stats()
             return stats
@@ -424,6 +437,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             triage_enabled=triage_plugin.enabled,
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
+            symexec_enabled=symexec_enabled,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -449,6 +463,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             triage_plugin=triage_plugin,
             unidbg_plugin=unidbg_plugin,
             jadx_plugin=jadx_plugin,
+            symexec_plugin=symexec_plugin,
             prewarm=prewarm,
         )
         service_ref[0] = service
@@ -477,5 +492,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
                     close_jadx = getattr(jadx_plugin, "close", None)
                     if callable(close_jadx):
                         close_jadx()
+                if symexec_plugin is not None:
+                    close_symexec = getattr(symexec_plugin, "close", None)
+                    if callable(close_symexec):
+                        close_symexec()
                 storage_lock.release()
         raise

@@ -1,0 +1,62 @@
+# Hardened 2-worker SymExec (Z3 + Capstone + SymPy) UDS sidecar pool for ghidra-mcp.
+#
+# Usage:
+#   mkdir -p /var/run/ghidra-mcp-symexec && chmod 0777 /var/run/ghidra-mcp-symexec
+#   docker compose -f docker-compose.symexec.yml up -d --build
+#
+# Then enable in ghidra-mcp:
+#   GHIDRA_MCP_SYMEXEC_ENABLED=true
+#   GHIDRA_MCP_SYMEXEC_SOCKET_DIR=/run/symexec
+
+x-symexec-worker: &symexec-worker
+  build:
+    context: ./sidecar/symexec
+    dockerfile: Dockerfile
+    args:
+      PIP_MIRROR_URL: ${PIP_MIRROR_URL:-}
+  image: ${SYMEXEC_IMAGE:-ghidra-mcp-symexec-worker:latest}
+  network_mode: none
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=128m
+  mem_limit: 2g
+  memswap_limit: 2g
+  cpus: 2.0
+  pids_limit: 64
+  volumes:
+    - ${SYMEXEC_SOCKET_HOST_DIR:-/var/run/ghidra-mcp-symexec}:/run/symexec:rw
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "python3",
+        "-c",
+        "import os, socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3); s.connect(os.environ['SYMEXEC_SOCKET_PATH']); s.sendall(b'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n'); resp = s.recv(4096); s.close(); sys.exit(0 if b'200 OK' in resp and b'\"status\":\"ok\"' in resp else 1)",
+      ]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
+
+services:
+  symexec-worker-1:
+    <<: *symexec-worker
+    container_name: symexec-worker-1
+    environment:
+      SYMEXEC_SOCKET_PATH: /run/symexec/worker-1.sock
+
+  symexec-worker-2:
+    <<: *symexec-worker
+    container_name: symexec-worker-2
+    environment:
+      SYMEXEC_SOCKET_PATH: /run/symexec/worker-2.sock

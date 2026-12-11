@@ -11,6 +11,7 @@ def register_prompts(
     triage_enabled: bool = False,
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
+    symexec_enabled: bool = False,
 ) -> None:
     """在 FastMCP 上注册全生命周期逆向工程 Prompt（按需拉取，不占 tools/list 上下文）。"""
 
@@ -168,6 +169,13 @@ def register_prompts(
                 f"`search(program_id='{program_id}', kind='magic_tables')` 与 `inspect(kind='falsify')` 静态验证；\n"
             )
         )
+        sym_steps = (
+            f"2b. 有界符号执行去混淆：遇到复杂 MBA 表达式、不透明谓词、算术间接跳转或指令追踪切片时，"
+            f"直接调用 `sym_analyze(action='simplify_mba'|'prove_opaque'|'solve_indirect'|'slice_trace'|'solve_path', program_id='{program_id}', ...)` "
+            "或在 `ghidra_exec` 中用 `sym.*` 批量求解并用 Z3 证明等价性；\n"
+            if symexec_enabled
+            else ""
+        )
         addr_hint = f"（优先聚焦 `{target_address}`）" if target_address else ""
         return (
             f"请对混淆二进制 `program_id={program_id}`{addr_hint} 按动静协同闭环高效剖析，避免在混淆汇编中迷失：\n"
@@ -175,6 +183,7 @@ def register_prompts(
             "超大 CFF 函数直接 `decompile` 会被自动门禁拦截（确需强制反编译时再传 `force=True`）；\n"
             f"2. 静态去混淆：对热点函数调用 `inspect(program_id='{program_id}', kind='deobfuscate', target='<addr>')`"
             "（默认紧凑输出；简化 MBA 传 `args={'mode': 'mba'}`）；\n"
+            f"{sym_steps}"
             f"{dyn_steps}"
             f"5. 安全写回与可逆回滚：将还原的跳表边通过 `edit(program_id='{program_id}', action='apply_deobfuscation', ...)` "
             "写回 `COMPUTED_JUMP`（或用 `apply_unpack` 贴回脏页与 `RegisterNatives` 命名），随后再 `decompile` 读干净伪代码；"

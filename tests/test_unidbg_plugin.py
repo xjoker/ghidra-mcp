@@ -2415,5 +2415,257 @@ def test_explicit_apk_path_does_not_infer_package_name_from_different_parent_apk
     asyncio.run(_run())
 
 
+def test_rb142_row58_top_level_secondary_args_and_br_offsets_dict_normalization(
+    uds_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """RB142 Row 58: 顶层二级参数归并至 args，且 br_offsets 支持对象元素规范化与清晰报错。"""
+
+    captured_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if path == "/health":
+            return 200, {"status": "ok"}
+        if path == "/v1/jobs" and body is not None:
+            captured_specs.append(body)
+            return 200, {"ok": True, "status": "ok", "observed_edges": []}
+        return 404, {}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    files_mount="/files",
+                    timeout_seconds=10.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            reg = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(reg, None, plugin)
+            tool = reg.get("unidbg_emulate")
+            assert tool is not None
+
+            # 1. Top-level setup_calls / stop_on_setup_error / br_offsets (with dict) / br_regs / max_hits_per_site / capture_dirty / read_memory
+            res = await tool.handler(
+                action="resolve_indirect",
+                target="/files/libdemo.so",
+                br_offsets=[
+                    {"offset": "0x1040", "reg": "X8"},
+                    {"address": 0x1100},
+                    "0x1040",
+                ],
+                br_regs={"0x1100": "x9"},
+                max_hits_per_site=64,
+                setup_calls=[{"entry": "0x200", "call_args": [1]}],
+                stop_on_setup_error=False,
+                capture_dirty=True,
+                read_memory=[{"address": "0x300", "size": 16}],
+            )
+            assert res["ok"] is True
+            spec = captured_specs[-1]
+            assert spec["br_offsets"] == ["0x1040", "0x1100"]
+            assert spec["br_regs"] == {"0x1040": "x8", "0x1100": "x9"}
+            assert spec["max_hits_per_site"] == 64
+            assert spec["setup_calls"] == [{"entry": "0x200", "call_args": [1]}]
+            assert spec["stop_on_setup_error"] is False
+            assert spec["capture_dirty"] is True
+            assert spec["read_memory"] == [{"address": "0x300", "size": 16}]
+
+            # 2. Existing args key is preserved when both top-level and args specify it
+            res2 = await tool.handler(
+                action="resolve_indirect",
+                target="/files/libdemo.so",
+                br_offsets=["0x9999"],
+                max_hits_per_site=10,
+                args={"br_offsets": ["0x2000"], "max_hits_per_site": 20},
+            )
+            assert res2["ok"] is True
+            assert captured_specs[-1]["br_offsets"] == ["0x2000"]
+            assert captured_specs[-1]["max_hits_per_site"] == 20
+
+            # 3. Invalid dict in br_offsets raises clear ToolInputError
+            with pytest.raises(ToolInputError, match="offset"):
+                await tool.handler(
+                    action="resolve_indirect",
+                    target="/files/libdemo.so",
+                    br_offsets=[{"foo": "bar"}],
+                )
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_rb142_row59_rules_schema_self_description_and_help_topics(tmp_path: Path) -> None:
+    """RB142 Row 59: rules 空库 list 返回 schema_hint，支持 op='help' 与 help(topic='rules')。"""
+
+    plugin = UnidbgPlugin(
+        UnidbgPluginConfig(
+            enabled=True,
+            rules_dir=tmp_path / "rules",
+            timeout_seconds=10.0,
+            queue_wait_seconds=1.0,
+        )
+    )
+    reg = ToolRegistry(enabled_groups=("unidbg",))
+    register_unidbg_plugin_tools(reg, None, plugin)
+    tool = reg.get("unidbg_emulate")
+    assert tool is not None
+
+    async def _run() -> None:
+        # 1. Empty rules list includes schema_hint with copy-pasteable example
+        empty_list = await tool.handler(action="rules", args={"op": "list"})
+        assert empty_list["ok"] is True
+        assert empty_list["count"] == 0
+        assert empty_list["keys"] == []
+        assert "schema_hint" in empty_list
+        hint = empty_list["schema_hint"]
+        assert {"list", "get", "save", "delete", "help"}.issubset(set(hint["ops"].keys()))
+        assert "match_keys" in hint
+        assert "return_types_and_value_formats" in hint
+        assert "bytes_hex" in hint["return_types_and_value_formats"]
+        example = hint["example_save_call"]
+        assert example["action"] == "rules"
+        assert example["args"]["op"] == "save"
+
+        # 2. Copy-pasteable example works directly with rules save
+        saved = await tool.handler(**example)
+        assert saved["ok"] is True
+        assert saved["op"] == "save"
+        assert saved["rules"]["t/b->a(I[B)[B"]["hex"] == "deadbeef01020304"
+
+        # 3. Non-empty list omits schema_hint
+        non_empty_list = await tool.handler(action="rules", args={"op": "list"})
+        assert non_empty_list["count"] == 1
+        assert "schema_hint" not in non_empty_list
+
+        # 4. rules op='help'
+        rules_help = await tool.handler(action="rules", args={"op": "help"})
+        assert rules_help["ok"] is True
+        assert rules_help["op"] == "help"
+        assert "schema" in rules_help
+        assert "example_save_call" in rules_help["schema"]
+
+        # 5. action='help' & action='help' with topic='rules' / 'batch_oracle'
+        full_help = await tool.handler(action="help")
+        assert "rules_schema" in full_help
+        assert "batch_oracle_output_schema" in full_help
+
+        topic_rules = await tool.handler(action="help", args={"topic": "rules"})
+        assert topic_rules["topic"] == "rules"
+        assert "rules_schema" in topic_rules
+        assert "action_spec" in topic_rules
+
+        topic_oracle = await tool.handler(action="help", args={"topic": "batch_oracle"})
+        assert topic_oracle["topic"] == "batch_oracle"
+        assert "batch_oracle_output_schema" in topic_oracle
+
+    asyncio.run(_run())
+
+    # Sandbox emu.help(topic="rules") also works
+    emu = build_emu_sandbox_api(plugin, workspace=None)
+    sandbox_rules_help = emu["help"](topic="rules")
+    assert sandbox_rules_help["topic"] == "rules"
+    assert "rules_schema" in sandbox_rules_help
+
+
+def test_rb142_row60_batch_oracle_result_normalization(uds_dir: Path) -> None:
+    """RB142 Row 60: batch_oracle 返回统一 results schema（ok/index/return_type/result/value_hex/error）。"""
+
+    from ghidra_mcp.tools.unidbg_plugin_tools import _normalize_batch_oracle_result
+
+    # 1. Direct unit tests across UniversalHarness + variant hex field shapes
+    raw_resp = {
+        "ok": True,
+        "status": "ok",
+        "batch_results": [
+            {"ok": True, "result": {"type": "[B", "hex": "DEADBEEF", "base64": "3q2+7w==", "utf8": "..."}},
+            {"ok": True, "result": {"type": "int", "value": 42, "hex_value": "0x2a"}},
+            {"ok": True, "result": {"type": "long", "value": 4096}},
+            {"ok": True, "result": {"int_value": 255, "hex_value": "0xff"}},
+            {"ok": True, "result": {"type": "java/lang/String", "value": "hello"}},
+            {"ok": True, "result": {"type": "boolean", "value": True}},
+            {"ok": True, "bytes_hex": "CAFEBABE"},
+            {"ok": True, "data_hex": "01020304"},
+            {"ok": True, "result_hex": "aabbccdd"},
+            {"ok": True, "result": {"type": "[B", "base64": "AQID"}},
+            {"ok": False, "error": "NullPointerException"},
+        ],
+    }
+    norm = _normalize_batch_oracle_result(raw_resp)
+    rows = norm["results"]
+    assert len(rows) == 11
+
+    expected_keys = {"ok", "index", "return_type", "result", "value_hex", "error"}
+    for idx, row in enumerate(rows):
+        assert expected_keys.issubset(set(row.keys()))
+        assert row["index"] == idx
+
+    assert rows[0] == {"ok": True, "index": 0, "return_type": "bytes", "result": "deadbeef", "value_hex": "deadbeef", "error": None}
+    assert rows[1] == {"ok": True, "index": 1, "return_type": "int", "result": 42, "value_hex": "0x2a", "error": None}
+    assert rows[2] == {"ok": True, "index": 2, "return_type": "long", "result": 4096, "value_hex": "0x1000", "error": None}
+    assert rows[3] == {"ok": True, "index": 3, "return_type": "int", "result": 255, "value_hex": "0xff", "error": None}
+    assert rows[4] == {"ok": True, "index": 4, "return_type": "string", "result": "hello", "value_hex": None, "error": None}
+    assert rows[5] == {"ok": True, "index": 5, "return_type": "bool", "result": True, "value_hex": None, "error": None}
+    assert rows[6] == {"ok": True, "index": 6, "return_type": "bytes", "result": "cafebabe", "value_hex": "cafebabe", "error": None}
+    assert rows[7] == {"ok": True, "index": 7, "return_type": "bytes", "result": "01020304", "value_hex": "01020304", "error": None}
+    assert rows[8] == {"ok": True, "index": 8, "return_type": "bytes", "result": "aabbccdd", "value_hex": "aabbccdd", "error": None}
+    assert rows[9] == {"ok": True, "index": 9, "return_type": "bytes", "result": "010203", "value_hex": "010203", "error": None}
+    assert rows[10] == {"ok": False, "index": 10, "return_type": None, "result": None, "value_hex": None, "error": "NullPointerException"}
+
+    # 2. End-to-end UDS round-trip verifies dispatch calls _normalize_batch_oracle_result
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if path == "/health":
+            return 200, {"status": "ok"}
+        if path == "/v1/jobs" and body is not None:
+            return 200, {
+                "ok": True,
+                "status": "ok",
+                "batch_results": [
+                    {"ok": True, "result": {"type": "[B", "hex": "00112233"}},
+                    {"ok": False, "error": "bad input"},
+                ],
+            }
+        return 404, {}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=10.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            reg = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(reg, None, plugin)
+            tool = reg.get("unidbg_emulate")
+            assert tool is not None
+
+            res = await tool.handler(
+                action="batch_oracle",
+                target="/files/libdemo.so",
+                entry="0x1234",
+                batch_args=[["a"], ["b"]],
+            )
+            assert res["ok"] is True
+            assert res["results"] == [
+                {"ok": True, "index": 0, "return_type": "bytes", "result": "00112233", "value_hex": "00112233", "error": None},
+                {"ok": False, "index": 1, "return_type": None, "result": None, "value_hex": None, "error": "bad input"},
+            ]
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+
 
 

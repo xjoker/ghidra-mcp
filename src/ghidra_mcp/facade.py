@@ -289,6 +289,16 @@ def _jadx_active(jadx_plugin: Any | None) -> bool:
     return bool(getattr(cfg, "enabled", False))
 
 
+def _symexec_active(symexec_plugin: Any | None) -> bool:
+    if symexec_plugin is None:
+        return False
+    direct = getattr(symexec_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(symexec_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
 def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
     if isinstance(raw_result, list):
         return len(raw_result) >= max(1, limit)
@@ -307,6 +317,7 @@ def _build_api_docs(
     triage_api: dict[str, Callable[..., Any]] | None,
     emu_api: dict[str, Callable[..., Any]] | None = None,
     jadx_api: dict[str, Callable[..., Any]] | None = None,
+    sym_api: dict[str, Callable[..., Any]] | None = None,
 ) -> dict[str, str]:
     docs: dict[str, str] = {}
     for tool in internal_registry.all_tools():
@@ -333,6 +344,13 @@ def _build_api_docs(
             except (TypeError, ValueError):
                 sig = "(...)"
             docs[f"jadx.{name}"] = f"jadx.{name}{sig}"
+    if sym_api:
+        for name, fn in sym_api.items():
+            try:
+                sig = str(inspect.signature(fn))
+            except (TypeError, ValueError):
+                sig = "(...)"
+            docs[f"sym.{name}"] = f"sym.{name}{sig}"
     return docs
 
 
@@ -379,6 +397,25 @@ def _build_jadx_api(
             if "workspace" in sig.parameters:
                 return dict(builder(jadx_plugin, file_store=file_store, workspace=workspace))
             return dict(builder(jadx_plugin, file_store=file_store))
+    except ImportError:
+        pass
+    return None
+
+
+def _build_sym_api(
+    symexec_plugin: Any | None,
+    workspace: Any | None = None,
+) -> dict[str, Callable[..., Any]] | None:
+    if not _symexec_active(symexec_plugin):
+        return None
+    try:
+        module = importlib.import_module("ghidra_mcp.tools.symexec_plugin_tools")
+        builder = getattr(module, "build_sym_sandbox_api", None)
+        if callable(builder):
+            sig = inspect.signature(builder)
+            if "workspace" in sig.parameters:
+                return dict(builder(symexec_plugin, workspace=workspace))
+            return dict(builder(symexec_plugin))
     except ImportError:
         pass
     return None
@@ -529,10 +566,11 @@ def build_facade_registry(
     triage_plugin: Any | None = None,
     unidbg_plugin: Any | None = None,
     jadx_plugin: Any | None = None,
+    symexec_plugin: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
-    """构建公开的 AI-Native MCP 门面注册表（9 默认工具 + 可选 triage / emulate / jadx_analyze 工具）。"""
+    """构建公开的 AI-Native MCP 门面注册表（9 默认工具 + 可选 triage / emulate / jadx_analyze / sym_analyze 工具）。"""
 
     public = ToolRegistry(enabled_groups=enabled_groups, max_default_tools=MAX_DEFAULT_TOOLS)
 
@@ -1135,7 +1173,8 @@ def build_facade_registry(
         resolved_store = _resolve_file_store()
         emu_api = _build_emu_api(unidbg_plugin, workspace, resolved_store, runner)
         jadx_api = _build_jadx_api(jadx_plugin, resolved_store, workspace)
-        api_docs = _build_api_docs(internal_registry, triage_api, emu_api, jadx_api)
+        sym_api = _build_sym_api(symexec_plugin, workspace)
+        api_docs = _build_api_docs(internal_registry, triage_api, emu_api, jadx_api, sym_api)
         api_docs.setdefault(
             "disassemble",
             "ghidra.disassemble(program_id: str, address: str, length: int = 64, max_instructions: int = 64) "
@@ -1147,6 +1186,8 @@ def build_facade_registry(
             extra_namespaces["emu"] = emu_api
         if jadx_api:
             extra_namespaces["jadx"] = jadx_api
+        if sym_api:
+            extra_namespaces["sym"] = sym_api
 
         def _maybe_rephrase_ghidra_global_error(err: Exception) -> None:
             msg = str(err)
@@ -1337,6 +1378,11 @@ def build_facade_registry(
                     if _jadx_active(jadx_plugin)
                     else ""
                 )
+                + (
+                    "sym（Z3+Capstone 符号执行沙箱：simplify_mba/prove_opaque/solve_path/slice_trace/solve_indirect/solve_constraints/status）、"
+                    if _symexec_active(symexec_plugin)
+                    else ""
+                )
                 + "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
                 "返回 result 变量（或末表达式值）与日志；若脚本调用写入类 ghidra.* 方法则会产生相应程序写副作用。\n\n"
                 "何时使用：凡需多步过滤、跨表关联、并发反编译多个候选、多跳调用图探索或批量重命名/打标时，"
@@ -1379,6 +1425,10 @@ def build_facade_registry(
             dump_size: int | None = None,
             read_memory: list[dict[str, Any]] | None = None,
             capture_dirty: bool | None = None,
+            br_offsets: list[Any] | None = None,
+            br_regs: list[str] | None = None,
+            max_hits_per_site: int | None = None,
+            setup_calls: list[dict[str, Any]] | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
             merged_args = _copy_args(args)
@@ -1390,6 +1440,14 @@ def build_facade_registry(
                 merged_args["read_memory"] = read_memory
             if capture_dirty is not None and "capture_dirty" not in merged_args:
                 merged_args["capture_dirty"] = capture_dirty
+            if br_offsets is not None and "br_offsets" not in merged_args:
+                merged_args["br_offsets"] = br_offsets
+            if br_regs is not None and "br_regs" not in merged_args:
+                merged_args["br_regs"] = br_regs
+            if max_hits_per_site is not None and "max_hits_per_site" not in merged_args:
+                merged_args["max_hits_per_site"] = max_hits_per_site
+            if setup_calls is not None and "setup_calls" not in merged_args:
+                merged_args["setup_calls"] = setup_calls
             call_kwargs: dict[str, Any] = {
                 "action": action,
                 "target": target,
@@ -1535,6 +1593,69 @@ def build_facade_registry(
                 ),
                 handler=jadx_analyze,
                 annotations=_MUTABLE_LIFECYCLE,
+            )
+        )
+
+    if _symexec_active(symexec_plugin):
+        async def sym_analyze(
+            action: str,
+            program_id: str | None = None,
+            address: str | None = None,
+            length: int | None = None,
+            arch: str | None = None,
+            timeout_seconds: float | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> Any:
+            call_kwargs: dict[str, Any] = {
+                "action": action,
+                "program_id": program_id,
+                "address": address,
+                "length": length,
+                "arch": arch,
+                "timeout_seconds": timeout_seconds,
+                "args": _copy_args(args) or None,
+            }
+            _resolve_id_kwargs(call_kwargs)
+            if internal_registry.get("sym_analyze") is not None:
+                params = _tool_params(internal_registry, "sym_analyze")
+                forwarded: dict[str, Any] = {}
+                extra_args = dict(call_kwargs.get("args") or {})
+                for key, val in call_kwargs.items():
+                    if key == "args":
+                        continue
+                    if key in params:
+                        forwarded[key] = val
+                    elif val is not None and key not in extra_args:
+                        extra_args[key] = val
+                if "args" in params:
+                    forwarded["args"] = extra_args or None
+                return await runner.run_async("sym_analyze", forwarded)
+            from .tools.symexec_plugin_tools import _dispatch_symexec_action
+
+            return await _dispatch_symexec_action(
+                plugin=symexec_plugin,
+                workspace=workspace,
+                **call_kwargs,
+            )
+
+        public.register(
+            ToolDefinition(
+                name="sym_analyze",
+                group="symexec",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "隔离 Z3+Capstone+SymPy 有界符号执行与 MBA/不透明谓词去混淆侧车统一入口（仅显式启用 symexec 插件后暴露，严格锁外执行，只读）。\n\n"
+                    "输入输出与副作用：按 action 分发到 simplify_mba（MBA 表达式化简与 Z3 等价性证明）、"
+                    "prove_opaque（不透明谓词恒真/恒假判定与反例见证）、solve_path（有界路径约束求解）、"
+                    "slice_trace（指令追踪后向切片与化简）、solve_indirect（算术间接跳转目标解析）、"
+                    "solve_constraints（通用位向量约束求解）、status（worker 池状态）与 help；"
+                    "传入 program_id 与 address 时自动从 Ghidra 读取字节与架构；只读，不修改程序。\n\n"
+                    "何时使用：遇到 MBA 算术混淆、不透明谓词、算术间接跳转或需 Z3 约束求解时调用；"
+                    "亦可在 ghidra_exec 沙箱中直接调用 sym.* 方法；不确定参数时传 action='help'。"
+                ),
+                handler=sym_analyze,
+                annotations=_READ_ONLY,
             )
         )
 

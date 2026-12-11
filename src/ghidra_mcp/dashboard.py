@@ -1280,6 +1280,183 @@ def _collect_jadx_plugin(
     }
 
 
+def _collect_symexec_plugin(
+    service: Any,
+    telemetry_snapshot: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = (),
+    *,
+    secret_literals: tuple[str, ...] = (),
+    host_roots: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    if isinstance(telemetry_snapshot, Mapping):
+        raw_tools = telemetry_snapshot.get("tools")
+        if isinstance(raw_tools, Mapping):
+            telemetry_tools: Sequence[Mapping[str, Any]] = [
+                {"tool": str(k), **v}
+                for k, v in raw_tools.items()
+                if isinstance(v, Mapping)
+            ]
+        elif isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
+            telemetry_tools = [t for t in raw_tools if isinstance(t, Mapping)]
+        else:
+            telemetry_tools = ()
+    elif isinstance(telemetry_snapshot, Sequence) and not isinstance(telemetry_snapshot, (str, bytes)):
+        telemetry_tools = telemetry_snapshot
+    else:
+        telemetry_tools = ()
+
+    s_metrics = _aggregate_plugin_tool_metrics(telemetry_tools, "sym")
+    plugin = getattr(service, "symexec_plugin", None) or getattr(service, "symexec", None)
+    if plugin is None:
+        return {
+            "name": "symexec",
+            "label": "SymExec (Z3+Capstone) Pool",
+            "enabled": False,
+            "status": "DISABLED",
+            "workers_total": 0,
+            "workers_healthy": 0,
+            "workers_busy": 0,
+            "worker_slots": [],
+            "calls": s_metrics["calls"],
+            "errors": s_metrics["errors"],
+            "success_rate": s_metrics["success_rate"],
+            "avg_latency_ms": s_metrics["avg_latency_ms"],
+            "p95_latency_ms": s_metrics["p95_latency_ms"],
+        }
+
+    summary: dict[str, Any] = {}
+    for fn_name in ("stats", "status_summary", "status"):
+        fn = getattr(plugin, fn_name, None)
+        if callable(fn):
+            try:
+                raw = fn()
+                if isinstance(raw, Mapping):
+                    for k, v in raw.items():
+                        if k not in summary:
+                            summary[k] = v
+            except Exception:
+                continue
+
+    enabled = bool(summary.get("enabled", getattr(plugin, "enabled", False)))
+
+    raw_slots = summary.get("worker_slots")
+    if not isinstance(raw_slots, Sequence) or isinstance(raw_slots, (str, bytes)):
+        raw_slots = summary.get("workers")
+    worker_slots: list[dict[str, Any]] = []
+    if isinstance(raw_slots, Sequence) and not isinstance(raw_slots, (str, bytes)):
+        for idx, slot in enumerate(raw_slots[:32]):
+            if isinstance(slot, Mapping):
+                raw_state = str(slot.get("state") or slot.get("status") or "").lower()
+                if not raw_state:
+                    if slot.get("busy"):
+                        raw_state = "busy"
+                    elif slot.get("healthy") is False:
+                        raw_state = "down"
+                    else:
+                        raw_state = "idle"
+                if raw_state in {"busy", "running", "active"}:
+                    slot_state = "busy"
+                elif raw_state in {"down", "unhealthy", "error", "dead", "offline", "open"}:
+                    slot_state = "down"
+                else:
+                    slot_state = "idle"
+                slot_id = _redact_text(
+                    slot.get("id") or slot.get("worker_id") or slot.get("name") or f"s{idx + 1}",
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=24,
+                )
+                worker_slots.append({"id": slot_id, "state": slot_state})
+            elif isinstance(slot, str):
+                worker_slots.append({"id": f"s{idx + 1}", "state": "idle"})
+
+    workers_total = int(
+        summary.get("workers_total", summary.get("pool_size", len(worker_slots))) or 0
+    )
+    workers_busy = int(
+        summary.get(
+            "workers_busy",
+            sum(1 for s in worker_slots if s["state"] == "busy"),
+        )
+        or 0
+    )
+    workers_healthy = int(
+        summary.get(
+            "workers_healthy",
+            sum(1 for s in worker_slots if s["state"] != "down")
+            if worker_slots
+            else workers_total,
+        )
+        or 0
+    )
+
+    if not worker_slots and workers_total > 0:
+        capped_total = min(workers_total, 32)
+        busy_n = min(workers_busy, capped_total)
+        healthy_n = min(workers_healthy, capped_total)
+        idle_n = max(0, healthy_n - busy_n)
+        down_n = max(0, capped_total - healthy_n)
+        for i in range(busy_n):
+            worker_slots.append({"id": f"s{i + 1}", "state": "busy"})
+        for i in range(idle_n):
+            worker_slots.append({"id": f"s{busy_n + i + 1}", "state": "idle"})
+        for i in range(down_n):
+            worker_slots.append({"id": f"s{busy_n + idle_n + i + 1}", "state": "down"})
+
+    if not enabled:
+        status = "DISABLED"
+    elif workers_total <= 0 or workers_healthy <= 0:
+        status = "DISCONNECTED"
+    elif workers_healthy < workers_total:
+        status = "DEGRADED"
+    else:
+        status = "CONNECTED"
+
+    raw_calls = summary.get("total_jobs", summary.get("total_calls", summary.get("calls")))
+    raw_errors = summary.get(
+        "failed_jobs",
+        summary.get("failed_calls", summary.get("errors", summary.get("total_errors"))),
+    )
+    calls = int(
+        raw_calls
+        if isinstance(raw_calls, (int, float))
+        else s_metrics["calls"]
+        or 0
+    )
+    errors = int(
+        raw_errors
+        if isinstance(raw_errors, (int, float))
+        else s_metrics["errors"]
+        or 0
+    )
+    raw_avg_lat = summary.get("avg_latency_ms")
+    if isinstance(raw_avg_lat, (int, float)) and float(raw_avg_lat) > 0:
+        avg_latency_ms = round(float(raw_avg_lat), 1)
+    else:
+        avg_latency_ms = s_metrics["avg_latency_ms"]
+    raw_p95_lat = summary.get("p95_latency_ms")
+    if isinstance(raw_p95_lat, (int, float)) and float(raw_p95_lat) > 0:
+        p95_latency_ms = round(float(raw_p95_lat), 1)
+    else:
+        p95_latency_ms = s_metrics["p95_latency_ms"]
+    success_rate = round((max(0, calls - errors) / calls) * 100.0, 1) if calls > 0 else None
+
+    return {
+        "name": "symexec",
+        "label": "SymExec (Z3+Capstone) Pool",
+        "enabled": enabled,
+        "status": status,
+        "workers_total": workers_total,
+        "workers_healthy": workers_healthy,
+        "workers_busy": workers_busy,
+        "worker_slots": worker_slots,
+        "calls": calls,
+        "errors": errors,
+        "success_rate": success_rate,
+        "avg_latency_ms": avg_latency_ms,
+        "p95_latency_ms": p95_latency_ms,
+    }
+
+
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -1542,6 +1719,12 @@ def collect_dashboard_snapshot(
         secret_literals=secret_literals,
         host_roots=host_roots,
     )
+    symexec_status = _collect_symexec_plugin(
+        service,
+        telemetry["tools"],
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
 
     active_jobs = sum(1 for j in jobs if j["status"] in {"running", "queued", "cancelling"})
     completed_jobs = sum(1 for j in jobs if j["status"] == "completed")
@@ -1551,6 +1734,7 @@ def collect_dashboard_snapshot(
         triage_status["status"] == "BREAKER OPEN"
         or unidbg_status["status"] == "BREAKER OPEN"
         or jadx_status["status"] in {"DEGRADED", "DISCONNECTED"}
+        or symexec_status["status"] in {"DEGRADED", "DISCONNECTED"}
     ):
         engine_status = "degraded"
     elif active_jobs > 0 or decompiler_pool["active"] > 0:
@@ -1609,6 +1793,7 @@ def collect_dashboard_snapshot(
             "triage": triage_status,
             "unidbg": unidbg_status,
             "jadx": jadx_status,
+            "symexec": symexec_status,
         },
         "recent_errors": telemetry["recent_errors"],
     }
@@ -2998,11 +3183,12 @@ tbody tr:last-child td {
     const triage = plugins.triage || { label: "Triage Decision Engine", status: "DISABLED" };
     const unidbg = plugins.unidbg || { label: "Unidbg Sidecar Pool", status: "DISABLED" };
     const jadx = plugins.jadx || { label: "Delamain (JADX) Pool", status: "DISABLED" };
+    const symexec = plugins.symexec || { label: "SymExec (Z3+Capstone) Pool", status: "DISABLED" };
 
-    const enabledCount = [triage, unidbg, jadx].filter(function (p) { return Boolean(p && p.enabled); }).length;
+    const enabledCount = [triage, unidbg, jadx, symexec].filter(function (p) { return Boolean(p && p.enabled); }).length;
     const metaEl = $("plugins-meta");
     if (metaEl) {
-      metaEl.textContent = enabledCount + "/3 enabled";
+      metaEl.textContent = enabledCount + "/4 enabled";
     }
 
     const tCalls = Number(triage.calls || 0);
@@ -3060,6 +3246,23 @@ tbody tr:last-child td {
         }).join("") + "</div>"
       : "";
 
+    const sTotal = Number(symexec.workers_total || 0);
+    const sHealthy = Number(symexec.workers_healthy || 0);
+    const sBusy = Number(symexec.workers_busy || 0);
+    const sCalls = Number(symexec.calls || 0);
+    const sErrors = Number(symexec.errors || 0);
+    const sSuccess = symexec.success_rate != null ? Number(symexec.success_rate).toFixed(1) + "%" : "--";
+    const sLat = Number(symexec.avg_latency_ms || 0) > 0 ? fmtMs(symexec.avg_latency_ms) : "--";
+    const sP95 = Number(symexec.p95_latency_ms || 0) > 0 ? fmtMs(symexec.p95_latency_ms) : "--";
+
+    const sSlots = Array.isArray(symexec.worker_slots) ? symexec.worker_slots : [];
+    const sSlotsHtml = sSlots.length > 0
+      ? '<div class="slot-dots" aria-label="SymExec worker slots">' + sSlots.map(function (s) {
+          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+
     $("plugins-container").innerHTML =
       '<div class="plugin-card">' +
         '<div class="plugin-top">' +
@@ -3104,6 +3307,20 @@ tbody tr:last-child td {
           renderKv("P95 Latency", jP95) +
         "</div>" +
         jSlotsHtml +
+      "</div>" +
+      '<div class="plugin-card">' +
+        '<div class="plugin-top">' +
+          '<span class="plugin-name" title="' + esc(symexec.label || "SymExec (Z3+Capstone) Pool") + '">' + esc(symexec.label || "SymExec (Z3+Capstone) Pool") + "</span>" +
+          pluginBadge(symexec.status) +
+        "</div>" +
+        '<div class="plugin-kv-grid">' +
+          renderKv("Workers", sHealthy + "/" + sTotal + (sBusy > 0 ? " (" + sBusy + " busy)" : "")) +
+          renderKv("Calls / Err", sCalls + " / " + sErrors) +
+          renderKv("Success", sSuccess) +
+          renderKv("Avg Latency", sLat) +
+          renderKv("P95 Latency", sP95) +
+        "</div>" +
+        sSlotsHtml +
       "</div>";
   }
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -66,7 +67,7 @@ _ARCH_ALIASES: dict[str, str] = {
 }
 _SUPPORTED_PLATFORMS = frozenset({"android", "ios"})
 _SUPPORTED_BACKENDS = frozenset({"dynarmic", "unicorn2"})
-_RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list"})
+_RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list", "help"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
 _MAX_BR_OFFSETS = 256
 _MAX_HITS_PER_SITE = 4096
@@ -132,8 +133,104 @@ def _run_coro_sync(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
-def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
+def _build_rules_schema_doc() -> dict[str, Any]:
+    """返回声明式 JNI stub 规则库的完整自描述 schema 与可复制示例（对齐 RuleJni.java）。"""
+
     return {
+        "ops": {
+            "list": "列出规则库中已保存的全部 key（sha256 / package_name）；空库时自动附带本 schema_hint。",
+            "get": "读取指定 key 的规则 JSON（别名 load）。",
+            "save": "保存/更新指定 key 的规则 JSON（别名 set）；默认 merge=True 深度合并，merge=False 全量覆盖。",
+            "delete": "删除指定 key 的持久化规则文件。",
+            "help": "返回本声明式规则 schema 与调用示例。",
+        },
+        "storage_and_precedence": (
+            "规则按 key（target 二进制 sha256 或 Android package_name）持久化为 JSON；"
+            "执行仿真时按 package_name -> sha256 -> 本次请求内联 rules 顺序深度合并（后者覆盖前者）。"
+        ),
+        "match_keys": {
+            "format": "规则 JSON 顶层键为精确 JNI 回调 signature 字符串（与 missing_jni / auto_stubbed_calls 输出一致）。",
+            "method_signature": "<class/Path>-><methodName>(<paramDescriptors>)<returnDescriptor>，例如 't/b->a(I[B)[B' 或 'com/example/App->getToken(I)Ljava/lang/String;'",
+            "field_signature": "<class/Path>-><fieldName>:<fieldDescriptor>，例如 'android/os/Build->MODEL:Ljava/lang/String;'",
+            "constructor_signature": "<class/Path>-><init>(<paramDescriptors>)V",
+        },
+        "return_types_and_value_formats": {
+            "string": "直接传字符串 'Pixel 7' 或 {'kind': 'const', 'value': 'Pixel 7'}（对齐 Ljava/lang/String; 返回描述符）。",
+            "int": "直接传整数 42 或 {'kind': 'const', 'value': 42}（对齐 I 返回描述符；也支持十六进制字符串 '0x2a'）。",
+            "long": "直接传整数 123456789 或 {'kind': 'const', 'value': 123456789}（对齐 J 返回描述符）。",
+            "bool": "直接传布尔值 true/false 或 {'kind': 'const', 'value': true}（对齐 Z 返回描述符）。",
+            "bytes_hex": "传 {'kind': 'byte_array', 'hex': 'deadbeef'}（或简写 {'hex': 'deadbeef'} / {'base64': '3q2+7w=='} / {'kind': 'byte_array', 'value': 'utf8'}，对齐 [B 返回描述符）。",
+            "int_array": "传整数列表或逗号分隔字符串（对齐 [I 返回描述符）。",
+            "null": "直接传 null 或 {'kind': 'null'}（返回 Java null）。",
+            "profile_var": "传 {'kind': 'profile_var', 'key': 'android_id'} 读取仿真器设备画像变量。",
+            "apk_field": "传 {'kind': 'apk_field', 'field': 'package_name'} 读取 APK 元数据（package_name / apk_path / apk_name）。",
+        },
+        "example_save_call": {
+            "action": "rules",
+            "package_name": "com.example.app",
+            "args": {"op": "save", "merge": True},
+            "rules": {
+                "android/os/Build->MODEL:Ljava/lang/String;": "Pixel 7",
+                "com/example/App->getBuildVersion()I": {"kind": "const", "value": 34},
+                "com/example/App->getTimestamp()J": 1700000000000,
+                "com/example/App->isDebug()Z": False,
+                "t/b->a(I[B)[B": {"kind": "byte_array", "hex": "deadbeef01020304"},
+                "com/example/App->getOptionalTag()Ljava/lang/String;": {"kind": "null"},
+            },
+        },
+    }
+
+
+def _build_batch_oracle_schema_doc() -> dict[str, Any]:
+    """返回 batch_oracle 归一化输出结构说明。"""
+
+    return {
+        "top_level_field": "results",
+        "description": (
+            "每次 batch_oracle 调用都会将 sidecar 返回的 batch_results / results / outputs "
+            "确定性归一化到顶层 results 列表（同时保留原始字段以向后兼容）。"
+        ),
+        "item_schema": {
+            "ok": "bool — 该组输入调用是否成功。",
+            "index": "int — 对应 batch_args 的 0-based 下标。",
+            "return_type": "str | None — 归一化返回类型（bytes / int / long / string / bool / float / double / void / object 等，失败时为 None）。",
+            "result": "Any — 主解码值（bytes 返回小写 hex 字符串；int/long 返回整数；string 返回字符串；bool 返回布尔；失败或 null 为 None）。",
+            "value_hex": "str | None — 当返回值为 bytes / int / long 时保证为十六进制字符串（统一归并 bytes_hex / data_hex / result_hex / hex / hex_value / base64 / int_value），其他类型或失败时为 None。",
+            "error": "str | None — 失败时的错误信息，成功时为 None。",
+        },
+        "example_results": [
+            {
+                "ok": True,
+                "index": 0,
+                "return_type": "bytes",
+                "result": "deadbeef",
+                "value_hex": "deadbeef",
+                "error": None,
+            },
+            {
+                "ok": True,
+                "index": 1,
+                "return_type": "int",
+                "result": 42,
+                "value_hex": "0x2a",
+                "error": None,
+            },
+            {
+                "ok": False,
+                "index": 2,
+                "return_type": None,
+                "result": None,
+                "value_hex": None,
+                "error": "NullPointerException",
+            },
+        ],
+    }
+
+
+def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> dict[str, Any]:
+    rules_schema = _build_rules_schema_doc()
+    batch_oracle_schema = _build_batch_oracle_schema_doc()
+    payload: dict[str, Any] = {
         "tool": "unidbg_emulate",
         "status": plugin.stats(),
         "actions": {
@@ -186,7 +283,11 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                     "auto_stub",
                     "limits",
                 ],
-                "summary": "批量输入多组参数调用同一目标函数（适用于签名/加密预言机差分测试）；支持 args.setup_calls 前置初始化链。",
+                "summary": (
+                    "批量输入多组参数调用同一目标函数（适用于签名/加密预言机差分测试）；"
+                    "支持 args.setup_calls 前置初始化链；返回确定性归一化的 results 列表"
+                    "（每项固定含 ok, index, return_type, result, value_hex, error，详见 batch_oracle_output_schema）。"
+                ),
             },
             "dump": {
                 "required": ["target OR file_id OR program_id"],
@@ -252,8 +353,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             },
             "rules": {
                 "required": [],
-                "optional": ["op(get|save|delete|list)", "key(sha256|package_name)", "rules", "merge"],
-                "summary": "读写声明式 JSON JNI/syscall stub 规则库（零 Java 代码生成）。",
+                "optional": ["op(list|get|save|delete|help)", "key(sha256|package_name)", "rules", "merge"],
+                "summary": "读写声明式 JSON JNI/syscall stub 规则库（零 Java 代码生成；详见 rules_schema 或调用 op='help'）。",
             },
             "unquarantine": {
                 "required": [],
@@ -267,8 +368,8 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             },
             "help": {
                 "required": [],
-                "optional": [],
-                "summary": "返回 unidbg_emulate 参数说明与插件统计。",
+                "optional": ["args.topic(rules|batch_oracle|<action>)"],
+                "summary": "返回 unidbg_emulate 参数说明、规则/输出 schema 与插件统计；可传 args={'topic': 'rules'} 查看专项说明。",
             },
         },
         "call_args_descriptors": {
@@ -306,9 +407,14 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             },
         },
         "argument_conventions": {
+            "top_level_secondary_args": (
+                "br_offsets / br_regs / max_hits_per_site / setup_calls / stop_on_setup_error / "
+                "dump_address / dump_size / read_memory / capture_dirty 均支持直接置顶层或置于 args 字典内；"
+                "br_offsets 支持整数、十六进制字符串（'0x1234'）或对象（{'offset': '0x1234', 'reg'?: 'x8'}）。"
+            ),
             "setup_calls": (
-                "可选 args.setup_calls（列表，最多 64 项，每项为 {entry, call_args?, is_static?}）与 "
-                "args.stop_on_setup_error（bool，默认 True）；在 call/batch_oracle/trace/resolve_indirect "
+                "可选 setup_calls / args.setup_calls（列表，最多 64 项，每项为 {entry, call_args?, is_static?}）与 "
+                "stop_on_setup_error / args.stop_on_setup_error（bool，默认 True）；在 call/batch_oracle/trace/resolve_indirect "
                 "主动作之前，于同一 Emulator 实例内按序执行（紧随 JNI_OnLoad 之后），实现单请求内有状态初始化且零跨请求污染。"
             ),
             "jobjectArray_autoboxing": (
@@ -324,7 +430,38 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                 "执行结束后读取指定内存区间；若已打开 program_id，会自动减去 image_base 将 Ghidra VA 换算为模块相对偏移。"
             ),
         },
+        "rules_schema": rules_schema,
+        "batch_oracle_output_schema": batch_oracle_schema,
     }
+
+    if isinstance(topic, str) and topic.strip():
+        norm_topic = topic.strip().lower()
+        if norm_topic == "rules":
+            return {
+                "tool": "unidbg_emulate",
+                "topic": "rules",
+                "status": payload["status"],
+                "action_spec": payload["actions"]["rules"],
+                "rules_schema": rules_schema,
+            }
+        if norm_topic == "batch_oracle":
+            return {
+                "tool": "unidbg_emulate",
+                "topic": "batch_oracle",
+                "status": payload["status"],
+                "action_spec": payload["actions"]["batch_oracle"],
+                "batch_oracle_output_schema": batch_oracle_schema,
+            }
+        if norm_topic in payload["actions"]:
+            return {
+                "tool": "unidbg_emulate",
+                "topic": norm_topic,
+                "status": payload["status"],
+                "action_spec": payload["actions"][norm_topic],
+            }
+        payload["topic"] = norm_topic
+        payload["available_topics"] = sorted(payload["actions"].keys())
+    return payload
 
 
 def _extract_dump_entries(result: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -1183,7 +1320,9 @@ def _parse_offset_value(raw: Any) -> int:
     """解析非负偏移量（int 或 0x 十六进制/十进制字符串），非法时抛 ToolInputError。"""
 
     if isinstance(raw, bool):
-        raise ToolInputError("br_offsets 元素必须为非负整数或十六进制偏移字符串")
+        raise ToolInputError(
+            "br_offsets 元素必须为非负整数、十六进制偏移字符串（如 '0x1234'）或包含 offset 字段的对象（如 {'offset': '0x1234'}）"
+        )
     if isinstance(raw, int):
         if raw < 0:
             raise ToolInputError("br_offsets 元素不得为负数")
@@ -1195,11 +1334,47 @@ def _parse_offset_value(raw: Any) -> int:
         try:
             val = int(text, 0)
         except ValueError:
-            raise ToolInputError("br_offsets 元素必须为非负整数或十六进制偏移字符串") from None
+            raise ToolInputError(
+                "br_offsets 元素必须为非负整数、十六进制偏移字符串（如 '0x1234'）或包含 offset 字段的对象（如 {'offset': '0x1234'}）"
+            ) from None
         if val < 0:
             raise ToolInputError("br_offsets 元素不得为负数")
         return val
-    raise ToolInputError("br_offsets 元素必须为非负整数或十六进制偏移字符串")
+    raise ToolInputError(
+        "br_offsets 元素必须为非负整数、十六进制偏移字符串（如 '0x1234'）或包含 offset 字段的对象（如 {'offset': '0x1234'}）"
+    )
+
+
+def _extract_offset_from_item(item: Any) -> int:
+    """从单个 br_offsets 元素（int / hex 字符串 / {'offset'|'br_offset'|'address'|'addr': ...}）提取偏移量。"""
+
+    if isinstance(item, Mapping):
+        for field in ("offset", "br_offset", "address", "addr"):
+            if field in item and item[field] is not None:
+                return _parse_offset_value(item[field])
+        raise ToolInputError(
+            "br_offsets 对象元素必须包含 offset / br_offset / address / addr 字段（例如 {'offset': '0x1234'}）"
+        )
+    return _parse_offset_value(item)
+
+
+def _extract_br_regs_from_offsets(raw: Any) -> dict[str, str]:
+    """从 br_offsets 中的对象元素（如 {'offset': '0x1234', 'reg': 'x8'}）提取寄存器映射。"""
+
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return {}
+    out: dict[str, str] = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        raw_reg = item.get("reg") if "reg" in item else item.get("register")
+        if raw_reg is None:
+            continue
+        if not isinstance(raw_reg, str) or not raw_reg.strip():
+            raise ToolInputError("br_offsets 对象元素的 reg 寄存器名必须为非空字符串")
+        off = _extract_offset_from_item(item)
+        out[f"0x{off:x}"] = raw_reg.strip().lower()
+    return out
 
 
 def _normalize_br_offsets(raw: Any, *, required: bool) -> list[str] | None:
@@ -1210,7 +1385,9 @@ def _normalize_br_offsets(raw: Any, *, required: bool) -> list[str] | None:
             raise ToolInputError("resolve_indirect 操作必须提供非空 br_offsets 偏移列表（最多 256 项）")
         return None
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
-        raise ToolInputError("br_offsets 必须为偏移量列表（例如 ['0x1234', 0x5678]）")
+        raise ToolInputError(
+            "br_offsets 必须为偏移量列表（例如 ['0x1234', 0x5678] 或 [{'offset': '0x1234'}]）"
+        )
     if not raw:
         if required:
             raise ToolInputError("resolve_indirect 操作必须提供非空 br_offsets 偏移列表（最多 256 项）")
@@ -1221,7 +1398,7 @@ def _normalize_br_offsets(raw: Any, *, required: bool) -> list[str] | None:
     normalized: list[str] = []
     seen: set[str] = set()
     for item in raw:
-        off = _parse_offset_value(item)
+        off = _extract_offset_from_item(item)
         key = f"0x{off:x}"
         if key not in seen:
             seen.add(key)
@@ -1511,9 +1688,26 @@ def _handle_rules_action(
         available = ", ".join(sorted(_RULES_OPS))
         raise ToolInputError(f"未知 rules 操作 '{value}'，可选：{available}")
 
+    if eff_op == "help":
+        return {
+            "ok": True,
+            "action": "rules",
+            "op": "help",
+            "schema": _build_rules_schema_doc(),
+        }
+
     if eff_op == "list":
         keys = plugin.list_rules()
-        return {"ok": True, "action": "rules", "op": "list", "keys": keys, "count": len(keys)}
+        resp: dict[str, Any] = {
+            "ok": True,
+            "action": "rules",
+            "op": "list",
+            "keys": keys,
+            "count": len(keys),
+        }
+        if len(keys) == 0:
+            resp["schema_hint"] = _build_rules_schema_doc()
+        return resp
 
     if not key or not str(key).strip():
         raise ToolInputError("rules 操作需要提供 key（sha256 或 package_name）")
@@ -1530,6 +1724,243 @@ def _handle_rules_action(
 
     deleted = plugin.delete_rule(str(key))
     return {"ok": True, "action": "rules", "op": "delete", "key": str(key).strip(), "deleted": deleted}
+
+
+def _normalize_oracle_return_type(raw_type: Any) -> str | None:
+    if not isinstance(raw_type, str) or not raw_type.strip():
+        return None
+    norm = raw_type.strip()
+    lower = norm.lower()
+    if norm in {"[B", "byte[]"} or lower in {"bytes", "byte_array", "jbytearray"}:
+        return "bytes"
+    if norm in {"java/lang/String", "java.lang.String", "Ljava/lang/String;"} or lower in {"str", "string", "jstring"}:
+        return "string"
+    if lower in {"boolean", "bool"}:
+        return "bool"
+    if lower in {"int", "integer"}:
+        return "int"
+    if lower == "long":
+        return "long"
+    if lower in {"short", "byte", "char", "float", "double", "void"}:
+        return lower
+    return norm
+
+
+def _infer_scalar_return_type(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return "bool"
+    if isinstance(val, int):
+        return "int"
+    if isinstance(val, float):
+        return "float"
+    if isinstance(val, (bytes, bytearray)):
+        return "bytes"
+    if isinstance(val, str):
+        return "string"
+    return type(val).__name__
+
+
+def _format_int_hex(val: int) -> str:
+    if val >= 0:
+        return hex(val)
+    if -0x80000000 <= val < 0:
+        return f"0x{val & 0xFFFFFFFF:x}"
+    return f"0x{val & 0xFFFFFFFFFFFFFFFF:x}"
+
+
+def _first_nonempty_str(mapping: Mapping[str, Any], keys: Sequence[str]) -> str | None:
+    for k in keys:
+        v = mapping.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def _decode_base64_hex(b64_text: Any) -> str | None:
+    if not isinstance(b64_text, str) or not b64_text.strip():
+        return None
+    try:
+        return base64.b64decode(b64_text.strip(), validate=False).hex()
+    except Exception:
+        return None
+
+
+def _normalize_batch_oracle_item(item: Any, index: int) -> dict[str, Any]:
+    """将单条 batch_oracle 结果确定性归一化为 {ok, index, return_type, result, value_hex, error}。"""
+
+    hex_keys = ("value_hex", "bytes_hex", "data_hex", "result_hex", "hex", "hex_value")
+
+    if not isinstance(item, Mapping):
+        ret_type = _infer_scalar_return_type(item)
+        if isinstance(item, (bytes, bytearray)):
+            vhex: str | None = item.hex()
+            primary: Any = vhex
+        elif isinstance(item, int) and not isinstance(item, bool):
+            vhex = _format_int_hex(item)
+            primary = item
+        else:
+            vhex = None
+            primary = item
+        return {
+            "ok": True,
+            "index": index,
+            "return_type": ret_type,
+            "result": primary,
+            "value_hex": vhex,
+            "error": None,
+        }
+
+    item_error = str(item["error"]) if item.get("error") is not None else None
+    item_ok = bool(item.get("ok", item_error is None))
+    raw_idx = item.get("index")
+    item_index = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else index
+
+    if not item_ok:
+        out_err: dict[str, Any] = {
+            "ok": False,
+            "index": item_index,
+            "return_type": None,
+            "result": None,
+            "value_hex": None,
+            "error": item_error,
+        }
+        if "out_buffers" in item and item["out_buffers"] is not None:
+            out_err["out_buffers"] = item["out_buffers"]
+        return out_err
+
+    raw_res = item.get("result") if "result" in item else item.get("return_value")
+    item_hex = _first_nonempty_str(item, hex_keys)
+
+    if isinstance(raw_res, Mapping):
+        res_hex = _first_nonempty_str(raw_res, hex_keys) or item_hex
+        if res_hex is None:
+            res_hex = _decode_base64_hex(raw_res.get("base64")) or _decode_base64_hex(item.get("base64"))
+
+        ret_type = _normalize_oracle_return_type(item.get("return_type") or raw_res.get("type"))
+        if ret_type is None:
+            has_bytes_hint = any(
+                raw_res.get(k) is not None or item.get(k) is not None
+                for k in ("bytes_hex", "data_hex", "result_hex", "value_hex", "hex", "base64")
+            )
+            if has_bytes_hint and "int_value" not in raw_res and "hex_value" not in raw_res:
+                ret_type = "bytes"
+            elif raw_res.get("int_value") is not None:
+                ret_type = "int"
+            elif raw_res.get("cstr_preview") is not None:
+                ret_type = "string"
+            elif "value" in raw_res:
+                ret_type = _infer_scalar_return_type(raw_res.get("value"))
+
+        # Determine value_hex for bytes / int / long (None for string / bool / void / etc.)
+        value_hex: str | None = None
+        if ret_type == "bytes":
+            if res_hex is not None:
+                value_hex = res_hex.lower()
+            elif isinstance(raw_res.get("value"), (bytes, bytearray)):
+                value_hex = raw_res["value"].hex()
+        elif ret_type in {"int", "long", "short", "byte"}:
+            if res_hex is not None:
+                value_hex = res_hex.lower()
+            else:
+                num_val = raw_res.get("int_value") if "int_value" in raw_res else raw_res.get("value")
+                if isinstance(num_val, int) and not isinstance(num_val, bool):
+                    value_hex = _format_int_hex(num_val)
+        elif res_hex is not None and ret_type not in {"string", "bool", "float", "double", "void"}:
+            value_hex = res_hex.lower()
+
+        # Determine primary decoded result
+        if ret_type == "bytes":
+            if isinstance(raw_res.get("value"), str) and raw_res["value"].strip():
+                primary_val: Any = raw_res["value"]
+            else:
+                primary_val = value_hex
+        elif "value" in raw_res:
+            primary_val = raw_res["value"]
+        elif raw_res.get("cstr_preview") is not None:
+            primary_val = raw_res["cstr_preview"]
+        elif "int_value" in raw_res:
+            primary_val = raw_res["int_value"]
+        elif value_hex is not None:
+            primary_val = value_hex
+        else:
+            primary_val = None
+
+        out_row: dict[str, Any] = {
+            "ok": True,
+            "index": item_index,
+            "return_type": ret_type,
+            "result": primary_val,
+            "value_hex": value_hex,
+            "error": item_error,
+        }
+        if "out_buffers" in item and item["out_buffers"] is not None:
+            out_row["out_buffers"] = item["out_buffers"]
+        return out_row
+
+    # Non-mapping raw_res (scalar, None, or flat dict with bytes_hex/data_hex/result_hex/value)
+    if item_hex is None:
+        item_hex = _decode_base64_hex(item.get("base64"))
+    raw_val = (
+        raw_res
+        if raw_res is not None
+        else (item.get("value") if item.get("value") is not None else item.get("int_value"))
+    )
+    ret_type = _normalize_oracle_return_type(item.get("return_type") or item.get("type"))
+    if ret_type is None:
+        if raw_val is not None:
+            ret_type = _infer_scalar_return_type(raw_val)
+        elif item_hex is not None:
+            ret_type = "bytes"
+
+    value_hex = None
+    if item_hex is not None and ret_type not in {"string", "bool", "float", "double", "void"}:
+        value_hex = item_hex.lower()
+    elif isinstance(raw_val, (bytes, bytearray)):
+        value_hex = raw_val.hex()
+    elif isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        value_hex = _format_int_hex(raw_val)
+
+    if isinstance(raw_val, (bytes, bytearray)):
+        primary_val = value_hex
+    elif raw_val is not None:
+        primary_val = raw_val
+    elif value_hex is not None:
+        primary_val = value_hex
+    else:
+        primary_val = None
+
+    out_flat: dict[str, Any] = {
+        "ok": True,
+        "index": item_index,
+        "return_type": ret_type,
+        "result": primary_val,
+        "value_hex": value_hex,
+        "error": item_error,
+    }
+    if "out_buffers" in item and item["out_buffers"] is not None:
+        out_flat["out_buffers"] = item["out_buffers"]
+    return out_flat
+
+
+def _normalize_batch_oracle_result(resp: Mapping[str, Any]) -> dict[str, Any]:
+    """将 batch_oracle sidecar 响应确定性归一化，确保顶层 results 具备统一 schema。"""
+
+    out = dict(resp)
+    raw_rows: Sequence[Any] | None = None
+    for key in ("results", "batch_results", "outputs"):
+        candidate = out.get(key)
+        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+            raw_rows = candidate
+            break
+    if raw_rows is not None:
+        out["results"] = [
+            _normalize_batch_oracle_item(item, idx) for idx, item in enumerate(raw_rows)
+        ]
+    elif "results" not in out:
+        out["results"] = []
+    return out
 
 
 def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
@@ -1656,9 +2087,26 @@ async def _dispatch_unidbg_action(
         raise ToolInputError(f"未知 unidbg_emulate action '{value}'，可选：{available}")
 
     extra: dict[str, Any] = dict(args) if isinstance(args, Mapping) else {}
+    for _sec_key, _sec_val in (
+        ("br_offsets", br_offsets),
+        ("br_regs", br_regs),
+        ("max_hits_per_site", max_hits_per_site),
+        ("setup_calls", setup_calls),
+        ("stop_on_setup_error", stop_on_setup_error),
+        ("dump_address", dump_address),
+        ("dump_size", dump_size),
+        ("read_memory", read_memory),
+        ("capture_dirty", capture_dirty),
+        ("trace_mode", trace_mode),
+        ("trace_include_init", trace_include_init),
+        ("max_trace_entries", max_trace_entries),
+    ):
+        if _sec_val is not None and _sec_key not in extra:
+            extra[_sec_key] = _sec_val
 
     if act == "help":
-        return _build_help_payload(plugin)
+        raw_topic = extra.get("topic")
+        return _build_help_payload(plugin, topic=str(raw_topic) if raw_topic is not None else None)
 
     if act == "status":
         return await plugin.health_check()
@@ -1688,10 +2136,10 @@ async def _dispatch_unidbg_action(
     eff_call_args = call_args if call_args is not None else extra.get("call_args")
     eff_batch_args = batch_args if batch_args is not None else extra.get("batch_args")
     eff_open = bool(open or extra.get("open", False))
-    eff_br_offsets_raw = br_offsets if br_offsets is not None else extra.get("br_offsets")
-    eff_br_regs_raw = br_regs if br_regs is not None else extra.get("br_regs")
-    eff_max_hits_raw = max_hits_per_site if max_hits_per_site is not None else extra.get("max_hits_per_site")
-    eff_trace_mode_raw = trace_mode if trace_mode is not None else extra.get("trace_mode")
+    eff_br_offsets_raw = extra.get("br_offsets")
+    eff_br_regs_raw = extra.get("br_regs")
+    eff_max_hits_raw = extra.get("max_hits_per_site")
+    eff_trace_mode_raw = extra.get("trace_mode")
 
     if act in {"call", "batch_oracle", "trace"} and not (eff_entry and str(eff_entry).strip()):
         raise ToolInputError("call / batch_oracle / trace 操作必须提供非空 entry（符号名、JNI 方法或偏移）")
@@ -1708,12 +2156,8 @@ async def _dispatch_unidbg_action(
     norm_stop_on_setup_error: bool | None = None
 
     if act in _SETUP_CALL_ACTIONS:
-        eff_setup_calls_raw = setup_calls if setup_calls is not None else extra.get("setup_calls")
-        eff_stop_on_setup_error_raw = (
-            stop_on_setup_error
-            if stop_on_setup_error is not None
-            else extra.get("stop_on_setup_error")
-        )
+        eff_setup_calls_raw = extra.get("setup_calls")
+        eff_stop_on_setup_error_raw = extra.get("stop_on_setup_error")
         if eff_setup_calls_raw is not None:
             norm_setup_calls = _normalize_setup_calls(eff_setup_calls_raw)
         if eff_stop_on_setup_error_raw is not None or norm_setup_calls:
@@ -1722,6 +2166,12 @@ async def _dispatch_unidbg_action(
     if act == "resolve_indirect":
         norm_br_offsets = _normalize_br_offsets(eff_br_offsets_raw, required=True)
         norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
+        inline_regs = _extract_br_regs_from_offsets(eff_br_offsets_raw)
+        if inline_regs:
+            merged_regs = dict(inline_regs)
+            if norm_br_regs:
+                merged_regs.update(norm_br_regs)
+            norm_br_regs = merged_regs
         norm_max_hits = _normalize_max_hits_per_site(eff_max_hits_raw)
     elif act == "trace":
         if eff_trace_mode_raw is not None:
@@ -1730,8 +2180,16 @@ async def _dispatch_unidbg_action(
             norm_trace_mode = eff_trace_mode_raw.strip()
         if eff_br_offsets_raw is not None:
             norm_br_offsets = _normalize_br_offsets(eff_br_offsets_raw, required=False)
+            inline_regs = _extract_br_regs_from_offsets(eff_br_offsets_raw)
+        else:
+            inline_regs = {}
         if eff_br_regs_raw is not None:
             norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
+        if inline_regs:
+            merged_regs = dict(inline_regs)
+            if norm_br_regs:
+                merged_regs.update(norm_br_regs)
+            norm_br_regs = merged_regs
         if eff_max_hits_raw is not None:
             norm_max_hits = _normalize_max_hits_per_site(eff_max_hits_raw)
 
@@ -1743,14 +2201,14 @@ async def _dispatch_unidbg_action(
             program_id,
         )
 
-    eff_capture_dirty_raw = capture_dirty if capture_dirty is not None else extra.get("capture_dirty")
+    eff_capture_dirty_raw = extra.get("capture_dirty")
     norm_capture_dirty: bool | None = None
     if eff_capture_dirty_raw is not None:
         if not isinstance(eff_capture_dirty_raw, bool):
             raise ToolInputError("capture_dirty 必须为布尔值")
         norm_capture_dirty = eff_capture_dirty_raw
 
-    eff_read_memory_raw = read_memory if read_memory is not None else extra.get("read_memory")
+    eff_read_memory_raw = extra.get("read_memory")
     norm_read_memory = _normalize_read_memory(eff_read_memory_raw)
     if norm_read_memory and program_id:
         norm_read_memory, _ = _rebase_read_memory_for_program(
@@ -1759,9 +2217,7 @@ async def _dispatch_unidbg_action(
             program_id,
         )
 
-    eff_trace_include_init_raw = (
-        trace_include_init if trace_include_init is not None else extra.get("trace_include_init")
-    )
+    eff_trace_include_init_raw = extra.get("trace_include_init")
     norm_trace_include_init: bool | None = None
     if eff_trace_include_init_raw is not None:
         if not isinstance(eff_trace_include_init_raw, bool):
@@ -1774,21 +2230,17 @@ async def _dispatch_unidbg_action(
         else (dict(extra["limits"]) if isinstance(extra.get("limits"), Mapping) else {})
     )
     eff_max_trace_entries_raw = (
-        max_trace_entries
-        if max_trace_entries is not None
-        else (
-            extra.get("max_trace_entries")
-            if extra.get("max_trace_entries") is not None
-            else base_limits.get("max_trace_entries")
-        )
+        extra.get("max_trace_entries")
+        if extra.get("max_trace_entries") is not None
+        else base_limits.get("max_trace_entries")
     )
     norm_max_trace_entries = _normalize_max_trace_entries(eff_max_trace_entries_raw)
     if norm_max_trace_entries is not None:
         base_limits["max_trace_entries"] = norm_max_trace_entries
     eff_limits: dict[str, Any] | None = base_limits if base_limits else None
 
-    eff_dump_address = dump_address if dump_address is not None else extra.get("dump_address")
-    eff_dump_size = dump_size if dump_size is not None else extra.get("dump_size")
+    eff_dump_address = extra.get("dump_address")
+    eff_dump_size = extra.get("dump_size")
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
@@ -1880,6 +2332,9 @@ async def _dispatch_unidbg_action(
             "next_step_hint",
             "检测到缺失的 Java/JNI 回调（missing_jni）：可先调用 jadx_analyze(action='source', ...) 查看 Java 层实现，再用 emulate(action='rules', op='save', key=..., rules=...) 持久化声明式 stub 规则。",
         )
+
+    if act == "batch_oracle":
+        result = _normalize_batch_oracle_result(result)
 
     if act == "resolve_indirect":
         observed = result.get("observed_edges")
@@ -1975,8 +2430,12 @@ def build_emu_sandbox_api(
     def status() -> dict[str, Any]:
         return _call("status")
 
-    def help_info() -> dict[str, Any]:
-        return _call("help")
+    def help_info(topic: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        if topic is not None:
+            merged_args = dict(kwargs.get("args")) if isinstance(kwargs.get("args"), Mapping) else {}
+            merged_args.setdefault("topic", topic)
+            kwargs["args"] = merged_args
+        return _call("help", **kwargs)
 
     return {
         "unpack": unpack,
@@ -2031,6 +2490,8 @@ def register_unidbg_plugin_tools(
         br_regs: dict[str, Any] | None = None,
         max_hits_per_site: int | None = None,
         trace_mode: str | None = None,
+        setup_calls: list[dict[str, Any]] | None = None,
+        stop_on_setup_error: bool | None = None,
         capture_dirty: bool | None = None,
         read_memory: list[dict[str, Any]] | None = None,
         trace_include_init: bool | None = None,
@@ -2066,6 +2527,8 @@ def register_unidbg_plugin_tools(
             br_regs=br_regs,
             max_hits_per_site=max_hits_per_site,
             trace_mode=trace_mode,
+            setup_calls=setup_calls,
+            stop_on_setup_error=stop_on_setup_error,
             capture_dirty=capture_dirty,
             read_memory=read_memory,
             trace_include_init=trace_include_init,

@@ -16,7 +16,8 @@ x-delamain-common: &delamain-common
   environment: &delamain-env
     DELAMAIN_BACKEND_ONLY: "true"
     JADX_FILE_ROOT: /files
-    JADX_INTERNAL_TOKEN: ${GHIDRA_MCP_JADX_TOKEN:-}
+    JADX_INTERNAL_TOKEN: ${GHIDRA_MCP_JADX_TOKEN:?GHIDRA_MCP_JADX_TOKEN must be set}
+    DELAMAIN_HEAP_PERCENT: "75"
     DELAMAIN_WARMUP_ON_START: ${DELAMAIN_WARMUP_ON_START:-true}
   mem_limit: 12g
   restart: unless-stopped
@@ -31,7 +32,7 @@ x-delamain-common: &delamain-common
         "CMD",
         "python3",
         "-c",
-        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8650/health', timeout=5)",
+        "import json, sys, urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:8650/health', timeout=5); data = json.loads(resp.read().decode('utf-8')); sys.exit(0 if resp.status == 200 and not data.get('oom_detected') else 1)",
       ]
     interval: 30s
     timeout: 10s

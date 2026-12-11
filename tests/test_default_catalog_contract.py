@@ -33,7 +33,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
         "files": "control",
     }
     internal_definitions = registry.internal_registry.all_tools()
-    assert len(internal_definitions) == 84
+    assert len(internal_definitions) == 85
     assert {
         tool.name: tool.execution_lane
         for tool in internal_definitions

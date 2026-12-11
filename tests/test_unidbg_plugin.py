@@ -1525,16 +1525,22 @@ def test_health_check_parallel_bounded_timeout_with_slow_and_unreachable_workers
             health = await plugin.health_check()
             elapsed = time.monotonic() - t0
 
-            # 2 个 5s 慢节点 + 1 个死节点 + 1 个健康节点并发探测，应在 1.5s 内完成
-            assert elapsed < 1.5, f"parallel health_check took too long: {elapsed:.2f}s"
+            # 2 个 5s 慢节点 + 1 个死节点 + 1 个健康节点并发探测，应在 3.5s 内完成（默认单节点超时 2.5s）
+            assert elapsed < 3.5, f"parallel health_check took too long: {elapsed:.2f}s"
             by_id = {w["worker_id"]: w for w in health["workers"]}
             assert set(by_id.keys()) == {"w_fast", "w_slow1", "w_slow2", "w_dead"}
             assert by_id["w_fast"]["healthy"] is True
+            assert by_id["w_fast"]["status"] == "healthy"
             assert by_id["w_slow1"]["healthy"] is False
+            assert by_id["w_slow1"]["status"] == "unhealthy"
             assert by_id["w_slow2"]["healthy"] is False
             assert by_id["w_dead"]["healthy"] is False
             assert by_id["w_slow1"].get("reason")
             assert by_id["w_dead"].get("reason")
+            # stats.workers_healthy 必须与逐 worker healthy 计数严格一致
+            assert health["stats"]["workers_total"] == 4
+            assert health["stats"]["workers_healthy"] == 1
+            assert health["stats"]["workers_unhealthy"] == 3
         finally:
             slow_srv_1.close()
             slow_srv_2.close()
@@ -2007,6 +2013,335 @@ def test_observation_dump_options_forwarding_rebase_and_help_descriptors(
             await worker.stop()
 
     asyncio.run(_run())
+
+
+def test_b9_health_check_busy_worker_not_unhealthy_and_stats_consistent(uds_dir: Path) -> None:
+    """Row 48 (B9): 正在执行作业的 busy worker 不得被误判为 unhealthy，且 stats.workers_healthy 与 per-worker 严格一致。"""
+
+    def _ok_handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        return 200, {"status": "ok"}
+
+    async def _run() -> None:
+        w1 = MockUdsWorkerServer(uds_dir / "w1.sock", _ok_handler)
+        w2 = MockUdsWorkerServer(uds_dir / "w2.sock", _ok_handler)
+        await w1.start()
+        await w2.start()
+        dead_sock = uds_dir / "w_dead.sock"
+        dead_sock.write_bytes(b"")
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=10.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            plugin._workers["w1"].busy = True
+            health = await plugin.health_check(timeout_seconds=0.5)
+            by_id = {w["worker_id"]: w for w in health["workers"]}
+
+            assert by_id["w1"]["healthy"] is True
+            assert by_id["w1"]["busy"] is True
+            assert by_id["w1"]["status"] == "busy"
+            assert by_id["w2"]["healthy"] is True
+            assert by_id["w2"]["busy"] is False
+            assert by_id["w2"]["status"] == "healthy"
+            assert by_id["w_dead"]["healthy"] is False
+            assert by_id["w_dead"]["status"] == "unhealthy"
+
+            stats = health["stats"]
+            assert stats["workers_total"] == 3
+            assert stats["workers_healthy"] == 2
+            assert stats["workers_unhealthy"] == 1
+            assert stats["workers_busy"] == 1
+            assert stats["workers_healthy"] == sum(1 for w in health["workers"] if w["healthy"])
+            standalone = plugin.stats()
+            assert standalone["workers_healthy"] == 2
+            assert standalone["workers_unhealthy"] == 1
+        finally:
+            await w1.stop()
+            await w2.stop()
+            dead_sock.unlink(missing_ok=True)
+
+    asyncio.run(_run())
+
+
+def test_row43_disassemble_range_pseudo_disassembler_and_row45_hex_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 43 + Row 45: disassemble_range 支持未定义孤立块只读反汇编，memory_read 规范化非补零十六进制地址。"""
+
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.tools import navigation
+
+    class _FakeAddr:
+        def __init__(self, offset: int) -> None:
+            self.offset = offset
+
+        def add(self, delta: int) -> _FakeAddr:
+            return _FakeAddr(self.offset + delta)
+
+        def __str__(self) -> str:
+            return f"{self.offset:08x}"
+
+    class _FakeSpace:
+        def getAddress(self, offset: int) -> _FakeAddr:
+            return _FakeAddr(int(offset))
+
+    class _FakeFactory:
+        def getDefaultAddressSpace(self) -> _FakeSpace:
+            return _FakeSpace()
+
+        def getAddressSpace(self, name: str) -> _FakeSpace | None:
+            return _FakeSpace() if name == "ram" else None
+
+    class _FakeIns:
+        def __init__(self, addr: _FakeAddr, text: str, mnemonic: str, raw: bytes) -> None:
+            self._addr = addr
+            self._text = text
+            self._mnemonic = mnemonic
+            self._raw = raw
+
+        def getAddress(self) -> _FakeAddr:
+            return self._addr
+
+        def getLength(self) -> int:
+            return len(self._raw)
+
+        def getMnemonicString(self) -> str:
+            return self._mnemonic
+
+        def getBytes(self) -> bytes:
+            return self._raw
+
+        def getFlowType(self) -> str:
+            return "FALL_THROUGH"
+
+        def __str__(self) -> str:
+            return self._text
+
+    class _FakeListing:
+        def getInstructionAt(self, addr: _FakeAddr) -> Any:
+            return None
+
+    class _FakeProgram:
+        def getAddressFactory(self) -> _FakeFactory:
+            return _FakeFactory()
+
+        def getListing(self) -> _FakeListing:
+            return _FakeListing()
+
+    class _FakeApi:
+        def __init__(self) -> None:
+            self._program = _FakeProgram()
+
+        def getCurrentProgram(self) -> _FakeProgram:
+            return self._program
+
+        def toAddr(self, value: Any) -> Any:
+            return None
+
+        def getBytes(self, addr: _FakeAddr, length: int) -> bytes:
+            assert addr.offset == 0x18BA14
+            return bytes(range(length))
+
+    class _FakeWorkspace:
+        def __init__(self) -> None:
+            self._api = _FakeApi()
+
+        def get(self, program_id: str) -> _FakeApi:
+            return self._api
+
+    class _FakePseudo:
+        def disassemble(self, addr: _FakeAddr) -> _FakeIns:
+            return _FakeIns(addr, f"nop /* {addr} */", "nop", b"\x1f\x20\x03\xd5")
+
+    monkeypatch.setattr(navigation, "_new_pseudo_disassembler", lambda _prog: _FakePseudo())
+
+    reg = ToolRegistry()
+    navigation.register_navigation_tools(reg, _FakeWorkspace())  # type: ignore[arg-type]
+    by_name = {t.name: t.handler for t in reg.all_tools()}
+
+    for raw_addr in ("0x18ba14", "18ba14", "0x0018ba14", "ram:0x18ba14"):
+        mem = by_name["memory_read"]("p1", raw_addr, 4)
+        assert mem["address"] == "0018ba14"
+        assert mem["hex"] == "00010203"
+
+    dis = by_name["disassemble_range"]("p1", "0x18ba14", length=12, max_instructions=10)
+    assert dis["requested_address"] == "0018ba14"
+    assert dis["bytes_disassembled"] == 12
+    assert dis["count"] == 3
+    assert all(ins["source"] == "pseudo_disassembly" for ins in dis["instructions"])
+    assert dis["instructions"][0]["address"] == "0018ba14"
+    assert dis["instructions"][1]["address"] == "0018ba18"
+
+    with pytest.raises(ToolInputError, match="1 到 512"):
+        by_name["disassemble_range"]("p1", "0x18ba14", length=513)
+
+
+def test_row44_ollvm_deobfuscate_unassigned_block_actionable_error() -> None:
+    """Row 44: ollvm_deobfuscate 遇到孤立块时返回含最近前置函数与 function_body_add/function_create 的可操作提示。"""
+
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.tools import inspection
+
+    class _FakeFn:
+        def getEntryPoint(self) -> str:
+            return "0018b900"
+
+        def getName(self) -> str:
+            return "FUN_0018b900"
+
+    class _FakeFM:
+        def getFunctionBefore(self, _addr: Any) -> _FakeFn:
+            return _FakeFn()
+
+    class _FakeProgram:
+        def getFunctionManager(self) -> _FakeFM:
+            return _FakeFM()
+
+    class _FakeApi:
+        def getCurrentProgram(self) -> _FakeProgram:
+            return _FakeProgram()
+
+        def toAddr(self, value: str) -> str:
+            return value
+
+        def getFunctionContaining(self, _addr: Any) -> None:
+            return None
+
+    class _FakeWorkspace:
+        def get(self, _pid: str) -> _FakeApi:
+            return _FakeApi()
+
+    reg = ToolRegistry()
+    inspection.register_inspection_tools(reg, _FakeWorkspace())  # type: ignore[arg-type]
+    deob = {t.name: t.handler for t in reg.all_tools()}["ollvm_deobfuscate"]
+
+    with pytest.raises(ToolInputError) as exc_info:
+        deob("p1", address="0x18ba14", mode="cfg")
+    msg = str(exc_info.value)
+    assert "FUN_0018b900" in msg
+    assert "0018b900" in msg
+    assert "function_body_add" in msg
+    assert "function_create" in msg
+
+
+def test_wave2_unidbg_auto_package_name_missing_jni_hint_and_jni_natives_jadx_hint(
+    uds_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 2: APK 自动解析 package_name + missing_jni 提示 + jni_natives 的 jadx_hint。"""
+
+    import zipfile
+
+    from ghidra_mcp.files import FileStore
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.tools import android
+    from ghidra_mcp.tools.unidbg_plugin_tools import register_unidbg_plugin_tools
+
+    captured_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if path == "/health":
+            return 200, {"status": "ok"}
+        if path == "/v1/jobs" and body is not None:
+            captured_specs.append(body)
+            return 200, {
+                "ok": False,
+                "status": "missing_jni",
+                "missing_jni": ["com/demo/App->getToken()Ljava/lang/String;"],
+            }
+        return 404, {}
+
+    store = FileStore(tmp_path / "files")
+    apk_bytes_path = tmp_path / "demo.apk"
+    with zipfile.ZipFile(apk_bytes_path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"FAKE_AXML")
+        zf.writestr("lib/arm64-v8a/libdemo.so", b"\x7fELF\x02\x01\x01" + bytes(11) + b"\xb7\x00" + bytes(44))
+    stored_apk = store.add_export("demo.apk", lambda s: s.write(apk_bytes_path.read_bytes()))
+
+    from ghidra_mcp import apk as apk_mod
+
+    monkeypatch.setattr(
+        apk_mod,
+        "parse_axml",
+        lambda _raw: apk_mod.Element(name="manifest", attributes={"package": "com.demo.autodetect"}),
+    )
+
+    class _FakeWorkspace:
+        def source_of(self, program_id: str) -> dict[str, Any] | None:
+            if program_id == "p_apk":
+                return {"file_id": stored_apk.file_id, "member": "lib/arm64-v8a/libdemo.so"}
+            return None
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    files_mount="/files",
+                    timeout_seconds=10.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            reg = ToolRegistry()
+            register_unidbg_plugin_tools(reg, _FakeWorkspace(), plugin, file_store=store)
+            tool = next(t for t in reg.all_tools() if t.name == "unidbg_emulate")
+
+            res = await tool.handler(
+                action="call",
+                program_id="p_apk",
+                entry="Java_com_demo_App_sign",
+            )
+            assert len(captured_specs) == 1
+            assert captured_specs[0].get("package_name") == "com.demo.autodetect"
+            assert "next_step_hint" in res
+            assert "jadx_analyze" in res["next_step_hint"]
+            assert "rules" in res["next_step_hint"]
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+    class _FakeProgram:
+        def getExecutableFormat(self) -> str:
+            return "Executable and Linking Format (ELF)"
+
+    class _FakeApi:
+        def getCurrentProgram(self) -> _FakeProgram:
+            return _FakeProgram()
+
+    class _FakeAndroidWorkspace:
+        def get(self, _pid: str) -> _FakeApi:
+            return _FakeApi()
+
+        def source_of(self, _pid: str) -> None:
+            return None
+
+    monkeypatch.setattr(
+        android,
+        "_scan_jni",
+        lambda _prog, **_kw: android.JniScan(statics=(), on_load=None, on_unload=None, tables=()),
+    )
+
+    areg = ToolRegistry()
+    android.register_android_tools(areg, _FakeAndroidWorkspace())  # type: ignore[arg-type]
+    jni_natives = {t.name: t.handler for t in areg.all_tools()}["jni_natives"]
+
+    monkeypatch.delenv("GHIDRA_MCP_JADX_ENABLED", raising=False)
+    res_off = jni_natives("p1")
+    assert "jadx_hint" not in res_off
+
+    monkeypatch.setenv("GHIDRA_MCP_JADX_ENABLED", "true")
+    res_on = jni_natives("p1")
+    assert "jadx_hint" in res_on
+    assert "jni_bridge" in res_on["jadx_hint"]
 
 
 

@@ -102,13 +102,13 @@ def test_strict_conditional_plugin_exposure_all_four_combinations(
     assert enabled_names[:9] == _BASE_NINE_TOOLS
     assert sorted(enabled_names[9:]) == sorted(expected_extras)
 
-    # Disabled plugins must leave internal tool count at exact 84.
+    # Disabled plugins must leave internal tool count at exact 85 (includes disassemble_range).
     internal_tools = registry.internal_registry.all_tools()
     if unidbg_enabled:
-        assert len(internal_tools) == 85
+        assert len(internal_tools) == 86
         assert registry.internal_registry.get("unidbg_emulate") is not None
     else:
-        assert len(internal_tools) == 84
+        assert len(internal_tools) == 85
         assert registry.internal_registry.get("unidbg_emulate") is None
 
     app = create_mcp_app(
@@ -380,11 +380,11 @@ def test_api_dashboard_works_without_auth_when_unconfigured(transfer: Any) -> No
 @pytest.mark.parametrize(
     ("triage_enabled", "unidbg_enabled", "jadx_enabled", "expected_count", "expected_internal", "expected_extras"),
     [
-        (False, False, False, 9, 84, []),
-        (False, False, True, 10, 85, ["jadx_analyze"]),
-        (True, False, True, 11, 85, ["jadx_analyze", "triage"]),
-        (False, True, True, 11, 86, ["emulate", "jadx_analyze"]),
-        (True, True, True, 12, 86, ["emulate", "jadx_analyze", "triage"]),
+        (False, False, False, 9, 85, []),
+        (False, False, True, 10, 86, ["jadx_analyze"]),
+        (True, False, True, 11, 86, ["jadx_analyze", "triage"]),
+        (False, True, True, 11, 87, ["emulate", "jadx_analyze"]),
+        (True, True, True, 12, 87, ["emulate", "jadx_analyze", "triage"]),
     ],
 )
 def test_strict_conditional_jadx_plugin_exposure(
@@ -617,3 +617,322 @@ def test_dashboard_jadx_plugin_card_and_snapshot_states() -> None:
     assert "Loaded APKs" in html
     assert "DEGRADED" in html
     assert "DISCONNECTED" in html
+
+    # 5. OOM / misconfigured slot states and p95_latency_ms
+    oom_plugin = _MockJadxPlugin(
+        {
+            "enabled": True,
+            "instances_total": 3,
+            "instances_healthy": 1,
+            "instances_busy": 1,
+            "loaded_apks": 1,
+            "total_calls": 10,
+            "failed_calls": 3,
+            "avg_latency_ms": 42.0,
+            "p95_latency_ms": 188.5,
+            "instance_slots": [
+                {"id": "delamain-1", "state": "busy", "package_name": "com.example.alpha"},
+                {"id": "delamain-2", "state": "oom"},
+                {"id": "delamain-3", "state": "misconfigured"},
+            ],
+        }
+    )
+    snap_oom = collect_dashboard_snapshot(service=SimpleNamespace(jadx_plugin=oom_plugin))
+    jadx_oom = snap_oom["plugins"]["jadx"]
+    assert jadx_oom["status"] == "DEGRADED"
+    assert jadx_oom["p95_latency_ms"] == 188.5
+    assert [s["state"] for s in jadx_oom["instance_slots"]] == ["busy", "oom", "misconfigured"]
+
+
+def test_jadx_wave2_program_id_by_sha_actions_and_jni_bridge(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from ghidra_mcp.files import FileStore
+    from ghidra_mcp.tools.jadx_plugin_tools import (
+        _dispatch_jadx_action,
+        _get_jadx_loop,
+        _resolve_file_target,
+        build_jadx_sandbox_api,
+    )
+
+    store = FileStore(tmp_path / "files")
+    apk_id = store.reserve_upload("sample.apk")
+    apk_bytes = b"PK\x03\x04fake-apk-content-for-by-sha-test"
+    apk_path = store.root / apk_id / "data" / "sample.apk"
+    apk_path.parent.mkdir(parents=True, exist_ok=True)
+    apk_path.write_bytes(apk_bytes)
+    import hashlib
+    apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+    (store.root / apk_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "file_id": apk_id,
+                "name": "sample.apk",
+                "kind": "upload",
+                "size_bytes": len(apk_bytes),
+                "sha256": apk_sha,
+                "created_at": "2026-01-01T00:00:00Z",
+                "format": {"kind": "apk"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    so_id = store.reserve_upload("libnative.so")
+    so_bytes = b"\x7fELFfake-so"
+    so_path = store.root / so_id / "data" / "libnative.so"
+    so_path.parent.mkdir(parents=True, exist_ok=True)
+    so_path.write_bytes(so_bytes)
+    so_sha = hashlib.sha256(so_bytes).hexdigest()
+    (store.root / so_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "file_id": so_id,
+                "name": "libnative.so",
+                "kind": "extracted",
+                "size_bytes": len(so_bytes),
+                "sha256": so_sha,
+                "created_at": "2026-01-01T00:00:00Z",
+                "format": {"kind": "elf"},
+                "parent_file_id": apk_id,
+                "member": "lib/arm64-v8a/libnative.so",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeFunc:
+        def __init__(self, name: str, addr: str, comment: str | None = None) -> None:
+            self._name = name
+            self._addr = addr
+            self._comment = comment
+
+        def getName(self) -> str:
+            return self._name
+
+        def getEntryPoint(self) -> str:
+            return self._addr
+
+        def getComment(self) -> str | None:
+            return self._comment
+
+    class _FakeWorkspace:
+        def resolve_program_id(self, pid: str) -> str:
+            return pid
+
+        def contains(self, pid: str) -> bool:
+            return pid == "prog_so_1"
+
+        def source_of(self, pid: str) -> dict[str, Any] | None:
+            if pid == "prog_so_1":
+                return {"file_id": so_id}
+            return None
+
+        def get(self, pid: str) -> Any:
+            funcs = [
+                _FakeFunc("Java_com_demo_Crypto_encrypt", "0x101000"),
+                _FakeFunc(
+                    "FUN_00102000",
+                    "0x102000",
+                    "JNI RegisterNatives: com/demo/Crypto->sign(Ljava/lang/String;)Ljava/lang/String;",
+                ),
+            ]
+            prog = SimpleNamespace(
+                getFunctionManager=lambda: SimpleNamespace(getFunctions=lambda _fwd: iter(funcs)),
+                getListing=lambda: SimpleNamespace(getComment=lambda _t, _a: None),
+            )
+            return SimpleNamespace(getCurrentProgram=lambda: prog)
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    poll_count = {"n": 0}
+
+    class _StubJadxPlugin:
+        def __init__(self) -> None:
+            self.config = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",), files_mount="/files")
+            self.enabled = True
+
+        def stats(self) -> dict[str, Any]:
+            return {"enabled": True, "instances_total": 1, "instances_healthy": 1}
+
+        async def ensure_loaded(self, mount_path: str, *, sha256: str | None = None, timeout_seconds: float | None = None) -> dict[str, Any]:
+            calls.append(("ENSURE", mount_path, {"sha256": sha256}))
+            return {"ok": True, "loaded_path": mount_path, "sha256": sha256}
+
+        async def request(
+            self,
+            method: str,
+            endpoint: str,
+            *,
+            params: Any = None,
+            json_body: Any = None,
+            sha256: str | None = None,
+            instance_id: str | None = None,
+            timeout_seconds: float | None = None,
+            auto_load_path: str | None = None,
+        ) -> dict[str, Any]:
+            calls.append(
+                (
+                    method,
+                    endpoint,
+                    {"params": params, "json_body": json_body, "sha256": sha256, "auto_load_path": auto_load_path},
+                )
+            )
+            if endpoint == "/submit-code-search":
+                return {"ok": True, "ticket": "tkt-1", "status": "running", "instance_id": "delamain-1"}
+            if endpoint == "/code-search-status":
+                poll_count["n"] += 1
+                return {"ok": True, "ticket": "tkt-1", "status": "done", "matches": ["com.demo.Crypto"]}
+            if endpoint == "/search-string-literals":
+                return {"ok": True, "matches": [{"value": "aes_key"}]}
+            if endpoint == "/strings":
+                return {"ok": True, "strings": [{"name": "api_host", "value": "https://example.com"}]}
+            if endpoint == "/class-source":
+                return {"ok": False, "decompile_quality": "failed", "error": "obfuscated"}
+            if endpoint == "/smali-of-class":
+                return {"ok": True, "smali": ".class public Lcom/demo/Obf;"}
+            if endpoint == "/native-surface":
+                return {
+                    "ok": True,
+                    "load_libraries": ["native"],
+                    "native_methods": [
+                        {"class_name": "com.demo.Crypto", "method_name": "encrypt", "signature": "([B)[B"},
+                        {"class_name": "com.demo.Crypto", "method_name": "sign", "signature": "(Ljava/lang/String;)Ljava/lang/String;"},
+                        {"class_name": "com.demo.Crypto", "method_name": "secretInit", "signature": "()V"},
+                    ],
+                }
+            if endpoint == "/callers-chain":
+                return {"ok": True, "callers": ["com.demo.MainActivity.onCreate"]}
+            return {"ok": True, "endpoint": endpoint, "params": params}
+
+    plugin = _StubJadxPlugin()
+    ws = _FakeWorkspace()
+
+    # 1. program_id auto-resolves extracted .so -> parent APK + by-sha symlink
+    target = _resolve_file_target(plugin=plugin, file_store=store, workspace=ws, program_id="prog_so_1")
+    assert target.file_id == apk_id
+    assert target.sha256 == apk_sha
+    assert target.mount_path == f"/files/by-sha/{apk_sha}.apk"
+    assert (store.root / "by-sha" / f"{apk_sha}.apk").is_symlink()
+
+    # 2. Async code search polls /code-search-status and passes auto_load_path
+    code_res = asyncio.run(
+        _dispatch_jadx_action(plugin=plugin, file_store=store, workspace=ws, action="search", kind="code", query="encrypt", program_id="prog_so_1")
+    )
+    assert code_res["status"] == "done"
+    assert code_res["matches"] == ["com.demo.Crypto"]
+    assert poll_count["n"] >= 1
+    assert any(ep == "/submit-code-search" and meta["auto_load_path"] == f"/files/by-sha/{apk_sha}.apk" for _, ep, meta in calls)
+
+    # 3. Strings search merges literals + strings.xml
+    str_res = asyncio.run(
+        _dispatch_jadx_action(plugin=plugin, file_store=store, workspace=ws, action="search", kind="strings", query="aes", program_id="prog_so_1")
+    )
+    assert str_res["matches"][0]["value"] == "aes_key"
+    assert str_res["resource_strings"][0]["name"] == "api_host"
+
+    # 4. Source automatic fallback to Smali on decompile failure
+    src_res = asyncio.run(
+        _dispatch_jadx_action(plugin=plugin, file_store=store, workspace=ws, action="source", class_name="com.demo.Obf", program_id="prog_so_1")
+    )
+    assert src_res["fallback_to_smali"] is True
+    assert ".class public" in src_res["smali"]
+
+    # 5. jni_bridge fuses Delamain native_surface + Ghidra static export + Unidbg plate comment + next_hint
+    bridge = asyncio.run(
+        _dispatch_jadx_action(plugin=plugin, file_store=store, workspace=ws, action="jni_bridge", program_id="prog_so_1")
+    )
+    assert bridge["summary"]["resolved_count"] == 2
+    assert bridge["summary"]["unresolved_count"] == 1
+    assert "emulate(action='unpack'" in bridge["next_hint"]
+    assert any(b["source"] == "unidbg_apply_unpack_comment" for b in bridge["resolved_bridges"])
+
+    # 6. route allowlist works & blocks non-allowlisted paths
+    ok_route = asyncio.run(
+        _dispatch_jadx_action(plugin=plugin, file_store=store, workspace=ws, action="route", args={"route": "/package-tree", "params": {"depth": 2}})
+    )
+    assert ok_route["endpoint"] == "/package-tree"
+    with pytest.raises(Exception, match="白名单"):
+        asyncio.run(
+            _dispatch_jadx_action(plugin=plugin, file_store=store, workspace=ws, action="route", args={"route": "/load-file"})
+        )
+
+    # 7. Sandbox API uses single dedicated background loop and exposes new methods
+    api = build_jadx_sandbox_api(plugin, file_store=store, workspace=ws)
+    assert _get_jadx_loop() is _get_jadx_loop()
+    for method_name in ("ensure", "info", "call_graph", "batch_source", "batch_methods", "resources", "jni_bridge", "route"):
+        assert method_name in api
+    ensured = api["ensure"](program_id="prog_so_1")
+    assert ensured["loaded_path"] == f"/files/by-sha/{apk_sha}.apk"
+
+
+def test_feedback_rows_40_41_42_46_and_prompts_jadx_enabled(transfer: Any) -> None:
+    from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+    from ghidra_mcp.facade import build_facade_registry
+
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    class _DummyRunner:
+        def __init__(self) -> None:
+            self._locks = None
+
+        async def run_async(self, name: str, kwargs: dict[str, Any], **_extra: Any) -> dict[str, Any]:
+            recorded.append((name, dict(kwargs)))
+            return {"ok": True, "tool": name, "kwargs": dict(kwargs)}
+
+        def run_sync(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+            recorded.append((name, dict(kwargs)))
+            return {"ok": True, "tool": name, "kwargs": dict(kwargs)}
+
+    _desc = "输入输出与副作用：测试桩。\n何时使用：单元测试。"
+    internal = ToolRegistry(enabled_groups=(), max_default_tools=None)
+    internal.register(
+        ToolDefinition("decompile_function", _desc, lambda program_id, address, max_chars=24000, force=False: {})
+    )
+    internal.register(
+        ToolDefinition("call_graph", _desc, lambda program_id, address, limit=100: {})
+    )
+    internal.register(
+        ToolDefinition("comment_set", _desc, lambda program_id, address, kind, text: {})
+    )
+    internal.register(
+        ToolDefinition("disassemble_range", _desc, lambda program_id, address, length=64, max_instructions=64: {})
+    )
+
+    public = build_facade_registry(internal, _DummyRunner(), jadx_plugin=_make_jadx(True))
+    handlers = {t.name: t.handler for t in public.enabled_tools()}
+
+    # Row 40: decompile accepts entry_point alias
+    dec = asyncio.run(handlers["decompile"](program_id="p1", entry_point="0x401000"))
+    assert dec["kwargs"]["address"] == "0x401000"
+
+    # Row 41: xrefs accepts callers & callees aliases
+    xr1 = asyncio.run(handlers["xrefs"](program_id="p1", kind="callers", target="0x401000"))
+    xr2 = asyncio.run(handlers["xrefs"](program_id="p1", kind="callees", target="0x401000"))
+    assert xr1["tool"] == "call_graph" and xr1["kwargs"]["address"] == "0x401000"
+    assert xr2["tool"] == "call_graph" and xr2["kwargs"]["address"] == "0x401000"
+
+    # Row 42: ghidra.disassemble works & currentProgram gives clear hint
+    dis = asyncio.run(handlers["ghidra_exec"](code="result = ghidra.disassemble('p1', '0x401000', length=32)"))
+    assert dis["ok"] is True
+    assert dis["result"]["tool"] == "disassemble_range"
+    assert dis["result"]["kwargs"]["length"] == 32
+    with pytest.raises(Exception, match="currentProgram"):
+        asyncio.run(handlers["ghidra_exec"](code="result = currentProgram.getName()"))
+
+    # Row 46: edit(action='comment_set') accepts args.comment and defaults kind='plate'
+    ed = asyncio.run(handlers["edit"](program_id="p1", action="comment_set", args={"address": "0x401000", "comment": "hello"}))
+    assert ed["kwargs"]["text"] == "hello"
+    assert ed["kwargs"]["kind"] == "plate"
+    ed_help = asyncio.run(handlers["edit"](program_id="p1", action="help"))
+    assert "args_hint" in ed_help["details"]["comment_set"]
+
+    # Prompts wire jadx_enabled=True and register android_jni_audit
+    app = create_mcp_app(
+        public,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        jadx_enabled=True,
+    )
+    prompt_names = [p.name for p in asyncio.run(app.list_prompts())]
+    assert "android_jni_audit" in prompt_names
+

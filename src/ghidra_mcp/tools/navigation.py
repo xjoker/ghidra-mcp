@@ -1,6 +1,7 @@
 """内存与函数的只读导航工具。"""
 
 from itertools import islice
+import re
 from typing import Any
 
 from .. import memory_cache
@@ -31,8 +32,90 @@ def unsigned_bytes(data: Any) -> bytes:
         return bytes((int(value) & 0xFF) for value in data)
 
 
+_HEX_OFFSET_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]+$")
+
+
+def _new_pseudo_disassembler(program: Any) -> Any:
+    from ghidra.app.util import PseudoDisassembler
+
+    return PseudoDisassembler(program)
+
+
+def _address_from_space(api: Any, offset: int, space_name: str | None = None) -> Any | None:
+    """通过 AddressFactory / AddressSpace.getAddress(int) 规范化解析十六进制偏移，避免前导零长度差异。"""
+
+    get_program = getattr(api, "getCurrentProgram", None)
+    program = get_program() if callable(get_program) else None
+    get_factory = getattr(program, "getAddressFactory", None) if program is not None else None
+    factory = get_factory() if callable(get_factory) else None
+    if factory is None:
+        return None
+    space = None
+    if space_name:
+        get_space = getattr(factory, "getAddressSpace", None)
+        if callable(get_space):
+            try:
+                space = get_space(space_name)
+            except Exception:
+                space = None
+    else:
+        get_default = getattr(factory, "getDefaultAddressSpace", None)
+        if callable(get_default):
+            try:
+                space = get_default()
+            except Exception:
+                space = None
+    if space is None:
+        return None
+    get_addr = getattr(space, "getAddress", None)
+    if not callable(get_addr):
+        return None
+    try:
+        return get_addr(offset)
+    except Exception:
+        return None
+
+
 def _address(api: Any, value: str) -> Any:
-    address = api.toAddr(value)
+    raw = str(value).strip() if value is not None else ""
+    if not raw:
+        raise ToolInputError(f"无法解析地址：{value}")
+
+    # 规范化常见十六进制形式（0x18ba14 / 18ba14 / 0x0018ba14 / ram:0x18ba14）
+    space_name: str | None = None
+    hex_part = raw
+    if "::" not in raw and ":" in raw:
+        prefix, _, rest = raw.rpartition(":")
+        if prefix.strip() and rest.strip():
+            space_name = prefix.strip()
+            hex_part = rest.strip()
+
+    if _HEX_OFFSET_RE.fullmatch(hex_part):
+        try:
+            offset = int(hex_part, 16)
+        except ValueError:
+            offset = -1
+        if offset >= 0:
+            resolved = _address_from_space(api, offset, space_name=space_name)
+            if resolved is not None:
+                return resolved
+
+    address = api.toAddr(raw)
+    if address is None and _HEX_OFFSET_RE.fullmatch(hex_part):
+        try:
+            offset = int(hex_part, 16)
+        except ValueError:
+            offset = -1
+        if offset >= 0:
+            if space_name:
+                address = api.toAddr(f"{space_name}:{offset:x}")
+            else:
+                try:
+                    address = api.toAddr(offset)
+                except Exception:
+                    address = None
+                if address is None:
+                    address = api.toAddr(f"{offset:x}")
     if address is None:
         raise ToolInputError(f"无法解析地址：{value}")
     return address
@@ -283,6 +366,100 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "reason": None,
         }
 
+    def disassemble_range(
+        program_id: str,
+        address: str,
+        length: int = 64,
+        max_instructions: int = 64,
+    ) -> dict[str, object]:
+        if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= 512:
+            raise ToolInputError("length 必须在 1 到 512 之间")
+        if (
+            isinstance(max_instructions, bool)
+            or not isinstance(max_instructions, int)
+            or not 1 <= max_instructions <= 256
+        ):
+            raise ToolInputError("max_instructions 必须在 1 到 256 之间")
+
+        api = workspace.get(program_id)
+        resolved = _address(api, address)
+        program = api.getCurrentProgram()
+        get_listing = getattr(program, "getListing", None)
+        listing = get_listing() if callable(get_listing) else None
+        get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+
+        pseudo: Any | None = None
+        cursor = resolved
+        consumed = 0
+        instructions: list[dict[str, object]] = []
+        stopped_reason: str | None = None
+
+        while consumed < length and len(instructions) < max_instructions:
+            ins = get_ins_at(cursor) if callable(get_ins_at) else None
+            source = "listing"
+            if ins is None:
+                if pseudo is None:
+                    try:
+                        pseudo = _new_pseudo_disassembler(program)
+                    except Exception:
+                        stopped_reason = "pseudo_disassembler_unavailable"
+                        break
+                try:
+                    ins = pseudo.disassemble(cursor)
+                except Exception:
+                    ins = None
+                source = "pseudo_disassembly"
+            if ins is None:
+                stopped_reason = "decode_failed"
+                break
+
+            get_len = getattr(ins, "getLength", None)
+            ins_len = max(1, int(get_len())) if callable(get_len) else 1
+            get_addr = getattr(ins, "getAddress", None)
+            ins_addr = str(get_addr()) if callable(get_addr) else str(cursor)
+            get_mnemonic = getattr(ins, "getMnemonicString", None)
+            mnemonic = str(get_mnemonic()) if callable(get_mnemonic) else ""
+            get_bytes = getattr(ins, "getBytes", None)
+            ins_bytes = ""
+            if callable(get_bytes):
+                try:
+                    ins_bytes = unsigned_bytes(get_bytes()).hex()
+                except Exception:
+                    ins_bytes = ""
+            get_flow = getattr(ins, "getFlowType", None)
+            flow_type = str(get_flow()) if callable(get_flow) else ""
+
+            instructions.append(
+                {
+                    "address": ins_addr,
+                    "length": ins_len,
+                    "bytes": ins_bytes,
+                    "mnemonic": mnemonic,
+                    "text": str(ins),
+                    "flow_type": flow_type,
+                    "source": source,
+                }
+            )
+            consumed += ins_len
+            add_fn = getattr(cursor, "add", None)
+            if not callable(add_fn):
+                break
+            try:
+                cursor = add_fn(ins_len)
+            except Exception:
+                stopped_reason = "address_overflow"
+                break
+
+        return {
+            "requested_address": str(resolved),
+            "length": length,
+            "bytes_disassembled": consumed,
+            "count": len(instructions),
+            "truncated": consumed < length and len(instructions) >= max_instructions,
+            "stopped_reason": stopped_reason,
+            "instructions": instructions,
+        }
+
     definitions = (
         ToolDefinition(
             "memory_blocks_list",
@@ -303,6 +480,16 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 何时使用：需要原始字节、字符串线索、整数或指针候选时调用；只需查看内存布局时改用 memory_blocks_list，机器指令用 instructions_list。
 """,
             memory_read,
+        ),
+        ToolDefinition(
+            "disassemble_range",
+            """只读反汇编指定地址起连续字节范围的机器指令（即使地址不在任何 Ghidra 函数或未建立指令单元也可反汇编）。
+
+输入输出与副作用：输入程序会话标识、起始地址、length（默认 64，最大 512 字节）与 max_instructions（默认 64，最大 256 条）；优先读取既有 Listing 指令，对未定义/OLLVM 平坦化孤立代码块使用只读 PseudoDisassembler 即时解码，不修改程序数据库也无需写锁；返回每条指令的地址、长度、原始字节、助记符、文本、流类型与来源（listing 或 pseudo_disassembly）。
+
+何时使用：在 ghidra_exec 或分析 OLLVM 孤立基本块、未定义函数区域、shellcode 或间接跳转目标时直接查看指令；查看已定义函数内指令分页改用 instructions_list。
+""",
+            disassemble_range,
         ),
         ToolDefinition(
             "functions_list",

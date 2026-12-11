@@ -10,6 +10,7 @@ def register_prompts(
     *,
     triage_enabled: bool = False,
     unidbg_enabled: bool = False,
+    jadx_enabled: bool = False,
 ) -> None:
     """在 FastMCP 上注册全生命周期逆向工程 Prompt（按需拉取，不占 tools/list 上下文）。"""
 
@@ -37,9 +38,17 @@ def register_prompts(
                 f"2. 调用 `search(program_id='{program_id}', kind='objc_classes' 或 'strings'/'functions')` 定位候选（候选 > 10 时用 `ghidra_exec` 一次脚本筛选）；\n"
             )
         )
+        jadx_step = (
+            f"3b. 若目标是 Android APK/ELF（`.so`），可直接传入 `program_id='{program_id}'` 调用 "
+            "`jadx_analyze(action='jni_bridge', program_id=...)` 或 `jadx_analyze(action='info', kind='apk', program_id=...)` "
+            "自动回溯父 APK 并联动 Java 层与 Native 层（切勿调用本地 jadx CLI）；\n"
+            if jadx_enabled
+            else ""
+        )
         return (
             f"请对 `program_id={program_id}` 按以下高效流程完成逆向分诊（目标：{goal}）{triage_note}：\n"
             f"{triage_step}"
+            f"{jadx_step}"
             f"4. 严守 10 候选法则：切勿串行反编译超过 10 个函数；仅对 Top 5 高分入口调用 "
             f"`decompile(program_id='{program_id}', address=..., focus='{goal}')` 精读并结合 "
             f"`xrefs(program_id='{program_id}', kind='call_graph', target=..., focus='{goal}')` 追踪上下游；\n"
@@ -171,3 +180,32 @@ def register_prompts(
             "写回 `COMPUTED_JUMP`（或用 `apply_unpack` 贴回脏页与 `RegisterNatives` 命名），随后再 `decompile` 读干净伪代码；"
             "每次写回均返回 `op_id`，随时可用 `edit(action='revert_patch', args={'op_id': ...})` 精确回滚。"
         )
+
+    if jadx_enabled:
+
+        @app.prompt(
+            name="android_jni_audit",
+            description="面向 Android APK + 原生 .so 的 Java/JNI/Native 跨引擎协同逆向与攻击面审计。",
+        )
+        def android_jni_audit(
+            program_id: str,
+            goal: str = "JNI 桥接定位、核心协议与敏感逻辑审计",
+        ) -> str:
+            emu_step = (
+                f"4. 若 `jni_bridge` 报告 `unresolved_java_natives`（动态 `RegisterNatives`），"
+                f"调用 `emulate(action='unpack', program_id='{program_id}')` 提取动态映射表并用 "
+                f"`edit(program_id='{program_id}', action='apply_unpack', ...)` 写回 Ghidra 后再次运行 `jni_bridge`；\n"
+                if unidbg_enabled
+                else "4. 若存在未解析的动态 `RegisterNatives`，聚焦 `JNI_OnLoad` 与 `.init_array` 静态追踪注册表；\n"
+            )
+            return (
+                f"请对 Android 原生库 `program_id={program_id}` 执行 Java + Native 跨引擎协同逆向（目标：{goal}）：\n"
+                f"1. 直接传 `program_id='{program_id}'` 调用 `jadx_analyze(action='jni_bridge', program_id='{program_id}')` "
+                "（服务端自动沿父文件回溯 APK 并惰性加载，切勿在终端调用本地 jadx CLI），一次性获得 `resolved_bridges`、`load_libraries` 与 Java 调用链；\n"
+                f"2. 调用 `jadx_analyze(action='info', kind='package_tree', program_id='{program_id}')` 与 "
+                f"`jadx_analyze(action='attack_surface', program_id='{program_id}')` 梳理一方核心包、导出组件与权限；\n"
+                f"3. 需批量阅读多类/多方法或跨引擎关联时，在 `ghidra_exec` 中同时使用 `jadx.batch_source` / `jadx.call_graph` / "
+                "`jadx.resources` 与 `ghidra.*`（单轮完成 Java→JNI→Native 全链路追踪）；\n"
+                f"{emu_step}"
+                "5. 对锁定核心 Native 入口执行 `decompile` 与 `xrefs(kind='call_graph')`，输出完整的 Java 入口 → JNI 桥接 → Native 实现证据链。"
+            )

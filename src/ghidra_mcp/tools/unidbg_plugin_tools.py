@@ -24,7 +24,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from .. import archives
+from .. import apk, archives
 from ..archives import ArchiveError
 from ..files import FileStoreError
 from .navigation import ToolInputError
@@ -424,7 +424,27 @@ class _ResolvedTarget:
     sha256: str | None = None
     local_path: Path | None = None
     apk_path: str | None = None
+    apk_local_path: Path | None = None
     sibling_libs: tuple[str, ...] = ()
+
+
+def _extract_apk_package_name(apk_local_path: Path | None) -> str | None:
+    """用纯 Python AXML 解析器从 APK 中快速提取 AndroidManifest.xml 的 package 名（<1ms）。"""
+
+    if apk_local_path is None or not apk_local_path.is_file():
+        return None
+    try:
+        with archives.open_zip(apk_local_path) as archive:
+            if "AndroidManifest.xml" not in archive.namelist():
+                return None
+            raw = archives.read_member(archive, "AndroidManifest.xml", 8 * 1024 * 1024)
+        root = apk.parse_axml(raw)
+        pkg = root.attributes.get("package")
+        if isinstance(pkg, str) and pkg.strip():
+            return pkg.strip()
+    except Exception:
+        return None
+    return None
 
 
 def _is_system_android_lib(name: str) -> bool:
@@ -893,6 +913,7 @@ def _resolve_target_and_sha(
     resolved_target = str(target or "").strip()
     resolved_sha = str(sha256 or "").strip().lower() or None
     resolved_apk_path = str(apk_path or "").strip() or None
+    apk_local_path: Path | None = None
     local_path: Path | None = None
     resolved_siblings: tuple[str, ...] = ()
 
@@ -914,10 +935,11 @@ def _resolve_target_and_sha(
     def _resolve_from_file_id(
         fid: str,
         mem: str | None,
-    ) -> tuple[str, str | None, Path | None, str | None, tuple[str, ...]]:
+    ) -> tuple[str, str | None, Path | None, str | None, Path | None, tuple[str, ...]]:
         stored = file_store.get(fid.strip())
         if mem:
             inferred_apk = _mount_path(stored)
+            inferred_apk_local = _blob_path(stored.file_id)
             extracted = _extract_archive_member(file_store, stored, mem)
             extracted_local = _blob_path(extracted.file_id)
             siblings: tuple[str, ...] = ()
@@ -934,9 +956,11 @@ def _resolve_target_and_sha(
                 extracted.sha256,
                 extracted_local,
                 inferred_apk,
+                inferred_apk_local,
                 siblings,
             )
         inferred_apk: str | None = None
+        inferred_apk_local: Path | None = None
         siblings = ()
         parent_id = getattr(stored, "parent_file_id", None)
         stored_local = _blob_path(stored.file_id)
@@ -945,6 +969,7 @@ def _resolve_target_and_sha(
                 parent = file_store.get(parent_id)
                 if getattr(getattr(parent, "format", None), "archive", False):
                     inferred_apk = _mount_path(parent)
+                    inferred_apk_local = _blob_path(parent.file_id)
                     stored_member = getattr(stored, "parent_member", None) or getattr(stored, "member", None)
                     if isinstance(stored_member, str) and stored_member.strip() and stored_local is not None:
                         siblings = _extract_sibling_dt_needed(
@@ -961,13 +986,16 @@ def _resolve_target_and_sha(
             stored.sha256,
             stored_local,
             inferred_apk,
+            inferred_apk_local,
             siblings,
         )
 
     norm_member = str(member).strip() if isinstance(member, str) and member.strip() else None
 
     if file_id and file_store is not None:
-        fid_target, fid_sha, fid_local, fid_apk, fid_siblings = _resolve_from_file_id(str(file_id), norm_member)
+        fid_target, fid_sha, fid_local, fid_apk, fid_apk_local, fid_siblings = _resolve_from_file_id(
+            str(file_id), norm_member
+        )
         if resolved_target:
             same_target = resolved_target == fid_target
             if not same_target and fid_local is not None:
@@ -993,6 +1021,8 @@ def _resolve_target_and_sha(
             local_path = fid_local
         if not resolved_apk_path and fid_apk:
             resolved_apk_path = fid_apk
+        if apk_local_path is None and fid_apk_local is not None:
+            apk_local_path = fid_apk_local
         if not resolved_siblings and fid_siblings:
             resolved_siblings = fid_siblings
 
@@ -1015,7 +1045,9 @@ def _resolve_target_and_sha(
 
         if src_file_id and file_store is not None:
             try:
-                fid_target, fid_sha, fid_local, fid_apk, fid_siblings = _resolve_from_file_id(src_file_id, src_member)
+                fid_target, fid_sha, fid_local, fid_apk, fid_apk_local, fid_siblings = _resolve_from_file_id(
+                    src_file_id, src_member
+                )
             except FileStoreError as exc:
                 raise ToolInputError(
                     f"无法从文件存储解析 program_id='{program_id}' 对应的源文件"
@@ -1028,6 +1060,8 @@ def _resolve_target_and_sha(
                 local_path = fid_local
             if not resolved_apk_path and fid_apk:
                 resolved_apk_path = fid_apk
+            if apk_local_path is None and fid_apk_local is not None:
+                apk_local_path = fid_apk_local
             if not resolved_siblings and fid_siblings:
                 resolved_siblings = fid_siblings
         elif isinstance(source, Mapping) and isinstance(source.get("binary_path"), str) and source["binary_path"].strip():
@@ -1050,12 +1084,19 @@ def _resolve_target_and_sha(
             mount=mount,
             file_store=file_store,
         )
+    if apk_local_path is None and resolved_apk_path:
+        apk_local_path = _resolve_local_target_path(
+            resolved_target=resolved_apk_path,
+            mount=mount,
+            file_store=file_store,
+        )
 
     return _ResolvedTarget(
         target=resolved_target,
         sha256=resolved_sha,
         local_path=local_path,
         apk_path=resolved_apk_path,
+        apk_local_path=apk_local_path,
         sibling_libs=resolved_siblings,
     )
 
@@ -1791,17 +1832,38 @@ async def _dispatch_unidbg_action(
         dump_size=eff_dump_size,
     )
 
+    eff_package_name = (
+        str(package_name).strip()
+        if isinstance(package_name, str) and package_name.strip()
+        else (
+            str(extra["package_name"]).strip()
+            if isinstance(extra.get("package_name"), str) and str(extra["package_name"]).strip()
+            else None
+        )
+    )
+    if eff_package_name is None and resolved.apk_local_path is not None:
+        eff_package_name = await asyncio.to_thread(_extract_apk_package_name, resolved.apk_local_path)
+    if eff_package_name and "package_name" not in spec:
+        spec["package_name"] = eff_package_name
+
     # 严格锁外：此处绝不持有任何 ProgramLocks！
     result = await plugin.execute_job(
         spec,
         sha256=resolved.sha256,
-        package_name=package_name or (str(extra["package_name"]) if extra.get("package_name") else None),
+        package_name=eff_package_name,
         timeout_seconds=timeout_seconds,
     )
     if arch_auto_corrected is not None:
         result["arch_auto_corrected"] = arch_auto_corrected
     if platform_auto_corrected is not None:
         result["platform_auto_corrected"] = platform_auto_corrected
+
+    missing_jni = result.get("missing_jni")
+    if isinstance(missing_jni, Sequence) and not isinstance(missing_jni, (str, bytes)) and len(missing_jni) > 0:
+        result.setdefault(
+            "next_step_hint",
+            "检测到缺失的 Java/JNI 回调（missing_jni）：可先调用 jadx_analyze(action='source', ...) 查看 Java 层实现，再用 emulate(action='rules', op='save', key=..., rules=...) 持久化声明式 stub 规则。",
+        )
 
     if act == "resolve_indirect":
         observed = result.get("observed_edges")

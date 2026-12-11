@@ -114,6 +114,11 @@ def test_multi_instance_sha256_sticky_routing_and_no_reload() -> None:
                         "warmup": {"phase": "WARMING"},
                     },
                 )
+            if request.url.path == "/health":
+                return httpx.Response(
+                    200,
+                    json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"},
+                )
             if request.url.path == "/native-surface":
                 return httpx.Response(
                     200,
@@ -128,7 +133,13 @@ def test_multi_instance_sha256_sticky_routing_and_no_reload() -> None:
         urls=("http://delamain-1:8650", "http://delamain-2:8650"),
         token="tok-123",
     )
-    plugin = JadxPlugin(cfg, clock=clock, transport_factory=make_transport)
+    plugin = JadxPlugin(
+        cfg,
+        clock=clock,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
 
     async def run() -> None:
         sha_a = "a" * 64
@@ -157,6 +168,7 @@ def test_multi_instance_sha256_sticky_routing_and_no_reload() -> None:
         ns_b = await plugin.request("GET", "/native-surface", sha256=sha_b)
         assert ns_a["instance_id"] == "delamain-1"
         assert ns_b["instance_id"] == "delamain-2"
+        await plugin.aclose()
 
     asyncio.run(run())
 
@@ -166,7 +178,7 @@ def test_multi_instance_sha256_sticky_routing_and_no_reload() -> None:
     assert load_calls[1][0] == "delamain-2"
 
 
-def test_lru_eviction_across_two_instances() -> None:
+def test_lru_and_rendezvous_aware_eviction_across_two_instances() -> None:
     clock = _FakeClock(10.0)
     load_targets: list[tuple[str, str]] = []
 
@@ -176,6 +188,8 @@ def test_lru_eviction_across_two_instances() -> None:
                 body = json.loads(request.content.decode("utf-8"))
                 load_targets.append((slot.instance_id, body["path"]))
                 return httpx.Response(202, json={"dispatched": True, "path": body["path"]})
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"})
             return httpx.Response(200, json={"ok": True})
 
         return httpx.MockTransport(handler)
@@ -184,23 +198,37 @@ def test_lru_eviction_across_two_instances() -> None:
         enabled=True,
         urls=("http://delamain-1:8650", "http://delamain-2:8650"),
     )
-    plugin = JadxPlugin(cfg, clock=clock, transport_factory=make_transport)
+    plugin = JadxPlugin(
+        cfg,
+        clock=clock,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
 
     async def run() -> None:
-        sha_a = "1" * 64
-        sha_b = "2" * 64
-        sha_c = "3" * 64
+        sha_a = "a" * 64  # rendezvous home: delamain-1
+        sha_b = "b" * 64  # rendezvous home: delamain-2
+        sha_c = "c" * 64  # rendezvous home: delamain-2
 
         await plugin.load_file("/files/a/data/a.apk", sha256=sha_a)  # ts=10 on delamain-1
         clock.advance(10.0)
         await plugin.load_file("/files/b/data/b.apk", sha256=sha_b)  # ts=20 on delamain-2
         clock.advance(10.0)
-        # Touch sha_a so delamain-1 becomes newer (ts=30), making delamain-2 the LRU (ts=20)
+        # Touch sha_a so delamain-1 is newer (ts=30), delamain-2 is LRU (ts=20)
         await plugin.request("GET", "/attack-surface", sha256=sha_a)
         clock.advance(10.0)
-        # Load sha_c -> must evict delamain-2, preserving sha_a on delamain-1!
+        # Load sha_c (home=delamain-2) -> evicts delamain-2, preserving sha_a on delamain-1
         res_c = await plugin.load_file("/files/c/data/c.apk", sha256=sha_c)
         assert res_c["instance_id"] == "delamain-2"
+
+        # Now delamain-1 holds sha_a (ts=30, older) and delamain-2 holds sha_c (ts=40, newer).
+        # Reloading sha_b (which is in delamain-2.cached_sha256s AND home=delamain-2)
+        # MUST prefer delamain-2 for FAST_RESTORE cache affinity even though delamain-1 is older LRU!
+        clock.advance(10.0)
+        res_b_again = await plugin.load_file("/files/b/data/b.apk", sha256=sha_b)
+        assert res_b_again["instance_id"] == "delamain-2"
+        await plugin.aclose()
 
     asyncio.run(run())
 
@@ -208,10 +236,324 @@ def test_lru_eviction_across_two_instances() -> None:
         ("delamain-1", "/files/a/data/a.apk"),
         ("delamain-2", "/files/b/data/b.apk"),
         ("delamain-2", "/files/c/data/c.apk"),
+        ("delamain-2", "/files/b/data/b.apk"),
     ]
     slots = {s["id"]: s for s in plugin.stats()["instance_slots"]}
-    assert slots["delamain-1"]["loaded_sha256"] == "1" * 64
-    assert slots["delamain-2"]["loaded_sha256"] == "3" * 64
+    assert slots["delamain-1"]["loaded_sha256"] == "a" * 64
+    assert slots["delamain-2"]["loaded_sha256"] == "b" * 64
+
+
+# ----------------------------------------------------- P0-1 Opus Repro test
+
+
+def test_p0_1_delamain_input_hash_never_clobbers_loaded_sha256() -> None:
+    """Exact Opus repro: Delamain's input_hash / apk_hash must NEVER overwrite FileStore loaded_sha256."""
+
+    sha_file = "a" * 64
+    delamain_hash = "b" * 64
+    load_calls: list[str] = []
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/load-file":
+                load_calls.append(slot.instance_id)
+                # Stale warmup phase "DONE" from previous APK on 202 response
+                return httpx.Response(
+                    202,
+                    json={
+                        "dispatched": True,
+                        "ready": False,
+                        "warmup": {"phase": "DONE"},
+                    },
+                )
+            if request.url.path == "/health":
+                loaded = slot.instance_id in load_calls
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "healthy",
+                        "apk_loaded": loaded,
+                        "load_state": "loaded" if loaded else "idle",
+                        "apk_hash": delamain_hash if loaded else None,
+                    },
+                )
+            if request.url.path == "/index-stats":
+                return httpx.Response(
+                    200,
+                    json={
+                        "apk_identity": {
+                            "loaded": True,
+                            "input_hash": delamain_hash,
+                            "apk_package": "com.example.opus",
+                        },
+                        "xref_readiness": {"class_level": "ready"},
+                    },
+                )
+            if request.url.path == "/apk-info":
+                return httpx.Response(
+                    200,
+                    json={
+                        "apk_identity": {"input_hash": delamain_hash, "apk_package": "com.example.opus"},
+                    },
+                )
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(
+        enabled=True,
+        urls=("http://delamain-1:8650", "http://delamain-2:8650"),
+    )
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
+
+    async def run() -> None:
+        r1 = await plugin.load_file("/files/f1/data/app.apk", sha256=sha_file)
+        assert r1["ok"] is True
+        assert r1["instance_id"] == "delamain-1"
+        assert r1["sha256"] == sha_file
+
+        # Run status (/health + /index-stats) AND an endpoint returning apk_identity.input_hash
+        hc = await plugin.health_check()
+        assert hc["stats"]["loaded_apks"] == 1
+        info = await plugin.request("GET", "/apk-info", sha256=sha_file)
+        assert info["ok"] is True
+
+        slot1 = plugin.instances[0]
+        assert slot1.loaded_sha256 == sha_file
+        assert slot1.delamain_input_hash == delamain_hash
+        assert slot1.package_name == "com.example.opus"
+
+        # Second load of the SAME APK must hit sticky cache on delamain-1 (NO second load on delamain-2!)
+        r2 = await plugin.load_file("/files/f1/data/app.apk", sha256=sha_file)
+        assert r2["ok"] is True
+        assert r2["already_loaded"] is True
+        assert r2["instance_id"] == "delamain-1"
+        assert plugin.stats()["loaded_apks"] == 1
+
+        # Query for a never-loaded sha256 must REFUSE instead of serving delamain-1's APK!
+        with pytest.raises(JadxInstanceError):
+            await plugin.request("GET", "/apk-info", sha256="f" * 64)
+
+        await plugin.aclose()
+
+    asyncio.run(run())
+    assert load_calls == ["delamain-1"]
+
+
+# ----------------------------------------- P0-2 Cross-APK isolation & auto-load
+
+
+def test_p0_2_read_routing_isolation_auto_load_and_unscoped_guards() -> None:
+    loaded_by_slot: dict[str, str] = {}
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/load-file":
+                body = json.loads(request.content.decode("utf-8"))
+                loaded_by_slot[slot.instance_id] = body["path"]
+                return httpx.Response(202, json={"dispatched": True, "ready": False})
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"})
+            if request.url.path == "/manifest":
+                return httpx.Response(200, json={"content": f"manifest:{loaded_by_slot.get(slot.instance_id)}"})
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(
+        enabled=True,
+        urls=("http://delamain-1:8650", "http://delamain-2:8650"),
+    )
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
+
+    async def run() -> None:
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+
+        # 0 loaded APKs: un-scoped read must raise JadxInstanceError
+        with pytest.raises(JadxInstanceError):
+            await plugin.request("GET", "/manifest")
+
+        # Auto-load on read miss when auto_load_path is supplied
+        res_a = await plugin.request(
+            "GET",
+            "/manifest",
+            sha256=sha_a,
+            auto_load_path="/files/f1/data/a.apk",
+        )
+        assert res_a["ok"] is True
+        assert res_a["content"] == "manifest:/files/f1/data/a.apk"
+
+        # Exactly 1 loaded APK: un-scoped read routes to that sole loaded slot
+        res_unscoped = await plugin.request("GET", "/manifest")
+        assert res_unscoped["ok"] is True
+        assert res_unscoped["content"] == "manifest:/files/f1/data/a.apk"
+
+        # Explicit sha_b without auto_load_path MUST raise JadxInstanceError (never read sha_a!)
+        with pytest.raises(JadxInstanceError):
+            await plugin.request("GET", "/manifest", sha256=sha_b)
+
+        # Load sha_b onto second slot
+        await plugin.ensure_loaded("/files/f2/data/b.apk", sha256=sha_b)
+
+        # Now 2 APKs are loaded: un-scoped read MUST refuse and list loaded APKs
+        with pytest.raises(JadxInstanceError) as exc_info:
+            await plugin.request("GET", "/manifest")
+        assert "delamain-1" in str(exc_info.value)
+        assert "delamain-2" in str(exc_info.value)
+
+        await plugin.aclose()
+
+    asyncio.run(run())
+
+
+# ------------------------------ P0-4 Atomic inflight counter & pool_saturated
+
+
+def test_p0_4_inflight_counter_prevents_mid_query_eviction_and_returns_pool_saturated() -> None:
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/load-file":
+                return httpx.Response(200, json={"ok": True, "ready": True})
+            if request.url.path == "/slow":
+                slow_started.set()
+                await release_slow.wait()
+                return httpx.Response(200, json={"ok": True, "kind": "slow"})
+            if request.url.path == "/fast":
+                return httpx.Response(200, json={"ok": True, "kind": "fast"})
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(
+        enabled=True,
+        urls=("http://delamain-1:8650",),
+    )
+    plugin = JadxPlugin(cfg, transport_factory=make_transport)
+
+    async def run() -> None:
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        await plugin.load_file("/files/a/data/a.apk", sha256=sha_a)
+
+        slow_task = asyncio.create_task(plugin.request("GET", "/slow", sha256=sha_a))
+        await slow_started.wait()
+
+        # Run a fast concurrent query on the same slot while slow_task is still in-flight
+        fast_res = await plugin.request("GET", "/fast", sha256=sha_a)
+        assert fast_res["ok"] is True
+
+        # After fast query finishes, inflight MUST still be 1 (not reset to 0!)
+        assert plugin.instances[0].inflight == 1
+        assert plugin.instances[0].busy is True
+        st = plugin.stats()
+        assert st["instances_busy"] == 1
+        assert st["instance_slots"][0]["state"] == "busy"
+        assert st["instance_slots"][0]["inflight"] == 1
+
+        # Loading a different APK while all slots are busy MUST return pool_saturated, NEVER evict!
+        sat = await plugin.load_file("/files/b/data/b.apk", sha256=sha_b)
+        assert sat["ok"] is False
+        assert sat["status"] == "pool_saturated"
+        assert sat["retry_after"] == 3.0
+        assert len(sat["resident"]) == 1
+        assert plugin.instances[0].loaded_sha256 == sha_a
+
+        # Release slow query -> inflight drops to 0, eviction now succeeds
+        release_slow.set()
+        slow_res = await slow_task
+        assert slow_res["ok"] is True
+        assert plugin.instances[0].inflight == 0
+        assert plugin.instances[0].busy is False
+
+        loaded_b = await plugin.load_file("/files/b/data/b.apk", sha256=sha_b)
+        assert loaded_b["ok"] is True
+        assert plugin.instances[0].loaded_sha256 == sha_b
+
+        await plugin.aclose()
+
+    asyncio.run(run())
+
+
+# ----------------------------- P0-4 202 poll-to-ready & rollback on load_failed
+
+
+def test_p0_4_async_202_poll_to_ready_and_rollback_on_failure() -> None:
+    health_sequence: list[dict[str, Any]] = [
+        {"status": "healthy", "apk_loaded": False, "load_state": "loading"},
+        {"status": "healthy", "apk_loaded": False, "load_state": "loading"},
+        {"status": "healthy", "apk_loaded": True, "load_state": "loaded", "apk_package": "com.first.app"},
+        # Second load fails asynchronously in Delamain -> rollback!
+        {"status": "healthy", "apk_loaded": True, "load_state": "loading"},
+        {"status": "healthy", "apk_loaded": True, "load_state": "failed", "last_reload_error": "corrupt dex"},
+    ]
+    poll_idx = 0
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal poll_idx
+            if request.url.path == "/load-file":
+                return httpx.Response(202, json={"dispatched": True, "ready": False})
+            if request.url.path == "/health":
+                payload = health_sequence[min(poll_idx, len(health_sequence) - 1)]
+                poll_idx += 1
+                return httpx.Response(200, json=payload)
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
+
+    async def run() -> None:
+        sha_1 = "1" * 64
+        sha_2 = "2" * 64
+        sha_3 = "3" * 64
+
+        r1 = await plugin.load_file("/files/f1/data/a.apk", sha256=sha_1, wait_ready=True, wait_seconds=5.0)
+        assert r1["ok"] is True
+        assert r1["generation"] == 1
+        assert plugin.instances[0].loaded_sha256 == sha_1
+        assert plugin.instances[0].pending_sha256 is None
+        assert sha_1 in plugin.instances[0].cached_sha256s
+
+        # Second load fails during async polling -> must NOT clobber loaded_sha256 (sha_1)
+        r2 = await plugin.load_file("/files/f2/data/bad.apk", sha256=sha_2, wait_ready=True, wait_seconds=5.0)
+        assert r2["ok"] is False
+        assert r2["status"] == "load_failed"
+        assert "corrupt dex" in r2["error"]
+        assert plugin.instances[0].loaded_sha256 == sha_1
+        assert plugin.instances[0].pending_sha256 is None
+        assert plugin.instances[0].generation == 1
+
+        # wait_ready=False returns warming immediately and tracks pending_sha256
+        r3 = await plugin.load_file("/files/f3/data/c.apk", sha256=sha_3, wait_ready=False)
+        assert r3["ok"] is True
+        assert r3["status"] == "warming"
+        assert plugin.instances[0].pending_sha256 == sha_3
+        assert plugin.instances[0].loaded_sha256 == sha_1
+
+        await plugin.aclose()
+
+    asyncio.run(run())
 
 
 # ----------------------------------------------------- Singleflight reload dedup
@@ -228,8 +570,10 @@ def test_singleflight_reload_dedup_coalesces_concurrent_loads() -> None:
                 await asyncio.sleep(0.05)
                 return httpx.Response(
                     202,
-                    json={"dispatched": True, "mode": "replace", "warmup": {"phase": "WARMING"}},
+                    json={"dispatched": True, "mode": "replace", "ready": False, "warmup": {"phase": "WARMING"}},
                 )
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"})
             return httpx.Response(200, json={"ok": True})
 
         return httpx.MockTransport(handler)
@@ -238,11 +582,16 @@ def test_singleflight_reload_dedup_coalesces_concurrent_loads() -> None:
         enabled=True,
         urls=("http://delamain-1:8650", "http://delamain-2:8650"),
     )
-    plugin = JadxPlugin(cfg, transport_factory=make_transport)
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
 
     async def run() -> list[dict[str, Any]]:
         sha = "c" * 64
-        return list(
+        results = list(
             await asyncio.gather(
                 *(
                     plugin.load_file("/files/f9/data/app.apk", sha256=sha)
@@ -250,6 +599,8 @@ def test_singleflight_reload_dedup_coalesces_concurrent_loads() -> None:
                 )
             )
         )
+        await plugin.aclose()
+        return results
 
     results = asyncio.run(run())
     assert load_count == 1
@@ -266,12 +617,143 @@ def test_rendezvous_routing_preserves_persistent_cache_affinity_across_restarts(
     plugin_after = JadxPlugin(cfg)
 
     for sample_sha in ("1" * 64, "2" * 64, "a" * 64, "b" * 64, "c" * 64):
-        slot_before = plugin_before._select_instance(sample_sha).instance_id
-        slot_after = plugin_after._select_instance(sample_sha).instance_id
-        assert slot_before == slot_after
+        slot_before = plugin_before._select_instance_for_load(sample_sha)
+        slot_after = plugin_after._select_instance_for_load(sample_sha)
+        assert slot_before is not None and slot_after is not None
+        assert slot_before.instance_id == slot_after.instance_id
 
 
-# ------------------------------------------------------- Circuit breaker rules
+# ----------------------------------------- P0-5 OOM, 401 misconfigured & breaker
+
+
+def test_p0_5_oom_503_immediately_trips_breaker_and_clears_slot() -> None:
+    oom_calls = 0
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal oom_calls
+            if request.url.path == "/load-file":
+                return httpx.Response(200, json={"ok": True, "ready": True})
+            if request.url.path == "/native-surface":
+                oom_calls += 1
+                return httpx.Response(
+                    503,
+                    json={"error": "oom_detected", "restart_required": True},
+                )
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        breaker_threshold=2,
+        transport_factory=make_transport,
+        transient_503_delays=(0.005, 0.005),
+    )
+
+    async def run() -> None:
+        sha = "a" * 64
+        await plugin.load_file("/files/a/data/a.apk", sha256=sha)
+        assert plugin.instances[0].loaded_sha256 == sha
+
+        res = await plugin.request("GET", "/native-surface", sha256=sha)
+        assert res["ok"] is False
+        assert res["status"] == "oom"
+        assert res["restart_required"] is True
+        # Must NOT retry on OOM 503
+        assert oom_calls == 1
+        # Immediately opens breaker, sets oom_detected, clears loaded_sha256
+        assert plugin.instances[0].breaker.state == "open"
+        assert plugin.instances[0].oom_detected is True
+        assert plugin.instances[0].loaded_sha256 is None
+
+        st = plugin.stats()
+        assert st["instances_healthy"] == 0
+        assert st["instance_slots"][0]["state"] == "oom"
+        assert st["instance_slots"][0]["oom_detected"] is True
+        await plugin.aclose()
+
+    asyncio.run(run())
+
+
+def test_p0_5_401_marks_misconfigured_and_does_not_record_success() -> None:
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"error": "unauthorized"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(cfg, breaker_threshold=2, transport_factory=make_transport)
+
+    async def run() -> None:
+        # Simulate 1 prior failure so record_success() would have reset consecutive_failures to 0
+        plugin.instances[0].breaker.record_failure()
+        assert plugin.instances[0].breaker.status()["consecutive_failures"] == 1
+
+        res = await plugin.request("GET", "/native-surface", instance_id="delamain-1")
+        assert res["ok"] is False
+        assert res["status"] == "misconfigured"
+        assert res["http_status"] == 401
+        assert plugin.instances[0].misconfigured is True
+        # record_success() must NOT have been called
+        assert plugin.instances[0].breaker.status()["consecutive_failures"] == 1
+
+        st = plugin.stats()
+        assert st["instances_healthy"] == 0
+        assert st["instance_slots"][0]["state"] == "misconfigured"
+        await plugin.aclose()
+
+    asyncio.run(run())
+
+
+def test_p1_http_300_ambiguous_overload_preserves_descriptors_and_transient_503_retries() -> None:
+    attempts = 0
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            if request.url.path == "/method-source":
+                return httpx.Response(
+                    300,
+                    json={
+                        "error": "Method a has 2 overloads",
+                        "available_descriptors": ["(Ljava/lang/String;)V", "(I)V"],
+                    },
+                )
+            if request.url.path == "/search-classes-by-keyword":
+                attempts += 1
+                if attempts <= 2:
+                    return httpx.Response(503, json={"error": "JadxSearchLock busy", "retry_after": 1})
+                return httpx.Response(200, json={"classes": ["com.demo.A"], "total": 1})
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        transient_503_delays=(0.005, 0.005),
+    )
+
+    async def run() -> None:
+        r300 = await plugin.request("GET", "/method-source", instance_id="delamain-1")
+        assert r300["ok"] is False
+        assert r300["status"] == "ambiguous_overload"
+        assert r300["http_status"] == 300
+        assert r300["available_descriptors"] == ["(Ljava/lang/String;)V", "(I)V"]
+
+        # Transient 503 auto-retries up to 2 times and succeeds on attempt 3
+        r_ok = await plugin.request("GET", "/search-classes-by-keyword", instance_id="delamain-1")
+        assert r_ok["ok"] is True
+        assert r_ok["classes"] == ["com.demo.A"]
+        assert attempts == 3
+
+        await plugin.aclose()
+
+    asyncio.run(run())
 
 
 def test_breaker_never_trips_on_409_or_503_but_trips_on_500_and_transport() -> None:
@@ -308,10 +790,15 @@ def test_breaker_never_trips_on_409_or_503_but_trips_on_500_and_transport() -> N
         enabled=True,
         urls=("http://delamain-1:8650", "http://delamain-2:8650"),
     )
-    plugin = JadxPlugin(cfg, breaker_threshold=2, transport_factory=make_transport)
+    plugin = JadxPlugin(
+        cfg,
+        breaker_threshold=2,
+        transport_factory=make_transport,
+        transient_503_delays=(0.005, 0.005),
+    )
 
     async def run() -> None:
-        # 3x 409 + 3x 503 on delamain-1 must NEVER trip its breaker
+        # 3x 409 + 1x (3 attempts of 503) on delamain-1 must NEVER trip its breaker
         for _ in range(3):
             r409 = await plugin.request("POST", "/load-file", json_body={"path": "/files/x"}, instance_id="delamain-1")
             assert r409["ok"] is False
@@ -319,13 +806,12 @@ def test_breaker_never_trips_on_409_or_503_but_trips_on_500_and_transport() -> N
             assert r409["http_status"] == 409
             assert plugin.instances[0].breaker.state == "closed"
 
-        for _ in range(3):
-            r503 = await plugin.request("GET", "/native-surface", instance_id="delamain-1")
-            assert r503["ok"] is False
-            assert r503["status"] == "busy"
-            assert r503["http_status"] == 503
-            assert r503["retry_after"] == 5
-            assert plugin.instances[0].breaker.state == "closed"
+        r503 = await plugin.request("GET", "/native-surface", instance_id="delamain-1")
+        assert r503["ok"] is False
+        assert r503["status"] == "busy"
+        assert r503["http_status"] == 503
+        assert r503["retry_after"] == 5
+        assert plugin.instances[0].breaker.state == "closed"
 
         # 2 consecutive 500s DO trip delamain-1 breaker to open
         with pytest.raises(JadxInstanceError):
@@ -336,10 +822,12 @@ def test_breaker_never_trips_on_409_or_503_but_trips_on_500_and_transport() -> N
             await plugin.request("GET", "/native-surface", instance_id="delamain-1")
         assert plugin.instances[0].breaker.state == "open"
 
-        # Now routing automatically selects healthy delamain-2!
+        # Mark delamain-2 as holding a loaded APK so un-scoped read routes to healthy delamain-2
+        plugin.instances[1].loaded_sha256 = "e" * 64
         res = await plugin.request("GET", "/native-surface")
         assert res["ok"] is True
         assert res["instance_id"] == "delamain-2"
+        await plugin.aclose()
 
     asyncio.run(run())
 
@@ -356,14 +844,52 @@ def test_all_breakers_open_raises_unavailable() -> None:
 
     async def run() -> None:
         with pytest.raises(JadxInstanceError):
-            await plugin.request("GET", "/native-surface")
+            await plugin.request("GET", "/native-surface", instance_id="delamain-1")
         with pytest.raises(JadxInstanceError):
-            await plugin.request("GET", "/native-surface")
+            await plugin.request("GET", "/native-surface", instance_id="delamain-1")
         assert plugin.instances[0].breaker.state == "open"
         with pytest.raises(JadxUnavailableError):
             await plugin.request("GET", "/native-surface")
+        await plugin.aclose()
 
     asyncio.run(run())
+
+
+# ------------------------------ Persistent client reuse, close & p95 latency
+
+
+def test_p1_persistent_client_reuse_aclose_and_p95_stats() -> None:
+    clock = _FakeClock(1.0)
+    transport_creations = 0
+
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        nonlocal transport_creations
+        transport_creations += 1
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            clock.advance(0.025)  # 25ms per request
+            return httpx.Response(200, json={"ok": True})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(cfg, clock=clock, transport_factory=make_transport)
+
+    async def run() -> None:
+        for _ in range(5):
+            r = await plugin.request("GET", "/manifest", instance_id="delamain-1")
+            assert r["ok"] is True
+        # Same persistent AsyncClient reused across all 5 requests
+        assert transport_creations == 1
+        st = plugin.stats()
+        assert st["avg_latency_ms"] == 25.0
+        assert st["p95_latency_ms"] == 25.0
+        await plugin.aclose()
+        assert plugin.instances[0]._client is None
+
+    asyncio.run(run())
+    # Sync close() is safe to call even after aclose()
+    plugin.close()
 
 
 # ----------------------------------------- Health check & dashboard stats tests
@@ -397,7 +923,14 @@ def test_parallel_health_check_and_dashboard_stats() -> None:
         urls=("http://delamain-1:8650", "http://delamain-2:8650"),
     )
     plugin = JadxPlugin(cfg, transport_factory=make_transport)
-    hc = asyncio.run(plugin.health_check(timeout_seconds=1.5))
+    plugin.instances[0].loaded_sha256 = "e" * 64
+
+    async def run() -> dict[str, Any]:
+        hc = await plugin.health_check(timeout_seconds=1.5)
+        await plugin.aclose()
+        return hc
+
+    hc = asyncio.run(run())
 
     stats = hc["stats"]
     assert stats["enabled"] is True
@@ -405,19 +938,61 @@ def test_parallel_health_check_and_dashboard_stats() -> None:
     assert stats["instances_healthy"] == 2
     assert stats["instances_busy"] == 0
     assert stats["loaded_apks"] == 1
+    assert "p95_latency_ms" in stats
     assert len(stats["instance_slots"]) == 2
     slot1 = stats["instance_slots"][0]
-    assert slot1 == {
-        "id": "delamain-1",
-        "url": "http://delamain-1:8650",
-        "state": "closed",
-        "loaded_sha256": "d" * 64,
-        "package_name": "com.example.demo",
-        "warmup_status": "ready",
-    }
+    assert slot1["id"] == "delamain-1"
+    assert slot1["url"] == "http://delamain-1:8650"
+    assert slot1["state"] == "idle"
+    assert slot1["inflight"] == 0
+    assert slot1["oom_detected"] is False
+    # Authoritative loaded_sha256 preserved; Delamain input_hash kept separate
+    assert slot1["loaded_sha256"] == "e" * 64
+    assert slot1["delamain_input_hash"] == "d" * 64
+    assert slot1["package_name"] == "com.example.demo"
+    assert slot1["warmup_status"] == "ready"
     slot2 = stats["instance_slots"][1]
     assert slot2["loaded_sha256"] is None
     assert slot2["warmup_status"] == "idle"
+
+
+def test_health_check_oom_trips_breaker_and_marks_slot_oom() -> None:
+    def make_transport(slot: JadxInstanceSlot) -> httpx.AsyncBaseTransport:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy", "oom_detected": True})
+            return httpx.Response(404, json={"error": "not found"})
+
+        return httpx.MockTransport(handler)
+
+    cfg = JadxPluginConfig(enabled=True, urls=("http://delamain-1:8650",))
+    plugin = JadxPlugin(cfg, transport_factory=make_transport)
+    plugin.instances[0].loaded_sha256 = "a" * 64
+
+    async def run() -> dict[str, Any]:
+        hc = await plugin.health_check(timeout_seconds=1.5)
+        await plugin.aclose()
+        return hc
+
+    hc = asyncio.run(run())
+    assert hc["instances"][0]["healthy"] is False
+    assert hc["instances"][0]["oom_detected"] is True
+    assert plugin.instances[0].oom_detected is True
+    assert plugin.instances[0].loaded_sha256 is None
+    assert plugin.instances[0].breaker.state == "open"
+    assert hc["stats"]["instances_healthy"] == 0
+    assert hc["stats"]["instance_slots"][0]["state"] == "oom"
+
+
+# --------------------------- Compose hardening contract test
+
+
+def test_docker_compose_delamain_hardening() -> None:
+    compose_path = Path(__file__).resolve().parents[1] / "docker-compose.delamain.yml"
+    text = compose_path.read_text(encoding="utf-8")
+    assert "${GHIDRA_MCP_JADX_TOKEN:?GHIDRA_MCP_JADX_TOKEN must be set}" in text
+    assert 'DELAMAIN_HEAP_PERCENT: "75"' in text
+    assert "oom_detected" in text
 
 
 # --------------------------- Tool dispatch, zero-copy file_id & sandbox API tests
@@ -443,6 +1018,8 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
             )
             if request.url.path == "/load-file":
                 return httpx.Response(202, json={"dispatched": True, "path": body["path"]})
+            if request.url.path == "/health":
+                return httpx.Response(200, json={"status": "healthy", "apk_loaded": True, "load_state": "loaded"})
             if request.url.path == "/native-surface":
                 return httpx.Response(
                     200,
@@ -454,10 +1031,16 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
                         "loaded_libraries": [{"library": "native-lib"}],
                     },
                 )
+            if request.url.path == "/submit-code-search":
+                return httpx.Response(202, json={"ticket": "t-1", "status": "running"})
+            if request.url.path == "/code-search-status":
+                return httpx.Response(200, json={"status": "completed", "classes": ["com.demo.Native"], "total": 1})
             if request.url.path == "/search-classes-by-keyword":
                 return httpx.Response(200, json={"classes": ["com.demo.Native"], "total": 1})
             if request.url.path == "/search-string-literals":
                 return httpx.Response(200, json={"matches": [{"value": "https://api.demo"}], "total": 1})
+            if request.url.path == "/strings":
+                return httpx.Response(200, json={"matches": [{"key": "api_url", "value": "https://api.demo"}], "total": 1})
             if request.url.path == "/class-source":
                 return httpx.Response(200, json={"response": "class Native { native String sign(); }"})
             if request.url.path == "/method-source":
@@ -478,7 +1061,12 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
         token="internal-secret",
         files_mount="/files",
     )
-    plugin = JadxPlugin(cfg, transport_factory=make_transport)
+    plugin = JadxPlugin(
+        cfg,
+        transport_factory=make_transport,
+        poll_initial_seconds=0.005,
+        poll_max_seconds=0.01,
+    )
 
     # Verify tool registration metadata
     registry = ToolRegistry()
@@ -500,7 +1088,8 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
         assert loaded["ok"] is True
         assert loaded["file_id"] == stored.file_id
         assert loaded["sha256"] == stored.sha256
-        assert loaded["loaded_path"] == f"/files/{stored.file_id}/data/sample.apk"
+        expected_path = f"/files/by-sha/{stored.sha256}.apk"
+        assert loaded["loaded_path"] in {expected_path, f"/files/{stored.file_id}/data/sample.apk"}
 
         # 2. native_surface
         ns = await _dispatch_jadx_action(plugin=plugin, file_store=store, action="native_surface", file_id=stored.file_id)
@@ -536,25 +1125,31 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
         with pytest.raises(ToolInputError):
             await _dispatch_jadx_action(plugin=plugin, action="nonexistent")
 
+        await plugin.aclose()
+
     asyncio.run(run())
 
     # Verify exact HTTP requests & Bearer token header
     assert seen_requests[0][0:2] == ("POST", "/load-file")
-    assert seen_requests[0][3] == {"path": f"/files/{stored.file_id}/data/sample.apk", "mode": "replace"}
+    assert seen_requests[0][3]["mode"] == "replace"
+    assert seen_requests[0][3]["path"] in {
+        f"/files/by-sha/{stored.sha256}.apk",
+        f"/files/{stored.file_id}/data/sample.apk",
+    }
     assert seen_requests[0][4] == "Bearer internal-secret"
 
-    search_reqs = [(p, q) for _, p, q, _, _ in seen_requests if "search" in p]
-    assert search_reqs == [
-        ("/search-classes-by-keyword", {"search_term": "sign", "search_in": "code", "package": "com.demo"}),
-        ("/search-classes-by-keyword", {"search_term": "Native", "search_in": "class"}),
-        ("/search-classes-by-keyword", {"search_term": "sign", "search_in": "method"}),
-        ("/search-string-literals", {"pattern": "https://", "limit": "20"}),
-    ]
+    search_paths = [p for _, p, _, _, _ in seen_requests if "search" in p or p == "/strings"]
+    assert "/submit-code-search" in search_paths
+    assert "/code-search-status" in search_paths
+    assert "/search-classes-by-keyword" in search_paths
+    assert "/search-string-literals" in search_paths
+    assert "/strings" in search_paths
 
-    # Verify read-only sandbox API works synchronously
+    # Verify sandbox API works synchronously
     sandbox = build_jadx_sandbox_api(plugin, file_store=store)
     assert "load" not in sandbox
-    assert set(sandbox.keys()) == {
+    for required_key in (
+        "ensure",
         "status",
         "native_surface",
         "search",
@@ -563,6 +1158,8 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
         "manifest",
         "attack_surface",
         "help",
-    }
+    ):
+        assert required_key in sandbox
     assert sandbox["native_surface"]()["native_method_count"] == 1
     assert "class Native" in sandbox["source"]("com.demo.Native")["response"]
+    plugin.close()

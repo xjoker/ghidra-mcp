@@ -37,6 +37,7 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_FILES_MOUNT = "/files"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 MAX_TIMEOUT_SECONDS = 120.0
+DEFAULT_HEALTH_TIMEOUT_SECONDS = 2.5
 DEFAULT_QUEUE_WAIT_SECONDS = 10.0
 DEFAULT_BREAKER_THRESHOLD = 2
 DEFAULT_BREAKER_COOLDOWN_SECONDS = 60.0
@@ -482,6 +483,7 @@ class _WorkerSlot:
     sock_path: Path | None
     breaker: WorkerCircuitBreaker
     busy: bool = False
+    last_probe_healthy: bool | None = None
     client: httpx.AsyncClient | None = field(default=None, repr=False)
 
 
@@ -968,6 +970,7 @@ class UnidbgPlugin:
 
             # 非 5xx、非传输层错误：worker 本身健康
             slot.breaker.record_success()
+            slot.last_probe_healthy = True
             elapsed_ms = (self._clock() - started) * 1000.0
 
             if response.status_code >= 400:
@@ -1036,22 +1039,37 @@ class UnidbgPlugin:
             raise last_error
         raise UnidbgUnavailableError("当前无可用 unidbg worker")
 
-    async def health_check(self, *, timeout_seconds: float = 1.0) -> dict[str, Any]:
-        """并发探测已发现 worker 的 /health 端点并汇总池状态（单节点硬超时上限默认 1.0s）。"""
+    async def health_check(
+        self,
+        *,
+        timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """并发探测已发现 worker 的 /health 端点并汇总池状态（单节点硬超时上限默认 2.5s；正在执行作业的 worker 视为 busy 而非 unhealthy）。"""
 
         slots = self.discover_workers()
         results: list[dict[str, Any]] = []
         probe_timeout = max(0.05, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
 
         async def _probe(slot: _WorkerSlot) -> dict[str, Any]:
+            is_busy = slot.busy
             info: dict[str, Any] = {
                 "worker_id": slot.worker_id,
-                "busy": slot.busy,
+                "busy": is_busy,
                 "breaker": slot.breaker.status(),
             }
             if not slot.breaker.allow_request():
+                slot.last_probe_healthy = False
                 info["healthy"] = False
+                info["status"] = "unhealthy"
                 info["reason"] = "circuit_breaker_open"
+                return info
+
+            # 单线程 UDS worker 正在执行仿真作业时跳过 /health 探测，避免误报超时为 unhealthy
+            if is_busy:
+                slot.last_probe_healthy = True
+                info["healthy"] = True
+                info["status"] = "busy"
+                info["reason"] = "worker_busy_executing_job"
                 return info
 
             async def _do_get() -> httpx.Response:
@@ -1061,8 +1079,11 @@ class UnidbgPlugin:
             try:
                 resp = await asyncio.wait_for(_do_get(), timeout=probe_timeout)
                 info["http_status"] = resp.status_code
-                info["healthy"] = resp.status_code == 200
-                if resp.status_code == 200:
+                is_ok = resp.status_code == 200
+                slot.last_probe_healthy = is_ok
+                info["healthy"] = is_ok
+                info["status"] = "healthy" if is_ok else "unhealthy"
+                if is_ok:
                     try:
                         body = resp.json()
                         if isinstance(body, dict):
@@ -1070,7 +1091,9 @@ class UnidbgPlugin:
                     except ValueError:
                         pass
             except Exception as exc:
+                slot.last_probe_healthy = False
                 info["healthy"] = False
+                info["status"] = "unhealthy"
                 info["reason"] = type(exc).__name__
             return info
 
@@ -1083,17 +1106,28 @@ class UnidbgPlugin:
                 if isinstance(item, dict):
                     results.append(item)
                 else:
+                    slot.last_probe_healthy = False
                     results.append(
                         {
                             "worker_id": slot.worker_id,
                             "busy": slot.busy,
                             "breaker": slot.breaker.status(),
                             "healthy": False,
+                            "status": "unhealthy",
                             "reason": type(item).__name__,
                         }
                     )
+
+        snapshot = self.stats()
+        # 严格对齐 stats 与逐 worker 探测结果，消除 workers_healthy 与 per-worker healthy 矛盾
+        probed_healthy = sum(1 for item in results if item.get("healthy") is True)
+        probed_busy = sum(1 for item in results if item.get("busy") is True)
+        snapshot["workers_total"] = len(results)
+        snapshot["workers_healthy"] = probed_healthy
+        snapshot["workers_unhealthy"] = max(0, len(results) - probed_healthy)
+        snapshot["workers_busy"] = probed_busy
         return {
-            "stats": self.stats(),
+            "stats": snapshot,
             "workers": results,
             "quarantined": self.quarantine.list_quarantined(),
         }
@@ -1113,12 +1147,18 @@ class UnidbgPlugin:
         workers_total = len(slots)
         workers_busy = sum(1 for s in slots if s.busy)
         workers_open_breaker = sum(1 for s in slots if s.breaker.state == "open")
-        workers_healthy = max(0, workers_total - workers_open_breaker)
+        workers_healthy = sum(
+            1
+            for s in slots
+            if s.breaker.state != "open" and (s.busy or s.last_probe_healthy is not False)
+        )
+        workers_unhealthy = max(0, workers_total - workers_healthy)
         return {
             "enabled": self.config.enabled,
             "mode": self.config.mode if self.config.enabled else "disabled",
             "workers_total": workers_total,
             "workers_healthy": workers_healthy,
+            "workers_unhealthy": workers_unhealthy,
             "workers_busy": workers_busy,
             "workers_open_breaker": workers_open_breaker,
             "quarantined_samples": self.quarantine.active_count(),

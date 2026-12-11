@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import os
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -651,6 +652,13 @@ def _targets(scan: JniScan, java: dex.JavaNatives | None = None) -> list[_Target
 _JAVA_ARCHIVES = frozenset({"apk", "aar", "jar", "zip"})
 
 
+def _is_jadx_enabled() -> bool:
+    raw = os.environ.get("GHIDRA_MCP_JADX_ENABLED")
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
 def register_android_tools(
     registry: ToolRegistry, workspace: ProgramWorkspace, store: FileStore | None = None
 ) -> None:
@@ -696,12 +704,18 @@ def register_android_tools(
             raise ToolInputError(f"limit 必须在 1 到 {_MAX_LISTED} 之间")
         program = workspace.get(program_id).getCurrentProgram()
         _require_elf(program, "jni_natives")
-        return _natives_report(
+        report = _natives_report(
             program,
             _run_scan_jni(program, workspace=workspace, program_id=program_id),
             limit,
             java_side(program_id),
         )
+        if _is_jadx_enabled():
+            report["jadx_hint"] = (
+                "已启用 JADX/Delamain 引擎：可调用 jadx_analyze(action='jni_bridge', program_id=...) "
+                "或在 ghidra_exec 中使用 jadx.* 关联 Java 调用链与 System.loadLibrary 映射。"
+            )
+        return report
 
     def jni_apply_types(program_id: str) -> dict[str, Any]:
         program = workspace.get(program_id).getCurrentProgram()

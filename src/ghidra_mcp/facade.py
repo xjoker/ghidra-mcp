@@ -367,6 +367,7 @@ def _build_emu_api(
 def _build_jadx_api(
     jadx_plugin: Any | None,
     file_store: Any | None,
+    workspace: Any | None = None,
 ) -> dict[str, Callable[..., Any]] | None:
     if not _jadx_active(jadx_plugin):
         return None
@@ -374,6 +375,9 @@ def _build_jadx_api(
         module = importlib.import_module("ghidra_mcp.tools.jadx_plugin_tools")
         builder = getattr(module, "build_jadx_sandbox_api", None)
         if callable(builder):
+            sig = inspect.signature(builder)
+            if "workspace" in sig.parameters:
+                return dict(builder(jadx_plugin, file_store=file_store, workspace=workspace))
             return dict(builder(jadx_plugin, file_store=file_store))
     except ImportError:
         pass
@@ -784,6 +788,8 @@ def build_facade_registry(
             "from": ("references", "from"),
             "refs_from": ("references", "from"),
             "callgraph": ("call_graph", None),
+            "callers": ("call_graph", None),
+            "callees": ("call_graph", None),
         }
         alias = _XREFS_ALIASES.get(kind)
         default_direction: str | None = None
@@ -828,16 +834,20 @@ def build_facade_registry(
     # 5. decompile
     async def decompile(
         program_id: str,
-        address: str,
+        address: str | None = None,
         max_chars: int = 24000,
         focus: str | None = None,
         triage: bool | None = None,
         force: bool = False,
+        entry_point: str | None = None,
     ) -> Any:
+        eff_address = address if address is not None else entry_point
+        if eff_address is None or not str(eff_address).strip():
+            raise ToolInputError("decompile 必须提供 address（或别名 entry_point）")
         resolved_program_id = _maybe_resolve_program_id(program_id) or program_id
         call_kwargs: dict[str, Any] = {
             "program_id": resolved_program_id,
-            "address": address,
+            "address": eff_address,
             "max_chars": max_chars,
         }
         if force or "force" in _tool_params(internal_registry, "decompile_function"):
@@ -968,13 +978,25 @@ def build_facade_registry(
         edits on different program_ids run in parallel while reads use MVCC bypass or fair queuing.
         """
         if action == "help":
-            return _build_help(internal_registry, "edit", _EDIT_ACTIONS, param_name="action")
+            help_payload = _build_help(internal_registry, "edit", _EDIT_ACTIONS, param_name="action")
+            cs_detail = help_payload.get("details", {}).get("comment_set")
+            if isinstance(cs_detail, dict):
+                cs_detail["args_hint"] = (
+                    "args={'address': '0x...', 'text': '...'（或别名 'comment'）, "
+                    "'kind': 'plate'|'eol'|'pre'|'post'|'repeatable'（默认 'plate'）}"
+                )
+            return help_payload
         internal_name = _EDIT_ACTIONS.get(action)
         if internal_name is None:
             value = action
             available = ", ".join(sorted(_EDIT_ACTIONS))
             raise ToolInputError(f"未知 edit action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
+        if action == "comment_set":
+            if "text" not in call_kwargs and "comment" in call_kwargs:
+                call_kwargs["text"] = call_kwargs.pop("comment")
+            if "kind" not in call_kwargs or call_kwargs["kind"] is None:
+                call_kwargs["kind"] = "plate"
         call_kwargs["program_id"] = program_id
         _resolve_id_kwargs(call_kwargs)
         return await runner.run_async(internal_name, call_kwargs)
@@ -1067,36 +1089,88 @@ def build_facade_registry(
         ghidra_api = {
             tool.name: _make_proxy(tool.name, tool.handler) for tool in internal_registry.all_tools()
         }
+        if "disassemble" not in ghidra_api:
+            def _disassemble_proxy(
+                program_id: str,
+                address: str,
+                length: int = 64,
+                max_instructions: int = 64,
+            ) -> Any:
+                resolved_pid = _maybe_resolve_program_id(program_id) or program_id
+                if internal_registry.get("disassemble_range") is not None:
+                    dr_params = _tool_params(internal_registry, "disassemble_range")
+                    dr_kw: dict[str, Any] = {
+                        "program_id": resolved_pid,
+                        "address": address,
+                    }
+                    if "length" in dr_params:
+                        dr_kw["length"] = length
+                    if "max_instructions" in dr_params:
+                        dr_kw["max_instructions"] = max_instructions
+                    return runner.run_sync("disassemble_range", dr_kw)
+                return runner.run_sync(
+                    "instructions_list",
+                    {
+                        "program_id": resolved_pid,
+                        "address": address,
+                        "limit": max_instructions,
+                    },
+                )
+
+            ghidra_api["disassemble"] = _disassemble_proxy
+
         triage_api = _build_triage_api(triage_plugin, workspace, runner)
         resolved_store = _resolve_file_store()
         emu_api = _build_emu_api(unidbg_plugin, workspace, resolved_store, runner)
-        jadx_api = _build_jadx_api(jadx_plugin, resolved_store)
+        jadx_api = _build_jadx_api(jadx_plugin, resolved_store, workspace)
         api_docs = _build_api_docs(internal_registry, triage_api, emu_api, jadx_api)
+        api_docs.setdefault(
+            "disassemble",
+            "ghidra.disassemble(program_id: str, address: str, length: int = 64, max_instructions: int = 64) "
+            "— 反汇编指定地址起的连续字节区间（支持未归属函数的平坦块）",
+        )
         limits_obj = limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds))
         extra_namespaces: dict[str, dict[str, Callable[..., Any]]] = {}
         if emu_api:
             extra_namespaces["emu"] = emu_api
         if jadx_api:
             extra_namespaces["jadx"] = jadx_api
-        if extra_namespaces:
+
+        def _maybe_rephrase_ghidra_global_error(err: Exception) -> None:
+            msg = str(err)
+            if any(
+                marker in msg
+                for marker in ("currentProgram", "getCurrentProgram", "toAddr", "currentAddress")
+            ):
+                raise ToolInputError(
+                    "ghidra_exec 沙箱不注入原始 Ghidra 脚本全局变量（如 currentProgram / toAddr）；"
+                    "请改用 ghidra.* API（例如 ghidra.disassemble(program_id, address, length=64)、"
+                    "ghidra.memory_read(...)、ghidra.decompile_function(...)），调用 help() 查看完整列表。"
+                ) from err
+
+        try:
+            if extra_namespaces:
+                return await asyncio.to_thread(
+                    _execute_sandbox_with_extra_namespaces,
+                    sandbox_mod,
+                    code,
+                    ghidra_api=ghidra_api,
+                    triage_api=triage_api,
+                    extra_namespaces=extra_namespaces,
+                    api_docs=api_docs,
+                    limits=limits_obj,
+                )
             return await asyncio.to_thread(
-                _execute_sandbox_with_extra_namespaces,
-                sandbox_mod,
+                execute_fn,
                 code,
                 ghidra_api=ghidra_api,
                 triage_api=triage_api,
-                extra_namespaces=extra_namespaces,
                 api_docs=api_docs,
                 limits=limits_obj,
             )
-        return await asyncio.to_thread(
-            execute_fn,
-            code,
-            ghidra_api=ghidra_api,
-            triage_api=triage_api,
-            api_docs=api_docs,
-            limits=limits_obj,
-        )
+        except Exception as exc:
+            _maybe_rephrase_ghidra_global_error(exc)
+            raise
 
     definitions = (
         ToolDefinition(
@@ -1162,7 +1236,8 @@ def build_facade_registry(
             name="xrefs",
             description=(
                 "交叉引用、调用图、控制流图与跨库导入解析统一入口。\n\n"
-                "输入输出与副作用：输入 program_id、kind（references、objc_xrefs、call_graph、cfg、imports_resolve、help）、"
+                "输入输出与副作用：输入 program_id、kind（references、objc_xrefs、call_graph、cfg、imports_resolve、help；"
+                "亦支持别名 to/from/callers/callees/callgraph）、"
                 "target（地址/ObjC 选择子/符号名）、depth、limit 与 args；只读、毫秒级直返，不触发外部模型延迟。\n\n"
                 "何时使用：追踪谁引用了某字符串/地址/ObjC 选择子、查看函数上下游调用图、获取基本块 CFG 或把导入符号解析到兄弟框架/.so 时调用；"
                 "不确定参数时传 kind='help'。"
@@ -1176,7 +1251,7 @@ def build_facade_registry(
             name="decompile",
             description=(
                 "一线函数反编译入口，支持超大函数锁外自动切片大纲导航。\n\n"
-                "输入输出与副作用：输入 program_id、函数内 address、max_chars（默认 24000）、可选 focus、triage 与 force（默认 False，为 True 时绕过混淆门禁强制反编译）；"
+                "输入输出与副作用：输入 program_id、函数内 address（或别名 entry_point）、max_chars（默认 24000）、可选 focus、triage 与 force（默认 False，为 True 时绕过混淆门禁强制反编译）；"
                 "返回函数身份与受限 C 伪代码；当代码 >= 16000 字符、被截断或传入 focus 时，在释放程序锁后自动附带语义大纲（triage_outline）；"
                 "以 fast 档位分析的 ObjC 程序首次反编译某函数时可能按需解析该函数体消息引用，除此之外只读。\n\n"
                 "何时使用：已锁定具体候选地址需要精读高层 C 逻辑时调用；候选 > 10 时严禁串行调用，先用 triage 或 ghidra_exec 筛选。"
@@ -1237,8 +1312,20 @@ def build_facade_registry(
             description=(
                 "服务端零逃逸 Python 沙箱代码模式（Code Mode）：1 次调用编排多步逆向流水线。\n\n"
                 "输入输出与副作用：输入 Python 脚本 code、timeout_seconds（1-120s，默认 30s）与 max_steps（1000-500000，默认 250000）；"
-                "沙箱内注入只读命名空间 ghidra（全部 66 项底层能力，经锁安全执行器调用）、triage（启用插件时提供 filter/classify/evaluate）、"
-                "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
+                "沙箱内注入命名空间 ghidra（全部底层能力及 ghidra.disassemble(program_id, address, length=64)，经锁安全执行器调用；"
+                "注意：不注入原始 Ghidra 脚本全局变量 currentProgram/toAddr，请统一调用 ghidra.*）、"
+                "triage（启用插件时提供 filter/classify/evaluate）、"
+                + (
+                    "emu（unidbg 仿真沙箱：unpack/call/batch_oracle/dump/trace/resolve_indirect/rules/status）、"
+                    if _unidbg_active(unidbg_plugin)
+                    else ""
+                )
+                + (
+                    "jadx（Delamain Java/APK 沙箱：ensure/info/search/source/call_graph/batch_source/batch_methods/resources/jni_bridge/route）、"
+                    if _jadx_active(jadx_plugin)
+                    else ""
+                )
+                + "parallel(fn, items, max_workers=8) 并发执行器、help(name=None) 签名查询及安全纯内置函数；"
                 "返回 result 变量（或末表达式值）与日志；若脚本调用写入类 ghidra.* 方法则会产生相应程序写副作用。\n\n"
                 "何时使用：凡需多步过滤、跨表关联、并发反编译多个候选、多跳调用图探索或批量重命名/打标时，"
                 "优先用 ghidra_exec 在单轮内完成；多地址读取/反编译优先用内置 parallel() 并发而非串行 for 循环，"
@@ -1336,6 +1423,7 @@ def build_facade_registry(
     if _jadx_active(jadx_plugin):
         async def jadx_analyze(
             action: str,
+            program_id: str | None = None,
             file_id: str | None = None,
             path: str | None = None,
             sha256: str | None = None,
@@ -1363,6 +1451,7 @@ def build_facade_registry(
         ) -> Any:
             call_kwargs: dict[str, Any] = {
                 "action": action,
+                "program_id": program_id,
                 "file_id": file_id,
                 "path": path,
                 "sha256": sha256,
@@ -1396,6 +1485,7 @@ def build_facade_registry(
             return await _dispatch_jadx_action(
                 plugin=jadx_plugin,
                 file_store=_resolve_file_store(),
+                workspace=workspace,
                 **call_kwargs,
             )
 
@@ -1406,15 +1496,17 @@ def build_facade_registry(
                 scope="workspace",
                 execution_lane="control",
                 description=(
-                    "多实例 Delamain (JADX) Java/APK 静态反编译侧车统一入口（仅显式启用 JADX 插件后暴露，sha256 粘性路由，严格锁外执行）。\n\n"
-                    "输入输出与副作用：按 action 分发到 load（按 file_id 零拷贝加载 APK/DEX/JAR）、"
-                    "status（并发探测全部实例健康与预热进度）、native_surface（提取 native 方法 JNI 候选名与 System.loadLibrary）、"
-                    "search（按 kind=code|classes|methods|strings 检索）、source（获取类/方法 Java 源码或 Smali）、"
-                    "xrefs（查询类/方法/字段交叉引用）、manifest（读取 AndroidManifest.xml）、"
-                    "attack_surface（导出组件、权限与 DeepLink 摘要）与 help；"
+                    "多实例 Delamain (JADX) Java/APK 静态反编译侧车统一入口（仅显式启用 JADX 插件后暴露，sha256 粘性路由，支持直接传已打开 .so 的 program_id 自动回溯父 APK 与惰性加载，严格锁外执行）。\n\n"
+                    "输入输出与副作用：按 action 分发到 load、status、info（file|apk|package_tree|class|methods|fields|symbol|diag|warmup）、"
+                    "native_surface、jni_bridge（融合 Java native_surface 与 Ghidra jni_natives/Unidbg 注释）、"
+                    "search（code 异步轮询|classes|methods|fields|symbols|strings 合并源码与 strings.xml）、"
+                    "source（支持 SIMPLE/FALLBACK 模式与失败自动降级 Smali）、xrefs、"
+                    "call_graph（callers_chain|callees_chain|method_callees|export）、"
+                    "batch（classes|methods|xrefs）、resources（manifest|strings|resolve_id|list|xml|config_strings）、"
+                    "manifest、attack_surface、route（只读白名单 GET 逃生舱）与 help；"
                     "load 会在目标 Delamain 实例切换已加载 APK，其余动作只读。\n\n"
-                    "何时使用：分析 Android APK/DEX Java 层逻辑、映射 Java native 声明到 Ghidra .so 或定位导出攻击面时调用；"
-                    "亦可在 ghidra_exec 沙箱中直接调用只读 jadx.* 方法；不确定参数时传 action='help'。"
+                    "何时使用：分析 Android APK/DEX Java 层逻辑、映射 Java native 声明到 Ghidra .so 或定位导出攻击面时直接调用（切勿调用本地 jadx CLI）；"
+                    "亦可在 ghidra_exec 沙箱中直接调用 jadx.* 方法；不确定参数时传 action='help'。"
                 ),
                 handler=jadx_analyze,
                 annotations=_MUTABLE_LIFECYCLE,

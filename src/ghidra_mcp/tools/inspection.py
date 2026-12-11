@@ -50,6 +50,47 @@ def _function(api: Any, value: str) -> Any:
     return function
 
 
+def _function_for_deobfuscate(api: Any, program: Any, value: str) -> Any:
+    addr_obj = _address(api, value)
+    function = api.getFunctionContaining(addr_obj)
+    if function is not None:
+        return function
+
+    nearest = None
+    get_fm = getattr(program, "getFunctionManager", None)
+    fm = get_fm() if callable(get_fm) else None
+    if fm is not None:
+        get_before = getattr(fm, "getFunctionBefore", None)
+        if callable(get_before):
+            try:
+                nearest = get_before(addr_obj)
+            except Exception:
+                nearest = None
+        if nearest is None:
+            get_funcs = getattr(fm, "getFunctions", None)
+            if callable(get_funcs):
+                try:
+                    nearest = next(iter(get_funcs(addr_obj, False)), None)
+                except Exception:
+                    nearest = None
+
+    address = str(addr_obj)
+    if nearest is not None:
+        entry_point = str(nearest.getEntryPoint())
+        name = str(nearest.getName())
+        raise ToolInputError(
+            f"地址 {address} 未包含在任何 Ghidra 函数体中（可能是 OLLVM 平坦化/孤立代码块）；"
+            f"最近前置函数为 {name} ({entry_point})。"
+            f"请先调用 edit(action=\"function_body_add\", args={{\"function_address\": \"{entry_point}\", \"address\": \"{address}\", \"size\": 64}}) "
+            f"将其并入宿主函数，或调用 edit(action=\"function_create\", args={{\"address\": \"{address}\"}}) 新建函数后再运行 ollvm_deobfuscate"
+        )
+    raise ToolInputError(
+        f"地址 {address} 未包含在任何 Ghidra 函数体中（可能是 OLLVM 平坦化/孤立代码块）。"
+        f"请先调用 edit(action=\"function_body_add\", args={{\"function_address\": \"<host_fn>\", \"address\": \"{address}\", \"size\": 64}}) "
+        f"将其并入宿主函数，或调用 edit(action=\"function_create\", args={{\"address\": \"{address}\"}}) 新建函数后再运行 ollvm_deobfuscate"
+    )
+
+
 def _data_json(data: Any) -> dict[str, object]:
     return {
         "address": str(data.getAddress()),
@@ -655,7 +696,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             if resolved_addr is not None:
                 api = workspace.get(program_id)
                 program = api.getCurrentProgram()
-                function = _function(api, resolved_addr)
+                function = _function_for_deobfuscate(api, program, resolved_addr)
                 blocks = _extract_basic_blocks_for_strip(program, function)
                 res = ollvm_strip.scan_function_mba(blocks)
                 get_entry = getattr(function, "getEntryPoint", None)
@@ -671,7 +712,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             t0 = time.perf_counter()
             api = workspace.get(program_id)
             program = api.getCurrentProgram()
-            function = _function(api, resolved_addr)
+            function = _function_for_deobfuscate(api, program, resolved_addr)
             blocks = _extract_basic_blocks_for_strip(program, function)
             t1 = time.perf_counter()
 

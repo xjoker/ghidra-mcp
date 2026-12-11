@@ -1062,6 +1062,10 @@ def _collect_jadx_plugin(
                 raw_state = str(slot.get("state") or slot.get("status") or "idle").lower()
                 if raw_state in {"busy", "loading", "running", "active"}:
                     slot_state = "busy"
+                elif raw_state == "oom":
+                    slot_state = "oom"
+                elif raw_state == "misconfigured":
+                    slot_state = "misconfigured"
                 elif raw_state in {"down", "unhealthy", "error", "dead", "offline", "open"}:
                     slot_state = "down"
                 else:
@@ -1138,7 +1142,7 @@ def _collect_jadx_plugin(
     instances_healthy = int(
         summary.get(
             "instances_healthy",
-            sum(1 for s in instance_slots if s["state"] != "down")
+            sum(1 for s in instance_slots if s["state"] not in {"down", "oom", "misconfigured"})
             if instance_slots
             else instances_total,
         )
@@ -1251,7 +1255,11 @@ def _collect_jadx_plugin(
         avg_latency_ms = round(float(raw_avg_lat), 1)
     else:
         avg_latency_ms = j_metrics["avg_latency_ms"]
-    p95_latency_ms = j_metrics["p95_latency_ms"]
+    raw_p95_lat = summary.get("p95_latency_ms")
+    if isinstance(raw_p95_lat, (int, float)) and float(raw_p95_lat) > 0:
+        p95_latency_ms = round(float(raw_p95_lat), 1)
+    else:
+        p95_latency_ms = j_metrics["p95_latency_ms"]
     success_rate = round((max(0, calls - errors) / calls) * 100.0, 1) if calls > 0 else None
 
     return {
@@ -3043,7 +3051,8 @@ tbody tr:last-child td {
     const jSlots = Array.isArray(jadx.instance_slots) ? jadx.instance_slots : [];
     const jSlotsHtml = jSlots.length > 0
       ? '<div class="slot-dots" aria-label="Delamain instance slots">' + jSlots.map(function (s) {
-          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
+          const isDown = s.state === "down" || s.state === "oom" || s.state === "misconfigured";
+          const cls = s.state === "busy" ? "busy" : (isDown ? "down" : "");
           const detail = s.id + ": " + s.state +
             (s.package_name ? " (" + s.package_name + ")" : "") +
             (s.warmup_status ? " [" + s.warmup_status + "]" : "");

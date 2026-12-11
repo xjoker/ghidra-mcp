@@ -974,9 +974,10 @@ def build_server_instructions(
         else ""
     )
     jadx_block = (
-        "- **Android Java/APK 静态分析（jadx_analyze / jadx.*）**：分析 Android APK/DEX 时，"
-        "可调用 `jadx_analyze(action='load'|'status'|'native_surface'|'search'|'source'|'xrefs'|'manifest'|'attack_surface'|'help')` "
-        "或在 `ghidra_exec` 中使用 `jadx.*` 查询 Java 源码、Manifest 与 JNI `native_surface`，再联动 Ghidra `.so` 分析。\n"
+        "- **Android Java/APK 静态分析（jadx_analyze / jadx.*）**：当 `jadx_analyze` 已启用时，**严禁在本地终端运行 `jadx` CLI**；"
+        "分析 APK/DEX 或追踪已打开 `.so` 的 Java 调用方时，直接传入 `program_id`（自动回溯父 APK 并惰性加载）调用 "
+        "`jadx_analyze(action='jni_bridge'|'info'|'search'|'source'|'call_graph'|'batch'|'resources'|'native_surface'|'attack_surface'|'route'|'help')`，"
+        "或在 `ghidra_exec` 中用 `jadx.*`（`jadx.ensure` / `jadx.jni_bridge` / `jadx.batch_source` / `jadx.call_graph` / `jadx.resources`）与 `ghidra.*` 跨引擎联动。\n"
         if jadx_enabled
         else ""
     )
@@ -1371,13 +1372,12 @@ def create_mcp_app(
         auth=auth,
         token_verifier=verifier,
     )
-    prompt_kwargs: dict[str, Any] = {
-        "triage_enabled": triage_enabled,
-        "unidbg_enabled": unidbg_enabled,
-    }
-    if "jadx_enabled" in inspect.signature(register_prompts).parameters:
-        prompt_kwargs["jadx_enabled"] = jadx_enabled
-    register_prompts(app, **prompt_kwargs)
+    register_prompts(
+        app,
+        triage_enabled=triage_enabled,
+        unidbg_enabled=unidbg_enabled,
+        jadx_enabled=jadx_enabled,
+    )
     if program_guard is not None and program_locks is None:
         raise ValueError(
             "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"

@@ -109,6 +109,7 @@ def build_internal_registry(
             registry,
             plugin=jadx_plugin,
             file_store=transfer.store,
+            workspace=workspace,
         )
     return registry
 

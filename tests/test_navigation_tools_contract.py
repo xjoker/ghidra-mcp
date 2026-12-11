@@ -111,7 +111,7 @@ def test_navigation_tools_return_stable_json_contracts() -> None:
     register_navigation_tools(registry, FakeWorkspace())
     tools = {tool.name: tool.handler for tool in registry.enabled_tools()}
 
-    assert list(tools) == ["memory_blocks_list", "memory_read", "functions_list", "function_get"]
+    assert list(tools) == ["memory_blocks_list", "memory_read", "disassemble_range", "functions_list", "function_get"]
     assert tools["memory_blocks_list"]("program-1") == [
         {
             "name": ".text",

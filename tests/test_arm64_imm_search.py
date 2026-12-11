@@ -501,3 +501,235 @@ def test_fast_path_large_buffer_performance(tmp_path: Path) -> None:
         assert elapsed < 1.0, f"32 MiB scan took {elapsed:.3f}s"
     finally:
         mirror.close()
+
+
+def test_busy_bypass_resolves_functions_from_sqlite_and_respects_format_and_distance(
+    tmp_path: Path,
+) -> None:
+    from ghidra_mcp import search_index, server
+
+    text_bytes = pack_insns(
+        # hit 0 @ 0x100004000 (exact entry of fn_entry_match)
+        enc_movz(0, 0xFAEC, hw=0, sf=0),
+        enc_movk(0, 0x01AF, hw=1, sf=0),
+        RET,
+        # hit 1 @ 0x10000400c (inside fn_entry_match, +12 bytes)
+        NOP,
+        enc_movz(1, 0xFAEC, hw=0, sf=0),
+        enc_movk(1, 0x01AF, hw=1, sf=0),
+        RET,
+        # hit 2 @ 0x10000401c (inside fn_second, +4 bytes)
+        NOP,
+        enc_movz(2, 0xFAEC, hw=0, sf=0),
+        enc_movk(2, 0x01AF, hw=1, sf=0),
+        RET,
+    )
+    far_bytes = pack_insns(
+        # hit 3 @ 0x100400000 (> 1 MiB past fn_second -> must NOT mis-attribute)
+        enc_movz(3, 0xFAEC, hw=0, sf=0),
+        enc_movk(3, 0x01AF, hw=1, sf=0),
+        RET,
+    )
+    blocks = [
+        _FakeBlock(".text", 0x100004000, text_bytes, execute=True),
+        _FakeBlock(".text2", 0x100400000, far_bytes, execute=True),
+    ]
+    mirror = _build_mirror(tmp_path, blocks)
+
+    # SQLite uses Ghidra's unpadded 9-digit hex ("100004000"), while mirror uses 16-digit ("0000000100004000")
+    db_path = tmp_path / "prog.mcp_index.sqlite3"
+    tsv_path = tmp_path / "functions.tsv"
+    tsv_path.write_text(
+        "\n".join(
+            [
+                "EXTERNAL:00000001\text_sym\t1\t0\tvoid ext_sym()",
+                "100004000\tfn_entry_match\t0\t0\tvoid fn_entry_match()",
+                "10000401c\tfn_second\t0\t0\tvoid fn_second()",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    search_index.build_domain_from_tsv(db_path, domain="functions", tsv_path=tsv_path)
+
+    class _BypassWorkspace(_FakeWorkspace):
+        def get(self, program_id: str) -> _FakeAPI:
+            raise AssertionError("busy bypass must not touch Ghidra API / ProgramDB")
+
+        def search_index_path(self, program_id: str) -> Path:
+            return db_path
+
+    try:
+        tool = _get_tool(_BypassWorkspace(_FakeAPI(_FakeProgram(blocks)), mirror))
+        token = server._IN_BUSY_BYPASS.set(True)
+        try:
+            res = tool("prog-arm64", "0x01affaec", limit=10, offset=0)
+        finally:
+            server._IN_BUSY_BYPASS.reset(token)
+
+        assert res["total"] == 4
+        assert [m["function"] for m in res["matches"]] == [
+            "fn_entry_match",
+            "fn_entry_match",
+            "fn_second",
+            None,
+        ]
+    finally:
+        mirror.close()
+
+
+def test_busy_bypass_falls_back_to_seed_catalog_when_sqlite_missing(tmp_path: Path) -> None:
+    from ghidra_mcp import server
+    from ghidra_mcp.seed_catalog import SeedCatalog, SeedFunction
+
+    text_bytes = pack_insns(
+        enc_movz(0, 0xFAEC, hw=0, sf=0),
+        enc_movk(0, 0x01AF, hw=1, sf=0),
+        RET,
+    )
+    blocks = [_FakeBlock(".text", 0x100008000, text_bytes, execute=True)]
+    mirror = _build_mirror(tmp_path, blocks)
+    catalog = SeedCatalog(
+        format="macho",
+        arch="aarch64",
+        image_base=0x100000000,
+        functions=(
+            SeedFunction(
+                entry=0x100008000,
+                end=0x100008020,
+                name="FUN_100008000",
+                source="macho_func_starts",
+            ),
+        ),
+        data_in_code=(),
+        file_size=1024,
+        file_mtime_ns=0,
+    )
+
+    class _SeedBypassWorkspace(_FakeWorkspace):
+        def get(self, program_id: str) -> _FakeAPI:
+            raise AssertionError("busy bypass must not touch Ghidra API / ProgramDB")
+
+        def load_seed_catalog(self, program_id: str) -> SeedCatalog:
+            return catalog
+
+    try:
+        tool = _get_tool(_SeedBypassWorkspace(_FakeAPI(_FakeProgram(blocks)), mirror))
+        token = server._IN_BUSY_BYPASS.set(True)
+        try:
+            res = tool("prog-arm64", "0x01affaec")
+        finally:
+            server._IN_BUSY_BYPASS.reset(token)
+
+        assert res["total"] == 1
+        assert res["matches"][0]["function"] == "FUN_100008000"
+    finally:
+        mirror.close()
+
+
+def test_normal_path_resolves_only_page_hits_and_handles_address_factory_fallback(
+    tmp_path: Path,
+) -> None:
+    # 5 hits across 5 functions, request limit=2, offset=1 -> FunctionManager must only be queried twice
+    insns: list[int] = []
+    funcs: list[tuple[int, int, str]] = []
+    base = 0x100004000
+    for i in range(5):
+        start = base + i * 12
+        insns.extend(
+            [
+                enc_movz(i, 0xFAEC, hw=0, sf=0),
+                enc_movk(i, 0x01AF, hw=1, sf=0),
+                RET,
+            ]
+        )
+        funcs.append((start, start + 12, f"fn_{i}"))
+
+    blocks = [_FakeBlock(".text", base, pack_insns(*insns), execute=True)]
+
+    class _CountingFM(_FakeFunctionManager):
+        def __init__(self, ranges: list[tuple[int, int, str]]) -> None:
+            super().__init__(ranges)
+            self.calls = 0
+
+        def getFunctionContaining(self, addr: _FakeAddr) -> _FakeFunction | None:
+            self.calls += 1
+            return super().getFunctionContaining(addr)
+
+    class _StrictToAddrAPI(_FakeAPI):
+        # Rejects bare zero-padded strings like "000000010000400c"; forces fallback to AddressFactory
+        def toAddr(self, text: str) -> _FakeAddr | None:
+            return None
+
+    class _ProgramWithFactory(_FakeProgram):
+        def __init__(self, blks: list[_FakeBlock], fns: list[tuple[int, int, str]]) -> None:
+            super().__init__(blks, fns)
+            self._fm = _CountingFM(list(fns))
+
+        def getAddressFactory(self) -> object:
+            space = type(
+                "Space",
+                (),
+                {"getAddress": lambda _self, off: _FakeAddr(f"{int(off):016x}")},
+            )()
+            return type(
+                "Factory",
+                (),
+                {
+                    "getAddress": lambda _self, _text: None,
+                    "getDefaultAddressSpace": lambda _self: space,
+                },
+            )()
+
+    program = _ProgramWithFactory(blocks, funcs)
+    api = _StrictToAddrAPI(program)
+    mirror = _build_mirror(tmp_path, blocks)
+    try:
+        tool = _get_tool(_FakeWorkspace(api, mirror))
+        res = tool("prog-arm64", "0x01affaec", limit=2, offset=1)
+        assert res["total"] == 5
+        assert [m["function"] for m in res["matches"]] == ["fn_1", "fn_2"]
+        assert program._fm.calls == 2
+    finally:
+        mirror.close()
+
+
+def test_normal_path_falls_back_to_seed_catalog_when_fm_unmaterialized(tmp_path: Path) -> None:
+    from ghidra_mcp.seed_catalog import SeedCatalog, SeedFunction
+
+    text_bytes = pack_insns(
+        enc_movz(0, 0xFAEC, hw=0, sf=0),
+        enc_movk(0, 0x01AF, hw=1, sf=0),
+        RET,
+    )
+    blocks = [_FakeBlock(".text", 0x100009000, text_bytes, execute=True)]
+    program = _FakeProgram(blocks, functions=[])  # unanalyzed / turbo: FunctionManager empty
+    catalog = SeedCatalog(
+        format="macho",
+        arch="aarch64",
+        image_base=0x100000000,
+        functions=(
+            SeedFunction(
+                entry=0x100009000,
+                end=0x100009010,
+                name="_seed_target_fn",
+                source="macho_func_starts",
+            ),
+        ),
+        data_in_code=(),
+        file_size=1024,
+        file_mtime_ns=0,
+    )
+
+    class _SeedNormalWorkspace(_FakeWorkspace):
+        def load_seed_catalog(self, program_id: str) -> SeedCatalog:
+            return catalog
+
+    mirror = _build_mirror(tmp_path, blocks)
+    try:
+        tool = _get_tool(_SeedNormalWorkspace(_FakeAPI(program), mirror))
+        res = tool("prog-arm64", "0x01affaec")
+        assert res["total"] == 1
+        assert res["matches"][0]["function"] == "_seed_target_fn"
+    finally:
+        mirror.close()

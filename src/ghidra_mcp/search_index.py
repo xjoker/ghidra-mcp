@@ -1329,6 +1329,144 @@ def query_functions(
     return _query_named_domain(db_path, "functions", offset=offset, limit=limit, contains=contains)
 
 
+_DEFAULT_MAX_FUNCTION_DISTANCE = 0x100000
+
+
+def _parse_entry_address(text: str) -> tuple[str, int] | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    space = ""
+    offset_part = cleaned
+    for sep in ("::", ":"):
+        if sep in cleaned:
+            raw_space, _, offset_part = cleaned.rpartition(sep)
+            space = f"{raw_space}{sep}"
+            break
+    offset_part = offset_part.strip()
+    if not offset_part:
+        return None
+    if offset_part.lower().startswith("0x"):
+        offset_part = offset_part[2:]
+    try:
+        return space, int(offset_part, 16)
+    except ValueError:
+        return None
+
+
+def _candidate_entry_keys(
+    addr_text: str,
+    address_offset: int | None,
+) -> tuple[str, int, tuple[str, ...]] | None:
+    parsed = _parse_entry_address(addr_text) if addr_text else None
+    if parsed is not None:
+        space, parsed_off = parsed
+        offset = parsed_off if address_offset is None else address_offset
+    elif address_offset is not None:
+        space, offset = "", address_offset
+    else:
+        return None
+    if offset < 0:
+        return None
+    raw_hex = f"{offset:x}"
+    padded_8 = f"{offset:08x}" if len(raw_hex) < 8 else raw_hex
+    padded_16 = f"{offset:016x}"
+    candidates: list[str] = []
+    for key in (
+        addr_text.strip().lower() if addr_text else "",
+        f"{space}{padded_8}",
+        f"{space}{padded_16}",
+    ):
+        if key and key not in candidates:
+            candidates.append(key)
+    return space, offset, tuple(candidates)
+
+
+def _lookup_nearest_function_on_conn(
+    conn: sqlite3.Connection,
+    addr_text: str,
+    address_offset: int | None,
+    *,
+    max_distance: int,
+) -> str | None:
+    key_info = _candidate_entry_keys(addr_text, address_offset)
+    if key_info is None:
+        return None
+    space, target_off, candidates = key_info
+    space_lower = space.lower()
+    best_name: str | None = None
+    best_dist: int | None = None
+
+    for cand in candidates:
+        if space:
+            row = conn.execute(
+                "SELECT entry_point, name FROM functions "
+                "WHERE external = 0 AND entry_point >= ? AND entry_point <= ? "
+                "ORDER BY entry_point DESC LIMIT 1",
+                (space, cand),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT entry_point, name FROM functions "
+                "WHERE external = 0 AND entry_point <= ? "
+                "ORDER BY entry_point DESC LIMIT 1",
+                (cand,),
+            ).fetchone()
+        if row is None:
+            continue
+        parsed_row = _parse_entry_address(str(row[0]))
+        if parsed_row is None:
+            continue
+        row_space, row_off = parsed_row
+        if row_space.lower() != space_lower:
+            continue
+        dist = target_off - row_off
+        if dist < 0 or dist > max_distance:
+            continue
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_name = str(row[1])
+            if dist == 0:
+                break
+    return best_name
+
+
+def resolve_functions_for_addresses(
+    db_path: Path,
+    targets: list[tuple[str, int | None]] | tuple[tuple[str, int | None], ...],
+    *,
+    max_distance: int = _DEFAULT_MAX_FUNCTION_DISTANCE,
+) -> list[str | None]:
+    """只读批量按地址解析所属/最近前驱函数名（利用 idx_functions_entry B-Tree 索引）。"""
+
+    if not targets:
+        return []
+    try:
+        conn = _get_ro_connection(db_path)
+        return [
+            _lookup_nearest_function_on_conn(
+                conn, addr_text, addr_offset, max_distance=max_distance
+            )
+            for addr_text, addr_offset in targets
+        ]
+    except Exception:
+        return [None] * len(targets)
+
+
+def resolve_function_for_address(
+    db_path: Path,
+    address: str,
+    *,
+    address_offset: int | None = None,
+    max_distance: int = _DEFAULT_MAX_FUNCTION_DISTANCE,
+) -> str | None:
+    """只读按地址解析所属/最近前驱函数名。"""
+
+    return resolve_functions_for_addresses(
+        db_path, ((address, address_offset),), max_distance=max_distance
+    )[0]
+
+
 def query_symbols(
     db_path: Path,
     *,

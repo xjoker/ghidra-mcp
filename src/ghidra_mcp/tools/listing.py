@@ -15,6 +15,7 @@ from ..search_index import (
     existing_ready_index,
     query_strings,
     query_symbols,
+    resolve_functions_for_addresses,
 )
 from .navigation import ToolInputError, unsigned_bytes
 
@@ -854,22 +855,170 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             return bytes(buf[: int(read)]) if isinstance(read, int) else unsigned_bytes(read)
         return b""
 
-    def _resolve_function_name(api: Any, program: Any, addr_text: str) -> str | None:
-        get_fm = getattr(program, "getFunctionManager", None)
-        to_addr = getattr(api, "toAddr", None)
-        if not callable(get_fm) or not callable(to_addr):
+    def _try_load_seed_catalog(program_id: str) -> Any | None:
+        loader = getattr(workspace, "load_seed_catalog", None)
+        if not callable(loader):
             return None
         try:
-            fm = get_fm()
-            if fm is None:
-                return None
-            resolved = to_addr(addr_text)
-            if resolved is None:
-                return None
-            fn = fm.getFunctionContaining(resolved)
-            return None if fn is None else str(fn.getName())
+            return loader(program_id)
         except Exception:
             return None
+
+    def _resolve_ghidra_address(
+        api: Any, program: Any, addr_text: str, start_offset: int | None = None
+    ) -> Any | None:
+        to_addr = getattr(api, "toAddr", None)
+        if callable(to_addr):
+            candidates: list[str] = [addr_text]
+            if start_offset is not None:
+                for cand in (f"0x{start_offset:x}", f"{start_offset:x}"):
+                    if cand not in candidates:
+                        candidates.append(cand)
+            for cand in candidates:
+                try:
+                    resolved = to_addr(cand)
+                except Exception:
+                    resolved = None
+                if resolved is not None:
+                    return resolved
+        get_factory = getattr(program, "getAddressFactory", None)
+        if callable(get_factory):
+            try:
+                factory = get_factory()
+            except Exception:
+                factory = None
+            if factory is not None:
+                get_address = getattr(factory, "getAddress", None)
+                if callable(get_address):
+                    try:
+                        resolved = get_address(addr_text)
+                        if resolved is not None:
+                            return resolved
+                    except Exception:
+                        pass
+                if start_offset is not None:
+                    get_default_space = getattr(factory, "getDefaultAddressSpace", None)
+                    space = get_default_space() if callable(get_default_space) else None
+                    space_get_addr = getattr(space, "getAddress", None) if space is not None else None
+                    if callable(space_get_addr):
+                        offset_arg: Any = start_offset
+                        try:
+                            import jpype
+
+                            if jpype.isJVMStarted():
+                                offset_arg = jpype.JLong(start_offset)
+                        except Exception:
+                            pass
+                        try:
+                            resolved = space_get_addr(offset_arg)
+                            if resolved is not None:
+                                return resolved
+                        except Exception:
+                            pass
+        return None
+
+    def _resolve_page_functions_bypass(
+        program_id: str, page_hits: list[arm64_imm.Arm64ImmMatch]
+    ) -> list[str | None]:
+        if not page_hits:
+            return []
+        db_path = existing_ready_index(workspace, program_id, domain="functions")
+        if db_path is not None:
+            names = resolve_functions_for_addresses(
+                db_path,
+                [(hit.address, hit.start_offset) for hit in page_hits],
+            )
+        else:
+            names = [None] * len(page_hits)
+        if any(name is None for name in names):
+            catalog = _try_load_seed_catalog(program_id)
+            lookup = getattr(catalog, "lookup_enclosing", None) if catalog is not None else None
+            if callable(lookup):
+                for idx, hit in enumerate(page_hits):
+                    if names[idx] is not None:
+                        continue
+                    try:
+                        seed = lookup(hit.start_offset)
+                    except Exception:
+                        seed = None
+                    if seed is not None:
+                        seed_name = getattr(seed, "name", None)
+                        if seed_name:
+                            names[idx] = str(seed_name)
+        return names
+
+    def _resolve_page_functions_normal(
+        program_id: str,
+        api: Any,
+        program: Any,
+        page_hits: list[arm64_imm.Arm64ImmMatch],
+    ) -> list[str | None]:
+        if not page_hits:
+            return []
+        get_fm = getattr(program, "getFunctionManager", None)
+        fm: Any = None
+        if callable(get_fm):
+            try:
+                fm = get_fm()
+            except Exception:
+                fm = None
+        get_containing = getattr(fm, "getFunctionContaining", None) if fm is not None else None
+        fm_count: int | None = None
+        if fm is not None:
+            get_count = getattr(fm, "getFunctionCount", None)
+            if callable(get_count):
+                try:
+                    fm_count = int(get_count())
+                except Exception:
+                    fm_count = None
+
+        names: list[str | None] = [None] * len(page_hits)
+        addr_failed = False
+        if callable(get_containing):
+            for idx, hit in enumerate(page_hits):
+                resolved = _resolve_ghidra_address(api, program, hit.address, hit.start_offset)
+                if resolved is None:
+                    addr_failed = True
+                    continue
+                try:
+                    fn = get_containing(resolved)
+                except Exception:
+                    fn = None
+                if fn is not None:
+                    names[idx] = str(fn.getName())
+
+        if any(name is None for name in names):
+            catalog = _try_load_seed_catalog(program_id)
+            lookup = getattr(catalog, "lookup_enclosing", None) if catalog is not None else None
+            if callable(lookup):
+                for idx, hit in enumerate(page_hits):
+                    if names[idx] is not None:
+                        continue
+                    try:
+                        seed = lookup(hit.start_offset)
+                    except Exception:
+                        seed = None
+                    if seed is not None:
+                        seed_name = getattr(seed, "name", None)
+                        if seed_name:
+                            names[idx] = str(seed_name)
+
+        if (
+            any(name is None for name in names)
+            and (not callable(get_containing) or fm_count == 0 or addr_failed)
+        ):
+            db_path = existing_ready_index(workspace, program_id, domain="functions")
+            if db_path is not None:
+                missing_idxs = [idx for idx, name in enumerate(names) if name is None]
+                fallback_names = resolve_functions_for_addresses(
+                    db_path,
+                    [(page_hits[idx].address, page_hits[idx].start_offset) for idx in missing_idxs],
+                )
+                for idx, fn_name in zip(missing_idxs, fallback_names, strict=True):
+                    if fn_name is not None:
+                        names[idx] = fn_name
+
+        return names
 
     def memory_search_immediate(
         program_id: str,
@@ -899,6 +1048,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 else []
             )
             page_hits = hits[offset : offset + limit]
+            page_functions = _resolve_page_functions_bypass(program_id, page_hits)
             return {
                 "value": hex(target),
                 "matches": [
@@ -907,9 +1057,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         "end_address": hit.end_address,
                         "register": hit.register,
                         "instructions": list(hit.instructions),
-                        "function": None,
+                        "function": fn_name,
                     }
-                    for hit in page_hits
+                    for hit, fn_name in zip(page_hits, page_functions, strict=True)
                 ],
                 "total": len(hits),
                 "limit": limit,
@@ -1021,6 +1171,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         all_hits.sort(key=lambda item: item.start_offset)
         total = len(all_hits)
         page_hits = all_hits[offset : offset + limit]
+        page_functions = _resolve_page_functions_normal(program_id, api, program, page_hits)
         return {
             "value": hex(target),
             "matches": [
@@ -1029,9 +1180,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "end_address": hit.end_address,
                     "register": hit.register,
                     "instructions": list(hit.instructions),
-                    "function": _resolve_function_name(api, program, hit.address),
+                    "function": fn_name,
                 }
-                for hit in page_hits
+                for hit, fn_name in zip(page_hits, page_functions, strict=True)
             ],
             "total": total,
             "limit": limit,

@@ -1284,7 +1284,7 @@ def build_facade_registry(
                     "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
                     "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、"
                     "batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令上限追踪）、"
-                    "resolve_indirect（定向单指令间接跳转边采集）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、"
+                    "resolve_indirect（定向单指令间接跳转边采集，自动换算 Ghidra VA/模块偏移）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、"
                     "unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；"
                     "dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
                     "何时使用：遇到加壳二进制、加密字符串或复杂原生签名算法需动态仿真验证时调用；"

@@ -761,6 +761,7 @@ def test_five_mcp_prompts_registered_and_renderable(transfer, triage_enabled: bo
         "protocol_crypto_hunt",
         "patch_diff_audit",
         "hypothesis_court",
+        "deobfuscate_and_analyze",
     }
 
     samples = [

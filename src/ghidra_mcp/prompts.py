@@ -5,8 +5,13 @@ from __future__ import annotations
 from mcp.server.fastmcp import FastMCP
 
 
-def register_prompts(app: FastMCP, *, triage_enabled: bool = False) -> None:
-    """在 FastMCP 上注册 5 个全生命周期逆向工程 Prompt。"""
+def register_prompts(
+    app: FastMCP,
+    *,
+    triage_enabled: bool = False,
+    unidbg_enabled: bool = False,
+) -> None:
+    """在 FastMCP 上注册全生命周期逆向工程 Prompt（按需拉取，不占 tools/list 上下文）。"""
 
     triage_note = (
         "（当前已启用 `triage` 零输出 Token 研判引擎，可直接用于候选排序、多头分类与补丁分诊）"
@@ -132,4 +137,37 @@ def register_prompts(app: FastMCP, *, triage_enabled: bool = False) -> None:
             f"3. 针对关键证据链调用 `decompile(program_id='{program_id}', address=..., focus='{mechanism_question}')`、"
             f"`xrefs(program_id='{program_id}', kind='references' / 'cfg', ...)` 与 `inspect(kind='instructions' / 'pcode' / 'memory')` 做确定性核验；\n"
             "4. 输出裁决：最终结论、支持证据（含精确地址与伪代码/字节依据）、反驳其余假设的理由，以及剩余不确定项。"
+        )
+
+    @app.prompt(
+        name="deobfuscate_and_analyze",
+        description="面对 OLLVM/加密跳表/MBA/加壳混淆二进制的标准动静协同分析闭环。",
+    )
+    def deobfuscate_and_analyze(
+        program_id: str,
+        target_address: str = "",
+    ) -> str:
+        dyn_steps = (
+            f"3. 动态脱壳与直取 JNI 入口：调用 `emulate(action='unpack', program_id='{program_id}')`"
+            "（`arch`/`platform` 默认 `auto`，自动识别 32/64 位与归档成员），获取 `registered_natives`、`module_base`、"
+            "`segments` 与带 `data_b64` 的 `dirty_regions`；\n"
+            f"4. 若静态去混淆仍有未解 `br` 站点，调用 `emulate(action='resolve_indirect', program_id='{program_id}', "
+            "entry=..., args={'br_offsets': [...]})` 定向单指令采集真实跳转边（自动换算 Ghidra VA 与模块偏移）；\n"
+            if unidbg_enabled
+            else (
+                "3. 当前未启用 `emulate` 侧车；若存在运行期物化常量或指针魔数表，结合 "
+                f"`search(program_id='{program_id}', kind='magic_tables')` 与 `inspect(kind='falsify')` 静态验证；\n"
+            )
+        )
+        addr_hint = f"（优先聚焦 `{target_address}`）" if target_address else ""
+        return (
+            f"请对混淆二进制 `program_id={program_id}`{addr_hint} 按动静协同闭环高效剖析，避免在混淆汇编中迷失：\n"
+            f"1. 静态雷达：调用 `search(program_id='{program_id}', kind='ollvm')` 定位 CFF/MBA/间接跳转热点函数；"
+            "超大 CFF 函数直接 `decompile` 会被自动门禁拦截（确需强制反编译时再传 `force=True`）；\n"
+            f"2. 静态去混淆：对热点函数调用 `inspect(program_id='{program_id}', kind='deobfuscate', target='<addr>')`"
+            "（默认紧凑输出；简化 MBA 传 `args={'mode': 'mba'}`）；\n"
+            f"{dyn_steps}"
+            f"5. 安全写回与可逆回滚：将还原的跳表边通过 `edit(program_id='{program_id}', action='apply_deobfuscation', ...)` "
+            "写回 `COMPUTED_JUMP`（或用 `apply_unpack` 贴回脏页与 `RegisterNatives` 命名），随后再 `decompile` 读干净伪代码；"
+            "每次写回均返回 `op_id`，随时可用 `edit(action='revert_patch', args={'op_id': ...})` 精确回滚。"
         )

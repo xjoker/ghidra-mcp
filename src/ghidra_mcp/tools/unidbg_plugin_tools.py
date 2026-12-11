@@ -1204,6 +1204,79 @@ def _handle_rules_action(
     return {"ok": True, "action": "rules", "op": "delete", "key": str(key).strip(), "deleted": deleted}
 
 
+def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
+    """获取 Ghidra 程序的 image_base（用于将 Ghidra VA 自动换算为模块相对偏移）。"""
+
+    if not program_id or workspace is None:
+        return 0
+    pid = str(program_id).strip()
+    if not pid:
+        return 0
+    # 1. Open program fast path
+    for attr in ("get_program", "program_for", "resolve_program"):
+        fn = getattr(workspace, attr, None)
+        if callable(fn):
+            try:
+                prog = fn(pid)
+                if prog is not None and hasattr(prog, "getImageBase"):
+                    base = prog.getImageBase()
+                    if base is not None and hasattr(base, "getOffset"):
+                        val = int(base.getOffset())
+                        if val > 0:
+                            return val
+            except Exception:
+                pass
+    # 2. Restorable metadata fallback
+    try:
+        _, meta = _lookup_program_source(workspace, pid)
+        if isinstance(meta, Mapping) and meta.get("image_base") is not None:
+            raw = str(meta["image_base"]).strip()
+            if raw:
+                val = int(raw, 16) if not raw.lower().startswith("0x") else int(raw, 16)
+                if val > 0:
+                    return val
+    except Exception:
+        pass
+    return 0
+
+
+def _rebase_br_offsets_for_program(
+    br_offsets: list[str] | None,
+    br_regs: dict[str, str] | None,
+    workspace: Any,
+    program_id: str | None,
+) -> tuple[list[str] | None, dict[str, str] | None, int]:
+    """若调用方传入 Ghidra VA（>= image_base），自动减去 image_base 转为模块相对偏移。"""
+
+    if not br_offsets or not program_id:
+        return br_offsets, br_regs, 0
+    image_base = _lookup_program_image_base(workspace, program_id)
+    if image_base <= 0:
+        return br_offsets, br_regs, 0
+
+    rebased_offsets: list[str] = []
+    rebased_count = 0
+    remap: dict[str, str] = {}
+    for item in br_offsets:
+        try:
+            val = int(item, 16)
+        except ValueError:
+            rebased_offsets.append(item)
+            continue
+        if val >= image_base:
+            rel = hex(val - image_base)
+            rebased_offsets.append(rel)
+            remap[item] = rel
+            rebased_count += 1
+        else:
+            rebased_offsets.append(item)
+
+    rebased_regs = br_regs
+    if br_regs and remap:
+        rebased_regs = {remap.get(k, k): v for k, v in br_regs.items()}
+    return rebased_offsets, rebased_regs, rebased_count
+
+
 async def _dispatch_unidbg_action(
     *,
     plugin: UnidbgPlugin,
@@ -1305,6 +1378,14 @@ async def _dispatch_unidbg_action(
             norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
         if eff_max_hits_raw is not None:
             norm_max_hits = _normalize_max_hits_per_site(eff_max_hits_raw)
+
+    if norm_br_offsets and program_id:
+        norm_br_offsets, norm_br_regs, _ = _rebase_br_offsets_for_program(
+            norm_br_offsets,
+            norm_br_regs,
+            workspace,
+            program_id,
+        )
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):

@@ -1350,7 +1350,11 @@ def create_mcp_app(
         auth=auth,
         token_verifier=verifier,
     )
-    register_prompts(app, triage_enabled=triage_enabled)
+    register_prompts(
+        app,
+        triage_enabled=triage_enabled,
+        unidbg_enabled=unidbg_enabled,
+    )
     if program_guard is not None and program_locks is None:
         raise ValueError(
             "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"

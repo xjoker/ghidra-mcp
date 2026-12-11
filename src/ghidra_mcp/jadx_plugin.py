@@ -139,13 +139,15 @@ def _input_paths_match_expected(
     *,
     expected_path: str | None = None,
     expected_file_id: str | None = None,
+    expected_sha256: str | None = None,
+    file_store: Any | None = None,
 ) -> bool:
     """校验 Delamain `/health` 上报的 `input_paths` 是否匹配目标加载文件。
 
     仅当 `raw_paths` 非空且提供了期望目标时才执行校验；若 `/health` 未返回 `input_paths` 则放行。
     """
 
-    if not expected_path and not expected_file_id:
+    if not expected_path and not expected_file_id and not expected_sha256:
         return True
     if not isinstance(raw_paths, list):
         return True
@@ -156,11 +158,20 @@ def _input_paths_match_expected(
     exp_clean = expected_path.strip() if expected_path else None
     exp_fid = (expected_file_id or "").strip() or _extract_file_id_from_path(exp_clean)
     exp_base = os.path.basename(exp_clean) if exp_clean else None
+    exp_sha = _normalize_sha256(expected_sha256)
 
     for candidate in paths:
         if exp_clean and candidate == exp_clean:
             return True
         cand_fid = _extract_file_id_from_path(candidate)
+        if exp_sha and cand_fid is not None and file_store is not None:
+            try:
+                stored = file_store.get(cand_fid)
+                stored_sha = _normalize_sha256(getattr(stored, "sha256", None))
+                if stored_sha and stored_sha == exp_sha:
+                    return True
+            except Exception:
+                pass
         if exp_fid:
             if cand_fid is not None:
                 if cand_fid == exp_fid:
@@ -987,6 +998,7 @@ class JadxPlugin:
         wait_seconds: float,
         expected_path: str | None = None,
         expected_file_id: str | None = None,
+        expected_sha256: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """轮询 `/health` 直至 `load_state == "loaded"`（且非 busy/reload_pending 且匹配目标路径）或 `"failed"` / OOM / 超时。"""
 
@@ -1042,6 +1054,8 @@ class JadxPlugin:
                         raw_paths,
                         expected_path=expected_path,
                         expected_file_id=expected_file_id,
+                        expected_sha256=expected_sha256,
+                        file_store=self._file_store,
                     ):
                         return "loaded", body
 
@@ -1099,6 +1113,7 @@ class JadxPlugin:
                     pending_slot,
                     wait_seconds=eff_wait if wait_ready else 0.05,
                     expected_path=path,
+                    expected_sha256=norm_sha,
                 )
                 if outcome == "loaded":
                     with self._lock:
@@ -1250,6 +1265,7 @@ class JadxPlugin:
                         slot,
                         wait_seconds=eff_wait,
                         expected_path=path,
+                        expected_sha256=norm_sha,
                     )
                     if outcome == "oom":
                         return {

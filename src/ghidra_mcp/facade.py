@@ -279,6 +279,16 @@ def _unidbg_active(unidbg_plugin: Any | None) -> bool:
     return bool(getattr(cfg, "enabled", False))
 
 
+def _jadx_active(jadx_plugin: Any | None) -> bool:
+    if jadx_plugin is None:
+        return False
+    direct = getattr(jadx_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(jadx_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
 def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
     if isinstance(raw_result, list):
         return len(raw_result) >= max(1, limit)
@@ -296,6 +306,7 @@ def _build_api_docs(
     internal_registry: ToolRegistry,
     triage_api: dict[str, Callable[..., Any]] | None,
     emu_api: dict[str, Callable[..., Any]] | None = None,
+    jadx_api: dict[str, Callable[..., Any]] | None = None,
 ) -> dict[str, str]:
     docs: dict[str, str] = {}
     for tool in internal_registry.all_tools():
@@ -315,6 +326,13 @@ def _build_api_docs(
             except (TypeError, ValueError):
                 sig = "(...)"
             docs[f"emu.{name}"] = f"emu.{name}{sig}"
+    if jadx_api:
+        for name, fn in jadx_api.items():
+            try:
+                sig = str(inspect.signature(fn))
+            except (TypeError, ValueError):
+                sig = "(...)"
+            docs[f"jadx.{name}"] = f"jadx.{name}{sig}"
     return docs
 
 
@@ -346,17 +364,33 @@ def _build_emu_api(
     return None
 
 
-def _execute_sandbox_with_emu(
+def _build_jadx_api(
+    jadx_plugin: Any | None,
+    file_store: Any | None,
+) -> dict[str, Callable[..., Any]] | None:
+    if not _jadx_active(jadx_plugin):
+        return None
+    try:
+        module = importlib.import_module("ghidra_mcp.tools.jadx_plugin_tools")
+        builder = getattr(module, "build_jadx_sandbox_api", None)
+        if callable(builder):
+            return dict(builder(jadx_plugin, file_store=file_store))
+    except ImportError:
+        pass
+    return None
+
+
+def _execute_sandbox_with_extra_namespaces(
     sandbox_mod: Any,
     code: str,
     *,
     ghidra_api: dict[str, Callable[..., Any]],
     triage_api: dict[str, Callable[..., Any]] | None,
-    emu_api: dict[str, Callable[..., Any]],
+    extra_namespaces: dict[str, dict[str, Callable[..., Any]]],
     api_docs: dict[str, str],
     limits: Any,
 ) -> dict[str, Any]:
-    """Execute sandbox script with an additional read-only ``emu`` namespace when unidbg is enabled."""
+    """Execute sandbox script with additional read-only namespaces (e.g. ``emu``, ``jadx``)."""
 
     sandbox_error_cls = getattr(sandbox_mod, "SandboxError")
     validate_ast = getattr(sandbox_mod, "_validate_ast")
@@ -384,35 +418,41 @@ def _execute_sandbox_with_emu(
         parallel_workers=8,
         limits=limits,
     )
-    emu_entries = {
-        name: api_callable_cls(
-            f"emu.{name}",
-            fn,
-            evaluator,
-            doc=api_docs.get(f"emu.{name}"),
-        )
-        for name, fn in emu_api.items()
-        if not name.startswith("_")
-    }
-    emu_ns = namespace_cls("emu", emu_entries)
-    evaluator._builtins_scope.values["emu"] = emu_ns
-    emu_names = sorted(emu_entries)
+    extra_doc_keys: list[str] = []
+    extra_prefixes: tuple[str, ...] = tuple(f"{ns}." for ns in extra_namespaces)
+    for ns_name, ns_api in extra_namespaces.items():
+        entries = {
+            name: api_callable_cls(
+                f"{ns_name}.{name}",
+                fn,
+                evaluator,
+                doc=api_docs.get(f"{ns_name}.{name}"),
+            )
+            for name, fn in ns_api.items()
+            if not name.startswith("_")
+        }
+        evaluator._builtins_scope.values[ns_name] = namespace_cls(ns_name, entries)
+        extra_doc_keys.extend(f"{ns_name}.{k}" for k in sorted(entries))
 
     orig_help = evaluator._builtins_scope.values.get("help")
     if orig_help is not None:
         orig_help_fn = getattr(orig_help, "fn", orig_help)
 
-        def _help_with_emu(name: Any = None) -> list[str] | str:
+        def _help_with_extras(name: Any = None) -> list[str] | str:
             if name is None:
                 base = orig_help_fn(None)
                 if isinstance(base, list):
-                    return sorted([*base, *(f"emu.{k}" for k in emu_names)])
+                    return sorted([*base, *extra_doc_keys])
                 return base
-            if isinstance(name, str) and name.startswith("emu.") and name in api_docs:
+            if (
+                isinstance(name, str)
+                and any(name.startswith(prefix) for prefix in extra_prefixes)
+                and name in api_docs
+            ):
                 return api_docs[name]
             return orig_help_fn(name)
 
-        evaluator._builtins_scope.values["help"] = safe_builtin_cls("help", _help_with_emu)
+        evaluator._builtins_scope.values["help"] = safe_builtin_cls("help", _help_with_extras)
 
     with obs_span_fn("sandbox.exec") as sandbox_span:
         try:
@@ -484,10 +524,11 @@ def build_facade_registry(
     workspace: Any | None = None,
     triage_plugin: Any | None = None,
     unidbg_plugin: Any | None = None,
+    jadx_plugin: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
-    """构建公开的 AI-Native MCP 门面注册表（9 默认工具 + 可选 triage / emulate 工具）。"""
+    """构建公开的 AI-Native MCP 门面注册表（9 默认工具 + 可选 triage / emulate / jadx_analyze 工具）。"""
 
     public = ToolRegistry(enabled_groups=enabled_groups, max_default_tools=MAX_DEFAULT_TOOLS)
 
@@ -1027,27 +1068,24 @@ def build_facade_registry(
             tool.name: _make_proxy(tool.name, tool.handler) for tool in internal_registry.all_tools()
         }
         triage_api = _build_triage_api(triage_plugin, workspace, runner)
-        emu_api = _build_emu_api(unidbg_plugin, workspace, _resolve_file_store(), runner)
-        api_docs = _build_api_docs(internal_registry, triage_api, emu_api)
+        resolved_store = _resolve_file_store()
+        emu_api = _build_emu_api(unidbg_plugin, workspace, resolved_store, runner)
+        jadx_api = _build_jadx_api(jadx_plugin, resolved_store)
+        api_docs = _build_api_docs(internal_registry, triage_api, emu_api, jadx_api)
         limits_obj = limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds))
+        extra_namespaces: dict[str, dict[str, Callable[..., Any]]] = {}
         if emu_api:
-            if "emu_api" in inspect.signature(execute_fn).parameters:
-                return await asyncio.to_thread(
-                    execute_fn,
-                    code,
-                    ghidra_api=ghidra_api,
-                    triage_api=triage_api,
-                    emu_api=emu_api,
-                    api_docs=api_docs,
-                    limits=limits_obj,
-                )
+            extra_namespaces["emu"] = emu_api
+        if jadx_api:
+            extra_namespaces["jadx"] = jadx_api
+        if extra_namespaces:
             return await asyncio.to_thread(
-                _execute_sandbox_with_emu,
+                _execute_sandbox_with_extra_namespaces,
                 sandbox_mod,
                 code,
                 ghidra_api=ghidra_api,
                 triage_api=triage_api,
-                emu_api=emu_api,
+                extra_namespaces=extra_namespaces,
                 api_docs=api_docs,
                 limits=limits_obj,
             )
@@ -1291,6 +1329,94 @@ def build_facade_registry(
                     "亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"
                 ),
                 handler=emulate,
+                annotations=_MUTABLE_LIFECYCLE,
+            )
+        )
+
+    if _jadx_active(jadx_plugin):
+        async def jadx_analyze(
+            action: str,
+            file_id: str | None = None,
+            path: str | None = None,
+            sha256: str | None = None,
+            query: str | None = None,
+            kind: str | None = None,
+            class_name: str | None = None,
+            method_name: str | None = None,
+            method_signature: str | None = None,
+            field_name: str | None = None,
+            package: str | None = None,
+            exclude: str | None = None,
+            match_mode: str | None = None,
+            smali: bool = False,
+            include_snippet: bool = False,
+            context_lines: int | None = None,
+            chunk: int | None = None,
+            offset: int | None = None,
+            count: int | None = None,
+            limit: int | None = None,
+            min_length: int | None = None,
+            mode: str | None = None,
+            instance_id: str | None = None,
+            timeout_seconds: float | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> Any:
+            call_kwargs: dict[str, Any] = {
+                "action": action,
+                "file_id": file_id,
+                "path": path,
+                "sha256": sha256,
+                "query": query,
+                "kind": kind,
+                "class_name": class_name,
+                "method_name": method_name,
+                "method_signature": method_signature,
+                "field_name": field_name,
+                "package": package,
+                "exclude": exclude,
+                "match_mode": match_mode,
+                "smali": smali,
+                "include_snippet": include_snippet,
+                "context_lines": context_lines,
+                "chunk": chunk,
+                "offset": offset,
+                "count": count,
+                "limit": limit,
+                "min_length": min_length,
+                "mode": mode,
+                "instance_id": instance_id,
+                "timeout_seconds": timeout_seconds,
+                "args": args,
+            }
+            _resolve_id_kwargs(call_kwargs)
+            if internal_registry.get("jadx_analyze") is not None:
+                return await runner.run_async("jadx_analyze", call_kwargs)
+            from .tools.jadx_plugin_tools import _dispatch_jadx_action
+
+            return await _dispatch_jadx_action(
+                plugin=jadx_plugin,
+                file_store=_resolve_file_store(),
+                **call_kwargs,
+            )
+
+        public.register(
+            ToolDefinition(
+                name="jadx_analyze",
+                group="jadx",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "多实例 Delamain (JADX) Java/APK 静态反编译侧车统一入口（仅显式启用 JADX 插件后暴露，sha256 粘性路由，严格锁外执行）。\n\n"
+                    "输入输出与副作用：按 action 分发到 load（按 file_id 零拷贝加载 APK/DEX/JAR）、"
+                    "status（并发探测全部实例健康与预热进度）、native_surface（提取 native 方法 JNI 候选名与 System.loadLibrary）、"
+                    "search（按 kind=code|classes|methods|strings 检索）、source（获取类/方法 Java 源码或 Smali）、"
+                    "xrefs（查询类/方法/字段交叉引用）、manifest（读取 AndroidManifest.xml）、"
+                    "attack_surface（导出组件、权限与 DeepLink 摘要）与 help；"
+                    "load 会在目标 Delamain 实例切换已加载 APK，其余动作只读。\n\n"
+                    "何时使用：分析 Android APK/DEX Java 层逻辑、映射 Java native 声明到 Ghidra .so 或定位导出攻击面时调用；"
+                    "亦可在 ghidra_exec 沙箱中直接调用只读 jadx.* 方法；不确定参数时传 action='help'。"
+                ),
+                handler=jadx_analyze,
                 annotations=_MUTABLE_LIFECYCLE,
             )
         )

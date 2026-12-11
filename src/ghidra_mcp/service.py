@@ -42,6 +42,7 @@ from .server import (
 )
 from .telemetry import ToolTelemetry
 from .tools.navigation import unsigned_bytes
+from .jadx_plugin import JadxPlugin, JadxPluginConfig
 from .triage_plugin import TriagePlugin, TriagePluginConfig
 from .unidbg_plugin import UnidbgPlugin, UnidbgPluginConfig
 
@@ -108,6 +109,7 @@ class MCPService:
     observability: ObservabilityManager | None = None
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
+    jadx_plugin: JadxPlugin | None = None
     prewarm: PreWarmCoordinator | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
@@ -174,6 +176,10 @@ class MCPService:
                                 close_unidbg = getattr(self.unidbg_plugin, "close", None)
                                 if callable(close_unidbg):
                                     close_unidbg()
+                            if self.jadx_plugin is not None:
+                                close_jadx = getattr(self.jadx_plugin, "close", None)
+                                if callable(close_jadx):
+                                    close_jadx()
                             self.storage_lock.release()
                             _LOGGER.info("shutdown: finished")
 
@@ -317,6 +323,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     telemetry: ToolTelemetry | None = None
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
+    jadx_plugin: JadxPlugin | None = None
     started_at = time.time()
     try:
         observability = ObservabilityManager(
@@ -351,6 +358,10 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         unidbg_enabled = bool(
             getattr(unidbg_plugin, "enabled", getattr(unidbg_plugin.config, "enabled", False))
         )
+        jadx_plugin = JadxPlugin(JadxPluginConfig.from_env())
+        jadx_enabled = bool(
+            getattr(jadx_plugin, "enabled", getattr(jadx_plugin.config, "enabled", False))
+        )
         set_close_hook = getattr(workspace, "set_close_hook", None)
         if callable(set_close_hook):
             set_close_hook(triage_plugin.clear_program)
@@ -361,6 +372,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             transfer,
             triage_plugin=triage_plugin,
             unidbg_plugin=unidbg_plugin,
+            jadx_plugin=jadx_plugin,
             program_locks=program_locks,
         )
         telemetry = ToolTelemetry(
@@ -372,6 +384,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             stats = dict(workspace.cache_stats())
             stats["triage_plugin"] = triage_plugin.status_summary()
             stats["unidbg_plugin"] = unidbg_plugin.status_summary()
+            stats["jadx_plugin"] = jadx_plugin.status_summary()
             stats["hardware"] = hardware_profile.summary()
             stats["prewarm"] = prewarm.stats()
             return stats
@@ -410,6 +423,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             instructions=triage_plugin.server_instructions(),
             triage_enabled=triage_plugin.enabled,
             unidbg_enabled=unidbg_enabled,
+            jadx_enabled=jadx_enabled,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -434,6 +448,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             observability=observability,
             triage_plugin=triage_plugin,
             unidbg_plugin=unidbg_plugin,
+            jadx_plugin=jadx_plugin,
             prewarm=prewarm,
         )
         service_ref[0] = service
@@ -458,5 +473,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
                     close_unidbg = getattr(unidbg_plugin, "close", None)
                     if callable(close_unidbg):
                         close_unidbg()
+                if jadx_plugin is not None:
+                    close_jadx = getattr(jadx_plugin, "close", None)
+                    if callable(close_jadx):
+                        close_jadx()
                 storage_lock.release()
         raise

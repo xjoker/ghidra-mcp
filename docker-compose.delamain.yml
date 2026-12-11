@@ -1,0 +1,62 @@
+# Optional 2-instance Delamain (JADX) backend-only sidecar pool for ghidra-mcp.
+#
+# Usage:
+#   JADX_FILES_DIR=/path/to/ghidra-mcp/storage/files \
+#   GHIDRA_MCP_JADX_TOKEN=your-internal-token \
+#   docker compose -f docker-compose.delamain.yml up -d
+#
+# Then configure ghidra-mcp with:
+#   GHIDRA_MCP_JADX_ENABLED=true
+#   GHIDRA_MCP_JADX_URLS=http://delamain-1:8650,http://delamain-2:8650
+#   GHIDRA_MCP_JADX_TOKEN=your-internal-token
+#   GHIDRA_MCP_JADX_FILES_MOUNT=/files
+
+x-delamain-common: &delamain-common
+  image: ${DELAMAIN_IMAGE:-ghcr.io/xjoker/delamain:latest}
+  environment: &delamain-env
+    DELAMAIN_BACKEND_ONLY: "true"
+    JADX_FILE_ROOT: /files
+    JADX_INTERNAL_TOKEN: ${GHIDRA_MCP_JADX_TOKEN:-}
+    DELAMAIN_WARMUP_ON_START: ${DELAMAIN_WARMUP_ON_START:-true}
+  mem_limit: 12g
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "python3",
+        "-c",
+        "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8650/health', timeout=5)",
+      ]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 90s
+
+services:
+  delamain-1:
+    <<: *delamain-common
+    container_name: delamain-1
+    volumes:
+      - "${JADX_FILES_DIR:-./data/files}:/files:ro"
+      - delamain-1-indices:/data/indices
+      - delamain-1-output:/data/output
+
+  delamain-2:
+    <<: *delamain-common
+    container_name: delamain-2
+    volumes:
+      - "${JADX_FILES_DIR:-./data/files}:/files:ro"
+      - delamain-2-indices:/data/indices
+      - delamain-2-output:/data/output
+
+volumes:
+  delamain-1-indices:
+  delamain-1-output:
+  delamain-2-indices:
+  delamain-2-output:

@@ -947,7 +947,10 @@ class InternalToolRunner:
 
 
 def build_server_instructions(
-    *, triage_enabled: bool = False, unidbg_enabled: bool = False
+    *,
+    triage_enabled: bool = False,
+    unidbg_enabled: bool = False,
+    jadx_enabled: bool = False,
 ) -> str:
     """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
 
@@ -970,6 +973,13 @@ def build_server_instructions(
         if unidbg_enabled
         else ""
     )
+    jadx_block = (
+        "- **Android Java/APK 静态分析（jadx_analyze / jadx.*）**：分析 Android APK/DEX 时，"
+        "可调用 `jadx_analyze(action='load'|'status'|'native_surface'|'search'|'source'|'xrefs'|'manifest'|'attack_surface'|'help')` "
+        "或在 `ghidra_exec` 中使用 `jadx.*` 查询 Java 源码、Manifest 与 JNI `native_surface`，再联动 Ghidra `.so` 分析。\n"
+        if jadx_enabled
+        else ""
+    )
     return (
         "ghidra-mcp AI-Native 逆向工作流：\n"
         "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
@@ -978,6 +988,7 @@ def build_server_instructions(
         "`search` / `xrefs` / `decompile` / `inspect`。\n"
         f"{triage_block}"
         f"{unidbg_block}"
+        f"{jadx_block}"
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 "
         "`parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / "
@@ -988,17 +999,25 @@ def build_server_instructions(
 
 
 def _select_server_instructions(
-    instructions: str | None, *, triage_enabled: bool, unidbg_enabled: bool = False
+    instructions: str | None,
+    *,
+    triage_enabled: bool,
+    unidbg_enabled: bool = False,
+    jadx_enabled: bool = False,
 ) -> str:
     if not instructions:
         return build_server_instructions(
-            triage_enabled=triage_enabled, unidbg_enabled=unidbg_enabled
+            triage_enabled=triage_enabled,
+            unidbg_enabled=unidbg_enabled,
+            jadx_enabled=jadx_enabled,
         )
     # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为新版指南。
     legacy_markers = ("triage_behavior_matrix", "strings_list", "triage_rank_functions")
     if any(marker in instructions for marker in legacy_markers):
         return build_server_instructions(
-            triage_enabled=triage_enabled, unidbg_enabled=unidbg_enabled
+            triage_enabled=triage_enabled,
+            unidbg_enabled=unidbg_enabled,
+            jadx_enabled=jadx_enabled,
         )
     return instructions
 
@@ -1312,6 +1331,7 @@ def create_mcp_app(
     instructions: str | None = None,
     triage_enabled: bool = False,
     unidbg_enabled: bool = False,
+    jadx_enabled: bool = False,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -1344,17 +1364,20 @@ def create_mcp_app(
             instructions,
             triage_enabled=triage_enabled,
             unidbg_enabled=unidbg_enabled,
+            jadx_enabled=jadx_enabled,
         ),
         host=host,
         port=port,
         auth=auth,
         token_verifier=verifier,
     )
-    register_prompts(
-        app,
-        triage_enabled=triage_enabled,
-        unidbg_enabled=unidbg_enabled,
-    )
+    prompt_kwargs: dict[str, Any] = {
+        "triage_enabled": triage_enabled,
+        "unidbg_enabled": unidbg_enabled,
+    }
+    if "jadx_enabled" in inspect.signature(register_prompts).parameters:
+        prompt_kwargs["jadx_enabled"] = jadx_enabled
+    register_prompts(app, **prompt_kwargs)
     if program_guard is not None and program_locks is None:
         raise ValueError(
             "传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合"

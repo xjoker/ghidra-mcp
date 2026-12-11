@@ -11,7 +11,8 @@ import pytest
 from starlette.testclient import TestClient
 
 from ghidra_mcp.catalog import build_default_registry
-from ghidra_mcp.dashboard import collect_dashboard_snapshot
+from ghidra_mcp.dashboard import collect_dashboard_snapshot, render_dashboard_html
+from ghidra_mcp.jadx_plugin import JadxPlugin, JadxPluginConfig
 from ghidra_mcp.server import build_server_instructions, create_mcp_app
 from ghidra_mcp.telemetry import ToolTelemetry
 from ghidra_mcp.triage_plugin import TriagePlugin, TriagePluginConfig
@@ -51,6 +52,18 @@ def _make_unidbg(enabled: bool, tmp_path: Path) -> UnidbgPlugin:
         UnidbgPluginConfig(
             enabled=True,
             socket_dir=sock_dir,
+        )
+    )
+
+
+def _make_jadx(enabled: bool) -> JadxPlugin:
+    if not enabled:
+        return JadxPlugin(JadxPluginConfig(enabled=False))
+    return JadxPlugin(
+        JadxPluginConfig(
+            enabled=True,
+            urls=("http://delamain-1:8650", "http://delamain-2:8650"),
+            token="test-jadx-token",
         )
     )
 
@@ -362,3 +375,245 @@ def test_api_dashboard_works_without_auth_when_unconfigured(transfer: Any) -> No
         payload = resp.json()
         assert payload["kpi"]["total_calls"] == 1
         assert payload["tools"][0]["tool"] == "files"
+
+
+@pytest.mark.parametrize(
+    ("triage_enabled", "unidbg_enabled", "jadx_enabled", "expected_count", "expected_internal", "expected_extras"),
+    [
+        (False, False, False, 9, 84, []),
+        (False, False, True, 10, 85, ["jadx_analyze"]),
+        (True, False, True, 11, 85, ["jadx_analyze", "triage"]),
+        (False, True, True, 11, 86, ["emulate", "jadx_analyze"]),
+        (True, True, True, 12, 86, ["emulate", "jadx_analyze", "triage"]),
+    ],
+)
+def test_strict_conditional_jadx_plugin_exposure(
+    transfer: Any,
+    tmp_path: Path,
+    triage_enabled: bool,
+    unidbg_enabled: bool,
+    jadx_enabled: bool,
+    expected_count: int,
+    expected_internal: int,
+    expected_extras: list[str],
+) -> None:
+    registry = build_default_registry(
+        workspace=object(),
+        analysis_jobs=object(),
+        submit_analysis=lambda _job_id: None,
+        transfer=transfer,
+        triage_plugin=_make_triage(triage_enabled),
+        unidbg_plugin=_make_unidbg(unidbg_enabled, tmp_path),
+        jadx_plugin=_make_jadx(jadx_enabled),
+    )
+
+    enabled_names = [tool.name for tool in registry.enabled_tools()]
+    assert len(enabled_names) == expected_count
+    assert enabled_names[:9] == _BASE_NINE_TOOLS
+    assert sorted(enabled_names[9:]) == sorted(expected_extras)
+
+    internal_tools = registry.internal_registry.all_tools()
+    assert len(internal_tools) == expected_internal
+    if jadx_enabled:
+        assert registry.internal_registry.get("jadx_analyze") is not None
+    else:
+        assert registry.internal_registry.get("jadx_analyze") is None
+
+    app = create_mcp_app(
+        registry,
+        host="127.0.0.1",
+        port=8765,
+        transfer=transfer,
+        triage_enabled=triage_enabled,
+        unidbg_enabled=unidbg_enabled,
+        jadx_enabled=jadx_enabled,
+    )
+    mcp_tools = [tool.name for tool in asyncio.run(app.list_tools())]
+    assert len(mcp_tools) == expected_count
+    assert mcp_tools == enabled_names
+
+    if not jadx_enabled:
+        assert "jadx_analyze" not in mcp_tools
+
+    instructions = build_server_instructions(
+        triage_enabled=triage_enabled,
+        unidbg_enabled=unidbg_enabled,
+        jadx_enabled=jadx_enabled,
+    )
+    if jadx_enabled:
+        assert "jadx_analyze" in instructions
+        assert "jadx." in instructions
+    else:
+        assert "jadx_analyze" not in instructions
+        assert "jadx." not in instructions
+
+
+def test_jadx_tool_and_ghidra_exec_jadx_isolation(transfer: Any, tmp_path: Path) -> None:
+    # 1. Disabled: zero jadx tool and zero jadx sandbox symbols.
+    reg_disabled = build_default_registry(
+        workspace=object(),
+        analysis_jobs=object(),
+        submit_analysis=lambda _job_id: None,
+        transfer=transfer,
+        triage_plugin=_make_triage(False),
+        unidbg_plugin=_make_unidbg(False, tmp_path),
+        jadx_plugin=_make_jadx(False),
+    )
+    handlers_disabled = {t.name: t.handler for t in reg_disabled.enabled_tools()}
+    assert "jadx_analyze" not in handlers_disabled
+
+    help_disabled = asyncio.run(handlers_disabled["ghidra_exec"](code="result = help()"))
+    assert not any(name.startswith("jadx.") for name in help_disabled["result"])
+
+    dir_disabled = asyncio.run(handlers_disabled["ghidra_exec"](code="result = dir()"))
+    assert "jadx" not in dir_disabled["result"]
+
+    with pytest.raises(Exception, match="jadx"):
+        asyncio.run(handlers_disabled["ghidra_exec"](code="result = jadx.help()"))
+
+    # 2. Enabled (alongside unidbg): jadx_analyze works and ghidra_exec exposes both jadx.* and emu.*.
+    reg_enabled = build_default_registry(
+        workspace=object(),
+        analysis_jobs=object(),
+        submit_analysis=lambda _job_id: None,
+        transfer=transfer,
+        triage_plugin=_make_triage(False),
+        unidbg_plugin=_make_unidbg(True, tmp_path),
+        jadx_plugin=_make_jadx(True),
+    )
+    handlers_enabled = {t.name: t.handler for t in reg_enabled.enabled_tools()}
+    assert "jadx_analyze" in handlers_enabled
+    assert "emulate" in handlers_enabled
+
+    jadx_help = asyncio.run(handlers_enabled["jadx_analyze"](action="help"))
+    assert jadx_help["tool"] == "jadx_analyze"
+    assert "native_surface" in jadx_help["actions"]
+    assert "attack_surface" in jadx_help["actions"]
+
+    sandbox_res = asyncio.run(
+        handlers_enabled["ghidra_exec"](
+            code=(
+                "result = {"
+                "'jadx_dir': dir(jadx), "
+                "'jadx_help_tool': jadx.help()['tool'], "
+                "'has_jadx_doc': any(x.startswith('jadx.') for x in help()), "
+                "'has_emu_doc': any(x.startswith('emu.') for x in help())"
+                "}"
+            )
+        )
+    )
+    assert sandbox_res["ok"] is True
+    assert "native_surface" in sandbox_res["result"]["jadx_dir"]
+    assert "source" in sandbox_res["result"]["jadx_dir"]
+    assert sandbox_res["result"]["jadx_help_tool"] == "jadx_analyze"
+    assert sandbox_res["result"]["has_jadx_doc"] is True
+    assert sandbox_res["result"]["has_emu_doc"] is True
+
+
+def test_dashboard_jadx_plugin_card_and_snapshot_states() -> None:
+    from types import SimpleNamespace
+
+    class _MockJadxPlugin:
+        def __init__(self, stats_payload: dict[str, Any]) -> None:
+            self._payload = stats_payload
+            self.enabled = bool(stats_payload.get("enabled", False))
+            self.config = SimpleNamespace(enabled=self.enabled, token="secret-jadx-tok-999")
+
+        def stats(self) -> dict[str, Any]:
+            return dict(self._payload)
+
+    # 1. CONNECTED (all instances healthy)
+    connected_plugin = _MockJadxPlugin(
+        {
+            "enabled": True,
+            "instances_total": 2,
+            "instances_healthy": 2,
+            "instances_busy": 1,
+            "loaded_apks": 2,
+            "total_calls": 20,
+            "failed_calls": 1,
+            "avg_latency_ms": 38.4,
+            "instance_slots": [
+                {
+                    "id": "delamain-1",
+                    "url": "http://delamain-1:8650",
+                    "state": "closed",
+                    "loaded_sha256": "aaaa1111bbbb2222cccc3333dddd4444",
+                    "package_name": "com.example.alpha",
+                    "warmup_status": "done",
+                },
+                {
+                    "id": "delamain-2",
+                    "url": "http://delamain-2:8650",
+                    "state": "closed",
+                    "loaded_sha256": "eeee5555ffff66667777888899990000",
+                    "package_name": "com.example.beta",
+                    "warmup_status": "indexing",
+                },
+            ],
+        }
+    )
+    snap_ok = collect_dashboard_snapshot(service=SimpleNamespace(jadx_plugin=connected_plugin))
+    jadx_ok = snap_ok["plugins"]["jadx"]
+    assert jadx_ok["enabled"] is True
+    assert jadx_ok["status"] == "CONNECTED"
+    assert jadx_ok["instances_total"] == 2
+    assert jadx_ok["instances_healthy"] == 2
+    assert jadx_ok["instances_busy"] == 1
+    assert len(jadx_ok["instance_slots"]) == 2
+    assert len(jadx_ok["loaded_apks"]) == 2
+    assert jadx_ok["calls"] == 20
+    assert jadx_ok["errors"] == 1
+    assert jadx_ok["success_rate"] == 95.0
+    assert jadx_ok["avg_latency_ms"] == 38.4
+    assert "secret-jadx-tok-999" not in json.dumps(snap_ok)
+
+    # 2. DEGRADED (1 of 2 healthy)
+    degraded_plugin = _MockJadxPlugin(
+        {
+            "enabled": True,
+            "instances_total": 2,
+            "instances_healthy": 1,
+            "instances_busy": 0,
+            "loaded_apks": 1,
+            "total_calls": 5,
+            "failed_calls": 2,
+            "avg_latency_ms": 95.0,
+            "instance_slots": [
+                {"id": "delamain-1", "state": "closed", "package_name": "com.example.alpha"},
+                {"id": "delamain-2", "state": "open", "package_name": None},
+            ],
+        }
+    )
+    snap_deg = collect_dashboard_snapshot(service=SimpleNamespace(jadx_plugin=degraded_plugin))
+    assert snap_deg["plugins"]["jadx"]["status"] == "DEGRADED"
+    assert snap_deg["engine"]["status"] == "degraded"
+
+    # 3. DISCONNECTED (0 healthy)
+    disconnected_plugin = _MockJadxPlugin(
+        {
+            "enabled": True,
+            "instances_total": 2,
+            "instances_healthy": 0,
+            "instances_busy": 0,
+            "loaded_apks": 0,
+            "total_calls": 2,
+            "failed_calls": 2,
+            "avg_latency_ms": 120.0,
+            "instance_slots": [
+                {"id": "delamain-1", "state": "open"},
+                {"id": "delamain-2", "state": "open"},
+            ],
+        }
+    )
+    snap_disc = collect_dashboard_snapshot(service=SimpleNamespace(jadx_plugin=disconnected_plugin))
+    assert snap_disc["plugins"]["jadx"]["status"] == "DISCONNECTED"
+    assert snap_disc["engine"]["status"] == "degraded"
+
+    # 4. HTML renders 3rd plugin card and adaptive grid
+    html = render_dashboard_html()
+    assert "repeat(auto-fit, minmax(280px, 1fr))" in html
+    assert "Delamain (JADX) Pool" in html
+    assert "Loaded APKs" in html
+    assert "DEGRADED" in html
+    assert "DISCONNECTED" in html

@@ -127,6 +127,14 @@ def _collect_secret_literals(service: Any) -> tuple[str, ...]:
             if isinstance(val, str) and len(val.strip()) >= 4:
                 secrets.add(val.strip())
 
+    jadx = getattr(service, "jadx_plugin", None)
+    jadx_cfg = getattr(jadx, "config", None) if jadx is not None else None
+    if jadx_cfg is not None:
+        for attr in ("token", "api_key", "auth_token"):
+            val = getattr(jadx_cfg, attr, None)
+            if isinstance(val, str) and len(val.strip()) >= 4:
+                secrets.add(val.strip())
+
     for env_key, env_val in os.environ.items():
         upper = env_key.upper()
         if any(
@@ -1002,6 +1010,268 @@ def _collect_unidbg_plugin(
     }
 
 
+def _collect_jadx_plugin(
+    service: Any,
+    telemetry_tools: Sequence[Mapping[str, Any]] = (),
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> dict[str, Any]:
+    j_metrics = _aggregate_plugin_tool_metrics(telemetry_tools, "jadx")
+    plugin = getattr(service, "jadx_plugin", None) or getattr(service, "jadx", None)
+    if plugin is None:
+        return {
+            "name": "jadx",
+            "label": "Delamain (JADX) Pool",
+            "enabled": False,
+            "status": "DISABLED",
+            "instances_total": 0,
+            "instances_healthy": 0,
+            "instances_busy": 0,
+            "instance_slots": [],
+            "loaded_apks": [],
+            "calls": j_metrics["calls"],
+            "errors": j_metrics["errors"],
+            "success_rate": j_metrics["success_rate"],
+            "avg_latency_ms": j_metrics["avg_latency_ms"],
+            "p95_latency_ms": j_metrics["p95_latency_ms"],
+        }
+
+    summary: dict[str, Any] = {}
+    for fn_name in ("stats", "status_summary", "status"):
+        fn = getattr(plugin, fn_name, None)
+        if callable(fn):
+            try:
+                raw = fn()
+                if isinstance(raw, Mapping):
+                    for k, v in raw.items():
+                        if k not in summary:
+                            summary[k] = v
+            except Exception:
+                continue
+
+    enabled = bool(summary.get("enabled", getattr(plugin, "enabled", False)))
+
+    raw_slots = summary.get("instance_slots")
+    if not isinstance(raw_slots, Sequence) or isinstance(raw_slots, (str, bytes)):
+        raw_slots = summary.get("instances")
+    instance_slots: list[dict[str, Any]] = []
+    if isinstance(raw_slots, Sequence) and not isinstance(raw_slots, (str, bytes)):
+        for idx, slot in enumerate(raw_slots[:32]):
+            if isinstance(slot, Mapping):
+                raw_state = str(slot.get("state") or slot.get("status") or "idle").lower()
+                if raw_state in {"busy", "loading", "running", "active"}:
+                    slot_state = "busy"
+                elif raw_state in {"down", "unhealthy", "error", "dead", "offline", "open"}:
+                    slot_state = "down"
+                else:
+                    slot_state = "idle"
+                slot_id = _redact_text(
+                    slot.get("id") or slot.get("instance_id") or slot.get("name") or f"j{idx + 1}",
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=24,
+                )
+                pkg = slot.get("package_name")
+                safe_pkg = (
+                    _redact_text(
+                        pkg,
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=64,
+                    )
+                    if pkg
+                    else None
+                )
+                sha_raw = slot.get("loaded_sha256") or slot.get("apk_hash")
+                safe_sha = (
+                    _redact_text(
+                        str(sha_raw)[:16],
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=16,
+                    )
+                    if sha_raw
+                    else None
+                )
+                warmup_raw = slot.get("warmup_status")
+                safe_warmup = (
+                    _redact_text(
+                        warmup_raw,
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=32,
+                    )
+                    if warmup_raw
+                    else None
+                )
+                instance_slots.append(
+                    {
+                        "id": slot_id,
+                        "state": slot_state,
+                        "loaded_sha256": safe_sha,
+                        "package_name": safe_pkg,
+                        "warmup_status": safe_warmup,
+                    }
+                )
+            elif isinstance(slot, str):
+                instance_slots.append(
+                    {
+                        "id": f"j{idx + 1}",
+                        "state": "idle",
+                        "loaded_sha256": None,
+                        "package_name": None,
+                        "warmup_status": None,
+                    }
+                )
+
+    instances_total = int(
+        summary.get("instances_total", summary.get("pool_size", len(instance_slots))) or 0
+    )
+    instances_busy = int(
+        summary.get(
+            "instances_busy",
+            sum(1 for s in instance_slots if s["state"] == "busy"),
+        )
+        or 0
+    )
+    instances_healthy = int(
+        summary.get(
+            "instances_healthy",
+            sum(1 for s in instance_slots if s["state"] != "down")
+            if instance_slots
+            else instances_total,
+        )
+        or 0
+    )
+
+    if not instance_slots and instances_total > 0:
+        capped_total = min(instances_total, 32)
+        busy_n = min(instances_busy, capped_total)
+        healthy_n = min(instances_healthy, capped_total)
+        idle_n = max(0, healthy_n - busy_n)
+        down_n = max(0, capped_total - healthy_n)
+        for i in range(busy_n):
+            instance_slots.append(
+                {
+                    "id": f"j{i + 1}",
+                    "state": "busy",
+                    "loaded_sha256": None,
+                    "package_name": None,
+                    "warmup_status": None,
+                }
+            )
+        for i in range(idle_n):
+            instance_slots.append(
+                {
+                    "id": f"j{busy_n + i + 1}",
+                    "state": "idle",
+                    "loaded_sha256": None,
+                    "package_name": None,
+                    "warmup_status": None,
+                }
+            )
+        for i in range(down_n):
+            instance_slots.append(
+                {
+                    "id": f"j{busy_n + idle_n + i + 1}",
+                    "state": "down",
+                    "loaded_sha256": None,
+                    "package_name": None,
+                    "warmup_status": None,
+                }
+            )
+
+    raw_loaded = summary.get("loaded_apks")
+    loaded_apks: list[Any] = []
+    if isinstance(raw_loaded, Sequence) and not isinstance(raw_loaded, (str, bytes)):
+        for item in raw_loaded[:32]:
+            if isinstance(item, Mapping):
+                entry: dict[str, Any] = {}
+                for field in ("instance_id", "id", "package_name", "warmup_status"):
+                    val = item.get(field)
+                    if val is not None:
+                        entry[field] = _redact_text(
+                            val,
+                            secret_literals=secret_literals,
+                            host_roots=host_roots,
+                            max_chars=64,
+                        )
+                sha = item.get("sha256") or item.get("loaded_sha256") or item.get("apk_hash")
+                if sha is not None:
+                    entry["sha256"] = _redact_text(
+                        str(sha)[:16],
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=16,
+                    )
+                if entry:
+                    loaded_apks.append(entry)
+            elif item is not None:
+                safe_item = _redact_text(
+                    item,
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=64,
+                )
+                if safe_item:
+                    loaded_apks.append(safe_item)
+    elif isinstance(raw_loaded, int) and raw_loaded > 0:
+        loaded_apks = [
+            s["package_name"] or s["loaded_sha256"] or s["id"]
+            for s in instance_slots
+            if s.get("loaded_sha256") or s.get("package_name")
+        ]
+
+    if not enabled:
+        status = "DISABLED"
+    elif instances_total <= 0 or instances_healthy <= 0:
+        status = "DISCONNECTED"
+    elif instances_healthy < instances_total:
+        status = "DEGRADED"
+    else:
+        status = "CONNECTED"
+
+    raw_calls = summary.get("total_calls", summary.get("calls"))
+    raw_errors = summary.get("failed_calls", summary.get("errors", summary.get("total_errors")))
+    calls = int(
+        raw_calls
+        if isinstance(raw_calls, (int, float))
+        else j_metrics["calls"]
+        or 0
+    )
+    errors = int(
+        raw_errors
+        if isinstance(raw_errors, (int, float))
+        else j_metrics["errors"]
+        or 0
+    )
+    raw_avg_lat = summary.get("avg_latency_ms")
+    if isinstance(raw_avg_lat, (int, float)) and float(raw_avg_lat) > 0:
+        avg_latency_ms = round(float(raw_avg_lat), 1)
+    else:
+        avg_latency_ms = j_metrics["avg_latency_ms"]
+    p95_latency_ms = j_metrics["p95_latency_ms"]
+    success_rate = round((max(0, calls - errors) / calls) * 100.0, 1) if calls > 0 else None
+
+    return {
+        "name": "jadx",
+        "label": "Delamain (JADX) Pool",
+        "enabled": enabled,
+        "status": status,
+        "instances_total": instances_total,
+        "instances_healthy": instances_healthy,
+        "instances_busy": instances_busy,
+        "instance_slots": instance_slots,
+        "loaded_apks": loaded_apks,
+        "calls": calls,
+        "errors": errors,
+        "success_rate": success_rate,
+        "avg_latency_ms": avg_latency_ms,
+        "p95_latency_ms": p95_latency_ms,
+    }
+
+
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -1258,12 +1528,22 @@ def collect_dashboard_snapshot(
         secret_literals=secret_literals,
         host_roots=host_roots,
     )
+    jadx_status = _collect_jadx_plugin(
+        service,
+        telemetry["tools"],
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
 
     active_jobs = sum(1 for j in jobs if j["status"] in {"running", "queued", "cancelling"})
     completed_jobs = sum(1 for j in jobs if j["status"] == "completed")
     failed_jobs = sum(1 for j in jobs if j["status"] == "failed")
     # Overall engine health indicator
-    if triage_status["status"] == "BREAKER OPEN" or unidbg_status["status"] == "BREAKER OPEN":
+    if (
+        triage_status["status"] == "BREAKER OPEN"
+        or unidbg_status["status"] == "BREAKER OPEN"
+        or jadx_status["status"] in {"DEGRADED", "DISCONNECTED"}
+    ):
         engine_status = "degraded"
     elif active_jobs > 0 or decompiler_pool["active"] > 0:
         engine_status = "busy"
@@ -1320,6 +1600,7 @@ def collect_dashboard_snapshot(
         "plugins": {
             "triage": triage_status,
             "unidbg": unidbg_status,
+            "jadx": jadx_status,
         },
         "recent_errors": telemetry["recent_errors"],
     }
@@ -1946,23 +2227,21 @@ tbody tr:last-child td {
   height: 14px;
 }
 
-/* Plugins Side-by-Side Grid */
+/* Plugins Adaptive Grid (1, 2, or 3 cards) */
 .plugins-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1px;
+  background: var(--border-hairline);
 }
 
 .plugin-card {
   padding: 12px 16px;
-  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-surface-alt);
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-}
-
-.plugin-card:last-child {
-  border-right: none;
 }
 
 .plugin-top {
@@ -2277,7 +2556,7 @@ tbody tr:last-child td {
       <section class="section">
         <div class="section-head">
           <span class="section-title">Plugins &amp; Sidecars</span>
-          <span id="plugins-meta" class="section-meta">2 modules</span>
+          <span id="plugins-meta" class="section-meta">3 modules</span>
         </div>
         <div id="plugins-container" class="plugins-grid">
           <div class="empty-row">Loading plugin status...</div>
@@ -2520,6 +2799,8 @@ tbody tr:last-child td {
   function pluginBadge(status) {
     const s = String(status || "DISABLED").toUpperCase();
     if (s === "CONNECTED") return '<span class="badge badge-ok">CONNECTED</span>';
+    if (s === "DEGRADED") return '<span class="badge badge-busy">DEGRADED</span>';
+    if (s === "DISCONNECTED") return '<span class="badge badge-err">DISCONNECTED</span>';
     if (s === "BREAKER OPEN") return '<span class="badge badge-err">BREAKER OPEN</span>';
     return '<span class="badge badge-muted">DISABLED</span>';
   }
@@ -2708,6 +2989,13 @@ tbody tr:last-child td {
     const plugins = data.plugins || {};
     const triage = plugins.triage || { label: "Triage Decision Engine", status: "DISABLED" };
     const unidbg = plugins.unidbg || { label: "Unidbg Sidecar Pool", status: "DISABLED" };
+    const jadx = plugins.jadx || { label: "Delamain (JADX) Pool", status: "DISABLED" };
+
+    const enabledCount = [triage, unidbg, jadx].filter(function (p) { return Boolean(p && p.enabled); }).length;
+    const metaEl = $("plugins-meta");
+    if (metaEl) {
+      metaEl.textContent = enabledCount + "/3 enabled";
+    }
 
     const tCalls = Number(triage.calls || 0);
     const tErrors = Number(triage.errors || 0);
@@ -2734,6 +3022,32 @@ tbody tr:last-child td {
       ? '<div class="slot-dots" aria-label="Worker slots">' + slots.map(function (s) {
           const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
           return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+
+    const jTotal = Number(jadx.instances_total || 0);
+    const jHealthy = Number(jadx.instances_healthy || 0);
+    const jBusy = Number(jadx.instances_busy || 0);
+    const jCalls = Number(jadx.calls || 0);
+    const jErrors = Number(jadx.errors || 0);
+    const jSuccess = jadx.success_rate != null ? Number(jadx.success_rate).toFixed(1) + "%" : "--";
+    const jLat = Number(jadx.avg_latency_ms || 0) > 0 ? fmtMs(jadx.avg_latency_ms) : "--";
+    const jP95 = Number(jadx.p95_latency_ms || 0) > 0 ? fmtMs(jadx.p95_latency_ms) : "--";
+    const jLoaded = Array.isArray(jadx.loaded_apks) ? jadx.loaded_apks : [];
+    const jLoadedText = jLoaded.length > 0 ? String(jLoaded.length) + " loaded" : "0";
+    const jLoadedTitle = jLoaded.map(function (a) {
+      if (a && typeof a === "object") return a.package_name || a.sha256 || a.id || "";
+      return String(a || "");
+    }).filter(Boolean).join(", ") || "None";
+
+    const jSlots = Array.isArray(jadx.instance_slots) ? jadx.instance_slots : [];
+    const jSlotsHtml = jSlots.length > 0
+      ? '<div class="slot-dots" aria-label="Delamain instance slots">' + jSlots.map(function (s) {
+          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
+          const detail = s.id + ": " + s.state +
+            (s.package_name ? " (" + s.package_name + ")" : "") +
+            (s.warmup_status ? " [" + s.warmup_status + "]" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(detail) + '"></span>';
         }).join("") + "</div>"
       : "";
 
@@ -2766,6 +3080,21 @@ tbody tr:last-child td {
           renderKv("Quarantine", String(uQuarantine)) +
         "</div>" +
         slotsHtml +
+      "</div>" +
+      '<div class="plugin-card">' +
+        '<div class="plugin-top">' +
+          '<span class="plugin-name" title="' + esc(jadx.label || "Delamain (JADX) Pool") + '">' + esc(jadx.label || "Delamain (JADX) Pool") + "</span>" +
+          pluginBadge(jadx.status) +
+        "</div>" +
+        '<div class="plugin-kv-grid">' +
+          renderKv("Instances", jHealthy + "/" + jTotal + (jBusy > 0 ? " (" + jBusy + " busy)" : "")) +
+          renderKv("Loaded APKs", jLoadedText, jLoadedTitle) +
+          renderKv("Calls / Err", jCalls + " / " + jErrors) +
+          renderKv("Success", jSuccess) +
+          renderKv("Avg Latency", jLat) +
+          renderKv("P95 Latency", jP95) +
+        "</div>" +
+        jSlotsHtml +
       "</div>";
   }
 

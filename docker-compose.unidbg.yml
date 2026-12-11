@@ -1,0 +1,30 @@
+services:
+  unidbg-worker:
+    build:
+      context: ./sidecar/unidbg
+      dockerfile: Dockerfile
+    image: ghidra-mcp-unidbg-worker:latest
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: 1.5
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    environment:
+      UNIDBG_SOCKET_DIR: /run/unidbg
+      UNIDBG_OUTBOX_DIR: /outbox
+      MAX_JOBS_PER_JVM: ${UNIDBG_MAX_JOBS_PER_JVM:-32}
+    volumes:
+      - unidbg_ipc:/run/unidbg
+      - ${UNIDBG_FILES_DIR:-./data/files}:/files:ro
+      - ${UNIDBG_OUTBOX_DIR:-./data/unidbg-outbox}:/outbox:rw
+    restart: unless-stopped
+
+volumes:
+  unidbg_ipc:

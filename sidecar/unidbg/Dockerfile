@@ -1,20 +1,16 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 0: Build upstream zhkl0228/unidbg directly from GitHub source (cached layer)
+# Stage 0: Build upstream zhkl0228/unidbg directly from GitHub source tarball (cached layer)
 FROM maven:3.9.9-eclipse-temurin-21 AS unidbg-upstream
 
-ARG UNIDBG_GIT_REPO=https://github.com/zhkl0228/unidbg.git
+ARG UNIDBG_GIT_REPO=https://github.com/zhkl0228/unidbg
 ARG UNIDBG_GIT_REF=5d875ee0c6d4250664a2a01705cf94e76c4c3951
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /upstream
-RUN git init . \
-    && git remote add origin "${UNIDBG_GIT_REPO}" \
-    && git fetch --depth 1 origin "${UNIDBG_GIT_REF}" \
-    && git checkout --detach FETCH_HEAD \
+RUN curl -fSL --retry 5 --retry-delay 3 --retry-all-errors \
+        "${UNIDBG_GIT_REPO}/archive/${UNIDBG_GIT_REF}.tar.gz" -o /tmp/unidbg.tar.gz \
+    && tar -xzf /tmp/unidbg.tar.gz --strip-components=1 -C /upstream \
+    && rm -f /tmp/unidbg.tar.gz \
     && mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout > /tmp/unidbg.version \
     && mvn -B -DskipTests -Dmaven.javadoc.skip=true \
         -pl unidbg-api,unidbg-android,unidbg-ios,backend/unicorn2,backend/dynarmic -am install

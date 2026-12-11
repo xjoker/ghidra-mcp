@@ -348,6 +348,27 @@ def register_program_tools(
             workspace.close(program_id)
         return {"closed": program_id}
 
+    def program_delete(program_id: str, force: bool = False) -> dict[str, Any]:
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise ToolInputError("program_id 不能为空字符串")
+        normalized_id = program_id.strip()
+        try:
+            resolved_id = workspace.resolve_program_id(normalized_id, include_restorable=True)
+        except Exception as error:
+            raise ToolInputError(str(error)) from error
+        has_active = getattr(analysis_jobs, "has_active_for", None)
+        if callable(has_active) and has_active(resolved_id):
+            raise ToolInputError(
+                f"程序 {resolved_id} 正在进行自动分析，无法删除；"
+                "请先调用 analysis_cancel 取消分析并等待终态后再删除"
+            )
+        if force and workspace.contains(resolved_id):
+            reserve_close = getattr(analysis_jobs, "reserve_close", None)
+            if callable(reserve_close):
+                with reserve_close(resolved_id):
+                    return workspace.delete_program(resolved_id, force=True)
+        return workspace.delete_program(resolved_id, force=force)
+
     definitions = (
         ToolDefinition(
             "program_open",
@@ -408,6 +429,22 @@ def register_program_tools(
 何时使用：完成该程序的全部操作后调用；有活跃分析时先 analysis_cancel 并等待终态。
 """,
             program_close,
+            annotations=ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+        ),
+        ToolDefinition(
+            "program_delete",
+            """永久删除程序的 Ghidra 项目文件与全部磁盘 sidecar 缓存（保留 FileStore 中的原始二进制）。
+
+输入输出与副作用：输入程序会话标识 program_id（支持已打开或磁盘可恢复历史会话的完整 ID 或无歧义十六进制前缀）与 force（默认 false）；若程序有活跃分析任务则拒绝并提示先取消分析；若程序当前处于打开状态且 force=false 则拒绝并提示先关闭或传 force=true；force=true 时先安全关闭会话，再在项目锁下删除 .gpr、.rep/、.lock/.lock~、会话清单及全部 .mcp_* 缓存，返回 program_id、deleted=true、removed_paths 与 freed_bytes；不会删除 FileStore 中的源二进制文件。
+
+何时使用：需要清理陈旧 Ghidra 项目、回收磁盘空间或丢弃损坏的缓存以重建项目时调用；仅需释放内存会话而保留磁盘项目时改用 program_close。
+""",
+            program_delete,
             annotations=ToolAnnotations(
                 readOnlyHint=False,
                 destructiveHint=True,

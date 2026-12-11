@@ -175,6 +175,7 @@ def test_program_tools_cover_open_list_info_and_close(
         "program_list",
         "program_info",
         "program_close",
+        "program_delete",
     ]
     close_annotations = tools["program_close"].annotations
     assert close_annotations is not None

@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -1965,6 +1966,28 @@ class ProgramWorkspace:
     def _resolve_open_id(self, program_id: str) -> str:
         return self.resolve_program_id(program_id, include_restorable=False)
 
+    def _find_manifest_entry(self, program_id: str) -> tuple[str, Path] | None:
+        if self.project_location is None or not self.project_location.is_dir():
+            return None
+        for manifest in sorted(self.project_location.glob("*.mcp_session.json")):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if data.get("program_id") != program_id:
+                continue
+            project_name = data.get("project_name")
+            if (
+                not isinstance(project_name, str)
+                or not project_name
+                or project_name in {".", ".."}
+                or project_name.startswith(".")
+                or Path(project_name).name != project_name
+            ):
+                continue
+            return project_name, manifest
+        return None
+
     def _find_restorable_manifest(
         self, program_id: str
     ) -> tuple[str, dict[str, object] | None, str | None] | None:
@@ -2332,6 +2355,150 @@ class ProgramWorkspace:
                 self._materialized_seed_entries.pop(resolved_id, None)
             self._invoke_close_hook(resolved_id)
             record.context.__exit__(None, None, None)
+
+    @staticmethod
+    def _measure_path_bytes(target: Path) -> int:
+        if target.is_symlink():
+            return 0
+        if target.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(target, followlinks=False):
+                for name in files:
+                    try:
+                        total += os.lstat(os.path.join(root, name)).st_size
+                    except OSError:
+                        pass
+            return total
+        try:
+            return target.stat().st_size
+        except OSError:
+            return 0
+
+    def delete_program(self, program_id: str, force: bool = False) -> dict[str, Any]:
+        """永久删除指定程序的 Ghidra 项目与全部磁盘 sidecar 缓存，不删除 FileStore 源二进制。"""
+
+        from .tools.navigation import ToolInputError
+
+        if not isinstance(program_id, str) or not program_id.strip():
+            raise ToolInputError("program_id 不能为空字符串")
+        normalized_id = program_id.strip()
+        try:
+            resolved_id = self.resolve_program_id(normalized_id, include_restorable=True)
+        except WorkspaceError as error:
+            raise ToolInputError(str(error)) from error
+
+        with self._lock:
+            record = self._programs.get(resolved_id)
+        project_key: tuple[str, str] | None = record.project_key if record is not None else None
+        if project_key is None:
+            manifest_entry = self._find_manifest_entry(resolved_id)
+            if manifest_entry is None or self.project_location is None:
+                raise ToolInputError(f"程序会话不存在：{program_id}")
+            project_name, _manifest = manifest_entry
+            project_key = (str(self.project_location), project_name)
+
+        check_analysis = self._is_analysis_active
+        if check_analysis is not None:
+            try:
+                analysis_active = bool(check_analysis(resolved_id))
+            except Exception:
+                analysis_active = True
+            if analysis_active:
+                raise ToolInputError(
+                    f"程序 {resolved_id} 正在进行自动分析，无法删除；"
+                    "请先调用 analysis_cancel 取消分析并等待终态后再删除"
+                )
+
+        if record is not None:
+            if not force:
+                raise ToolInputError(
+                    "程序会话仍处于打开状态，请先 program(action='close') 或传 force=True 强制删除"
+                )
+            self.close(resolved_id)
+
+        location_text, project_name = project_key
+        removed_paths: list[str] = []
+        freed_bytes = 0
+
+        with self._project_locks.hold("/".join(project_key)):
+            if check_analysis is not None:
+                try:
+                    analysis_active = bool(check_analysis(resolved_id))
+                except Exception:
+                    analysis_active = True
+                if analysis_active:
+                    raise ToolInputError(
+                        f"程序 {resolved_id} 正在进行自动分析，无法删除；"
+                        "请先调用 analysis_cancel 取消分析并等待终态后再删除"
+                    )
+            with self._lock:
+                still_open = resolved_id in self._programs or any(
+                    item.project_key == project_key for item in self._programs.values()
+                )
+            if still_open:
+                raise ToolInputError(
+                    "程序会话仍处于打开状态，请先 program(action='close') 或传 force=True 强制删除"
+                )
+
+            self._invoke_prewarm_cancel(resolved_id)
+            self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
+            search_index.bump_program_generation(resolved_id)
+
+            if (
+                location_text
+                and location_text != "None"
+                and project_name
+                and project_name not in {".", ".."}
+                and not project_name.startswith(".")
+                and Path(project_name).name == project_name
+            ):
+                location = Path(location_text)
+                if location.is_dir():
+                    exact_names = {
+                        f"{project_name}.gpr",
+                        f"{project_name}.rep",
+                        f"{project_name}.lock",
+                        f"{project_name}.lock~",
+                        f"{project_name}.mcp_session.json",
+                    }
+                    sidecar_prefix = f"{project_name}.mcp_"
+                    for entry in sorted(location.iterdir(), key=lambda p: p.name):
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        if name not in exact_names and not name.startswith(sidecar_prefix):
+                            continue
+                        size = self._measure_path_bytes(entry)
+                        try:
+                            if entry.is_symlink() or not entry.is_dir():
+                                entry.unlink(missing_ok=True)
+                            else:
+                                shutil.rmtree(entry)
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            _LOGGER.warning("删除程序 %s 的磁盘产物 %s 失败", resolved_id, name, exc_info=True)
+                            continue
+                        removed_paths.append(name)
+                        freed_bytes += size
+
+            with self._lock:
+                self._explicitly_closed.discard(resolved_id)
+                self._objc_pending_programs.discard(resolved_id)
+                self._objc_resolved_entries.pop(resolved_id, None)
+                self._seed_catalogs.pop(resolved_id, None)
+                self._program_analysis_profiles.pop(resolved_id, None)
+                self._materialized_seed_entries.pop(resolved_id, None)
+                self._search_index_locks.pop(resolved_id, None)
+            if record is None:
+                self._invoke_close_hook(resolved_id)
+
+        return {
+            "program_id": resolved_id,
+            "deleted": True,
+            "removed_paths": removed_paths,
+            "freed_bytes": freed_bytes,
+        }
 
     def _refresh_objc_pending_state(self, program_id: str, program: Any) -> None:
         """在持有程序回合时同步纯 Python 的 _objc_pending_programs 与分析档位状态表。"""

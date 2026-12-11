@@ -19,6 +19,8 @@ from .memory_cache import (
 
 MAX_UINT64 = 0xFFFFFFFFFFFFFFFF
 MAX_UINT32 = 0xFFFFFFFF
+MIN_INT32 = -0x80000000
+MIN_INT64 = -0x8000000000000000
 _HEX_RE = re.compile(r"^[0-9a-fA-F_]+$")
 _HEX_ALPHA_RE = re.compile(r"[a-fA-F]")
 
@@ -27,6 +29,26 @@ _MOV_WIDE_MASK = 0x7F800000
 _MOVN_BASE = 0x12800000
 _MOVZ_BASE = 0x52800000
 _MOVK_BASE = 0x72800000
+
+# Needle kind tags in build_start_needles() tuples
+_NEEDLE_MOVZ = 0
+_NEEDLE_MOVN = 1
+_NEEDLE_MOVK = 2
+
+# ARM64 ADD/SUB (immediate): bits 28..23 == 100010 (0x11000000)
+_ADD_SUB_IMM_MASK = 0x1F800000
+_ADD_SUB_IMM_BASE = 0x11000000
+
+# ARM64 Logical (immediate): bits 28..23 == 100100 (0x12000000)
+# ORR: opc=01 (0x32000000 / 0xB2000000), EOR: opc=10 (0x52000000 / 0xD2000000)
+_LOGICAL_IMM_MASK = 0x7F800000
+_ORR_IMM_BASE = 0x32000000
+_EOR_IMM_BASE = 0x52000000
+
+# ARM64 CMN (shifted register, shift=LSL, imm6=0): ADDS WZR/XZR, Rn, Rm
+# 32-bit: 0x2B00001F, 64-bit: 0xAB00001F
+_CMN_SHIFTED_REG_MASK = 0x7FE0FC1F
+_CMN_SHIFTED_REG_BASE = 0x2B00001F
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +61,7 @@ class Arm64ImmMatch:
 
 
 def parse_immediate_value(value: str | int) -> int:
-    """解析 32/64 位无符号立即数（支持 int、0x 前缀、纯十六进制串及十进制串）。"""
+    """解析 32/64 位无符号或有符号立即数（支持 int、负数、0x 前缀、纯十六进制串及十进制串）。"""
 
     if isinstance(value, bool):
         raise ValueError("value 不得为布尔值")
@@ -49,12 +71,14 @@ def parse_immediate_value(value: str | int) -> int:
         text = value.strip()
         if not text:
             raise ValueError("value 不能为空")
+        negative = False
         if text.startswith("-"):
-            raise ValueError("value 必须为无符号非负整数")
-        if text.startswith("+"):
+            negative = True
             text = text[1:].strip()
-            if not text:
-                raise ValueError("value 不能为空")
+        elif text.startswith("+"):
+            text = text[1:].strip()
+        if not text or text.startswith(("+", "-")):
+            raise ValueError(f"无法解析立即数：{value!r}")
         lowered = text.lower()
         try:
             if lowered.startswith(("0x", "0b", "0o")):
@@ -68,11 +92,15 @@ def parse_immediate_value(value: str | int) -> int:
                 parsed = int(text, 0)
         except ValueError as exc:
             raise ValueError(f"无法解析立即数：{value!r}") from exc
+        if negative:
+            parsed = -parsed
     else:
         raise ValueError(f"不支持的立即数类型：{type(value).__name__}")
 
-    if not 0 <= parsed <= MAX_UINT64:
-        raise ValueError(f"立即数超出 64 位无符号范围 (0..0x{MAX_UINT64:x})：{value!r}")
+    if not MIN_INT64 <= parsed <= MAX_UINT64:
+        raise ValueError(
+            f"立即数超出 64 位范围 (-0x8000000000000000..0x{MAX_UINT64:x})：{value!r}"
+        )
     return parsed
 
 
@@ -92,54 +120,193 @@ def _make_needle3(sf: int, opc_byte3_base: int, hw: int, imm16: int) -> bytes:
     return bytes((byte1, byte2, byte3))
 
 
-def build_start_needles(target: int) -> list[tuple[bytes, int, int, int, int]]:
-    """生成可能作为 `target` 构造起点的 (needle3, sf, is_movn, hw, imm16) 列表。"""
+def _expand_target_variants(
+    target: int,
+) -> tuple[set[int], set[int], set[int]]:
+    """Expand *target* into ``(direct_targets, cmn_targets_32, cmn_targets_64)``.
 
+    For non-negative targets, ``direct_targets = {target}`` with no CMN targets.
+    For negative signed targets:
+      - 32-bit two's complement ``target & 0xFFFFFFFF`` (if ``target >= MIN_INT32``)
+      - 64-bit two's complement ``target & 0xFFFFFFFFFFFFFFFF``
+      - Clang negated-constant CMN targets ``(-target) & 0xFFFFFFFF`` (32-bit, if
+        ``target >= MIN_INT32``) and ``(-target) & 0xFFFFFFFFFFFFFFFF`` (64-bit).
+    """
+
+    if target >= 0:
+        return ({target}, set(), set())
+
+    direct_targets: set[int] = {target & MAX_UINT64}
+    cmn_targets_32: set[int] = set()
+    cmn_targets_64: set[int] = {(-target) & MAX_UINT64}
+    if target >= MIN_INT32:
+        direct_targets.add(target & MAX_UINT32)
+        cmn_targets_32.add((-target) & MAX_UINT32)
+    return (direct_targets, cmn_targets_32, cmn_targets_64)
+
+
+def _decode_bitmask_imm(sf: int, n_bit: int, imms: int, immr: int) -> int | None:
+    """Decode ARM64 logical immediate (N, imms, immr) into a 32- or 64-bit bitmask."""
+
+    if sf == 0 and n_bit != 0:
+        return None
+    if n_bit:
+        length = 6
+    else:
+        not_imms = (~imms) & 0x3F
+        if not_imms == 0:
+            return None
+        length = not_imms.bit_length() - 1
+        if length < 1:
+            return None
+
+    levels = (1 << length) - 1
+    s = imms & levels
+    if s == levels:
+        return None
+    r = immr & levels
+    esize = 1 << length
+    welem = (1 << (s + 1)) - 1
+    if r:
+        elem = ((welem >> r) | (welem << (esize - r))) & ((1 << esize) - 1)
+    else:
+        elem = welem
+
+    regsize = 64 if sf else 32
+    result = 0
+    for shift in range(0, regsize, esize):
+        result |= elem << shift
+    return result
+
+
+def _decode_alu_imm_fold(word: int, rd: int) -> tuple[str, int, int, str] | None:
+    """If *word* is an in-place ``ADD/SUB/ORR/EOR Rd, Rd, #imm``, return
+    ``(op, sf, imm_val, formatted_insn)``; otherwise ``None``."""
+
+    if (word & 0x1F) != rd or ((word >> 5) & 0x1F) != rd:
+        return None
+    sf = (word >> 31) & 1
+    reg = f"x{rd}" if sf else f"w{rd}"
+
+    if (word & _ADD_SUB_IMM_MASK) == _ADD_SUB_IMM_BASE:
+        is_sub = (word >> 30) & 1
+        s_bit = (word >> 29) & 1
+        sh = (word >> 22) & 1
+        imm12 = (word >> 10) & 0xFFF
+        imm_val = (imm12 << 12) if sh else imm12
+        mnem = ("subs" if s_bit else "sub") if is_sub else ("adds" if s_bit else "add")
+        text = (
+            f"{mnem} {reg}, {reg}, #{imm12:#x}, lsl #12"
+            if sh
+            else f"{mnem} {reg}, {reg}, #{imm12:#x}"
+        )
+        return ("sub" if is_sub else "add", sf, imm_val, text)
+
+    op_masked = word & _LOGICAL_IMM_MASK
+    if op_masked in (_ORR_IMM_BASE, _EOR_IMM_BASE):
+        n_bit = (word >> 22) & 1
+        immr = (word >> 16) & 0x3F
+        imms = (word >> 10) & 0x3F
+        imm_val = _decode_bitmask_imm(sf, n_bit, imms, immr)
+        if imm_val is None:
+            return None
+        op_name = "orr" if op_masked == _ORR_IMM_BASE else "eor"
+        return (op_name, sf, imm_val, f"{op_name} {reg}, {reg}, #{imm_val:#x}")
+
+    return None
+
+
+def _decode_cmn_shifted_reg(word: int, rd: int) -> tuple[int, str] | None:
+    """If *word* is ``CMN <W|X>n, <W|X>m`` referencing *rd* (unshifted), return ``(sf, text)``."""
+
+    if (word & _CMN_SHIFTED_REG_MASK) != _CMN_SHIFTED_REG_BASE:
+        return None
+    rm = (word >> 16) & 0x1F
+    rn = (word >> 5) & 0x1F
+    if rm != rd and rn != rd:
+        return None
+    sf = (word >> 31) & 1
+    prefix = "x" if sf else "w"
+    return (sf, f"cmn {prefix}{rn}, {prefix}{rm}")
+
+
+def _append_needles_for_unsigned(
+    target: int,
+    needles: list[tuple[bytes, int, int, int, int]],
+    seen: set[tuple[int, int, int, int]],
+) -> None:
     lanes = tuple((target >> (16 * i)) & 0xFFFF for i in range(4))
     inv_lanes = tuple((~lane) & 0xFFFF for lane in lanes)
-    needles: list[tuple[bytes, int, int, int, int]] = []
-    seen: set[bytes] = set()
 
-    def _add(sf: int, is_movn: int, hw: int, imm16: int) -> None:
-        base = 0x12 if is_movn else 0x52
+    def _add(sf: int, kind: int, hw: int, imm16: int) -> None:
+        key = (sf, kind, hw, imm16)
+        if key in seen:
+            return
+        seen.add(key)
+        if kind == _NEEDLE_MOVN:
+            base = 0x12
+        elif kind == _NEEDLE_MOVK:
+            base = 0x72
+        else:
+            base = 0x52
         needle = _make_needle3(sf, base, hw, imm16)
-        if needle not in seen:
-            seen.add(needle)
-            needles.append((needle, sf, is_movn, hw, imm16))
+        needles.append((needle, sf, kind, hw, imm16))
 
     if target <= MAX_UINT32:
         # 32-bit MOVZ (sf=0) & 64-bit MOVZ (sf=1)
         if target == 0:
-            _add(0, 0, 0, 0)
-            _add(0, 0, 1, 0)
+            _add(0, _NEEDLE_MOVZ, 0, 0)
+            _add(0, _NEEDLE_MOVZ, 1, 0)
             for hw in range(4):
-                _add(1, 0, hw, 0)
+                _add(1, _NEEDLE_MOVZ, hw, 0)
         else:
             for hw in (0, 1):
                 if lanes[hw] != 0:
-                    _add(0, 0, hw, lanes[hw])
-                    _add(1, 0, hw, lanes[hw])
+                    _add(0, _NEEDLE_MOVZ, hw, lanes[hw])
+                    _add(1, _NEEDLE_MOVZ, hw, lanes[hw])
+            # Support 2-insn `MOVZ Rd, #(hi+1), lsl #16; SUB Rd, Rd, #imm12` when low lane borrows
+            if lanes[0] >= 0xF001:
+                hi_borrow = (lanes[1] + 1) & 0xFFFF
+                if hi_borrow != 0:
+                    _add(0, _NEEDLE_MOVZ, 1, hi_borrow)
+                    _add(1, _NEEDLE_MOVZ, 1, hi_borrow)
+            # MOVK anchors for folded `MOVZ Rd, #perturbed; MOVK Rd, #lane; ADD/SUB/EOR/ORR Rd, Rd, #imm`
+            for hw in (0, 1):
+                if lanes[hw] != 0:
+                    _add(0, _NEEDLE_MOVK, hw, lanes[hw])
+                    _add(1, _NEEDLE_MOVK, hw, lanes[hw])
         # 32-bit MOVN (sf=0): ~imm16 sets other lane to 0xFFFF (can be fixed by MOVK)
         if target == MAX_UINT32:
-            _add(0, 1, 0, 0)
-            _add(0, 1, 1, 0)
+            _add(0, _NEEDLE_MOVN, 0, 0)
+            _add(0, _NEEDLE_MOVN, 1, 0)
         else:
             for hw in (0, 1):
                 if lanes[hw] != 0xFFFF:
-                    _add(0, 1, hw, inv_lanes[hw])
+                    _add(0, _NEEDLE_MOVN, hw, inv_lanes[hw])
     else:
         # 64-bit target (> 0xFFFFFFFF): 32-bit instructions zero upper 32 bits, so sf must be 1.
         for hw in range(4):
             if lanes[hw] != 0:
-                _add(1, 0, hw, lanes[hw])
+                _add(1, _NEEDLE_MOVZ, hw, lanes[hw])
+                _add(1, _NEEDLE_MOVK, hw, lanes[hw])
         if target == MAX_UINT64:
             for hw in range(4):
-                _add(1, 1, hw, 0)
+                _add(1, _NEEDLE_MOVN, hw, 0)
         else:
             for hw in range(4):
                 if lanes[hw] != 0xFFFF:
-                    _add(1, 1, hw, inv_lanes[hw])
+                    _add(1, _NEEDLE_MOVN, hw, inv_lanes[hw])
 
+
+def build_start_needles(target: int) -> list[tuple[bytes, int, int, int, int]]:
+    """生成可能作为 `target` 构造起点的 (needle3, sf, kind, hw, imm16) 列表。"""
+
+    direct_targets, cmn_targets_32, cmn_targets_64 = _expand_target_variants(target)
+    all_unsigned = sorted(direct_targets | cmn_targets_32 | cmn_targets_64)
+    needles: list[tuple[bytes, int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for candidate in all_unsigned:
+        _append_needles_for_unsigned(candidate, needles, seen)
     return needles
 
 
@@ -197,6 +364,147 @@ def _overwrites_gpr(word: int, rd: int) -> bool:
     return False
 
 
+def _trace_from_move_wide(
+    buf: bytes | bytearray | mmap.mmap,
+    *,
+    insn_off: int,
+    buf_start: int,
+    buf_end: int,
+    base_address: int,
+    address_template: str,
+    window: int,
+    direct_targets: set[int],
+    cmn_targets_32: set[int],
+    cmn_targets_64: set[int],
+    raw_hits: dict[int, Arm64ImmMatch],
+) -> None:
+    rel_off = insn_off - buf_start
+    start_addr = base_address + rel_off
+    if start_addr in raw_hits or (start_addr & 3) != 0 or insn_off + 4 > buf_end:
+        return
+
+    unpack_u32 = struct.unpack_from
+    word = unpack_u32("<I", buf, insn_off)[0]
+    op_masked = word & _MOV_WIDE_MASK
+    if op_masked == _MOVZ_BASE:
+        is_movn = False
+    elif op_masked == _MOVN_BASE:
+        is_movn = True
+    else:
+        return
+
+    rd = word & 0x1F
+    if rd == 31:
+        return
+    sf = (word >> 31) & 1
+    hw = (word >> 21) & 0x3
+    if sf == 0 and hw >= 2:
+        return
+    imm16 = (word >> 5) & 0xFFFF
+
+    if is_movn:
+        if sf:
+            val = (~(imm16 << (hw * 16))) & MAX_UINT64
+        else:
+            val = (~(imm16 << (hw * 16))) & MAX_UINT32
+        op_name = "movn"
+    else:
+        val = imm16 << (hw * 16)
+        op_name = "movz"
+
+    cur_sf = sf
+    written_lanes = 1 << hw
+    seq_insns = [format_move_wide_insn(op_name, sf, rd, imm16, hw)]
+    end_addr = start_addr
+    cmn_match: tuple[int, list[str]] | None = None
+    has_cmn = bool(cmn_targets_32 or cmn_targets_64)
+
+    # 向前追踪最多 window 条指令，合并后续对同一 rd 的 MOVK、常量折叠 ALU imm 及 CMN 比较
+    for step in range(1, window + 1):
+        next_off = insn_off + step * 4
+        if next_off + 4 > buf_end:
+            break
+        next_word = unpack_u32("<I", buf, next_off)[0]
+        if _is_control_flow(next_word):
+            break
+
+        next_op_masked = next_word & _MOV_WIDE_MASK
+        if next_op_masked == _MOVK_BASE:
+            next_rd = next_word & 0x1F
+            if next_rd == rd:
+                next_sf = (next_word >> 31) & 1
+                next_hw = (next_word >> 21) & 0x3
+                if next_sf == 0 and next_hw >= 2:
+                    break
+                if written_lanes & (1 << next_hw):
+                    break
+                next_imm16 = (next_word >> 5) & 0xFFFF
+                shift = next_hw * 16
+                if next_sf:
+                    val = (val & ~(0xFFFF << shift)) | (next_imm16 << shift)
+                else:
+                    val = ((val & MAX_UINT32) & ~(0xFFFF << shift)) | (next_imm16 << shift)
+                cur_sf = next_sf
+                written_lanes |= 1 << next_hw
+                end_addr = start_addr + step * 4
+                seq_insns.append(
+                    format_move_wide_insn("movk", next_sf, rd, next_imm16, next_hw)
+                )
+                continue
+
+        folded = _decode_alu_imm_fold(next_word, rd)
+        if folded is not None:
+            fold_op, fold_sf, fold_imm, fold_text = folded
+            mask = MAX_UINT64 if fold_sf else MAX_UINT32
+            base_val = val if fold_sf else (val & MAX_UINT32)
+            if fold_op == "add":
+                val = (base_val + fold_imm) & mask
+            elif fold_op == "sub":
+                val = (base_val - fold_imm) & mask
+            elif fold_op == "orr":
+                val = (base_val | fold_imm) & mask
+            else:
+                val = (base_val ^ fold_imm) & mask
+            cur_sf = fold_sf
+            end_addr = start_addr + step * 4
+            seq_insns.append(fold_text)
+            continue
+
+        if has_cmn:
+            cmn_info = _decode_cmn_shifted_reg(next_word, rd)
+            if cmn_info is not None:
+                cmn_sf, cmn_text = cmn_info
+                if (
+                    (cmn_sf == 0 and val <= MAX_UINT32 and val in cmn_targets_32)
+                    or (cmn_sf == 1 and val in cmn_targets_64)
+                ):
+                    cmn_match = (start_addr + step * 4, [*seq_insns, cmn_text])
+                    break
+
+        if _overwrites_gpr(next_word, rd):
+            break
+
+    if val in direct_targets:
+        reg_name = f"x{rd}" if cur_sf else f"w{rd}"
+        raw_hits[start_addr] = Arm64ImmMatch(
+            address=_format_hex_address(start_addr, address_template),
+            end_address=_format_hex_address(end_addr, address_template),
+            start_offset=start_addr,
+            register=reg_name,
+            instructions=tuple(seq_insns),
+        )
+    elif cmn_match is not None:
+        cmn_end_addr, cmn_insns = cmn_match
+        reg_name = f"x{rd}" if cur_sf else f"w{rd}"
+        raw_hits[start_addr] = Arm64ImmMatch(
+            address=_format_hex_address(start_addr, address_template),
+            end_address=_format_hex_address(cmn_end_addr, address_template),
+            start_offset=start_addr,
+            register=reg_name,
+            instructions=tuple(cmn_insns),
+        )
+
+
 def scan_buffer_arm64_immediates(
     buf: bytes | bytearray | mmap.mmap,
     *,
@@ -212,6 +520,7 @@ def scan_buffer_arm64_immediates(
 
     if buf_end - buf_start < 4:
         return []
+    direct_targets, cmn_targets_32, cmn_targets_64 = _expand_target_variants(target)
     active_needles = build_start_needles(target) if needles is None else needles
     if not active_needles:
         return []
@@ -219,7 +528,7 @@ def scan_buffer_arm64_immediates(
     unpack_u32 = struct.unpack_from
     raw_hits: dict[int, Arm64ImmMatch] = {}
 
-    for needle, sf, is_movn, hw, expected_imm16 in active_needles:
+    for needle, _sf, kind, _hw, expected_imm16 in active_needles:
         search_pos = buf_start + 1
         while (hit_pos := buf.find(needle, search_pos, buf_end)) >= 0:
             search_pos = hit_pos + 1
@@ -236,64 +545,52 @@ def scan_buffer_arm64_immediates(
             if rd == 31:
                 continue
 
-            if is_movn:
-                if sf:
-                    val = (~(expected_imm16 << (hw * 16))) & MAX_UINT64
-                else:
-                    val = (~(expected_imm16 << (hw * 16))) & MAX_UINT32
-                op_name = "movn"
-            else:
-                val = expected_imm16 << (hw * 16)
-                op_name = "movz"
-
-            cur_sf = sf
-            written_lanes = 1 << hw
-            seq_insns = [format_move_wide_insn(op_name, sf, rd, expected_imm16, hw)]
-            end_addr = start_addr
-
-            # 向前追踪最多 window 条指令，合并后续对同一 rd 的 MOVK 更新
-            for step in range(1, window + 1):
-                next_off = insn_off + step * 4
-                if next_off + 4 > buf_end:
-                    break
-                next_word = unpack_u32("<I", buf, next_off)[0]
-                if _is_control_flow(next_word):
-                    break
-                op_masked = next_word & _MOV_WIDE_MASK
-                if op_masked == _MOVK_BASE:
-                    next_rd = next_word & 0x1F
-                    if next_rd == rd:
-                        next_sf = (next_word >> 31) & 1
-                        next_hw = (next_word >> 21) & 0x3
-                        if next_sf == 0 and next_hw >= 2:
-                            break
-                        if written_lanes & (1 << next_hw):
-                            break
-                        next_imm16 = (next_word >> 5) & 0xFFFF
-                        shift = next_hw * 16
-                        if next_sf:
-                            val = (val & ~(0xFFFF << shift)) | (next_imm16 << shift)
-                        else:
-                            val = ((val & MAX_UINT32) & ~(0xFFFF << shift)) | (next_imm16 << shift)
-                        cur_sf = next_sf
-                        written_lanes |= 1 << next_hw
-                        end_addr = start_addr + step * 4
-                        seq_insns.append(
-                            format_move_wide_insn("movk", next_sf, rd, next_imm16, next_hw)
-                        )
-                        continue
-                if _overwrites_gpr(next_word, rd):
-                    break
-
-            if val == target and start_addr not in raw_hits:
-                reg_name = f"x{rd}" if cur_sf else f"w{rd}"
-                raw_hits[start_addr] = Arm64ImmMatch(
-                    address=_format_hex_address(start_addr, address_template),
-                    end_address=_format_hex_address(end_addr, address_template),
-                    start_offset=start_addr,
-                    register=reg_name,
-                    instructions=tuple(seq_insns),
+            if kind != _NEEDLE_MOVK:
+                _trace_from_move_wide(
+                    buf,
+                    insn_off=insn_off,
+                    buf_start=buf_start,
+                    buf_end=buf_end,
+                    base_address=base_address,
+                    address_template=address_template,
+                    window=window,
+                    direct_targets=direct_targets,
+                    cmn_targets_32=cmn_targets_32,
+                    cmn_targets_64=cmn_targets_64,
+                    raw_hits=raw_hits,
                 )
+            else:
+                # MOVK anchor: walk backward within window to locate the initiating MOVZ/MOVN
+                for back in range(1, window + 1):
+                    prev_off = insn_off - back * 4
+                    if prev_off < buf_start:
+                        break
+                    prev_word = unpack_u32("<I", buf, prev_off)[0]
+                    if _is_control_flow(prev_word):
+                        break
+                    prev_op = prev_word & _MOV_WIDE_MASK
+                    prev_rd = prev_word & 0x1F
+                    if prev_rd == rd and prev_op in (_MOVZ_BASE, _MOVN_BASE):
+                        _trace_from_move_wide(
+                            buf,
+                            insn_off=prev_off,
+                            buf_start=buf_start,
+                            buf_end=buf_end,
+                            base_address=base_address,
+                            address_template=address_template,
+                            window=window,
+                            direct_targets=direct_targets,
+                            cmn_targets_32=cmn_targets_32,
+                            cmn_targets_64=cmn_targets_64,
+                            raw_hits=raw_hits,
+                        )
+                        break
+                    if prev_rd == rd and prev_op == _MOVK_BASE:
+                        continue
+                    if _decode_alu_imm_fold(prev_word, rd) is not None:
+                        continue
+                    if _overwrites_gpr(prev_word, rd):
+                        break
 
     if len(raw_hits) <= 1:
         return list(raw_hits.values())

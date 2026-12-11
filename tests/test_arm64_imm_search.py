@@ -36,8 +36,55 @@ def enc_movk(rd: int, imm16: int, hw: int = 0, *, sf: int = 0) -> int:
     return (sf << 31) | 0x72800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
 
 
-def enc_add_imm(rd: int, rn: int, imm12: int = 1, *, sf: int = 0) -> int:
-    return (sf << 31) | 0x11000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+def enc_add_imm(rd: int, rn: int, imm12: int = 1, *, sf: int = 0, sh: int = 0) -> int:
+    return (
+        (sf << 31)
+        | 0x11000000
+        | ((sh & 1) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_sub_imm(rd: int, rn: int, imm12: int = 1, *, sf: int = 0, sh: int = 0) -> int:
+    return (
+        (sf << 31)
+        | 0x51000000
+        | ((sh & 1) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_orr_imm(rd: int, rn: int, n_bit: int, immr: int, imms: int, *, sf: int = 0) -> int:
+    return (
+        (sf << 31)
+        | 0x32000000
+        | ((n_bit & 1) << 22)
+        | ((immr & 0x3F) << 16)
+        | ((imms & 0x3F) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_eor_imm(rd: int, rn: int, n_bit: int, immr: int, imms: int, *, sf: int = 0) -> int:
+    return (
+        (sf << 31)
+        | 0x52000000
+        | ((n_bit & 1) << 22)
+        | ((immr & 0x3F) << 16)
+        | ((imms & 0x3F) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+    )
+
+
+def enc_cmn_reg(rn: int, rm: int, *, sf: int = 0) -> int:
+    # CMN <W|X>n, <W|X>m  (ADDS WZR/XZR, Rn, Rm)
+    return (sf << 31) | 0x2B00001F | ((rm & 31) << 16) | ((rn & 31) << 5)
 
 
 def enc_str_uoff(rt: int, rn: int, imm12: int = 0, *, sf: int = 0) -> int:
@@ -238,8 +285,26 @@ def test_parse_immediate_value_variants_and_errors() -> None:
     assert parse_immediate_value("0") == 0
     assert parse_immediate_value(0x01AFFAEC) == 0x01AFFAEC
     assert parse_immediate_value("0xffffffffffffffff") == 0xFFFFFFFFFFFFFFFF
+    assert parse_immediate_value(-776187529) == -776187529
+    assert parse_immediate_value("-776187529") == -776187529
+    assert parse_immediate_value("-0x2e43ae89") == -776187529
+    assert parse_immediate_value("-0x2e43b289") == -0x2E43B289
+    assert parse_immediate_value("-1") == -1
+    assert parse_immediate_value("-0x8000000000000000") == -0x8000000000000000
 
-    for bad in ("", "   ", "-1", "-0x10", "0x10000000000000000", "xyz", True, False):
+    for bad in (
+        "",
+        "   ",
+        "-",
+        "+",
+        "--1",
+        "-+1",
+        "-0x8000000000000001",
+        "0x10000000000000000",
+        "xyz",
+        True,
+        False,
+    ):
         with pytest.raises(ValueError):
             parse_immediate_value(bad)  # type: ignore[arg-type]
 
@@ -733,3 +798,194 @@ def test_normal_path_falls_back_to_seed_catalog_when_fm_unmaterialized(tmp_path:
         assert res["matches"][0]["function"] == "_seed_target_fn"
     finally:
         mirror.close()
+
+
+def test_negative_immediate_twos_complement_and_clang_cmn_idiom() -> None:
+    # -776187529 == -0x2e43ae89 -> u32 = 0xd1bc5177, u64 = 0xffffffffd1bc5177, pos = 0x2e43ae89
+    neg_val = parse_immediate_value("-776187529")
+    assert neg_val == -776187529
+
+    code = pack_insns(
+        # 1) 32-bit two's complement: MOVZ/MOVK -> 0xd1bc5177 (w0)
+        enc_movz(0, 0x5177, hw=0, sf=0),
+        enc_movk(0, 0xD1BC, hw=1, sf=0),
+        RET,
+        # 2) 64-bit two's complement: MOVN/MOVK -> 0xffffffffd1bc5177 (x1)
+        #    ~0xae88 = 0xffffffffffff5177, then MOVK hw=1 0xd1bc -> 0xffffffffd1bc5177
+        enc_movn(1, 0xAE88, hw=0, sf=1),
+        enc_movk(1, 0xD1BC, hw=1, sf=1),
+        RET,
+        # 3) Clang CMN idiom (32-bit): materialize +0x2e43ae89 in w8, then CMN w0, w8
+        enc_movz(8, 0xAE89, hw=0, sf=0),
+        enc_movk(8, 0x2E43, hw=1, sf=0),
+        NOP,
+        enc_cmn_reg(0, 8, sf=0),
+        RET,
+        # 4) Clang CMN idiom (64-bit, swapped operands): materialize +0x2e43ae89 in x9, then CMN x9, x2
+        enc_movz(9, 0xAE89, hw=0, sf=1),
+        enc_movk(9, 0x2E43, hw=1, sf=1),
+        enc_cmn_reg(9, 2, sf=1),
+        RET,
+        # 5) Positive +0x2e43ae89 WITHOUT CMN -> must NOT match -776187529
+        enc_movz(10, 0xAE89, hw=0, sf=0),
+        enc_movk(10, 0x2E43, hw=1, sf=0),
+        RET,
+    )
+    hits = scan_buffer_arm64_immediates(
+        code,
+        buf_start=0,
+        buf_end=len(code),
+        base_address=0x10000,
+        address_template="00010000",
+        target=neg_val,
+        window=8,
+    )
+    assert len(hits) == 4
+    assert [h.register for h in hits] == ["w0", "x1", "w8", "x9"]
+    assert hits[2].instructions == (
+        "movz w8, #0xae89",
+        "movk w8, #0x2e43, lsl #16",
+        "cmn w0, w8",
+    )
+    assert hits[3].instructions == (
+        "movz x9, #0xae89",
+        "movk x9, #0x2e43, lsl #16",
+        "cmn x9, x2",
+    )
+
+    # End-to-end tool invocation with negative decimal string
+    blocks = [_FakeBlock(".text", 0x10000, code, execute=True)]
+    program = _FakeProgram(blocks, [(0x10000, 0x10100, "dispatch_opcode")])
+    tool = _get_tool(_FakeWorkspace(_FakeAPI(program), mirror=None))
+    res = tool("prog-arm64", "-776187529")
+    assert res["total"] == 4
+    assert res["value"] == "-0x2e43ae89"
+
+
+def test_in_window_constant_folding_add_sub_orr_eor() -> None:
+    # 1) 2-insn MOVZ + ADD imm: 0x12340000 + 0x567 = 0x12340567
+    code_add = pack_insns(
+        enc_movz(0, 0x1234, hw=1, sf=0),
+        enc_add_imm(0, 0, 0x567, sf=0),
+        RET,
+    )
+    hits_add = scan_buffer_arm64_immediates(
+        code_add,
+        buf_start=0,
+        buf_end=len(code_add),
+        base_address=0x20000,
+        address_template="00020000",
+        target=0x12340567,
+    )
+    assert len(hits_add) == 1
+    assert hits_add[0].instructions == ("movz w0, #0x1234, lsl #16", "add w0, w0, #0x567")
+
+    # 2) 2-insn MOVZ + SUB imm with borrow: 0x12340000 - 0x567 = 0x1233fa99
+    code_sub = pack_insns(
+        enc_movz(1, 0x1234, hw=1, sf=0),
+        enc_sub_imm(1, 1, 0x567, sf=0),
+        RET,
+    )
+    hits_sub = scan_buffer_arm64_immediates(
+        code_sub,
+        buf_start=0,
+        buf_end=len(code_sub),
+        base_address=0x21000,
+        address_template="00021000",
+        target=0x1233FA99,
+    )
+    assert len(hits_sub) == 1
+    assert hits_sub[0].instructions == ("movz w1, #0x1234, lsl #16", "sub w1, w1, #0x567")
+
+    # 3) 2-insn MOVZ + ORR imm: 0x12340000 | 0xFF = 0x123400FF (N=0, immr=0, imms=7 -> 0xFF)
+    code_orr = pack_insns(
+        enc_movz(2, 0x1234, hw=1, sf=0),
+        enc_orr_imm(2, 2, 0, 0, 7, sf=0),
+        RET,
+    )
+    hits_orr = scan_buffer_arm64_immediates(
+        code_orr,
+        buf_start=0,
+        buf_end=len(code_orr),
+        base_address=0x22000,
+        address_template="00022000",
+        target=0x123400FF,
+    )
+    assert len(hits_orr) == 1
+    assert hits_orr[0].instructions == ("movz w2, #0x1234, lsl #16", "orr w2, w2, #0xff")
+
+    # 4) 3-insn MOVZ(perturbed) + MOVK + EOR imm: (0x12345687 ^ 0xFF) = 0x12345678
+    code_eor = pack_insns(
+        enc_movz(3, 0x5687, hw=0, sf=0),
+        enc_movk(3, 0x1234, hw=1, sf=0),
+        enc_eor_imm(3, 3, 0, 0, 7, sf=0),
+        RET,
+    )
+    hits_eor = scan_buffer_arm64_immediates(
+        code_eor,
+        buf_start=0,
+        buf_end=len(code_eor),
+        base_address=0x23000,
+        address_template="00023000",
+        target=0x12345678,
+    )
+    assert len(hits_eor) == 1
+    assert hits_eor[0].instructions == (
+        "movz w3, #0x5687",
+        "movk w3, #0x1234, lsl #16",
+        "eor w3, w3, #0xff",
+    )
+
+
+def test_apihash_floss_java_fnv1a_murmur3_and_registry() -> None:
+    from ghidra_mcp.apihash_floss import (
+        HASH_REGISTRY,
+        build_hash_lookup_table,
+        compute_hash,
+        fnv1a_32,
+        fnv1a_64,
+        java_string_hashcode,
+        murmur3_32,
+    )
+
+    # Java String.hashCode() canonical test vectors (signed int32)
+    assert java_string_hashcode("") == 0
+    assert java_string_hashcode("a") == 97
+    assert java_string_hashcode("abc") == 96354
+    assert java_string_hashcode("hello") == 99162322
+    assert java_string_hashcode("polygenelubricants") == -2147483648
+    assert java_string_hashcode("VirtualAlloc") < 0
+
+    # FNV-1a 32-bit and 64-bit IETF test vectors
+    assert fnv1a_32(b"") == 0x811C9DC5
+    assert fnv1a_32(b"a") == 0xE40C292C
+    assert fnv1a_32(b"foobar") == 0xBF9CF968
+
+    assert fnv1a_64(b"") == 0xCBF29CE484222325
+    assert fnv1a_64(b"a") == 0xAF63DC4C8601EC8C
+    assert fnv1a_64(b"foobar") == 0x85944171F73967E8
+
+    # MurmurHash3 x86 32-bit canonical test vectors
+    assert murmur3_32(b"", 0) == 0x00000000
+    assert murmur3_32(b"", 1) == 0x514E28B7
+    assert murmur3_32(b"", 0xFFFFFFFF) == 0x81F16F39
+    assert murmur3_32(b"hello", 0) == 0x248BFA47
+    assert murmur3_32(b"The quick brown fox jumps over the lazy dog", 0) == 0x2E4FF723
+    assert murmur3_32(b"The quick brown fox jumps over the lazy dog", 0x9747B28C) == 0x2FA826CD
+
+    # Registry & lookup table integration
+    for algo in ("ror13", "djb2", "crc32", "java_string_hashcode", "fnv1a_32", "fnv1a_64", "murmur3_32"):
+        assert algo in HASH_REGISTRY
+
+    assert compute_hash("java_string_hashcode", "hello") == 99162322
+    assert compute_hash("fnv1a_32", b"foobar") == 0xBF9CF968
+    assert compute_hash("fnv1a_64", b"foobar") == 0x85944171F73967E8
+    assert compute_hash("murmur3_32", b"hello", seed=0) == 0x248BFA47
+
+    lookup = build_hash_lookup_table(
+        ["polygenelubricants", "foobar"],
+        algorithms=["java_string_hashcode", "fnv1a_32"],
+    )
+    assert lookup[-2147483648] == ("java_string_hashcode", "polygenelubricants")
+    assert lookup[0x80000000] == ("java_string_hashcode", "polygenelubricants")
+    assert lookup[0xBF9CF968] == ("fnv1a_32", "foobar")

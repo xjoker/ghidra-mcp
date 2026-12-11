@@ -6,7 +6,7 @@ memory block tuples without touching Ghidra or any native runtime.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import re
 import struct
 import zlib
@@ -57,6 +57,144 @@ def crc32_hash(name: str) -> int:
     """Compute unsigned 32-bit IEEE CRC32 hash over ASCII bytes of *name*."""
 
     return zlib.crc32(name.encode("ascii")) & 0xFFFFFFFF
+
+
+def java_string_hashcode(text: str) -> int:
+    """Compute Java ``String.hashCode()`` (signed 32-bit int: ``h = 31 * h + utf16_unit``)."""
+
+    h = 0
+    for ch in text:
+        code = ord(ch)
+        if code <= 0xFFFF:
+            h = (31 * h + code) & 0xFFFFFFFF
+        else:
+            code -= 0x10000
+            hi = 0xD800 + (code >> 10)
+            lo = 0xDC00 + (code & 0x3FF)
+            h = (31 * h + hi) & 0xFFFFFFFF
+            h = (31 * h + lo) & 0xFFFFFFFF
+    if h >= 0x80000000:
+        h -= 0x100000000
+    return h
+
+
+def fnv1a_32(data: bytes) -> int:
+    """Compute unsigned 32-bit FNV-1a hash over *data*."""
+
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    h = 0x811C9DC5
+    for byte in raw:
+        h ^= byte
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def fnv1a_64(data: bytes) -> int:
+    """Compute unsigned 64-bit FNV-1a hash over *data*."""
+
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    h = 0xCBF29CE484222325
+    for byte in raw:
+        h ^= byte
+        h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def murmur3_32(data: bytes, seed: int = 0) -> int:
+    """Compute unsigned 32-bit MurmurHash3 (x86_32) over *data* with *seed*."""
+
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    length = len(raw)
+    nblocks = length // 4
+    h1 = seed & 0xFFFFFFFF
+    unpack_u32 = _UNPACK_U32
+
+    for idx in range(nblocks):
+        k1 = unpack_u32(raw, idx * 4)[0]
+        k1 = (k1 * 0xCC9E2D51) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * 0x1B873593) & 0xFFFFFFFF
+        h1 ^= k1
+        h1 = ((h1 << 13) | (h1 >> 19)) & 0xFFFFFFFF
+        h1 = (h1 * 5 + 0xE6546B64) & 0xFFFFFFFF
+
+    tail_idx = nblocks * 4
+    rem = length & 3
+    if rem:
+        k1 = 0
+        if rem >= 3:
+            k1 ^= raw[tail_idx + 2] << 16
+        if rem >= 2:
+            k1 ^= raw[tail_idx + 1] << 8
+        k1 ^= raw[tail_idx]
+        k1 = (k1 * 0xCC9E2D51) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * 0x1B873593) & 0xFFFFFFFF
+        h1 ^= k1
+
+    h1 ^= length
+    h1 ^= h1 >> 16
+    h1 = (h1 * 0x85EBCA6B) & 0xFFFFFFFF
+    h1 ^= h1 >> 13
+    h1 = (h1 * 0xC2B2AE35) & 0xFFFFFFFF
+    h1 ^= h1 >> 16
+    return h1
+
+
+def _as_text(value: str | bytes) -> str:
+    return value.decode("utf-8") if isinstance(value, (bytes, bytearray, memoryview)) else value
+
+
+def _as_bytes(value: str | bytes) -> bytes:
+    return value.encode("utf-8") if isinstance(value, str) else bytes(value)
+
+
+HASH_REGISTRY: dict[str, Callable[[str | bytes], int]] = {
+    "ror13": lambda v: ror13_hash(_as_text(v)),
+    "djb2": lambda v: djb2_hash(_as_text(v)),
+    "crc32": lambda v: crc32_hash(_as_text(v)),
+    "java_string_hashcode": lambda v: java_string_hashcode(_as_text(v)),
+    "fnv1a_32": lambda v: fnv1a_32(_as_bytes(v)),
+    "fnv1a_64": lambda v: fnv1a_64(_as_bytes(v)),
+    "murmur3_32": lambda v: murmur3_32(_as_bytes(v)),
+}
+
+
+def compute_hash(algorithm: str, value: str | bytes, *, seed: int = 0) -> int:
+    """Compute a named hash from :data:`HASH_REGISTRY` (supporting *seed* for ``murmur3_32``)."""
+
+    key = algorithm.strip().lower()
+    if key == "murmur3_32":
+        return murmur3_32(_as_bytes(value), seed=seed)
+    func = HASH_REGISTRY.get(key)
+    if func is None:
+        raise ValueError(
+            f"Unknown hash algorithm {algorithm!r}; supported: {', '.join(sorted(HASH_REGISTRY))}"
+        )
+    return func(value)
+
+
+def build_hash_lookup_table(
+    names: Sequence[str],
+    *,
+    algorithms: Sequence[str] | None = None,
+    seed: int = 0,
+) -> dict[int, tuple[str, str]]:
+    """Build a ``{hash_int: (algorithm, name)}`` table for Java/native magic opcode matching.
+
+    For signed negative 32-bit hashes (e.g. ``java_string_hashcode``), both the signed
+    value and its unsigned 32-bit two's complement (``h & 0xFFFFFFFF``) are indexed.
+    """
+
+    algos = tuple(algorithms) if algorithms is not None else tuple(HASH_REGISTRY.keys())
+    table: dict[int, tuple[str, str]] = {}
+    for name in names:
+        for algo in algos:
+            h = compute_hash(algo, name, seed=seed)
+            table[h] = (algo, name)
+            if h < 0:
+                table[h & 0xFFFFFFFF] = (algo, name)
+    return table
 
 
 # Curated high-signal WinAPI table (~118 APIs) covering dynamic resolution,

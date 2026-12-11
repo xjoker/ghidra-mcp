@@ -1,8 +1,12 @@
 """函数、符号和注释的事务写工具。"""
 
+import base64
+from contextlib import contextmanager
+import re
 from typing import Any
 
 from .. import search_index
+from ..patch_journal import PatchJournal, get_patch_journal
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -10,13 +14,31 @@ from .navigation import ToolInputError
 
 
 def _user_defined_source() -> Any:
-    from ghidra.program.model.symbol import SourceType
+    try:
+        from ghidra.program.model.symbol import SourceType
 
-    return SourceType.USER_DEFINED
+        return SourceType.USER_DEFINED
+    except ImportError:
+        return "USER_DEFINED"
+
+
+def _computed_jump_ref_type() -> Any:
+    try:
+        from ghidra.program.model.symbol import RefType
+
+        return RefType.COMPUTED_JUMP
+    except ImportError:
+        return "COMPUTED_JUMP"
 
 
 def _comment_type(value: str) -> Any:
-    from ghidra.program.model.listing import CommentType
+    try:
+        from ghidra.program.model.listing import CommentType
+    except ImportError:
+        upper = value.upper()
+        if upper not in {"EOL", "PRE", "POST", "PLATE", "REPEATABLE"}:
+            raise ToolInputError("kind 必须是 eol、pre、post、plate 或 repeatable")
+        return upper
 
     try:
         return getattr(CommentType, value.upper())
@@ -51,8 +73,297 @@ def _name(value: str) -> str:
     return name
 
 
-def _bump_program_generation(program_id: str) -> None:
-    getattr(search_index, "bump_program_generation", lambda _pid: None)(program_id)
+def _get_program_generation(program_id: str) -> int:
+    fn = getattr(search_index, "get_program_generation", None)
+    if callable(fn):
+        return int(fn(program_id))
+    return 0
+
+
+def _bump_program_generation(program_id: str) -> int:
+    fn = getattr(search_index, "bump_program_generation", None)
+    if callable(fn):
+        res = fn(program_id)
+        return int(res) if res is not None else _get_program_generation(program_id)
+    return 0
+
+
+@contextmanager
+def _suppress_program_events(program: Any):
+    set_events = getattr(program, "setEventsEnabled", None)
+    if not callable(set_events):
+        yield
+        return
+    set_events(False)
+    try:
+        yield
+    finally:
+        set_events(True)
+
+
+def _parse_int_address(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if ":" in text:
+            text = text.rsplit(":", 1)[-1].strip()
+        try:
+            val = int(text, 16) if text.lower().startswith("0x") else int(text, 16)
+            return val if val >= 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _offset_to_addr(api: Any, program: Any, offset: int) -> Any:
+    addr = api.toAddr(f"0x{offset:x}")
+    if addr is not None:
+        return addr
+    get_af = getattr(program, "getAddressFactory", None)
+    if callable(get_af):
+        space = get_af().getDefaultAddressSpace()
+        return space.getAddress(offset)
+    raise ToolInputError("无法解析目标地址")
+
+
+def _image_base_offset(program: Any) -> int:
+    get_base = getattr(program, "getImageBase", None)
+    if callable(get_base):
+        base = get_base()
+        if base is not None:
+            parsed = _address_offset(base)
+            if parsed is not None:
+                return parsed
+    return 0
+
+
+def _read_memory_bytes(api: Any, memory: Any, start_addr: Any, length: int) -> bytes:
+    get_bytes_api = getattr(api, "getBytes", None)
+    if callable(get_bytes_api):
+        raw = get_bytes_api(start_addr, length)
+        return bytes(int(b) & 0xFF for b in raw)
+    get_bytes_mem = getattr(memory, "getBytes", None)
+    if callable(get_bytes_mem):
+        buf = bytearray(length)
+        get_bytes_mem(start_addr, buf)
+        return bytes(buf)
+    return b"\x00" * length
+
+
+def _decode_patch_bytes(region: dict[str, Any]) -> bytes:
+    if region.get("data_b64") is not None:
+        raw_b64 = region["data_b64"]
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise ToolInputError("补丁区域 data_b64 必须是非空 Base64 字符串")
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception as error:
+            raise ToolInputError("补丁区域 data_b64 解码失败") from error
+    elif region.get("data_hex") is not None or region.get("bytes_hex") is not None:
+        raw_hex = region.get("data_hex") if region.get("data_hex") is not None else region.get("bytes_hex")
+        if not isinstance(raw_hex, str) or not raw_hex.strip():
+            raise ToolInputError("补丁区域 data_hex 必须是非空十六进制字符串")
+        try:
+            data = bytes.fromhex(re.sub(r"\s+", "", raw_hex))
+        except ValueError as error:
+            raise ToolInputError("补丁区域 data_hex 必须是偶数位十六进制字节") from error
+    else:
+        raise ToolInputError("补丁区域格式无效，每个区域必须包含 data_b64 或 data_hex")
+    if not data:
+        raise ToolInputError("补丁区域字节长度必须大于 0")
+    return data
+
+
+def _extract_ghidra_blocks_meta(program: Any) -> list[dict[str, Any]]:
+    get_memory = getattr(program, "getMemory", None)
+    if not callable(get_memory):
+        return []
+    memory = get_memory()
+    get_blocks = getattr(memory, "getBlocks", None)
+    if not callable(get_blocks):
+        return []
+    metas: list[dict[str, Any]] = []
+    for block in get_blocks():
+        start_off = _address_offset(block.getStart())
+        end_off = _address_offset(block.getEnd())
+        if start_off is None or end_off is None:
+            continue
+        size = end_off - start_off + 1
+        get_size = getattr(block, "getSize", None)
+        if callable(get_size):
+            try:
+                size = int(get_size())
+            except Exception:
+                pass
+        file_offset: int | None = None
+        get_sources = getattr(block, "getSourceInfos", None)
+        if callable(get_sources):
+            try:
+                sources = list(get_sources())
+                if sources:
+                    get_fo = getattr(sources[0], "getFileBytesOffset", None)
+                    if callable(get_fo):
+                        fo = int(get_fo())
+                        if fo >= 0:
+                            file_offset = fo
+            except Exception:
+                pass
+        if file_offset is None:
+            raw_fo = getattr(block, "file_offset", None)
+            if isinstance(raw_fo, int) and raw_fo >= 0:
+                file_offset = raw_fo
+        get_name = getattr(block, "getName", None)
+        metas.append(
+            {
+                "block": block,
+                "name": str(get_name()) if callable(get_name) else "",
+                "start": start_off,
+                "end": end_off,
+                "size": size,
+                "file_offset": file_offset,
+            }
+        )
+    return metas
+
+
+def _va_in_blocks(va: int, blocks_meta: list[dict[str, Any]]) -> bool:
+    return any(m["start"] <= va <= m["end"] for m in blocks_meta)
+
+
+def _translate_va_to_ghidra(
+    raw_va: int,
+    *,
+    is_relative_offset: bool,
+    segments: list[dict[str, Any]] | None,
+    module_base_int: int | None,
+    ghidra_image_base: int,
+    blocks_meta: list[dict[str, Any]],
+) -> int:
+    """Translate dynamic VA or relative offset to Ghidra VA using segment-wise mapping."""
+
+    if is_relative_offset:
+        # Check if any segment matches by file_offset first.
+        if segments:
+            for seg in segments:
+                if not isinstance(seg, dict):
+                    continue
+                seg_fo = _parse_int_address(seg.get("file_offset"))
+                seg_sz = _parse_int_address(seg.get("size") if seg.get("size") is not None else seg.get("memsz"))
+                if seg_fo is not None and seg_sz is not None and seg_fo <= raw_va < seg_fo + seg_sz:
+                    delta = raw_va - seg_fo
+                    if seg.get("ghidra_vaddr") is not None:
+                        gv = _parse_int_address(seg["ghidra_vaddr"])
+                        if gv is not None:
+                            return gv + delta
+                    for bm in blocks_meta:
+                        if bm["file_offset"] is not None and bm["file_offset"] <= seg_fo < bm["file_offset"] + bm["size"]:
+                            return bm["start"] + (seg_fo - bm["file_offset"]) + delta
+        candidate = ghidra_image_base + raw_va
+        if _va_in_blocks(candidate, blocks_meta) or not _va_in_blocks(raw_va, blocks_meta):
+            return candidate
+        return raw_va
+
+    # Strategy 1: Segment-wise mapping (seg.ghidra_vaddr + (emu_vaddr - seg.emu_vaddr))
+    if segments:
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            seg_emu_va = _parse_int_address(
+                seg.get("emu_vaddr") if seg.get("emu_vaddr") is not None else seg.get("vaddr")
+            )
+            seg_size = _parse_int_address(
+                seg.get("size") if seg.get("size") is not None else seg.get("memsz")
+            )
+            if seg_emu_va is None or seg_size is None or seg_size <= 0:
+                continue
+            if not (seg_emu_va <= raw_va < seg_emu_va + seg_size):
+                continue
+            delta = raw_va - seg_emu_va
+            # 1a. Explicit ghidra_vaddr on segment
+            if seg.get("ghidra_vaddr") is not None:
+                gv = _parse_int_address(seg["ghidra_vaddr"])
+                if gv is not None:
+                    return gv + delta
+            # 1b. Match Ghidra block by file_offset
+            seg_fo = _parse_int_address(seg.get("file_offset"))
+            if seg_fo is not None:
+                for bm in blocks_meta:
+                    bfo = bm["file_offset"]
+                    if bfo is not None and bfo == seg_fo:
+                        return bm["start"] + delta
+                for bm in blocks_meta:
+                    bfo = bm["file_offset"]
+                    if bfo is not None and bfo <= seg_fo < bfo + bm["size"]:
+                        return bm["start"] + (seg_fo - bfo) + delta
+            # 1c. Match Ghidra block by segment name
+            seg_name = str(seg.get("name") or "").strip().lower()
+            if seg_name:
+                for bm in blocks_meta:
+                    if bm["name"].strip().lower() == seg_name:
+                        return bm["start"] + delta
+            # 1d. Fallback via module_base delta
+            if module_base_int is not None and seg_emu_va >= module_base_int:
+                return ghidra_image_base + (seg_emu_va - module_base_int) + delta
+            # 1e. Fallback via ghidra_image_base + file_offset
+            if seg_fo is not None:
+                candidate = ghidra_image_base + seg_fo + delta
+                if _va_in_blocks(candidate, blocks_meta):
+                    return candidate
+
+    # Strategy 2: module_base delta
+    if module_base_int is not None and raw_va >= module_base_int:
+        candidate = ghidra_image_base + (raw_va - module_base_int)
+        if _va_in_blocks(candidate, blocks_meta):
+            return candidate
+
+    # Strategy 3: direct Ghidra VA
+    if _va_in_blocks(raw_va, blocks_meta):
+        return raw_va
+
+    # Strategy 4: relative offset fallback if ghidra_image_base > 0
+    if ghidra_image_base > 0:
+        candidate = ghidra_image_base + raw_va
+        if _va_in_blocks(candidate, blocks_meta):
+            return candidate
+
+    return raw_va
+
+
+def _clean_jni_symbol_name(cls_name: str, method_name: str) -> str:
+    cls = cls_name.strip()
+    if cls.startswith("L") and cls.endswith(";"):
+        cls = cls[1:-1]
+    cls = re.sub(r"[/$.]+", "_", cls).strip("_")
+    method = method_name.strip()
+    combined = f"{cls}_{method}" if cls else method
+    sanitized = re.sub(r"[^A-Za-z0-9_]", "_", combined)
+    sanitized = re.sub(r"_+", "_", sanitized).strip("_")
+    if not sanitized:
+        return "jni_native"
+    if sanitized[0].isdigit():
+        sanitized = f"jni_{sanitized}"
+    return sanitized
+
+
+def _invalidate_caches_after_write(workspace: Any, program_id: str, *, invalidate_mirror: bool) -> None:
+    if invalidate_mirror:
+        inv_mirror = getattr(workspace, "invalidate_memory_mirror", None)
+        if callable(inv_mirror):
+            try:
+                inv_mirror(program_id)
+            except Exception:
+                pass
+    inv_xref = getattr(workspace, "invalidate_xref_cache", None)
+    if callable(inv_xref):
+        try:
+            inv_xref(program_id)
+        except Exception:
+            pass
 
 
 def _address_offset(resolved: Any) -> int | None:
@@ -471,6 +782,579 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             "body_ranges": _body_ranges(function.getBody()),
         }
 
+    def apply_deobfuscation(
+        program_id: str,
+        edges: list[dict[str, Any]] | None = None,
+        indirect_branches: list[dict[str, Any]] | None = None,
+        observed_edges: list[dict[str, Any]] | None = None,
+        expected_generation: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        current_generation = _get_program_generation(program_id)
+        if expected_generation is not None and current_generation != int(expected_generation):
+            raise ToolInputError("程序代际已变更，请重新规划后再提交")
+
+        ghidra_base = _image_base_offset(program)
+        raw_pairs: list[tuple[Any, Any]] = []
+
+        def _resolve_edge_addr(item: dict[str, Any], addr_keys: tuple[str, ...], offset_keys: tuple[str, ...]) -> Any | None:
+            for key in addr_keys:
+                val = item.get(key)
+                if val is not None:
+                    parsed = _parse_int_address(val)
+                    if parsed is not None:
+                        return _offset_to_addr(api, program, parsed)
+                    if isinstance(val, str) and val.strip():
+                        return _address(api, val.strip())
+            for key in offset_keys:
+                val = item.get(key)
+                if val is not None:
+                    parsed = _parse_int_address(val)
+                    if parsed is not None:
+                        return _offset_to_addr(api, program, ghidra_base + parsed)
+            return None
+
+        def _collect_items(items: list[dict[str, Any]] | None) -> None:
+            if not items:
+                return
+            if not isinstance(items, list):
+                raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
+                src_addr = _resolve_edge_addr(
+                    item,
+                    ("br_addr", "src", "from_addr", "from", "source"),
+                    ("br_offset", "src_offset"),
+                )
+                if src_addr is None:
+                    raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
+
+                # Multi-target fields (e.g. indirect_branches.resolved_targets or observed_edges.targets)
+                multi_targets = None
+                multi_is_offset = False
+                for mkey in ("resolved_targets", "targets", "destinations"):
+                    if isinstance(item.get(mkey), list):
+                        multi_targets = item[mkey]
+                        break
+                if multi_targets is None and isinstance(item.get("dst_offsets"), list):
+                    multi_targets = item["dst_offsets"]
+                    multi_is_offset = True
+
+                if multi_targets is not None:
+                    for tgt in multi_targets:
+                        parsed_t = _parse_int_address(tgt)
+                        if parsed_t is not None:
+                            t_off = (ghidra_base + parsed_t) if multi_is_offset else parsed_t
+                            raw_pairs.append((src_addr, _offset_to_addr(api, program, t_off)))
+                        elif isinstance(tgt, str) and tgt.strip():
+                            raw_pairs.append((src_addr, _address(api, tgt.strip())))
+                    continue
+
+                dst_addr = _resolve_edge_addr(
+                    item,
+                    ("target_addr", "dst", "dst_addr", "to_addr", "to", "target"),
+                    ("dst_offset", "target_offset"),
+                )
+                if dst_addr is None:
+                    raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
+                raw_pairs.append((src_addr, dst_addr))
+
+        _collect_items(edges)
+        _collect_items(indirect_branches)
+        _collect_items(observed_edges)
+
+        # Deduplicate deterministically by canonical string representation
+        seen_keys: set[tuple[str, str]] = set()
+        unique_pairs: list[tuple[Any, Any]] = []
+        for src_addr, dst_addr in raw_pairs:
+            key = (str(src_addr), str(dst_addr))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_pairs.append((src_addr, dst_addr))
+
+        if not unique_pairs:
+            raise ToolInputError("至少需要提供一条有效的间接跳转边（edges / indirect_branches / observed_edges）")
+
+        unique_pairs.sort(key=lambda pair: (str(pair[0]), str(pair[1])))
+        planned_refs = [
+            {
+                "from_addr": str(src_addr),
+                "to_addr": str(dst_addr),
+                "ref_type": "COMPUTED_JUMP",
+            }
+            for src_addr, dst_addr in unique_pairs
+        ]
+        plan_hash = PatchJournal.compute_plan_hash("apply_deobfuscation", planned_refs)
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "planned_refs": planned_refs,
+                "plan_hash": plan_hash,
+                "current_generation": current_generation,
+            }
+
+        journal = get_patch_journal(workspace)
+        existing_op = journal.find_applied_by_plan_hash(program_id, plan_hash)
+        if existing_op is not None:
+            return {
+                "ok": True,
+                "status": "noop_already_applied",
+                "op_id": existing_op["op_id"],
+                "plan_hash": plan_hash,
+                "generation": current_generation,
+            }
+
+        computed_jump = _computed_jump_ref_type()
+        user_source = _user_defined_source()
+        added_refs: list[dict[str, Any]] = []
+        skipped_refs = 0
+
+        def _persist_deobf() -> None:
+            try:
+                workspace.save(
+                    program_id,
+                    preserve_search_index=True,
+                    preserve_memory_mirror=True,
+                )
+            except TypeError:
+                workspace.save(program_id)
+            _invalidate_caches_after_write(workspace, program_id, invalidate_mirror=False)
+
+        ref_mgr = program.getReferenceManager()
+        get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
+
+        with program_transaction(program, "Apply deobfuscation", persist=_persist_deobf):
+            with _suppress_program_events(program):
+                for src_addr, dst_addr in unique_pairs:
+                    dst_str = str(dst_addr)
+                    dst_off = _address_offset(dst_addr)
+                    already_exists = False
+                    if callable(get_refs_from):
+                        for existing in get_refs_from(src_addr) or ():
+                            get_to = getattr(existing, "getToAddress", None)
+                            if not callable(get_to):
+                                continue
+                            ex_to = get_to()
+                            same_dst = str(ex_to) == dst_str or (
+                                dst_off is not None and _address_offset(ex_to) == dst_off
+                            )
+                            if not same_dst:
+                                continue
+                            get_rt = getattr(existing, "getReferenceType", None)
+                            ex_rt = get_rt() if callable(get_rt) else None
+                            if ex_rt == computed_jump or "COMPUTED_JUMP" in str(ex_rt or ""):
+                                already_exists = True
+                                break
+                    if already_exists:
+                        skipped_refs += 1
+                        continue
+                    ref_mgr.addMemoryReference(src_addr, dst_addr, computed_jump, user_source, -1)
+                    added_refs.append(
+                        {
+                            "from_addr": str(src_addr),
+                            "to_addr": str(dst_addr),
+                            "ref_type": "COMPUTED_JUMP",
+                        }
+                    )
+
+        generation_after = _bump_program_generation(program_id)
+        op = journal.record_operation(
+            program_id,
+            action="apply_deobfuscation",
+            plan_hash=plan_hash,
+            generation_before=current_generation,
+            generation_after=generation_after,
+            added_refs=added_refs,
+        )
+        return {
+            "ok": True,
+            "op_id": op["op_id"],
+            "applied_refs": len(added_refs),
+            "skipped_refs": skipped_refs,
+            "plan_hash": plan_hash,
+            "generation": generation_after,
+        }
+
+    def apply_unpack(
+        program_id: str,
+        segments: list[dict[str, Any]] | None = None,
+        dirty_regions: list[dict[str, Any]] | None = None,
+        patches: list[dict[str, Any]] | None = None,
+        registered_natives: list[dict[str, Any]] | None = None,
+        module_base: str | int | None = None,
+        expected_generation: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        current_generation = _get_program_generation(program_id)
+        if expected_generation is not None and current_generation != int(expected_generation):
+            raise ToolInputError("程序代际已变更，请重新规划后再提交")
+
+        raw_regions: list[dict[str, Any]] = []
+        for group in (dirty_regions, patches):
+            if group:
+                if not isinstance(group, list):
+                    raise ToolInputError("补丁区域格式无效，每个区域必须包含目标地址与字节数据")
+                raw_regions.extend(group)
+        raw_natives = list(registered_natives or [])
+        if not raw_regions and not raw_natives:
+            raise ToolInputError("至少需要提供 dirty_regions、patches 或 registered_natives 中的一项")
+
+        memory = program.getMemory()
+        listing = program.getListing()
+        blocks_meta = _extract_ghidra_blocks_meta(program)
+        ghidra_base = _image_base_offset(program)
+        module_base_int = _parse_int_address(module_base) if module_base is not None else None
+
+        # Plan and validate all memory patches before touching ProgramDB
+        resolved_patches: list[dict[str, Any]] = []
+        for region in raw_regions:
+            if not isinstance(region, dict):
+                raise ToolInputError("补丁区域格式无效，每个区域必须包含目标地址与字节数据")
+            is_rel = False
+            raw_va: int | None = None
+            if region.get("vaddr") is not None:
+                raw_va = _parse_int_address(region["vaddr"])
+            elif region.get("address") is not None:
+                raw_va = _parse_int_address(region["address"])
+            elif region.get("offset") is not None:
+                raw_va = _parse_int_address(region["offset"])
+                is_rel = True
+            if raw_va is None:
+                raise ToolInputError("补丁区域格式无效，每个区域必须包含目标地址与字节数据")
+            data = _decode_patch_bytes(region)
+            target_va = _translate_va_to_ghidra(
+                raw_va,
+                is_relative_offset=is_rel,
+                segments=segments,
+                module_base_int=module_base_int,
+                ghidra_image_base=ghidra_base,
+                blocks_meta=blocks_meta,
+            )
+            start_addr = _offset_to_addr(api, program, target_va)
+            end_addr = start_addr.add(len(data) - 1)
+            block = memory.getBlock(start_addr)
+            if block is None or not block.contains(end_addr):
+                raise ToolInputError("目标写入范围未完整落在已映射内存段内")
+            resolved_patches.append(
+                {
+                    "target_va": target_va,
+                    "start_addr": start_addr,
+                    "end_addr": end_addr,
+                    "data": data,
+                    "data_b64": base64.b64encode(data).decode("ascii"),
+                }
+            )
+
+        # Plan all registered_natives
+        resolved_natives: list[dict[str, Any]] = []
+        is_arm32 = _is_arm32_thumb_target(program)
+        for native in raw_natives:
+            if not isinstance(native, dict):
+                raise ToolInputError("registered_natives 条目必须是对象")
+            is_rel = False
+            raw_fn: int | None = None
+            if native.get("fn_addr") is not None:
+                raw_fn = _parse_int_address(native["fn_addr"])
+            elif native.get("vaddr") is not None:
+                raw_fn = _parse_int_address(native["vaddr"])
+            elif native.get("address") is not None:
+                raw_fn = _parse_int_address(native["address"])
+            elif native.get("fn_offset") is not None:
+                raw_fn = _parse_int_address(native["fn_offset"])
+                is_rel = True
+            if raw_fn is None:
+                raise ToolInputError("registered_natives 条目缺少有效函数地址或偏移")
+            thumb_bit = bool(is_arm32 and (raw_fn & 1) == 1)
+            aligned_raw = (raw_fn & ~1) if thumb_bit else raw_fn
+            target_va = _translate_va_to_ghidra(
+                aligned_raw,
+                is_relative_offset=is_rel,
+                segments=segments,
+                module_base_int=module_base_int,
+                ghidra_image_base=ghidra_base,
+                blocks_meta=blocks_meta,
+            )
+            fn_addr = _offset_to_addr(api, program, target_va)
+            cls_name = str(native.get("class") or "")
+            method_name = str(native.get("method") or "")
+            signature = str(native.get("signature") or "")
+            clean_name = _clean_jni_symbol_name(cls_name, method_name)
+            plate_comment = f"JNI RegisterNatives: {cls_name}.{method_name}{signature}"
+            resolved_natives.append(
+                {
+                    "target_va": target_va,
+                    "fn_addr": fn_addr,
+                    "clean_name": clean_name,
+                    "plate_comment": plate_comment,
+                    "thumb_bit": thumb_bit,
+                }
+            )
+
+        canonical_plan = {
+            "patches": [
+                {"address": str(p["start_addr"]), "data_b64": p["data_b64"]}
+                for p in resolved_patches
+            ],
+            "natives": [
+                {"address": str(n["fn_addr"]), "name": n["clean_name"], "plate": n["plate_comment"]}
+                for n in resolved_natives
+            ],
+        }
+        plan_hash = PatchJournal.compute_plan_hash("apply_unpack", canonical_plan)
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "planned_patches": [
+                    {"address": str(p["start_addr"]), "size": len(p["data"])}
+                    for p in resolved_patches
+                ],
+                "planned_natives": [
+                    {"address": str(n["fn_addr"]), "name": n["clean_name"]}
+                    for n in resolved_natives
+                ],
+                "plan_hash": plan_hash,
+                "current_generation": current_generation,
+            }
+
+        journal = get_patch_journal(workspace)
+        existing_op = journal.find_applied_by_plan_hash(program_id, plan_hash)
+        if existing_op is not None:
+            return {
+                "ok": True,
+                "status": "noop_already_applied",
+                "op_id": existing_op["op_id"],
+                "plan_hash": plan_hash,
+                "generation": current_generation,
+            }
+
+        memory_patches_recorded: list[dict[str, Any]] = []
+        renamed_symbols_recorded: list[dict[str, Any]] = []
+        total_patched_bytes = 0
+        user_source = _user_defined_source()
+        plate_type = _comment_type("plate")
+
+        def _persist_unpack() -> None:
+            try:
+                workspace.save(program_id)
+            except TypeError:
+                workspace.save(program_id)
+            _invalidate_caches_after_write(workspace, program_id, invalidate_mirror=True)
+
+        with program_transaction(program, "Apply unpack", persist=_persist_unpack):
+            with _suppress_program_events(program):
+                for patch in resolved_patches:
+                    start_addr = patch["start_addr"]
+                    end_addr = patch["end_addr"]
+                    data = patch["data"]
+                    block = memory.getBlock(start_addr)
+                    is_init_fn = getattr(block, "isInitialized", None)
+                    is_initialized = bool(is_init_fn()) if callable(is_init_fn) else True
+                    if not is_initialized:
+                        orig_bytes = b"\x00" * len(data)
+                        convert_fn = getattr(memory, "convertToInitialized", None)
+                        if not callable(convert_fn):
+                            raise ToolInputError("当前内存管理器不支持初始化未初始化段")
+                        convert_fn(block, 0)
+                    else:
+                        orig_bytes = _read_memory_bytes(api, memory, start_addr, len(data))
+
+                    clear_fn = getattr(listing, "clearCodeUnits", None)
+                    if callable(clear_fn):
+                        get_cu = getattr(listing, "getCodeUnitContaining", None)
+                        first = get_cu(start_addr) if callable(get_cu) else None
+                        last = get_cu(end_addr) if callable(get_cu) else None
+                        clear_start = first.getMinAddress() if first is not None else start_addr
+                        clear_end = last.getMaxAddress() if last is not None else end_addr
+                        clear_fn(clear_start, clear_end, False)
+
+                    memory.setBytes(start_addr, data)
+                    total_patched_bytes += len(data)
+                    memory_patches_recorded.append(
+                        {
+                            "address": str(start_addr),
+                            "original_b64": base64.b64encode(orig_bytes).decode("ascii"),
+                            "size": len(data),
+                        }
+                    )
+
+                for native in resolved_natives:
+                    fn_addr = native["fn_addr"]
+                    clean_name = native["clean_name"]
+                    plate_comment = native["plate_comment"]
+                    fn = api.getFunctionAt(fn_addr)
+                    created_function = False
+                    old_name: str | None = None
+                    if fn is None:
+                        block = memory.getBlock(fn_addr)
+                        if block is None:
+                            continue
+                        is_init_fn = getattr(block, "isInitialized", None)
+                        is_exec_fn = getattr(block, "isExecute", None)
+                        is_init = bool(is_init_fn()) if callable(is_init_fn) else True
+                        is_exec = bool(is_exec_fn()) if callable(is_exec_fn) else True
+                        if not is_init or not is_exec:
+                            continue
+                        if native["thumb_bit"]:
+                            _set_thumb_tmode(program, fn_addr)
+                        fn = api.createFunction(fn_addr, clean_name)
+                        if fn is None:
+                            disassemble = getattr(api, "disassemble", None)
+                            if callable(disassemble):
+                                disassemble(fn_addr)
+                                fn = api.createFunction(fn_addr, clean_name)
+                        if fn is None:
+                            continue
+                        created_function = True
+                    else:
+                        old_name = str(fn.getName())
+                        if old_name != clean_name:
+                            fn.setName(clean_name, user_source)
+
+                    set_comment = getattr(listing, "setComment", None)
+                    if callable(set_comment):
+                        set_comment(fn_addr, plate_type, plate_comment)
+                    renamed_symbols_recorded.append(
+                        {
+                            "address": str(fn_addr),
+                            "old_name": old_name,
+                            "new_name": clean_name,
+                            "created_function": created_function,
+                        }
+                    )
+
+        generation_after = _bump_program_generation(program_id)
+        op = journal.record_operation(
+            program_id,
+            action="apply_unpack",
+            plan_hash=plan_hash,
+            generation_before=current_generation,
+            generation_after=generation_after,
+            memory_patches=memory_patches_recorded,
+            renamed_symbols=renamed_symbols_recorded,
+        )
+        return {
+            "ok": True,
+            "op_id": op["op_id"],
+            "patched_bytes": total_patched_bytes,
+            "patched_regions": len(memory_patches_recorded),
+            "renamed_natives": len(renamed_symbols_recorded),
+            "plan_hash": plan_hash,
+            "generation": generation_after,
+        }
+
+    def revert_patch(program_id: str, op_id: str) -> dict[str, Any]:
+        clean_op_id = op_id.strip() if isinstance(op_id, str) else ""
+        if not clean_op_id:
+            raise ToolInputError("op_id 不得为空")
+        journal = get_patch_journal(workspace)
+        op = journal.get_operation(program_id, clean_op_id)
+        if op is None:
+            raise ToolInputError("未找到对应的补丁日志记录，请确认 op_id 是否正确")
+        if op.get("reverted"):
+            raise ToolInputError("该补丁记录已回滚，无需重复回滚")
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        memory = program.getMemory()
+        listing = program.getListing()
+        ref_mgr = program.getReferenceManager()
+        user_source = _user_defined_source()
+
+        reverted_refs = 0
+        restored_bytes = 0
+        reverted_symbols = 0
+
+        def _persist_revert() -> None:
+            try:
+                workspace.save(program_id)
+            except TypeError:
+                workspace.save(program_id)
+            _invalidate_caches_after_write(
+                workspace,
+                program_id,
+                invalidate_mirror=bool(op.get("memory_patches")),
+            )
+
+        with program_transaction(program, "Revert patch", persist=_persist_revert):
+            with _suppress_program_events(program):
+                # 1. Remove added references
+                get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
+                delete_ref = getattr(ref_mgr, "delete", None)
+                for ref_rec in reversed(op.get("added_refs") or []):
+                    src_addr = _address(api, str(ref_rec["from_addr"]))
+                    dst_addr = _address(api, str(ref_rec["to_addr"]))
+                    dst_str = str(dst_addr)
+                    dst_off = _address_offset(dst_addr)
+                    if callable(get_refs_from) and callable(delete_ref):
+                        for existing in list(get_refs_from(src_addr) or ()):
+                            get_to = getattr(existing, "getToAddress", None)
+                            if not callable(get_to):
+                                continue
+                            ex_to = get_to()
+                            if str(ex_to) == dst_str or (
+                                dst_off is not None and _address_offset(ex_to) == dst_off
+                            ):
+                                delete_ref(existing)
+                                reverted_refs += 1
+                                break
+
+                # 2. Restore original memory bytes (reverse order for overlapping patches)
+                clear_fn = getattr(listing, "clearCodeUnits", None)
+                get_cu = getattr(listing, "getCodeUnitContaining", None)
+                for patch_rec in reversed(op.get("memory_patches") or []):
+                    orig_bytes = base64.b64decode(str(patch_rec["original_b64"]))
+                    start_addr = _address(api, str(patch_rec["address"]))
+                    end_addr = start_addr.add(len(orig_bytes) - 1)
+                    if callable(clear_fn):
+                        first = get_cu(start_addr) if callable(get_cu) else None
+                        last = get_cu(end_addr) if callable(get_cu) else None
+                        clear_start = first.getMinAddress() if first is not None else start_addr
+                        clear_end = last.getMaxAddress() if last is not None else end_addr
+                        clear_fn(clear_start, clear_end, False)
+                    memory.setBytes(start_addr, orig_bytes)
+                    restored_bytes += len(orig_bytes)
+
+                # 3. Restore renamed/created symbols
+                for sym_rec in reversed(op.get("renamed_symbols") or []):
+                    sym_addr = _address(api, str(sym_rec["address"]))
+                    if sym_rec.get("created_function"):
+                        fn = api.getFunctionAt(sym_addr)
+                        if fn is not None:
+                            api.removeFunction(fn)
+                            reverted_symbols += 1
+                    else:
+                        old_name = sym_rec.get("old_name")
+                        if isinstance(old_name, str) and old_name:
+                            fn = api.getFunctionAt(sym_addr)
+                            if fn is not None:
+                                fn.setName(old_name, user_source)
+                                reverted_symbols += 1
+                            else:
+                                get_sym_tab = getattr(program, "getSymbolTable", None)
+                                if callable(get_sym_tab):
+                                    sym = get_sym_tab().getPrimarySymbol(sym_addr)
+                                    if sym is not None:
+                                        sym.setName(old_name, user_source)
+                                        reverted_symbols += 1
+
+        generation_after = _bump_program_generation(program_id)
+        journal.mark_reverted(program_id, clean_op_id)
+        return {
+            "ok": True,
+            "op_id": clean_op_id,
+            "reverted_refs": reverted_refs,
+            "restored_bytes": restored_bytes,
+            "reverted_symbols": reverted_symbols,
+            "generation": generation_after,
+        }
+
     definitions = (
         ToolDefinition(
             "function_rename",
@@ -531,6 +1415,36 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 何时使用：已用控制流证据确认 detached continuation 属于目标函数时调用；归属尚不确定时先用 function_get，不得凭邻近地址猜测。
 """,
             function_body_add,
+        ),
+        ToolDefinition(
+            "apply_deobfuscation",
+            """将静态或动态恢复的间接跳转目标边并发安全写回 Ghidra 数据库（支持 CAS 代际校验、幂等去重与可逆回滚日志）。
+
+输入输出与副作用：输入程序会话、edges/indirect_branches/observed_edges、可选 expected_generation 与 dry_run；在短写事务内通过 ReferenceManager.addMemoryReference 写入 COMPUTED_JUMP 用户引用，记录 op_id 回滚日志并递增代际；dry_run=True 只读预览。
+
+何时使用：已通过 inspect(kind='deobfuscate') 或 emulate(action='resolve_indirect') 拿到高置信间接跳转边、希望反编译器恢复清晰 CFG 时调用。
+""",
+            apply_deobfuscation,
+        ),
+        ToolDefinition(
+            "apply_unpack",
+            """按段映射将动态脱壳脏页与 RegisterNatives 符号并发安全写回 Ghidra 数据库（支持 CAS、幂等与可逆回滚日志）。
+
+输入输出与副作用：输入程序会话、segments、dirty_regions/patches、registered_natives、可选 module_base/expected_generation/dry_run；写入前自动快照原始字节（含 .bss convertToInitialized），清空阻塞代码单元后原地写入 ram:，并为可执行入口建函数/命名与写 JNI 签名注释，记录 op_id 回滚日志。
+
+何时使用：已通过 emulate(action='unpack') 获取运行时解密后的脏页或动态注册的 JNI 函数表，需要永久回写到 Ghidra 数据库时调用。
+""",
+            apply_unpack,
+        ),
+        ToolDefinition(
+            "revert_patch",
+            """按 op_id 精确回滚 apply_deobfuscation 或 apply_unpack 写入的引用、内存字节与符号变更。
+
+输入输出与副作用：输入程序会话与 op_id；从持久化 PatchJournal 读取原始快照，在单个写事务内删除新增引用、恢复原始内存字节并还原符号名/移除新建函数，标记日志已回滚并递增代际。
+
+何时使用：确认某次去混淆或脱壳写回不符合预期需要精确撤销时调用。
+""",
+            revert_patch,
         ),
     )
     for definition in definitions:

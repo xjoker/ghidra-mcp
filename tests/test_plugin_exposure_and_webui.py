@@ -89,13 +89,13 @@ def test_strict_conditional_plugin_exposure_all_four_combinations(
     assert enabled_names[:9] == _BASE_NINE_TOOLS
     assert sorted(enabled_names[9:]) == sorted(expected_extras)
 
-    # Disabled plugins must leave internal tool count at exact 81.
+    # Disabled plugins must leave internal tool count at exact 84.
     internal_tools = registry.internal_registry.all_tools()
     if unidbg_enabled:
-        assert len(internal_tools) == 82
+        assert len(internal_tools) == 85
         assert registry.internal_registry.get("unidbg_emulate") is not None
     else:
-        assert len(internal_tools) == 81
+        assert len(internal_tools) == 84
         assert registry.internal_registry.get("unidbg_emulate") is None
 
     app = create_mcp_app(

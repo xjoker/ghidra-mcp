@@ -154,6 +154,9 @@ _EDIT_ACTIONS: dict[str, str] = {
     "bookmark_set": "bookmark_set",
     "memory_patch": "memory_patch",
     "apply_recovered": "apply_recovered",
+    "apply_deobfuscation": "apply_deobfuscation",
+    "apply_unpack": "apply_unpack",
+    "revert_patch": "revert_patch",
 }
 
 
@@ -1166,7 +1169,7 @@ def build_facade_registry(
                 "输入输出与副作用：输入 program_id、action（function_rename、symbol_rename、function_signature、"
                 "variable_update、comment_set、function_create、function_delete、function_body_add、"
                 "data_type_define、data_type_apply、jni_apply_types、equate_set、tag_update、bookmark_set、"
-                "memory_patch、apply_recovered、help）与 args；具有修改并持久化程序的副作用。\n\n"
+                "memory_patch、apply_recovered、apply_deobfuscation、apply_unpack、revert_patch、help）与 args；具有修改并持久化程序的副作用。\n\n"
                 "并发写回语义：服务端通过按 program_id 隔离的 Phase-Fair RWLock（ProgramLocks）调度——同一 program_id "
                 "上的并发 edit 写回严格按 FIFO/阶段公平队列串行执行并逐笔落盘（支持 15+ 并行 Agent 安全写回，不会交错或损坏数据库），"
                 "不同 program_id 之间的写入完全并行；只读查询走 MVCC 免锁直读或阶段公平排队，不会被写队列饿死。\n\n"
@@ -1281,7 +1284,8 @@ def build_facade_registry(
                     "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
                     "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、"
                     "batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令上限追踪）、"
-                    "rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；"
+                    "resolve_indirect（定向单指令间接跳转边采集）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、"
+                    "unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；"
                     "dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
                     "何时使用：遇到加壳二进制、加密字符串或复杂原生签名算法需动态仿真验证时调用；"
                     "亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"

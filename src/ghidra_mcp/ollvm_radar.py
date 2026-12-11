@@ -1,4 +1,4 @@
-"""Zero-decompilation global OLLVM obfuscation radar for ARM64 binaries.
+"""Zero-decompilation global OLLVM obfuscation radar for ARM64 and ARM32/Thumb binaries.
 
 Provides three composable layers that operate without invoking the Ghidra
 decompiler:
@@ -49,9 +49,13 @@ _B_IMM_MASK = 0xFC000000
 _B_IMM_BASE = 0x14000000
 _BL_IMM_BASE = 0x94000000
 
-# Indirect call (BLR Xn)
+# Indirect call (BLR Xn) & indirect branch (BR Xn / BRAA / BRAB)
 _BLR_MASK = 0xFFFFFC1F
 _BLR_BASE = 0xD63F0000
+_BR_MASK = 0xFFFFFC1F
+_BR_BASE = 0xD61F0000
+_BRAA_MASK = 0xFEFFF800
+_BRAA_BASE = 0xD61F0800
 
 # Conditional branch (B.cond imm19)
 _BCOND_MASK = 0xFF000010
@@ -223,6 +227,7 @@ class OllvmFunctionFinding:
     mem_op_count: int
     call_count: int
     mba_density: float
+    indirect_branch_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -252,6 +257,7 @@ class OllvmFunctionFinding:
                 "mem_op_count": self.mem_op_count,
                 "call_count": self.call_count,
                 "mba_density": round(self.mba_density, 4),
+                "indirect_branch_count": self.indirect_branch_count,
             },
         }
 
@@ -768,6 +774,7 @@ def _score_cff(
     csel_count: int,
     csel_mux_count: int,
     cmp_bcond_count: int,
+    indirect_branch_count: int = 0,
 ) -> int:
     inv_n = 1.0 / max(insn_count, 1)
 
@@ -779,7 +786,7 @@ def _score_cff(
     else:
         backedge_pts = 0
 
-    # 2. High-entropy 32-bit MOVZ/MOVN + MOVK state constants (0..30)
+    # 2. High-entropy 32-bit MOVZ/MOVN + MOVK (or MOVW+MOVT) state constants (0..30)
     if state_const_count >= 2:
         count_score = min(1.0, (state_const_count - 1) / 11.0)
         density_score = min(1.0, (state_const_count * inv_n) / 0.04)
@@ -787,7 +794,7 @@ def _score_cff(
     else:
         state_const_pts = 0
 
-    # 3. CSEL/CSINC/CSINV/CSNEG state-mux idioms (0..18)
+    # 3. CSEL/CSINC/CSINV/CSNEG (or ARM32 conditional MOV / Thumb IT) state-mux idioms (0..18)
     effective_csel = csel_mux_count + 0.25 * (csel_count - csel_mux_count)
     if effective_csel >= 2.0:
         csel_density = effective_csel * inv_n
@@ -810,12 +817,21 @@ def _score_cff(
     else:
         dispatch_pts = 0
 
-    raw = backedge_pts + state_const_pts + csel_pts + dispatch_pts
+    # 5. Indirect-branch jump-table dispatcher bonus (0..22 when combined with back-edges or >=2 sites)
+    if indirect_branch_count >= 1 and top1_backedge_count >= 3:
+        indirect_pts = min(22, 10 + indirect_branch_count * 4)
+    elif indirect_branch_count >= 3:
+        indirect_pts = min(18, indirect_branch_count * 4)
+    else:
+        indirect_pts = 0
+
+    raw = backedge_pts + state_const_pts + csel_pts + dispatch_pts + indirect_pts
     active_signals = (
         (1 if backedge_pts > 0 else 0)
         + (1 if state_const_pts > 0 else 0)
         + (1 if csel_pts > 0 else 0)
         + (1 if dispatch_pts > 0 else 0)
+        + (1 if indirect_pts > 0 else 0)
     )
     # Dampen single-signal functions (e.g., crypto constant tables or plain if-else chains)
     if active_signals == 1:
@@ -875,347 +891,42 @@ def _score_mba(
     return min(100, max(0, score))
 
 
-def _scan_arm64_function_words(
-    words: Sequence[int] | memoryview,
+def _record_heavy_hitter(heavy_hitters: dict[int, int], target: int) -> None:
+    """Misra-Gries O(1)-memory heavy-hitter update; avoids full-dict scans while len < K."""
+
+    prev = heavy_hitters.get(target)
+    if prev is not None:
+        heavy_hitters[target] = prev + 1
+    elif len(heavy_hitters) < _HEAVY_HITTER_K:
+        heavy_hitters[target] = 1
+    else:
+        to_del = [k for k, v in heavy_hitters.items() if v <= 1]
+        for k in to_del:
+            del heavy_hitters[k]
+        for k in heavy_hitters:
+            heavy_hitters[k] -= 1
+
+
+def _finalize_finding(
     *,
     entry: int,
     end: int,
     name: str,
+    insn_count: int,
+    backedge_count: int,
+    heavy_hitters: dict[int, int],
+    csel_count: int,
+    csel_mux_count: int,
+    state_const_count: int,
+    cmp_bcond_count: int,
     bss_guard_addrs: tuple[int, ...],
+    opaque_predicate_count: int,
+    bitwise_count: int,
+    arith_count: int,
+    mem_op_count: int,
+    call_count: int,
+    indirect_branch_count: int = 0,
 ) -> OllvmFunctionFinding:
-    """Single-pass O(1)-memory ARM64 obfuscation scanner over a function's u32 words."""
-
-    insn_count = len(words)
-    backedge_count = 0
-    heavy_hitters: dict[int, int] = {}
-    csel_count = 0
-    csel_mux_count = 0
-    state_const_count = 0
-    cmp_bcond_count = 0
-    opaque_predicate_count = 0
-    bitwise_count = 0
-    arith_count = 0
-    mem_op_count = 0
-    call_count = 0
-
-    # Fixed O(1) register tracking for 32-bit MOVZ/MOVN + MOVK state constants
-    mov_idx = [-100] * 31
-    mov_hw = [-1] * 31
-    mov_val = [0] * 31
-
-    # Sliding window indices & register dependencies for CMP+B.cond and BCF opaque predicates
-    last_cmp_idx = -100
-    last_cmp_rn = -1
-    last_sub1_idx = -100
-    last_sub1_rd = -1
-    last_sub1_rn = -1
-    last_mul_idx = -100
-    last_mul_rd = -1
-    last_and1_idx = -100
-    last_and1_rd = -1
-    last_and1_sets_flags = False
-
-    pc = entry
-    for idx, word in enumerate(words):
-        # --- 1. Loads & Stores (single-mask fast path for MBA denominator) ---
-        if (word & _LDST_MASK) == _LDST_BASE:
-            mem_op_count += 1
-            pc += 4
-            continue
-
-        # --- 2. Unconditional B / BL ---
-        b_op = word & _B_IMM_MASK
-        if b_op == _B_IMM_BASE:
-            imm26 = word & 0x03FFFFFF
-            if imm26 & 0x02000000:
-                imm26 -= 0x04000000
-            target = pc + (imm26 << 2)
-            if entry <= target < pc:
-                backedge_count += 1
-                prev = heavy_hitters.get(target)
-                if prev is not None:
-                    heavy_hitters[target] = prev + 1
-                elif len(heavy_hitters) < _HEAVY_HITTER_K:
-                    heavy_hitters[target] = 1
-                else:
-                    to_del = []
-                    for k, v in heavy_hitters.items():
-                        if v <= 1:
-                            to_del.append(k)
-                        else:
-                            heavy_hitters[k] = v - 1
-                    for k in to_del:
-                        del heavy_hitters[k]
-            pc += 4
-            continue
-        if b_op == _BL_IMM_BASE:
-            call_count += 1
-            pc += 4
-            continue
-
-        # --- 3. Conditional branch B.cond ---
-        if (word & _BCOND_MASK) == _BCOND_BASE:
-            imm19 = (word >> 5) & 0x7FFFF
-            if imm19 & 0x40000:
-                imm19 -= 0x80000
-            target = pc + (imm19 << 2)
-            if entry <= target < pc:
-                backedge_count += 1
-                prev = heavy_hitters.get(target)
-                if prev is not None:
-                    heavy_hitters[target] = prev + 1
-                elif len(heavy_hitters) < _HEAVY_HITTER_K:
-                    heavy_hitters[target] = 1
-                else:
-                    to_del = []
-                    for k, v in heavy_hitters.items():
-                        if v <= 1:
-                            to_del.append(k)
-                        else:
-                            heavy_hitters[k] = v - 1
-                    for k in to_del:
-                        del heavy_hitters[k]
-            if idx - last_cmp_idx <= 2:
-                cmp_bcond_count += 1
-            # Require strict instruction order (SUB #1 -> MUL -> ANDS #1 -> B.cond) & register dependency
-            if (
-                last_and1_idx > last_mul_idx > last_sub1_idx >= 0
-                and 0 < idx - last_and1_idx <= 4
-                and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW
-                and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
-                and (
-                    last_and1_sets_flags
-                    or (last_cmp_idx > last_and1_idx and idx - last_cmp_idx <= 2 and last_cmp_rn == last_and1_rd)
-                )
-            ):
-                opaque_predicate_count += 1
-                last_and1_idx = -100
-                last_and1_rd = -1
-                last_and1_sets_flags = False
-                last_mul_idx = -100
-                last_mul_rd = -1
-                last_sub1_idx = -100
-                last_sub1_rd = -1
-                last_sub1_rn = -1
-            pc += 4
-            continue
-
-        # --- 4. CBZ / CBNZ ---
-        if (word & _CBZ_MASK) == _CBZ_BASE:
-            imm19 = (word >> 5) & 0x7FFFF
-            if imm19 & 0x40000:
-                imm19 -= 0x80000
-            target = pc + (imm19 << 2)
-            if entry <= target < pc:
-                backedge_count += 1
-                prev = heavy_hitters.get(target)
-                if prev is not None:
-                    heavy_hitters[target] = prev + 1
-                elif len(heavy_hitters) < _HEAVY_HITTER_K:
-                    heavy_hitters[target] = 1
-                else:
-                    to_del = []
-                    for k, v in heavy_hitters.items():
-                        if v <= 1:
-                            to_del.append(k)
-                        else:
-                            heavy_hitters[k] = v - 1
-                    for k in to_del:
-                        del heavy_hitters[k]
-            cbz_rt = word & 0x1F
-            if (
-                last_and1_idx > last_mul_idx > last_sub1_idx >= 0
-                and 0 < idx - last_and1_idx <= 4
-                and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW
-                and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
-                and cbz_rt == last_and1_rd
-            ):
-                opaque_predicate_count += 1
-                last_and1_idx = -100
-                last_and1_rd = -1
-                last_and1_sets_flags = False
-                last_mul_idx = -100
-                last_mul_rd = -1
-                last_sub1_idx = -100
-                last_sub1_rd = -1
-                last_sub1_rn = -1
-            pc += 4
-            continue
-
-        # --- 5. TBZ / TBNZ ---
-        if (word & _TBZ_MASK) == _TBZ_BASE:
-            imm14 = (word >> 5) & 0x3FFF
-            if imm14 & 0x2000:
-                imm14 -= 0x4000
-            target = pc + (imm14 << 2)
-            if entry <= target < pc:
-                backedge_count += 1
-                prev = heavy_hitters.get(target)
-                if prev is not None:
-                    heavy_hitters[target] = prev + 1
-                elif len(heavy_hitters) < _HEAVY_HITTER_K:
-                    heavy_hitters[target] = 1
-                else:
-                    to_del = []
-                    for k, v in heavy_hitters.items():
-                        if v <= 1:
-                            to_del.append(k)
-                        else:
-                            heavy_hitters[k] = v - 1
-                    for k in to_del:
-                        del heavy_hitters[k]
-            # TBZ/TBNZ bit #0 immediately after SUB #1 + MUL on the same register is an OLLVM BCF opaque predicate
-            if (word & _TBZ_BIT0_MASK) == _TBZ_BASE:
-                tbz_rt = word & 0x1F
-                if (
-                    last_mul_idx > last_sub1_idx >= 0
-                    and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
-                    and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
-                    and tbz_rt == last_mul_rd
-                ):
-                    opaque_predicate_count += 1
-                    last_mul_idx = -100
-                    last_mul_rd = -1
-                    last_sub1_idx = -100
-                    last_sub1_rd = -1
-                    last_sub1_rn = -1
-            pc += 4
-            continue
-
-        # --- 6. Indirect call BLR ---
-        if (word & _BLR_MASK) == _BLR_BASE:
-            call_count += 1
-            pc += 4
-            continue
-
-        # --- 7. CSEL / CSINC / CSINV / CSNEG ---
-        if (word & _CSEL_MASK) == _CSEL_BASE:
-            csel_count += 1
-            rn = (word >> 5) & 0x1F
-            rm = (word >> 16) & 0x1F
-            if rn != 31 and rm != 31:
-                csel_mux_count += 1
-            pc += 4
-            continue
-
-        # --- 8. MOVZ / MOVN / MOVK (32-bit state constants) ---
-        mw_op = word & _MOV_WIDE_MASK
-        if mw_op == _MOVZ_BASE or mw_op == _MOVN_BASE:
-            rd = word & 0x1F
-            if rd < 31:
-                hw = (word >> 21) & 0x3
-                imm16 = (word >> 5) & 0xFFFF
-                if hw < 2:
-                    val = (imm16 << (hw * 16))
-                    if mw_op == _MOVN_BASE:
-                        val = (~val) & 0xFFFFFFFF
-                    mov_idx[rd] = idx
-                    mov_hw[rd] = hw
-                    mov_val[rd] = val
-            pc += 4
-            continue
-        if mw_op == _MOVK_BASE:
-            rd = word & 0x1F
-            if rd < 31:
-                hw = (word >> 21) & 0x3
-                if hw < 2 and idx - mov_idx[rd] <= _MOV_PAIR_WINDOW and mov_hw[rd] != hw and mov_hw[rd] >= 0:
-                    imm16 = (word >> 5) & 0xFFFF
-                    shift = hw * 16
-                    combined = (mov_val[rd] & ~(0xFFFF << shift)) | (imm16 << shift)
-                    if _is_high_entropy_u32(combined):
-                        state_const_count += 1
-                    mov_hw[rd] = -1
-            pc += 4
-            continue
-
-        # --- 9. MUL (MADD Rd, Rn, Rm, XZR/WZR) for BCF opaque predicate ---
-        if (word & _MUL_MASK) == _MUL_BASE:
-            mul_rd = word & 0x1F
-            mul_rn = (word >> 5) & 0x1F
-            mul_rm = (word >> 16) & 0x1F
-            if (
-                last_sub1_idx >= 0
-                and 0 < idx - last_sub1_idx <= _OPAQUE_WINDOW
-                and last_sub1_rd in (mul_rn, mul_rm)
-            ):
-                last_mul_idx = idx
-                last_mul_rd = mul_rd
-            pc += 4
-            continue
-
-        # --- 10. CMP / CMN (before ADD/SUB so CMP isn't counted as MBA) ---
-        cmp_imm = word & _CMP_IMM_MASK
-        if cmp_imm == _CMP_IMM_BASE or cmp_imm == _CMN_IMM_BASE:
-            last_cmp_idx = idx
-            last_cmp_rn = (word >> 5) & 0x1F
-            pc += 4
-            continue
-        cmp_reg = word & _CMP_REG_MASK
-        if cmp_reg == _CMP_REG_BASE or cmp_reg == _CMN_REG_BASE:
-            last_cmp_idx = idx
-            last_cmp_rn = (word >> 5) & 0x1F
-            pc += 4
-            continue
-        cmp_ext = word & _CMP_EXT_MASK
-        if cmp_ext == _CMP_EXT_BASE or cmp_ext == _CMN_EXT_BASE:
-            last_cmp_idx = idx
-            last_cmp_rn = (word >> 5) & 0x1F
-            pc += 4
-            continue
-
-        # --- 11. Logical (shifted register): AND/BIC/ORR/ORN/EOR/EON/ANDS/BICS ---
-        if (word & _LOGICAL_REG_MASK) == _LOGICAL_REG_BASE:
-            if (word & _MOV_REG_MASK) != _MOV_REG_BASE:
-                bitwise_count += 1
-            pc += 4
-            continue
-
-        # --- 12. Logical (immediate): AND/ORR/EOR/ANDS ---
-        if (word & _LOGICAL_IMM_MASK) == _LOGICAL_IMM_BASE:
-            # Check for AND/TST #1 (BCF opaque predicate): N must equal sf, must consume MUL result
-            if (word & _AND_IMM1_MASK) == _AND_IMM1_BASE and ((word >> 31) & 1) == ((word >> 22) & 1):
-                opc = (word >> 29) & 0x3
-                if opc == 0 or opc == 3:
-                    and_rd = word & 0x1F
-                    and_rn = (word >> 5) & 0x1F
-                    if (
-                        last_mul_idx > last_sub1_idx >= 0
-                        and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
-                        and and_rn == last_mul_rd
-                    ):
-                        last_and1_idx = idx
-                        last_and1_rd = and_rd
-                        last_and1_sets_flags = opc == 3
-            if (word & _MOV_IMM_MASK) != _MOV_IMM_BASE:
-                bitwise_count += 1
-            pc += 4
-            continue
-
-        # --- 13. ADD / SUB (immediate) ---
-        if (word & _ADDSUB_IMM_MASK) == _ADDSUB_IMM_BASE:
-            # Track SUB/SUBS #1 for BCF opaque predicate
-            if (word & _SUB_IMM_UNSHIFTED_MASK) == _SUB_IMM_UNSHIFTED_BASE and ((word >> 10) & 0xFFF) == 1:
-                sub_rd = word & 0x1F
-                sub_rn = (word >> 5) & 0x1F
-                if sub_rd != 31 and sub_rn != 31:
-                    last_sub1_idx = idx
-                    last_sub1_rd = sub_rd
-                    last_sub1_rn = sub_rn
-            # Exclude SP adjustments (Rn==31 or Rd==31) from MBA arithmetic count
-            if (word & 0x1F) != 31 and ((word >> 5) & 0x1F) != 31:
-                arith_count += 1
-            pc += 4
-            continue
-
-        # --- 14. ADD / SUB (shifted or extended register) ---
-        if (word & _ADDSUB_REG_MASK) == _ADDSUB_REG_BASE or (word & _ADDSUB_EXT_MASK) == _ADDSUB_EXT_BASE:
-            arith_count += 1
-            pc += 4
-            continue
-
-        pc += 4
-
-    # Heavy-hitter summary
     top1_backedge_count = 0
     dispatcher_candidates: tuple[int, ...] = ()
     if heavy_hitters and backedge_count > 0:
@@ -1235,6 +946,7 @@ def _scan_arm64_function_words(
         csel_count=csel_count,
         csel_mux_count=csel_mux_count,
         cmp_bcond_count=cmp_bcond_count,
+        indirect_branch_count=indirect_branch_count,
     )
     bcf_score = _score_bcf(
         bss_guard_count=len(bss_guard_addrs),
@@ -1288,7 +1000,795 @@ def _scan_arm64_function_words(
         mem_op_count=mem_op_count,
         call_count=call_count,
         mba_density=mba_density,
+        indirect_branch_count=indirect_branch_count,
     )
+
+
+def _scan_arm64_function_words(
+    words: Sequence[int] | memoryview,
+    *,
+    entry: int,
+    end: int,
+    name: str,
+    bss_guard_addrs: tuple[int, ...],
+) -> OllvmFunctionFinding:
+    """Single-pass O(1)-memory ARM64 obfuscation scanner with fast op0 opcode-group dispatch."""
+
+    insn_count = len(words)
+    backedge_count = 0
+    heavy_hitters: dict[int, int] = {}
+    csel_count = 0
+    csel_mux_count = 0
+    state_const_count = 0
+    cmp_bcond_count = 0
+    opaque_predicate_count = 0
+    bitwise_count = 0
+    arith_count = 0
+    mem_op_count = 0
+    call_count = 0
+    indirect_branch_count = 0
+
+    # Fixed O(1) register tracking for 32-bit MOVZ/MOVN + MOVK state constants
+    mov_idx = [-100] * 31
+    mov_hw = [-1] * 31
+    mov_val = [0] * 31
+
+    # Sliding window indices & register dependencies for CMP+B.cond and BCF opaque predicates
+    last_cmp_idx = -100
+    last_cmp_rn = -1
+    last_sub1_idx = -100
+    last_sub1_rd = -1
+    last_mul_idx = -100
+    last_mul_rd = -1
+    last_and1_idx = -100
+    last_and1_rd = -1
+    last_and1_sets_flags = False
+
+    record_hh = _record_heavy_hitter
+    pc = entry
+    for idx, word in enumerate(words):
+        op0 = (word >> 25) & 0xF
+
+        # --- Group A: Loads & Stores (op0 in {4, 6, 12, 14}) ---
+        if (op0 & 0x5) == 0x4:
+            mem_op_count += 1
+            pc += 4
+            continue
+
+        # --- Group B: Branches (op0 == 10: B/BL, B.cond, CBZ/CBNZ) ---
+        if op0 == 10:
+            b_op = word & _B_IMM_MASK
+            if b_op == _B_IMM_BASE:
+                imm26 = word & 0x03FFFFFF
+                if imm26 & 0x02000000:
+                    imm26 -= 0x04000000
+                target = pc + (imm26 << 2)
+                if entry <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+            elif b_op == _BL_IMM_BASE:
+                call_count += 1
+            elif (word & _BCOND_MASK) == _BCOND_BASE:
+                imm19 = (word >> 5) & 0x7FFFF
+                if imm19 & 0x40000:
+                    imm19 -= 0x80000
+                target = pc + (imm19 << 2)
+                if entry <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+                if idx - last_cmp_idx <= 2:
+                    cmp_bcond_count += 1
+                if (
+                    last_and1_idx > last_mul_idx > last_sub1_idx >= 0
+                    and 0 < idx - last_and1_idx <= 4
+                    and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW
+                    and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                    and (
+                        last_and1_sets_flags
+                        or (last_cmp_idx > last_and1_idx and idx - last_cmp_idx <= 2 and last_cmp_rn == last_and1_rd)
+                    )
+                ):
+                    opaque_predicate_count += 1
+                    last_and1_idx = -100
+                    last_and1_rd = -1
+                    last_and1_sets_flags = False
+                    last_mul_idx = -100
+                    last_mul_rd = -1
+                    last_sub1_idx = -100
+                    last_sub1_rd = -1
+            elif (word & _CBZ_MASK) == _CBZ_BASE:
+                imm19 = (word >> 5) & 0x7FFFF
+                if imm19 & 0x40000:
+                    imm19 -= 0x80000
+                target = pc + (imm19 << 2)
+                if entry <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+                cbz_rt = word & 0x1F
+                if (
+                    last_and1_idx > last_mul_idx > last_sub1_idx >= 0
+                    and 0 < idx - last_and1_idx <= 4
+                    and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW
+                    and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                    and cbz_rt == last_and1_rd
+                ):
+                    opaque_predicate_count += 1
+                    last_and1_idx = -100
+                    last_and1_rd = -1
+                    last_and1_sets_flags = False
+                    last_mul_idx = -100
+                    last_mul_rd = -1
+                    last_sub1_idx = -100
+                    last_sub1_rd = -1
+            pc += 4
+            continue
+
+        # --- Group C: Branches & System (op0 == 11: B/BL, TBZ/TBNZ, BLR, BR/BRAA/BRAB) ---
+        if op0 == 11:
+            b_op = word & _B_IMM_MASK
+            if b_op == _B_IMM_BASE:
+                imm26 = word & 0x03FFFFFF
+                if imm26 & 0x02000000:
+                    imm26 -= 0x04000000
+                target = pc + (imm26 << 2)
+                if entry <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+            elif b_op == _BL_IMM_BASE:
+                call_count += 1
+            elif (word & _TBZ_MASK) == _TBZ_BASE:
+                imm14 = (word >> 5) & 0x3FFF
+                if imm14 & 0x2000:
+                    imm14 -= 0x4000
+                target = pc + (imm14 << 2)
+                if entry <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+                if (word & _TBZ_BIT0_MASK) == _TBZ_BASE:
+                    tbz_rt = word & 0x1F
+                    if (
+                        last_mul_idx > last_sub1_idx >= 0
+                        and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
+                        and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                        and tbz_rt == last_mul_rd
+                    ):
+                        opaque_predicate_count += 1
+                        last_mul_idx = -100
+                        last_mul_rd = -1
+                        last_sub1_idx = -100
+                        last_sub1_rd = -1
+            elif (word & _BLR_MASK) == _BLR_BASE:
+                call_count += 1
+            elif (word & _BR_MASK) == _BR_BASE or (word & _BRAA_MASK) == _BRAA_BASE:
+                indirect_branch_count += 1
+            pc += 4
+            continue
+
+        # --- Group D: DP-Immediate ADD/SUB/CMP (op0 == 8) ---
+        if op0 == 8:
+            cmp_imm = word & _CMP_IMM_MASK
+            if cmp_imm == _CMP_IMM_BASE or cmp_imm == _CMN_IMM_BASE:
+                last_cmp_idx = idx
+                last_cmp_rn = (word >> 5) & 0x1F
+            elif (word & _ADDSUB_IMM_MASK) == _ADDSUB_IMM_BASE:
+                if (word & _SUB_IMM_UNSHIFTED_MASK) == _SUB_IMM_UNSHIFTED_BASE and ((word >> 10) & 0xFFF) == 1:
+                    sub_rd = word & 0x1F
+                    sub_rn = (word >> 5) & 0x1F
+                    if sub_rd != 31 and sub_rn != 31:
+                        last_sub1_idx = idx
+                        last_sub1_rd = sub_rd
+                if (word & 0x1F) != 31 and ((word >> 5) & 0x1F) != 31:
+                    arith_count += 1
+            pc += 4
+            continue
+
+        # --- Group E: DP-Immediate MOVZ/MOVN/MOVK & Logical-Imm (op0 == 9) ---
+        if op0 == 9:
+            mw_op = word & _MOV_WIDE_MASK
+            if mw_op == _MOVZ_BASE or mw_op == _MOVN_BASE:
+                rd = word & 0x1F
+                if rd < 31:
+                    hw = (word >> 21) & 0x3
+                    imm16 = (word >> 5) & 0xFFFF
+                    if hw < 2:
+                        val = imm16 << (hw * 16)
+                        if mw_op == _MOVN_BASE:
+                            val = (~val) & 0xFFFFFFFF
+                        mov_idx[rd] = idx
+                        mov_hw[rd] = hw
+                        mov_val[rd] = val
+            elif mw_op == _MOVK_BASE:
+                rd = word & 0x1F
+                if rd < 31:
+                    hw = (word >> 21) & 0x3
+                    if hw < 2 and idx - mov_idx[rd] <= _MOV_PAIR_WINDOW and mov_hw[rd] != hw and mov_hw[rd] >= 0:
+                        imm16 = (word >> 5) & 0xFFFF
+                        shift = hw * 16
+                        combined = (mov_val[rd] & ~(0xFFFF << shift)) | (imm16 << shift)
+                        if _is_high_entropy_u32(combined):
+                            state_const_count += 1
+                        mov_hw[rd] = -1
+            elif (word & _LOGICAL_IMM_MASK) == _LOGICAL_IMM_BASE:
+                if (word & _AND_IMM1_MASK) == _AND_IMM1_BASE and ((word >> 31) & 1) == ((word >> 22) & 1):
+                    opc = (word >> 29) & 0x3
+                    if opc == 0 or opc == 3:
+                        and_rd = word & 0x1F
+                        and_rn = (word >> 5) & 0x1F
+                        if (
+                            last_mul_idx > last_sub1_idx >= 0
+                            and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
+                            and and_rn == last_mul_rd
+                        ):
+                            last_and1_idx = idx
+                            last_and1_rd = and_rd
+                            last_and1_sets_flags = opc == 3
+                if (word & _MOV_IMM_MASK) != _MOV_IMM_BASE:
+                    bitwise_count += 1
+            pc += 4
+            continue
+
+        # --- Group F: DP-Register Logical / CMP / ADD-SUB (op0 == 5) ---
+        if op0 == 5:
+            if (word & 0x01000000) == 0:
+                if (word & _LOGICAL_REG_MASK) == _LOGICAL_REG_BASE and (word & _MOV_REG_MASK) != _MOV_REG_BASE:
+                    bitwise_count += 1
+            else:
+                cmp_reg = word & _CMP_REG_MASK
+                if cmp_reg == _CMP_REG_BASE or cmp_reg == _CMN_REG_BASE:
+                    last_cmp_idx = idx
+                    last_cmp_rn = (word >> 5) & 0x1F
+                else:
+                    cmp_ext = word & _CMP_EXT_MASK
+                    if cmp_ext == _CMP_EXT_BASE or cmp_ext == _CMN_EXT_BASE:
+                        last_cmp_idx = idx
+                        last_cmp_rn = (word >> 5) & 0x1F
+                    elif (word & _ADDSUB_REG_MASK) == _ADDSUB_REG_BASE or (word & _ADDSUB_EXT_MASK) == _ADDSUB_EXT_BASE:
+                        arith_count += 1
+            pc += 4
+            continue
+
+        # --- Group G: DP-Register CSEL & MUL (op0 == 13) ---
+        if op0 == 13:
+            if (word & _CSEL_MASK) == _CSEL_BASE:
+                csel_count += 1
+                rn = (word >> 5) & 0x1F
+                rm = (word >> 16) & 0x1F
+                if rn != 31 and rm != 31:
+                    csel_mux_count += 1
+            elif (word & _MUL_MASK) == _MUL_BASE:
+                mul_rd = word & 0x1F
+                mul_rn = (word >> 5) & 0x1F
+                mul_rm = (word >> 16) & 0x1F
+                if (
+                    last_sub1_idx >= 0
+                    and 0 < idx - last_sub1_idx <= _OPAQUE_WINDOW
+                    and last_sub1_rd in (mul_rn, mul_rm)
+                ):
+                    last_mul_idx = idx
+                    last_mul_rd = mul_rd
+            pc += 4
+            continue
+
+        # All other opcode groups (SIMD/FP, SVE, unallocated): skip immediately
+        pc += 4
+
+    return _finalize_finding(
+        entry=entry,
+        end=end,
+        name=name,
+        insn_count=insn_count,
+        backedge_count=backedge_count,
+        heavy_hitters=heavy_hitters,
+        csel_count=csel_count,
+        csel_mux_count=csel_mux_count,
+        state_const_count=state_const_count,
+        cmp_bcond_count=cmp_bcond_count,
+        bss_guard_addrs=bss_guard_addrs,
+        opaque_predicate_count=opaque_predicate_count,
+        bitwise_count=bitwise_count,
+        arith_count=arith_count,
+        mem_op_count=mem_op_count,
+        call_count=call_count,
+        indirect_branch_count=indirect_branch_count,
+    )
+
+
+def _scan_arm32_function_words(
+    words: Sequence[int] | memoryview,
+    *,
+    entry: int,
+    end: int,
+    name: str,
+    bss_guard_addrs: tuple[int, ...],
+) -> OllvmFunctionFinding:
+    """Single-pass O(1)-memory ARM32 obfuscation scanner (B/B.cond/BX/BLX/MOVW+MOVT/ADD pc)."""
+
+    insn_count = len(words)
+    backedge_count = 0
+    heavy_hitters: dict[int, int] = {}
+    csel_count = 0
+    csel_mux_count = 0
+    state_const_count = 0
+    cmp_bcond_count = 0
+    opaque_predicate_count = 0
+    bitwise_count = 0
+    arith_count = 0
+    mem_op_count = 0
+    call_count = 0
+    indirect_branch_count = 0
+
+    mov_idx = [-100] * 16
+    mov_hw = [-1] * 16
+    mov_val = [0] * 16
+
+    last_cmp_idx = -100
+    last_sub1_idx = -100
+    last_sub1_rd = -1
+    last_mul_idx = -100
+    last_mul_rd = -1
+    last_tst1_idx = -100
+
+    record_hh = _record_heavy_hitter
+    pc = entry & ~3
+    for idx, word in enumerate(words):
+        cond = (word >> 28) & 0xF
+        op_group = (word >> 25) & 0x7
+
+        if cond == 0xF:
+            # Unconditional ARM32 space: BLX (imm)
+            if (op_group & 0x6) == 0x4:
+                call_count += 1
+            pc += 4
+            continue
+
+        # 1. Loads & Stores (op_group in {2, 3, 4}: LDR/STR, LDM/STM)
+        if op_group in (2, 3, 4):
+            mem_op_count += 1
+            # LDR pc, [...] (excluding LDMFD sp!, {..., pc} return)
+            if op_group in (2, 3) and ((word >> 20) & 1) == 1 and ((word >> 12) & 0xF) == 15 and ((word >> 16) & 0xF) != 13:
+                indirect_branch_count += 1
+            pc += 4
+            continue
+
+        # 2. Branch / Branch with Link (op_group == 5: B / B.cond / BL)
+        if op_group == 5:
+            if (word >> 24) & 1:
+                call_count += 1
+            else:
+                imm24 = word & 0x00FFFFFF
+                if imm24 & 0x800000:
+                    imm24 -= 0x1000000
+                target = pc + 8 + (imm24 << 2)
+                if entry <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+                if cond != 0xE:
+                    if idx - last_cmp_idx <= 2:
+                        cmp_bcond_count += 1
+                    if (
+                        last_tst1_idx > last_mul_idx > last_sub1_idx >= 0
+                        and 0 < idx - last_tst1_idx <= 4
+                        and last_tst1_idx - last_mul_idx <= _OPAQUE_WINDOW
+                        and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                    ):
+                        opaque_predicate_count += 1
+                        last_tst1_idx = -100
+                        last_mul_idx = -100
+                        last_sub1_idx = -100
+            pc += 4
+            continue
+
+        # 3. Data processing / BX / BLX / MOVW / MOVT / MUL (op_group in {0, 1})
+        if op_group <= 1:
+            # BX Rm / BLX Rm
+            bx_op = word & 0x0FFFFFF0
+            if bx_op == 0x012FFF10:
+                if (word & 0xF) != 14:  # Exclude BX LR return
+                    indirect_branch_count += 1
+                pc += 4
+                continue
+            if bx_op == 0x012FFF30:
+                call_count += 1
+                pc += 4
+                continue
+
+            # MOVW / MOVT (32-bit state constants)
+            mov_op = word & 0x0FF00000
+            if mov_op == 0x03000000:  # MOVW
+                rd = (word >> 12) & 0xF
+                imm16 = ((word >> 4) & 0xF000) | (word & 0xFFF)
+                mov_idx[rd] = idx
+                mov_hw[rd] = 0
+                mov_val[rd] = imm16
+                pc += 4
+                continue
+            if mov_op == 0x03400000:  # MOVT
+                rd = (word >> 12) & 0xF
+                if idx - mov_idx[rd] <= _MOV_PAIR_WINDOW and mov_hw[rd] == 0:
+                    imm16 = ((word >> 4) & 0xF000) | (word & 0xFFF)
+                    combined = (mov_val[rd] & 0xFFFF) | (imm16 << 16)
+                    if _is_high_entropy_u32(combined):
+                        state_const_count += 1
+                    mov_hw[rd] = -1
+                pc += 4
+                continue
+
+            # MUL Rd, Rm, Rs: 0000000S Rd 0000 Rs 1001 Rm
+            if op_group == 0 and (word & 0x0FE000F0) == 0x00000090:
+                mul_rd = (word >> 16) & 0xF
+                mul_rn = word & 0xF
+                mul_rs = (word >> 8) & 0xF
+                if (
+                    last_sub1_idx >= 0
+                    and 0 < idx - last_sub1_idx <= _OPAQUE_WINDOW
+                    and last_sub1_rd in (mul_rn, mul_rs)
+                ):
+                    last_mul_idx = idx
+                    last_mul_rd = mul_rd
+                pc += 4
+                continue
+
+            opcode = (word >> 21) & 0xF
+            s_bit = (word >> 20) & 1
+            rn = (word >> 16) & 0xF
+            rd = (word >> 12) & 0xF
+
+            # Computed PC jump: ADD pc, ... or MOV pc, Rm (exclude MOV pc, lr)
+            if rd == 15 and s_bit == 0:
+                if opcode == 4:  # ADD pc, ...
+                    indirect_branch_count += 1
+                elif opcode == 13 and (op_group == 1 or (word & 0xF) != 14):  # MOV pc, Rm (not lr)
+                    indirect_branch_count += 1
+                pc += 4
+                continue
+
+            # Conditional MOV as CSEL analogue
+            if cond != 0xE and opcode == 13 and rd != 15:
+                csel_count += 1
+                csel_mux_count += 1
+                pc += 4
+                continue
+
+            if s_bit == 1 and opcode in (8, 9, 10, 11):  # TST, TEQ, CMP, CMN
+                last_cmp_idx = idx
+                if opcode == 8 and op_group == 1 and (word & 0xFFF) == 1:
+                    if (
+                        last_mul_idx > last_sub1_idx >= 0
+                        and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
+                        and rn == last_mul_rd
+                    ):
+                        last_tst1_idx = idx
+            elif opcode in (0, 1, 12, 14, 15):  # AND, EOR, ORR, BIC, MVN
+                bitwise_count += 1
+                if opcode == 0 and op_group == 1 and (word & 0xFFF) == 1:
+                    if (
+                        last_mul_idx > last_sub1_idx >= 0
+                        and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
+                        and rn == last_mul_rd
+                    ):
+                        last_tst1_idx = idx
+            elif opcode in (2, 3, 4, 5, 6, 7):  # SUB, RSB, ADD, ADC, SBC, RSC
+                if opcode == 2 and op_group == 1 and (word & 0xFFF) == 1 and rd != 13 and rn != 13:
+                    last_sub1_idx = idx
+                    last_sub1_rd = rd
+                if rd != 13 and rn != 13:
+                    arith_count += 1
+
+        pc += 4
+
+    return _finalize_finding(
+        entry=entry,
+        end=end,
+        name=name,
+        insn_count=insn_count,
+        backedge_count=backedge_count,
+        heavy_hitters=heavy_hitters,
+        csel_count=csel_count,
+        csel_mux_count=csel_mux_count,
+        state_const_count=state_const_count,
+        cmp_bcond_count=cmp_bcond_count,
+        bss_guard_addrs=bss_guard_addrs,
+        opaque_predicate_count=opaque_predicate_count,
+        bitwise_count=bitwise_count,
+        arith_count=arith_count,
+        mem_op_count=mem_op_count,
+        call_count=call_count,
+        indirect_branch_count=indirect_branch_count,
+    )
+
+
+def _scan_thumb_function_halfwords(
+    halfwords: Sequence[int] | memoryview,
+    *,
+    entry: int,
+    end: int,
+    name: str,
+    bss_guard_addrs: tuple[int, ...],
+) -> OllvmFunctionFinding:
+    """Single-pass O(1)-memory Thumb / Thumb-2 obfuscation scanner (TBB/TBH/BX/B.W/MOVW+MOVT)."""
+
+    n_hw = len(halfwords)
+    insn_count = 0
+    backedge_count = 0
+    heavy_hitters: dict[int, int] = {}
+    csel_count = 0
+    csel_mux_count = 0
+    state_const_count = 0
+    cmp_bcond_count = 0
+    opaque_predicate_count = 0
+    bitwise_count = 0
+    arith_count = 0
+    mem_op_count = 0
+    call_count = 0
+    indirect_branch_count = 0
+
+    mov_idx = [-100] * 16
+    mov_hw = [-1] * 16
+    mov_val = [0] * 16
+    last_cmp_idx = -100
+
+    record_hh = _record_heavy_hitter
+    entry_aligned = entry & ~1
+    pc = entry_aligned
+    pos = 0
+
+    while pos < n_hw:
+        hw1 = halfwords[pos]
+        idx = insn_count
+        insn_count += 1
+
+        # 32-bit Thumb-2 instruction prefix: top 5 bits in {0b11101, 0b11110, 0b11111}
+        if hw1 >= 0xE800 and pos + 1 < n_hw:
+            hw2 = halfwords[pos + 1]
+            pos += 2
+
+            # 1. TBB [Rn, Rm] / TBH [Rn, Rm, LSL #1]
+            if (hw1 & 0xFFF0) == 0xE8D0 and (hw2 & 0xFFE0) == 0xF000:
+                indirect_branch_count += 1
+                pc += 4
+                continue
+
+            # 2. Branches & BL/BLX (hw1: 11110 ...)
+            if (hw1 & 0xF800) == 0xF000:
+                if (hw2 & 0xC000) == 0xC000:  # BL / BLX
+                    call_count += 1
+                    pc += 4
+                    continue
+                if (hw2 & 0xD000) == 0x9000:  # B.W unconditional
+                    s_bit = (hw1 >> 10) & 1
+                    imm10 = hw1 & 0x3FF
+                    j1 = (hw2 >> 13) & 1
+                    j2 = (hw2 >> 11) & 1
+                    imm11 = hw2 & 0x7FF
+                    i1 = (~(j1 ^ s_bit)) & 1
+                    i2 = (~(j2 ^ s_bit)) & 1
+                    imm25 = (s_bit << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)
+                    if s_bit:
+                        imm25 -= 1 << 25
+                    target = pc + 4 + imm25
+                    if entry_aligned <= target < pc:
+                        backedge_count += 1
+                        record_hh(heavy_hitters, target)
+                    pc += 4
+                    continue
+                if (hw2 & 0xD000) == 0x8000 and ((hw1 >> 6) & 0xF) < 0xE:  # B<cond>.W
+                    s_bit = (hw1 >> 10) & 1
+                    imm6 = hw1 & 0x3F
+                    j1 = (hw2 >> 13) & 1
+                    j2 = (hw2 >> 11) & 1
+                    imm11 = hw2 & 0x7FF
+                    imm21 = (s_bit << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1)
+                    if s_bit:
+                        imm21 -= 1 << 21
+                    target = pc + 4 + imm21
+                    if entry_aligned <= target < pc:
+                        backedge_count += 1
+                        record_hh(heavy_hitters, target)
+                    if idx - last_cmp_idx <= 2:
+                        cmp_bcond_count += 1
+                    pc += 4
+                    continue
+
+                # 3. MOVW / MOVT (Thumb-2 32-bit)
+                if (hw1 & 0xFBF0) == 0xF240 and (hw2 & 0x8000) == 0:  # MOVW
+                    rd = (hw2 >> 8) & 0xF
+                    imm16 = ((hw1 & 0xF) << 12) | (((hw1 >> 10) & 1) << 11) | (((hw2 >> 12) & 0x7) << 8) | (hw2 & 0xFF)
+                    mov_idx[rd] = idx
+                    mov_hw[rd] = 0
+                    mov_val[rd] = imm16
+                    pc += 4
+                    continue
+                if (hw1 & 0xFBF0) == 0xF2C0 and (hw2 & 0x8000) == 0:  # MOVT
+                    rd = (hw2 >> 8) & 0xF
+                    if idx - mov_idx[rd] <= _MOV_PAIR_WINDOW and mov_hw[rd] == 0:
+                        imm16 = (
+                            ((hw1 & 0xF) << 12)
+                            | (((hw1 >> 10) & 1) << 11)
+                            | (((hw2 >> 12) & 0x7) << 8)
+                            | (hw2 & 0xFF)
+                        )
+                        combined = (mov_val[rd] & 0xFFFF) | (imm16 << 16)
+                        if _is_high_entropy_u32(combined):
+                            state_const_count += 1
+                        mov_hw[rd] = -1
+                    pc += 4
+                    continue
+
+                # 4. Thumb-2 Data Processing (modified immediate)
+                if (hw1 & 0xFA00) == 0xF000 and (hw2 & 0x8000) == 0:
+                    op = (hw1 >> 5) & 0xF
+                    rd = (hw2 >> 8) & 0xF
+                    s_bit = (hw1 >> 4) & 1
+                    if op in (8, 13) and rd == 15 and s_bit == 1:
+                        last_cmp_idx = idx
+                    elif op in (0, 1, 2, 3, 4):
+                        bitwise_count += 1
+                    elif op in (8, 10, 11, 13, 14) and rd != 15:
+                        arith_count += 1
+                    pc += 4
+                    continue
+
+            # 5. Thumb-2 Data Processing (shifted register): 1110101 ...
+            if (hw1 & 0xFE00) == 0xEA00:
+                op = (hw1 >> 5) & 0xF
+                rd = (hw2 >> 8) & 0xF
+                s_bit = (hw1 >> 4) & 1
+                if op in (8, 13) and rd == 15 and s_bit == 1:
+                    last_cmp_idx = idx
+                elif op in (0, 1, 2, 3, 4):
+                    bitwise_count += 1
+                elif op in (8, 10, 11, 13, 14) and rd != 15:
+                    arith_count += 1
+                pc += 4
+                continue
+
+            # 6. Thumb-2 Load / Store
+            if (hw1 & 0xFE00) == 0xE800 or (hw1 & 0xFE00) == 0xF800:
+                mem_op_count += 1
+                pc += 4
+                continue
+
+            pc += 4
+            continue
+
+        # --- 16-bit Thumb instruction ---
+        pos += 1
+        top4 = (hw1 >> 12) & 0xF
+
+        if top4 == 0xE:
+            # 16-bit unconditional B imm11
+            if (hw1 & 0xF800) == 0xE000:
+                imm11 = hw1 & 0x7FF
+                if imm11 & 0x400:
+                    imm11 -= 0x800
+                target = pc + 4 + (imm11 << 1)
+                if entry_aligned <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+        elif top4 == 0xD:
+            # 16-bit conditional B<cond> imm8 (cond < 0xE)
+            if ((hw1 >> 8) & 0xF) < 0xE:
+                imm8 = hw1 & 0xFF
+                if imm8 & 0x80:
+                    imm8 -= 0x100
+                target = pc + 4 + (imm8 << 1)
+                if entry_aligned <= target < pc:
+                    backedge_count += 1
+                    record_hh(heavy_hitters, target)
+                if idx - last_cmp_idx <= 2:
+                    cmp_bcond_count += 1
+        elif top4 == 0x4:
+            if (hw1 & 0xFF00) == 0x4700:  # BX / BLX
+                rm = (hw1 >> 3) & 0xF
+                if hw1 & 0x0080:
+                    call_count += 1
+                elif rm != 14:  # Exclude BX LR return
+                    indirect_branch_count += 1
+            elif (hw1 & 0xFF87) == 0x4487 or (hw1 & 0xFF87) == 0x4687:  # ADD pc, Rm / MOV pc, Rm
+                if ((hw1 >> 3) & 0xF) != 14:
+                    indirect_branch_count += 1
+            elif (hw1 & 0xF800) == 0x4800:  # LDR literal
+                mem_op_count += 1
+            elif (hw1 & 0xFFC0) == 0x4280 or (hw1 & 0xFF00) == 0x4500:  # CMP reg / hi-reg
+                last_cmp_idx = idx
+            elif (hw1 & 0xFC00) == 0x4000:  # 16-bit bitwise ALU
+                if ((hw1 >> 6) & 0xF) in (0, 1, 2, 3, 4, 7, 8, 12, 14, 15):
+                    bitwise_count += 1
+        elif top4 == 0x2:
+            if (hw1 & 0xF800) == 0x2800:  # CMP imm8
+                last_cmp_idx = idx
+        elif top4 in (0x1, 0x3):
+            arith_count += 1
+        elif top4 in (0x5, 0x6, 0x7, 0x8, 0x9, 0xC):
+            mem_op_count += 1
+        elif top4 == 0xB:
+            if (hw1 & 0xF600) == 0xB400:  # PUSH / POP
+                mem_op_count += 1
+            elif (hw1 & 0xFF00) == 0xBF00 and (hw1 & 0x000F) != 0:  # IT block
+                csel_count += 1
+                csel_mux_count += 1
+
+        pc += 2
+
+    return _finalize_finding(
+        entry=entry,
+        end=end,
+        name=name,
+        insn_count=insn_count,
+        backedge_count=backedge_count,
+        heavy_hitters=heavy_hitters,
+        csel_count=csel_count,
+        csel_mux_count=csel_mux_count,
+        state_const_count=state_const_count,
+        cmp_bcond_count=cmp_bcond_count,
+        bss_guard_addrs=bss_guard_addrs,
+        opaque_predicate_count=opaque_predicate_count,
+        bitwise_count=bitwise_count,
+        arith_count=arith_count,
+        mem_op_count=mem_op_count,
+        call_count=call_count,
+        indirect_branch_count=indirect_branch_count,
+    )
+
+
+def _normalize_radar_arch(arch: str | None) -> str:
+    raw = str(arch or "").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw in {"arm64", "aarch64"}:
+        return "arm64"
+    if raw in {"thumb", "thumb2", "thumb-2"}:
+        return "thumb"
+    if raw in {"arm", "arm32", "armv7", "armv7a", "armeabi", "armeabi-v7a"}:
+        return "arm32"
+    return "arm64"
+
+
+def _detect_arch_from_functions(functions: Any) -> str:
+    """Infer radar architecture ('arm64' | 'arm32' | 'thumb') from SeedCatalog or Ghidra FunctionManager."""
+
+    if isinstance(functions, SeedCatalog):
+        cat_arch = str(getattr(functions, "arch", "") or "").strip().lower()
+        if "thumb" in cat_arch:
+            return "thumb"
+        if cat_arch in {"arm", "arm32", "armv7", "armeabi", "armeabi-v7a"}:
+            return "arm32"
+        if "aarch64" in cat_arch or "arm64" in cat_arch:
+            return "arm64"
+
+    get_program = getattr(functions, "getProgram", None)
+    if callable(get_program):
+        try:
+            prog = get_program()
+            lang = prog.getLanguage() if prog is not None and hasattr(prog, "getLanguage") else None
+            proc = str(lang.getProcessor()).strip().lower() if lang is not None and hasattr(lang, "getProcessor") else ""
+            if "aarch64" in proc or "arm64" in proc:
+                return "arm64"
+            if "thumb" in proc:
+                return "thumb"
+            if "arm" in proc:
+                return "arm32"
+        except Exception:
+            pass
+
+    return "arm64"
+
+
+def _is_thumb_slice(root_mv: memoryview, buf_off: int, byte_len: int, entry: int) -> bool:
+    """Heuristically distinguish Thumb/Thumb-2 from ARM32 code when scanning an ARM32 binary."""
+
+    if entry & 1:
+        return True
+    sample_words = min(32, byte_len >> 2)
+    if sample_words < 2:
+        return False
+    al_count = 0
+    for i in range(sample_words):
+        word = struct.unpack_from("<I", root_mv, buf_off + i * 4)[0]
+        if (word >> 28) == 0xE:
+            al_count += 1
+    # ARM32 code predominantly uses unconditional AL (0xE) predicate (>45%); Thumb halfwords are ~6%.
+    return al_count * 10 < sample_words * 4
 
 
 def _scan_slice_from_mv(
@@ -1300,13 +1800,42 @@ def _scan_slice_from_mv(
     end: int,
     name: str,
     bss_guard_addrs: tuple[int, ...],
+    arch: str = "arm64",
 ) -> OllvmFunctionFinding:
+    eff_arch = _normalize_radar_arch(arch)
+    if eff_arch == "thumb" or (eff_arch == "arm32" and _is_thumb_slice(root_mv, buf_off, byte_len, entry)):
+        aligned_len = byte_len & ~1
+        if sys.byteorder == "little" and (buf_off & 1) == 0:
+            sub_mv = root_mv[buf_off : buf_off + aligned_len]
+            u16_mv = sub_mv.cast("H")
+            try:
+                return _scan_thumb_function_halfwords(
+                    u16_mv,
+                    entry=entry,
+                    end=end,
+                    name=name,
+                    bss_guard_addrs=bss_guard_addrs,
+                )
+            finally:
+                u16_mv.release()
+                sub_mv.release()
+        n_hw = aligned_len >> 1
+        halfwords = struct.unpack_from(f"<{n_hw}H", root_mv, buf_off)
+        return _scan_thumb_function_halfwords(
+            halfwords,
+            entry=entry,
+            end=end,
+            name=name,
+            bss_guard_addrs=bss_guard_addrs,
+        )
+
     aligned_len = byte_len & ~3
+    scanner = _scan_arm32_function_words if eff_arch == "arm32" else _scan_arm64_function_words
     if sys.byteorder == "little" and (buf_off & 3) == 0:
         sub_mv = root_mv[buf_off : buf_off + aligned_len]
         u32_mv = sub_mv.cast("I")
         try:
-            return _scan_arm64_function_words(
+            return scanner(
                 u32_mv,
                 entry=entry,
                 end=end,
@@ -1320,7 +1849,7 @@ def _scan_slice_from_mv(
     # Fallback for unaligned offset or big-endian host
     n_insns = aligned_len >> 2
     words = struct.unpack_from(f"<{n_insns}I", root_mv, buf_off)
-    return _scan_arm64_function_words(
+    return scanner(
         words,
         entry=entry,
         end=end,
@@ -1338,8 +1867,9 @@ def scan_arm64_ollvm_functions(
     min_score: int = 0,
     min_insns: int = 4,
     max_func_bytes: int = _DEFAULT_MAX_FUNC_BYTES,
+    arch: str = "arm64",
 ) -> list[OllvmFunctionFinding]:
-    """Scan ARM64 functions from a :class:`MemoryMirror` or raw buffer without decompilation.
+    """Scan ARM64 or ARM32/Thumb functions from a :class:`MemoryMirror` or raw buffer without decompilation.
 
     Args:
         source: A :class:`~ghidra_mcp.memory_cache.MemoryMirror` or raw byte buffer.
@@ -1351,10 +1881,15 @@ def scan_arm64_ollvm_functions(
         min_score: Minimum ``overall_score`` to include in the returned list.
         min_insns: Minimum instruction count required to scan a function.
         max_func_bytes: Safety cap on bytes scanned per function.
+        arch: Target architecture (``"arm64"``, ``"arm32"``, ``"thumb"``, or ``"auto"``).
 
     Returns:
         List of :class:`OllvmFunctionFinding` sorted by ``(-overall_score, -size, address)``.
     """
+
+    eff_arch = _normalize_radar_arch(arch)
+    if eff_arch == "auto":
+        eff_arch = _detect_arch_from_functions(functions)
 
     intervals = extract_function_intervals(functions)
     if not intervals:
@@ -1362,7 +1897,8 @@ def scan_arm64_ollvm_functions(
 
     guard_map = bss_guard_map or {}
     findings: list[OllvmFunctionFinding] = []
-    min_bytes = max(4, min_insns * 4)
+    min_unit = 2 if eff_arch == "thumb" else 4
+    min_bytes = max(min_unit, min_insns * min_unit)
 
     if isinstance(source, MemoryMirror):
         block_index, block_starts = _build_mirror_block_index(source)
@@ -1374,17 +1910,18 @@ def scan_arm64_ollvm_functions(
             root_mv = memoryview(mm)
             try:
                 for entry, end, name in intervals:
-                    idx = bisect.bisect_right(block_starts, entry) - 1
+                    lookup_entry = entry & ~1 if eff_arch in {"arm32", "thumb"} else entry
+                    idx = bisect.bisect_right(block_starts, lookup_entry) - 1
                     if idx < 0:
                         continue
                     b_start, b_end, file_off = block_index[idx]
-                    if entry < b_start or entry >= b_end:
+                    if lookup_entry < b_start or lookup_entry >= b_end:
                         continue
-                    clamped_end = min(end, b_end, entry + max_func_bytes)
-                    byte_len = clamped_end - entry
+                    clamped_end = min(end, b_end, lookup_entry + max_func_bytes)
+                    byte_len = clamped_end - lookup_entry
                     if byte_len < min_bytes:
                         continue
-                    buf_off = file_off + (entry - b_start)
+                    buf_off = file_off + (lookup_entry - b_start)
                     finding = _scan_slice_from_mv(
                         root_mv,
                         buf_off,
@@ -1393,6 +1930,7 @@ def scan_arm64_ollvm_functions(
                         end=clamped_end,
                         name=name,
                         bss_guard_addrs=guard_map.get(entry, ()),
+                        arch=eff_arch,
                     )
                     if finding.overall_score >= min_score:
                         findings.append(finding)
@@ -1404,13 +1942,14 @@ def scan_arm64_ollvm_functions(
         buf_end_va = base_address + buf_len
         try:
             for entry, end, name in intervals:
-                if entry < base_address or entry >= buf_end_va:
+                lookup_entry = entry & ~1 if eff_arch in {"arm32", "thumb"} else entry
+                if lookup_entry < base_address or lookup_entry >= buf_end_va:
                     continue
-                clamped_end = min(end, buf_end_va, entry + max_func_bytes)
-                byte_len = clamped_end - entry
+                clamped_end = min(end, buf_end_va, lookup_entry + max_func_bytes)
+                byte_len = clamped_end - lookup_entry
                 if byte_len < min_bytes:
                     continue
-                buf_off = entry - base_address
+                buf_off = lookup_entry - base_address
                 finding = _scan_slice_from_mv(
                     root_mv,
                     buf_off,
@@ -1419,6 +1958,7 @@ def scan_arm64_ollvm_functions(
                     end=clamped_end,
                     name=name,
                     bss_guard_addrs=guard_map.get(entry, ()),
+                    arch=eff_arch,
                 )
                 if finding.overall_score >= min_score:
                     findings.append(finding)
@@ -1427,6 +1967,32 @@ def scan_arm64_ollvm_functions(
 
     findings.sort(key=lambda f: (-f.overall_score, -f.size, f.address))
     return findings
+
+
+def scan_arm32_ollvm_functions(
+    source: MemoryMirror | bytes | bytearray | memoryview | mmap.mmap,
+    functions: Any,
+    *,
+    base_address: int = 0,
+    bss_guard_map: dict[int, tuple[int, ...]] | None = None,
+    min_score: int = 0,
+    min_insns: int = 4,
+    max_func_bytes: int = _DEFAULT_MAX_FUNC_BYTES,
+    thumb: bool | None = None,
+) -> list[OllvmFunctionFinding]:
+    """Scan ARM32/Thumb functions without decompilation (auto-detects ARM32 vs Thumb per function when thumb=None)."""
+
+    target_arch = "thumb" if thumb is True else "arm32"
+    return scan_arm64_ollvm_functions(
+        source,
+        functions,
+        base_address=base_address,
+        bss_guard_map=bss_guard_map,
+        min_score=min_score,
+        min_insns=min_insns,
+        max_func_bytes=max_func_bytes,
+        arch=target_arch,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1540,8 +2106,13 @@ def scan_program_ollvm(
     offset: int = 0,
     shield_min_size: int = 8192,
     shield_min_cff: int = 65,
+    arch: str = "auto",
 ) -> dict[str, Any]:
     """Run full zero-decompilation OLLVM radar and return ranked, paginated results."""
+
+    eff_arch = _normalize_radar_arch(arch)
+    if eff_arch == "auto":
+        eff_arch = _detect_arch_from_functions(functions)
 
     intervals = extract_function_intervals(functions)
     bss_report = find_zero_write_bss_guards(
@@ -1561,6 +2132,7 @@ def scan_program_ollvm(
         min_score=0,
         min_insns=min_insns,
         max_func_bytes=max_func_bytes,
+        arch=eff_arch,
     )
 
     sort_key_name = sort_by.strip().lower()

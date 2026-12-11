@@ -352,6 +352,7 @@ def test_uds_discovery_and_roundtrips(tmp_path: Path, uds_dir: Path) -> None:
                 "batch_oracle",
                 "dump",
                 "trace",
+                "resolve_indirect",
                 "rules",
                 "status",
                 "help",
@@ -1237,4 +1238,253 @@ def test_facade_decompile_force_and_emulate_auto_defaults(uds_dir: Path) -> None
     assert emulate_sig.parameters["arch"].default == "auto"
     assert emulate_sig.parameters["platform"].default == "auto"
     assert "unquarantine" in emulate_tool.description
+
+
+# ------------------------------------------------------------------ Phase B2/B3 resolve_indirect & DT_NEEDED tests
+
+
+def _make_elf64_with_dt_needed(needed_libs: list[str], *, machine: int = 183) -> bytes:
+    """构造最小合法 64-bit LE ELF（含 PT_LOAD + PT_DYNAMIC + .dynstr DT_NEEDED）。"""
+
+    # Layout:
+    # 0x000..0x040: ELF64 header (64 bytes)
+    # 0x040..0x0B0: 2 Program Headers (PT_LOAD + PT_DYNAMIC, 2 * 56 = 112 bytes)
+    # 0x100..:      .dynstr
+    # aligned:      .dynamic (DT_STRTAB, DT_STRSZ, DT_NEEDED..., DT_NULL)
+    dynstr = bytearray(b"\x00")
+    needed_offsets: list[int] = []
+    for lib in needed_libs:
+        needed_offsets.append(len(dynstr))
+        dynstr.extend(lib.encode("utf-8") + b"\x00")
+
+    dynstr_off = 0x100
+    dyn_off = (dynstr_off + len(dynstr) + 15) & ~15
+
+    dyn_entries = bytearray()
+    dyn_entries.extend(struct.pack("<qQ", 5, dynstr_off))  # DT_STRTAB
+    dyn_entries.extend(struct.pack("<qQ", 10, len(dynstr)))  # DT_STRSZ
+    for str_off in needed_offsets:
+        dyn_entries.extend(struct.pack("<qQ", 1, str_off))  # DT_NEEDED
+    dyn_entries.extend(struct.pack("<qQ", 0, 0))  # DT_NULL
+
+    total_size = dyn_off + len(dyn_entries)
+    buf = bytearray(total_size)
+
+    # ELF64 header
+    e_ident = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        3,  # e_type = ET_DYN
+        machine,  # e_machine
+        1,  # e_version
+        0,  # e_entry
+        64,  # e_phoff
+        0,  # e_shoff
+        0,  # e_flags
+        64,  # e_ehsize
+        56,  # e_phentsize
+        2,  # e_phnum
+        64,  # e_shentsize
+        0,  # e_shnum
+        0,  # e_shstrndx
+    )
+    buf[0:64] = ehdr
+
+    # PHDR 0: PT_LOAD covering the whole file at vaddr 0
+    ph_load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total_size, total_size, 0x1000)
+    # PHDR 1: PT_DYNAMIC
+    ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn_entries), len(dyn_entries), 8)
+    buf[64 : 64 + 56] = ph_load
+    buf[64 + 56 : 64 + 112] = ph_dyn
+
+    buf[dynstr_off : dynstr_off + len(dynstr)] = dynstr
+    buf[dyn_off : dyn_off + len(dyn_entries)] = dyn_entries
+    return bytes(buf)
+
+
+def test_resolve_indirect_validation_forwarding_and_trace_mode(tmp_path: Path, uds_dir: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    stored_so = store.add_export("libind.so", lambda s: s.write(_make_elf_header(bits=64, machine=183)))
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        if body["action"] == "resolve_indirect":
+            return 200, {
+                "ok": True,
+                "status": "ok",
+                "actual_backend": "unicorn2",
+                "observed_edges": [
+                    {"br_offset": "0x1040", "target_offset": "0x1080", "hit_count": 3},
+                    {"br_offset": "0x1040", "target_offset": "0x10c0", "hit_count": 1},
+                ],
+            }
+        return 200, {"ok": True, "status": "ok", "trace_mode": body.get("trace_mode")}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(enabled=True, socket_dir=uds_dir, timeout_seconds=5.0, queue_wait_seconds=1.0)
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin, file_store=store)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            # 1. help 应包含 resolve_indirect
+            help_res = await tool.handler(action="help")
+            assert "resolve_indirect" in help_res["actions"]
+
+            # 2. 参数校验：缺失 / 空 / 超限 (>256) / 非法元素 / 非法 br_regs / 非法 max_hits_per_site
+            with pytest.raises(ToolInputError, match="br_offsets"):
+                await tool.handler(action="resolve_indirect", file_id=stored_so.file_id)
+            with pytest.raises(ToolInputError, match="br_offsets"):
+                await tool.handler(action="resolve_indirect", file_id=stored_so.file_id, args={"br_offsets": []})
+            with pytest.raises(ToolInputError, match="256"):
+                await tool.handler(
+                    action="resolve_indirect",
+                    file_id=stored_so.file_id,
+                    args={"br_offsets": [i * 4 for i in range(257)]},
+                )
+            with pytest.raises(ToolInputError, match="br_offsets"):
+                await tool.handler(
+                    action="resolve_indirect",
+                    file_id=stored_so.file_id,
+                    args={"br_offsets": ["not_hex"]},
+                )
+            with pytest.raises(ToolInputError, match="br_regs"):
+                await tool.handler(
+                    action="resolve_indirect",
+                    file_id=stored_so.file_id,
+                    args={"br_offsets": ["0x1040"], "br_regs": ["x8"]},
+                )
+            with pytest.raises(ToolInputError, match="max_hits_per_site"):
+                await tool.handler(
+                    action="resolve_indirect",
+                    file_id=stored_so.file_id,
+                    args={"br_offsets": ["0x1040"], "max_hits_per_site": 0},
+                )
+
+            # 3. 合法 resolve_indirect：强制 backend="unicorn2"，规范化去重 br_offsets，返回 observed_edges + hint
+            res = await tool.handler(
+                action="resolve_indirect",
+                file_id=stored_so.file_id,
+                entry="0x1000",
+                call_args=[1, 2],
+                limits={"max_insns": 50000},
+                args={
+                    "br_offsets": ["0x1040", 0x1040, "0x1100"],
+                    "br_regs": {"0x1040": "X8"},
+                    "max_hits_per_site": 32,
+                },
+            )
+            assert res["ok"] is True
+            assert res["sites_hooked"] == 2
+            assert res["sites_hit"] == 1
+            assert len(res["observed_edges"]) == 2
+            assert "apply_deobfuscation" in res["next_step_hint"]
+
+            spec = seen_specs[-1]
+            assert spec["action"] == "resolve_indirect"
+            assert spec["backend"] == "unicorn2"
+            assert spec["br_offsets"] == ["0x1040", "0x1100"]
+            assert spec["br_regs"] == {"0x1040": "x8"}
+            assert spec["max_hits_per_site"] == 32
+            assert spec["entry"] == "0x1000"
+            assert spec["args"] == [1, 2]
+            assert spec["limits"]["max_insns"] == 50000
+
+            # 4. trace 转发 trace_mode 与 br_offsets
+            tr = await tool.handler(
+                action="trace",
+                file_id=stored_so.file_id,
+                entry="0x1000",
+                args={"trace_mode": "indirect_branches", "br_offsets": [0x2000]},
+            )
+            assert tr["ok"] is True
+            tr_spec = seen_specs[-1]
+            assert tr_spec["action"] == "trace"
+            assert tr_spec["trace_mode"] == "indirect_branches"
+            assert tr_spec["br_offsets"] == ["0x2000"]
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_apk_dt_needed_sibling_extraction(tmp_path: Path, uds_dir: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    main_so = _make_elf64_with_dt_needed(
+        ["libc.so", "liblog.so", "libGLESv2.so", "libc++_shared.so", "libhelper.so", "libabsent.so"]
+    )
+    cpp_so = _make_elf_header(bits=64, machine=183) + b"CPP_SHARED_STUB"
+    helper_so = _make_elf_header(bits=64, machine=183) + b"HELPER_LIB_STUB"
+
+    apk_path = tmp_path / "bundle.apk"
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", b"<manifest/>")
+        zf.writestr("lib/arm64-v8a/libmain.so", main_so)
+        zf.writestr("lib/arm64-v8a/libc++_shared.so", cpp_so)
+        zf.writestr("lib/arm64-v8a/libhelper.so", helper_so)
+        # 不同 ABI 目录的同名库不应被提取
+        zf.writestr("lib/armeabi-v7a/libhelper.so", _make_elf_header(bits=32, machine=40))
+
+    apk_stored = store.add_export("bundle.apk", lambda s: s.write(apk_path.read_bytes()))
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        return 200, {"ok": True, "status": "ok"}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    files_mount="/files",
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin, file_store=store)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            r1 = await tool.handler(
+                action="unpack",
+                file_id=apk_stored.file_id,
+                args={"member": "lib/arm64-v8a/libmain.so"},
+            )
+            assert r1["ok"] is True
+            spec1 = seen_specs[-1]
+            siblings = spec1.get("sibling_libs")
+            assert isinstance(siblings, list)
+            assert len(siblings) == 2
+            assert siblings[0].startswith("/files/") and siblings[0].endswith("libc++_shared.so")
+            assert siblings[1].startswith("/files/") and siblings[1].endswith("libhelper.so")
+            # 确认磁盘上确实提取了正确字节
+            assert (store.root / siblings[0].removeprefix("/files/")).read_bytes() == cpp_so
+            assert (store.root / siblings[1].removeprefix("/files/")).read_bytes() == helper_so
+
+            # 幂等复用：再次调用同一 member，sibling_libs 路径完全一致
+            r2 = await tool.handler(
+                action="call",
+                file_id=apk_stored.file_id,
+                entry="0x100",
+                args={"member": "lib/arm64-v8a/libmain.so"},
+            )
+            assert r2["ok"] is True
+            assert seen_specs[-1]["sibling_libs"] == siblings
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
 

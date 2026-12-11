@@ -189,6 +189,9 @@ def test_write_tools_commit_successful_transactions(monkeypatch: pytest.MonkeyPa
         "function_create",
         "function_delete",
         "function_body_add",
+        "apply_deobfuscation",
+        "apply_unpack",
+        "revert_patch",
     ]
     assert tools["function_rename"]("program-1", "00400011", "worker")["name"] == "worker"
     assert tools["symbol_rename"]("program-1", "00400020", "target")["name"] == "target"

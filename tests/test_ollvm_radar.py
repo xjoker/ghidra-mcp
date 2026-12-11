@@ -13,6 +13,7 @@ from ghidra_mcp.ollvm_radar import (
     OllvmDecompileGuard,
     OllvmFunctionFinding,
     find_zero_write_bss_guards,
+    scan_arm32_ollvm_functions,
     scan_arm64_ollvm_functions,
     scan_program_ollvm,
     should_shield_decompile,
@@ -937,3 +938,190 @@ def test_decompile_function_shield_and_force_bypass(tmp_path: Path) -> None:
         assert "force=True" in res["next_step_hint"]
     finally:
         mirror.close()
+
+
+# ---------------------------------------------------------------------------
+# Tests: 5. ARM32 & Thumb/Thumb-2 OLLVM Radar Scanner
+# ---------------------------------------------------------------------------
+
+
+def _arm32_b(pc: int, target: int, cond: int = 0xE) -> int:
+    imm24 = ((target - (pc + 8)) >> 2) & 0x00FFFFFF
+    return ((cond & 0xF) << 28) | 0x0A000000 | imm24
+
+
+def _arm32_bx(rm: int, cond: int = 0xE) -> int:
+    return ((cond & 0xF) << 28) | 0x012FFF10 | (rm & 0xF)
+
+
+def _arm32_movw(rd: int, imm16: int, cond: int = 0xE) -> int:
+    imm4 = (imm16 >> 12) & 0xF
+    imm12 = imm16 & 0xFFF
+    return ((cond & 0xF) << 28) | 0x03000000 | (imm4 << 16) | ((rd & 0xF) << 12) | imm12
+
+
+def _arm32_movt(rd: int, imm16: int, cond: int = 0xE) -> int:
+    imm4 = (imm16 >> 12) & 0xF
+    imm12 = imm16 & 0xFFF
+    return ((cond & 0xF) << 28) | 0x03400000 | (imm4 << 16) | ((rd & 0xF) << 12) | imm12
+
+
+def _arm32_mov_u32(rd: int, val: int) -> list[int]:
+    return [_arm32_movw(rd, val & 0xFFFF), _arm32_movt(rd, (val >> 16) & 0xFFFF)]
+
+
+def _arm32_cmp_reg(rn: int, rm: int, cond: int = 0xE) -> int:
+    return ((cond & 0xF) << 28) | 0x01500000 | ((rn & 0xF) << 16) | (rm & 0xF)
+
+
+def _arm32_mov_cond(rd: int, rm: int, cond: int = 0x0) -> int:
+    return ((cond & 0xF) << 28) | 0x01A00000 | ((rd & 0xF) << 12) | (rm & 0xF)
+
+
+def _arm32_add_pc(rn: int, rm: int, cond: int = 0xE) -> int:
+    return ((cond & 0xF) << 28) | 0x0080F000 | ((rn & 0xF) << 16) | (rm & 0xF)
+
+
+def _thumb2_tbb(rn: int, rm: int) -> list[int]:
+    return [0xE8D0 | (rn & 0xF), 0xF000 | (rm & 0xF)]
+
+
+def _thumb2_tbh(rn: int, rm: int) -> list[int]:
+    return [0xE8D0 | (rn & 0xF), 0xF010 | (rm & 0xF)]
+
+
+def _thumb_bx(rm: int) -> int:
+    return 0x4700 | ((rm & 0xF) << 3)
+
+
+def _thumb2_b_w(pc: int, target: int) -> list[int]:
+    offset = target - (pc + 4)
+    s_bit = 1 if offset < 0 else 0
+    imm25 = offset & ((1 << 25) - 1)
+    i1 = (imm25 >> 23) & 1
+    i2 = (imm25 >> 22) & 1
+    j1 = (~(i1 ^ s_bit)) & 1
+    j2 = (~(i2 ^ s_bit)) & 1
+    imm10 = (imm25 >> 12) & 0x3FF
+    imm11 = (imm25 >> 1) & 0x7FF
+    hw1 = 0xF000 | (s_bit << 10) | imm10
+    hw2 = 0x9000 | (j1 << 13) | (j2 << 11) | imm11
+    return [hw1, hw2]
+
+
+def _thumb2_movw(rd: int, imm16: int) -> list[int]:
+    imm4 = (imm16 >> 12) & 0xF
+    i = (imm16 >> 11) & 1
+    imm3 = (imm16 >> 8) & 0x7
+    imm8 = imm16 & 0xFF
+    return [0xF240 | (i << 10) | imm4, (imm3 << 12) | ((rd & 0xF) << 8) | imm8]
+
+
+def _thumb2_movt(rd: int, imm16: int) -> list[int]:
+    imm4 = (imm16 >> 12) & 0xF
+    i = (imm16 >> 11) & 1
+    imm3 = (imm16 >> 8) & 0x7
+    imm8 = imm16 & 0xFF
+    return [0xF2C0 | (i << 10) | imm4, (imm3 << 12) | ((rd & 0xF) << 8) | imm8]
+
+
+def _thumb2_mov_u32(rd: int, val: int) -> list[int]:
+    return _thumb2_movw(rd, val & 0xFFFF) + _thumb2_movt(rd, (val >> 16) & 0xFFFF)
+
+
+def test_scan_arm32_ollvm_cff_and_indirect_branches() -> None:
+    base_va = 0x20000
+    state_ids = [0x6A3F19B2, 0xC7E4821D, 0x91B5D42E, 0x3E7C28A5, 0xF2196D4B, 0x84A1E379, 0x5D289F13, 0xB64C71E8]
+    insns: list[int] = []
+    insns.extend(_arm32_mov_u32(4, state_ids[0]))
+    disp_pc = base_va + len(insns) * 4
+    # Dispatcher: CMP+B.EQ chain + indirect jump BX r3 + ADD pc, pc, r1
+    for sid in state_ids:
+        insns.extend(_arm32_mov_u32(5, sid))
+        insns.append(_arm32_cmp_reg(4, 5))
+        cur = base_va + len(insns) * 4
+        insns.append(_arm32_b(cur, cur + 16, cond=0x0))  # B.EQ
+    insns.append(_arm32_bx(3))
+    insns.append(_arm32_add_pc(15, 1))
+    # Flattened cases jumping back to disp_pc with conditional MOV
+    for i in range(8):
+        insns.extend(_arm32_mov_u32(6, state_ids[(i + 1) % len(state_ids)]))
+        insns.append(_arm32_mov_cond(4, 6, cond=0x0))
+        cur = base_va + len(insns) * 4
+        insns.append(_arm32_b(cur, disp_pc, cond=0xE))
+    insns.append(_arm32_bx(14))  # BX LR return (must NOT count as indirect branch)
+    code = _pack(insns)
+
+    findings = scan_arm32_ollvm_functions(
+        code, [(base_va, base_va + len(code), "arm32_cff")], base_address=base_va, thumb=False
+    )
+    assert len(findings) == 1
+    f = findings[0]
+    assert f.backedge_count == 8
+    assert f.top1_backedge_count == 8
+    assert disp_pc in f.dispatcher_candidates
+    assert f.state_const_count >= 12
+    assert f.cmp_bcond_count == 8
+    assert f.indirect_branch_count == 2  # BX r3 + ADD pc, excluding BX LR
+    assert f.cff_score >= 75
+    assert "CFF" in f.tags
+
+    # Also verify scan_program_ollvm(..., arch="arm32") dispatches properly (auto-detecting ARM32 vs Thumb)
+    res = scan_program_ollvm(code, [(base_va, base_va + len(code), "arm32_cff")], base_address=base_va, arch="arm32")
+    assert res["total"] == 1
+    assert res["findings"][0]["metrics"]["indirect_branch_count"] == 2
+
+
+def test_scan_thumb_ollvm_tbb_tbh_bx_and_bw_backedges() -> None:
+    base_va = 0x30000
+    state_ids = [0x6A3F19B2, 0xC7E4821D, 0x91B5D42E, 0x3E7C28A5, 0xF2196D4B, 0x84A1E379]
+    hws: list[int] = []
+    hws.extend(_thumb2_mov_u32(4, state_ids[0]))
+    disp_pc = base_va + len(hws) * 2
+
+    # Dispatcher with TBB, TBH, and BX r3
+    hws.extend(_thumb2_tbb(15, 0))
+    hws.extend(_thumb2_tbh(15, 1))
+    hws.append(_thumb_bx(3))
+
+    # Flattened cases with MOVW+MOVT, IT block, and 32-bit B.W back-edges to disp_pc
+    for i in range(8):
+        hws.extend(_thumb2_mov_u32(5, state_ids[i % len(state_ids)]))
+        hws.append(0x42AC)  # CMP r4, r5 (16-bit)
+        hws.append(0xBF08)  # IT EQ
+        cur = base_va + len(hws) * 2
+        hws.extend(_thumb2_b_w(cur, disp_pc))
+
+    hws.append(_thumb_bx(14))  # BX LR return (must NOT count as indirect branch)
+    code = struct.pack(f"<{len(hws)}H", *hws)
+
+    # 1. Explicit Thumb scan
+    findings = scan_arm32_ollvm_functions(
+        code, [(base_va | 1, base_va + len(code), "thumb_cff")], base_address=base_va, thumb=True
+    )
+    assert len(findings) == 1
+    f = findings[0]
+    assert f.backedge_count == 8
+    assert f.top1_backedge_count == 8
+    assert disp_pc in f.dispatcher_candidates
+    assert f.indirect_branch_count == 3  # TBB + TBH + BX r3 (BX LR excluded)
+    assert f.state_const_count >= 6
+    assert f.csel_count == 8  # IT blocks
+    assert f.cff_score >= 70
+    assert "CFF" in f.tags
+
+    # 2. Auto-detect Thumb via SeedCatalog(arch="arm") in scan_program_ollvm(..., arch="auto")
+    catalog = SeedCatalog(
+        format="elf",
+        arch="arm",
+        image_base=base_va,
+        functions=(SeedFunction(entry=base_va, end=base_va + len(code), name="thumb_auto", source="elf_symtab"),),
+        data_in_code=(),
+        file_size=len(code),
+        file_mtime_ns=0,
+    )
+    prog_res = scan_program_ollvm(code, catalog, base_address=base_va, arch="auto")
+    assert prog_res["total"] == 1
+    assert prog_res["findings"][0]["name"] == "thumb_auto"
+    assert prog_res["findings"][0]["metrics"]["indirect_branch_count"] == 3
+    assert prog_res["findings"][0]["cff_score"] >= 70

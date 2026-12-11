@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import inspect
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import struct
 from typing import Any
 
@@ -38,13 +38,55 @@ _EMULATE_ANNOTATIONS = ToolAnnotations(
 )
 
 _UNIDBG_ACTIONS = frozenset(
-    {"unpack", "call", "batch_oracle", "dump", "trace", "rules", "unquarantine", "status", "help"}
+    {
+        "unpack",
+        "call",
+        "batch_oracle",
+        "dump",
+        "trace",
+        "resolve_indirect",
+        "rules",
+        "unquarantine",
+        "status",
+        "help",
+    }
 )
 _SUPPORTED_ARCHES = frozenset({"arm64", "arm32"})
 _SUPPORTED_PLATFORMS = frozenset({"android", "ios"})
 _SUPPORTED_BACKENDS = frozenset({"dynarmic", "unicorn2"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
+_MAX_BR_OFFSETS = 256
+_MAX_HITS_PER_SITE = 4096
+_MAX_SIBLING_LIBS = 8
+_MAX_SIBLING_LIB_BYTES = 32 * 1024 * 1024
+_MAX_ELF_DYNAMIC_BYTES = 256 * 1024
+_MAX_ELF_STRTAB_BYTES = 4 * 1024 * 1024
+_ANDROID_SYSTEM_LIBS = frozenset(
+    {
+        "libc.so",
+        "libm.so",
+        "libdl.so",
+        "liblog.so",
+        "libz.so",
+        "libandroid.so",
+        "libEGL.so",
+        "libOpenSLES.so",
+        "libjnigraphics.so",
+        "libmediandk.so",
+        "libcamera2ndk.so",
+        "libaaudio.so",
+        "libnativewindow.so",
+        "libsync.so",
+        "libvulkan.so",
+        "libstdc++.so",
+        "libneuralnetworks.so",
+        "libbinder_ndk.so",
+        "libicuuc.so",
+        "libicui18n.so",
+    }
+)
+_ANDROID_SYSTEM_LIB_PREFIXES = ("libGLES",)
 _ELF_MAGIC = b"\x7fELF"
 _ELFCLASS32 = 1
 _ELFCLASS64 = 2
@@ -111,8 +153,37 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
             },
             "trace": {
                 "required": ["(target OR file_id OR program_id)", "entry"],
-                "optional": ["call_args", "arch", "platform", "profile", "rules", "auto_stub", "limits(max_insns,timeout_ms)"],
-                "summary": "启用 Unicorn2 后端执行带指令上限的轻量追踪。",
+                "optional": [
+                    "call_args",
+                    "trace_mode",
+                    "br_offsets",
+                    "br_regs",
+                    "max_hits_per_site",
+                    "arch",
+                    "platform",
+                    "profile",
+                    "rules",
+                    "auto_stub",
+                    "limits(max_insns,timeout_ms)",
+                ],
+                "summary": "启用 Unicorn2 后端执行带指令上限的轻量追踪（支持 trace_mode 与定向 br_offsets）。",
+            },
+            "resolve_indirect": {
+                "required": ["(target OR file_id OR program_id)", "br_offsets(1..256)"],
+                "optional": [
+                    "br_regs",
+                    "entry",
+                    "call_args",
+                    "max_hits_per_site",
+                    "arch",
+                    "platform",
+                    "profile",
+                    "apk_path",
+                    "rules",
+                    "auto_stub",
+                    "limits",
+                ],
+                "summary": "在 Unicorn2 后端针对指定 br_offsets 注册单指令钩子，动态采集间接跳转目标 observed_edges，可回灌 edit(action='apply_deobfuscation')。",
             },
             "rules": {
                 "required": [],
@@ -235,6 +306,258 @@ class _ResolvedTarget:
     sha256: str | None = None
     local_path: Path | None = None
     apk_path: str | None = None
+    sibling_libs: tuple[str, ...] = ()
+
+
+def _is_system_android_lib(name: str) -> bool:
+    """判断库名是否为 Android 标准系统库（无需从 APK 同目录提取）。"""
+
+    if name in _ANDROID_SYSTEM_LIBS:
+        return True
+    return any(name.startswith(prefix) for prefix in _ANDROID_SYSTEM_LIB_PREFIXES)
+
+
+def _read_cstr(blob: bytes, offset: int) -> str:
+    if offset < 0 or offset >= len(blob):
+        return ""
+    end = blob.find(b"\x00", offset)
+    raw = blob[offset:] if end == -1 else blob[offset:end]
+    if not raw or len(raw) > 256:
+        return ""
+    return raw.decode("utf-8", errors="ignore").strip()
+
+
+def _parse_elf_dt_needed(path: Path) -> list[str]:
+    """轻量纯 Python ELF DT_NEEDED 解析器（零外部依赖，支持 ELF32/64 LE/BE，严格有界 <1ms）。"""
+
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return []
+    if file_size < 52:
+        return []
+
+    try:
+        with path.open("rb") as stream:
+            ehdr = stream.read(64)
+            if len(ehdr) < 52 or ehdr[:4] != _ELF_MAGIC:
+                return []
+            ei_class = ehdr[4]
+            ei_data = ehdr[5]
+            if ei_data == _ELFDATA2LSB:
+                endian = "<"
+            elif ei_data == _ELFDATA2MSB:
+                endian = ">"
+            else:
+                return []
+
+            if ei_class == _ELFCLASS32:
+                e_phoff, e_shoff = struct.unpack_from(f"{endian}II", ehdr, 28)
+                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(f"{endian}HHHH", ehdr, 42)
+                is_64 = False
+            elif ei_class == _ELFCLASS64 and len(ehdr) >= 64:
+                e_phoff, e_shoff = struct.unpack_from(f"{endian}QQ", ehdr, 32)
+                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(f"{endian}HHHH", ehdr, 54)
+                is_64 = True
+            else:
+                return []
+
+            needed_offsets: list[int] = []
+            strtab_bytes: bytes = b""
+
+            # 1. 优先通过 Program Headers (PT_DYNAMIC + PT_LOAD) 解析（兼容无节头表的 stripped .so）
+            if e_phoff > 0 and 0 < e_phnum <= 256 and e_phentsize >= (56 if is_64 else 32):
+                ph_total = e_phnum * e_phentsize
+                if e_phoff + ph_total <= file_size:
+                    stream.seek(e_phoff)
+                    ph_data = stream.read(ph_total)
+                    pt_loads: list[tuple[int, int, int]] = []
+                    dyn_off = 0
+                    dyn_filesz = 0
+                    for i in range(e_phnum):
+                        off = i * e_phentsize
+                        if is_64:
+                            p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                                f"{endian}IIQQQQ", ph_data, off
+                            )
+                        else:
+                            p_type, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                                f"{endian}IIIII", ph_data, off
+                            )
+                        if p_type == 1 and p_filesz > 0:  # PT_LOAD
+                            pt_loads.append((p_vaddr, p_vaddr + p_filesz, p_offset))
+                        elif p_type == 2 and p_filesz > 0:  # PT_DYNAMIC
+                            dyn_off = p_offset
+                            dyn_filesz = p_filesz
+
+                    if dyn_off > 0 and dyn_filesz > 0 and dyn_off < file_size:
+                        read_dyn = min(dyn_filesz, _MAX_ELF_DYNAMIC_BYTES, file_size - dyn_off)
+                        stream.seek(dyn_off)
+                        dyn_data = stream.read(read_dyn)
+                        entry_sz = 16 if is_64 else 8
+                        fmt = f"{endian}qQ" if is_64 else f"{endian}iI"
+                        strtab_vaddr: int | None = None
+                        strsz: int | None = None
+                        max_entries = min(len(dyn_data) // entry_sz, 4096)
+                        for i in range(max_entries):
+                            d_tag, d_val = struct.unpack_from(fmt, dyn_data, i * entry_sz)
+                            if d_tag == 0:  # DT_NULL
+                                break
+                            if d_tag == 1:  # DT_NEEDED
+                                needed_offsets.append(d_val)
+                            elif d_tag == 5:  # DT_STRTAB
+                                strtab_vaddr = d_val
+                            elif d_tag == 10:  # DT_STRSZ
+                                strsz = d_val
+
+                        if needed_offsets and strtab_vaddr is not None:
+                            strtab_file_off: int | None = None
+                            for v_start, v_end, f_off in pt_loads:
+                                if v_start <= strtab_vaddr < v_end:
+                                    strtab_file_off = f_off + (strtab_vaddr - v_start)
+                                    break
+                            if strtab_file_off is None and strtab_vaddr < file_size:
+                                strtab_file_off = strtab_vaddr
+                            if strtab_file_off is not None and 0 <= strtab_file_off < file_size:
+                                limit = strsz if (strsz is not None and strsz > 0) else (file_size - strtab_file_off)
+                                read_str = min(limit, _MAX_ELF_STRTAB_BYTES, file_size - strtab_file_off)
+                                stream.seek(strtab_file_off)
+                                strtab_bytes = stream.read(read_str)
+
+            # 2. 回退：通过 Section Headers (SHT_DYNAMIC + sh_link -> .dynstr) 解析
+            if (not needed_offsets or not strtab_bytes) and (
+                e_shoff > 0 and 0 < e_shnum <= 4096 and e_shentsize >= (64 if is_64 else 40)
+            ):
+                sh_total = e_shnum * e_shentsize
+                if e_shoff + sh_total <= file_size:
+                    stream.seek(e_shoff)
+                    sh_data = stream.read(sh_total)
+                    for i in range(e_shnum):
+                        off = i * e_shentsize
+                        if is_64:
+                            sh_type = struct.unpack_from(f"{endian}I", sh_data, off + 4)[0]
+                            if sh_type != 6:  # SHT_DYNAMIC
+                                continue
+                            sh_offset, sh_size, sh_link = struct.unpack_from(f"{endian}QQI", sh_data, off + 24)
+                        else:
+                            sh_type = struct.unpack_from(f"{endian}I", sh_data, off + 4)[0]
+                            if sh_type != 6:  # SHT_DYNAMIC
+                                continue
+                            sh_offset, sh_size, sh_link = struct.unpack_from(f"{endian}III", sh_data, off + 16)
+
+                        if not (0 <= sh_link < e_shnum) or sh_offset >= file_size or sh_size <= 0:
+                            continue
+                        link_off = sh_link * e_shentsize
+                        if is_64:
+                            str_offset, str_size = struct.unpack_from(f"{endian}QQ", sh_data, link_off + 24)
+                        else:
+                            str_offset, str_size = struct.unpack_from(f"{endian}II", sh_data, link_off + 16)
+                        if str_offset >= file_size or str_size <= 0:
+                            continue
+
+                        read_dyn = min(sh_size, _MAX_ELF_DYNAMIC_BYTES, file_size - sh_offset)
+                        stream.seek(sh_offset)
+                        dyn_data = stream.read(read_dyn)
+                        entry_sz = 16 if is_64 else 8
+                        fmt = f"{endian}qQ" if is_64 else f"{endian}iI"
+                        needed_offsets = []
+                        for j in range(min(len(dyn_data) // entry_sz, 4096)):
+                            d_tag, d_val = struct.unpack_from(fmt, dyn_data, j * entry_sz)
+                            if d_tag == 0:
+                                break
+                            if d_tag == 1:
+                                needed_offsets.append(d_val)
+
+                        if needed_offsets:
+                            read_str = min(str_size, _MAX_ELF_STRTAB_BYTES, file_size - str_offset)
+                            stream.seek(str_offset)
+                            strtab_bytes = stream.read(read_str)
+                            break
+    except (OSError, struct.error):
+        return []
+
+    if not needed_offsets or not strtab_bytes:
+        return []
+
+    libs: list[str] = []
+    seen: set[str] = set()
+    for str_off in needed_offsets:
+        lib_name = _read_cstr(strtab_bytes, str_off)
+        if not lib_name or "/" in lib_name or "\\" in lib_name or ".." in lib_name:
+            continue
+        if lib_name not in seen:
+            seen.add(lib_name)
+            libs.append(lib_name)
+    return libs
+
+
+def _extract_sibling_dt_needed(
+    file_store: Any,
+    *,
+    parent: Any,
+    member: str,
+    local_path: Path,
+    mount: str,
+) -> tuple[str, ...]:
+    """从同一归档 ABI 目录自动幂等提取 ELF 依赖的非系统 DT_NEEDED 兄弟库（上限 8 个、单个 <=32 MiB）。"""
+
+    posix = PurePosixPath(member)
+    abi_dir = posix.parent.as_posix()
+    if not abi_dir or abi_dir == ".":
+        return ()
+    self_name = posix.name
+
+    needed = _parse_elf_dt_needed(local_path)
+    candidates = [
+        lib for lib in needed if lib != self_name and not _is_system_android_lib(lib)
+    ]
+    if not candidates:
+        return ()
+
+    blob_fn = getattr(file_store, "blob_path", None)
+    if not callable(blob_fn):
+        return ()
+    try:
+        parent_blob = Path(blob_fn(parent.file_id))
+    except Exception:
+        return ()
+    if not parent_blob.is_file():
+        return ()
+
+    try:
+        with archives.open_zip(parent_blob) as zf:
+            info_by_name = {info.filename: info for info in zf.infolist() if not info.is_dir()}
+    except (ArchiveError, OSError):
+        return ()
+
+    find_extracted = getattr(file_store, "find_extracted", None)
+    sibling_mounts: list[str] = []
+    for lib in candidates:
+        if len(sibling_mounts) >= _MAX_SIBLING_LIBS:
+            break
+        sibling_member = f"{abi_dir}/{lib}"
+        info = info_by_name.get(sibling_member)
+        if info is None or info.file_size <= 0 or info.file_size > _MAX_SIBLING_LIB_BYTES:
+            continue
+
+        stored_sibling = find_extracted(parent.file_id, sibling_member) if callable(find_extracted) else None
+        if stored_sibling is None:
+            try:
+                extracted_list = archives.extract(
+                    file_store,
+                    parent,
+                    [sibling_member],
+                    max_bytes=_MAX_SIBLING_LIB_BYTES,
+                )
+            except ArchiveError:
+                continue
+            if not extracted_list:
+                continue
+            stored_sibling = extracted_list[0].stored
+
+        sibling_mounts.append(f"{mount}/{stored_sibling.file_id}/data/{stored_sibling.name}")
+
+    return tuple(sibling_mounts)
 
 
 def _sniff_binary_target(path: Path) -> tuple[str | None, str | None]:
@@ -453,6 +776,7 @@ def _resolve_target_and_sha(
     resolved_sha = str(sha256 or "").strip().lower() or None
     resolved_apk_path = str(apk_path or "").strip() or None
     local_path: Path | None = None
+    resolved_siblings: tuple[str, ...] = ()
 
     def _mount_path(stored: Any) -> str:
         return f"{mount}/{stored.file_id}/data/{stored.name}"
@@ -472,37 +796,60 @@ def _resolve_target_and_sha(
     def _resolve_from_file_id(
         fid: str,
         mem: str | None,
-    ) -> tuple[str, str | None, Path | None, str | None]:
+    ) -> tuple[str, str | None, Path | None, str | None, tuple[str, ...]]:
         stored = file_store.get(fid.strip())
         if mem:
             inferred_apk = _mount_path(stored)
             extracted = _extract_archive_member(file_store, stored, mem)
+            extracted_local = _blob_path(extracted.file_id)
+            siblings: tuple[str, ...] = ()
+            if extracted_local is not None:
+                siblings = _extract_sibling_dt_needed(
+                    file_store,
+                    parent=stored,
+                    member=mem,
+                    local_path=extracted_local,
+                    mount=mount,
+                )
             return (
                 _mount_path(extracted),
                 extracted.sha256,
-                _blob_path(extracted.file_id),
+                extracted_local,
                 inferred_apk,
+                siblings,
             )
         inferred_apk: str | None = None
+        siblings = ()
         parent_id = getattr(stored, "parent_file_id", None)
+        stored_local = _blob_path(stored.file_id)
         if isinstance(parent_id, str) and parent_id.strip():
             try:
                 parent = file_store.get(parent_id)
                 if getattr(getattr(parent, "format", None), "archive", False):
                     inferred_apk = _mount_path(parent)
+                    stored_member = getattr(stored, "parent_member", None) or getattr(stored, "member", None)
+                    if isinstance(stored_member, str) and stored_member.strip() and stored_local is not None:
+                        siblings = _extract_sibling_dt_needed(
+                            file_store,
+                            parent=parent,
+                            member=stored_member.strip(),
+                            local_path=stored_local,
+                            mount=mount,
+                        )
             except Exception:
                 pass
         return (
             _mount_path(stored),
             stored.sha256,
-            _blob_path(stored.file_id),
+            stored_local,
             inferred_apk,
+            siblings,
         )
 
     norm_member = str(member).strip() if isinstance(member, str) and member.strip() else None
 
     if file_id and file_store is not None:
-        fid_target, fid_sha, fid_local, fid_apk = _resolve_from_file_id(str(file_id), norm_member)
+        fid_target, fid_sha, fid_local, fid_apk, fid_siblings = _resolve_from_file_id(str(file_id), norm_member)
         if resolved_target:
             same_target = resolved_target == fid_target
             if not same_target and fid_local is not None:
@@ -528,6 +875,8 @@ def _resolve_target_and_sha(
             local_path = fid_local
         if not resolved_apk_path and fid_apk:
             resolved_apk_path = fid_apk
+        if not resolved_siblings and fid_siblings:
+            resolved_siblings = fid_siblings
 
     if program_id and workspace is not None and (not resolved_target or not resolved_sha or local_path is None):
         source, meta = _lookup_program_source(workspace, str(program_id))
@@ -548,7 +897,7 @@ def _resolve_target_and_sha(
 
         if src_file_id and file_store is not None:
             try:
-                fid_target, fid_sha, fid_local, fid_apk = _resolve_from_file_id(src_file_id, src_member)
+                fid_target, fid_sha, fid_local, fid_apk, fid_siblings = _resolve_from_file_id(src_file_id, src_member)
             except FileStoreError as exc:
                 raise ToolInputError(
                     f"无法从文件存储解析 program_id='{program_id}' 对应的源文件"
@@ -561,6 +910,8 @@ def _resolve_target_and_sha(
                 local_path = fid_local
             if not resolved_apk_path and fid_apk:
                 resolved_apk_path = fid_apk
+            if not resolved_siblings and fid_siblings:
+                resolved_siblings = fid_siblings
         elif isinstance(source, Mapping) and isinstance(source.get("binary_path"), str) and source["binary_path"].strip():
             binary_path = source["binary_path"].strip()
             if not resolved_target:
@@ -587,6 +938,7 @@ def _resolve_target_and_sha(
         sha256=resolved_sha,
         local_path=local_path,
         apk_path=resolved_apk_path,
+        sibling_libs=resolved_siblings,
     )
 
 
@@ -650,6 +1002,78 @@ def _resolve_arch_platform(
     return eff_arch, eff_platform, arch_auto_corrected, platform_auto_corrected
 
 
+def _parse_offset_value(raw: Any) -> int:
+    """解析非负偏移量（int 或 0x 十六进制/十进制字符串），非法时抛 ToolInputError。"""
+
+    if isinstance(raw, bool):
+        raise ToolInputError("br_offsets 元素必须为非负整数或十六进制偏移字符串")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ToolInputError("br_offsets 元素不得为负数")
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ToolInputError("br_offsets 元素不得为空字符串")
+        try:
+            val = int(text, 0)
+        except ValueError:
+            raise ToolInputError("br_offsets 元素必须为非负整数或十六进制偏移字符串") from None
+        if val < 0:
+            raise ToolInputError("br_offsets 元素不得为负数")
+        return val
+    raise ToolInputError("br_offsets 元素必须为非负整数或十六进制偏移字符串")
+
+
+def _normalize_br_offsets(raw: Any, *, required: bool) -> list[str] | None:
+    """校验并规范化间接跳转偏移列表为去重后的 0x 小写十六进制字符串（最多 256 项）。"""
+
+    if raw is None:
+        if required:
+            raise ToolInputError("resolve_indirect 操作必须提供非空 br_offsets 偏移列表（最多 256 项）")
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ToolInputError("br_offsets 必须为偏移量列表（例如 ['0x1234', 0x5678]）")
+    if not raw:
+        if required:
+            raise ToolInputError("resolve_indirect 操作必须提供非空 br_offsets 偏移列表（最多 256 项）")
+        return []
+    if len(raw) > _MAX_BR_OFFSETS:
+        raise ToolInputError("br_offsets 最多支持 256 个间接跳转站点")
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        off = _parse_offset_value(item)
+        key = f"0x{off:x}"
+        if key not in seen:
+            seen.add(key)
+            normalized.append(key)
+    return normalized
+
+
+def _normalize_br_regs(raw: Any) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ToolInputError("br_regs 必须为偏移到寄存器名的字典映射")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        off = _parse_offset_value(k)
+        if not isinstance(v, str) or not v.strip():
+            raise ToolInputError("br_regs 的寄存器名必须为非空字符串")
+        out[f"0x{off:x}"] = v.strip().lower()
+    return out
+
+
+def _normalize_max_hits_per_site(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= _MAX_HITS_PER_SITE):
+        raise ToolInputError("max_hits_per_site 必须为 1 到 4096 之间的整数")
+    return raw
+
+
 def _build_job_spec(
     *,
     action: str,
@@ -666,6 +1090,11 @@ def _build_job_spec(
     limits: Mapping[str, Any] | None,
     extra: Mapping[str, Any],
     outbox_dir: Path | None,
+    sibling_libs: Sequence[str] | None = None,
+    br_offsets: Sequence[str] | None = None,
+    br_regs: Mapping[str, str] | None = None,
+    max_hits_per_site: int | None = None,
+    trace_mode: str | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "action": action,
@@ -677,25 +1106,38 @@ def _build_job_spec(
     }
     if apk_path:
         spec["apk_path"] = str(apk_path).strip()
+    if sibling_libs:
+        spec["sibling_libs"] = list(sibling_libs)
     if entry:
         spec["entry"] = str(entry).strip()
     if call_args is not None:
         spec["args"] = list(call_args)
     if batch_args is not None:
         spec["batch_args"] = list(batch_args)
+    if br_offsets is not None:
+        spec["br_offsets"] = list(br_offsets)
+    if br_regs:
+        spec["br_regs"] = dict(br_regs)
+    if max_hits_per_site is not None:
+        spec["max_hits_per_site"] = max_hits_per_site
+    if trace_mode:
+        spec["trace_mode"] = trace_mode
     if isinstance(rules, Mapping) and rules:
         spec["rules"] = dict(rules)
     if isinstance(limits, Mapping) and limits:
         spec["limits"] = dict(limits)
     if outbox_dir is not None:
         spec["outbox_dir"] = "/outbox"
-    raw_backend = extra.get("backend")
-    if raw_backend is not None and str(raw_backend).strip():
-        norm_backend = str(raw_backend).strip().lower()
-        if norm_backend not in _SUPPORTED_BACKENDS:
-            available = ", ".join(sorted(_SUPPORTED_BACKENDS))
-            raise ToolInputError(f"不支持的 backend，可选：{available}")
-        spec["backend"] = norm_backend
+    if action == "resolve_indirect":
+        spec["backend"] = "unicorn2"
+    else:
+        raw_backend = extra.get("backend")
+        if raw_backend is not None and str(raw_backend).strip():
+            norm_backend = str(raw_backend).strip().lower()
+            if norm_backend not in _SUPPORTED_BACKENDS:
+                available = ", ".join(sorted(_SUPPORTED_BACKENDS))
+                raise ToolInputError(f"不支持的 backend，可选：{available}")
+            spec["backend"] = norm_backend
     for passthrough in ("address", "size", "module", "jni_class", "jni_method"):
         if passthrough in extra and extra[passthrough] is not None:
             spec[passthrough] = extra[passthrough]
@@ -786,6 +1228,10 @@ async def _dispatch_unidbg_action(
     sha256: str | None = None,
     package_name: str | None = None,
     timeout_seconds: float | None = None,
+    br_offsets: list[Any] | None = None,
+    br_regs: dict[str, Any] | None = None,
+    max_hits_per_site: int | None = None,
+    trace_mode: str | None = None,
     args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     act = str(action or "").strip().lower()
@@ -827,6 +1273,10 @@ async def _dispatch_unidbg_action(
     eff_call_args = call_args if call_args is not None else extra.get("call_args")
     eff_batch_args = batch_args if batch_args is not None else extra.get("batch_args")
     eff_open = bool(open or extra.get("open", False))
+    eff_br_offsets_raw = br_offsets if br_offsets is not None else extra.get("br_offsets")
+    eff_br_regs_raw = br_regs if br_regs is not None else extra.get("br_regs")
+    eff_max_hits_raw = max_hits_per_site if max_hits_per_site is not None else extra.get("max_hits_per_site")
+    eff_trace_mode_raw = trace_mode if trace_mode is not None else extra.get("trace_mode")
 
     if act in {"call", "batch_oracle", "trace"} and not (eff_entry and str(eff_entry).strip()):
         raise ToolInputError("call / batch_oracle / trace 操作必须提供非空 entry（符号名、JNI 方法或偏移）")
@@ -834,6 +1284,27 @@ async def _dispatch_unidbg_action(
     if act == "batch_oracle":
         if not isinstance(eff_batch_args, Sequence) or isinstance(eff_batch_args, (str, bytes)) or not eff_batch_args:
             raise ToolInputError("batch_oracle 操作必须提供非空 batch_args 参数列表")
+
+    norm_br_offsets: list[str] | None = None
+    norm_br_regs: dict[str, str] | None = None
+    norm_max_hits: int | None = None
+    norm_trace_mode: str | None = None
+
+    if act == "resolve_indirect":
+        norm_br_offsets = _normalize_br_offsets(eff_br_offsets_raw, required=True)
+        norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
+        norm_max_hits = _normalize_max_hits_per_site(eff_max_hits_raw)
+    elif act == "trace":
+        if eff_trace_mode_raw is not None:
+            if not isinstance(eff_trace_mode_raw, str) or not eff_trace_mode_raw.strip():
+                raise ToolInputError("trace_mode 必须为非空字符串")
+            norm_trace_mode = eff_trace_mode_raw.strip()
+        if eff_br_offsets_raw is not None:
+            norm_br_offsets = _normalize_br_offsets(eff_br_offsets_raw, required=False)
+        if eff_br_regs_raw is not None:
+            norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
+        if eff_max_hits_raw is not None:
+            norm_max_hits = _normalize_max_hits_per_site(eff_max_hits_raw)
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
@@ -879,6 +1350,11 @@ async def _dispatch_unidbg_action(
         limits=limits if isinstance(limits, Mapping) else (extra.get("limits") if isinstance(extra.get("limits"), Mapping) else None),
         extra=extra,
         outbox_dir=plugin.config.outbox_dir,
+        sibling_libs=resolved.sibling_libs or None,
+        br_offsets=norm_br_offsets,
+        br_regs=norm_br_regs,
+        max_hits_per_site=norm_max_hits,
+        trace_mode=norm_trace_mode,
     )
 
     # 严格锁外：此处绝不持有任何 ProgramLocks！
@@ -892,6 +1368,25 @@ async def _dispatch_unidbg_action(
         result["arch_auto_corrected"] = arch_auto_corrected
     if platform_auto_corrected is not None:
         result["platform_auto_corrected"] = platform_auto_corrected
+
+    if act == "resolve_indirect":
+        observed = result.get("observed_edges")
+        if not isinstance(observed, list):
+            observed = []
+            result["observed_edges"] = observed
+        if "sites_hooked" not in result:
+            result["sites_hooked"] = len(norm_br_offsets or ())
+        if "sites_hit" not in result:
+            hit_sites = {
+                str(edge.get("br_offset"))
+                for edge in observed
+                if isinstance(edge, Mapping) and edge.get("br_offset") is not None
+            }
+            result["sites_hit"] = len(hit_sites)
+        result.setdefault(
+            "next_step_hint",
+            "可将 observed_edges 传入 edit(action='apply_deobfuscation') 写回 Ghidra 间接跳转引用（RefType.COMPUTED_JUMP）",
+        )
 
     ingest_on_error = bool(extra.get("ingest_on_error", False))
     status_lower = str(result.get("status") or "").strip().lower()
@@ -959,6 +1454,9 @@ def build_emu_sandbox_api(
     def trace(**kwargs: Any) -> dict[str, Any]:
         return _call("trace", **kwargs)
 
+    def resolve_indirect(**kwargs: Any) -> dict[str, Any]:
+        return _call("resolve_indirect", **kwargs)
+
     def rules(**kwargs: Any) -> dict[str, Any]:
         return _call("rules", **kwargs)
 
@@ -974,6 +1472,7 @@ def build_emu_sandbox_api(
         "batch_oracle": batch_oracle,
         "dump": dump,
         "trace": trace,
+        "resolve_indirect": resolve_indirect,
         "rules": rules,
         "status": status,
         "help": help_info,
@@ -1016,6 +1515,10 @@ def register_unidbg_plugin_tools(
         sha256: str | None = None,
         package_name: str | None = None,
         timeout_seconds: float | None = None,
+        br_offsets: list[Any] | None = None,
+        br_regs: dict[str, Any] | None = None,
+        max_hits_per_site: int | None = None,
+        trace_mode: str | None = None,
         args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _dispatch_unidbg_action(
@@ -1041,6 +1544,10 @@ def register_unidbg_plugin_tools(
             sha256=sha256,
             package_name=package_name,
             timeout_seconds=timeout_seconds,
+            br_offsets=br_offsets,
+            br_regs=br_regs,
+            max_hits_per_site=max_hits_per_site,
+            trace_mode=trace_mode,
             args=args,
         )
 
@@ -1055,7 +1562,9 @@ def register_unidbg_plugin_tools(
                 "按 action 分发：unpack（执行 .init_array/JNI_OnLoad 脱壳并提取解密内存与字符串）、"
                 "call（调用指定导出函数/JNI 方法/偏移）、batch_oracle（批量参数预言机）、"
                 "dump（转储内存到共享 outbox 并自动入库返回 file_id，open=True 时自动打开）、"
-                "trace（Unicorn2 指令上限追踪）、rules（按 sha256/package_name 持久化声明式 JSON JNI stub 规则）、"
+                "trace（Unicorn2 指令上限追踪，支持 trace_mode 与 br_offsets）、"
+                "resolve_indirect（Unicorn2 单指令 br_offsets 钩子动态采集间接跳转目标 observed_edges）、"
+                "rules（按 sha256/package_name 持久化声明式 JSON JNI stub 规则）、"
                 "unquarantine（解除指定 sha256 或全部毒样本隔离）、"
                 "status（探测 worker 池与断路器/隔离状态）、help（查看说明）。\n"
                 "何时使用：静态反编译遇到加壳/加密字符串/复杂原生签名算法或需要动态验证函数输入输出时调用，"

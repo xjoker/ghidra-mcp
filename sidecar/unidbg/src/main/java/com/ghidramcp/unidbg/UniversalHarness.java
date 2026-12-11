@@ -36,6 +36,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import unicorn.Arm64Const;
+import unicorn.ArmConst;
 import unicorn.UnicornConst;
 
 import java.io.File;
@@ -49,6 +50,7 @@ import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
@@ -88,7 +90,37 @@ public class UniversalHarness {
     private static final int MAX_OUT_BUF_BYTES = 1024 * 1024;
     private static final int MAX_TOTAL_NATIVE_ARG_BYTES = 4 * 1024 * 1024;
     private static final int MAX_BATCH_ARGS = 256;
+    private static final int MAX_INDIRECT_BRANCH_SITES = 256;
+    private static final int DEFAULT_MAX_HITS_PER_SITE = 64;
+    private static final int MAX_HITS_PER_SITE_CAP = 256;
+    private static final int DEFAULT_MAX_TOTAL_HITS = 4_096;
+    private static final int MAX_TOTAL_HITS_CAP = 65_536;
+    private static final int MAX_INLINE_DIRTY_BYTES_DEFAULT = 64 * 1024;
+    private static final int MAX_INLINE_DIRTY_BYTES_HARD_CAP = 256 * 1024;
     private static final String DEFAULT_FILES_ROOT = "/files";
+
+    private static final int[] ARM64_X_REGS = {
+            Arm64Const.UC_ARM64_REG_X0, Arm64Const.UC_ARM64_REG_X1, Arm64Const.UC_ARM64_REG_X2,
+            Arm64Const.UC_ARM64_REG_X3, Arm64Const.UC_ARM64_REG_X4, Arm64Const.UC_ARM64_REG_X5,
+            Arm64Const.UC_ARM64_REG_X6, Arm64Const.UC_ARM64_REG_X7, Arm64Const.UC_ARM64_REG_X8,
+            Arm64Const.UC_ARM64_REG_X9, Arm64Const.UC_ARM64_REG_X10, Arm64Const.UC_ARM64_REG_X11,
+            Arm64Const.UC_ARM64_REG_X12, Arm64Const.UC_ARM64_REG_X13, Arm64Const.UC_ARM64_REG_X14,
+            Arm64Const.UC_ARM64_REG_X15, Arm64Const.UC_ARM64_REG_X16, Arm64Const.UC_ARM64_REG_X17,
+            Arm64Const.UC_ARM64_REG_X18, Arm64Const.UC_ARM64_REG_X19, Arm64Const.UC_ARM64_REG_X20,
+            Arm64Const.UC_ARM64_REG_X21, Arm64Const.UC_ARM64_REG_X22, Arm64Const.UC_ARM64_REG_X23,
+            Arm64Const.UC_ARM64_REG_X24, Arm64Const.UC_ARM64_REG_X25, Arm64Const.UC_ARM64_REG_X26,
+            Arm64Const.UC_ARM64_REG_X27, Arm64Const.UC_ARM64_REG_X28, Arm64Const.UC_ARM64_REG_X29,
+            Arm64Const.UC_ARM64_REG_X30
+    };
+
+    private static final int[] ARM32_R_REGS = {
+            ArmConst.UC_ARM_REG_R0, ArmConst.UC_ARM_REG_R1, ArmConst.UC_ARM_REG_R2,
+            ArmConst.UC_ARM_REG_R3, ArmConst.UC_ARM_REG_R4, ArmConst.UC_ARM_REG_R5,
+            ArmConst.UC_ARM_REG_R6, ArmConst.UC_ARM_REG_R7, ArmConst.UC_ARM_REG_R8,
+            ArmConst.UC_ARM_REG_R9, ArmConst.UC_ARM_REG_R10, ArmConst.UC_ARM_REG_R11,
+            ArmConst.UC_ARM_REG_R12, ArmConst.UC_ARM_REG_SP, ArmConst.UC_ARM_REG_LR,
+            ArmConst.UC_ARM_REG_PC
+    };
 
     private static final Map<String, Map<String, String>> DEVICE_PROFILES = buildDeviceProfiles();
 
@@ -243,7 +275,10 @@ public class UniversalHarness {
                     "Unsupported backend (expected auto, dynarmic, or unicorn2): " + requestedBackend, startNs);
         }
 
-        boolean needsUnicorn = "unicorn2".equals(requestedBackend) || "trace".equals(action) || maxInsns > 0;
+        boolean needsUnicorn = "unicorn2".equals(requestedBackend)
+                || "trace".equals(action)
+                || "resolve_indirect".equals(action)
+                || maxInsns > 0;
         String backendChoice = needsUnicorn ? "unicorn2" : "dynarmic";
         boolean allowAutoFallback = "auto".equals(requestedBackend) && !needsUnicorn;
 
@@ -297,8 +332,13 @@ public class UniversalHarness {
         AtomicBoolean finished = new AtomicBoolean(false);
         AtomicBoolean timedOut = new AtomicBoolean(false);
         AtomicBoolean insnLimitHit = new AtomicBoolean(false);
+        AtomicBoolean standardTraceTruncated = new AtomicBoolean(false);
         AtomicLong insnCounter = new AtomicLong(0L);
         List<JsonObject> traceEntries = new ArrayList<>();
+        String traceMode = getString(spec, "trace_mode", "instructions").toLowerCase(Locale.ROOT);
+        boolean isIndirectBranchMode = "resolve_indirect".equals(action)
+                || ("trace".equals(action) && "indirect_branches".equals(traceMode));
+        IndirectBranchCollector indirectCollector = null;
         RuleJni ruleJni = null;
         FaultCapture faultCapture = new FaultCapture();
 
@@ -385,8 +425,18 @@ public class UniversalHarness {
                     ? safeReadMemoryPages(emulator.getBackend(), module, module.base, snapshotLen)
                     : new byte[0];
 
-            // Install Unicorn2 code hook for instruction counting and/or tracing
-            if (("unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend))
+            // Install Unicorn2 code hooks:
+            // - For resolve_indirect / trace_mode="indirect_branches", NEVER register a module-wide
+            //   UC_HOOK_CODE; instead install single-instruction CodeHook(va, va) strictly at requested br_offsets.
+            // - Otherwise, install module-wide CodeHook when maxInsns > 0 or standard trace is requested.
+            if (isIndirectBranchMode) {
+                JsonObject limitsObj = spec.has("limits") && spec.get("limits").isJsonObject()
+                        ? spec.getAsJsonObject("limits")
+                        : null;
+                indirectCollector = installIndirectBranchHooks(
+                        spec, limitsObj, emulator.getBackend(), module, arch
+                );
+            } else if (("unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend))
                     && (maxInsns > 0 || "trace".equals(action))) {
                 final long modBase = module.base;
                 final long modEnd = module.base + module.size;
@@ -395,14 +445,18 @@ public class UniversalHarness {
                     @Override
                     public void hook(Backend backend, long address, int size, Object user) {
                         long count = insnCounter.incrementAndGet();
-                        if (recordTrace && traceEntries.size() < MAX_TRACE_ENTRIES) {
-                            JsonObject step = new JsonObject();
-                            step.addProperty("pc", String.format("0x%x", address));
-                            if (address >= modBase && address < modEnd) {
-                                step.addProperty("offset", String.format("0x%x", address - modBase));
+                        if (recordTrace) {
+                            if (traceEntries.size() < MAX_TRACE_ENTRIES) {
+                                JsonObject step = new JsonObject();
+                                step.addProperty("pc", String.format("0x%x", address));
+                                if (address >= modBase && address < modEnd) {
+                                    step.addProperty("offset", String.format("0x%x", address - modBase));
+                                }
+                                step.addProperty("size", size);
+                                traceEntries.add(step);
+                            } else {
+                                standardTraceTruncated.set(true);
                             }
-                            step.addProperty("size", size);
-                            traceEntries.add(step);
                         }
                         if (maxInsns > 0 && count >= maxInsns) {
                             insnLimitHit.set(true);
@@ -425,7 +479,8 @@ public class UniversalHarness {
                 runAndroidInitFunctions(emulator, module, timedOut, insnLimitHit);
                 executionPhase = "post_init";
 
-                if (!timedOut.get() && !insnLimitHit.get()) {
+                if (!timedOut.get() && !insnLimitHit.get()
+                        && (indirectCollector == null || !indirectCollector.isStopped())) {
                     Symbol jniOnLoadSym = module.findSymbolByName("JNI_OnLoad", false);
                     if (jniOnLoadSym == null) {
                         response.addProperty("jni_onload_status", "not_exported");
@@ -455,12 +510,14 @@ public class UniversalHarness {
             }
 
             // Dispatch action
-            if (!timedOut.get() && !insnLimitHit.get()) {
+            if (!timedOut.get() && !insnLimitHit.get()
+                    && (indirectCollector == null || !indirectCollector.isStopped())) {
                 boolean isStatic = !spec.has("is_static") || spec.get("is_static").isJsonNull()
                         || spec.get("is_static").getAsBoolean();
                 switch (action) {
                     case "unpack":
                     case "dump":
+                    case "resolve_indirect":
                         if (entry != null && !entry.isBlank()) {
                             JsonArray entryArgs = spec.has("args") && spec.get("args").isJsonArray()
                                     ? spec.getAsJsonArray("args") : new JsonArray();
@@ -475,6 +532,9 @@ public class UniversalHarness {
                     case "call":
                     case "trace": {
                         if (entry == null || entry.isBlank()) {
+                            if (isIndirectBranchMode) {
+                                break;
+                            }
                             throw new IllegalArgumentException("Action '" + action + "' requires 'entry'");
                         }
                         JsonArray callArgs = spec.has("args") && spec.get("args").isJsonArray()
@@ -540,7 +600,12 @@ public class UniversalHarness {
             if (needsModuleSnapshot) {
                 byte[] afterSnapshot = safeReadMemoryPages(emulator.getBackend(), module, module.base, snapshotLen);
                 boolean[] dirtyTruncated = new boolean[1];
-                List<JsonObject> dirtyRegions = computeDirtyRegions(beforeSnapshot, afterSnapshot, dirtyTruncated);
+                List<JsonObject> dirtyRegions = computeDirtyRegions(
+                        beforeSnapshot, afterSnapshot, module.base, dirtyTruncated
+                );
+                if ("unpack".equals(action) && !dirtyRegions.isEmpty()) {
+                    attachInlineDirtyBytesIfEligible(spec, dirtyRegions, afterSnapshot);
+                }
                 response.add("dirty_regions", toJsonArray(dirtyRegions));
                 response.addProperty("dirty_regions_truncated", dirtyTruncated[0]);
 
@@ -567,9 +632,14 @@ public class UniversalHarness {
                 response.add("extracted_strings", new JsonArray());
             }
 
-            if ("trace".equals(action)) {
+            if (isIndirectBranchMode) {
+                attachIndirectBranchTelemetry(response, indirectCollector);
+            } else if ("trace".equals(action)) {
                 response.add("trace", toJsonArray(traceEntries));
-                response.addProperty("trace_truncated", traceEntries.size() >= MAX_TRACE_ENTRIES);
+                response.addProperty(
+                        "trace_truncated",
+                        standardTraceTruncated.get() || traceEntries.size() >= MAX_TRACE_ENTRIES
+                );
             }
 
             attachJniTelemetry(response, ruleJni);
@@ -595,6 +665,9 @@ public class UniversalHarness {
             if (vm != null && module != null) {
                 response.add("registered_natives", extractRegisteredNatives(vm, module));
             }
+            if (indirectCollector != null) {
+                attachIndirectBranchTelemetry(response, indirectCollector);
+            }
             attachJniTelemetry(response, ruleJni);
             response.addProperty("ok", false);
             response.addProperty("status", "missing_jni");
@@ -619,6 +692,9 @@ public class UniversalHarness {
             if (vm != null && module != null) {
                 response.add("registered_natives", extractRegisteredNatives(vm, module));
             }
+            if (indirectCollector != null) {
+                attachIndirectBranchTelemetry(response, indirectCollector);
+            }
             attachFaultTelemetry(response, emulator, module, faultCapture, be);
             attachJniTelemetry(response, ruleJni);
             response.addProperty("ok", false);
@@ -631,6 +707,9 @@ public class UniversalHarness {
             response.addProperty("execution_phase", executionPhase);
             if (vm != null && module != null) {
                 response.add("registered_natives", extractRegisteredNatives(vm, module));
+            }
+            if (indirectCollector != null) {
+                attachIndirectBranchTelemetry(response, indirectCollector);
             }
             if (faultCapture.captured || "unicorn2".equals(backendChoice)) {
                 attachFaultTelemetry(response, emulator, module, faultCapture, t);
@@ -1590,7 +1669,12 @@ public class UniversalHarness {
         return anyRead;
     }
 
-    private static List<JsonObject> computeDirtyRegions(byte[] before, byte[] after, boolean[] truncatedOut) {
+    private static List<JsonObject> computeDirtyRegions(
+            byte[] before,
+            byte[] after,
+            long moduleBase,
+            boolean[] truncatedOut
+    ) {
         List<JsonObject> regions = new ArrayList<>();
         int len = Math.min(before.length, after.length);
         int offset = 0;
@@ -1627,6 +1711,7 @@ public class UniversalHarness {
                 }
                 JsonObject reg = new JsonObject();
                 reg.addProperty("offset", String.format("0x%x", runStart));
+                reg.addProperty("vaddr", String.format("0x%x", moduleBase + runStart));
                 reg.addProperty("size", runEnd - runStart);
                 regions.add(reg);
                 offset = runEnd;
@@ -1638,6 +1723,307 @@ public class UniversalHarness {
             truncatedOut[0] = truncated;
         }
         return regions;
+    }
+
+    private static void attachInlineDirtyBytesIfEligible(
+            JsonObject spec,
+            List<JsonObject> dirtyRegions,
+            byte[] afterSnapshot
+    ) {
+        if (dirtyRegions == null || dirtyRegions.isEmpty() || afterSnapshot == null || afterSnapshot.length == 0) {
+            return;
+        }
+        long totalDirtyBytes = 0L;
+        for (JsonObject reg : dirtyRegions) {
+            totalDirtyBytes += Math.max(0L, getLong(reg, "size", 0L));
+        }
+        if (totalDirtyBytes <= 0L || totalDirtyBytes > MAX_INLINE_DIRTY_BYTES_HARD_CAP) {
+            return;
+        }
+        boolean shouldInclude;
+        if (hasNonNull(spec, "include_dirty_bytes")) {
+            shouldInclude = spec.get("include_dirty_bytes").getAsBoolean();
+        } else {
+            shouldInclude = totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_DEFAULT;
+        }
+        if (!shouldInclude) {
+            return;
+        }
+        for (JsonObject reg : dirtyRegions) {
+            int start = Integer.decode(reg.get("offset").getAsString());
+            int size = reg.get("size").getAsInt();
+            if (start >= 0 && size > 0 && start + size <= afterSnapshot.length) {
+                byte[] slice = Arrays.copyOfRange(afterSnapshot, start, start + size);
+                reg.addProperty("data_b64", Base64.getEncoder().encodeToString(slice));
+            }
+        }
+    }
+
+    private static IndirectBranchCollector installIndirectBranchHooks(
+            JsonObject spec,
+            JsonObject limits,
+            Backend backend,
+            Module module,
+            String arch
+    ) {
+        int maxHitsPerSite = (int) clamp(
+                getLongWithFallback(spec, limits, "max_hits_per_site", DEFAULT_MAX_HITS_PER_SITE),
+                1L,
+                MAX_HITS_PER_SITE_CAP
+        );
+        int maxTotalHits = (int) clamp(
+                getLongWithFallback(spec, limits, "max_total_hits", DEFAULT_MAX_TOTAL_HITS),
+                1L,
+                MAX_TOTAL_HITS_CAP
+        );
+
+        Map<Long, String> regOverrides = new HashMap<>();
+        if (hasNonNull(spec, "br_regs")) {
+            if (!spec.get("br_regs").isJsonObject()) {
+                throw new IllegalArgumentException("br_regs must be a JSON object mapping offset -> reg_name");
+            }
+            for (Map.Entry<String, JsonElement> entry : spec.getAsJsonObject("br_regs").entrySet()) {
+                if (entry.getValue() == null || entry.getValue().isJsonNull()) {
+                    continue;
+                }
+                long keyOff = parseAddressOrLong(new com.google.gson.JsonPrimitive(entry.getKey()));
+                String regName = entry.getValue().getAsString().trim();
+                if (!regName.isEmpty()) {
+                    regOverrides.put(keyOff, regName);
+                }
+            }
+        }
+
+        List<Long> brOffsets = new ArrayList<>();
+        if (hasNonNull(spec, "br_offsets")) {
+            if (!spec.get("br_offsets").isJsonArray()) {
+                throw new IllegalArgumentException("br_offsets must be a JSON array of hex offsets");
+            }
+            Set<Long> seen = new LinkedHashSet<>();
+            for (JsonElement el : spec.getAsJsonArray("br_offsets")) {
+                if (el == null || el.isJsonNull()) {
+                    continue;
+                }
+                long off = parseAddressOrLong(el);
+                if (off < 0L) {
+                    continue;
+                }
+                if (seen.add(off)) {
+                    brOffsets.add(off);
+                    if (brOffsets.size() >= MAX_INDIRECT_BRANCH_SITES) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        boolean isArm32 = "arm32".equals(arch);
+        IndirectBranchCollector collector = new IndirectBranchCollector(
+                module.base, module.base + module.size, isArm32, maxHitsPerSite, maxTotalHits
+        );
+
+        for (long brOffset : brOffsets) {
+            long hookVa = isArm32 ? ((module.base + brOffset) & ~1L) : (module.base + brOffset);
+            if (hookVa < module.base || hookVa >= module.base + module.size) {
+                continue;
+            }
+            String overrideRegName = regOverrides.get(brOffset);
+            if (overrideRegName == null && isArm32) {
+                overrideRegName = regOverrides.get(brOffset & ~1L);
+            }
+            ResolvedReg resolvedReg = (overrideRegName != null)
+                    ? parseRegisterOverride(overrideRegName, isArm32)
+                    : decodeIndirectBranchReg(backend, hookVa, brOffset, isArm32);
+            if (resolvedReg == null) {
+                continue;
+            }
+
+            final long siteOffset = brOffset;
+            final long siteVa = hookVa;
+            final ResolvedReg targetReg = resolvedReg;
+            backend.hook_add_new(new CodeHook() {
+                @Override
+                public void hook(Backend b, long address, int size, Object user) {
+                    collector.onSiteHit(b, siteOffset, siteVa, targetReg);
+                }
+
+                @Override
+                public void onAttach(UnHook unHook) {
+                }
+
+                @Override
+                public void detach() {
+                }
+            }, hookVa, hookVa, null);
+            collector.sitesHooked++;
+        }
+
+        return collector;
+    }
+
+    private static void attachIndirectBranchTelemetry(JsonObject response, IndirectBranchCollector collector) {
+        if (collector == null) {
+            response.add("observed_edges", new JsonArray());
+            response.addProperty("sites_hooked", 0);
+            response.addProperty("sites_hit", 0);
+            response.addProperty("total_hits", 0);
+            response.addProperty("trace_truncated", false);
+            return;
+        }
+        response.add("observed_edges", collector.toEdgesJsonArray());
+        response.addProperty("sites_hooked", collector.sitesHooked);
+        response.addProperty("sites_hit", collector.siteHitCounts.size());
+        response.addProperty("total_hits", collector.totalHits);
+        response.addProperty("trace_truncated", collector.truncated);
+    }
+
+    private static ResolvedReg decodeIndirectBranchReg(
+            Backend backend,
+            long hookVa,
+            long brOffset,
+            boolean isArm32
+    ) {
+        if (!isArm32) {
+            byte[] insn;
+            try {
+                insn = backend.mem_read(hookVa, 4);
+            } catch (Throwable ignored) {
+                return null;
+            }
+            if (insn == null || insn.length < 4) {
+                return null;
+            }
+            int w = readLittleEndian32(insn);
+            boolean isBr = (w & 0xFFFFFC1F) == 0xD61F0000;
+            boolean isBlr = (w & 0xFFFFFC1F) == 0xD63F0000;
+            boolean isPacBr = (w & 0xFFBFF000) == 0xD71F0000
+                    || (w & 0xFFDFF800) == 0xD71F0800
+                    || (w & 0xFFDFF81F) == 0xD61F081F;
+            if (isBr || isBlr || isPacBr) {
+                int rn = (w >>> 5) & 0x1F;
+                if (rn <= 30) {
+                    return new ResolvedReg(ARM64_X_REGS[rn], "x" + rn);
+                }
+            }
+            return null;
+        }
+
+        boolean thumbHint = (brOffset & 1L) != 0L;
+        if (thumbHint) {
+            byte[] insn;
+            try {
+                insn = backend.mem_read(hookVa, 2);
+            } catch (Throwable ignored) {
+                return null;
+            }
+            if (insn != null && insn.length >= 2) {
+                int h = readLittleEndian16(insn);
+                if ((h & 0xFF07) == 0x4700) {
+                    int rm = (h >>> 3) & 0xF;
+                    return new ResolvedReg(ARM32_R_REGS[rm], arm32RegName(rm));
+                }
+            }
+            return null;
+        }
+
+        byte[] insn;
+        try {
+            insn = backend.mem_read(hookVa, 4);
+        } catch (Throwable ignored) {
+            return null;
+        }
+        if (insn != null && insn.length >= 4) {
+            int w = readLittleEndian32(insn);
+            if ((w & 0x0FFFFFF0) == 0x012FFF10 || (w & 0x0FFFFFF0) == 0x012FFF30) {
+                int rm = w & 0xF;
+                return new ResolvedReg(ARM32_R_REGS[rm], arm32RegName(rm));
+            }
+            int h = readLittleEndian16(insn);
+            if ((h & 0xFF07) == 0x4700) {
+                int rm = (h >>> 3) & 0xF;
+                return new ResolvedReg(ARM32_R_REGS[rm], arm32RegName(rm));
+            }
+        }
+        return null;
+    }
+
+    private static ResolvedReg parseRegisterOverride(String rawName, boolean isArm32) {
+        if (rawName == null || rawName.isBlank()) {
+            return null;
+        }
+        String name = rawName.trim().toLowerCase(Locale.ROOT);
+        if (!isArm32) {
+            if ("fp".equals(name)) {
+                return new ResolvedReg(Arm64Const.UC_ARM64_REG_X29, "x29");
+            }
+            if ("lr".equals(name)) {
+                return new ResolvedReg(Arm64Const.UC_ARM64_REG_X30, "x30");
+            }
+            if ("sp".equals(name)) {
+                return new ResolvedReg(Arm64Const.UC_ARM64_REG_SP, "sp");
+            }
+            if ((name.startsWith("x") || name.startsWith("w")) && name.length() >= 2) {
+                int idx = parseIntOrDefault(name.substring(1), -1);
+                if (idx >= 0 && idx <= 30) {
+                    return new ResolvedReg(ARM64_X_REGS[idx], "x" + idx);
+                }
+            }
+            return null;
+        }
+        switch (name) {
+            case "sb":
+                return new ResolvedReg(ARM32_R_REGS[9], "r9");
+            case "sl":
+                return new ResolvedReg(ARM32_R_REGS[10], "r10");
+            case "fp":
+                return new ResolvedReg(ARM32_R_REGS[11], "r11");
+            case "ip":
+                return new ResolvedReg(ARM32_R_REGS[12], "r12");
+            case "sp":
+                return new ResolvedReg(ARM32_R_REGS[13], "sp");
+            case "lr":
+                return new ResolvedReg(ARM32_R_REGS[14], "lr");
+            case "pc":
+                return new ResolvedReg(ARM32_R_REGS[15], "pc");
+            default:
+                if (name.startsWith("r") && name.length() >= 2) {
+                    int idx = parseIntOrDefault(name.substring(1), -1);
+                    if (idx >= 0 && idx <= 15) {
+                        return new ResolvedReg(ARM32_R_REGS[idx], arm32RegName(idx));
+                    }
+                }
+                return null;
+        }
+    }
+
+    private static String arm32RegName(int rm) {
+        return switch (rm) {
+            case 13 -> "sp";
+            case 14 -> "lr";
+            case 15 -> "pc";
+            default -> "r" + rm;
+        };
+    }
+
+    private static int readLittleEndian32(byte[] b) {
+        return (b[0] & 0xFF)
+                | ((b[1] & 0xFF) << 8)
+                | ((b[2] & 0xFF) << 16)
+                | ((b[3] & 0xFF) << 24);
+    }
+
+    private static int readLittleEndian16(byte[] b) {
+        return (b[0] & 0xFF) | ((b[1] & 0xFF) << 8);
+    }
+
+    private static long getLongWithFallback(JsonObject primary, JsonObject secondary, String key, long defaultValue) {
+        if (hasNonNull(primary, key)) {
+            return getLong(primary, key, defaultValue);
+        }
+        if (hasNonNull(secondary, key)) {
+            return getLong(secondary, key, defaultValue);
+        }
+        return defaultValue;
     }
 
     private static List<String> extractPrintableStrings(
@@ -1864,5 +2250,119 @@ public class UniversalHarness {
     }
 
     private record InvokeOutcome(JsonElement result, JsonArray outBuffers) {
+    }
+
+    private record ResolvedReg(int ucRegConst, String regName) {
+    }
+
+    private record EdgeKey(long brOffset, long targetVa) {
+    }
+
+    private static final class EdgeEntry {
+        final long brOffset;
+        final long brVa;
+        final long targetVa;
+        final String targetReg;
+        final boolean inModule;
+        int hitCount;
+
+        EdgeEntry(long brOffset, long brVa, long targetVa, String targetReg, boolean inModule) {
+            this.brOffset = brOffset;
+            this.brVa = brVa;
+            this.targetVa = targetVa;
+            this.targetReg = targetReg;
+            this.inModule = inModule;
+        }
+    }
+
+    private static final class IndirectBranchCollector {
+        final long modBase;
+        final long modEnd;
+        final boolean isArm32;
+        final int maxHitsPerSite;
+        final int maxTotalHits;
+        final Map<EdgeKey, EdgeEntry> edges = new LinkedHashMap<>();
+        final Map<Long, Integer> siteHitCounts = new HashMap<>();
+        int sitesHooked;
+        int totalHits;
+        boolean truncated;
+        boolean stopped;
+
+        IndirectBranchCollector(long modBase, long modEnd, boolean isArm32, int maxHitsPerSite, int maxTotalHits) {
+            this.modBase = modBase;
+            this.modEnd = modEnd;
+            this.isArm32 = isArm32;
+            this.maxHitsPerSite = maxHitsPerSite;
+            this.maxTotalHits = maxTotalHits;
+        }
+
+        boolean isStopped() {
+            return stopped;
+        }
+
+        void onSiteHit(Backend backend, long brOffset, long brVa, ResolvedReg reg) {
+            if (totalHits >= maxTotalHits) {
+                truncated = true;
+                stopped = true;
+                backend.emu_stop();
+                return;
+            }
+            int currentSiteHits = siteHitCounts.getOrDefault(brOffset, 0);
+            if (currentSiteHits >= maxHitsPerSite) {
+                truncated = true;
+                return;
+            }
+            Number regVal;
+            try {
+                regVal = backend.reg_read(reg.ucRegConst);
+            } catch (Throwable ignored) {
+                return;
+            }
+            if (regVal == null) {
+                return;
+            }
+            long targetVa = isArm32 ? (regVal.longValue() & 0xFFFFFFFFL) : regVal.longValue();
+            long targetCheckVa = isArm32 ? (targetVa & ~1L) : targetVa;
+            boolean inModule = targetCheckVa >= modBase && targetCheckVa < modEnd;
+
+            siteHitCounts.put(brOffset, currentSiteHits + 1);
+            totalHits++;
+
+            EdgeKey key = new EdgeKey(brOffset, targetVa);
+            EdgeEntry entry = edges.get(key);
+            if (entry == null) {
+                entry = new EdgeEntry(brOffset, brVa, targetVa, reg.regName, inModule);
+                edges.put(key, entry);
+            }
+            entry.hitCount++;
+
+            if (totalHits >= maxTotalHits) {
+                truncated = true;
+                stopped = true;
+                backend.emu_stop();
+            }
+        }
+
+        JsonArray toEdgesJsonArray() {
+            JsonArray arr = new JsonArray();
+            for (EdgeEntry e : edges.values()) {
+                JsonObject obj = new JsonObject();
+                obj.addProperty("br_offset", String.format("0x%x", e.brOffset));
+                obj.addProperty("br_va", String.format("0x%x", e.brVa));
+                if (e.inModule) {
+                    obj.addProperty("target_offset", String.format("0x%x", e.targetVa - modBase));
+                } else {
+                    obj.add("target_offset", JsonNull.INSTANCE);
+                }
+                obj.addProperty("target_va", String.format("0x%x", e.targetVa));
+                obj.addProperty("target_reg", e.targetReg);
+                obj.addProperty("hit_count", e.hitCount);
+                obj.addProperty("in_module", e.inModule);
+                obj.addProperty("origin", "dynamic_trace");
+                obj.addProperty("evidence", "observed");
+                arr.add(obj);
+            }
+            return arr;
+        }
     }
 }

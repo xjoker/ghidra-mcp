@@ -1881,12 +1881,9 @@ class _SandboxEvaluator:
                 methods.update(self._safe_type_methods.get(obj.type_obj, ()))
                 return sorted(k for k in methods if not k.startswith("_"))
             if isinstance(obj, _SafeHash):
-                if expr.attr == "name":
-                    return obj._name
-                if expr.attr == "digest_size":
-                    return obj._hasher.digest_size
-                if expr.attr == "block_size":
-                    return obj._hasher.block_size
+                attrs = set(self._safe_methods.get(_SafeHash, ()))
+                attrs.update({"name", "digest_size", "block_size"})
+                return sorted(k for k in attrs if not k.startswith("_"))
             type_methods = self._safe_methods.get(type(obj))
             if type_methods is not None:
                 return sorted(k for k in type_methods if not k.startswith("_"))

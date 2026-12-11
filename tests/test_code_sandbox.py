@@ -1233,6 +1233,7 @@ result = {
     "sha256": h.hexdigest(),
     "sha256_copy_diff": h_copy.hexdigest() != h.hexdigest(),
     "hash_meta": [h.name, h.digest_size, h.block_size],
+    "hash_dir": dir(h),
     "md5": md5_hex,
     "sha1": new_sha1,
     "blake2b_len": len(b2),
@@ -1250,6 +1251,15 @@ result = {
     assert res["sha256"] == _hashlib.sha256(b"ghidra-sbox-table").hexdigest()
     assert res["sha256_copy_diff"] is True
     assert res["hash_meta"] == ["sha256", 32, 64]
+    assert res["hash_dir"] == [
+        "block_size",
+        "copy",
+        "digest",
+        "digest_size",
+        "hexdigest",
+        "name",
+        "update",
+    ]
     assert res["md5"] == _hashlib.md5(b"ghidra-sbox-table").hexdigest()
     assert res["sha1"] == _hashlib.sha1(b"ghidra-sbox-table").hexdigest()
     assert res["blake2b_len"] == 32

@@ -16,7 +16,7 @@ from ..crossbinary import ImportEntry, Sibling
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace, WorkspaceError
 from ..security import ImportSite
-from ..security_rules import CATEGORIES, DENY_ATTACH_RULE
+from ..security_rules import CATEGORIES, DENY_ATTACH_RULE, SEVERITIES, denoise_finding
 from .android import _memory_image, _read_elf
 from .binary import _DYLD_COMPONENT_FORMAT, _location_json, _open_macho_header
 from .listing import _open_xref_cache
@@ -436,6 +436,74 @@ def _site_address(program: Any, offset: int) -> Any:
     return program.getAddressFactory().getDefaultAddressSpace().getAddress(offset)
 
 
+def _enclosing_symbols_at(program: Any, target: Any) -> tuple[str, ...]:
+    names: list[str] = []
+    if target is None:
+        return ()
+    get_fn_mgr = getattr(program, "getFunctionManager", None)
+    if callable(get_fn_mgr):
+        fn_mgr = get_fn_mgr()
+        get_containing = getattr(fn_mgr, "getFunctionContaining", None)
+        if callable(get_containing):
+            try:
+                fn = get_containing(target)
+            except Exception:  # noqa: BLE001
+                fn = None
+            if fn is not None:
+                get_name = getattr(fn, "getName", None)
+                if callable(get_name):
+                    names.append(str(get_name()))
+    get_sym_table = getattr(program, "getSymbolTable", None)
+    if callable(get_sym_table):
+        sym_table = get_sym_table()
+        get_primary = getattr(sym_table, "getPrimarySymbol", None)
+        if callable(get_primary):
+            try:
+                sym = get_primary(target)
+            except Exception:  # noqa: BLE001
+                sym = None
+            if sym is not None:
+                get_name = getattr(sym, "getName", None)
+                if callable(get_name):
+                    names.append(str(get_name()))
+    return tuple(names)
+
+
+def _denoise_hit(program: Any, hit: security.Hit) -> security.Hit:
+    enclosing: tuple[str, ...] = ()
+    if hit.kind == "import":
+        if hit.handle is not None:
+            get_label = getattr(hit.handle, "getLabel", None)
+            if callable(get_label):
+                enclosing = (str(get_label()),)
+    elif hit.address is not None:
+        try:
+            target = _site_address(program, hit.address)
+        except Exception:  # noqa: BLE001
+            target = None
+        enclosing = _enclosing_symbols_at(program, target)
+    new_severity, _confidence, new_detail = denoise_finding(
+        hit.rule_id,
+        hit.severity,
+        hit.evidence,
+        hit.detail,
+        enclosing_symbols=enclosing,
+    )
+    if new_severity == hit.severity and new_detail == hit.detail:
+        return hit
+    return security.Hit(
+        hit.rule_id,
+        hit.category,
+        new_severity,
+        hit.title,
+        hit.kind,
+        hit.evidence,
+        hit.address,
+        detail=new_detail,
+        handle=hit.handle,
+    )
+
+
 # ---- 导出查找 -----------------------------------------------------------------------------------
 
 
@@ -776,8 +844,11 @@ def register_triage_tools(
                 )
             )
 
+            denoised_hits = [
+                _denoise_hit(program, hit) for hit in (*import_hits, *string_hits, *const_hits)
+            ]
             scan_result = security.collect(
-                [*import_hits, *string_hits, *const_hits],
+                denoised_hits,
                 extra_totals=extra_constant_totals,
             )
             return (
@@ -833,6 +904,26 @@ def register_triage_tools(
             close_fn = getattr(xref_cache_handle, "close", None)
             if callable(close_fn):
                 close_fn()
+        severity_changed = False
+        for hit, finding in zip(page, findings):
+            new_sev = finding["severity"]
+            if new_sev != hit.severity:
+                severity_changed = True
+                old_count = by_severity.get(hit.severity, 0)
+                if old_count <= 1:
+                    by_severity.pop(hit.severity, None)
+                else:
+                    by_severity[hit.severity] = old_count - 1
+                by_severity[new_sev] = by_severity.get(new_sev, 0) + 1
+        if severity_changed:
+            rank = {name: idx for idx, name in enumerate(SEVERITIES)}
+            findings.sort(
+                key=lambda f: (
+                    rank.get(f["severity"], len(SEVERITIES)),
+                    f["category"],
+                    f["rule"],
+                )
+            )
         report = {
             "program_id": program_id,
             "format": format_name,
@@ -876,6 +967,7 @@ def register_triage_tools(
     def _finding_json(
         program: Any, hit: security.Hit, *, xref_cache_handle: Any | None = None
     ) -> dict[str, Any]:
+        target: Any = None
         if hit.kind == "import":
             references = _import_references(hit.handle)
             address = _address_string(hit.handle.getAddress()) or _address_string(
@@ -907,15 +999,34 @@ def register_triage_tools(
                     for edge in csr_hits
                 ]
                 referenced_from = _referencing_functions(program, csr_refs, max_sites=_MAX_SITES)
+        enclosing: tuple[str, ...] = ()
+        if hit.kind == "import":
+            if hit.handle is not None:
+                get_label = getattr(hit.handle, "getLabel", None)
+                if callable(get_label):
+                    enclosing = (str(get_label()),)
+        elif target is not None:
+            enclosing = _enclosing_symbols_at(program, target)
+        severity, confidence, detail = denoise_finding(
+            hit.rule_id,
+            hit.severity,
+            hit.evidence,
+            hit.detail,
+            enclosing_symbols=enclosing,
+            referenced_functions=[
+                site["function"] for site in referenced_from if site.get("function")
+            ],
+        )
         return {
             "rule": hit.rule_id,
             "category": hit.category,
-            "severity": hit.severity,
+            "severity": severity,
+            "confidence": confidence,
             "title": hit.title,
             "kind": hit.kind,
             "evidence": hit.evidence,
             "address": address,
-            "detail": hit.detail,
+            "detail": detail,
             "referenced_from": referenced_from,
         }
 

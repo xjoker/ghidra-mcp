@@ -8,11 +8,37 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import re
 import struct
 
 SEVERITIES = ("high", "medium", "low", "info")
+
+SEVERITY_CONFIDENCE: dict[str, str] = {
+    "high": "LIKELY",
+    "medium": "LIKELY",
+    "low": "SUSPECT",
+    "info": "WEAK",
+}
+
+# 崩溃报告器 / 内核枚举名表中的 ptrace 常量（如 PTRACE_EVENT_SECCOMP、PTRACE_GETREGS、PTRACE_O_*）
+# 不代表真实反调试调用，应降噪为 info/WEAK；真实 ptrace / PT_DENY_ATTACH / PTRACE_TRACEME / SYS_ptrace 保持原严重度。
+PTRACE_ENUM_TABLE_RE = re.compile(
+    r"\bPTRACE_(?:EVENT_[A-Z0-9_]+|O_[A-Z0-9_]+|(?:GET|SET|PEEK|POKE)[A-Z0-9_]*)\b"
+)
+_REAL_PTRACE_MARKER_RE = re.compile(
+    r"\b(?:PT_DENY_ATTACH|PTRACE_TRACEME|SYS_ptrace)\b", re.IGNORECASE
+)
+
+# C++ / Itanium / Swift demangler 符号，其内部查表不应污染高优先级安全发现。
+DEMANGLER_SYMBOL_RE = re.compile(
+    r"(?:__cxa_demangle|itanium_demangle|swift_demangle|cplus_demangle)",
+    re.IGNORECASE,
+)
+
+_PTRACE_ENUM_NOTE = "疑似内核/崩溃报告器 ptrace 枚举名表，已降噪为 info/WEAK"
+_DEMANGLER_NOTE = "位于或仅被 C++/Itanium/Swift demangler 引用，已降噪为 info/WEAK"
 
 CATEGORIES = (
     "anti_debug",
@@ -714,3 +740,71 @@ HIGH_ENTROPY = {
 }
 
 KEY_PREFIX_RULE_IDS = frozenset(rule.id for rule in STRING_RULES if rule.category == "secrets")
+
+
+def _append_note(detail: str | None, note: str) -> str:
+    if detail:
+        return detail if note in detail else f"{detail}；{note}"
+    return note
+
+
+def is_ptrace_enum_noise(text: str) -> bool:
+    """判断字符串或符号名是否为内核/崩溃报告器的 ptrace 枚举名表项（非真实反调试调用）。"""
+
+    if not text or _REAL_PTRACE_MARKER_RE.search(text):
+        return False
+    return PTRACE_ENUM_TABLE_RE.search(text) is not None
+
+
+def is_demangler_symbol(name: str) -> bool:
+    """判断函数或符号名是否属于 Itanium/C++/Swift demangler。"""
+
+    return bool(name) and DEMANGLER_SYMBOL_RE.search(name) is not None
+
+
+def default_confidence(severity: str) -> str:
+    """按严重度映射默认置信度等级（LIKELY / SUSPECT / WEAK）。"""
+
+    return SEVERITY_CONFIDENCE.get(severity, "WEAK")
+
+
+def denoise_finding(
+    rule_id: str,
+    severity: str,
+    evidence: str,
+    detail: str | None = None,
+    *,
+    enclosing_symbols: Iterable[str] = (),
+    referenced_functions: Iterable[str] = (),
+) -> tuple[str, str, str | None]:
+    """对安全发现执行通用误报降噪，返回 (severity, confidence, detail)。
+
+    规则：
+    1. ptrace 枚举名表（PTRACE_EVENT_* / PTRACE_GET* / PTRACE_SET* / PTRACE_PEEK* / PTRACE_POKE* / PTRACE_O_*）
+       触发的 anti_debug.ptrace（或非 PT_DENY_ATTACH 的 anti_debug 规则）降级为 info / WEAK；
+       真实 ptrace / PT_DENY_ATTACH / syscall(SYS_ptrace) 保持原严重度。
+    2. 所在函数/符号为 Itanium/C++/Swift demangler（__cxa_demangle / itanium_demangle /
+       swift_demangle / cplus_demangle），或全部引用调用者均为 demangler 的发现降级为 info / WEAK。
+    """
+
+    new_severity = severity
+    new_confidence = default_confidence(severity)
+    new_detail = detail
+
+    enclosing = tuple(str(name) for name in enclosing_symbols if name)
+    refs = tuple(str(name) for name in referenced_functions if name)
+
+    if rule_id.startswith("anti_debug.") and rule_id != "anti_debug.ptrace_deny_attach":
+        if is_ptrace_enum_noise(evidence) or any(is_ptrace_enum_noise(sym) for sym in enclosing):
+            new_severity = "info"
+            new_confidence = "WEAK"
+            new_detail = _append_note(new_detail, _PTRACE_ENUM_NOTE)
+
+    if any(is_demangler_symbol(sym) for sym in enclosing) or (
+        refs and all(is_demangler_symbol(fn) for fn in refs)
+    ):
+        new_severity = "info"
+        new_confidence = "WEAK"
+        new_detail = _append_note(new_detail, _DEMANGLER_NOTE)
+
+    return new_severity, new_confidence, new_detail

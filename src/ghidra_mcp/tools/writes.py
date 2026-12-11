@@ -55,6 +55,63 @@ def _bump_program_generation(program_id: str) -> None:
     getattr(search_index, "bump_program_generation", lambda _pid: None)(program_id)
 
 
+def _address_offset(resolved: Any) -> int | None:
+    get_offset = getattr(resolved, "getOffset", None)
+    if callable(get_offset):
+        return int(get_offset())
+    text = str(resolved).strip()
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1]
+    try:
+        return int(text, 16)
+    except ValueError:
+        return None
+
+
+def _validate_function_create_target(program: Any, resolved: Any, address: str) -> None:
+    """校验 function_create 目标地址位于已初始化可执行段且满足架构指令对齐。"""
+
+    get_memory = getattr(program, "getMemory", None)
+    if callable(get_memory):
+        memory = get_memory()
+        get_block = getattr(memory, "getBlock", None)
+        if callable(get_block):
+            block = get_block(resolved)
+            if block is None:
+                raise ToolInputError(f"地址不在任何已映射内存段中，不能创建函数：{address}")
+            is_init_fn = getattr(block, "isInitialized", None)
+            is_exec_fn = getattr(block, "isExecute", None)
+            is_init = bool(is_init_fn()) if callable(is_init_fn) else True
+            is_exec = bool(is_exec_fn()) if callable(is_exec_fn) else True
+            if not is_init or not is_exec:
+                get_name = getattr(block, "getName", None)
+                block_name = str(get_name()) if callable(get_name) else "<unknown>"
+                is_read_fn = getattr(block, "isRead", None)
+                is_write_fn = getattr(block, "isWrite", None)
+                r = "r" if (callable(is_read_fn) and is_read_fn()) else "-"
+                w = "w" if (callable(is_write_fn) and is_write_fn()) else "-"
+                x = "x" if is_exec else "-"
+                init_label = "已初始化" if is_init else "未初始化"
+                raise ToolInputError(
+                    f"地址位于非可执行/未初始化段 {block_name}（rwx={r}{w}{x}，{init_label}），"
+                    f"不能创建函数：{address}"
+                )
+
+    get_language = getattr(program, "getLanguage", None)
+    if callable(get_language):
+        language = get_language()
+        get_align = getattr(language, "getInstructionAlignment", None)
+        if callable(get_align):
+            alignment = int(get_align())
+            if alignment > 1:
+                offset = _address_offset(resolved)
+                if offset is not None and offset % alignment != 0:
+                    raise ToolInputError(
+                        f"地址未按指令对齐（需要 {alignment} 字节对齐，当前偏移 0x{offset:x}），"
+                        f"不能创建函数：{address}"
+                    )
+
+
 def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def function_rename(program_id: str, address: str, name: str) -> dict[str, str]:
         api = workspace.get(program_id)
@@ -155,6 +212,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         if callable(get_containing) and get_containing(resolved) is not None:
             raise ToolInputError(f"地址位于已有函数内部，不能创建重叠函数：{address}")
         program = api.getCurrentProgram()
+        _validate_function_create_target(program, resolved, address)
         new_name = _name(name)
         created_meta: dict[str, Any] = {}
 

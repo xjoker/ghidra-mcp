@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import inspect
 import json
@@ -426,6 +426,40 @@ class _ProgramRecord:
     project_key: tuple[str, str]
     fat_arch: str | None = None
     source: dict[str, object] | None = None
+    last_used: float = field(default_factory=monotonic)
+
+
+def _is_project_lock_exception(error: BaseException) -> bool:
+    """判断异常链是否包含 Ghidra 项目锁冲突（LockException）。"""
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if "LockException" in type(current).__name__:
+            return True
+        text = str(current)
+        if "LockException" in text or "Unable to lock project" in text:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _unlink_project_lock_files(location: Path | None, project_name: str) -> int:
+    """清理单个 Ghidra 项目遗留的 .lock / .lock~ 文件（绝不触碰以 . 开头的服务锁文件）。"""
+
+    if location is None or not project_name or project_name.startswith("."):
+        return 0
+    removed = 0
+    for suffix in (".lock", ".lock~"):
+        candidate = location / f"{project_name}{suffix}"
+        try:
+            if candidate.is_file():
+                candidate.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 @dataclass(frozen=True, slots=True)
@@ -1365,6 +1399,10 @@ class ProgramWorkspace:
         prewarm_hook: Callable[[str], None] | None = None,
         prewarm_cancel_hook: Callable[[str], None] | None = None,
         close_hook: Callable[[str], None] | None = None,
+        max_open_programs: int | None = None,
+        program_idle_seconds: float | None = None,
+        program_locks: ProgramLocks | None = None,
+        is_analysis_active: Callable[[str], bool] | None = None,
     ) -> None:
         self.runtime = runtime
         self.project_location = project_location.resolve() if project_location is not None else None
@@ -1380,11 +1418,33 @@ class ProgramWorkspace:
         # 同一内容的并发打开按项目串行；不同项目的导入互不阻塞。
         self._project_locks = ProgramLocks()
         self._cache_limits = CacheLimits.from_env()
+        self._max_open_programs = max(
+            0,
+            self._cache_limits.max_open_programs
+            if max_open_programs is None
+            else int(max_open_programs),
+        )
+        self._program_idle_seconds = max(
+            0.0,
+            float(
+                self._cache_limits.program_idle_seconds
+                if program_idle_seconds is None
+                else program_idle_seconds
+            ),
+        )
+        self._eviction_program_locks: ProgramLocks | None = program_locks
+        self._is_analysis_active: Callable[[str], bool] | None = is_analysis_active
+        self._program_evictions = 0
+        self._program_reaper_stop = threading.Event()
+        self._program_reaper: threading.Thread | None = None
         self._decompiler_pool = GlobalDecompilerPool(
             max_total=self._cache_limits.decompiler_pool_max,
             idle_seconds=self._cache_limits.decompiler_idle_seconds,
+            max_uses=self._cache_limits.decompiler_max_uses,
         )
         self._decompiler_pool.start_reaper()
+        if self._program_idle_seconds > 0:
+            self._start_program_reaper()
         self._artifact_cache = BoundedArtifactCache(
             max_bytes=self._cache_limits.artifact_cache_max_mb * 1024 * 1024,
             idle_seconds=self._cache_limits.artifact_idle_seconds,
@@ -1428,6 +1488,196 @@ class ProgramWorkspace:
 
     def set_close_hook(self, close_hook: Callable[[str], None] | None) -> None:
         self._close_hook = close_hook
+
+    def set_eviction_guards(
+        self,
+        *,
+        program_locks: ProgramLocks | None = None,
+        is_analysis_active: Callable[[str], bool] | None = None,
+    ) -> None:
+        """注入并发锁与活跃分析判断，防止内存驱逐打断正在读写或分析中的程序。"""
+
+        self._eviction_program_locks = program_locks
+        self._is_analysis_active = is_analysis_active
+
+    def sweep_stale_project_locks(self) -> int:
+        """在确认持有 StorageRootLock 后清理 project_location 下遗留的 Ghidra *.lock / *.lock~ 文件。"""
+
+        if self.project_location is None or not self.project_location.is_dir():
+            return 0
+        with self._lock:
+            open_projects = {
+                record.project_key[1]
+                for record in self._programs.values()
+                if record.project_key[0] == str(self.project_location)
+            }
+        removed = 0
+        for pattern, suffix in (("*.lock", ".lock"), ("*.lock~", ".lock~")):
+            for candidate in self.project_location.glob(pattern):
+                name = candidate.name
+                # 严禁删除 .ghidra-mcp.lock 等隐藏服务锁文件。
+                if name.startswith(".") or not candidate.is_file():
+                    continue
+                project_name = name[: -len(suffix)]
+                if project_name in open_projects:
+                    continue
+                try:
+                    candidate.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    _LOGGER.warning("清理遗留项目锁文件 %s 失败", name, exc_info=True)
+        if removed:
+            _LOGGER.info("启动清理：已移除 %d 个遗留 Ghidra 项目锁文件", removed)
+        return removed
+
+    def _start_program_reaper(self, *, interval_seconds: float | None = None) -> None:
+        with self._lock:
+            if self._program_reaper is not None and self._program_reaper.is_alive():
+                return
+            self._program_reaper_stop.clear()
+            interval = (
+                min(60.0, max(5.0, self._program_idle_seconds / 4.0))
+                if interval_seconds is None
+                else max(0.05, float(interval_seconds))
+            )
+
+            def _loop() -> None:
+                while not self._program_reaper_stop.wait(interval):
+                    try:
+                        self.reap_idle_programs()
+                    except Exception:
+                        _LOGGER.warning("后台空闲程序回收扫描异常", exc_info=True)
+
+            self._program_reaper = threading.Thread(
+                target=_loop, name="ghidra-mcp-program-reaper", daemon=True
+            )
+            self._program_reaper.start()
+
+    def _stop_program_reaper(self) -> None:
+        stop_event = getattr(self, "_program_reaper_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+
+    def _is_program_busy_for_eviction(self, program_id: str) -> bool:
+        locks = self._eviction_program_locks
+        if locks is not None and locks.is_held(program_id):
+            return True
+        check_analysis = self._is_analysis_active
+        if check_analysis is not None:
+            try:
+                if check_analysis(program_id):
+                    return True
+            except Exception:
+                return True
+        return False
+
+    def _try_evict_program(self, program_id: str) -> bool:
+        if self._is_program_busy_for_eviction(program_id):
+            return False
+        locks = self._eviction_program_locks
+        if locks is not None:
+            try:
+                with locks.hold(program_id, timeout=0):
+                    check_analysis = self._is_analysis_active
+                    if check_analysis is not None and check_analysis(program_id):
+                        return False
+                    self.close(program_id, evict=True)
+            except TimeoutError:
+                return False
+        else:
+            self.close(program_id, evict=True)
+        with self._lock:
+            self._program_evictions += 1
+        _LOGGER.info("内存治理：已驱逐空闲/LRU 程序会话 %s（下次访问将自动恢复）", program_id)
+        return True
+
+    def evict_lru_programs(self, *, reserve: int = 0) -> int:
+        """按 LRU 驱逐超出 max_open_programs 配额的空闲未锁定程序；不写入 _explicitly_closed。"""
+
+        if self._max_open_programs <= 0:
+            return 0
+        with self._lock:
+            candidates = sorted(
+                ((record.last_used, pid) for pid, record in self._programs.items()),
+                key=lambda item: item[0],
+            )
+        needed = len(candidates) + max(0, int(reserve)) - self._max_open_programs
+        if needed <= 0:
+            return 0
+        evicted = 0
+        for _last_used, pid in candidates:
+            if evicted >= needed:
+                break
+            try:
+                if self._try_evict_program(pid):
+                    evicted += 1
+            except WorkspaceError:
+                continue
+            except Exception:
+                _LOGGER.warning("LRU 驱逐程序会话 %s 失败", pid, exc_info=True)
+        return evicted
+
+    def reap_idle_programs(self, *, now: float | None = None) -> int:
+        """驱逐超过 program_idle_seconds 未访问且未锁定/未分析的程序会话。"""
+
+        if self._program_idle_seconds <= 0:
+            return 0
+        ts = monotonic() if now is None else now
+        cutoff = ts - self._program_idle_seconds
+        with self._lock:
+            candidates = sorted(
+                (
+                    (record.last_used, pid)
+                    for pid, record in self._programs.items()
+                    if record.last_used <= cutoff
+                ),
+                key=lambda item: item[0],
+            )
+        evicted = 0
+        for _last_used, pid in candidates:
+            with self._lock:
+                record = self._programs.get(pid)
+                if record is None or record.last_used > cutoff:
+                    continue
+            try:
+                if self._try_evict_program(pid):
+                    evicted += 1
+            except WorkspaceError:
+                continue
+            except Exception:
+                _LOGGER.warning("空闲回收程序会话 %s 失败", pid, exc_info=True)
+        return evicted
+
+    def _enter_context_with_lock_retry(
+        self,
+        context_factory: Callable[[], Any],
+        *,
+        project_location: Path | None,
+        project_name: str,
+        project_key: tuple[str, str],
+    ) -> tuple[Any, Any]:
+        """在持有 _project_locks 下进入项目上下文；遇陈旧 LockException 且确认未在本进程打开时清理并重试一次。"""
+
+        context = context_factory()
+        try:
+            return context, context.__enter__()
+        except Exception as error:
+            if not _is_project_lock_exception(error) or project_location is None:
+                raise
+            with self._lock:
+                still_open = any(
+                    record.project_key == project_key for record in self._programs.values()
+                )
+            if still_open:
+                raise
+            removed = _unlink_project_lock_files(project_location, project_name)
+            _LOGGER.warning(
+                "打开项目 %s 遇到 LockException，已清理 %d 个遗留锁文件并重试一次",
+                project_name,
+                removed,
+            )
+            retry_context = context_factory()
+            return retry_context, retry_context.__enter__()
 
     def _invoke_close_hook(self, program_id: str) -> None:
         hook = getattr(self, "_close_hook", None)
@@ -1476,30 +1726,32 @@ class ProgramWorkspace:
 
         self._invoke_prewarm_cancel(program_id)
 
-    def _resolve_cache_paths_for_program(self, program: Any) -> tuple[Path | None, Path | None]:
+    def _find_program_record(self, program: Any) -> tuple[str, _ProgramRecord] | None:
+        """在全局会话锁外通过快照比对查找 Program 对应的会话，避免持锁调用 JNI getCurrentProgram()。"""
+
         with self._lock:
-            for program_id, record in self._programs.items():
-                get_program = getattr(record.api, "getCurrentProgram", None)
-                if callable(get_program):
-                    current = get_program()
-                    if current is program or current == program:
-                        return self.memory_mirror_path(program_id), self.xref_cache_path(program_id)
+            records = list(self._programs.items())
+        for program_id, record in records:
+            get_program = getattr(record.api, "getCurrentProgram", None)
+            if callable(get_program):
+                current = get_program()
+                if current is program or current == program:
+                    return program_id, record
+        return None
+
+    def _resolve_cache_paths_for_program(self, program: Any) -> tuple[Path | None, Path | None]:
+        found = self._find_program_record(program)
+        if found is not None:
+            program_id, _record = found
+            return self.memory_mirror_path(program_id), self.xref_cache_path(program_id)
         return None, None
 
     def _materialize_memory_mirror_for_program(self, program: Any) -> bool:
-        target_id: str | None = None
-        target_api: Any = None
-        with self._lock:
-            for program_id, record in self._programs.items():
-                get_program = getattr(record.api, "getCurrentProgram", None)
-                if callable(get_program):
-                    current = get_program()
-                    if current is program or current == program:
-                        target_id = program_id
-                        target_api = record.api
-                        break
-        if target_id is None or target_api is None:
+        found = self._find_program_record(program)
+        if found is None:
             return False
+        target_id, record = found
+        target_api = record.api
         get_memory = getattr(program, "getMemory", None)
         if not callable(get_memory):
             return False
@@ -1563,27 +1815,46 @@ class ProgramWorkspace:
             project_location.resolve() if project_location is not None else self.project_location
         )
         project_key = (str(effective_location), project_name)
+        with self._lock:
+            existing_fast = next(
+                (
+                    (program_id, record)
+                    for program_id, record in self._programs.items()
+                    if record.project_key == project_key
+                ),
+                None,
+            )
+            if existing_fast is not None:
+                existing_fast[1].last_used = monotonic()
+                return OpenedProgram(existing_fast[0], True)
+        if self._max_open_programs > 0:
+            self.evict_lru_programs(reserve=1)
         with self._project_locks.hold("/".join(project_key)):
             with self._lock:
-                existing = next(
+                existing_entry = next(
                     (
-                        program_id
+                        (program_id, record)
                         for program_id, record in self._programs.items()
                         if record.project_key == project_key
                     ),
                     None,
                 )
-            if existing is not None:
-                return OpenedProgram(existing, True)
+                if existing_entry is not None:
+                    existing_entry[1].last_used = monotonic()
+                    return OpenedProgram(existing_entry[0], True)
             self.runtime.ensure_started()
-            context = self.runtime.program_context(
-                binary,
+            context, api = self._enter_context_with_lock_retry(
+                lambda: self.runtime.program_context(
+                    binary,
+                    project_location=effective_location,
+                    project_name=project_name,
+                    analyze=analyze,
+                    import_options=resolved,
+                ),
                 project_location=effective_location,
                 project_name=project_name,
-                analyze=analyze,
-                import_options=resolved,
+                project_key=project_key,
             )
-            api = context.__enter__()
             try:
                 if analyze:
                     self.runtime.save(api)
@@ -1729,7 +2000,9 @@ class ProgramWorkspace:
     ) -> OpenedProgram:
         resolved_id = self.resolve_program_id(program_id, include_restorable=True)
         with self._lock:
-            if resolved_id in self._programs:
+            existing_rec = self._programs.get(resolved_id)
+            if existing_rec is not None:
+                existing_rec.last_used = monotonic()
                 return OpenedProgram(resolved_id, True)
             if not allow_explicitly_closed and resolved_id in self._explicitly_closed:
                 raise WorkspaceError(f"程序会话不存在：{program_id}")
@@ -1738,29 +2011,38 @@ class ProgramWorkspace:
             raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}")
         project_name, source, fat_arch = found
         project_key = (str(self.project_location), project_name)
+        if self._max_open_programs > 0:
+            self.evict_lru_programs(reserve=1)
         with self._project_locks.hold("/".join(project_key)):
             with self._lock:
-                if resolved_id in self._programs:
+                existing_rec = self._programs.get(resolved_id)
+                if existing_rec is not None:
+                    existing_rec.last_used = monotonic()
                     return OpenedProgram(resolved_id, True)
                 if not allow_explicitly_closed and resolved_id in self._explicitly_closed:
                     raise WorkspaceError(f"程序会话不存在：{program_id}")
-                existing = next(
+                existing_entry = next(
                     (
-                        existing_id
+                        (existing_id, record)
                         for existing_id, record in self._programs.items()
                         if record.project_key == project_key
                     ),
                     None,
                 )
-            if existing is not None:
-                return OpenedProgram(existing, True)
+                if existing_entry is not None:
+                    existing_entry[1].last_used = monotonic()
+                    return OpenedProgram(existing_entry[0], True)
             self.runtime.ensure_started()
-            context = self.runtime.existing_project_context(
-                project_location=self.project_location,
-                project_name=project_name,
-            )
             try:
-                api = context.__enter__()
+                context, api = self._enter_context_with_lock_retry(
+                    lambda: self.runtime.existing_project_context(
+                        project_location=self.project_location,
+                        project_name=project_name,
+                    ),
+                    project_location=self.project_location,
+                    project_name=project_name,
+                    project_key=project_key,
+                )
             except FileNotFoundError as error:
                 raise WorkspaceError(f"可恢复的程序会话不存在：{program_id}") from error
             with self._lock:
@@ -1851,12 +2133,14 @@ class ProgramWorkspace:
         with self._lock:
             record = self._programs.get(resolved_id)
             if record is not None:
+                record.last_used = monotonic()
                 return record.api
             explicitly_closed = resolved_id in self._explicitly_closed
         if not explicitly_closed and self._try_auto_reopen(resolved_id):
             with self._lock:
                 record = self._programs.get(resolved_id)
                 if record is not None:
+                    record.last_used = monotonic()
                     return record.api
         raise WorkspaceError(f"程序会话不存在：{program_id}")
 
@@ -2014,30 +2298,40 @@ class ProgramWorkspace:
         except Exception:
             return None
 
-    def close(self, program_id: str) -> None:
+    def close(self, program_id: str, *, evict: bool = False) -> None:
         resolved_id = self._resolve_open_id(program_id)
         with self._lock:
             try:
-                record = self._programs[resolved_id]
+                project_key = self._programs[resolved_id].project_key
             except KeyError as error:
                 raise WorkspaceError(f"程序会话不存在：{program_id}") from error
-        self._invoke_prewarm_cancel(resolved_id)
-        # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
-        self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
-        get_program = getattr(record.api, "getCurrentProgram", None)
-        current = get_program() if callable(get_program) else None
-        if getattr(current, "isChanged", lambda: True)():
-            self.runtime.save(record.api)
-        with self._lock:
-            del self._programs[resolved_id]
-            self._explicitly_closed.add(resolved_id)
-            self._objc_pending_programs.discard(resolved_id)
-            self._objc_resolved_entries.pop(resolved_id, None)
-            self._seed_catalogs.pop(resolved_id, None)
-            self._program_analysis_profiles.pop(resolved_id, None)
-            self._materialized_seed_entries.pop(resolved_id, None)
-        self._invoke_close_hook(resolved_id)
-        record.context.__exit__(None, None, None)
+        # 与 open_program / _restore_from_manifest 共享同一项目锁，确保 project.close() 释放 .lock
+        # 后才允许并发重开，根治关闭/打开竞态导致的 LockException。
+        with self._project_locks.hold("/".join(project_key)):
+            with self._lock:
+                record = self._programs.get(resolved_id)
+                if record is None:
+                    if evict:
+                        return
+                    raise WorkspaceError(f"程序会话不存在：{program_id}")
+            self._invoke_prewarm_cancel(resolved_id)
+            # 调用方持有该程序的回合，保存与关闭期间不会有人并发使用它；会话表锁不跨越 Ghidra 调用。
+            self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
+            get_program = getattr(record.api, "getCurrentProgram", None)
+            current = get_program() if callable(get_program) else None
+            if getattr(current, "isChanged", lambda: True)():
+                self.runtime.save(record.api)
+            with self._lock:
+                del self._programs[resolved_id]
+                if not evict:
+                    self._explicitly_closed.add(resolved_id)
+                self._objc_pending_programs.discard(resolved_id)
+                self._objc_resolved_entries.pop(resolved_id, None)
+                self._seed_catalogs.pop(resolved_id, None)
+                self._program_analysis_profiles.pop(resolved_id, None)
+                self._materialized_seed_entries.pop(resolved_id, None)
+            self._invoke_close_hook(resolved_id)
+            record.context.__exit__(None, None, None)
 
     def _refresh_objc_pending_state(self, program_id: str, program: Any) -> None:
         """在持有程序回合时同步纯 Python 的 _objc_pending_programs 与分析档位状态表。"""
@@ -2129,13 +2423,22 @@ class ProgramWorkspace:
             else:
                 to_dispose.append(decompiler)
         if to_dispose:
+            with pool._lock:
+                for decompiler in to_dispose:
+                    pool._use_counts.pop(id(decompiler), None)
             pool._safe_dispose(to_dispose)
 
-    def checkout_decompiler(self, program_id: str, max_instructions: int | None = None) -> Any | None:
+    def checkout_decompiler(
+        self,
+        program_id: str,
+        max_instructions: int | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any | None:
         """尝试从全局有界池中借出一个已打开该程序的 DecompInterface；空则返回 None。"""
 
         program_id = self._resolve_open_id(program_id)
-        return self._decompiler_pool.checkout(program_id, max_instructions)
+        return self._decompiler_pool.checkout(program_id, max_instructions, timeout=timeout)
 
     def checkin_decompiler(
         self, program_id: str, max_instructions: int | None, decompiler: Any
@@ -2537,7 +2840,15 @@ class ProgramWorkspace:
         with self._lock:
             mirrors = list(self._memory_mirrors.values())
             objc_cached = len(self._objc_metadata_cache)
+            open_programs = len(self._programs)
+            program_evictions = self._program_evictions
         return {
+            "programs": {
+                "open": open_programs,
+                "max_open": self._max_open_programs,
+                "idle_seconds": int(self._program_idle_seconds),
+                "evictions": program_evictions,
+            },
             "decompiler_pool": self._decompiler_pool.stats(),
             "artifact_cache": self._artifact_cache.stats(),
             "mmap_cache": {
@@ -2571,22 +2882,16 @@ class ProgramWorkspace:
     def cached_objc_metadata(self, program: Any, loader: Callable[[Any], Any]) -> Any:
         """按已打开的程序会话缓存只读 Objc2TypeMetadata（带 singleflight 防并发惊群）。"""
 
-        program_id: str | None = None
-        with self._lock:
-            for candidate_id, record in self._programs.items():
-                current = record.api.getCurrentProgram()
-                if current is program or current == program:
-                    program_id = candidate_id
-                    break
-            if program_id is not None and program_id in self._objc_metadata_cache:
-                return self._objc_metadata_cache[program_id]
-            build_lock = (
-                self._objc_build_locks.setdefault(program_id, RLock())
-                if program_id is not None
-                else None
-            )
-        if program_id is None or build_lock is None:
+        found = self._find_program_record(program)
+        if found is None:
             return loader(program)
+        program_id = found[0]
+        with self._lock:
+            if program_id in self._objc_metadata_cache:
+                return self._objc_metadata_cache[program_id]
+            if program_id not in self._programs:
+                return loader(program)
+            build_lock = self._objc_build_locks.setdefault(program_id, RLock())
         with build_lock:
             with self._lock:
                 if program_id in self._objc_metadata_cache:
@@ -2810,6 +3115,7 @@ class ProgramWorkspace:
             return resolved
 
     def close_all(self) -> None:
+        self._stop_program_reaper()
         with self._lock:
             program_ids = tuple(self._programs)
         _LOGGER.info("close_all: closing %d open program(s)", len(program_ids))

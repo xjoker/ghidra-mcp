@@ -313,6 +313,7 @@ class HardwareProfile:
     jvm_conc_gc_threads: int
     ghidra_cpu_override: int
     ghidra_buffer_mgr_mb: int
+    ghidra_buffer_mgr_total_mb: int
     tool_workers: int
     analysis_workers: int
     analysis_weight_budget: int
@@ -379,6 +380,7 @@ class HardwareProfile:
             f"-XX:ActiveProcessorCount={self.effective_cpus}",
             f"-Dcpu.core.override={self.ghidra_cpu_override}",
             f"-Dghidra.mcp.db.cache.mb={self.ghidra_buffer_mgr_mb}",
+            f"-Dghidra.mcp.db.cache.total.mb={self.ghidra_buffer_mgr_total_mb}",
             "-Dghidra.mcp.db.checkpoints=2",
         ]
         if self.tmpfs_dir is not None and self.tmpfs_staging_bytes > 0:
@@ -445,6 +447,11 @@ def build_hardware_profile(
     else:
         disk_index_max_bytes, disk_min_free_bytes = 50 * _GIB, 10 * _GIB
 
+    ghidra_buffer_mgr_mb = _clamp(int(jvm_xmx_gib * 1024 * 0.032), 64, 1536)
+    ghidra_buffer_mgr_total_mb = _clamp(
+        int(jvm_xmx_gib * 1024 * 0.18), max(256, ghidra_buffer_mgr_mb), 8192
+    )
+
     return HardwareProfile(
         effective_cpus=cpus,
         memory_bytes=mem_bytes,
@@ -454,7 +461,8 @@ def build_hardware_profile(
         jvm_parallel_gc_threads=_clamp(cpus // 4, 2, 16),
         jvm_conc_gc_threads=_clamp(cpus // 10, 2, 8),
         ghidra_cpu_override=_clamp(cpus // 2, 2, 32),
-        ghidra_buffer_mgr_mb=_clamp(int(jvm_xmx_gib * 1024 * 0.032), 64, 1536),
+        ghidra_buffer_mgr_mb=ghidra_buffer_mgr_mb,
+        ghidra_buffer_mgr_total_mb=ghidra_buffer_mgr_total_mb,
         tool_workers=scale_tool_workers(cpus),
         analysis_workers=scale_analysis_workers(cpus),
         analysis_weight_budget=_clamp(min(int(0.75 * cpus), int(0.55 * m_gib)), 3, 48),

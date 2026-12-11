@@ -241,6 +241,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     )
     assert workspace.project_location is not None
     storage_lock = StorageRootLock(workspace.project_location)
+    sweep_locks = getattr(workspace, "sweep_stale_project_locks", None)
+    if callable(sweep_locks):
+        sweep_locks()
     tool_executor = GhidraToolExecutor(max_workers=settings.tool_workers, name="ghidra-mcp-tool")
     analysis_executor = GhidraToolExecutor(
         max_workers=settings.analysis_workers, name="ghidra-mcp-analysis"
@@ -312,6 +315,12 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             weight_semaphore=WeightedAnalysisSemaphore(hardware_profile.analysis_weight_budget),
             observability=observability,
         )
+        set_eviction_guards = getattr(workspace, "set_eviction_guards", None)
+        if callable(set_eviction_guards):
+            set_eviction_guards(
+                program_locks=program_locks,
+                is_analysis_active=analysis_jobs.has_active_for,
+            )
         transfer = FileTransfer(
             store=FileStore(
                 workspace.project_location / "files",

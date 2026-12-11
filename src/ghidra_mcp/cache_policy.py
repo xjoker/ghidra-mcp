@@ -39,21 +39,28 @@ def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
 @dataclass(frozen=True, slots=True)
 class CacheLimits:
     decompiler_pool_max: int = 24
-    decompiler_idle_seconds: int = 300
+    decompiler_idle_seconds: int = 120
+    decompiler_max_uses: int = 200
     artifact_cache_max_mb: int = 4096
     artifact_idle_seconds: int = 1800
     disk_index_max_gb: int = 50
     disk_min_free_gb: int = 10
+    max_open_programs: int = 8
+    program_idle_seconds: int = 1800
 
     @classmethod
     def from_env(cls) -> "CacheLimits":
         p = detect_hardware_profile()
+        default_max_programs = max(4, min(16, int(p.memory_gib // 4)))
         return cls(
             decompiler_pool_max=_env_int(
                 "GHIDRA_MCP_DECOMPILER_POOL_MAX", p.decompiler_live_limit, minimum=1, maximum=64
             ),
             decompiler_idle_seconds=_env_int(
-                "GHIDRA_MCP_DECOMPILER_IDLE_SECONDS", 300, minimum=10, maximum=86400
+                "GHIDRA_MCP_DECOMPILER_IDLE_SECONDS", 120, minimum=10, maximum=86400
+            ),
+            decompiler_max_uses=_env_int(
+                "GHIDRA_MCP_DECOMPILER_MAX_USES", 200, minimum=0, maximum=100000
             ),
             artifact_cache_max_mb=_env_int(
                 "GHIDRA_MCP_CACHE_MAX_MB", p.artifact_cache_max_mb, minimum=64, maximum=65536
@@ -66,6 +73,12 @@ class CacheLimits:
             ),
             disk_min_free_gb=_env_int(
                 "GHIDRA_MCP_DISK_MIN_FREE_GB", p.disk_min_free_gb, minimum=1, maximum=1000
+            ),
+            max_open_programs=_env_int(
+                "GHIDRA_MCP_MAX_OPEN_PROGRAMS", default_max_programs, minimum=0, maximum=256
+            ),
+            program_idle_seconds=_env_int(
+                "GHIDRA_MCP_PROGRAM_IDLE_SECONDS", 1800, minimum=0, maximum=86400
             ),
         )
 
@@ -116,7 +129,11 @@ class GlobalDecompilerPool:
     """跨程序全局有界 DecompInterface 池：总存活上限 + LRU 驱逐 + 空闲 TTL 回收。"""
 
     def __init__(
-        self, *, max_total: int | None = None, idle_seconds: float = 300.0
+        self,
+        *,
+        max_total: int | None = None,
+        idle_seconds: float = 120.0,
+        max_uses: int = 200,
     ) -> None:
         resolved_max = (
             detect_hardware_profile().decompiler_live_limit
@@ -125,19 +142,22 @@ class GlobalDecompilerPool:
         )
         self._max_total = max(1, resolved_max)
         self._idle_seconds = max(1.0, float(idle_seconds))
+        self._max_uses = max(0, int(max_uses))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._in_use = 0
         self._idle: OrderedDict[int, _PooledDecompiler] = OrderedDict()
         self._by_key: dict[tuple[str, int | None], list[int]] = {}
+        self._use_counts: dict[int, int] = {}
         self._next_id = 1
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._recycled = 0
         self._stop_event = threading.Event()
         self._reaper: threading.Thread | None = None
 
-    def start_reaper(self, *, interval_seconds: float = 60.0) -> None:
+    def start_reaper(self, *, interval_seconds: float = 30.0) -> None:
         with self._lock:
             if self._reaper is not None and self._reaper.is_alive():
                 return
@@ -171,6 +191,7 @@ class GlobalDecompilerPool:
                 pass
             if not bucket:
                 self._by_key.pop(entry.key, None)
+        self._use_counts.pop(id(entry.decompiler), None)
         self._evictions += 1
         return entry.decompiler
 
@@ -272,19 +293,33 @@ class GlobalDecompilerPool:
             to_dispose.extend(self._pop_expired_locked(ts))
             if decrement_in_use and self._in_use > 0:
                 self._in_use -= 1
-            while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
-                evicted = self._evict_oldest_idle_locked()
-                if evicted is not None:
-                    to_dispose.append(evicted)
-            if (self._in_use + len(self._idle)) < self._max_total:
-                entry_id = self._next_id
-                self._next_id += 1
-                self._idle[entry_id] = _PooledDecompiler(key, decompiler, ts)
-                self._by_key.setdefault(key, []).append(entry_id)
-                accepted = True
-            else:
+            recycle = False
+            uses = 0
+            if decrement_in_use:
+                uses = self._use_counts.get(id(decompiler), 0) + 1
+                if self._max_uses > 0 and uses >= self._max_uses:
+                    recycle = True
+            if recycle:
+                self._use_counts.pop(id(decompiler), None)
+                self._recycled += 1
                 to_dispose.append(decompiler)
-                self._evictions += 1
+            else:
+                while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
+                    evicted = self._evict_oldest_idle_locked()
+                    if evicted is not None:
+                        to_dispose.append(evicted)
+                if (self._in_use + len(self._idle)) < self._max_total:
+                    entry_id = self._next_id
+                    self._next_id += 1
+                    self._idle[entry_id] = _PooledDecompiler(key, decompiler, ts)
+                    self._by_key.setdefault(key, []).append(entry_id)
+                    if decrement_in_use:
+                        self._use_counts[id(decompiler)] = uses
+                    accepted = True
+                else:
+                    self._use_counts.pop(id(decompiler), None)
+                    to_dispose.append(decompiler)
+                    self._evictions += 1
             self._cond.notify_all()
         if to_dispose:
             self._safe_dispose(to_dispose)
@@ -318,6 +353,8 @@ class GlobalDecompilerPool:
 
     def release_slot(self, decompiler: Any | None = None) -> None:
         with self._cond:
+            if decompiler is not None:
+                self._use_counts.pop(id(decompiler), None)
             if self._in_use > 0:
                 self._in_use -= 1
             self._cond.notify_all()
@@ -331,6 +368,7 @@ class GlobalDecompilerPool:
                 for entry_id in self._by_key.pop(key, []):
                     entry = self._idle.pop(entry_id, None)
                     if entry is not None:
+                        self._use_counts.pop(id(entry.decompiler), None)
                         to_dispose.append(entry.decompiler)
             if to_dispose:
                 self._cond.notify_all()
@@ -344,6 +382,7 @@ class GlobalDecompilerPool:
             to_dispose = [entry.decompiler for entry in self._idle.values()]
             self._idle.clear()
             self._by_key.clear()
+            self._use_counts.clear()
             self._cond.notify_all()
         if to_dispose:
             self._safe_dispose(to_dispose)
@@ -358,9 +397,11 @@ class GlobalDecompilerPool:
                 "live": self._in_use + idle_count,
                 "max_total": self._max_total,
                 "idle_seconds": int(self._idle_seconds),
+                "max_uses": self._max_uses,
                 "hits": self._hits,
                 "misses": self._misses,
                 "evictions": self._evictions,
+                "recycled": self._recycled,
             }
 
 

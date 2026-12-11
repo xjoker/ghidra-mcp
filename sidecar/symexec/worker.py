@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import multiprocessing
 import os
 import signal
 import socketserver
@@ -28,6 +29,61 @@ def _log(msg: str) -> None:
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     sys.stdout.write(f"[{ts}] [symexec-worker] {msg}\n")
     sys.stdout.flush()
+
+
+def _run_action_in_child(action: str, payload: dict[str, Any], conn: Any) -> None:
+    try:
+        res = dispatch_action(action, payload)
+        conn.send(("ok", res))
+    except SymExecInputError as exc:
+        conn.send(("input_error", str(exc)))
+    except Exception as exc:  # pragma: no cover - defensive guard
+        conn.send(("internal_error", f"{type(exc).__name__}: {exc}"))
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _execute_with_hard_timeout(action: str, payload: dict[str, Any]) -> tuple[str, Any]:
+    raw_timeout = payload.get("timeout_ms", 10000)
+    try:
+        timeout_ms = max(50, min(int(raw_timeout), 30000))
+    except (TypeError, ValueError):
+        timeout_ms = 10000
+    wall_limit_s = (timeout_ms / 1000.0) + 1.5
+
+    try:
+        ctx = multiprocessing.get_context("fork")
+    except ValueError:
+        try:
+            return "ok", dispatch_action(action, payload)
+        except SymExecInputError as exc:
+            return "input_error", str(exc)
+        except Exception as exc:
+            return "internal_error", f"{type(exc).__name__}: {exc}"
+
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=_run_action_in_child, args=(action, payload, child_conn), daemon=True)
+    proc.start()
+    child_conn.close()
+    try:
+        if parent_conn.poll(wall_limit_s):
+            kind, data = parent_conn.recv()
+            proc.join(timeout=1.0)
+            return kind, data
+        proc.kill()
+        proc.join(timeout=1.0)
+        return "timeout", timeout_ms
+    finally:
+        try:
+            parent_conn.close()
+        except Exception:
+            pass
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=0.5)
 
 
 class SymExecRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -119,17 +175,29 @@ class SymExecRequestHandler(http.server.BaseHTTPRequestHandler):
             merged_payload.update(nested)
 
         started = time.monotonic()
-        try:
-            result = dispatch_action(action.strip(), merged_payload)
-        except SymExecInputError as exc:
-            self._send_json(400, {"ok": False, "error": str(exc)})
+        kind, data = _execute_with_hard_timeout(action.strip(), merged_payload)
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        if kind == "input_error":
+            self._send_json(400, {"ok": False, "error": str(data)})
             return
-        except Exception as exc:  # pragma: no cover - defensive guard
-            _log(f"error executing action={action!r}: {type(exc).__name__}: {exc}")
-            self._send_json(500, {"ok": False, "error": f"internal solver error: {type(exc).__name__}"})
+        if kind == "timeout":
+            _log(f"hard-killed timed-out action={action!r} after {elapsed_ms}ms")
+            self._send_json(
+                200,
+                {
+                    "ok": False,
+                    "verdict": "TIMEOUT",
+                    "error": f"symexec_timeout (exceeded {data}ms)",
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+            return
+        if kind != "ok":
+            _log(f"error executing action={action!r}: {data}")
+            self._send_json(500, {"ok": False, "error": f"internal solver error: {data}"})
             return
 
-        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        result = data
         if isinstance(result, dict) and "elapsed_ms" not in result:
             result["elapsed_ms"] = elapsed_ms
         self._send_json(200, result)

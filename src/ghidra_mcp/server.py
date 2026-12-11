@@ -31,7 +31,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .analysis_jobs import ProgramBusyError
-from .audit_log import audit_call_context, get_active_audit_logger
+from .audit_log import audit_call_context, audit_http_context, get_active_audit_logger
 from .concurrency import ProgramLocks
 from .dashboard import collect_dashboard_snapshot, render_dashboard_html
 from .files import FileTransfer
@@ -1580,5 +1580,27 @@ def create_mcp_app(
         return JSONResponse(snapshot, headers={"Cache-Control": "no-store"})
 
     register_transfer_routes(app, transfer)
+
+    # Capture incoming `mcp-session-id` header into audit_http_context for full I/O correlation.
+    _orig_streamable_http_app = app.streamable_http_app
+
+    def _wrapped_streamable_http_app(*args: Any, **kwargs: Any) -> Any:
+        starlette_app = _orig_streamable_http_app(*args, **kwargs)
+
+        async def _audit_session_middleware(scope: Any, receive: Any, send: Any) -> Any:
+            if scope.get("type") == "http":
+                sid: str | None = None
+                for hk, hv in scope.get("headers") or ():
+                    if hk.lower() == b"mcp-session-id":
+                        sid = hv.decode("latin-1", errors="ignore").strip() or None
+                        break
+                if sid:
+                    with audit_http_context(mcp_session_id=sid):
+                        return await starlette_app(scope, receive, send)
+            return await starlette_app(scope, receive, send)
+
+        return _audit_session_middleware
+
+    app.streamable_http_app = _wrapped_streamable_http_app  # type: ignore[method-assign]
 
     return app

@@ -799,6 +799,8 @@ def _simba_synthesize(
 
 
 def _sympy_simplify_candidate(expr_str: str, var_names: list[str], bitwidth: int) -> str | None:
+    if len(expr_str) > 1024:
+        return None
     """Attempt safe SymPy algebraic simplification for arithmetic/polynomial expressions.
 
     Only runs if the AST contains pure arithmetic (+, -, *, **, unary -) over
@@ -1154,6 +1156,7 @@ class SymbolicState:
         # Byte-addressed symbolic memory backed by Z3 Array + concrete fast-path cache
         self.mem: z3.ArrayRef = z3.Array("mem", z3.BitVecSort(self.ptr_bits), z3.BitVecSort(8))
         self.concrete_mem: dict[int, int] = {}
+        self.symbolic_slots: dict[str, z3.BitVecRef] = {}
         self.symbolic_mem_written = False
 
         # Tracking for current instruction (used by backward slicer)
@@ -1324,6 +1327,13 @@ class SymbolicState:
                     val |= self.concrete_mem[(base + i) & _mask(self.ptr_bits)] << (8 * i)
                 return z3.BitVecVal(val, num_bytes * 8)
 
+        # Fast symbolic slot lookup (avoids unreadable nested Store(Store(...)) chains on stack spills)
+        slot_key_base = str(simp_addr)
+        slot_bytes = [self.symbolic_slots.get(f"{slot_key_base}:{i}") for i in range(num_bytes)]
+        if all(b is not None for b in slot_bytes):
+            ordered = [b for b in reversed(slot_bytes) if b is not None]
+            return ordered[0] if len(ordered) == 1 else z3.Concat(*ordered)
+
         # Little-endian byte assembly from Z3 Array
         byte_exprs = [
             z3.Select(self.mem, addr_bv + z3.BitVecVal(i, self.ptr_bits))
@@ -1349,8 +1359,10 @@ class SymbolicState:
             return
 
         self.symbolic_mem_written = True
+        slot_key_base = str(simp_addr)
         for i in range(num_bytes):
-            byte_val = z3.Extract(8 * i + 7, 8 * i, val_bv)
+            byte_val = z3.simplify(z3.Extract(8 * i + 7, 8 * i, simp_val))
+            self.symbolic_slots[f"{slot_key_base}:{i}"] = byte_val
             self.mem = z3.Store(self.mem, addr_bv + z3.BitVecVal(i, self.ptr_bits), byte_val)
 
     def set_flags_add(self, a: z3.BitVecRef, b: z3.BitVecRef, res: z3.BitVecRef) -> None:

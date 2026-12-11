@@ -3,6 +3,8 @@ services:
     build:
       context: ./sidecar/unidbg
       dockerfile: Dockerfile
+      args:
+        UNIDBG_GIT_REF: ${UNIDBG_GIT_REF:-5d875ee0}
     image: ghidra-mcp-unidbg-worker:latest
     network_mode: none
     read_only: true

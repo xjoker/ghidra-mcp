@@ -1,14 +1,35 @@
 # syntax=docker/dockerfile:1.7
 
-# Stage 1: Build shaded unidbg-worker fat JAR
+# Stage 0: Build upstream zhkl0228/unidbg directly from GitHub source (cached layer)
+FROM maven:3.9.9-eclipse-temurin-21 AS unidbg-upstream
+
+ARG UNIDBG_GIT_REPO=https://github.com/zhkl0228/unidbg.git
+ARG UNIDBG_GIT_REF=5d875ee0
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /upstream
+RUN git init . \
+    && git remote add origin "${UNIDBG_GIT_REPO}" \
+    && git fetch --depth 1 origin "${UNIDBG_GIT_REF}" \
+    && git checkout --detach FETCH_HEAD \
+    && mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout > /tmp/unidbg.version \
+    && mvn -B -DskipTests -Dmaven.javadoc.skip=true \
+        -pl unidbg-api,unidbg-android,unidbg-ios,backend/unicorn2,backend/dynarmic -am install
+
+# Stage 1: Build shaded unidbg-worker fat JAR against the upstream GitHub artifacts
 FROM maven:3.9.9-eclipse-temurin-21 AS builder
+
+COPY --from=unidbg-upstream /root/.m2/repository /root/.m2/repository
+COPY --from=unidbg-upstream /tmp/unidbg.version /tmp/unidbg.version
 
 WORKDIR /build
 COPY pom.xml .
-RUN mvn -B -q dependency:go-offline
-
 COPY src ./src
-RUN mvn -B -DskipTests package
+RUN UNIDBG_VER="$(tr -d '\r\n' < /tmp/unidbg.version)" \
+    && mvn -B -DskipTests -Dunidbg.version="${UNIDBG_VER}" package
 
 # Stage 2: Hardened slim JRE 21 + Python 3 runtime with AppCDS warm archive
 FROM eclipse-temurin:21-jre-jammy AS runtime

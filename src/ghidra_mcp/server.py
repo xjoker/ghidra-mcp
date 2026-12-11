@@ -353,6 +353,7 @@ _PARALLEL_READ_TOOLS = frozenset(
         "memory_blocks_list",
         "memory_read",
         "memory_search",
+        "memory_search_immediate",
         "objc_classes",
         "objc_xrefs",
         "pcode_list",
@@ -368,7 +369,18 @@ _PARALLEL_READ_TOOLS = frozenset(
 )
 
 
+# 必须独占程序写锁的生命周期操作集合（即使工具未显式声明 annotations 也不允许走共享读锁）。
+_EXCLUSIVE_PROGRAM_TOOLS = frozenset(
+    {
+        "program_close",
+        "program_delete",
+    }
+)
+
+
 def _uses_read_lock(tool: ToolDefinition) -> bool:
+    if tool.name in _EXCLUSIVE_PROGRAM_TOOLS:
+        return False
     if tool.name in _PARALLEL_READ_TOOLS:
         return True
     return bool(tool.annotations is not None and tool.annotations.readOnlyHint is True)

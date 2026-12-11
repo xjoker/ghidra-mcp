@@ -177,6 +177,44 @@ def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tupl
             limit=limit,
         )
 
+    def memory_search(
+        program_id: str,
+        hex_pattern: str,
+        max_results: int = 50,
+    ) -> dict[str, Any]:
+        return _record(
+            "memory_search",
+            program_id=program_id,
+            hex_pattern=hex_pattern,
+            max_results=max_results,
+        )
+
+    def memory_search_immediate(
+        program_id: str,
+        value: str | int,
+        limit: int = 50,
+        offset: int = 0,
+        window: int = 8,
+    ) -> dict[str, Any]:
+        return _record(
+            "memory_search_immediate",
+            program_id=program_id,
+            value=value,
+            limit=limit,
+            offset=offset,
+            window=window,
+        )
+
+    def program_delete(
+        program_id: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return _record(
+            "program_delete",
+            program_id=program_id,
+            force=force,
+        )
+
     for fn in (
         archive_extract,
         file_upload_create,
@@ -192,6 +230,9 @@ def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tupl
         instructions_list,
         pcode_list,
         symbols_list,
+        memory_search,
+        memory_search_immediate,
+        program_delete,
     ):
         internal.register(
             ToolDefinition(
@@ -703,3 +744,162 @@ def test_files_upload_aliases_and_local_path_handling() -> None:
     for bad_path in ("/", "", "   ", ".."):
         with pytest.raises(ToolInputError, match="HTTP PUT"):
             _call(handlers["files"], action="upload_create", args={"path": bad_path})
+
+
+# ---------------------------------------------------------------------------
+# 9. search(kind="immediate") / split_immediate, program(action="delete"),
+#    lock classifications, and edit concurrency semantics docs
+# ---------------------------------------------------------------------------
+
+
+def test_search_immediate_and_memory_split_immediate_routing() -> None:
+    handlers, descriptions, _ = _build_recording_facade()
+
+    # Direct kind="immediate" maps query -> value, limit, offset, and forwards window
+    res_imm = _call(
+        handlers["search"],
+        program_id="p1",
+        kind="immediate",
+        query="0x9e3779b9",
+        limit=20,
+        offset=5,
+        args={"window": 12},
+    )
+    assert res_imm["tool"] == "memory_search_immediate"
+    assert res_imm["kwargs"] == {
+        "program_id": "p1",
+        "value": "0x9e3779b9",
+        "limit": 20,
+        "offset": 5,
+        "window": 12,
+    }
+
+    # Explicit int value in args works when query is omitted
+    res_imm_int = _call(
+        handlers["search"],
+        program_id="p1",
+        kind="immediate",
+        args={"value": 0x67452301},
+    )
+    assert res_imm_int["tool"] == "memory_search_immediate"
+    assert res_imm_int["kwargs"]["value"] == 0x67452301
+    assert res_imm_int["kwargs"]["limit"] == 50
+    assert res_imm_int["kwargs"]["offset"] == 0
+
+    # kind="memory" + args={"split_immediate": True} with query routes to memory_search_immediate
+    res_split_q = _call(
+        handlers["search"],
+        program_id="p1",
+        kind="memory",
+        query="0x9e3779b9",
+        limit=15,
+        offset=2,
+        args={"split_immediate": True, "window": 10},
+    )
+    assert res_split_q["tool"] == "memory_search_immediate"
+    assert res_split_q["kwargs"] == {
+        "program_id": "p1",
+        "value": "0x9e3779b9",
+        "limit": 15,
+        "offset": 2,
+        "window": 10,
+    }
+    assert "split_immediate" not in res_split_q["kwargs"]
+
+    # kind="memory" + args={"split_immediate": True, "value": ...} routes to memory_search_immediate
+    res_split_val = _call(
+        handlers["search"],
+        program_id="p1",
+        kind="memory",
+        args={"split_immediate": True, "value": "0x12345678"},
+    )
+    assert res_split_val["tool"] == "memory_search_immediate"
+    assert res_split_val["kwargs"]["value"] == "0x12345678"
+
+    # kind="memory" with split_immediate=False stays on memory_search and strips split_immediate
+    res_mem_false = _call(
+        handlers["search"],
+        program_id="p1",
+        kind="memory",
+        query="de ad be ef",
+        limit=10,
+        args={"split_immediate": False},
+    )
+    assert res_mem_false["tool"] == "memory_search"
+    assert res_mem_false["kwargs"] == {
+        "program_id": "p1",
+        "hex_pattern": "de ad be ef",
+        "max_results": 10,
+    }
+
+    # kind="memory" with split_immediate=True but neither query nor args.value stays on memory_search
+    res_mem_no_val = _call(
+        handlers["search"],
+        program_id="p1",
+        kind="memory",
+        args={"split_immediate": True, "hex_pattern": "de ad be ef"},
+    )
+    assert res_mem_no_val["tool"] == "memory_search"
+    assert res_mem_no_val["kwargs"]["hex_pattern"] == "de ad be ef"
+    assert "split_immediate" not in res_mem_no_val["kwargs"]
+
+    # Help and description document immediate + ARM64 MOVZ/MOVN+MOVK
+    help_payload = _call(handlers["search"], program_id="p1", kind="help")
+    assert "immediate" in help_payload["supported"]
+    assert "immediate" in descriptions["search"]
+    assert "MOVZ/MOVN+MOVK" in descriptions["search"]
+
+
+def test_program_delete_route_and_help() -> None:
+    handlers, descriptions, _ = _build_recording_facade()
+
+    res = _call(
+        handlers["program"],
+        action="delete",
+        program_id="p1",
+        args={"force": True},
+    )
+    assert res["tool"] == "program_delete"
+    assert res["kwargs"] == {"program_id": "p1", "force": True}
+
+    help_payload = _call(handlers["program"], action="help")
+    assert "delete" in help_payload["supported"]
+    assert "delete" in descriptions["program"]
+
+
+def test_lock_classifications_for_immediate_search_and_program_delete() -> None:
+    from mcp.types import ToolAnnotations
+
+    from ghidra_mcp.server import _PARALLEL_READ_TOOLS, _uses_read_lock
+
+    assert "memory_search_immediate" in _PARALLEL_READ_TOOLS
+    assert "program_delete" not in _PARALLEL_READ_TOOLS
+
+    imm_tool = ToolDefinition(
+        name="memory_search_immediate",
+        description="输入输出与副作用：只读。何时使用：测试。",
+        handler=lambda program_id, value: {},
+    )
+    del_tool = ToolDefinition(
+        name="program_delete",
+        description="输入输出与副作用：删除。何时使用：测试。",
+        handler=lambda program_id, force=False: {},
+        annotations=ToolAnnotations(readOnlyHint=True),  # Even if mis-annotated, must stay write-locked
+    )
+    assert _uses_read_lock(imm_tool) is True
+    assert _uses_read_lock(del_tool) is False
+
+
+def test_edit_description_documents_phase_fair_rwlock_concurrency() -> None:
+    handlers, descriptions, _ = _build_recording_facade()
+
+    edit_desc = descriptions["edit"]
+    assert "Phase-Fair RWLock" in edit_desc
+    assert "ProgramLocks" in edit_desc
+    assert "FIFO" in edit_desc
+    assert "15+" in edit_desc
+    assert "MVCC" in edit_desc
+
+    edit_doc = inspect.getdoc(handlers["edit"]) or ""
+    assert "ProgramLocks" in edit_doc
+    assert "FIFO" in edit_doc

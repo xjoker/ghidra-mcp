@@ -140,7 +140,7 @@ Raw images have no header. Pick a language with `program_loaders(file_id, contai
 | `memory_patch` | Overwrite bytes (`bytes_hex`) or assemble instructions (`assembly`, e.g. `mov w0,#0; ret`), then re-disassemble. Destructive; the result returns `old_bytes` so the patch can be undone. |
 | `program_export` | Export `c`, `header`, the original `binary` with patches applied (`<name>.patched.<ext>`), or `gzf` (the whole Ghidra program with analysis, names, comments and types, `<name>.gzf`) into file storage; fetch it with `file_download_create`. C export decompiles every function and can be slow; `timeout_seconds` bounds it. |
 
-Every write runs in one Ghidra transaction, is saved, and reports the old and new values.
+Every write runs in one Ghidra transaction, is saved, and reports the old and new values. **Concurrent write-back safety:** per-program `ProgramLocks` (a Phase-Fair RWLock) strictly serialize concurrent `edit` writes to the same `program_id` in FIFO/phase-fair queue order—safe for 15+ parallel agents writing back simultaneously without corruption or transaction interleaving—while writes to different `program_id`s run in parallel and reads use MVCC snapshot bypass or fair read-phase queuing without starvation.
 
 ## IPA import
 

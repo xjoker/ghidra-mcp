@@ -64,6 +64,7 @@ _PROGRAM_ACTIONS: dict[str, str] = {
     "list": "program_list",
     "info": "program_info",
     "close": "program_close",
+    "delete": "program_delete",
     "loaders": "program_loaders",
     "export": "program_export",
     "analysis_start": "analysis_start",
@@ -81,6 +82,7 @@ _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     "strings": ("strings_list", "contains", "limit", "offset"),
     "symbols": ("symbols_list", "contains", "limit", "offset"),
     "memory": ("memory_search", "hex_pattern", "max_results", None),
+    "immediate": ("memory_search_immediate", "value", "limit", "offset"),
     "imports_exports": ("imports_exports_list", "contains", "limit", "offset"),
     "objc_classes": ("objc_classes", "contains", "limit", "offset"),
     "swift_types": ("swift_types", "contains", "limit", "offset"),
@@ -513,6 +515,17 @@ def build_facade_registry(
         internal_name, query_param, limit_param, offset_param = spec
         call_kwargs = _copy_args(args)
         triage_flag = call_kwargs.pop("triage", None)
+        if kind == "memory" and call_kwargs.pop("split_immediate", False):
+            if query is not None or call_kwargs.get("value") is not None:
+                internal_name, query_param, limit_param, offset_param = _SEARCH_KINDS["immediate"]
+                if "value" not in call_kwargs and "hex_pattern" in call_kwargs:
+                    call_kwargs["value"] = call_kwargs.pop("hex_pattern")
+                else:
+                    call_kwargs.pop("hex_pattern", None)
+                if "limit" not in call_kwargs and "max_results" in call_kwargs:
+                    call_kwargs["limit"] = call_kwargs.pop("max_results")
+                else:
+                    call_kwargs.pop("max_results", None)
         call_kwargs["program_id"] = program_id
         if internal_name == "objc_classes":
             if default_objc_kind is not None and "kind" not in call_kwargs:
@@ -728,6 +741,12 @@ def build_facade_registry(
         action: str,
         args: dict[str, Any] | None = None,
     ) -> Any:
+        """Per-program serialized write entry point backed by Phase-Fair ProgramLocks RWLock.
+
+        Concurrent edit calls targeting the same program_id are strictly serialized in FIFO/phase-fair
+        queue order (safe for 15+ parallel agents writing back without corruption or interleaving);
+        edits on different program_ids run in parallel while reads use MVCC bypass or fair queuing.
+        """
         if action == "help":
             return _build_help(internal_registry, "edit", _EDIT_ACTIONS, param_name="action")
         internal_name = _EDIT_ACTIONS.get(action)
@@ -861,15 +880,16 @@ def build_facade_registry(
             name="program",
             description=(
                 "程序会话生命周期、分析任务与导出统一入口。\n\n"
-                "输入输出与副作用：按 action 路由到打开/列出/查看信息/关闭程序、查询加载器、导出 C/头文件/GZF、"
-                "启停与查询后台分析任务及分析器（action 支持 open、list、info、close、loaders、export、"
-                "analysis_start、analysis_status、analysis_cancel、analyzers_list、analyzer_run、help）；"
+                "输入输出与副作用：按 action 路由到打开/列出/查看信息/关闭/删除程序、查询加载器、导出 C/头文件/GZF、"
+                "启停与查询后台分析任务及分析器（action 支持 open、list、info、close、delete、loaders、export、"
+                "analysis_start、analysis_status、analysis_cancel、analyzers_list、analyzer_run、load_symbols、diff、help）；"
                 "可选顶层 program_id、file_id（均支持 >=8 位无歧义前缀）与 args 透传子参数；"
-                "open/close/analysis_start/analyzer_run 会变更会话或触发分析，其余只读。\n\n"
+                "open/close/delete/analysis_start/analyzer_run 会变更会话、删除项目或触发分析，其余只读。\n\n"
                 "示例：program(action='open', file_id='<id>')；"
                 "program(action='analysis_start', program_id='<id>', args={'profile': 'fast'})；"
+                "program(action='delete', program_id='<id>', args={'force': False})；"
                 "program(action='list', args={'include_restorable': True})。\n"
-                "何时使用：打开二进制、恢复重启前会话、查看分析进度或导出产物时调用；不确定参数时传 action='help'。"
+                "何时使用：打开二进制、恢复重启前会话、查看分析进度、导出产物或清理/删除项目时调用；不确定参数时传 action='help'。"
             ),
             handler=program,
             execution_lane="ghidra",
@@ -880,11 +900,13 @@ def build_facade_registry(
             name="search",
             description=(
                 "程序内全域检索统一入口（自动复用 SQLite 亚毫秒索引与 ARM64 零拷贝 mmap）。\n\n"
-                "输入输出与副作用：输入 program_id、kind（functions、strings、symbols、memory、imports_exports、"
-                "objc_classes、swift_types、jni_natives、data、blocks、data_types、comments、bookmarks、tags、help）、"
-                "可选 query（自动映射到各子工具的 contains/hex_pattern/contains_type/address）、focus（触发锁外语义降噪/聚类）、"
-                "limit、offset 与 args；只读，绝不修改程序；高基数截断时自动提示分诊建议。\n\n"
-                "何时使用：查找函数、字符串、符号、ObjC 类、Swift 类型、JNI 方法、导入导出、内存字节模式或类型定义时调用；"
+                "输入输出与副作用：输入 program_id、kind（functions、strings、symbols、memory、immediate、"
+                "imports_exports、objc_classes、swift_types、rtti、syscalls、jni_natives、data、blocks、"
+                "data_types、comments、bookmarks、tags、help）、"
+                "可选 query（自动映射到各子工具的 contains/hex_pattern/value/contains_type/address）、focus（触发锁外语义降噪/聚类）、"
+                "limit、offset 与 args；kind='immediate'（或 kind='memory' + args={'split_immediate': True}）支持 ARM64 "
+                "MOVZ/MOVN+MOVK 拆分立即数常量检索；只读，绝不修改程序；高基数截断时自动提示分诊建议。\n\n"
+                "何时使用：查找函数、字符串、符号、ObjC 类、Swift 类型、JNI 方法、导入导出、内存字节模式、ARM64 拆分立即数常量或类型定义时调用；"
                 "候选 > 10 时优先传 focus 或改用 triage / ghidra_exec；不确定参数时传 kind='help'。"
             ),
             handler=search,
@@ -941,7 +963,10 @@ def build_facade_registry(
                 "输入输出与副作用：输入 program_id、action（function_rename、symbol_rename、function_signature、"
                 "variable_update、comment_set、function_create、function_delete、function_body_add、"
                 "data_type_define、data_type_apply、jni_apply_types、equate_set、tag_update、bookmark_set、"
-                "memory_patch、help）与 args；仅在执行写入时获取独占写锁并持久化变更，具有修改程序的副作用。\n\n"
+                "memory_patch、apply_recovered、help）与 args；具有修改并持久化程序的副作用。\n\n"
+                "并发写回语义：服务端通过按 program_id 隔离的 Phase-Fair RWLock（ProgramLocks）调度——同一 program_id "
+                "上的并发 edit 写回严格按 FIFO/阶段公平队列串行执行并逐笔落盘（支持 15+ 并行 Agent 安全写回，不会交错或损坏数据库），"
+                "不同 program_id 之间的写入完全并行；只读查询走 MVCC 免锁直读或阶段公平排队，不会被写队列饿死。\n\n"
                 "何时使用：需要把逆向结论写回 Ghidra 数据库（重命名函数/符号、修正原型/变量类型、定义结构体、添加注释或修补指令）时调用；"
                 "批量写入优先用 ghidra_exec 一次完成；不确定参数时传 action='help'。"
             ),

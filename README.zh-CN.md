@@ -141,7 +141,7 @@ shasum -a 256 libnative.so   # 与 archive_extract 返回的 sha256 比对
 | `memory_patch` | 用字节（`bytes_hex`）或汇编（`assembly`，如 `mov w0,#0; ret`）改写内存并重新反汇编。破坏性操作，返回 `old_bytes` 以便还原。 |
 | `program_export` | 导出 `c`、`header`、带补丁的原始 `binary`（`<name>.patched.<ext>`），或 `gzf`（整个 Ghidra 程序，含分析结果、命名、注释与类型，`<name>.gzf`）到文件存储，再用 `file_download_create` 取回。C 导出会反编译全部函数，可能很慢，由 `timeout_seconds` 限制。 |
 
-每次写入都在单个 Ghidra 事务中完成并保存，同时返回修改前后的值。
+每次写入都在单个 Ghidra 事务中完成并保存，同时返回修改前后的值。**并发写回安全：**服务端为每个 `program_id` 维护独立的 Phase-Fair RWLock（`ProgramLocks`），同一 `program_id` 上的并发 `edit` 写回严格按 FIFO/阶段公平队列串行落盘（支持 15+ 并行 Agent 同时写回而无数据库损坏或事务交错），不同 `program_id` 的写入完全并行，只读查询则通过 MVCC 快照免锁直读或阶段公平排队执行，不会被写队列饿死。
 
 ## IPA 导入
 

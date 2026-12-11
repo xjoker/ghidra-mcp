@@ -22,8 +22,11 @@ from time import monotonic
 from typing import Any, Callable, Iterable
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.utilities.types import Audio, Image
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
+from mcp.types import CallToolResult, ContentBlock, TextContent
+import pydantic_core
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -1208,6 +1211,53 @@ def _git_commit() -> str:
     return result.stdout.strip() or "unknown"
 
 
+def _convert_mcp_tool_result(tool: Any, raw_result: Any) -> Any:
+    """Normalize MCP wire results for list and dict tool return values.
+
+    FastMCP's default ``_convert_to_content`` unpacks Python lists into individual content items,
+    turning an empty list ``[]`` into ``content=[]`` (parsed as ``null`` by MCP clients) and
+    splitting non-empty lists into multiple text blocks. Facade tools annotated ``-> Any`` also omit
+    ``structuredContent`` for ``dict`` results. Handling both here fixes the MCP wire payload while
+    keeping raw Python return values untouched for direct ``tool.run(...)`` callers.
+    """
+
+    if isinstance(raw_result, CallToolResult):
+        return tool.fn_metadata.convert_result(raw_result)
+
+    if isinstance(raw_result, list) and not any(
+        isinstance(item, (ContentBlock, Image, Audio)) for item in raw_result
+    ):
+        json_text = pydantic_core.to_json(raw_result, fallback=str, indent=2).decode("utf-8")
+        content = [TextContent(type="text", text=json_text)]
+        if tool.fn_metadata.output_schema is not None:
+            converted = tool.fn_metadata.convert_result(raw_result)
+            if isinstance(converted, tuple) and len(converted) == 2:
+                return (content, converted[1])
+            return converted
+        return content
+
+    if isinstance(raw_result, dict) and tool.fn_metadata.output_schema is None:
+        json_text = pydantic_core.to_json(raw_result, fallback=str, indent=2).decode("utf-8")
+        structured = json.loads(json_text)
+        return ([TextContent(type="text", text=json_text)], structured)
+
+    return tool.fn_metadata.convert_result(raw_result)
+
+
+class _GhidraFastMCP(FastMCP):
+    """FastMCP subclass preserving JSON arrays for lists and structuredContent for dicts."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        context = self.get_context()
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            return await self._tool_manager.call_tool(
+                name, arguments, context=context, convert_result=True
+            )
+        raw_result = await tool.run(arguments, context=context, convert_result=False)
+        return _convert_mcp_tool_result(tool, raw_result)
+
+
 def create_mcp_app(
     registry: ToolRegistry,
     *,
@@ -1254,7 +1304,7 @@ def create_mcp_app(
             validate_token_resource=False,
         )
         verifier = StaticTokenVerifier(auth_token)
-    app = FastMCP(
+    app = _GhidraFastMCP(
         "ghidra-mcp",
         instructions=_select_server_instructions(instructions, triage_enabled=triage_enabled),
         host=host,

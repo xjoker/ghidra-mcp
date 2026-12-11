@@ -498,12 +498,27 @@ def build_facade_registry(
         args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
-            return _build_help(
+            help_payload = _build_help(
                 internal_registry,
                 "search",
                 {k: v[0] for k, v in _SEARCH_KINDS.items()},
                 param_name="kind",
             )
+            for search_kind, detail in help_payload["details"].items():
+                internal_name, query_param, _, _ = _SEARCH_KINDS[search_kind]
+                tool = internal_registry.get(internal_name)
+                if tool is not None:
+                    accepted_args = [
+                        p
+                        for p in inspect.signature(tool.handler).parameters
+                        if p != "program_id"
+                    ]
+                    if search_kind == "memory" and "split_immediate" not in accepted_args:
+                        accepted_args.append("split_immediate")
+                    detail["args"] = accepted_args
+                if query_param is not None:
+                    detail["query_param"] = query_param
+            return help_payload
         alias = _SEARCH_ALIASES.get(kind)
         default_objc_kind: str | None = None
         if alias is not None:
@@ -885,10 +900,12 @@ def build_facade_registry(
                 "启停与查询后台分析任务及分析器（action 支持 open、list、info、close、delete、loaders、export、"
                 "analysis_start、analysis_status、analysis_cancel、analyzers_list、analyzer_run、load_symbols、diff、help）；"
                 "可选顶层 program_id、file_id（均支持 >=8 位无歧义前缀）与 args 透传子参数；"
+                "list 默认仅返回当前已打开会话（传 args={'include_restorable': True} 可包含磁盘可恢复程序）；"
+                "delete 默认仅删除已关闭项目，传 args={'force': True} 可一步关闭并删除已打开会话；"
                 "open/close/delete/analysis_start/analyzer_run 会变更会话、删除项目或触发分析，其余只读。\n\n"
                 "示例：program(action='open', file_id='<id>')；"
                 "program(action='analysis_start', program_id='<id>', args={'profile': 'fast'})；"
-                "program(action='delete', program_id='<id>', args={'force': False})；"
+                "program(action='delete', program_id='<id>', args={'force': True})；"
                 "program(action='list', args={'include_restorable': True})。\n"
                 "何时使用：打开二进制、恢复重启前会话、查看分析进度、导出产物或清理/删除项目时调用；不确定参数时传 action='help'。"
             ),
@@ -905,8 +922,10 @@ def build_facade_registry(
                 "imports_exports、objc_classes、swift_types、rtti、syscalls、jni_natives、data、blocks、"
                 "data_types、comments、bookmarks、tags、help）、"
                 "可选 query（自动映射到各子工具的 contains/hex_pattern/value/contains_type/address）、focus（触发锁外语义降噪/聚类）、"
-                "limit、offset 与 args；kind='immediate'（或 kind='memory' + args={'split_immediate': True}）支持 ARM64 "
-                "MOVZ/MOVN+MOVK 拆分立即数常量检索；只读，绝不修改程序；高基数截断时自动提示分诊建议。\n\n"
+                "limit、offset 与 args；常用 kind 专属 args：immediate 支持 window（1-64，默认 8）与 value；"
+                "memory 支持 hex_pattern、max_results、start_address、split_immediate（True 时路由到 immediate 的 ARM64 "
+                "MOVZ/MOVN+MOVK 拆分立即数检索）；objc_classes 支持 kind（classes/protocols/categories）；"
+                "完整 args 列表见 kind='help'；只读，绝不修改程序；高基数截断时自动提示分诊建议。\n\n"
                 "何时使用：查找函数、字符串、符号、ObjC 类、Swift 类型、JNI 方法、导入导出、内存字节模式、ARM64 拆分立即数常量或类型定义时调用；"
                 "候选 > 10 时优先传 focus 或改用 triage / ghidra_exec；不确定参数时传 kind='help'。"
             ),

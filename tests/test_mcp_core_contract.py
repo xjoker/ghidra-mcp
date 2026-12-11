@@ -957,3 +957,89 @@ def test_existing_program_file_error_after_enter_never_falls_back_to_import(
     assert fake.loader_calls == 0
     assert fake.existing_closed is True
     assert fake.project.closed is True
+
+
+def test_mcp_call_tool_serializes_empty_and_nonempty_lists_and_structured_dicts(transfer) -> None:
+    import json
+    from typing import Any
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from ghidra_mcp.facade import build_facade_registry
+    from ghidra_mcp.server import InternalToolRunner, create_mcp_app
+
+    sessions: list[dict[str, Any]] = []
+    internal = ToolRegistry(max_default_tools=None)
+
+    def program_list(
+        parent_file_id: str | None = None,
+        include_restorable: bool = False,
+    ) -> list[dict[str, Any]]:
+        _ = (parent_file_id, include_restorable)
+        return list(sessions)
+
+    def program_info(program_id: str) -> dict[str, Any]:
+        return {"program_id": program_id, "name": "sample.bin", "status": "open"}
+
+    internal.register(
+        ToolDefinition("program_list", DESCRIPTION, program_list, scope="workspace")
+    )
+    internal.register(
+        ToolDefinition("program_info", DESCRIPTION, program_info, scope="program")
+    )
+    runner = InternalToolRunner(internal)
+    public = build_facade_registry(internal, runner)
+    app = create_mcp_app(public, host="127.0.0.1", port=8765, transfer=transfer)
+
+    async def exercise() -> None:
+        # 1. Empty list over real MCP client session -> single TextContent("[]"), never empty/null
+        async with create_connected_server_and_client_session(app._mcp_server) as client:
+            empty_res = await client.call_tool("program", {"action": "list"})
+            assert empty_res.isError is False
+            assert len(empty_res.content) == 1
+            assert empty_res.content[0].text == "[]"
+            assert json.loads(empty_res.content[0].text) == []
+
+            # 2. Non-empty list -> single JSON array TextContent, not split into N items
+            sessions.extend(
+                [
+                    {"program_id": "p1", "name": "a.bin"},
+                    {"program_id": "p2", "name": "b.bin"},
+                ]
+            )
+            nonempty_res = await client.call_tool("program", {"action": "list"})
+            assert nonempty_res.isError is False
+            assert len(nonempty_res.content) == 1
+            assert json.loads(nonempty_res.content[0].text) == sessions
+
+            # 3. Dict result -> valid JSON text AND structuredContent on CallToolResult
+            info_res = await client.call_tool(
+                "program", {"action": "info", "program_id": "p1"}
+            )
+            assert info_res.isError is False
+            assert len(info_res.content) == 1
+            expected_info = {"program_id": "p1", "name": "sample.bin", "status": "open"}
+            assert json.loads(info_res.content[0].text) == expected_info
+            assert info_res.structuredContent == expected_info
+
+        # 4. Direct FastMCP app.call_tool matches the same contract
+        direct_list = await app.call_tool("program", {"action": "list"})
+        assert len(direct_list) == 1
+        assert json.loads(direct_list[0].text) == sessions
+
+        direct_content, direct_structured = await app.call_tool(
+            "program", {"action": "info", "program_id": "p1"}
+        )
+        assert len(direct_content) == 1
+        assert direct_structured == {"program_id": "p1", "name": "sample.bin", "status": "open"}
+
+        # 5. Direct tool.run (convert_result=False) still returns native Python list/dict
+        program_tool = app._tool_manager._tools["program"]
+        assert await program_tool.run({"action": "list"}) == sessions
+        assert await program_tool.run({"action": "info", "program_id": "p1"}) == {
+            "program_id": "p1",
+            "name": "sample.bin",
+            "status": "open",
+        }
+
+    asyncio.run(exercise())

@@ -921,3 +921,30 @@ def test_search_kind_immediate_pops_redundant_split_immediate_arg() -> None:
         "memory_search_immediate",
         {"program_id": "p1", "value": "0x01affaec", "limit": 10, "offset": 0, "window": 8},
     )
+
+
+def test_search_and_program_docs_and_help_expose_args_and_lifecycle_defaults() -> None:
+    handlers, descriptions, _ = _build_recording_facade()
+
+    # B5: search description and help clearly document per-kind args (immediate.window, memory.*)
+    search_desc = descriptions["search"]
+    assert "window" in search_desc
+    assert "hex_pattern" in search_desc
+    assert "split_immediate" in search_desc
+
+    search_help = _call(handlers["search"], program_id="p1", kind="help")
+    imm_detail = search_help["details"]["immediate"]
+    assert "window" in imm_detail["args"]
+    assert "value" in imm_detail["args"]
+    assert imm_detail["query_param"] == "value"
+
+    mem_detail = search_help["details"]["memory"]
+    assert "hex_pattern" in mem_detail["args"]
+    assert "split_immediate" in mem_detail["args"]
+    assert mem_detail["query_param"] == "hex_pattern"
+
+    # B7: program description clarifies list defaults to open sessions only + delete force=True
+    prog_desc = descriptions["program"]
+    assert "include_restorable" in prog_desc
+    assert "已打开会话" in prog_desc
+    assert "'force': True" in prog_desc

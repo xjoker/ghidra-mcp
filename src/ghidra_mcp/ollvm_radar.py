@@ -484,6 +484,24 @@ def extract_function_intervals(
                 end = int(item[1]) if len(item) >= 2 and item[1] is not None else None
                 name = str(item[2]) if len(item) >= 3 and item[2] else f"FUN_{entry:x}"
                 raw.append((entry, end, name))
+            elif hasattr(item, "getEntryPoint") and callable(item.getEntryPoint):
+                is_ext = getattr(item, "isExternal", None)
+                if callable(is_ext) and is_ext():
+                    continue
+                entry = _coerce_addr(item.getEntryPoint())
+                if entry is None:
+                    continue
+                end = None
+                get_body = getattr(item, "getBody", None)
+                if callable(get_body):
+                    body = get_body()
+                    if body is not None and hasattr(body, "getMaxAddress"):
+                        max_addr = _coerce_addr(body.getMaxAddress())
+                        if max_addr is not None and max_addr >= entry:
+                            end = max_addr + 1
+                get_name = getattr(item, "getName", None)
+                name = str(get_name()) if callable(get_name) else f"FUN_{entry:x}"
+                raw.append((entry, end, name))
             elif hasattr(item, "entry"):
                 entry = int(item.entry)
                 raw_end = getattr(item, "end", None)

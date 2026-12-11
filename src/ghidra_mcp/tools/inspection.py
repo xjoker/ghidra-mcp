@@ -366,7 +366,13 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
         get_fm = getattr(program, "getFunctionManager", None)
         fm = get_fm() if callable(get_fm) else None
-        functions = fm.getFunctions(True) if fm is not None and callable(getattr(fm, "getFunctions", None)) else ()
+        functions: Any = fm
+        if functions is None:
+            seed_loader = getattr(workspace, "load_seed_catalog", None)
+            if callable(seed_loader):
+                functions = seed_loader(program_id)
+        if functions is None:
+            functions = ()
 
         get_mem = getattr(program, "getMemory", None)
         mem = get_mem() if callable(get_mem) else None

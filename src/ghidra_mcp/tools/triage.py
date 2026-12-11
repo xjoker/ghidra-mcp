@@ -22,6 +22,145 @@ from .binary import _DYLD_COMPONENT_FORMAT, _location_json, _open_macho_header
 from .listing import _open_xref_cache
 from .navigation import ToolInputError
 
+_VALID_CATEGORIES = frozenset(CATEGORIES)
+
+# 常见直觉同义词 -> 规范 security_scan 分类（支持一对多，如 "crypto" -> crypto_constants + weak_crypto）。
+SECURITY_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
+    # anti_debug
+    "antidebug": ("anti_debug",),
+    "anti_debugging": ("anti_debug",),
+    "debugger": ("anti_debug",),
+    "debug": ("anti_debug",),
+    # environment_detection
+    "jailbreak": ("environment_detection",),
+    "jailbreak_detection": ("environment_detection",),
+    "root": ("environment_detection",),
+    "root_detection": ("environment_detection",),
+    "anti_vm": ("environment_detection",),
+    "anti_tamper": ("environment_detection",),
+    "emulator": ("environment_detection",),
+    "sandbox": ("environment_detection",),
+    "env": ("environment_detection",),
+    "env_detection": ("environment_detection",),
+    "environment": ("environment_detection",),
+    # dynamic_loading
+    "dlopen": ("dynamic_loading",),
+    "dynamic": ("dynamic_loading",),
+    "dynamic_load": ("dynamic_loading",),
+    "code_loading": ("dynamic_loading",),
+    "reflection": ("dynamic_loading",),
+    # process_injection
+    "injection": ("process_injection",),
+    "inject": ("process_injection",),
+    "proc_injection": ("process_injection",),
+    # persistence
+    "persist": ("persistence",),
+    "autostart": ("persistence",),
+    "startup": ("persistence",),
+    "launchd": ("persistence",),
+    "registry_persistence": ("persistence",),
+    # crypto_constants / weak_crypto
+    "crypto": ("crypto_constants", "weak_crypto"),
+    "cryptography": ("crypto_constants", "weak_crypto"),
+    "encryption": ("crypto_constants", "weak_crypto"),
+    "cipher": ("crypto_constants", "weak_crypto"),
+    "ciphers": ("crypto_constants", "weak_crypto"),
+    "crypto_const": ("crypto_constants",),
+    "crypto_consts": ("crypto_constants",),
+    "constants": ("crypto_constants",),
+    "sbox": ("crypto_constants",),
+    "cipher_constants": ("crypto_constants",),
+    "weak_algorithms": ("weak_crypto",),
+    "weak_algorithm": ("weak_crypto",),
+    "weak_cipher": ("weak_crypto",),
+    "weak_ciphers": ("weak_crypto",),
+    "weak_hash": ("weak_crypto",),
+    "broken_crypto": ("weak_crypto",),
+    "deprecated_crypto": ("weak_crypto",),
+    # tls_trust
+    "tls": ("tls_trust",),
+    "ssl": ("tls_trust",),
+    "tls_pinning": ("tls_trust",),
+    "ssl_pinning": ("tls_trust",),
+    "cert": ("tls_trust",),
+    "certs": ("tls_trust",),
+    "certificate": ("tls_trust",),
+    "certificates": ("tls_trust",),
+    "cert_pinning": ("tls_trust",),
+    "trust": ("tls_trust",),
+    # unsafe_api
+    "unsafe": ("unsafe_api",),
+    "unsafe_apis": ("unsafe_api",),
+    "unsafe_functions": ("unsafe_api",),
+    "memory_safety": ("unsafe_api",),
+    "buffer_overflow": ("unsafe_api",),
+    "dangerous_api": ("unsafe_api",),
+    "dangerous_apis": ("unsafe_api",),
+    # network_endpoints
+    "urls": ("network_endpoints",),
+    "url": ("network_endpoints",),
+    "network": ("network_endpoints",),
+    "endpoints": ("network_endpoints",),
+    "endpoint": ("network_endpoints",),
+    "domains": ("network_endpoints",),
+    "domain": ("network_endpoints",),
+    "ips": ("network_endpoints",),
+    "ip": ("network_endpoints",),
+    "http": ("network_endpoints",),
+    "c2": ("network_endpoints",),
+    # secrets
+    "keys": ("secrets",),
+    "key": ("secrets",),
+    "secret": ("secrets",),
+    "credentials": ("secrets",),
+    "credential": ("secrets",),
+    "creds": ("secrets",),
+    "tokens": ("secrets",),
+    "token": ("secrets",),
+    "passwords": ("secrets",),
+    "password": ("secrets",),
+    "hardcoded_secrets": ("secrets",),
+    "hardcoded_keys": ("secrets",),
+    "api_keys": ("secrets",),
+    "api_key": ("secrets",),
+    "private_keys": ("secrets",),
+    "private_key": ("secrets",),
+}
+
+
+def normalize_security_categories(categories: list[str] | None) -> list[str] | None:
+    """将 security_scan 的分类列表规范化为有效分类（支持常见同义词与去重）。"""
+
+    if categories is None:
+        return None
+    if not categories:
+        available = ", ".join(CATEGORIES)
+        raise ToolInputError(f"categories 不能为空；有效分类：{available}")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    unknown: list[str] = []
+    for raw in categories:
+        text = str(raw).strip()
+        key = text.lower().replace("-", "_").replace(" ", "_")
+        if key in _VALID_CATEGORIES:
+            targets: tuple[str, ...] = (key,)
+        elif key in SECURITY_CATEGORY_ALIASES:
+            targets = SECURITY_CATEGORY_ALIASES[key]
+        else:
+            if text not in unknown:
+                unknown.append(text)
+            continue
+        for cat in targets:
+            if cat not in seen:
+                seen.add(cat)
+                normalized.append(cat)
+    if unknown:
+        value = ", ".join(unknown)
+        available = ", ".join(CATEGORIES)
+        raise ToolInputError(f"未知 categories：{value}；有效分类：{available}")
+    return normalized
+
+
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
 )
@@ -597,13 +736,8 @@ def register_triage_tools(
             raise ToolInputError("offset 不得小于 0")
         wanted = None
         if categories is not None:
-            if not categories or set(categories) - set(CATEGORIES):
-                raise ToolInputError(
-                    "categories 必须是 anti_debug、environment_detection、dynamic_loading、"
-                    "crypto_constants、weak_crypto、tls_trust、unsafe_api、network_endpoints、"
-                    "secrets、process_injection、persistence 的非空子集"
-                )
-            wanted = frozenset(categories)
+            normalized_categories = normalize_security_categories(categories)
+            wanted = frozenset(normalized_categories) if normalized_categories is not None else None
         program = workspace.get(program_id).getCurrentProgram()
         format_name = _format_of(program)
         cat_key = ",".join(sorted(wanted)) if wanted is not None else "*"

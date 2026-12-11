@@ -7,6 +7,7 @@ from collections.abc import Callable
 import importlib
 import inspect
 from pathlib import Path
+import re
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -15,6 +16,7 @@ from .files import FileStoreError
 from .registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
 from .server import InternalToolRunner
 from .tools.navigation import ToolInputError
+from .tools.triage import normalize_security_categories
 
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True,
@@ -48,6 +50,13 @@ _FILES_ACTIONS: dict[str, str] = {
     "apk_inspect": "apk_inspect",
     "bundle_inspect": "bundle_inspect",
     "dyld_cache_images": "dyld_cache_images",
+}
+
+_FILES_ACTION_ALIASES: dict[str, str] = {
+    "upload": "upload_create",
+    "upload_ticket": "upload_create",
+    "download": "download_create",
+    "download_ticket": "download_create",
 }
 
 _PROGRAM_ACTIONS: dict[str, str] = {
@@ -154,6 +163,51 @@ def _tool_params(registry: ToolRegistry, name: str) -> set[str]:
     if tool is None:
         return set()
     return set(inspect.signature(tool.handler).parameters)
+
+
+def _extract_upload_basename(raw_path: Any) -> str | None:
+    if not isinstance(raw_path, str):
+        return None
+    cleaned = raw_path.strip().rstrip("/\\")
+    if not cleaned:
+        return None
+    basename = re.split(r"[/\\]", cleaned)[-1]
+    if not basename or basename in {".", ".."}:
+        return None
+    return basename
+
+
+def _resolve_target_from_args(
+    call_kwargs: dict[str, Any],
+    *,
+    target: Any,
+    target_param: str,
+    internal_params: set[str],
+    fallback_keys: tuple[str, ...] = ("address", "target", "symbol"),
+) -> Any:
+    """Resolve target from target_param in args, top-level target, or fallback keys in args.
+
+    Always pops fallback alias keys that are not real parameters of the target internal tool.
+    """
+    existing = call_kwargs.get(target_param)
+    alias_values: dict[str, Any] = {}
+    for key in fallback_keys:
+        if key == target_param:
+            continue
+        if key in call_kwargs and key not in internal_params:
+            alias_values[key] = call_kwargs.pop(key)
+        elif key in call_kwargs:
+            alias_values[key] = call_kwargs[key]
+
+    if existing is not None:
+        return existing
+    if target is not None:
+        return target
+    for key in fallback_keys:
+        val = alias_values.get(key)
+        if val is not None:
+            return val
+    return None
 
 
 def _first_line(text: str) -> str:
@@ -365,13 +419,37 @@ def build_facade_registry(
     ) -> Any:
         if action == "help":
             return _build_help(internal_registry, "files", _FILES_ACTIONS, param_name="action")
-        internal_name = _FILES_ACTIONS.get(action)
+        canonical_action = _FILES_ACTION_ALIASES.get(action, action)
+        internal_name = _FILES_ACTIONS.get(canonical_action)
         if internal_name is None:
             value = action
             available = ", ".join(sorted(_FILES_ACTIONS))
             raise ToolInputError(f"未知 files action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         params = _tool_params(internal_registry, internal_name)
+        upload_path_warning: str | None = None
+        if canonical_action == "upload_create":
+            raw_path = call_kwargs.pop("path", None)
+            if raw_path is None:
+                raw_path = call_kwargs.pop("file_path", None)
+            else:
+                call_kwargs.pop("file_path", None)
+            raw_name = call_kwargs.pop("name", None) if "name" not in params else None
+            if not call_kwargs.get("filename"):
+                if raw_path is not None:
+                    basename = _extract_upload_basename(raw_path)
+                    if basename is None:
+                        raise ToolInputError(
+                            "upload_create 无法读取客户端本地路径；请传入 args={'filename': '<文件名>'} "
+                            "获取上传票据后再通过 HTTP PUT 上传文件"
+                        )
+                    call_kwargs["filename"] = basename
+                    upload_path_warning = (
+                        f"已从 args.path 提取文件名 {basename!r} 生成上传票据；服务端无法直接读取"
+                        "客户端本地路径，请使用返回的 url/headers 通过 HTTP PUT（参见 example）上传本地文件。"
+                    )
+                elif isinstance(raw_name, str) and raw_name.strip():
+                    call_kwargs["filename"] = raw_name.strip()
         if file_id is not None and "file_id" in params and "file_id" not in call_kwargs:
             call_kwargs["file_id"] = file_id
         if paths is not None and "paths" in params and "paths" not in call_kwargs:
@@ -379,7 +457,10 @@ def build_facade_registry(
         _resolve_id_kwargs(call_kwargs)
 
         del goal
-        return await runner.run_async(internal_name, call_kwargs)
+        result = await runner.run_async(internal_name, call_kwargs)
+        if upload_path_warning and isinstance(result, dict):
+            return {**result, "warning": upload_path_warning}
+        return result
 
     # 2. program
     async def program(
@@ -487,9 +568,15 @@ def build_facade_registry(
         if default_direction is not None and "direction" not in call_kwargs:
             call_kwargs["direction"] = default_direction
         call_kwargs["program_id"] = program_id
-        if target_param is not None and call_kwargs.get(target_param) is None:
-            resolved_target = target if target is not None else call_kwargs.pop("target", None)
-            if resolved_target is not None:
+        params = _tool_params(internal_registry, internal_name)
+        if target_param is not None:
+            resolved_target = _resolve_target_from_args(
+                call_kwargs,
+                target=target,
+                target_param=target_param,
+                internal_params=params,
+            )
+            if call_kwargs.get(target_param) is None and resolved_target is not None:
                 if kind == "imports_resolve":
                     if isinstance(resolved_target, str):
                         stripped = resolved_target.strip()
@@ -501,7 +588,6 @@ def build_facade_registry(
                     call_kwargs[target_param] = resolved_target
         if supports_limit and "limit" not in call_kwargs:
             call_kwargs["limit"] = limit
-        params = _tool_params(internal_registry, internal_name)
         if "depth" in params and "depth" not in call_kwargs:
             call_kwargs["depth"] = depth
         _resolve_id_kwargs(call_kwargs)
@@ -592,8 +678,15 @@ def build_facade_registry(
         if kind == "symbols":
             call_kwargs = _copy_args(args)
             call_kwargs["program_id"] = program_id
-            if target is not None and "contains" not in call_kwargs:
-                call_kwargs["contains"] = target
+            sym_params = _tool_params(internal_registry, "symbols_list")
+            resolved_sym_target = _resolve_target_from_args(
+                call_kwargs,
+                target=target,
+                target_param="contains",
+                internal_params=sym_params,
+            )
+            if call_kwargs.get("contains") is None and resolved_sym_target is not None:
+                call_kwargs["contains"] = resolved_sym_target
             _normalize_inspect_count(call_kwargs, "symbols_list")
             _resolve_id_kwargs(call_kwargs)
             return await runner.run_async("symbols_list", call_kwargs)
@@ -605,15 +698,26 @@ def build_facade_registry(
         call_kwargs = _copy_args(args)
         if needs_program_id:
             call_kwargs["program_id"] = program_id
-        if target_param is not None and call_kwargs.get(target_param) is None:
-            resolved_target = target if target is not None else call_kwargs.pop("target", None)
-            if resolved_target is not None:
+        params = _tool_params(internal_registry, internal_name)
+        if target_param is not None:
+            resolved_target = _resolve_target_from_args(
+                call_kwargs,
+                target=target,
+                target_param=target_param,
+                internal_params=params,
+            )
+            if call_kwargs.get(target_param) is None and resolved_target is not None:
                 if kind in {"swift_demangle", "demangle"} and isinstance(resolved_target, str):
                     call_kwargs["names"] = [resolved_target]
                 else:
                     call_kwargs[target_param] = resolved_target
-        if kind == "memory" and "length" not in call_kwargs:
-            call_kwargs["length"] = 64
+        if kind == "memory":
+            if "size" in call_kwargs and "size" not in params:
+                size_val = call_kwargs.pop("size")
+                if "length" not in call_kwargs:
+                    call_kwargs["length"] = size_val
+            if "length" not in call_kwargs:
+                call_kwargs["length"] = 64
         _normalize_inspect_count(call_kwargs, internal_name)
         _resolve_id_kwargs(call_kwargs)
         return await runner.run_async(internal_name, call_kwargs)
@@ -673,9 +777,10 @@ def build_facade_registry(
                 raise ToolInputError("YARA 规则编译或扫描失败") from exc
         if engine != "builtin":
             raise ToolInputError("engine 必须是 builtin 或 yara")
+        normalized_categories = normalize_security_categories(categories)
         call_kwargs: dict[str, Any] = {
             "program_id": resolved_program_id,
-            "categories": categories,
+            "categories": normalized_categories,
             "limit": limit,
             "triage": False,
         }

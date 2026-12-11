@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,61 @@ def test_async_handler_writes_jsonl_for_control_read_and_errors(tmp_path: Path) 
     assert lines[1]["result"]["c_chars"] == len("return 0;")
     assert lines[2]["tool"] == "memory_read" and lines[2]["status"] == "error"
     assert lines[2]["error_type"] == "ValueError" and "bad address" in lines[2]["error"]
+
+
+def test_tool_call_log_appends_safe_error_code_and_truncated_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    telemetry = ToolTelemetry(None)
+
+    class _CodedError(RuntimeError):
+        error_code = "INVALID_CATEGORY"
+
+    with caplog.at_level(logging.INFO, logger="ghidra_mcp.server"):
+        telemetry.record(
+            tool="inspect",
+            mode="workspace",
+            wait_ms=0.0,
+            run_ms=1.2,
+            args={"kind": "memory"},
+            result={"ok": True},
+        )
+        telemetry.record(
+            tool="security_scan",
+            mode="workspace",
+            wait_ms=0.5,
+            run_ms=2.3,
+            args={"categories": ["bogus"]},
+            error=_CodedError("bad\ncategory\twith Bearer super-secret-tok and api_key=sk-123456"),
+        )
+        telemetry.record(
+            tool="files",
+            mode="control",
+            wait_ms=0.0,
+            run_ms=0.4,
+            args={"action": "upload"},
+            error=ValueError("x" * 240),
+        )
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "ghidra_mcp.server"]
+    assert len(messages) == 3
+
+    # status=ok keeps compact format without error fields
+    assert "status=ok" in messages[0]
+    assert "error_code=" not in messages[0]
+    assert "error=" not in messages[0]
+
+    # status=error appends error_code and single-line redacted error
+    assert "status=error" in messages[1]
+    assert "error_code=INVALID_CATEGORY" in messages[1]
+    assert "\n" not in messages[1] and "\t" not in messages[1]
+    assert "super-secret-tok" not in messages[1]
+    assert "sk-123456" not in messages[1]
+    assert "Bearer <redacted>" in messages[1]
+    assert "api_key=<redacted>" in messages[1]
+
+    # long error message is truncated to <= 160 chars
+    assert "error_code=ValueError" in messages[2]
+    error_part = messages[2].split("error=", 1)[1]
+    assert len(error_part) == 160
+    assert error_part.endswith("...")

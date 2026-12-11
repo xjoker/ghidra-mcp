@@ -9,6 +9,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import queue
+import re
 from threading import Event, Lock, Thread
 import time
 from typing import Any
@@ -19,6 +20,7 @@ _LOGGER = logging.getLogger("ghidra_mcp.server")
 _MAX_STR_CHARS = 256
 _MAX_LIST_ITEMS = 10
 _MAX_ERROR_CHARS = 512
+_MAX_LOG_ERROR_CHARS = 160
 _DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 _DEFAULT_BACKUP_COUNT = 5
 _DEFAULT_QUEUE_MAXSIZE = 4096
@@ -38,6 +40,12 @@ _TIMING_KEYS = (
 _TIMING_MS_KEYS = frozenset({"lock_wait_ms", "core_ms", "enrich_ms"})
 
 _SENSITIVE_KEY_PARTS = ("token", "secret", "password", "auth", "cookie", "api_key", "apikey")
+_BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+\S+", re.IGNORECASE)
+_KV_SECRET_RE = re.compile(
+    r"\b([A-Za-z0-9_]*(?:token|secret|password|auth|cookie|api_key|apikey)[A-Za-z0-9_]*)"
+    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)",
+    re.IGNORECASE,
+)
 _SUMMARY_SCALAR_KEYS = (
     "program_id",
     "analysis_job_id",
@@ -90,6 +98,26 @@ def _clip_str(value: str, limit: int = _MAX_STR_CHARS) -> str:
     if len(value) <= limit:
         return value
     return f"{value[:limit]}...(len={len(value)})"
+
+
+def _format_error_code(error: BaseException) -> str:
+    raw_code = getattr(error, "error_code", None)
+    if raw_code is None or not str(raw_code).strip():
+        raw_code = getattr(error, "code", None)
+    if raw_code is not None and str(raw_code).strip():
+        code_text = str(raw_code).strip()
+    else:
+        code_text = type(error).__name__
+    return "_".join(code_text.split())[:64] or type(error).__name__
+
+
+def _format_error_log_msg(error: BaseException, limit: int = _MAX_LOG_ERROR_CHARS) -> str:
+    single_line = " ".join(str(error).split())
+    redacted = _BEARER_SECRET_RE.sub(r"\1 <redacted>", single_line)
+    redacted = _KV_SECRET_RE.sub(r"\1\2<redacted>", redacted)
+    if len(redacted) <= limit:
+        return redacted
+    return redacted[: max(0, limit - 3)] + "..."
 
 
 def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
@@ -369,15 +397,28 @@ class ToolTelemetry:
             args_compact = json.dumps(safe_args, ensure_ascii=False, separators=(",", ":"))
             if len(args_compact) > 300:
                 args_compact = args_compact[:300] + "..."
-            _LOGGER.info(
-                "tool=%s mode=%s status=%s wait_ms=%.1f run_ms=%.1f args=%s",
-                tool,
-                mode,
-                status,
-                wait_ms,
-                run_ms,
-                args_compact,
-            )
+            if error is not None:
+                _LOGGER.info(
+                    "tool=%s mode=%s status=%s wait_ms=%.1f run_ms=%.1f args=%s error_code=%s error=%s",
+                    tool,
+                    mode,
+                    status,
+                    wait_ms,
+                    run_ms,
+                    args_compact,
+                    _format_error_code(error),
+                    _format_error_log_msg(error),
+                )
+            else:
+                _LOGGER.info(
+                    "tool=%s mode=%s status=%s wait_ms=%.1f run_ms=%.1f args=%s",
+                    tool,
+                    mode,
+                    status,
+                    wait_ms,
+                    run_ms,
+                    args_compact,
+                )
         except Exception:
             pass
 

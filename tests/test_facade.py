@@ -26,7 +26,7 @@ def _call(fn: Any, *args: Any, **kwargs: Any) -> Any:
 def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tuple[str, dict[str, Any]]]]:
     """Build a facade registry backed by stub internal tools that record every call."""
     calls: list[tuple[str, dict[str, Any]]] = []
-    internal = ToolRegistry()
+    internal = ToolRegistry(max_default_tools=None)
 
     def _record(name: str, **kw: Any) -> dict[str, Any]:
         calls.append((name, dict(kw)))
@@ -34,6 +34,69 @@ def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tupl
 
     def archive_extract(file_id: str, paths: list[str]) -> dict[str, Any]:
         return _record("archive_extract", file_id=file_id, paths=paths)
+
+    def file_upload_create(
+        filename: str,
+        size_bytes: int | None = None,
+        sha256: str | None = None,
+    ) -> dict[str, Any]:
+        return _record(
+            "file_upload_create",
+            filename=filename,
+            size_bytes=size_bytes,
+            sha256=sha256,
+        )
+
+    def file_download_create(file_id: str) -> dict[str, Any]:
+        return _record("file_download_create", file_id=file_id)
+
+    def memory_read(
+        program_id: str,
+        address: str,
+        length: int,
+        interpret: bool = False,
+    ) -> dict[str, Any]:
+        return _record(
+            "memory_read",
+            program_id=program_id,
+            address=address,
+            length=length,
+            interpret=interpret,
+        )
+
+    def data_type_get(program_id: str, path: str) -> dict[str, Any]:
+        return _record("data_type_get", program_id=program_id, path=path)
+
+    def references_list(
+        program_id: str,
+        address: str,
+        direction: str = "both",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return _record(
+            "references_list",
+            program_id=program_id,
+            address=address,
+            direction=direction,
+            limit=limit,
+        )
+
+    def objc_xrefs(program_id: str, selector: str, limit: int = 100) -> dict[str, Any]:
+        return _record("objc_xrefs", program_id=program_id, selector=selector, limit=limit)
+
+    def security_scan(
+        program_id: str,
+        categories: list[str] | None = None,
+        limit: int = 200,
+        triage: bool | None = None,
+    ) -> dict[str, Any]:
+        return _record(
+            "security_scan",
+            program_id=program_id,
+            categories=categories,
+            limit=limit,
+            triage=triage,
+        )
 
     def program_open(
         binary_path: str | None = None,
@@ -116,6 +179,13 @@ def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tupl
 
     for fn in (
         archive_extract,
+        file_upload_create,
+        file_download_create,
+        memory_read,
+        data_type_get,
+        references_list,
+        objc_xrefs,
+        security_scan,
         program_open,
         functions_list,
         objc_classes,
@@ -128,7 +198,17 @@ def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tupl
                 name=fn.__name__,
                 description=f"输入输出与副作用：stub {fn.__name__}。何时使用：测试用。",
                 handler=fn,
-                scope="workspace" if fn.__name__ in {"archive_extract", "program_open"} else "program",
+                scope=(
+                    "workspace"
+                    if fn.__name__
+                    in {
+                        "archive_extract",
+                        "file_upload_create",
+                        "file_download_create",
+                        "program_open",
+                    }
+                    else "program"
+                ),
             )
         )
 
@@ -378,3 +458,248 @@ def test_triage_classify_normalizes_list_of_strings_and_documents_choices() -> N
                 items=[{"name": "f"}],
                 args={"choices": bad_choices},
             )
+
+
+# ---------------------------------------------------------------------------
+# 6. inspect & xrefs target normalization from args (address / target / symbol)
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_normalizes_target_from_args_address_target_and_symbol() -> None:
+    handlers, _, _ = _build_recording_facade()
+
+    # Live prod pattern: target=None, args={"address": "0x1000", "length": 8}
+    res_addr = _call(
+        handlers["inspect"],
+        program_id="p1",
+        kind="memory",
+        target=None,
+        args={"address": "0x1000", "length": 8},
+    )
+    assert res_addr["tool"] == "memory_read"
+    assert res_addr["kwargs"]["address"] == "0x1000"
+    assert res_addr["kwargs"]["length"] == 8
+
+    # args={"target": ...} and args={"symbol": ...} normalize cleanly and strip alias keys
+    res_target = _call(
+        handlers["inspect"],
+        program_id="p1",
+        kind="memory",
+        target=None,
+        args={"target": "0x2000", "size": 16},
+    )
+    assert res_target["kwargs"]["address"] == "0x2000"
+    assert res_target["kwargs"]["length"] == 16
+    assert "target" not in res_target["kwargs"]
+    assert "size" not in res_target["kwargs"]
+
+    res_symbol = _call(
+        handlers["inspect"],
+        program_id="p1",
+        kind="memory",
+        target=None,
+        args={"symbol": "_aes_sbox", "length": 16},
+    )
+    assert res_symbol["kwargs"]["address"] == "_aes_sbox"
+    assert "symbol" not in res_symbol["kwargs"]
+
+    # Top-level target + redundant args={"target": ...} does not leak unexpected kwarg
+    res_both = _call(
+        handlers["inspect"],
+        program_id="p1",
+        kind="memory",
+        target="0x3000",
+        args={"target": "0x9999", "length": 4},
+    )
+    assert res_both["kwargs"]["address"] == "0x3000"
+    assert "target" not in res_both["kwargs"]
+
+    # Non-address target_param (data_type -> path, symbols -> contains)
+    res_dt = _call(
+        handlers["inspect"],
+        program_id="p1",
+        kind="data_type",
+        target=None,
+        args={"symbol": "/MyStruct"},
+    )
+    assert res_dt["kwargs"] == {"program_id": "p1", "path": "/MyStruct"}
+
+    res_sym = _call(
+        handlers["inspect"],
+        program_id="p1",
+        kind="symbols",
+        target=None,
+        args={"symbol": "aes"},
+    )
+    assert res_sym["kwargs"]["contains"] == "aes"
+    assert "symbol" not in res_sym["kwargs"]
+
+
+def test_xrefs_normalizes_target_from_args() -> None:
+    handlers, _, _ = _build_recording_facade()
+
+    res_addr = _call(
+        handlers["xrefs"],
+        program_id="p1",
+        kind="references",
+        target=None,
+        args={"address": "0x1000"},
+    )
+    assert res_addr["kwargs"]["address"] == "0x1000"
+
+    res_sym = _call(
+        handlers["xrefs"],
+        program_id="p1",
+        kind="references",
+        target=None,
+        args={"symbol": "main"},
+    )
+    assert res_sym["kwargs"]["address"] == "main"
+    assert "symbol" not in res_sym["kwargs"]
+
+    res_objc = _call(
+        handlers["xrefs"],
+        program_id="p1",
+        kind="objc_xrefs",
+        target=None,
+        args={"target": "encryptData:"},
+    )
+    assert res_objc["kwargs"]["selector"] == "encryptData:"
+    assert "target" not in res_objc["kwargs"]
+
+
+# ---------------------------------------------------------------------------
+# 7. security_scan category alias normalization & crisp error
+# ---------------------------------------------------------------------------
+
+
+def test_security_scan_normalizes_intuitive_category_aliases_and_deduplicates() -> None:
+    handlers, _, _ = _build_recording_facade()
+
+    # Exact live prod patterns
+    res1 = _call(
+        handlers["security_scan"],
+        program_id="p1",
+        categories=["crypto", "keys", "weak_crypto"],
+    )
+    assert res1["kwargs"]["categories"] == ["crypto_constants", "weak_crypto", "secrets"]
+
+    res2 = _call(
+        handlers["security_scan"],
+        program_id="p1",
+        categories=["crypto_constants", "weak_algorithms", "keys"],
+    )
+    assert res2["kwargs"]["categories"] == ["crypto_constants", "weak_crypto", "secrets"]
+
+    res3 = _call(
+        handlers["security_scan"],
+        program_id="p1",
+        categories=["anti_debug", "crypto", "tls"],
+    )
+    assert res3["kwargs"]["categories"] == [
+        "anti_debug",
+        "crypto_constants",
+        "weak_crypto",
+        "tls_trust",
+    ]
+
+    res4 = _call(
+        handlers["security_scan"],
+        program_id="p1",
+        categories=["keys", "urls", "crypto"],
+    )
+    assert res4["kwargs"]["categories"] == [
+        "secrets",
+        "network_endpoints",
+        "crypto_constants",
+        "weak_crypto",
+    ]
+
+    # Case & hyphen normalization
+    res5 = _call(
+        handlers["security_scan"],
+        program_id="p1",
+        categories=["Anti-Debug", "SSL", "Jailbreak"],
+    )
+    assert res5["kwargs"]["categories"] == [
+        "anti_debug",
+        "tls_trust",
+        "environment_detection",
+    ]
+
+    # Unknown category raises crisp ToolInputError listing valid categories
+    with pytest.raises(ToolInputError) as exc_info:
+        _call(
+            handlers["security_scan"],
+            program_id="p1",
+            categories=["crypto", "totally_unknown_cat"],
+        )
+    msg = str(exc_info.value)
+    assert "totally_unknown_cat" in msg
+    assert "crypto_constants" in msg
+    assert "secrets" in msg
+
+    # Empty list raises ToolInputError
+    with pytest.raises(ToolInputError, match="categories"):
+        _call(handlers["security_scan"], program_id="p1", categories=[])
+
+
+# ---------------------------------------------------------------------------
+# 8. files action aliases & upload_create args.path handling
+# ---------------------------------------------------------------------------
+
+
+def test_files_upload_aliases_and_local_path_handling() -> None:
+    handlers, _, _ = _build_recording_facade()
+
+    # action="upload" and action="upload_ticket" route to file_upload_create
+    res_upload = _call(handlers["files"], action="upload", args={"filename": "libfoo.so"})
+    assert res_upload["tool"] == "file_upload_create"
+    assert res_upload["kwargs"]["filename"] == "libfoo.so"
+    assert "warning" not in res_upload
+
+    res_ticket = _call(handlers["files"], action="upload_ticket", args={"filename": "app.ipa"})
+    assert res_ticket["tool"] == "file_upload_create"
+    assert res_ticket["kwargs"]["filename"] == "app.ipa"
+
+    # action="download" routes to file_download_create
+    res_dl = _call(handlers["files"], action="download", file_id="d" * 32)
+    assert res_dl["tool"] == "file_download_create"
+    assert res_dl["kwargs"]["file_id"] == "d" * 32
+
+    # args={"path": "/Users/.../foo.so"} extracts basename safely and attaches HTTP PUT warning
+    res_path = _call(
+        handlers["files"],
+        action="upload",
+        args={"path": "/Users/alice/work/libcrypto.so"},
+    )
+    assert res_path["tool"] == "file_upload_create"
+    assert res_path["kwargs"]["filename"] == "libcrypto.so"
+    assert "path" not in res_path["kwargs"]
+    assert "warning" in res_path
+    assert "HTTP PUT" in res_path["warning"]
+    assert "/Users/alice" not in res_path["warning"]
+
+    # Windows-style client path also extracts basename cleanly
+    res_win = _call(
+        handlers["files"],
+        action="upload_create",
+        args={"path": r"C:\Users\alice\target.dll"},
+    )
+    assert res_win["kwargs"]["filename"] == "target.dll"
+    assert "warning" in res_win
+
+    # Explicit filename wins over path and strips path without warning
+    res_explicit = _call(
+        handlers["files"],
+        action="upload_create",
+        args={"filename": "chosen.so", "path": "/Users/alice/ignored.so"},
+    )
+    assert res_explicit["kwargs"]["filename"] == "chosen.so"
+    assert "path" not in res_explicit["kwargs"]
+    assert "warning" not in res_explicit
+
+    # Invalid / empty path without filename raises clear actionable ToolInputError
+    for bad_path in ("/", "", "   ", ".."):
+        with pytest.raises(ToolInputError, match="HTTP PUT"):
+            _call(handlers["files"], action="upload_create", args={"path": bad_path})

@@ -734,3 +734,104 @@ def test_ensure_search_index_aborts_stale_tsv_when_generation_bumped_mid_export(
     assert db_path_decoupled.is_file()
     rows = search_index.query_functions(db_path_decoupled, offset=0, limit=10, contains=None)
     assert [r["name"] for r in rows] == ["stale_fn"]
+
+
+# ---------------------------------------------------------------------------
+# W4 / P1.1: Per-DB-path RO connection invalidation & bounded SQLite PRAGMAs
+# ---------------------------------------------------------------------------
+
+
+def test_invalidate_index_per_db_path_preserves_other_program_ro_connections(
+    tmp_path: Path,
+) -> None:
+    db_a = tmp_path / "prog_a.mcp_index.sqlite3"
+    db_b = tmp_path / "prog_b.mcp_index.sqlite3"
+    tsv_a = tmp_path / "a.tsv"
+    tsv_b = tmp_path / "b.tsv"
+    tsv_a.write_text("00401000\talpha_fn\t0\t0\tvoid alpha_fn()\n", encoding="utf-8")
+    tsv_b.write_text("00501000\tbeta_fn\t0\t0\tvoid beta_fn()\n", encoding="utf-8")
+
+    search_index.build_domain_from_tsv(db_a, domain="functions", tsv_path=tsv_a)
+    search_index.build_domain_from_tsv(db_b, domain="functions", tsv_path=tsv_b)
+
+    search_index.invalidate_index()
+    conn_a = search_index._get_ro_connection(db_a)
+    conn_b = search_index._get_ro_connection(db_b)
+
+    # Invalidating db_a must NOT close or replace db_b's RO connection.
+    search_index.invalidate_index(db_a)
+    conn_b_after = search_index._get_ro_connection(db_b)
+    assert conn_b_after is conn_b
+    assert conn_b.execute("SELECT 1").fetchone() == (1,)
+
+    # db_a's old connection was invalidated and closed; a fresh one is opened.
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn_a.execute("SELECT 1")
+    conn_a_after = search_index._get_ro_connection(db_a)
+    assert conn_a_after is not conn_a
+
+    # Incremental mutation on db_a also invalidates only db_a, leaving db_b untouched.
+    assert search_index.update_function_name(db_a, "00401000", "alpha_renamed") is True
+    assert search_index._get_ro_connection(db_b) is conn_b
+    conn_a_after_rename = search_index._get_ro_connection(db_a)
+    assert conn_a_after_rename is not conn_a_after
+    rows_a = search_index.query_functions(db_a, offset=0, limit=10, contains=None)
+    assert [r["name"] for r in rows_a] == ["alpha_renamed"]
+
+    # Global invalidate_index(None) resets all cached RO connections.
+    search_index.invalidate_index(None)
+    conn_b_global = search_index._get_ro_connection(db_b)
+    assert conn_b_global is not conn_b
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn_b.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn_a_after_rename.execute("SELECT 1")
+
+
+def test_ro_connection_pragmas_wire_hardware_profile_and_cap_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GHIDRA_MCP_SQLITE_MMAP_MB", raising=False)
+    db_path = tmp_path / "pragmas.mcp_index.sqlite3"
+    tsv = tmp_path / "fns.tsv"
+    tsv.write_text("00401000\tfn1\t0\t0\tvoid fn1()\n", encoding="utf-8")
+    search_index.build_domain_from_tsv(db_path, domain="functions", tsv_path=tsv)
+
+    # 1. Large host profile is capped to 16 MiB RO cache and 512 MiB mmap.
+    large_profile = types.SimpleNamespace(
+        sqlite_ro_cache_kb=65536,
+        sqlite_mmap_bytes=6 * 1024 * 1024 * 1024,
+    )
+    monkeypatch.setattr("ghidra_mcp.hardware.current_hardware_profile", lambda: large_profile)
+    assert search_index._sqlite_ro_cache_kib() == 16384
+    assert search_index._sqlite_mmap_bytes() == 512 * 1024 * 1024
+
+    search_index.invalidate_index(db_path)
+    conn = search_index._get_ro_connection(db_path)
+    assert conn.execute("PRAGMA cache_size").fetchone()[0] == -16384
+    mmap_val = conn.execute("PRAGMA mmap_size").fetchone()[0]
+    assert 0 <= mmap_val <= 512 * 1024 * 1024
+
+    # 2. Smaller profile values within bounds are respected directly.
+    small_profile = types.SimpleNamespace(
+        sqlite_ro_cache_kb=8192,
+        sqlite_mmap_bytes=256 * 1024 * 1024,
+    )
+    monkeypatch.setattr("ghidra_mcp.hardware.current_hardware_profile", lambda: small_profile)
+    assert search_index._sqlite_ro_cache_kib() == 8192
+    assert search_index._sqlite_mmap_bytes() == 256 * 1024 * 1024
+
+    search_index.invalidate_index(db_path)
+    conn2 = search_index._get_ro_connection(db_path)
+    assert conn2.execute("PRAGMA cache_size").fetchone()[0] == -8192
+
+    # 3. Missing profile fields fall back to bounded defaults (8 MiB cache, 256 MiB mmap).
+    monkeypatch.setattr(
+        "ghidra_mcp.hardware.current_hardware_profile", lambda: types.SimpleNamespace()
+    )
+    assert search_index._sqlite_ro_cache_kib() == 8192
+    assert search_index._sqlite_mmap_bytes() == 256 * 1024 * 1024
+
+    # 4. Explicit GHIDRA_MCP_SQLITE_MMAP_MB env var still overrides profile.
+    monkeypatch.setenv("GHIDRA_MCP_SQLITE_MMAP_MB", "64")
+    assert search_index._sqlite_mmap_bytes() == 64 * 1024 * 1024

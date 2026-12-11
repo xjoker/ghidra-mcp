@@ -388,3 +388,115 @@ def test_disk_cache_budget_accounts_and_evicts_decomp_sqlite_groups(tmp_path: Pa
     assert not old_wal.exists()
     assert not old_shm.exists()
     assert active_decomp.exists()
+
+
+def test_schema_ddl_executes_once_per_db_file_and_not_per_write(tmp_path: Path) -> None:
+    db_path = tmp_path / "ddl_once.mcp_decomp.sqlite3"
+    decompile_cache.close_thread_connections()
+
+    # First write creates the DB and initializes schema once.
+    decompile_cache.put_cached_decompile(
+        db_path,
+        entry_point="0x1000",
+        max_instructions=None,
+        objc_resolved=False,
+        generation=0,
+        c_text="int f0(void) { return 0; }",
+    )
+    st = db_path.stat()
+    assert (st.st_dev, st.st_ino) in decompile_cache._INITIALIZED_DBS
+
+    # Subsequent writes on the cached connection must NOT re-execute CREATE TABLE DDL.
+    conns = getattr(decompile_cache._THREAD_LOCAL, "conns")
+    _, cached_conn = conns[str(db_path)]
+    traced: list[str] = []
+    cached_conn.set_trace_callback(traced.append)
+    try:
+        for idx in range(1, 6):
+            decompile_cache.put_cached_decompile(
+                db_path,
+                entry_point=f"0x{0x1000 + idx:x}",
+                max_instructions=None,
+                objc_resolved=False,
+                generation=0,
+                c_text=f"int f{idx}(void) {{ return {idx}; }}",
+            )
+    finally:
+        cached_conn.set_trace_callback(None)
+
+    assert not any("CREATE TABLE" in sql.upper() for sql in traced)
+    assert not any("JOURNAL_MODE" in sql.upper() for sql in traced)
+
+    # After closing thread connections, reopening the same initialized DB also skips DDL.
+    decompile_cache.close_thread_connections()
+    decompile_cache.put_cached_decompile(
+        db_path,
+        entry_point="0x2000",
+        max_instructions=None,
+        objc_resolved=False,
+        generation=0,
+        c_text="int f_reopen(void) { return 42; }",
+    )
+    assert (
+        decompile_cache.get_cached_decompile(
+            db_path,
+            entry_point="0x2000",
+            max_instructions=None,
+            objc_resolved=False,
+            generation=0,
+        )
+        == "int f_reopen(void) { return 42; }"
+    )
+
+    # If the file is deleted and recreated, schema DDL runs again cleanly.
+    decompile_cache.close_thread_connections()
+    db_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
+    decompile_cache.put_cached_decompile(
+        db_path,
+        entry_point="0x3000",
+        max_instructions=None,
+        objc_resolved=False,
+        generation=0,
+        c_text="int f_recreated(void) { return 99; }",
+    )
+    assert (
+        decompile_cache.get_cached_decompile(
+            db_path,
+            entry_point="0x3000",
+            max_instructions=None,
+            objc_resolved=False,
+            generation=0,
+        )
+        == "int f_recreated(void) { return 99; }"
+    )
+
+
+def test_max_thread_conns_capped_at_4(tmp_path: Path) -> None:
+    assert decompile_cache._MAX_THREAD_CONNS == 4
+    decompile_cache.close_thread_connections()
+
+    opened_conns: list[sqlite3.Connection] = []
+    for idx in range(6):
+        db_path = tmp_path / f"cap_{idx}.mcp_decomp.sqlite3"
+        decompile_cache.put_cached_decompile(
+            db_path,
+            entry_point="0x1000",
+            max_instructions=None,
+            objc_resolved=False,
+            generation=0,
+            c_text=f"int c{idx}(void) {{ return {idx}; }}",
+        )
+        conns = getattr(decompile_cache._THREAD_LOCAL, "conns")
+        opened_conns.append(conns[str(db_path)][1])
+
+    conns = getattr(decompile_cache._THREAD_LOCAL, "conns")
+    assert len(conns) == 4
+    for evicted in opened_conns[:2]:
+        with pytest.raises(sqlite3.ProgrammingError):
+            evicted.execute("SELECT 1")
+    for live in opened_conns[2:]:
+        assert live.execute("SELECT 1").fetchone() == (1,)

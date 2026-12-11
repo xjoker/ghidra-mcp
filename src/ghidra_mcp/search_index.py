@@ -19,10 +19,15 @@ from typing import Any, Literal
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = "2"
 _BATCH_SIZE = 20_000
-_DEFAULT_MMAP_MB = 4096
+_DEFAULT_MMAP_MB = 256
+_MAX_RO_MMAP_BYTES = 512 * 1024 * 1024
+_DEFAULT_RO_CACHE_KIB = 8192
+_MIN_RO_CACHE_KIB = 1024
+_MAX_RO_CACHE_KIB = 16384
 _THREAD_LOCAL = threading.local()
 _CONN_GENERATION_LOCK = threading.Lock()
-_CONN_GENERATION = 0
+_GLOBAL_CONN_GENERATION = 0
+_CONN_GENERATIONS: dict[str, int] = {}
 _MAX_RO_CONNS_PER_THREAD = 4
 _PROGRAM_GEN_LOCK = threading.Lock()
 _PROGRAM_GENERATIONS: dict[str, int] = {}
@@ -128,7 +133,29 @@ def _sqlite_mmap_bytes() -> int:
             return max(0, int(raw.strip())) * 1024 * 1024
         except ValueError:
             pass
+    try:
+        from .hardware import current_hardware_profile
+
+        prof = current_hardware_profile()
+        raw_mmap = getattr(prof, "sqlite_mmap_bytes", None)
+        if raw_mmap is not None:
+            return min(_MAX_RO_MMAP_BYTES, max(0, int(raw_mmap)))
+    except Exception:
+        pass
     return _DEFAULT_MMAP_MB * 1024 * 1024
+
+
+def _sqlite_ro_cache_kib() -> int:
+    try:
+        from .hardware import current_hardware_profile
+
+        prof = current_hardware_profile()
+        raw_kb = getattr(prof, "sqlite_ro_cache_kb", None)
+        if raw_kb is not None:
+            return max(_MIN_RO_CACHE_KIB, min(_MAX_RO_CACHE_KIB, int(raw_kb)))
+    except Exception:
+        pass
+    return _DEFAULT_RO_CACHE_KIB
 
 
 def _sqlite_build_threads() -> int:
@@ -199,13 +226,26 @@ def _close_conn_quietly(conn: sqlite3.Connection) -> None:
         pass
 
 
-def invalidate_index() -> int:
-    """递增全局只读连接代次，促使各线程下次访问时关闭陈旧 SQLite RO 连接。"""
+def _conn_path_key(db_path: Path | str) -> str:
+    return str(Path(db_path))
 
-    global _CONN_GENERATION
+
+def invalidate_index(db_path: Path | str | None = None) -> int:
+    """递增只读连接代次，促使各线程下次访问时关闭陈旧 SQLite RO 连接。
+
+    传入 ``db_path`` 时仅递增该索引文件的代次，避免跨程序连接抖动；
+    传入 ``None`` 时递增全局代次，重置所有只读连接。
+    """
+
+    global _GLOBAL_CONN_GENERATION
     with _CONN_GENERATION_LOCK:
-        _CONN_GENERATION += 1
-        return _CONN_GENERATION
+        if db_path is None:
+            _GLOBAL_CONN_GENERATION += 1
+            return _GLOBAL_CONN_GENERATION
+        key = _conn_path_key(db_path)
+        nxt = _CONN_GENERATIONS.get(key, 0) + 1
+        _CONN_GENERATIONS[key] = nxt
+        return nxt
 
 
 def bump_program_generation(program_id: str) -> int:
@@ -226,20 +266,29 @@ def get_program_generation(program_id: str) -> int:
 
 def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
     stat = db_path.stat()
-    path_str = str(db_path)
-    with _CONN_GENERATION_LOCK:
-        current_gen = _CONN_GENERATION
-    cache_key = (path_str, stat.st_ino, stat.st_mtime_ns, current_gen)
-    conns: OrderedDict[str, tuple[tuple[str, int, int, int], sqlite3.Connection]] | None = getattr(
-        _THREAD_LOCAL, "conns", None
-    )
+    path_str = _conn_path_key(db_path)
+    conns: (
+        OrderedDict[str, tuple[tuple[str, int, int, int, int], sqlite3.Connection]] | None
+    ) = getattr(_THREAD_LOCAL, "conns", None)
     if conns is None:
         conns = OrderedDict()
         _THREAD_LOCAL.conns = conns
 
-    for stale_key in [k for k, (meta, _) in conns.items() if meta[3] != current_gen]:
-        _close_conn_quietly(conns.pop(stale_key)[1])
+    with _CONN_GENERATION_LOCK:
+        global_gen = _GLOBAL_CONN_GENERATION
+        path_gen = _CONN_GENERATIONS.get(path_str, 0)
+        stale_keys = [
+            k
+            for k, (meta, _) in conns.items()
+            if meta[3] != global_gen or meta[4] != _CONN_GENERATIONS.get(k, 0)
+        ]
 
+    for stale_key in stale_keys:
+        popped = conns.pop(stale_key, None)
+        if popped is not None:
+            _close_conn_quietly(popped[1])
+
+    cache_key = (path_str, stat.st_ino, stat.st_mtime_ns, global_gen, path_gen)
     cached = conns.get(path_str)
     if cached is not None:
         if cached[0] == cache_key:
@@ -255,7 +304,7 @@ def _get_ro_connection(db_path: Path) -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA query_only=ON")
         conn.execute(f"PRAGMA mmap_size={_sqlite_mmap_bytes()}")
-        conn.execute("PRAGMA cache_size=-32768")
+        conn.execute(f"PRAGMA cache_size=-{_sqlite_ro_cache_kib()}")
         conn.execute("PRAGMA temp_store=MEMORY")
     except Exception:
         _close_conn_quietly(conn)
@@ -681,7 +730,7 @@ def build_domain_from_tsv(
                     "search index build aborted before publish: program mutated concurrently"
                 )
             os.replace(tmp_path, db_path)
-            invalidate_index()
+            invalidate_index(db_path)
             return count
         finally:
             if tmp_path.exists():
@@ -700,7 +749,7 @@ def build_domain_from_tsv(
         program_analyzed=program_analyzed,
         generation_check=generation_check,
     )
-    invalidate_index()
+    invalidate_index(db_path)
     return count
 
 
@@ -737,7 +786,7 @@ def build_sqlite_from_tsvs(
         finally:
             conn.close()
         os.replace(tmp_path, db_path)
-        invalidate_index()
+        invalidate_index(db_path)
         return {"functions": fn_count, "symbols": sym_count, "strings": str_count}
     finally:
         if tmp_path.exists():
@@ -1110,7 +1159,7 @@ def update_function_name(db_path: Path, entry_point: str, new_name: str) -> bool
                 conn, "symbols", sym_rows, new_name, new_auto_hex, allowed_old_names=old_names
             )
         conn.commit()
-        invalidate_index()
+        invalidate_index(db_path)
         return True
     except Exception:
         _LOGGER.warning("增量更新函数名索引失败，将退回重建", exc_info=True)
@@ -1145,7 +1194,7 @@ def update_symbol_name(
             ).fetchall()
             _rename_fts_rows(conn, "functions", fn_rows, new_name, new_auto_hex)
         conn.commit()
-        invalidate_index()
+        invalidate_index(db_path)
         return True
     except Exception:
         _LOGGER.warning("增量更新符号名索引失败，将退回重建", exc_info=True)
@@ -1185,7 +1234,7 @@ def insert_function(
             )
         _adjust_function_count(conn, 1 - removed)
         conn.commit()
-        invalidate_index()
+        invalidate_index(db_path)
         return True
     except Exception:
         _LOGGER.warning("增量插入函数索引失败，将退回重建", exc_info=True)
@@ -1207,7 +1256,7 @@ def delete_function(db_path: Path, entry_point: str) -> bool:
         removed = _delete_function_rows(conn, entry_point)
         _adjust_function_count(conn, -removed)
         conn.commit()
-        invalidate_index()
+        invalidate_index(db_path)
         return True
     except Exception:
         _LOGGER.warning("增量删除函数索引失败，将退回重建", exc_info=True)
@@ -1395,7 +1444,7 @@ def save_objc_selector_impls(
             (("objc_impls_built", "1"), ("objc_impls_count", str(len(rows)))),
         )
         conn.commit()
-        invalidate_index()
+        invalidate_index(db_path)
         return len(rows)
     finally:
         conn.close()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -21,7 +22,8 @@ except ImportError:  # pragma: no cover
 
 _LOGGER = logging.getLogger(__name__)
 
-_MAX_THREAD_CONNS = 16
+_MAX_THREAD_CONNS = 4
+_MAX_INITIALIZED_DBS = 4096
 _NONE_MAX_INSTRUCTIONS = -1
 
 _SCHEMA_SQL = """
@@ -40,6 +42,8 @@ CREATE TABLE IF NOT EXISTS entries (
 _THREAD_LOCAL = threading.local()
 _WRITE_LOCKS_GUARD = threading.Lock()
 _WRITE_LOCKS: dict[str, threading.Lock] = {}
+_INITIALIZED_DBS_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[tuple[int, int]] = set()
 
 
 def decompile_cache_path(index_path: Path) -> Path:
@@ -86,6 +90,22 @@ def close_thread_connections() -> None:
         _close_quietly(conn)
 
 
+def _ensure_schema(conn: sqlite3.Connection, st: os.stat_result) -> None:
+    file_id = (st.st_dev, st.st_ino)
+    if st.st_size > 0:
+        with _INITIALIZED_DBS_LOCK:
+            if file_id in _INITIALIZED_DBS:
+                return
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute(_SCHEMA_SQL)
+    conn.commit()
+    with _INITIALIZED_DBS_LOCK:
+        if len(_INITIALIZED_DBS) >= _MAX_INITIALIZED_DBS:
+            _INITIALIZED_DBS.clear()
+        _INITIALIZED_DBS.add(file_id)
+
+
 def _get_connection(db_path: Path, *, create: bool) -> sqlite3.Connection | None:
     path_key = str(db_path)
     conns: OrderedDict[str, tuple[tuple[int, int], sqlite3.Connection]] | None = getattr(
@@ -100,10 +120,10 @@ def _get_connection(db_path: Path, *, create: bool) -> sqlite3.Connection | None
         cached_id, conn = cached
         try:
             st = db_path.stat()
-            if (st.st_ino, st.st_dev) == cached_id:
+            if (st.st_dev, st.st_ino) == cached_id:
                 conns.move_to_end(path_key)
                 if create:
-                    conn.execute(_SCHEMA_SQL)
+                    _ensure_schema(conn, st)
                 return conn
         except OSError:
             pass
@@ -119,12 +139,11 @@ def _get_connection(db_path: Path, *, create: bool) -> sqlite3.Connection | None
     conn = sqlite3.connect(path_key, timeout=5.0)
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
-        if create:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute(_SCHEMA_SQL)
-            conn.commit()
+        conn.execute("PRAGMA synchronous = NORMAL")
         st = db_path.stat()
+        if create:
+            _ensure_schema(conn, st)
+            st = db_path.stat()
     except Exception:
         _close_quietly(conn)
         raise
@@ -132,7 +151,7 @@ def _get_connection(db_path: Path, *, create: bool) -> sqlite3.Connection | None
     while len(conns) >= _MAX_THREAD_CONNS:
         _, (_, old_conn) = conns.popitem(last=False)
         _close_quietly(old_conn)
-    conns[path_key] = ((st.st_ino, st.st_dev), conn)
+    conns[path_key] = ((st.st_dev, st.st_ino), conn)
     return conn
 
 

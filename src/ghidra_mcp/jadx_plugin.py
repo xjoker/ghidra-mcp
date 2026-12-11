@@ -286,8 +286,10 @@ class JadxPlugin:
         poll_initial_seconds: float = DEFAULT_POLL_INITIAL_SECONDS,
         poll_max_seconds: float = DEFAULT_POLL_MAX_SECONDS,
         transient_503_delays: tuple[float, ...] = DEFAULT_TRANSIENT_503_DELAYS,
+        file_store: Any | None = None,
     ) -> None:
         self.config = config
+        self._file_store = file_store
         self._breaker_threshold = max(1, int(breaker_threshold))
         self._breaker_cooldown_seconds = max(0.05, float(breaker_cooldown_seconds))
         self._clock = clock
@@ -631,12 +633,13 @@ class JadxPlugin:
         by_sha_match = re.search(r"/by-sha/([0-9a-fA-F]{64})(?:\.[^/]+)?$", cleaned_path)
         if by_sha_match:
             resolved_sha = _normalize_sha256(by_sha_match.group(1))
-        if resolved_sha is None and file_store is not None:
+        eff_store = file_store if file_store is not None else self._file_store
+        if resolved_sha is None and eff_store is not None:
             match = _INPUT_PATH_FILE_ID_RE.search(cleaned_path)
             if match:
                 fid = match.group(1)
                 try:
-                    stored = file_store.get(fid)
+                    stored = eff_store.get(fid)
                     sha_attr = getattr(stored, "sha256", None)
                     if isinstance(sha_attr, str):
                         resolved_sha = _normalize_sha256(sha_attr)

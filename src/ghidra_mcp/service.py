@@ -358,7 +358,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         unidbg_enabled = bool(
             getattr(unidbg_plugin, "enabled", getattr(unidbg_plugin.config, "enabled", False))
         )
-        jadx_plugin = JadxPlugin(JadxPluginConfig.from_env())
+        jadx_plugin = JadxPlugin(JadxPluginConfig.from_env(), file_store=transfer.store)
         jadx_enabled = bool(
             getattr(jadx_plugin, "enabled", getattr(jadx_plugin.config, "enabled", False))
         )

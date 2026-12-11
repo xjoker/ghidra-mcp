@@ -149,24 +149,75 @@ public class RuleJni extends AbstractJni {
         if (raw instanceof DvmObject<?> dvmObj) {
             return dvmObj;
         }
-        if (raw instanceof byte[] bytes) {
-            return new ByteArray(vm, bytes);
-        }
         String retType = extractReturnDescriptor(signature);
         if ("[B".equals(retType)) {
+            if (raw instanceof byte[] bytes) {
+                return new ByteArray(vm, bytes);
+            }
             return new ByteArray(vm, String.valueOf(raw).getBytes(StandardCharsets.UTF_8));
         }
-        if ("Ljava/lang/String;".equals(retType) || raw instanceof String) {
+        if ("[I".equals(retType)) {
+            return new IntArray(vm, toIntArray(raw, signature));
+        }
+        if ("Ljava/lang/String;".equals(retType)) {
             return new StringObject(vm, String.valueOf(raw));
         }
         if (retType != null && retType.startsWith("L") && retType.endsWith(";")) {
             String className = retType.substring(1, retType.length() - 1);
             return vm.resolveClass(className).newObject(raw);
         }
-        return new StringObject(vm, String.valueOf(raw));
+        if (raw instanceof byte[] bytes) {
+            return new ByteArray(vm, bytes);
+        }
+        if (retType == null && raw instanceof String s) {
+            return new StringObject(vm, s);
+        }
+        return vm.resolveClass("java/lang/Object").newObject(raw);
     }
 
-    private int toInt(Object raw) {
+    private DvmObject<?> constructRuleObject(BaseVM vm, DvmClass dvmClass, String signature, Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof DvmObject<?> dvmObj) {
+            return dvmObj;
+        }
+        if ("java/lang/String".equals(dvmClass.getClassName())) {
+            return new StringObject(vm, String.valueOf(raw));
+        }
+        return dvmClass.newObject(raw);
+    }
+
+    private int[] toIntArray(Object raw, String signature) {
+        if (raw instanceof int[] ints) {
+            return ints;
+        }
+        if (raw instanceof List<?> list) {
+            int[] out = new int[list.size()];
+            for (int i = 0; i < list.size(); i++) {
+                out[i] = toInt(list.get(i), signature);
+            }
+            return out;
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty() || "[]".equals(text)) {
+            return new int[0];
+        }
+        if (text.startsWith("[") && text.endsWith("]")) {
+            text = text.substring(1, text.length() - 1).trim();
+        }
+        if (text.isEmpty()) {
+            return new int[0];
+        }
+        String[] parts = text.split(",");
+        int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            out[i] = toInt(parts[i].trim(), signature);
+        }
+        return out;
+    }
+
+    private int toInt(Object raw, String signature) {
         if (raw == null) {
             return 0;
         }
@@ -176,14 +227,15 @@ public class RuleJni extends AbstractJni {
         if (raw instanceof Boolean b) {
             return b ? 1 : 0;
         }
+        String s = String.valueOf(raw).trim();
         try {
-            return Integer.decode(String.valueOf(raw).trim());
-        } catch (NumberFormatException ignored) {
-            return 0;
+            return Integer.decode(s);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid int JNI rule value for " + signature + ": " + raw, e);
         }
     }
 
-    private long toLong(Object raw) {
+    private long toLong(Object raw, String signature) {
         if (raw == null) {
             return 0L;
         }
@@ -193,14 +245,49 @@ public class RuleJni extends AbstractJni {
         if (raw instanceof Boolean b) {
             return b ? 1L : 0L;
         }
+        String s = String.valueOf(raw).trim();
         try {
-            return Long.decode(String.valueOf(raw).trim());
-        } catch (NumberFormatException ignored) {
-            return 0L;
+            return Long.decode(s);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid long JNI rule value for " + signature + ": " + raw, e);
         }
     }
 
-    private boolean toBoolean(Object raw) {
+    private float toFloat(Object raw, String signature) {
+        if (raw == null) {
+            return 0.0f;
+        }
+        if (raw instanceof Number n) {
+            return n.floatValue();
+        }
+        String s = String.valueOf(raw).trim();
+        try {
+            return Float.parseFloat(s);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid float JNI rule value for " + signature + ": " + raw, e);
+        }
+    }
+
+    private double toDouble(Object raw, String signature) {
+        if (raw == null) {
+            return 0.0d;
+        }
+        if (raw instanceof Number n) {
+            return n.doubleValue();
+        }
+        String s = String.valueOf(raw).trim();
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid double JNI rule value for " + signature + ": " + raw, e);
+        }
+    }
+
+    private byte toByte(Object raw, String signature) {
+        return (byte) toInt(raw, signature);
+    }
+
+    private boolean toBoolean(Object raw, String signature) {
         if (raw == null) {
             return false;
         }
@@ -210,7 +297,14 @@ public class RuleJni extends AbstractJni {
         if (raw instanceof Number n) {
             return n.intValue() != 0;
         }
-        return Boolean.parseBoolean(String.valueOf(raw).trim());
+        String s = String.valueOf(raw).trim().toLowerCase();
+        if ("true".equals(s) || "1".equals(s)) {
+            return true;
+        }
+        if ("false".equals(s) || "0".equals(s)) {
+            return false;
+        }
+        throw new IllegalArgumentException("Invalid boolean JNI rule value for " + signature + ": " + raw);
     }
 
     private DvmObject<?> autoStubObject(BaseVM vm, String callbackName, String signature) {
@@ -271,10 +365,17 @@ public class RuleJni extends AbstractJni {
             clean = clean.substring(2);
         }
         int len = clean.length();
+        if ((len & 1) != 0) {
+            throw new IllegalArgumentException("Invalid hex string length: " + len);
+        }
         byte[] out = new byte[len / 2];
-        for (int i = 0; i + 1 < len; i += 2) {
-            out[i / 2] = (byte) ((Character.digit(clean.charAt(i), 16) << 4)
-                    + Character.digit(clean.charAt(i + 1), 16));
+        for (int i = 0; i < len; i += 2) {
+            int hi = Character.digit(clean.charAt(i), 16);
+            int lo = Character.digit(clean.charAt(i + 1), 16);
+            if (hi < 0 || lo < 0) {
+                throw new IllegalArgumentException("Invalid hex character in JNI rule value");
+            }
+            out[i / 2] = (byte) ((hi << 4) + lo);
         }
         return out;
     }
@@ -355,7 +456,7 @@ public class RuleJni extends AbstractJni {
     public int callIntMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toInt(resolveRuleRaw(signature));
+            return toInt(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callIntMethod(vm, dvmObject, signature, varArg);
@@ -373,7 +474,7 @@ public class RuleJni extends AbstractJni {
     public int callIntMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toInt(resolveRuleRaw(signature));
+            return toInt(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callIntMethodV(vm, dvmObject, signature, vaList);
@@ -391,7 +492,7 @@ public class RuleJni extends AbstractJni {
     public int callStaticIntMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toInt(resolveRuleRaw(signature));
+            return toInt(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callStaticIntMethod(vm, dvmClass, signature, varArg);
@@ -409,7 +510,7 @@ public class RuleJni extends AbstractJni {
     public int callStaticIntMethodV(BaseVM vm, DvmClass dvmClass, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toInt(resolveRuleRaw(signature));
+            return toInt(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callStaticIntMethodV(vm, dvmClass, signature, vaList);
@@ -429,7 +530,7 @@ public class RuleJni extends AbstractJni {
     public long callLongMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toLong(resolveRuleRaw(signature));
+            return toLong(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callLongMethod(vm, dvmObject, signature, varArg);
@@ -447,7 +548,7 @@ public class RuleJni extends AbstractJni {
     public long callLongMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toLong(resolveRuleRaw(signature));
+            return toLong(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callLongMethodV(vm, dvmObject, signature, vaList);
@@ -465,7 +566,7 @@ public class RuleJni extends AbstractJni {
     public long callStaticLongMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toLong(resolveRuleRaw(signature));
+            return toLong(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callStaticLongMethod(vm, dvmClass, signature, varArg);
@@ -483,7 +584,7 @@ public class RuleJni extends AbstractJni {
     public long callStaticLongMethodV(BaseVM vm, DvmClass dvmClass, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toLong(resolveRuleRaw(signature));
+            return toLong(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callStaticLongMethodV(vm, dvmClass, signature, vaList);
@@ -503,7 +604,7 @@ public class RuleJni extends AbstractJni {
     public boolean callBooleanMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toBoolean(resolveRuleRaw(signature));
+            return toBoolean(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callBooleanMethod(vm, dvmObject, signature, varArg);
@@ -521,7 +622,7 @@ public class RuleJni extends AbstractJni {
     public boolean callBooleanMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toBoolean(resolveRuleRaw(signature));
+            return toBoolean(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callBooleanMethodV(vm, dvmObject, signature, vaList);
@@ -539,7 +640,7 @@ public class RuleJni extends AbstractJni {
     public boolean callStaticBooleanMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toBoolean(resolveRuleRaw(signature));
+            return toBoolean(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callStaticBooleanMethod(vm, dvmClass, signature, varArg);
@@ -557,7 +658,7 @@ public class RuleJni extends AbstractJni {
     public boolean callStaticBooleanMethodV(BaseVM vm, DvmClass dvmClass, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toBoolean(resolveRuleRaw(signature));
+            return toBoolean(resolveRuleRaw(signature), signature);
         }
         try {
             return super.callStaticBooleanMethodV(vm, dvmClass, signature, vaList);
@@ -685,7 +786,7 @@ public class RuleJni extends AbstractJni {
     public int getIntField(BaseVM vm, DvmObject<?> dvmObject, String signature) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toInt(resolveRuleRaw(signature));
+            return toInt(resolveRuleRaw(signature), signature);
         }
         try {
             return super.getIntField(vm, dvmObject, signature);
@@ -703,7 +804,7 @@ public class RuleJni extends AbstractJni {
     public int getStaticIntField(BaseVM vm, DvmClass dvmClass, String signature) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toInt(resolveRuleRaw(signature));
+            return toInt(resolveRuleRaw(signature), signature);
         }
         try {
             return super.getStaticIntField(vm, dvmClass, signature);
@@ -721,7 +822,7 @@ public class RuleJni extends AbstractJni {
     public long getLongField(BaseVM vm, DvmObject<?> dvmObject, String signature) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toLong(resolveRuleRaw(signature));
+            return toLong(resolveRuleRaw(signature), signature);
         }
         try {
             return super.getLongField(vm, dvmObject, signature);
@@ -739,7 +840,7 @@ public class RuleJni extends AbstractJni {
     public long getStaticLongField(BaseVM vm, DvmClass dvmClass, String signature) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toLong(resolveRuleRaw(signature));
+            return toLong(resolveRuleRaw(signature), signature);
         }
         try {
             return super.getStaticLongField(vm, dvmClass, signature);
@@ -757,7 +858,7 @@ public class RuleJni extends AbstractJni {
     public boolean getBooleanField(BaseVM vm, DvmObject<?> dvmObject, String signature) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toBoolean(resolveRuleRaw(signature));
+            return toBoolean(resolveRuleRaw(signature), signature);
         }
         try {
             return super.getBooleanField(vm, dvmObject, signature);
@@ -775,7 +876,7 @@ public class RuleJni extends AbstractJni {
     public boolean getStaticBooleanField(BaseVM vm, DvmClass dvmClass, String signature) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toBoolean(resolveRuleRaw(signature));
+            return toBoolean(resolveRuleRaw(signature), signature);
         }
         try {
             return super.getStaticBooleanField(vm, dvmClass, signature);
@@ -789,13 +890,359 @@ public class RuleJni extends AbstractJni {
         }
     }
 
+    // --- Float / Double / Byte methods & fields ---
+
+    @Override
+    public float callFloatMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toFloat(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.callFloatMethodV(vm, dvmObject, signature, vaList);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("callFloatMethodV", signature, 0.0f);
+                return 0.0f;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public float callStaticFloatMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toFloat(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.callStaticFloatMethod(vm, dvmClass, signature, varArg);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticFloatMethod", signature, 0.0f);
+                return 0.0f;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public double callDoubleMethod(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg varArg) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toDouble(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.callDoubleMethod(vm, dvmObject, signature, varArg);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("callDoubleMethod", signature, 0.0d);
+                return 0.0d;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public double callStaticDoubleMethod(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toDouble(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.callStaticDoubleMethod(vm, dvmClass, signature, varArg);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticDoubleMethod", signature, 0.0d);
+                return 0.0d;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public float getFloatField(BaseVM vm, DvmObject<?> dvmObject, String signature) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toFloat(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.getFloatField(vm, dvmObject, signature);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("getFloatField", signature, 0.0f);
+                return 0.0f;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public byte getByteField(BaseVM vm, DvmObject<?> dvmObject, String signature) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toByte(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.getByteField(vm, dvmObject, signature);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("getByteField", signature, (byte) 0);
+                return 0;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public byte getStaticByteField(BaseVM vm, DvmClass dvmClass, String signature) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toByte(resolveRuleRaw(signature), signature);
+        }
+        try {
+            return super.getStaticByteField(vm, dvmClass, signature);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("getStaticByteField", signature, (byte) 0);
+                return 0;
+            }
+            throw e;
+        }
+    }
+
+    // --- Set field hooks ---
+
+    @Override
+    public void setObjectField(BaseVM vm, DvmObject<?> dvmObject, String signature, DvmObject<?> value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setObjectField(vm, dvmObject, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setObjectField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setIntField(BaseVM vm, DvmObject<?> dvmObject, String signature, int value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setIntField(vm, dvmObject, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setIntField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setLongField(BaseVM vm, DvmObject<?> dvmObject, String signature, long value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setLongField(vm, dvmObject, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setLongField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setBooleanField(BaseVM vm, DvmObject<?> dvmObject, String signature, boolean value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setBooleanField(vm, dvmObject, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setBooleanField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setFloatField(BaseVM vm, DvmObject<?> dvmObject, String signature, float value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setFloatField(vm, dvmObject, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setFloatField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setDoubleField(BaseVM vm, DvmObject<?> dvmObject, String signature, double value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setDoubleField(vm, dvmObject, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setDoubleField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setStaticObjectField(BaseVM vm, DvmClass dvmClass, String signature, DvmObject<?> value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setStaticObjectField(vm, dvmClass, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setStaticObjectField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setStaticIntField(BaseVM vm, DvmClass dvmClass, String signature, int value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setStaticIntField(vm, dvmClass, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setStaticIntField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setStaticLongField(BaseVM vm, DvmClass dvmClass, String signature, long value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setStaticLongField(vm, dvmClass, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setStaticLongField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setStaticBooleanField(BaseVM vm, DvmClass dvmClass, String signature, boolean value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setStaticBooleanField(vm, dvmClass, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setStaticBooleanField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setStaticFloatField(BaseVM vm, DvmClass dvmClass, String signature, float value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setStaticFloatField(vm, dvmClass, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setStaticFloatField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void setStaticDoubleField(BaseVM vm, DvmClass dvmClass, String signature, double value) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return;
+        }
+        try {
+            super.setStaticDoubleField(vm, dvmClass, signature, value);
+        } catch (UnsupportedOperationException e) {
+            missingJni.add(signature);
+            if (autoStub) {
+                recordAutoStub("setStaticDoubleField", signature, "void");
+                return;
+            }
+            throw e;
+        }
+    }
+
     // --- Object instantiation ---
 
     @Override
     public DvmObject<?> newObject(BaseVM vm, DvmClass dvmClass, String signature, VarArg varArg) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toDvmObject(vm, signature, resolveRuleRaw(signature));
+            return constructRuleObject(vm, dvmClass, signature, resolveRuleRaw(signature));
         }
         try {
             return super.newObject(vm, dvmClass, signature, varArg);
@@ -813,7 +1260,7 @@ public class RuleJni extends AbstractJni {
     public DvmObject<?> newObjectV(BaseVM vm, DvmClass dvmClass, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
-            return toDvmObject(vm, signature, resolveRuleRaw(signature));
+            return constructRuleObject(vm, dvmClass, signature, resolveRuleRaw(signature));
         }
         try {
             return super.newObjectV(vm, dvmClass, signature, vaList);

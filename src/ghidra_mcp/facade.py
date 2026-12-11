@@ -788,13 +788,16 @@ def build_facade_registry(
         max_chars: int = 24000,
         focus: str | None = None,
         triage: bool | None = None,
+        force: bool = False,
     ) -> Any:
         resolved_program_id = _maybe_resolve_program_id(program_id) or program_id
-        call_kwargs = {
+        call_kwargs: dict[str, Any] = {
             "program_id": resolved_program_id,
             "address": address,
             "max_chars": max_chars,
         }
+        if force or "force" in _tool_params(internal_registry, "decompile_function"):
+            call_kwargs["force"] = bool(force)
         enricher: Callable[[Any], Any] | None = None
         if _triage_active(triage_plugin) and triage is not False:
             enrich_fn = _load_enricher("enrich_decompile_outline")
@@ -1132,7 +1135,7 @@ def build_facade_registry(
             name="decompile",
             description=(
                 "一线函数反编译入口，支持超大函数锁外自动切片大纲导航。\n\n"
-                "输入输出与副作用：输入 program_id、函数内 address、max_chars（默认 24000）、可选 focus 与 triage；"
+                "输入输出与副作用：输入 program_id、函数内 address、max_chars（默认 24000）、可选 focus、triage 与 force（默认 False，为 True 时绕过混淆门禁强制反编译）；"
                 "返回函数身份与受限 C 伪代码；当代码 >= 16000 字符、被截断或传入 focus 时，在释放程序锁后自动附带语义大纲（triage_outline）；"
                 "以 fast 档位分析的 ObjC 程序首次反编译某函数时可能按需解析该函数体消息引用，除此之外只读。\n\n"
                 "何时使用：已锁定具体候选地址需要精读高层 C 逻辑时调用；候选 > 10 时严禁串行调用，先用 triage 或 ghidra_exec 筛选。"
@@ -1219,8 +1222,8 @@ def build_facade_registry(
             file_id: str | None = None,
             program_id: str | None = None,
             entry: str | None = None,
-            arch: str = "arm64",
-            platform: str = "android",
+            arch: str = "auto",
+            platform: str = "auto",
             profile: str | None = None,
             apk_path: str | None = None,
             call_args: list[Any] | None = None,
@@ -1278,7 +1281,7 @@ def build_facade_registry(
                     "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
                     "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、"
                     "batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令上限追踪）、"
-                    "rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、status（探测 worker 池状态）与 help；"
+                    "rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；"
                     "dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
                     "何时使用：遇到加壳二进制、加密字符串或复杂原生签名算法需动态仿真验证时调用；"
                     "亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"

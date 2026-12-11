@@ -903,11 +903,17 @@ def _scan_arm64_function_words(
     mov_hw = [-1] * 31
     mov_val = [0] * 31
 
-    # Sliding window indices for CMP+B.cond and BCF opaque predicates
+    # Sliding window indices & register dependencies for CMP+B.cond and BCF opaque predicates
     last_cmp_idx = -100
+    last_cmp_rn = -1
     last_sub1_idx = -100
+    last_sub1_rd = -1
+    last_sub1_rn = -1
     last_mul_idx = -100
+    last_mul_rd = -1
     last_and1_idx = -100
+    last_and1_rd = -1
+    last_and1_sets_flags = False
 
     pc = entry
     for idx, word in enumerate(words):
@@ -971,11 +977,26 @@ def _scan_arm64_function_words(
                         del heavy_hitters[k]
             if idx - last_cmp_idx <= 2:
                 cmp_bcond_count += 1
-            if idx - last_and1_idx <= 4 and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW:
+            # Require strict instruction order (SUB #1 -> MUL -> ANDS #1 -> B.cond) & register dependency
+            if (
+                last_and1_idx > last_mul_idx > last_sub1_idx >= 0
+                and 0 < idx - last_and1_idx <= 4
+                and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW
+                and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                and (
+                    last_and1_sets_flags
+                    or (last_cmp_idx > last_and1_idx and idx - last_cmp_idx <= 2 and last_cmp_rn == last_and1_rd)
+                )
+            ):
                 opaque_predicate_count += 1
                 last_and1_idx = -100
+                last_and1_rd = -1
+                last_and1_sets_flags = False
                 last_mul_idx = -100
+                last_mul_rd = -1
                 last_sub1_idx = -100
+                last_sub1_rd = -1
+                last_sub1_rn = -1
             pc += 4
             continue
 
@@ -1001,11 +1022,23 @@ def _scan_arm64_function_words(
                             heavy_hitters[k] = v - 1
                     for k in to_del:
                         del heavy_hitters[k]
-            if idx - last_and1_idx <= 4 and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW:
+            cbz_rt = word & 0x1F
+            if (
+                last_and1_idx > last_mul_idx > last_sub1_idx >= 0
+                and 0 < idx - last_and1_idx <= 4
+                and last_and1_idx - last_mul_idx <= _OPAQUE_WINDOW
+                and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                and cbz_rt == last_and1_rd
+            ):
                 opaque_predicate_count += 1
                 last_and1_idx = -100
+                last_and1_rd = -1
+                last_and1_sets_flags = False
                 last_mul_idx = -100
+                last_mul_rd = -1
                 last_sub1_idx = -100
+                last_sub1_rd = -1
+                last_sub1_rn = -1
             pc += 4
             continue
 
@@ -1031,12 +1064,21 @@ def _scan_arm64_function_words(
                             heavy_hitters[k] = v - 1
                     for k in to_del:
                         del heavy_hitters[k]
-            # TBZ/TBNZ bit #0 immediately after SUB #1 + MUL is an OLLVM BCF opaque predicate
+            # TBZ/TBNZ bit #0 immediately after SUB #1 + MUL on the same register is an OLLVM BCF opaque predicate
             if (word & _TBZ_BIT0_MASK) == _TBZ_BASE:
-                if idx - last_mul_idx <= _OPAQUE_WINDOW and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW:
+                tbz_rt = word & 0x1F
+                if (
+                    last_mul_idx > last_sub1_idx >= 0
+                    and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
+                    and last_mul_idx - last_sub1_idx <= _OPAQUE_WINDOW
+                    and tbz_rt == last_mul_rd
+                ):
                     opaque_predicate_count += 1
                     last_mul_idx = -100
+                    last_mul_rd = -1
                     last_sub1_idx = -100
+                    last_sub1_rd = -1
+                    last_sub1_rn = -1
             pc += 4
             continue
 
@@ -1088,7 +1130,16 @@ def _scan_arm64_function_words(
 
         # --- 9. MUL (MADD Rd, Rn, Rm, XZR/WZR) for BCF opaque predicate ---
         if (word & _MUL_MASK) == _MUL_BASE:
-            last_mul_idx = idx
+            mul_rd = word & 0x1F
+            mul_rn = (word >> 5) & 0x1F
+            mul_rm = (word >> 16) & 0x1F
+            if (
+                last_sub1_idx >= 0
+                and 0 < idx - last_sub1_idx <= _OPAQUE_WINDOW
+                and last_sub1_rd in (mul_rn, mul_rm)
+            ):
+                last_mul_idx = idx
+                last_mul_rd = mul_rd
             pc += 4
             continue
 
@@ -1096,16 +1147,19 @@ def _scan_arm64_function_words(
         cmp_imm = word & _CMP_IMM_MASK
         if cmp_imm == _CMP_IMM_BASE or cmp_imm == _CMN_IMM_BASE:
             last_cmp_idx = idx
+            last_cmp_rn = (word >> 5) & 0x1F
             pc += 4
             continue
         cmp_reg = word & _CMP_REG_MASK
         if cmp_reg == _CMP_REG_BASE or cmp_reg == _CMN_REG_BASE:
             last_cmp_idx = idx
+            last_cmp_rn = (word >> 5) & 0x1F
             pc += 4
             continue
         cmp_ext = word & _CMP_EXT_MASK
         if cmp_ext == _CMP_EXT_BASE or cmp_ext == _CMN_EXT_BASE:
             last_cmp_idx = idx
+            last_cmp_rn = (word >> 5) & 0x1F
             pc += 4
             continue
 
@@ -1118,11 +1172,20 @@ def _scan_arm64_function_words(
 
         # --- 12. Logical (immediate): AND/ORR/EOR/ANDS ---
         if (word & _LOGICAL_IMM_MASK) == _LOGICAL_IMM_BASE:
-            # Check for AND/TST #1 (BCF opaque predicate): N must equal sf
+            # Check for AND/TST #1 (BCF opaque predicate): N must equal sf, must consume MUL result
             if (word & _AND_IMM1_MASK) == _AND_IMM1_BASE and ((word >> 31) & 1) == ((word >> 22) & 1):
                 opc = (word >> 29) & 0x3
                 if opc == 0 or opc == 3:
-                    last_and1_idx = idx
+                    and_rd = word & 0x1F
+                    and_rn = (word >> 5) & 0x1F
+                    if (
+                        last_mul_idx > last_sub1_idx >= 0
+                        and 0 < idx - last_mul_idx <= _OPAQUE_WINDOW
+                        and and_rn == last_mul_rd
+                    ):
+                        last_and1_idx = idx
+                        last_and1_rd = and_rd
+                        last_and1_sets_flags = opc == 3
             if (word & _MOV_IMM_MASK) != _MOV_IMM_BASE:
                 bitwise_count += 1
             pc += 4
@@ -1132,7 +1195,12 @@ def _scan_arm64_function_words(
         if (word & _ADDSUB_IMM_MASK) == _ADDSUB_IMM_BASE:
             # Track SUB/SUBS #1 for BCF opaque predicate
             if (word & _SUB_IMM_UNSHIFTED_MASK) == _SUB_IMM_UNSHIFTED_BASE and ((word >> 10) & 0xFFF) == 1:
-                last_sub1_idx = idx
+                sub_rd = word & 0x1F
+                sub_rn = (word >> 5) & 0x1F
+                if sub_rd != 31 and sub_rn != 31:
+                    last_sub1_idx = idx
+                    last_sub1_rd = sub_rd
+                    last_sub1_rn = sub_rn
             # Exclude SP adjustments (Rn==31 or Rd==31) from MBA arithmetic count
             if (word & 0x1F) != 31 and ((word >> 5) & 0x1F) != 31:
                 arith_count += 1

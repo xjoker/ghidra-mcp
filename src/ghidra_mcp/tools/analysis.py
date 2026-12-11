@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .. import search_index
+from .. import ollvm_radar, search_index
 from ..decompile_cache import (
     decompile_cache_path,
     get_cached_decompile,
@@ -164,6 +164,58 @@ def _identity(function: Any) -> dict[str, str]:
     return {"name": str(function.getName()), "entry_point": str(function.getEntryPoint())}
 
 
+def _check_decompile_shield(
+    workspace: Any,
+    program_id: str,
+    function: Any,
+    identity: dict[str, str],
+) -> ollvm_radar.OllvmDecompileGuard | None:
+    """Fast O(1)-memory pre-decompile check for giant high-CFF functions."""
+    try:
+        get_body = getattr(function, "getBody", None)
+        body = get_body() if callable(get_body) else None
+        if body is None:
+            return None
+        get_entry = getattr(function, "getEntryPoint", None)
+        entry_obj = get_entry() if callable(get_entry) else None
+        get_max = getattr(body, "getMaxAddress", None)
+        max_obj = get_max() if callable(get_max) else None
+        if entry_obj is None or max_obj is None:
+            return None
+        entry_int = ollvm_radar._coerce_addr(entry_obj)
+        max_int = ollvm_radar._coerce_addr(max_obj)
+        if entry_int is None or max_int is None or max_int < entry_int:
+            return None
+        end_int = max_int + 1
+        if end_int - entry_int < 8192:
+            return None
+
+        mirror = None
+        for method_name in ("get_memory_mirror", "get_existing_memory_mirror"):
+            getter = getattr(workspace, method_name, None)
+            if callable(getter):
+                try:
+                    mirror = getter(program_id)
+                except Exception:
+                    mirror = None
+                if mirror is not None:
+                    break
+        if mirror is None:
+            return None
+
+        findings = ollvm_radar.scan_arm64_ollvm_functions(
+            mirror,
+            [(entry_int, end_int, identity["name"])],
+            min_score=0,
+        )
+        if not findings:
+            return None
+        guard = ollvm_radar.should_shield_decompile(findings[0])
+        return guard if guard.should_shield else None
+    except Exception:
+        return None
+
+
 def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def decompile_function(
         program_id: str,
@@ -172,7 +224,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         max_chars: int = 50_000,
         resolve_objc: bool = True,
         max_instructions: int | None = None,
-    ) -> dict[str, str | bool]:
+        force: bool = False,
+    ) -> dict[str, Any]:
         if not 1 <= timeout_seconds <= 300:
             raise ToolInputError("timeout_seconds 必须在 1 到 300 之间")
         if not 1 <= max_chars <= 200_000:
@@ -220,6 +273,23 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             if function is None:
                 raise ToolInputError(f"地址未包含在函数中：{address}")
         identity = _identity(function)
+        if not force:
+            shield_guard = _check_decompile_shield(workspace, program_id, function, identity)
+            if shield_guard is not None:
+                return {
+                    **identity,
+                    "c": "",
+                    "truncated": False,
+                    "objc_messages_resolved": False,
+                    "shielded": True,
+                    "decompile_guard": shield_guard.to_dict(),
+                    "recommended_action": shield_guard.recommended_action,
+                    "next_step_hint": (
+                        f"Function {identity['name']} ({shield_guard.function_size} bytes, "
+                        f"cff_score={shield_guard.cff_score}) was shielded from direct decompilation. "
+                        "Run inspect(kind='deobfuscate', target=...) first, or re-call with force=True to bypass."
+                    ),
+                }
         # 严禁在 decompile 共享读锁下触发按需 ObjC 写库解析（避免 97.9% 写锁护航）：
         # 若程序处于 objc_messages=="pending" 且该函数尚未解析，跳过按需解析直接反编译；
         # 调用方可用 analyzer_run 或 Arm64ObjcParallelResolver 显式解析。
@@ -280,7 +350,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if callable(cached_loader):
             cache_key = (
                 f"decompile:{identity['entry_point']}:{max_instructions}:"
-                f"{1 if messages_resolved else 0}"
+                f"{1 if messages_resolved else 0}:gen{gen}"
             )
             text = str(cached_loader(program_id, cache_key, _run_decompile))
         else:

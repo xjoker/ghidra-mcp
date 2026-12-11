@@ -11,6 +11,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -91,6 +92,24 @@ def handle_termination(signum: int, _frame: object) -> None:
             pass
 
 
+def write_exit_status(socket_path: Path, returncode: int, reason: str, elapsed: float) -> None:
+    """Atomically record the worker JVM's last exit reason next to its UDS socket."""
+    status_path = socket_path.with_suffix(".exit.json")
+    tmp_path = socket_path.with_suffix(".exit.json.tmp")
+    payload = {
+        "returncode": returncode,
+        "reason": reason,
+        "crashed": reason in ("sigsegv", "sigkill-or-oom"),
+        "elapsed_seconds": round(elapsed, 3),
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_path.replace(status_path)
+    except OSError as exc:
+        log(f"warn: failed to write exit status {status_path}: {exc}")
+
+
 def classify_exit(returncode: int) -> str:
     if returncode == 0:
         return "clean-recycle"
@@ -144,6 +163,7 @@ def main() -> int:
         elapsed = time.monotonic() - started_at
         reason = classify_exit(returncode)
         log(f"worker JVM exited: code={returncode} ({reason}) after {elapsed:.2f}s")
+        write_exit_status(socket_path, returncode, reason, elapsed)
         cleanup_artifacts(socket_path)
 
         if _shutdown_requested or returncode in (143, -signal.SIGTERM):

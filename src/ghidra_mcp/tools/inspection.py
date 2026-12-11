@@ -2,12 +2,32 @@
 
 from itertools import islice
 from pathlib import Path
+import threading
+import time
 from typing import Any, Iterable
 
-from .. import arm64_imm, const_prop, falsify, magic_tables, memory_cache, ollvm_radar, ollvm_strip, xref_cache
+from .. import arm64_imm, const_prop, falsify, magic_tables, memory_cache, ollvm_radar, ollvm_strip, search_index, xref_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .navigation import ToolInputError
+
+_CACHE_LOCK = threading.Lock()
+_BSS_GUARD_CACHE: dict[tuple[int, str, int], frozenset[int]] = {}
+_OLLVM_RADAR_CACHE: dict[tuple[int, str, int], dict[str, Any]] = {}
+_MAX_CACHE_ENTRIES = 32
+
+
+def _cache_get(cache: dict[tuple[int, str, int], Any], key: tuple[int, str, int]) -> Any | None:
+    with _CACHE_LOCK:
+        return cache.get(key)
+
+
+def _cache_put(cache: dict[tuple[int, str, int], Any], key: tuple[int, str, int], value: Any) -> None:
+    with _CACHE_LOCK:
+        if len(cache) >= _MAX_CACHE_ENTRIES and key not in cache:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+        cache[key] = value
 
 
 def _page(values: Iterable[Any], offset: int, limit: int) -> list[Any]:
@@ -345,6 +365,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         obf_type: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        summary_only: bool = False,
     ) -> dict[str, Any]:
         if offset < 0 or not 1 <= limit <= 1000:
             raise ToolInputError("offset 不得小于 0，limit 必须在 1 到 1000 之间")
@@ -359,63 +380,90 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 raise ToolInputError(f"无效的 obf_type：{value}（支持 cff、bcf、mba、overall、size）")
             sort_by = obf_norm
 
-        api = workspace.get(program_id)
-        program = api.getCurrentProgram()
-        mirror = _get_memory_mirror(workspace, program_id)
-        source: Any = mirror if mirror is not None else b""
+        gen = search_index.get_program_generation(program_id)
+        cache_key = (id(workspace), program_id, gen)
+        base_scan = _cache_get(_OLLVM_RADAR_CACHE, cache_key)
+        if base_scan is None:
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            mirror = _get_memory_mirror(workspace, program_id)
+            source: Any = mirror if mirror is not None else b""
 
-        get_fm = getattr(program, "getFunctionManager", None)
-        fm = get_fm() if callable(get_fm) else None
-        functions: Any = fm
-        if functions is None:
-            seed_loader = getattr(workspace, "load_seed_catalog", None)
-            if callable(seed_loader):
-                functions = seed_loader(program_id)
-        if functions is None:
-            functions = ()
+            get_fm = getattr(program, "getFunctionManager", None)
+            fm = get_fm() if callable(get_fm) else None
+            functions: Any = fm
+            if functions is None:
+                seed_loader = getattr(workspace, "load_seed_catalog", None)
+                if callable(seed_loader):
+                    functions = seed_loader(program_id)
+            if functions is None:
+                functions = ()
 
-        get_mem = getattr(program, "getMemory", None)
-        mem = get_mem() if callable(get_mem) else None
-        blocks = list(mem.getBlocks()) if mem is not None and callable(getattr(mem, "getBlocks", None)) else None
+            get_mem = getattr(program, "getMemory", None)
+            mem = get_mem() if callable(get_mem) else None
+            blocks = list(mem.getBlocks()) if mem is not None and callable(getattr(mem, "getBlocks", None)) else None
 
-        xc = _open_xref_cache(workspace, program_id)
-        try:
-            if obf_norm in {"cff", "bcf", "mba"}:
-                raw = ollvm_radar.scan_program_ollvm(
+            xc = _open_xref_cache(workspace, program_id)
+            try:
+                base_scan = ollvm_radar.scan_program_ollvm(
                     source,
                     functions,
                     xref_cache=xc,
                     memory_blocks=blocks,
                     min_score=0,
-                    sort_by=sort_by,
+                    sort_by="overall",
                     limit=100_000,
                     offset=0,
                 )
-                score_key = f"{obf_norm}_score"
-                filtered = [
-                    item
-                    for item in raw.get("findings", [])
-                    if int(item.get(score_key, 0)) >= min_score
-                ]
-                raw["findings"] = filtered[offset : offset + limit]
-                raw["total"] = len(filtered)
-                raw["limit"] = limit
-                raw["offset"] = offset
-                raw["obf_type"] = obf_norm
-                return raw
-            return ollvm_radar.scan_program_ollvm(
-                source,
-                functions,
-                xref_cache=xc,
-                memory_blocks=blocks,
-                min_score=min_score,
-                sort_by=sort_by,
-                limit=limit,
-                offset=offset,
+            finally:
+                if xc is not None:
+                    xc.close()
+            _cache_put(_OLLVM_RADAR_CACHE, cache_key, base_scan)
+            # Also warm bss_guards cache for this (workspace, program_id, gen)
+            bss_set = frozenset(
+                int(g["address_int"])
+                for g in base_scan.get("bss_guards", ())
+                if isinstance(g, dict) and isinstance(g.get("address_int"), int)
             )
-        finally:
-            if xc is not None:
-                xc.close()
+            _cache_put(_BSS_GUARD_CACHE, cache_key, bss_set)
+
+        all_findings = list(base_scan.get("findings", ()))
+        if sort_by == "cff":
+            all_findings.sort(
+                key=lambda item: (-int(item.get("cff_score", 0)), -int(item.get("overall_score", 0)), -int(item.get("size", 0)), int(item.get("address_int", 0)))
+            )
+        elif sort_by == "bcf":
+            all_findings.sort(
+                key=lambda item: (-int(item.get("bcf_score", 0)), -int(item.get("overall_score", 0)), -int(item.get("size", 0)), int(item.get("address_int", 0)))
+            )
+        elif sort_by == "mba":
+            all_findings.sort(
+                key=lambda item: (-int(item.get("mba_score", 0)), -int(item.get("overall_score", 0)), -int(item.get("size", 0)), int(item.get("address_int", 0)))
+            )
+        elif sort_by == "size":
+            all_findings.sort(
+                key=lambda item: (-int(item.get("size", 0)), -int(item.get("overall_score", 0)), int(item.get("address_int", 0)))
+            )
+
+        if obf_norm in {"cff", "bcf", "mba"}:
+            score_key = f"{obf_norm}_score"
+            filtered = [item for item in all_findings if int(item.get(score_key, 0)) >= min_score]
+        else:
+            filtered = [item for item in all_findings if int(item.get("overall_score", 0)) >= min_score]
+
+        out: dict[str, Any] = {
+            "findings": [] if summary_only else filtered[offset : offset + limit],
+            "bss_guards": [] if summary_only else list(base_scan.get("bss_guards", ())),
+            "summary": dict(base_scan.get("summary", {})),
+            "total": len(filtered),
+            "limit": limit,
+            "offset": offset,
+        }
+        if obf_norm in {"cff", "bcf", "mba"}:
+            out["obf_type"] = obf_norm
+        if summary_only:
+            out["summary_only"] = True
+        return out
 
     def magic_tables_scan(
         program_id: str,
@@ -589,6 +637,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         expression: str | None = None,
         mode: str = "cfg",
         target: str | None = None,
+        include_details: bool = False,
     ) -> dict[str, Any]:
         mode_norm = str(mode).strip().lower()
         resolved_addr: str | None = None
@@ -619,10 +668,13 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if mode_norm == "cfg":
             if resolved_addr is None:
                 raise ToolInputError("mode='cfg' 必须提供函数 address")
+            t0 = time.perf_counter()
             api = workspace.get(program_id)
             program = api.getCurrentProgram()
             function = _function(api, resolved_addr)
             blocks = _extract_basic_blocks_for_strip(program, function)
+            t1 = time.perf_counter()
+
             mirror = _get_memory_mirror(workspace, program_id)
             get_mem = getattr(program, "getMemory", None)
             mem = get_mem() if callable(get_mem) else None
@@ -632,20 +684,28 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 else None
             )
 
-            bss_guards: set[int] = set()
-            xc = _open_xref_cache(workspace, program_id)
-            if xc is not None:
-                try:
-                    report = ollvm_radar.find_zero_write_bss_guards(
-                        xc,
-                        memory_blocks=mem_blocks,
-                        mirror=mirror,
-                    )
-                    bss_guards = {g.address for g in report.guards}
-                except Exception:
-                    bss_guards = set()
-                finally:
-                    xc.close()
+            gen = search_index.get_program_generation(program_id)
+            guard_cache_key = (id(workspace), program_id, gen)
+            cached_guards = _cache_get(_BSS_GUARD_CACHE, guard_cache_key)
+            if cached_guards is not None:
+                bss_guards: set[int] = set(cached_guards)
+            else:
+                bss_guards = set()
+                xc = _open_xref_cache(workspace, program_id)
+                if xc is not None:
+                    try:
+                        report = ollvm_radar.find_zero_write_bss_guards(
+                            xc,
+                            memory_blocks=mem_blocks,
+                            mirror=mirror,
+                        )
+                        bss_guards = {g.address for g in report.guards}
+                    except Exception:
+                        bss_guards = set()
+                    finally:
+                        xc.close()
+                _cache_put(_BSS_GUARD_CACHE, guard_cache_key, frozenset(bss_guards))
+            t2 = time.perf_counter()
 
             # Build read-only memory accessor for ARM64/ARM32 indirect-branch jump table recovery
             def _read_mem_ro(addr_int: int, size: int) -> bytes | None:
@@ -698,12 +758,22 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                         if lo is not None and hi is not None and hi >= lo:
                             exec_ranges.append((lo, hi + 1))
 
-            return ollvm_strip.strip_ollvm_cfg(
+            stripped = ollvm_strip.strip_ollvm_cfg(
                 blocks,
                 zero_write_bss_guards=bss_guards,
                 memory=_read_mem_ro,
                 valid_target_ranges=exec_ranges or None,
-            ).to_dict()
+            )
+            t3 = time.perf_counter()
+            payload = stripped.to_dict(compact=not bool(include_details))
+            t4 = time.perf_counter()
+            payload["timings_ms"] = {
+                "extract_ms": round((t1 - t0) * 1000.0, 3),
+                "guard_walk_ms": round((t2 - t1) * 1000.0, 3),
+                "strip_ms": round((t3 - t2) * 1000.0, 3),
+                "render_ms": round((t4 - t3) * 1000.0, 3),
+            }
+            return payload
 
         value = mode
         raise ToolInputError(f"不支持的 deobfuscate 模式：{value}（支持 cfg、mba）")

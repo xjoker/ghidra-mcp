@@ -530,7 +530,16 @@ def test_abrupt_socket_drop_quarantines_poison_sample(uds_dir: Path) -> None:
                 quarantine_crash_threshold=2,
                 quarantine_seconds=3600.0,
             )
-            # 1 次 execute_job 内 max_attempts=2 触发两次断连 -> 第 2 次直接返回 quarantined 裁决
+            # 第 1 次逻辑作业：dynarmic 与 unicorn2 均断连 -> 记 1 次确认崩溃，尚未隔离，且 total_jobs 仅计 1 次
+            with pytest.raises(UnidbgWorkerError):
+                await plugin.execute_job(
+                    {"action": "unpack", "target": "/files/sigsegv.so"},
+                    sha256="b" * 64,
+                )
+            assert plugin.stats()["quarantined_samples"] == 0
+            assert plugin.stats()["total_jobs"] == 1
+
+            # 第 2 次逻辑作业：再次双后端崩溃 -> 达到阈值 2，返回 quarantined 裁决，且 total_jobs 计为 2
             verdict = await plugin.execute_job(
                 {"action": "unpack", "target": "/files/sigsegv.so"},
                 sha256="b" * 64,
@@ -539,6 +548,7 @@ def test_abrupt_socket_drop_quarantines_poison_sample(uds_dir: Path) -> None:
             assert verdict["status"] == "quarantined"
             assert verdict["quarantined"] is True
             assert plugin.stats()["quarantined_samples"] == 1
+            assert plugin.stats()["total_jobs"] == 2
         finally:
             await w1.stop()
             await w2.stop()
@@ -554,6 +564,25 @@ def _make_elf_header(*, bits: int, machine: int, endian: str = "<") -> bytes:
     ei_data = 1 if endian == "<" else 2
     e_ident = b"\x7fELF" + bytes([ei_class, ei_data, 1, 0]) + b"\x00" * 8
     return e_ident + struct.pack(f"{endian}HH", 3, machine) + b"\x00" * 32
+
+
+def _make_macho64_header(*, cputype: int, endian: str = "<") -> bytes:
+    magic = b"\xcf\xfa\xed\xfe" if endian == "<" else b"\xfe\xed\xfa\xcf"
+    return magic + struct.pack(f"{endian}I", cputype) + b"\x00" * 24
+
+
+def _make_fat_macho_header(*, cputypes: list[int], fat64: bool = False, endian: str = ">") -> bytes:
+    if fat64:
+        magic = b"\xca\xfe\xba\xbf" if endian == ">" else b"\xbf\xba\xfe\xca"
+        stride = 32
+    else:
+        magic = b"\xca\xfe\xba\xbe" if endian == ">" else b"\xbe\xba\xfe\xca"
+        stride = 20
+    header = bytearray(magic + struct.pack(f"{endian}I", len(cputypes)))
+    for cputype in cputypes:
+        header.extend(struct.pack(f"{endian}I", cputype))
+        header.extend(b"\x00" * (stride - 4))
+    return bytes(header)
 
 
 def test_sniff_binary_target_elf_and_macho(tmp_path: Path) -> None:
@@ -573,12 +602,32 @@ def test_sniff_binary_target_elf_and_macho(tmp_path: Path) -> None:
     x86_64_elf.write_bytes(_make_elf_header(bits=64, machine=62, endian="<"))
     assert _sniff_binary_target(x86_64_elf) == (None, None)
 
-    for idx, magic in enumerate(
-        (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+    # 真实 ARM64 Mach-O（LE / BE）与 Fat ARM64 Mach-O（32-bit & 64-bit）应正确识别
+    cpu_arm64 = 0x0100000C
+    cpu_x86_64 = 0x01000007
+    for name, payload in (
+        ("thin_le.macho", _make_macho64_header(cputype=cpu_arm64, endian="<")),
+        ("thin_be.macho", _make_macho64_header(cputype=cpu_arm64, endian=">")),
+        ("fat32_be.macho", _make_fat_macho_header(cputypes=[cpu_x86_64, cpu_arm64], fat64=False, endian=">")),
+        ("fat32_le.macho", _make_fat_macho_header(cputypes=[cpu_arm64], fat64=False, endian="<")),
+        ("fat64_be.macho", _make_fat_macho_header(cputypes=[cpu_x86_64, cpu_arm64], fat64=True, endian=">")),
     ):
-        macho = tmp_path / f"macho_{idx}.bin"
-        macho.write_bytes(magic + b"\x00" * 28)
-        assert _sniff_binary_target(macho) == ("arm64", "ios")
+        macho = tmp_path / name
+        macho.write_bytes(payload)
+        assert _sniff_binary_target(macho) == ("arm64", "ios"), name
+
+    # Thin x86_64 Mach-O、无 ARM64 切片的 Fat Mach-O、以及 Java .class (0xCAFEBABE + version 52) 绝不误判为 arm64/ios
+    thin_x86_64 = tmp_path / "thin_x86_64.macho"
+    thin_x86_64.write_bytes(_make_macho64_header(cputype=cpu_x86_64, endian="<"))
+    assert _sniff_binary_target(thin_x86_64) == (None, None)
+
+    fat_x86_only = tmp_path / "fat_x86_only.macho"
+    fat_x86_only.write_bytes(_make_fat_macho_header(cputypes=[cpu_x86_64], fat64=False, endian=">"))
+    assert _sniff_binary_target(fat_x86_only) == (None, None)
+
+    java_class = tmp_path / "Sample.class"
+    java_class.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 52) + b"\x00" * 32)
+    assert _sniff_binary_target(java_class) == (None, None)
 
     tiny = tmp_path / "tiny.bin"
     tiny.write_bytes(b"\x7fE")
@@ -590,7 +639,7 @@ def test_arch_and_platform_auto_detection_and_correction(tmp_path: Path, uds_dir
     store = FileStore(tmp_path / "store")
     arm32_bytes = _make_elf_header(bits=32, machine=40)
     arm64_bytes = _make_elf_header(bits=64, machine=183)
-    macho_bytes = b"\xcf\xfa\xed\xfe" + b"\x00" * 28
+    macho_bytes = _make_macho64_header(cputype=0x0100000C, endian="<")
 
     stored_arm32 = store.add_export("v9530_libtiny.so", lambda s: s.write(arm32_bytes))
     stored_arm64 = store.add_export("libtiny64.so", lambda s: s.write(arm64_bytes))
@@ -820,3 +869,372 @@ def test_archive_member_program_id_open_and_restorable(tmp_path: Path, uds_dir: 
             await worker.stop()
 
     asyncio.run(_run())
+
+
+# ------------------------------------------------------------------ Phase A3 resilience, anti-stampede & hardening tests
+
+
+def test_dynarmic_crash_fallback_to_unicorn2_without_quarantine_or_double_count(uds_dir: Path) -> None:
+    seen_backends: list[str | None] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any] | None]:
+        assert isinstance(body, dict)
+        backend = body.get("backend")
+        seen_backends.append(backend)
+        if backend != "unicorn2":
+            # 模拟 dynarmic 后端 SIGSEGV 猝死断连
+            return 0, None
+        return 200, {
+            "ok": False,
+            "status": "sample_fault",
+            "fault_vaddr": "0x0",
+            "pc_offset": "0x1234",
+            "actual_backend": "unicorn2",
+        }
+
+    async def _run() -> None:
+        w1 = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        w2 = MockUdsWorkerServer(uds_dir / "w2.sock", _handler)
+        await w1.start()
+        await w2.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=1.0,
+                ),
+                breaker_threshold=1,
+                quarantine_crash_threshold=1,
+            )
+            res = await plugin.execute_job(
+                {"action": "call", "target": "/files/libcrash.so", "entry": "0x1000"},
+                sha256="c" * 64,
+            )
+            assert res["ok"] is False
+            assert res["status"] == "sample_fault"
+            assert res["fault_vaddr"] == "0x0"
+            assert res["pc_offset"] == "0x1234"
+            assert res["backend_fallback"] == {
+                "from": "dynarmic",
+                "to": "unicorn2",
+                "reason": "worker_crash",
+            }
+            assert seen_backends == [None, "unicorn2"]
+            # 零隔离、零熔断、且单次逻辑请求只计 1 个 job
+            stats = plugin.stats()
+            assert stats["quarantined_samples"] == 0
+            assert stats["workers_open_breaker"] == 0
+            assert stats["workers_healthy"] == 2
+            assert stats["total_jobs"] == 1
+            assert stats["failed_jobs"] == 1
+        finally:
+            await w1.stop()
+            await w2.stop()
+
+    asyncio.run(_run())
+
+
+def test_unquarantine_action_and_subthreshold_reset(uds_dir: Path) -> None:
+    mode = {"behavior": "crash"}
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if mode["behavior"] == "crash":
+            return 200, {"ok": False, "status": "segfault"}
+        return 200, {"ok": True, "status": "ok"}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=0.5,
+                ),
+                quarantine_crash_threshold=2,
+                quarantine_seconds=3600.0,
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            sha1 = "d" * 64
+            sha2 = "e" * 64
+
+            # sha1：1 次崩溃后成功 1 次 -> 重置未达阈值计数，再崩溃 1 次不会触发隔离
+            await plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "f"}, sha256=sha1)
+            assert plugin.stats()["quarantined_samples"] == 0
+            mode["behavior"] = "ok"
+            ok_res = await plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "f"}, sha256=sha1)
+            assert ok_res["ok"] is True
+            mode["behavior"] = "crash"
+            await plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "f"}, sha256=sha1)
+            assert plugin.stats()["quarantined_samples"] == 0
+
+            # 再崩溃 1 次 -> sha1 进入隔离；同时让 sha2 也进入隔离
+            await plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "f"}, sha256=sha1)
+            await plugin.execute_job({"action": "call", "target": "/files/b.so", "entry": "f"}, sha256=sha2)
+            await plugin.execute_job({"action": "call", "target": "/files/b.so", "entry": "f"}, sha256=sha2)
+            assert plugin.stats()["quarantined_samples"] == 2
+
+            # 缺参报错
+            with pytest.raises(ToolInputError, match="unquarantine"):
+                await tool.handler(action="unquarantine")
+
+            # 按 sha256 解封 sha1
+            u1 = await tool.handler(action="unquarantine", sha256=sha1)
+            assert u1["ok"] is True
+            assert u1["cleared"] == 1
+            assert u1["remaining_quarantined"] == 1
+
+            # all=True 清除剩余全部
+            u_all = await tool.handler(action="unquarantine", args={"all": True})
+            assert u_all["ok"] is True
+            assert u_all["cleared"] == 1
+            assert u_all["remaining_quarantined"] == 0
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_singleflight_and_ttl_cache_coalesces_16_concurrent_unpacks(uds_dir: Path) -> None:
+    now = {"t": 100.0}
+
+    def _clock() -> float:
+        return now["t"]
+
+    post_count = {"n": 0}
+
+    class _SlowMockUdsWorkerServer(MockUdsWorkerServer):
+        async def _handle_client(
+            self,
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            await asyncio.sleep(0.05)
+            await super()._handle_client(reader, writer)
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        post_count["n"] += 1
+        return 200, {"ok": True, "status": "ok", "seq": post_count["n"], "strings": ["decrypted"]}
+
+    async def _run() -> None:
+        worker = _SlowMockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=2.0,
+                ),
+                cache_ttl_seconds=60.0,
+                cache_max_entries=128,
+                clock=_clock,
+            )
+            spec = {"action": "unpack", "target": "/files/libfoo.so", "arch": "arm64", "platform": "android"}
+            sha = "f" * 64
+
+            # 16 个并发相同 unpack 请求 -> singleflight 合并为 1 次 worker POST
+            results = await asyncio.gather(
+                *(plugin.execute_job(spec, sha256=sha) for _ in range(16))
+            )
+            assert len(results) == 16
+            assert all(r["ok"] is True and r["seq"] == 1 for r in results)
+            assert post_count["n"] == 1
+
+            # 返回值彼此独立（修改单个结果不污染缓存）
+            results[0]["strings"].append("mutated")
+
+            # TTL 内再次调用 -> 命中缓存，0 次新 worker POST
+            cached = await plugin.execute_job(spec, sha256=sha)
+            assert cached["seq"] == 1
+            assert cached["strings"] == ["decrypted"]
+            assert post_count["n"] == 1
+
+            # 推进时钟超过 60s TTL -> 缓存失效，重新发 1 次 POST
+            now["t"] += 61.0
+            fresh = await plugin.execute_job(spec, sha256=sha)
+            assert fresh["seq"] == 2
+            assert post_count["n"] == 2
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_outbox_file_deleted_after_ingest_and_failed_job_not_ingested(tmp_path: Path, uds_dir: Path) -> None:
+    outbox_dir = tmp_path / "outbox"
+    outbox_dir.mkdir()
+    store = FileStore(tmp_path / "store")
+    mode = {"ok": True}
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        if mode["ok"]:
+            (outbox_dir / "dump_ok.bin").write_bytes(b"VALID_DUMP_PAYLOAD")
+            return 200, {"ok": True, "status": "ok", "dump_path": "/outbox/dump_ok.bin"}
+        (outbox_dir / "dump_partial.bin").write_bytes(b"PARTIAL_TIMEOUT_PAYLOAD")
+        return 200, {"ok": False, "status": "timeout", "dump_path": "/outbox/dump_partial.bin"}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    outbox_dir=outbox_dir,
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin, file_store=store)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            # 成功作业：入库后自动删除 /outbox 临时文件
+            res_ok = await tool.handler(action="dump", target="/files/liba.so")
+            assert res_ok["ok"] is True
+            assert "file_id" in res_ok
+            assert store.blob_path(res_ok["file_id"]).read_bytes() == b"VALID_DUMP_PAYLOAD"
+            assert not (outbox_dir / "dump_ok.bin").exists()
+
+            # 超时/失败作业：默认不入库
+            mode["ok"] = False
+            res_fail = await tool.handler(action="dump", target="/files/liba.so")
+            assert res_fail["ok"] is False
+            assert "file_id" not in res_fail
+            assert "ingested_files" not in res_fail
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_target_and_mismatched_file_id_rejected_and_backend_forwarded(tmp_path: Path, uds_dir: Path) -> None:
+    store = FileStore(tmp_path / "store")
+    stored_a = store.add_export("liba.so", lambda s: s.write(_make_elf_header(bits=64, machine=183)))
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        assert isinstance(body, dict)
+        seen_specs.append(body)
+        return 200, {"ok": True, "status": "ok"}
+
+    async def _run() -> None:
+        worker = MockUdsWorkerServer(uds_dir / "w1.sock", _handler)
+        await worker.start()
+        try:
+            plugin = UnidbgPlugin(
+                UnidbgPluginConfig(
+                    enabled=True,
+                    socket_dir=uds_dir,
+                    files_mount="/files",
+                    timeout_seconds=5.0,
+                    queue_wait_seconds=1.0,
+                )
+            )
+            registry = ToolRegistry(enabled_groups=("unidbg",))
+            register_unidbg_plugin_tools(registry, workspace=None, unidbg_plugin=plugin, file_store=store)
+            tool = registry.get("unidbg_emulate")
+            assert tool is not None
+
+            # target 与 file_id 指向不同文件 -> 拒绝
+            with pytest.raises(ToolInputError, match="target 与 file_id"):
+                await tool.handler(
+                    action="unpack",
+                    target="/files/other_id/data/libother.so",
+                    file_id=stored_a.file_id,
+                )
+
+            # target 与 file_id 一致 + 显式转发 args.backend="unicorn2"
+            exact_target = f"/files/{stored_a.file_id}/data/{stored_a.name}"
+            res = await tool.handler(
+                action="call",
+                target=exact_target,
+                file_id=stored_a.file_id,
+                entry="0x1000",
+                args={"backend": "unicorn2"},
+            )
+            assert res["ok"] is True
+            assert seen_specs[-1]["backend"] == "unicorn2"
+
+            # 非法 backend 拒绝
+            with pytest.raises(ToolInputError, match="不支持的 backend"):
+                await tool.handler(
+                    action="call",
+                    file_id=stored_a.file_id,
+                    entry="0x1000",
+                    args={"backend": "qemu"},
+                )
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_facade_decompile_force_and_emulate_auto_defaults(uds_dir: Path) -> None:
+    import inspect
+    from ghidra_mcp.facade import build_facade_registry
+
+    captured_decompile: list[dict[str, Any]] = []
+
+    def _fake_decompile(
+        program_id: str,
+        address: str,
+        max_chars: int = 24000,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        captured_decompile.append({"program_id": program_id, "address": address, "force": force})
+        return {"code": "int main() { return 0; }", "force": force}
+
+    class _FakeRunner:
+        async def run_async(self, name: str, kwargs: dict[str, Any], post_unlock_enricher: Any = None) -> Any:
+            if name == "decompile_function":
+                return _fake_decompile(**kwargs)
+            raise AssertionError(f"unexpected tool {name}")
+
+    internal = ToolRegistry()
+    from ghidra_mcp.registry import ToolDefinition
+
+    internal.register(
+        ToolDefinition(
+            name="decompile_function",
+            description="输入输出与副作用：测试反编译。\n何时使用：仅单元测试。",
+            handler=_fake_decompile,
+            scope="program",
+        )
+    )
+    plugin = UnidbgPlugin(UnidbgPluginConfig(enabled=True, socket_dir=uds_dir))
+    public = build_facade_registry(
+        internal,
+        _FakeRunner(),  # type: ignore[arg-type]
+        unidbg_plugin=plugin,
+    )
+
+    decompile_tool = public.get("decompile")
+    assert decompile_tool is not None
+    decompile_sig = inspect.signature(decompile_tool.handler)
+    assert "force" in decompile_sig.parameters
+    assert decompile_sig.parameters["force"].default is False
+
+    res = asyncio.run(decompile_tool.handler(program_id="p1", address="0x1000", force=True))
+    assert res["force"] is True
+    assert captured_decompile[-1]["force"] is True
+
+    emulate_tool = public.get("emulate")
+    assert emulate_tool is not None
+    emulate_sig = inspect.signature(emulate_tool.handler)
+    assert emulate_sig.parameters["arch"].default == "auto"
+    assert emulate_sig.parameters["platform"].default == "auto"
+    assert "unquarantine" in emulate_tool.description
+

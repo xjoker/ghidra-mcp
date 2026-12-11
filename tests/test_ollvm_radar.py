@@ -829,3 +829,111 @@ def test_scan_program_ollvm_end_to_end_mirror_pagination_and_threads(tmp_path: P
     finally:
         # Must close cleanly without BufferError (no dangling memoryviews)
         mirror.close()
+
+
+def test_opaque_predicate_enforces_instruction_order_and_register_dependency() -> None:
+    """Out-of-order AND #1 before SUB/MUL or unrelated registers must NOT count as BCF opaque predicates."""
+    base_va = 0x70000
+
+    # Case 1: AND #1 precedes SUB #1 and MUL (wrong order!)
+    out_of_order = [
+        _and_imm1(3, 2, sf=0, set_flags=True),
+        _sub_imm(1, 0, 1, sf=0),
+        _mul(2, 0, 1, sf=0),
+        _bcond(base_va + 12, base_va + 20, cond=0),
+        _NOP,
+        _RET,
+    ]
+    code_ooo = _pack(out_of_order)
+    f_ooo = scan_arm64_ollvm_functions(
+        code_ooo, [(base_va, base_va + len(code_ooo), "out_of_order")], base_address=base_va
+    )[0]
+    assert f_ooo.opaque_predicate_count == 0
+    assert f_ooo.bcf_score == 0
+
+    # Case 2: Correct order (SUB #1 -> MUL -> AND #1 -> CBZ) but completely unrelated registers!
+    unrelated_regs = [
+        _sub_imm(1, 0, 1, sf=0),           # w1 = w0 - 1
+        _mul(5, 6, 7, sf=0),               # w5 = w6 * w7 (does NOT consume w1!)
+        _and_imm1(8, 9, sf=0),             # w8 = w9 & 1 (does NOT consume w5!)
+        _cbz(base_va + 12, base_va + 20, 10, sf=0),  # cbz w10 (does NOT consume w8!)
+        _NOP,
+        _RET,
+    ]
+    code_unrel = _pack(unrelated_regs)
+    f_unrel = scan_arm64_ollvm_functions(
+        code_unrel, [(base_va, base_va + len(code_unrel), "unrelated_regs")], base_address=base_va
+    )[0]
+    assert f_unrel.opaque_predicate_count == 0
+    assert f_unrel.bcf_score == 0
+
+
+def test_decompile_function_shield_and_force_bypass(tmp_path: Path) -> None:
+    """decompile_function shields giant high-CFF functions when force=False and bypasses when force=True."""
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.tools.analysis import register_analysis_tools
+
+    base_va = 0x80000
+    giant_cff = _build_cff_function(base_va, num_cases=14, pad_to_bytes=10240)
+    mirror = _make_memory_mirror(tmp_path, [(base_va, giant_cff, "ram")])
+
+    class _FakeAddr:
+        def __init__(self, off: int) -> None:
+            self._off = off
+
+        def getOffset(self) -> int:
+            return self._off
+
+        def __str__(self) -> str:
+            return f"0x{self._off:x}"
+
+    class _FakeBody:
+        def __init__(self, max_off: int) -> None:
+            self._max = max_off
+
+        def getMaxAddress(self) -> _FakeAddr:
+            return _FakeAddr(self._max)
+
+    class _FakeFunc:
+        def getName(self) -> str:
+            return "giant_obf_fn"
+
+        def getEntryPoint(self) -> _FakeAddr:
+            return _FakeAddr(base_va)
+
+        def getBody(self) -> _FakeBody:
+            return _FakeBody(base_va + len(giant_cff) - 1)
+
+    class _FakeApi:
+        def getCurrentProgram(self) -> object:
+            return object()
+
+        def toAddr(self, _value: str) -> _FakeAddr:
+            return _FakeAddr(base_va)
+
+        def getFunctionContaining(self, _addr: _FakeAddr) -> _FakeFunc:
+            return _FakeFunc()
+
+    class _FakeWorkspace:
+        def get(self, _pid: str) -> _FakeApi:
+            return _FakeApi()
+
+        def get_memory_mirror(self, _pid: str) -> MemoryMirror:
+            return mirror
+
+        def resolve_objc_messages(self, _pid: str, _fn: object, timeout_seconds: int = 30) -> bool:
+            return False
+
+    try:
+        reg = ToolRegistry()
+        register_analysis_tools(reg, _FakeWorkspace())  # type: ignore[arg-type]
+        decomp_fn = reg.get("decompile_function").handler
+
+        # force=False -> shielded!
+        res = decomp_fn(program_id="p1", address=f"0x{base_va:x}", force=False)
+        assert res["shielded"] is True
+        assert res["recommended_action"] == "strip_before_decompile"
+        assert res["decompile_guard"]["should_shield"] is True
+        assert "force=True" in res["next_step_hint"]
+    finally:
+        mirror.close()

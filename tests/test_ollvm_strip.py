@@ -500,8 +500,8 @@ def test_simplify_linear_mba_rejects_non_equivalent(nonlinear_expr: str) -> None
 
 
 def test_simplify_linear_mba_validation_and_safety() -> None:
-    with pytest.raises(ValueError, match="at most 3 variables"):
-        simplify_linear_mba("a + b + c + d")
+    with pytest.raises(ValueError, match="at most 4 variables"):
+        simplify_linear_mba("a + b + c + d + e")
 
     with pytest.raises(ValueError, match="Unsupported AST node"):
         simplify_linear_mba("__import__('os').system('echo pwn')")
@@ -511,6 +511,20 @@ def test_simplify_linear_mba_validation_and_safety() -> None:
 
     with pytest.raises(ValueError, match="non-empty"):
         simplify_linear_mba("   ")
+
+
+def test_simplify_linear_mba_four_variables() -> None:
+    expr = "((a ^ b) + 2*(a & b)) + ((c | d) - (c & d))"
+    res = simplify_linear_mba(expr)
+    assert res["verified"] is True
+    assert res["variables"] == ["a", "b", "c", "d"]
+    assert res["equivalent_vectors"] == 8
+    # Verify algebraic equivalence on an extra test vector
+    a, b, c, d = 0x1122334455667788, 0x8877665544332211, 0x0F0F0F0F0F0F0F0F, 0xF0F0F0F00F0F0F0F
+    mask = 0xFFFFFFFFFFFFFFFF
+    orig_v = eval(expr, {"__builtins__": {}}, {"a": a, "b": b, "c": c, "d": d}) & mask
+    simp_v = eval(res["simplified"], {"__builtins__": {}}, {"a": a, "b": b, "c": c, "d": d}) & mask
+    assert orig_v == simp_v
 
 
 def test_strip_cff_x86_cmov_and_unmapped_state_unknown() -> None:
@@ -946,4 +960,326 @@ def test_inspect_deobfuscate_target_fallback_and_mba_function_scan() -> None:
     # 4. mode="mba" with neither expression nor address/target still raises ToolInputError
     with pytest.raises(ToolInputError, match="必须提供非空 expression"):
         asyncio.run(inspect_tool(program_id="p1", kind="deobfuscate", args={"mode": "mba"}))
+
+    # 5. Compact default vs include_details=True & timings_ms
+    assert "timings_ms" in cfg_res
+    assert set(cfg_res["timings_ms"].keys()) == {"extract_ms", "guard_walk_ms", "strip_ms", "render_ms"}
+    assert cfg_res["include_details"] is False
+    assert cfg_res["real_blocks_omitted"] is True
+    assert "next_step_hint" in cfg_res
+
+    cfg_full = asyncio.run(
+        inspect_tool(
+            program_id="p1",
+            kind="deobfuscate",
+            target="0x70571c",
+            args={"mode": "cfg", "include_details": True},
+        )
+    )
+    assert cfg_full["include_details"] is True
+    assert "real_blocks" in cfg_full and len(cfg_full["real_blocks"]) >= 1
+    assert cfg_full["mermaid"].startswith("flowchart TD")
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase A1 Synthetic Tests: Cross-Block Slicing, Kill, Call-Clobber, PAC,
+#    ARM32/Thumb, _eval_cond MI/PL & 64-bit, Strict MBA
+# ---------------------------------------------------------------------------
+
+
+def test_cross_block_split_indirect_jump_table_and_evidence() -> None:
+    """BR in a separate successor block resolves table_load built across predecessor blocks."""
+    table_base = 0x400200
+    magic = 0x1000
+    dst_a = 0x100200
+    dst_b = 0x100240
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    mem = {
+        table_base + 0x0: ((dst_a - magic) & mask64).to_bytes(8, "little"),
+        table_base + 0x8: ((dst_b - magic) & mask64).to_bytes(8, "little"),
+    }
+    blocks = [
+        BasicBlockNode(
+            address=0x100000,
+            end_address=0x100010,
+            successors=(0x100020,),
+            instructions=(
+                _ins(0x100000, "ADRP", "x20, 0x400000"),
+                _ins(0x100004, "ADD", "x20, x20, #0x200"),
+                _ins(0x100008, "B", "0x100020"),
+            ),
+        ),
+        BasicBlockNode(
+            address=0x100020,
+            end_address=0x10003C,
+            successors=(0x100040,),
+            instructions=(
+                _ins(0x100020, "MOV", "w9, #0"),
+                _ins(0x100024, "MOV", "w10, #1"),
+                _ins(0x100028, "CSEL", "x8, x9, x10, eq"),
+                _ins(0x10002C, "LDR", "x8, [x20, x8, LSL #3]"),
+                _ins(0x100030, "ADD", "x8, x8, #0x1000"),
+                _ins(0x100034, "B", "0x100040"),
+            ),
+        ),
+        BasicBlockNode(
+            address=0x100040,
+            end_address=0x100044,
+            successors=(),
+            instructions=(_ins(0x100040, "BR", "x8"),),
+        ),
+        BasicBlockNode(address=dst_a, end_address=dst_a + 4, successors=(), instructions=(_ins(dst_a, "RET"),)),
+        BasicBlockNode(address=dst_b, end_address=dst_b + 4, successors=(), instructions=(_ins(dst_b, "RET"),)),
+    ]
+
+    res = strip_ollvm_cfg(blocks, memory=mem)
+    assert len(res.indirect_branches) == 1
+    site = res.indirect_branches[0]
+    assert site.br_addr == 0x100040
+    assert site.resolved_targets == (dst_a, dst_b)
+    assert site.advisory is False
+    assert site.unresolved_reason is None
+    ibr_edges = [e for e in res.recovered_edges if e.src == 0x100040]
+    assert {e.dst for e in ibr_edges} == {dst_a, dst_b}
+    assert all(e.origin == "static_indirect_table" and e.evidence == "proved_complete" for e in ibr_edges)
+
+
+def test_overwritten_table_base_is_strictly_killed() -> None:
+    """Unknown overwrite of table base register kills prior ADRP+ADD fact (no stale leak)."""
+    table_base = 0x400200
+    dst = 0x100200
+    mem = {table_base: dst.to_bytes(8, "little")}
+    blocks = [
+        BasicBlockNode(
+            address=0x100000,
+            end_address=0x10000C,
+            successors=(0x100010,),
+            instructions=(
+                _ins(0x100000, "ADRP", "x20, 0x400000"),
+                _ins(0x100004, "ADD", "x20, x20, #0x200"),
+                _ins(0x100008, "B", "0x100010"),
+            ),
+        ),
+        BasicBlockNode(
+            address=0x100010,
+            end_address=0x100018,
+            successors=(0x100020,),
+            instructions=(
+                _ins(0x100010, "LDR", "x20, [x0]"),  # unknown overwrite kills x20!
+                _ins(0x100014, "B", "0x100020"),
+            ),
+        ),
+        BasicBlockNode(
+            address=0x100020,
+            end_address=0x100028,
+            successors=(),
+            instructions=(
+                _ins(0x100020, "LDR", "x8, [x20, #0]"),
+                _ins(0x100024, "BR", "x8"),
+            ),
+        ),
+        BasicBlockNode(address=dst, end_address=dst + 4, successors=(), instructions=(_ins(dst, "RET"),)),
+    ]
+
+    res = strip_ollvm_cfg(blocks, memory=mem)
+    assert len(res.indirect_branches) == 1
+    site = res.indirect_branches[0]
+    assert site.resolved_targets == ()
+    assert site.unresolved_reason is not None
+
+
+def test_bl_clobbers_arm64_caller_saved_x1_to_x18() -> None:
+    """BL clobbers caller-saved registers x0..x18 (not just x0), preventing stale table loads."""
+    table_base = 0x400200
+    dst = 0x100200
+    mem = {table_base: dst.to_bytes(8, "little")}
+    blocks = [
+        BasicBlockNode(
+            address=0x100000,
+            end_address=0x100018,
+            successors=(),
+            instructions=(
+                _ins(0x100000, "ADRP", "x10, 0x400000"),
+                _ins(0x100004, "ADD", "x10, x10, #0x200"),
+                _ins(0x100008, "LDR", "x12, [x10, #0]"),
+                _ins(0x10000C, "BL", "0x200000"),  # clobbers x0..x18, x30!
+                _ins(0x100010, "BR", "x12"),
+            ),
+        ),
+        BasicBlockNode(address=dst, end_address=dst + 4, successors=(), instructions=(_ins(dst, "RET"),)),
+    ]
+
+    res = strip_ollvm_cfg(blocks, memory=mem)
+    assert len(res.indirect_branches) == 1
+    site = res.indirect_branches[0]
+    assert site.resolved_targets == ()
+    assert site.unresolved_reason == "killed_by_call_or_overwrite"
+
+
+def test_pac_autia_and_braa_transparent() -> None:
+    """PAC AUTIA/XPACI preserves reg_table_load and BRAA uses ops[0] as target register."""
+    table_base = 0x400400
+    dst = 0x100300
+    mem = {table_base: dst.to_bytes(8, "little")}
+    blocks = [
+        BasicBlockNode(
+            address=0x100000,
+            end_address=0x100018,
+            successors=(),
+            instructions=(
+                _ins(0x100000, "ADRP", "x21, 0x400000"),
+                _ins(0x100004, "ADD", "x21, x21, #0x400"),
+                _ins(0x100008, "LDR", "x8, [x21, #0]"),
+                _ins(0x10000C, "AUTIA", "x8, x9"),
+                _ins(0x100010, "BRAA", "x8, x9"),
+            ),
+        ),
+        BasicBlockNode(address=dst, end_address=dst + 4, successors=(), instructions=(_ins(dst, "RET"),)),
+    ]
+
+    res = strip_ollvm_cfg(blocks, memory=mem)
+    assert len(res.indirect_branches) == 1
+    site = res.indirect_branches[0]
+    assert site.target_reg == "x8"
+    assert site.resolved_targets == (dst,)
+    assert site.unresolved_reason is None
+
+
+def test_arm32_thumb_bx_bit0_and_tbb_tbh() -> None:
+    """ARM32 MOVW+MOVT + BX with Thumb bit0==1 and Thumb-2 TBB/TBH recover valid targets."""
+    # 1. MOVW+MOVT table base + LDR + BX with Thumb bit0==1 target
+    table_base = 0x00104000
+    thumb_dst = 0x100101  # Thumb interworking address (bit0 == 1)
+    mem_bx = {table_base: thumb_dst.to_bytes(4, "little")}
+    bx_blocks = [
+        BasicBlockNode(
+            address=0x100000,
+            end_address=0x100010,
+            successors=(),
+            instructions=(
+                _ins(0x100000, "MOVW", "r4, #0x4000"),
+                _ins(0x100004, "MOVT", "r4, #0x0010"),
+                _ins(0x100008, "LDR", "r3, [r4, #0]"),
+                _ins(0x10000C, "BX", "r3"),
+            ),
+        ),
+        BasicBlockNode(address=0x100100, end_address=0x100104, successors=(), instructions=(_ins(0x100100, "BX", "lr"),)),
+    ]
+    res_bx = strip_ollvm_cfg(bx_blocks, memory=mem_bx)
+    assert len(res_bx.indirect_branches) == 1
+    assert res_bx.indirect_branches[0].resolved_targets == (thumb_dst,)
+
+    # 2. Thumb-2 TBB [pc, r0] (table immediately after 4-byte TBB at pc = addr + 4)
+    tbb_addr = 0x200000
+    tbb_pc = tbb_addr + 4
+    # Byte offsets 2 and 5 -> targets tbb_pc + 4 (0x200008) and tbb_pc + 10 (0x20000e)
+    mem_tbb = {tbb_pc: bytes([2, 5, 0, 0])}
+    tbb_blocks = [
+        BasicBlockNode(
+            address=tbb_addr,
+            end_address=tbb_addr + 4,
+            successors=(),
+            instructions=(_ins(tbb_addr, "TBB", "[pc, r0]"),),
+        ),
+        BasicBlockNode(address=0x200008, end_address=0x20000C, successors=(), instructions=(_ins(0x200008, "BX", "lr"),)),
+        BasicBlockNode(address=0x20000E, end_address=0x200012, successors=(), instructions=(_ins(0x20000E, "BX", "lr"),)),
+    ]
+    res_tbb = strip_ollvm_cfg(tbb_blocks, memory=mem_tbb)
+    assert len(res_tbb.indirect_branches) == 1
+    assert res_tbb.indirect_branches[0].op == "tbb"
+    assert res_tbb.indirect_branches[0].advisory is True
+    assert set(res_tbb.indirect_branches[0].resolved_targets) == {0x200008, 0x20000E}
+
+    # 3. Thumb-2 TBH [pc, r0, LSL #1]
+    tbh_addr = 0x300000
+    tbh_pc = tbh_addr + 4
+    mem_tbh = {tbh_pc: (3).to_bytes(2, "little") + (7).to_bytes(2, "little") + b"\x00\x00\x00\x00"}
+    tbh_blocks = [
+        BasicBlockNode(
+            address=tbh_addr,
+            end_address=tbh_addr + 4,
+            successors=(),
+            instructions=(_ins(tbh_addr, "TBH", "[pc, r0, LSL #1]"),),
+        ),
+        BasicBlockNode(address=0x30000A, end_address=0x30000E, successors=(), instructions=(_ins(0x30000A, "BX", "lr"),)),
+        BasicBlockNode(address=0x300012, end_address=0x300016, successors=(), instructions=(_ins(0x300012, "BX", "lr"),)),
+    ]
+    res_tbh = strip_ollvm_cfg(tbh_blocks, memory=mem_tbh)
+    assert len(res_tbh.indirect_branches) == 1
+    assert res_tbh.indirect_branches[0].op == "tbh"
+    assert set(res_tbh.indirect_branches[0].resolved_targets) == {0x30000A, 0x300012}
+
+
+def test_eval_cond_mi_pl_n_flag_and_flag_clearing() -> None:
+    """CMP 0, #1 sets N=1 so B.MI is taken; unrelated CMP clears guard flags."""
+    guard_addr = 0x600010
+    blocks = [
+        BasicBlockNode(
+            address=0x1000,
+            end_address=0x1010,
+            successors=(0x1100, 0x1200),
+            instructions=(
+                _ins(0x1000, "LDR", "w8, [0x600010]"),
+                _ins(0x1004, "CMP", "w8, #1"),  # 0 - 1 = -1 -> N=1 -> B.MI MUST be taken!
+                _ins(0x1008, "B.MI", "0x1100"),
+                _ins(0x100C, "B", "0x1200"),
+            ),
+        ),
+        BasicBlockNode(
+            address=0x1100,
+            end_address=0x1114,
+            successors=(0x1300, 0x1400),
+            instructions=(
+                _ins(0x1100, "LDR", "w8, [0x600010]"),
+                _ins(0x1104, "CMP", "w8, #0"),
+                _ins(0x1108, "SUBS", "w0, w1, w2"),  # unknown flag-setter MUST clear guard flags!
+                _ins(0x110C, "B.EQ", "0x1300"),
+                _ins(0x1110, "B", "0x1400"),
+            ),
+        ),
+        BasicBlockNode(address=0x1200, end_address=0x1204, successors=(), instructions=(_ins(0x1200, "RET"),)),
+        BasicBlockNode(address=0x1300, end_address=0x1304, successors=(), instructions=(_ins(0x1300, "RET"),)),
+        BasicBlockNode(address=0x1400, end_address=0x1404, successors=(), instructions=(_ins(0x1400, "RET"),)),
+    ]
+
+    res = strip_ollvm_cfg(blocks, zero_write_bss_guards={guard_addr})
+    edges = {(e.src, e.dst, e.status) for e in res.recovered_edges}
+    assert (0x1000, 0x1100, "resolved") in edges
+    assert (0x1000, 0x1200, "bcf_pruned") in edges
+    # 0x1100 must NOT prune because SUBS on unknown registers cleared guard flags
+    assert (0x1100, 0x1300, "conditional") in edges
+    assert (0x1100, 0x1400, "conditional") in edges
+
+
+def test_scan_function_mba_rejects_unhandled_shifts_and_nonlinear() -> None:
+    """Shifted operands (LSR, LSL #16 on MOVZ) and nonlinear MUL must NEVER be verified=True."""
+    blocks = [
+        BasicBlockNode(
+            address=0x5000,
+            end_address=0x5030,
+            successors=(),
+            instructions=(
+                # Shifted register operand LSR #1: must NOT be dropped and falsely simplified!
+                _ins(0x5000, "EOR", "w8, w0, w1"),
+                _ins(0x5004, "AND", "w9, w0, w1"),
+                _ins(0x5008, "ADD", "w8, w8, w9, LSR #1"),
+                # Nonlinear MUL w2, w3
+                _ins(0x500C, "MUL", "w10, w2, w3"),
+                _ins(0x5010, "EOR", "w10, w10, w2"),
+                _ins(0x5014, "ADD", "w10, w10, w3"),
+                # MOVZ with LSL #16 must NOT be treated as unshifted immediate
+                _ins(0x5018, "MOVZ", "w11, #0x1, LSL #16"),
+                _ins(0x501C, "EOR", "w12, w4, w11"),
+                _ins(0x5020, "AND", "w13, w4, w11"),
+                _ins(0x5024, "ADD", "w12, w12, w13, LSL #1"),
+                _ins(0x5028, "RET"),
+            ),
+        )
+    ]
+
+    res = scan_function_mba(blocks)
+    # LSR #1 and nonlinear MUL MUST be rejected; MOVZ #1, LSL #16 simplifies accurately to w4 + 65536 (NOT w4 + 1)
+    assert res["mba_count"] == 1
+    assert res["sites"][0]["address"] == "0x5024"
+    assert res["sites"][0]["simplified"] == "w4 + 65536"
 

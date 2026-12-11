@@ -14,8 +14,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
+import copy
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
 import os
@@ -39,12 +42,15 @@ DEFAULT_BREAKER_THRESHOLD = 2
 DEFAULT_BREAKER_COOLDOWN_SECONDS = 60.0
 DEFAULT_QUARANTINE_CRASH_THRESHOLD = 2
 DEFAULT_QUARANTINE_SECONDS = 3600.0
+DEFAULT_CACHE_TTL_SECONDS = 60.0
+DEFAULT_CACHE_MAX_ENTRIES = 128
 
 _SAFE_RULE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CRASH_STATUSES = frozenset({"crash", "segfault", "sigsegv", "worker_crash", "oom"})
 _SAMPLE_FAULT_STATUSES = frozenset(
     {"fault", "sample_fault", "missing_jni", "timeout", "unimplemented_jni", "jni_error", "error"}
 )
+_IDEMPOTENT_CACHE_ACTIONS = frozenset({"unpack", "resolve_indirect"})
 
 
 class UnidbgError(RuntimeError):
@@ -252,21 +258,28 @@ class WorkerCircuitBreaker:
 class _QuarantineEntry:
     crash_count: int = 0
     quarantined_until: float = 0.0
+    last_crash_at: float = 0.0
     last_reason: str = ""
 
 
 class PoisonSampleQuarantine:
-    """毒样本隔离器：同一 sha256 连续触发 2 次 worker 崩溃/段错误，隔离 1 小时。"""
+    """毒样本隔离器：同一 sha256 连续触发 2 次确认崩溃/段错误，隔离 1 小时；正常执行或超时自动清除未达阈值计数。"""
 
     def __init__(
         self,
         *,
         crash_threshold: int = DEFAULT_QUARANTINE_CRASH_THRESHOLD,
         quarantine_seconds: float = DEFAULT_QUARANTINE_SECONDS,
+        crash_window_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.crash_threshold = max(1, int(crash_threshold))
         self.quarantine_seconds = max(1.0, float(quarantine_seconds))
+        self.crash_window_seconds = (
+            max(1.0, float(crash_window_seconds))
+            if crash_window_seconds is not None
+            else self.quarantine_seconds
+        )
         self._clock = clock
         self._lock = threading.Lock()
         self._entries: dict[str, _QuarantineEntry] = {}
@@ -275,7 +288,12 @@ class PoisonSampleQuarantine:
         expired = [
             key
             for key, entry in self._entries.items()
-            if entry.quarantined_until > 0.0 and now >= entry.quarantined_until
+            if (entry.quarantined_until > 0.0 and now >= entry.quarantined_until)
+            or (
+                entry.quarantined_until <= 0.0
+                and entry.last_crash_at > 0.0
+                and (now - entry.last_crash_at) >= self.crash_window_seconds
+            )
         ]
         for key in expired:
             del self._entries[key]
@@ -303,6 +321,19 @@ class PoisonSampleQuarantine:
                 "message": "该样本已连续触发多次 worker 崩溃/段错误，已自动隔离 1 小时以保护仿真池",
             }
 
+    def record_success(self, sha256: str | None) -> None:
+        """样本正常完成（或结构化返回非崩溃结果）时重置未达隔离阈值的崩溃计数。"""
+
+        norm = _normalize_sha256(sha256)
+        if not norm:
+            return
+        with self._lock:
+            now = self._clock()
+            self._prune_expired_locked(now)
+            entry = self._entries.get(norm)
+            if entry is not None and entry.quarantined_until <= now:
+                self._entries.pop(norm, None)
+
     def record_crash(self, sha256: str | None, *, reason: str = "worker_crash") -> dict[str, Any] | None:
         norm = _normalize_sha256(sha256)
         if not norm:
@@ -315,6 +346,7 @@ class PoisonSampleQuarantine:
                 entry = _QuarantineEntry()
                 self._entries[norm] = entry
             entry.crash_count += 1
+            entry.last_crash_at = now
             entry.last_reason = reason
             if entry.crash_count >= self.crash_threshold:
                 entry.quarantined_until = now + self.quarantine_seconds
@@ -354,14 +386,19 @@ class PoisonSampleQuarantine:
                     )
             return out
 
-    def clear(self, sha256: str | None = None) -> None:
+    def unquarantine(self, sha256: str | None = None) -> int:
         with self._lock:
             if sha256 is None:
+                count = len(self._entries)
                 self._entries.clear()
-            else:
-                norm = _normalize_sha256(sha256)
-                if norm:
-                    self._entries.pop(norm, None)
+                return count
+            norm = _normalize_sha256(sha256)
+            if not norm:
+                return 0
+            return 1 if self._entries.pop(norm, None) is not None else 0
+
+    def clear(self, sha256: str | None = None) -> None:
+        self.unquarantine(sha256)
 
 
 class DeclarativeRuleStore:
@@ -463,8 +500,48 @@ def _is_sample_fault_response(payload: Mapping[str, Any]) -> bool:
     return status in _SAMPLE_FAULT_STATUSES
 
 
+@dataclass(slots=True)
+class _CacheEntry:
+    value: dict[str, Any]
+    expires_at: float
+
+
+def _stable_json_hash(obj: Any) -> str:
+    try:
+        raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    except TypeError:
+        raw = repr(obj)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _build_idempotent_cache_key(
+    payload: Mapping[str, Any],
+    *,
+    sha256: str | None,
+) -> tuple[Any, ...] | None:
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in _IDEMPOTENT_CACHE_ACTIONS:
+        return None
+    identity = sha256 or str(payload.get("target") or "").strip()
+    if not identity:
+        return None
+    arch = str(payload.get("arch") or "").strip().lower()
+    platform = str(payload.get("platform") or "").strip().lower()
+    profile = str(payload.get("profile") or "").strip()
+    entry = str(payload.get("entry") or "").strip()
+    args_parts = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"action", "target", "arch", "platform", "profile", "entry", "rules", "limits"}
+    }
+    args_hash = _stable_json_hash(args_parts) if args_parts else ""
+    rules_obj = payload.get("rules")
+    rules_hash = _stable_json_hash(rules_obj) if rules_obj else ""
+    return (identity, arch, platform, profile, action, entry, args_hash, rules_hash)
+
+
 class UnidbgPlugin:
-    """unidbg 隔离 worker 池路由器：UDS 自动发现 + HTTP 回退 + 单节点熔断 + 毒样本隔离。"""
+    """unidbg 隔离 worker 池路由器：UDS 自动发现 + HTTP 回退 + 单节点熔断 + 毒样本隔离 + singleflight/TTL 缓存。"""
 
     def __init__(
         self,
@@ -474,11 +551,15 @@ class UnidbgPlugin:
         breaker_cooldown_seconds: float = DEFAULT_BREAKER_COOLDOWN_SECONDS,
         quarantine_crash_threshold: int = DEFAULT_QUARANTINE_CRASH_THRESHOLD,
         quarantine_seconds: float = DEFAULT_QUARANTINE_SECONDS,
+        cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+        cache_max_entries: int = DEFAULT_CACHE_MAX_ENTRIES,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self._breaker_threshold = max(1, int(breaker_threshold))
         self._breaker_cooldown_seconds = max(0.05, float(breaker_cooldown_seconds))
+        self._cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self._cache_max_entries = max(0, int(cache_max_entries))
         self._clock = clock
         self.quarantine = PoisonSampleQuarantine(
             crash_threshold=quarantine_crash_threshold,
@@ -493,6 +574,8 @@ class UnidbgPlugin:
         self._failed_jobs = 0
         self._total_latency_ms = 0.0
         self._completed_latency_samples = 0
+        self._result_cache: OrderedDict[tuple[Any, ...], _CacheEntry] = OrderedDict()
+        self._inflight: dict[tuple[Any, ...], asyncio.Future[dict[str, Any]]] = {}
         if self.config.enabled:
             self.discover_workers()
 
@@ -610,6 +693,50 @@ class UnidbgPlugin:
     def list_rules(self) -> list[str]:
         return self.rule_store.list_keys()
 
+    def unquarantine(self, sha256: str | None = None) -> dict[str, Any]:
+        """手动解除指定 sha256 或全部毒样本隔离状态。"""
+
+        norm = _normalize_sha256(sha256)
+        cleared = self.quarantine.unquarantine(norm)
+        return {
+            "ok": True,
+            "action": "unquarantine",
+            "sha256": norm,
+            "cleared": cleared,
+            "remaining_quarantined": self.quarantine.active_count(),
+        }
+
+    def _cache_get(self, key: tuple[Any, ...]) -> dict[str, Any] | None:
+        if self._cache_ttl_seconds <= 0.0 or self._cache_max_entries <= 0:
+            return None
+        with self._lock:
+            now = self._clock()
+            entry = self._result_cache.get(key)
+            if entry is None:
+                return None
+            if now >= entry.expires_at:
+                self._result_cache.pop(key, None)
+                return None
+            self._result_cache.move_to_end(key)
+            return copy.deepcopy(entry.value)
+
+    def _cache_put(self, key: tuple[Any, ...], value: Mapping[str, Any]) -> None:
+        if self._cache_ttl_seconds <= 0.0 or self._cache_max_entries <= 0:
+            return
+        with self._lock:
+            now = self._clock()
+            # 清理过期条目
+            expired_keys = [k for k, v in self._result_cache.items() if now >= v.expires_at]
+            for k in expired_keys:
+                self._result_cache.pop(k, None)
+            self._result_cache[key] = _CacheEntry(
+                value=copy.deepcopy(dict(value)),
+                expires_at=now + self._cache_ttl_seconds,
+            )
+            self._result_cache.move_to_end(key)
+            while len(self._result_cache) > self._cache_max_entries:
+                self._result_cache.popitem(last=False)
+
     def _merge_rules_into_spec(
         self,
         spec: Mapping[str, Any],
@@ -649,7 +776,7 @@ class UnidbgPlugin:
         package_name: str | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """向空闲且健康的 unidbg worker 派发单次仿真作业（锁外异步执行）。"""
+        """向空闲且健康的 unidbg worker 派发单次仿真作业（含幂等动作 singleflight 合并与短 TTL 缓存）。"""
 
         if not self.config.enabled:
             raise ToolInputError(
@@ -671,24 +798,105 @@ class UnidbgPlugin:
         limits.setdefault("timeout_ms", int(eff_timeout * 1000))
         payload["limits"] = limits
 
+        cache_key = _build_idempotent_cache_key(payload, sha256=norm_sha)
+        if cache_key is None:
+            return await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
+
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        loop = asyncio.get_running_loop()
+        leader = False
+        wait_future: asyncio.Future[dict[str, Any]] | None = None
+        with self._lock:
+            # 双检 TTL 缓存
+            now = self._clock()
+            entry = self._result_cache.get(cache_key)
+            if entry is not None and now < entry.expires_at:
+                self._result_cache.move_to_end(cache_key)
+                return copy.deepcopy(entry.value)
+            existing = self._inflight.get(cache_key)
+            if existing is not None and not existing.done() and existing.get_loop() is loop:
+                wait_future = existing
+            else:
+                wait_future = loop.create_future()
+                self._inflight[cache_key] = wait_future
+                leader = True
+
+        if not leader:
+            assert wait_future is not None
+            shared = await asyncio.shield(wait_future)
+            return copy.deepcopy(shared)
+
+        assert wait_future is not None
+        try:
+            result = await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
+        except BaseException as exc:
+            with self._lock:
+                if self._inflight.get(cache_key) is wait_future:
+                    self._inflight.pop(cache_key, None)
+            if not wait_future.done():
+                wait_future.set_exception(exc)
+                # 防止无等待者时 asyncio 报告 "Future exception was never retrieved"
+                wait_future.exception()
+            raise
+
+        if result.get("ok") is True and not result.get("quarantined"):
+            self._cache_put(cache_key, result)
+        with self._lock:
+            if self._inflight.get(cache_key) is wait_future:
+                self._inflight.pop(cache_key, None)
+        if not wait_future.done():
+            wait_future.set_result(result)
+        return copy.deepcopy(result)
+
+    async def _execute_job_uncached(
+        self,
+        payload: dict[str, Any],
+        *,
+        norm_sha: str | None,
+        eff_timeout: float,
+    ) -> dict[str, Any]:
+        """执行单次逻辑仿真作业（含 dynarmic -> unicorn2 崩溃自动降级与精确单次计数）。"""
+
         started = self._clock()
         exclude: set[str] = set()
         last_error: Exception | None = None
-        max_attempts = 2
+        normal_retries_left = 1
 
-        for _attempt in range(max_attempts):
+        initial_backend = str(payload.get("backend") or "").strip().lower()
+        action_lower = str(payload.get("action") or "").strip().lower()
+        can_fallback_unicorn2 = initial_backend in {"", "dynarmic"} and action_lower != "trace"
+        used_unicorn2_fallback = False
+        current_payload = dict(payload)
+        attempt_idx = 0
+
+        while True:
             try:
-                slot = await self._acquire_worker(
-                    exclude=exclude,
-                    wait_seconds=self.config.queue_wait_seconds if _attempt == 0 else 0.05,
-                )
+                if used_unicorn2_fallback and exclude:
+                    try:
+                        slot = await self._acquire_worker(exclude=exclude, wait_seconds=0.05)
+                    except UnidbgUnavailableError:
+                        # 单 worker 池场景：允许在同一健康 worker 上用 unicorn2 重试
+                        slot = await self._acquire_worker(
+                            exclude=set(),
+                            wait_seconds=min(1.0, self.config.queue_wait_seconds),
+                        )
+                else:
+                    slot = await self._acquire_worker(
+                        exclude=exclude,
+                        wait_seconds=self.config.queue_wait_seconds if attempt_idx == 0 else 0.05,
+                    )
             except UnidbgUnavailableError:
                 if last_error is not None:
                     break
                 raise
+            attempt_idx += 1
+
             try:
                 async with self._build_client(slot, eff_timeout) as client:
-                    response = await client.post("/v1/jobs", json=payload)
+                    response = await client.post("/v1/jobs", json=current_payload)
             except httpx.ReadTimeout:
                 # 样本级执行超时：不触发断路器！
                 elapsed_ms = (self._clock() - started) * 1000.0
@@ -702,7 +910,18 @@ class UnidbgPlugin:
                     "latency_ms": round(elapsed_ms, 2),
                 }
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:
-                # worker 在执行中途崩溃/断连：触发断路器并计入毒样本崩溃计数
+                # 若当前为默认/dynarmic 后端首次崩溃：不熔断 worker、不隔离，自动降级至 unicorn2 重试 1 次
+                if can_fallback_unicorn2 and not used_unicorn2_fallback:
+                    _LOGGER.warning(
+                        "unidbg worker %s 在 dynarmic 后端断连/崩溃 (%s)，自动降级至 unicorn2 重试",
+                        slot.worker_id,
+                        exc,
+                    )
+                    used_unicorn2_fallback = True
+                    current_payload = {**payload, "backend": "unicorn2"}
+                    exclude.add(slot.worker_id)
+                    continue
+                # 确认崩溃（dynarmic 与 unicorn2 均崩溃，或显式 unicorn2 崩溃）：触发断路器并计入 1 次确认崩溃
                 slot.breaker.record_failure()
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 执行中途断连/崩溃: %s", slot.worker_id, exc)
@@ -713,29 +932,39 @@ class UnidbgPlugin:
                     verdict = self.quarantine.check(norm_sha)
                     if verdict is not None:
                         return verdict
-                last_error = UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}")
-                continue
+                raise UnidbgWorkerError(
+                    f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}"
+                ) from exc
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, OSError) as exc:
                 # 传输层连接失败：触发断路器，但不归咎样本
                 slot.breaker.record_failure()
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 连接失败: %s", slot.worker_id, exc)
                 last_error = UnidbgWorkerError(f"unidbg worker 连接失败：{type(exc).__name__}")
-                continue
+                if normal_retries_left > 0:
+                    normal_retries_left -= 1
+                    continue
+                break
             finally:
                 self._release_worker(slot)
 
             if response.status_code == 429:
                 exclude.add(slot.worker_id)
                 last_error = UnidbgUnavailableError("unidbg worker 当前繁忙（HTTP 429）")
-                continue
+                if normal_retries_left > 0:
+                    normal_retries_left -= 1
+                    continue
+                break
 
             if response.status_code >= 500:
                 slot.breaker.record_failure()
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 返回 HTTP %d", slot.worker_id, response.status_code)
                 last_error = UnidbgWorkerError(f"unidbg worker 返回服务端错误 HTTP {response.status_code}")
-                continue
+                if normal_retries_left > 0:
+                    normal_retries_left -= 1
+                    continue
+                break
 
             # 非 5xx、非传输层错误：worker 本身健康
             slot.breaker.record_success()
@@ -767,6 +996,16 @@ class UnidbgPlugin:
             result.setdefault("latency_ms", round(elapsed_ms, 2))
 
             if _is_crash_response(result):
+                if can_fallback_unicorn2 and not used_unicorn2_fallback:
+                    _LOGGER.warning(
+                        "unidbg worker %s 在 dynarmic 后端返回崩溃状态 (%s)，自动降级至 unicorn2 重试",
+                        slot.worker_id,
+                        result.get("status") or result.get("error_type"),
+                    )
+                    used_unicorn2_fallback = True
+                    current_payload = {**payload, "backend": "unicorn2"}
+                    exclude.add(slot.worker_id)
+                    continue
                 crash_info = self.quarantine.record_crash(
                     norm_sha,
                     reason=str(result.get("status") or result.get("error_type") or "worker_crash"),
@@ -777,6 +1016,14 @@ class UnidbgPlugin:
                 result.setdefault("ok", False)
                 return result
 
+            if used_unicorn2_fallback:
+                result["backend_fallback"] = {
+                    "from": "dynarmic",
+                    "to": "unicorn2",
+                    "reason": "worker_crash",
+                }
+            # 正常或结构化非崩溃返回：清除该样本未达阈值的历史崩溃计数
+            self.quarantine.record_success(norm_sha)
             is_fault = _is_sample_fault_response(result)
             self._record_job_metrics(elapsed_ms=elapsed_ms, failed=is_fault)
             result.setdefault("ok", not is_fault)

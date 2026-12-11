@@ -22,8 +22,13 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Single-concurrency Unix Domain Socket HTTP/1.1 worker server for isolated unidbg containers.
@@ -36,6 +41,10 @@ public class UdsWorkerServer {
     private static final int DEFAULT_MAX_JOBS = 32;
     private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
+    private static final long DEFAULT_TIMEOUT_MS = 25_000L;
+    private static final long MAX_TIMEOUT_MS = 120_000L;
+    private static final long JOIN_GRACE_MS = 1_500L;
+    private static final int HALT_EXIT_CODE = 70;
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
@@ -45,6 +54,7 @@ public class UdsWorkerServer {
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final AtomicInteger jobsCompleted = new AtomicInteger(0);
+    private final AtomicLong jobSeq = new AtomicLong(0);
     private final long startedAtEpochSec = Instant.now().getEpochSecond();
     private volatile ServerSocketChannel serverChannel;
 
@@ -156,12 +166,12 @@ public class UdsWorkerServer {
 
     private void handleConnection(SocketChannel client) {
         try (SocketChannel ch = client) {
-            HttpRequest req = readHttpRequest(ch);
-            if (req == null) {
+            HttpHead head = readHttpHeaders(ch);
+            if (head == null) {
                 return;
             }
 
-            if ("GET".equals(req.method) && "/health".equals(req.path)) {
+            if ("GET".equals(head.method) && "/health".equals(head.path)) {
                 JsonObject health = new JsonObject();
                 health.addProperty("status", "ok");
                 health.addProperty("busy", busy.get());
@@ -173,7 +183,8 @@ public class UdsWorkerServer {
                 return;
             }
 
-            if ("POST".equals(req.method) && "/v1/jobs".equals(req.path)) {
+            if ("POST".equals(head.method) && "/v1/jobs".equals(head.path)) {
+                // Enforce single-job busy guard BEFORE reading or parsing large request bodies
                 if (!busy.compareAndSet(false, true)) {
                     JsonObject busyResp = new JsonObject();
                     busyResp.addProperty("ok", false);
@@ -184,8 +195,10 @@ public class UdsWorkerServer {
                 }
 
                 boolean shouldRecycle = false;
+                boolean stuckTimeout = false;
                 try {
-                    JsonObject spec = parseJsonBody(req.body);
+                    byte[] body = readHttpBody(ch, head);
+                    JsonObject spec = parseJsonBody(body);
                     if (spec == null) {
                         JsonObject bad = new JsonObject();
                         bad.addProperty("ok", false);
@@ -195,7 +208,58 @@ public class UdsWorkerServer {
                         return;
                     }
 
-                    JsonObject result = harness.execute(spec);
+                    long timeoutMs = extractTimeoutMs(spec);
+                    long joinDeadlineMs = timeoutMs + JOIN_GRACE_MS;
+                    CompletableFuture<JsonObject> execFuture = new CompletableFuture<>();
+                    long seq = jobSeq.incrementAndGet();
+                    Thread workerThread = Thread.ofPlatform()
+                            .name("unidbg-job-" + seq)
+                            .daemon(true)
+                            .start(() -> {
+                                try {
+                                    execFuture.complete(harness.execute(spec));
+                                } catch (Throwable t) {
+                                    execFuture.completeExceptionally(t);
+                                }
+                            });
+
+                    JsonObject result;
+                    try {
+                        result = execFuture.get(joinDeadlineMs, TimeUnit.MILLISECONDS);
+                    } catch (TimeoutException te) {
+                        stuckTimeout = true;
+                        workerThread.interrupt();
+                        JsonObject timeoutResp = new JsonObject();
+                        timeoutResp.addProperty("ok", false);
+                        timeoutResp.addProperty("status", "timeout");
+                        timeoutResp.addProperty("error", "execution_timeout");
+                        writeJsonResponse(ch, 200, "OK", timeoutResp);
+                        // Ensure JVM halts shortly after flushing response if native JIT stays hung
+                        Thread.ofPlatform().name("unidbg-timeout-halt").daemon(true).start(() -> {
+                            try {
+                                Thread.sleep(1_200L);
+                            } catch (InterruptedException ignored) {
+                            }
+                            if (!execFuture.isDone()) {
+                                Runtime.getRuntime().halt(HALT_EXIT_CODE);
+                            }
+                        });
+                        return;
+                    } catch (ExecutionException ee) {
+                        Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                        result = new JsonObject();
+                        result.addProperty("ok", false);
+                        result.addProperty("status", "sample_fault");
+                        result.addProperty("error", cause.getClass().getSimpleName()
+                                + (cause.getMessage() != null ? ": " + cause.getMessage() : ""));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        result = new JsonObject();
+                        result.addProperty("ok", false);
+                        result.addProperty("status", "timeout");
+                        result.addProperty("error", "execution_interrupted");
+                    }
+
                     writeJsonResponse(ch, 200, "OK", result);
 
                     int completed = jobsCompleted.incrementAndGet();
@@ -203,7 +267,9 @@ public class UdsWorkerServer {
                         shouldRecycle = true;
                     }
                 } finally {
-                    busy.set(false);
+                    if (!stuckTimeout) {
+                        busy.set(false);
+                    }
                 }
 
                 if (shouldRecycle) {
@@ -221,7 +287,7 @@ public class UdsWorkerServer {
             JsonObject notFound = new JsonObject();
             notFound.addProperty("ok", false);
             notFound.addProperty("status", "not_found");
-            notFound.addProperty("error", "Unsupported endpoint: " + req.method + " " + req.path);
+            notFound.addProperty("error", "Unsupported endpoint: " + head.method + " " + head.path);
             writeJsonResponse(ch, 404, "Not Found", notFound);
 
         } catch (IllegalArgumentException e) {
@@ -237,6 +303,21 @@ public class UdsWorkerServer {
         }
     }
 
+    private static long extractTimeoutMs(JsonObject spec) {
+        long timeoutMs = DEFAULT_TIMEOUT_MS;
+        if (spec != null && spec.has("limits") && spec.get("limits").isJsonObject()) {
+            JsonObject limits = spec.getAsJsonObject("limits");
+            if (limits.has("timeout_ms") && !limits.get("timeout_ms").isJsonNull()) {
+                try {
+                    timeoutMs = limits.get("timeout_ms").getAsLong();
+                } catch (Exception ignored) {
+                    timeoutMs = DEFAULT_TIMEOUT_MS;
+                }
+            }
+        }
+        return Math.max(500L, Math.min(MAX_TIMEOUT_MS, timeoutMs));
+    }
+
     private static JsonObject parseJsonBody(byte[] body) {
         if (body == null || body.length == 0) {
             return null;
@@ -249,7 +330,7 @@ public class UdsWorkerServer {
         }
     }
 
-    private static HttpRequest readHttpRequest(SocketChannel ch) throws IOException {
+    private static HttpHead readHttpHeaders(SocketChannel ch) throws IOException {
         ByteArrayOutputStream raw = new ByteArrayOutputStream();
         ByteBuffer buf = ByteBuffer.allocate(8192);
         int headerEnd = -1;
@@ -301,15 +382,26 @@ public class UdsWorkerServer {
         }
 
         int bodyStart = headerEnd + 4;
-        ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream();
+        byte[] initialBody;
         if (all.length > bodyStart) {
-            bodyBuf.write(all, bodyStart, all.length - bodyStart);
+            initialBody = new byte[all.length - bodyStart];
+            System.arraycopy(all, bodyStart, initialBody, 0, initialBody.length);
+        } else {
+            initialBody = new byte[0];
+        }
+        return new HttpHead(method, path, headers, initialBody);
+    }
+
+    private static byte[] readHttpBody(SocketChannel ch, HttpHead head) throws IOException {
+        Map<String, String> headers = head.headers;
+        ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream();
+        if (head.initialBody.length > 0) {
+            bodyBuf.write(head.initialBody);
         }
 
         String transferEncoding = headers.getOrDefault("transfer-encoding", "").toLowerCase(Locale.ROOT);
         if (transferEncoding.contains("chunked")) {
-            byte[] decoded = readChunkedBody(ch, bodyBuf.toByteArray());
-            return new HttpRequest(method, path, headers, decoded);
+            return readChunkedBody(ch, bodyBuf.toByteArray());
         }
 
         int contentLength = 0;
@@ -324,6 +416,7 @@ public class UdsWorkerServer {
             throw new IllegalArgumentException("Content-Length out of allowed bounds");
         }
 
+        ByteBuffer buf = ByteBuffer.allocate(8192);
         while (bodyBuf.size() < contentLength) {
             buf.clear();
             int n = ch.read(buf);
@@ -342,7 +435,7 @@ public class UdsWorkerServer {
             System.arraycopy(bodyBytes, 0, trimmed, 0, contentLength);
             bodyBytes = trimmed;
         }
-        return new HttpRequest(method, path, headers, bodyBytes);
+        return bodyBytes;
     }
 
     private static byte[] readChunkedBody(SocketChannel ch, byte[] initial) throws IOException {
@@ -435,6 +528,6 @@ public class UdsWorkerServer {
         }
     }
 
-    private record HttpRequest(String method, String path, Map<String, String> headers, byte[] body) {
+    private record HttpHead(String method, String path, Map<String, String> headers, byte[] initialBody) {
     }
 }

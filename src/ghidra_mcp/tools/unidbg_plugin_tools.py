@@ -38,10 +38,11 @@ _EMULATE_ANNOTATIONS = ToolAnnotations(
 )
 
 _UNIDBG_ACTIONS = frozenset(
-    {"unpack", "call", "batch_oracle", "dump", "trace", "rules", "status", "help"}
+    {"unpack", "call", "batch_oracle", "dump", "trace", "rules", "unquarantine", "status", "help"}
 )
 _SUPPORTED_ARCHES = frozenset({"arm64", "arm32"})
 _SUPPORTED_PLATFORMS = frozenset({"android", "ios"})
+_SUPPORTED_BACKENDS = frozenset({"dynarmic", "unicorn2"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
 _ELF_MAGIC = b"\x7fELF"
@@ -51,16 +52,14 @@ _ELFDATA2LSB = 1
 _ELFDATA2MSB = 2
 _EM_ARM = 40
 _EM_AARCH64 = 183
-_MACHO_64_OR_FAT_MAGICS = frozenset(
-    {
-        b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64 (little-endian)
-        b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64 (big-endian)
-        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
-        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
-        b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
-        b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
-    }
-)
+_CPU_TYPE_ARM64 = 0x0100000C
+_MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"  # little-endian 64-bit Mach-O
+_MH_CIGAM_64 = b"\xfe\xed\xfa\xcf"  # big-endian 64-bit Mach-O
+_FAT_MAGIC = b"\xca\xfe\xba\xbe"  # big-endian 32-bit Fat Mach-O (shared magic with Java .class)
+_FAT_CIGAM = b"\xbe\xba\xfe\xca"  # little-endian 32-bit Fat Mach-O
+_FAT_MAGIC_64 = b"\xca\xfe\xba\xbf"  # big-endian 64-bit Fat Mach-O
+_FAT_CIGAM_64 = b"\xbf\xba\xfe\xca"  # little-endian 64-bit Fat Mach-O
+_MAX_FAT_ARCH_SLICES = 20
 
 
 def _run_coro_sync(coro: Any) -> Any:
@@ -119,6 +118,11 @@ def _build_help_payload(plugin: UnidbgPlugin) -> dict[str, Any]:
                 "required": [],
                 "optional": ["op(get|save|delete|list)", "key(sha256|package_name)", "rules", "merge"],
                 "summary": "读写声明式 JSON JNI/syscall stub 规则库（零 Java 代码生成）。",
+            },
+            "unquarantine": {
+                "required": [],
+                "optional": ["sha256", "args.all(bool)"],
+                "summary": "手动解除指定 sha256 或全部样本的毒样本隔离状态。",
             },
             "status": {
                 "required": [],
@@ -201,12 +205,19 @@ def _ingest_outbox_files(
             continue
         if not resolved.is_relative_to(outbox_root) or not resolved.is_file():
             continue
-        data = resolved.read_bytes()
+        try:
+            data = resolved.read_bytes()
+        except OSError:
+            continue
 
         def _writer(stream: Any, payload: bytes = data) -> None:
             stream.write(payload)
 
         stored = file_store.add_export(display_name, _writer, kind="export")
+        try:
+            resolved.unlink(missing_ok=True)
+        except OSError:
+            pass
         ingested.append(
             {
                 "file_id": stored.file_id,
@@ -227,11 +238,11 @@ class _ResolvedTarget:
 
 
 def _sniff_binary_target(path: Path) -> tuple[str | None, str | None]:
-    """轻量嗅探目标二进制头部，返回 `(arch, platform)`；无法识别时返回 `(None, None)`。"""
+    """轻量嗅探目标二进制头部（<4 KB），返回 `(arch, platform)`；无法识别时返回 `(None, None)`。"""
 
     try:
         with path.open("rb") as stream:
-            head = stream.read(20)
+            head = stream.read(4096)
     except OSError:
         return None, None
     if len(head) < 4:
@@ -256,8 +267,32 @@ def _sniff_binary_target(path: Path) -> tuple[str | None, str | None]:
             return "arm64", "android"
         return None, None
 
-    if magic in _MACHO_64_OR_FAT_MAGICS:
-        return "arm64", "ios"
+    if magic in (_MH_MAGIC_64, _MH_CIGAM_64):
+        if len(head) < 8:
+            return None, None
+        endian = "<" if magic == _MH_MAGIC_64 else ">"
+        cputype = struct.unpack(f"{endian}I", head[4:8])[0]
+        if cputype == _CPU_TYPE_ARM64:
+            return "arm64", "ios"
+        return None, None
+
+    if magic in (_FAT_MAGIC, _FAT_CIGAM, _FAT_MAGIC_64, _FAT_CIGAM_64):
+        if len(head) < 8:
+            return None, None
+        endian = ">" if magic in (_FAT_MAGIC, _FAT_MAGIC_64) else "<"
+        nfat_arch = struct.unpack(f"{endian}I", head[4:8])[0]
+        # Java .class 同样以 0xCAFEBABE 开头，但 bytes[4:8] 为 class 版本号（如 0x00000034 = 52 > 20）
+        if not (1 <= nfat_arch <= _MAX_FAT_ARCH_SLICES):
+            return None, None
+        entry_size = 32 if magic in (_FAT_MAGIC_64, _FAT_CIGAM_64) else 20
+        for idx in range(nfat_arch):
+            offset = 8 + idx * entry_size
+            if offset + 4 > len(head):
+                break
+            slice_cputype = struct.unpack(f"{endian}I", head[offset : offset + 4])[0]
+            if slice_cputype == _CPU_TYPE_ARM64:
+                return "arm64", "ios"
+        return None, None
 
     return None, None
 
@@ -468,6 +503,23 @@ def _resolve_target_and_sha(
 
     if file_id and file_store is not None:
         fid_target, fid_sha, fid_local, fid_apk = _resolve_from_file_id(str(file_id), norm_member)
+        if resolved_target:
+            same_target = resolved_target == fid_target
+            if not same_target and fid_local is not None:
+                explicit_local = _resolve_local_target_path(
+                    resolved_target=resolved_target,
+                    mount=mount,
+                    file_store=file_store,
+                )
+                if explicit_local is not None:
+                    try:
+                        same_target = explicit_local.resolve() == fid_local.resolve()
+                    except OSError:
+                        same_target = False
+            if not same_target:
+                raise ToolInputError(
+                    "同时传入的 target 与 file_id 指向不同文件，请仅传入其中之一或确保两者一致"
+                )
         if not resolved_sha and fid_sha:
             resolved_sha = fid_sha
         if not resolved_target:
@@ -637,6 +689,13 @@ def _build_job_spec(
         spec["limits"] = dict(limits)
     if outbox_dir is not None:
         spec["outbox_dir"] = "/outbox"
+    raw_backend = extra.get("backend")
+    if raw_backend is not None and str(raw_backend).strip():
+        norm_backend = str(raw_backend).strip().lower()
+        if norm_backend not in _SUPPORTED_BACKENDS:
+            available = ", ".join(sorted(_SUPPORTED_BACKENDS))
+            raise ToolInputError(f"不支持的 backend，可选：{available}")
+        spec["backend"] = norm_backend
     for passthrough in ("address", "size", "module", "jni_class", "jni_method"):
         if passthrough in extra and extra[passthrough] is not None:
             spec[passthrough] = extra[passthrough]
@@ -743,6 +802,15 @@ async def _dispatch_unidbg_action(
     if act == "status":
         return await plugin.health_check()
 
+    if act == "unquarantine":
+        clear_all = bool(extra.get("all", False))
+        eff_sha = sha256 or (str(extra["sha256"]) if extra.get("sha256") else None)
+        if eff_sha and str(eff_sha).strip():
+            return plugin.unquarantine(str(eff_sha))
+        if clear_all:
+            return plugin.unquarantine(None)
+        raise ToolInputError("unquarantine 操作需要提供 sha256 或 args={'all': True}")
+
     if act == "rules":
         key = extra.get("key") or sha256 or package_name
         rule_body = rules if rules is not None else extra.get("rules") or extra.get("rule")
@@ -825,7 +893,19 @@ async def _dispatch_unidbg_action(
     if platform_auto_corrected is not None:
         result["platform_auto_corrected"] = platform_auto_corrected
 
-    if act in {"dump", "unpack"} and not result.get("quarantined"):
+    ingest_on_error = bool(extra.get("ingest_on_error", False))
+    status_lower = str(result.get("status") or "").strip().lower()
+    job_succeeded = bool(result.get("ok")) and status_lower not in {
+        "timeout",
+        "quarantined",
+        "crash",
+        "segfault",
+        "sigsegv",
+        "worker_crash",
+        "oom",
+        "client_error",
+    }
+    if act in {"dump", "unpack"} and not result.get("quarantined") and (job_succeeded or ingest_on_error):
         ingested = await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, result)
         if ingested:
             result["ingested_files"] = ingested
@@ -976,6 +1056,7 @@ def register_unidbg_plugin_tools(
                 "call（调用指定导出函数/JNI 方法/偏移）、batch_oracle（批量参数预言机）、"
                 "dump（转储内存到共享 outbox 并自动入库返回 file_id，open=True 时自动打开）、"
                 "trace（Unicorn2 指令上限追踪）、rules（按 sha256/package_name 持久化声明式 JSON JNI stub 规则）、"
+                "unquarantine（解除指定 sha256 或全部毒样本隔离）、"
                 "status（探测 worker 池与断路器/隔离状态）、help（查看说明）。\n"
                 "何时使用：静态反编译遇到加壳/加密字符串/复杂原生签名算法或需要动态验证函数输入输出时调用，"
                 "亦可在 ghidra_exec 中直接调用 emu.* 沙箱接口。"

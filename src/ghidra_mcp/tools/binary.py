@@ -10,7 +10,7 @@ import uuid
 
 from mcp.types import ToolAnnotations
 
-from .. import macho
+from .. import macho, objc_chained
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from .listing import _page
@@ -346,6 +346,11 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
 
         def _build_index() -> tuple[tuple[str, dict[str, object]], ...]:
             metadata = _load_objc_metadata(workspace, program)
+            chained_ctx = (
+                _build_chained_fixup_context(workspace, program_id, api, program)
+                if kind == "classes"
+                else None
+            )
             try:
                 entries = {
                     "classes": metadata.getClasses,
@@ -358,7 +363,12 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 return tuple(
                     (
                         _entry_name(kind, entry).lower(),
-                        _extract_objc_record(kind, entry, superclass_name=superclass_fn),
+                        _extract_objc_record(
+                            kind,
+                            entry,
+                            superclass_name=superclass_fn,
+                            chained_ctx=chained_ctx,
+                        ),
                     )
                     for entry in entries
                 )
@@ -471,21 +481,178 @@ def _extract_method_tuples(method_list: Any) -> tuple[tuple[str, str, str], ...]
     )
 
 
+def _chained_fixup_header_hints(program: Any) -> tuple[int | None, int | None]:
+    """从 Mach-O 头安全提取 ``__TEXT`` 镜像基址与 ``LC_DYLD_CHAINED_FIXUPS`` 指针格式。"""
+
+    image_base: int | None = None
+    pointer_format: int | None = None
+    try:
+        with _open_macho_header(program) as header:
+            for command in header.getLoadCommands():
+                command_type = int(command.getCommandType()) & 0xFFFFFFFF
+                if command_type == macho.LC_SEGMENT_64 and image_base is None:
+                    seg_name_fn = getattr(command, "getSegmentName", None)
+                    vm_addr_fn = getattr(command, "getVMaddress", None)
+                    if callable(seg_name_fn) and callable(vm_addr_fn):
+                        if str(seg_name_fn()) == "__TEXT":
+                            image_base = int(vm_addr_fn())
+                elif command_type == macho.LC_DYLD_CHAINED_FIXUPS and pointer_format is None:
+                    off_fn = getattr(command, "getLinkerDataOffset", None) or getattr(
+                        command, "getDataOffset", None
+                    )
+                    size_fn = getattr(command, "getLinkerDataSize", None) or getattr(
+                        command, "getDataSize", None
+                    )
+                    if callable(off_fn) and callable(size_fn):
+                        data_off = int(off_fn())
+                        data_size = int(size_fn())
+                        if data_off >= 0 and data_size > 0:
+                            raw = _read_file_bytes(program, data_off, min(data_size, 65536))
+                            pointer_format = objc_chained.parse_chained_fixups_pointer_format(raw)
+    except Exception:  # noqa: BLE001 - 无原始文件字节或非标准头时降级为启发式解码
+        pass
+    return image_base, pointer_format
+
+
+def _build_chained_fixup_context(
+    workspace: ProgramWorkspace, program_id: str, api: Any, program: Any
+) -> objc_chained.ChainedFixupContext | None:
+    existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
+    mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
+    image_base, pointer_format = _chained_fixup_header_hints(program)
+    return objc_chained.build_context_from_program(
+        program,
+        api=api,
+        mirror=mirror,
+        image_base=image_base,
+        pointer_format=pointer_format,
+    )
+
+
+def _methods_look_unfixed(
+    methods: tuple[tuple[str, str, str], ...],
+    chained_ctx: objc_chained.ChainedFixupContext | None,
+) -> bool:
+    if chained_ctx is None or not chained_ctx.mapped_ranges:
+        return False
+    for selector, impl_hex, _types in methods:
+        if not selector or selector == "None":
+            return True
+        try:
+            impl = int(impl_hex, 16)
+        except ValueError:
+            return True
+        if impl >= (1 << 48):
+            return True
+        if impl != 0 and not chained_ctx.contains(impl, 1):
+            return True
+    return False
+
+
+def _raw_base_methods_pointer(
+    data: Any,
+    method_list: Any,
+    chained_ctx: objc_chained.ChainedFixupContext,
+) -> int | None:
+    for attr in ("getBaseMethodsPointer", "getBaseMethodsAddress"):
+        getter = getattr(data, attr, None)
+        if callable(getter):
+            try:
+                value = getter()
+                if value is not None:
+                    return int(value) & 0xFFFFFFFFFFFFFFFF
+            except Exception:
+                pass
+    for attr in ("getIndex", "getBase"):
+        getter = getattr(data, attr, None)
+        if callable(getter):
+            try:
+                class_ro_va = int(getter()) & 0xFFFFFFFFFFFFFFFF
+                if class_ro_va != 0:
+                    raw = objc_chained.read_class_ro_base_methods_pointer(chained_ctx, class_ro_va)
+                    if raw is not None:
+                        return raw
+            except Exception:
+                pass
+    if method_list is not None:
+        for attr in ("getIndex", "getBase"):
+            getter = getattr(method_list, attr, None)
+            if callable(getter):
+                try:
+                    value = int(getter()) & 0xFFFFFFFFFFFFFFFF
+                    if value != 0:
+                        return value
+                except Exception:
+                    pass
+    return None
+
+
+def _extract_class_methods(
+    data: Any,
+    chained_ctx: objc_chained.ChainedFixupContext | None,
+) -> tuple[tuple[tuple[str, str, str], ...], objc_chained.MethodListStatus]:
+    if data is None:
+        return (), "empty"
+
+    method_list: Any = None
+    ghidra_methods: tuple[tuple[str, str, str], ...] = ()
+    try:
+        method_list = data.getBaseMethods()
+        ghidra_methods = _extract_method_tuples(method_list)
+    except Exception:  # noqa: BLE001 - Ghidra 解析未修复 chained-fixup 方法表可能抛异常
+        ghidra_methods = ()
+
+    suspicious = bool(ghidra_methods) and _methods_look_unfixed(ghidra_methods, chained_ctx)
+    if ghidra_methods and not suspicious:
+        return ghidra_methods, "ok"
+
+    if chained_ctx is None:
+        return (ghidra_methods, "ok") if ghidra_methods else ((), "empty")
+
+    raw_ptr = _raw_base_methods_pointer(data, method_list, chained_ctx)
+    if raw_ptr is None:
+        if suspicious:
+            return (), "invalid_or_unfixed"
+        return (), "empty"
+    if raw_ptr == 0:
+        return (), "empty"
+
+    parsed = objc_chained.parse_method_list(chained_ctx, raw_ptr)
+    return parsed.methods, parsed.status
+
+
+def _combine_method_list_status(
+    *statuses: objc_chained.MethodListStatus,
+) -> objc_chained.MethodListStatus:
+    if "invalid_or_unfixed" in statuses:
+        return "invalid_or_unfixed"
+    if "chained_fallback" in statuses:
+        return "chained_fallback"
+    if "ok" in statuses:
+        return "ok"
+    return "empty"
+
+
 def _extract_objc_record(
-    kind: str, entry: Any, *, superclass_name: Callable[[Any], str | None]
+    kind: str,
+    entry: Any,
+    *,
+    superclass_name: Callable[[Any], str | None],
+    chained_ctx: objc_chained.ChainedFixupContext | None = None,
 ) -> dict[str, object]:
     if kind == "classes":
         data = entry.getData()
         metaclass = entry.getISA()
         meta_data = None if metaclass is None else metaclass.getData()
+        instance_methods, instance_status = _extract_class_methods(data, chained_ctx)
+        class_methods, class_status = _extract_class_methods(meta_data, chained_ctx)
         return {
             "name": "" if data is None else str(data.getName() or ""),
             "superclass": superclass_name(entry.getSuperClass()),
             "protocols": () if data is None else tuple(_protocol_names(data.getBaseProtocols())),
-            "instance_methods": () if data is None else _extract_method_tuples(data.getBaseMethods()),
-            "class_methods": (
-                () if meta_data is None else _extract_method_tuples(meta_data.getBaseMethods())
-            ),
+            "instance_methods": instance_methods,
+            "class_methods": class_methods,
+            "method_list_status": _combine_method_list_status(instance_status, class_status),
         }
     if kind == "protocols":
         return {
@@ -542,4 +709,7 @@ def _render_objc_record(
         ]
         truncated = truncated or len(methods) > max_methods
     item["methods_truncated"] = truncated
+    status = record.get("method_list_status")
+    if status in {"chained_fallback", "invalid_or_unfixed"}:
+        item["method_list_status"] = status
     return item

@@ -131,10 +131,10 @@ def _extract_dump_entries(result: Mapping[str, Any]) -> list[tuple[str, str]]:
         )
         entries.append((rel, disp or "unidbg_dump.bin"))
 
-    for key in ("dump_file", "outbox_file", "unpacked_file"):
+    for key in ("dump_path", "dump_file", "outbox_file", "unpacked_file"):
         _add(result.get(key))
 
-    for list_key in ("dump_files", "dumps", "outbox_files", "unpacked_files"):
+    for list_key in ("dump_paths", "dump_files", "dumps", "outbox_files", "unpacked_files"):
         raw_list = result.get(list_key)
         if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
             continue
@@ -143,7 +143,8 @@ def _extract_dump_entries(result: Mapping[str, Any]) -> list[tuple[str, str]]:
                 _add(item)
             elif isinstance(item, Mapping):
                 _add(
-                    item.get("outbox_file")
+                    item.get("dump_path")
+                    or item.get("outbox_file")
                     or item.get("filename")
                     or item.get("file")
                     or item.get("path"),

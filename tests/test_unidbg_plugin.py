@@ -219,8 +219,12 @@ def test_uds_discovery_and_roundtrips(tmp_path: Path, uds_dir: Path) -> None:
                 "outputs": [f"sig_{idx}" for idx in range(len(batch))],
             }
         if action == "dump":
-            (outbox_dir / "mem_0x1000.bin").write_bytes(b"DECRYPTED_DEX_BYTES")
-            return 200, {"ok": True, "status": "ok", "dump_file": "mem_0x1000.bin"}
+            (outbox_dir / "uuid123_mem_0x1000.dump.bin").write_bytes(b"DECRYPTED_DEX_BYTES")
+            return 200, {
+                "ok": True,
+                "status": "ok",
+                "dump_path": "/outbox/uuid123_mem_0x1000.dump.bin",
+            }
         return 400, {"ok": False, "error": "unknown action"}
 
     async def _run() -> None:
@@ -308,7 +312,7 @@ def test_uds_discovery_and_roundtrips(tmp_path: Path, uds_dir: Path) -> None:
             assert oracle["ok"] is True
             assert oracle["outputs"] == ["sig_0", "sig_1", "sig_2"]
 
-            # 5. dump + outbox ingest (open=False 不调 program_open，但返回 file_id)
+            # 5. dump (Java sidecar dump_path 格式) + outbox ingest (open=False 不调 program_open，但返回 file_id)
             dumped = await tool.handler(
                 action="dump",
                 target="/files/libtarget.so",
@@ -316,6 +320,7 @@ def test_uds_discovery_and_roundtrips(tmp_path: Path, uds_dir: Path) -> None:
             )
             assert dumped["ok"] is True
             assert "file_id" in dumped
+            assert store.get(dumped["file_id"]).name == "uuid123_mem_0x1000.dump.bin"
             assert len(opened_calls) == 1
 
             # 6. status & stats() 字段完整性

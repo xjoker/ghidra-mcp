@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import inspect
 from itertools import islice
 import json
 from pathlib import Path
@@ -76,6 +77,36 @@ def _configure_and_open_decompiler(
         raise
 
 
+_DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS = 30.0
+
+
+def _checkout_decompiler_bounded(
+    workspace: Any,
+    checkout: Any,
+    program_id: str,
+    max_instructions: int | None,
+    timeout: float,
+) -> Any | None:
+    """以有界超时向工作区借出反编译器，避免过多并发反编译持读锁无限等待而饿死写者。"""
+    try:
+        params = inspect.signature(checkout).parameters
+        accepts_timeout = "timeout" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    if accepts_timeout:
+        return checkout(program_id, max_instructions, timeout=timeout)
+    if "checkout_decompiler" not in getattr(workspace, "__dict__", {}):
+        pool = getattr(workspace, "_decompiler_pool", None)
+        pool_checkout = getattr(pool, "checkout", None)
+        resolve_id = getattr(workspace, "_resolve_open_id", None)
+        if callable(pool_checkout) and callable(resolve_id):
+            resolved_id = resolve_id(program_id)
+            return pool_checkout(resolved_id, max_instructions, timeout=timeout)
+    return checkout(program_id, max_instructions)
+
+
 @contextmanager
 def decompiled(
     program: Any,
@@ -98,7 +129,12 @@ def decompiled(
     decompiler = None
     try:
         if pooled:
-            decompiler = checkout(program_id, max_instructions)
+            checkout_timeout = max(
+                0.0, min(float(timeout_seconds), _DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS)
+            )
+            decompiler = _checkout_decompiler_bounded(
+                workspace, checkout, program_id, max_instructions, checkout_timeout
+            )
             slot_acquired = True
         if decompiler is None:
             decompiler = _configure_and_open_decompiler(program, max_instructions=max_instructions)

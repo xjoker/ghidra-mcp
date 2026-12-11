@@ -128,6 +128,13 @@ class ProgramLocks:
         with self._mutex:
             return program_id in self._slots
 
+    def is_write_held(self, program_id: str) -> bool:
+        """仅当存在活跃写者或排队写者时返回 True；纯共享读锁活跃时返回 False。"""
+
+        with self._mutex:
+            slot = self._slots.get(program_id)
+            return slot is not None and (slot.writer or bool(slot.write_waiters))
+
     def _acquire_sync(
         self,
         program_id: str,

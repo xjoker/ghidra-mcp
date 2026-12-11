@@ -1266,3 +1266,83 @@ def test_p2_unsigned_bytes_buffer_protocol_and_short_read_validation() -> None:
     with pytest.raises(RuntimeError, match="Short memory read"):
         adapter.getBytes("0x1000", 4)
 
+
+def test_decompiled_passes_bounded_timeout_to_checkout_decompiler(tmp_path: Path) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ghidra_mcp.cache_policy import GlobalDecompilerPool
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+    from ghidra_mcp.tools.analysis import decompiled
+
+    seen_timeouts: list[float] = []
+
+    class DummyResult:
+        def decompileCompleted(self) -> bool:
+            return True
+
+    class DummyDecompiler:
+        def decompileFunction(self, _fn: object, _timeout: int, _mon: object) -> DummyResult:
+            return DummyResult()
+
+        def dispose(self) -> None:
+            pass
+
+    class TimeoutAwareWorkspace:
+        def checkout_decompiler(
+            self,
+            program_id: str,
+            max_instructions: int | None = None,
+            *,
+            timeout: float | None = None,
+        ) -> DummyDecompiler:
+            assert timeout is not None
+            seen_timeouts.append(timeout)
+            return DummyDecompiler()
+
+        def checkin_decompiler(
+            self, _program_id: str, _max_instructions: int | None, _decompiler: object
+        ) -> bool:
+            return True
+
+        def release_decompiler_slot(self, _decompiler: object = None) -> None:
+            pass
+
+    ws_aware = TimeoutAwareWorkspace()
+    with decompiled(object(), object(), 120, workspace=ws_aware, program_id="p1") as res:
+        assert res.decompileCompleted()
+    with decompiled(object(), object(), 5, workspace=ws_aware, program_id="p1") as res:
+        assert res.decompileCompleted()
+    assert seen_timeouts == [30.0, 5.0]
+
+    # Real ProgramWorkspace with an exhausted GlobalDecompilerPool must fail fast with TimeoutError
+    # instead of blocking indefinitely while holding ProgramLocks.
+    class DummyRuntime(GhidraRuntime):
+        def __init__(self) -> None:
+            pass
+
+    ws = ProgramWorkspace(DummyRuntime(), project_location=tmp_path)
+    ws._decompiler_pool = GlobalDecompilerPool(max_total=1)
+    ws._programs["p1"] = _ProgramRecord(
+        path=tmp_path / "p1.bin",
+        context=nullcontext(None),
+        api=SimpleNamespace(getCurrentProgram=lambda: None),
+        project_key=(str(tmp_path), "p1"),
+        source={},
+    )
+    try:
+        # Exhaust the single pool slot.
+        assert ws.checkout_decompiler("p1", None) is None
+        assert ws._decompiler_pool.stats()["in_use"] == 1
+
+        with pytest.raises(TimeoutError, match="Decompiler pool exhausted"):
+            with decompiled(object(), object(), 0, workspace=ws, program_id="p1"):
+                raise AssertionError("must not enter decompiled body when pool is exhausted")
+
+        # Must NOT have double-released the active slot owned by the first holder.
+        assert ws._decompiler_pool.stats()["in_use"] == 1
+    finally:
+        ws.release_decompiler_slot(None)
+        ws._decompiler_pool.dispose_all()
+
+

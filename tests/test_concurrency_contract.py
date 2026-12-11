@@ -898,3 +898,224 @@ def test_program_locks_timeout_stress_never_leaks() -> None:
 
     assert not locks.is_held("p")
 
+
+def test_program_locks_is_write_held_distinguishes_read_write_and_waiting_writer() -> None:
+    locks = ProgramLocks()
+    assert not locks.is_held("p")
+    assert not locks.is_write_held("p")
+
+    with locks.hold_read("p"):
+        assert locks.is_held("p")
+        assert not locks.is_write_held("p")
+
+        writer_entered = threading.Event()
+        writer_release = threading.Event()
+
+        def _writer() -> None:
+            with locks.hold("p"):
+                writer_entered.set()
+                writer_release.wait(2.0)
+
+        t = threading.Thread(target=_writer)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while not locks.is_write_held("p") and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert locks.is_write_held("p")
+        assert not writer_entered.is_set()
+
+    assert writer_entered.wait(2.0)
+    assert locks.is_held("p")
+    assert locks.is_write_held("p")
+    writer_release.set()
+    t.join(timeout=2.0)
+    assert not locks.is_held("p")
+    assert not locks.is_write_held("p")
+
+
+def test_mvcc_bypass_routes_to_main_executor_under_read_lock_and_control_under_write_lock() -> None:
+    import asyncio
+    from ghidra_mcp.registry import ToolDefinition, ToolRegistry
+    from ghidra_mcp.server import InternalToolRunner, _async_handler
+
+    class RecordingExecutor:
+        def __init__(self, label: str) -> None:
+            self.label = label
+            self.calls: list[str] = []
+
+        async def run(self, fn: object, *args: object, **kwargs: object) -> object:
+            self.calls.append(self.label)
+            assert callable(fn)
+            return fn(*args, **kwargs)
+
+    def read_snapshot(program_id: str) -> dict[str, str]:
+        return {"program_id": program_id}
+
+    read_snapshot._can_bypass_program_busy = lambda _args: True  # type: ignore[attr-defined]
+    tool = ToolDefinition(
+        name="snapshot_read",
+        description="输入输出与副作用：只读快照测试。何时使用：测试 MVCC 绕过路由。",
+        handler=read_snapshot,
+        scope="program",
+    )
+
+    locks = ProgramLocks()
+    main_exec = RecordingExecutor("main")
+    ctrl_exec = RecordingExecutor("control")
+
+    wrapped = _async_handler(
+        tool,
+        main_exec,  # type: ignore[arg-type]
+        ctrl_exec,  # type: ignore[arg-type]
+        locks,
+        program_guard=None,
+    )
+
+    registry = ToolRegistry()
+    registry.register(tool)
+    runner = InternalToolRunner(
+        registry,
+        executor=main_exec,  # type: ignore[arg-type]
+        control_executor=ctrl_exec,  # type: ignore[arg-type]
+        program_locks=locks,
+    )
+
+    async def _exercise() -> None:
+        # Shared read lock held -> MUST stay on main executor, NOT control executor.
+        with locks.hold_read("p1"):
+            assert await wrapped(program_id="p1") == {"program_id": "p1"}
+            assert await runner.run_async("snapshot_read", {"program_id": "p1"}) == {
+                "program_id": "p1"
+            }
+        assert len(main_exec.calls) == 2
+        assert len(ctrl_exec.calls) == 0
+
+        # Exclusive write lock held -> MUST route to control executor.
+        with locks.hold("p1"):
+            assert await wrapped(program_id="p1") == {"program_id": "p1"}
+            assert await runner.run_async("snapshot_read", {"program_id": "p1"}) == {
+                "program_id": "p1"
+            }
+        assert len(main_exec.calls) == 2
+        assert len(ctrl_exec.calls) == 2
+
+    asyncio.run(_exercise())
+
+
+def test_control_executor_and_circuit_breaker_adaptive_worker_scaling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import ghidra_mcp.server as server_mod
+
+    assert server_mod._default_control_workers(4) == (8, 4)
+    assert server_mod._default_control_workers(32) == (16, 8)
+    assert server_mod._default_control_workers(64) == (24, 12)
+    assert server_mod._default_control_workers(128) == (24, 12)
+
+    assert server_mod._default_enricher_workers(4) == 4
+    assert server_mod._default_enricher_workers(24) == 12
+    assert server_mod._default_enricher_workers(64) == 16
+
+    monkeypatch.setattr(
+        server_mod,
+        "current_hardware_profile",
+        lambda: SimpleNamespace(effective_cpus=32),
+    )
+    ctrl_auto = server_mod.ControlToolExecutor()
+    breaker_auto = server_mod.PostUnlockCircuitBreaker()
+    try:
+        assert ctrl_auto.max_workers == 16
+        assert ctrl_auto.fast_workers == 8
+        assert breaker_auto.max_workers == 16
+    finally:
+        ctrl_auto.shutdown()
+        breaker_auto.shutdown()
+
+    ctrl_explicit = server_mod.ControlToolExecutor(max_workers=3, fast_workers=2)
+    breaker_explicit = server_mod.PostUnlockCircuitBreaker(max_workers=2)
+    try:
+        assert ctrl_explicit.max_workers == 3
+        assert ctrl_explicit.fast_workers == 2
+        assert breaker_explicit.max_workers == 2
+    finally:
+        ctrl_explicit.shutdown()
+        breaker_explicit.shutdown()
+
+
+def test_run_holding_turn_runs_requires_write_lock_inline_without_executor_hop() -> None:
+    import asyncio
+    from concurrent.futures import Future
+    from ghidra_mcp.registry import ToolDefinition
+    from ghidra_mcp.server import _run_holding_turn
+
+    class SpyExecutor:
+        def __init__(self) -> None:
+            self.run_calls = 0
+
+        async def run(self, fn: object, *args: object, **kwargs: object) -> object:
+            self.run_calls += 1
+            raise AssertionError("_requires_write_lock must run inline without executor.run hop")
+
+        def submit(self, fn: object, *args: object, **kwargs: object) -> Future[object]:
+            fut: Future[object] = Future()
+            assert callable(fn)
+            fut.set_result(fn(*args, **kwargs))
+            return fut
+
+    checker_threads: list[int] = []
+    need_write = False
+
+    def decompile_like(program_id: str) -> str:
+        return f"ok:{program_id}"
+
+    def _checker(bound: dict[str, object]) -> bool:
+        checker_threads.append(threading.get_ident())
+        return need_write
+
+    decompile_like._requires_write_lock = _checker  # type: ignore[attr-defined]
+    tool = ToolDefinition(
+        name="decompile_function",
+        description="输入输出与副作用：只读反编译测试。何时使用：测试内联写锁判定。",
+        handler=decompile_like,
+        scope="program",
+    )
+
+    locks = ProgramLocks()
+    executor = SpyExecutor()
+    caller_tid = threading.get_ident()
+
+    async def _exercise() -> None:
+        nonlocal need_write
+        need_write = False
+        res, mode, _, _ = await _run_holding_turn(
+            executor,  # type: ignore[arg-type]
+            locks,
+            "p1",
+            None,
+            tool,
+            (),
+            {"program_id": "p1"},
+        )
+        assert res == "ok:p1"
+        assert mode == "read"
+
+        need_write = True
+        res2, mode2, _, _ = await _run_holding_turn(
+            executor,  # type: ignore[arg-type]
+            locks,
+            "p1",
+            None,
+            tool,
+            (),
+            {"program_id": "p1"},
+        )
+        assert res2 == "ok:p1"
+        assert mode2 == "write"
+
+    asyncio.run(_exercise())
+    assert executor.run_calls == 0
+    assert checker_threads == [caller_tid, caller_tid]
+    assert not locks.is_held("p1")
+
+

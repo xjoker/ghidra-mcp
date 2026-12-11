@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, Callable, Hashable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -161,6 +162,81 @@ def _write_json_atomically(path: Path, payload: dict[str, object]) -> None:
     _fsync_directory(path.parent)
 
 
+class _KeyedLockEntry:
+    __slots__ = ("lock", "waiters")
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.waiters = 0
+
+
+class KeyedLock:
+    """按 key 细粒度串行化的引用计数互斥锁；不同 key 完全并行，释放后自动回收无引用条目。
+
+    同时实现无参上下文管理器协议（``with lock:``）以向后兼容既有全局调用方；
+    按归档/成员细粒度加锁请使用 ``with lock(key):`` / ``with lock.for_key(key):`` /
+    ``with lock.for_keys(keys):``。
+    """
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        self._entries: dict[Hashable, _KeyedLockEntry] = {}
+        self._global_lock = Lock()
+
+    def _acquire_key(self, key: Hashable) -> _KeyedLockEntry:
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _KeyedLockEntry()
+                self._entries[key] = entry
+            entry.waiters += 1
+        entry.lock.acquire()
+        return entry
+
+    def _release_key(self, key: Hashable, entry: _KeyedLockEntry) -> None:
+        with self._guard:
+            entry.lock.release()
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._entries.get(key) is entry:
+                del self._entries[key]
+
+    @contextmanager
+    def for_key(self, key: Hashable) -> Iterator[None]:
+        entry = self._acquire_key(key)
+        try:
+            yield
+        finally:
+            self._release_key(key, entry)
+
+    @contextmanager
+    def for_keys(self, keys: Iterable[Hashable]) -> Iterator[None]:
+        unique_keys = sorted(set(keys), key=lambda k: (type(k).__qualname__, repr(k)))
+        acquired: list[tuple[Hashable, _KeyedLockEntry]] = []
+        try:
+            for key in unique_keys:
+                entry = self._acquire_key(key)
+                acquired.append((key, entry))
+            yield
+        finally:
+            for key, entry in reversed(acquired):
+                self._release_key(key, entry)
+
+    def __call__(self, key: Hashable) -> AbstractContextManager[None]:
+        return self.for_key(key)
+
+    def __enter__(self) -> bool:
+        return self._global_lock.acquire()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._global_lock.release()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self._global_lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._global_lock.release()
+
+
 class FileStore:
     """`<root>/<file_id>/{data/<name>,meta.json}`；meta.json 存在才表示文件存在。"""
 
@@ -171,13 +247,22 @@ class FileStore:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._inflight: set[str] = set()
         self._lock = Lock()
-        # 串行化“查找已提取的成员，否则提取”，使并发的重复提取仍只产生一个文件。
-        self.extract_lock = Lock()
+        # 按 (file_id, member) / 路径细粒度串行化提取，使无关归档/成员的并发提取真正并行；
+        # 同时保留无参上下文管理器协议以兼容既有 ``with store.extract_lock:`` 调用方。
+        self.extract_lock = KeyedLock()
         self._pending_ttl_seconds = pending_ttl_seconds
         self._max_pending = max_pending
         # 本改动之前存储的文件没有记录格式：首次读取时识别并缓存在内存里，不改写 meta.json。
         self._detected: dict[str, DetectedFormat] = {}
         self._sweep_stale_pending()
+
+    def extract_lock_for(
+        self, file_id: str, member: str | None = None
+    ) -> AbstractContextManager[None]:
+        """返回按 ``(file_id, member)``（或 ``file_id``）划分的细粒度提取锁上下文管理器。"""
+
+        key: tuple[str, str] | str = (file_id, member) if member is not None else file_id
+        return self.extract_lock.for_key(key)
 
     def _sweep_stale_pending(self) -> int:
         """删除超过票据有效期仍未完成的上传槽位，返回仍存活的槽位数。"""

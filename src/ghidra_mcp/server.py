@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse, Response
 from .analysis_jobs import ProgramBusyError
 from .concurrency import ProgramLocks
 from .files import FileTransfer
+from .hardware import current_hardware_profile
 from .observability import (
     ObservabilityManager,
     get_active_observability,
@@ -257,6 +258,23 @@ _FAST_CONTROL_TOOLS = frozenset(
 )
 
 
+def _effective_cpus() -> int:
+    try:
+        return max(1, int(current_hardware_profile().effective_cpus))
+    except Exception:
+        return max(1, int(os.cpu_count() or 8))
+
+
+def _default_control_workers(cpus: int | None = None) -> tuple[int, int]:
+    effective = _effective_cpus() if cpus is None else max(1, int(cpus))
+    return max(8, min(24, effective // 2)), max(4, min(12, effective // 4))
+
+
+def _default_enricher_workers(cpus: int | None = None) -> int:
+    effective = _effective_cpus() if cpus is None else max(1, int(cpus))
+    return max(4, min(16, effective // 2))
+
+
 class ControlToolExecutor:
     """隔离短控制操作，避免同步处理阻塞 MCP 事件循环。
 
@@ -265,13 +283,23 @@ class ControlToolExecutor:
     不会被慢归档提取或并发免锁扫描挤占。
     """
 
-    def __init__(self, *, max_workers: int = 8, fast_workers: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        max_workers: int | None = None,
+        fast_workers: int | None = None,
+    ) -> None:
+        default_max, default_fast = _default_control_workers()
+        resolved_max = default_max if max_workers is None else max(1, int(max_workers))
+        resolved_fast = default_fast if fast_workers is None else max(1, int(fast_workers))
+        self.max_workers = resolved_max
+        self.fast_workers = resolved_fast
         self._executor = ThreadPoolExecutor(
-            max_workers=max_workers,
+            max_workers=resolved_max,
             thread_name_prefix="ghidra-mcp-control",
         )
         self._fast_executor = ThreadPoolExecutor(
-            max_workers=max(1, fast_workers),
+            max_workers=resolved_fast,
             thread_name_prefix="ghidra-mcp-control-fast",
         )
 
@@ -406,7 +434,7 @@ async def _run_holding_turn(
         write_checker = getattr(tool.handler, "_requires_write_lock", None)
         if callable(write_checker):
             bound = _bind_arguments_with_defaults(tool, args, kwargs)
-            if await executor.run(write_checker, bound):
+            if write_checker(bound):
                 is_read = False
     if is_read:
         await locks.acquire_read_async(program_id)
@@ -449,17 +477,21 @@ class PostUnlockCircuitBreaker:
         timeout_seconds: float = _ENRICHER_TIMEOUT_SECONDS,
         failure_threshold: int = _ENRICHER_FAILURE_THRESHOLD,
         recovery_seconds: float = _ENRICHER_RECOVERY_SECONDS,
-        max_workers: int = 4,
+        max_workers: int | None = None,
     ) -> None:
         self.timeout_seconds = float(timeout_seconds)
         self.failure_threshold = max(1, int(failure_threshold))
         self.recovery_seconds = float(recovery_seconds)
+        resolved_workers = (
+            _default_enricher_workers() if max_workers is None else max(1, int(max_workers))
+        )
+        self.max_workers = resolved_workers
         self._lock = Lock()
         self._consecutive_failures = 0
         self._open_until = 0.0
         self._half_open_in_flight = False
         self._executor = ThreadPoolExecutor(
-            max_workers=max(1, int(max_workers)),
+            max_workers=resolved_workers,
             thread_name_prefix="ghidra-mcp-enricher",
         )
 
@@ -824,7 +856,7 @@ class InternalToolRunner:
                         raise
             if not bypassed:
                 if _can_bypass_program_busy(tool, (), call_kwargs):
-                    if self._locks is not None and self._locks.is_held(program_id):
+                    if self._locks is not None and self._locks.is_write_held(program_id):
                         runner_exec: Any = self._control_executor or self._executor
                     else:
                         runner_exec = self._executor or self._control_executor
@@ -983,7 +1015,7 @@ def _async_handler(
                 raise
         if _can_bypass_program_busy(tool, args, kwargs):
             t0 = monotonic()
-            runner = control_executor if locks.is_held(program_id) else executor
+            runner = control_executor if locks.is_write_held(program_id) else executor
             token = _IN_BUSY_BYPASS.set(True)
             try:
                 res = await runner.run(tool.handler, *args, **kwargs)

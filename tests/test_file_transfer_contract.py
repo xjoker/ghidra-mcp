@@ -654,3 +654,83 @@ def test_delete_removes_the_slot_atomically_so_a_later_upload_sees_it_gone(
     with pytest.raises(FileNotFoundInStoreError):
         anyio.run(upload)
     assert list((tmp_path / "files").iterdir()) == []
+
+
+def test_file_store_extract_lock_parallelizes_unrelated_keys_and_serializes_same_key(
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    from ghidra_mcp.files import FileStore, KeyedLock
+
+    store = FileStore(tmp_path / "files")
+    assert isinstance(store.extract_lock, KeyedLock)
+
+    # 1. Unrelated (file_id, member) keys run truly in parallel (Barrier(2) would deadlock if serialized).
+    barrier = threading.Barrier(2, timeout=2.0)
+    errors: list[BaseException] = []
+
+    def _hold_key(file_id: str, member: str) -> None:
+        try:
+            with store.extract_lock_for(file_id, member):
+                barrier.wait()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_hold_key, args=("file_a", "Payload/App.app/App"))
+    t2 = threading.Thread(target=_hold_key, args=("file_b", "lib/arm64-v8a/libfoo.so"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert not errors
+
+    # 2. Same key is strictly serialized.
+    events: list[str] = []
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    def _first() -> None:
+        with store.extract_lock(("file_a", "classes.dex")):
+            events.append("first_enter")
+            first_entered.set()
+            release_first.wait(2.0)
+            events.append("first_exit")
+
+    def _second() -> None:
+        assert first_entered.wait(2.0)
+        with store.extract_lock(("file_a", "classes.dex")):
+            events.append("second_enter")
+
+    ta = threading.Thread(target=_first)
+    tb = threading.Thread(target=_second)
+    ta.start()
+    tb.start()
+    assert first_entered.wait(2.0)
+    time.sleep(0.03)
+    assert events == ["first_enter"]
+    release_first.set()
+    ta.join(timeout=2.0)
+    tb.join(timeout=2.0)
+    assert events == ["first_enter", "first_exit", "second_enter"]
+
+    # 3. Multi-key locking in opposite orders does not deadlock.
+    def _multi(keys: list[tuple[str, str]]) -> None:
+        for _ in range(20):
+            with store.extract_lock.for_keys(keys):
+                pass
+
+    tm1 = threading.Thread(target=_multi, args=([("f1", "a"), ("f1", "b")],))
+    tm2 = threading.Thread(target=_multi, args=([("f1", "b"), ("f1", "a")],))
+    tm1.start()
+    tm2.start()
+    tm1.join(timeout=2.0)
+    tm2.join(timeout=2.0)
+    assert not tm1.is_alive() and not tm2.is_alive()
+
+    # 4. Backward-compatible global context manager still works and entries are garbage-collected.
+    with store.extract_lock:
+        pass
+    assert store.extract_lock._entries == {}
+

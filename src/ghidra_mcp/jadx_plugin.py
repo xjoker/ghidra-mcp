@@ -628,7 +628,10 @@ class JadxPlugin:
         cleaned_path = first_path.strip()
 
         resolved_sha: str | None = None
-        if file_store is not None:
+        by_sha_match = re.search(r"/by-sha/([0-9a-fA-F]{64})(?:\.[^/]+)?$", cleaned_path)
+        if by_sha_match:
+            resolved_sha = _normalize_sha256(by_sha_match.group(1))
+        if resolved_sha is None and file_store is not None:
             match = _INPUT_PATH_FILE_ID_RE.search(cleaned_path)
             if match:
                 fid = match.group(1)
@@ -640,10 +643,21 @@ class JadxPlugin:
                 except Exception:
                     resolved_sha = None
 
+        load_state = str(payload.get("load_state") or "").strip().lower()
+        is_loaded_now = load_state == "loaded" or (
+            payload.get("apk_loaded") is True and load_state not in {"loading", "warming"}
+        )
+
         with self._lock:
             if slot.loaded_path is None:
                 slot.loaded_path = cleaned_path
-            if resolved_sha and slot.loaded_sha256 is None and not slot.reloading:
+            if is_loaded_now and slot.pending_sha256 and not slot.reloading:
+                promoted = resolved_sha or slot.pending_sha256
+                slot.loaded_sha256 = promoted
+                slot.cached_sha256s.add(promoted)
+                slot.pending_sha256 = None
+                slot.generation += 1
+            elif resolved_sha and slot.loaded_sha256 is None and not slot.reloading and is_loaded_now:
                 slot.loaded_sha256 = resolved_sha
                 slot.cached_sha256s.add(resolved_sha)
 
@@ -838,6 +852,81 @@ class JadxPlugin:
         wait_ready: bool,
         wait_seconds: float | None,
     ) -> dict[str, Any]:
+        # If another healthy slot already has a pending background load for this
+        # exact sha256 (e.g. previous wait_seconds elapsed while large APK kept
+        # loading), poll THAT slot instead of dispatching a duplicate load!
+        pending_slot: JadxInstanceSlot | None = None
+        if mode == "replace" and norm_sha:
+            with self._lock:
+                for candidate in self._instances:
+                    if candidate.pending_sha256 == norm_sha and self._is_slot_healthy_locked(candidate):
+                        pending_slot = candidate
+                        break
+
+        if pending_slot is not None:
+            eff_wait = (
+                DEFAULT_LOAD_WAIT_SECONDS
+                if wait_seconds is None
+                else max(0.05, float(wait_seconds))
+            )
+            outcome, health_payload = await self._poll_load_ready(
+                pending_slot,
+                wait_seconds=eff_wait if wait_ready else 0.05,
+            )
+            if outcome == "loaded":
+                with self._lock:
+                    pending_slot.loaded_sha256 = norm_sha
+                    pending_slot.cached_sha256s.add(norm_sha)
+                    pending_slot.pending_sha256 = None
+                    pending_slot.loaded_path = pending_slot.loaded_path or path
+                    pending_slot.generation += 1
+                    pending_slot.last_used_ts = self._clock()
+                    pending_slot.warmup_status = "loaded"
+                if health_payload:
+                    self._update_slot_from_payload(pending_slot, health_payload)
+                return {
+                    "ok": True,
+                    "already_loaded": True,
+                    "instance_id": pending_slot.instance_id,
+                    "url": pending_slot.url,
+                    "sha256": pending_slot.loaded_sha256,
+                    "loaded_path": pending_slot.loaded_path or path,
+                    "package_name": pending_slot.package_name,
+                    "warmup_status": pending_slot.warmup_status,
+                    "generation": pending_slot.generation,
+                }
+            if outcome == "oom":
+                return {
+                    "ok": False,
+                    "status": "oom",
+                    "instance_id": pending_slot.instance_id,
+                    "error": "oom_detected",
+                    "restart_required": True,
+                }
+            if outcome == "failed":
+                with self._lock:
+                    pending_slot.pending_sha256 = None
+                    pending_slot.warmup_status = "failed"
+                return {
+                    "ok": False,
+                    "status": "load_failed",
+                    "instance_id": pending_slot.instance_id,
+                    "error": str(
+                        health_payload.get("last_reload_error")
+                        or health_payload.get("load_error")
+                        or "load_failed"
+                    ),
+                }
+            return {
+                "ok": False,
+                "status": "warming",
+                "retry_after": 3.0,
+                "instance_id": pending_slot.instance_id,
+                "sha256": norm_sha,
+                "loaded_path": path,
+                "detail": health_payload,
+            }
+
         slot = self._select_instance_for_load(norm_sha)
         if slot is None:
             with self._lock:

@@ -14,3 +14,5 @@ data/*
 bench-results/
 .audit/
 HANDOFF.md
+sidecar/unidbg/target/
+sidecar/unidbg/unidbg-upstream.tar.gz

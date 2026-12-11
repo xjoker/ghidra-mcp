@@ -17,7 +17,7 @@ services:
     cpus: 1.5
     pids_limit: 64
     tmpfs:
-      - /tmp:size=256m,noexec,nosuid
+      - /tmp:rw,exec,nosuid,nodev,size=256m
     environment:
       UNIDBG_SOCKET_DIR: /run/unidbg
       UNIDBG_OUTBOX_DIR: /outbox

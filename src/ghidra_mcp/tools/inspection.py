@@ -200,6 +200,29 @@ def _read_program_bytes(
     raise ToolInputError(f"无法从程序内存读取地址：{address}")
 
 
+def _is_call_flow_ref(ref: Any) -> bool:
+    """True when a CodeBlockReference's flow type is a call (must not become a CFG jump edge)."""
+    get_flow = getattr(ref, "getFlowType", None)
+    if not callable(get_flow):
+        return False
+    try:
+        flow = get_flow()
+        is_call = getattr(flow, "isCall", None)
+        return bool(is_call()) if callable(is_call) else False
+    except Exception:
+        return False
+
+
+def _program_image_base(program: Any) -> int | None:
+    get_base = getattr(program, "getImageBase", None)
+    if not callable(get_base):
+        return None
+    try:
+        return _parse_int_address(get_base())
+    except Exception:
+        return None
+
+
 def _extract_basic_blocks_for_strip(
     program: Any, function: Any
 ) -> list[ollvm_strip.BasicBlockNode]:
@@ -223,6 +246,9 @@ def _extract_basic_blocks_for_strip(
             dests = block.getDestinations(TaskMonitor.DUMMY)
             while dests.hasNext():
                 ref = dests.next()
+                if _is_call_flow_ref(ref):
+                    # Call edges are not intra-procedural control flow (BL/BLR keep falling through).
+                    continue
                 dest_addr = ref.getDestinationAddress()
                 if dest_addr is not None and body.contains(dest_addr):
                     succs.append(int(dest_addr.getOffset()))
@@ -800,6 +826,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 zero_write_bss_guards=bss_guards,
                 memory=_read_mem_ro,
                 valid_target_ranges=exec_ranges or None,
+                image_base=_program_image_base(program),
             )
             t3 = time.perf_counter()
             payload = stripped.to_dict(compact=not bool(include_details))

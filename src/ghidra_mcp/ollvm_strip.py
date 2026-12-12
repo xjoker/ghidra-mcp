@@ -1766,6 +1766,27 @@ def _eval_block_local(
     )
 
 
+_RMW_DST_MNEMONICS = frozenset({"MOVK", "BFI", "BFXIL", "BFM", "INS"})
+_OPERAND_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _operand_read_regs(op: str) -> set[str]:
+    """Return canonical registers read by ``op``, including memory addressing components.
+
+    Handles plain registers (``x9``), shifted/extended registers, and memory operands such as
+    ``[x8, x9, lsl #3]``, ``[x8, #0x10]!``, ``[x8], #8`` or x86 ``[rax+rcx*8]``.
+    """
+    direct = _canon_reg(op)
+    if direct is not None:
+        return {direct}
+    regs: set[str] = set()
+    for token in _OPERAND_TOKEN_RE.findall(op):
+        r = _canon_reg(token)
+        if r is not None:
+            regs.add(r)
+    return regs
+
+
 def _strip_state_instructions(
     block: BasicBlockNode,
     eval_res: _BlockEvalResult,
@@ -1794,9 +1815,15 @@ def _strip_state_instructions(
         ops = _split_operands(insn.operands)
         read_ops = ops if mn in (_CMP_MNEMONICS | _STORE_MNEMONICS | _CALL_MNEMONICS) else ops[1:]
         for op in read_ops:
-            r = _canon_reg(op)
-            if r is not None:
-                kept_reads.add(r)
+            kept_reads.update(_operand_read_regs(op))
+        # Memory destination operands (e.g. x86 ``mov [rax+rcx*8], ebx``) read their address regs.
+        if ops and ops[0] not in read_ops and "[" in ops[0]:
+            kept_reads.update(_operand_read_regs(ops[0]))
+        # Read-modify-write moves (MOVK / BFI-style inserts) read their destination too.
+        if mn in _RMW_DST_MNEMONICS and ops:
+            r0 = _canon_reg(ops[0])
+            if r0 is not None:
+                kept_reads.add(r0)
 
     safe_strip: set[int] = set()
     for idx in to_strip:

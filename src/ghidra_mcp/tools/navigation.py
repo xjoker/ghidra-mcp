@@ -133,6 +133,113 @@ def _read_from_ghidra_file_bytes(file_bytes_obj: Any, file_offset: int, length: 
     return None
 
 
+_STRUCTURED_FORMAT_MARKERS = ("mach-o", "macho", "elf", "portable executable", "(pe)", "coff", "dyld")
+
+
+def _is_structured_container_format(program: Any) -> bool:
+    """True for segmented container formats (Mach-O/ELF/PE...) where ``VA - image_base`` != file offset.
+
+    For those formats the raw-file offset must come from the memory block's source info
+    (``MemoryBlockSourceInfo.getFileBytesOffset``); guessing via ``VA - image_base`` would return
+    bytes from an unrelated segment/section.
+    """
+    if program is None:
+        return False
+    get_fmt = getattr(program, "getExecutableFormat", None)
+    if not callable(get_fmt):
+        return False
+    try:
+        fmt = str(get_fmt() or "").strip().lower()
+    except Exception:
+        return False
+    if not fmt:
+        return False
+    padded = f" {fmt} "
+    return any(marker in padded for marker in _STRUCTURED_FORMAT_MARKERS) or fmt == "pe"
+
+
+_FIXUP_CTX_CACHE: dict[tuple[int, str, int], Any] = {}
+_FIXUP_CTX_CACHE_MAX = 32
+_FIXUP_MAX_SLOTS = 512
+
+
+def _chained_fixup_context(workspace: Any, program_id: str, api: Any, program: Any, mirror: Any) -> Any:
+    """Build (and cache per program generation) a read-only Mach-O chained-fixup decode context."""
+    from .. import objc_chained, search_index
+
+    try:
+        gen = int(search_index.get_program_generation(program_id))
+    except Exception:
+        gen = 0
+    key = (id(workspace), program_id, gen)
+    if key in _FIXUP_CTX_CACHE:
+        return _FIXUP_CTX_CACHE[key]
+    try:
+        ctx = objc_chained.build_context_from_program(program, api=api, mirror=mirror)
+    except Exception:
+        ctx = None
+    if len(_FIXUP_CTX_CACHE) >= _FIXUP_CTX_CACHE_MAX:
+        _FIXUP_CTX_CACHE.pop(next(iter(_FIXUP_CTX_CACHE)), None)
+    _FIXUP_CTX_CACHE[key] = ctx
+    return ctx
+
+
+def _annotate_chained_fixups(ctx: Any, start_va: int, data: bytes) -> dict[str, object]:
+    """Decode 8-byte aligned pointer slots in ``data`` as Mach-O chained fixups (raw bytes untouched)."""
+    from .. import objc_chained
+
+    has_fixups = ctx is not None and (
+        getattr(ctx, "pointer_format", None) is not None or bool(getattr(ctx, "segment_formats", ()))
+    )
+    if not has_fixups:
+        return {"fixup_format": None, "resolved_fixups": []}
+    fixups: list[dict[str, object]] = []
+    first = (-start_va) % 8
+    big = bool(getattr(ctx, "big_endian", False))
+    truncated = False
+    formats_seen: set[int] = set()
+    for off in range(first, len(data) - 7, 8):
+        if len(fixups) >= _FIXUP_MAX_SLOTS:
+            truncated = True
+            break
+        raw = int.from_bytes(data[off : off + 8], "big" if big else "little")
+        if raw == 0:
+            continue
+        slot_va = start_va + off
+        fmt = ctx.pointer_format_for(slot_va)
+        if fmt is None:
+            continue
+        formats_seen.add(int(fmt))
+        entry: dict[str, object] = {"slot": f"0x{slot_va:x}", "offset": off, "raw": f"0x{raw:016x}"}
+        is_arm64e = fmt in objc_chained._ARM64E_FORMATS
+        is_bind = bool((raw >> 62) & 1) if is_arm64e else bool((raw >> 63) & 1)
+        if is_bind and (raw >> 48) != 0:
+            entry["kind"] = "bind"
+            ordinal_mask = 0xFFFF if is_arm64e and fmt != objc_chained.DYLD_CHAINED_PTR_ARM64E_USERLAND24 else 0xFFFFFF
+            entry["ordinal"] = int(raw & ordinal_mask)
+            fixups.append(entry)
+            continue
+        target = objc_chained.decode_chained_pointer(
+            raw,
+            image_base=int(getattr(ctx, "image_base", 0) or 0),
+            slide=int(getattr(ctx, "slide", 0) or 0),
+            mapped_ranges=getattr(ctx, "mapped_ranges", ()) or (),
+            pointer_format=fmt,
+        )
+        if target is None:
+            continue
+        entry["kind"] = "auth_rebase" if is_arm64e and (raw >> 63) & 1 else "rebase"
+        entry["target"] = f"0x{target:x}"
+        fixups.append(entry)
+    out: dict[str, object] = {
+        "fixup_format": sorted(formats_seen)[0] if len(formats_seen) == 1 else sorted(formats_seen) or None,
+        "resolved_fixups": fixups,
+    }
+    if truncated:
+        out["resolved_fixups_truncated"] = True
+    return out
+
+
 def _try_raw_file_fallback(
     workspace: Any,
     program_id: str,
@@ -255,7 +362,11 @@ def _try_raw_file_fallback(
     except OSError:
         return None
 
-    if resolved_file_offset is None and addr_off is not None:
+    if (
+        resolved_file_offset is None
+        and addr_off is not None
+        and not _is_structured_container_format(program)
+    ):
         image_base_off: int | None = None
         if program is not None:
             get_base = getattr(program, "getImageBase", None)
@@ -343,6 +454,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         unit_size: int = 8,
         byte_order: str = "little",
         file_fallback: bool = False,
+        resolve_fixups: bool = False,
     ) -> dict[str, object]:
         if not 1 <= length <= 1_048_576:
             raise ToolInputError("length 必须在 1 到 1048576 之间")
@@ -397,6 +509,16 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "length": len(data),
             "hex": data.hex(),
         }
+        if resolve_fixups:
+            start_va = _parse_addr_offset(resolved_text)
+            if start_va is not None:
+                try:
+                    fx_api = workspace.get(program_id)
+                    fx_program = fx_api.getCurrentProgram()
+                    fx_ctx = _chained_fixup_context(workspace, program_id, fx_api, fx_program, mirror)
+                    result.update(_annotate_chained_fixups(fx_ctx, start_va, data))
+                except Exception:
+                    result.update({"fixup_format": None, "resolved_fixups": []})
         if used_raw_file_fallback:
             result["source"] = "raw_file_fallback"
             result["warning"] = (
@@ -895,7 +1017,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "memory_read",
             """从程序内存读取有界字节序列。
 
-输入输出与副作用：输入程序会话标识、地址和长度；默认返回十六进制字节；可选解释最多 4096 字节为 ASCII 和指定字节序的 1/2/4/8 字节无符号值；只读，原始读取最多 1 MiB。
+输入输出与副作用：输入程序会话标识、地址和长度；默认返回十六进制字节；可选解释最多 4096 字节为 ASCII 和指定字节序的 1/2/4/8 字节无符号值；可选 resolve_fixups=true 时对 Mach-O chained fixups（LC_DYLD_CHAINED_FIXUPS）的 8 字节指针槽附加 resolved_fixups（slot/raw/kind/target，rebase 解码为真实 VA，bind 给出 ordinal），原始 hex 字节保持不变；只读，原始读取最多 1 MiB。
 
 何时使用：需要原始字节、字符串线索、整数或指针候选时调用；只需查看内存布局时改用 memory_blocks_list，机器指令用 instructions_list。
 """,

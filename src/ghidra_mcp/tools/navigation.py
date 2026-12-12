@@ -452,6 +452,88 @@ def _assert_not_busy_for_fallback(workspace: Any, program_id: str) -> None:
             )
 
 
+def _uninitialized_block_at(api: Any, address: Any) -> tuple[Any, int | None] | None:
+    """Return ``(block, bytes_remaining)`` when *address* lies in a mapped but
+    uninitialized memory block (e.g. ``.bss``); ``None`` otherwise."""
+    try:
+        program = api.getCurrentProgram()
+        memory = program.getMemory()
+        block = memory.getBlock(address)
+    except Exception:
+        return None
+    if block is None:
+        return None
+    is_init = getattr(block, "isInitialized", None)
+    if not callable(is_init):
+        return None
+    try:
+        if bool(is_init()):
+            return None
+    except Exception:
+        return None
+    remaining: int | None = None
+    try:
+        end = block.getEnd()
+        sub_fn = getattr(end, "subtract", None)
+        if callable(sub_fn):
+            remaining = int(sub_fn(address)) + 1
+        else:
+            e_off = _parse_addr_offset(end)
+            s_off = _parse_addr_offset(address)
+            if e_off is not None and s_off is not None:
+                remaining = e_off - s_off + 1
+    except Exception:
+        remaining = None
+    if remaining is not None and remaining <= 0:
+        return None
+    return block, remaining
+
+
+_DISASM_UNFILTERED_MAX_LENGTH = 65_536
+_DISASM_FILTERED_MAX_LENGTH = 131_072
+_DISASM_LEGACY_MAX_LENGTH = 16_384
+_DISASM_CHUNK_BYTES = 16_384
+_DISASM_LARGE_DEFAULT_MAX_INSTRUCTIONS = 2_000
+_DISASM_HINT_THRESHOLD = 200
+_DISASM_EXTRACT_MAX_MNEMONICS = 64
+_DISASM_EXTRACT_MAX_MATCHES = 1_000
+_MNEMONIC_RE = re.compile(r"^[a-z0-9_.]{1,24}$")
+
+
+def _normalize_extract(extract: Any) -> tuple[frozenset[str], int, int] | None:
+    if extract is None:
+        return None
+    if not isinstance(extract, dict):
+        raise ToolInputError("extract 必须是对象，例如 {\"mnemonics\": [\"bl\"], \"window\": 2}")
+    unknown = set(extract) - {"mnemonics", "window", "max_matches"}
+    if unknown:
+        raise ToolInputError("extract 仅支持 mnemonics、window、max_matches 字段")
+    raw = extract.get("mnemonics")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= _DISASM_EXTRACT_MAX_MNEMONICS:
+        raise ToolInputError("extract.mnemonics 必须是 1 到 64 个助记符字符串")
+    mnemonics: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ToolInputError("extract.mnemonics 只能包含字符串")
+        token = item.strip().lower()
+        if not _MNEMONIC_RE.match(token):
+            raise ToolInputError("extract.mnemonics 中的助记符格式无效（仅允许字母、数字、_ 与 .，最长 24 字符）")
+        mnemonics.add(token)
+    window = extract.get("window", 2)
+    if isinstance(window, bool) or not isinstance(window, int) or not 0 <= window <= 10:
+        raise ToolInputError("extract.window 必须在 0 到 10 之间")
+    max_matches = extract.get("max_matches", 200)
+    if (
+        isinstance(max_matches, bool)
+        or not isinstance(max_matches, int)
+        or not 1 <= max_matches <= _DISASM_EXTRACT_MAX_MATCHES
+    ):
+        raise ToolInputError("extract.max_matches 必须在 1 到 1000 之间")
+    return frozenset(mnemonics), window, max_matches
+
+
 def _function_json(function: Any) -> dict[str, object]:
     return {
         "name": str(function.getName()),
@@ -504,6 +586,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         resolved_text: str
         data: bytes
         used_raw_file_fallback = False
+        uninitialized_meta: dict[str, object] | None = None
         mirrored = (
             memory_cache.read_bytes_from_mirror(mirror, address, length)
             if mirror is not None
@@ -519,7 +602,24 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             try:
                 raw_bytes = api.getBytes(resolved, length)
             except Exception as exc:
-                if _is_memory_access_error(exc):
+                uninit = _uninitialized_block_at(api, resolved) if _is_memory_access_error(exc) else None
+                if uninit is not None:
+                    block, remaining = uninit
+                    fill_len = length if remaining is None else min(length, remaining)
+                    data = bytes(fill_len)
+                    try:
+                        block_name = str(block.getName())
+                    except Exception:
+                        block_name = None
+                    uninitialized_meta = {
+                        "initialized": False,
+                        "zero_filled": True,
+                        "block_name": block_name,
+                        "note": "Mapped uninitialized section (.bss); runtime memory may differ.",
+                    }
+                    if fill_len < length:
+                        uninitialized_meta["truncated_at_block_end"] = True
+                elif _is_memory_access_error(exc):
                     if file_fallback:
                         fallback_data = _try_raw_file_fallback(
                             workspace, program_id, api, resolved, length
@@ -544,6 +644,8 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "length": len(data),
             "hex": data.hex(),
         }
+        if uninitialized_meta is not None:
+            result.update(uninitialized_meta)
         if resolve_fixups:
             start_va = _parse_addr_offset(resolved_text)
             if start_va is not None:
@@ -931,7 +1033,11 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         length_bytes: int | None = None,
         filter_pattern: str | None = None,
         context_lines: int = 2,
+        extract: dict | None = None,
     ) -> dict[str, object]:
+        extract_spec = _normalize_extract(extract)
+        has_filter = filter_pattern is not None and bool(str(filter_pattern).strip())
+        selective = has_filter or extract_spec is not None
         target_address = address if address is not None else start
         if target_address is None or not str(target_address).strip():
             raise ToolInputError("必须提供 address 或 start")
@@ -972,15 +1078,23 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         else:
             effective_length = 64
 
+        max_length = _DISASM_FILTERED_MAX_LENGTH if selective else _DISASM_UNFILTERED_MAX_LENGTH
         if (
             isinstance(effective_length, bool)
             or not isinstance(effective_length, int)
-            or not 1 <= effective_length <= 16384
+            or not 1 <= effective_length <= max_length
         ):
-            raise ToolInputError("length 必须在 1 到 16384 之间")
+            if selective:
+                raise ToolInputError("length 必须在 1 到 131072 之间（已提供 filter_pattern/extract）")
+            raise ToolInputError(
+                "length 必须在 1 到 65536 之间（未过滤）；提供 filter_pattern 或 extract 时最大 131072"
+            )
 
         if max_instructions is None:
-            effective_max_instructions = max(64, min(4096, effective_length))
+            if effective_length <= _DISASM_LEGACY_MAX_LENGTH:
+                effective_max_instructions = max(64, min(4096, effective_length))
+            else:
+                effective_max_instructions = _DISASM_LARGE_DEFAULT_MAX_INSTRUCTIONS
         else:
             if (
                 isinstance(max_instructions, bool)
@@ -1009,9 +1123,16 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         cursor = resolved
         consumed = 0
         instructions: list[dict[str, object]] = []
+        next_strs: list[str | None] = []
         stop_reason: str | None = None
 
-        while consumed < effective_length and len(instructions) < effective_max_instructions:
+        # Selective modes (filter/extract) scan the whole requested range and only
+        # cap the *returned* rows; unfiltered mode caps the scan itself so the
+        # response stays bounded.  The loop walks the range incrementally, so
+        # large ranges are processed as consecutive 16 KiB chunks without any
+        # single oversized read.
+        scan_limit = effective_length if selective else effective_max_instructions
+        while consumed < effective_length and len(instructions) < scan_limit:
             if start_block is not None:
                 contains_fn = getattr(start_block, "contains", None)
                 if callable(contains_fn):
@@ -1070,32 +1191,78 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             consumed += ins_len
             add_fn = getattr(cursor, "add", None)
             if not callable(add_fn):
+                next_strs.append(None)
                 if consumed < effective_length:
                     stop_reason = "end_of_block"
                 break
             try:
                 cursor = add_fn(ins_len)
             except Exception:
+                next_strs.append(None)
                 stop_reason = "end_of_block"
                 break
+            next_strs.append(str(cursor))
 
         if stop_reason is None:
             if consumed >= effective_length:
                 stop_reason = "length_reached"
-            elif len(instructions) >= effective_max_instructions:
+            elif len(instructions) >= scan_limit:
                 stop_reason = "max_instructions"
             else:
                 stop_reason = "end_of_block"
 
         complete = stop_reason == "length_reached"
         truncated = stop_reason == "max_instructions" or (
-            consumed < effective_length and len(instructions) >= effective_max_instructions
+            consumed < effective_length and len(instructions) >= scan_limit
         )
         next_address = str(cursor) if (truncated or not complete) else None
 
         total_scanned = len(instructions)
+        scanned_rows = instructions
         filter_meta: dict[str, object] = {}
-        if filter_pattern is not None and str(filter_pattern).strip():
+        extract_meta: dict[str, object] = {}
+        if extract_spec is not None:
+            wanted_mnemonics, window, max_matches = extract_spec
+            match_indices: list[int] = []
+            extract_capped = False
+            for idx, item in enumerate(scanned_rows):
+                if str(item.get("mnemonic", "")).strip().lower() in wanted_mnemonics:
+                    if len(match_indices) >= max_matches:
+                        extract_capped = True
+                        break
+                    match_indices.append(idx)
+            matches: list[dict[str, object]] = []
+            extract_keep: set[int] = set()
+            for idx in match_indices:
+                lo = max(0, idx - window)
+                hi = min(total_scanned - 1, idx + window)
+                extract_keep.update(range(lo, hi + 1))
+                item = scanned_rows[idx]
+                matches.append(
+                    {
+                        "address": item.get("address"),
+                        "mnemonic": item.get("mnemonic"),
+                        "text": item.get("text"),
+                        "context": [
+                            f"{scanned_rows[i].get('address')}: {scanned_rows[i].get('text')}"
+                            for i in range(lo, hi + 1)
+                        ],
+                    }
+                )
+            extract_meta = {
+                "extract": {
+                    "mnemonics": sorted(wanted_mnemonics),
+                    "window": window,
+                    "max_matches": max_matches,
+                },
+                "matches": matches,
+                "match_count": len(matches),
+                "matches_truncated": extract_capped,
+                "total_instructions_scanned": total_scanned,
+            }
+            if not has_filter:
+                instructions = [scanned_rows[i] for i in sorted(extract_keep)]
+        if has_filter:
             pat_text = str(filter_pattern)
             try:
                 regex = re.compile(pat_text, re.IGNORECASE)
@@ -1120,6 +1287,34 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 "total_instructions_scanned": total_scanned,
             }
 
+        rows_truncated = False
+        if selective and len(instructions) > effective_max_instructions:
+            rows_truncated = True
+            last_kept = instructions[effective_max_instructions - 1]
+            instructions = instructions[:effective_max_instructions]
+            last_index = next(
+                (i for i, row in enumerate(scanned_rows) if row is last_kept), None
+            )
+            if last_index is not None and next_strs[last_index] is not None:
+                next_address = next_strs[last_index]
+            truncated = True
+
+        hint: str | None = None
+        if rows_truncated:
+            hint = (
+                "返回行数已达 max_instructions 上限；收窄 filter_pattern/extract.mnemonics，"
+                "或从 next_address 继续。"
+            )
+        elif not selective and (
+            len(instructions) > _DISASM_HINT_THRESHOLD or truncated
+        ):
+            hint = (
+                "大范围反汇编建议使用 filter_pattern 或 extract={\"mnemonics\": [\"bl\", \"blr\"]}"
+                "（最大 131072 字节），或使用 inspect(kind='call_sites') 获取调用点。"
+            )
+
+        chunks = max(1, -(-consumed // _DISASM_CHUNK_BYTES)) if consumed else 0
+
         return {
             "requested_address": str(resolved),
             "length": effective_length,
@@ -1133,6 +1328,9 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "stop_reason": stop_reason,
             "stopped_reason": None if complete else stop_reason,
             "next_address": next_address,
+            "chunks": chunks,
+            **({"hint": hint} if hint else {}),
+            **extract_meta,
             **filter_meta,
             "instructions": instructions,
         }
@@ -1162,7 +1360,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "disassemble_range",
             """只读反汇编指定地址起连续字节范围的机器指令（即使地址不在任何 Ghidra 函数或未建立指令单元也可反汇编）。
 
-输入输出与副作用：输入程序会话标识、起始地址（或 start/end 别名）、length（默认 64，最大 16384 字节）与可选 max_instructions（默认自动按 max(64, min(4096, length)) 计算，最大 4096 条）；优先读取既有 Listing 指令，对未定义/OLLVM 平坦化孤立代码块使用只读 PseudoDisassembler 即时解码，不修改程序数据库也无需写锁；返回每条指令的地址、长度、原始字节、助记符、文本、流类型与来源，以及显式 complete、truncated、stop_reason 与 next_address。
+输入输出与副作用：输入程序会话标识、起始地址（或 start/end 别名）、length/length_bytes（默认 64；未过滤最大 65536 字节，提供 filter_pattern 或 extract 时最大 131072 字节，内部按 16 KiB 分块扫描）与可选 max_instructions（length≤16384 时默认 max(64, min(4096, length))，更大范围默认 2000，最大 4096 条；超限时返回 truncated、next_address 与 hint）；可选 filter_pattern（正则，配合 context_lines）与 extract={"mnemonics": ["bl","blr","adrp"], "window": 2, "max_matches": 200}（按小写助记符精确匹配，返回 matches 及 window 行上下文）；优先读取既有 Listing 指令，对未定义/OLLVM 平坦化孤立代码块使用只读 PseudoDisassembler 即时解码，不修改程序数据库也无需写锁；返回每条指令的地址、长度、原始字节、助记符、文本、流类型与来源，以及显式 complete、truncated、stop_reason 与 next_address。
 
 何时使用：在 ghidra_exec 或分析 OLLVM 孤立基本块、未定义函数区域、shellcode 或间接跳转目标时直接查看指令；查看已定义函数内指令分页改用 instructions_list。
 """,

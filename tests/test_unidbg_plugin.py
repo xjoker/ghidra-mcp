@@ -2178,8 +2178,8 @@ def test_row43_disassemble_range_pseudo_disassembler_and_row45_hex_normalization
     assert dis["instructions"][0]["address"] == "0018ba14"
     assert dis["instructions"][1]["address"] == "0018ba18"
 
-    with pytest.raises(ToolInputError, match="1 到 16384"):
-        by_name["disassemble_range"]("p1", "0x18ba14", length=16385)
+    with pytest.raises(ToolInputError, match="1 到 65536"):
+        by_name["disassemble_range"]("p1", "0x18ba14", length=65537)
 
 
 def test_row44_ollvm_deobfuscate_unassigned_block_actionable_error() -> None:

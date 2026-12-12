@@ -213,9 +213,9 @@ def test_disassemble_range_caps_aliases_and_stop_reasons(monkeypatch: pytest.Mon
     assert res_big["count"] == 4096
     assert res_big["bytes_disassembled"] == 16384
 
-    # 1b. Cap enforcement (> 16384 and > 4096)
-    with pytest.raises(ToolInputError, match="16384"):
-        dis("p1", address="0x1000", length=16385)
+    # 1b. Cap enforcement (> 65536 unfiltered since opt59 and > 4096)
+    with pytest.raises(ToolInputError, match="65536"):
+        dis("p1", address="0x1000", length=65537)
     with pytest.raises(ToolInputError, match="4096"):
         dis("p1", address="0x1000", length=64, max_instructions=4097)
 

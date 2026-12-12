@@ -143,8 +143,11 @@ def test_pre_state_memory_writes_native_hooks_validated_and_forwarded(uds_dir: P
     assert job["memory_writes"] == [{"address": "0x1000", "value_hex": "aabb"}]
     assert job["pre_state"]["registers"] == {"x0": "0x5"}
     assert job["pre_state"]["memory_writes"] == [{"address": "0x8", "value_hex": "01"}]
-    assert job["native_hooks"]["skip"] == [{"address": "0x20"}, {"address": "0x24"}]
-    assert job["native_hooks"]["replace"][0] == {"address": "0x1", "return_value": 7}
+    assert job["native_hooks"] == [
+        {"address": "0x1", "action": "replace", "ret_value": 7},
+        {"address": "0x20", "action": "skip"},
+        {"address": "0x24", "action": "skip"},
+    ]
     assert job["thumb"] is True and job["deterministic_env"] is True
 
 

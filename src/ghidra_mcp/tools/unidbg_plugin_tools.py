@@ -1615,7 +1615,8 @@ def _normalize_max_trace_entries(raw: Any) -> int | None:
 
 _ALLOWED_ARG_TYPES = frozenset(
     {
-        "int", "long", "ptr", "str", "cstr", "buffer", "bytes", "hex", "base64", "out_buf", "null",
+        "int", "int32", "int64", "long", "ptr", "str", "cstr", "cstring",
+        "buffer", "bytes", "hex", "base64", "out_buf", "null",
         "jni_env", "jstring", "jbytearray", "jintarray", "jobjectarray", "jstringarray",
     }
 )
@@ -1629,13 +1630,13 @@ _ALLOWED_EXTRA_KEYS = frozenset(
         "max_trace_entries", "address_space", "ghidra_image_base", "arch", "platform", "target", "file_id",
         "apk_path", "member", "package_name", "profile", "limits", "backend", "ingest_on_error",
         "address", "size", "module", "jni_class", "jni_method",
-        "memory_writes", "pre_state", "native_hooks", "thumb", "deterministic_env",
+        "memory_writes", "pre_state", "native_hooks", "thumb", "deterministic_env", "batch_isolation",
     }
 )
 _PRE_STATE_KEYS = frozenset({"memory_writes", "registers"})
 _NATIVE_HOOK_KINDS = ("replace", "tap", "set", "skip")
 _MAX_MEMORY_WRITES = 256
-_MAX_NATIVE_HOOKS = 256
+_MAX_NATIVE_HOOKS = 64
 
 
 def _decode_bytes_field(item: Mapping[str, Any], where: str) -> bytes | None:
@@ -1778,47 +1779,62 @@ def _normalize_pre_state(raw: Any) -> dict[str, Any] | None:
     return out
 
 
-def _normalize_native_hooks(raw: Any) -> dict[str, list[dict[str, Any]]] | None:
+def _normalize_native_hooks(raw: Any) -> list[dict[str, Any]] | None:
     if raw is None:
         return None
-    if not isinstance(raw, Mapping):
-        raise ToolInputError("native_hooks 必须为 {replace|tap|set|skip: [...]} 对象")
-    unknown = sorted(str(k) for k in raw if k not in _NATIVE_HOOK_KINDS)
-    if unknown:
-        value = ", ".join(unknown)
-        raise ToolInputError(f"native_hooks 含未知类别 {value}，可选：replace, tap, set, skip")
-    out: dict[str, list[dict[str, Any]]] = {}
-    total = 0
-    for kind in _NATIVE_HOOK_KINDS:
-        items = raw.get(kind)
-        if items is None:
-            continue
-        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
-            raise ToolInputError("native_hooks 各类别（replace/tap/set/skip）必须为列表")
-        norm_items: list[dict[str, Any]] = []
-        for i, item in enumerate(items):
-            label = f"native_hooks.{kind}[{i}]"
+    flat: list[dict[str, Any]] = []
+    if isinstance(raw, Mapping):
+        unknown = sorted(str(k) for k in raw if k not in _NATIVE_HOOK_KINDS)
+        if unknown:
+            value = ", ".join(unknown)
+            raise ToolInputError(f"native_hooks 含未知类别 {value}，可选：replace, tap, set, skip")
+        for kind in _NATIVE_HOOK_KINDS:
+            items = raw.get(kind)
+            if items is None:
+                continue
+            if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+                raise ToolInputError("native_hooks 各类别（replace/tap/set/skip）必须为列表")
+            for item in items:
+                if not isinstance(item, Mapping):
+                    if kind == "skip":
+                        item = {"address": item}
+                    else:
+                        raise ToolInputError("native_hooks 元素必须为包含 address 的 JSON 对象")
+                entry = dict(item)
+                entry["action"] = kind
+                flat.append(entry)
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        for item in raw:
             if not isinstance(item, Mapping):
-                if kind == "skip":
-                    item = {"address": item}
-                else:
-                    raise ToolInputError("native_hooks 元素必须为包含 address 的 JSON 对象")
-            if item.get("address") is None:
-                raise ToolInputError("memory_writes / native_hooks 元素必须提供 address")
+                raise ToolInputError("native_hooks 列表元素必须为包含 address 与 action 的 JSON 对象")
             entry = dict(item)
-            entry["address"] = f"0x{_parse_memory_address(item['address']):x}"
-            if isinstance(entry.get("registers"), Mapping):
-                entry["registers"] = _normalize_registers(entry["registers"])
-            norm_items.append(entry)
-        total += len(norm_items)
-        out[kind] = norm_items
-    if total > _MAX_NATIVE_HOOKS:
-        raise ToolInputError("native_hooks 总数超过上限（256）")
-    return out
+            act = str(entry.get("action") or entry.get("kind") or "").strip().lower()
+            if act not in _NATIVE_HOOK_KINDS:
+                raise ToolInputError("native_hooks 元素 action 必须为 replace/tap/set/skip 之一")
+            entry["action"] = act
+            entry.pop("kind", None)
+            flat.append(entry)
+    else:
+        raise ToolInputError("native_hooks 必须为列表或 {replace|tap|set|skip: [...]} 对象")
+
+    if len(flat) > _MAX_NATIVE_HOOKS:
+        raise ToolInputError("native_hooks 总数超过上限（64）")
+
+    norm_out: list[dict[str, Any]] = []
+    for entry in flat:
+        if entry.get("address") is None:
+            raise ToolInputError("memory_writes / native_hooks 元素必须提供 address")
+        entry["address"] = f"0x{_parse_memory_address(entry['address']):x}"
+        if "return_value" in entry and "ret_value" not in entry:
+            entry["ret_value"] = entry.pop("return_value")
+        if isinstance(entry.get("registers"), Mapping):
+            entry["registers"] = _normalize_registers(entry["registers"])
+        norm_out.append(entry)
+    return norm_out
 
 
 def _normalize_emulation_options(extra: Mapping[str, Any]) -> dict[str, Any]:
-    """memory_writes / pre_state / native_hooks / thumb / deterministic_env 单点校验。"""
+    """memory_writes / pre_state / native_hooks / thumb / deterministic_env / batch_isolation 单点校验。"""
 
     opts: dict[str, Any] = {}
     mw = _normalize_memory_writes(extra.get("memory_writes"))
@@ -1839,6 +1855,11 @@ def _normalize_emulation_options(extra: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(env, (bool, Mapping)):
             raise ToolInputError("deterministic_env 必须为布尔值或配置对象")
         opts["deterministic_env"] = dict(env) if isinstance(env, Mapping) else env
+    bi = extra.get("batch_isolation")
+    if bi is not None:
+        if not isinstance(bi, str) or bi.strip().lower() not in {"snapshot", "none"}:
+            raise ToolInputError("batch_isolation 必须为 'snapshot' 或 'none'")
+        opts["batch_isolation"] = bi.strip().lower()
     return opts
 
 

@@ -138,6 +138,7 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "data_type": ("data_type_get", "path", True),
     "falsify": ("artifact_falsify", "target", True),
     "deobfuscate": ("ollvm_deobfuscate", "address", True),
+    "call_sites": ("inspect_call_sites", "address", True),
 }
 
 _EDIT_ACTIONS: dict[str, str] = {
@@ -445,6 +446,7 @@ def _execute_sandbox_with_extra_namespaces(
     to_json_safe = getattr(sandbox_mod, "_to_json_safe")
     obs_span_fn = getattr(sandbox_mod, "obs_span")
     record_sandbox_stats_fn = getattr(sandbox_mod, "record_sandbox_stats")
+    audit_sandbox_exec_fn = getattr(sandbox_mod, "audit_sandbox_execution", None)
 
     if not isinstance(code, str):
         raise sandbox_error_cls("code must be a string")
@@ -500,7 +502,12 @@ def _execute_sandbox_with_extra_namespaces(
 
         evaluator._builtins_scope.values["help"] = safe_builtin_cls("help", _help_with_extras)
 
-    with obs_span_fn("sandbox.exec") as sandbox_span:
+    from contextlib import nullcontext
+
+    audit_scope_ctx = (
+        audit_sandbox_exec_fn() if callable(audit_sandbox_exec_fn) else nullcontext()
+    )
+    with audit_scope_ctx, obs_span_fn("sandbox.exec") as sandbox_span:
         try:
             raw_result = evaluator.execute(tree)
             evaluator.check_timeout()
@@ -796,6 +803,7 @@ def build_facade_registry(
         program_id: str,
         kind: str,
         query: str | None = None,
+        hex_pattern: str | None = None,
         focus: str | None = None,
         limit: int = 50,
         offset: int = 0,
@@ -838,6 +846,20 @@ def build_facade_registry(
         # Normalize ergonomic args aliases: args.pattern -> hex_pattern, args.limit -> max_results, args.query -> query_param
         if kind == "memory" and "hex_pattern" not in call_kwargs and "pattern" in call_kwargs:
             call_kwargs["hex_pattern"] = call_kwargs.pop("pattern")
+        if hex_pattern is not None:
+            if kind == "memory":
+                if (
+                    "hex_pattern" in call_kwargs
+                    and call_kwargs["hex_pattern"] is not None
+                    and call_kwargs["hex_pattern"] != hex_pattern
+                ):
+                    label = "hex_pattern"
+                    raise ToolInputError(
+                        f"search 参数冲突：顶层 {label} 与 args['{label}'] 同时传入且值不同，请只在一处提供"
+                    )
+                call_kwargs["hex_pattern"] = hex_pattern
+            if query is None:
+                query = hex_pattern
         if limit_param == "max_results" and "max_results" not in call_kwargs and "limit" in call_kwargs:
             call_kwargs["max_results"] = call_kwargs.pop("limit")
         if query_param is not None and query_param not in call_kwargs and "query" in call_kwargs:
@@ -994,6 +1016,7 @@ def build_facade_registry(
         force: bool = False,
         entry_point: str | None = None,
         target: str | list[str] | None = None,
+        targets: list[str] | None = None,
         max_instructions: int | None = None,
         timeout_seconds: int | None = None,
         slice_addresses: list[Any] | None = None,
@@ -1002,7 +1025,11 @@ def build_facade_registry(
         eff_address = (
             address
             if address is not None
-            else (target if target is not None else entry_point)
+            else (
+                target
+                if target is not None
+                else (targets if targets is not None else entry_point)
+            )
         )
         resolved_program_id = _maybe_resolve_program_id(program_id) or program_id
         has_force_param = force or "force" in _tool_params(internal_registry, "decompile_function")
@@ -1116,7 +1143,7 @@ def build_facade_registry(
             }
 
         if eff_address is None or not str(eff_address).strip():
-            raise ToolInputError("decompile 必须提供 address（或别名 target / entry_point）")
+            raise ToolInputError("decompile 必须提供 address（或别名 target / targets / entry_point）")
         return await _decompile_one(str(eff_address))
 
     # 6. inspect
@@ -1126,6 +1153,9 @@ def build_facade_registry(
         program_id: str,
         kind: str,
         target: str | list[str] | None = None,
+        filter_pattern: str | None = None,
+        context_lines: int | None = None,
+        length_bytes: int | None = None,
         args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
@@ -1160,6 +1190,9 @@ def build_facade_registry(
                             program_id=resolved_program_id,
                             kind=kind,
                             target=t_str,
+                            filter_pattern=filter_pattern,
+                            context_lines=context_lines,
+                            length_bytes=length_bytes,
                             args=args,
                         )
                         if isinstance(res, dict):
@@ -1232,6 +1265,8 @@ def build_facade_registry(
         if needs_program_id:
             call_kwargs["program_id"] = program_id
         params = _tool_params(internal_registry, internal_name)
+        if kind == "call_sites" and target_param is not None and target_param not in params and "target" in params:
+            target_param = "target"
         if target_param is not None:
             resolved_target = _resolve_target_from_args(
                 call_kwargs,
@@ -1244,6 +1279,23 @@ def build_facade_registry(
                     call_kwargs["names"] = [resolved_target]
                 else:
                     call_kwargs[target_param] = resolved_target
+        if kind == "disassemble":
+            for label, val in (
+                ("filter_pattern", filter_pattern),
+                ("context_lines", context_lines),
+                ("length_bytes", length_bytes),
+            ):
+                if val is None:
+                    continue
+                if label in call_kwargs and call_kwargs[label] is not None and call_kwargs[label] != val:
+                    raise ToolInputError(
+                        f"inspect 参数冲突：顶层 {label} 与 args['{label}'] 同时传入且值不同，请只在一处提供"
+                    )
+                call_kwargs[label] = val
+            if "length_bytes" in call_kwargs and "length_bytes" not in params and "length" in params:
+                lb_val = call_kwargs.pop("length_bytes")
+                if "length" not in call_kwargs:
+                    call_kwargs["length"] = lb_val
         if kind == "memory":
             if "size" in call_kwargs and "size" not in params:
                 size_val = call_kwargs.pop("size")
@@ -1598,8 +1650,9 @@ def build_facade_registry(
             name="decompile",
             description=(
                 "函数反编译入口（支持单地址或最多 16 地址批量并发）。\n\n"
-                "输入输出与副作用：输入 program_id、address（单地址或地址列表 <=16，别名 target/entry_point）、"
-                "max_chars（默认 24000）、可选 focus/triage/force、timeout_seconds（1-300）与 max_instructions（1000-10000000，超大/混淆函数提高预算重试）；"
+                "输入输出与副作用：输入 program_id、address（单地址或地址列表 <=16，别名 target/targets/entry_point）、"
+                "max_chars（默认 24000）、可选 focus/triage/force、timeout_seconds（1-300）、max_instructions（1000-10000000，超大/混淆函数提高预算重试）"
+                "与 slice_addresses/hot_path_pcs（按目标地址或热路径 PC 切片反编译）；"
                 "反编译失败/超时/被混淆门禁拦截时返回 degraded_skeleton（调用目标、字符串、全局引用、魔数常量与 OLLVM 信号）及 next_step；"
                 "批量列表逐项隔离返回 {address, ok, ...}；只读。\n\n"
                 "何时使用：精读已锁定函数 C 伪代码或一次并发反编译少量候选（<=16）；更多候选请用 ghidra_exec"
@@ -1615,7 +1668,7 @@ def build_facade_registry(
             description=(
                 "底层细节检查入口（支持批量 target <=32）。\n\n"
                 "输入输出与副作用：输入 program_id、kind（function/instructions/disassemble/pcode/memory/data/"
-                "variables/macho/elf/pe/swift_demangle/data_type/falsify/deobfuscate/help）、"
+                "variables/macho/elf/pe/swift_demangle/data_type/falsify/deobfuscate/call_sites/help）、"
                 "可选 target（function/memory/instructions/disassemble/data 支持列表 <=32 并发隔离返回）与 args；只读。\n\n"
                 "何时使用：核对指令/平坦反汇编/P-code/原始内存/数据结构/二进制头或 Swift demangle 时调用；不确定参数传 kind='help'。"
             ),
@@ -1724,25 +1777,51 @@ def build_facade_registry(
             br_regs: list[str] | None = None,
             max_hits_per_site: int | None = None,
             setup_calls: list[dict[str, Any]] | None = None,
+            pre_state: dict[str, Any] | None = None,
+            memory_writes: list[dict[str, Any]] | None = None,
+            native_hooks: dict[str, Any] | list[Any] | None = None,
+            address: str | int | None = None,
+            size: int | None = None,
+            backend: str | None = None,
+            thumb: bool | None = None,
+            deterministic_env: bool | dict[str, Any] | None = None,
+            fold_trace: bool | None = None,
+            dump_relocated_data: bool | None = None,
+            inline_overlay: dict[str, Any] | list[Any] | None = None,
+            code_hex: str | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
             merged_args = _copy_args(args)
-            if dump_address is not None and "dump_address" not in merged_args:
-                merged_args["dump_address"] = dump_address
-            if dump_size is not None and "dump_size" not in merged_args:
-                merged_args["dump_size"] = dump_size
-            if read_memory is not None and "read_memory" not in merged_args:
-                merged_args["read_memory"] = read_memory
-            if capture_dirty is not None and "capture_dirty" not in merged_args:
-                merged_args["capture_dirty"] = capture_dirty
-            if br_offsets is not None and "br_offsets" not in merged_args:
-                merged_args["br_offsets"] = br_offsets
-            if br_regs is not None and "br_regs" not in merged_args:
-                merged_args["br_regs"] = br_regs
-            if max_hits_per_site is not None and "max_hits_per_site" not in merged_args:
-                merged_args["max_hits_per_site"] = max_hits_per_site
-            if setup_calls is not None and "setup_calls" not in merged_args:
-                merged_args["setup_calls"] = setup_calls
+            for label, val in (
+                ("dump_address", dump_address),
+                ("dump_size", dump_size),
+                ("read_memory", read_memory),
+                ("capture_dirty", capture_dirty),
+                ("br_offsets", br_offsets),
+                ("br_regs", br_regs),
+                ("max_hits_per_site", max_hits_per_site),
+                ("setup_calls", setup_calls),
+                ("pre_state", pre_state),
+                ("memory_writes", memory_writes),
+                ("native_hooks", native_hooks),
+                ("address", address),
+                ("size", size),
+                ("batch_args", batch_args),
+                ("backend", backend),
+                ("thumb", thumb),
+                ("deterministic_env", deterministic_env),
+                ("fold_trace", fold_trace),
+                ("dump_relocated_data", dump_relocated_data),
+                ("inline_overlay", inline_overlay),
+                ("code_hex", code_hex),
+            ):
+                if val is None:
+                    continue
+                if label in merged_args and merged_args[label] is not None and merged_args[label] != val:
+                    raise ToolInputError(
+                        f"emulate 参数冲突：顶层 {label} 与 args['{label}'] 同时传入且值不同，请只在一处提供"
+                    )
+                merged_args[label] = val
             call_kwargs: dict[str, Any] = {
                 "action": action,
                 "target": target,

@@ -35,8 +35,12 @@ _DEFAULT_MAX_PAYLOAD_BYTES = 1024 * 1024  # 1 MiB per inputs/outputs field
 _DEFAULT_ROTATE_BYTES = 50 * 1024 * 1024  # 50 MiB uncompressed before gzip rotation
 _DEFAULT_MAX_TOTAL_GB = 10.0
 _DEFAULT_QUEUE_MAXSIZE = 8192
+_DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC = 50
 _WRITER_BATCH_SIZE = 64
 _STOP_SENTINEL = object()
+
+_ERROR_PAYLOAD_STATUSES = frozenset({"invalid_request", "sample_fault", "error", "timeout"})
+_TIMEOUT_ERROR_TYPES = frozenset({"TimeoutError", "SandboxTimeoutError", "FutureTimeoutError"})
 
 _SENSITIVE_KEY_PARTS = ("token", "secret", "password", "auth", "cookie", "api_key", "apikey")
 _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+\S+", re.IGNORECASE)
@@ -52,6 +56,10 @@ _AUDIT_HTTP_CTX: ContextVar[dict[str, str] | None] = ContextVar(
 )
 _AUDIT_CALL_CTX: ContextVar[dict[str, Any] | None] = ContextVar(
     "ghidra_mcp_audit_call_ctx",
+    default=None,
+)
+_AUDIT_SANDBOX_SCOPE: ContextVar[SandboxStepAuditScope | None] = ContextVar(
+    "ghidra_mcp_audit_sandbox_scope",
     default=None,
 )
 
@@ -158,6 +166,112 @@ def _bound_payload(value: Any, max_bytes: int) -> tuple[Any, int, bool]:
     return wrapped, size, True
 
 
+def _resolve_tool_name(
+    tool: str | None,
+    ctx: Mapping[str, Any] | None = None,
+    fallback: str = "unknown_tool",
+) -> str:
+    if isinstance(tool, str):
+        cleaned = tool.strip()
+        if cleaned and cleaned != "?":
+            return cleaned
+    if ctx is not None:
+        ctx_tool = ctx.get("tool")
+        if isinstance(ctx_tool, str):
+            cleaned = ctx_tool.strip()
+            if cleaned and cleaned != "?":
+                return cleaned
+    return fallback
+
+
+def classify_audit_statuses(
+    *,
+    outputs: Any = None,
+    status: str = "ok",
+    error_type: str | None = None,
+    error_message: str | None = None,
+) -> tuple[str, str, str]:
+    """Compute layered ``(transport_status, execution_status, analysis_status)``."""
+    del error_message
+    is_exception = status != "ok" or bool(error_type)
+    transport_status = "error" if is_exception else "ok"
+
+    payload = outputs if isinstance(outputs, Mapping) else None
+    payload_status = str(payload.get("status") or "").strip().lower() if payload is not None else ""
+
+    is_timeout = (
+        status == "timeout"
+        or (error_type in _TIMEOUT_ERROR_TYPES)
+        or payload_status == "timeout"
+        or (bool(error_type) and "timeout" in str(error_type).lower())
+    )
+    if is_timeout:
+        execution_status = "timeout"
+    elif (
+        is_exception
+        or (payload is not None and payload.get("ok") is False)
+        or payload_status in _ERROR_PAYLOAD_STATUSES
+    ):
+        execution_status = "error"
+    else:
+        execution_status = "ok"
+
+    if payload is not None and (
+        payload.get("degraded") is True or payload.get("decompile_timed_out") is True
+    ):
+        analysis_status = "degraded"
+    elif execution_status != "ok":
+        analysis_status = "failed"
+    else:
+        analysis_status = "complete"
+
+    return transport_status, execution_status, analysis_status
+
+
+class SandboxStepAuditScope:
+    """Thread-safe per-execution cap for ``sandbox_step`` audit records."""
+
+    def __init__(self, max_steps: int = _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC) -> None:
+        self.max_steps = max(0, int(max_steps))
+        self._lock = Lock()
+        self.total_steps = 0
+        self.logged_steps = 0
+        self.suppressed_steps = 0
+        self.error_steps = 0
+        self._tool_counts: dict[str, int] = {}
+        self._summary_emitted = False
+
+    def allow_step(self, *, tool: str, status: str) -> bool:
+        with self._lock:
+            self.total_steps += 1
+            if status != "ok":
+                self.error_steps += 1
+            self._tool_counts[tool] = self._tool_counts.get(tool, 0) + 1
+            if self.logged_steps < self.max_steps:
+                self.logged_steps += 1
+                return True
+            self.suppressed_steps += 1
+            return False
+
+    def snapshot_for_summary(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._summary_emitted or self.suppressed_steps <= 0:
+                return None
+            self._summary_emitted = True
+            top_tools = sorted(
+                self._tool_counts.items(),
+                key=lambda kv: (-kv[1], kv[0]),
+            )[:10]
+            return {
+                "total_steps": self.total_steps,
+                "logged_steps": self.logged_steps,
+                "suppressed_steps": self.suppressed_steps,
+                "error_steps": self.error_steps,
+                "cap": self.max_steps,
+                "top_tools": [{"tool": k, "count": v} for k, v in top_tools],
+            }
+
+
 @dataclass(frozen=True)
 class AuditLogConfig:
     enabled: bool = False
@@ -166,6 +280,7 @@ class AuditLogConfig:
     rotate_bytes: int = _DEFAULT_ROTATE_BYTES
     max_total_gb: float = _DEFAULT_MAX_TOTAL_GB
     queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE
+    max_sandbox_steps_per_exec: int = _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC
 
     @classmethod
     def from_env(cls, *, storage_root: Path | None = None) -> AuditLogConfig:
@@ -195,6 +310,11 @@ class AuditLogConfig:
                 _DEFAULT_MAX_TOTAL_GB,
                 minimum=0.05,
             ),
+            max_sandbox_steps_per_exec=_env_int(
+                "GHIDRA_MCP_AUDIT_MAX_SANDBOX_STEPS",
+                _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC,
+                minimum=1,
+            ),
         )
 
 
@@ -203,12 +323,16 @@ def audit_http_context(
     *,
     mcp_session_id: str | None = None,
     client_name: str | None = None,
+    tool: str | None = None,
 ) -> Iterator[None]:
-    ctx: dict[str, str] = {}
+    prev = _AUDIT_HTTP_CTX.get() or {}
+    ctx: dict[str, str] = dict(prev)
     if mcp_session_id:
         ctx["mcp_session_id"] = str(mcp_session_id)
     if client_name:
         ctx["client_name"] = str(client_name)
+    if tool and str(tool).strip() and str(tool).strip() != "?":
+        ctx["tool"] = str(tool).strip()
     token = _AUDIT_HTTP_CTX.set(ctx or None)
     try:
         yield
@@ -263,13 +387,51 @@ def audit_call_context(
     }
     if trace_id:
         payload["trace_id"] = trace_id
-    if tool:
-        payload["tool"] = tool
+    resolved_tool = _resolve_tool_name(tool, http_ctx, fallback="")
+    if resolved_tool:
+        payload["tool"] = resolved_tool
     token = _AUDIT_CALL_CTX.set(payload)
     try:
         yield cid
     finally:
+        active_logger = _ACTIVE_AUDIT_LOGGER
+        if active_logger is not None and active_logger.enabled:
+            active_logger.flush_call_sandbox_summary(cid)
         _AUDIT_CALL_CTX.reset(token)
+
+
+@contextmanager
+def audit_sandbox_execution(
+    max_steps: int | None = None,
+) -> Iterator[SandboxStepAuditScope]:
+    """Bound ``sandbox_step`` records for one ``ghidra_exec`` run and emit a summary if capped."""
+    logger = _ACTIVE_AUDIT_LOGGER
+    effective_cap = (
+        max_steps
+        if max_steps is not None
+        else (
+            logger.config.max_sandbox_steps_per_exec
+            if logger is not None
+            else _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC
+        )
+    )
+    scope = SandboxStepAuditScope(max_steps=effective_cap)
+    token = _AUDIT_SANDBOX_SCOPE.set(scope)
+    started_at = time.time()
+    try:
+        yield scope
+    finally:
+        ended_at = time.time()
+        active_logger = _ACTIVE_AUDIT_LOGGER
+        if active_logger is not None and active_logger.enabled:
+            summary = scope.snapshot_for_summary()
+            if summary is not None:
+                active_logger.record_sandbox_step_summary(
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    **summary,
+                )
+        _AUDIT_SANDBOX_SCOPE.reset(token)
 
 
 def current_audit_context() -> dict[str, Any]:
@@ -287,6 +449,7 @@ def current_audit_context() -> dict[str, Any]:
         return {
             "mcp_session_id": sid,
             "client_name": http_ctx.get("client_name"),
+            **({"tool": http_ctx["tool"]} if http_ctx.get("tool") else {}),
         }
     fallback_sid = _fastmcp_request_session_id()
     if fallback_sid:
@@ -312,6 +475,7 @@ class FullAuditLogger:
         self._writer_thread: Thread | None = None
         self._file_handle: Any = None
         self._current_bytes = 0
+        self._call_sandbox_scopes: dict[str, tuple[SandboxStepAuditScope, float]] = {}
 
         if self._enabled:
             config.audit_dir.mkdir(parents=True, exist_ok=True)
@@ -454,6 +618,9 @@ class FullAuditLogger:
         inputs: Mapping[str, Any] | None,
         outputs: Any = None,
         status: str = "ok",
+        transport_status: str | None = None,
+        execution_status: str | None = None,
+        analysis_status: str | None = None,
         error_type: str | None = None,
         error_message: str | None = None,
         timing: Mapping[str, Any] | None = None,
@@ -464,6 +631,13 @@ class FullAuditLogger:
         if not self.enabled:
             return
         ctx = current_audit_context()
+        resolved_tool = _resolve_tool_name(tool, ctx)
+        calc_transport, calc_execution, calc_analysis = classify_audit_statuses(
+            outputs=outputs,
+            status=status,
+            error_type=error_type,
+            error_message=error_message,
+        )
         bounded_in, in_bytes, in_trunc = _bound_payload(dict(inputs or {}), self.config.max_payload_bytes)
         bounded_out, out_bytes, out_trunc = _bound_payload(outputs, self.config.max_payload_bytes)
         record: dict[str, Any] = {
@@ -475,9 +649,12 @@ class FullAuditLogger:
             "ts_start": _now_iso(started_at),
             "ts_end": _now_iso(ended_at),
             "duration_ms": round(max(0.0, (ended_at - started_at) * 1000.0), 3),
-            "tool": tool,
+            "tool": resolved_tool,
             "mode": mode,
             "status": status,
+            "transport_status": transport_status or calc_transport,
+            "execution_status": execution_status or calc_execution,
+            "analysis_status": analysis_status or calc_analysis,
             "inputs": bounded_in,
             "input_bytes": in_bytes,
             "input_truncated": in_trunc,
@@ -491,6 +668,73 @@ class FullAuditLogger:
             record["error_type"] = error_type
         if error_message:
             record["error_message"] = _redact_string(error_message)
+        self._enqueue(record)
+
+    def _fallback_sandbox_scope(self, call_id: str | None) -> SandboxStepAuditScope | None:
+        if not call_id:
+            return None
+        with self._lock:
+            entry = self._call_sandbox_scopes.get(call_id)
+            if entry is not None:
+                return entry[0]
+            if len(self._call_sandbox_scopes) > 256:
+                oldest_key = next(iter(self._call_sandbox_scopes))
+                self._call_sandbox_scopes.pop(oldest_key, None)
+            scope = SandboxStepAuditScope(max_steps=self.config.max_sandbox_steps_per_exec)
+            self._call_sandbox_scopes[call_id] = (scope, time.time())
+            return scope
+
+    def flush_call_sandbox_summary(self, call_id: str | None) -> None:
+        if not call_id or not self.enabled:
+            return
+        with self._lock:
+            entry = self._call_sandbox_scopes.pop(call_id, None)
+        if entry is None:
+            return
+        scope, started_at = entry
+        summary = scope.snapshot_for_summary()
+        if summary is not None:
+            self.record_sandbox_step_summary(
+                started_at=started_at,
+                ended_at=time.time(),
+                **summary,
+            )
+
+    def record_sandbox_step_summary(
+        self,
+        *,
+        total_steps: int,
+        logged_steps: int,
+        suppressed_steps: int,
+        error_steps: int = 0,
+        cap: int | None = None,
+        top_tools: list[dict[str, Any]] | None = None,
+        started_at: float | None = None,
+        ended_at: float | None = None,
+    ) -> None:
+        if not self.enabled:
+            return
+        ctx = current_audit_context()
+        now = time.time()
+        ts_s = started_at if started_at is not None else now
+        ts_e = ended_at if ended_at is not None else now
+        record: dict[str, Any] = {
+            "event_type": "sandbox_step_summary",
+            "parent_call_id": ctx.get("call_id"),
+            "trace_id": ctx.get("trace_id"),
+            "mcp_session_id": ctx.get("mcp_session_id"),
+            "client_name": ctx.get("client_name"),
+            "ts_start": _now_iso(ts_s),
+            "ts_end": _now_iso(ts_e),
+            "duration_ms": round(max(0.0, (ts_e - ts_s) * 1000.0), 3),
+            "total_steps": int(total_steps),
+            "logged_steps": int(logged_steps),
+            "suppressed_steps": int(suppressed_steps),
+            "error_steps": int(error_steps),
+            "cap": int(cap if cap is not None else self.config.max_sandbox_steps_per_exec),
+        }
+        if top_tools:
+            record["top_tools"] = top_tools
         self._enqueue(record)
 
     def record_sandbox_step(
@@ -510,6 +754,12 @@ class FullAuditLogger:
         if not self.enabled:
             return
         ctx = current_audit_context()
+        resolved_tool = _resolve_tool_name(tool, ctx)
+        scope = _AUDIT_SANDBOX_SCOPE.get()
+        if scope is None:
+            scope = self._fallback_sandbox_scope(ctx.get("call_id"))
+        if scope is not None and not scope.allow_step(tool=resolved_tool, status=status):
+            return
         raw_inputs: dict[str, Any] = {}
         if args:
             raw_inputs["args"] = list(args)
@@ -527,7 +777,7 @@ class FullAuditLogger:
             "ts_start": _now_iso(started_at),
             "ts_end": _now_iso(ended_at),
             "duration_ms": round(max(0.0, (ended_at - started_at) * 1000.0), 3),
-            "tool": tool,
+            "tool": resolved_tool,
             "status": status,
             "inputs": bounded_in,
             "input_bytes": in_bytes,

@@ -33,7 +33,7 @@ import json
 import math
 import os
 import re
-from .audit_log import record_sandbox_step_audit
+from .audit_log import audit_sandbox_execution, record_sandbox_step_audit
 try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
@@ -1582,11 +1582,17 @@ class _SandboxEvaluator:
         if current % _TIMEOUT_CHECK_STRIDE == 0:
             self.check_timeout()
 
+    def _timeout_message(self) -> str:
+        return (
+            f"Execution exceeded timeout_seconds limit ({self.limits.timeout_seconds}s) "
+            f"after {self.steps} steps. "
+            "Hint: prefer native search(kind='memory') or chunked parallel() "
+            "instead of large single-script loops."
+        )
+
     def check_timeout(self) -> None:
         if time.monotonic() > self._deadline:
-            raise SandboxTimeoutError(
-                f"Execution exceeded timeout_seconds limit ({self.limits.timeout_seconds}s)"
-            )
+            raise SandboxTimeoutError(self._timeout_message())
 
     def _check_collection_size(self, count: int) -> None:
         if count > self.limits.max_collection_items:
@@ -2476,20 +2482,14 @@ class _SandboxEvaluator:
                 while in_flight:
                     remaining = self._deadline - time.monotonic()
                     if remaining <= 0.0:
-                        raise SandboxTimeoutError(
-                            f"Execution exceeded timeout_seconds limit "
-                            f"({self.limits.timeout_seconds}s)"
-                        )
+                        raise SandboxTimeoutError(self._timeout_message())
                     done, _ = futures_wait(
                         in_flight,
                         timeout=remaining,
                         return_when=FIRST_COMPLETED,
                     )
                     if not done:
-                        raise SandboxTimeoutError(
-                            f"Execution exceeded timeout_seconds limit "
-                            f"({self.limits.timeout_seconds}s)"
-                        )
+                        raise SandboxTimeoutError(self._timeout_message())
                     for fut in done:
                         idx = in_flight.pop(fut)
                         results[idx] = fut.result()
@@ -4851,7 +4851,7 @@ def execute_sandbox_script(
         parallel_workers=parallel_workers,
         limits=effective_limits,
     )
-    with obs_span("sandbox.exec") as sandbox_span:
+    with audit_sandbox_execution(), obs_span("sandbox.exec") as sandbox_span:
         try:
             raw_result = evaluator.execute(tree)
             evaluator.check_timeout()

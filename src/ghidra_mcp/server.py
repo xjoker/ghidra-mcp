@@ -34,6 +34,7 @@ from .analysis_jobs import ProgramBusyError
 from .audit_log import (
     audit_call_context,
     audit_http_context,
+    classify_audit_statuses,
     current_audit_context,
     get_active_audit_logger,
 )
@@ -1150,6 +1151,21 @@ class _SessionStreakTracker:
             return None
 
 
+def _resolve_handler_tool_name(tool: ToolDefinition) -> str:
+    ctx_tool = current_audit_context().get("tool")
+    for candidate in (
+        getattr(tool, "name", None),
+        ctx_tool,
+        getattr(tool.handler, "__name__", None),
+        getattr(tool.handler, "__qualname__", None),
+    ):
+        if isinstance(candidate, str):
+            cleaned = candidate.strip()
+            if cleaned and cleaned != "?":
+                return cleaned
+    return "unknown_tool"
+
+
 def _async_handler(
     tool: ToolDefinition,
     executor: GhidraToolExecutor,
@@ -1223,6 +1239,7 @@ def _async_handler(
 
     @wraps(tool.handler)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        effective_tool_name = _resolve_handler_tool_name(tool)
         bound_args = _bind_arguments(tool, args, kwargs)
         t_start = monotonic()
         wall_start = wall_time()
@@ -1239,7 +1256,7 @@ def _async_handler(
         audit = get_active_audit_logger()
         with start_timing_scope() as scope:
             span_ctx = (
-                obs.span(f"mcp.tool.{tool.name}", {"tool": tool.name, "mode": mode})
+                obs.span(f"mcp.tool.{effective_tool_name}", {"tool": effective_tool_name, "mode": mode})
                 if obs is not None
                 else nullcontext(None)
             )
@@ -1253,7 +1270,7 @@ def _async_handler(
                     except Exception:
                         trace_id_hex = None
                 call_ctx = (
-                    audit_call_context(trace_id=trace_id_hex, tool=tool.name)
+                    audit_call_context(trace_id=trace_id_hex, tool=effective_tool_name)
                     if audit is not None and audit.enabled
                     else nullcontext("")
                 )
@@ -1263,7 +1280,7 @@ def _async_handler(
                     except Exception as error:
                         elapsed_ms = (monotonic() - t_start) * 1000.0
                         wall_end = wall_time()
-                        replacement = _client_safe_error(tool.name, error, host_paths)
+                        replacement = _client_safe_error(effective_tool_name, error, host_paths)
                         reported = replacement if replacement is not None else error
                         effective_wait_ms = (
                             scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0
@@ -1275,7 +1292,7 @@ def _async_handler(
                             except Exception:
                                 pass
                         recorder.record(
-                            tool=tool.name,
+                            tool=effective_tool_name,
                             mode=mode,
                             wait_ms=effective_wait_ms,
                             run_ms=elapsed_ms,
@@ -1284,14 +1301,23 @@ def _async_handler(
                             timings=timings or None,
                         )
                         if audit is not None and audit.enabled:
+                            t_status, e_status, a_status = classify_audit_statuses(
+                                outputs=None,
+                                status="error",
+                                error_type=type(reported).__name__,
+                                error_message=str(reported),
+                            )
                             audit.record_mcp_tool(
                                 call_id=audit_call_id,
-                                tool=tool.name,
+                                tool=effective_tool_name,
                                 mode=mode,
                                 started_at=wall_start,
                                 ended_at=wall_end,
                                 inputs=bound_args,
                                 status="error",
+                                transport_status=t_status,
+                                execution_status=e_status,
+                                analysis_status=a_status,
                                 error_type=type(reported).__name__,
                                 error_message=str(reported),
                                 timing=timings or None,
@@ -1299,7 +1325,7 @@ def _async_handler(
                             )
                         if obs is not None:
                             obs.record_tool_call(
-                                tool=tool.name,
+                                tool=effective_tool_name,
                                 mode=mode,
                                 status="error",
                                 duration_seconds=elapsed_ms / 1000.0,
@@ -1317,7 +1343,7 @@ def _async_handler(
                     if tool.post_unlock_enricher is not None:
                         t_enrich = monotonic()
                         enrich_span = (
-                            obs.span("enrich.post_unlock", {"tool": tool.name})
+                            obs.span("enrich.post_unlock", {"tool": effective_tool_name})
                             if obs is not None
                             else nullcontext(None)
                         )
@@ -1336,7 +1362,7 @@ def _async_handler(
                     timings.setdefault("lock_wait_ms", round(effective_wait_ms, 2))
                     timings.setdefault("core_ms", round(effective_core_ms, 2))
                     recorder.record(
-                        tool=tool.name,
+                        tool=effective_tool_name,
                         mode=mode,
                         wait_ms=effective_wait_ms,
                         run_ms=run_ms,
@@ -1345,21 +1371,28 @@ def _async_handler(
                         timings=timings,
                     )
                     if audit is not None and audit.enabled:
+                        t_status, e_status, a_status = classify_audit_statuses(
+                            outputs=result,
+                            status="ok",
+                        )
                         audit.record_mcp_tool(
                             call_id=audit_call_id,
-                            tool=tool.name,
+                            tool=effective_tool_name,
                             mode=mode,
                             started_at=wall_start,
                             ended_at=wall_end,
                             inputs=bound_args,
                             outputs=result,
                             status="ok",
+                            transport_status=t_status,
+                            execution_status=e_status,
+                            analysis_status=a_status,
                             timing=timings,
                             trace_id=trace_id_hex,
                         )
                     if obs is not None:
                         obs.record_tool_call(
-                            tool=tool.name,
+                            tool=effective_tool_name,
                             mode=mode,
                             status="ok",
                             duration_seconds=total_ms / 1000.0,
@@ -1372,7 +1405,7 @@ def _async_handler(
                     if streak_tracker is not None and isinstance(result, dict):
                         sid = current_audit_context().get("mcp_session_id")
                         nudge_hint = streak_tracker.observe(
-                            tool_name=tool.name,
+                            tool_name=effective_tool_name,
                             bound_args=bound_args,
                             session_id=sid if isinstance(sid, str) and sid else None,
                         )
@@ -1381,7 +1414,7 @@ def _async_handler(
                     elif streak_tracker is not None:
                         sid = current_audit_context().get("mcp_session_id")
                         streak_tracker.observe(
-                            tool_name=tool.name,
+                            tool_name=effective_tool_name,
                             bound_args=bound_args,
                             session_id=sid if isinstance(sid, str) and sid else None,
                         )
@@ -1523,7 +1556,14 @@ class _GhidraFastMCP(FastMCP):
         ctx_sid = None
         if not current_audit_context().get("mcp_session_id"):
             ctx_sid = _extract_context_session_id(context)
-        http_ctx = audit_http_context(mcp_session_id=ctx_sid) if ctx_sid else nullcontext()
+        resolved_req_tool = (
+            name.strip() if isinstance(name, str) and name.strip() and name.strip() != "?" else None
+        )
+        http_ctx = (
+            audit_http_context(mcp_session_id=ctx_sid, tool=resolved_req_tool)
+            if (ctx_sid or resolved_req_tool)
+            else nullcontext()
+        )
         with http_ctx:
             if tool is None:
                 return await self._tool_manager.call_tool(

@@ -105,7 +105,13 @@ def _resolve_raw_program_file(workspace: Any, program_id: str, program: Any) -> 
     return None
 
 
-def _read_from_ghidra_file_bytes(file_bytes_obj: Any, file_offset: int, length: int) -> bytes | None:
+def _read_from_ghidra_file_bytes(
+    file_bytes_obj: Any,
+    file_offset: int,
+    length: int,
+    *,
+    prefer_original: bool = False,
+) -> bytes | None:
     fb = file_bytes_obj
     if fb is None:
         return None
@@ -119,14 +125,23 @@ def _read_from_ghidra_file_bytes(file_bytes_obj: Any, file_offset: int, length: 
             return None
     if fb is None:
         return None
-    for method_name in ("getModifiedBytes", "getOriginalBytes"):
+    methods = (
+        ("getOriginalBytes", "getModifiedBytes")
+        if prefer_original
+        else ("getModifiedBytes", "getOriginalBytes")
+    )
+    for method_name in methods:
         reader = getattr(fb, method_name, None)
         if not callable(reader):
             continue
         try:
             buf = bytearray(length)
             count = reader(file_offset, buf)
-            if isinstance(count, int) and count > 0:
+            if isinstance(count, (bytes, bytearray)):
+                raw = bytes(count[:length])
+                if raw:
+                    return raw
+            elif isinstance(count, int) and count > 0:
                 return bytes(buf[:count])
         except Exception:
             continue
@@ -246,6 +261,8 @@ def _try_raw_file_fallback(
     api: Any,
     resolved: Any,
     length: int,
+    *,
+    prefer_original: bool = False,
 ) -> bytes | None:
     get_program = getattr(api, "getCurrentProgram", None)
     program = None
@@ -257,10 +274,10 @@ def _try_raw_file_fallback(
 
     addr_off = _parse_addr_offset(resolved)
     resolved_file_offset: int | None = None
+    memory = None
 
     if program is not None:
         get_memory = getattr(program, "getMemory", None)
-        memory = None
         if callable(get_memory):
             try:
                 memory = get_memory()
@@ -335,7 +352,9 @@ def _try_raw_file_fallback(
                         get_fb = getattr(info, "getFileBytes", None)
                         if callable(get_fb):
                             try:
-                                fb_data = _read_from_ghidra_file_bytes(get_fb(), file_off, length)
+                                fb_data = _read_from_ghidra_file_bytes(
+                                    get_fb(), file_off, length, prefer_original=prefer_original
+                                )
                                 if fb_data:
                                     return fb_data
                             except Exception:
@@ -353,6 +372,20 @@ def _try_raw_file_fallback(
                     and addr_off >= blk_start_off
                 ):
                     resolved_file_offset = raw_fo + (addr_off - blk_start_off)
+
+        if resolved_file_offset is not None and resolved_file_offset >= 0 and memory is not None:
+            get_all_fb = getattr(memory, "getAllFileBytes", None)
+            if callable(get_all_fb):
+                try:
+                    all_fb = list(get_all_fb())
+                except Exception:
+                    all_fb = []
+                for fb in all_fb:
+                    fb_data = _read_from_ghidra_file_bytes(
+                        fb, resolved_file_offset, length, prefer_original=prefer_original
+                    )
+                    if fb_data:
+                        return fb_data
 
     file_path = _resolve_raw_program_file(workspace, program_id, program)
     if file_path is None:
@@ -518,7 +551,32 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     fx_api = workspace.get(program_id)
                     fx_program = fx_api.getCurrentProgram()
                     fx_ctx = _chained_fixup_context(workspace, program_id, fx_api, fx_program, mirror)
-                    result.update(_annotate_chained_fixups(fx_ctx, start_va, data))
+                    raw_file_data: bytes | None = None
+                    try:
+                        fx_resolved = _address(fx_api, resolved_text)
+                    except Exception:
+                        fx_resolved = None
+                    if fx_resolved is not None:
+                        raw_file_data = _try_raw_file_fallback(
+                            workspace,
+                            program_id,
+                            fx_api,
+                            fx_resolved,
+                            len(data),
+                            prefer_original=True,
+                        )
+                    if raw_file_data:
+                        fixup_bytes = (
+                            raw_file_data[: len(data)]
+                            if len(raw_file_data) >= len(data)
+                            else raw_file_data + data[len(raw_file_data) :]
+                        )
+                    else:
+                        fixup_bytes = data
+                    ann = _annotate_chained_fixups(fx_ctx, start_va, fixup_bytes)
+                    if raw_file_data:
+                        ann["fixup_source"] = "raw_file_bytes"
+                    result.update(ann)
                 except Exception:
                     result.update({"fixup_format": None, "resolved_fixups": []})
         if relocation_overlay is not None or evidence_run_id:
@@ -870,10 +928,21 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         max_instructions: int | None = None,
         start: str | None = None,
         end: str | None = None,
+        length_bytes: int | None = None,
+        filter_pattern: str | None = None,
+        context_lines: int = 2,
     ) -> dict[str, object]:
         target_address = address if address is not None else start
         if target_address is None or not str(target_address).strip():
             raise ToolInputError("必须提供 address 或 start")
+        if (
+            isinstance(context_lines, bool)
+            or not isinstance(context_lines, int)
+            or not 0 <= context_lines <= 10
+        ):
+            raise ToolInputError("context_lines 必须在 0 到 10 之间")
+        if length is not None and length_bytes is not None and length != length_bytes:
+            raise ToolInputError("length 与 length_bytes 不能同时提供且值不同")
 
         api = workspace.get(program_id)
         resolved = _address(api, target_address)
@@ -881,6 +950,8 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         effective_length: int
         if length is not None:
             effective_length = length
+        elif length_bytes is not None:
+            effective_length = length_bytes
         elif end is not None:
             resolved_end = _address(api, end)
             sub_fn = getattr(resolved_end, "subtract", None)
@@ -1022,17 +1093,47 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         )
         next_address = str(cursor) if (truncated or not complete) else None
 
+        total_scanned = len(instructions)
+        filter_meta: dict[str, object] = {}
+        if filter_pattern is not None and str(filter_pattern).strip():
+            pat_text = str(filter_pattern)
+            try:
+                regex = re.compile(pat_text, re.IGNORECASE)
+            except re.error:
+                regex = re.compile(re.escape(pat_text), re.IGNORECASE)
+            matched_indices: set[int] = set()
+            for idx, item in enumerate(instructions):
+                haystack = f"{item.get('text', '')} {item.get('mnemonic', '')}"
+                if regex.search(haystack):
+                    matched_indices.add(idx)
+            keep_indices: set[int] = set()
+            for idx in matched_indices:
+                lo = max(0, idx - context_lines)
+                hi = min(total_scanned - 1, idx + context_lines)
+                keep_indices.update(range(lo, hi + 1))
+            instructions = [instructions[i] for i in sorted(keep_indices)]
+            filter_meta = {
+                "filtered": True,
+                "filter_pattern": pat_text,
+                "context_lines": context_lines,
+                "matched_count": len(matched_indices),
+                "total_instructions_scanned": total_scanned,
+            }
+
         return {
             "requested_address": str(resolved),
             "length": effective_length,
+            "length_bytes": effective_length,
             "max_instructions": effective_max_instructions,
             "bytes_disassembled": consumed,
             "count": len(instructions),
+            "instruction_count": len(instructions),
             "complete": complete,
             "truncated": truncated,
             "stop_reason": stop_reason,
             "stopped_reason": None if complete else stop_reason,
             "next_address": next_address,
+            **filter_meta,
             "instructions": instructions,
         }
 

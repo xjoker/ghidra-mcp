@@ -31,7 +31,12 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .analysis_jobs import ProgramBusyError
-from .audit_log import audit_call_context, audit_http_context, get_active_audit_logger
+from .audit_log import (
+    audit_call_context,
+    audit_http_context,
+    current_audit_context,
+    get_active_audit_logger,
+)
 from .concurrency import ProgramLocks
 from .dashboard import collect_dashboard_snapshot, render_dashboard_html
 from .files import FileTransfer
@@ -1037,6 +1042,114 @@ def _select_server_instructions(
     return instructions
 
 
+_STREAK_NUDGE_THRESHOLD = 4
+_STREAK_FALLBACK_WINDOW_SECONDS = 60.0
+_STREAK_NUDGE_TOOLS = frozenset({"decompile", "inspect"})
+
+
+class _SessionStreakTracker:
+    """Track consecutive single-shot decompile/inspect calls per session (or (program_id, tool) 60s fallback)."""
+
+    def __init__(self, *, triage_enabled: bool = False) -> None:
+        self._lock = Lock()
+        self._triage_enabled = bool(triage_enabled)
+        # session_id -> (count, nudged)
+        self._session_streaks: dict[str, tuple[int, bool]] = {}
+        # (program_id, tool_name) -> (count, nudged, last_ts)
+        self._fallback_streaks: dict[tuple[str, str], tuple[int, bool, float]] = {}
+
+    def _build_hint(self, tool_name: str) -> str:
+        triage_part = " 或 `triage.filter` 筛选" if self._triage_enabled else ""
+        if tool_name == "decompile":
+            return (
+                "Tip: You called single-shot `decompile` 4 times in a row; pass a list "
+                "`address=[...]` (up to 16) or use `ghidra_exec` with `parallel()`"
+                f"{triage_part} to batch in one round-trip."
+            )
+        return (
+            "Tip: You called single-shot `inspect` 4 times in a row; pass a list "
+            "`target=[...]` (up to 32 for function/memory/instructions/disassemble/data) "
+            f"or use `ghidra_exec` with `parallel()`{triage_part} to batch in one round-trip."
+        )
+
+    @staticmethod
+    def _is_single_shot(tool_name: str, bound_args: dict[str, Any]) -> bool:
+        if tool_name == "decompile":
+            addr = (
+                bound_args.get("address")
+                if bound_args.get("address") is not None
+                else (
+                    bound_args.get("target")
+                    if bound_args.get("target") is not None
+                    else bound_args.get("entry_point")
+                )
+            )
+            return isinstance(addr, str) and bool(addr.strip())
+        if tool_name == "inspect":
+            kind = bound_args.get("kind")
+            if kind == "help":
+                return False
+            tgt = bound_args.get("target")
+            return not isinstance(tgt, list)
+        return False
+
+    def observe(
+        self,
+        *,
+        tool_name: str,
+        bound_args: dict[str, Any],
+        session_id: str | None,
+    ) -> str | None:
+        now = monotonic()
+        single_shot = tool_name in _STREAK_NUDGE_TOOLS and self._is_single_shot(
+            tool_name, bound_args
+        )
+        pid = str(bound_args.get("program_id") or "")
+        with self._lock:
+            if session_id:
+                if not single_shot:
+                    self._session_streaks.pop(session_id, None)
+                    return None
+                count, nudged = self._session_streaks.get(session_id, (0, False))
+                count += 1
+                if count >= _STREAK_NUDGE_THRESHOLD and not nudged:
+                    self._session_streaks[session_id] = (count, True)
+                    return self._build_hint(tool_name)
+                self._session_streaks[session_id] = (count, nudged)
+                return None
+
+            # Fallback key: (program_id, tool_name) with 60s sliding window
+            if not single_shot:
+                if pid:
+                    for key in [k for k in self._fallback_streaks if k[0] == pid]:
+                        self._fallback_streaks.pop(key, None)
+                else:
+                    self._fallback_streaks.clear()
+                return None
+
+            # Prune stale fallback entries opportunistically
+            if len(self._fallback_streaks) > 256:
+                stale = [
+                    k
+                    for k, (_, _, ts) in self._fallback_streaks.items()
+                    if (now - ts) > _STREAK_FALLBACK_WINDOW_SECONDS
+                ]
+                for k in stale:
+                    self._fallback_streaks.pop(k, None)
+
+            key = (pid, tool_name)
+            prev = self._fallback_streaks.get(key)
+            if prev is None or (now - prev[2]) > _STREAK_FALLBACK_WINDOW_SECONDS:
+                count, nudged = 1, False
+            else:
+                count, nudged = prev[0] + 1, prev[1]
+            if count >= _STREAK_NUDGE_THRESHOLD and not nudged:
+                self._fallback_streaks[key] = (count, True, now)
+                return self._build_hint(tool_name)
+            self._fallback_streaks[key] = (count, nudged, now)
+            return None
+
+
 def _async_handler(
     tool: ToolDefinition,
     executor: GhidraToolExecutor,
@@ -1047,6 +1160,7 @@ def _async_handler(
     telemetry: ToolTelemetry | None = None,
     circuit_breaker: PostUnlockCircuitBreaker | None = None,
     observability: ObservabilityManager | None = None,
+    streak_tracker: _SessionStreakTracker | None = None,
 ) -> Any:
     """控制类直通；程序级工具先排队取得该程序的回合，再占用一个工作线程。
 
@@ -1255,6 +1369,22 @@ def _async_handler(
                                 scope.enrich_ms / 1000.0 if scope.enrich_ms is not None else None
                             ),
                         )
+                    if streak_tracker is not None and isinstance(result, dict):
+                        sid = current_audit_context().get("mcp_session_id")
+                        nudge_hint = streak_tracker.observe(
+                            tool_name=tool.name,
+                            bound_args=bound_args,
+                            session_id=sid if isinstance(sid, str) and sid else None,
+                        )
+                        if nudge_hint and "_hint" not in result:
+                            result = {**result, "_hint": nudge_hint}
+                    elif streak_tracker is not None:
+                        sid = current_audit_context().get("mcp_session_id")
+                        streak_tracker.observe(
+                            tool_name=tool.name,
+                            bound_args=bound_args,
+                            session_id=sid if isinstance(sid, str) and sid else None,
+                        )
                     return result
 
     return wrapped
@@ -1355,18 +1485,52 @@ def _convert_mcp_tool_result(tool: Any, raw_result: Any) -> Any:
     return tool.fn_metadata.convert_result(raw_result)
 
 
+def _extract_context_session_id(context: Any) -> str | None:
+    if context is None:
+        return None
+    try:
+        rc = getattr(context, "request_context", None)
+    except Exception:
+        rc = None
+    if rc is not None:
+        req = getattr(rc, "request", None)
+        if req is not None:
+            headers = getattr(req, "headers", None)
+            if headers is not None:
+                sid = headers.get("mcp-session-id")
+                if isinstance(sid, str) and sid.strip():
+                    return sid.strip()
+        val = getattr(rc, "session_id", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    try:
+        sess = getattr(context, "session", None)
+    except Exception:
+        sess = None
+    if sess is not None:
+        val = getattr(sess, "session_id", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 class _GhidraFastMCP(FastMCP):
     """FastMCP subclass preserving JSON arrays for lists and structuredContent for dicts."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         context = self.get_context()
         tool = self._tool_manager.get_tool(name)
-        if tool is None:
-            return await self._tool_manager.call_tool(
-                name, arguments, context=context, convert_result=True
-            )
-        raw_result = await tool.run(arguments, context=context, convert_result=False)
-        return _convert_mcp_tool_result(tool, raw_result)
+        ctx_sid = None
+        if not current_audit_context().get("mcp_session_id"):
+            ctx_sid = _extract_context_session_id(context)
+        http_ctx = audit_http_context(mcp_session_id=ctx_sid) if ctx_sid else nullcontext()
+        with http_ctx:
+            if tool is None:
+                return await self._tool_manager.call_tool(
+                    name, arguments, context=context, convert_result=True
+                )
+            raw_result = await tool.run(arguments, context=context, convert_result=False)
+            return _convert_mcp_tool_result(tool, raw_result)
 
 
 def create_mcp_app(
@@ -1460,6 +1624,7 @@ def create_mcp_app(
         breaker = internal_runner.circuit_breaker
     else:
         breaker = PostUnlockCircuitBreaker()
+    streak_tracker = _SessionStreakTracker(triage_enabled=triage_enabled)
     for tool in registry.enabled_tools():
         app.tool(
             name=tool.name,
@@ -1476,6 +1641,7 @@ def create_mcp_app(
                 telemetry=telemetry,
                 circuit_breaker=breaker,
                 observability=observability,
+                streak_tracker=streak_tracker,
             )
         )
 

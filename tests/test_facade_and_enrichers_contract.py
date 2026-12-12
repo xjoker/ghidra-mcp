@@ -762,6 +762,7 @@ def test_five_mcp_prompts_registered_and_renderable(transfer, triage_enabled: bo
         "patch_diff_audit",
         "hypothesis_court",
         "deobfuscate_and_analyze",
+        "code_mode_cookbook",
     }
 
     samples = [

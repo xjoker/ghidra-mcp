@@ -218,3 +218,41 @@ def register_prompts(
                 f"{emu_step}"
                 "5. 对锁定核心 Native 入口执行 `decompile` 与 `xrefs(kind='call_graph')`，输出完整的 Java 入口 → JNI 桥接 → Native 实现证据链。"
             )
+
+    @app.prompt(
+        name="code_mode_cookbook",
+        description="ghidra_exec Code Mode 精简速查手册（并发批处理、内存解码、门面同构别名与可用命名空间）。",
+    )
+    def code_mode_cookbook(program_id: str = "<pid>") -> str:
+        lines = [
+            f"# ghidra_exec Code Mode Cookbook (program_id={program_id!r})",
+            "- 严禁 `import threading/concurrent.futures/asyncio`；统一用内置 `parallel(fn, items, max_workers=8, ignore_errors=True)`。",
+            "- 不注入 `currentProgram` / `toAddr`；统一调用 `ghidra.*`，所有接口第一参数均为 `program_id`。",
+            "- 门面同构别名：`ghidra.search(pid, kind, query=...)`、`ghidra.xrefs(pid, kind, target=...)`、`ghidra.inspect(pid, kind, target=...)`、`ghidra.edit(pid, action, ...)`、`ghidra.decompile(pid, addr)`、`ghidra.disassemble(pid, addr, length=512)`、`ghidra.memory_read_bytes(pid, addr, 64)`。",
+            "- 常用并发范式：",
+            "  ```python",
+            f"  pid = {program_id!r}",
+            "  addrs = [f['entry_point'] for f in ghidra.search(pid, 'functions', query='aes', limit=20)['items']]",
+            "  res = parallel(lambda a: ghidra.decompile(pid, a, max_chars=8000), addrs[:16], max_workers=8, ignore_errors=True)",
+            "  raw = ghidra.memory_read_bytes(pid, addrs[0], 64)  # 直接返回 bytes",
+            "  result = {'count': len(res), 'head_hex': raw[:16].hex()}",
+            "  ```",
+        ]
+        if triage_enabled:
+            lines.append(
+                "- `triage` 已启用：大批量候选优先 `triage.filter(query, program_id=pid, addresses=addrs[:50])` / `triage.classify(...)`。"
+            )
+        if unidbg_enabled:
+            lines.append(
+                "- `emu` 已启用：动态仿真调用 `emu.unpack(program_id=pid)` / `emu.call(...)` / `emu.resolve_indirect(...)`。"
+            )
+        if jadx_enabled:
+            lines.append(
+                "- `jadx` 已启用：Java/APK 协同调用 `jadx.jni_bridge(program_id=pid)` / `jadx.batch_source(...)` / `jadx.call_graph(...)`。"
+            )
+        if symexec_enabled:
+            lines.append(
+                "- `sym` 已启用：符号执行调用 `sym.simplify_mba(...)` / `sym.prove_opaque(...)` / `sym.solve_indirect(...)`。"
+            )
+        lines.append("- 运行 `ghidra_exec(code='help()')` 或 `dir(ghidra)` 查看全部签名与别名。")
+        return "\n".join(lines)

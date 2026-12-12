@@ -110,11 +110,16 @@ def test_help_listing_and_lookup() -> None:
         api_docs=api_docs,
     )
     assert out_all["ok"] is True
-    assert out_all["result"] == [
+    for expected in (
+        "ghidra.decompile",
         "ghidra.decompile_function",
         "ghidra.list_functions",
+        "ghidra.search",
+        "parallel",
         "triage.evaluate",
-    ]
+    ):
+        assert expected in out_all["result"]
+    assert any(item.startswith("# Cookbook 1:") for item in out_all["result"])
 
     out_doc = execute_sandbox_script(
         'result = [help("decompile_function"), help("ghidra.decompile_function"), '
@@ -497,8 +502,10 @@ result = {
     assert out["result"]["triage_fn"] == out["result"]["triage_str"]
     assert out["result"]["triage_fn"] == api_docs["triage.evaluate"]
     assert out["result"]["ghidra_ns"] == [
+        "ghidra.decompile",
         "ghidra.decompile_function",
         "ghidra.list_functions",
+        "ghidra.search",
     ]
     assert out["result"]["triage_ns"] == ["triage.evaluate"]
 
@@ -527,7 +534,7 @@ result = {
 }
 """
     out = execute_sandbox_script(script, ghidra_api=ghidra_api, triage_api=triage_api)
-    assert out["result"]["ghidra"] == ["decompile_function", "list_functions"]
+    assert out["result"]["ghidra"] == ["decompile", "decompile_function", "list_functions", "search"]
     assert out["result"]["triage"] == ["evaluate"]
     assert out["result"]["dict_keys"] == ["a", "z"]
     assert "fromhex" in out["result"]["bytes_methods"]

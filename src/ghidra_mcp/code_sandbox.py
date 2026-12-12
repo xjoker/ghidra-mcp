@@ -23,6 +23,7 @@ from concurrent.futures import (
 )
 import contextvars
 from dataclasses import dataclass
+import difflib
 import functools
 import hashlib
 import heapq
@@ -146,6 +147,42 @@ _ALLOWED_TEXT_ENCODINGS: frozenset[str] = frozenset(
 )
 _ALLOWED_TEXT_ERRORS: frozenset[str] = frozenset({"strict", "replace", "ignore"})
 
+_CONCURRENCY_BLOCKED_MODULES: frozenset[str] = frozenset(
+    {
+        "concurrent",
+        "concurrent.futures",
+        "threading",
+        "multiprocessing",
+        "asyncio",
+    }
+)
+
+_PARALLEL_HINT = (
+    " Use built-in parallel(lambda x: ..., items, max_workers=8, ignore_errors=True)."
+)
+
+_SANDBOX_COOKBOOK_LINES: tuple[str, ...] = (
+    "# Cookbook 1: res = parallel(lambda a: ghidra.decompile(pid, a), addrs[:16], max_workers=8, ignore_errors=True)",
+    "# Cookbook 2: raw = ghidra.memory_read_bytes(pid, addr, 64)  # returns bytes",
+    "# Cookbook 3: hits = ghidra.search(pid, 'strings', query='key', limit=50)",
+)
+
+_FACADE_ONLY_KWARGS: frozenset[str] = frozenset({"focus", "triage"})
+
+
+def _forbidden_import_message(module_name: Any, *, from_import: bool = False) -> str:
+    base = (
+        f"Importing from module '{module_name}' is forbidden in sandbox"
+        if from_import
+        else f"Importing module '{module_name}' is forbidden in sandbox"
+    )
+    if isinstance(module_name, str):
+        top = module_name.split(".", 1)[0]
+        if module_name in _CONCURRENCY_BLOCKED_MODULES or top in _CONCURRENCY_BLOCKED_MODULES:
+            return base + _PARALLEL_HINT
+    return base
+
+
 _ALLOWED_IMPORT_MODULES: frozenset[str] = frozenset(
     {
         "json",
@@ -198,6 +235,7 @@ _GHIDRA_SEARCH_ROUTES: dict[str, tuple[tuple[str, ...], str | None, dict[str, An
     "exports": (("imports_exports_list", "exports_list"), "contains", {"kind": "exports"}),
     "imports_exports": (("imports_exports_list",), "contains", {}),
     "memory": (("memory_search",), "hex_pattern", {}),
+    "bytes": (("memory_search",), "hex_pattern", {}),
     "rtti": (("rtti_classes",), "contains", {}),
     "syscalls": (("linux_syscalls_list",), "contains", {}),
     "jni_natives": (("jni_natives",), None, {}),
@@ -413,6 +451,7 @@ class _ApiCallable:
         "name",
         "fn",
         "_evaluator",
+        "_doc",
         "_accepted_params",
         "_positional_params",
         "_kwarg_aliases",
@@ -430,29 +469,67 @@ class _ApiCallable:
         self.name = name
         self.fn = fn
         self._evaluator = evaluator
+        self._doc = doc
         self._accepted_params, self._positional_params = _extract_callable_params(fn, doc)
         self._kwarg_aliases: dict[str, tuple[str, ...]] = {}
         if kwarg_aliases:
             for k, v in kwarg_aliases.items():
                 self._kwarg_aliases[k] = (v,) if isinstance(v, str) else tuple(v)
 
+    def _signature_hint(self) -> str:
+        if isinstance(self._doc, str) and self._doc.strip():
+            first_line = self._doc.strip().splitlines()[0].strip()
+            if "(" in first_line and ")" in first_line:
+                return first_line
+        try:
+            sig = inspect.signature(self.fn)
+            if sig.parameters and not all(
+                p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for p in sig.parameters.values()
+            ):
+                return f"{self.name}{sig}"
+        except (TypeError, ValueError):
+            pass
+        if self._positional_params:
+            return f"{self.name}({', '.join(self._positional_params)})"
+        if self._accepted_params:
+            return f"{self.name}({', '.join(sorted(self._accepted_params))})"
+        return f"{self.name}(...)"
+
     def _translate_kwargs(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        if not kwargs or not self._kwarg_aliases or not self._accepted_params:
+        if not kwargs:
+            return kwargs
+        if not self._accepted_params:
             return kwargs
         positional_bound = set(self._positional_params[: len(args)])
         translated = dict(kwargs)
-        for alias_key, canonical_keys in self._kwarg_aliases.items():
-            if alias_key in translated and alias_key not in self._accepted_params:
-                for canonical_key in canonical_keys:
-                    if (
-                        canonical_key in self._accepted_params
-                        and canonical_key not in translated
-                        and canonical_key not in positional_bound
-                    ):
-                        translated[canonical_key] = translated.pop(alias_key)
-                        break
+        # Auto-unpack args={...} when target callable does not accept an `args` param.
+        if (
+            "args" in translated
+            and isinstance(translated["args"], Mapping)
+            and "args" not in self._accepted_params
+        ):
+            nested = dict(translated.pop("args"))
+            for k, v in nested.items():
+                if isinstance(k, str):
+                    translated.setdefault(k, v)
+        # Strip facade-only kwargs (`focus`, `triage`) if target does not accept them.
+        for facade_key in _FACADE_ONLY_KWARGS:
+            if facade_key in translated and facade_key not in self._accepted_params:
+                translated.pop(facade_key, None)
+        if self._kwarg_aliases:
+            for alias_key, canonical_keys in self._kwarg_aliases.items():
+                if alias_key in translated and alias_key not in self._accepted_params:
+                    for canonical_key in canonical_keys:
+                        if (
+                            canonical_key in self._accepted_params
+                            and canonical_key not in translated
+                            and canonical_key not in positional_bound
+                        ):
+                            translated[canonical_key] = translated.pop(alias_key)
+                            break
         return translated
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -466,6 +543,22 @@ class _ApiCallable:
         except BaseException as exc:
             wall_end = time.time()
             self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
+            out_exc: BaseException = exc
+            if isinstance(exc, TypeError):
+                sig_line = self._signature_hint()
+                hints = [f"Signature: {sig_line}"]
+                if (
+                    args
+                    and isinstance(args[0], str)
+                    and args[0].strip().lower().startswith("0x")
+                    and self._positional_params
+                    and self._positional_params[0] == "program_id"
+                ):
+                    hints.append("Hint: first argument is program_id")
+                out_exc = TypeError(f"{exc} | {'; '.join(hints)}")
+            self._evaluator.record_sub_error(
+                self.name, type(out_exc).__name__, str(out_exc)
+            )
             record_sandbox_step_audit(
                 step_index=step_idx,
                 tool=self.name,
@@ -474,9 +567,11 @@ class _ApiCallable:
                 args=args,
                 kwargs=effective_kwargs,
                 status="error",
-                error_type=type(exc).__name__,
-                error_message=str(exc),
+                error_type=type(out_exc).__name__,
+                error_message=str(out_exc),
             )
+            if out_exc is not exc:
+                raise out_exc from exc
             raise
         wall_end = time.time()
         self._evaluator.record_api_call(self.name, (time.monotonic() - t0) * 1000.0)
@@ -532,8 +627,17 @@ class _Namespace:
             return self._entries[attr]
         if attr in self._aliases:
             return self._aliases[attr]
+        available = sorted(
+            k for k in {*self._entries, *self._aliases} if not k.startswith("_")
+        )
+        suggestions = difflib.get_close_matches(attr, available, n=3, cutoff=0.45)
+        hint = (
+            f" Did you mean: {', '.join(f'{self._ns_name}.{m}' for m in suggestions)}?"
+            if suggestions
+            else ""
+        )
         raise SandboxError(
-            f"Unknown API '{self._ns_name}.{attr}'. Call help() to list available APIs."
+            f"Unknown API '{self._ns_name}.{attr}'.{hint} Call help() to list available APIs."
         )
 
     def __repr__(self) -> str:
@@ -760,9 +864,7 @@ def _validate_ast(tree: ast.AST) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name not in _ALLOWED_IMPORT_MODULES:
-                    raise SandboxSecurityError(
-                        f"Importing module '{alias.name}' is forbidden in sandbox"
-                    )
+                    raise SandboxSecurityError(_forbidden_import_message(alias.name))
                 if alias.asname is not None and alias.asname.startswith("__"):
                     raise SandboxSecurityError(
                         f"Import alias '{alias.asname}' starting with '__' is forbidden"
@@ -773,7 +875,7 @@ def _validate_ast(tree: ast.AST) -> None:
                 raise SandboxSecurityError("Relative imports are forbidden in sandbox")
             if node.module not in _ALLOWED_IMPORT_MODULES:
                 raise SandboxSecurityError(
-                    f"Importing from module '{node.module}' is forbidden in sandbox"
+                    _forbidden_import_message(node.module, from_import=True)
                 )
             for alias in node.names:
                 if alias.name == "*":
@@ -1006,6 +1108,8 @@ class _SandboxEvaluator:
         self._truncated = False
         self._sub_tool_counts: dict[str, int] = {}
         self._sub_tool_ms: dict[str, float] = {}
+        self._sub_error_count = 0
+        self._sub_errors: list[dict[str, Any]] = []
 
         self._ghidra_names = sorted(k for k in ghidra_api if not k.startswith("_"))
         self._triage_names = sorted(k for k in (triage_api or {}) if not k.startswith("_"))
@@ -1196,6 +1300,212 @@ class _SandboxEvaluator:
 
             aliases["search"] = _SafeBuiltin("ghidra.search", _ghidra_search)
 
+        if "memory_read" in ghidra_entries and "read_memory" not in ghidra_entries:
+            aliases["read_memory"] = ghidra_entries["memory_read"]
+        if "function_get" in ghidra_entries:
+            if "function_at" not in ghidra_entries:
+                aliases["function_at"] = ghidra_entries["function_get"]
+            if "function_containing" not in ghidra_entries:
+                aliases["function_containing"] = ghidra_entries["function_get"]
+        if "symbols_list" in ghidra_entries and "symbols_get" not in ghidra_entries:
+            aliases["symbols_get"] = ghidra_entries["symbols_list"]
+
+        _xrefs_routes: dict[str, tuple[str, str | None, bool, str | None]] = {
+            "references": ("references_list", "address", True, None),
+            "refs": ("references_list", "address", True, None),
+            "to": ("references_list", "address", True, "to"),
+            "refs_to": ("references_list", "address", True, "to"),
+            "from": ("references_list", "address", True, "from"),
+            "refs_from": ("references_list", "address", True, "from"),
+            "objc_xrefs": ("objc_xrefs", "selector", True, None),
+            "call_graph": ("call_graph", "address", True, None),
+            "callgraph": ("call_graph", "address", True, None),
+            "callers": ("call_graph", "address", True, None),
+            "callees": ("call_graph", "address", True, None),
+            "cfg": ("control_flow_graph", "address", False, None),
+            "imports_resolve": ("imports_resolve", "names", True, None),
+        }
+        if "xrefs" not in ghidra_entries and any(
+            tool_name in ghidra_entries for tool_name, _, _, _ in _xrefs_routes.values()
+        ):
+
+            def _ghidra_xrefs(
+                program_id: str,
+                kind: str = "references",
+                target: Any = None,
+                limit: int | None = None,
+                depth: int | None = None,
+                **extra: Any,
+            ) -> Any:
+                route = _xrefs_routes.get(kind)
+                if route is None:
+                    supported = ", ".join(sorted(_xrefs_routes))
+                    raise SandboxError(
+                        f"Unknown ghidra.xrefs kind '{kind}'. Supported kinds: {supported}"
+                    )
+                tool_name, target_param, supports_limit, default_direction = route
+                target_callable = ghidra_entries.get(tool_name)
+                if target_callable is None:
+                    raise SandboxError(
+                        f"No backing tool available for ghidra.xrefs(kind='{kind}')"
+                    )
+                accepted = target_callable._accepted_params
+                call_kwargs = dict(extra)
+                if (
+                    "args" in call_kwargs
+                    and isinstance(call_kwargs["args"], Mapping)
+                    and "args" not in accepted
+                ):
+                    for k, v in dict(call_kwargs.pop("args")).items():
+                        call_kwargs.setdefault(k, v)
+                if default_direction is not None and "direction" not in call_kwargs:
+                    call_kwargs["direction"] = default_direction
+                if not accepted or "program_id" in accepted:
+                    call_kwargs.setdefault("program_id", program_id)
+                if target is not None and target_param is not None and target_param not in call_kwargs:
+                    if tool_name == "imports_resolve" and isinstance(target, str):
+                        stripped = target.strip()
+                        if stripped and stripped not in {"*", "all"}:
+                            call_kwargs["names"] = [stripped]
+                    else:
+                        call_kwargs[target_param] = target
+                if limit is not None and supports_limit and (not accepted or "limit" in accepted):
+                    call_kwargs.setdefault("limit", limit)
+                if depth is not None and (not accepted or "depth" in accepted):
+                    call_kwargs.setdefault("depth", depth)
+                return target_callable(**call_kwargs)
+
+            aliases["xrefs"] = _SafeBuiltin("ghidra.xrefs", _ghidra_xrefs)
+
+        _inspect_routes: dict[str, tuple[tuple[str, ...], str | None, bool]] = {
+            "function": (("function_get",), "address", True),
+            "instructions": (("instructions_list",), "address", True),
+            "disassemble": (("disassemble_range", "disassemble"), "address", True),
+            "pcode": (("pcode_list",), "address", True),
+            "memory": (("memory_read",), "address", True),
+            "data": (("data_get",), "address", True),
+            "variables": (("variables_list",), "address", True),
+            "macho": (("macho_info",), None, True),
+            "elf": (("elf_info",), None, True),
+            "pe": (("pe_info",), None, True),
+            "demangle": (("demangle_symbols",), "names", False),
+            "swift_demangle": (("swift_demangle",), "names", False),
+            "data_type": (("data_type_get",), "path", True),
+            "falsify": (("artifact_falsify",), "target", True),
+            "deobfuscate": (("ollvm_deobfuscate",), "address", True),
+            "symbols": (("symbols_list",), "contains", True),
+        }
+        if "inspect" not in ghidra_entries and any(
+            cand in ghidra_entries
+            for cands, _, _ in _inspect_routes.values()
+            for cand in cands
+        ):
+
+            def _ghidra_inspect(
+                program_id: str,
+                kind: str,
+                target: Any = None,
+                **extra: Any,
+            ) -> Any:
+                route = _inspect_routes.get(kind)
+                if route is None:
+                    supported = ", ".join(sorted(_inspect_routes))
+                    raise SandboxError(
+                        f"Unknown ghidra.inspect kind '{kind}'. Supported kinds: {supported}"
+                    )
+                cands, target_param, needs_pid = route
+                target_callable = None
+                for cand in cands:
+                    if cand in ghidra_entries:
+                        target_callable = ghidra_entries[cand]
+                        break
+                if target_callable is None:
+                    raise SandboxError(
+                        f"No backing tool available for ghidra.inspect(kind='{kind}')"
+                    )
+                accepted = target_callable._accepted_params
+                call_kwargs = dict(extra)
+                if (
+                    "args" in call_kwargs
+                    and isinstance(call_kwargs["args"], Mapping)
+                    and "args" not in accepted
+                ):
+                    for k, v in dict(call_kwargs.pop("args")).items():
+                        call_kwargs.setdefault(k, v)
+                if needs_pid and (not accepted or "program_id" in accepted):
+                    call_kwargs.setdefault("program_id", program_id)
+                if target is not None and target_param is not None and target_param not in call_kwargs:
+                    if kind in {"demangle", "swift_demangle"} and isinstance(target, str):
+                        call_kwargs["names"] = [target]
+                    else:
+                        call_kwargs[target_param] = target
+                if kind == "memory" and "length" not in call_kwargs and "size" not in call_kwargs:
+                    call_kwargs["length"] = 64
+                return target_callable(**call_kwargs)
+
+            aliases["inspect"] = _SafeBuiltin("ghidra.inspect", _ghidra_inspect)
+
+        _edit_routes: dict[str, str] = {
+            "function_rename": "function_rename",
+            "symbol_rename": "symbol_rename",
+            "function_signature": "function_signature_set",
+            "variable_update": "variable_update",
+            "comment_set": "comment_set",
+            "function_create": "function_create",
+            "function_delete": "function_delete",
+            "function_body_add": "function_body_add",
+            "data_type_define": "data_type_define",
+            "data_type_apply": "data_type_apply",
+            "jni_apply_types": "jni_apply_types",
+            "equate_set": "equate_set",
+            "tag_update": "function_tag_update",
+            "bookmark_set": "bookmark_set",
+            "memory_patch": "memory_patch",
+            "apply_recovered": "apply_recovered",
+            "apply_deobfuscation": "apply_deobfuscation",
+            "apply_unpack": "apply_unpack",
+            "revert_patch": "revert_patch",
+        }
+        if "edit" not in ghidra_entries and any(
+            tool_name in ghidra_entries for tool_name in _edit_routes.values()
+        ):
+
+            def _ghidra_edit(
+                program_id: str,
+                action: str,
+                **extra: Any,
+            ) -> Any:
+                tool_name = _edit_routes.get(action)
+                if tool_name is None:
+                    supported = ", ".join(sorted(_edit_routes))
+                    raise SandboxError(
+                        f"Unknown ghidra.edit action '{action}'. Supported actions: {supported}"
+                    )
+                target_callable = ghidra_entries.get(tool_name)
+                if target_callable is None:
+                    raise SandboxError(
+                        f"No backing tool available for ghidra.edit(action='{action}')"
+                    )
+                accepted = target_callable._accepted_params
+                call_kwargs = dict(extra)
+                if (
+                    "args" in call_kwargs
+                    and isinstance(call_kwargs["args"], Mapping)
+                    and "args" not in accepted
+                ):
+                    for k, v in dict(call_kwargs.pop("args")).items():
+                        call_kwargs.setdefault(k, v)
+                if action == "comment_set":
+                    if "text" not in call_kwargs and "comment" in call_kwargs:
+                        call_kwargs["text"] = call_kwargs.pop("comment")
+                    if "kind" not in call_kwargs or call_kwargs["kind"] is None:
+                        call_kwargs["kind"] = "plate"
+                if not accepted or "program_id" in accepted:
+                    call_kwargs.setdefault("program_id", program_id)
+                return target_callable(**call_kwargs)
+
+            aliases["edit"] = _SafeBuiltin("ghidra.edit", _ghidra_edit)
+
         return aliases
 
     @property
@@ -1217,6 +1527,27 @@ class _SandboxEvaluator:
         with self._lock:
             self._sub_tool_counts[name] = self._sub_tool_counts.get(name, 0) + 1
             self._sub_tool_ms[name] = self._sub_tool_ms.get(name, 0.0) + max(0.0, float(elapsed_ms))
+
+    def record_sub_error(self, tool: str, error_type: str, error_message: str) -> None:
+        with self._lock:
+            self._sub_error_count += 1
+            if len(self._sub_errors) < 3:
+                self._sub_errors.append(
+                    {
+                        "tool": tool,
+                        "error_type": error_type,
+                        "error": str(error_message)[:300],
+                    }
+                )
+
+    def sub_errors_summary(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._sub_error_count == 0:
+                return None
+            return {
+                "count": self._sub_error_count,
+                "samples": list(self._sub_errors),
+            }
 
     @property
     def total_sub_calls(self) -> int:
@@ -1964,14 +2295,21 @@ class _SandboxEvaluator:
 
         def _safe_help(name: Any = None) -> list[str] | str:
             if name is None:
-                names = [f"ghidra.{k}" for k in self._ghidra_names] + [
-                    f"triage.{k}" for k in self._triage_names
-                ]
-                return sorted(names)
+                ghidra_all = sorted(
+                    k
+                    for k in {*self._ghidra_ns._entries, *self._ghidra_ns._aliases}
+                    if not k.startswith("_")
+                )
+                names = (
+                    [f"ghidra.{k}" for k in ghidra_all]
+                    + [f"triage.{k}" for k in self._triage_names]
+                    + ["parallel"]
+                )
+                return [*sorted(names), *_SANDBOX_COOKBOOK_LINES]
             if isinstance(name, _Namespace):
                 return sorted(
                     f"{name._ns_name}.{k}"
-                    for k in name._entries
+                    for k in {*name._entries, *name._aliases}
                     if not k.startswith("_")
                 )
             if isinstance(name, _ApiCallable):
@@ -1984,6 +2322,54 @@ class _SandboxEvaluator:
                 raise TypeError(
                     "help() expects a string, namespace, API callable, or None"
                 )
+            if lookup_name == "parallel":
+                return (
+                    "parallel(fn, items, max_workers=8, ignore_errors=False) — "
+                    "concurrently apply sandbox callable fn to items.\n"
+                    + "\n".join(_SANDBOX_COOKBOOK_LINES)
+                )
+            if lookup_name == "cookbook":
+                return "\n".join(_SANDBOX_COOKBOOK_LINES)
+            builtin_alias_docs = {
+                "ghidra.memory_read_bytes": (
+                    "ghidra.memory_read_bytes(program_id, address, length=64) -> bytes — "
+                    "read raw memory and decode hex into bytes."
+                ),
+                "ghidra.read_memory": (
+                    "ghidra.read_memory(program_id, address, length=64) — alias for ghidra.memory_read."
+                ),
+                "ghidra.search": (
+                    "ghidra.search(program_id, kind, query=None, limit=None, offset=None, **extra) — "
+                    "facade-isomorphic search across functions/strings/symbols/memory/bytes/..."
+                ),
+                "ghidra.xrefs": (
+                    "ghidra.xrefs(program_id, kind='references', target=None, limit=50, depth=1, **extra) — "
+                    "facade-isomorphic xrefs/call_graph/cfg/objc_xrefs/imports_resolve."
+                ),
+                "ghidra.inspect": (
+                    "ghidra.inspect(program_id, kind, target=None, **extra) — "
+                    "facade-isomorphic inspect (function/instructions/disassemble/memory/data/pcode/...)."
+                ),
+                "ghidra.edit": (
+                    "ghidra.edit(program_id, action, **extra) — "
+                    "facade-isomorphic write action (function_rename/comment_set/memory_patch/...)."
+                ),
+                "ghidra.function_at": (
+                    "ghidra.function_at(program_id, address) — alias for ghidra.function_get."
+                ),
+                "ghidra.function_containing": (
+                    "ghidra.function_containing(program_id, address) — alias for ghidra.function_get."
+                ),
+                "ghidra.symbols_get": (
+                    "ghidra.symbols_get(program_id, ...) — alias for ghidra.symbols_list."
+                ),
+                "ghidra.decompile": (
+                    "ghidra.decompile(program_id, address, ...) — alias for ghidra.decompile_function."
+                ),
+                "ghidra.search_memory": (
+                    "ghidra.search_memory(program_id, hex_pattern, ...) — alias for ghidra.memory_search."
+                ),
+            }
             candidates = [lookup_name]
             if lookup_name.startswith("ghidra."):
                 candidates.append(lookup_name.removeprefix("ghidra."))
@@ -1995,6 +2381,8 @@ class _SandboxEvaluator:
             for key in candidates:
                 if key in self._api_docs:
                     return self._api_docs[key]
+                if key in builtin_alias_docs:
+                    return builtin_alias_docs[key]
             return f"No documentation found for '{lookup_name}'. Call help() to list available APIs."
 
         def _safe_dir(obj: Any = None) -> list[str]:
@@ -2003,7 +2391,9 @@ class _SandboxEvaluator:
                     k for k in self._builtins_scope.values if not k.startswith("_")
                 )
             if isinstance(obj, _Namespace):
-                return sorted(k for k in obj._entries if not k.startswith("_"))
+                return sorted(
+                    k for k in {*obj._entries, *obj._aliases} if not k.startswith("_")
+                )
             if isinstance(obj, dict):
                 return sorted(
                     k
@@ -2495,6 +2885,53 @@ class _SandboxEvaluator:
                 raise SandboxSecurityError("Relative imports are forbidden in sandbox")
             return self._import_module(name)
 
+        def _safe_iter(iterable: Any) -> _SandboxGenerator:
+            if isinstance(iterable, _SandboxGenerator):
+                return iterable
+            return _SandboxGenerator(iter(iterable))
+
+        def _safe_next(iterator: Any, *default: Any) -> Any:
+            if len(default) > 1:
+                raise TypeError(f"next expected at most 2 arguments, got {1 + len(default)}")
+            if not isinstance(iterator, (_SandboxGenerator, Iterator)):
+                raise TypeError(f"'{type(iterator).__name__}' object is not an iterator")
+            try:
+                return next(iterator)
+            except StopIteration:
+                if default:
+                    return default[0]
+                raise
+
+        def _safe_reversed(seq: Any) -> _SandboxGenerator:
+            items = self._bounded_materialize(seq)
+            return _SandboxGenerator(reversed(items))
+
+        def _safe_map(fn: Any, *iterables: Iterable[Any]) -> _SandboxGenerator:
+            if not isinstance(fn, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("map() fn must be a sandbox callable")
+            if not iterables:
+                raise TypeError("map() must have at least two arguments")
+
+            def _gen() -> Iterator[Any]:
+                for args_tuple in zip(*iterables):
+                    self._step()
+                    yield fn(*args_tuple)
+
+            return _SandboxGenerator(_gen())
+
+        def _safe_filter(fn: Any, iterable: Iterable[Any]) -> _SandboxGenerator:
+            if fn is not None and not isinstance(fn, _SANDBOX_CALLABLE_TYPES):
+                raise SandboxSecurityError("filter() fn must be a sandbox callable or None")
+
+            def _gen() -> Iterator[Any]:
+                for item in iterable:
+                    self._step()
+                    keep = bool(item) if fn is None else bool(fn(item))
+                    if keep:
+                        yield item
+
+            return _SandboxGenerator(_gen())
+
         return {
             "__import__": _SafeBuiltin("__import__", _safe_import),
             "ghidra": self._ghidra_ns,
@@ -2513,6 +2950,11 @@ class _SandboxEvaluator:
             "enumerate": _SafeBuiltin("enumerate", enumerate),
             "zip": _SafeBuiltin("zip", zip),
             "range": _SafeBuiltin("range", range),
+            "iter": _SafeBuiltin("iter", _safe_iter),
+            "next": _SafeBuiltin("next", _safe_next),
+            "reversed": _SafeBuiltin("reversed", _safe_reversed),
+            "map": _SafeBuiltin("map", _safe_map),
+            "filter": _SafeBuiltin("filter", _safe_filter),
             "list": type_builtins[list],
             "dict": type_builtins[dict],
             "set": type_builtins[set],
@@ -2549,7 +2991,7 @@ class _SandboxEvaluator:
 
     def _import_module(self, name: Any) -> _Namespace:
         if not isinstance(name, str) or name not in self._importable_modules:
-            raise SandboxSecurityError(f"Importing module '{name}' is forbidden in sandbox")
+            raise SandboxSecurityError(_forbidden_import_message(name))
         return self._importable_modules[name]
 
     def _build_importable_modules(
@@ -3955,8 +4397,6 @@ class _SandboxEvaluator:
         return self._eval_expr(node, scope)
 
     def _eval_expr(self, expr: ast.expr, scope: _Scope) -> Any:
-        self._step()
-
         if isinstance(expr, ast.Constant):
             return expr.value
 
@@ -4058,6 +4498,7 @@ class _SandboxEvaluator:
             )
 
         if isinstance(expr, ast.Call):
+            self._step()
             callee = self._eval_expr(expr.func, scope)
             if not isinstance(callee, _SANDBOX_CALLABLE_TYPES):
                 raise SandboxSecurityError(
@@ -4401,7 +4842,7 @@ def execute_sandbox_script(
                     pass
     elapsed_ms = round((time.monotonic() - start) * 1000.0, 3)
 
-    return {
+    payload: dict[str, Any] = {
         "ok": True,
         "result": _to_json_safe(raw_result),
         "logs": evaluator.logs,
@@ -4409,3 +4850,7 @@ def execute_sandbox_script(
         "elapsed_ms": elapsed_ms,
         "truncated": evaluator.truncated,
     }
+    sub_errors = evaluator.sub_errors_summary()
+    if sub_errors is not None:
+        payload["sub_errors"] = sub_errors
+    return payload

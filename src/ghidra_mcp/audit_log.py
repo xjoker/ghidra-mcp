@@ -216,18 +216,49 @@ def audit_http_context(
         _AUDIT_HTTP_CTX.reset(token)
 
 
+def _fastmcp_request_session_id() -> str | None:
+    """Best-effort fallback: read ``mcp-session-id`` from FastMCP's request_ctx ContextVar."""
+    try:
+        from mcp.server.lowlevel.server import request_ctx  # type: ignore[import-untyped]
+
+        rc = request_ctx.get(None)
+    except Exception:
+        return None
+    if rc is None:
+        return None
+    req = getattr(rc, "request", None)
+    if req is not None:
+        headers = getattr(req, "headers", None)
+        if headers is not None:
+            sid = headers.get("mcp-session-id")
+            if isinstance(sid, str) and sid.strip():
+                return sid.strip()
+    for attr in ("session_id",):
+        val = getattr(rc, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    sess = getattr(rc, "session", None)
+    if sess is not None:
+        val = getattr(sess, "session_id", None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 @contextmanager
 def audit_call_context(
     *,
     call_id: str | None = None,
     trace_id: str | None = None,
     tool: str | None = None,
+    mcp_session_id: str | None = None,
 ) -> Iterator[str]:
     cid = call_id or uuid.uuid4().hex
     http_ctx = _AUDIT_HTTP_CTX.get() or {}
+    resolved_sid = mcp_session_id or http_ctx.get("mcp_session_id") or _fastmcp_request_session_id()
     payload: dict[str, Any] = {
         "call_id": cid,
-        "mcp_session_id": http_ctx.get("mcp_session_id"),
+        "mcp_session_id": resolved_sid,
         "client_name": http_ctx.get("client_name"),
     }
     if trace_id:
@@ -244,13 +275,22 @@ def audit_call_context(
 def current_audit_context() -> dict[str, Any]:
     call_ctx = _AUDIT_CALL_CTX.get()
     if call_ctx is not None:
-        return dict(call_ctx)
+        out = dict(call_ctx)
+        if not out.get("mcp_session_id"):
+            fallback_sid = _fastmcp_request_session_id()
+            if fallback_sid:
+                out["mcp_session_id"] = fallback_sid
+        return out
     http_ctx = _AUDIT_HTTP_CTX.get()
     if http_ctx is not None:
+        sid = http_ctx.get("mcp_session_id") or _fastmcp_request_session_id()
         return {
-            "mcp_session_id": http_ctx.get("mcp_session_id"),
+            "mcp_session_id": sid,
             "client_name": http_ctx.get("client_name"),
         }
+    fallback_sid = _fastmcp_request_session_id()
+    if fallback_sid:
+        return {"mcp_session_id": fallback_sid, "client_name": None}
     return {}
 
 

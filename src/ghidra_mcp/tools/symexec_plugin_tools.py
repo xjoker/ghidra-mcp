@@ -49,6 +49,7 @@ _SYMEXEC_ACTIONS = frozenset(
         "slice_trace",
         "solve_indirect",
         "solve_constraints",
+        "flip_branch",
         "status",
         "help",
     }
@@ -78,6 +79,8 @@ _DEFAULT_CODE_LENGTH = 64
 _MAX_CODE_LENGTH = 1024
 _MAX_EXPLICIT_CODE_HEX_BYTES = 4096
 _MAX_TABLE_SIZE = 65536
+_MAX_INDEX_ENTRIES = 256  # keep in sync with sidecar engine MAX_INDEX_ENTRIES
+_MAX_FLIP_SYMBOLIC_MEM_BYTES = 256
 _MAX_SOLUTIONS = 16
 _MAX_TRACE_INSNS = 2048
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -525,6 +528,30 @@ def _build_help_payload(plugin: SymExecPlugin) -> dict[str, Any]:
                     },
                 },
             },
+            "flip_branch": {
+                "summary": "单路径 concolic 分支翻转：符号重放具体 trace（含 unidbg trace），取反指定条件分支并用 Z3 求使其翻转的寄存器/内存输入。",
+                "required": ["args.trace", "args.arch", "args.symbolic_regs OR args.symbolic_memory"],
+                "optional": [
+                    "args.branch_address(默认 trace 中最后一个条件分支)",
+                    "args.symbolic_memory([{address,size}])",
+                    "args.initial_regs",
+                    "args.initial_memory",
+                ],
+                "returns": "status(sat|unsat|no_branch|timeout), model_regs, model_memory, suggested_pre_state",
+                "example": {
+                    "action": "flip_branch",
+                    "args": {
+                        "arch": "arm64",
+                        "trace": [
+                            {"address": "0x1000", "mnemonic": "ldrb", "op_str": "w8, [x0]"},
+                            {"address": "0x1004", "mnemonic": "cbz", "op_str": "w8, #0x1010"},
+                            {"address": "0x1010", "mnemonic": "ret", "op_str": ""},
+                        ],
+                        "initial_regs": {"x0": "0x2000"},
+                        "symbolic_memory": [{"address": "0x2000", "size": 1}],
+                    },
+                },
+            },
             "solve_constraints": {
                 "summary": "通用有界 Z3 BitVec 约束求解器（支持 +, -, *, /, %, &, |, ^, ~, <<, >>, udiv, urem, ashr, lshr, ult/ule/ugt/uge, zext, sext, extract）。",
                 "required": ["args.constraints(list[str])"],
@@ -707,7 +734,7 @@ async def _dispatch_symexec_action(
     """统一分发 `sym_analyze` 与 `sym.*` 沙箱动作。"""
 
     if not isinstance(action, str) or not action.strip():
-        raise ToolInputError("action 不能为空；支持 simplify_mba、prove_opaque、solve_path、slice_trace、solve_indirect、solve_constraints、status、help")
+        raise ToolInputError("action 不能为空；支持 simplify_mba、prove_opaque、solve_path、slice_trace、solve_indirect、solve_constraints、flip_branch、status、help")
     clean_action = action.strip().lower()
     if clean_action not in _SYMEXEC_ACTIONS:
         raise ToolInputError("不支持的 sym_analyze action；请调用 sym_analyze(action='help') 查看支持列表")
@@ -906,16 +933,86 @@ async def _dispatch_symexec_action(
         elif merged.get("table_base") is not None:
             payload["table_base"] = _normalize_base_addr(merged["table_base"])
 
+        raw_range = merged.get("index_range")
+        if raw_range is not None:
+            if (
+                not isinstance(raw_range, Sequence)
+                or isinstance(raw_range, (str, bytes))
+                or len(raw_range) != 2
+            ):
+                raise ToolInputError("args.index_range 必须是 [min, max] 两元素列表")
+            try:
+                lo_v, hi_v = (int(str(x), 0) if isinstance(x, str) else x for x in raw_range)
+            except (TypeError, ValueError):
+                raise ToolInputError("args.index_range 元素必须是整数") from None
+            if any(isinstance(x, bool) or not isinstance(x, int) for x in (lo_v, hi_v)):
+                raise ToolInputError("args.index_range 元素必须是整数")
+            if hi_v < lo_v:
+                raise ToolInputError("args.index_range 的 max 必须 >= min")
+            if hi_v - lo_v + 1 > _MAX_INDEX_ENTRIES:
+                raise ToolInputError("args.index_range 条目数超过上限（最大 256）")
+
         for opt_key in ("index_reg", "index_range", "entry_size", "signed", "concrete_state", "timeout_ms"):
             if merged.get(opt_key) is not None:
                 payload[opt_key] = merged[opt_key]
 
         res = await plugin.run_job("solve_indirect", payload, timeout_seconds=eff_timeout)
+        if isinstance(res, dict) and res.get("truncated"):
+            res["complete"] = False
+            res["exhaustive"] = False
+            res["proved_complete"] = False
         if auto_read:
             res.setdefault("arch", arch)
             if base_addr is not None:
                 res.setdefault("base_addr", base_addr)
         return res
+
+    if clean_action == "flip_branch":
+        trace = _normalize_trace_input(merged.get("trace"))
+        if not isinstance(trace, Sequence) or isinstance(trace, (str, bytes)) or len(trace) == 0:
+            raise ToolInputError("flip_branch 必须提供非空指令字典列表 args.trace")
+        if len(trace) > _MAX_TRACE_INSNS:
+            raise ToolInputError("args.trace 指令条数超过上限（最大 2048）")
+        if merged.get("arch") is None:
+            raise ToolInputError("flip_branch 必须提供 args.arch（arm64|arm|thumb|x86_64|x86）")
+        payload = {"trace": list(trace), "arch": _normalize_arch(merged["arch"])}
+        if merged.get("branch_address") is not None:
+            payload["branch_address"] = _normalize_base_addr(merged["branch_address"])
+        sym_regs = merged.get("symbolic_regs")
+        if sym_regs is not None:
+            if (
+                not isinstance(sym_regs, Sequence)
+                or isinstance(sym_regs, (str, bytes))
+                or len(sym_regs) > 64
+                or not all(isinstance(r, str) and r.strip() for r in sym_regs)
+            ):
+                raise ToolInputError("args.symbolic_regs 必须是寄存器名字符串列表（最多 64 个）")
+            for r in sym_regs:
+                _validate_target_reg_for_arch(r, payload["arch"])
+            payload["symbolic_regs"] = [r.strip() for r in sym_regs]
+        sym_mem = merged.get("symbolic_memory")
+        if sym_mem is not None:
+            if not isinstance(sym_mem, Sequence) or isinstance(sym_mem, (str, bytes)) or len(sym_mem) > 64:
+                raise ToolInputError("args.symbolic_memory 必须是 {address,size} 对象列表（最多 64 项）")
+            total = 0
+            norm_mem: list[dict[str, Any]] = []
+            for item in sym_mem:
+                if not isinstance(item, Mapping) or item.get("address") is None:
+                    raise ToolInputError("args.symbolic_memory 每项必须是含 address 的对象")
+                size = item.get("size", 1)
+                if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+                    raise ToolInputError("args.symbolic_memory.size 必须是正整数")
+                total += size
+                if total > _MAX_FLIP_SYMBOLIC_MEM_BYTES:
+                    raise ToolInputError("args.symbolic_memory 总字节数超过上限（最大 256）")
+                norm_mem.append({"address": _normalize_base_addr(item["address"]), "size": size})
+            payload["symbolic_memory"] = norm_mem
+        if not payload.get("symbolic_regs") and not payload.get("symbolic_memory"):
+            raise ToolInputError("flip_branch 必须提供 args.symbolic_regs 或 args.symbolic_memory 至少一项")
+        payload.update(_collect_state_inputs(merged))
+        if merged.get("timeout_ms") is not None:
+            payload["timeout_ms"] = int(merged["timeout_ms"])
+        return await plugin.run_job("flip_branch", payload, timeout_seconds=eff_timeout)
 
     if clean_action == "solve_constraints":
         constraints = merged.get("constraints")
@@ -1153,6 +1250,16 @@ def build_sym_sandbox_api(
             call_args["vars"] = dict(vars) if isinstance(vars, Mapping) else list(vars)
         return _call("solve_constraints", timeout_seconds=timeout_seconds, args=call_args)
 
+    def flip_branch(
+        trace: Sequence[Mapping[str, Any]],
+        arch: str,
+        *,
+        timeout_seconds: float | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        call_args: dict[str, Any] = {"trace": list(trace), "arch": arch, **kwargs}
+        return _call("flip_branch", timeout_seconds=timeout_seconds, args=call_args)
+
     def status(*, timeout_seconds: float | None = None) -> dict[str, Any]:
         return _call("status", timeout_seconds=timeout_seconds)
 
@@ -1166,6 +1273,7 @@ def build_sym_sandbox_api(
         "slice_trace": slice_trace,
         "solve_indirect": solve_indirect,
         "solve_constraints": solve_constraints,
+        "flip_branch": flip_branch,
         "status": status,
         "help": help_info,
     }

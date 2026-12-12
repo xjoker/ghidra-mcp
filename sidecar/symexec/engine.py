@@ -35,6 +35,9 @@ MAX_SOLVE_PATH_INSNS = 512
 DEFAULT_TRACE_INSNS = 512
 MAX_TRACE_INSNS = 2048
 MAX_INDEX_ENTRIES = 256
+MAX_TABLE_BYTES = 65536
+MAX_ENUM_TARGETS = 64
+MAX_FLIP_SYMBOLIC_MEM_BYTES = 256
 MAX_SOLUTIONS = 16
 MAX_AST_NODES = 512
 MAX_AST_DEPTH = 48
@@ -48,6 +51,7 @@ SUPPORTED_ACTIONS = (
     "slice_trace",
     "solve_indirect",
     "solve_constraints",
+    "flip_branch",
 )
 
 _IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
@@ -3007,7 +3011,7 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
     table_hex = payload.get("table_hex")
     table_bytes: bytes | None = None
     if table_hex is not None:
-        table_bytes = _parse_hex_bytes(table_hex, name="table_hex", max_bytes=MAX_INDEX_ENTRIES * 8)
+        table_bytes = _parse_hex_bytes(table_hex, name="table_hex", max_bytes=MAX_TABLE_BYTES)
         if table_base is None:
             raise SymExecInputError("table_base is required when table_hex is provided")
 
@@ -3046,10 +3050,14 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
     targets_set: list[str] = []
     seen_targets: set[str] = set()
     proved_complete = False
+    truncated = False
 
     # Infer index_range from table_bytes if index_reg is given without explicit range
     if index_reg and index_range is None and table_bytes is not None:
-        num_entries = min(MAX_INDEX_ENTRIES, len(table_bytes) // entry_size)
+        full_entries = len(table_bytes) // entry_size
+        num_entries = min(MAX_INDEX_ENTRIES, full_entries)
+        if full_entries > MAX_INDEX_ENTRIES:
+            truncated = True
         if num_entries > 0:
             index_range = [0, num_entries - 1]
 
@@ -3115,7 +3123,7 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 all_resolved = False
 
-        proved_complete = all_resolved and len(cases) == (hi - lo + 1)
+        proved_complete = all_resolved and len(cases) == (hi - lo + 1) and not truncated
     else:
         # No index_reg/range: check if target_bv is concrete or enumerate via Z3 up to 64 targets
         if z3.is_bv_value(target_bv):
@@ -3125,7 +3133,7 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
             proved_complete = True
         else:
             s = _make_solver(timeout_ms)
-            max_enum = 64
+            max_enum = MAX_ENUM_TARGETS
             for i in range(max_enum):
                 r = s.check()
                 if r == z3.unsat:
@@ -3145,6 +3153,8 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 # Check if there is one more solution beyond max_enum
                 proved_complete = s.check() == z3.unsat
+                if not proved_complete:
+                    truncated = True
 
     return {
         "ok": True,
@@ -3153,6 +3163,10 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
         "cases": cases,
         "expression": expr_str,
         "proved_complete": proved_complete,
+        "complete": proved_complete,
+        "exhaustive": proved_complete,
+        "truncated": truncated,
+        "max_index_entries": MAX_INDEX_ENTRIES,
     }
 
 
@@ -3240,6 +3254,149 @@ def solve_constraints(payload: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Action 7: flip_branch (single-path concolic branch flipping)
+# ---------------------------------------------------------------------------
+
+_FLIP_NON_COND_MNEMONICS = frozenset({"b", "jmp", "bl", "blx", "bx", "br", "blr", "call", "ret", "svc"})
+
+
+def _hex_bytes_le(val: int, nbytes: int) -> str:
+    return (val & _mask(nbytes * 8)).to_bytes(nbytes, "little").hex()
+
+
+def flip_branch(payload: dict[str, Any]) -> dict[str, Any]:
+    """Symbolically replay a concrete trace and solve for inputs flipping one branch."""
+    if payload.get("trace") is None:
+        raise SymExecInputError("flip_branch requires a 'trace' list")
+    timeout_ms = _clamp_timeout_ms(payload.get("timeout_ms"))
+    insns, arch = _parse_trace_input(payload)
+
+    sym_regs_raw = payload.get("symbolic_regs") or []
+    if not isinstance(sym_regs_raw, list) or any(not isinstance(r, str) or not r.strip() for r in sym_regs_raw):
+        raise SymExecInputError("symbolic_regs must be a list of register names")
+    sym_mem_raw = payload.get("symbolic_memory") or []
+    if not isinstance(sym_mem_raw, list):
+        raise SymExecInputError("symbolic_memory must be a list of {address, size} objects")
+    sym_ranges: list[tuple[int, int]] = []
+    total = 0
+    for i, item in enumerate(sym_mem_raw):
+        if not isinstance(item, dict):
+            raise SymExecInputError(f"symbolic_memory[{i}] must be an object")
+        a = _parse_int(item.get("address"), name=f"symbolic_memory[{i}].address")
+        n = _parse_int(item.get("size", 1), name=f"symbolic_memory[{i}].size")
+        if n < 1:
+            raise SymExecInputError("symbolic_memory size must be >= 1")
+        total += n
+        if total > MAX_FLIP_SYMBOLIC_MEM_BYTES:
+            raise SymExecInputError(f"symbolic_memory exceeds maximum of {MAX_FLIP_SYMBOLIC_MEM_BYTES} bytes")
+        sym_ranges.append((a, n))
+    branch_addr: int | None = None
+    if payload.get("branch_address") is not None:
+        branch_addr = _parse_int(payload["branch_address"], name="branch_address")
+
+    state = SymbolicState(
+        arch=arch,
+        concrete_state=_payload_regs(payload),
+        memory_writes=_payload_mem(payload),
+        symbolic_vars=[r.strip() for r in sym_regs_raw],
+    )
+    mem0 = z3.Array("mem", z3.BitVecSort(state.ptr_bits), z3.BitVecSort(8))
+    pm = _mask(state.ptr_bits)
+    for a, n in sym_ranges:
+        for k in range(n):
+            ba = (a + k) & pm
+            state.concrete_mem.pop(ba, None)
+            av = z3.BitVecVal(ba, state.ptr_bits)
+            state.mem = z3.Store(state.mem, av, z3.Select(mem0, av))
+    sym_canon = []
+    for r in sym_regs_raw:
+        canon, _w, _o = state._reg_info(r.strip())
+        if canon is None:
+            raise SymExecInputError(f"unknown symbolic register for arch {arch}")
+        if canon not in sym_canon:
+            sym_canon.append(canon)
+
+    lifter = SymbolicLifter(state)
+    # (insn_index, address, taken, constraint_when_taken_as_executed)
+    branches: list[tuple[int, int, bool, z3.BoolRef]] = []
+    for idx, insn in enumerate(insns):
+        is_branch, pred = lifter.step(insn, idx)
+        if not is_branch or pred is None or insn.mnemonic in _FLIP_NON_COND_MNEMONICS:
+            continue
+        if z3.is_true(pred) or idx + 1 >= len(insns):
+            continue
+        taken = insns[idx + 1].address != insn.address + insn.size
+        branches.append((idx, insn.address, taken, pred if taken else z3.Not(pred)))
+
+    def _result(status: str, **extra: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "ok": True,
+            "status": status,
+            "branch_address": None,
+            "original_taken": None,
+            "flipped_taken": None,
+            "model_regs": {},
+            "model_memory": [],
+            "suggested_pre_state": {"registers": {}, "memory_writes": []},
+            "path_constraints_count": 0,
+            "saw_unknown_call": bool(state.saw_unknown_call),
+        }
+        base.update(extra)
+        return base
+
+    if branch_addr is None:
+        target = branches[-1] if branches else None
+    else:
+        matches = [b for b in branches if b[1] == branch_addr]
+        target = matches[-1] if matches else None
+    if target is None:
+        return _result("no_branch", branch_address=_fmt_hex(branch_addr, 64) if branch_addr is not None else None)
+
+    t_pos = branches.index(target)
+    prior = [b[3] for b in branches[:t_pos]]
+    solver = _make_solver(timeout_ms)
+    for c in prior:
+        solver.add(c)
+    solver.add(z3.Not(target[3]))
+    res = solver.check()
+    info = {
+        "branch_address": _fmt_hex(target[1], 64),
+        "original_taken": target[2],
+        "path_constraints_count": len(prior),
+    }
+    if res == z3.unsat:
+        return _result("unsat", **info)
+    if res != z3.sat:
+        return _result("timeout", **info)
+
+    model = solver.model()
+    regs_out: dict[str, str] = {}
+    for canon in sym_canon:
+        var = state.init_vars.get(canon)
+        if var is None:
+            continue
+        regs_out[canon] = _fmt_hex(_model_bv_int(model, var), state.ptr_bits)
+    mem_out: list[dict[str, str]] = []
+    for a, n in sym_ranges:
+        bs = bytearray()
+        for k in range(n):
+            ev = model.eval(z3.Select(mem0, z3.BitVecVal((a + k) & pm, state.ptr_bits)), model_completion=True)
+            bs.append(ev.as_long() & 0xFF)
+        mem_out.append({"address": _fmt_hex(a, state.ptr_bits), "value_hex": bytes(bs).hex()})
+    return _result(
+        "sat",
+        flipped_taken=not target[2],
+        model_regs=regs_out,
+        model_memory=mem_out,
+        suggested_pre_state={
+            "registers": dict(regs_out),
+            "memory_writes": [{"address": m["address"], "hex": m["value_hex"]} for m in mem_out],
+        },
+        **info,
+    )
+
+
 _ACTION_DISPATCH = {
     "simplify_mba": simplify_mba,
     "prove_opaque": prove_opaque,
@@ -3247,6 +3404,7 @@ _ACTION_DISPATCH = {
     "slice_trace": slice_trace,
     "solve_indirect": solve_indirect,
     "solve_constraints": solve_constraints,
+    "flip_branch": flip_branch,
 }
 
 

@@ -484,6 +484,7 @@ def test_register_tool_metadata_and_all_actions_with_workspace_autoread(tmp_path
             "slice_trace",
             "solve_indirect",
             "solve_constraints",
+            "flip_branch",
             "status",
             "help",
         }

@@ -53,6 +53,68 @@ _SAMPLE_FAULT_STATUSES = frozenset(
     {"fault", "sample_fault", "missing_jni", "timeout", "unimplemented_jni", "jni_error", "error"}
 )
 _IDEMPOTENT_CACHE_ACTIONS = frozenset({"unpack", "resolve_indirect"})
+DEGRADED_REASON_BACKEND_FALLBACK = "backend_fallback_dynarmic_to_unicorn2"
+
+
+def requested_or_auto_dynarmic(payload: Mapping[str, Any]) -> bool:
+    """判断请求是否显式指定或默认自动选择了 dynarmic 后端。"""
+
+    backend = str(payload.get("backend") or "").strip().lower()
+    if backend == "unicorn2":
+        return False
+    if backend == "dynarmic":
+        return True
+    if backend not in {"", "auto"}:
+        return False
+    action = str(payload.get("action") or "").strip().lower()
+    if action in {"trace", "resolve_indirect"}:
+        return False
+    limits = payload.get("limits")
+    if isinstance(limits, Mapping):
+        raw_max_insns = limits.get("max_insns")
+        try:
+            if raw_max_insns is not None and int(raw_max_insns) > 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def annotate_backend_fallback_degraded(
+    payload: Mapping[str, Any],
+    result: dict[str, Any],
+    *,
+    used_unicorn2_fallback: bool = False,
+) -> dict[str, Any]:
+    """当请求指定或自动选择 dynarmic 且实际降级至 unicorn2 时，显式标记 degraded 与 degraded_reason。"""
+
+    raw_fb = result.get("backend_fallback")
+    fb_is_dynarmic_to_unicorn2 = (
+        isinstance(raw_fb, Mapping)
+        and str(raw_fb.get("from") or "").strip().lower() == "dynarmic"
+        and str(raw_fb.get("to") or "").strip().lower() == "unicorn2"
+    )
+    reported_backend = str(
+        result.get("actual_backend") or result.get("backend") or ""
+    ).strip().lower()
+    implicit_fallback = requested_or_auto_dynarmic(payload) and reported_backend == "unicorn2"
+
+    if used_unicorn2_fallback or fb_is_dynarmic_to_unicorn2 or implicit_fallback:
+        result["degraded"] = True
+        result["degraded_reason"] = DEGRADED_REASON_BACKEND_FALLBACK
+        if used_unicorn2_fallback and not isinstance(raw_fb, Mapping):
+            result["backend_fallback"] = {
+                "from": "dynarmic",
+                "to": "unicorn2",
+                "reason": "worker_crash",
+            }
+        elif implicit_fallback and not isinstance(raw_fb, Mapping):
+            result["backend_fallback"] = {
+                "from": "dynarmic",
+                "to": "unicorn2",
+                "reason": "sidecar_fallback",
+            }
+    return result
 
 
 class UnidbgError(RuntimeError):
@@ -892,9 +954,7 @@ class UnidbgPlugin:
         last_error: Exception | None = None
         normal_retries_left = 1
 
-        initial_backend = str(payload.get("backend") or "").strip().lower()
-        action_lower = str(payload.get("action") or "").strip().lower()
-        can_fallback_unicorn2 = initial_backend in {"", "dynarmic"} and action_lower != "trace"
+        can_fallback_unicorn2 = requested_or_auto_dynarmic(payload)
         used_unicorn2_fallback = False
         current_payload = dict(payload)
         attempt_idx = 0
@@ -1044,13 +1104,11 @@ class UnidbgPlugin:
                 result.setdefault("ok", False)
                 return result
 
-            if used_unicorn2_fallback:
-                result["degraded"] = True
-                result["backend_fallback"] = {
-                    "from": "dynarmic",
-                    "to": "unicorn2",
-                    "reason": "worker_crash",
-                }
+            annotate_backend_fallback_degraded(
+                payload,
+                result,
+                used_unicorn2_fallback=used_unicorn2_fallback,
+            )
             # 正常或结构化非崩溃返回：清除该样本未达阈值的历史崩溃计数
             self.quarantine.record_success(norm_sha)
             is_fault = _is_sample_fault_response(result)

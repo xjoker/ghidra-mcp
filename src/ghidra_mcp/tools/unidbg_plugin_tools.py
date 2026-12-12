@@ -30,7 +30,7 @@ from ..archives import ArchiveError
 from ..files import FileStoreError
 from .navigation import ToolInputError
 from ..registry import ToolDefinition, ToolRegistry
-from ..unidbg_plugin import UnidbgPlugin
+from ..unidbg_plugin import UnidbgPlugin, annotate_backend_fallback_degraded
 
 _EMULATE_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=False,
@@ -260,6 +260,8 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
                     "args.setup_calls",
                     "args.stop_on_setup_error",
                     "capture_dirty",
+                    "dump_address",
+                    "dump_size",
                     "read_memory",
                     "arch",
                     "platform",
@@ -269,7 +271,7 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
                     "auto_stub",
                     "limits",
                 ],
-                "summary": "调用指定 native 导出函数、JNI 方法或偏移地址并返回返回值与缺失 JNI 列表；支持 args.setup_calls 前置初始化链与嵌套 JSON 数组自动装箱为 jobjectArray。",
+                "summary": "调用指定 native 导出函数、JNI 方法或偏移地址并返回返回值与缺失 JNI 列表；支持 args.setup_calls 前置初始化链、capture_dirty 脏内存捕获、dump_address/dump_size 调用后转储与嵌套 JSON 数组自动装箱为 jobjectArray。",
             },
             "batch_oracle": {
                 "required": ["(target OR file_id OR program_id)", "entry", "batch_args"],
@@ -1655,6 +1657,11 @@ def _build_job_spec(
             spec["address"] = dump_address
         if "size" not in spec and dump_size is not None:
             spec["size"] = dump_size
+    elif action == "call":
+        if dump_address is not None:
+            spec["dump_address"] = dump_address
+        if dump_size is not None:
+            spec["dump_size"] = dump_size
     return spec
 
 
@@ -2211,6 +2218,9 @@ async def _dispatch_unidbg_action(
 
     eff_dump_address = extra.get("dump_address")
     eff_dump_size = extra.get("dump_size")
+    if eff_dump_size is not None:
+        if isinstance(eff_dump_size, bool) or not isinstance(eff_dump_size, int) or eff_dump_size <= 0:
+            raise ToolInputError("dump_size 必须为正整数")
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
@@ -2293,6 +2303,7 @@ async def _dispatch_unidbg_action(
         package_name=eff_package_name,
         timeout_seconds=timeout_seconds,
     )
+    annotate_backend_fallback_degraded(spec, result)
     if arch_auto_corrected is not None:
         result["arch_auto_corrected"] = arch_auto_corrected
     if platform_auto_corrected is not None:
@@ -2343,7 +2354,7 @@ async def _dispatch_unidbg_action(
         "oom",
         "client_error",
     }
-    if act in {"dump", "unpack"} and not result.get("quarantined") and (job_succeeded or ingest_on_error):
+    if act in {"dump", "unpack", "call"} and not result.get("quarantined") and (job_succeeded or ingest_on_error):
         ingested = await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, result)
         if ingested:
             result["ingested_files"] = ingested

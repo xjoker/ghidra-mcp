@@ -107,6 +107,7 @@ public class UniversalHarness {
     private static final int MAX_TOTAL_HITS_CAP = 65_536;
     private static final int MAX_INLINE_DIRTY_BYTES_DEFAULT = 64 * 1024;
     private static final int MAX_INLINE_DIRTY_BYTES_HARD_CAP = 256 * 1024;
+    private static final int MAX_DUMP_HEX_BYTES = 4096;
     private static final String DEFAULT_FILES_ROOT = "/files";
 
     private static final int[] ARM64_X_REGS = {
@@ -301,11 +302,19 @@ public class UniversalHarness {
         } catch (UnsatisfiedLinkError | NoClassDefFoundError | BackendException e) {
             // If Dynarmic fails to initialize or execute under backend="auto", retry once on Unicorn2
             if (allowAutoFallback && "dynarmic".equals(backendChoice)) {
-                return runWithBackend(
+                JsonObject fallbackResp = runWithBackend(
                         spec, targetFile, arch, platform, profileName, profileVars, apkFile, action,
                         entry, rules, autoStub, outboxDir, timeoutMs, maxInsns, maxDumpMb,
                         "unicorn2", startNs
                 );
+                fallbackResp.addProperty("degraded", true);
+                fallbackResp.addProperty("degraded_reason", "backend_fallback_dynarmic_to_unicorn2");
+                JsonObject fb = new JsonObject();
+                fb.addProperty("from", "dynarmic");
+                fb.addProperty("to", "unicorn2");
+                fb.addProperty("reason", e.getClass().getSimpleName());
+                fallbackResp.add("backend_fallback", fb);
+                return fallbackResp;
             }
             return errorResponse("sample_fault", "Backend execution failed: " + safeMsg(e), startNs);
         } catch (Throwable t) {
@@ -702,15 +711,13 @@ public class UniversalHarness {
                 hasInsnCounting = true;
             }
 
-            // Optional pre-entry snapshot for capture_dirty on call / batch_oracle / trace
-            byte[] preEntrySnapshot = null;
-            int preEntrySnapshotLen = 0;
+            // Optional pre-entry snapshot of writable loaded module regions for capture_dirty on call / batch_oracle / trace
+            List<RegionSnapshot> preEntryWritableSnapshots = null;
             if (captureDirtyForAction
                     && !timedOut.get() && !insnLimitHit.get()
                     && (indirectCollector == null || !indirectCollector.isStopped())) {
-                preEntrySnapshotLen = (int) Math.min(Math.max(0L, module.size), maxDumpBytes);
-                preEntrySnapshot = safeReadMemoryPages(
-                        emulator.getBackend(), module, module.base, preEntrySnapshotLen
+                preEntryWritableSnapshots = snapshotWritableModuleRegions(
+                        emulator.getBackend(), module, maxDumpBytes
                 );
             }
 
@@ -849,23 +856,17 @@ public class UniversalHarness {
                         writeOutboxDump(response, outboxDir, targetFile.getName(), afterSnapshot);
                     }
                 }
-            } else if (captureDirtyForAction && preEntrySnapshot != null && preEntrySnapshotLen > 0) {
-                byte[] afterEntrySnapshot = safeReadMemoryPages(
-                        emulator.getBackend(), module, module.base, preEntrySnapshotLen
-                );
+            } else if (captureDirtyForAction
+                    && preEntryWritableSnapshots != null && !preEntryWritableSnapshots.isEmpty()) {
                 boolean[] dirtyTruncated = new boolean[1];
-                List<JsonObject> dirtyRegions = computeDirtyRegions(
-                        preEntrySnapshot, afterEntrySnapshot, module.base, dirtyTruncated
+                List<String> extractedStrings = new ArrayList<>();
+                List<JsonObject> dirtyRegions = diffWritableRegionSnapshots(
+                        spec, emulator.getBackend(), module, preEntryWritableSnapshots,
+                        dirtyTruncated, extractedStrings
                 );
-                if (!dirtyRegions.isEmpty()) {
-                    attachInlineDirtyBytesIfEligible(spec, dirtyRegions, afterEntrySnapshot);
-                }
                 response.add("dirty_regions", toJsonArray(dirtyRegions));
                 response.addProperty("dirty_regions_truncated", dirtyTruncated[0]);
 
-                List<String> extractedStrings = extractPrintableStrings(
-                        preEntrySnapshot, afterEntrySnapshot, dirtyRegions
-                );
                 JsonArray stringsArr = new JsonArray();
                 for (String s : extractedStrings) {
                     stringsArr.add(s);
@@ -875,6 +876,31 @@ public class UniversalHarness {
                 response.add("dirty_regions", new JsonArray());
                 response.addProperty("dirty_regions_truncated", false);
                 response.add("extracted_strings", new JsonArray());
+            }
+
+            // Optional post-call memory dump when dump_address (and optional dump_size) is specified on call
+            if ("call".equals(action)
+                    && (hasNonNull(spec, "dump_address") || hasNonNull(spec, "address"))
+                    && !timedOut.get() && !insnLimitHit.get()) {
+                long dumpAddr = resolveDumpAddress(spec, module, platform);
+                int dumpSize = resolveDumpSize(spec, module, dumpAddr, maxDumpBytes);
+                byte[] dumpBytes = safeReadMemoryPages(emulator.getBackend(), module, dumpAddr, dumpSize);
+                response.addProperty("dump_address", String.format("0x%x", dumpAddr));
+                if (dumpBytes.length == 0) {
+                    response.addProperty("dump_status", "empty_or_unmapped");
+                    response.addProperty("dump_size", 0);
+                } else {
+                    writeOutboxDump(response, outboxDir, targetFile.getName(), dumpBytes);
+                    int hexLen = Math.min(dumpBytes.length, MAX_DUMP_HEX_BYTES);
+                    byte[] hexSlice = (hexLen == dumpBytes.length)
+                            ? dumpBytes
+                            : Arrays.copyOf(dumpBytes, hexLen);
+                    response.addProperty("dump_hex", bytesToHex(hexSlice));
+                    if (dumpBytes.length > MAX_DUMP_HEX_BYTES) {
+                        response.addProperty("dump_hex_truncated", true);
+                    }
+                    response.addProperty("dump_status", "ok");
+                }
             }
 
             if (hasNonNull(spec, "read_memory")) {
@@ -2876,6 +2902,170 @@ public class UniversalHarness {
         return regions;
     }
 
+    private static final class RegionSnapshot {
+        final long begin;
+        final byte[] beforeBytes;
+
+        RegionSnapshot(long begin, byte[] beforeBytes) {
+            this.begin = begin;
+            this.beforeBytes = beforeBytes;
+        }
+    }
+
+    private static final class DirtyRegionSlice {
+        final JsonObject regionObj;
+        final byte[] afterBytes;
+        final int localOffset;
+        final int size;
+
+        DirtyRegionSlice(JsonObject regionObj, byte[] afterBytes, int localOffset, int size) {
+            this.regionObj = regionObj;
+            this.afterBytes = afterBytes;
+            this.localOffset = localOffset;
+            this.size = size;
+        }
+    }
+
+    private static List<RegionSnapshot> snapshotWritableModuleRegions(
+            Backend backend,
+            Module module,
+            int maxTotalBytes
+    ) {
+        List<RegionSnapshot> snapshots = new ArrayList<>();
+        if (module == null || maxTotalBytes <= 0) {
+            return snapshots;
+        }
+        int remaining = maxTotalBytes;
+        List<MemRegion> regions = module.getRegions();
+        if (regions != null && !regions.isEmpty()) {
+            for (MemRegion reg : regions) {
+                if (remaining <= 0) {
+                    break;
+                }
+                if (reg == null
+                        || (reg.perms & UnicornConst.UC_PROT_WRITE) == 0
+                        || (reg.perms & UnicornConst.UC_PROT_READ) == 0) {
+                    continue;
+                }
+                if (Long.compareUnsigned(reg.end, reg.begin) <= 0) {
+                    continue;
+                }
+                long regLen = reg.end - reg.begin;
+                int toRead = (int) Math.min(regLen, remaining);
+                if (toRead <= 0) {
+                    continue;
+                }
+                byte[] data = safeReadMemoryPages(backend, module, reg.begin, toRead);
+                if (data.length > 0) {
+                    snapshots.add(new RegionSnapshot(reg.begin, data));
+                    remaining -= data.length;
+                }
+            }
+        }
+        if (snapshots.isEmpty()) {
+            long effBase = effectiveModuleBase(module);
+            int fallbackLen = (int) Math.min(Math.max(0L, module.size), maxTotalBytes);
+            if (fallbackLen > 0) {
+                byte[] data = safeReadMemoryPages(backend, module, effBase, fallbackLen);
+                if (data.length > 0) {
+                    snapshots.add(new RegionSnapshot(effBase, data));
+                }
+            }
+        }
+        return snapshots;
+    }
+
+    private static List<JsonObject> diffWritableRegionSnapshots(
+            JsonObject spec,
+            Backend backend,
+            Module module,
+            List<RegionSnapshot> preSnapshots,
+            boolean[] truncatedOut,
+            List<String> extractedStringsOut
+    ) {
+        List<JsonObject> allDirty = new ArrayList<>();
+        List<DirtyRegionSlice> slices = new ArrayList<>();
+        Set<String> seenStrings = new LinkedHashSet<>();
+        long effBase = effectiveModuleBase(module);
+        boolean anyTruncated = false;
+
+        for (RegionSnapshot snap : preSnapshots) {
+            if (snap == null || snap.beforeBytes == null || snap.beforeBytes.length == 0) {
+                continue;
+            }
+            byte[] afterBytes = safeReadMemoryPages(backend, module, snap.begin, snap.beforeBytes.length);
+            if (afterBytes.length == 0) {
+                continue;
+            }
+            boolean[] regTrunc = new boolean[1];
+            List<JsonObject> regDirty = computeDirtyRegions(
+                    snap.beforeBytes, afterBytes, snap.begin, regTrunc
+            );
+            if (regTrunc[0]) {
+                anyTruncated = true;
+            }
+            if (!regDirty.isEmpty() && extractedStringsOut != null && seenStrings.size() < MAX_EXTRACTED_STRINGS) {
+                List<String> regStrings = extractPrintableStrings(snap.beforeBytes, afterBytes, regDirty);
+                for (String s : regStrings) {
+                    if (seenStrings.size() >= MAX_EXTRACTED_STRINGS) {
+                        break;
+                    }
+                    if (seenStrings.add(s)) {
+                        extractedStringsOut.add(s);
+                    }
+                }
+            }
+            for (JsonObject reg : regDirty) {
+                if (allDirty.size() >= MAX_DIRTY_REGIONS) {
+                    anyTruncated = true;
+                    break;
+                }
+                int localOffset = Integer.decode(reg.get("offset").getAsString());
+                int size = reg.get("size").getAsInt();
+                long vaddr = snap.begin + localOffset;
+                long relOffset = vaddr - effBase;
+                reg.addProperty("offset", String.format("0x%x", relOffset));
+                reg.addProperty("vaddr", String.format("0x%x", vaddr));
+                allDirty.add(reg);
+                slices.add(new DirtyRegionSlice(reg, afterBytes, localOffset, size));
+            }
+            if (allDirty.size() >= MAX_DIRTY_REGIONS) {
+                break;
+            }
+        }
+
+        if (!slices.isEmpty()) {
+            long totalDirtyBytes = 0L;
+            for (DirtyRegionSlice sl : slices) {
+                totalDirtyBytes += Math.max(0L, sl.size);
+            }
+            if (totalDirtyBytes > 0L && totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_HARD_CAP) {
+                boolean shouldInclude;
+                if (hasNonNull(spec, "include_dirty_bytes")) {
+                    shouldInclude = spec.get("include_dirty_bytes").getAsBoolean();
+                } else {
+                    shouldInclude = totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_DEFAULT;
+                }
+                if (shouldInclude) {
+                    for (DirtyRegionSlice sl : slices) {
+                        if (sl.localOffset >= 0 && sl.size > 0
+                                && sl.localOffset + sl.size <= sl.afterBytes.length) {
+                            byte[] slice = Arrays.copyOfRange(
+                                    sl.afterBytes, sl.localOffset, sl.localOffset + sl.size
+                            );
+                            sl.regionObj.addProperty("data_b64", Base64.getEncoder().encodeToString(slice));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (truncatedOut != null && truncatedOut.length > 0) {
+            truncatedOut[0] = anyTruncated;
+        }
+        return allDirty;
+    }
+
     private static void attachInlineDirtyBytesIfEligible(
             JsonObject spec,
             List<JsonObject> dirtyRegions,
@@ -3346,6 +3536,7 @@ public class UniversalHarness {
         Path dumpPath = outDir.resolve(fileName);
         Files.write(dumpPath, data);
         response.addProperty("dump_path", dumpPath.toAbsolutePath().toString());
+        response.addProperty("dump_file", fileName);
         response.addProperty("dump_size", data.length);
         response.addProperty("dump_sha256", sha256Hex(data));
     }

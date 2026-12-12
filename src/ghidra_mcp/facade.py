@@ -994,6 +994,8 @@ def build_facade_registry(
         force: bool = False,
         entry_point: str | None = None,
         target: str | list[str] | None = None,
+        max_instructions: int | None = None,
+        timeout_seconds: int | None = None,
     ) -> Any:
         eff_address = (
             address
@@ -1042,6 +1044,12 @@ def build_facade_registry(
             }
             if has_force_param:
                 call_kwargs["force"] = bool(force)
+            if max_instructions is not None or timeout_seconds is not None:
+                tool_params = _tool_params(internal_registry, "decompile_function")
+                if max_instructions is not None and "max_instructions" in tool_params:
+                    call_kwargs["max_instructions"] = max_instructions
+                if timeout_seconds is not None and "timeout_seconds" in tool_params:
+                    call_kwargs["timeout_seconds"] = timeout_seconds
             enricher = _make_enricher()
             try:
                 return await runner.run_async(
@@ -1580,7 +1588,9 @@ def build_facade_registry(
             description=(
                 "函数反编译入口（支持单地址或最多 16 地址批量并发）。\n\n"
                 "输入输出与副作用：输入 program_id、address（单地址或地址列表 <=16，别名 target/entry_point）、"
-                "max_chars（默认 24000）、可选 focus/triage/force；批量列表逐项隔离返回 {address, ok, ...}；只读。\n\n"
+                "max_chars（默认 24000）、可选 focus/triage/force、timeout_seconds（1-300）与 max_instructions（1000-10000000，超大/混淆函数提高预算重试）；"
+                "反编译失败/超时/被混淆门禁拦截时返回 degraded_skeleton（调用目标、字符串、全局引用、魔数常量与 OLLVM 信号）及 next_step；"
+                "批量列表逐项隔离返回 {address, ok, ...}；只读。\n\n"
                 "何时使用：精读已锁定函数 C 伪代码或一次并发反编译少量候选（<=16）；更多候选请用 ghidra_exec"
                 + (" 或 triage 筛选。" if triage_on else " 筛选。")
             ),
@@ -1906,10 +1916,22 @@ def build_facade_registry(
                 return await runner.run_async("sym_analyze", forwarded)
             from .tools.symexec_plugin_tools import _dispatch_symexec_action
 
+            dispatch_params = set(inspect.signature(_dispatch_symexec_action).parameters)
+            dispatch_kwargs: dict[str, Any] = {}
+            dispatch_extra = dict(call_kwargs.get("args") or {})
+            for key, val in call_kwargs.items():
+                if key == "args":
+                    continue
+                if key in dispatch_params:
+                    dispatch_kwargs[key] = val
+                elif val is not None and key not in dispatch_extra:
+                    # e.g. ``arch`` is not a dispatcher keyword; carry it inside args instead of TypeError.
+                    dispatch_extra[key] = val
+            dispatch_kwargs["args"] = dispatch_extra or None
             return await _dispatch_symexec_action(
                 plugin=symexec_plugin,
                 workspace=workspace,
-                **call_kwargs,
+                **dispatch_kwargs,
             )
 
         public.register(

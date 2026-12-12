@@ -6,6 +6,7 @@ import inspect
 from itertools import islice
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -84,7 +85,7 @@ _DECOMPILE_FALLBACK_MAX_INSNS = 120
 _DECOMPILE_PSEUDO_FALLBACK_BYTES = 512
 _DECOMPILE_NEG_CACHE_MAX_ENTRIES = 512
 _DECOMPILE_NEG_CACHE_LOCK = threading.Lock()
-_DECOMPILE_TIMEOUT_NEG_CACHE: dict[tuple[int, str, str, int], tuple[int, dict[str, Any]]] = {}
+_DECOMPILE_TIMEOUT_NEG_CACHE: dict[tuple[int, str, str, int, int | None], tuple[int, dict[str, Any]]] = {}
 _DECOMPILE_FALLBACK_HINT = (
     "反编译器遇到 OLLVM/异常指令失败，已自动降级返回反汇编清单；"
     "可调用 inspect(kind='deobfuscate', target=...) 提取控制流/跳表，"
@@ -92,16 +93,37 @@ _DECOMPILE_FALLBACK_HINT = (
 )
 
 
+def _neg_cache_key(
+    workspace: Any,
+    program_id: str,
+    entry_point: str,
+    generation: int,
+    max_instructions: int | None,
+) -> tuple[int, str, str, int, int | None]:
+    """Negative-cache key; the decompile budget (max_instructions) is part of the identity.
+
+    ``timeout_seconds`` is stored with the entry and compared monotonically: a retry with the
+    same/smaller timeout reuses the failure, a strictly larger timeout (or a different
+    ``max_instructions``) never hits the stale failure entry.
+    """
+    return (id(workspace), program_id, entry_point, generation, max_instructions)
+
+
 def _neg_cache_get(
-    workspace: Any, program_id: str, entry_point: str, generation: int, timeout_seconds: int
+    workspace: Any,
+    program_id: str,
+    entry_point: str,
+    generation: int,
+    timeout_seconds: int,
+    max_instructions: int | None = None,
 ) -> dict[str, Any] | None:
-    key = (id(workspace), program_id, entry_point, generation)
+    key = _neg_cache_key(workspace, program_id, entry_point, generation, max_instructions)
     with _DECOMPILE_NEG_CACHE_LOCK:
         entry = _DECOMPILE_TIMEOUT_NEG_CACHE.get(key)
         if entry is None:
             return None
         cached_timeout, payload = entry
-        if timeout_seconds <= cached_timeout:
+        if int(timeout_seconds) <= cached_timeout:
             return dict(payload)
         return None
 
@@ -113,21 +135,23 @@ def _neg_cache_put(
     generation: int,
     timeout_seconds: int,
     payload: dict[str, Any],
+    max_instructions: int | None = None,
 ) -> None:
-    key = (id(workspace), program_id, entry_point, generation)
+    key = _neg_cache_key(workspace, program_id, entry_point, generation, max_instructions)
     with _DECOMPILE_NEG_CACHE_LOCK:
         if len(_DECOMPILE_TIMEOUT_NEG_CACHE) >= _DECOMPILE_NEG_CACHE_MAX_ENTRIES and key not in _DECOMPILE_TIMEOUT_NEG_CACHE:
             oldest = next(iter(_DECOMPILE_TIMEOUT_NEG_CACHE))
             _DECOMPILE_TIMEOUT_NEG_CACHE.pop(oldest, None)
-        _DECOMPILE_TIMEOUT_NEG_CACHE[key] = (timeout_seconds, dict(payload))
+        _DECOMPILE_TIMEOUT_NEG_CACHE[key] = (int(timeout_seconds), dict(payload))
 
 
 def _neg_cache_evict(
     workspace: Any, program_id: str, entry_point: str, generation: int
 ) -> None:
-    key = (id(workspace), program_id, entry_point, generation)
+    prefix = (id(workspace), program_id, entry_point, generation)
     with _DECOMPILE_NEG_CACHE_LOCK:
-        _DECOMPILE_TIMEOUT_NEG_CACHE.pop(key, None)
+        for key in [k for k in _DECOMPILE_TIMEOUT_NEG_CACHE if k[:4] == prefix]:
+            _DECOMPILE_TIMEOUT_NEG_CACHE.pop(key, None)
 
 
 def _is_timeout_message(text: str) -> bool:
@@ -210,8 +234,12 @@ def _collect_fallback_disassembly(
     function: Any,
     *,
     limit: int = _DECOMPILE_FALLBACK_MAX_INSNS,
+    truncated_out: list[bool] | None = None,
 ) -> list[dict[str, str]]:
-    """Collect bounded disassembly [{address, text}] for fail-soft decompile fallback."""
+    """Collect bounded disassembly [{address, text}] for fail-soft decompile fallback.
+
+    When more than ``limit`` instructions exist, ``True`` is appended to ``truncated_out``.
+    """
     try:
         get_listing = getattr(program, "getListing", None)
         get_body = getattr(function, "getBody", None)
@@ -224,9 +252,13 @@ def _collect_fallback_disassembly(
         get_insns = getattr(listing, "getInstructions", None)
         if not callable(get_insns):
             return []
-        raw_insns = islice(get_insns(body, True), limit)
+        raw_insns = islice(get_insns(body, True), limit + 1)
         insns: list[dict[str, str]] = []
         for insn in raw_insns:
+            if len(insns) >= limit:
+                if truncated_out is not None:
+                    truncated_out.append(True)
+                break
             get_addr = getattr(insn, "getAddress", None)
             addr_text = str(get_addr()) if callable(get_addr) else str(getattr(insn, "address", ""))
             insns.append({"address": addr_text, "text": str(insn)})
@@ -392,6 +424,384 @@ def _check_decompile_shield(
         return None
 
 
+_SKELETON_MAX_SCAN_INSNS = 20_000
+_SKELETON_MAX_CALLS = 80
+_SKELETON_MAX_STRINGS = 40
+_SKELETON_MAX_GLOBALS = 40
+_SKELETON_MAX_CONSTANTS = 20
+_SKELETON_STRING_MAX_CHARS = 120
+_CALL_MNEMONIC_SET = frozenset({"bl", "blr", "blx", "call", "callq", "blraa", "blrab", "blraaz", "blrabz", "jal", "jalr"})
+_IMM_RE = re.compile(r"(?<![\w.])#?(-?0x[0-9a-fA-F]+|-?\d+)\b")
+_SHIFT_RE = re.compile(r"lsl\s*#?(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+# Well-known public algorithm constants (generic, never sample specific).
+_WELL_KNOWN_CONSTANTS: dict[int, str] = {
+    0x67452301: "md5/sha1_init_a",
+    0xEFCDAB89: "md5/sha1_init_b",
+    0x98BADCFE: "md5/sha1_init_c",
+    0x10325476: "md5/sha1_init_d",
+    0xC3D2E1F0: "sha1_init_e",
+    0x5A827999: "sha1_k0",
+    0x6ED9EBA1: "sha1_k1",
+    0x8F1BBCDC: "sha1_k2",
+    0xCA62C1D6: "sha1_k3",
+    0x6A09E667: "sha256_init_h0",
+    0xBB67AE85: "sha256_init_h1",
+    0x3C6EF372: "sha256_init_h2",
+    0xA54FF53A: "sha256_init_h3",
+    0x428A2F98: "sha256_k0",
+    0x71374491: "sha256_k1",
+    0xD76AA478: "md5_t1",
+    0xE8C7B756: "md5_t2",
+    0x9E3779B9: "tea/xtea_delta",
+    0x61C88647: "tea_delta_neg",
+    0xEDB88320: "crc32_poly_reflected",
+    0x04C11DB7: "crc32_poly",
+    0x82F63B78: "crc32c_poly_reflected",
+    0x01000193: "fnv1a32_prime",
+    0x811C9DC5: "fnv1a32_offset",
+    0x100000001B3: "fnv1a64_prime",
+    0xCBF29CE484222325: "fnv1a64_offset",
+    0x61707865: "chacha/salsa_sigma0",
+    0x3320646E: "chacha/salsa_sigma1",
+    0x79622D32: "chacha/salsa_sigma2",
+    0x6B206574: "chacha/salsa_sigma3",
+    0xC66363A5: "aes_te0",
+    0x51F4A750: "aes_td0",
+    0x5BD1E995: "murmur2_m",
+    0xCC9E2D51: "murmur3_c1",
+    0x1B873593: "murmur3_c2",
+    0xA3B195354A39B70D: "wyhash_p",
+}
+
+
+def _safe_call(obj: Any, name: str, *args: Any) -> Any:
+    fn = getattr(obj, name, None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(*args)
+    except Exception:
+        return None
+
+
+def _addr_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    off = _safe_call(value, "getOffset")
+    if off is not None:
+        try:
+            return int(off)
+        except Exception:
+            return None
+    return _parse_addr_int(str(value))
+
+
+def _insn_mnemonic_ops(insn: Any) -> tuple[str, str]:
+    text = str(insn)
+    mn = _safe_call(insn, "getMnemonicString")
+    if mn is None:
+        parts = text.split(None, 1)
+        return (parts[0].lower() if parts else "", parts[1] if len(parts) > 1 else "")
+    mn_s = str(mn)
+    ops = text[len(mn_s) :].strip() if text.startswith(mn_s) else (text.split(None, 1)[1] if " " in text else "")
+    return mn_s.lower(), ops
+
+
+def _target_name(program: Any, addr_obj: Any) -> str | None:
+    fm = _safe_call(program, "getFunctionManager")
+    func = _safe_call(fm, "getFunctionAt", addr_obj) if fm is not None else None
+    if func is not None:
+        name = _safe_call(func, "getName")
+        if name:
+            return str(name)
+    st = _safe_call(program, "getSymbolTable")
+    sym = _safe_call(st, "getPrimarySymbol", addr_obj) if st is not None else None
+    if sym is not None:
+        name = _safe_call(sym, "getName")
+        if name:
+            return str(name)
+    return None
+
+
+def _string_at(listing: Any, addr_obj: Any) -> str | None:
+    data = _safe_call(listing, "getDataAt", addr_obj) if listing is not None else None
+    if data is None:
+        return None
+    has_str = _safe_call(data, "hasStringValue")
+    if not has_str:
+        return None
+    value = _safe_call(data, "getValue")
+    if value is None:
+        return None
+    text = str(value)
+    return text[:_SKELETON_STRING_MAX_CHARS]
+
+
+def _is_interesting_constant(value: int) -> bool:
+    if value in _WELL_KNOWN_CONSTANTS:
+        return True
+    v = value & 0xFFFFFFFFFFFFFFFF
+    if v < 0x10000 or v in (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFF0000, 0x80000000):
+        return False
+    # Prefer "random-looking" immediates (balanced bit population) typical of magic/hash constants.
+    pop = bin(v).count("1")
+    width = 64 if v > 0xFFFFFFFF else 32
+    return width * 0.25 <= pop <= width * 0.75
+
+
+def _build_degraded_skeleton(
+    program: Any,
+    function: Any,
+    *,
+    radar_finding: Any = None,
+) -> dict[str, Any]:
+    """Bounded semantic summary of a function the decompiler could not render (read-only)."""
+    listing = _safe_call(program, "getListing")
+    body = _safe_call(function, "getBody")
+    size_bytes: int | None = None
+    num = _safe_call(body, "getNumAddresses") if body is not None else None
+    if num is not None:
+        try:
+            size_bytes = int(num)
+        except Exception:
+            size_bytes = None
+    insn_iter = None
+    if listing is not None and body is not None:
+        insn_iter = _safe_call(listing, "getInstructions", body, True)
+
+    call_counts: dict[str, int] = {}
+    call_names: dict[str, str | None] = {}
+    indirect_calls = 0
+    strings: dict[str, str] = {}
+    globals_: dict[str, int] = {}
+    constants: dict[int, int] = {}
+    csel_count = 0
+    cmp_count = 0
+    indirect_branch_count = 0
+    insn_count = 0
+    scan_truncated = False
+    movz_regs: dict[str, int] = {}
+
+    def _note_constant(value: int) -> None:
+        v = value & 0xFFFFFFFFFFFFFFFF
+        if _is_interesting_constant(v):
+            constants[v] = constants.get(v, 0) + 1
+
+    if insn_iter is not None:
+        try:
+            iterator = iter(insn_iter)
+        except TypeError:
+            iterator = iter(())
+        for insn in iterator:
+            if insn_count >= _SKELETON_MAX_SCAN_INSNS:
+                scan_truncated = True
+                break
+            insn_count += 1
+            try:
+                mn, ops = _insn_mnemonic_ops(insn)
+            except Exception:
+                continue
+            if mn.startswith("csel") or mn.startswith("csinc") or mn.startswith("cmov"):
+                csel_count += 1
+            elif mn in ("cmp", "cmn", "tst", "subs"):
+                cmp_count += 1
+            elif mn in ("br", "braa", "brab", "braaz", "brabz", "jmp") and ops and "0x" not in ops.lower():
+                indirect_branch_count += 1
+
+            flow = _safe_call(insn, "getFlowType")
+            is_call = bool(_safe_call(flow, "isCall")) if flow is not None else False
+            if not is_call and mn in _CALL_MNEMONIC_SET:
+                is_call = True
+
+            refs = _safe_call(insn, "getReferencesFrom") or ()
+            call_target_seen = False
+            try:
+                ref_list = list(refs)
+            except TypeError:
+                ref_list = []
+            for ref in ref_list:
+                to_addr = _safe_call(ref, "getToAddress")
+                if to_addr is None:
+                    continue
+                rtype = _safe_call(ref, "getReferenceType")
+                ref_is_call = bool(_safe_call(rtype, "isCall")) if rtype is not None else False
+                ref_is_flow = bool(_safe_call(rtype, "isFlow")) if rtype is not None else False
+                key = f"0x{_addr_int(to_addr) or 0:x}"
+                if is_call and (ref_is_call or ref_is_flow or rtype is None):
+                    call_counts[key] = call_counts.get(key, 0) + 1
+                    if key not in call_names:
+                        call_names[key] = _target_name(program, to_addr)
+                    call_target_seen = True
+                    continue
+                if ref_is_flow:
+                    continue
+                text = _string_at(listing, to_addr)
+                if text is not None:
+                    if key not in strings and len(strings) < _SKELETON_MAX_STRINGS * 4:
+                        strings[key] = text
+                else:
+                    globals_[key] = globals_.get(key, 0) + 1
+            if is_call and not call_target_seen:
+                flows = _safe_call(insn, "getFlows") or ()
+                try:
+                    flow_list = list(flows)
+                except TypeError:
+                    flow_list = []
+                if flow_list:
+                    for dest in flow_list:
+                        key = f"0x{_addr_int(dest) or 0:x}"
+                        call_counts[key] = call_counts.get(key, 0) + 1
+                        if key not in call_names:
+                            call_names[key] = _target_name(program, dest)
+                else:
+                    indirect_calls += 1
+
+            # Immediates: direct scalars and ARM64 MOVZ/MOVK split constants.
+            imm_matches = _IMM_RE.findall(ops.split("[", 1)[0]) if ops else []
+            reg = ops.split(",", 1)[0].strip().lower() if ops else ""
+            if mn in ("movz", "mov", "movn") and imm_matches and reg:
+                try:
+                    imm = int(imm_matches[0], 0)
+                except ValueError:
+                    imm = None
+                if imm is not None:
+                    shift_m = _SHIFT_RE.search(ops)
+                    shift = int(shift_m.group(1), 0) if shift_m else 0
+                    if mn == "movn":
+                        imm = ~(imm << shift) & 0xFFFFFFFFFFFFFFFF
+                    else:
+                        imm = (imm << shift) & 0xFFFFFFFFFFFFFFFF
+                    movz_regs[reg] = imm
+                    _note_constant(imm)
+                continue
+            if mn == "movk" and imm_matches and reg in movz_regs:
+                try:
+                    imm = int(imm_matches[0], 0) & 0xFFFF
+                except ValueError:
+                    continue
+                shift_m = _SHIFT_RE.search(ops)
+                shift = int(shift_m.group(1), 0) if shift_m else 0
+                merged = (movz_regs[reg] & ~(0xFFFF << shift)) | (imm << shift)
+                movz_regs[reg] = merged & 0xFFFFFFFFFFFFFFFF
+                _note_constant(movz_regs[reg])
+                continue
+            if reg:
+                movz_regs.pop(reg, None)
+            for raw_imm in imm_matches[:2]:
+                try:
+                    _note_constant(int(raw_imm, 0))
+                except ValueError:
+                    continue
+
+    calls_sorted = sorted(call_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    globals_sorted = sorted(globals_.items(), key=lambda kv: (-kv[1], kv[0]))
+    consts_sorted = sorted(constants.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    cff: dict[str, Any] = {
+        "csel_count": csel_count,
+        "cmp_count": cmp_count,
+        "indirect_branch_count": indirect_branch_count,
+    }
+    if radar_finding is not None:
+        for field in ("cff_score", "bcf_score", "mba_score", "overall_score"):
+            val = getattr(radar_finding, field, None)
+            if isinstance(val, int):
+                cff[field] = val
+        tags = getattr(radar_finding, "tags", None)
+        if tags:
+            cff["tags"] = list(tags)[:8]
+        cff["detected"] = bool(getattr(radar_finding, "cff_score", 0) >= 50 or tags)
+    else:
+        cff["detected"] = bool(
+            insn_count >= 64 and (indirect_branch_count > 0 or csel_count * 20 >= insn_count)
+        )
+
+    skeleton: dict[str, Any] = {
+        "function_size": size_bytes,
+        "instruction_count": insn_count,
+        "instruction_scan_truncated": scan_truncated,
+        "ollvm_signal": cff,
+        "calls": [
+            {"target": addr, "name": call_names.get(addr), "count": count}
+            for addr, count in calls_sorted[:_SKELETON_MAX_CALLS]
+        ],
+        "calls_total": len(calls_sorted),
+        "calls_truncated": len(calls_sorted) > _SKELETON_MAX_CALLS,
+        "indirect_call_sites": indirect_calls,
+        "strings": [
+            {"address": addr, "value": text}
+            for addr, text in list(strings.items())[:_SKELETON_MAX_STRINGS]
+        ],
+        "strings_truncated": len(strings) > _SKELETON_MAX_STRINGS,
+        "global_refs": [
+            {"address": addr, "count": count}
+            for addr, count in globals_sorted[:_SKELETON_MAX_GLOBALS]
+        ],
+        "global_refs_truncated": len(globals_sorted) > _SKELETON_MAX_GLOBALS,
+        "constants": [
+            {
+                "value": f"0x{value:x}",
+                "count": count,
+                **({"label": _WELL_KNOWN_CONSTANTS[value]} if value in _WELL_KNOWN_CONSTANTS else {}),
+            }
+            for value, count in consts_sorted[:_SKELETON_MAX_CONSTANTS]
+        ],
+        "constants_truncated": len(consts_sorted) > _SKELETON_MAX_CONSTANTS,
+    }
+    return skeleton
+
+
+def _skeleton_next_step(entry_point: str, registry: Any) -> str:
+    """Actionable next step; optional dynamic/symbolic tools are mentioned only when registered."""
+    steps = [
+        f"inspect(kind='deobfuscate', target='{entry_point}') 恢复真实 CFG/跳表",
+        "edit(action='apply_deobfuscation') 写回后用更大 timeout_seconds/max_instructions 重试 decompile",
+    ]
+    get_tool = getattr(registry, "get", None)
+    if callable(get_tool):
+        try:
+            if get_tool("unidbg_emulate") is not None:
+                steps.append(f"emulate(action='call', entry='{entry_point}') 动态求值")
+        except Exception:
+            pass
+        try:
+            if get_tool("sym_analyze") is not None:
+                steps.append("sym_analyze(action='simplify_mba') 化简 MBA 表达式")
+        except Exception:
+            pass
+    return "；".join(steps)
+
+
+def _radar_finding_for(workspace: Any, program_id: str, function: Any, name: str) -> Any:
+    """Best-effort OLLVM radar finding for ``function`` (no size threshold); None when unavailable."""
+    try:
+        body = _safe_call(function, "getBody")
+        entry_int = ollvm_radar._coerce_addr(_safe_call(function, "getEntryPoint"))
+        max_int = ollvm_radar._coerce_addr(_safe_call(body, "getMaxAddress")) if body is not None else None
+        if entry_int is None or max_int is None or max_int < entry_int:
+            return None
+        mirror = None
+        for method_name in ("get_existing_memory_mirror", "get_memory_mirror"):
+            getter = getattr(workspace, method_name, None)
+            if callable(getter):
+                try:
+                    mirror = getter(program_id)
+                except Exception:
+                    mirror = None
+                if mirror is not None:
+                    break
+        if mirror is None:
+            return None
+        findings = ollvm_radar.scan_arm64_ollvm_functions(
+            mirror, [(entry_int, max_int + 1, name)], min_score=0
+        )
+        return findings[0] if findings else None
+    except Exception:
+        return None
+
+
 def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def decompile_function(
         program_id: str,
@@ -486,6 +896,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     "decompile_timed_out": False,
                     "empty_c_fallback": False,
                     "decompile_guard": shield_guard.to_dict(),
+                    "degraded_skeleton": _build_degraded_skeleton(program, function),
+                    "next_step": _skeleton_next_step(identity["entry_point"], registry),
                     "recommended_action": shield_guard.recommended_action,
                     "next_step_hint": (
                         f"Function {identity['name']} ({shield_guard.function_size} bytes, "
@@ -517,7 +929,12 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
 
         if not force:
             neg_hit = _neg_cache_get(
-                workspace, program_id, identity["entry_point"], gen, timeout_seconds
+                workspace,
+                program_id,
+                identity["entry_point"],
+                gen,
+                timeout_seconds,
+                max_instructions=max_instructions,
             )
             if neg_hit is not None:
                 neg_hit["negative_cache_hit"] = True
@@ -579,7 +996,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 )
         except _DecompileFailedError as exc:
             reason = getattr(exc, "reason", "decompile_failed")
-            insns = _collect_fallback_disassembly(program, function)
+            truncated_flag: list[bool] = []
+            insns = _collect_fallback_disassembly(program, function, truncated_out=truncated_flag)
             fallback_source = "listing"
             if not insns:
                 fallback_addr = resolved
@@ -596,8 +1014,18 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     insns = _collect_pseudo_fallback_disassembly(program, resolved)
                 if insns:
                     fallback_source = "disassemble_range"
+                    if len(insns) >= _DECOMPILE_FALLBACK_MAX_INSNS:
+                        truncated_flag.append(True)
             if not insns and reason == "decompile_failed":
                 raise
+            skeleton = _build_degraded_skeleton(
+                program,
+                function,
+                radar_finding=_radar_finding_for(workspace, program_id, function, identity["name"]),
+            )
+            skel_count = skeleton.get("instruction_count")
+            if isinstance(skel_count, int) and skel_count > len(insns):
+                truncated_flag.append(True)
             is_timed_out = reason == "decompile_timed_out"
             is_empty_c = reason == "empty_c_fallback"
             status = (
@@ -613,7 +1041,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 "address": identity["entry_point"],
                 "c": "",
                 "code": "",
-                "truncated": False,
+                "truncated": bool(truncated_flag),
                 "objc_messages_resolved": messages_resolved,
                 "decompile_status": status,
                 "degraded": True,
@@ -624,6 +1052,9 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 "disassembly": insns,
                 "disassembly_source": fallback_source,
                 "instruction_count": len(insns),
+                "disassembly_truncated": bool(truncated_flag),
+                "degraded_skeleton": skeleton,
+                "next_step": _skeleton_next_step(identity["entry_point"], registry),
                 "next_step_hint": _DECOMPILE_FALLBACK_HINT,
             }
             if is_timed_out:
@@ -634,6 +1065,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     gen,
                     timeout_seconds,
                     degraded_payload,
+                    max_instructions=max_instructions,
                 )
             return degraded_payload
         _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)

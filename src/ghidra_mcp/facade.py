@@ -1655,7 +1655,8 @@ def build_facade_registry(
                     if _symexec_active(symexec_plugin)
                     else ""
                 )
-                + "parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；调用写 API 会修改程序。\n\n"
+                + "parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；"
+                "地址参数均支持 '0x...' 字符串或 Python int，返回值固定为 JSON 对象 {result, stdout, steps, ...}；调用写 API 会修改程序。\n\n"
                 "何时使用：多步过滤、跨表关联、并发反编译或批量写回时优先使用；"
                 "例：`parallel(lambda a: ghidra.decompile(pid, a), addrs[:16], ignore_errors=True)`；"
                 + (

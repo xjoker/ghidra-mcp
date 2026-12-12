@@ -372,7 +372,11 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
             "help": {
                 "required": [],
                 "optional": ["args.topic(rules|batch_oracle|<action>)"],
-                "summary": "返回 unidbg_emulate 参数说明、规则/输出 schema 与插件统计；可传 args={'topic': 'rules'} 查看专项说明。",
+                "summary": (
+                    "返回 unidbg_emulate 参数说明、规则/输出 schema 与插件统计；可传 args={'topic': 'rules'} 查看专项说明。"
+                    "iOS Mach-O 示例：emulate(action='call', program_id='<pid>', platform='ios', entry='0x10362c848', call_args=[...]) "
+                    "（或传已提取 Mach-O 的 file_id / sha256）。"
+                ),
             },
         },
         "call_args_descriptors": {
@@ -1231,8 +1235,36 @@ def _resolve_target_and_sha(
         elif not resolved_target and isinstance(meta, Mapping) and isinstance(meta.get("name"), str) and meta["name"].strip():
             resolved_target = f"{mount}/{meta['name'].strip()}"
 
+    if not resolved_target and resolved_sha and file_store is not None:
+        list_fn = getattr(file_store, "list", None)
+        if callable(list_fn):
+            try:
+                candidates = [
+                    item
+                    for item in list_fn()
+                    if isinstance(getattr(item, "sha256", None), str)
+                    and item.sha256.lower() == resolved_sha
+                ]
+            except Exception:
+                candidates = []
+            if len(candidates) == 1:
+                fid_target, fid_sha, fid_local, fid_apk, fid_apk_local, fid_siblings = _resolve_from_file_id(
+                    candidates[0].file_id, norm_member
+                )
+                resolved_target = fid_target
+                if fid_sha:
+                    resolved_sha = fid_sha
+                if local_path is None and fid_local is not None:
+                    local_path = fid_local
+                if not resolved_apk_path and fid_apk:
+                    resolved_apk_path = fid_apk
+                    if apk_local_path is None and fid_apk_local is not None:
+                        apk_local_path = fid_apk_local
+                if not resolved_siblings and fid_siblings:
+                    resolved_siblings = fid_siblings
+
     if not resolved_target:
-        raise ToolInputError("必须提供 target、file_id 或有效的 program_id")
+        raise ToolInputError("必须提供 target、file_id、sha256 或有效的 program_id")
 
     if local_path is None:
         local_path = _resolve_local_target_path(

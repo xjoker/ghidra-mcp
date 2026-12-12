@@ -36,11 +36,7 @@ def _page(values: Iterable[Any], offset: int, limit: int) -> list[Any]:
     return list(islice(values, offset, offset + limit))
 
 
-def _address(api: Any, value: str) -> Any:
-    resolved = api.toAddr(value)
-    if resolved is None:
-        raise ToolInputError(f"无法解析地址：{value}")
-    return resolved
+from ghidra_mcp.tools._address import parse_address as _address
 
 
 def _function(api: Any, value: str) -> Any:

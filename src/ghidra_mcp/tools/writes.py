@@ -59,11 +59,7 @@ def _body_ranges(body: Any) -> list[dict[str, str]]:
     ]
 
 
-def _address(api: Any, value: str) -> Any:
-    address = api.toAddr(value)
-    if address is None:
-        raise ToolInputError(f"无法解析地址：{value}")
-    return address
+from ghidra_mcp.tools._address import parse_address as _address
 
 
 def _name(value: str) -> str:

@@ -219,7 +219,7 @@ public class UniversalHarness {
         }
 
         if (!targetFile.isFile() || !targetFile.canRead()) {
-            return errorResponse("invalid_request", "Target binary not found or unreadable", startNs);
+            return errorResponse("invalid_request", "Target binary not found or unreadable: " + target, startNs);
         }
 
         String apkPath = getString(spec, "apk_path", null);

@@ -43,10 +43,11 @@ def _new_decompile_options() -> Any:
     return DecompileOptions()
 
 
-def _function(api: Any, address: str) -> Any:
-    resolved = api.toAddr(address)
-    if resolved is None:
-        raise ToolInputError(f"无法解析地址：{address}")
+from ghidra_mcp.tools._address import parse_address as _address
+
+
+def _function(api: Any, address: str | int) -> Any:
+    resolved = _address(api, address)
     function = api.getFunctionContaining(resolved)
     if function is None:
         raise ToolInputError(f"地址未包含在函数中：{address}")
@@ -409,9 +410,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             raise ToolInputError("max_instructions 必须在 1000 到 10000000 之间")
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
-        resolved = api.toAddr(address)
-        if resolved is None:
-            raise ToolInputError(f"无法解析地址：{address}")
+        resolved = _address(api, address)
         function = api.getFunctionContaining(resolved)
         if function is None:
             addr_int = _parse_addr_int(address)

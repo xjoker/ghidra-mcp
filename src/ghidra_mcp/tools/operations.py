@@ -30,11 +30,7 @@ def _address_offset(address: Any, base: Any) -> int:
     return int(str(address), 16) - int(str(base), 16)
 
 
-def _address(api: Any, value: str) -> Any:
-    resolved = api.toAddr(value)
-    if resolved is None:
-        raise ToolInputError(f"无法解析地址：{value}")
-    return resolved
+from ghidra_mcp.tools._address import parse_address as _address
 
 
 def _parse_data_type(manager: Any, text: str) -> Any:

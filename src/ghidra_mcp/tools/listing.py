@@ -42,6 +42,18 @@ _FAST_PROFILE_ARM64_XREF_HINT = (
 
 
 def _validate_page(*, offset: int, limit: int) -> None:
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        if isinstance(offset, str) and (
+            offset.strip().lower().startswith("0x")
+            or (len(offset.strip()) >= 4 and all(c in "0123456789abcdefABCDEF" for c in offset.strip()))
+        ):
+            raise ToolInputError(
+                "offset 必须是非负整数（注意：第 3 个参数是分页偏移 offset，不是结束地址；"
+                "按地址范围反汇编请用 disassemble_range(program_id, start=..., end=...) 或 ghidra.disassemble(program_id, start, length)）"
+            )
+        raise ToolInputError("offset 必须是非负整数")
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ToolInputError("limit 必须是 1 到 1000 之间的整数")
     if offset < 0:
         raise ToolInputError("offset 不得小于 0")
     if not 1 <= limit <= 1000:
@@ -140,11 +152,7 @@ def _build_string_matcher(
     raise ToolInputError("match_mode 必须是 contains、exact、prefix、suffix 或 regex")
 
 
-def _address(api: Any, value: str) -> Any:
-    address = api.toAddr(value)
-    if address is None:
-        raise ToolInputError(f"无法解析地址：{value}")
-    return address
+from ghidra_mcp.tools._address import parse_address as _address
 
 
 def _reference_json(reference: Any, direction: str, listing: Any) -> dict[str, object]:
@@ -345,11 +353,12 @@ def _format_address_like(resolved: Any, offset: int) -> str:
 def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def instructions_list(
         program_id: str,
-        address: str | None = None,
+        address: str | int | None = None,
         offset: int = 0,
         limit: int = 100,
         require_exact_start: bool = False,
     ) -> dict[str, object]:
+        _validate_page(offset=offset, limit=limit)
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         requested = None if address is None else _address(api, address)

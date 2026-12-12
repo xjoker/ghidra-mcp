@@ -89,6 +89,10 @@ class DotNetPluginConfig:
         return cls(enabled, urls, os.getenv(prefix + "TOKEN", "").strip() or None, mount, timeout)
 
 
+class _TerminalNotFound(DotNetNotFoundError):
+    """404 persisted after reloading assembly on the same instance (member truly missing)."""
+
+
 @dataclass(slots=True)
 class _Instance:
     instance_id: str
@@ -125,6 +129,7 @@ class DotNetPlugin:
         )
         self._lock = Lock()
         self._paths: dict[str, str] = {}
+        self._pinned: dict[str, str] = {}
         self._failovers = 0
 
     def close(self) -> None:
@@ -220,9 +225,14 @@ class DotNetPlugin:
     def _run(self, key: str, operation: Callable[[_Instance], dict[str, Any]]) -> dict[str, Any]:
         if not self.enabled:
             raise DotNetError("DotNetMCP 侧车未启用或未配置实例")
+        with self._lock:
+            pinned_url = self._pinned.get(key)
         slots = sorted(
             self._instances,
-            key=lambda slot: digest(f"{key}\0{slot.url}".encode()).digest(),
+            key=lambda slot: (
+                1 if (pinned_url is not None and slot.url == pinned_url) else 0,
+                digest(f"{key}\0{slot.url}".encode()).digest(),
+            ),
             reverse=True,
         )
         last_error: DotNetError = _Unavailable("DotNetMCP 侧车暂不可用")
@@ -243,6 +253,8 @@ class DotNetPlugin:
             except _Unavailable as error:
                 outcome = "DISCONNECTED"
                 last_error = error
+            except _TerminalNotFound:
+                raise
             except DotNetNotFoundError as error:
                 last_error = error
             finally:
@@ -262,6 +274,8 @@ class DotNetPlugin:
             raise _Unavailable("DotNetMCP 返回了不匹配的程序集标识")
         with self._lock:
             self._paths[identity] = path
+            if sha256 is None:
+                self._pinned[identity] = slot.url
         return result
 
     def load(self, path: str, sha256: str | None = None) -> dict[str, Any]:
@@ -281,7 +295,10 @@ class DotNetPlugin:
                 if load_path is None:
                     raise
             self._load(slot, load_path, sha256)
-            return self._request(slot, endpoint, payload)
+            try:
+                return self._request(slot, endpoint, payload)
+            except DotNetNotFoundError as error:
+                raise _TerminalNotFound(str(error)) from None
 
         return self._run(sha256, analyze_on)
 

@@ -4,12 +4,12 @@ from typing import Any, Callable, Literal
 
 from mcp.types import ToolAnnotations
 
-from .. import analyzers as profiles, memory_cache
+from .. import analyzers as profiles, memory_cache, search_index
 from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
-from .navigation import ToolInputError, unsigned_bytes
+from .navigation import ToolInputError, _parse_addr_offset, unsigned_bytes
 
 
 _MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
@@ -85,7 +85,142 @@ def _search_result(
         "scan_limit_bytes": scan_limit,
         "total_bytes": total_bytes,
         "next_address": next_address,
+        "next_start_address": next_address,
     }
+
+
+def _resolve_hits_from_index(
+    db_path: Any,
+    matches: list[str],
+) -> list[tuple[str | None, str | None]]:
+    out: list[tuple[str | None, str | None]] = []
+    try:
+        conn = search_index._get_ro_connection(db_path)
+    except Exception:
+        return [(None, None)] * len(matches)
+    max_dist = getattr(search_index, "_DEFAULT_MAX_FUNCTION_DISTANCE", 0x100000)
+    for addr_text in matches:
+        key_info = search_index._candidate_entry_keys(addr_text, None)
+        if key_info is None:
+            out.append((None, None))
+            continue
+        space, target_off, candidates = key_info
+        space_lower = space.lower()
+        best_name: str | None = None
+        best_ep: str | None = None
+        best_dist: int | None = None
+        for cand in candidates:
+            try:
+                if space:
+                    row = conn.execute(
+                        "SELECT entry_point, name FROM functions "
+                        "WHERE external = 0 AND entry_point >= ? AND entry_point <= ? "
+                        "ORDER BY entry_point DESC LIMIT 1",
+                        (space, cand),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT entry_point, name FROM functions "
+                        "WHERE external = 0 AND entry_point <= ? "
+                        "ORDER BY entry_point DESC LIMIT 1",
+                        (cand,),
+                    ).fetchone()
+            except Exception:
+                row = None
+            if row is None:
+                continue
+            parsed_row = search_index._parse_entry_address(str(row[0]))
+            if parsed_row is None:
+                continue
+            row_space, row_off = parsed_row
+            if row_space.lower() != space_lower:
+                continue
+            dist = target_off - row_off
+            if dist < 0 or dist > max_dist:
+                continue
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_ep = str(row[0])
+                best_name = str(row[1])
+                if dist == 0:
+                    break
+        out.append((best_name, best_ep))
+    return out
+
+
+def _enrich_memory_search_result(
+    payload: dict[str, object],
+    workspace: Any,
+    program_id: str,
+    api: Any | None = None,
+) -> dict[str, object]:
+    result = dict(payload)
+    result["next_start_address"] = result.get("next_address")
+    raw_matches = result.get("matches")
+    if not isinstance(raw_matches, list) or not raw_matches:
+        result["hits"] = []
+        return result
+
+    matches = [str(m) for m in raw_matches]
+    resolved_pairs: list[tuple[str | None, str | None]] | None = None
+
+    if api is not None:
+        get_fn = getattr(api, "getFunctionContaining", None)
+        to_addr = getattr(api, "toAddr", None)
+        if callable(get_fn) and callable(to_addr):
+            pairs: list[tuple[str | None, str | None]] = []
+            for addr_text in matches:
+                try:
+                    addr_obj = to_addr(addr_text)
+                    fn = get_fn(addr_obj) if addr_obj is not None else None
+                except Exception:
+                    fn = None
+                if fn is not None:
+                    get_name = getattr(fn, "getName", None)
+                    get_ep = getattr(fn, "getEntryPoint", None)
+                    fn_name = str(get_name()) if callable(get_name) else None
+                    fn_ep = str(get_ep()) if callable(get_ep) else None
+                    pairs.append((fn_name, fn_ep))
+                else:
+                    pairs.append((None, None))
+            resolved_pairs = pairs
+
+    if resolved_pairs is None:
+        db_path = search_index.existing_ready_index(workspace, program_id, domain="functions")
+        if db_path is not None:
+            resolved_pairs = _resolve_hits_from_index(db_path, matches)
+
+    if resolved_pairs is None:
+        load_seed = getattr(workspace, "load_seed_catalog", None)
+        catalog = None
+        if callable(load_seed):
+            try:
+                catalog = load_seed(program_id)
+            except Exception:
+                catalog = None
+        if catalog is not None and callable(getattr(catalog, "lookup_enclosing", None)):
+            pairs = []
+            for addr_text in matches:
+                off = _parse_addr_offset(addr_text)
+                seed = catalog.lookup_enclosing(off) if off is not None else None
+                if seed is not None:
+                    pairs.append((seed.name or f"sub_{seed.entry:x}", f"0x{seed.entry:x}"))
+                else:
+                    pairs.append((None, None))
+            resolved_pairs = pairs
+
+    if resolved_pairs is None:
+        resolved_pairs = [(None, None)] * len(matches)
+
+    result["hits"] = [
+        {
+            "address": addr_text,
+            "function": fn_name,
+            "entry_point": entry_point,
+        }
+        for addr_text, (fn_name, entry_point) in zip(matches, resolved_pairs)
+    ]
+    return result
 
 
 def _find_in_buf(buf: bytes, compiled: memory_cache.BytePattern, start: int, end: int) -> int:
@@ -146,7 +281,7 @@ def register_operation_tools(
                 scan_limit=scan_limit,
             )
             if fast_res is not None:
-                return fast_res
+                return _enrich_memory_search_result(fast_res, workspace, program_id)
         from ..server import in_busy_bypass
 
         if in_busy_bypass():
@@ -177,11 +312,34 @@ def register_operation_tools(
                 scan_limit=scan_limit,
             )
             if mirror_res is not None:
-                return mirror_res
+                return _enrich_memory_search_result(mirror_res, workspace, program_id, api=api)
 
         results: list[str] = []
         scanned = 0
         chunk_size = _MEMORY_SEARCH_CHUNK_SIZE
+
+        def _finish(
+            matches: list[str],
+            *,
+            bytes_scanned: int,
+            truncated: bool,
+            truncated_reason: str | None,
+            next_address: str | None,
+        ) -> dict[str, object]:
+            return _enrich_memory_search_result(
+                _search_result(
+                    matches,
+                    bytes_scanned=bytes_scanned,
+                    truncated=truncated,
+                    truncated_reason=truncated_reason,
+                    scan_limit=scan_limit,
+                    total_bytes=total_bytes,
+                    next_address=next_address,
+                ),
+                workspace,
+                program_id,
+                api=api,
+            )
 
         def _make_max_results_reply(
             block_start: Any, next_block_start: Any | None, size: int, found_abs: int, scanned_so_far: int
@@ -193,13 +351,11 @@ def register_operation_tools(
             else:
                 next_addr = None
             truncated = next_addr is not None
-            return _search_result(
+            return _finish(
                 results,
                 bytes_scanned=scanned_so_far,
                 truncated=truncated,
                 truncated_reason="max_results" if truncated else None,
-                scan_limit=scan_limit,
-                total_bytes=total_bytes,
                 next_address=next_addr,
             )
 
@@ -231,13 +387,11 @@ def register_operation_tools(
                     continue
                 remaining_budget = scan_limit - scanned
                 if remaining_budget <= 0:
-                    return _search_result(
+                    return _finish(
                         results,
                         bytes_scanned=scanned,
                         truncated=True,
                         truncated_reason="scan_limit",
-                        scan_limit=scan_limit,
-                        total_bytes=total_bytes,
                         next_address=str(block_start.add(offset)),
                     )
                 window_len = min(size - offset, remaining_budget)
@@ -262,32 +416,26 @@ def register_operation_tools(
                         if window_end > offset
                         else window_end
                     )
-                    return _search_result(
+                    return _finish(
                         results,
                         bytes_scanned=scanned,
                         truncated=True,
                         truncated_reason="scan_limit",
-                        scan_limit=scan_limit,
-                        total_bytes=total_bytes,
                         next_address=str(block_start.add(resume)),
                     )
                 if scanned >= scan_limit and next_blk is not None:
-                    return _search_result(
+                    return _finish(
                         results,
                         bytes_scanned=scanned,
                         truncated=True,
                         truncated_reason="scan_limit",
-                        scan_limit=scan_limit,
-                        total_bytes=total_bytes,
                         next_address=str(next_blk),
                     )
-            return _search_result(
+            return _finish(
                 results,
                 bytes_scanned=scanned,
                 truncated=False,
                 truncated_reason=None,
-                scan_limit=scan_limit,
-                total_bytes=total_bytes,
                 next_address=None,
             )
 
@@ -308,13 +456,11 @@ def register_operation_tools(
                         if offset > initial_offset
                         else offset
                     )
-                    return _search_result(
+                    return _finish(
                         results,
                         bytes_scanned=scanned,
                         truncated=True,
                         truncated_reason="scan_limit",
-                        scan_limit=scan_limit,
-                        total_bytes=total_bytes,
                         next_address=str(block_start.add(resume)),
                     )
                 length = min(chunk_size, size - offset, scan_limit - scanned)
@@ -337,22 +483,18 @@ def register_operation_tools(
                 offset += length
                 scanned += length
             if scanned >= scan_limit and next_blk is not None:
-                return _search_result(
+                return _finish(
                     results,
                     bytes_scanned=scanned,
                     truncated=True,
                     truncated_reason="scan_limit",
-                    scan_limit=scan_limit,
-                    total_bytes=total_bytes,
                     next_address=str(next_blk),
                 )
-        return _search_result(
+        return _finish(
             results,
             bytes_scanned=scanned,
             truncated=False,
             truncated_reason=None,
-            scan_limit=scan_limit,
-            total_bytes=total_bytes,
             next_address=None,
         )
 

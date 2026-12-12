@@ -344,50 +344,135 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         wanted = None if contains is None else contains.lower()
         api = workspace.get(program_id)
 
-        def _build_index() -> tuple[tuple[str, dict[str, object]], ...]:
-            metadata = _load_objc_metadata(workspace, program)
-            chained_ctx = (
-                _build_chained_fixup_context(workspace, program_id, api, program)
-                if kind == "classes"
-                else None
-            )
-            try:
-                entries = {
-                    "classes": metadata.getClasses,
-                    "protocols": metadata.getProtocols,
-                    "categories": metadata.getCategories,
-                }[kind]()
-                if own_only:
-                    entries = _own_image_entries(entries, _own_image_ranges(program))
-                superclass_fn = partial(_superclass_name, api)
-                return tuple(
-                    (
-                        _entry_name(kind, entry).lower(),
-                        _extract_objc_record(
-                            kind,
-                            entry,
-                            superclass_name=superclass_fn,
-                            chained_ctx=chained_ctx,
-                        ),
-                    )
-                    for entry in entries
-                )
-            finally:
-                metadata.close()
+        def _load_entries(metadata: Any) -> list[Any]:
+            raw = {
+                "classes": metadata.getClasses,
+                "protocols": metadata.getProtocols,
+                "categories": metadata.getCategories,
+            }[kind]()
+            if own_only:
+                raw = _own_image_entries(raw, _own_image_ranges(program))
+            return list(raw)
 
         cached_artifact = getattr(workspace, "cached_artifact", None)
-        indexed = (
-            cached_artifact(program_id, f"objc_index:{kind}:{int(own_only)}", _build_index)
-            if callable(cached_artifact)
-            else _build_index()
-        )
-        named = (
-            record for lower_name, record in indexed if wanted is None or wanted in lower_name
-        )
-        return [
-            _render_objc_record(kind, record, include_methods, max_methods)
-            for record in _page(named, offset=offset, limit=limit)
-        ]
+        if callable(cached_artifact):
+            objc_cache: dict[str, Any] = cached_artifact(
+                program_id,
+                f"objc_index:{kind}:{int(own_only)}",
+                lambda: {"names": None, "records": {}},
+            )
+            records_cache: dict[str, dict[str, object]] = objc_cache["records"]
+            superclass_fn = partial(_superclass_name, api)
+
+            if objc_cache["names"] is None:
+                metadata = _load_objc_metadata(workspace, program)
+                try:
+                    entries = _load_entries(metadata)
+                    names = tuple(
+                        (idx, _entry_name(kind, entry).lower())
+                        for idx, entry in enumerate(entries)
+                    )
+                    objc_cache["names"] = names
+                    matched_indices = (
+                        idx
+                        for idx, lower_name in names
+                        if wanted is None or wanted in lower_name
+                    )
+                    page_indices = _page(matched_indices, offset=offset, limit=limit)
+                    if page_indices:
+                        chained_ctx = (
+                            _build_chained_fixup_context(workspace, program_id, api, program)
+                            if kind == "classes" and include_methods
+                            else None
+                        )
+                        for idx in page_indices:
+                            records_cache[str(idx)] = _extract_objc_record(
+                                kind,
+                                entries[idx],
+                                superclass_name=superclass_fn,
+                                chained_ctx=chained_ctx,
+                                include_methods=include_methods,
+                            )
+                finally:
+                    metadata.close()
+            else:
+                names = objc_cache["names"]
+                matched_indices = (
+                    idx
+                    for idx, lower_name in names
+                    if wanted is None or wanted in lower_name
+                )
+                page_indices = _page(matched_indices, offset=offset, limit=limit)
+                missing_indices = [
+                    idx
+                    for idx in page_indices
+                    if str(idx) not in records_cache
+                    or (
+                        include_methods
+                        and not records_cache[str(idx)].get("_methods_loaded", True)
+                    )
+                ]
+                if missing_indices:
+                    metadata = _load_objc_metadata(workspace, program)
+                    try:
+                        entries = _load_entries(metadata)
+                        chained_ctx = (
+                            _build_chained_fixup_context(workspace, program_id, api, program)
+                            if kind == "classes" and include_methods
+                            else None
+                        )
+                        for idx in missing_indices:
+                            if 0 <= idx < len(entries):
+                                records_cache[str(idx)] = _extract_objc_record(
+                                    kind,
+                                    entries[idx],
+                                    superclass_name=superclass_fn,
+                                    chained_ctx=chained_ctx,
+                                    include_methods=include_methods,
+                                )
+                    finally:
+                        metadata.close()
+
+            return [
+                _render_objc_record(kind, records_cache[str(idx)], include_methods, max_methods)
+                for idx in page_indices
+                if str(idx) in records_cache
+            ]
+
+        metadata = _load_objc_metadata(workspace, program)
+        try:
+            entries = _load_entries(metadata)
+            matched_entries = (
+                entry
+                for entry in entries
+                if wanted is None or wanted in _entry_name(kind, entry).lower()
+            )
+            page_entries = _page(matched_entries, offset=offset, limit=limit)
+            if not page_entries:
+                return []
+            chained_ctx = (
+                _build_chained_fixup_context(workspace, program_id, api, program)
+                if kind == "classes" and include_methods
+                else None
+            )
+            superclass_fn = partial(_superclass_name, api)
+            return [
+                _render_objc_record(
+                    kind,
+                    _extract_objc_record(
+                        kind,
+                        entry,
+                        superclass_name=superclass_fn,
+                        chained_ctx=chained_ctx,
+                        include_methods=include_methods,
+                    ),
+                    include_methods,
+                    max_methods,
+                )
+                for entry in page_entries
+            ]
+        finally:
+            metadata.close()
 
     definitions = (
         ToolDefinition(
@@ -776,28 +861,51 @@ def _extract_objc_record(
     *,
     superclass_name: Callable[[Any], str | None],
     chained_ctx: objc_chained.ChainedFixupContext | None = None,
+    include_methods: bool = True,
 ) -> dict[str, object]:
     if kind == "classes":
         data = entry.getData()
-        metaclass = entry.getISA()
-        meta_data = None if metaclass is None else metaclass.getData()
-        instance_methods, instance_status = _extract_class_methods(data, chained_ctx)
-        class_methods, class_status = _extract_class_methods(meta_data, chained_ctx)
+        if include_methods:
+            metaclass = entry.getISA()
+            meta_data = None if metaclass is None else metaclass.getData()
+            instance_methods, instance_status = _extract_class_methods(data, chained_ctx)
+            class_methods, class_status = _extract_class_methods(meta_data, chained_ctx)
+            status: objc_chained.MethodListStatus = _combine_method_list_status(
+                instance_status, class_status
+            )
+        else:
+            instance_methods = ()
+            class_methods = ()
+            status = "empty"
         return {
             "name": "" if data is None else str(data.getName() or ""),
             "superclass": superclass_name(entry.getSuperClass()),
             "protocols": () if data is None else tuple(_protocol_names(data.getBaseProtocols())),
             "instance_methods": instance_methods,
             "class_methods": class_methods,
-            "method_list_status": _combine_method_list_status(instance_status, class_status),
+            "method_list_status": status,
+            "_methods_loaded": include_methods,
         }
     if kind == "protocols":
         return {
             "name": str(entry.getName()),
-            "instance_methods": _extract_method_tuples(entry.getInstanceMethods()),
-            "class_methods": _extract_method_tuples(entry.getClassMethods()),
-            "optional_instance_methods": _extract_method_tuples(entry.getOptionalInstanceMethods()),
-            "optional_class_methods": _extract_method_tuples(entry.getOptionalClassMethods()),
+            "instance_methods": (
+                _extract_method_tuples(entry.getInstanceMethods()) if include_methods else ()
+            ),
+            "class_methods": (
+                _extract_method_tuples(entry.getClassMethods()) if include_methods else ()
+            ),
+            "optional_instance_methods": (
+                _extract_method_tuples(entry.getOptionalInstanceMethods())
+                if include_methods
+                else ()
+            ),
+            "optional_class_methods": (
+                _extract_method_tuples(entry.getOptionalClassMethods())
+                if include_methods
+                else ()
+            ),
+            "_methods_loaded": include_methods,
         }
     target = entry.getCls()
     target_data = None if target is None else target.getData()
@@ -805,8 +913,13 @@ def _extract_objc_record(
         "name": str(entry.getName()),
         "class": None if target_data is None else str(target_data.getName()),
         "protocols": tuple(_protocol_names(entry.getProtocols())),
-        "instance_methods": _extract_method_tuples(entry.getInstanceMethods()),
-        "class_methods": _extract_method_tuples(entry.getClassMethods()),
+        "instance_methods": (
+            _extract_method_tuples(entry.getInstanceMethods()) if include_methods else ()
+        ),
+        "class_methods": (
+            _extract_method_tuples(entry.getClassMethods()) if include_methods else ()
+        ),
+        "_methods_loaded": include_methods,
     }
 
 

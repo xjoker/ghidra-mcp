@@ -6,6 +6,7 @@ import inspect
 from itertools import islice
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 from .. import ollvm_radar, search_index
@@ -16,7 +17,7 @@ from ..decompile_cache import (
 )
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace, _parse_addr_int
-from .navigation import ToolInputError
+from .navigation import ToolInputError, _new_pseudo_disassembler, unsigned_bytes
 
 
 def _load_fast_listing_helper() -> Any | None:
@@ -79,6 +80,10 @@ def _configure_and_open_decompiler(
 
 _DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS = 30.0
 _DECOMPILE_FALLBACK_MAX_INSNS = 120
+_DECOMPILE_PSEUDO_FALLBACK_BYTES = 512
+_DECOMPILE_NEG_CACHE_MAX_ENTRIES = 512
+_DECOMPILE_NEG_CACHE_LOCK = threading.Lock()
+_DECOMPILE_TIMEOUT_NEG_CACHE: dict[tuple[int, str, str, int], tuple[int, dict[str, Any]]] = {}
 _DECOMPILE_FALLBACK_HINT = (
     "反编译器遇到 OLLVM/异常指令失败，已自动降级返回反汇编清单；"
     "可调用 inspect(kind='deobfuscate', target=...) 提取控制流/跳表，"
@@ -86,8 +91,117 @@ _DECOMPILE_FALLBACK_HINT = (
 )
 
 
+def _neg_cache_get(
+    workspace: Any, program_id: str, entry_point: str, generation: int, timeout_seconds: int
+) -> dict[str, Any] | None:
+    key = (id(workspace), program_id, entry_point, generation)
+    with _DECOMPILE_NEG_CACHE_LOCK:
+        entry = _DECOMPILE_TIMEOUT_NEG_CACHE.get(key)
+        if entry is None:
+            return None
+        cached_timeout, payload = entry
+        if timeout_seconds <= cached_timeout:
+            return dict(payload)
+        return None
+
+
+def _neg_cache_put(
+    workspace: Any,
+    program_id: str,
+    entry_point: str,
+    generation: int,
+    timeout_seconds: int,
+    payload: dict[str, Any],
+) -> None:
+    key = (id(workspace), program_id, entry_point, generation)
+    with _DECOMPILE_NEG_CACHE_LOCK:
+        if len(_DECOMPILE_TIMEOUT_NEG_CACHE) >= _DECOMPILE_NEG_CACHE_MAX_ENTRIES and key not in _DECOMPILE_TIMEOUT_NEG_CACHE:
+            oldest = next(iter(_DECOMPILE_TIMEOUT_NEG_CACHE))
+            _DECOMPILE_TIMEOUT_NEG_CACHE.pop(oldest, None)
+        _DECOMPILE_TIMEOUT_NEG_CACHE[key] = (timeout_seconds, dict(payload))
+
+
+def _neg_cache_evict(
+    workspace: Any, program_id: str, entry_point: str, generation: int
+) -> None:
+    key = (id(workspace), program_id, entry_point, generation)
+    with _DECOMPILE_NEG_CACHE_LOCK:
+        _DECOMPILE_TIMEOUT_NEG_CACHE.pop(key, None)
+
+
+def _is_timeout_message(text: str) -> bool:
+    lowered = text.lower()
+    return (
+        "timed out" in lowered
+        or "timeout" in lowered
+        or "time out" in lowered
+        or "超时" in text
+    )
+
+
 class _DecompileFailedError(RuntimeError):
     """Internal RuntimeError subclass marking a decompiler failure eligible for fail-soft fallback."""
+
+    def __init__(self, message: str, *, reason: str = "decompile_failed") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _collect_pseudo_fallback_disassembly(
+    program: Any,
+    start_addr: Any,
+    *,
+    length: int = _DECOMPILE_PSEUDO_FALLBACK_BYTES,
+    limit: int = _DECOMPILE_FALLBACK_MAX_INSNS,
+) -> list[dict[str, str]]:
+    """Read-only disassemble_range fallback using Listing/PseudoDisassembler when Listing has 0 insns."""
+    if start_addr is None:
+        return []
+    try:
+        get_listing = getattr(program, "getListing", None)
+        listing = get_listing() if callable(get_listing) else None
+        get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+        pseudo: Any | None = None
+        cursor = start_addr
+        consumed = 0
+        insns: list[dict[str, str]] = []
+        while consumed < length and len(insns) < limit:
+            ins = get_ins_at(cursor) if callable(get_ins_at) else None
+            source = "listing"
+            if ins is None:
+                if pseudo is None:
+                    pseudo = _new_pseudo_disassembler(program)
+                ins = pseudo.disassemble(cursor)
+                source = "pseudo_disassembly"
+            if ins is None:
+                break
+            get_len = getattr(ins, "getLength", None)
+            ins_len = max(1, int(get_len())) if callable(get_len) else 1
+            get_addr = getattr(ins, "getAddress", None)
+            addr_text = str(get_addr()) if callable(get_addr) else str(cursor)
+            get_bytes = getattr(ins, "getBytes", None)
+            ins_bytes = ""
+            if callable(get_bytes):
+                try:
+                    ins_bytes = unsigned_bytes(get_bytes()).hex()
+                except Exception:
+                    ins_bytes = ""
+            entry: dict[str, str] = {
+                "address": addr_text,
+                "text": str(ins),
+                "source": source,
+            }
+            if ins_bytes:
+                entry["bytes"] = ins_bytes
+            insns.append(entry)
+            consumed += ins_len
+            add_fn = getattr(cursor, "add", None)
+            if not callable(add_fn):
+                break
+            cursor = add_fn(ins_len)
+        return insns
+    except Exception:
+        return []
 
 
 def _collect_fallback_disassembly(
@@ -190,9 +304,25 @@ def decompiled(
         except Exception as exc:
             if isinstance(exc, _DecompileFailedError):
                 raise
-            raise _DecompileFailedError(f"反编译失败：{exc}") from exc
+            reason = (
+                "decompile_timed_out"
+                if isinstance(exc, TimeoutError) or _is_timeout_message(str(exc))
+                else "decompile_failed"
+            )
+            raise _DecompileFailedError(f"反编译失败：{exc}", reason=reason) from exc
         if not results.decompileCompleted():
-            raise _DecompileFailedError(f"反编译失败：{decompiler.getLastMessage()}")
+            last_msg = str(decompiler.getLastMessage() or "")
+            is_timed_out_fn = getattr(results, "isTimedOut", None)
+            timed_out = False
+            if callable(is_timed_out_fn):
+                try:
+                    timed_out = bool(is_timed_out_fn())
+                except Exception:
+                    timed_out = False
+            if not timed_out and _is_timeout_message(last_msg):
+                timed_out = True
+            reason = "decompile_timed_out" if timed_out else "decompile_failed"
+            raise _DecompileFailedError(f"反编译失败：{last_msg}", reason=reason)
         yield results
         healthy = True
     finally:
@@ -326,7 +456,11 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     "c": "",
                     "truncated": False,
                     "objc_messages_resolved": False,
+                    "decompile_status": "shielded",
+                    "degraded": True,
                     "shielded": True,
+                    "decompile_timed_out": False,
+                    "empty_c_fallback": False,
                     "decompile_guard": shield_guard.to_dict(),
                     "recommended_action": shield_guard.recommended_action,
                     "next_step_hint": (
@@ -357,8 +491,16 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         decomp_db = decompile_cache_path(index_path) if isinstance(index_path, Path) else None
         gen = search_index.get_program_generation(program_id)
 
+        if not force:
+            neg_hit = _neg_cache_get(
+                workspace, program_id, identity["entry_point"], gen, timeout_seconds
+            )
+            if neg_hit is not None:
+                neg_hit["negative_cache_hit"] = True
+                return neg_hit
+
         def _run_decompile() -> str:
-            if decomp_db is not None:
+            if decomp_db is not None and not force:
                 cached_text = get_cached_decompile(
                     decomp_db,
                     entry_point=identity["entry_point"],
@@ -366,7 +508,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     objc_resolved=messages_resolved,
                     generation=gen,
                 )
-                if cached_text is not None:
+                if cached_text is not None and cached_text.strip():
                     return cached_text
             with decompiled(
                 program,
@@ -378,8 +520,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             ) as results:
                 decompiled_function = results.getDecompiledFunction()
                 if decompiled_function is None:
-                    raise _DecompileFailedError("反编译完成但没有生成 C 文本")
-                c_text = str(decompiled_function.getC())
+                    raise _DecompileFailedError(
+                        "反编译完成但没有生成 C 文本", reason="empty_c_fallback"
+                    )
+                c_text = str(decompiled_function.getC() or "")
+                if not c_text.strip():
+                    raise _DecompileFailedError(
+                        "反编译完成但生成了空 C 文本", reason="empty_c_fallback"
+                    )
             if decomp_db is not None:
                 put_cached_decompile(
                     decomp_db,
@@ -393,7 +541,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
 
         cached_loader = getattr(workspace, "cached_artifact", None)
         try:
-            if callable(cached_loader):
+            if callable(cached_loader) and not force:
                 cache_key = (
                     f"decompile:{identity['entry_point']}:{max_instructions}:"
                     f"{1 if messages_resolved else 0}:gen{gen}"
@@ -401,11 +549,41 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 text = str(cached_loader(program_id, cache_key, _run_decompile))
             else:
                 text = _run_decompile()
+            if not text.strip():
+                raise _DecompileFailedError(
+                    "反编译完成但生成了空 C 文本", reason="empty_c_fallback"
+                )
         except _DecompileFailedError as exc:
+            reason = getattr(exc, "reason", "decompile_failed")
             insns = _collect_fallback_disassembly(program, function)
+            fallback_source = "listing"
             if not insns:
+                fallback_addr = resolved
+                get_ep = getattr(function, "getEntryPoint", None)
+                if callable(get_ep):
+                    try:
+                        ep_obj = get_ep()
+                        if ep_obj is not None and callable(getattr(ep_obj, "add", None)):
+                            fallback_addr = ep_obj
+                    except Exception:
+                        pass
+                insns = _collect_pseudo_fallback_disassembly(program, fallback_addr)
+                if not insns and fallback_addr is not resolved:
+                    insns = _collect_pseudo_fallback_disassembly(program, resolved)
+                if insns:
+                    fallback_source = "disassemble_range"
+            if not insns and reason == "decompile_failed":
                 raise
-            return {
+            is_timed_out = reason == "decompile_timed_out"
+            is_empty_c = reason == "empty_c_fallback"
+            status = (
+                "decompile_timed_out"
+                if is_timed_out
+                else "empty_c_fallback"
+                if is_empty_c
+                else "degraded_fallback"
+            )
+            degraded_payload: dict[str, Any] = {
                 **identity,
                 "function_name": identity["name"],
                 "address": identity["entry_point"],
@@ -413,13 +591,28 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 "code": "",
                 "truncated": False,
                 "objc_messages_resolved": messages_resolved,
-                "decompile_status": "degraded_fallback",
+                "decompile_status": status,
                 "degraded": True,
+                "shielded": False,
+                "decompile_timed_out": is_timed_out,
+                "empty_c_fallback": is_empty_c,
                 "decompile_error": str(exc),
                 "disassembly": insns,
+                "disassembly_source": fallback_source,
                 "instruction_count": len(insns),
                 "next_step_hint": _DECOMPILE_FALLBACK_HINT,
             }
+            if is_timed_out:
+                _neg_cache_put(
+                    workspace,
+                    program_id,
+                    identity["entry_point"],
+                    gen,
+                    timeout_seconds,
+                    degraded_payload,
+                )
+            return degraded_payload
+        _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)
         return {
             **identity,
             "c": text[:max_chars],

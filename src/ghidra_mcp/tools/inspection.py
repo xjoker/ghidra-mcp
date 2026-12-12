@@ -81,12 +81,12 @@ def _function_for_deobfuscate(api: Any, program: Any, value: str) -> Any:
         raise ToolInputError(
             f"地址 {address} 未包含在任何 Ghidra 函数体中（可能是 OLLVM 平坦化/孤立代码块）；"
             f"最近前置函数为 {name} ({entry_point})。"
-            f"请先调用 edit(action=\"function_body_add\", args={{\"function_address\": \"{entry_point}\", \"address\": \"{address}\", \"size\": 64}}) "
+            f"请先调用 edit(action=\"function_body_add\", args={{\"entry_point\": \"{entry_point}\", \"start\": \"{address}\", \"end\": \"<end_address>\"}}) "
             f"将其并入宿主函数，或调用 edit(action=\"function_create\", args={{\"address\": \"{address}\"}}) 新建函数后再运行 ollvm_deobfuscate"
         )
     raise ToolInputError(
         f"地址 {address} 未包含在任何 Ghidra 函数体中（可能是 OLLVM 平坦化/孤立代码块）。"
-        f"请先调用 edit(action=\"function_body_add\", args={{\"function_address\": \"<host_fn>\", \"address\": \"{address}\", \"size\": 64}}) "
+        f"请先调用 edit(action=\"function_body_add\", args={{\"entry_point\": \"<host_fn>\", \"start\": \"{address}\", \"end\": \"<end_address>\"}}) "
         f"将其并入宿主函数，或调用 edit(action=\"function_create\", args={{\"address\": \"{address}\"}}) 新建函数后再运行 ollvm_deobfuscate"
     )
 

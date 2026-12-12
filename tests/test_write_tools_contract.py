@@ -208,6 +208,8 @@ def test_write_tools_commit_successful_transactions(monkeypatch: pytest.MonkeyPa
     assert tools["function_body_add"]("program-1", "00400010", "00400030", "0040003f") == {
         "entry_point": "00400010",
         "added_range": {"start": "00400030", "end": "0040003f"},
+        "added_ranges": [{"start": "00400030", "end": "0040003f"}],
+        "skipped_overlaps": [],
         "previous_body_ranges": [{"start": "00400010", "end": "0040001f"}],
         "body_ranges": [
             {"start": "00400010", "end": "0040001f"},

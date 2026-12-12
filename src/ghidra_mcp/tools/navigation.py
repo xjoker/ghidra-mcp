@@ -37,6 +37,43 @@ def unsigned_bytes(data: Any) -> bytes:
 _HEX_OFFSET_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]+$")
 
 
+def _parse_addr_offset(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    get_offset = getattr(value, "getOffset", None)
+    if callable(get_offset):
+        try:
+            off = int(get_offset())
+            return off if off >= 0 else None
+        except Exception:
+            pass
+    text = str(value).strip()
+    if not text:
+        return None
+    if "::" in text:
+        text = text.rsplit("::", 1)[-1].strip()
+    elif ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    if not text:
+        return None
+    try:
+        off = int(text, 16)
+        return off if off >= 0 else None
+    except ValueError:
+        return None
+
+
+def _is_memory_access_error(exc: BaseException) -> bool:
+    for cls in type(exc).__mro__:
+        if "MemoryAccessException" in cls.__name__:
+            return True
+    return False
+
+
 def _new_pseudo_disassembler(program: Any) -> Any:
     from ghidra.app.util import PseudoDisassembler
 
@@ -196,7 +233,15 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             api = workspace.get(program_id)
             resolved = _address(api, address)
             resolved_text = str(resolved)
-            data = unsigned_bytes(api.getBytes(resolved, length))
+            try:
+                raw_bytes = api.getBytes(resolved, length)
+            except Exception as exc:
+                if _is_memory_access_error(exc):
+                    raise ToolInputError(
+                        f"无法读取内存：地址 {address} 超出已初始化内存范围或不可访问"
+                    ) from exc
+                raise
+            data = unsigned_bytes(raw_bytes)
         result: dict[str, object] = {
             "address": resolved_text,
             "length": len(data),
@@ -256,16 +301,154 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 return True
         return False
 
+    def _fn_intersects_range(
+        function: Any, start_int: int | None, end_int: int | None
+    ) -> bool:
+        get_body = getattr(function, "getBody", None)
+        body = get_body() if callable(get_body) else None
+        if body is not None:
+            get_min = getattr(body, "getMinAddress", None)
+            get_max = getattr(body, "getMaxAddress", None)
+            if callable(get_min) and callable(get_max):
+                try:
+                    min_int = _parse_addr_offset(get_min())
+                    max_int = _parse_addr_offset(get_max())
+                    if min_int is not None and max_int is not None:
+                        return (end_int is None or min_int <= end_int) and (
+                            start_int is None or max_int >= start_int
+                        )
+                except Exception:
+                    pass
+        entry_int = _parse_addr_offset(function.getEntryPoint())
+        if entry_int is None:
+            return False
+        return (start_int is None or entry_int >= start_int) and (
+            end_int is None or entry_int <= end_int
+        )
+
     def functions_list(
         program_id: str,
         offset: int = 0,
         limit: int = 100,
         contains: str | None = None,
+        start_address: str | None = None,
+        end_address: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
     ) -> list[dict[str, object]] | dict[str, object]:
         if offset < 0:
             raise ToolInputError("offset 不得小于 0")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+
+        eff_start = start_address if start_address is not None else start
+        eff_end = end_address if end_address is not None else end
+        start_int: int | None = None
+        end_int: int | None = None
+        if eff_start is not None:
+            start_int = _parse_addr_offset(eff_start)
+            if start_int is None:
+                value = eff_start
+                raise ToolInputError(f"无法解析起始地址：{value}")
+        if eff_end is not None:
+            end_int = _parse_addr_offset(eff_end)
+            if end_int is None:
+                value = eff_end
+                raise ToolInputError(f"无法解析结束地址：{value}")
+        if start_int is not None and end_int is not None and start_int > end_int:
+            raise ToolInputError("start_address 不得大于 end_address")
+        has_range = start_int is not None or end_int is not None
+
+        if has_range:
+            from ..server import in_busy_bypass
+
+            if in_busy_bypass() or _is_program_busy(program_id):
+                catalog = _load_seed_catalog(program_id)
+                if catalog is not None:
+                    raw_items, _ = catalog.query(pattern=contains, offset=0, limit=1_000_000)
+                    filtered_seeds = [
+                        fn
+                        for fn in raw_items
+                        if (end_int is None or fn.entry <= end_int)
+                        and (
+                            start_int is None
+                            or (fn.end if fn.end is not None else fn.entry) >= start_int
+                        )
+                    ]
+                    page_items = filtered_seeds[offset : offset + limit]
+                    return {
+                        "functions": [
+                            {
+                                "name": fn.name or f"sub_{fn.entry:x}",
+                                "address": f"0x{fn.entry:x}",
+                                "size": (fn.end - fn.entry) if fn.end is not None else None,
+                                "signature": "",
+                                "source": fn.source,
+                            }
+                            for fn in page_items
+                        ],
+                        "total": len(filtered_seeds),
+                        "source": "seed_catalog",
+                        "approximate": True,
+                    }
+                db_path_busy = existing_ready_index(workspace, program_id, domain="functions")
+                if db_path_busy is not None:
+                    all_rows = query_functions(
+                        db_path_busy, offset=0, limit=100_000, contains=contains
+                    )
+                    matched_rows = [
+                        row
+                        for row in all_rows
+                        if (entry_v := _parse_addr_offset(row.get("entry_point"))) is not None
+                        and (start_int is None or entry_v >= start_int)
+                        and (end_int is None or entry_v <= end_int)
+                    ]
+                    return matched_rows[offset : offset + limit]
+                return []
+
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            fm = program.getFunctionManager()
+
+            def _iter_range_functions():
+                seen_entries: set[str] = set()
+                start_addr_obj = _address(api, eff_start) if eff_start is not None else None
+                if start_addr_obj is not None:
+                    get_containing = getattr(api, "getFunctionContaining", None)
+                    if callable(get_containing):
+                        try:
+                            containing = get_containing(start_addr_obj)
+                        except Exception:
+                            containing = None
+                        if containing is not None and _fn_intersects_range(
+                            containing, start_int, end_int
+                        ):
+                            ep = str(containing.getEntryPoint())
+                            seen_entries.add(ep)
+                            yield containing
+                    try:
+                        iterator = fm.getFunctions(start_addr_obj, True)
+                    except TypeError:
+                        iterator = fm.getFunctions(True)
+                else:
+                    iterator = fm.getFunctions(True)
+
+                for fn in iterator:
+                    ep = str(fn.getEntryPoint())
+                    if ep in seen_entries:
+                        continue
+                    entry_v = _parse_addr_offset(fn.getEntryPoint())
+                    if end_int is not None and entry_v is not None and entry_v > end_int:
+                        if not _fn_intersects_range(fn, start_int, end_int):
+                            break
+                    if _fn_intersects_range(fn, start_int, end_int):
+                        seen_entries.add(ep)
+                        yield fn
+
+            matched_fns = _iter_range_functions()
+            if contains is not None:
+                matched_fns = (fn for fn in matched_fns if contains in str(fn.getName()))
+            return [_function_json(fn) for fn in islice(matched_fns, offset, offset + limit)]
 
         db_path = existing_ready_index(workspace, program_id, domain="functions")
         if db_path is None:
@@ -370,33 +553,92 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
     def disassemble_range(
         program_id: str,
-        address: str,
-        length: int = 64,
-        max_instructions: int = 64,
+        address: str | None = None,
+        length: int | None = None,
+        max_instructions: int | None = None,
+        start: str | None = None,
+        end: str | None = None,
     ) -> dict[str, object]:
-        if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= 512:
-            raise ToolInputError("length 必须在 1 到 512 之间")
-        if (
-            isinstance(max_instructions, bool)
-            or not isinstance(max_instructions, int)
-            or not 1 <= max_instructions <= 256
-        ):
-            raise ToolInputError("max_instructions 必须在 1 到 256 之间")
+        target_address = address if address is not None else start
+        if target_address is None or not str(target_address).strip():
+            raise ToolInputError("必须提供 address 或 start")
 
         api = workspace.get(program_id)
-        resolved = _address(api, address)
+        resolved = _address(api, target_address)
+
+        effective_length: int
+        if length is not None:
+            effective_length = length
+        elif end is not None:
+            resolved_end = _address(api, end)
+            sub_fn = getattr(resolved_end, "subtract", None)
+            span: int | None = None
+            if callable(sub_fn):
+                try:
+                    span = int(sub_fn(resolved))
+                except Exception:
+                    span = None
+            if span is None:
+                s_off = _parse_addr_offset(resolved)
+                e_off = _parse_addr_offset(resolved_end)
+                if s_off is not None and e_off is not None:
+                    span = e_off - s_off
+            if span is None or span <= 0:
+                raise ToolInputError("end 必须大于 start")
+            effective_length = span
+        else:
+            effective_length = 64
+
+        if (
+            isinstance(effective_length, bool)
+            or not isinstance(effective_length, int)
+            or not 1 <= effective_length <= 16384
+        ):
+            raise ToolInputError("length 必须在 1 到 16384 之间")
+
+        if max_instructions is None:
+            effective_max_instructions = max(64, min(4096, effective_length))
+        else:
+            if (
+                isinstance(max_instructions, bool)
+                or not isinstance(max_instructions, int)
+                or not 1 <= max_instructions <= 4096
+            ):
+                raise ToolInputError("max_instructions 必须在 1 到 4096 之间")
+            effective_max_instructions = max_instructions
+
         program = api.getCurrentProgram()
         get_listing = getattr(program, "getListing", None)
         listing = get_listing() if callable(get_listing) else None
         get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
 
+        get_memory = getattr(program, "getMemory", None)
+        memory = get_memory() if callable(get_memory) else None
+        get_block = getattr(memory, "getBlock", None) if memory is not None else None
+        start_block = None
+        if callable(get_block):
+            try:
+                start_block = get_block(resolved)
+            except Exception:
+                start_block = None
+
         pseudo: Any | None = None
         cursor = resolved
         consumed = 0
         instructions: list[dict[str, object]] = []
-        stopped_reason: str | None = None
+        stop_reason: str | None = None
 
-        while consumed < length and len(instructions) < max_instructions:
+        while consumed < effective_length and len(instructions) < effective_max_instructions:
+            if start_block is not None:
+                contains_fn = getattr(start_block, "contains", None)
+                if callable(contains_fn):
+                    try:
+                        if not contains_fn(cursor):
+                            stop_reason = "end_of_block"
+                            break
+                    except Exception:
+                        pass
+
             ins = get_ins_at(cursor) if callable(get_ins_at) else None
             source = "listing"
             if ins is None:
@@ -404,7 +646,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     try:
                         pseudo = _new_pseudo_disassembler(program)
                     except Exception:
-                        stopped_reason = "pseudo_disassembler_unavailable"
+                        stop_reason = "decode_failed"
                         break
                 try:
                     ins = pseudo.disassemble(cursor)
@@ -412,7 +654,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     ins = None
                 source = "pseudo_disassembly"
             if ins is None:
-                stopped_reason = "decode_failed"
+                stop_reason = "decode_failed"
                 break
 
             get_len = getattr(ins, "getLength", None)
@@ -445,20 +687,40 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             consumed += ins_len
             add_fn = getattr(cursor, "add", None)
             if not callable(add_fn):
+                if consumed < effective_length:
+                    stop_reason = "end_of_block"
                 break
             try:
                 cursor = add_fn(ins_len)
             except Exception:
-                stopped_reason = "address_overflow"
+                stop_reason = "end_of_block"
                 break
+
+        if stop_reason is None:
+            if consumed >= effective_length:
+                stop_reason = "length_reached"
+            elif len(instructions) >= effective_max_instructions:
+                stop_reason = "max_instructions"
+            else:
+                stop_reason = "end_of_block"
+
+        complete = stop_reason == "length_reached"
+        truncated = stop_reason == "max_instructions" or (
+            consumed < effective_length and len(instructions) >= effective_max_instructions
+        )
+        next_address = str(cursor) if (truncated or not complete) else None
 
         return {
             "requested_address": str(resolved),
-            "length": length,
+            "length": effective_length,
+            "max_instructions": effective_max_instructions,
             "bytes_disassembled": consumed,
             "count": len(instructions),
-            "truncated": consumed < length and len(instructions) >= max_instructions,
-            "stopped_reason": stopped_reason,
+            "complete": complete,
+            "truncated": truncated,
+            "stop_reason": stop_reason,
+            "stopped_reason": None if complete else stop_reason,
+            "next_address": next_address,
             "instructions": instructions,
         }
 
@@ -487,7 +749,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "disassemble_range",
             """只读反汇编指定地址起连续字节范围的机器指令（即使地址不在任何 Ghidra 函数或未建立指令单元也可反汇编）。
 
-输入输出与副作用：输入程序会话标识、起始地址、length（默认 64，最大 512 字节）与 max_instructions（默认 64，最大 256 条）；优先读取既有 Listing 指令，对未定义/OLLVM 平坦化孤立代码块使用只读 PseudoDisassembler 即时解码，不修改程序数据库也无需写锁；返回每条指令的地址、长度、原始字节、助记符、文本、流类型与来源（listing 或 pseudo_disassembly）。
+输入输出与副作用：输入程序会话标识、起始地址（或 start/end 别名）、length（默认 64，最大 16384 字节）与可选 max_instructions（默认自动按 max(64, min(4096, length)) 计算，最大 4096 条）；优先读取既有 Listing 指令，对未定义/OLLVM 平坦化孤立代码块使用只读 PseudoDisassembler 即时解码，不修改程序数据库也无需写锁；返回每条指令的地址、长度、原始字节、助记符、文本、流类型与来源，以及显式 complete、truncated、stop_reason 与 next_address。
 
 何时使用：在 ghidra_exec 或分析 OLLVM 孤立基本块、未定义函数区域、shellcode 或间接跳转目标时直接查看指令；查看已定义函数内指令分页改用 instructions_list。
 """,
@@ -501,9 +763,9 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         ),
         ToolDefinition(
             "functions_list",
-            """按地址顺序分页列出已定义函数，并可按名称片段过滤。
+            """按地址顺序分页列出已定义函数，并可按名称片段与地址范围（start_address/end_address 或 start/end）过滤。
 
-输入输出与副作用：输入程序会话标识、偏移、数量和可选名称片段；返回名称、入口、签名及外部或 thunk 属性；只读。
+输入输出与副作用：输入程序会话标识、偏移、数量、可选名称片段与可选起止地址范围；返回名称、入口、签名及外部或 thunk 属性；只读。
 
 何时使用：浏览函数集合或寻找候选目标时调用；已知函数内地址并需单项详情时改用 function_get；若候选函数过多需要按逆向目标快速排序且服务端启用了分诊插件，可配合 triage_rank_functions。
 """,

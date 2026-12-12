@@ -256,12 +256,14 @@ def test_operation_tools_search_analyze_and_commit_mutations():
 
     assert tools["memory_search"]("p", "4242") == {
         "matches": ["00400002"],
+        "hits": [{"address": "00400002", "function": None, "entry_point": None}],
         "bytes_scanned": 6,
         "truncated": False,
         "truncated_reason": None,
         "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
         "total_bytes": 6,
         "next_address": None,
+        "next_start_address": None,
     }
     started = tools["analysis_start"]("p")
     assert started["analysis_job_id"] == "job-1"
@@ -330,34 +332,40 @@ def test_memory_search_reports_scan_limit_truncation_and_resumes_across_boundary
     first = search("p", "4242")
     assert first == {
         "matches": [],
+        "hits": [],
         "bytes_scanned": 3,
         "truncated": True,
         "truncated_reason": "scan_limit",
         "scan_limit_bytes": 3,
         "total_bytes": 6,
         "next_address": "00400002",
+        "next_start_address": "00400002",
     }
 
     second = search("p", "4242", start_address=first["next_address"])
     assert second == {
         "matches": ["00400002"],
+        "hits": [{"address": "00400002", "function": None, "entry_point": None}],
         "bytes_scanned": 3,
         "truncated": True,
         "truncated_reason": "scan_limit",
         "scan_limit_bytes": 3,
         "total_bytes": 6,
         "next_address": "00400004",
+        "next_start_address": "00400004",
     }
 
     third = search("p", "4242", start_address=second["next_address"])
     assert third == {
         "matches": [],
+        "hits": [],
         "bytes_scanned": 2,
         "truncated": False,
         "truncated_reason": None,
         "scan_limit_bytes": 3,
         "total_bytes": 6,
         "next_address": None,
+        "next_start_address": None,
     }
 
 
@@ -380,34 +388,40 @@ def test_memory_search_reports_max_results_truncation_and_resumes() -> None:
     first = search("p", "4141", max_results=1)
     assert first == {
         "matches": ["00400000"],
+        "hits": [{"address": "00400000", "function": None, "entry_point": None}],
         "bytes_scanned": 1,
         "truncated": True,
         "truncated_reason": "max_results",
         "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
         "total_bytes": 6,
         "next_address": "00400001",
+        "next_start_address": "00400001",
     }
 
     second = search("p", "4141", max_results=1, start_address=first["next_address"])
     assert second == {
         "matches": ["00400004"],
+        "hits": [{"address": "00400004", "function": None, "entry_point": None}],
         "bytes_scanned": 4,
         "truncated": True,
         "truncated_reason": "max_results",
         "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
         "total_bytes": 6,
         "next_address": "00400005",
+        "next_start_address": "00400005",
     }
 
     third = search("p", "4141", max_results=1, start_address=second["next_address"])
     assert third == {
         "matches": [],
+        "hits": [],
         "bytes_scanned": 1,
         "truncated": False,
         "truncated_reason": None,
         "scan_limit_bytes": operations._MEMORY_SEARCH_SCAN_LIMIT,
         "total_bytes": 6,
         "next_address": None,
+        "next_start_address": None,
     }
 
 
@@ -460,24 +474,28 @@ def test_memory_search_reports_total_bytes_across_blocks_and_block_boundary_scan
     first = search("p", "5a")
     assert first == {
         "matches": [],
+        "hits": [],
         "bytes_scanned": 4,
         "truncated": True,
         "truncated_reason": "scan_limit",
         "scan_limit_bytes": 4,
         "total_bytes": 7,
         "next_address": "00402000",
+        "next_start_address": "00402000",
     }
 
     # Final byte match hitting max_results=1 at end of last block is not truncated.
     second = search("p", "5a", max_results=1, start_address=first["next_address"])
     assert second == {
         "matches": ["00402002"],
+        "hits": [{"address": "00402002", "function": None, "entry_point": None}],
         "bytes_scanned": 3,
         "truncated": False,
         "truncated_reason": None,
         "scan_limit_bytes": 4,
         "total_bytes": 7,
         "next_address": None,
+        "next_start_address": None,
     }
 
 

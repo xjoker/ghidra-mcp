@@ -757,37 +757,158 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         return {"deleted": entry_point}
 
     def function_body_add(
-        program_id: str, entry_point: str, start: str, end: str
+        program_id: str,
+        entry_point: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        ranges: list[dict[str, Any]] | None = None,
+        skip_overlapping: bool = True,
+        function_address: str | None = None,
+        address: str | None = None,
+        size: int | None = None,
+        length: int | None = None,
     ) -> dict[str, object]:
+        eff_entry = entry_point if entry_point is not None else function_address
+        if eff_entry is None or not str(eff_entry).strip():
+            raise ToolInputError("必须提供 entry_point 或 function_address")
+
         api = workspace.get(program_id)
-        resolved_entry = _address(api, entry_point)
-        resolved_start = _address(api, start)
-        resolved_end = _address(api, end)
-        if resolved_start.compareTo(resolved_end) > 0:
-            raise ToolInputError("start 不得大于 end")
+        resolved_entry = _address(api, str(eff_entry))
+
+        def _resolve_range_pair(
+            s_raw: Any,
+            e_raw: Any,
+            addr_raw: Any,
+            size_raw: Any,
+            len_raw: Any,
+        ) -> tuple[Any, Any]:
+            eff_s = s_raw if s_raw is not None else addr_raw
+            if eff_s is None or not str(eff_s).strip():
+                raise ToolInputError("每个范围必须提供 start 或 address")
+            res_s = _address(api, str(eff_s))
+            if e_raw is not None:
+                res_e = _address(api, str(e_raw))
+            else:
+                eff_span = size_raw if size_raw is not None else len_raw
+                if eff_span is None:
+                    raise ToolInputError("每个范围必须提供 end 或 size/length")
+                if isinstance(eff_span, bool) or not isinstance(eff_span, int) or eff_span < 1:
+                    raise ToolInputError("size/length 必须是正整数")
+                add_fn = getattr(res_s, "add", None)
+                if callable(add_fn):
+                    res_e = add_fn(eff_span - 1)
+                else:
+                    s_off = _parse_int_address(res_s)
+                    if s_off is None:
+                        raise ToolInputError("无法根据 size/length 计算结束地址")
+                    res_e = _address(api, f"0x{s_off + eff_span - 1:x}")
+            if res_s.compareTo(res_e) > 0:
+                raise ToolInputError("start 不得大于 end")
+            return res_s, res_e
+
+        requested_pairs: list[tuple[Any, Any]] = []
+        if any(v is not None for v in (start, end, address, size, length)):
+            requested_pairs.append(_resolve_range_pair(start, end, address, size, length))
+        if ranges is not None:
+            if not isinstance(ranges, list):
+                raise ToolInputError("ranges 必须是列表")
+            for item in ranges:
+                if not isinstance(item, dict):
+                    raise ToolInputError("ranges 元素必须是字典")
+                requested_pairs.append(
+                    _resolve_range_pair(
+                        item.get("start"),
+                        item.get("end"),
+                        item.get("address"),
+                        item.get("size"),
+                        item.get("length"),
+                    )
+                )
+        if not requested_pairs:
+            raise ToolInputError("必须提供 start/end、address+size 或 ranges")
+
         function = api.getFunctionAt(resolved_entry)
         if function is None:
+            entry_point = str(eff_entry)
             raise ToolInputError(f"地址不是函数入口：{entry_point}")
+
         previous_body = function.getBody()
         previous_ranges = _body_ranges(previous_body)
-        new_body = previous_body.union(_address_set(resolved_start, resolved_end))
-        program = api.getCurrentProgram()
-        def _persist_fn_body_add() -> None:
-            try:
-                workspace.save(
-                    program_id, preserve_search_index=True, preserve_memory_mirror=True
-                )
-            except TypeError:
-                workspace.save(program_id)
 
-        with program_transaction(
-            program, "Add function body range", persist=_persist_fn_body_add
-        ):
-            function.setBody(new_body)
-        _bump_program_generation(program_id)
+        requested_set = _address_set(requested_pairs[0][0], requested_pairs[0][1])
+        for req_start, req_end in requested_pairs[1:]:
+            requested_set = requested_set.union(_address_set(req_start, req_end))
+
+        program = api.getCurrentProgram()
+        get_fm = getattr(program, "getFunctionManager", None)
+        fm = get_fm() if callable(get_fm) else None
+        get_overlapping = getattr(fm, "getFunctionsOverlapping", None) if fm is not None else None
+
+        target_ep_str = str(function.getEntryPoint())
+        skipped_overlaps: list[dict[str, object]] = []
+        effective_add_set = requested_set
+
+        if callable(get_overlapping):
+            for other in get_overlapping(requested_set):
+                other_ep = str(other.getEntryPoint())
+                if other_ep == target_ep_str:
+                    continue
+                other_body = other.getBody()
+                intersect_fn = getattr(requested_set, "intersect", None)
+                if callable(intersect_fn):
+                    overlap_set = intersect_fn(other_body)
+                    overlap_ranges = _body_ranges(overlap_set)
+                else:
+                    overlap_ranges = _body_ranges(other_body)
+                if overlap_ranges:
+                    skipped_overlaps.append(
+                        {
+                            "owner_function": str(other.getName()),
+                            "owner_entry_point": other_ep,
+                            "ranges": overlap_ranges,
+                        }
+                    )
+                    if skip_overlapping:
+                        subtract_fn = getattr(effective_add_set, "subtract", None)
+                        if callable(subtract_fn):
+                            effective_add_set = subtract_fn(other_body)
+
+        if not skip_overlapping and skipped_overlaps:
+            return {
+                "entry_point": target_ep_str,
+                "applied": False,
+                "conflict": True,
+                "conflicts": skipped_overlaps,
+                "added_range": None,
+                "added_ranges": [],
+                "skipped_overlaps": skipped_overlaps,
+                "previous_body_ranges": previous_ranges,
+                "body_ranges": previous_ranges,
+            }
+
+        added_ranges = _body_ranges(effective_add_set)
+        if added_ranges:
+            new_body = previous_body.union(effective_add_set)
+
+            def _persist_fn_body_add() -> None:
+                try:
+                    workspace.save(
+                        program_id, preserve_search_index=True, preserve_memory_mirror=True
+                    )
+                except TypeError:
+                    workspace.save(program_id)
+
+            with program_transaction(
+                program, "Add function body range", persist=_persist_fn_body_add
+            ):
+                function.setBody(new_body)
+            _bump_program_generation(program_id)
+
         return {
             "entry_point": str(function.getEntryPoint()),
-            "added_range": {"start": str(resolved_start), "end": str(resolved_end)},
+            "added_range": added_ranges[0] if len(added_ranges) == 1 else None,
+            "added_ranges": added_ranges,
+            "skipped_overlaps": skipped_overlaps,
             "previous_body_ranges": previous_ranges,
             "body_ranges": _body_ranges(function.getBody()),
         }

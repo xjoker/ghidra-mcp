@@ -32,6 +32,7 @@ from ..archives import ArchiveError
 from ..files import FileStoreError
 from .navigation import ToolInputError
 from ..registry import ToolDefinition, ToolRegistry
+from ..trace_folder import fold_trace_to_pseudocode
 from ..unidbg_plugin import UnidbgPlugin, annotate_backend_fallback_degraded
 
 _EMULATE_ANNOTATIONS = ToolAnnotations(
@@ -428,7 +429,7 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
                 "note": (
                     "未知 args 键 / call_args type 会被显式拒绝；memory_writes=[{address, value_hex|value_b64}]，"
                     "pre_state={memory_writes, registers}，native_hooks={replace|tap|set|skip:[{address,...}]}，"
-                    "thumb/deterministic_env 透传；dump 支持 address/size 或 dump_address/dump_size；"
+                    "thumb/deterministic_env/dump_relocated_data 透传；trace 加 fold_trace=true(可选 fold_max_lines) 返回折叠伪代码 folded_trace；dump 支持 address/size 或 dump_address/dump_size；"
                     "响应含 materialized_args / hook_events。"
                 ),
             },
@@ -1631,6 +1632,7 @@ _ALLOWED_EXTRA_KEYS = frozenset(
         "apk_path", "member", "package_name", "profile", "limits", "backend", "ingest_on_error",
         "address", "size", "module", "jni_class", "jni_method",
         "memory_writes", "pre_state", "native_hooks", "thumb", "deterministic_env", "batch_isolation",
+        "fold_trace", "fold_max_lines", "dump_relocated_data",
     }
 )
 _PRE_STATE_KEYS = frozenset({"memory_writes", "registers"})
@@ -1860,6 +1862,17 @@ def _normalize_emulation_options(extra: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(env, (bool, Mapping)):
             raise ToolInputError("deterministic_env 必须为布尔值或配置对象")
         opts["deterministic_env"] = dict(env) if isinstance(env, Mapping) else env
+    drd = extra.get("dump_relocated_data")
+    if drd is not None:
+        if not isinstance(drd, bool):
+            raise ToolInputError("dump_relocated_data 必须为布尔值")
+        opts["dump_relocated_data"] = drd
+    ft = extra.get("fold_trace")
+    if ft is not None and not isinstance(ft, bool):
+        raise ToolInputError("fold_trace 必须为布尔值")
+    fml = extra.get("fold_max_lines")
+    if fml is not None and (isinstance(fml, bool) or not isinstance(fml, int) or not 1 <= fml <= 500):
+        raise ToolInputError("fold_max_lines 必须为 1..500 的整数")
     bi = extra.get("batch_isolation")
     if bi is not None:
         if not isinstance(bi, str) or bi.strip().lower() not in {"snapshot", "none"}:
@@ -2665,6 +2678,19 @@ async def _dispatch_unidbg_action(
 
     if act == "batch_oracle":
         result = _normalize_batch_oracle_result(result)
+
+    if act == "trace" and extra.get("fold_trace") is True:
+        raw_trace = result.get("trace")
+        if isinstance(raw_trace, list) and raw_trace:
+            try:
+                result["folded_trace"] = fold_trace_to_pseudocode(
+                    raw_trace,
+                    hook_events=result.get("hook_events"),
+                    arch=norm_arch,
+                    max_lines=int(extra.get("fold_max_lines") or 200),
+                )
+            except Exception as exc:  # noqa: BLE001 - 折叠失败不应破坏原始追踪结果
+                result["folded_trace"] = {"error": type(exc).__name__, "lines": [], "truncated": False}
 
     if act == "resolve_indirect":
         observed = result.get("observed_edges")

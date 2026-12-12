@@ -50,6 +50,43 @@ _EOR_IMM_BASE = 0x52000000
 _CMN_SHIFTED_REG_MASK = 0x7FE0FC1F
 _CMN_SHIFTED_REG_BASE = 0x2B00001F
 
+# Standalone immediate scan safety cap per buffer (prevents runaway on common offsets like #0x8)
+_MAX_STANDALONE_IMM_HITS = 2048
+
+# ARM64 Load/Store Register (unsigned immediate):
+# bits 29..27 == 111, bits 25..24 == 01 -> mask 0x3B000000, base 0x39000000
+_LS_UIMM_MASK = 0x3B000000
+_LS_UIMM_BASE = 0x39000000
+
+# (size, v_bit, opc) -> (mnemonic, reg_prefix, scale)
+_LS_UIMM_SPECS: dict[tuple[int, int, int], tuple[str, str, int]] = {
+    # GPR (V=0)
+    (0, 0, 0): ("strb", "w", 0),
+    (0, 0, 1): ("ldrb", "w", 0),
+    (0, 0, 2): ("ldrsb", "x", 0),
+    (0, 0, 3): ("ldrsb", "w", 0),
+    (1, 0, 0): ("strh", "w", 1),
+    (1, 0, 1): ("ldrh", "w", 1),
+    (1, 0, 2): ("ldrsh", "x", 1),
+    (1, 0, 3): ("ldrsh", "w", 1),
+    (2, 0, 0): ("str", "w", 2),
+    (2, 0, 1): ("ldr", "w", 2),
+    (2, 0, 2): ("ldrsw", "x", 2),
+    (3, 0, 0): ("str", "x", 3),
+    (3, 0, 1): ("ldr", "x", 3),
+    # SIMD/FP (V=1)
+    (0, 1, 0): ("str", "b", 0),
+    (0, 1, 1): ("ldr", "b", 0),
+    (0, 1, 2): ("str", "q", 4),
+    (0, 1, 3): ("ldr", "q", 4),
+    (1, 1, 0): ("str", "h", 1),
+    (1, 1, 1): ("ldr", "h", 1),
+    (2, 1, 0): ("str", "s", 2),
+    (2, 1, 1): ("ldr", "s", 2),
+    (3, 1, 0): ("str", "d", 3),
+    (3, 1, 1): ("ldr", "d", 3),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class Arm64ImmMatch:
@@ -505,6 +542,174 @@ def _trace_from_move_wide(
         )
 
 
+def _format_sp_or_gpr(sf: int, reg: int) -> str:
+    if reg == 31:
+        return "sp" if sf else "wsp"
+    return f"x{reg}" if sf else f"w{reg}"
+
+
+def _build_standalone_imm_needles(
+    target: int,
+) -> list[tuple[bytes, int, int]]:
+    """Return ``(needle2, expected_imm12, kind_tag)`` for standalone ARM64 immediate encodings.
+
+    ``kind_tag == 0``: ADD/SUB/ADDS/SUBS/CMP/CMN (immediate), matching ``imm12`` or ``imm12 << 12``.
+    ``kind_tag == 1``: unsigned-offset LDR/STR, matching ``imm12 << scale``.
+    ``kind_tag == 2``: CMN (immediate) for negative target ``-imm``.
+    """
+
+    needles: list[tuple[bytes, int, int]] = []
+    seen: set[tuple[bytes, int, int]] = set()
+
+    def _add(b2: int, b3: int, imm12: int, kind_tag: int) -> None:
+        n2 = bytes((b2 & 0xFF, b3 & 0xFF))
+        key = (n2, imm12, kind_tag)
+        if key not in seen:
+            seen.add(key)
+            needles.append(key)
+
+    if target > 0:
+        # 1. ADD / ADDS / SUB / SUBS / CMP / CMN (immediate)
+        add_sub_forms: list[tuple[int, int]] = []
+        if target <= 0xFFF:
+            add_sub_forms.append((0, target))
+        if (target & 0xFFF) == 0 and (target >> 12) <= 0xFFF:
+            add_sub_forms.append((1, target >> 12))
+        for sh, imm12 in add_sub_forms:
+            b2 = (sh << 6) | ((imm12 >> 6) & 0x3F)
+            for sf in (0, 1):
+                for is_sub in (0, 1):
+                    for s_bit in (0, 1):
+                        b3 = (sf << 7) | (is_sub << 6) | (s_bit << 5) | 0x11
+                        _add(b2, b3, imm12, 0)
+
+        # 2. Unsigned-offset LDR / STR (imm12 << scale)
+        if target <= 0xFFF0:
+            for (size, v_bit, opc), (_mnem, _prefix, scale) in _LS_UIMM_SPECS.items():
+                if (target & ((1 << scale) - 1)) != 0:
+                    continue
+                imm12 = target >> scale
+                if imm12 > 0xFFF:
+                    continue
+                b3 = (size << 6) | 0x39 | (v_bit << 2)
+                b2 = (opc << 6) | ((imm12 >> 6) & 0x3F)
+                _add(b2, b3, imm12, 1)
+    elif target < 0:
+        mag = -target
+        cmn_forms: list[tuple[int, int]] = []
+        if mag <= 0xFFF:
+            cmn_forms.append((0, mag))
+        if (mag & 0xFFF) == 0 and (mag >> 12) <= 0xFFF:
+            cmn_forms.append((1, mag >> 12))
+        for sh, imm12 in cmn_forms:
+            b2 = (sh << 6) | ((imm12 >> 6) & 0x3F)
+            for sf in (0, 1):
+                # CMN is ADDS WZR/XZR, Rn, #imm: is_sub=0, s_bit=1
+                b3 = (sf << 7) | (1 << 5) | 0x11
+                _add(b2, b3, imm12, 2)
+
+    return needles
+
+
+def _scan_standalone_immediates(
+    buf: bytes | bytearray | mmap.mmap,
+    *,
+    buf_start: int,
+    buf_end: int,
+    base_address: int,
+    address_template: str,
+    target: int,
+    raw_hits: dict[int, Arm64ImmMatch],
+    max_hits: int = _MAX_STANDALONE_IMM_HITS,
+) -> None:
+    """Scan ``buf[buf_start:buf_end]`` for standalone ARM64 ADD/SUB/CMP/CMN and LDR/STR immediates."""
+
+    standalone_needles = _build_standalone_imm_needles(target)
+    if not standalone_needles:
+        return
+
+    unpack_u32 = struct.unpack_from
+    added = 0
+
+    for needle2, expected_imm12, kind_tag in standalone_needles:
+        if added >= max_hits:
+            break
+        search_pos = buf_start + 2
+        while (hit_pos := buf.find(needle2, search_pos, buf_end)) >= 0:
+            search_pos = hit_pos + 1
+            insn_off = hit_pos - 2
+            rel_off = insn_off - buf_start
+            start_addr = base_address + rel_off
+            if (start_addr & 3) != 0 or insn_off + 4 > buf_end:
+                continue
+            if start_addr in raw_hits:
+                continue
+
+            word = unpack_u32("<I", buf, insn_off)[0]
+            imm12 = (word >> 10) & 0xFFF
+            if imm12 != expected_imm12:
+                continue
+
+            if kind_tag in (0, 2):
+                if (word & _ADD_SUB_IMM_MASK) != _ADD_SUB_IMM_BASE:
+                    continue
+                sf = (word >> 31) & 1
+                is_sub = (word >> 30) & 1
+                s_bit = (word >> 29) & 1
+                sh = (word >> 22) & 1
+                rn = (word >> 5) & 0x1F
+                rd = word & 0x1F
+                if kind_tag == 2 and not (s_bit == 1 and is_sub == 0 and rd == 31):
+                    continue
+                rn_name = _format_sp_or_gpr(sf, rn)
+                shift_suffix = ", lsl #12" if sh else ""
+                if s_bit and rd == 31:
+                    mnem = "cmp" if is_sub else "cmn"
+                    insn_text = f"{mnem} {rn_name}, #{imm12:#x}{shift_suffix}"
+                    reg_name = rn_name
+                else:
+                    rd_name = _format_sp_or_gpr(sf, rd)
+                    mnem = (
+                        ("subs" if s_bit else "sub")
+                        if is_sub
+                        else ("adds" if s_bit else "add")
+                    )
+                    insn_text = f"{mnem} {rd_name}, {rn_name}, #{imm12:#x}{shift_suffix}"
+                    reg_name = rd_name
+            else:
+                if (word & _LS_UIMM_MASK) != _LS_UIMM_BASE:
+                    continue
+                size = (word >> 30) & 0x3
+                v_bit = (word >> 26) & 1
+                opc = (word >> 22) & 0x3
+                spec = _LS_UIMM_SPECS.get((size, v_bit, opc))
+                if spec is None:
+                    continue
+                mnem, reg_prefix, scale = spec
+                rn = (word >> 5) & 0x1F
+                rt = word & 0x1F
+                rn_name = "sp" if rn == 31 else f"x{rn}"
+                if v_bit == 0 and rt == 31:
+                    rt_name = "xzr" if reg_prefix == "x" else "wzr"
+                else:
+                    rt_name = f"{reg_prefix}{rt}"
+                byte_off = imm12 << scale
+                insn_text = f"{mnem} {rt_name}, [{rn_name}, #{byte_off:#x}]"
+                reg_name = rt_name
+
+            addr_text = _format_hex_address(start_addr, address_template)
+            raw_hits[start_addr] = Arm64ImmMatch(
+                address=addr_text,
+                end_address=addr_text,
+                start_offset=start_addr,
+                register=reg_name,
+                instructions=(insn_text,),
+            )
+            added += 1
+            if added >= max_hits:
+                break
+
+
 def scan_buffer_arm64_immediates(
     buf: bytes | bytearray | mmap.mmap,
     *,
@@ -516,14 +721,12 @@ def scan_buffer_arm64_immediates(
     window: int = 8,
     needles: list[tuple[bytes, int, int, int, int]] | None = None,
 ) -> list[Arm64ImmMatch]:
-    """零拷贝扫描 ``buf[buf_start:buf_end]`` 中构造 ``target`` 的 ARM64 MOVZ/MOVN+MOVK 序列。"""
+    """零拷贝扫描 ``buf[buf_start:buf_end]`` 中构造 ``target`` 的 ARM64 立即数指令与序列。"""
 
     if buf_end - buf_start < 4:
         return []
     direct_targets, cmn_targets_32, cmn_targets_64 = _expand_target_variants(target)
     active_needles = build_start_needles(target) if needles is None else needles
-    if not active_needles:
-        return []
 
     unpack_u32 = struct.unpack_from
     raw_hits: dict[int, Arm64ImmMatch] = {}
@@ -591,6 +794,16 @@ def scan_buffer_arm64_immediates(
                         continue
                     if _overwrites_gpr(prev_word, rd):
                         break
+
+    _scan_standalone_immediates(
+        buf,
+        buf_start=buf_start,
+        buf_end=buf_end,
+        base_address=base_address,
+        address_template=address_template,
+        target=target,
+        raw_hits=raw_hits,
+    )
 
     if len(raw_hits) <= 1:
         return list(raw_hits.values())

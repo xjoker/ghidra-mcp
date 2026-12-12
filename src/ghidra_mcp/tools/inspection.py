@@ -2,6 +2,7 @@
 
 from itertools import islice
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Iterable
@@ -301,6 +302,346 @@ def _extract_ghidra_operand_meta(
     return (tuple(op_reprs) if op_reprs else None), tuple(meta_list)
 
 
+_TAIL_MAX_BYTES = 256 * 1024
+_TAIL_MAX_INSNS = 8000
+_TAIL_MAX_CONSECUTIVE_FAILURES = 16
+
+_UNCOND_BRANCH_MNEMS = frozenset({"b", "b.al", "jmp", "br", "braa", "brab", "braaz", "brabz", "bx"})
+_RET_MNEMS = frozenset({"ret", "retaa", "retab", "bx lr", "eret", "retq"})
+_COND_BRANCH_PREFIXES = ("b.", "cbz", "cbnz", "tbz", "tbnz", "j")
+_HEX_TARGET_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{3,16})\b")
+
+
+def _new_pseudo_disassembler(program: Any) -> Any:
+    from ghidra.app.util import PseudoDisassembler
+
+    return PseudoDisassembler(program)
+
+
+def _instruction_alignment(program: Any) -> int:
+    get_lang = getattr(program, "getLanguage", None)
+    if callable(get_lang):
+        try:
+            lang = get_lang()
+            get_align = getattr(lang, "getInstructionAlignment", None)
+            if callable(get_align):
+                val = int(get_align())
+                if val > 0:
+                    return val
+        except Exception:
+            pass
+    return 4
+
+
+def _exec_block_bounds(program: Any, addr_obj: Any) -> tuple[bool, int | None]:
+    """Return ``(is_exec_and_initialized, block_end_inclusive)`` for the memory block containing ``addr_obj``."""
+    get_mem = getattr(program, "getMemory", None)
+    mem = get_mem() if callable(get_mem) else None
+    if mem is None:
+        return False, None
+    get_block = getattr(mem, "getBlock", None)
+    if not callable(get_block):
+        return False, None
+    try:
+        blk = get_block(addr_obj)
+    except Exception:
+        return False, None
+    if blk is None:
+        return False, None
+    is_exec = getattr(blk, "isExecute", None)
+    is_init = getattr(blk, "isInitialized", None)
+    try:
+        if callable(is_exec) and not bool(is_exec()):
+            return False, None
+        if callable(is_init) and not bool(is_init()):
+            return False, None
+    except Exception:
+        return False, None
+    get_end = getattr(blk, "getEnd", None)
+    end_int = _parse_int_address(get_end()) if callable(get_end) else None
+    return True, end_int
+
+
+def _next_function_entry(program: Any, after_addr: Any, after_int: int) -> int | None:
+    """Find the entry address of the next function strictly after ``after_int``."""
+    get_fm = getattr(program, "getFunctionManager", None)
+    fm = get_fm() if callable(get_fm) else None
+    if fm is None:
+        return None
+    get_funcs = getattr(fm, "getFunctions", None)
+    if not callable(get_funcs):
+        return None
+    try:
+        it = iter(get_funcs(after_addr, True))
+        for _ in range(8):
+            fn = next(it, None)
+            if fn is None:
+                break
+            get_entry = getattr(fn, "getEntryPoint", None)
+            entry_int = _parse_int_address(get_entry()) if callable(get_entry) else None
+            if entry_int is not None and entry_int > after_int:
+                return entry_int
+    except Exception:
+        return None
+    return None
+
+
+def _make_instruction_node(insn: Any) -> ollvm_strip.InstructionNode:
+    addr_val = _parse_int_address(insn.getAddress()) or 0
+    mnemonic_fn = getattr(insn, "getMnemonicString", None)
+    full_text = str(insn)
+    struct_ops, op_meta = _extract_ghidra_operand_meta(insn)
+    if callable(mnemonic_fn):
+        mnemonic = str(mnemonic_fn())
+        operands: str | tuple[str, ...] = (
+            struct_ops
+            if struct_ops is not None
+            else (full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else "")
+        )
+    else:
+        parts = full_text.split(None, 1)
+        mnemonic = parts[0] if parts else ""
+        operands = (
+            struct_ops if struct_ops is not None else (parts[1] if len(parts) > 1 else "")
+        )
+    return ollvm_strip.InstructionNode(
+        address=addr_val,
+        mnemonic=mnemonic,
+        operands=operands,
+        text=full_text,
+        operand_meta=op_meta,
+    )
+
+
+def _is_branch_or_terminator(mnem_lower: str) -> tuple[bool, bool]:
+    """Return ``(is_terminator, has_fallthrough)`` for a lowercase mnemonic."""
+    if mnem_lower in _RET_MNEMS or mnem_lower in _UNCOND_BRANCH_MNEMS:
+        return True, False
+    if mnem_lower in {"bl", "blr", "blx", "bl.w", "blx.w", "call", "callq", "blraa", "blrab"}:
+        return False, True
+    if mnem_lower.startswith(_COND_BRANCH_PREFIXES) and mnem_lower != "jmp":
+        return True, True
+    return False, True
+
+
+def _extract_branch_target_int(insn: ollvm_strip.InstructionNode) -> int | None:
+    for meta in insn.operand_meta:
+        addrs = meta.get("addresses")
+        if addrs:
+            return int(addrs[0])
+    ops_text = (
+        ", ".join(insn.operands) if isinstance(insn.operands, tuple) else str(insn.operands)
+    )
+    matches = _HEX_TARGET_RE.findall(ops_text)
+    if matches:
+        try:
+            return int(matches[-1], 16)
+        except ValueError:
+            return None
+    return None
+
+
+def _build_basic_blocks_from_insns(
+    insns: list[ollvm_strip.InstructionNode],
+    *,
+    default_step: int = 4,
+) -> list[ollvm_strip.BasicBlockNode]:
+    """Partition a sorted sequence of ``InstructionNode``s into ``BasicBlockNode``s."""
+    if not insns:
+        return []
+    ordered = sorted(insns, key=lambda n: n.address)
+    addr_set = {n.address for n in ordered}
+    leaders: set[int] = {ordered[0].address}
+    term_targets: dict[int, list[int]] = {}
+
+    for idx, node in enumerate(ordered):
+        mnem = node.mnemonic.strip().lower()
+        is_term, has_ft = _is_branch_or_terminator(mnem)
+        if not is_term:
+            continue
+        succs: list[int] = []
+        if mnem not in _RET_MNEMS and not mnem.startswith(("br", "bx")):
+            tgt = _extract_branch_target_int(node)
+            if tgt is not None:
+                succs.append(tgt)
+                if tgt in addr_set:
+                    leaders.add(tgt)
+        if idx + 1 < len(ordered):
+            next_addr = ordered[idx + 1].address
+            leaders.add(next_addr)
+            if has_ft:
+                succs.append(next_addr)
+        term_targets[node.address] = succs
+
+    blocks: list[ollvm_strip.BasicBlockNode] = []
+    cur: list[ollvm_strip.InstructionNode] = []
+
+    def _flush(next_block_addr: int | None) -> None:
+        if not cur:
+            return
+        start_a = cur[0].address
+        last_node = cur[-1]
+        end_a = (
+            next_block_addr
+            if next_block_addr is not None and 0 < next_block_addr - last_node.address <= 16
+            else last_node.address + default_step
+        )
+        last_mnem = last_node.mnemonic.strip().lower()
+        is_term, _has_ft = _is_branch_or_terminator(last_mnem)
+        if is_term:
+            succs = tuple(dict.fromkeys(term_targets.get(last_node.address, ())))
+        elif next_block_addr is not None:
+            succs = (next_block_addr,)
+        else:
+            succs = ()
+        blocks.append(
+            ollvm_strip.BasicBlockNode(
+                address=start_a,
+                end_address=end_a,
+                successors=succs,
+                instructions=tuple(cur),
+            )
+        )
+        cur.clear()
+
+    for node in ordered:
+        if cur and node.address in leaders:
+            _flush(node.address)
+        cur.append(node)
+        is_term, _ = _is_branch_or_terminator(node.mnemonic.strip().lower())
+        if is_term:
+            next_idx = ordered.index(node) + 1
+            _flush(ordered[next_idx].address if next_idx < len(ordered) else None)
+    if cur:
+        _flush(None)
+    return blocks
+
+
+def _fill_undefined_tail_blocks(
+    program: Any,
+    function: Any,
+    existing_nodes: list[ollvm_strip.BasicBlockNode],
+) -> list[ollvm_strip.BasicBlockNode]:
+    """Read-only PseudoDisassembler gap-filling for undefined tail bytes after indirect jumps."""
+    get_entry = getattr(function, "getEntryPoint", None)
+    if not callable(get_entry):
+        return existing_nodes
+    entry_obj = get_entry()
+    entry_int = _parse_int_address(entry_obj)
+    if entry_int is None:
+        return existing_nodes
+
+    is_exec, blk_end = _exec_block_bounds(program, entry_obj)
+    if not is_exec or blk_end is None:
+        return existing_nodes
+
+    alignment = _instruction_alignment(program)
+    existing_addrs: set[int] = set()
+    max_existing_end = entry_int
+    for blk in existing_nodes:
+        if blk.end_address > max_existing_end:
+            max_existing_end = blk.end_address
+        for insn in blk.instructions:
+            existing_addrs.add(insn.address)
+            if insn.address + alignment > max_existing_end:
+                max_existing_end = insn.address + alignment
+
+    tail_start_int = max_existing_end
+    if tail_start_int % alignment:
+        tail_start_int += alignment - (tail_start_int % alignment)
+
+    next_fn_int = _next_function_entry(program, entry_obj, max(entry_int, tail_start_int - 1))
+    tail_limit = min(entry_int + _TAIL_MAX_BYTES, blk_end + 1)
+    if next_fn_int is not None:
+        tail_limit = min(tail_limit, next_fn_int)
+    if tail_limit <= tail_start_int:
+        return existing_nodes
+
+    try:
+        pseudo = _new_pseudo_disassembler(program)
+    except Exception:
+        return existing_nodes
+    if pseudo is None or not callable(getattr(pseudo, "disassemble", None)):
+        return existing_nodes
+
+    add_fn = getattr(entry_obj, "add", None)
+    if not callable(add_fn):
+        return existing_nodes
+    try:
+        cursor = add_fn(tail_start_int - entry_int)
+    except Exception:
+        return existing_nodes
+
+    get_listing = getattr(program, "getListing", None)
+    listing = get_listing() if callable(get_listing) else None
+    get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    get_data_at = (
+        getattr(listing, "getDefinedDataContaining", None) if listing is not None else None
+    )
+
+    tail_insns: list[ollvm_strip.InstructionNode] = []
+    cur_int = tail_start_int
+    consecutive_failures = 0
+
+    while cur_int < tail_limit and len(tail_insns) < _TAIL_MAX_INSNS:
+        if cur_int in existing_addrs:
+            cur_int += alignment
+            try:
+                cursor = entry_obj.add(cur_int - entry_int)
+            except Exception:
+                break
+            continue
+        if callable(get_data_at):
+            try:
+                if get_data_at(cursor) is not None:
+                    break
+            except Exception:
+                pass
+        ins = None
+        if callable(get_ins_at):
+            try:
+                ins = get_ins_at(cursor)
+            except Exception:
+                ins = None
+        if ins is None:
+            try:
+                ins = pseudo.disassemble(cursor)
+            except Exception:
+                ins = None
+        if ins is None:
+            consecutive_failures += 1
+            if consecutive_failures >= _TAIL_MAX_CONSECUTIVE_FAILURES:
+                break
+            cur_int += alignment
+            try:
+                cursor = entry_obj.add(cur_int - entry_int)
+            except Exception:
+                break
+            continue
+
+        consecutive_failures = 0
+        tail_insns.append(_make_instruction_node(ins))
+        get_len = getattr(ins, "getLength", None)
+        step = max(1, int(get_len())) if callable(get_len) else alignment
+        cur_int += step
+        try:
+            cursor = entry_obj.add(cur_int - entry_int)
+        except Exception:
+            break
+
+    if not tail_insns:
+        return existing_nodes
+
+    tail_blocks = _build_basic_blocks_from_insns(tail_insns, default_step=alignment)
+    seen_block_addrs = {b.address for b in existing_nodes}
+    merged = list(existing_nodes)
+    for tb in tail_blocks:
+        if tb.address not in seen_block_addrs:
+            seen_block_addrs.add(tb.address)
+            merged.append(tb)
+    return merged
+
+
 def _extract_basic_blocks_for_strip(
     program: Any, function: Any
 ) -> list[ollvm_strip.BasicBlockNode]:
@@ -332,24 +673,7 @@ def _extract_basic_blocks_for_strip(
                     succs.append(int(dest_addr.getOffset()))
             insns: list[ollvm_strip.InstructionNode] = []
             for insn in listing.getInstructions(block, True):
-                insn_addr = int(insn.getAddress().getOffset())
-                mnemonic = str(insn.getMnemonicString())
-                full_text = str(insn)
-                struct_ops, op_meta = _extract_ghidra_operand_meta(insn)
-                operands: str | tuple[str, ...] = (
-                    struct_ops
-                    if struct_ops is not None
-                    else (full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else "")
-                )
-                insns.append(
-                    ollvm_strip.InstructionNode(
-                        address=insn_addr,
-                        mnemonic=mnemonic,
-                        operands=operands,
-                        text=full_text,
-                        operand_meta=op_meta,
-                    )
-                )
+                insns.append(_make_instruction_node(insn))
             nodes.append(
                 ollvm_strip.BasicBlockNode(
                     address=start_int,
@@ -358,7 +682,7 @@ def _extract_basic_blocks_for_strip(
                     instructions=tuple(insns),
                 )
             )
-        return nodes
+        return _fill_undefined_tail_blocks(program, function, nodes)
     except ImportError:
         pass
 
@@ -367,47 +691,794 @@ def _extract_basic_blocks_for_strip(
     if callable(get_blocks):
         raw_blocks = list(get_blocks())
         if raw_blocks and isinstance(raw_blocks[0], ollvm_strip.BasicBlockNode):
-            return raw_blocks
+            return _fill_undefined_tail_blocks(program, function, raw_blocks)
 
     insns_list: list[ollvm_strip.InstructionNode] = []
     if listing is not None and callable(getattr(listing, "getInstructions", None)):
         for insn in listing.getInstructions(body, True):
-            addr_val = _parse_int_address(insn.getAddress()) or 0
-            mnemonic_fn = getattr(insn, "getMnemonicString", None)
-            full_text = str(insn)
-            struct_ops, op_meta = _extract_ghidra_operand_meta(insn)
-            if callable(mnemonic_fn):
-                mnemonic = str(mnemonic_fn())
-                operands = (
-                    struct_ops
-                    if struct_ops is not None
-                    else (full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else "")
-                )
-            else:
-                parts = full_text.split(None, 1)
-                mnemonic = parts[0] if parts else ""
-                operands = struct_ops if struct_ops is not None else (parts[1] if len(parts) > 1 else "")
-            insns_list.append(
-                ollvm_strip.InstructionNode(
-                    address=addr_val,
-                    mnemonic=mnemonic,
-                    operands=operands,
-                    text=full_text,
-                    operand_meta=op_meta,
-                )
-            )
+            insns_list.append(_make_instruction_node(insn))
     if not insns_list:
-        return []
-    start_addr = insns_list[0].address
-    end_addr = insns_list[-1].address + 4
-    return [
-        ollvm_strip.BasicBlockNode(
-            address=start_addr,
-            end_address=end_addr,
-            successors=(),
-            instructions=tuple(insns_list),
+        return _fill_undefined_tail_blocks(program, function, [])
+    base_blocks = _build_basic_blocks_from_insns(
+        insns_list, default_step=_instruction_alignment(program)
+    )
+    return _fill_undefined_tail_blocks(program, function, base_blocks)
+
+
+_CALL_SITE_MAX_INSNS = 8000
+_CALL_SITE_MAX_BYTES = 256 * 1024
+_CALL_SITE_MAX_TIMELINE_SLOTS = 16
+_CALL_SITE_MAX_EVENTS_PER_SLOT = 64
+
+_CALL_MNEMS = frozenset(
+    {"bl", "blr", "blx", "bl.w", "blx.w", "call", "callq", "blraa", "blrab", "blraaz", "blrabz"}
+)
+_ARM64_ARG_REGS = tuple(f"x{i}" for i in range(8))
+_ARM32_ARG_REGS = tuple(f"r{i}" for i in range(4))
+_X86_64_ARG_REGS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+
+_IMM_RE = re.compile(r"^#?(-?0x[0-9a-fA-F]+|-?\d+)$")
+_LSL_RE = re.compile(r"lsl\s+#?(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+_MEM_BRACKET_RE = re.compile(r"\[\s*([a-zA-Z0-9_]+)(?:\s*,\s*#?(-?0x[0-9a-fA-F]+|-?\d+))?\s*\]")
+_STACK_SLOT_EXPR_RE = re.compile(r"sp\+0x([0-9a-fA-F]+)", re.IGNORECASE)
+_STACK_SLOT_INPUT_RE = re.compile(
+    r"^(?:\[\s*)?(?:(?:sp|wsp)\s*(?:(?:\+|,\s*#?)\s*)?)?(0x[0-9a-fA-F]+|\d+)?(?:\s*\])?$",
+    re.IGNORECASE,
+)
+
+
+def _canon_reg(name: str, arch: str) -> str:
+    reg = name.strip().lower()
+    if arch == "arm64":
+        if reg in ("wsp", "sp"):
+            return "sp"
+        if reg in ("wzr", "xzr"):
+            return "xzr"
+        if len(reg) >= 2 and reg[0] == "w" and reg[1:].isdigit():
+            return f"x{reg[1:]}"
+        return reg
+    if arch == "arm32":
+        if reg == "r13":
+            return "sp"
+        return reg
+    return reg
+
+
+def _reg_size_bytes(reg: str) -> int:
+    r = reg.strip().lower()
+    if r.startswith("q"):
+        return 16
+    if r.startswith(("x", "d")):
+        return 8
+    return 4
+
+
+def _parse_imm_token(token: str) -> int | None:
+    m = _IMM_RE.match(token.strip())
+    if m is None:
+        return None
+    try:
+        return int(m.group(1), 0)
+    except ValueError:
+        return None
+
+
+def _parse_stack_slot_offset(spec: str | int) -> int:
+    if isinstance(spec, bool):
+        raise ToolInputError("stack_slots 条目必须是栈偏移字符串或非负整数")
+    if isinstance(spec, int):
+        if spec < 0:
+            raise ToolInputError("stack_slots 偏移不得为负数")
+        return spec
+    text = str(spec).strip()
+    if not text:
+        raise ToolInputError("stack_slots 条目不能为空")
+    low = text.lower()
+    if low in ("sp", "wsp", "[sp]", "[wsp]"):
+        return 0
+    m = _STACK_SLOT_INPUT_RE.match(text)
+    if m is None or not m.group(1):
+        raise ToolInputError("无法解析 stack_slots 条目")
+    try:
+        val = int(m.group(1), 0)
+    except ValueError:
+        raise ToolInputError("无法解析 stack_slots 条目") from None
+    if val < 0:
+        raise ToolInputError("stack_slots 偏移不得为负数")
+    return val
+
+
+def _format_stack_slot(offset: int) -> str:
+    if offset == 0:
+        return "sp"
+    if offset > 0:
+        return f"sp+0x{offset:x}"
+    return f"sp-0x{-offset:x}"
+
+
+def _split_asm_operands(operands_str: str) -> list[str]:
+    """Split comma-separated assembly operands without splitting inside ``[...]``."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in operands_str:
+        if ch == "[":
+            depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                parts.append(part)
+            cur.clear()
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _detect_abi_arch(program: Any, records: list[dict[str, Any]]) -> str:
+    get_lang_id = getattr(program, "getLanguageID", None)
+    if callable(get_lang_id):
+        try:
+            lid = str(get_lang_id()).lower()
+            if "aarch64" in lid or "arm64" in lid:
+                return "arm64"
+            if "arm" in lid or "thumb" in lid:
+                return "arm32"
+            if "x86:le:64" in lid or "x86_64" in lid:
+                return "x86_64"
+        except Exception:
+            pass
+    for rec in records[:64]:
+        text = str(rec.get("text", "")).lower()
+        if re.search(r"\b[xw](?:[0-9]|[12][0-9]|30)\b", text):
+            return "arm64"
+        if re.search(r"\br(?:[0-9]|1[0-2])\b", text):
+            return "arm32"
+        if re.search(r"\b(?:rdi|rsi|rdx|rcx|rax|rsp)\b", text):
+            return "x86_64"
+    return "arm64"
+
+
+def _insn_to_callsite_record(insn: Any) -> dict[str, Any]:
+    addr_obj = insn.getAddress()
+    addr_int = _parse_int_address(addr_obj) or 0
+    addr_str = str(addr_obj)
+    mnem_fn = getattr(insn, "getMnemonicString", None)
+    full_text = str(insn)
+    if callable(mnem_fn):
+        mnem = str(mnem_fn()).strip()
+        num_ops_fn = getattr(insn, "getNumOperands", None)
+        op_repr_fn = getattr(insn, "getDefaultOperandRepresentation", None)
+        if callable(num_ops_fn) and callable(op_repr_fn):
+            try:
+                ops = [str(op_repr_fn(i)).strip() for i in range(int(num_ops_fn()))]
+                operands_str = ", ".join(o for o in ops if o)
+            except Exception:
+                operands_str = (
+                    full_text[len(mnem) :].strip() if full_text.startswith(mnem) else ""
+                )
+        else:
+            operands_str = full_text[len(mnem) :].strip() if full_text.startswith(mnem) else ""
+        if full_text == mnem and operands_str:
+            full_text = f"{mnem} {operands_str}"
+    else:
+        parts = full_text.split(None, 1)
+        mnem = parts[0] if parts else ""
+        operands_str = parts[1] if len(parts) > 1 else ""
+    get_len = getattr(insn, "getLength", None)
+    length = max(1, int(get_len())) if callable(get_len) else 4
+    flows: list[int] = []
+    get_flows = getattr(insn, "getFlows", None)
+    if callable(get_flows):
+        try:
+            for fl in get_flows() or ():
+                fl_int = _parse_int_address(fl)
+                if fl_int is not None:
+                    flows.append(fl_int)
+        except Exception:
+            pass
+    return {
+        "address_int": addr_int,
+        "address": addr_str,
+        "mnemonic": mnem.lower(),
+        "operands": operands_str,
+        "text": full_text,
+        "length": length,
+        "flows": tuple(flows),
+    }
+
+
+def _collect_range_instructions(
+    api: Any,
+    program: Any,
+    start_addr: Any,
+    end_int: int,
+    *,
+    function: Any | None = None,
+    max_insns: int = _CALL_SITE_MAX_INSNS,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Collect instructions in ``[start_addr, end_int)`` with read-only PseudoDisassembler fallback."""
+    start_int = _parse_int_address(start_addr) or 0
+    alignment = _instruction_alignment(program)
+    get_listing = getattr(program, "getListing", None)
+    listing = get_listing() if callable(get_listing) else None
+    get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    get_data_at = (
+        getattr(listing, "getDefinedDataContaining", None) if listing is not None else None
+    )
+
+    records: list[dict[str, Any]] = []
+    seen_addrs: set[int] = set()
+    pseudo_count = 0
+
+    # If listing only supports getInstructions(...) (e.g. lightweight mocks without getInstructionAt)
+    if not callable(get_ins_at) and listing is not None and callable(getattr(listing, "getInstructions", None)):
+        src_iter = (
+            listing.getInstructions(function.getBody(), True)
+            if function is not None and callable(getattr(function, "getBody", None))
+            else listing.getInstructions(start_addr, True)
         )
-    ]
+        for insn in src_iter:
+            if len(records) >= max_insns:
+                break
+            rec = _insn_to_callsite_record(insn)
+            if rec["address_int"] < start_int:
+                continue
+            if rec["address_int"] >= end_int:
+                break
+            if rec["address_int"] not in seen_addrs:
+                seen_addrs.add(rec["address_int"])
+                records.append(rec)
+        actual_end = records[-1]["address_int"] + records[-1]["length"] if records else start_int
+        return records, actual_end, 0
+
+    pseudo: Any | None = None
+    pseudo_tried = False
+    add_fn = getattr(start_addr, "add", None)
+
+    cur_int = start_int
+    cursor = start_addr
+    consecutive_failures = 0
+
+    while cur_int < end_int and len(records) < max_insns:
+        ins = None
+        from_pseudo = False
+        if callable(get_ins_at):
+            try:
+                ins = get_ins_at(cursor)
+            except Exception:
+                ins = None
+        if ins is None:
+            if callable(get_data_at):
+                try:
+                    if get_data_at(cursor) is not None:
+                        cur_int += alignment
+                        if callable(add_fn):
+                            try:
+                                cursor = add_fn(cur_int - start_int)
+                            except Exception:
+                                break
+                        else:
+                            break
+                        continue
+                except Exception:
+                    pass
+            if not pseudo_tried:
+                pseudo_tried = True
+                try:
+                    pseudo = _new_pseudo_disassembler(program)
+                except Exception:
+                    pseudo = None
+            if pseudo is not None and callable(getattr(pseudo, "disassemble", None)):
+                try:
+                    ins = pseudo.disassemble(cursor)
+                    if ins is not None:
+                        from_pseudo = True
+                except Exception:
+                    ins = None
+        if ins is None:
+            consecutive_failures += 1
+            if consecutive_failures >= _TAIL_MAX_CONSECUTIVE_FAILURES:
+                # If we haven't found anything via getInstructionAt, try listing.getInstructions fallback once
+                if not records and listing is not None and callable(getattr(listing, "getInstructions", None)):
+                    src_iter = (
+                        listing.getInstructions(function.getBody(), True)
+                        if function is not None and callable(getattr(function, "getBody", None))
+                        else listing.getInstructions(start_addr, True)
+                    )
+                    for fallback_ins in src_iter:
+                        if len(records) >= max_insns:
+                            break
+                        rec = _insn_to_callsite_record(fallback_ins)
+                        if start_int <= rec["address_int"] < end_int and rec["address_int"] not in seen_addrs:
+                            seen_addrs.add(rec["address_int"])
+                            records.append(rec)
+                break
+            cur_int += alignment
+            if callable(add_fn):
+                try:
+                    cursor = add_fn(cur_int - start_int)
+                except Exception:
+                    break
+            else:
+                break
+            continue
+
+        consecutive_failures = 0
+        rec = _insn_to_callsite_record(ins)
+        if rec["address_int"] not in seen_addrs:
+            seen_addrs.add(rec["address_int"])
+            records.append(rec)
+            if from_pseudo:
+                pseudo_count += 1
+        step = max(1, int(rec["length"]))
+        cur_int += step
+        if callable(add_fn):
+            try:
+                cursor = add_fn(cur_int - start_int)
+            except Exception:
+                break
+        else:
+            break
+
+    actual_end = records[-1]["address_int"] + records[-1]["length"] if records else start_int
+    return records, actual_end, pseudo_count
+
+
+def _resolve_callee_info(
+    program: Any, api: Any, rec: dict[str, Any]
+) -> tuple[str, str | None, bool]:
+    """Return ``(callee_display, callee_symbol, is_indirect)`` for a call instruction record."""
+    mnem = rec["mnemonic"]
+    ops_str = str(rec["operands"]).strip()
+    is_indirect = mnem in {"blr", "blraa", "blrab", "blraaz", "blrabz"} or (
+        mnem in {"blx", "call", "callq"}
+        and bool(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,4}", ops_str))
+        and not ops_str.lower().startswith("0x")
+    )
+    if is_indirect:
+        return ops_str or mnem, None, True
+
+    target_int: int | None = None
+    if rec["flows"]:
+        target_int = int(rec["flows"][0])
+    else:
+        parsed_imm = _parse_imm_token(ops_str)
+        if parsed_imm is not None:
+            target_int = parsed_imm
+        else:
+            m = _HEX_TARGET_RE.search(ops_str)
+            if m is not None and ops_str.lower().startswith(("0x", "ram:")):
+                try:
+                    target_int = int(m.group(1), 16)
+                except ValueError:
+                    target_int = None
+
+    symbol_name: str | None = None
+    if target_int is not None:
+        addr_hex = f"0x{target_int:x}"
+        addr_obj = None
+        to_addr = getattr(api, "toAddr", None)
+        if callable(to_addr):
+            try:
+                addr_obj = to_addr(addr_hex)
+            except Exception:
+                addr_obj = None
+        if addr_obj is not None:
+            get_fm = getattr(program, "getFunctionManager", None)
+            fm = get_fm() if callable(get_fm) else None
+            get_fn_at = getattr(fm, "getFunctionAt", None) if fm is not None else None
+            if callable(get_fn_at):
+                try:
+                    fn = get_fn_at(addr_obj)
+                    if fn is not None:
+                        symbol_name = str(fn.getName())
+                except Exception:
+                    pass
+            if symbol_name is None:
+                get_st = getattr(program, "getSymbolTable", None)
+                st = get_st() if callable(get_st) else None
+                get_sym = getattr(st, "getPrimarySymbol", None) if st is not None else None
+                if callable(get_sym):
+                    try:
+                        sym = get_sym(addr_obj)
+                        if sym is not None:
+                            symbol_name = str(sym.getName())
+                    except Exception:
+                        pass
+        return addr_hex, symbol_name, False
+
+    return ops_str, ops_str or None, False
+
+
+def _callee_matches_filter(
+    callee_filter: str, callee_addr: str, callee_sym: str | None, ops_str: str
+) -> bool:
+    needle = callee_filter.strip().lower()
+    if not needle:
+        return True
+    needle_hex = needle.removeprefix("0x").lstrip("0") or "0"
+    for cand in (callee_addr, callee_sym or "", ops_str):
+        low = cand.lower()
+        if not low:
+            continue
+        if needle in low:
+            return True
+        if low.startswith("0x"):
+            cand_hex = low.removeprefix("0x").lstrip("0") or "0"
+            if cand_hex == needle_hex:
+                return True
+    return False
+
+
+def _extract_call_arg_setup(
+    records: list[dict[str, Any]],
+    call_idx: int,
+    context_insns: int,
+    arch: str,
+) -> dict[str, str]:
+    """Forward-evaluate the preceding ``context_insns`` before ``call_idx`` to extract ABI arg_setup."""
+    win_start = max(0, call_idx - context_insns)
+    # Trim window backward so we don't bleed across an earlier call or unconditional branch/ret
+    for i in range(call_idx - 1, win_start - 1, -1):
+        m = records[i]["mnemonic"]
+        if m in _CALL_MNEMS or m in _UNCOND_BRANCH_MNEMS or m in _RET_MNEMS:
+            win_start = i + 1
+            break
+
+    reg_expr: dict[str, str] = {}
+    reg_int: dict[str, int] = {}
+    reg_sp_off: dict[str, int] = {"sp": 0}
+
+    for i in range(win_start, call_idx):
+        rec = records[i]
+        mnem = rec["mnemonic"]
+        ops = _split_asm_operands(rec["operands"])
+        if not ops:
+            continue
+
+        # ADRP / ADR
+        if mnem in {"adrp", "adr"} and len(ops) >= 2:
+            rd = _canon_reg(ops[0], arch)
+            val = _parse_imm_token(ops[1])
+            if val is None:
+                m_hex = _HEX_TARGET_RE.search(ops[1])
+                if m_hex:
+                    try:
+                        val = int(m_hex.group(1), 16)
+                    except ValueError:
+                        val = None
+            if val is not None:
+                reg_int[rd] = val
+                reg_expr[rd] = f"0x{val:x}"
+                reg_sp_off.pop(rd, None)
+            else:
+                reg_expr[rd] = ops[1]
+                reg_int.pop(rd, None)
+                reg_sp_off.pop(rd, None)
+            continue
+
+        # MOVZ / MOVN / MOVK / MOV
+        if mnem in {"movz", "movn", "movk", "mov"} and len(ops) >= 2:
+            rd = _canon_reg(ops[0], arch)
+            is_32 = ops[0].strip().lower().startswith("w")
+            mask = 0xFFFFFFFF if is_32 else 0xFFFFFFFFFFFFFFFF
+            imm = _parse_imm_token(ops[1])
+            shift = 0
+            if len(ops) >= 3:
+                lm = _LSL_RE.search(ops[2])
+                if lm:
+                    shift = int(lm.group(1), 0)
+            if imm is not None:
+                if mnem == "movk":
+                    base = reg_int.get(rd, 0)
+                    new_val = (base & ~(0xFFFF << shift)) | ((imm & 0xFFFF) << shift)
+                    new_val &= mask
+                    reg_int[rd] = new_val
+                    reg_expr[rd] = f"0x{new_val:x}"
+                elif mnem == "movn":
+                    new_val = (~(imm << shift)) & mask
+                    reg_int[rd] = new_val
+                    reg_expr[rd] = f"0x{new_val:x}"
+                else:
+                    new_val = (imm << shift) & mask
+                    reg_int[rd] = new_val
+                    reg_expr[rd] = f"0x{new_val:x}"
+                reg_sp_off.pop(rd, None)
+            else:
+                src = _canon_reg(ops[1], arch)
+                if src == "xzr":
+                    reg_int[rd] = 0
+                    reg_expr[rd] = "0x0"
+                    reg_sp_off.pop(rd, None)
+                elif src in reg_sp_off:
+                    off = reg_sp_off[src]
+                    reg_sp_off[rd] = off
+                    reg_expr[rd] = _format_stack_slot(off)
+                    reg_int.pop(rd, None)
+                elif src in reg_int:
+                    reg_int[rd] = reg_int[src]
+                    reg_expr[rd] = reg_expr[src]
+                    reg_sp_off.pop(rd, None)
+                elif src in reg_expr:
+                    reg_expr[rd] = reg_expr[src]
+                    reg_int.pop(rd, None)
+                    reg_sp_off.pop(rd, None)
+                else:
+                    reg_expr[rd] = src
+                    reg_int.pop(rd, None)
+                    reg_sp_off.pop(rd, None)
+            continue
+
+        # ORR rd, xzr/wzr, rm (ARM64 mov alias)
+        if mnem == "orr" and len(ops) >= 3:
+            rd = _canon_reg(ops[0], arch)
+            rn = _canon_reg(ops[1], arch)
+            if rn == "xzr":
+                imm = _parse_imm_token(ops[2])
+                if imm is not None:
+                    reg_int[rd] = imm
+                    reg_expr[rd] = f"0x{imm:x}"
+                    reg_sp_off.pop(rd, None)
+                else:
+                    rm = _canon_reg(ops[2], arch)
+                    if rm in reg_sp_off:
+                        reg_sp_off[rd] = reg_sp_off[rm]
+                        reg_expr[rd] = _format_stack_slot(reg_sp_off[rm])
+                        reg_int.pop(rd, None)
+                    elif rm in reg_int:
+                        reg_int[rd] = reg_int[rm]
+                        reg_expr[rd] = reg_expr[rm]
+                        reg_sp_off.pop(rd, None)
+                    else:
+                        reg_expr[rd] = reg_expr.get(rm, rm)
+                        reg_int.pop(rd, None)
+                        reg_sp_off.pop(rd, None)
+                continue
+
+        # ADD / SUB (immediate or sp-relative)
+        if mnem in {"add", "adds", "sub", "subs"} and len(ops) >= 3:
+            rd = _canon_reg(ops[0], arch)
+            rn = _canon_reg(ops[1], arch)
+            imm = _parse_imm_token(ops[2])
+            if imm is not None:
+                shift = 0
+                if len(ops) >= 4:
+                    lm = _LSL_RE.search(ops[3])
+                    if lm:
+                        shift = int(lm.group(1), 0)
+                delta = (imm << shift) * (-1 if mnem.startswith("sub") else 1)
+                if rn in reg_sp_off:
+                    new_off = reg_sp_off[rn] + delta
+                    reg_sp_off[rd] = new_off
+                    reg_expr[rd] = _format_stack_slot(new_off)
+                    reg_int.pop(rd, None)
+                elif rn in reg_int:
+                    is_32 = ops[0].strip().lower().startswith("w")
+                    mask = 0xFFFFFFFF if is_32 else 0xFFFFFFFFFFFFFFFF
+                    new_val = (reg_int[rn] + delta) & mask
+                    reg_int[rd] = new_val
+                    reg_expr[rd] = f"0x{new_val:x}"
+                    reg_sp_off.pop(rd, None)
+                else:
+                    sign = "+" if delta >= 0 else "-"
+                    reg_expr[rd] = f"{rn}{sign}0x{abs(delta):x}"
+                    reg_int.pop(rd, None)
+                    reg_sp_off.pop(rd, None)
+                continue
+
+        # Loads: LDR / LDRB / LDRH / LDRSW / LDUR / LDP
+        if mnem in {"ldr", "ldrb", "ldrh", "ldrsw", "ldrsh", "ldrsb", "ldur", "ldp"}:
+            mem_m = _MEM_BRACKET_RE.search(rec["operands"])
+            if mem_m is not None:
+                base = _canon_reg(mem_m.group(1), arch)
+                off = int(mem_m.group(2), 0) if mem_m.group(2) else 0
+                targets_load: list[tuple[str, int]] = []
+                if mnem == "ldp" and len(ops) >= 3:
+                    rt1 = _canon_reg(ops[0], arch)
+                    rt2 = _canon_reg(ops[1], arch)
+                    targets_load.append((rt1, off))
+                    targets_load.append((rt2, off + _reg_size_bytes(ops[0])))
+                elif len(ops) >= 2:
+                    targets_load.append((_canon_reg(ops[0], arch), off))
+                for rt, slot_off in targets_load:
+                    if base in reg_sp_off:
+                        eff_off = reg_sp_off[base] + slot_off
+                        reg_expr[rt] = f"*({_format_stack_slot(eff_off)})"
+                    elif base in reg_int:
+                        reg_expr[rt] = f"*(0x{reg_int[base] + slot_off:x})"
+                    elif slot_off == 0:
+                        reg_expr[rt] = f"*({base})"
+                    elif slot_off > 0:
+                        reg_expr[rt] = f"*({base}+0x{slot_off:x})"
+                    else:
+                        reg_expr[rt] = f"*({base}-0x{-slot_off:x})"
+                    reg_int.pop(rt, None)
+                    reg_sp_off.pop(rt, None)
+                continue
+
+        # Stores / compares / branches don't clobber destination arg registers
+        if mnem.startswith(("str", "stp", "stur", "cmp", "cmn", "tst", "b", "cb", "tb")):
+            continue
+
+        # Generic write to ops[0]
+        rd = _canon_reg(ops[0], arch)
+        if rd != "sp":
+            reg_expr[rd] = rec["text"]
+            reg_int.pop(rd, None)
+            reg_sp_off.pop(rd, None)
+
+    if arch == "arm64":
+        abi_regs = _ARM64_ARG_REGS
+    elif arch == "arm32":
+        abi_regs = _ARM32_ARG_REGS
+    else:
+        abi_regs = _X86_64_ARG_REGS
+
+    return {reg: reg_expr[reg] for reg in abi_regs if reg in reg_expr}
+
+
+def _extract_post_use(
+    records: list[dict[str, Any]],
+    call_idx: int,
+    arch: str,
+) -> list[dict[str, str]]:
+    """Inspect up to 2 instructions after ``call_idx`` that consume the return register."""
+    if arch == "arm64":
+        ret_re = re.compile(r"\b[xw]0\b", re.IGNORECASE)
+    elif arch == "arm32":
+        ret_re = re.compile(r"\br0\b", re.IGNORECASE)
+    else:
+        ret_re = re.compile(r"\b(?:rax|eax|ax|al)\b", re.IGNORECASE)
+
+    uses: list[dict[str, str]] = []
+    for j in range(call_idx + 1, min(len(records), call_idx + 3)):
+        rec = records[j]
+        mnem = rec["mnemonic"]
+        if mnem in _CALL_MNEMS:
+            break
+        ops = _split_asm_operands(rec["operands"])
+        # Check if return reg is read: for stores/compares/branches, any operand counts;
+        # for 2+ operand ALU/mov/ldr, check source operands (ops[1:]).
+        if mnem.startswith(("str", "stp", "stur", "cmp", "cmn", "tst", "cb", "tb", "ret")):
+            read_text = rec["operands"]
+        elif len(ops) >= 2:
+            read_text = ", ".join(ops[1:])
+        else:
+            read_text = rec["operands"]
+        if ret_re.search(read_text):
+            uses.append({"address": rec["address"], "insn": rec["text"]})
+        if mnem in _UNCOND_BRANCH_MNEMS or mnem in _RET_MNEMS:
+            break
+    return uses
+
+
+def _build_stack_slot_timeline(
+    records: list[dict[str, Any]],
+    tracked_offsets: list[int],
+    arch: str,
+) -> dict[str, list[dict[str, str]]]:
+    """Build chronological ``{slot: [{address, op, reg, insn}, ...]}`` events for tracked stack offsets."""
+    if not tracked_offsets:
+        return {}
+    tracked_set = set(tracked_offsets)
+    timeline: dict[str, list[dict[str, str]]] = {
+        _format_stack_slot(off): [] for off in tracked_offsets
+    }
+    # Track sp-derived temporary registers (e.g. `add x0, sp, #0x2, lsl #12` -> `x0 = sp+0x2000`)
+    sp_derived: dict[str, int] = {"sp": 0}
+
+    def _emit(slot_off: int, addr_str: str, op: str, reg: str, insn_text: str) -> None:
+        if slot_off not in tracked_set:
+            return
+        key = _format_stack_slot(slot_off)
+        bucket = timeline[key]
+        if len(bucket) < _CALL_SITE_MAX_EVENTS_PER_SLOT:
+            bucket.append({"address": addr_str, "op": op, "reg": reg, "insn": insn_text})
+
+    for rec in records:
+        mnem = rec["mnemonic"]
+        ops = _split_asm_operands(rec["operands"])
+        if not ops:
+            continue
+
+        # Reset non-sp derived registers across calls/branches conservatively
+        if mnem in _CALL_MNEMS:
+            sp_derived = {"sp": 0}
+            continue
+
+        # ADD / SUB sp-relative address formation
+        if mnem in {"add", "adds", "sub", "subs"} and len(ops) >= 3:
+            rd = _canon_reg(ops[0], arch)
+            rn = _canon_reg(ops[1], arch)
+            imm = _parse_imm_token(ops[2])
+            if imm is not None and rn in sp_derived and rd != "sp":
+                shift = 0
+                if len(ops) >= 4:
+                    lm = _LSL_RE.search(ops[3])
+                    if lm:
+                        shift = int(lm.group(1), 0)
+                delta = (imm << shift) * (-1 if mnem.startswith("sub") else 1)
+                new_off = sp_derived[rn] + delta
+                sp_derived[rd] = new_off
+                _emit(new_off, rec["address"], "addr_of", ops[0].strip(), rec["text"])
+                continue
+            if rd != "sp":
+                sp_derived.pop(rd, None)
+            continue
+
+        # MOV reg copy preserving sp-derived offset
+        if mnem == "mov" and len(ops) >= 2:
+            rd = _canon_reg(ops[0], arch)
+            rm = _canon_reg(ops[1], arch)
+            if rm in sp_derived and rd != "sp":
+                sp_derived[rd] = sp_derived[rm]
+                _emit(sp_derived[rd], rec["address"], "addr_of", ops[0].strip(), rec["text"])
+            elif rd != "sp":
+                sp_derived.pop(rd, None)
+            continue
+
+        # Stores to stack slot
+        if mnem in {"str", "strb", "strh", "stur", "stp"}:
+            mem_m = _MEM_BRACKET_RE.search(rec["operands"])
+            if mem_m is not None:
+                base = _canon_reg(mem_m.group(1), arch)
+                off = int(mem_m.group(2), 0) if mem_m.group(2) else 0
+                if base in sp_derived:
+                    base_off = sp_derived[base]
+                    if mnem == "stp" and len(ops) >= 3:
+                        _emit(base_off + off, rec["address"], "write", ops[0].strip(), rec["text"])
+                        _emit(
+                            base_off + off + _reg_size_bytes(ops[0]),
+                            rec["address"],
+                            "write",
+                            ops[1].strip(),
+                            rec["text"],
+                        )
+                    elif len(ops) >= 2:
+                        _emit(base_off + off, rec["address"], "write", ops[0].strip(), rec["text"])
+            continue
+
+        # Loads from stack slot
+        if mnem in {"ldr", "ldrb", "ldrh", "ldrsw", "ldrsh", "ldrsb", "ldur", "ldp"}:
+            mem_m = _MEM_BRACKET_RE.search(rec["operands"])
+            if mem_m is not None:
+                base = _canon_reg(mem_m.group(1), arch)
+                off = int(mem_m.group(2), 0) if mem_m.group(2) else 0
+                if base in sp_derived:
+                    base_off = sp_derived[base]
+                    if mnem == "ldp" and len(ops) >= 3:
+                        _emit(base_off + off, rec["address"], "read", ops[0].strip(), rec["text"])
+                        _emit(
+                            base_off + off + _reg_size_bytes(ops[0]),
+                            rec["address"],
+                            "read",
+                            ops[1].strip(),
+                            rec["text"],
+                        )
+                    elif len(ops) >= 2:
+                        _emit(base_off + off, rec["address"], "read", ops[0].strip(), rec["text"])
+            # Clobber destination register(s) in sp_derived
+            if mnem == "ldp" and len(ops) >= 2:
+                sp_derived.pop(_canon_reg(ops[0], arch), None)
+                sp_derived.pop(_canon_reg(ops[1], arch), None)
+            elif ops:
+                sp_derived.pop(_canon_reg(ops[0], arch), None)
+            continue
+
+        # Any other instruction writing ops[0] invalidates sp_derived[rd]
+        if not mnem.startswith(("cmp", "cmn", "tst", "b", "cb", "tb")):
+            rd = _canon_reg(ops[0], arch)
+            if rd != "sp":
+                sp_derived.pop(rd, None)
+
+    return timeline
 
 
 def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
@@ -935,6 +2006,169 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         value = mode
         raise ToolInputError(f"不支持的 deobfuscate 模式：{value}（支持 cfg、mba）")
 
+    def inspect_call_sites(
+        program_id: str,
+        target: str | None = None,
+        end_address: str | None = None,
+        callee_filter: str | None = None,
+        stack_slots: list[str] | str | None = None,
+        context_insns: int = 6,
+        max_sites: int = 100,
+        address: str | None = None,
+    ) -> dict[str, Any]:
+        eff_target = (
+            target
+            if (target is not None and str(target).strip())
+            else (address if (address is not None and str(address).strip()) else None)
+        )
+        if eff_target is None:
+            raise ToolInputError("必须提供 target 地址")
+        if (
+            isinstance(context_insns, bool)
+            or not isinstance(context_insns, int)
+            or not 1 <= context_insns <= 32
+        ):
+            raise ToolInputError("context_insns 必须在 1 到 32 之间")
+        if (
+            isinstance(max_sites, bool)
+            or not isinstance(max_sites, int)
+            or not 1 <= max_sites <= 500
+        ):
+            raise ToolInputError("max_sites 必须在 1 到 500 之间")
+
+        explicit_slots: list[int] | None = None
+        if stack_slots is not None:
+            raw_slots = [stack_slots] if isinstance(stack_slots, (str, int)) else list(stack_slots)
+            parsed_slots: list[int] = []
+            for item in raw_slots:
+                off = _parse_stack_slot_offset(item)
+                if off not in parsed_slots:
+                    parsed_slots.append(off)
+                if len(parsed_slots) >= _CALL_SITE_MAX_TIMELINE_SLOTS:
+                    break
+            explicit_slots = parsed_slots
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        start_addr = _address(api, str(eff_target))
+        start_int = _parse_int_address(start_addr)
+        if start_int is None:
+            raise ToolInputError("无法解析起始地址")
+
+        func: Any | None = None
+        if end_address is not None and str(end_address).strip():
+            end_addr = _address(api, str(end_address))
+            end_int = _parse_int_address(end_addr)
+            if end_int is None or end_int <= start_int:
+                raise ToolInputError("end_address 必须大于 target")
+            scan_start_addr = start_addr
+            scan_start_int = start_int
+            scan_end_int = min(end_int, scan_start_int + _CALL_SITE_MAX_BYTES)
+        else:
+            get_func_containing = getattr(api, "getFunctionContaining", None)
+            if callable(get_func_containing):
+                try:
+                    func = get_func_containing(start_addr)
+                except Exception:
+                    func = None
+            if func is not None and callable(getattr(func, "getEntryPoint", None)):
+                scan_start_addr = func.getEntryPoint()
+                scan_start_int = _parse_int_address(scan_start_addr) or start_int
+                body = func.getBody() if callable(getattr(func, "getBody", None)) else None
+                body_max_int = (
+                    (_parse_int_address(body.getMaxAddress()) + 1)
+                    if body is not None
+                    and callable(getattr(body, "getMaxAddress", None))
+                    and _parse_int_address(body.getMaxAddress()) is not None
+                    else scan_start_int + 4096
+                )
+                next_fn_int = _next_function_entry(program, scan_start_addr, scan_start_int)
+                _is_exec, blk_end = _exec_block_bounds(program, scan_start_addr)
+                candidate_end = body_max_int
+                if next_fn_int is not None and next_fn_int > candidate_end:
+                    candidate_end = next_fn_int
+                elif blk_end is not None and (blk_end + 1) > candidate_end:
+                    candidate_end = min(blk_end + 1, scan_start_int + _CALL_SITE_MAX_BYTES)
+                if blk_end is not None:
+                    candidate_end = min(candidate_end, blk_end + 1)
+                scan_end_int = min(candidate_end, scan_start_int + _CALL_SITE_MAX_BYTES)
+            else:
+                scan_start_addr = start_addr
+                scan_start_int = start_int
+                next_fn_int = _next_function_entry(program, scan_start_addr, scan_start_int)
+                _is_exec, blk_end = _exec_block_bounds(program, scan_start_addr)
+                candidate_end = scan_start_int + 4096
+                if next_fn_int is not None:
+                    candidate_end = min(candidate_end, next_fn_int)
+                if blk_end is not None:
+                    candidate_end = min(candidate_end, blk_end + 1)
+                scan_end_int = min(candidate_end, scan_start_int + _CALL_SITE_MAX_BYTES)
+
+        records, actual_end_int, pseudo_count = _collect_range_instructions(
+            api,
+            program,
+            scan_start_addr,
+            scan_end_int,
+            function=func,
+            max_insns=_CALL_SITE_MAX_INSNS,
+        )
+        arch = _detect_abi_arch(program, records)
+
+        call_sites: list[dict[str, Any]] = []
+        total_matched = 0
+        auto_slots: list[int] = []
+
+        for idx, rec in enumerate(records):
+            if rec["mnemonic"] not in _CALL_MNEMS:
+                continue
+            callee_display, callee_sym, is_indirect = _resolve_callee_info(program, api, rec)
+            if callee_filter is not None and str(callee_filter).strip():
+                if not _callee_matches_filter(
+                    str(callee_filter), callee_display, callee_sym, str(rec["operands"])
+                ):
+                    continue
+            total_matched += 1
+            if len(call_sites) < max_sites:
+                arg_setup = _extract_call_arg_setup(records, idx, context_insns, arch)
+                post_use = _extract_post_use(records, idx, arch)
+                site_entry: dict[str, Any] = {
+                    "address": rec["address"],
+                    "insn": rec["text"],
+                    "callee": callee_sym or callee_display,
+                    "callee_address": None if is_indirect else callee_display,
+                    "indirect": is_indirect,
+                    "arg_setup": arg_setup,
+                    "post_use": post_use,
+                }
+                if callee_sym:
+                    site_entry["callee_symbol"] = callee_sym
+                call_sites.append(site_entry)
+
+                if explicit_slots is None:
+                    for expr in arg_setup.values():
+                        for m_slot in _STACK_SLOT_EXPR_RE.finditer(expr):
+                            slot_off = int(m_slot.group(1), 16)
+                            if (
+                                slot_off not in auto_slots
+                                and len(auto_slots) < _CALL_SITE_MAX_TIMELINE_SLOTS
+                            ):
+                                auto_slots.append(slot_off)
+
+        tracked_slots = explicit_slots if explicit_slots is not None else auto_slots
+        stack_slot_timeline = _build_stack_slot_timeline(records, tracked_slots, arch)
+
+        return {
+            "target": str(scan_start_addr),
+            "end_address": f"0x{actual_end_int:x}",
+            "arch": arch,
+            "call_sites": call_sites,
+            "call_sites_total": total_matched,
+            "truncated": total_matched > max_sites,
+            "stack_slot_timeline": stack_slot_timeline,
+            "insns_scanned": len(records),
+            "pseudo_disassembled_count": pseudo_count,
+        }
+
     definitions = (
         ToolDefinition(
             "data_list",
@@ -1004,6 +2238,12 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "ollvm_deobfuscate",
             """对 OLLVM 扁平化函数做 CFG 还原或对线性 MBA 表达式做代数化简。\n\n输入输出与副作用：输入程序会话、模式（cfg 或 mba）以及函数地址或表达式文本；返回去平坦化后的真实基本块/恢复边/Mermaid 图或化简表达式；只读。\n\n何时使用：反编译被 OLLVM 扁平化或线性 MBA 干扰、需要直接恢复真实控制流或等价算式时调用。\n""",
             ollvm_deobfuscate,
+            group="internal",
+        ),
+        ToolDefinition(
+            "inspect_call_sites",
+            """扫描函数或地址区间内的全部调用点，提取 ABI 参数装配、返回值后继使用与栈槽读写时间线。\n\n输入输出与副作用：输入程序会话、目标函数或起始地址、可选结束地址/被调过滤/关注栈槽列表及上下文窗口；在未定义字节上以只读 PseudoDisassembler 补全反汇编，返回 call_sites（含 arg_setup 与 post_use）及 stack_slot_timeline；只读。\n\n何时使用：函数过大或被混淆导致反编译受阻，需要快速定位调用点参数来源与关键栈缓冲区生命周期时调用。\n""",
+            inspect_call_sites,
             group="internal",
         ),
     )

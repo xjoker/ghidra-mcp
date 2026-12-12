@@ -605,6 +605,94 @@ def _resolve_code_and_arch(
     raise ToolInputError("必须提供 (program_id + address) 或 (args.code_hex + args.arch)")
 
 
+_STATE_REG_KEYS = ("initial_regs", "concrete_state")
+_STATE_MEM_KEYS = ("initial_memory", "memory_writes")
+_MAX_STATE_ENTRIES = 4096
+
+
+def _collect_state_inputs(merged: Mapping[str, Any]) -> dict[str, Any]:
+    """校验并透传 initial_regs / concrete_state / initial_memory / memory_writes。"""
+    out: dict[str, Any] = {}
+    for key in _STATE_REG_KEYS:
+        val = merged.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, Mapping):
+            raise ToolInputError("args.initial_regs/concrete_state 必须是 寄存器名 -> 值 的对象")
+        if len(val) > _MAX_STATE_ENTRIES:
+            raise ToolInputError("args 初始状态条目数超过上限（最大 4096）")
+        for rk, rv in val.items():
+            if not isinstance(rk, str) or not rk.strip():
+                raise ToolInputError("args.initial_regs/concrete_state 的键必须是非空寄存器名")
+            if isinstance(rv, bool) or not isinstance(rv, (int, str)):
+                raise ToolInputError("args.initial_regs/concrete_state 的值必须是整数或十六进制字符串")
+        out[key] = dict(val)
+    for key in _STATE_MEM_KEYS:
+        val = merged.get(key)
+        if val is None:
+            continue
+        if isinstance(val, Mapping):
+            if len(val) > _MAX_STATE_ENTRIES:
+                raise ToolInputError("args 初始状态条目数超过上限（最大 4096）")
+            out[key] = dict(val)
+        elif isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+            if len(val) > _MAX_STATE_ENTRIES:
+                raise ToolInputError("args 初始状态条目数超过上限（最大 4096）")
+            if not all(isinstance(item, Mapping) for item in val):
+                raise ToolInputError("args.initial_memory/memory_writes 列表项必须是对象")
+            out[key] = [dict(item) for item in val]
+        else:
+            raise ToolInputError("args.initial_memory/memory_writes 必须是对象或对象列表")
+    return out
+
+
+def _normalize_trace_input(trace: Any) -> Any:
+    """接受 unidbg(action='trace') 输出并归一化为 symexec 指令字典列表。
+
+    支持: {address|pc|addr, mnemonic, op_str} / {pc, insn:"mov x0, #1"} / 包裹在
+    {"trace"|"instructions"|"insns"|"items": [...]} 中的列表。
+    """
+    if trace is None:
+        return None
+    if isinstance(trace, Mapping):
+        for wrap in ("trace", "instructions", "insns", "items"):
+            inner = trace.get(wrap)
+            if isinstance(inner, Sequence) and not isinstance(inner, (str, bytes)):
+                trace = inner
+                break
+        else:
+            return trace
+    if not isinstance(trace, Sequence) or isinstance(trace, (str, bytes)):
+        return trace
+    out: list[Any] = []
+    for item in trace:
+        if not isinstance(item, Mapping):
+            out.append(item)
+            continue
+        norm: dict[str, Any] = {}
+        addr = item.get("address", item.get("pc", item.get("addr")))
+        if addr is not None:
+            norm["address"] = addr
+        mnemonic = item.get("mnemonic")
+        op_str = item.get("op_str", item.get("operands"))
+        if not (isinstance(mnemonic, str) and mnemonic.strip()):
+            text = item.get("insn", item.get("disasm", item.get("text")))
+            if isinstance(text, str) and text.strip():
+                parts = text.strip().split(None, 1)
+                mnemonic = parts[0]
+                op_str = parts[1] if len(parts) > 1 else ""
+        if isinstance(mnemonic, str) and mnemonic.strip():
+            norm["mnemonic"] = mnemonic.strip().lower()
+        norm["op_str"] = op_str if isinstance(op_str, str) else ""
+        bx = item.get("bytes_hex", item.get("bytes"))
+        if isinstance(bx, str) and bx.strip():
+            norm["bytes_hex"] = bx.strip()
+        elif isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool):
+            norm["size"] = item["size"]
+        out.append(norm)
+    return out
+
+
 async def _dispatch_symexec_action(
     *,
     plugin: SymExecPlugin,
@@ -681,9 +769,10 @@ async def _dispatch_symexec_action(
         }
         if base_addr is not None:
             payload["base_addr"] = base_addr
-        for opt_key in ("predicate_expr", "branch_addr", "concrete_state", "memory_writes", "timeout_ms"):
+        for opt_key in ("predicate_expr", "branch_addr", "timeout_ms"):
             if merged.get(opt_key) is not None:
                 payload[opt_key] = merged[opt_key]
+        payload.update(_collect_state_inputs(merged))
         res = await plugin.run_job("prove_opaque", payload, timeout_seconds=eff_timeout)
         if auto_read:
             res.setdefault("arch", arch)
@@ -723,7 +812,7 @@ async def _dispatch_symexec_action(
         payload: dict[str, Any] = {
             "target_reg": target_reg.strip(),
         }
-        trace = merged.get("trace")
+        trace = _normalize_trace_input(merged.get("trace"))
         if trace is not None:
             if not isinstance(trace, Sequence) or isinstance(trace, (str, bytes)) or len(trace) == 0:
                 raise ToolInputError("args.trace 必须是非空指令字典列表")
@@ -754,6 +843,7 @@ async def _dispatch_symexec_action(
             if isinstance(max_insns, bool) or not isinstance(max_insns, int) or not (1 <= max_insns <= _MAX_TRACE_INSNS):
                 raise ToolInputError("args.max_insns 必须是 1 到 2048 之间的整数")
             payload["max_insns"] = max_insns
+        payload.update(_collect_state_inputs(merged))
         if merged.get("timeout_ms") is not None:
             payload["timeout_ms"] = int(merged["timeout_ms"])
         res = await plugin.run_job("slice_trace", payload, timeout_seconds=eff_timeout)

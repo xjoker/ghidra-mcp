@@ -125,11 +125,32 @@ class SymExecWorkerError(SymExecError):
     """SymExec worker 传输层故障、协议错误或返回 5xx 错误。"""
 
 
-def _build_httpx_timeout(eff_timeout: float) -> httpx.Timeout:
+WORKER_HARD_TIMEOUT_GRACE_SECONDS = 1.5  # mirrors sidecar worker wall_limit_s = timeout_ms/1000 + 1.5
+CLIENT_READ_TIMEOUT_MARGIN_SECONDS = 5.0
+WORKER_MAX_TIMEOUT_MS = 30000
+
+
+def _worker_hard_timeout_seconds(timeout_ms: Any) -> float:
+    """Worst-case wall time (seconds) the sidecar worker may spend before it kills the job."""
+    try:
+        ms = max(50, min(int(timeout_ms), WORKER_MAX_TIMEOUT_MS))
+    except (TypeError, ValueError):
+        ms = 10000
+    return ms / 1000.0 + WORKER_HARD_TIMEOUT_GRACE_SECONDS
+
+
+def _build_httpx_timeout(eff_timeout: float, worker_timeout_ms: Any = None) -> httpx.Timeout:
+    """Client timeouts; read timeout is strictly greater than the worker hard timeout (>= +5s)."""
     capped = max(0.5, min(float(eff_timeout), MAX_TIMEOUT_SECONDS))
+    if worker_timeout_ms is None:
+        worker_timeout_ms = int(min(capped, 30.0) * 1000)
+    read = max(
+        capped,
+        _worker_hard_timeout_seconds(worker_timeout_ms) + CLIENT_READ_TIMEOUT_MARGIN_SECONDS,
+    )
     return httpx.Timeout(
         connect=min(5.0, capped),
-        read=capped,
+        read=read,
         write=min(10.0, capped),
         pool=min(5.0, capped),
     )
@@ -436,11 +457,10 @@ class SymExecPlugin:
             if timeout_seconds is None
             else max(0.5, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
         )
-        req_timeout = _build_httpx_timeout(eff_timeout)
-
         request_body: dict[str, Any] = dict(payload) if payload else {}
         request_body["action"] = clean_action
         request_body.setdefault("timeout_ms", int(min(eff_timeout, 30.0) * 1000))
+        req_timeout = _build_httpx_timeout(eff_timeout, request_body["timeout_ms"])
 
         started = self._clock()
         exclude: set[str] = set()

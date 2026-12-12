@@ -946,8 +946,8 @@ def _simplify_mba_bv(
                 best_len = len(c_clean)
                 best_proved = True
 
-    if not best_proved:
-        best_proved = _prove_bv_equivalent(orig_bv, orig_bv, timeout_ms)
+    # NOTE: when no candidate was proved, do NOT report proved_equivalent via a trivial
+    # self-comparison; the unchanged expression is returned with proved_equivalent=False.
 
     return {
         "ok": True,
@@ -1180,8 +1180,13 @@ class SymbolicState:
         # Byte-addressed symbolic memory backed by Z3 Array + concrete fast-path cache
         self.mem: z3.ArrayRef = z3.Array("mem", z3.BitVecSort(self.ptr_bits), z3.BitVecSort(8))
         self.concrete_mem: dict[int, int] = {}
-        self.symbolic_slots: dict[str, z3.BitVecRef] = {}
+        # base_key -> (base_expr, {byte_offset: byte_expr}); exact-alias-safe slot cache
+        self.symbolic_slots: dict[str, tuple[z3.BitVecRef, dict[int, z3.BitVecRef]]] = {}
         self.symbolic_mem_written = False
+        self.saw_unknown_call = False
+        self.unknown_call_count = 0
+        self.havoc_count = 0
+        self._havoc_serial = 0
 
         # Tracking for current instruction (used by backward slicer)
         self._cur_reads: set[str] = set()
@@ -1221,7 +1226,7 @@ class SymbolicState:
                     raw = _parse_hex_bytes(data_v, name=f"memory_writes[{addr_k}]", max_bytes=16_384)
                     self.load_concrete_bytes(addr, raw)
                 elif isinstance(data_v, int):
-                    self.load_concrete_bytes(addr, (data_v & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"))
+                    self.load_concrete_bytes(addr, (data_v & _mask(self.ptr_bits)).to_bytes(self.ptr_bits // 8, "little"))
                 else:
                     raise SymExecInputError(f"unsupported memory_writes value for {addr_k}")
         elif isinstance(memory_writes, list):
@@ -1234,7 +1239,7 @@ class SymbolicState:
                     raw = _parse_hex_bytes(hex_str, name="memory_write.hex", max_bytes=16_384)
                     self.load_concrete_bytes(addr, raw)
                 elif "value" in item:
-                    size = int(item.get("size", 8))
+                    size = int(item.get("size", self.ptr_bits // 8))
                     val = _parse_int(item["value"], name="memory_write.value")
                     self.load_concrete_bytes(addr, (val & _mask(size * 8)).to_bytes(size, "little"))
                 else:
@@ -1351,12 +1356,13 @@ class SymbolicState:
                     val |= self.concrete_mem[(base + i) & _mask(self.ptr_bits)] << (8 * i)
                 return z3.BitVecVal(val, num_bytes * 8)
 
-        # Fast symbolic slot lookup (avoids unreadable nested Store(Store(...)) chains on stack spills)
-        slot_key_base = str(simp_addr)
-        slot_bytes = [self.symbolic_slots.get(f"{slot_key_base}:{i}") for i in range(num_bytes)]
-        if all(b is not None for b in slot_bytes):
-            ordered = [b for b in reversed(slot_bytes) if b is not None]
-            return ordered[0] if len(ordered) == 1 else z3.Concat(*ordered)
+        # Fast symbolic slot lookup (exact base match; stale/aliased slots are invalidated on write)
+        entry = self.symbolic_slots.get(str(simp_addr))
+        if entry is not None:
+            slot_bytes = [entry[1].get(i) for i in range(num_bytes)]
+            if all(b is not None for b in slot_bytes):
+                ordered = [b for b in reversed(slot_bytes) if b is not None]
+                return ordered[0] if len(ordered) == 1 else z3.Concat(*ordered)
 
         # Little-endian byte assembly from Z3 Array
         byte_exprs = [
@@ -1365,6 +1371,31 @@ class SymbolicState:
         ]
         return byte_exprs[0] if num_bytes == 1 else z3.Concat(*byte_exprs)
 
+    def _invalidate_slots(self, simp_addr: z3.BitVecRef, num_bytes: int) -> None:
+        """Drop cached symbolic slots that the write [simp_addr, +num_bytes) overwrites or may alias."""
+        for key in list(self.symbolic_slots):
+            base_expr, bytes_map = self.symbolic_slots[key]
+            delta = z3.simplify(simp_addr - base_expr)
+            if not z3.is_bv_value(delta):
+                del self.symbolic_slots[key]  # unknown aliasing -> be conservative
+                continue
+            d = delta.as_long()
+            if d >= (1 << (self.ptr_bits - 1)):
+                d -= 1 << self.ptr_bits
+            # slot byte j lives at base+j; write covers base+d .. base+d+num_bytes-1
+            for j in [j for j in bytes_map if d <= j < d + num_bytes]:
+                del bytes_map[j]
+            if not bytes_map:
+                del self.symbolic_slots[key]
+
+    def havoc_memory(self) -> None:
+        """Replace memory with a fresh unconstrained array (unknown side effects)."""
+        self._havoc_serial += 1
+        self.mem = z3.Array(f"mem_havoc_{self._havoc_serial}", z3.BitVecSort(self.ptr_bits), z3.BitVecSort(8))
+        self.concrete_mem = {}
+        self.symbolic_slots = {}
+        self.symbolic_mem_written = True
+
     def write_mem(self, addr: z3.BitVecRef, val: z3.BitVecRef, num_bytes: int, *, track: bool = True) -> None:
         if track:
             self._cur_writes_mem = True
@@ -1372,6 +1403,7 @@ class SymbolicState:
         val_bv = _to_bv(val, num_bytes * 8)
         simp_addr = z3.simplify(addr_bv)
         simp_val = z3.simplify(val_bv)
+        self._invalidate_slots(simp_addr, num_bytes)
         if z3.is_bv_value(simp_addr) and z3.is_bv_value(simp_val):
             base = simp_addr.as_long()
             v_int = simp_val.as_long()
@@ -1383,11 +1415,28 @@ class SymbolicState:
             return
 
         self.symbolic_mem_written = True
-        slot_key_base = str(simp_addr)
+        entry = self.symbolic_slots.setdefault(str(simp_addr), (simp_addr, {}))
         for i in range(num_bytes):
             byte_val = z3.simplify(z3.Extract(8 * i + 7, 8 * i, simp_val))
-            self.symbolic_slots[f"{slot_key_base}:{i}"] = byte_val
+            entry[1][i] = byte_val
             self.mem = z3.Store(self.mem, addr_bv + z3.BitVecVal(i, self.ptr_bits), byte_val)
+
+    def fresh_havoc_reg(self, name: str, tag: str) -> None:
+        """Write a fresh unconstrained symbolic value to register ``name`` (tracked as a write)."""
+        canon, width, _off = self._reg_info(name)
+        if canon is None or canon in ("xzr", "wzr", "pc", "rip", "eip", "r15"):
+            return
+        self.havoc_count += 1
+        self.write_reg(name, z3.BitVec(f"{tag}_{canon}_{self._havoc_serial_next()}", width or self.ptr_bits))
+
+    def _havoc_serial_next(self) -> int:
+        self._havoc_serial += 1
+        return self._havoc_serial
+
+    def havoc_flags(self) -> None:
+        for k in ("N", "Z", "C", "V"):
+            self.flags[k] = z3.Bool(f"havoc_flag_{k}_{self._havoc_serial_next()}")
+        self._cur_writes.add("FLAGS")
 
     def set_flags_add(self, a: z3.BitVecRef, b: z3.BitVecRef, res: z3.BitVecRef) -> None:
         zero = z3.BitVecVal(0, res.size())
@@ -1531,6 +1580,8 @@ class SymbolicLifter:
         else:
             is_branch, pred, supported = self._lift_x86(insn)
 
+        self._post_step_soundness(insn, supported)
+
         self.steps.append(
             TraceStep(
                 index=idx,
@@ -1546,6 +1597,82 @@ class SymbolicLifter:
             )
         )
         return is_branch, pred
+
+    # ---------------- Soundness: calls & unsupported instructions ----------------
+
+    _CALL_MNEMONICS = {
+        "arm64": frozenset({"bl", "blr", "blraa", "blrab", "blraaz", "blrabz"}),
+        "arm": frozenset({"bl", "blx"}),
+        "thumb": frozenset({"bl", "blx"}),
+        "x86": frozenset({"call"}),
+        "x86_64": frozenset({"call"}),
+    }
+    _SYSCALL_MNEMONICS = frozenset({"svc", "syscall", "sysenter", "int", "swi"})
+
+    def _caller_saved(self) -> list[str]:
+        arch = self.state.arch
+        if arch == "arm64":
+            return [f"x{i}" for i in range(19)]
+        if arch in ("arm", "thumb"):
+            return ["r0", "r1", "r2", "r3", "r12", "r14"]
+        if arch == "x86_64":
+            return ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
+        return ["eax", "ecx", "edx"]
+
+    _NO_REG_DEST_MNEMONICS = frozenset(
+        {"str", "stur", "strb", "sturb", "strh", "sturh", "stp", "stnp", "stlr", "stlrb", "stlrh",
+         "cmp", "cmn", "tst", "teq", "fcmp", "fcmpe", "ccmp", "ccmn", "push", "test", "b", "br", "ret",
+         "cbz", "cbnz", "tbz", "tbnz", "jmp"}
+    )
+
+    def _post_step_soundness(self, insn: DisasmInsn, supported: bool) -> None:
+        st = self.state
+        m = insn.mnemonic.lower().split(".")[0] if st.arch in ("arm", "thumb") else insn.mnemonic.lower()
+        if m in self._CALL_MNEMONICS.get(st.arch, frozenset()):
+            st.saw_unknown_call = True
+            st.unknown_call_count += 1
+            for reg in self._caller_saved():
+                st.fresh_havoc_reg(reg, f"call{self._cur_step_idx}")
+            st.havoc_flags()
+            return
+        if m in self._SYSCALL_MNEMONICS:
+            st.saw_unknown_call = True
+            st.unknown_call_count += 1
+            for reg in self._caller_saved():
+                st.fresh_havoc_reg(reg, f"sys{self._cur_step_idx}")
+            st.havoc_flags()
+            st.havoc_memory()
+            return
+        if supported:
+            return
+
+        # Unrecognized / unsupported instruction: taint every plausible destination
+        # with fresh unconstrained values instead of leaving stale pre-instruction state.
+        ops = _split_operands(insn.op_str)
+        if self._cur_skip_reason is None:
+            self._cur_skip_reason = "unsupported_instruction"
+        if m in ("ldp", "ldnp", "ldpsw", "ldaxp", "ldxp", "xchg", "xadd", "cmpxchg"):
+            dests = [o for o in ops[:2]]
+        elif m in self._NO_REG_DEST_MNEMONICS:
+            dests = []
+        elif ops:
+            dests = [ops[0]]
+        else:
+            dests = []
+        for d in dests:
+            canon, _w, _o = st._reg_info(d)
+            if canon is not None:
+                st.fresh_havoc_reg(d, f"havoc{self._cur_step_idx}")
+        # Writeback / memory side effects
+        is_store = m in ("str", "stur", "strb", "sturb", "strh", "sturh", "stp", "stnp", "stlr", "stlrb", "stlrh", "push")
+        if is_store or (ops and ("[" in ops[0] and st.arch in ("x86", "x86_64"))):
+            st.havoc_memory()
+        # Flags are unknown after any unsupported instruction
+        st.havoc_flags()
+        # Stack pointer writeback on push/pop-like unknowns
+        if m in ("push", "pop", "ldm", "stm", "ldmia", "stmdb", "stmia", "ldmdb"):
+            sp = "sp" if st.arch in ("arm64", "arm", "thumb") else ("rsp" if st.arch == "x86_64" else "esp")
+            st.fresh_havoc_reg(sp, f"havoc{self._cur_step_idx}")
 
     # ---------------- ARM64 Lifter ----------------
 
@@ -2427,8 +2554,8 @@ def prove_opaque(payload: dict[str, Any]) -> dict[str, Any]:
 
     state = SymbolicState(
         arch=arch,
-        concrete_state=payload.get("concrete_state"),
-        memory_writes=payload.get("memory_writes"),
+        concrete_state=_payload_regs(payload),
+        memory_writes=_payload_mem(payload),
     )
     lifter = SymbolicLifter(state)
 
@@ -2506,6 +2633,14 @@ def prove_opaque(payload: dict[str, Any]) -> dict[str, Any]:
         "taken_witness": taken_witness,
         "not_taken_witness": not_taken_witness,
         "insns_executed": executed,
+        "saw_unknown_call": state.saw_unknown_call,
+        "unknown_call_count": state.unknown_call_count,
+        "havoc_count": state.havoc_count,
+        "confidence": (
+            "medium"
+            if verdict in ("ALWAYS_TAKEN", "NEVER_TAKEN") and (state.saw_unknown_call or state.havoc_count)
+            else ("high" if verdict != "UNKNOWN" else "low")
+        ),
     }
 
 
@@ -2577,8 +2712,8 @@ def solve_path(payload: dict[str, Any]) -> dict[str, Any]:
 
     state = SymbolicState(
         arch=arch,
-        concrete_state=payload.get("concrete_state"),
-        memory_writes=payload.get("memory_writes"),
+        concrete_state=_payload_regs(payload),
+        memory_writes=_payload_mem(payload),
         symbolic_vars=symbolic_vars,
     )
     lifter = SymbolicLifter(state)
@@ -2626,6 +2761,32 @@ def solve_path(payload: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _payload_regs(payload: dict[str, Any]) -> Any:
+    merged: dict[str, Any] = {}
+    for key in ("initial_regs", "concrete_state"):
+        val = payload.get(key)
+        if isinstance(val, dict):
+            merged.update(val)
+        elif val is not None:
+            return val  # let SymbolicState raise a clear validation error
+    return merged or None
+
+
+def _payload_mem(payload: dict[str, Any]) -> Any:
+    items: list[Any] = []
+    for key in ("initial_memory", "memory_writes"):
+        val = payload.get(key)
+        if val is None:
+            continue
+        if isinstance(val, dict):
+            items.extend({"address": k, **({"hex": v} if isinstance(v, str) else {"value": v})} for k, v in val.items())
+        elif isinstance(val, list):
+            items.extend(val)
+        else:
+            return val
+    return items or None
+
+
 def _parse_trace_input(payload: dict[str, Any]) -> tuple[list[DisasmInsn], str]:
     max_insns = payload.get("max_insns", DEFAULT_TRACE_INSNS)
     try:
@@ -2642,12 +2803,28 @@ def _parse_trace_input(payload: dict[str, Any]) -> tuple[list[DisasmInsn], str]:
         for idx, entry in enumerate(trace[:max_insns]):
             if not isinstance(entry, dict):
                 raise SymExecInputError(f"trace[{idx}] must be a dict")
-            addr = _parse_int(entry.get("address", idx * 4), name=f"trace[{idx}].address")
+            raw_addr = entry.get("address", entry.get("pc", entry.get("addr", idx * 4)))
+            addr = _parse_int(raw_addr, name=f"trace[{idx}].address")
             mnemonic = str(entry.get("mnemonic", "")).strip().lower()
             op_str = str(entry.get("op_str", "")).strip()
             if not mnemonic:
+                # unidbg trace format: {pc, insn: "mov x0, #1"} or "insn"/"disasm"/"text"
+                text = entry.get("insn", entry.get("disasm", entry.get("text")))
+                if isinstance(text, str) and text.strip():
+                    parts = text.strip().split(None, 1)
+                    mnemonic = parts[0].lower()
+                    op_str = parts[1].strip() if len(parts) > 1 else ""
+            if not mnemonic:
                 raise SymExecInputError(f"trace[{idx}] missing mnemonic")
-            insns.append(DisasmInsn(address=addr, mnemonic=mnemonic, op_str=op_str, size=4))
+            size = 4
+            bx = entry.get("bytes_hex", entry.get("bytes"))
+            if isinstance(bx, str) and bx.strip():
+                nbytes = len(bx.strip().replace(" ", "").removeprefix("0x")) // 2
+                if 1 <= nbytes <= 15:
+                    size = nbytes
+            elif isinstance(entry.get("size"), int) and 1 <= entry["size"] <= 15:
+                size = entry["size"]
+            insns.append(DisasmInsn(address=addr, mnemonic=mnemonic, op_str=op_str, size=size))
         return insns, arch
 
     if payload.get("code_hex") is not None:
@@ -2672,8 +2849,8 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
     insns, arch = _parse_trace_input(payload)
     state = SymbolicState(
         arch=arch,
-        concrete_state=payload.get("concrete_state"),
-        memory_writes=payload.get("memory_writes"),
+        concrete_state=_payload_regs(payload),
+        memory_writes=_payload_mem(payload),
     )
 
     # Validate target_reg up-front against the arch register model BEFORE lifting
@@ -2726,7 +2903,7 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
         proved_eq = mba_res["proved_equivalent"]
     except SymExecInputError:
         simplified_expr = raw_expr
-        proved_eq = True
+        proved_eq = False
 
     sliced_insns = [
         {
@@ -2773,6 +2950,11 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
                     f"in linear_window mode; PC advances linearly and window-end PC is NOT the branch target"
                 )
 
+    if state.saw_unknown_call:
+        warnings.append(
+            f"Encountered {state.unknown_call_count} call instruction(s); caller-saved registers were "
+            f"clobbered with fresh symbolic values (memory side effects of callees are not modelled)"
+        )
     if skipped_instructions:
         warnings.append(
             f"Skipped {len(skipped_instructions)} unsupported/SIMD/FP instruction(s); "
@@ -2797,6 +2979,7 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
         "total_insns": len(lifter.steps),
         "sliced_insns": sliced_insns,
         "skipped_instructions": skipped_instructions,
+        "saw_unknown_call": state.saw_unknown_call,
         "warnings": warnings,
     }
 
@@ -2839,8 +3022,8 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
     sym_vars = [index_reg] if isinstance(index_reg, str) and index_reg.strip() else None
     state = SymbolicState(
         arch=arch,
-        concrete_state=payload.get("concrete_state"),
-        memory_writes=payload.get("memory_writes"),
+        concrete_state=_payload_regs(payload),
+        memory_writes=_payload_mem(payload),
         symbolic_vars=sym_vars,
     )
     target_canon, _tw, _toff = state._reg_info(target_reg)
@@ -2893,7 +3076,7 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
             run_st = SymbolicState(
                 arch=arch,
                 concrete_state=c_state,
-                memory_writes=payload.get("memory_writes"),
+                memory_writes=_payload_mem(payload),
             )
             if table_bytes is not None and table_base is not None:
                 run_st.load_concrete_bytes(table_base, table_bytes)

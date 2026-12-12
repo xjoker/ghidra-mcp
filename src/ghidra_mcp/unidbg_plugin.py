@@ -19,6 +19,7 @@ from collections.abc import Callable, Mapping
 import copy
 from dataclasses import dataclass, field
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -158,11 +159,14 @@ def _env_float(
     return value
 
 
-def _build_httpx_timeout(eff_timeout: float) -> httpx.Timeout:
+CLIENT_TIMEOUT_MARGIN_SECONDS = 5.0
+
+
+def _build_httpx_timeout(eff_timeout: float, *, read_margin: float = 0.0) -> httpx.Timeout:
     capped = max(0.5, min(float(eff_timeout), MAX_TIMEOUT_SECONDS))
     return httpx.Timeout(
         connect=min(5.0, capped),
-        read=capped,
+        read=capped + max(0.0, float(read_margin)),
         write=min(10.0, capped),
         pool=min(5.0, capped),
     )
@@ -602,7 +606,23 @@ def _build_idempotent_cache_key(
     args_hash = _stable_json_hash(args_parts) if args_parts else ""
     rules_obj = payload.get("rules")
     rules_hash = _stable_json_hash(rules_obj) if rules_obj else ""
-    return (identity, arch, platform, profile, action, entry, args_hash, rules_hash)
+    # limits（max_instructions / timeout_ms ...）必须入键：提高上限重试绝不命中被截断的旧缓存
+    limits_obj = payload.get("limits")
+    limits_hash = _stable_json_hash(limits_obj) if limits_obj else ""
+    backend = str(payload.get("backend") or "").strip().lower()
+    return (identity, arch, platform, profile, action, entry, args_hash, rules_hash, limits_hash, backend)
+
+
+async def _apply_result_transform(
+    result: dict[str, Any],
+    transform: Callable[[dict[str, Any]], Any] | None,
+) -> dict[str, Any]:
+    if transform is None:
+        return result
+    out = transform(result)
+    if inspect.isawaitable(out):
+        out = await out
+    return out if isinstance(out, dict) else result
 
 
 class UnidbgPlugin:
@@ -688,8 +708,10 @@ class UnidbgPlugin:
                     )
             return list(self._workers.values())
 
-    def _build_client(self, slot: _WorkerSlot, timeout_seconds: float) -> httpx.AsyncClient:
-        timeout = _build_httpx_timeout(timeout_seconds)
+    def _build_client(
+        self, slot: _WorkerSlot, timeout_seconds: float, *, read_margin: float = 0.0
+    ) -> httpx.AsyncClient:
+        timeout = _build_httpx_timeout(timeout_seconds, read_margin=read_margin)
         if slot.sock_path is not None:
             transport = httpx.AsyncHTTPTransport(uds=str(slot.sock_path))
             return httpx.AsyncClient(
@@ -840,6 +862,7 @@ class UnidbgPlugin:
         sha256: str | None = None,
         package_name: str | None = None,
         timeout_seconds: float | None = None,
+        result_transform: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
         """向空闲且健康的 unidbg worker 派发单次仿真作业（含幂等动作 singleflight 合并与短 TTL 缓存）。"""
 
@@ -865,7 +888,8 @@ class UnidbgPlugin:
 
         cache_key = _build_idempotent_cache_key(payload, sha256=norm_sha)
         if cache_key is None:
-            return await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
+            res = await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
+            return await _apply_result_transform(res, result_transform)
 
         cached = self._cache_get(cache_key)
         if cached is not None:
@@ -898,6 +922,8 @@ class UnidbgPlugin:
         wall_start = time.time()
         try:
             result = await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
+            # 在缓存/共享给并发等待者之前先完成 outbox 入库，保证共享的是 file_id 而非已被 unlink 的路径
+            result = await _apply_result_transform(result, result_transform)
         except BaseException as exc:
             record_sidecar_audit(
                 engine="unidbg",
@@ -982,7 +1008,10 @@ class UnidbgPlugin:
             attempt_idx += 1
 
             try:
-                async with self._build_client(slot, eff_timeout) as client:
+                # 客户端读超时 = worker 作业超时 + 余量，避免与 worker 自身超时赛跑
+                async with self._build_client(
+                    slot, eff_timeout, read_margin=CLIENT_TIMEOUT_MARGIN_SECONDS
+                ) as client:
                     response = await client.post("/v1/jobs", json=current_payload)
             except httpx.ReadTimeout:
                 # 样本级执行超时：不触发断路器！

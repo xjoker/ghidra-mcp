@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -70,6 +72,9 @@ _SUPPORTED_BACKENDS = frozenset({"dynarmic", "unicorn2"})
 _SUPPORTED_ADDRESS_SPACES = frozenset({"auto", "ghidra_va", "runtime_va", "offset"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list", "help"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
+_FAILED_JOB_STATUSES = frozenset(
+    {"timeout", "quarantined", "crash", "segfault", "sigsegv", "worker_crash", "oom", "client_error"}
+)
 _MAX_BR_OFFSETS = 256
 _MAX_HITS_PER_SITE = 4096
 _MAX_SETUP_CALLS = 64
@@ -414,6 +419,19 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
             },
         },
         "argument_conventions": {
+            "schema": {
+                "call_args_types": sorted(_ALLOWED_ARG_TYPES),
+                "args_keys": sorted(_ALLOWED_EXTRA_KEYS),
+                "pre_state_keys": sorted(_PRE_STATE_KEYS),
+                "native_hooks_kinds": list(_NATIVE_HOOK_KINDS),
+                "bytes_prefill_keys": list(_BYTES_VALUE_KEYS),
+                "note": (
+                    "未知 args 键 / call_args type 会被显式拒绝；memory_writes=[{address, value_hex|value_b64}]，"
+                    "pre_state={memory_writes, registers}，native_hooks={replace|tap|set|skip:[{address,...}]}，"
+                    "thumb/deterministic_env 透传；dump 支持 address/size 或 dump_address/dump_size；"
+                    "响应含 materialized_args / hook_events。"
+                ),
+            },
             "top_level_secondary_args": (
                 "br_offsets / br_regs / max_hits_per_site / setup_calls / stop_on_setup_error / "
                 "dump_address / dump_size / read_memory / capture_dirty 均支持直接置顶层或置于 args 字典内；"
@@ -1595,6 +1613,247 @@ def _normalize_max_trace_entries(raw: Any) -> int | None:
     return raw
 
 
+_ALLOWED_ARG_TYPES = frozenset(
+    {
+        "int", "long", "ptr", "str", "cstr", "buffer", "bytes", "hex", "base64", "out_buf", "null",
+        "jni_env", "jstring", "jbytearray", "jintarray", "jobjectarray", "jstringarray",
+    }
+)
+_BYTES_ARG_TYPES = frozenset({"buffer", "bytes", "hex", "base64", "out_buf", "jbytearray"})
+_BYTES_VALUE_KEYS = ("value_hex", "hex", "value_b64", "base64", "value")
+_ALLOWED_EXTRA_KEYS = frozenset(
+    {
+        "topic", "all", "sha256", "key", "op", "rules", "rule", "merge", "entry", "call_args", "batch_args",
+        "open", "br_offsets", "br_regs", "max_hits_per_site", "setup_calls", "stop_on_setup_error",
+        "dump_address", "dump_size", "read_memory", "capture_dirty", "trace_mode", "trace_include_init",
+        "max_trace_entries", "address_space", "ghidra_image_base", "arch", "platform", "target", "file_id",
+        "apk_path", "member", "package_name", "profile", "limits", "backend", "ingest_on_error",
+        "address", "size", "module", "jni_class", "jni_method",
+        "memory_writes", "pre_state", "native_hooks", "thumb", "deterministic_env",
+    }
+)
+_PRE_STATE_KEYS = frozenset({"memory_writes", "registers"})
+_NATIVE_HOOK_KINDS = ("replace", "tap", "set", "skip")
+_MAX_MEMORY_WRITES = 256
+_MAX_NATIVE_HOOKS = 256
+
+
+def _decode_bytes_field(item: Mapping[str, Any], where: str) -> bytes | None:
+    """从 value_hex/hex/value_b64/base64/value 中解出字节；均缺省返回 None。"""
+
+    for key in _BYTES_VALUE_KEYS:
+        raw = item.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw)
+        if not isinstance(raw, str):
+            raise ToolInputError("字节预填字段必须为字符串")
+        text = raw.strip()
+        if key in {"value_hex", "hex"} or (key == "value" and _looks_hex(text)):
+            body = text[2:] if text.lower().startswith("0x") else text
+            try:
+                return bytes.fromhex(body)
+            except ValueError:
+                raise ToolInputError("字节预填字段不是合法十六进制（hex/value_hex）") from None
+        if key in {"value_b64", "base64"}:
+            try:
+                return base64.b64decode(text, validate=True)
+            except (ValueError, binascii.Error):
+                raise ToolInputError("字节预填字段不是合法 base64（base64/value_b64）") from None
+        return text.encode("utf-8")
+    return None
+
+
+def _looks_hex(text: str) -> bool:
+    return text.lower().startswith("0x") and len(text) > 2 and len(text) % 2 == 0
+
+
+def _validate_call_arg(arg: Any, path: str) -> Any:
+    """递归校验 call_args 描述符：未知 type / 非法预填一律显式拒绝，不静默丢弃。"""
+
+    if isinstance(arg, Mapping):
+        if "type" in arg:
+            raw_type = arg.get("type")
+            norm = str(raw_type).strip().lower() if isinstance(raw_type, str) else ""
+            if norm not in _ALLOWED_ARG_TYPES:
+                available = ", ".join(sorted(_ALLOWED_ARG_TYPES))
+                raise ToolInputError(f"call_args 描述符 type 不受支持，可选：{available}")
+            out = dict(arg)
+            out["type"] = norm
+            if norm in _BYTES_ARG_TYPES:
+                data = _decode_bytes_field(out, path)
+                if norm == "out_buf":
+                    size = out.get("size")
+                    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
+                        raise ToolInputError("out_buf.size 必须为正整数")
+                    if data is not None:
+                        for k in _BYTES_VALUE_KEYS:
+                            out.pop(k, None)
+                        out["value_hex"] = data.hex()
+                        if size is None or size < len(data):
+                            out["size"] = len(data)
+                    elif size is None:
+                        raise ToolInputError("out_buf 必须提供 size 或预填值（value_hex/hex/value_b64/base64/value）")
+                elif norm in {"buffer", "bytes", "hex", "base64"} and data is None:
+                    raise ToolInputError("buffer/bytes/hex/base64 描述符必须提供 value_hex/hex/value_b64/base64/value 之一")
+            for ek in ("elements", "values"):
+                if isinstance(out.get(ek), list) and ek == "elements":
+                    out[ek] = [_validate_call_arg(e, f"{path}.elements[{i}]") for i, e in enumerate(out[ek])]
+            return out
+        return dict(arg)
+    if isinstance(arg, list):
+        return [_validate_call_arg(e, f"{path}[{i}]") for i, e in enumerate(arg)]
+    return arg
+
+
+def _normalize_call_args(raw: Any) -> list[Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return None
+    return [_validate_call_arg(a, f"call_args[{i}]") for i, a in enumerate(raw)]
+
+
+def _validate_extra_keys(extra: Mapping[str, Any]) -> None:
+    unknown = sorted(str(k) for k in extra if k not in _ALLOWED_EXTRA_KEYS)
+    if unknown:
+        allowed = ", ".join(sorted(_ALLOWED_EXTRA_KEYS))
+        available = allowed
+        value = ", ".join(unknown)
+        raise ToolInputError(f"args 含未知键 {value}，可选：{available}")
+
+
+def _normalize_memory_writes(raw: Any, where: str = "memory_writes") -> list[dict[str, Any]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ToolInputError("memory_writes 必须为列表，元素形如 {address, value_hex|value_b64|value}")
+    if len(raw) > _MAX_MEMORY_WRITES:
+        raise ToolInputError("memory_writes 条目数超过上限（256）")
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw):
+        label = f"{where}[{i}]"
+        if not isinstance(item, Mapping):
+            raise ToolInputError("memory_writes / native_hooks 元素必须为 JSON 对象")
+        unknown = sorted(str(k) for k in item if k not in {"address", *_BYTES_VALUE_KEYS})
+        if unknown:
+            value = ", ".join(unknown)
+            raise ToolInputError(f"memory_writes 元素含未知键 {value}（仅允许 address 与字节预填键）")
+        if item.get("address") is None:
+            raise ToolInputError("memory_writes / native_hooks 元素必须提供 address")
+        addr = _parse_memory_address(item["address"])
+        data = _decode_bytes_field(item, label)
+        if data is None or not data:
+            raise ToolInputError("memory_writes 元素必须提供非空 value_hex/hex/value_b64/base64/value")
+        out.append({"address": f"0x{addr:x}", "value_hex": data.hex()})
+    return out
+
+
+def _normalize_registers(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ToolInputError("pre_state.registers 必须为 {寄存器名: 整数/十六进制字符串} 对象")
+    out: dict[str, Any] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ToolInputError("pre_state.registers 的寄存器名必须为非空字符串")
+        out[name.strip().lower()] = f"0x{_parse_memory_address(value):x}"
+    return out
+
+
+def _normalize_pre_state(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ToolInputError("pre_state 必须为 JSON 对象（memory_writes / registers）")
+    unknown = sorted(str(k) for k in raw if k not in _PRE_STATE_KEYS)
+    if unknown:
+        value = ", ".join(unknown)
+        raise ToolInputError(f"pre_state 含未知键 {value}，可选：memory_writes, registers")
+    out: dict[str, Any] = {}
+    if raw.get("memory_writes") is not None:
+        out["memory_writes"] = _normalize_memory_writes(raw["memory_writes"], "pre_state.memory_writes")
+    if raw.get("registers") is not None:
+        out["registers"] = _normalize_registers(raw["registers"])
+    return out
+
+
+def _normalize_native_hooks(raw: Any) -> dict[str, list[dict[str, Any]]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ToolInputError("native_hooks 必须为 {replace|tap|set|skip: [...]} 对象")
+    unknown = sorted(str(k) for k in raw if k not in _NATIVE_HOOK_KINDS)
+    if unknown:
+        value = ", ".join(unknown)
+        raise ToolInputError(f"native_hooks 含未知类别 {value}，可选：replace, tap, set, skip")
+    out: dict[str, list[dict[str, Any]]] = {}
+    total = 0
+    for kind in _NATIVE_HOOK_KINDS:
+        items = raw.get(kind)
+        if items is None:
+            continue
+        if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+            raise ToolInputError("native_hooks 各类别（replace/tap/set/skip）必须为列表")
+        norm_items: list[dict[str, Any]] = []
+        for i, item in enumerate(items):
+            label = f"native_hooks.{kind}[{i}]"
+            if not isinstance(item, Mapping):
+                if kind == "skip":
+                    item = {"address": item}
+                else:
+                    raise ToolInputError("native_hooks 元素必须为包含 address 的 JSON 对象")
+            if item.get("address") is None:
+                raise ToolInputError("memory_writes / native_hooks 元素必须提供 address")
+            entry = dict(item)
+            entry["address"] = f"0x{_parse_memory_address(item['address']):x}"
+            if isinstance(entry.get("registers"), Mapping):
+                entry["registers"] = _normalize_registers(entry["registers"])
+            norm_items.append(entry)
+        total += len(norm_items)
+        out[kind] = norm_items
+    if total > _MAX_NATIVE_HOOKS:
+        raise ToolInputError("native_hooks 总数超过上限（256）")
+    return out
+
+
+def _normalize_emulation_options(extra: Mapping[str, Any]) -> dict[str, Any]:
+    """memory_writes / pre_state / native_hooks / thumb / deterministic_env 单点校验。"""
+
+    opts: dict[str, Any] = {}
+    mw = _normalize_memory_writes(extra.get("memory_writes"))
+    if mw is not None:
+        opts["memory_writes"] = mw
+    ps = _normalize_pre_state(extra.get("pre_state"))
+    if ps is not None:
+        opts["pre_state"] = ps
+    nh = _normalize_native_hooks(extra.get("native_hooks"))
+    if nh is not None:
+        opts["native_hooks"] = nh
+    if extra.get("thumb") is not None:
+        if not isinstance(extra["thumb"], bool):
+            raise ToolInputError("thumb 必须为布尔值")
+        opts["thumb"] = extra["thumb"]
+    env = extra.get("deterministic_env")
+    if env is not None:
+        if not isinstance(env, (bool, Mapping)):
+            raise ToolInputError("deterministic_env 必须为布尔值或配置对象")
+        opts["deterministic_env"] = dict(env) if isinstance(env, Mapping) else env
+    return opts
+
+
+def _normalize_dump_range(extra: Mapping[str, Any]) -> tuple[Any, Any]:
+    """dump 的 address/size 与 dump_address/dump_size 别名归一（address/size 优先）。"""
+
+    addr = extra.get("address") if extra.get("address") is not None else extra.get("dump_address")
+    size = extra.get("size") if extra.get("size") is not None else extra.get("dump_size")
+    if addr is not None:
+        addr = f"0x{_parse_memory_address(addr):x}"
+    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
+        raise ToolInputError("dump size/dump_size 必须为正整数")
+    return addr, size
+
+
 def _build_job_spec(
     *,
     action: str,
@@ -1625,6 +1884,7 @@ def _build_job_spec(
     dump_size: int | None = None,
     address_space: str | None = None,
     ghidra_image_base: int | None = None,
+    options: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "action": action,
@@ -1684,6 +1944,8 @@ def _build_job_spec(
     for passthrough in ("address", "size", "module", "jni_class", "jni_method"):
         if passthrough in extra and extra[passthrough] is not None:
             spec[passthrough] = extra[passthrough]
+    if options:
+        spec.update(copy.deepcopy(dict(options)))
     if action == "dump":
         if "address" not in spec and dump_address is not None:
             spec["address"] = dump_address
@@ -2146,8 +2408,11 @@ async def _dispatch_unidbg_action(
             merge=merge_flag,
         )
 
+    _validate_extra_keys(extra)
     eff_entry = entry or (str(extra["entry"]) if extra.get("entry") else None)
-    eff_call_args = call_args if call_args is not None else extra.get("call_args")
+    eff_call_args = _normalize_call_args(call_args if call_args is not None else extra.get("call_args"))
+    if isinstance(extra.get("batch_args"), list) and batch_args is None:
+        batch_args = [_validate_call_arg(a, f"batch_args[{i}]") if isinstance(a, (Mapping, list)) else a for i, a in enumerate(extra["batch_args"])]
     eff_batch_args = batch_args if batch_args is not None else extra.get("batch_args")
     eff_open = bool(open or extra.get("open", False))
     eff_br_offsets_raw = extra.get("br_offsets")
@@ -2248,11 +2513,12 @@ async def _dispatch_unidbg_action(
         base_limits["max_trace_entries"] = norm_max_trace_entries
     eff_limits: dict[str, Any] | None = base_limits if base_limits else None
 
-    eff_dump_address = extra.get("dump_address")
-    eff_dump_size = extra.get("dump_size")
+    emulation_options = _normalize_emulation_options(extra)
+    eff_dump_address, eff_dump_size = _normalize_dump_range(extra)
+    if eff_dump_address is not None:
+        extra["address"] = eff_dump_address
     if eff_dump_size is not None:
-        if isinstance(eff_dump_size, bool) or not isinstance(eff_dump_size, int) or eff_dump_size <= 0:
-            raise ToolInputError("dump_size 必须为正整数")
+        extra["size"] = eff_dump_size
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
@@ -2312,6 +2578,7 @@ async def _dispatch_unidbg_action(
         dump_size=eff_dump_size,
         address_space=norm_address_space,
         ghidra_image_base=eff_ghidra_image_base,
+        options=emulation_options,
     )
 
     eff_package_name = (
@@ -2328,14 +2595,35 @@ async def _dispatch_unidbg_action(
     if eff_package_name and "package_name" not in spec:
         spec["package_name"] = eff_package_name
 
+    ingest_on_error = bool(extra.get("ingest_on_error", False))
+
+    def _should_ingest(res: Mapping[str, Any]) -> bool:
+        status = str(res.get("status") or "").strip().lower()
+        succeeded = bool(res.get("ok")) and status not in _FAILED_JOB_STATUSES
+        return not res.get("quarantined") and (succeeded or ingest_on_error)
+
+    async def _ingest_before_share(res: dict[str, Any]) -> dict[str, Any]:
+        # unpack 结果会被 TTL 缓存 / singleflight 共享：必须在共享前入库，否则后来者拿到已 unlink 的 outbox 路径
+        if not _should_ingest(res) or res.get("ingested_files"):
+            return res
+        stored = await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, res)
+        if stored:
+            res["ingested_files"] = stored
+            res["file_id"] = stored[0]["file_id"]
+        return res
+
     # 严格锁外：此处绝不持有任何 ProgramLocks！
     result = await plugin.execute_job(
         spec,
         sha256=resolved.sha256,
         package_name=eff_package_name,
         timeout_seconds=timeout_seconds,
+        result_transform=_ingest_before_share if act == "unpack" else None,
     )
     annotate_backend_fallback_degraded(spec, result)
+    for _resp_key in ("materialized_args", "hook_events"):
+        if _resp_key in result and not isinstance(result[_resp_key], list):
+            result[_resp_key] = [result[_resp_key]]
     if arch_auto_corrected is not None:
         result["arch_auto_corrected"] = arch_auto_corrected
     if platform_auto_corrected is not None:
@@ -2374,20 +2662,10 @@ async def _dispatch_unidbg_action(
                 "可将 observed_edges 传入 edit(action='apply_deobfuscation') 写回 Ghidra 间接跳转引用（RefType.COMPUTED_JUMP）",
             )
 
-    ingest_on_error = bool(extra.get("ingest_on_error", False))
-    status_lower = str(result.get("status") or "").strip().lower()
-    job_succeeded = bool(result.get("ok")) and status_lower not in {
-        "timeout",
-        "quarantined",
-        "crash",
-        "segfault",
-        "sigsegv",
-        "worker_crash",
-        "oom",
-        "client_error",
-    }
-    if act in {"dump", "unpack", "call"} and not result.get("quarantined") and (job_succeeded or ingest_on_error):
-        ingested = await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, result)
+    if act in {"dump", "unpack", "call"} and _should_ingest(result):
+        ingested = result.get("ingested_files") or await asyncio.to_thread(
+            _ingest_outbox_files, plugin, file_store, result
+        )
         if ingested:
             result["ingested_files"] = ingested
             result["file_id"] = ingested[0]["file_id"]

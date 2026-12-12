@@ -223,6 +223,84 @@ def _program_image_base(program: Any) -> int | None:
         return None
 
 
+def _extract_ghidra_operand_meta(
+    insn: Any,
+) -> tuple[tuple[str, ...] | None, tuple[dict[str, Any], ...]]:
+    """Extract structured operand representations and metadata from a Ghidra Instruction if available."""
+    get_num = getattr(insn, "getNumOperands", None)
+    if not callable(get_num):
+        return None, ()
+    try:
+        num_ops = int(get_num())
+    except Exception:
+        return None, ()
+    if num_ops <= 0:
+        return None, ()
+
+    get_repr = getattr(insn, "getDefaultOperandRepresentation", None)
+    get_objs = getattr(insn, "getOpObjects", None)
+    op_reprs: list[str] = []
+    meta_list: list[dict[str, Any]] = []
+
+    for i in range(num_ops):
+        op_repr = ""
+        if callable(get_repr):
+            try:
+                raw_r = get_repr(i)
+                if raw_r is not None:
+                    op_repr = str(raw_r).strip()
+            except Exception:
+                op_repr = ""
+        regs: list[str] = []
+        reg_bits: dict[str, int] = {}
+        scalars: list[int] = []
+        addresses: list[int] = []
+        if callable(get_objs):
+            try:
+                objs = get_objs(i) or ()
+            except Exception:
+                objs = ()
+            for obj in objs:
+                get_signed = getattr(obj, "getSignedValue", None)
+                get_unsigned = getattr(obj, "getUnsignedValue", None)
+                get_offset = getattr(obj, "getOffset", None)
+                get_bits = getattr(obj, "getBitLength", None)
+                get_name = getattr(obj, "getName", None)
+                if callable(get_unsigned) or callable(get_signed):
+                    try:
+                        val = int(get_unsigned()) if callable(get_unsigned) else int(get_signed())
+                        scalars.append(val)
+                    except Exception:
+                        pass
+                elif callable(get_offset):
+                    try:
+                        addresses.append(int(get_offset()))
+                    except Exception:
+                        pass
+                elif callable(get_bits) or callable(get_name):
+                    try:
+                        rname = str(get_name()).strip() if callable(get_name) else str(obj).strip()
+                        if rname:
+                            regs.append(rname)
+                            if callable(get_bits):
+                                reg_bits[rname] = int(get_bits())
+                    except Exception:
+                        pass
+        if op_repr:
+            op_reprs.append(op_repr)
+        meta_list.append(
+            {
+                "repr": op_repr,
+                "regs": tuple(regs),
+                "reg_bits": reg_bits,
+                "scalars": tuple(scalars),
+                "addresses": tuple(addresses),
+            }
+        )
+
+    return (tuple(op_reprs) if op_reprs else None), tuple(meta_list)
+
+
 def _extract_basic_blocks_for_strip(
     program: Any, function: Any
 ) -> list[ollvm_strip.BasicBlockNode]:
@@ -257,13 +335,19 @@ def _extract_basic_blocks_for_strip(
                 insn_addr = int(insn.getAddress().getOffset())
                 mnemonic = str(insn.getMnemonicString())
                 full_text = str(insn)
-                operands = full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else ""
+                struct_ops, op_meta = _extract_ghidra_operand_meta(insn)
+                operands: str | tuple[str, ...] = (
+                    struct_ops
+                    if struct_ops is not None
+                    else (full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else "")
+                )
                 insns.append(
                     ollvm_strip.InstructionNode(
                         address=insn_addr,
                         mnemonic=mnemonic,
                         operands=operands,
                         text=full_text,
+                        operand_meta=op_meta,
                     )
                 )
             nodes.append(
@@ -291,19 +375,25 @@ def _extract_basic_blocks_for_strip(
             addr_val = _parse_int_address(insn.getAddress()) or 0
             mnemonic_fn = getattr(insn, "getMnemonicString", None)
             full_text = str(insn)
+            struct_ops, op_meta = _extract_ghidra_operand_meta(insn)
             if callable(mnemonic_fn):
                 mnemonic = str(mnemonic_fn())
-                operands = full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else ""
+                operands = (
+                    struct_ops
+                    if struct_ops is not None
+                    else (full_text[len(mnemonic) :].strip() if full_text.startswith(mnemonic) else "")
+                )
             else:
                 parts = full_text.split(None, 1)
                 mnemonic = parts[0] if parts else ""
-                operands = parts[1] if len(parts) > 1 else ""
+                operands = struct_ops if struct_ops is not None else (parts[1] if len(parts) > 1 else "")
             insns_list.append(
                 ollvm_strip.InstructionNode(
                     address=addr_val,
                     mnemonic=mnemonic,
                     operands=operands,
                     text=full_text,
+                    operand_meta=op_meta,
                 )
             )
     if not insns_list:
@@ -830,6 +920,9 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             )
             t3 = time.perf_counter()
             payload = stripped.to_dict(compact=not bool(include_details))
+            payload["dispatchers_found"] = stripped.dispatchers_found
+            payload["state_storage_kinds"] = list(stripped.state_storage_kinds)
+            payload["evidence_level"] = "static_cfg_recovery"
             t4 = time.perf_counter()
             payload["timings_ms"] = {
                 "extract_ms": round((t1 - t0) * 1000.0, 3),

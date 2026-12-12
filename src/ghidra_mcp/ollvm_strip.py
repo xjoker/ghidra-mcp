@@ -195,6 +195,8 @@ class InstructionNode:
     mnemonic: str
     operands: str | tuple[str, ...] = ""
     text: str = ""
+    operand_meta: tuple[dict[str, Any], ...] = ()
+    pcode_ops: tuple[str, ...] = ()
 
     def display_text(self) -> str:
         if self.text:
@@ -252,7 +254,7 @@ class Edge:
             "evidence": self.evidence,
         }
         if self.state_value is not None:
-            out["state_value"] = f"0x{self.state_value & _MASK32:x}"
+            out["state_value"] = f"0x{self.state_value & _MASK64:x}"
         if self.reason is not None:
             out["reason"] = self.reason
         return out
@@ -316,6 +318,28 @@ class IndirectBranchSite:
 
 
 @dataclass(frozen=True, slots=True)
+class DispatcherInfo:
+    """Summary of a single recovered CFF dispatcher SCC."""
+
+    address: int
+    state_var: str | None
+    state_storage: str  # "reg32" | "reg64" | "stack_slot"
+    case_count: int
+    recovered_edges: int
+    pre_dispatchers: tuple[int, ...] = ()
+    dispatcher_blocks: tuple[int, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "address": f"0x{self.address:x}",
+            "state_var": self.state_var,
+            "state_storage": self.state_storage,
+            "case_count": self.case_count,
+            "recovered_edges": self.recovered_edges,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StrippedCfgResult:
     """Read-only OLLVM CFF/BCF stripping and real-CFG reconstruction result."""
 
@@ -333,6 +357,12 @@ class StrippedCfgResult:
     mermaid: str
     indirect_branches: tuple[IndirectBranchSite, ...] = ()
     obfuscation_pattern: str = "none"
+    dispatchers_found: int = 0
+    dispatchers: tuple[DispatcherInfo, ...] = ()
+
+    @property
+    def state_storage_kinds(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(d.state_storage for d in self.dispatchers if d.state_storage))
 
     def _edge_summary(self) -> dict[str, Any]:
         by_status: Counter[str] = Counter()
@@ -358,6 +388,12 @@ class StrippedCfgResult:
                 "use dynamic emulation trace or targeted disassembly on those sites."
             )
         if self.dispatcher is not None:
+            if self.dispatchers_found > 1:
+                return (
+                    f"Recovered {self.dispatchers_found} CFF dispatchers (primary at 0x{self.dispatcher:x}) "
+                    f"with {len(self.real_blocks)} real blocks; "
+                    "pass include_details=True for full real_blocks and Mermaid CFG."
+                )
             return (
                 f"Recovered CFF dispatcher at 0x{self.dispatcher:x} with {len(self.real_blocks)} real blocks; "
                 "pass include_details=True for full real_blocks and Mermaid CFG."
@@ -371,20 +407,26 @@ class StrippedCfgResult:
 
     def to_dict(self, *, compact: bool = False, max_compact_edges: int = 64) -> dict[str, Any]:
         edge_summary = self._edge_summary()
+        dispatchers_list = [d.to_dict() for d in self.dispatchers]
+        storage_kinds = list(self.state_storage_kinds)
         if compact:
             cap = max(1, int(max_compact_edges))
             capped_edges = [e.to_dict() for e in self.recovered_edges[:cap]]
             return {
                 "dispatcher": f"0x{self.dispatcher:x}" if self.dispatcher is not None else None,
+                "dispatchers_found": self.dispatchers_found,
+                "dispatchers": dispatchers_list,
                 "pre_dispatchers": [f"0x{a:x}" for a in self.pre_dispatchers],
                 "dispatcher_blocks": [f"0x{a:x}" for a in self.dispatcher_blocks],
                 "state_var": self.state_var,
+                "state_storage_kinds": storage_kinds,
                 "state_count": len(self.state_map),
                 "edge_summary": edge_summary,
                 "recovered_edges": capped_edges,
                 "recovered_edges_truncated": len(self.recovered_edges) > cap,
                 "indirect_branches": [s.to_dict() for s in self.indirect_branches],
                 "obfuscation_pattern": self.obfuscation_pattern,
+                "evidence_level": "static_cfg_recovery",
                 "original_block_count": self.original_block_count,
                 "real_block_count": len(self.real_blocks),
                 "original_instruction_count": self.original_instruction_count,
@@ -397,11 +439,14 @@ class StrippedCfgResult:
             }
         return {
             "dispatcher": f"0x{self.dispatcher:x}" if self.dispatcher is not None else None,
+            "dispatchers_found": self.dispatchers_found,
+            "dispatchers": dispatchers_list,
             "pre_dispatchers": [f"0x{a:x}" for a in self.pre_dispatchers],
             "dispatcher_blocks": [f"0x{a:x}" for a in self.dispatcher_blocks],
             "state_var": self.state_var,
+            "state_storage_kinds": storage_kinds,
             "state_map": {
-                f"0x{k & _MASK32:x}": f"0x{v:x}"
+                f"0x{k & _MASK64:x}": f"0x{v:x}"
                 for k, v in sorted(self.state_map.items())
             },
             "real_blocks": [b.to_dict() for b in self.real_blocks],
@@ -409,6 +454,7 @@ class StrippedCfgResult:
             "edge_summary": edge_summary,
             "indirect_branches": [s.to_dict() for s in self.indirect_branches],
             "obfuscation_pattern": self.obfuscation_pattern,
+            "evidence_level": "static_cfg_recovery",
             "original_block_count": self.original_block_count,
             "real_block_count": len(self.real_blocks),
             "original_instruction_count": self.original_instruction_count,
@@ -449,18 +495,75 @@ def _coerce_instruction(raw: Any) -> InstructionNode:
     if isinstance(raw, InstructionNode):
         return raw
     if isinstance(raw, dict):
+        raw_meta = raw.get("operand_meta")
+        meta = tuple(raw_meta) if isinstance(raw_meta, (list, tuple)) else ()
+        raw_pcode = raw.get("pcode_ops")
+        pcode = tuple(str(p) for p in raw_pcode) if isinstance(raw_pcode, (list, tuple)) else ()
         return InstructionNode(
             address=int(raw["address"]),
             mnemonic=str(raw.get("mnemonic", "")),
             operands=raw.get("operands", ""),
             text=str(raw.get("text", "")),
+            operand_meta=meta,
+            pcode_ops=pcode,
         )
+    raw_meta = getattr(raw, "operand_meta", ())
+    meta = tuple(raw_meta) if isinstance(raw_meta, (list, tuple)) else ()
+    raw_pcode = getattr(raw, "pcode_ops", ())
+    pcode = tuple(str(p) for p in raw_pcode) if isinstance(raw_pcode, (list, tuple)) else ()
     return InstructionNode(
         address=int(getattr(raw, "address", 0)),
         mnemonic=str(getattr(raw, "mnemonic", "")),
         operands=getattr(raw, "operands", ""),
         text=str(getattr(raw, "text", "")),
+        operand_meta=meta,
+        pcode_ops=pcode,
     )
+
+
+def _insn_operands(insn: InstructionNode) -> list[str]:
+    """Return operand tokens, preferring structured Ghidra operand metadata when present."""
+    if insn.operand_meta:
+        parts = [
+            str(m.get("repr", "")).strip()
+            for m in insn.operand_meta
+            if isinstance(m, dict) and str(m.get("repr", "")).strip()
+        ]
+        if parts:
+            return parts
+    return _split_operands(insn.operands)
+
+
+def _insn_operand_meta(insn: InstructionNode, idx: int) -> dict[str, Any] | None:
+    if insn.operand_meta and 0 <= idx < len(insn.operand_meta):
+        item = insn.operand_meta[idx]
+        if isinstance(item, dict):
+            return item
+    return None
+
+
+def _insn_operand_scalar(insn: InstructionNode, idx: int, token: str) -> int | None:
+    """Return immediate scalar for operand ``idx``, preferring structured Ghidra metadata."""
+    meta = _insn_operand_meta(insn, idx)
+    if meta is not None:
+        regs = meta.get("regs") or ()
+        scalars = meta.get("scalars") or ()
+        if not regs and len(scalars) == 1 and isinstance(scalars[0], int) and not isinstance(scalars[0], bool):
+            return int(scalars[0])
+    return _parse_int(token)
+
+
+def _insn_operand_is_64bit(insn: InstructionNode, idx: int, token: str) -> bool:
+    """True if operand ``idx`` is a 64-bit register, preferring structured Ghidra metadata."""
+    meta = _insn_operand_meta(insn, idx)
+    if meta is not None:
+        reg_bits = meta.get("reg_bits")
+        if isinstance(reg_bits, dict) and reg_bits:
+            for bits in reg_bits.values():
+                if isinstance(bits, int) and bits >= 64:
+                    return True
+            return False
+    return _is_64bit_reg(token)
 
 
 def _split_operands(operands: str | Sequence[str]) -> list[str]:
@@ -641,8 +744,8 @@ def _is_zero_reg(token: str) -> bool:
     return token.strip().lower() in ("wzr", "xzr")
 
 
-def _canon_stack_slot(token: str) -> str | None:
-    """Normalize stack memory operands like ``[sp, #0x10]`` or ``[rbp - 0x10]``."""
+def _canon_stack_slot_parts(token: str) -> tuple[str, int] | None:
+    """Parse stack memory operands like ``[sp, #0x10]`` or ``[rbp - 0x10]`` into ``(base, offset)``."""
     s = token.strip()
     # Strip optional x86 size qualifiers like "dword ptr " / "qword ptr "
     lower = s.lower()
@@ -661,9 +764,73 @@ def _canon_stack_slot(token: str) -> str | None:
         off = sign * int(m.group(4), 0)
     else:
         off = 0
+    return base, off
+
+
+def _canon_stack_slot(token: str) -> str | None:
+    """Normalize stack memory operands like ``[sp, #0x10]`` or ``[rbp - 0x10]``."""
+    parts = _canon_stack_slot_parts(token)
+    if parts is None:
+        return None
+    base, off = parts
     if off < 0:
         return f"[{base}, #-0x{-off:x}]"
     return f"[{base}, #0x{off:x}]"
+
+
+def _canonical_stack_slot_key(token: str) -> str | None:
+    """Normalize a stack slot to a canonical key: ``stack:sp+0x18`` / ``stack:fp-0x10``."""
+    s = token.strip().lower()
+    if s.startswith("stack:"):
+        return s
+    parts = _canon_stack_slot_parts(token)
+    if parts is None:
+        return None
+    base, off = parts
+    norm_base = "fp" if base in ("x29", "fp") else base
+    if off < 0:
+        return f"stack:{norm_base}-0x{-off:x}"
+    return f"stack:{norm_base}+0x{off:x}"
+
+
+def _insn_operand_stack_slot(
+    insn: InstructionNode,
+    idx: int,
+    token: str,
+) -> tuple[str | None, str | None]:
+    """Return ``(canonical_slot_key, display_slot)`` for operand ``idx``, preferring Ghidra metadata."""
+    meta = _insn_operand_meta(insn, idx)
+    if meta is not None:
+        explicit = meta.get("stack_slot")
+        if isinstance(explicit, str) and explicit.strip():
+            key = _canonical_stack_slot_key(explicit)
+            disp = _canon_stack_slot(token) or explicit.strip()
+            if key is not None:
+                return key, disp
+        regs = [str(r).strip().lower() for r in (meta.get("regs") or ()) if str(r).strip()]
+        scalars = [
+            int(v)
+            for v in (meta.get("scalars") or ())
+            if isinstance(v, int) and not isinstance(v, bool)
+        ]
+        if len(regs) == 1 and regs[0] in ("sp", "x29", "fp", "rbp", "rsp", "ebp", "esp"):
+            base = regs[0]
+            off = scalars[0] if scalars else 0
+            # Handle signed 64-bit representation from Ghidra Scalar if needed
+            if off >= (1 << 63):
+                off -= 1 << 64
+            norm_base = "fp" if base in ("x29", "fp") else base
+            key = f"stack:{norm_base}-0x{-off:x}" if off < 0 else f"stack:{norm_base}+0x{off:x}"
+            disp = f"[{base}, #-0x{-off:x}]" if off < 0 else f"[{base}, #0x{off:x}]"
+            return key, disp
+    parts = _canon_stack_slot_parts(token)
+    if parts is None:
+        return None, None
+    base, off = parts
+    norm_base = "fp" if base in ("x29", "fp") else base
+    key = f"stack:{norm_base}-0x{-off:x}" if off < 0 else f"stack:{norm_base}+0x{off:x}"
+    disp = f"[{base}, #-0x{-off:x}]" if off < 0 else f"[{base}, #0x{off:x}]"
+    return key, disp
 
 
 def _extract_cond_branch(mnemonic: str) -> str | None:
@@ -902,15 +1069,16 @@ def _has_business_logic_without_state(
     state_slot: str | None = None,
 ) -> bool:
     """True if ``block`` contains calls, returns, or non-state memory/arithmetic work."""
+    state_slot_key = _canonical_stack_slot_key(state_slot) if state_slot is not None else None
     for raw in block.instructions:
         insn = _coerce_instruction(raw)
         mn = insn.mnemonic.upper()
         if mn in _CALL_MNEMONICS or mn in _RET_MNEMONICS:
             return True
         if mn in _STORE_MNEMONICS:
-            ops = _split_operands(insn.operands)
-            slot = _canon_stack_slot(ops[-1]) if ops else None
-            if state_slot is None or slot != state_slot:
+            ops = _insn_operands(insn)
+            slot_key, _ = _insn_operand_stack_slot(insn, len(ops) - 1, ops[-1]) if ops else (None, None)
+            if state_slot_key is None or slot_key != state_slot_key:
                 return True
     return False
 
@@ -919,10 +1087,28 @@ def _is_switch_chain_block(
     block: BasicBlockNode,
     state_reg: str | None,
     state_slot: str | None,
+    *,
+    candidate_regs: set[str] | None = None,
+    candidate_slots: set[str] | None = None,
 ) -> bool:
     """True if ``block`` only performs state constant loads, compares, and branches."""
     if not block.instructions:
         return False
+    state_slot_key = _canonical_stack_slot_key(state_slot) if state_slot is not None else None
+    allowed_slots: set[str] = set()
+    if state_slot_key is not None:
+        allowed_slots.add(state_slot_key)
+    if candidate_slots:
+        for s in candidate_slots:
+            k = _canonical_stack_slot_key(s)
+            if k is not None:
+                allowed_slots.add(k)
+    allowed_regs: set[str] = set()
+    if state_reg is not None:
+        allowed_regs.add(state_reg)
+    if candidate_regs:
+        allowed_regs.update(candidate_regs)
+
     has_cmp_or_branch = False
     for raw in block.instructions:
         insn = _coerce_instruction(raw)
@@ -934,13 +1120,15 @@ def _is_switch_chain_block(
         if mn in _STORE_MNEMONICS:
             return False
         if mn in _LOAD_MNEMONICS:
-            ops = _split_operands(insn.operands)
-            slot = _canon_stack_slot(ops[1]) if len(ops) >= 2 else None
-            if state_slot is not None and slot == state_slot:
+            ops = _insn_operands(insn)
+            slot_key, _ = _insn_operand_stack_slot(insn, 1, ops[1]) if len(ops) >= 2 else (None, None)
+            if slot_key is not None and slot_key in allowed_slots:
                 continue
             # Allow reloading state_reg from stack in dispatcher entry
-            if state_reg is not None and ops and _canon_reg(ops[0]) == state_reg and slot is not None:
-                continue
+            if ops and slot_key is not None:
+                dst_r = _canon_reg(ops[0])
+                if dst_r is not None and (dst_r in allowed_regs or not allowed_slots):
+                    continue
             return False
         if mn in _CMP_MNEMONICS:
             has_cmp_or_branch = True
@@ -967,18 +1155,19 @@ def _is_pre_dispatcher_glue(
     succs = adj.get(block.address, [])
     if succs != [dispatcher_addr]:
         return False
+    state_slot_key = _canonical_stack_slot_key(state_slot) if state_slot is not None else None
     for raw in block.instructions:
         insn = _coerce_instruction(raw)
         mn = insn.mnemonic.upper()
         if mn in _NOP_MNEMONICS or mn in _UNCOND_BRANCH_MNEMONICS:
             continue
         if mn in ("MOV", "LDR", "LDUR"):
-            ops = _split_operands(insn.operands)
+            ops = _insn_operands(insn)
             if mn in ("LDR", "LDUR"):
-                slot = _canon_stack_slot(ops[1]) if len(ops) >= 2 else None
-                if slot is None:
+                slot_key, _ = _insn_operand_stack_slot(insn, 1, ops[1]) if len(ops) >= 2 else (None, None)
+                if slot_key is None:
                     return False
-                if state_slot is not None and slot != state_slot:
+                if state_slot_key is not None and slot_key != state_slot_key:
                     return False
             continue
         return False
@@ -993,32 +1182,38 @@ def _is_pre_dispatcher_glue(
 def _analyze_switch_block(
     block: BasicBlockNode,
     adj: dict[int, list[int]],
-) -> tuple[list[tuple[str | None, str | None, int, int | None]], str | None]:
-    """Extract ``(state_reg, state_slot, const_val, eq_target)`` tuples from a switch block."""
+) -> tuple[list[tuple[str | None, str | None, int, int | None, int]], str | None, dict[str, str]]:
+    """Extract ``(state_reg, state_slot_key, const_val, eq_target, bit_width)`` tuples from a switch block."""
     reg_consts: dict[str, int] = {}
     reg_from_slot: dict[str, str] = {}
+    reg_bit_width: dict[str, int] = {}
+    slot_displays: dict[str, str] = {}
     reloaded_slot: str | None = None
-    last_cmp: tuple[str | None, str | None, int] | None = None
-    last_subs_dst: dict[str, tuple[str | None, str | None, int]] = {}
-    matches: list[tuple[str | None, str | None, int, int | None]] = []
+    last_cmp: tuple[str | None, str | None, int, int] | None = None
+    last_subs_dst: dict[str, tuple[str | None, str | None, int, int]] = {}
+    matches: list[tuple[str | None, str | None, int, int | None, int]] = []
     succs = adj.get(block.address, list(block.successors))
 
     for raw in block.instructions:
         insn = _coerce_instruction(raw)
         mn = insn.mnemonic.upper()
-        ops = _split_operands(insn.operands)
+        ops = _insn_operands(insn)
 
         if mn in ("MOVZ", "MOV") and len(ops) >= 2:
             dst = _canon_reg(ops[0])
-            imm = _parse_int(ops[1])
+            is_64 = _insn_operand_is_64bit(insn, 0, ops[0])
+            mask = _MASK64 if is_64 else _MASK32
+            imm = _insn_operand_scalar(insn, 1, ops[1])
             if dst is not None and imm is not None:
                 shift = _parse_shift(ops, 2)
-                reg_consts[dst] = ((imm << shift) & _MASK32)
+                reg_consts[dst] = (imm << shift) & mask
+                reg_bit_width[dst] = 64 if is_64 else 32
                 reg_from_slot.pop(dst, None)
             elif dst is not None:
                 src = _canon_reg(ops[1])
                 if src in reg_consts:
-                    reg_consts[dst] = reg_consts[src]
+                    reg_consts[dst] = reg_consts[src] & mask
+                    reg_bit_width[dst] = 64 if is_64 else 32
                 else:
                     reg_consts.pop(dst, None)
                 if src in reg_from_slot:
@@ -1029,91 +1224,105 @@ def _analyze_switch_block(
 
         if mn == "MOVN" and len(ops) >= 2:
             dst = _canon_reg(ops[0])
-            imm = _parse_int(ops[1])
+            is_64 = _insn_operand_is_64bit(insn, 0, ops[0])
+            mask = _MASK64 if is_64 else _MASK32
+            imm = _insn_operand_scalar(insn, 1, ops[1])
             if dst is not None and imm is not None:
                 shift = _parse_shift(ops, 2)
-                reg_consts[dst] = (~(imm << shift)) & _MASK32
+                reg_consts[dst] = (~(imm << shift)) & mask
+                reg_bit_width[dst] = 64 if is_64 else 32
                 reg_from_slot.pop(dst, None)
             continue
 
         if mn == "MOVK" and len(ops) >= 2:
             dst = _canon_reg(ops[0])
-            imm = _parse_int(ops[1])
+            is_64 = _insn_operand_is_64bit(insn, 0, ops[0])
+            mask = _MASK64 if is_64 else _MASK32
+            imm = _insn_operand_scalar(insn, 1, ops[1])
             if dst is not None and imm is not None:
                 shift = _parse_shift(ops, 2)
                 cur = reg_consts.get(dst, 0)
-                mask = ~((0xFFFF) << shift) & _MASK32
-                reg_consts[dst] = (cur & mask) | ((imm & 0xFFFF) << shift)
+                clear_mask = (~(0xFFFF << shift)) & mask
+                reg_consts[dst] = ((cur & clear_mask) | ((imm & 0xFFFF) << shift)) & mask
+                reg_bit_width[dst] = 64 if is_64 else 32
             continue
 
         if mn in ("LDR", "LDUR") and len(ops) >= 2:
             dst = _canon_reg(ops[0])
-            slot = _canon_stack_slot(ops[1])
-            if dst is not None and slot is not None:
-                reg_from_slot[dst] = slot
+            slot_key, slot_disp = _insn_operand_stack_slot(insn, 1, ops[1])
+            if dst is not None and slot_key is not None:
+                reg_from_slot[dst] = slot_key
+                reg_bit_width[dst] = 64 if _insn_operand_is_64bit(insn, 0, ops[0]) else 32
                 reg_consts.pop(dst, None)
-                reloaded_slot = slot
+                reloaded_slot = slot_key
+                if slot_disp is not None:
+                    slot_displays.setdefault(slot_key, slot_disp)
             continue
 
         if mn in ("CMP", "CMN", "SUBS") and len(ops) >= 2:
             # SUBS dst, rn, rm  vs  CMP rn, rm
             if mn == "SUBS" and len(ops) >= 3:
                 dst_r = _canon_reg(ops[0])
+                op1_idx, op2_idx = 1, 2
                 op1, op2 = ops[1], ops[2]
             else:
                 dst_r = None
+                op1_idx, op2_idx = 0, 1
                 op1, op2 = ops[0], ops[1]
 
             r1 = _canon_reg(op1)
             r2 = _canon_reg(op2)
-            imm2 = _parse_int(op2)
+            imm2 = _insn_operand_scalar(insn, op2_idx, op2)
+            is_64 = _insn_operand_is_64bit(insn, op1_idx, op1) or _insn_operand_is_64bit(insn, op2_idx, op2)
+            bit_width = 64 if is_64 else 32
+            mask = _MASK64 if is_64 else _MASK32
             state_r: str | None = None
             const_v: int | None = None
 
             if r1 is not None and imm2 is not None:
                 state_r = r1
-                const_v = (-imm2 & _MASK32) if mn == "CMN" else (imm2 & _MASK32)
+                const_v = (-imm2 & mask) if mn == "CMN" else (imm2 & mask)
             elif r1 is not None and r2 is not None:
                 if r2 in reg_consts and r1 not in reg_consts:
                     state_r = r1
-                    const_v = (-reg_consts[r2] & _MASK32) if mn == "CMN" else reg_consts[r2]
+                    const_v = (-reg_consts[r2] & mask) if mn == "CMN" else (reg_consts[r2] & mask)
                 elif r1 in reg_consts and r2 not in reg_consts:
                     state_r = r2
-                    const_v = (-reg_consts[r1] & _MASK32) if mn == "CMN" else reg_consts[r1]
+                    const_v = (-reg_consts[r1] & mask) if mn == "CMN" else (reg_consts[r1] & mask)
 
             if state_r is not None and const_v is not None:
                 slot = reg_from_slot.get(state_r)
-                last_cmp = (state_r, slot, const_v)
+                last_cmp = (state_r, slot, const_v, bit_width)
                 if dst_r is not None and dst_r != "zr":
                     last_subs_dst[dst_r] = last_cmp
             continue
 
         cond = _extract_cond_branch(mn)
         if cond is not None and last_cmp is not None:
-            state_r, slot, const_v = last_cmp
+            state_r, slot, const_v, bit_width = last_cmp
             target = _parse_branch_target(insn, succs)
             other = next((s for s in succs if s != target), None)
             if cond in ("eq", "e", "z"):
-                matches.append((state_r, slot, const_v, target))
+                matches.append((state_r, slot, const_v, target, bit_width))
             elif cond in ("ne", "nz"):
-                matches.append((state_r, slot, const_v, other))
+                matches.append((state_r, slot, const_v, other, bit_width))
             else:
                 # Ordering branch in a binary-search switch tree (still votes for state_var)
-                matches.append((state_r, slot, const_v, None))
+                matches.append((state_r, slot, const_v, None, bit_width))
             continue
 
         if mn in ("CBZ", "CBNZ") and len(ops) >= 2:
             test_r = _canon_reg(ops[0])
             if test_r is not None and test_r in last_subs_dst:
-                state_r, slot, const_v = last_subs_dst[test_r]
+                state_r, slot, const_v, bit_width = last_subs_dst[test_r]
                 target = _parse_branch_target(insn, succs)
                 other = next((s for s in succs if s != target), None)
                 if mn == "CBZ":
-                    matches.append((state_r, slot, const_v, target))
+                    matches.append((state_r, slot, const_v, target, bit_width))
                 else:
-                    matches.append((state_r, slot, const_v, other))
+                    matches.append((state_r, slot, const_v, other, bit_width))
 
-    return matches, reloaded_slot
+    return matches, reloaded_slot, slot_displays
 
 
 def _display_reg_name(canon_reg: str, blocks: Sequence[BasicBlockNode]) -> str:
@@ -1165,8 +1374,9 @@ def _eval_block_local(
     reg_addr_base: dict[str, int] = {}
     # Track which registers hold values derived from a zero-write .bss guard
     reg_guard_origin: dict[str, int] = {}
-    # Track stack slots written in this block
+    # Track stack slots written in this block (keyed by canonical stack slot key)
     slot_vals: dict[str, int | _CondState] = {}
+    state_slot_key = _canonical_stack_slot_key(state_slot) if state_slot is not None else None
 
     state_written = False
     state_value: int | _CondState | None = None
@@ -1207,7 +1417,7 @@ def _eval_block_local(
 
     for idx, insn in enumerate(insns):
         mn = insn.mnemonic.upper()
-        ops = _split_operands(insn.operands)
+        ops = _insn_operands(insn)
 
         # PAC instructions are transparent to pointer values and do not touch flags
         if mn in _PAC_MNEMONICS or mn in _NOP_MNEMONICS:
@@ -1258,7 +1468,7 @@ def _eval_block_local(
                     reg_def_indices.pop(dst, None)
                     reg_addr_base.pop(dst, None)
                 else:
-                    slot = _canon_stack_slot(ops[1])
+                    slot, _ = _insn_operand_stack_slot(insn, 1, ops[1])
                     if slot is not None and slot in slot_vals:
                         reg_vals[dst] = slot_vals[slot]
                     else:
@@ -1266,7 +1476,7 @@ def _eval_block_local(
                     reg_guard_origin.pop(dst, None)
                     reg_def_indices.pop(dst, None)
                     reg_addr_base.pop(dst, None)
-                if state_reg is not None and dst == state_reg and state_slot is None:
+                if state_reg is not None and dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = reg_vals.get(dst)
                     state_write_indices.add(idx)
@@ -1275,15 +1485,21 @@ def _eval_block_local(
         # Stores (check for state_slot write)
         if mn in _STORE_MNEMONICS and len(ops) >= 2:
             src_r = _canon_reg(ops[0], arch=arch)
-            slot = _canon_stack_slot(ops[-1])
+            slot, _ = _insn_operand_stack_slot(insn, len(ops) - 1, ops[-1])
             if slot is not None:
-                if src_r is not None and src_r in reg_vals:
-                    slot_vals[slot] = reg_vals[src_r]
+                if _is_zero_reg(ops[0]):
+                    stored_val: int | _CondState | None = 0
+                elif src_r is not None and src_r in reg_vals:
+                    stored_val = reg_vals[src_r]
+                else:
+                    stored_val = None
+                if stored_val is not None:
+                    slot_vals[slot] = stored_val
                 else:
                     slot_vals.pop(slot, None)
-                if state_slot is not None and slot == state_slot:
+                if state_slot_key is not None and slot == state_slot_key:
                     state_written = True
-                    state_value = reg_vals.get(src_r) if src_r is not None else None
+                    state_value = stored_val
                     state_write_indices.add(idx)
                     if src_r is not None and src_r in reg_def_indices:
                         state_write_indices.update(reg_def_indices[src_r])
@@ -1322,12 +1538,14 @@ def _eval_block_local(
         if mn in ("MOVZ", "MOV") and len(ops) >= 2:
             # Check x86 memory store `MOV [rbp - 0x10], eax` / `MOV [rbp - 0x10], 0x1234`
             if ops[0].strip().startswith("[") or "ptr [" in ops[0].lower():
-                slot = _canon_stack_slot(ops[0])
+                slot, _ = _insn_operand_stack_slot(insn, 0, ops[0])
                 if slot is not None:
-                    imm = _parse_int(ops[1])
+                    imm = _insn_operand_scalar(insn, 1, ops[1])
                     src_r = _canon_reg(ops[1], arch=arch)
+                    is_qword = "qword ptr" in ops[0].lower() or _insn_operand_is_64bit(insn, 1, ops[1])
+                    store_mask = _MASK64 if is_qword else _MASK32
                     val = (
-                        (imm & _MASK32)
+                        (imm & store_mask)
                         if imm is not None
                         else (reg_vals.get(src_r) if src_r else None)
                     )
@@ -1335,7 +1553,7 @@ def _eval_block_local(
                         slot_vals[slot] = val
                     else:
                         slot_vals.pop(slot, None)
-                    if state_slot is not None and slot == state_slot:
+                    if state_slot_key is not None and slot == state_slot_key:
                         state_written = True
                         state_value = val
                         state_write_indices.add(idx)
@@ -1355,7 +1573,7 @@ def _eval_block_local(
                     reg_def_indices.pop(dst, None)
                     reg_addr_base.pop(dst, None)
                     continue
-                slot = _canon_stack_slot(ops[1])
+                slot, _ = _insn_operand_stack_slot(insn, 1, ops[1])
                 if slot is not None and slot in slot_vals:
                     reg_vals[dst] = slot_vals[slot]
                 else:
@@ -1363,14 +1581,14 @@ def _eval_block_local(
                 reg_guard_origin.pop(dst, None)
                 reg_def_indices.pop(dst, None)
                 reg_addr_base.pop(dst, None)
-                if state_reg is not None and dst == state_reg and state_slot is None:
+                if state_reg is not None and dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = reg_vals.get(dst)
                     state_write_indices.add(idx)
                 continue
 
-            mask = _MASK64 if _is_64bit_reg(ops[0]) else _MASK32
-            imm = _parse_int(ops[1])
+            mask = _MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32
+            imm = _insn_operand_scalar(insn, 1, ops[1])
             if imm is not None:
                 shift = _parse_shift(ops, 2)
                 reg_vals[dst] = (imm << shift) & mask
@@ -1398,7 +1616,7 @@ def _eval_block_local(
                 else:
                     _kill_reg(dst)
 
-            if state_reg is not None and dst == state_reg and state_slot is None:
+            if state_reg is not None and dst == state_reg and state_slot_key is None:
                 state_written = True
                 state_value = reg_vals.get(dst)
                 state_write_indices.add(idx)
@@ -1407,15 +1625,15 @@ def _eval_block_local(
 
         if mn == "MOVN" and len(ops) >= 2:
             dst = _canon_reg(ops[0], arch=arch)
-            imm = _parse_int(ops[1])
+            imm = _insn_operand_scalar(insn, 1, ops[1])
             if dst is not None and imm is not None:
-                mask = _MASK64 if _is_64bit_reg(ops[0]) else _MASK32
+                mask = _MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32
                 shift = _parse_shift(ops, 2)
                 reg_vals[dst] = (~(imm << shift)) & mask
                 reg_def_indices[dst] = {idx}
                 reg_guard_origin.pop(dst, None)
                 reg_addr_base.pop(dst, None)
-                if state_reg is not None and dst == state_reg and state_slot is None:
+                if state_reg is not None and dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = reg_vals[dst]
                     state_write_indices.add(idx)
@@ -1425,9 +1643,9 @@ def _eval_block_local(
 
         if mn == "MOVK" and len(ops) >= 2:
             dst = _canon_reg(ops[0], arch=arch)
-            imm = _parse_int(ops[1])
+            imm = _insn_operand_scalar(insn, 1, ops[1])
             if dst is not None and imm is not None:
-                mask = _MASK64 if _is_64bit_reg(ops[0]) else _MASK32
+                mask = _MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32
                 shift = _parse_shift(ops, 2)
                 cur = reg_vals.get(dst)
                 if isinstance(cur, int):
@@ -1437,7 +1655,7 @@ def _eval_block_local(
                 else:
                     reg_vals.pop(dst, None)
                 reg_addr_base.pop(dst, None)
-                if state_reg is not None and dst == state_reg and state_slot is None:
+                if state_reg is not None and dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = reg_vals.get(dst)
                     state_write_indices.update(reg_def_indices.get(dst, {idx}))
@@ -1483,7 +1701,7 @@ def _eval_block_local(
                             deps |= reg_def_indices.get(rm, set())
                         reg_def_indices[dst] = deps
                         reg_addr_base.pop(dst, None)
-                        if state_reg is not None and dst == state_reg and state_slot is None:
+                        if state_reg is not None and dst == state_reg and state_slot_key is None:
                             state_written = True
                             state_value = _CondState(t_int, f_int, cond)
                             state_write_indices.update(deps)
@@ -1498,7 +1716,7 @@ def _eval_block_local(
                 reg_def_indices[dst] = deps
                 reg_guard_origin.pop(dst, None)
                 reg_addr_base.pop(dst, None)
-                if state_reg is not None and dst == state_reg and state_slot is None:
+                if state_reg is not None and dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = reg_vals[dst]
                     state_write_indices.update(deps)
@@ -1538,7 +1756,7 @@ def _eval_block_local(
                     deps |= reg_def_indices.get(src, set())
                 reg_def_indices[dst] = deps
                 reg_addr_base.pop(dst, None)
-                if state_reg is not None and dst == state_reg and state_slot is None:
+                if state_reg is not None and dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = reg_vals[dst]
                     state_write_indices.update(deps)
@@ -1624,7 +1842,7 @@ def _eval_block_local(
                     last_bcf_flags = None
             reg_def_indices.pop(dst, None)
             reg_addr_base.pop(dst, None)
-            if state_reg is not None and dst == state_reg and state_slot is None:
+            if state_reg is not None and dst == state_reg and state_slot_key is None:
                 # Non-constant arithmetic into state_reg invalidates static resolution
                 state_written = True
                 state_value = reg_vals.get(dst)
@@ -1749,7 +1967,7 @@ def _eval_block_local(
                 and mn != "BX"
             ):
                 _kill_reg(maybe_dst)
-                if state_reg is not None and maybe_dst == state_reg and state_slot is None:
+                if state_reg is not None and maybe_dst == state_reg and state_slot_key is None:
                     state_written = True
                     state_value = None
                     state_write_indices.add(idx)
@@ -3154,6 +3372,206 @@ def _render_mermaid(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(slots=True)
+class _DispatcherCtx:
+    """Internal per-dispatcher state during multi-dispatcher CFF recovery."""
+
+    address: int
+    scc_set: set[int]
+    pre_dispatchers: set[int]
+    dispatcher_blocks: set[int]
+    state_reg: str | None
+    state_slot: str | None  # canonical slot key e.g. "stack:sp+0x18"
+    state_slot_display: str | None  # bracket form e.g. "[sp, #0x18]"
+    state_var_display: str | None  # top-level backward-compat display
+    state_var_canonical: str | None  # DispatcherInfo.state_var
+    state_bit_width: int  # 32 or 64
+    state_storage: str  # "reg32" | "reg64" | "stack_slot"
+    raw_state_targets: dict[int, int]
+    state_map: dict[int, int]
+    recovered_edges: int = 0
+
+    @property
+    def skeleton_addrs(self) -> set[int]:
+        return self.dispatcher_blocks | self.pre_dispatchers
+
+    @property
+    def state_mask(self) -> int:
+        return _MASK64 if self.state_bit_width == 64 else _MASK32
+
+
+def _discover_dispatcher_in_scc(
+    comp: Sequence[int],
+    *,
+    adj: dict[int, list[int]],
+    preds: dict[int, list[int]],
+    block_map: dict[int, BasicBlockNode],
+    entry_addr: int,
+    already_claimed_skeleton: set[int],
+    require_min_cases: int = 1,
+) -> _DispatcherCtx | None:
+    """Attempt to discover a CFF dispatcher + switch-chain inside ``comp``."""
+    comp_set = set(comp) - already_claimed_skeleton
+    if not comp_set:
+        return None
+    if len(comp_set) == 1:
+        only = next(iter(comp_set))
+        if only not in adj.get(only, ()):
+            return None
+
+    # Choose SCC-local entry for back-edge DFS
+    if entry_addr in comp_set:
+        scc_entry = entry_addr
+    else:
+        ext_entries = [
+            a
+            for a in sorted(comp_set)
+            if any(p not in comp_set for p in preds.get(a, ()))
+        ]
+        scc_entry = ext_entries[0] if ext_entries else min(comp_set)
+
+    back_edges = _dfs_back_edges(scc_entry, adj, comp_set)
+    back_in: Counter[int] = Counter(v for _, v in back_edges)
+    scc_in: Counter[int] = Counter(
+        v for u in comp_set for v in adj.get(u, ()) if v in comp_set
+    )
+
+    def _disp_score(addr: int) -> tuple[int, int, int]:
+        return (back_in[addr], scc_in[addr], -addr)
+
+    top_candidate = max(comp_set, key=_disp_score)
+    pre_dispatchers: set[int] = set()
+    dispatcher_blocks: set[int] = set()
+
+    # Distinguish Pre-Dispatcher -> Dispatcher topology
+    cand_succs = adj.get(top_candidate, [])
+    if (
+        len(cand_succs) == 1
+        and cand_succs[0] in comp_set
+        and cand_succs[0] != top_candidate
+        and not _has_business_logic_without_state(block_map[top_candidate])
+        and _is_pre_dispatcher_glue(block_map[top_candidate], cand_succs[0], adj)
+    ):
+        pre_dispatchers.add(top_candidate)
+        dispatcher = cand_succs[0]
+    else:
+        dispatcher = top_candidate
+
+    # Identify any additional pre-dispatchers feeding the dispatcher
+    for p in preds.get(dispatcher, ()):
+        if p != dispatcher and p in comp_set:
+            if _is_pre_dispatcher_glue(block_map[p], dispatcher, adj):
+                pre_dispatchers.add(p)
+
+    # Walk switch-chain starting at dispatcher
+    queue: list[int] = [dispatcher]
+    visited_sw: set[int] = set()
+    reg_votes: Counter[str] = Counter()
+    slot_votes: Counter[str] = Counter()
+    slot_displays: dict[str, str] = {}
+    bit_width_votes: Counter[int] = Counter()
+    switch_matches_by_block: dict[int, list[tuple[str | None, str | None, int, int | None, int]]] = {}
+
+    # Check if pre-dispatchers reload a stack slot
+    for pre in pre_dispatchers:
+        _, pre_slot, pre_slot_disps = _analyze_switch_block(block_map[pre], adj)
+        slot_displays.update(pre_slot_disps)
+        if pre_slot is not None:
+            slot_votes[pre_slot] += 2
+
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited_sw or cur not in block_map or cur in already_claimed_skeleton:
+            continue
+        blk = block_map[cur]
+        if cur != dispatcher and not _is_switch_chain_block(
+            blk,
+            None,
+            None,
+            candidate_regs=set(reg_votes.keys()),
+            candidate_slots=set(slot_votes.keys()),
+        ):
+            continue
+        visited_sw.add(cur)
+        matches, reloaded_slot, blk_slot_disps = _analyze_switch_block(blk, adj)
+        slot_displays.update(blk_slot_disps)
+        if reloaded_slot is not None:
+            slot_votes[reloaded_slot] += 2
+        if matches:
+            dispatcher_blocks.add(cur)
+            switch_matches_by_block[cur] = matches
+            for s_reg, s_slot, _, _, bw in matches:
+                if s_reg is not None:
+                    reg_votes[s_reg] += 1
+                if s_slot is not None:
+                    slot_votes[s_slot] += 1
+                bit_width_votes[bw] += 1
+            # Continue exploring switch-chain children
+            for nxt in adj.get(cur, ()):
+                if nxt not in visited_sw and nxt not in pre_dispatchers and nxt not in already_claimed_skeleton:
+                    queue.append(nxt)
+        elif cur == dispatcher:
+            dispatcher_blocks.add(cur)
+
+    state_reg: str | None = reg_votes.most_common(1)[0][0] if reg_votes else None
+    state_slot: str | None = slot_votes.most_common(1)[0][0] if slot_votes else None
+
+    if state_reg is None and state_slot is None:
+        return None
+
+    state_bit_width = 64 if bit_width_votes.get(64, 0) > bit_width_votes.get(32, 0) else 32
+    state_mask = _MASK64 if state_bit_width == 64 else _MASK32
+
+    raw_state_targets: dict[int, int] = {}
+    for matches in switch_matches_by_block.values():
+        for s_reg, s_slot, const_v, eq_target, _bw in matches:
+            if eq_target is None:
+                continue
+            if state_slot is not None:
+                # Accept matches from the state slot (even if reloaded into a different scratch reg)
+                if s_slot is not None and s_slot != state_slot:
+                    continue
+                if s_slot is None and state_reg is not None and s_reg != state_reg:
+                    continue
+            elif state_reg is not None and s_reg != state_reg:
+                continue
+            raw_state_targets[const_v & state_mask] = eq_target
+
+    if len(raw_state_targets) < require_min_cases:
+        return None
+
+    slot_disp = slot_displays.get(state_slot) if state_slot is not None else None
+    if state_slot is not None:
+        state_storage = "stack_slot"
+        state_var_display = slot_disp or state_slot
+        state_var_canonical = state_slot
+    else:
+        assert state_reg is not None
+        reg_disp = _display_reg_name(
+            state_reg,
+            [block_map[a] for a in sorted(dispatcher_blocks)],
+        )
+        state_storage = "reg64" if state_bit_width == 64 else "reg32"
+        state_var_display = reg_disp
+        state_var_canonical = reg_disp
+
+    return _DispatcherCtx(
+        address=dispatcher,
+        scc_set=comp_set,
+        pre_dispatchers=pre_dispatchers,
+        dispatcher_blocks=dispatcher_blocks,
+        state_reg=state_reg,
+        state_slot=state_slot,
+        state_slot_display=slot_disp,
+        state_var_display=state_var_display,
+        state_var_canonical=state_var_canonical,
+        state_bit_width=state_bit_width,
+        state_storage=state_storage,
+        raw_state_targets=raw_state_targets,
+        state_map={},
+    )
+
+
 def strip_ollvm_cfg(
     blocks: Sequence[BasicBlockNode],
     *,
@@ -3162,6 +3580,7 @@ def strip_ollvm_cfg(
     valid_target_ranges: Sequence[tuple[int, int]] | None = None,
     max_table_entries: int = 64,
     image_base: int | None = None,
+    max_dispatchers: int = 8,
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only).
 
@@ -3182,6 +3601,8 @@ def strip_ollvm_cfg(
         used to validate decoded indirect-branch jump table targets.
     max_table_entries:
         Upper bound on table entries read per indirect-branch site (capped at 64).
+    max_dispatchers:
+        Upper bound on distinct CFF dispatcher SCCs recovered per function (default 8).
     """
     guards: set[int] = set(zero_write_bss_guards) if zero_write_bss_guards is not None else set()
 
@@ -3201,6 +3622,8 @@ def strip_ollvm_cfg(
             mermaid="flowchart TD",
             indirect_branches=(),
             obfuscation_pattern="none",
+            dispatchers_found=0,
+            dispatchers=(),
         )
 
     block_map: dict[int, BasicBlockNode] = {b.address: b for b in blocks}
@@ -3248,184 +3671,140 @@ def strip_ollvm_cfg(
                 preds[dst_blk].append(site.block_addr)
 
     # ------------------------------------------------------------------
-    # Step (a): Dispatcher & Pre-Dispatcher Detection (Main SCC)
+    # Step (a) & (b): Multi-Dispatcher & Nested SCC Discovery
     # ------------------------------------------------------------------
+    def _scc_rank(comp: list[int]) -> tuple[int, int, int]:
+        cset = set(comp)
+        internal_edges = sum(1 for u in comp for v in adj.get(u, ()) if v in cset)
+        return (len(comp), internal_edges, -min(comp))
+
     sccs = _tarjan_sccs(ordered_addrs, adj)
-    non_trivial_sccs = [
-        comp
-        for comp in sccs
-        if len(comp) >= 2 or (len(comp) == 1 and comp[0] in adj.get(comp[0], ()))
-    ]
+    worklist: list[list[int]] = sorted(
+        [
+            comp
+            for comp in sccs
+            if len(comp) >= 2 or (len(comp) == 1 and comp[0] in adj.get(comp[0], ()))
+        ],
+        key=_scc_rank,
+        reverse=True,
+    )
 
-    dispatcher: int | None = None
-    pre_dispatchers: set[int] = set()
-    dispatcher_blocks: set[int] = set()
+    cap_dispatchers = max(1, int(max_dispatchers))
+    claimed_skeleton: set[int] = set()
+    dispatcher_ctxs: list[_DispatcherCtx] = []
 
-    if non_trivial_sccs:
-        # Select main SCC: largest node count, tie-break by internal edges, then lowest address
-        def _scc_rank(comp: list[int]) -> tuple[int, int, int]:
-            cset = set(comp)
-            internal_edges = sum(1 for u in comp for v in adj[u] if v in cset)
-            return (len(comp), internal_edges, -min(comp))
-
-        main_scc = max(non_trivial_sccs, key=_scc_rank)
-        main_scc_set = set(main_scc)
-
-        back_edges = _dfs_back_edges(entry_addr, adj, main_scc_set)
-        back_in: Counter[int] = Counter(v for _, v in back_edges)
-        scc_in: Counter[int] = Counter(
-            v for u in main_scc for v in adj[u] if v in main_scc_set
+    while worklist and len(dispatcher_ctxs) < cap_dispatchers:
+        comp = worklist.pop(0)
+        ctx = _discover_dispatcher_in_scc(
+            comp,
+            adj=adj,
+            preds=preds,
+            block_map=block_map,
+            entry_addr=entry_addr,
+            already_claimed_skeleton=claimed_skeleton,
+            require_min_cases=1 if not dispatcher_ctxs else 2,
         )
+        if ctx is None:
+            continue
+        dispatcher_ctxs.append(ctx)
+        claimed_skeleton.update(ctx.skeleton_addrs)
 
-        # Rank loop-header candidates by back-edge in-degree, then SCC in-degree
-        def _disp_score(addr: int) -> tuple[int, int, int]:
-            return (back_in[addr], scc_in[addr], -addr)
+        # Look for nested state machines inside the remainder of this SCC
+        rem_nodes = sorted(set(comp) - claimed_skeleton)
+        if len(rem_nodes) >= 2 and len(dispatcher_ctxs) < cap_dispatchers:
+            rem_set = set(rem_nodes)
+            sub_adj = {
+                u: [v for v in adj.get(u, ()) if v in rem_set]
+                for u in rem_nodes
+            }
+            sub_sccs = [
+                sc
+                for sc in _tarjan_sccs(rem_nodes, sub_adj)
+                if len(sc) >= 2
+            ]
+            if sub_sccs:
+                worklist.extend(sub_sccs)
+                worklist.sort(key=_scc_rank, reverse=True)
 
-        top_candidate = max(main_scc, key=_disp_score)
-
-        # Distinguish Pre-Dispatcher -> Dispatcher topology
-        cand_succs = adj[top_candidate]
-        if (
-            len(cand_succs) == 1
-            and cand_succs[0] in main_scc_set
-            and cand_succs[0] != top_candidate
-            and not _has_business_logic_without_state(block_map[top_candidate])
-            and _is_pre_dispatcher_glue(block_map[top_candidate], cand_succs[0], adj)
-        ):
-            pre_dispatchers.add(top_candidate)
-            dispatcher = cand_succs[0]
-        else:
-            dispatcher = top_candidate
-
-        # Identify any additional pre-dispatchers feeding the dispatcher
-        for p in preds.get(dispatcher, ()):
-            if p != dispatcher and p in main_scc_set:
-                if _is_pre_dispatcher_glue(block_map[p], dispatcher, adj):
-                    pre_dispatchers.add(p)
-
-    # ------------------------------------------------------------------
-    # Step (b): State Variable Identification & Switch-Chain Discovery
-    # ------------------------------------------------------------------
-    state_reg: str | None = None
-    state_slot: str | None = None
-    state_var_display: str | None = None
-    raw_state_targets: dict[int, int] = {}
-
-    if dispatcher is not None:
-        # Walk switch-chain starting at dispatcher
-        queue: list[int] = [dispatcher]
-        visited_sw: set[int] = set()
-        reg_votes: Counter[str] = Counter()
-        slot_votes: Counter[str] = Counter()
-        switch_matches_by_block: dict[int, list[tuple[str | None, str | None, int, int | None]]] = {}
-
-        # Check if pre-dispatchers reload a stack slot
-        for pre in pre_dispatchers:
-            _, pre_slot = _analyze_switch_block(block_map[pre], adj)
-            if pre_slot is not None:
-                slot_votes[pre_slot] += 2
-
-        while queue:
-            cur = queue.pop(0)
-            if cur in visited_sw or cur not in block_map:
-                continue
-            blk = block_map[cur]
-            if cur != dispatcher and not _is_switch_chain_block(blk, state_reg, state_slot):
-                continue
-            visited_sw.add(cur)
-            matches, reloaded_slot = _analyze_switch_block(blk, adj)
-            if reloaded_slot is not None:
-                slot_votes[reloaded_slot] += 2
-            if matches:
-                dispatcher_blocks.add(cur)
-                switch_matches_by_block[cur] = matches
-                for s_reg, s_slot, _, _ in matches:
-                    if s_reg is not None:
-                        reg_votes[s_reg] += 1
-                    if s_slot is not None:
-                        slot_votes[s_slot] += 1
-                # Continue exploring switch-chain children
-                for nxt in adj[cur]:
-                    if nxt not in visited_sw and nxt not in pre_dispatchers:
-                        queue.append(nxt)
-            elif cur == dispatcher:
-                dispatcher_blocks.add(cur)
-
-        if reg_votes:
-            state_reg = reg_votes.most_common(1)[0][0]
-        if slot_votes:
-            state_slot = slot_votes.most_common(1)[0][0]
-
-        # If state_reg wasn't found in switch chain, this isn't a CFF dispatcher
-        if state_reg is None and state_slot is None:
-            dispatcher = None
-            pre_dispatchers.clear()
-            dispatcher_blocks.clear()
-        else:
-            # Build state_const -> target block address mapping
-            for matches in switch_matches_by_block.values():
-                for s_reg, s_slot, const_v, eq_target in matches:
-                    if eq_target is None:
-                        continue
-                    if state_reg is not None and s_reg != state_reg:
-                        continue
-                    raw_state_targets[const_v & _MASK32] = eq_target
-
-            if state_slot is not None:
-                state_var_display = state_slot
-            elif state_reg is not None:
-                state_var_display = _display_reg_name(
-                    state_reg,
-                    [block_map[a] for a in sorted(dispatcher_blocks)],
-                )
-
+    primary_ctx = dispatcher_ctxs[0] if dispatcher_ctxs else None
+    dispatcher: int | None = primary_ctx.address if primary_ctx is not None else None
+    pre_dispatchers: set[int] = set().union(*(d.pre_dispatchers for d in dispatcher_ctxs)) if dispatcher_ctxs else set()
+    dispatcher_blocks: set[int] = set().union(*(d.dispatcher_blocks for d in dispatcher_ctxs)) if dispatcher_ctxs else set()
+    state_var_display: str | None = primary_ctx.state_var_display if primary_ctx is not None else None
     skeleton_addrs = dispatcher_blocks | pre_dispatchers
+
+    skeleton_to_disp: dict[int, _DispatcherCtx] = {}
+    for d in dispatcher_ctxs:
+        for a in d.skeleton_addrs:
+            skeleton_to_disp[a] = d
+
+    def _dispatcher_for_block(addr: int) -> _DispatcherCtx | None:
+        if not dispatcher_ctxs:
+            return None
+        succs = listing_adj.get(addr, ())
+        target_disps = [skeleton_to_disp[s] for s in succs if s in skeleton_to_disp]
+        if target_disps:
+            return target_disps[0]
+        # Otherwise prefer the smallest enclosing SCC's dispatcher
+        enclosing = [d for d in dispatcher_ctxs if addr in d.scc_set]
+        if enclosing:
+            return min(enclosing, key=lambda d: len(d.scc_set))
+        return primary_ctx
 
     # ------------------------------------------------------------------
     # Step (c) & (d) & (e): Local Evaluation, Real Block Extraction, Edge Recovery
     # ------------------------------------------------------------------
     eval_by_addr: dict[int, _BlockEvalResult] = {}
+    disp_by_addr: dict[int, _DispatcherCtx | None] = {}
     for addr in ordered_addrs:
         if addr in skeleton_addrs:
             continue
+        blk_disp = _dispatcher_for_block(addr)
+        disp_by_addr[addr] = blk_disp
         eval_by_addr[addr] = _eval_block_local(
             block_map[addr],
-            state_reg,
-            state_slot,
+            blk_disp.state_reg if blk_disp is not None else None,
+            blk_disp.state_slot if blk_disp is not None else None,
             guards,
             listing_adj,
             arch=arch,
         )
 
     # Identify pure state-assignment glue blocks (non-entry split-edge blocks)
-    glue_state_map: dict[int, int] = {}
+    glue_state_map: dict[int, tuple[_DispatcherCtx, int]] = {}
     for addr in ordered_addrs:
         if addr in skeleton_addrs or addr == entry_addr:
             continue
+        succs = adj.get(addr, [])
+        if len(succs) != 1 or succs[0] not in skeleton_to_disp:
+            continue
+        target_disp = skeleton_to_disp[succs[0]]
         ev = eval_by_addr[addr]
-        if _is_pure_state_glue_block(block_map[addr], ev, skeleton_addrs, adj):
+        if _is_pure_state_glue_block(block_map[addr], ev, target_disp.skeleton_addrs, adj):
             assert isinstance(ev.state_value, int)
-            glue_state_map[addr] = ev.state_value & _MASK32
+            glue_state_map[addr] = (target_disp, ev.state_value & target_disp.state_mask)
 
     excluded_addrs = skeleton_addrs | set(glue_state_map.keys())
 
-    # Resolve state_map targets through any single-successor trampoline glue blocks
+    # Resolve per-dispatcher state_map targets through trampoline glue blocks
+    for d in dispatcher_ctxs:
+        for const_v, raw_dst in d.raw_state_targets.items():
+            cur_dst = raw_dst
+            seen_tramp: set[int] = set()
+            while cur_dst in glue_state_map and cur_dst not in seen_tramp:
+                seen_tramp.add(cur_dst)
+                g_disp, next_state = glue_state_map[cur_dst]
+                if g_disp is d and next_state in d.raw_state_targets:
+                    cur_dst = d.raw_state_targets[next_state]
+                else:
+                    break
+            if cur_dst not in skeleton_addrs:
+                d.state_map[const_v] = cur_dst
+
+    # Merged state_map (primary dispatcher wins on any key collision)
     state_map: dict[int, int] = {}
-    for const_v, raw_dst in raw_state_targets.items():
-        cur_dst = raw_dst
-        seen_tramp: set[int] = set()
-        while (
-            cur_dst in glue_state_map
-            and cur_dst not in seen_tramp
-        ):
-            seen_tramp.add(cur_dst)
-            next_state = glue_state_map[cur_dst]
-            if next_state in raw_state_targets:
-                cur_dst = raw_state_targets[next_state]
-            else:
-                break
-        if cur_dst not in skeleton_addrs:
-            state_map[const_v] = cur_dst
+    for d in reversed(dispatcher_ctxs):
+        state_map.update(d.state_map)
 
     # Identify blocks that are ONLY reachable via BCF-pruned dead branches
     bcf_dead_targets: set[int] = set()
@@ -3454,24 +3833,27 @@ def strip_ollvm_cfg(
             )
         )
 
-    # Helper to resolve a target state constant to a Real Block
+    # Helper to resolve a target state constant to a Real Block via a specific dispatcher
     def _emit_state_edge(
         src: int,
+        disp: _DispatcherCtx,
         state_val: int | None,
         *,
         is_conditional: bool,
         condition: str | None = None,
         force_bcf_pruned: bool = False,
     ) -> Edge:
-        if state_val is not None and (state_val & _MASK32) in state_map:
-            dst = state_map[state_val & _MASK32]
+        mask = disp.state_mask
+        if state_val is not None and (state_val & mask) in disp.state_map:
+            dst = disp.state_map[state_val & mask]
+            disp.recovered_edges += 1
             if force_bcf_pruned:
                 return Edge(
                     src=src,
                     dst=dst,
                     status="bcf_pruned",
                     condition=condition,
-                    state_value=state_val & _MASK32,
+                    state_value=state_val & mask,
                     reason="zero_write_bss_guard",
                     origin="static_cff",
                     evidence="proved_complete",
@@ -3481,7 +3863,7 @@ def strip_ollvm_cfg(
                 dst=dst,
                 status="conditional" if is_conditional else "resolved",
                 condition=condition,
-                state_value=state_val & _MASK32,
+                state_value=state_val & mask,
                 origin="static_cff",
                 evidence="proved_complete",
             )
@@ -3490,7 +3872,7 @@ def strip_ollvm_cfg(
             dst=None,
             status="unknown",
             condition=condition,
-            state_value=(state_val & _MASK32) if state_val is not None else None,
+            state_value=(state_val & mask) if state_val is not None else None,
             reason=(
                 "unmapped_state_constant"
                 if state_val is not None
@@ -3512,8 +3894,11 @@ def strip_ollvm_cfg(
         if ev.bcf_live_dst is not None and ev.bcf_dead_dst is not None:
             # Resolve live destination (through glue block if needed)
             live_dst = ev.bcf_live_dst
-            if live_dst in glue_state_map and glue_state_map[live_dst] in state_map:
-                live_dst = state_map[glue_state_map[live_dst]]
+            if live_dst in glue_state_map:
+                g_disp, g_val = glue_state_map[live_dst]
+                if g_val in g_disp.state_map:
+                    live_dst = g_disp.state_map[g_val]
+                    g_disp.recovered_edges += 1
             recovered_edges.append(
                 Edge(
                     src=addr,
@@ -3526,8 +3911,10 @@ def strip_ollvm_cfg(
                 )
             )
             dead_dst = ev.bcf_dead_dst
-            if dead_dst in glue_state_map and glue_state_map[dead_dst] in state_map:
-                dead_dst = state_map[glue_state_map[dead_dst]]
+            if dead_dst in glue_state_map:
+                g_disp, g_val = glue_state_map[dead_dst]
+                if g_val in g_disp.state_map:
+                    dead_dst = g_disp.state_map[g_val]
             recovered_edges.append(
                 Edge(
                     src=addr,
@@ -3543,9 +3930,10 @@ def strip_ollvm_cfg(
             )
             continue
 
-        # Case 2: Block routes back to dispatcher / pre-dispatcher (CFF edge)
+        # Case 2: Block routes back to a dispatcher / pre-dispatcher (CFF edge)
         goes_to_skeleton = bool(succs) and all(s in skeleton_addrs for s in succs)
-        if goes_to_skeleton and dispatcher is not None:
+        if goes_to_skeleton and dispatcher_ctxs:
+            target_disp = skeleton_to_disp[succs[0]]
             sv = ev.state_value
             if isinstance(sv, _CondState):
                 # Check if BCF guard folded this CSEL
@@ -3554,11 +3942,12 @@ def strip_ollvm_cfg(
                     dead_val = sv.false_val if ev.bcf_cond_result else sv.true_val
                     dead_cond = _negate_cond(sv.condition) if ev.bcf_cond_result else sv.condition
                     recovered_edges.append(
-                        _emit_state_edge(addr, live_val, is_conditional=False)
+                        _emit_state_edge(addr, target_disp, live_val, is_conditional=False)
                     )
                     recovered_edges.append(
                         _emit_state_edge(
                             addr,
+                            target_disp,
                             dead_val,
                             is_conditional=True,
                             condition=dead_cond,
@@ -3568,12 +3957,13 @@ def strip_ollvm_cfg(
                 else:
                     recovered_edges.append(
                         _emit_state_edge(
-                            addr, sv.true_val, is_conditional=True, condition=sv.condition
+                            addr, target_disp, sv.true_val, is_conditional=True, condition=sv.condition
                         )
                     )
                     recovered_edges.append(
                         _emit_state_edge(
                             addr,
+                            target_disp,
                             sv.false_val,
                             is_conditional=True,
                             condition=_negate_cond(sv.condition),
@@ -3581,7 +3971,7 @@ def strip_ollvm_cfg(
                     )
             elif isinstance(sv, int):
                 recovered_edges.append(
-                    _emit_state_edge(addr, sv, is_conditional=False)
+                    _emit_state_edge(addr, target_disp, sv, is_conditional=False)
                 )
             else:
                 # NEVER guess unresolved edges!
@@ -3605,8 +3995,9 @@ def strip_ollvm_cfg(
         if len(succs) == 1:
             dst = succs[0]
             if dst in glue_state_map:
+                g_disp, g_val = glue_state_map[dst]
                 recovered_edges.append(
-                    _emit_state_edge(addr, glue_state_map[dst], is_conditional=False)
+                    _emit_state_edge(addr, g_disp, g_val, is_conditional=False)
                 )
             elif dst not in skeleton_addrs:
                 recovered_edges.append(
@@ -3639,10 +4030,12 @@ def strip_ollvm_cfg(
                 if br_cond is not None and br_target is not None:
                     edge_cond = br_cond if dst == br_target else _negate_cond(br_cond)
                 if dst in glue_state_map:
+                    g_disp, g_val = glue_state_map[dst]
                     recovered_edges.append(
                         _emit_state_edge(
                             addr,
-                            glue_state_map[dst],
+                            g_disp,
+                            g_val,
                             is_conditional=True,
                             condition=edge_cond,
                         )
@@ -3704,6 +4097,19 @@ def strip_ollvm_cfg(
 
     mermaid = _render_mermaid(real_blocks, recovered_edges)
 
+    dispatcher_infos = tuple(
+        DispatcherInfo(
+            address=d.address,
+            state_var=d.state_var_canonical,
+            state_storage=d.state_storage,
+            case_count=len(d.state_map),
+            recovered_edges=d.recovered_edges,
+            pre_dispatchers=tuple(sorted(d.pre_dispatchers)),
+            dispatcher_blocks=tuple(sorted(d.dispatcher_blocks)),
+        )
+        for d in dispatcher_ctxs
+    )
+
     return StrippedCfgResult(
         dispatcher=dispatcher,
         pre_dispatchers=tuple(sorted(pre_dispatchers)),
@@ -3719,6 +4125,8 @@ def strip_ollvm_cfg(
         mermaid=mermaid,
         indirect_branches=tuple(indirect_sites),
         obfuscation_pattern=obfuscation_pattern,
+        dispatchers_found=len(dispatcher_infos),
+        dispatchers=dispatcher_infos,
     )
 
 

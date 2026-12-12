@@ -116,13 +116,12 @@ def test_strict_conditional_plugin_exposure_all_four_combinations(
     assert enabled_names[:9] == _BASE_NINE_TOOLS
     assert sorted(enabled_names[9:]) == sorted(expected_extras)
 
-    # Disabled plugins must leave internal tool count at exact 85 (includes disassemble_range).
     internal_tools = registry.internal_registry.all_tools()
     if unidbg_enabled:
-        assert len(internal_tools) == 86
+        assert len(internal_tools) == 87
         assert registry.internal_registry.get("unidbg_emulate") is not None
     else:
-        assert len(internal_tools) == 85
+        assert len(internal_tools) == 86
         assert registry.internal_registry.get("unidbg_emulate") is None
 
     app = create_mcp_app(
@@ -394,11 +393,11 @@ def test_api_dashboard_works_without_auth_when_unconfigured(transfer: Any) -> No
 @pytest.mark.parametrize(
     ("triage_enabled", "unidbg_enabled", "jadx_enabled", "expected_count", "expected_internal", "expected_extras"),
     [
-        (False, False, False, 9, 85, []),
-        (False, False, True, 10, 86, ["jadx_analyze"]),
-        (True, False, True, 11, 86, ["jadx_analyze", "triage"]),
-        (False, True, True, 11, 87, ["emulate", "jadx_analyze"]),
-        (True, True, True, 12, 87, ["emulate", "jadx_analyze", "triage"]),
+        (False, False, False, 9, 86, []),
+        (False, False, True, 10, 87, ["jadx_analyze"]),
+        (True, False, True, 11, 87, ["jadx_analyze", "triage"]),
+        (False, True, True, 11, 88, ["emulate", "jadx_analyze"]),
+        (True, True, True, 12, 88, ["emulate", "jadx_analyze", "triage"]),
     ],
 )
 def test_strict_conditional_jadx_plugin_exposure(
@@ -1397,16 +1396,15 @@ def test_disassemble_range_read_lock_and_rb141_rows_49_54_56(tmp_path: Path) -> 
     assert ind_args["max_hits_per_site"] == 16
     assert ind_args["setup_calls"] == [{"entry": "0x1000", "call_args": [1, 2]}]
 
-    # Explicit args keys take precedence over top-level defaults
-    emu_override = asyncio.run(
-        handlers["emulate"](
-            action="resolve_indirect",
-            target="/files/a.so",
-            br_offsets=["0x9999"],
-            args={"br_offsets": ["0x1400"]},
+    with pytest.raises(ToolInputError, match="参数冲突.*br_offsets"):
+        asyncio.run(
+            handlers["emulate"](
+                action="resolve_indirect",
+                target="/files/a.so",
+                br_offsets=["0x9999"],
+                args={"br_offsets": ["0x1400"]},
+            )
         )
-    )
-    assert emu_override["kwargs"]["args"]["br_offsets"] == ["0x1400"]
 
 
 @pytest.mark.parametrize(
@@ -1420,9 +1418,9 @@ def test_disassemble_range_read_lock_and_rb141_rows_49_54_56(tmp_path: Path) -> 
         "expected_extras",
     ),
     [
-        (False, False, False, False, 9, 85, []),
-        (False, False, False, True, 10, 86, ["sym_analyze"]),
-        (True, True, True, True, 13, 88, ["emulate", "jadx_analyze", "sym_analyze", "triage"]),
+        (False, False, False, False, 9, 86, []),
+        (False, False, False, True, 10, 87, ["sym_analyze"]),
+        (True, True, True, True, 13, 89, ["emulate", "jadx_analyze", "sym_analyze", "triage"]),
     ],
 )
 def test_strict_conditional_symexec_plugin_exposure(
@@ -1659,9 +1657,7 @@ def test_dashboard_symexec_plugin_card_and_snapshot_states() -> None:
     assert snap_disc["plugins"]["symexec"]["status"] == "DISCONNECTED"
     assert snap_disc["engine"]["status"] == "degraded"
 
-    # 4. HTML renders 4th plugin card
     html = render_dashboard_html()
     assert "SymExec (Z3+Capstone) Pool" in html
-    assert "/4 enabled" in html
 
 

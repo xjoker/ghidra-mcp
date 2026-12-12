@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 from collections.abc import Callable
 import importlib
@@ -10,14 +9,15 @@ import inspect
 import json
 from pathlib import Path
 import re
-import time
 from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from .dotnet_plugin import DotNetPlugin
 from .files import FileStoreError
 from .registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
 from .server import InternalToolRunner
+from .tools.dotnet_plugin_tools import DotNetActions, register_dotnet_plugin_tools
 from .tools.navigation import ToolInputError
 from .tools.operations import enrich_immediate_search_result
 from .tools.triage import normalize_security_categories
@@ -319,42 +319,21 @@ def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
 def _build_api_docs(
     internal_registry: ToolRegistry,
     triage_api: dict[str, Callable[..., Any]] | None,
-    emu_api: dict[str, Callable[..., Any]] | None = None,
-    jadx_api: dict[str, Callable[..., Any]] | None = None,
-    sym_api: dict[str, Callable[..., Any]] | None = None,
+    extra_namespaces: dict[str, dict[str, Callable[..., Any]]],
 ) -> dict[str, str]:
     docs: dict[str, str] = {}
     for tool in internal_registry.all_tools():
         sig = str(inspect.signature(tool.handler))
         docs[tool.name] = f"ghidra.{tool.name}{sig} — {_first_line(tool.description)}"
-    if triage_api:
-        for name, fn in triage_api.items():
+    namespaces = {"triage": triage_api or {}, **extra_namespaces}
+    for namespace, api in namespaces.items():
+        for name, fn in api.items():
             try:
                 sig = str(inspect.signature(fn))
             except (TypeError, ValueError):
                 sig = "(...)"
-            docs[f"triage.{name}"] = f"triage.{name}{sig}"
-    if emu_api:
-        for name, fn in emu_api.items():
-            try:
-                sig = str(inspect.signature(fn))
-            except (TypeError, ValueError):
-                sig = "(...)"
-            docs[f"emu.{name}"] = f"emu.{name}{sig}"
-    if jadx_api:
-        for name, fn in jadx_api.items():
-            try:
-                sig = str(inspect.signature(fn))
-            except (TypeError, ValueError):
-                sig = "(...)"
-            docs[f"jadx.{name}"] = f"jadx.{name}{sig}"
-    if sym_api:
-        for name, fn in sym_api.items():
-            try:
-                sig = str(inspect.signature(fn))
-            except (TypeError, ValueError):
-                sig = "(...)"
-            docs[f"sym.{name}"] = f"sym.{name}{sig}"
+            qualified = f"{namespace}.{name}"
+            docs[qualified] = f"{qualified}{sig}"
     return docs
 
 
@@ -425,125 +404,6 @@ def _build_sym_api(
     return None
 
 
-def _execute_sandbox_with_extra_namespaces(
-    sandbox_mod: Any,
-    code: str,
-    *,
-    ghidra_api: dict[str, Callable[..., Any]],
-    triage_api: dict[str, Callable[..., Any]] | None,
-    extra_namespaces: dict[str, dict[str, Callable[..., Any]]],
-    api_docs: dict[str, str],
-    limits: Any,
-) -> dict[str, Any]:
-    """Execute sandbox script with additional read-only namespaces (e.g. ``emu``, ``jadx``)."""
-
-    sandbox_error_cls = getattr(sandbox_mod, "SandboxError")
-    validate_ast = getattr(sandbox_mod, "_validate_ast")
-    evaluator_cls = getattr(sandbox_mod, "_SandboxEvaluator")
-    namespace_cls = getattr(sandbox_mod, "_Namespace")
-    api_callable_cls = getattr(sandbox_mod, "_ApiCallable")
-    safe_builtin_cls = getattr(sandbox_mod, "_SafeBuiltin")
-    to_json_safe = getattr(sandbox_mod, "_to_json_safe")
-    obs_span_fn = getattr(sandbox_mod, "obs_span")
-    record_sandbox_stats_fn = getattr(sandbox_mod, "record_sandbox_stats")
-    audit_sandbox_exec_fn = getattr(sandbox_mod, "audit_sandbox_execution", None)
-
-    if not isinstance(code, str):
-        raise sandbox_error_cls("code must be a string")
-    start = time.monotonic()
-    try:
-        tree = ast.parse(code, mode="exec")
-    except SyntaxError as exc:
-        raise sandbox_error_cls(f"Syntax error in sandbox script: {exc}") from exc
-    validate_ast(tree)
-
-    evaluator = evaluator_cls(
-        ghidra_api=ghidra_api,
-        triage_api=triage_api,
-        api_docs=api_docs,
-        parallel_workers=8,
-        limits=limits,
-    )
-    extra_doc_keys: list[str] = []
-    extra_prefixes: tuple[str, ...] = tuple(f"{ns}." for ns in extra_namespaces)
-    for ns_name, ns_api in extra_namespaces.items():
-        entries = {
-            name: api_callable_cls(
-                f"{ns_name}.{name}",
-                fn,
-                evaluator,
-                doc=api_docs.get(f"{ns_name}.{name}"),
-            )
-            for name, fn in ns_api.items()
-            if not name.startswith("_")
-        }
-        evaluator._builtins_scope.values[ns_name] = namespace_cls(ns_name, entries)
-        extra_doc_keys.extend(f"{ns_name}.{k}" for k in sorted(entries))
-
-    orig_help = evaluator._builtins_scope.values.get("help")
-    if orig_help is not None:
-        orig_help_fn = getattr(orig_help, "fn", orig_help)
-
-        def _help_with_extras(name: Any = None) -> list[str] | str:
-            if name is None:
-                base = orig_help_fn(None)
-                if isinstance(base, list):
-                    api_items = [x for x in base if not x.startswith("#")]
-                    cookbook_items = [x for x in base if x.startswith("#")]
-                    return [*sorted([*api_items, *extra_doc_keys]), *cookbook_items]
-                return base
-            if (
-                isinstance(name, str)
-                and any(name.startswith(prefix) for prefix in extra_prefixes)
-                and name in api_docs
-            ):
-                return api_docs[name]
-            return orig_help_fn(name)
-
-        evaluator._builtins_scope.values["help"] = safe_builtin_cls("help", _help_with_extras)
-
-    from contextlib import nullcontext
-
-    audit_scope_ctx = (
-        audit_sandbox_exec_fn() if callable(audit_sandbox_exec_fn) else nullcontext()
-    )
-    with audit_scope_ctx, obs_span_fn("sandbox.exec") as sandbox_span:
-        try:
-            raw_result = evaluator.execute(tree)
-            evaluator.check_timeout()
-        finally:
-            steps = evaluator.steps
-            total_sub_calls = evaluator.total_sub_calls
-            record_sandbox_stats_fn(steps, total_sub_calls)
-            if sandbox_span is not None:
-                try:
-                    sandbox_span.set_attribute("sandbox.steps", steps)
-                    sandbox_span.set_attribute("sandbox.sub_calls", total_sub_calls)
-                    top_tools = evaluator.top_sub_tools(10)
-                    if top_tools:
-                        sandbox_span.set_attribute(
-                            "sandbox.top_sub_tools",
-                            json.dumps(top_tools, ensure_ascii=False, separators=(",", ":")),
-                        )
-                except Exception:
-                    pass
-    elapsed_ms = round((time.monotonic() - start) * 1000.0, 3)
-    payload: dict[str, Any] = {
-        "ok": True,
-        "result": to_json_safe(raw_result),
-        "logs": evaluator.logs,
-        "steps": evaluator.steps,
-        "elapsed_ms": elapsed_ms,
-        "truncated": evaluator.truncated,
-    }
-    sub_errors_fn = getattr(evaluator, "sub_errors_summary", None)
-    if callable(sub_errors_fn):
-        sub_errors = sub_errors_fn()
-        if sub_errors is not None:
-            payload["sub_errors"] = sub_errors
-    return payload
-
-
 def _build_triage_api(
     triage_plugin: Any | None,
     workspace: Any,
@@ -585,10 +445,11 @@ def build_facade_registry(
     unidbg_plugin: Any | None = None,
     jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None,
+    dotnet_plugin: DotNetPlugin | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
-    """构建公开的 AI-Native MCP 门面注册表（9 默认工具 + 可选 triage / emulate / jadx_analyze / sym_analyze 工具）。"""
+    """构建公开的 AI-Native MCP 门面注册表。"""
 
     public = ToolRegistry(enabled_groups=enabled_groups, max_default_tools=MAX_DEFAULT_TOOLS)
 
@@ -598,6 +459,12 @@ def build_facade_registry(
         if workspace is None:
             return None
         return getattr(workspace, "file_store", None) or getattr(workspace, "_file_store", None)
+
+    dotnet_actions = (
+        DotNetActions(dotnet_plugin, _resolve_file_store(), workspace, runner)
+        if dotnet_plugin is not None and dotnet_plugin.enabled
+        else None
+    )
 
     def _maybe_resolve_program_id(pid: str | None) -> str | None:
         if pid is None or workspace is None:
@@ -1551,20 +1418,23 @@ def build_facade_registry(
         emu_api = _build_emu_api(unidbg_plugin, workspace, resolved_store, runner)
         jadx_api = _build_jadx_api(jadx_plugin, resolved_store, workspace)
         sym_api = _build_sym_api(symexec_plugin, workspace)
-        api_docs = _build_api_docs(internal_registry, triage_api, emu_api, jadx_api, sym_api)
+        extra_namespaces = {
+            name: api
+            for name, api in (
+                ("emu", emu_api),
+                ("jadx", jadx_api),
+                ("sym", sym_api),
+                ("dotnet", dotnet_actions.sandbox_api() if dotnet_actions is not None else None),
+            )
+            if api
+        }
+        api_docs = _build_api_docs(internal_registry, triage_api, extra_namespaces)
         api_docs.setdefault(
             "disassemble",
             "ghidra.disassemble(program_id: str, address: str, length: int = 64, max_instructions: int | None = None) "
             "— 反汇编指定地址起最多 16384 字节区间（支持未归属函数的平坦块，max_instructions 默认自适应）",
         )
         limits_obj = limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds))
-        extra_namespaces: dict[str, dict[str, Callable[..., Any]]] = {}
-        if emu_api:
-            extra_namespaces["emu"] = emu_api
-        if jadx_api:
-            extra_namespaces["jadx"] = jadx_api
-        if sym_api:
-            extra_namespaces["sym"] = sym_api
 
         def _maybe_rephrase_ghidra_global_error(err: Exception) -> None:
             msg = str(err)
@@ -1579,17 +1449,6 @@ def build_facade_registry(
                 ) from err
 
         try:
-            if extra_namespaces:
-                return await asyncio.to_thread(
-                    _execute_sandbox_with_extra_namespaces,
-                    sandbox_mod,
-                    code,
-                    ghidra_api=ghidra_api,
-                    triage_api=triage_api,
-                    extra_namespaces=extra_namespaces,
-                    api_docs=api_docs,
-                    limits=limits_obj,
-                )
             return await asyncio.to_thread(
                 execute_fn,
                 code,
@@ -1597,6 +1456,7 @@ def build_facade_registry(
                 triage_api=triage_api,
                 api_docs=api_docs,
                 limits=limits_obj,
+                **({"extra_namespaces": extra_namespaces} if extra_namespaces else {}),
             )
         except Exception as exc:
             _maybe_rephrase_ghidra_global_error(exc)
@@ -1748,6 +1608,11 @@ def build_facade_registry(
                 + (
                     "sym（Z3+Capstone：simplify_mba/prove_opaque/solve_path/slice_trace/solve_indirect/solve_constraints/status）、"
                     if _symexec_active(symexec_plugin)
+                    else ""
+                )
+                + (
+                    "dotnet（DotNetMCP：triage/decompile/pinvoke_bridge/help 等）、"
+                    if dotnet_actions is not None
                     else ""
                 )
                 + "parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；"
@@ -2000,6 +1865,9 @@ def build_facade_registry(
                 annotations=_MUTABLE_LIFECYCLE,
             )
         )
+
+    if dotnet_actions is not None:
+        register_dotnet_plugin_tools(public, dotnet_actions)
 
     if _symexec_active(symexec_plugin):
         async def sym_analyze(

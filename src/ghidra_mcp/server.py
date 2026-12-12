@@ -960,6 +960,7 @@ def build_server_instructions(
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
     symexec_enabled: bool = False,
+    dotnet_enabled: bool = False,
 ) -> str:
     """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
 
@@ -997,6 +998,12 @@ def build_server_instructions(
         if symexec_enabled
         else ""
     )
+    dotnet_block = (
+        "- **CLR 程序集分析（dotnet_analyze / dotnet.*）**：用 file_id 或 program_id 指定程序集，"
+        "以 `dotnet_analyze(action='triage')` 查看格式，以 `action='pinvoke_bridge'` 关联原生库导出。\n"
+        if dotnet_enabled
+        else ""
+    )
     return (
         "ghidra-mcp AI-Native 逆向工作流：\n"
         "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
@@ -1007,6 +1014,7 @@ def build_server_instructions(
         f"{unidbg_block}"
         f"{jadx_block}"
         f"{symexec_block}"
+        f"{dotnet_block}"
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 "
         "`parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / "
@@ -1023,6 +1031,7 @@ def _select_server_instructions(
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
     symexec_enabled: bool = False,
+    dotnet_enabled: bool = False,
 ) -> str:
     if not instructions:
         return build_server_instructions(
@@ -1030,6 +1039,7 @@ def _select_server_instructions(
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
+            dotnet_enabled=dotnet_enabled,
         )
     # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为新版指南。
     legacy_markers = ("triage_behavior_matrix", "strings_list", "triage_rank_functions")
@@ -1039,6 +1049,7 @@ def _select_server_instructions(
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
+            dotnet_enabled=dotnet_enabled,
         )
     return instructions
 
@@ -1597,6 +1608,7 @@ def create_mcp_app(
     unidbg_enabled: bool = False,
     jadx_enabled: bool = False,
     symexec_enabled: bool = False,
+    dotnet_enabled: bool = False,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -1631,6 +1643,7 @@ def create_mcp_app(
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
+            dotnet_enabled=dotnet_enabled,
         ),
         host=host,
         port=port,

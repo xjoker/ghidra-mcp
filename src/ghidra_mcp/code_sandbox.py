@@ -1216,6 +1216,7 @@ class _SandboxEvaluator:
         api_docs: Mapping[str, str] | None,
         parallel_workers: int,
         limits: SandboxLimits,
+        extra_namespaces: Mapping[str, Mapping[str, Callable[..., Any]]] | None = None,
     ) -> None:
         self.limits = limits
         self.parallel_workers = max(1, min(int(parallel_workers), 16))
@@ -1258,10 +1259,23 @@ class _SandboxEvaluator:
         self._ghidra_ns = _Namespace("ghidra", ghidra_entries, aliases=ghidra_aliases)
         self._triage_ns = _Namespace("triage", triage_entries)
 
+        self._extra_namespaces = {
+            namespace: _Namespace(
+                namespace,
+                {
+                    name: _ApiCallable(
+                        f"{namespace}.{name}", fn, self, doc=self._api_docs.get(f"{namespace}.{name}")
+                    )
+                    for name, fn in api.items()
+                    if not name.startswith("_")
+                },
+            )
+            for namespace, api in (extra_namespaces or {}).items()
+        }
         self._safe_methods = self._build_safe_methods()
         self._safe_type_methods: dict[type, dict[str, Callable[..., Any]]] = {}
         self._importable_modules: dict[str, _Namespace] = {}
-        self._builtins_scope = _Scope(self._build_builtins())
+        self._builtins_scope = _Scope({**self._build_builtins(), **self._extra_namespaces})
 
     def _build_ghidra_aliases(
         self, ghidra_entries: Mapping[str, _ApiCallable]
@@ -2442,6 +2456,11 @@ class _SandboxEvaluator:
                 names = (
                     [f"ghidra.{k}" for k in ghidra_all]
                     + [f"triage.{k}" for k in self._triage_names]
+                    + [
+                        f"{namespace}.{name}"
+                        for namespace, api in self._extra_namespaces.items()
+                        for name in api._entries
+                    ]
                     + ["parallel"]
                 )
                 return [*sorted(names), *_SANDBOX_COOKBOOK_LINES]
@@ -4989,6 +5008,7 @@ def execute_sandbox_script(
     api_docs: Mapping[str, str] | None = None,
     parallel_workers: int = 8,
     limits: SandboxLimits | None = None,
+    extra_namespaces: Mapping[str, Mapping[str, Callable[..., Any]]] | None = None,
 ) -> dict[str, Any]:
     """Parse, statically validate, and execute ``code`` inside the AST sandbox."""
     if not isinstance(code, str):
@@ -5010,6 +5030,7 @@ def execute_sandbox_script(
         api_docs=api_docs,
         parallel_workers=parallel_workers,
         limits=effective_limits,
+        extra_namespaces=extra_namespaces,
     )
     evaluator._source_lines = code.splitlines()
     with audit_sandbox_execution(), obs_span("sandbox.exec") as sandbox_span:

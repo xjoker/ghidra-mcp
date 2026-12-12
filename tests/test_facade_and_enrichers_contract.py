@@ -188,10 +188,9 @@ def test_facade_exposes_exact_9_default_or_10_with_triage_and_shrinks_schema(tra
     assert len(tools_10) == 10
     assert [t.name for t in tools_10][-1] == "triage"
 
-    # Compare total description payload of public 9-tool facade vs legacy 66 internal tools.
     legacy_desc_chars = sum(len(t.description) for t in reg_9.internal_registry.all_tools())
     facade_desc_chars = sum(len(t.description or "") for t in tools_9)
-    assert len(reg_9.internal_registry.all_tools()) == 85
+    assert len(reg_9.internal_registry.all_tools()) == 86
     assert facade_desc_chars < legacy_desc_chars * 0.5
 
 

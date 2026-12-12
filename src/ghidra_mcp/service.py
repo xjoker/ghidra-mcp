@@ -29,6 +29,7 @@ from .config import (
     validate_http_auth_token,
 )
 from .dashboard import collect_dashboard_snapshot
+from .dotnet_plugin import DotNetPlugin, DotNetPluginConfig
 from .files import FileStore, FileTransfer, TransferTickets
 from .hardware import detect_hardware_profile
 from .observability import ObservabilityManager, set_active_observability
@@ -129,6 +130,7 @@ class MCPService:
     jadx_plugin: JadxPlugin | None = None
     symexec_plugin: SymExecPlugin | None = None
     prewarm: PreWarmCoordinator | None = None
+    dotnet_plugin: DotNetPlugin | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
         default_factory=threading.Event, init=False, repr=False
@@ -229,6 +231,8 @@ class MCPService:
                                 close_symexec = getattr(self.symexec_plugin, "close", None)
                                 if callable(close_symexec):
                                     close_symexec()
+                            if self.dotnet_plugin is not None:
+                                self.dotnet_plugin.close()
                             self.storage_lock.release()
                             _LOGGER.info("shutdown: finished")
 
@@ -375,6 +379,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     unidbg_plugin: UnidbgPlugin | None = None
     jadx_plugin: JadxPlugin | None = None
     symexec_plugin: SymExecPlugin | None = None
+    dotnet_plugin: DotNetPlugin | None = None
     started_at = time.time()
     try:
         observability = ObservabilityManager(
@@ -417,6 +422,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         jadx_enabled = bool(
             getattr(jadx_plugin, "enabled", getattr(jadx_plugin.config, "enabled", False))
         )
+        dotnet_plugin = DotNetPlugin(DotNetPluginConfig.from_env())
         symexec_plugin = SymExecPlugin(SymExecPluginConfig.from_env())
         symexec_enabled = bool(
             getattr(symexec_plugin, "enabled", getattr(symexec_plugin.config, "enabled", False))
@@ -433,6 +439,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             unidbg_plugin=unidbg_plugin,
             jadx_plugin=jadx_plugin,
             symexec_plugin=symexec_plugin,
+            dotnet_plugin=dotnet_plugin,
             program_locks=program_locks,
         )
         telemetry = ToolTelemetry(
@@ -446,6 +453,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             stats["unidbg_plugin"] = unidbg_plugin.status_summary()
             stats["jadx_plugin"] = jadx_plugin.status_summary()
             stats["symexec_plugin"] = symexec_plugin.status_summary()
+            stats["dotnet_plugin"] = dotnet_plugin.status_summary()
             stats["hardware"] = hardware_profile.summary()
             stats["prewarm"] = prewarm.stats()
             return stats
@@ -486,6 +494,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             unidbg_enabled=unidbg_enabled,
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
+            dotnet_enabled=dotnet_plugin.enabled,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -513,6 +522,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             unidbg_plugin=unidbg_plugin,
             jadx_plugin=jadx_plugin,
             symexec_plugin=symexec_plugin,
+            dotnet_plugin=dotnet_plugin,
             prewarm=prewarm,
         )
         service_ref[0] = service
@@ -544,6 +554,8 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
                     close_jadx = getattr(jadx_plugin, "close", None)
                     if callable(close_jadx):
                         close_jadx()
+                if dotnet_plugin is not None:
+                    dotnet_plugin.close()
                 if symexec_plugin is not None:
                     close_symexec = getattr(symexec_plugin, "close", None)
                     if callable(close_symexec):

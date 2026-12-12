@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
-import os
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -652,15 +651,12 @@ def _targets(scan: JniScan, java: dex.JavaNatives | None = None) -> list[_Target
 _JAVA_ARCHIVES = frozenset({"apk", "aar", "jar", "zip"})
 
 
-def _is_jadx_enabled() -> bool:
-    raw = os.environ.get("GHIDRA_MCP_JADX_ENABLED")
-    if raw is None or not raw.strip():
-        return False
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
-
-
 def register_android_tools(
-    registry: ToolRegistry, workspace: ProgramWorkspace, store: FileStore | None = None
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    store: FileStore | None = None,
+    *,
+    jadx_enabled: bool = False,
 ) -> None:
     def java_side(program_id: str) -> dex.JavaNatives | None:
         """程序是从 APK、AAB 或 APK 合集里打开的时候，读同一个应用的 DEX；否则返回 None。
@@ -710,7 +706,7 @@ def register_android_tools(
             limit,
             java_side(program_id),
         )
-        if _is_jadx_enabled():
+        if jadx_enabled:
             report["jadx_hint"] = (
                 "已启用 JADX/Delamain 引擎：可调用 jadx_analyze(action='jni_bridge', program_id=...) "
                 "或在 ghidra_exec 中使用 jadx.* 关联 Java 调用链与 System.loadLibrary 映射。"

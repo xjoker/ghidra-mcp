@@ -74,11 +74,9 @@ def _detect_ready_to_run(pe: Any, net: Any) -> bool:
     if native_rva <= 0 or native_size < 4:
         return False
     try:
-        if pe.get_data(native_rva, min(native_size, 16)).startswith(_RTR_SIGNATURE):
-            return True
+        return pe.get_data(native_rva, min(native_size, 16)).startswith(_RTR_SIGNATURE)
     except Exception:
-        pass
-    return True
+        return False
 
 
 def _extract_runtime_version(net: Any) -> str | None:

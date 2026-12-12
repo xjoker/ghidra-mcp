@@ -6,6 +6,7 @@ from collections.abc import Callable
 import inspect
 from typing import Any
 
+from .dotnet_plugin import DotNetPlugin
 from .facade import build_facade_registry
 from .files import FileTransfer
 from .registry import ToolRegistry
@@ -75,6 +76,7 @@ def build_internal_registry(
     unidbg_plugin: Any | None = None,
     jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None,
+    dotnet_plugin: DotNetPlugin | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
     """注册全部底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
@@ -100,8 +102,15 @@ def build_internal_registry(
     register_swift_tools(registry, workspace)
     register_reverse_tools(registry, workspace, transfer)
     register_file_tools(registry, workspace, transfer)
-    register_android_tools(registry, workspace, transfer.store)
-    register_windows_tools(registry, workspace, transfer.store)
+    register_android_tools(
+        registry, workspace, transfer.store, jadx_enabled=_jadx_active(jadx_plugin)
+    )
+    register_windows_tools(
+        registry,
+        workspace,
+        transfer.store,
+        dotnet_enabled=dotnet_plugin is not None and dotnet_plugin.enabled,
+    )
     register_symbol_tools(registry, workspace, transfer.store)
     register_diff_tools(registry, workspace, program_locks=program_locks)
     register_os_helper_tools(registry, workspace)
@@ -142,9 +151,10 @@ def build_default_registry(
     unidbg_plugin: Any | None = None,
     jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None,
+    dotnet_plugin: DotNetPlugin | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
-    """装配公开 MCP 门面（9 默认工具 + 可选 group='triage' / 'unidbg' / 'jadx' / 'symexec' 工具）。"""
+    """装配公开 MCP 门面和已启用的可选插件。"""
 
     internal_registry = build_internal_registry(
         workspace,
@@ -155,6 +165,7 @@ def build_default_registry(
         unidbg_plugin=unidbg_plugin,
         jadx_plugin=jadx_plugin,
         symexec_plugin=symexec_plugin,
+        dotnet_plugin=dotnet_plugin,
         program_locks=program_locks,
     )
     runner = InternalToolRunner(
@@ -175,6 +186,8 @@ def build_default_registry(
         groups.append("jadx")
     if symexec_enabled:
         groups.append("symexec")
+    if dotnet_plugin is not None and dotnet_plugin.enabled:
+        groups.append("dotnet")
     enabled_groups = tuple(groups)
     facade_kwargs: dict[str, Any] = {
         "workspace": workspace,
@@ -188,6 +201,8 @@ def build_default_registry(
         facade_kwargs["jadx_plugin"] = jadx_plugin
     if "symexec_plugin" in facade_sig.parameters:
         facade_kwargs["symexec_plugin"] = symexec_plugin
+    if "dotnet_plugin" in facade_sig.parameters:
+        facade_kwargs["dotnet_plugin"] = dotnet_plugin
     if "file_store" in facade_sig.parameters:
         facade_kwargs["file_store"] = transfer.store
     public_registry = build_facade_registry(

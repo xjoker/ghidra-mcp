@@ -127,11 +127,10 @@ def _collect_secret_literals(service: Any) -> tuple[str, ...]:
             if isinstance(val, str) and len(val.strip()) >= 4:
                 secrets.add(val.strip())
 
-    jadx = getattr(service, "jadx_plugin", None)
-    jadx_cfg = getattr(jadx, "config", None) if jadx is not None else None
-    if jadx_cfg is not None:
+    for plugin_name in ("jadx_plugin", "dotnet_plugin"):
+        config = getattr(getattr(service, plugin_name, None), "config", None)
         for attr in ("token", "api_key", "auth_token"):
-            val = getattr(jadx_cfg, attr, None)
+            val = getattr(config, attr, None)
             if isinstance(val, str) and len(val.strip()) >= 4:
                 secrets.add(val.strip())
 
@@ -1457,6 +1456,48 @@ def _collect_symexec_plugin(
     }
 
 
+def _collect_dotnet_plugin(
+    service: Any,
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> dict[str, Any]:
+    plugin = getattr(service, "dotnet_plugin", None)
+    summary = plugin.status_summary() if plugin is not None else {}
+    slots = [
+        {
+            "instance_id": _redact_text(
+                slot["instance_id"], secret_literals=secret_literals, host_roots=host_roots
+            ),
+            "status": slot["status"],
+            "heap_mb": slot.get("heap_mb"),
+            "max_heap_mb": slot.get("max_heap_mb"),
+        }
+        for slot in summary.get("instance_slots", [])[:32]
+    ]
+    return {
+        "name": "dotnet",
+        "label": "DotNetMCP Sidecar Pool",
+        "enabled": summary.get("enabled", False),
+        "status": summary.get("status", "DISABLED"),
+        "instance_slots": slots,
+        **{
+            key: summary.get(key, 0)
+            for key in (
+                "instances_total",
+                "instances_healthy",
+                "instances_busy",
+                "loaded_assemblies",
+                "calls",
+                "errors",
+                "busy_retries",
+                "failovers",
+                "avg_latency_ms",
+            )
+        },
+    }
+
+
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -1726,6 +1767,12 @@ def collect_dashboard_snapshot(
         host_roots=host_roots,
     )
 
+    dotnet_status = _collect_dotnet_plugin(
+        service,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+
     active_jobs = sum(1 for j in jobs if j["status"] in {"running", "queued", "cancelling"})
     completed_jobs = sum(1 for j in jobs if j["status"] == "completed")
     failed_jobs = sum(1 for j in jobs if j["status"] == "failed")
@@ -1735,9 +1782,10 @@ def collect_dashboard_snapshot(
         or unidbg_status["status"] == "BREAKER OPEN"
         or jadx_status["status"] in {"DEGRADED", "DISCONNECTED"}
         or symexec_status["status"] in {"DEGRADED", "DISCONNECTED"}
+        or dotnet_status["status"] in {"DEGRADED", "DISCONNECTED"}
     ):
         engine_status = "degraded"
-    elif active_jobs > 0 or decompiler_pool["active"] > 0:
+    elif active_jobs > 0 or decompiler_pool["active"] > 0 or dotnet_status["status"] == "BUSY":
         engine_status = "busy"
     else:
         engine_status = "healthy"
@@ -1794,6 +1842,7 @@ def collect_dashboard_snapshot(
             "unidbg": unidbg_status,
             "jadx": jadx_status,
             "symexec": symexec_status,
+            "dotnet": dotnet_status,
         },
         "audit_io": (
             service.audit_logger.stats()
@@ -2754,7 +2803,7 @@ tbody tr:last-child td {
       <section class="section">
         <div class="section-head">
           <span class="section-title">Plugins &amp; Sidecars</span>
-          <span id="plugins-meta" class="section-meta">3 modules</span>
+          <span id="plugins-meta" class="section-meta"></span>
         </div>
         <div id="plugins-container" class="plugins-grid">
           <div class="empty-row">Loading plugin status...</div>
@@ -2996,8 +3045,9 @@ tbody tr:last-child td {
 
   function pluginBadge(status) {
     const s = String(status || "DISABLED").toUpperCase();
-    if (s === "CONNECTED") return '<span class="badge badge-ok">CONNECTED</span>';
-    if (s === "DEGRADED") return '<span class="badge badge-busy">DEGRADED</span>';
+    if (s === "CONNECTED" || s === "ONLINE") return '<span class="badge badge-ok">' + s + "</span>";
+    if (s === "DEGRADED" || s === "BUSY") return '<span class="badge badge-busy">' + s + "</span>";
+    if (s === "IDLE") return '<span class="badge badge-muted">IDLE</span>';
     if (s === "DISCONNECTED") return '<span class="badge badge-err">DISCONNECTED</span>';
     if (s === "BREAKER OPEN") return '<span class="badge badge-err">BREAKER OPEN</span>';
     return '<span class="badge badge-muted">DISABLED</span>';
@@ -3190,10 +3240,12 @@ tbody tr:last-child td {
     const jadx = plugins.jadx || { label: "Delamain (JADX) Pool", status: "DISABLED" };
     const symexec = plugins.symexec || { label: "SymExec (Z3+Capstone) Pool", status: "DISABLED" };
 
-    const enabledCount = [triage, unidbg, jadx, symexec].filter(function (p) { return Boolean(p && p.enabled); }).length;
+    const dotnet = plugins.dotnet || { label: "DotNetMCP Sidecar Pool", status: "DISABLED" };
+    const pluginStatuses = Object.values(plugins);
+    const enabledCount = pluginStatuses.filter(function (p) { return Boolean(p && p.enabled); }).length;
     const metaEl = $("plugins-meta");
     if (metaEl) {
-      metaEl.textContent = enabledCount + "/4 enabled";
+      metaEl.textContent = enabledCount + "/" + pluginStatuses.length + " enabled";
     }
 
     const tCalls = Number(triage.calls || 0);
@@ -3268,6 +3320,17 @@ tbody tr:last-child td {
         }).join("") + "</div>"
       : "";
 
+    const dBusy = Number(dotnet.instances_busy || 0);
+    const dSlots = Array.isArray(dotnet.instance_slots) ? dotnet.instance_slots : [];
+    const dSlotsHtml = dSlots.length > 0
+      ? '<div class="slot-dots" aria-label="DotNetMCP instance slots">' + dSlots.map(function (s) {
+          const status = String(s.status).toUpperCase();
+          const cls = status === "BUSY" ? "busy" : (["DOWN", "DISCONNECTED", "OPEN", "BREAKER OPEN"].includes(status) ? "down" : "");
+          const heap = s.heap_mb != null ? " (" + s.heap_mb + " / " + (s.max_heap_mb ?? "--") + " MB)" : "";
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.instance_id + ": " + s.status + heap) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+
     $("plugins-container").innerHTML =
       '<div class="plugin-card">' +
         '<div class="plugin-top">' +
@@ -3326,6 +3389,21 @@ tbody tr:last-child td {
           renderKv("P95 Latency", sP95) +
         "</div>" +
         sSlotsHtml +
+      "</div>" +
+      '<div class="plugin-card">' +
+        '<div class="plugin-top">' +
+          '<span class="plugin-name" title="' + esc(dotnet.label) + '">' + esc(dotnet.label) + "</span>" +
+          pluginBadge(dotnet.status) +
+        "</div>" +
+        '<div class="plugin-kv-grid">' +
+          renderKv("Instances", (dotnet.instances_healthy || 0) + "/" + (dotnet.instances_total || 0) + (dBusy > 0 ? " (" + dBusy + " busy)" : "")) +
+          renderKv("Assemblies", dotnet.loaded_assemblies || 0) +
+          renderKv("Calls / Err", (dotnet.calls || 0) + " / " + (dotnet.errors || 0)) +
+          renderKv("Busy Retries", dotnet.busy_retries || 0) +
+          renderKv("Failovers", dotnet.failovers || 0) +
+          renderKv("Avg Latency", dotnet.avg_latency_ms > 0 ? fmtMs(dotnet.avg_latency_ms) : "--") +
+        "</div>" +
+        dSlotsHtml +
       "</div>";
   }
 

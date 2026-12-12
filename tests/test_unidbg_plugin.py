@@ -2230,18 +2230,15 @@ def test_row44_ollvm_deobfuscate_unassigned_block_actionable_error() -> None:
     assert "function_create" in msg
 
 
-def test_wave2_unidbg_auto_package_name_missing_jni_hint_and_jni_natives_jadx_hint(
+def test_wave2_unidbg_auto_package_name_and_missing_jni_hint(
     uds_dir: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Wave 2: APK 自动解析 package_name + missing_jni 提示 + jni_natives 的 jadx_hint。"""
-
     import zipfile
 
     from ghidra_mcp.files import FileStore
     from ghidra_mcp.registry import ToolRegistry
-    from ghidra_mcp.tools import android
     from ghidra_mcp.tools.unidbg_plugin_tools import register_unidbg_plugin_tools
 
     captured_specs: list[dict[str, Any]] = []
@@ -2311,6 +2308,11 @@ def test_wave2_unidbg_auto_package_name_missing_jni_hint_and_jni_natives_jadx_hi
 
     asyncio.run(_run())
 
+
+def test_jni_natives_hint_follows_registered_jadx_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ghidra_mcp.registry import ToolRegistry
+    from ghidra_mcp.tools import android
+
     class _FakeProgram:
         def getExecutableFormat(self) -> str:
             return "Executable and Linking Format (ELF)"
@@ -2336,12 +2338,16 @@ def test_wave2_unidbg_auto_package_name_missing_jni_hint_and_jni_natives_jadx_hi
     android.register_android_tools(areg, _FakeAndroidWorkspace())  # type: ignore[arg-type]
     jni_natives = {t.name: t.handler for t in areg.all_tools()}["jni_natives"]
 
-    monkeypatch.delenv("GHIDRA_MCP_JADX_ENABLED", raising=False)
+    monkeypatch.setenv("GHIDRA_MCP_JADX_ENABLED", "true")
     res_off = jni_natives("p1")
     assert "jadx_hint" not in res_off
 
-    monkeypatch.setenv("GHIDRA_MCP_JADX_ENABLED", "true")
-    res_on = jni_natives("p1")
+    monkeypatch.delenv("GHIDRA_MCP_JADX_ENABLED", raising=False)
+    enabled_registry = ToolRegistry()
+    android.register_android_tools(enabled_registry, _FakeAndroidWorkspace(), jadx_enabled=True)
+    enabled_tool = enabled_registry.get("jni_natives")
+    assert enabled_tool is not None
+    res_on = enabled_tool.handler("p1")
     assert "jadx_hint" in res_on
     assert "jni_bridge" in res_on["jadx_hint"]
 

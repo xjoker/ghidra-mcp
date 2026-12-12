@@ -135,7 +135,11 @@ def _merge_dotnet_report(
 
 
 def register_windows_tools(
-    registry: ToolRegistry, workspace: ProgramWorkspace, store: FileStore | None = None
+    registry: ToolRegistry,
+    workspace: ProgramWorkspace,
+    store: FileStore | None = None,
+    *,
+    dotnet_enabled: bool = False,
 ) -> None:
     def pe_info(
         program_id: str,
@@ -193,9 +197,8 @@ def register_windows_tools(
             report = dict(report)
 
         base_dotnet = report.get("dotnet") if isinstance(report.get("dotnet"), dict) else None
-        need_dotnet = "dotnet" in requested_sections or bool(
-            base_dotnet and base_dotnet.get("is_dotnet")
-        )
+        has_clr_header = bool(base_dotnet and base_dotnet.get("is_dotnet"))
+        need_dotnet = "dotnet" in requested_sections or has_clr_header
         need_delphi = "delphi" in requested_sections
 
         if need_dotnet or need_delphi:
@@ -205,6 +208,9 @@ def register_windows_tools(
             report["dotnet"] = _merge_dotnet_report(
                 base_dotnet, dotnet.inspect_dotnet_bytes(raw_bytes)
             )
+
+        if dotnet_enabled and has_clr_header:
+            report["dotnet_hint"] = "可用 dotnet_analyze(action='triage', program_id=...) 检查托管程序集。"
 
         if "win_driver" in requested_sections:
             report["win_driver"] = win_driver.inspect_win_driver(program, pe_report=report)

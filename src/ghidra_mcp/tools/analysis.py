@@ -10,7 +10,7 @@ import re
 import threading
 from typing import Any
 
-from .. import ollvm_radar, search_index
+from .. import micro_decompile, ollvm_radar, search_index
 from ..decompile_cache import (
     decompile_cache_path,
     get_cached_decompile,
@@ -970,6 +970,7 @@ def _skeleton_next_step(entry_point: str, registry: Any) -> str:
     """Actionable next step; optional dynamic/symbolic tools are mentioned only when registered."""
     steps = [
         f"inspect(kind='deobfuscate', target='{entry_point}') 恢复真实 CFG/跳表",
+        f"decompile(address='{entry_point}', slice_addresses=[...]/hot_path_pcs=[...]) 只读微反编译局部切片",
         "edit(action='apply_deobfuscation') 写回后用更大 timeout_seconds/max_instructions 重试 decompile",
     ]
     get_tool = getattr(registry, "get", None)
@@ -1032,6 +1033,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         resolve_objc: bool = True,
         max_instructions: int | None = None,
         force: bool = False,
+        slice_addresses: list[str | int] | None = None,
+        hot_path_pcs: list[str | int] | None = None,
     ) -> dict[str, Any]:
         if not 1 <= timeout_seconds <= 300:
             raise ToolInputError("timeout_seconds 必须在 1 到 300 之间")
@@ -1039,6 +1042,9 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             raise ToolInputError("max_chars 必须在 1 到 200000 之间")
         if max_instructions is not None and not 1_000 <= max_instructions <= 10_000_000:
             raise ToolInputError("max_instructions 必须在 1000 到 10000000 之间")
+        want_micro_slice = slice_addresses is not None or hot_path_pcs is not None
+        if want_micro_slice and not slice_addresses and not hot_path_pcs:
+            raise ToolInputError("slice_addresses 或 hot_path_pcs 至少需要提供一个目标地址")
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         resolved = _address(api, address)
@@ -1103,6 +1109,64 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     }
                 raise ToolInputError(f"地址未包含在函数中：{address}")
         identity = _identity(function)
+        if want_micro_slice:
+            horizon = _collect_function_horizon_instructions(
+                program, function, max_instructions=_SKELETON_MAX_SCAN_INSNS
+            )
+            listing = _safe_call(program, "getListing")
+            entry_obj = _safe_call(function, "getEntryPoint")
+            entry_int = _addr_int(entry_obj)
+
+            def _va_to_addr(va: int) -> Any | None:
+                if entry_obj is not None:
+                    addr_obj = _safe_call(entry_obj, "getNewAddress", va)
+                    if addr_obj is not None:
+                        return addr_obj
+                return _safe_call(api, "toAddr", f"0x{va:x}")
+
+            def _resolve_symbol(va: int) -> str | None:
+                addr_obj = _va_to_addr(va)
+                return _target_name(program, addr_obj) if addr_obj is not None else None
+
+            def _resolve_string(va: int) -> str | None:
+                addr_obj = _va_to_addr(va)
+                return _string_at(listing, addr_obj) if addr_obj is not None else None
+
+            try:
+                arch_name = str(ollvm_radar.radar_arch_for_program(program) or "arm64")
+            except Exception:
+                arch_name = "arm64"
+
+            try:
+                slice_result = micro_decompile.micro_decompile_slice(
+                    horizon.get("instructions") or (),
+                    entry_va=entry_int if entry_int is not None else identity["entry_point"],
+                    slice_addrs=slice_addresses,
+                    hot_path_pcs=hot_path_pcs,
+                    arch=arch_name,
+                    symbol_resolver=_resolve_symbol,
+                    string_resolver=_resolve_string,
+                )
+            except ValueError as exc:
+                raise ToolInputError(
+                    "slice_addresses 或 hot_path_pcs 包含无法解析的地址或区间参数"
+                ) from exc
+
+            pseudo = str(slice_result.get("pseudocode") or "")
+            truncated = bool(slice_result.get("truncated")) or len(pseudo) > max_chars
+            return {
+                **identity,
+                **slice_result,
+                "pseudocode": pseudo[:max_chars],
+                "c": pseudo[:max_chars],
+                "truncated": truncated,
+                "objc_messages_resolved": False,
+                "decompile_status": "micro_slice",
+                "degraded": False,
+                "shielded": False,
+                "horizon_expanded": bool(horizon.get("horizon_expanded")),
+                "horizon_instruction_count": int(horizon.get("horizon_instruction_count") or 0),
+            }
         if not force:
             shield_guard = _check_decompile_shield(workspace, program_id, function, identity)
             if shield_guard is not None:
@@ -1309,6 +1373,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         }
 
     def _decompile_requires_write_lock(bound_args: dict[str, Any]) -> bool:
+        if bound_args.get("slice_addresses") is not None or bound_args.get("hot_path_pcs") is not None:
+            return False
         program_id = bound_args.get("program_id")
         if not isinstance(program_id, str):
             return False
@@ -1468,7 +1534,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             "decompile_function",
             """将包含指定地址的函数反编译为 C 风格文本。
 
-输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时、文本字符上限、可选 resolve_objc（默认 true）与可选 max_instructions（1000 到 10000000，提高超大函数的反编译器指令上限）；返回函数身份、受限 C 文本、截断标记，以及 objc_messages_resolved（该函数的 Objective-C 消息是否已解析为 类::选择子 形式）；以 fast 档位分析且含 Objective-C 的程序，首次反编译某函数前默认会对其函数体运行 Objective-C Message Analyzer（每个函数仅一次，在事务内完成并持久化；超大二进制传 resolve_objc=false 可直接跳过，若首次按需解析超时则该会话后续自动熔断跳过以免反复等待）；除此之外只读并在调用后释放反编译器。
+输入输出与副作用：输入程序会话、函数内地址、1 到 300 秒超时、文本字符上限、可选 resolve_objc（默认 true）、可选 max_instructions（1000 到 10000000，提高超大函数的反编译器指令上限），以及可选只读局部微反编译参数 slice_addresses / hot_path_pcs（提供任一项时跳过完整 Ghidra 反编译器，零 ProgramDB 写入直接对目标块/热路径做只读伪代码切片）；返回函数身份、受限 C 文本、截断标记，以及 objc_messages_resolved（该函数的 Objective-C 消息是否已解析为 类::选择子 形式）；以 fast 档位分析且含 Objective-C 的程序，首次反编译某函数前默认会对其函数体运行 Objective-C Message Analyzer（每个函数仅一次，在事务内完成并持久化；超大二进制传 resolve_objc=false 可直接跳过，若首次按需解析超时则该会话后续自动熔断跳过以免反复等待）；除此之外只读并在调用后释放反编译器。
 
 何时使用：理解函数高层语义时调用；核对具体机器指令时改用 instructions_list。
 """,

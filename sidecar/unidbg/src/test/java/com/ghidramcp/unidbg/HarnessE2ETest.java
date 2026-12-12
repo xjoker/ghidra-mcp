@@ -53,6 +53,8 @@ public final class HarnessE2ETest {
                 e2e(h, arch, lib);
             }
             thumbCheck(h, extract("android/sdk23/lib/libc.so", root.resolve("libc32.so")));
+            detCheck(h, "arm64", extract("android/sdk23/lib64/libc.so", root.resolve("libc64.so")));
+            detCheck(h, "arm32", extract("android/sdk23/lib/libc.so", root.resolve("libc32.so")));
         } finally {
             h.shutdown();
         }
@@ -79,6 +81,69 @@ public final class HarnessE2ETest {
         th.addProperty("thumb", true);
         JsonObject r = run(h, th);
         check("[arm32] thumb entry by offset", r.get("ok").getAsBoolean() && intValue(r) == 4L);
+    }
+
+    /** deterministic_env against bionic libc exports (time / gettimeofday / arc4random_buf / arc4random). */
+    private static void detCheck(UniversalHarness h, String arch, Path libc) throws Exception {
+        String tag = "[" + arch + "] det ";
+        boolean is64 = "arm64".equals(arch);
+        JsonObject s = base(arch, libc, "call", "time", "[0]");
+        s.add("deterministic_env", JsonParser.parseString("{\"seed\":\"0x1234\",\"epoch_sec\":1234567890}"));
+        JsonObject r = run(h, s);
+        check(tag + "time() == epoch_sec", r.get("ok").getAsBoolean() && (intValue(r) & 0xFFFFFFFFL) == 1234567890L);
+        JsonObject applied = r.has("deterministic_env_applied") ? r.getAsJsonObject("deterministic_env_applied") : null;
+        check(tag + "applied metadata", applied != null && applied.get("enabled").getAsBoolean()
+                && "0x1234".equals(applied.get("seed").getAsString())
+                && applied.get("epoch_sec").getAsLong() == 1234567890L
+                && applied.getAsJsonArray("hooked_symbols").size() > 0
+                && applied.getAsJsonObject("hits").has("time"));
+
+        int tvSize = is64 ? 16 : 8;
+        s = base(arch, libc, "call", "gettimeofday", "[{\"type\":\"out_buf\",\"size\":" + tvSize + "}, 0]");
+        s.add("deterministic_env", JsonParser.parseString("true"));
+        r = run(h, s);
+        String tvHex = outHex(r, 0);
+        String expectSec = is64 ? "00f1536500000000" : "00f15365"; // 1700000000 LE
+        check(tag + "gettimeofday default epoch", r.get("ok").getAsBoolean() && tvHex.startsWith(expectSec));
+        if (!tvHex.startsWith(expectSec)) {
+            System.out.println("    tv=" + tvHex + " det=" + r.get("deterministic_env_applied") + " res=" + r.get("result"));
+        }
+
+        String bufArgs = "[{\"type\":\"out_buf\",\"size\":32}, 32]";
+        s = base(arch, libc, "call", "arc4random_buf", bufArgs);
+        s.add("deterministic_env", JsonParser.parseString("true"));
+        String a1 = outHex(run(h, s), 0);
+        String a2 = outHex(run(h, s), 0);
+        s.add("deterministic_env", JsonParser.parseString("{\"seed\":99}"));
+        String a3 = outHex(run(h, s), 0);
+        check(tag + "arc4random_buf reproducible", a1.length() == 64 && a1.equals(a2)
+                && !a1.equals("0".repeat(64)));
+        check(tag + "arc4random_buf seed-sensitive", a3.length() == 64 && !a1.equals(a3));
+
+        s = base(arch, libc, "call", "arc4random", "[]");
+        s.add("deterministic_env", JsonParser.parseString("true"));
+        long v1 = intValue(run(h, s));
+        long v2 = intValue(run(h, s));
+        check(tag + "arc4random reproducible", v1 != Long.MIN_VALUE && v1 == v2);
+
+        s = base(arch, libc, "call", "time", "[0]");
+        s.add("deterministic_env", JsonParser.parseString("false"));
+        r = run(h, s);
+        check(tag + "disabled -> real time, no metadata", r.get("ok").getAsBoolean()
+                && !r.has("deterministic_env_applied") && (intValue(r) & 0xFFFFFFFFL) > 1700000000L);
+    }
+
+    private static String outHex(JsonObject r, int idx) {
+        if (r == null || !r.has("out_buffers")) {
+            return "";
+        }
+        for (JsonElement e : r.getAsJsonArray("out_buffers")) {
+            JsonObject o = e.getAsJsonObject();
+            if (o.get("index").getAsInt() == idx) {
+                return o.get("hex").getAsString();
+            }
+        }
+        return "";
     }
 
     private static void finish() {
@@ -209,12 +274,66 @@ public final class HarnessE2ETest {
         JsonArray br = r.getAsJsonArray("batch_results");
         check(tag + "batch rows ok", br.size() == 3 && br.get(0).getAsJsonObject().get("ok").getAsBoolean());
         check(tag + "batch out_buffers", br.get(0).getAsJsonObject().has("out_buffers"));
+        check(tag + "batch row0 baseline", br.get(0).getAsJsonObject().has("diff_from_row0")
+                && br.get(0).getAsJsonObject().getAsJsonObject("diff_from_row0").get("baseline").getAsBoolean());
         check(tag + "batch diff identical row", br.get(1).getAsJsonObject().has("diff_from_row0")
-                && !br.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("changed").getAsBoolean());
+                && !br.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("changed").getAsBoolean()
+                && !br.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("out_changed").getAsBoolean()
+                && !br.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("ret_changed").getAsBoolean());
         check(tag + "batch diff changed row", br.get(2).getAsJsonObject().getAsJsonObject("diff_from_row0")
                 .get("out_changed").getAsBoolean());
+        JsonArray dbufs = br.get(2).getAsJsonObject().getAsJsonObject("diff_from_row0").getAsJsonArray("buffers");
+        check(tag + "batch diff buffers list", dbufs != null && dbufs.size() == 2
+                && dbufs.get(0).getAsJsonObject().get("index").getAsInt() == 0
+                && dbufs.get(0).getAsJsonObject().get("differing_bytes").getAsInt() > 0
+                && dbufs.get(0).getAsJsonObject().get("first_diff_offset").getAsInt() >= 0);
+
         check(tag + "batch isolation", r.has("batch_isolation")
                 && "snapshot".equals(r.getAsJsonObject("batch_isolation").get("mode").getAsString()));
+
+        // 8b. row 0 faults: later rows must still carry diff_from_row0
+        JsonObject bf = base(arch, lib, "batch_oracle", "crc32", null);
+        JsonArray frows = new JsonArray();
+        frows.add(JsonParser.parseString("[0, {\"type\":\"ptr\",\"value\":\"0x10\"}, 64]"));
+        frows.add(JsonParser.parseString("[0, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]"));
+        bf.add("batch_args", frows);
+        r = run(h, bf);
+        JsonArray fbr = r.has("batch_results") ? r.getAsJsonArray("batch_results") : new JsonArray();
+        check(tag + "batch diff after faulting row0", fbr.size() == 2
+                && !fbr.get(0).getAsJsonObject().get("ok").getAsBoolean()
+                && fbr.get(1).getAsJsonObject().get("ok").getAsBoolean()
+                && fbr.get(1).getAsJsonObject().has("diff_from_row0")
+                && fbr.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("ret_changed").getAsBoolean()
+                && !fbr.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("baseline_ok").getAsBoolean());
+
+        // 8c. dump_relocated_data: runtime GOT slots of libz point into loaded libc
+        spec = base(arch, lib, "call", "crc32", "[0, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]");
+        spec.addProperty("dump_relocated_data", true);
+        spec.add("deterministic_env", JsonParser.parseString("true"));
+        r = run(h, spec);
+        JsonObject ov = r.has("relocation_overlay") ? r.getAsJsonObject("relocation_overlay") : new JsonObject();
+        boolean hitsLibc = false;
+        if (ov.has("slots")) {
+            for (JsonElement se : ov.getAsJsonArray("slots")) {
+                JsonObject so = se.getAsJsonObject();
+                if (so.has("target_module") && so.get("target_module").getAsString().contains("libc")
+                        && so.get("va").getAsString().startsWith("0x") && so.has("target_va")) {
+                    hitsLibc = true;
+                }
+            }
+        }
+        check(tag + "relocation_overlay", r.get("ok").getAsBoolean() && ov.has("count")
+                && ov.get("count").getAsInt() > 0 && ov.get("count").getAsInt() <= 4096
+                && ov.has("truncated") && hitsLibc);
+        check(tag + "det env on libz call ok", r.get("ok").getAsBoolean()
+                && (intValue(r) & 0xFFFFFFFFL) == 0x352441c2L
+                && r.has("deterministic_env_applied"));
+        spec = base(arch, lib, "unpack", null, null);
+        spec.addProperty("dump_relocated_data", true);
+        spec.addProperty("outbox_dir", lib.getParent().toString());
+        r = run(h, spec);
+        check(tag + "relocation_overlay on unpack", r.has("relocation_overlay")
+                && r.getAsJsonObject("relocation_overlay").get("count").getAsInt() > 0);
 
         // 9. trace normalization
         r = run(h, base(arch, lib, "trace", "adler32", "[1, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]"));

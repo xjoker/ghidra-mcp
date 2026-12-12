@@ -4,6 +4,10 @@ import com.github.unidbg.AndroidEmulator;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Module;
 import com.github.unidbg.Symbol;
+import com.github.unidbg.arm.Arm64Svc;
+import com.github.unidbg.arm.ArmSvc;
+import com.github.unidbg.hook.HookListener;
+import com.github.unidbg.memory.SvcMemory;
 import com.github.unidbg.arm.backend.Backend;
 import com.github.unidbg.arm.backend.BackendException;
 import com.github.unidbg.arm.backend.BackendFactory;
@@ -60,6 +64,7 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -397,6 +402,7 @@ public class UniversalHarness {
         HookRuntime hookRuntime = null;
         List<MemoryBlock> deferredBlocks = new ArrayList<>();
         boolean thumbEntry = hasNonNull(spec, "thumb") && spec.get("thumb").getAsBoolean();
+        DeterministicEnv detEnv = null;
 
         try {
             BackendFactory factory = "unicorn2".equals(backendChoice)
@@ -439,6 +445,12 @@ public class UniversalHarness {
             // Disable automatic init function execution so pre_init baseline snapshot is exact
             memory.setCallInitFunction(false);
 
+            // deterministic_env: redirect entropy / wall-clock imports at symbol-resolution time (all backends)
+            detEnv = parseDeterministicEnv(spec);
+            if (detEnv != null) {
+                detEnv.installImportListener(emulator, memory);
+            }
+
             List<Module> siblingModules = new ArrayList<>();
             JsonArray siblingStatus = null;
 
@@ -468,6 +480,13 @@ public class UniversalHarness {
             }
             if (siblingStatus != null) {
                 response.add("sibling_libs", siblingStatus);
+            }
+
+            if (detEnv != null) {
+                // Patch exported definitions in every loaded module before any guest code (init) runs
+                detEnv.patchExports(emulator, memory.getLoadedModules(),
+                        "unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend));
+                response.add("deterministic_env_applied", detEnv.toJson());
             }
 
             executionPhase = "pre_init";
@@ -848,7 +867,8 @@ public class UniversalHarness {
                             batchSnapshot = snapshotWritableMemory(emulator, module, capMb * 1024L * 1024L, snapTruncated);
                         }
                         JsonElement row0Result = null;
-                        Map<Integer, byte[]> row0Bufs = null;
+                        Map<Integer, byte[]> row0Bufs = new LinkedHashMap<>();
+                        boolean row0Ok = false;
                         int rowIndex = 0;
                         for (JsonElement item : batchArgs) {
                             if (timedOut.get() || insnLimitHit.get()) {
@@ -881,8 +901,17 @@ public class UniversalHarness {
                                 if (rowIndex == 0) {
                                     row0Result = outcome.result;
                                     row0Bufs = rowBufs;
-                                } else if (row0Bufs != null) {
-                                    rowOut.add("diff_from_row0", diffFromRow0(row0Result, row0Bufs, outcome.result, rowBufs));
+                                    row0Ok = true;
+                                    JsonObject baseline = new JsonObject();
+                                    baseline.addProperty("baseline", true);
+                                    rowOut.add("diff_from_row0", baseline);
+                                } else {
+                                    // Always attach (even when row 0 faulted or produced no out buffers)
+                                    JsonObject d = diffFromRow0(row0Result, row0Bufs, outcome.result, rowBufs);
+                                    if (!row0Ok) {
+                                        d.addProperty("baseline_ok", false);
+                                    }
+                                    rowOut.add("diff_from_row0", d);
                                 }
                             } catch (Throwable rowErr) {
                                 rowOut.addProperty("ok", false);
@@ -1014,6 +1043,12 @@ public class UniversalHarness {
                 }
             }
 
+            if (hasNonNull(spec, "dump_relocated_data") && spec.get("dump_relocated_data").isJsonPrimitive()
+                    && spec.get("dump_relocated_data").getAsBoolean()) {
+                response.add("relocation_overlay", dumpRelocationOverlay(
+                        emulator, module, memory.getLoadedModules(), jobGhidraImageBase
+                ));
+            }
             if (hasNonNull(spec, "read_memory")) {
                 response.add("memory_reads", executeReadMemory(spec, emulator.getBackend(), module, platform));
             }
@@ -1034,6 +1069,9 @@ public class UniversalHarness {
             attachJniTelemetry(response, ruleJni);
             attachHookTelemetry(response, hookRuntime);
             attachInsnsExecuted(response, insnCounter, hasInsnCounting);
+            if (detEnv != null) {
+                response.add("deterministic_env_applied", detEnv.toJson());
+            }
             response.addProperty("duration_ms", elapsedMs(startNs));
 
             if (timedOut.get()) {
@@ -1135,6 +1173,510 @@ public class UniversalHarness {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // deterministic_env: generic entropy / wall-clock interception
+    // ---------------------------------------------------------------------------------------------
+
+    private static final long DEFAULT_DET_SEED = 0x5eed1234L;
+    private static final long DEFAULT_DET_EPOCH_SEC = 1_700_000_000L;
+    private static final int MAX_DET_FILL_BYTES = 1024 * 1024;
+    private static final int MAX_RELOC_SLOTS = 4096;
+    private static final long MAX_RELOC_SCAN_BYTES = 64L * 1024L * 1024L;
+    private static final List<String> DET_SYMBOLS = List.of(
+            "arc4random", "arc4random_buf", "arc4random_uniform", "SecRandomCopyBytes",
+            "getrandom", "getentropy", "rand", "random", "rand_r", "lrand48", "mrand48",
+            "time", "gettimeofday", "clock_gettime", "mach_absolute_time"
+    );
+
+    static DeterministicEnv parseDeterministicEnv(JsonObject spec) {
+        if (!hasNonNull(spec, "deterministic_env")) {
+            return null;
+        }
+        JsonElement el = spec.get("deterministic_env");
+        long seed = DEFAULT_DET_SEED;
+        long epoch = DEFAULT_DET_EPOCH_SEC;
+        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isBoolean()) {
+            if (!el.getAsBoolean()) {
+                return null;
+            }
+        } else if (el.isJsonObject()) {
+            JsonObject o = el.getAsJsonObject();
+            if (hasNonNull(o, "enabled") && !o.get("enabled").getAsBoolean()) {
+                return null;
+            }
+            if (hasNonNull(o, "seed")) {
+                seed = parseAddressOrLong(o.get("seed"));
+            }
+            if (hasNonNull(o, "epoch_sec")) {
+                epoch = parseAddressOrLong(o.get("epoch_sec"));
+            }
+        } else {
+            throw new IllegalArgumentException("deterministic_env must be a boolean or an object {seed, epoch_sec}");
+        }
+        return new DeterministicEnv(seed, epoch);
+    }
+
+    /**
+     * Replaces well-known entropy and wall-clock functions with deterministic SVC-backed stubs:
+     * (1) imports are redirected at symbol-resolution time via a {@link HookListener} (works on every backend
+     * and for symbols with no definition in the emulated environment, e.g. SecRandomCopyBytes), and
+     * (2) exported definitions in already-loaded modules are patched with an absolute-jump trampoline
+     * (or, when the function is too small to patch, a unicorn code hook), catching direct / intra-library calls.
+     * Every step is best-effort: absent symbols are simply skipped.
+     */
+    static final class DeterministicEnv {
+        final long seed;
+        final long epochSec;
+        private long state;
+        private final Map<String, UnidbgPointer> stubs = new HashMap<>();
+        private final Set<String> hooked = new LinkedHashSet<>();
+        private final List<String> skipped = new ArrayList<>();
+        private final Map<String, AtomicLong> hits = new LinkedHashMap<>();
+        private final Set<Long> patchedAddrs = new HashSet<>();
+
+        DeterministicEnv(long seed, long epochSec) {
+            this.seed = seed;
+            this.epochSec = epochSec;
+            this.state = seed;
+        }
+
+        /** SplitMix64. */
+        synchronized long next() {
+            state += 0x9E3779B97F4A7C15L;
+            long z = state;
+            z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+            z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+            return z ^ (z >>> 31);
+        }
+
+        byte[] bytes(int n) {
+            byte[] out = new byte[n];
+            int i = 0;
+            while (i < n) {
+                long v = next();
+                for (int k = 0; k < 8 && i < n; k++, i++) {
+                    out[i] = (byte) (v >>> (8 * k));
+                }
+            }
+            return out;
+        }
+
+        private static String normalize(String symbolName) {
+            if (symbolName == null) {
+                return null;
+            }
+            String n = symbolName;
+            int at = n.indexOf('@');
+            if (at > 0) {
+                n = n.substring(0, at);
+            }
+            if (!DET_SYMBOLS.contains(n) && n.startsWith("_") && DET_SYMBOLS.contains(n.substring(1))) {
+                n = n.substring(1);
+            }
+            return DET_SYMBOLS.contains(n) ? n : null;
+        }
+
+        synchronized UnidbgPointer stubFor(Emulator<?> emulator, String name) {
+            UnidbgPointer p = stubs.get(name);
+            if (p != null) {
+                return p;
+            }
+            final DeterministicEnv self = this;
+            if (emulator.is64Bit()) {
+                p = emulator.getSvcMemory().registerSvc(new Arm64Svc("det_" + name) {
+                    @Override
+                    public long handle(Emulator<?> e) {
+                        return self.onCall(e, name);
+                    }
+                });
+            } else {
+                p = emulator.getSvcMemory().registerSvc(new ArmSvc("det_" + name) {
+                    @Override
+                    public long handle(Emulator<?> e) {
+                        return self.onCall(e, name);
+                    }
+                });
+            }
+            stubs.put(name, p);
+            return p;
+        }
+
+        void installImportListener(Emulator<?> emulator, Memory memory) {
+            try {
+                memory.addHookListener(new HookListener() {
+                    @Override
+                    public long hook(SvcMemory svcMemory, String libraryName, String symbolName, long old) {
+                        try {
+                            String n = normalize(symbolName);
+                            if (n == null) {
+                                return 0L;
+                            }
+                            UnidbgPointer p = stubFor(emulator, n);
+                            synchronized (DeterministicEnv.this) {
+                                hooked.add(n + "@import");
+                            }
+                            return p.peer;
+                        } catch (Throwable t) {
+                            return 0L;
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                skipped.add("import_listener: " + safeMsg(t));
+            }
+        }
+
+        void patchExports(Emulator<?> emulator, Collection<Module> modules, boolean codeHooksAvailable) {
+            if (modules == null) {
+                return;
+            }
+            for (Module m : new ArrayList<>(modules)) {
+                for (String name : DET_SYMBOLS) {
+                    try {
+                        Symbol s = m.findSymbolByName(name, false);
+                        if (s == null) {
+                            s = m.findSymbolByName("_" + name, false);
+                        }
+                        if (s == null || s.isUndef()) {
+                            continue;
+                        }
+                        long addr = s.getAddress();
+                        long clean = emulator.is64Bit() ? addr : (addr & ~1L);
+                        if (addr == 0L || clean < m.base || clean >= m.base + m.size) {
+                            continue;
+                        }
+                        if (!patchedAddrs.add(clean)) {
+                            continue;
+                        }
+                        String label = m.name + "!" + name;
+                        if (patchInline(emulator, addr, symbolSize(s), name)) {
+                            hooked.add(label);
+                        } else if (codeHooksAvailable && installCodeHook(emulator, clean, name)) {
+                            hooked.add(label + "@code_hook");
+                        } else {
+                            skipped.add(label);
+                        }
+                    } catch (Throwable t) {
+                        skipped.add(m.name + "!" + name + ": " + safeMsg(t));
+                    }
+                }
+            }
+        }
+
+        private static long symbolSize(Symbol s) {
+            try {
+                Field f = s.getClass().getDeclaredField("elfSymbol");
+                f.setAccessible(true);
+                Object es = f.get(s);
+                return es == null ? -1L : es.getClass().getField("size").getLong(es);
+            } catch (Throwable t) {
+                return -1L;
+            }
+        }
+
+        private boolean patchInline(Emulator<?> emulator, long addr, long symSize, String name) {
+            if (symSize <= 0L) {
+                return false;
+            }
+            long stub = stubFor(emulator, name).peer;
+            java.nio.ByteBuffer bb;
+            long at;
+            if (emulator.is64Bit()) {
+                if (symSize < 16L || (addr & 3L) != 0L) {
+                    return false;
+                }
+                bb = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                bb.putInt(0x58000051);              // ldr x17, #8
+                bb.putInt(0xD61F0220);              // br  x17
+                bb.putLong(stub);
+                at = addr;
+            } else if ((addr & 1L) == 0L) {
+                if (symSize < 8L || (addr & 3L) != 0L) {
+                    return false;
+                }
+                bb = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                bb.putInt(0xE51FF004);              // ldr pc, [pc, #-4]
+                bb.putInt((int) stub);
+                at = addr;
+            } else {
+                at = addr & ~1L;
+                boolean aligned = (at & 3L) == 0L;
+                int len = aligned ? 8 : 10;
+                if (symSize < len) {
+                    return false;
+                }
+                bb = java.nio.ByteBuffer.allocate(len).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                if (!aligned) {
+                    bb.putShort((short) 0xBF00);    // nop (align literal)
+                }
+                bb.putShort((short) 0xF8DF);        // ldr.w pc, [pc, #0]
+                bb.putShort((short) 0xF000);
+                bb.putInt((int) stub);              // ARM-mode stub (bit0 = 0 -> interworking to ARM)
+            }
+            emulator.getBackend().mem_write(at, bb.array());
+            return true;
+        }
+
+        private boolean installCodeHook(Emulator<?> emulator, long va, String name) {
+            final boolean isArm32 = !emulator.is64Bit();
+            try {
+                emulator.getBackend().hook_add_new(new CodeHook() {
+                    @Override
+                    public void hook(Backend b, long address, int size, Object user) {
+                        long ret = onCall(emulator, name);
+                        if (isArm32) {
+                            b.reg_write(ArmConst.UC_ARM_REG_R0, ret & 0xFFFFFFFFL);
+                            writePc(b, b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL, true);
+                        } else {
+                            b.reg_write(Arm64Const.UC_ARM64_REG_X0, ret);
+                            writePc(b, b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue(), false);
+                        }
+                    }
+
+                    @Override
+                    public void onAttach(UnHook unHook) {
+                    }
+
+                    @Override
+                    public void detach() {
+                    }
+                }, va, va, null);
+                return true;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        private void fill(Backend b, long ptr, long n) {
+            if (ptr == 0L || n <= 0L) {
+                return;
+            }
+            b.mem_write(ptr, bytes((int) Math.min(n, MAX_DET_FILL_BYTES)));
+        }
+
+        private static void writeWord(Backend b, long ptr, long v, int ws) {
+            byte[] out = new byte[ws];
+            for (int k = 0; k < ws; k++) {
+                out[k] = (byte) (v >>> (8 * k));
+            }
+            b.mem_write(ptr, out);
+        }
+
+        long onCall(Emulator<?> e, String name) {
+            synchronized (this) {
+                hits.computeIfAbsent(name, k -> new AtomicLong()).incrementAndGet();
+            }
+            Backend b = e.getBackend();
+            boolean isArm32 = !e.is64Bit();
+            int ws = isArm32 ? 4 : 8;
+            try {
+                switch (name) {
+                    case "arc4random":
+                        return next() & 0xFFFFFFFFL;
+                    case "arc4random_uniform": {
+                        long n = readArgValue(b, 0, isArm32) & 0xFFFFFFFFL;
+                        return n == 0L ? 0L : Long.remainderUnsigned(next() >>> 1, n);
+                    }
+                    case "arc4random_buf":
+                        fill(b, readArgValue(b, 0, isArm32), readArgValue(b, 1, isArm32));
+                        return 0L;
+                    case "SecRandomCopyBytes":
+                        fill(b, readArgValue(b, 2, isArm32), readArgValue(b, 1, isArm32));
+                        return 0L;
+                    case "getrandom": {
+                        long n = Math.min(readArgValue(b, 1, isArm32), MAX_DET_FILL_BYTES);
+                        fill(b, readArgValue(b, 0, isArm32), n);
+                        return n;
+                    }
+                    case "getentropy":
+                        fill(b, readArgValue(b, 0, isArm32), readArgValue(b, 1, isArm32));
+                        return 0L;
+                    case "rand":
+                    case "random":
+                    case "rand_r":
+                    case "lrand48":
+                        return (next() >>> 33) & 0x7FFFFFFFL;
+                    case "mrand48":
+                        return (long) (int) (next() >>> 32);
+                    case "time": {
+                        long t = readArgValue(b, 0, isArm32);
+                        if (t != 0L) {
+                            writeWord(b, t, epochSec, ws);
+                        }
+                        return epochSec;
+                    }
+                    case "gettimeofday": {
+                        long tv = readArgValue(b, 0, isArm32);
+                        if (tv != 0L) {
+                            writeWord(b, tv, epochSec, ws);
+                            writeWord(b, tv + ws, 0L, ws);
+                        }
+                        return 0L;
+                    }
+                    case "clock_gettime": {
+                        long ts = readArgValue(b, 1, isArm32);
+                        if (ts != 0L) {
+                            writeWord(b, ts, epochSec, ws);
+                            writeWord(b, ts + ws, 0L, ws);
+                        }
+                        return 0L;
+                    }
+                    case "mach_absolute_time":
+                        return epochSec * 1_000_000_000L;
+                    default:
+                        return 0L;
+                }
+            } catch (Throwable t) {
+                return -1L;
+            }
+        }
+
+        synchronized JsonObject toJson() {
+            JsonObject o = new JsonObject();
+            o.addProperty("enabled", true);
+            o.addProperty("seed", String.format("0x%x", seed));
+            o.addProperty("epoch_sec", epochSec);
+            JsonArray hs = new JsonArray();
+            for (String h : hooked) {
+                hs.add(h);
+            }
+            o.add("hooked_symbols", hs);
+            if (!skipped.isEmpty()) {
+                JsonArray sk = new JsonArray();
+                for (String s : skipped) {
+                    sk.add(s);
+                }
+                o.add("skipped", sk);
+            }
+            JsonObject ho = new JsonObject();
+            for (Map.Entry<String, AtomicLong> en : hits.entrySet()) {
+                ho.addProperty(en.getKey(), en.getValue().get());
+            }
+            o.add("hits", ho);
+            return o;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // dump_relocated_data: runtime-resolved pointer slots of the target module
+    // ---------------------------------------------------------------------------------------------
+
+    private static JsonObject dumpRelocationOverlay(
+            Emulator<?> emulator,
+            Module module,
+            Collection<Module> loaded,
+            long ghidraImageBase
+    ) {
+        JsonObject out = new JsonObject();
+        JsonArray slots = new JsonArray();
+        boolean truncated = false;
+        int ps = emulator.is64Bit() ? 8 : 4;
+        Backend b = emulator.getBackend();
+
+        List<Module> targets = new ArrayList<>(loaded != null ? loaded : Collections.singletonList(module));
+        long svcBase = 0L;
+        long svcEnd = 0L;
+        try {
+            svcBase = emulator.getSvcMemory().getBase();
+            svcEnd = svcBase + emulator.getSvcMemory().getSize();
+        } catch (Throwable ignored) {
+        }
+
+        List<long[]> scanRanges = new ArrayList<>();
+        List<MemRegion> regions = module.getRegions();
+        if (regions != null) {
+            for (MemRegion reg : regions) {
+                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0
+                        || (reg.perms & UnicornConst.UC_PROT_EXEC) != 0) {
+                    continue;
+                }
+                if (Long.compareUnsigned(reg.end, reg.begin) <= 0) {
+                    continue;
+                }
+                scanRanges.add(new long[]{reg.begin, reg.end, reg.perms});
+            }
+        }
+        JsonArray scanned = new JsonArray();
+        long scannedBytes = 0L;
+        int count = 0;
+        outer:
+        for (long[] r : scanRanges) {
+            JsonObject ro = new JsonObject();
+            ro.addProperty("begin", String.format("0x%x", r[0]));
+            ro.addProperty("end", String.format("0x%x", r[1]));
+            ro.addProperty("perms", formatPerms((int) r[2]));
+            scanned.add(ro);
+            long start = (r[0] + ps - 1) & ~((long) ps - 1);
+            for (long chunk = start; chunk < r[1]; chunk += 0x10000L) {
+                if (scannedBytes >= MAX_RELOC_SCAN_BYTES) {
+                    truncated = true;
+                    break outer;
+                }
+                int len = (int) Math.min(0x10000L, r[1] - chunk);
+                byte[] data;
+                try {
+                    data = b.mem_read(chunk, len);
+                } catch (Throwable t) {
+                    data = safeReadMemoryPages(b, module, chunk, len);
+                    if (data == null || data.length == 0) {
+                        continue;
+                    }
+                }
+                scannedBytes += data.length;
+                for (int off = 0; off + ps <= data.length; off += ps) {
+                    long v = 0L;
+                    for (int k = ps - 1; k >= 0; k--) {
+                        v = (v << 8) | (data[off + k] & 0xFFL);
+                    }
+                    if (v == 0L) {
+                        continue;
+                    }
+                    long clean = ps == 4 ? (v & ~1L) : v;
+                    Module tm = null;
+                    for (Module m : targets) {
+                        if (Long.compareUnsigned(clean, m.base) >= 0
+                                && Long.compareUnsigned(clean, m.base + m.size) < 0) {
+                            tm = m;
+                            break;
+                        }
+                    }
+                    boolean inSvc = tm == null && svcEnd > svcBase
+                            && Long.compareUnsigned(clean, svcBase) >= 0 && Long.compareUnsigned(clean, svcEnd) < 0;
+                    if (tm == null && !inSvc) {
+                        continue;
+                    }
+                    if (count >= MAX_RELOC_SLOTS) {
+                        truncated = true;
+                        break outer;
+                    }
+                    long va = chunk + off;
+                    JsonObject s = new JsonObject();
+                    s.addProperty("va", String.format("0x%x", va));
+                    s.addProperty("target_va", String.format("0x%x", v));
+                    s.addProperty("offset", String.format("0x%x", va - module.base));
+                    if (ghidraImageBase != 0L) {
+                        s.addProperty("ghidra_va", String.format("0x%x", va - module.base + ghidraImageBase));
+                    }
+                    if (tm != null) {
+                        s.addProperty("target_module", tm.name);
+                        s.addProperty("target_offset", String.format("0x%x", v - tm.base));
+                    } else {
+                        s.addProperty("target_module", "[svc]");
+                    }
+                    slots.add(s);
+                    count++;
+                }
+            }
+        }
+        out.add("slots", slots);
+        out.addProperty("count", count);
+        out.addProperty("truncated", truncated);
+        out.addProperty("pointer_size", ps);
+        out.addProperty("module_base", String.format("0x%x", module.base));
+        out.add("regions_scanned", scanned);
+        return out;
     }
 
     private static Path resolveCanonicalRoot() {
@@ -2888,8 +3430,20 @@ public class UniversalHarness {
             return map;
         }
         for (JsonElement e : outBuffers) {
-            JsonObject o = e.getAsJsonObject();
-            map.put(o.get("index").getAsInt(), hexToBytes(o.get("hex").getAsString()));
+            try {
+                JsonObject o = e.getAsJsonObject();
+                byte[] data;
+                if (hasNonNull(o, "hex")) {
+                    data = hexToBytes(o.get("hex").getAsString());
+                } else if (hasNonNull(o, "base64")) {
+                    data = Base64.getDecoder().decode(o.get("base64").getAsString());
+                } else {
+                    data = new byte[0];
+                }
+                map.put(o.get("index").getAsInt(), data);
+            } catch (Throwable ignored) {
+                // malformed entry: never let diff bookkeeping turn a successful row into a failure
+            }
         }
         return map;
     }
@@ -2906,6 +3460,13 @@ public class UniversalHarness {
         d.addProperty("ret_changed", retChanged);
         boolean outChanged = false;
         JsonArray perBuf = new JsonArray();
+        JsonArray compact = new JsonArray();
+        if (row0Bufs == null) {
+            row0Bufs = Collections.emptyMap();
+        }
+        if (rowBufs == null) {
+            rowBufs = Collections.emptyMap();
+        }
         Set<Integer> keys = new LinkedHashSet<>(row0Bufs.keySet());
         keys.addAll(rowBufs.keySet());
         for (Integer k : keys) {
@@ -2917,6 +3478,12 @@ public class UniversalHarness {
                 bd.addProperty("missing_in", a == null ? "row0" : "row");
                 outChanged = true;
                 perBuf.add(bd);
+                JsonObject cb = new JsonObject();
+                cb.addProperty("index", k);
+                cb.addProperty("differing_bytes", Math.max(a == null ? 0 : a.length, b == null ? 0 : b.length));
+                cb.addProperty("first_diff_offset", 0);
+                cb.addProperty("missing_in", a == null ? "row0" : "row");
+                compact.add(cb);
                 continue;
             }
             int n = Math.max(a.length, b.length);
@@ -2942,9 +3509,15 @@ public class UniversalHarness {
                 bd.addProperty("size_changed", true);
             }
             perBuf.add(bd);
+            JsonObject cb = new JsonObject();
+            cb.addProperty("index", k);
+            cb.addProperty("differing_bytes", diffCount);
+            cb.addProperty("first_diff_offset", firstDiff);
+            compact.add(cb);
         }
         d.addProperty("out_changed", outChanged);
         d.addProperty("changed", retChanged || outChanged);
+        d.add("buffers", compact);
         if (!perBuf.isEmpty()) {
             d.add("out_buffers", perBuf);
         }

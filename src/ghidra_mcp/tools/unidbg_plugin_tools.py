@@ -1737,17 +1737,22 @@ def _normalize_memory_writes(raw: Any, where: str = "memory_writes") -> list[dic
         label = f"{where}[{i}]"
         if not isinstance(item, Mapping):
             raise ToolInputError("memory_writes / native_hooks 元素必须为 JSON 对象")
-        unknown = sorted(str(k) for k in item if k not in {"address", *_BYTES_VALUE_KEYS})
+        unknown = sorted(str(k) for k in item if k not in {"address", "auto_map", *_BYTES_VALUE_KEYS})
         if unknown:
             value = ", ".join(unknown)
-            raise ToolInputError(f"memory_writes 元素含未知键 {value}（仅允许 address 与字节预填键）")
+            raise ToolInputError(f"memory_writes 元素含未知键 {value}（仅允许 address、auto_map 与字节预填键）")
         if item.get("address") is None:
             raise ToolInputError("memory_writes / native_hooks 元素必须提供 address")
         addr = _parse_memory_address(item["address"])
         data = _decode_bytes_field(item, label)
         if data is None or not data:
             raise ToolInputError("memory_writes 元素必须提供非空 value_hex/hex/value_b64/base64/value")
-        out.append({"address": f"0x{addr:x}", "value_hex": data.hex()})
+        entry_mw: dict[str, Any] = {"address": f"0x{addr:x}", "value_hex": data.hex()}
+        if item.get("auto_map") is not None:
+            if not isinstance(item["auto_map"], bool):
+                raise ToolInputError("memory_writes.auto_map 必须为布尔值")
+            entry_mw["auto_map"] = item["auto_map"]
+        out.append(entry_mw)
     return out
 
 
@@ -2270,8 +2275,9 @@ def _normalize_batch_oracle_item(item: Any, index: int) -> dict[str, Any]:
         "value_hex": value_hex,
         "error": item_error,
     }
-    if "out_buffers" in item and item["out_buffers"] is not None:
-        out_flat["out_buffers"] = item["out_buffers"]
+    for _extra_row_key in ("out_buffers", "diff_from_row0", "materialized_args"):
+        if _extra_row_key in item and item[_extra_row_key] is not None:
+            out_flat[_extra_row_key] = item[_extra_row_key]
     return out_flat
 
 

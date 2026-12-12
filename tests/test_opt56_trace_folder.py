@@ -185,3 +185,12 @@ def test_plugin_fold_trace_and_dump_relocated_data(tmp_path: Path, uds_dir: Path
         assert "fold_trace" in str(helped) and "dump_relocated_data" in str(helped)
 
     _run_plugin(uds_dir, tmp_path, handler, calls)
+
+
+def test_batch_oracle_item_mapping_preserves_extra_keys() -> None:
+    from ghidra_mcp.tools.unidbg_plugin_tools import _normalize_batch_oracle_item
+
+    row = _normalize_batch_oracle_item(
+        {"ok": True, "result": {"value": 5, "type": "int"}, "diff_from_row0": [1], "materialized_args": [{"i": 0}]}, 0
+    )
+    assert row["diff_from_row0"] == [1] and row["materialized_args"] == [{"i": 0}]

@@ -2244,8 +2244,9 @@ def _normalize_batch_oracle_item(item: Any, index: int) -> dict[str, Any]:
             "value_hex": value_hex,
             "error": item_error,
         }
-        if "out_buffers" in item and item["out_buffers"] is not None:
-            out_row["out_buffers"] = item["out_buffers"]
+        for _extra_row_key in ("out_buffers", "diff_from_row0", "materialized_args"):
+            if _extra_row_key in item and item[_extra_row_key] is not None:
+                out_row[_extra_row_key] = item[_extra_row_key]
         return out_row
 
     # Non-mapping raw_res (scalar, None, or flat dict with bytes_hex/data_hex/result_hex/value)

@@ -996,6 +996,8 @@ def build_facade_registry(
         target: str | list[str] | None = None,
         max_instructions: int | None = None,
         timeout_seconds: int | None = None,
+        slice_addresses: list[Any] | None = None,
+        hot_path_pcs: list[Any] | None = None,
     ) -> Any:
         eff_address = (
             address
@@ -1044,12 +1046,21 @@ def build_facade_registry(
             }
             if has_force_param:
                 call_kwargs["force"] = bool(force)
-            if max_instructions is not None or timeout_seconds is not None:
+            if (
+                max_instructions is not None
+                or timeout_seconds is not None
+                or slice_addresses is not None
+                or hot_path_pcs is not None
+            ):
                 tool_params = _tool_params(internal_registry, "decompile_function")
                 if max_instructions is not None and "max_instructions" in tool_params:
                     call_kwargs["max_instructions"] = max_instructions
                 if timeout_seconds is not None and "timeout_seconds" in tool_params:
                     call_kwargs["timeout_seconds"] = timeout_seconds
+                if slice_addresses is not None and "slice_addresses" in tool_params:
+                    call_kwargs["slice_addresses"] = slice_addresses
+                if hot_path_pcs is not None and "hot_path_pcs" in tool_params:
+                    call_kwargs["hot_path_pcs"] = hot_path_pcs
             enricher = _make_enricher()
             try:
                 return await runner.run_async(

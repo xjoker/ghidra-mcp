@@ -455,6 +455,8 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         byte_order: str = "little",
         file_fallback: bool = False,
         resolve_fixups: bool = False,
+        relocation_overlay: list[dict] | dict | None = None,
+        evidence_run_id: str | None = None,
     ) -> dict[str, object]:
         if not 1 <= length <= 1_048_576:
             raise ToolInputError("length 必须在 1 到 1048576 之间")
@@ -519,6 +521,38 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     result.update(_annotate_chained_fixups(fx_ctx, start_va, data))
                 except Exception:
                     result.update({"fixup_format": None, "resolved_fixups": []})
+        if relocation_overlay is not None or evidence_run_id:
+            # Read-only annotation: raw ``hex`` and ProgramDB are never mutated.
+            from .. import evidence_store
+
+            overlay_start = _parse_addr_offset(resolved_text)
+            overlay_slots: list[dict[str, Any]] = []
+            if overlay_start is not None:
+                if relocation_overlay is not None:
+                    overlay_slots = evidence_store.overlay_slots_in_range(
+                        evidence_store.normalize_overlay(relocation_overlay),
+                        overlay_start,
+                        len(data),
+                        evidence_level="observed_partial",
+                    )
+                if evidence_run_id:
+                    run = evidence_store.get_evidence_run(program_id, evidence_run_id)
+                    if run is None:
+                        result["overlay_warning"] = "未找到 evidence_run_id 对应的证据记录"
+                    else:
+                        seen = {slot["slot_va"] for slot in overlay_slots}
+                        overlay_slots.extend(
+                            slot
+                            for slot in evidence_store.overlay_slots_in_range(
+                                run.relocation_overlay,
+                                overlay_start,
+                                len(data),
+                                evidence_level=run.evidence_level,
+                            )
+                            if slot["slot_va"] not in seen
+                        )
+                        overlay_slots.sort(key=lambda slot: slot["slot_va"])
+            result["overlay_slots"] = overlay_slots
         if used_raw_file_fallback:
             result["source"] = "raw_file_fallback"
             result["warning"] = (

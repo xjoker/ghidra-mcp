@@ -6,6 +6,7 @@ import re
 from typing import Any
 import uuid
 
+from .. import evidence_store as _evidence_store
 from .. import search_index
 from ..patch_journal import PatchJournal, get_patch_journal
 from ..registry import ToolDefinition, ToolRegistry
@@ -1235,12 +1236,47 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         disassemble_targets: bool = True,
         expand_body: bool = False,
         annotate_logical_edges: bool = True,
+        evidence_run_id: str | None = None,
+        evidence_level: str | None = None,
     ) -> dict[str, Any]:
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         current_generation = _get_program_generation(program_id)
         if expected_generation is not None and current_generation != int(expected_generation):
             raise ToolInputError("程序代际已变更，请重新规划后再提交")
+
+        # Evidence provenance: observed_partial is never upgraded to proved_complete.
+        try:
+            explicit_level = _evidence_store.normalize_level(evidence_level)
+        except ValueError:
+            raise ToolInputError("evidence_level 必须是 observed_partial、proved_complete 或 heuristic") from None
+        evidence_run = None
+        if evidence_run_id:
+            evidence_run = _evidence_store.get_evidence_run(program_id, str(evidence_run_id))
+            if evidence_run is None:
+                raise ToolInputError("未找到 evidence_run_id 对应的证据记录")
+            if not edges and not indirect_branches and not observed_edges:
+                edges = [dict(item) for item in evidence_run.indirect_edges]
+        edge_levels: list[str | None] = []
+        for item in list(edges or []) + list(indirect_branches or []) + list(observed_edges or []):
+            lvl = item.get("evidence_level") if isinstance(item, dict) else None
+            if isinstance(lvl, str) and lvl.strip().lower() in _evidence_store.EVIDENCE_LEVELS:
+                edge_levels.append(lvl.strip().lower())
+        effective_level = _evidence_store.weakest_level(
+            explicit_level,
+            evidence_run.evidence_level if evidence_run is not None else None,
+            *edge_levels,
+        )
+        note_prefix = (
+            f"[deobf:{effective_level}] logical CFG edge -> "
+            if effective_level
+            else _DEOBF_NOTE_PREFIX
+        )
+        provenance: dict[str, Any] = {}
+        if effective_level:
+            provenance["evidence_level"] = effective_level
+        if evidence_run is not None:
+            provenance["evidence_run_id"] = evidence_run.run_id
 
         ghidra_base = _image_base_offset(program)
         is_thumb = _is_arm32_thumb_target(program)
@@ -1398,6 +1434,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 **classification,
                 "plan_hash": plan_hash,
                 "current_generation": current_generation,
+                **provenance,
             }
 
         journal = get_patch_journal(workspace)
@@ -1620,7 +1657,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         by_src.setdefault(str(entry["src"]), (entry["src"], []))[1].append(str(entry["dst"]))
                     for src_key in sorted(by_src):
                         src_addr, targets = by_src[src_key]
-                        note = _DEOBF_NOTE_PREFIX + ", ".join(targets)
+                        note = note_prefix + ", ".join(targets)
                         existing_text = _get_comment_text(listing, src_addr, eol_type)
                         if existing_text and note in existing_text.split("\n"):
                             continue
@@ -1637,6 +1674,10 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                             }
                         )
                         notes_written += 1
+
+                if provenance:
+                    for rec in records:
+                        rec.update(provenance)
 
         generation_after = _bump_program_generation(program_id)
         if generation_after != provisional_generation:
@@ -1665,6 +1706,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             "body_expansion_skipped": body_expansion_skipped,
             "plan_hash": plan_hash,
             "generation": generation_after,
+            **provenance,
         }
 
     def apply_unpack(

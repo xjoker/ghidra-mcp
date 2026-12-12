@@ -174,6 +174,51 @@ class TestSliceTrace(unittest.TestCase):
         self.assertEqual(res["depends_on"], ["x0", "x1"])
         self.assertEqual(res["simplified"], "x0 + x1")
         self.assertTrue(res["proved_equivalent"])
+        self.assertEqual(res["mode"], "linear_window")
+        self.assertEqual(res["length_unit"], "bytes")
+        self.assertEqual(res["skipped_instructions"], [])
+        self.assertEqual(res["warnings"], [])
+
+    def test_slice_trace_rejects_invalid_target_reg_before_lifting(self) -> None:
+        trace = [
+            {"address": "0x1000", "mnemonic": "add", "op_str": "x0, x1, #1"},
+        ]
+        with self.assertRaises(engine.SymExecInputError) as ctx:
+            engine.slice_trace({"trace": trace, "arch": "arm64", "target_reg": "q0"})
+        msg = str(ctx.exception)
+        self.assertIn("q0", msg)
+        self.assertIn("arm64", msg)
+
+    def test_slice_trace_skips_arm64_simd_fp_insns_without_crashing(self) -> None:
+        trace = [
+            {"address": "0x1000", "mnemonic": "str", "op_str": "q0, [sp, #0x10]"},
+            {"address": "0x1004", "mnemonic": "ldr", "op_str": "q1, [sp, #0x20]"},
+            {"address": "0x1008", "mnemonic": "stp", "op_str": "q0, q1, [sp, #-0x20]!"},
+            {"address": "0x100c", "mnemonic": "add", "op_str": "x0, x1, #0x10"},
+            {"address": "0x1010", "mnemonic": "fmov", "op_str": "x2, d0"},
+            {"address": "0x1014", "mnemonic": "add", "op_str": "x0, x0, #0x20"},
+        ]
+        res = engine.slice_trace({"trace": trace, "arch": "arm64", "target_reg": "x0"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "linear_window")
+        self.assertEqual(res["length_unit"], "bytes")
+        self.assertEqual(res["depends_on"], ["x1"])
+        self.assertEqual(len(res["skipped_instructions"]), 4)
+        self.assertTrue(any("q0" in item["reason"] for item in res["skipped_instructions"]))
+        self.assertTrue(any("d0" in item["reason"] for item in res["skipped_instructions"]))
+        self.assertTrue(len(res["warnings"]) >= 1)
+
+    def test_slice_trace_warns_on_computed_indirect_branch(self) -> None:
+        trace = [
+            {"address": "0x1000", "mnemonic": "add", "op_str": "x8, x0, #0x10"},
+            {"address": "0x1004", "mnemonic": "br", "op_str": "x8"},
+        ]
+        res = engine.slice_trace({"trace": trace, "arch": "arm64", "target_reg": "pc"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "linear_window")
+        self.assertEqual(res["length_unit"], "bytes")
+        self.assertTrue(any("br x8" in w for w in res["warnings"]))
+        self.assertTrue(any("program counter" in w for w in res["warnings"]))
 
 
 class TestSolveIndirect(unittest.TestCase):

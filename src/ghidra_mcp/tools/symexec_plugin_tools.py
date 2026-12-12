@@ -83,6 +83,72 @@ _MAX_TRACE_INSNS = 2048
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
+_ARM32_REG_ALIASES = frozenset({"sp", "lr", "pc", "fp", "ip", "sb", "sl"})
+_X86_64_REGS = frozenset(
+    {
+        "rax", "eax", "ax", "al", "ah",
+        "rbx", "ebx", "bx", "bl", "bh",
+        "rcx", "ecx", "cx", "cl", "ch",
+        "rdx", "edx", "dx", "dl", "dh",
+        "rsi", "esi", "si", "sil",
+        "rdi", "edi", "di", "dil",
+        "rbp", "ebp", "bp", "bpl",
+        "rsp", "esp", "sp", "spl",
+        "rip", "eip",
+        *(f"r{i}" for i in range(8, 16)),
+        *(f"r{i}d" for i in range(8, 16)),
+        *(f"r{i}w" for i in range(8, 16)),
+        *(f"r{i}b" for i in range(8, 16)),
+    }
+)
+_X86_32_REGS = frozenset(
+    {
+        "eax", "ax", "al", "ah",
+        "ebx", "bx", "bl", "bh",
+        "ecx", "cx", "cl", "ch",
+        "edx", "dx", "dl", "dh",
+        "esi", "si",
+        "edi", "di",
+        "ebp", "bp",
+        "esp", "sp",
+        "eip",
+    }
+)
+
+
+def _is_supported_reg_for_arch(name: str, arch: str) -> bool:
+    r = name.strip().lower()
+    if not r:
+        return False
+    if arch == "arm64":
+        if r in ("xzr", "wzr", "sp", "wsp", "lr", "fp", "pc"):
+            return True
+        if len(r) >= 2 and r[0] in ("x", "w") and r[1:].isdigit():
+            return 0 <= int(r[1:]) <= 30
+        return False
+    if arch in ("arm", "thumb"):
+        if r in _ARM32_REG_ALIASES:
+            return True
+        if len(r) >= 2 and r[0] == "r" and r[1:].isdigit():
+            return 0 <= int(r[1:]) <= 15
+        return False
+    if arch == "x86_64":
+        return r in _X86_64_REGS
+    if arch == "x86":
+        return r in _X86_32_REGS
+    return False
+
+
+def _validate_target_reg_for_arch(target_reg: str, arch: str) -> str:
+    value = target_reg.strip()
+    requested = arch
+    if not _is_supported_reg_for_arch(value, requested):
+        raise ToolInputError(
+            f"不支持的 target_reg '{value}'（arch='{requested}'）；请提供该架构支持的标量通用寄存器"
+        )
+    return value
+
+
 def _normalize_arch(raw: Any) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise ToolInputError("arch 必须是 arm64、arm、thumb、x86_64 或 x86")
@@ -654,7 +720,7 @@ async def _dispatch_symexec_action(
         target_reg = merged.get("target_reg")
         if not isinstance(target_reg, str) or not target_reg.strip():
             raise ToolInputError("slice_trace 必须提供非空字符串 args.target_reg")
-        payload = {
+        payload: dict[str, Any] = {
             "target_reg": target_reg.strip(),
         }
         trace = merged.get("trace")
@@ -663,9 +729,11 @@ async def _dispatch_symexec_action(
                 raise ToolInputError("args.trace 必须是非空指令字典列表")
             if len(trace) > _MAX_TRACE_INSNS:
                 raise ToolInputError("args.trace 指令条数超过上限（最大 2048 条）")
+            eff_arch = _normalize_arch(merged["arch"]) if merged.get("arch") is not None else "arm64"
+            _validate_target_reg_for_arch(payload["target_reg"], eff_arch)
             payload["trace"] = list(trace)
             if merged.get("arch") is not None:
-                payload["arch"] = _normalize_arch(merged["arch"])
+                payload["arch"] = eff_arch
         else:
             code_hex, arch, base_addr, _ = await asyncio.to_thread(
                 _resolve_code_and_arch,
@@ -675,6 +743,7 @@ async def _dispatch_symexec_action(
                 length=eff_length,
                 merged=merged,
             )
+            _validate_target_reg_for_arch(payload["target_reg"], arch)
             payload["code_hex"] = code_hex
             payload["arch"] = arch
             if base_addr is not None:
@@ -687,7 +756,11 @@ async def _dispatch_symexec_action(
             payload["max_insns"] = max_insns
         if merged.get("timeout_ms") is not None:
             payload["timeout_ms"] = int(merged["timeout_ms"])
-        return await plugin.run_job("slice_trace", payload, timeout_seconds=eff_timeout)
+        res = await plugin.run_job("slice_trace", payload, timeout_seconds=eff_timeout)
+        if isinstance(res, dict):
+            res.setdefault("mode", "linear_window")
+            res.setdefault("length_unit", "bytes")
+        return res
 
     if clean_action == "solve_indirect":
         target_reg = merged.get("target_reg")
@@ -702,6 +775,7 @@ async def _dispatch_symexec_action(
             length=eff_length,
             merged=merged,
         )
+        _validate_target_reg_for_arch(target_reg, arch)
         payload = {
             "code_hex": code_hex,
             "arch": arch,

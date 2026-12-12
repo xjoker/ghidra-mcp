@@ -1131,6 +1131,30 @@ class TraceStep:
     reads_mem: bool = False
     writes_mem: bool = False
     supported: bool = True
+    skip_reason: str | None = None
+
+
+_ARM64_SIMD_FP_REG_RE = re.compile(
+    r"(?<![a-z0-9_])(?:[qvdshb](?:[0-9]|[12][0-9]|3[01]))(?:\.[0-9a-z]+)?(?:\[\d+\])?(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _find_arm64_simd_fp_regs(ops: list[str]) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for op in ops:
+        for match in _ARM64_SIMD_FP_REG_RE.finditer(op):
+            tok = match.group(0).lower()
+            if tok not in seen:
+                seen.add(tok)
+                found.append(tok)
+    return found
+
+
+_ARM64_INDIRECT_BRANCH_MNEMONICS = frozenset(
+    {"br", "blr", "braa", "brab", "blraa", "blrab", "braaz", "brabz", "blraaz", "blrabz"}
+)
 
 
 class SymbolicState:
@@ -1474,6 +1498,8 @@ class SymbolicLifter:
     def __init__(self, state: SymbolicState) -> None:
         self.state = state
         self.steps: list[TraceStep] = []
+        self._cur_step_idx: int = 0
+        self._cur_skip_reason: str | None = None
 
     def step(self, insn: DisasmInsn, idx: int) -> tuple[bool, z3.BoolRef | None]:
         """Execute one instruction.
@@ -1481,6 +1507,8 @@ class SymbolicLifter:
         Returns ``(is_branch, branch_predicate_or_None)``.
         """
         st = self.state
+        self._cur_step_idx = idx
+        self._cur_skip_reason = None
         st._cur_reads = set()
         st._cur_writes = set()
         st._cur_reads_mem = False
@@ -1514,6 +1542,7 @@ class SymbolicLifter:
                 reads_mem=st._cur_reads_mem,
                 writes_mem=st._cur_writes_mem,
                 supported=supported,
+                skip_reason=self._cur_skip_reason,
             )
         )
         return is_branch, pred
@@ -1620,6 +1649,30 @@ class SymbolicLifter:
             return False, None, True
 
         if not ops:
+            return False, None, False
+
+        # Gracefully skip/havoc ARM64 SIMD/FP instructions (q0..q31, v0..v31, d0..d31, s0..s31, h0..h31, b0..b31)
+        # instead of crashing the whole trace with "unknown register 'q0'".
+        simd_regs = _find_arm64_simd_fp_regs(ops)
+        if simd_regs:
+            self._cur_skip_reason = f"unsupported_simd_fp_register:{','.join(simd_regs)}"
+            dst_canon_check, dst_w_check, _ = st._reg_info(ops[0])
+            if (
+                dst_canon_check is not None
+                and dst_canon_check not in ("xzr", "wzr")
+                and m not in ("str", "stur", "strb", "sturb", "strh", "sturh", "stp", "cmp", "cmn", "tst", "fcmp", "fcmpe")
+            ):
+                havoc_bv = z3.BitVec(f"havoc_{dst_canon_check}_{self._cur_step_idx}", dst_w_check or 64)
+                st.write_reg(ops[0], havoc_bv)
+            elif m in ("ldr", "ldur", "str", "stur", "ldp", "stp"):
+                mem_idx = 2 if m in ("ldp", "stp") else 1
+                if len(ops) > mem_idx and "[" in ops[mem_idx]:
+                    try:
+                        _, wb_reg, wb_val, _ = self._arm64_parse_mem(ops, mem_idx)
+                        if wb_reg is not None and wb_val is not None:
+                            st.write_reg(wb_reg, wb_val)
+                    except SymExecInputError:
+                        pass
             return False, None, False
 
         # Determine destination width for standard ALU instructions
@@ -2622,13 +2675,21 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
         concrete_state=payload.get("concrete_state"),
         memory_writes=payload.get("memory_writes"),
     )
+
+    # Validate target_reg up-front against the arch register model BEFORE lifting
+    canon_target, _target_w, _target_off = state._reg_info(target_reg)
+    if canon_target is None:
+        raise SymExecInputError(
+            f"unsupported target_reg {target_reg.strip()!r} for arch {arch!r}; "
+            f"expected a supported scalar register for {arch}"
+        )
+
     lifter = SymbolicLifter(state)
 
     for idx, insn in enumerate(insns):
         lifter.step(insn, idx)
 
     # Backward data-flow slice from target_reg
-    canon_target = state.canonical_reg(target_reg)
     live_regs: set[str] = {canon_target}
     need_mem = False
     sliced_indices: list[int] = []
@@ -2677,8 +2738,56 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
         for i in sliced_indices
     ]
 
+    skipped_instructions: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    saw_indirect_branch = False
+    for step in lifter.steps:
+        if not step.supported:
+            skipped_instructions.append(
+                {
+                    "index": step.index,
+                    "address": hex(step.address),
+                    "mnemonic": step.mnemonic,
+                    "op_str": step.op_str,
+                    "reason": step.skip_reason or "unsupported_instruction",
+                }
+            )
+        if arch == "arm64" and step.mnemonic in _ARM64_INDIRECT_BRANCH_MNEMONICS:
+            saw_indirect_branch = True
+            warnings.append(
+                f"Encountered computed indirect branch '{step.mnemonic} {step.op_str}' at {hex(step.address)} "
+                f"in linear_window mode; PC advances linearly and window-end PC is NOT the branch target"
+            )
+        elif arch in ("arm", "thumb") and step.mnemonic in ("bx", "blx") and step.op_str.strip().lower() != "lr":
+            saw_indirect_branch = True
+            warnings.append(
+                f"Encountered computed indirect branch '{step.mnemonic} {step.op_str}' at {hex(step.address)} "
+                f"in linear_window mode; PC advances linearly and window-end PC is NOT the branch target"
+            )
+        elif arch in ("x86", "x86_64") and step.mnemonic in ("jmp", "call") and step.op_str.strip():
+            op0 = step.op_str.strip()
+            if not re.match(r"^(?:0x[0-9a-fA-F]+|\d+)$", op0):
+                saw_indirect_branch = True
+                warnings.append(
+                    f"Encountered computed indirect branch '{step.mnemonic} {step.op_str}' at {hex(step.address)} "
+                    f"in linear_window mode; PC advances linearly and window-end PC is NOT the branch target"
+                )
+
+    if skipped_instructions:
+        warnings.append(
+            f"Skipped {len(skipped_instructions)} unsupported/SIMD/FP instruction(s); "
+            f"inspect skipped_instructions for details"
+        )
+    if saw_indirect_branch and canon_target in ("pc", "rip", "eip", "r15"):
+        warnings.append(
+            "target_reg is the program counter; in linear_window mode after a computed indirect branch, "
+            "window-end PC reflects linear fallthrough rather than the dynamic branch target"
+        )
+
     return {
         "ok": True,
+        "mode": "linear_window",
+        "length_unit": "bytes",
         "target_reg": target_reg.strip(),
         "expression": raw_expr,
         "simplified": simplified_expr,
@@ -2687,6 +2796,8 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
         "slice_length": len(sliced_indices),
         "total_insns": len(lifter.steps),
         "sliced_insns": sliced_insns,
+        "skipped_instructions": skipped_instructions,
+        "warnings": warnings,
     }
 
 
@@ -2732,6 +2843,12 @@ def solve_indirect(payload: dict[str, Any]) -> dict[str, Any]:
         memory_writes=payload.get("memory_writes"),
         symbolic_vars=sym_vars,
     )
+    target_canon, _tw, _toff = state._reg_info(target_reg)
+    if target_canon is None:
+        raise SymExecInputError(
+            f"unsupported target_reg {target_reg.strip()!r} for arch {arch!r}; "
+            f"expected a supported scalar register for {arch}"
+        )
     if table_bytes is not None and table_base is not None:
         state.load_concrete_bytes(table_base, table_bytes)
 

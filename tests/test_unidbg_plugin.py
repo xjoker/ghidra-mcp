@@ -1315,6 +1315,7 @@ def test_resolve_indirect_validation_forwarding_and_trace_mode(tmp_path: Path, u
                 "ok": True,
                 "status": "ok",
                 "actual_backend": "unicorn2",
+                "sites_hooked": 2,
                 "observed_edges": [
                     {"br_offset": "0x1040", "target_offset": "0x1080", "hit_count": 3},
                     {"br_offset": "0x1040", "target_offset": "0x10c0", "hit_count": 1},
@@ -1359,7 +1360,7 @@ def test_resolve_indirect_validation_forwarding_and_trace_mode(tmp_path: Path, u
                 await tool.handler(
                     action="resolve_indirect",
                     file_id=stored_so.file_id,
-                    args={"br_offsets": ["0x1040"], "br_regs": ["x8"]},
+                    args={"br_offsets": ["0x1040"], "br_regs": 123},
                 )
             with pytest.raises(ToolInputError, match="max_hits_per_site"):
                 await tool.handler(
@@ -1892,7 +1893,7 @@ def test_observation_dump_options_forwarding_rebase_and_help_descriptors(
             tool = registry.get("unidbg_emulate")
             assert tool is not None
 
-            # 1. capture_dirty + read_memory (auto-rebase Ghidra VA 0x104560 -> 0x4560, keep relative 0x200)
+            # 1. capture_dirty + read_memory (single-point resolution: forward raw addresses + ghidra_image_base)
             r_call = await tool.handler(
                 action="call",
                 program_id=pid,
@@ -1908,8 +1909,9 @@ def test_observation_dump_options_forwarding_rebase_and_help_descriptors(
             spec_call = seen_specs[-1]
             assert spec_call["arch"] == "arm64"
             assert spec_call["capture_dirty"] is True
+            assert spec_call["ghidra_image_base"] == "0x100000"
             assert spec_call["read_memory"] == [
-                {"address": "0x4560", "size": 32},
+                {"address": "0x104560", "size": 32},
                 {"address": "0x200", "size": 16},
             ]
 

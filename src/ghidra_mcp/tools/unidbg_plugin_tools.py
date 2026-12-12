@@ -67,6 +67,7 @@ _ARCH_ALIASES: dict[str, str] = {
 }
 _SUPPORTED_PLATFORMS = frozenset({"android", "ios"})
 _SUPPORTED_BACKENDS = frozenset({"dynarmic", "unicorn2"})
+_SUPPORTED_ADDRESS_SPACES = frozenset({"auto", "ghidra_va", "runtime_va", "offset"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list", "help"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES = 512 * 1024 * 1024
 _MAX_BR_OFFSETS = 256
@@ -1406,18 +1407,47 @@ def _normalize_br_offsets(raw: Any, *, required: bool) -> list[str] | None:
     return normalized
 
 
-def _normalize_br_regs(raw: Any) -> dict[str, str] | None:
+def _normalize_address_space(raw: Any) -> str | None:
     if raw is None:
         return None
-    if not isinstance(raw, Mapping):
-        raise ToolInputError("br_regs 必须为偏移到寄存器名的字典映射")
-    out: dict[str, str] = {}
-    for k, v in raw.items():
-        off = _parse_offset_value(k)
-        if not isinstance(v, str) or not v.strip():
-            raise ToolInputError("br_regs 的寄存器名必须为非空字符串")
-        out[f"0x{off:x}"] = v.strip().lower()
-    return out
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolInputError("address_space 必须为非空字符串，可选：auto, ghidra_va, runtime_va, offset")
+    val = raw.strip().lower()
+    if val not in _SUPPORTED_ADDRESS_SPACES:
+        raise ToolInputError("不支持的 address_space，可选：auto, ghidra_va, runtime_va, offset")
+    return val
+
+
+def _normalize_br_regs(
+    raw: Any,
+    br_offsets: Sequence[str] | None = None,
+) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            off = _parse_offset_value(k)
+            if not isinstance(v, str) or not v.strip():
+                raise ToolInputError("br_regs 的寄存器名必须为非空字符串")
+            out[f"0x{off:x}"] = v.strip().lower()
+        return out
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        if not raw:
+            return {}
+        regs: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ToolInputError("br_regs 列表元素必须为非空寄存器名字符串")
+            regs.append(item.strip().lower())
+        if not br_offsets:
+            raise ToolInputError("使用列表形式 br_regs 时必须提供非空 br_offsets")
+        if len(regs) == 1:
+            return {off: regs[0] for off in br_offsets}
+        if len(regs) != len(br_offsets):
+            raise ToolInputError("br_regs 列表长度必须为 1 或与 br_offsets 长度一致")
+        return {off: reg for off, reg in zip(br_offsets, regs)}
+    raise ToolInputError("br_regs 必须为偏移到寄存器名的字典映射或寄存器名列表")
 
 
 def _normalize_max_hits_per_site(raw: Any) -> int | None:
@@ -1516,38 +1546,11 @@ def _normalize_read_memory(raw: Any) -> list[dict[str, Any]] | None:
             or not (1 <= raw_size <= _MAX_READ_MEMORY_SIZE)
         ):
             raise ToolInputError("read_memory 元素的 size 必须为 1 到 65536 之间的整数")
-        normalized.append({"address": f"0x{addr_val:x}", "size": raw_size})
+        entry_obj: dict[str, Any] = {"address": f"0x{addr_val:x}", "size": raw_size}
+        if item.get("address_space") is not None:
+            entry_obj["address_space"] = _normalize_address_space(item.get("address_space"))
+        normalized.append(entry_obj)
     return normalized
-
-
-def _rebase_read_memory_for_program(
-    read_memory: list[dict[str, Any]] | None,
-    workspace: Any,
-    program_id: str | None,
-) -> tuple[list[dict[str, Any]] | None, int]:
-    """若 read_memory 传入 Ghidra VA（>= image_base），自动减去 image_base 转为模块相对偏移。"""
-
-    if not read_memory or not program_id:
-        return read_memory, 0
-    image_base = _lookup_program_image_base(workspace, program_id)
-    if image_base <= 0:
-        return read_memory, 0
-
-    rebased: list[dict[str, Any]] = []
-    rebased_count = 0
-    for item in read_memory:
-        addr_str = str(item["address"])
-        try:
-            val = int(addr_str, 16)
-        except ValueError:
-            rebased.append(dict(item))
-            continue
-        if val >= image_base:
-            rebased.append({"address": hex(val - image_base), "size": item["size"]})
-            rebased_count += 1
-        else:
-            rebased.append(dict(item))
-    return rebased, rebased_count
 
 
 def _normalize_max_trace_entries(raw: Any) -> int | None:
@@ -1586,6 +1589,8 @@ def _build_job_spec(
     trace_include_init: bool | None = None,
     dump_address: str | int | None = None,
     dump_size: int | None = None,
+    address_space: str | None = None,
+    ghidra_image_base: int | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "action": action,
@@ -1622,6 +1627,10 @@ def _build_job_spec(
         spec["read_memory"] = [dict(item) for item in read_memory]
     if trace_include_init is not None:
         spec["trace_include_init"] = trace_include_init
+    if address_space is not None:
+        spec["address_space"] = address_space
+    if ghidra_image_base is not None and ghidra_image_base > 0:
+        spec["ghidra_image_base"] = f"0x{ghidra_image_base:x}"
     if isinstance(rules, Mapping) and rules:
         spec["rules"] = dict(rules)
     if isinstance(limits, Mapping) and limits:
@@ -2005,42 +2014,6 @@ def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
     return 0
 
 
-def _rebase_br_offsets_for_program(
-    br_offsets: list[str] | None,
-    br_regs: dict[str, str] | None,
-    workspace: Any,
-    program_id: str | None,
-) -> tuple[list[str] | None, dict[str, str] | None, int]:
-    """若调用方传入 Ghidra VA（>= image_base），自动减去 image_base 转为模块相对偏移。"""
-
-    if not br_offsets or not program_id:
-        return br_offsets, br_regs, 0
-    image_base = _lookup_program_image_base(workspace, program_id)
-    if image_base <= 0:
-        return br_offsets, br_regs, 0
-
-    rebased_offsets: list[str] = []
-    rebased_count = 0
-    remap: dict[str, str] = {}
-    for item in br_offsets:
-        try:
-            val = int(item, 16)
-        except ValueError:
-            rebased_offsets.append(item)
-            continue
-        if val >= image_base:
-            rel = hex(val - image_base)
-            rebased_offsets.append(rel)
-            remap[item] = rel
-            rebased_count += 1
-        else:
-            rebased_offsets.append(item)
-
-    rebased_regs = br_regs
-    if br_regs and remap:
-        rebased_regs = {remap.get(k, k): v for k, v in br_regs.items()}
-    return rebased_offsets, rebased_regs, rebased_count
-
 
 async def _dispatch_unidbg_action(
     *,
@@ -2067,7 +2040,7 @@ async def _dispatch_unidbg_action(
     package_name: str | None = None,
     timeout_seconds: float | None = None,
     br_offsets: list[Any] | None = None,
-    br_regs: dict[str, Any] | None = None,
+    br_regs: dict[str, Any] | list[str] | None = None,
     max_hits_per_site: int | None = None,
     trace_mode: str | None = None,
     setup_calls: list[dict[str, Any]] | None = None,
@@ -2078,6 +2051,7 @@ async def _dispatch_unidbg_action(
     max_trace_entries: int | None = None,
     dump_address: str | int | None = None,
     dump_size: int | None = None,
+    address_space: str | None = None,
     args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     act = str(action or "").strip().lower()
@@ -2100,6 +2074,7 @@ async def _dispatch_unidbg_action(
         ("trace_mode", trace_mode),
         ("trace_include_init", trace_include_init),
         ("max_trace_entries", max_trace_entries),
+        ("address_space", address_space),
     ):
         if _sec_val is not None and _sec_key not in extra:
             extra[_sec_key] = _sec_val
@@ -2165,7 +2140,7 @@ async def _dispatch_unidbg_action(
 
     if act == "resolve_indirect":
         norm_br_offsets = _normalize_br_offsets(eff_br_offsets_raw, required=True)
-        norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
+        norm_br_regs = _normalize_br_regs(eff_br_regs_raw, br_offsets=norm_br_offsets)
         inline_regs = _extract_br_regs_from_offsets(eff_br_offsets_raw)
         if inline_regs:
             merged_regs = dict(inline_regs)
@@ -2184,7 +2159,7 @@ async def _dispatch_unidbg_action(
         else:
             inline_regs = {}
         if eff_br_regs_raw is not None:
-            norm_br_regs = _normalize_br_regs(eff_br_regs_raw)
+            norm_br_regs = _normalize_br_regs(eff_br_regs_raw, br_offsets=norm_br_offsets)
         if inline_regs:
             merged_regs = dict(inline_regs)
             if norm_br_regs:
@@ -2193,13 +2168,14 @@ async def _dispatch_unidbg_action(
         if eff_max_hits_raw is not None:
             norm_max_hits = _normalize_max_hits_per_site(eff_max_hits_raw)
 
-    if norm_br_offsets and program_id:
-        norm_br_offsets, norm_br_regs, _ = _rebase_br_offsets_for_program(
-            norm_br_offsets,
-            norm_br_regs,
-            workspace,
-            program_id,
-        )
+    norm_address_space = _normalize_address_space(extra.get("address_space"))
+    eff_ghidra_image_base: int | None = None
+    if extra.get("ghidra_image_base") is not None:
+        eff_ghidra_image_base = _parse_memory_address(extra.get("ghidra_image_base"))
+    elif program_id:
+        looked_up_base = _lookup_program_image_base(workspace, program_id)
+        if looked_up_base > 0:
+            eff_ghidra_image_base = looked_up_base
 
     eff_capture_dirty_raw = extra.get("capture_dirty")
     norm_capture_dirty: bool | None = None
@@ -2210,12 +2186,6 @@ async def _dispatch_unidbg_action(
 
     eff_read_memory_raw = extra.get("read_memory")
     norm_read_memory = _normalize_read_memory(eff_read_memory_raw)
-    if norm_read_memory and program_id:
-        norm_read_memory, _ = _rebase_read_memory_for_program(
-            norm_read_memory,
-            workspace,
-            program_id,
-        )
 
     eff_trace_include_init_raw = extra.get("trace_include_init")
     norm_trace_include_init: bool | None = None
@@ -2298,6 +2268,8 @@ async def _dispatch_unidbg_action(
         trace_include_init=norm_trace_include_init,
         dump_address=eff_dump_address,
         dump_size=eff_dump_size,
+        address_space=norm_address_space,
+        ghidra_image_base=eff_ghidra_image_base,
     )
 
     eff_package_name = (
@@ -2341,8 +2313,6 @@ async def _dispatch_unidbg_action(
         if not isinstance(observed, list):
             observed = []
             result["observed_edges"] = observed
-        if "sites_hooked" not in result:
-            result["sites_hooked"] = len(norm_br_offsets or ())
         if "sites_hit" not in result:
             hit_sites = {
                 str(edge.get("br_offset"))
@@ -2350,10 +2320,16 @@ async def _dispatch_unidbg_action(
                 if isinstance(edge, Mapping) and edge.get("br_offset") is not None
             }
             result["sites_hit"] = len(hit_sites)
-        result.setdefault(
-            "next_step_hint",
-            "可将 observed_edges 传入 edit(action='apply_deobfuscation') 写回 Ghidra 间接跳转引用（RefType.COMPUTED_JUMP）",
-        )
+        if result.get("sites_hooked") == 0:
+            result.setdefault(
+                "next_step_hint",
+                "未成功挂载任何间接跳转钩子（sites_hooked=0）；请检查 site_resolutions 中的 rejected_reason 并确认 address_space（offset / ghidra_va / runtime_va）",
+            )
+        else:
+            result.setdefault(
+                "next_step_hint",
+                "可将 observed_edges 传入 edit(action='apply_deobfuscation') 写回 Ghidra 间接跳转引用（RefType.COMPUTED_JUMP）",
+            )
 
     ingest_on_error = bool(extra.get("ingest_on_error", False))
     status_lower = str(result.get("status") or "").strip().lower()
@@ -2487,7 +2463,7 @@ def register_unidbg_plugin_tools(
         package_name: str | None = None,
         timeout_seconds: float | None = None,
         br_offsets: list[Any] | None = None,
-        br_regs: dict[str, Any] | None = None,
+        br_regs: dict[str, Any] | list[str] | None = None,
         max_hits_per_site: int | None = None,
         trace_mode: str | None = None,
         setup_calls: list[dict[str, Any]] | None = None,
@@ -2498,6 +2474,7 @@ def register_unidbg_plugin_tools(
         max_trace_entries: int | None = None,
         dump_address: str | int | None = None,
         dump_size: int | None = None,
+        address_space: str | None = None,
         args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _dispatch_unidbg_action(
@@ -2535,6 +2512,7 @@ def register_unidbg_plugin_tools(
             max_trace_entries=max_trace_entries,
             dump_address=dump_address,
             dump_size=dump_size,
+            address_space=address_space,
             args=args,
         )
 

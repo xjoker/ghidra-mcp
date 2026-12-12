@@ -1239,7 +1239,7 @@ def read_entry_bytes(
     safe = validate_requested_path(member)
     inspection, extracted = _dispatch(path, fmt, max_bytes=max_bytes, want_data={safe})
     if safe not in extracted:
-        raise ArchiveError("归档内没有该成员；用 file_inspect 列出可加载成员")
+        raise ArchiveError("归档内没有该成员；用 files(action='inspect') 列出可加载成员")
     return extracted[safe]
 
 
@@ -1291,7 +1291,7 @@ def extract(
                 )
                 for member in fresh_names:
                     if member not in extracted_data:
-                        raise ArchiveError("压缩包内没有该成员；用 file_inspect 列出可加载成员")
+                        raise ArchiveError("压缩包内没有该成员；用 files(action='inspect') 列出可加载成员")
                 if sum(len(extracted_data[m]) for m in fresh_names) > max_bytes:
                     raise ArchiveError('所选成员解压后总大小超过上限  字节')
 

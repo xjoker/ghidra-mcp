@@ -261,7 +261,7 @@ def extract(
                         close = close_members(member, names)
                         raise ArchiveError(
                             f"压缩包内没有该成员：{member}；相近的成员：{', '.join(close) or '无'}；"
-                            "用 file_inspect 列出可加载成员"
+                            "用 files(action='inspect') 列出可加载成员"
                         )
                     plan.append((member, store.find_extracted(parent.file_id, member)))
                 fresh = [archive.getinfo(member) for member, done in plan if done is None]

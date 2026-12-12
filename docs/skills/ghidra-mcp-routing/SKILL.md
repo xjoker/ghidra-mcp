@@ -19,6 +19,7 @@ description: Thin routing rules for ghidra-mcp: plugin detection, batching, fall
    - Read one spanning range and slice locally instead of repeated small reads.
 4. **Sandbox contract**:
    - Pass `program_id` first to `ghidra.*`; use `ghidra.memory_read_bytes(pid, addr, n)` for raw `bytes` (`memory_read` returns a `dict`).
+   - Host JS/Python Code Mode agents must ALWAYS invoke `ghidra_exec({code: ...})` via the MCP tool wrapper and never call `ghidra.*` directly in the host REPL.
 
 ## 3. Minimal `ghidra_exec` Example
 ```python

@@ -258,7 +258,10 @@ def test_program_open_on_an_ipa_names_the_main_executable(tmp_path: Path) -> Non
     tools, transfer, fake = program_tools(tmp_path, input_root=None)
     stored = store_ipa(transfer, build_ipa(tmp_path / "a.ipa"))
 
-    with pytest.raises(ValueError, match=r"file_inspect.*member.*Payload/Probe\.app/Probe"):
+    with pytest.raises(
+        ValueError,
+        match=r"files\(action='inspect'\).*program\(action='open', args=\{'member': \.\.\.\}\).*Payload/Probe\.app/Probe",
+    ):
         tools["program_open"].handler(file_id=stored.file_id, analyze=False)
     assert fake.opened == []
 

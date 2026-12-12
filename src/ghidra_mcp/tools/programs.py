@@ -277,12 +277,12 @@ def register_program_tools(
         if kind == "ipa":
             executable = ipa.main_executable(transfer.store.blob_path(stored.file_id))
             raise ToolInputError(
-                f"该文件是 {kind} 压缩包，不能整体打开；先用 file_inspect 列出可加载成员，"
-                f"再带 member 调用 program_open；主可执行文件：{executable}"
+                f"该文件是 {kind} 压缩包，不能整体打开；先用 files(action='inspect') 列出可加载成员，"
+                f"再调用 program(action='open', args={{'member': ...}})；主可执行文件：{executable}"
             )
         raise ToolInputError(
-            f"该文件是 {kind} 压缩包，不能整体打开；先用 file_inspect 列出可加载成员，"
-            "再带 member 调用 program_open"
+            f"该文件是 {kind} 压缩包，不能整体打开；先用 files(action='inspect') 列出可加载成员，"
+            "再调用 program(action='open', args={'member': ...})"
         )
 
     def program_open(

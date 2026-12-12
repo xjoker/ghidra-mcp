@@ -323,7 +323,7 @@ def test_whole_archives_are_refused_except_apk(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match=r"ipa 压缩包.*member.*Payload/Probe\.app/Probe"):
         env.tools["program_open"](file_id=ipa_file.file_id, analyze=False)
-    with pytest.raises(ValueError, match="zip 压缩包.*file_inspect"):
+    with pytest.raises(ValueError, match=r"zip 压缩包.*files\(action='inspect'\)"):
         env.tools["program_open"](file_id=plain.file_id, analyze=False)
     with pytest.raises(ValueError, match="不是 zip 压缩包（识别为 elf）"):
         env.tools["program_open"](file_id=so.file_id, member="x", analyze=False)

@@ -162,9 +162,13 @@ def test_decompiler_pool_reuses_healthy_and_evicts_failed(monkeypatch: pytest.Mo
 
     # 失败时应立即 dispose，不归还池中（换新地址绕过结果缓存）
     should_fail["flag"] = True
-    with pytest.raises(RuntimeError, match="反编译失败"):
-        decompile("prog-1", "00400030", resolve_objc=False)
+    r_failed = decompile("prog-1", "00400030", resolve_objc=False)
+    assert r_failed["degraded"] is True
+    assert r_failed["decompile_status"] == "decompile_timed_out"
+    assert r_failed["decompile_timed_out"] is True
+    assert "反编译失败" in r_failed["decompile_error"]
     assert created[0].disposed is True
+    assert ws._pools[("prog-1", None)].empty()
 
     # 释放全部池中实例
     ws.dispose_all("prog-1")

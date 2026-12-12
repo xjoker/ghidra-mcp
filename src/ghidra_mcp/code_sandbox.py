@@ -890,7 +890,7 @@ def _validate_ast(tree: ast.AST) -> None:
                     )
             return
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_"):
+            if node.attr.startswith("_") and node.attr != "__name__":
                 raise SandboxSecurityError(
                     f"Access to private attribute '{node.attr}' is forbidden"
                 )
@@ -4405,6 +4405,11 @@ class _SandboxEvaluator:
                 raise SandboxSecurityError(f"Access to dunder name '{expr.id}' is forbidden")
             found, val = scope.get(expr.id)
             if not found:
+                if expr.id == "currentProgram":
+                    raise NameError(
+                        "name 'currentProgram' is not defined. "
+                        "ghidra_exec uses ghidra.*(program_id, ...) rather than Jython currentProgram; call help()."
+                    )
                 raise NameError(f"name '{expr.id}' is not defined")
             return val
 
@@ -4483,6 +4488,17 @@ class _SandboxEvaluator:
             return self._eval_expr(expr.orelse, scope)
 
         if isinstance(expr, ast.Attribute):
+            if expr.attr == "__name__":
+                obj = self._eval_expr(expr.value, scope)
+                if isinstance(obj, _SafeType):
+                    return obj._name
+                if isinstance(obj, _SafeBuiltin) and obj.type_obj is not None:
+                    return obj.type_obj.__name__
+                if isinstance(obj, type):
+                    return obj.__name__
+                raise SandboxSecurityError(
+                    f"Access to private attribute '{expr.attr}' is forbidden"
+                )
             if expr.attr.startswith("_"):
                 raise SandboxSecurityError(
                     f"Access to private attribute '{expr.attr}' is forbidden"
@@ -4493,6 +4509,21 @@ class _SandboxEvaluator:
             found = self._lookup_safe_attr(obj, expr.attr)
             if found is not _MISSING_DEFAULT:
                 return found
+            if isinstance(
+                obj,
+                (str, bytes, bytearray, list, dict, tuple, set, frozenset, int, float, bool, type(None)),
+            ) and not hasattr(type(obj), expr.attr):
+                raise AttributeError(
+                    f"'{type(obj).__name__}' object has no attribute '{expr.attr}'"
+                )
+            if (
+                isinstance(obj, _SafeBuiltin)
+                and obj.type_obj is not None
+                and not hasattr(obj.type_obj, expr.attr)
+            ):
+                raise AttributeError(
+                    f"type object '{obj.type_obj.__name__}' has no attribute '{expr.attr}'"
+                )
             raise SandboxSecurityError(
                 f"Attribute access '{type(obj).__name__}.{expr.attr}' is forbidden in sandbox"
             )

@@ -854,6 +854,7 @@ def build_facade_registry(
         program_id: str | None = None,
         kind: str = "help",
         target: str | None = None,
+        address: str | None = None,
         focus: str | None = None,
         depth: int = 1,
         limit: int = 50,
@@ -894,9 +895,10 @@ def build_facade_registry(
         call_kwargs["program_id"] = program_id
         params = _tool_params(internal_registry, internal_name)
         if target_param is not None:
+            effective_target = target if target is not None else address
             resolved_target = _resolve_target_from_args(
                 call_kwargs,
-                target=target,
+                target=effective_target,
                 target_param=target_param,
                 internal_params=params,
             )

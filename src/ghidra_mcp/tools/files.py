@@ -56,7 +56,10 @@ _APK_SET_HINT = (
 def _hint(stored: StoredFile) -> str:
     detected = stored.format
     if detected.format == "ipa":
-        return "IPA 不能整体打开：program_open(file_id, member=<members 中的路径>)，主可执行文件见 ipa.main_executable"
+        return (
+            "IPA 不能整体打开：program(action='open', args={'member': <members 中的路径>})，"
+            "主可执行文件见 ipa.main_executable"
+        )
     if detected.format == "apk":
         return (
             "apk_inspect 看清单、组件与签名；program_open(file_id) 经 Ghidra 的 ApkLoader 打开 DEX 代码；"

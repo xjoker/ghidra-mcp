@@ -446,6 +446,31 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 else:
                     function = materialize_fn(program_id, addr_int)
             if function is None:
+                if force:
+                    insns = _collect_pseudo_fallback_disassembly(program, resolved)
+                    resolved_str = str(resolved)
+                    return {
+                        "name": f"unassigned_{resolved_str}",
+                        "entry_point": resolved_str,
+                        "function_name": None,
+                        "address": resolved_str,
+                        "c": "",
+                        "code": "",
+                        "truncated": False,
+                        "objc_messages_resolved": False,
+                        "decompile_status": "unassigned_disassembly_fallback",
+                        "degraded": True,
+                        "shielded": False,
+                        "decompile_timed_out": False,
+                        "empty_c_fallback": False,
+                        "disassembly": insns,
+                        "disassembly_source": "disassemble_range",
+                        "instruction_count": len(insns),
+                        "next_step_hint": (
+                            f"地址 {address} 未包含在任何 Ghidra 函数内，已只读反汇编降级返回；"
+                            "如需反编译，请先使用 edit(action='create_function', target=...) 创建函数或检查入口地址。"
+                        ),
+                    }
                 raise ToolInputError(f"地址未包含在函数中：{address}")
         identity = _identity(function)
         if not force:

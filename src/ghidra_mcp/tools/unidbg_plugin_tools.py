@@ -29,6 +29,7 @@ from mcp.types import ToolAnnotations
 
 from .. import apk, archives
 from ..archives import ArchiveError
+from ..evidence_store import record_evidence_run
 from ..files import FileStoreError
 from .navigation import ToolInputError
 from ..registry import ToolDefinition, ToolRegistry
@@ -49,6 +50,7 @@ _UNIDBG_ACTIONS = frozenset(
         "dump",
         "trace",
         "resolve_indirect",
+        "snippet",
         "rules",
         "unquarantine",
         "status",
@@ -359,6 +361,18 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
                     "limits",
                 ],
                 "summary": "在 Unicorn2 后端针对指定 br_offsets 注册单指令钩子，动态采集间接跳转目标 observed_edges，可回灌 edit(action='apply_deobfuscation')；支持 args.setup_calls。",
+            },
+            "snippet": {
+                "required": ["args.code_hex(2..16384 bytes)"],
+                "optional": [
+                    "arch(arm64|arm32|thumb)",
+                    "args.base_address",
+                    "args.pre_state",
+                    "call_args",
+                    "read_memory",
+                    "limits(max_instructions)",
+                ],
+                "summary": "零镜像加载微执行：直接启动轻量 Unicorn2 引擎执行原始 ARM64/ARM32/Thumb 机器码片段（无需 target/file_id/program_id），返回 instructions_executed、ret_hex、registers_out、out_buffers 与 read_memory。",
             },
             "rules": {
                 "required": [],
@@ -1633,8 +1647,14 @@ _ALLOWED_EXTRA_KEYS = frozenset(
         "address", "size", "module", "jni_class", "jni_method",
         "memory_writes", "pre_state", "native_hooks", "thumb", "deterministic_env", "batch_isolation",
         "fold_trace", "fold_max_lines", "dump_relocated_data",
+        "inline_overlay", "code_hex", "base_address",
     }
 )
+_INT32_ARG_TYPES = frozenset({"int", "int32"})
+_INT64_ARG_TYPES = frozenset({"long", "int64", "ptr"})
+_SNIPPET_ARCHES = frozenset({"arm64", "arm32", "thumb"})
+_MIN_SNIPPET_BYTES = 2
+_MAX_SNIPPET_BYTES = 16384
 _PRE_STATE_KEYS = frozenset({"memory_writes", "registers"})
 _NATIVE_HOOK_KINDS = ("replace", "tap", "set", "skip")
 _MAX_MEMORY_WRITES = 256
@@ -1684,6 +1704,28 @@ def _validate_call_arg(arg: Any, path: str) -> Any:
                 raise ToolInputError(f"call_args 描述符 type 不受支持，可选：{available}")
             out = dict(arg)
             out["type"] = norm
+            if norm in _INT32_ARG_TYPES or norm in _INT64_ARG_TYPES:
+                raw_val = out.get("value")
+                if raw_val is not None:
+                    if isinstance(raw_val, bool):
+                        raise ToolInputError("数值型 call_args 描述符的 value 必须为整数或整数字符串")
+                    if isinstance(raw_val, int):
+                        num_val = raw_val
+                    elif isinstance(raw_val, str) and raw_val.strip():
+                        try:
+                            num_val = int(raw_val.strip(), 0)
+                        except ValueError:
+                            raise ToolInputError("数值型 call_args 描述符的 value 不是合法整数") from None
+                    else:
+                        raise ToolInputError("数值型 call_args 描述符的 value 必须为整数或整数字符串")
+                    if norm in _INT32_ARG_TYPES and not (-0x80000000 <= num_val <= 0xFFFFFFFF):
+                        raise ToolInputError(
+                            "int/int32 参数值超出 32 位范围（-0x80000000..0xFFFFFFFF）；64 位数值请改用 type='long'/'int64' 或 'ptr'"
+                        )
+                    if norm in _INT64_ARG_TYPES and not (-0x8000000000000000 <= num_val <= 0xFFFFFFFFFFFFFFFF):
+                        raise ToolInputError(
+                            "long/int64/ptr 参数值超出 64 位范围（-0x8000000000000000..0xFFFFFFFFFFFFFFFF）"
+                        )
             if norm in _BYTES_ARG_TYPES:
                 data = _decode_bytes_field(out, path)
                 if norm == "out_buf":
@@ -1716,6 +1758,91 @@ def _normalize_call_args(raw: Any) -> list[Any] | None:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return None
     return [_validate_call_arg(a, f"call_args[{i}]") for i, a in enumerate(raw)]
+
+
+def _normalize_batch_args(raw: Any) -> tuple[list[Any] | None, list[str | None]]:
+    """统一校验顶层或 args.batch_args，支持普通参数列表行与带 tag 的命名对象行。"""
+
+    if raw is None:
+        return None, []
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return None, []
+    plain_rows: list[Any] = []
+    row_tags: list[str | None] = []
+    for i, row in enumerate(raw):
+        if isinstance(row, Mapping):
+            raw_row_args = row.get("call_args") if "call_args" in row else row.get("args")
+            if raw_row_args is None:
+                raise ToolInputError("batch_args 对象行必须提供 call_args 参数列表")
+            if not isinstance(raw_row_args, Sequence) or isinstance(raw_row_args, (str, bytes)):
+                raise ToolInputError("batch_args 对象行的 call_args 必须为参数列表")
+            raw_tag = row.get("tag")
+            tag_val: str | None = None
+            if raw_tag is not None:
+                if not isinstance(raw_tag, str) or not raw_tag.strip():
+                    raise ToolInputError("batch_args 对象行的 tag 必须为非空字符串")
+                tag_val = raw_tag.strip()
+            plain_rows.append(
+                [_validate_call_arg(a, f"batch_args[{i}][{j}]") for j, a in enumerate(raw_row_args)]
+            )
+            row_tags.append(tag_val)
+        elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
+            plain_rows.append(
+                [_validate_call_arg(a, f"batch_args[{i}][{j}]") for j, a in enumerate(row)]
+            )
+            row_tags.append(None)
+        else:
+            plain_rows.append(_validate_call_arg(row, f"batch_args[{i}]"))
+            row_tags.append(None)
+    return plain_rows, row_tags
+
+
+def _normalize_snippet_code_hex(raw: Any) -> str:
+    """校验 snippet 机器码十六进制字符串（2..16384 字节）。"""
+
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolInputError("snippet 操作必须提供非空十六进制字符串 code_hex（2..16384 字节）")
+    cleaned = "".join(raw.split())
+    if cleaned.lower().startswith("0x"):
+        cleaned = cleaned[2:]
+    if not cleaned or len(cleaned) % 2 != 0:
+        raise ToolInputError("code_hex 必须为偶数长度的合法十六进制字符串")
+    try:
+        decoded = bytes.fromhex(cleaned)
+    except ValueError:
+        raise ToolInputError("code_hex 不是合法十六进制字符串") from None
+    if not (_MIN_SNIPPET_BYTES <= len(decoded) <= _MAX_SNIPPET_BYTES):
+        raise ToolInputError("code_hex 长度必须在 2 到 16384 字节之间")
+    return decoded.hex()
+
+
+def _normalize_snippet_arch(raw_arch: Any, extra: Mapping[str, Any]) -> str:
+    """规范化 snippet 架构（arm64 | arm32 | thumb，默认 arm64）。"""
+
+    candidate = raw_arch
+    if (not candidate or str(candidate).strip().lower() == "auto") and extra.get("arch"):
+        candidate = extra.get("arch")
+    norm = str(candidate or "").strip().lower()
+    if not norm or norm == "auto":
+        return "thumb" if extra.get("thumb") is True else "arm64"
+    if norm in {"thumb", "thumb2"}:
+        return "thumb"
+    if norm in _ARCH_ALIASES:
+        norm = _ARCH_ALIASES[norm]
+    if norm == "arm32" and extra.get("thumb") is True:
+        return "thumb"
+    if norm not in _SNIPPET_ARCHES:
+        raise ToolInputError("snippet 不支持的 arch，可选：arm64, arm32, thumb")
+    return norm
+
+
+def _normalize_snippet_base_address(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    addr = _parse_memory_address(raw)
+    if addr == 0 or (addr & 0xFFF) != 0:
+        raise ToolInputError("snippet base_address 必须为非零且 4KB 页对齐的地址")
+    return f"0x{addr:x}"
 
 
 def _validate_extra_keys(extra: Mapping[str, Any]) -> None:
@@ -1873,6 +2000,9 @@ def _normalize_emulation_options(extra: Mapping[str, Any]) -> dict[str, Any]:
     fml = extra.get("fold_max_lines")
     if fml is not None and (isinstance(fml, bool) or not isinstance(fml, int) or not 1 <= fml <= 500):
         raise ToolInputError("fold_max_lines 必须为 1..500 的整数")
+    io = extra.get("inline_overlay")
+    if io is not None and not isinstance(io, bool):
+        raise ToolInputError("inline_overlay 必须为布尔值")
     bi = extra.get("batch_isolation")
     if bi is not None:
         if not isinstance(bi, str) or bi.strip().lower() not in {"snapshot", "none"}:
@@ -2295,7 +2425,11 @@ def _normalize_batch_oracle_item(item: Any, index: int) -> dict[str, Any]:
     return out_flat
 
 
-def _normalize_batch_oracle_result(resp: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize_batch_oracle_result(
+    resp: Mapping[str, Any],
+    *,
+    row_tags: Sequence[str | None] | None = None,
+) -> dict[str, Any]:
     """将 batch_oracle sidecar 响应确定性归一化，确保顶层 results 具备统一 schema。"""
 
     out = dict(resp)
@@ -2306,12 +2440,113 @@ def _normalize_batch_oracle_result(resp: Mapping[str, Any]) -> dict[str, Any]:
             raw_rows = candidate
             break
     if raw_rows is not None:
-        out["results"] = [
-            _normalize_batch_oracle_item(item, idx) for idx, item in enumerate(raw_rows)
-        ]
+        normalized_rows: list[dict[str, Any]] = []
+        for pos, item in enumerate(raw_rows):
+            row = _normalize_batch_oracle_item(item, pos)
+            if row_tags:
+                row_idx = row.get("index")
+                tag_idx = row_idx if isinstance(row_idx, int) and 0 <= row_idx < len(row_tags) else pos
+                if 0 <= tag_idx < len(row_tags) and row_tags[tag_idx] is not None:
+                    row["tag"] = row_tags[tag_idx]
+            normalized_rows.append(row)
+        out["results"] = normalized_rows
     elif "results" not in out:
         out["results"] = []
     return out
+
+
+_OVERLAY_HANDLE_NOTE = (
+    "Full overlay stored in evidence_store; pass evidence_run_id to inspect(kind='memory') "
+    "or inline_overlay=True to return all slots."
+)
+
+
+def _record_evidence_and_compact_overlay(
+    result: dict[str, Any],
+    *,
+    evidence_key: str,
+    inline_overlay: bool = False,
+) -> None:
+    """将仿真产出的 overlay / indirect_edges / dirty_regions 写入 evidence_store，并默认折叠 overlay 为 <2KB 句柄。"""
+
+    raw_overlay = result.get("relocation_overlay")
+    has_overlay = False
+    overlay_for_store: Any = None
+    slots_list: list[Any] = []
+    overlay_count = 0
+    overlay_truncated = False
+
+    if isinstance(raw_overlay, Mapping) and isinstance(raw_overlay.get("slots"), Sequence) and not isinstance(
+        raw_overlay.get("slots"), (str, bytes)
+    ):
+        slots_list = list(raw_overlay["slots"])
+        raw_count = raw_overlay.get("count")
+        overlay_count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else len(slots_list)
+        overlay_truncated = bool(raw_overlay.get("truncated", False) or len(slots_list) > 5)
+        ptr_size = raw_overlay.get("pointer_size")
+        if isinstance(ptr_size, int) and ptr_size > 0:
+            overlay_for_store = [
+                {**s, "size": s.get("size", ptr_size)} if isinstance(s, Mapping) else s
+                for s in slots_list
+            ]
+        else:
+            overlay_for_store = slots_list
+        has_overlay = bool(slots_list) or overlay_count > 0
+    elif isinstance(raw_overlay, Mapping) and raw_overlay and any(
+        isinstance(v, Mapping) for v in raw_overlay.values()
+    ):
+        slots_list = [
+            {"va": k, **v}
+            for k, v in raw_overlay.items()
+            if isinstance(v, Mapping)
+        ]
+        overlay_count = len(slots_list)
+        overlay_truncated = len(slots_list) > 5
+        overlay_for_store = raw_overlay
+        has_overlay = bool(slots_list)
+    elif isinstance(raw_overlay, Sequence) and not isinstance(raw_overlay, (str, bytes)) and raw_overlay:
+        slots_list = list(raw_overlay)
+        overlay_count = len(slots_list)
+        overlay_truncated = len(slots_list) > 5
+        overlay_for_store = slots_list
+        has_overlay = True
+
+    edges_for_store: list[dict[str, Any]] = []
+    for edge_key in ("indirect_edges", "observed_edges", "resolved_targets", "targets"):
+        raw_edges = result.get(edge_key)
+        if isinstance(raw_edges, Sequence) and not isinstance(raw_edges, (str, bytes)) and raw_edges:
+            for item in raw_edges:
+                if isinstance(item, Mapping):
+                    edges_for_store.append(dict(item))
+                elif item is not None:
+                    edges_for_store.append({"target": item})
+            break
+
+    dirty_for_store: list[dict[str, Any]] = []
+    raw_dirty = result.get("dirty_regions")
+    if isinstance(raw_dirty, Sequence) and not isinstance(raw_dirty, (str, bytes)) and raw_dirty:
+        dirty_for_store = [dict(r) for r in raw_dirty if isinstance(r, Mapping)]
+
+    if not (has_overlay or edges_for_store or dirty_for_store):
+        return
+
+    run = record_evidence_run(
+        evidence_key,
+        source="unidbg",
+        evidence_level="observed_partial",
+        relocation_overlay=overlay_for_store if has_overlay else None,
+        indirect_edges=edges_for_store or None,
+        dirty_regions=dirty_for_store or None,
+    )
+    result["evidence_run_id"] = run.run_id
+    if has_overlay and not inline_overlay:
+        result["relocation_overlay"] = {
+            "evidence_run_id": run.run_id,
+            "count": overlay_count,
+            "truncated": overlay_truncated,
+            "sample_slots": slots_list[:5],
+            "note": _OVERLAY_HANDLE_NOTE,
+        }
 
 
 def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
@@ -2452,9 +2687,9 @@ async def _dispatch_unidbg_action(
     _validate_extra_keys(extra)
     eff_entry = entry or (str(extra["entry"]) if extra.get("entry") else None)
     eff_call_args = _normalize_call_args(call_args if call_args is not None else extra.get("call_args"))
-    if isinstance(extra.get("batch_args"), list) and batch_args is None:
-        batch_args = [_validate_call_arg(a, f"batch_args[{i}]") if isinstance(a, (Mapping, list)) else a for i, a in enumerate(extra["batch_args"])]
-    eff_batch_args = batch_args if batch_args is not None else extra.get("batch_args")
+    eff_batch_args, batch_row_tags = _normalize_batch_args(
+        batch_args if batch_args is not None else extra.get("batch_args")
+    )
     eff_open = bool(open or extra.get("open", False))
     eff_br_offsets_raw = extra.get("br_offsets")
     eff_br_regs_raw = extra.get("br_regs")
@@ -2560,6 +2795,37 @@ async def _dispatch_unidbg_action(
         extra["address"] = eff_dump_address
     if eff_dump_size is not None:
         extra["size"] = eff_dump_size
+
+    if act == "snippet":
+        code_hex = _normalize_snippet_code_hex(extra.get("code_hex"))
+        snippet_arch = _normalize_snippet_arch(arch, extra)
+        snippet_base = _normalize_snippet_base_address(extra.get("base_address"))
+        snippet_spec: dict[str, Any] = {
+            "action": "snippet",
+            "code_hex": code_hex,
+            "arch": snippet_arch,
+        }
+        if snippet_base is not None:
+            snippet_spec["base_address"] = snippet_base
+        if eff_call_args is not None:
+            snippet_spec["call_args"] = list(eff_call_args)
+            snippet_spec["args"] = list(eff_call_args)
+        if norm_read_memory:
+            snippet_spec["read_memory"] = [dict(item) for item in norm_read_memory]
+        if eff_limits:
+            snippet_spec["limits"] = dict(eff_limits)
+        if emulation_options:
+            snippet_spec.update(copy.deepcopy(dict(emulation_options)))
+        result = await plugin.execute_job(
+            snippet_spec,
+            sha256=None,
+            package_name=None,
+            timeout_seconds=timeout_seconds,
+        )
+        for _resp_key in ("materialized_args", "hook_events"):
+            if _resp_key in result and not isinstance(result[_resp_key], list):
+                result[_resp_key] = [result[_resp_key]]
+        return result
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
@@ -2678,7 +2944,7 @@ async def _dispatch_unidbg_action(
         )
 
     if act == "batch_oracle":
-        result = _normalize_batch_oracle_result(result)
+        result = _normalize_batch_oracle_result(result, row_tags=batch_row_tags)
 
     if act == "trace" and extra.get("fold_trace") is True:
         raw_trace = result.get("trace")
@@ -2733,6 +2999,25 @@ async def _dispatch_unidbg_action(
                 if isinstance(opened, Mapping) and "program_id" in opened:
                     result["program_id"] = opened["program_id"]
 
+    evidence_key = (
+        str(program_id).strip()
+        if isinstance(program_id, str) and program_id.strip()
+        else (
+            str(result.get("program_id")).strip()
+            if isinstance(result.get("program_id"), str) and str(result.get("program_id")).strip()
+            else (
+                str(file_id or extra.get("file_id") or "").strip()
+                or (str(result.get("file_id")).strip() if isinstance(result.get("file_id"), str) else "")
+                or (resolved.sha256 or resolved.target)
+            )
+        )
+    )
+    _record_evidence_and_compact_overlay(
+        result,
+        evidence_key=evidence_key,
+        inline_overlay=bool(extra.get("inline_overlay", False)),
+    )
+
     return result
 
 
@@ -2775,6 +3060,9 @@ def build_emu_sandbox_api(
     def resolve_indirect(**kwargs: Any) -> dict[str, Any]:
         return _call("resolve_indirect", **kwargs)
 
+    def snippet(**kwargs: Any) -> dict[str, Any]:
+        return _call("snippet", **kwargs)
+
     def rules(**kwargs: Any) -> dict[str, Any]:
         return _call("rules", **kwargs)
 
@@ -2795,6 +3083,7 @@ def build_emu_sandbox_api(
         "dump": dump,
         "trace": trace,
         "resolve_indirect": resolve_indirect,
+        "snippet": snippet,
         "rules": rules,
         "status": status,
         "help": help_info,
@@ -2904,6 +3193,7 @@ def register_unidbg_plugin_tools(
                 "dump（转储内存到共享 outbox 并自动入库返回 file_id，open=True 时自动打开）、"
                 "trace（Unicorn2 指令上限追踪，支持 trace_mode 与 br_offsets）、"
                 "resolve_indirect（Unicorn2 单指令 br_offsets 钩子动态采集间接跳转目标 observed_edges）、"
+                "snippet（零镜像加载微执行原始 ARM64/ARM32/Thumb 机器码片段）、"
                 "rules（按 sha256/package_name 持久化声明式 JSON JNI stub 规则）、"
                 "unquarantine（解除指定 sha256 或全部毒样本隔离）、"
                 "status（探测 worker 池与断路器/隔离状态）、help（查看说明）。\n"

@@ -35,6 +35,7 @@ public final class HarnessE2ETest {
 
     public static void main(String[] args) throws Exception {
         unitChecks();
+        snippetCheck();
         String rootEnv = System.getenv("UNIDBG_FILES_ROOT");
         if (rootEnv == null || rootEnv.isBlank()) {
             System.out.println("[skip] UNIDBG_FILES_ROOT not set; only unit checks executed");
@@ -171,6 +172,55 @@ public final class HarnessE2ETest {
         spec.addProperty("backend", "unicorn2");
         check("watchdog single attempt margin",
                 UdsWorkerServer.computeJoinDeadlineMs(spec, 10_000L) >= 10_000L + 2_500L);
+    }
+
+    /** Zero-image-load micro-execution: ARM64 and ARM32 snippets with pre_state.registers + memory_writes. */
+    private static void snippetCheck() {
+        UniversalHarness h = new UniversalHarness();
+        try {
+            // ARM64: ldr x2, [x1]; add x0, x0, x2; str x0, [x3]; ret
+            JsonObject s64 = new JsonObject();
+            s64.addProperty("action", "snippet");
+            s64.addProperty("arch", "arm64");
+            s64.addProperty("code_hex", "220040f90000028b600000f9c0035fd6");
+            s64.add("pre_state", JsonParser.parseString(
+                    "{\"registers\":{\"x0\":\"0x10\",\"x1\":\"0x2000000\",\"x3\":\"0x2000010\"},"
+                            + "\"memory_writes\":[{\"address\":\"0x2000000\",\"value_hex\":\"2200000000000000\"}]}"
+            ));
+            s64.add("read_memory", JsonParser.parseString("[{\"address\":\"0x2000010\",\"size\":8}]"));
+            JsonObject r64 = run(h, s64);
+            check("[snippet arm64] ok + ret_hex == 0x32",
+                    r64.get("ok").getAsBoolean()
+                            && "snippet".equals(r64.get("action").getAsString())
+                            && "arm64".equals(r64.get("arch").getAsString())
+                            && r64.get("instructions_executed").getAsLong() == 4L
+                            && "0x32".equals(r64.get("ret_hex").getAsString())
+                            && "0x32".equals(r64.getAsJsonObject("registers_out").get("x0").getAsString()));
+            JsonArray rm64 = r64.getAsJsonArray("read_memory");
+            check("[snippet arm64] read_memory sees stored result",
+                    rm64 != null && rm64.size() == 1
+                            && "3200000000000000".equals(rm64.get(0).getAsJsonObject().get("data_hex").getAsString()));
+
+            // ARM32: ldr r2, [r1]; add r0, r0, r2; bx lr
+            JsonObject s32 = new JsonObject();
+            s32.addProperty("action", "snippet");
+            s32.addProperty("arch", "arm32");
+            s32.addProperty("code_hex", "002091e5020080e01eff2fe1");
+            s32.add("pre_state", JsonParser.parseString(
+                    "{\"registers\":{\"r0\":\"0x10\",\"r1\":\"0x2000000\"},"
+                            + "\"memory_writes\":[{\"address\":\"0x2000000\",\"value_hex\":\"05000000\"}]}"
+            ));
+            JsonObject r32 = run(h, s32);
+            check("[snippet arm32] ok + ret_hex == 0x15",
+                    r32.get("ok").getAsBoolean()
+                            && "snippet".equals(r32.get("action").getAsString())
+                            && "arm32".equals(r32.get("arch").getAsString())
+                            && r32.get("instructions_executed").getAsLong() == 3L
+                            && "0x15".equals(r32.get("ret_hex").getAsString())
+                            && "0x15".equals(r32.getAsJsonObject("registers_out").get("r0").getAsString()));
+        } finally {
+            h.shutdown();
+        }
     }
 
     private static void e2e(UniversalHarness h, String arch, Path lib) throws Exception {

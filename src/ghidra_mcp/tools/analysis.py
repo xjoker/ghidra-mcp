@@ -398,16 +398,7 @@ def _check_decompile_shield(
         if end_int - entry_int < 8192:
             return None
 
-        mirror = None
-        for method_name in ("get_memory_mirror", "get_existing_memory_mirror"):
-            getter = getattr(workspace, method_name, None)
-            if callable(getter):
-                try:
-                    mirror = getter(program_id)
-                except Exception:
-                    mirror = None
-                if mirror is not None:
-                    break
+        mirror = ollvm_radar.resolve_workspace_mirror(workspace, program_id)
         if mirror is None:
             return None
 
@@ -415,6 +406,7 @@ def _check_decompile_shield(
             mirror,
             [(entry_int, end_int, identity["name"])],
             min_score=0,
+            arch=ollvm_radar.radar_arch_for_program(_safe_call(function, "getProgram")),
         )
         if not findings:
             return None
@@ -551,13 +543,224 @@ def _is_interesting_constant(value: int) -> bool:
     return width * 0.25 <= pop <= width * 0.75
 
 
+_HORIZON_INDIRECT_MNEMONICS = frozenset(
+    {
+        "br", "braa", "brab", "braaz", "brabz",
+        "blr", "blraa", "blrab", "blraaz", "blrabz",
+        "bx", "blx", "jmp", "jalr", "jr",
+    }
+)
+_HORIZON_JUMP_TABLE_MNEMONICS = frozenset({"tbb", "tbh", "tbb.w", "tbh.w"})
+_HORIZON_MAX_SYMBOL_PROBES = 512
+_HORIZON_MAX_FUNCTION_PROBES = 64
+
+
+def _insn_addr(insn: Any) -> tuple[Any, int | None]:
+    addr_obj = _safe_call(insn, "getAddress")
+    if addr_obj is None:
+        addr_obj = _safe_call(insn, "getMinAddress")
+    return addr_obj, _addr_int(addr_obj)
+
+
+def _insn_is_indirect_branch(insn: Any) -> bool:
+    """Register-indirect branch/call (``br x8``/``blr``/``bx r3``/``jmp rax``) or jump table."""
+
+    try:
+        mn, ops = _insn_mnemonic_ops(insn)
+    except Exception:
+        return False
+    first = ops.split(",", 1)[0].strip().lower() if ops else ""
+    if mn in _HORIZON_JUMP_TABLE_MNEMONICS:
+        return True
+    if mn in _HORIZON_INDIRECT_MNEMONICS:
+        if not first or "0x" in first or first.startswith("#") or first[:1].isdigit():
+            return False
+        return not (mn == "bx" and first == "lr")
+    if mn in ("ldr", "ldr.w", "mov", "mov.w") and first == "pc":
+        return True
+    return False
+
+
+def _function_horizon_end(
+    program: Any, entry_obj: Any, entry: int, max_span_bytes: int
+) -> tuple[int, str]:
+    """Inclusive upper bound of ``function``'s true extent and the boundary that set it.
+
+    The bound is the smallest of: ``entry + max_span_bytes - 1``, the end of the executable
+    memory block holding the entry, the next function entry point (FunctionManager), and the
+    next FUNCTION symbol (SymbolTable) after the entry.
+    """
+
+    cap = entry + max(1, int(max_span_bytes)) - 1
+    reason = "max_span_bytes"
+    memory = _safe_call(program, "getMemory")
+    block = _safe_call(memory, "getBlock", entry_obj) if memory is not None else None
+    if block is not None:
+        block_end = _addr_int(_safe_call(block, "getEnd"))
+        if block_end is not None and block_end < cap:
+            cap, reason = block_end, "memory_block_end"
+
+    start_obj = _safe_call(entry_obj, "add", 1)
+    if start_obj is None:
+        return cap, reason
+
+    fm = _safe_call(program, "getFunctionManager")
+    funcs = _safe_call(fm, "getFunctions", start_obj, True) if fm is not None else None
+    if funcs is not None:
+        try:
+            for probes, other in enumerate(funcs):
+                if probes >= _HORIZON_MAX_FUNCTION_PROBES:
+                    break
+                other_entry = _addr_int(_safe_call(other, "getEntryPoint"))
+                if other_entry is None or other_entry <= entry:
+                    continue
+                if other_entry - 1 < cap:
+                    cap, reason = other_entry - 1, "next_function"
+                break
+        except Exception:
+            pass
+
+    st = _safe_call(program, "getSymbolTable")
+    syms = _safe_call(st, "getPrimarySymbolIterator", start_obj, True) if st is not None else None
+    if syms is not None:
+        try:
+            for probes, sym in enumerate(syms):
+                if probes >= _HORIZON_MAX_SYMBOL_PROBES:
+                    break
+                sym_addr = _addr_int(_safe_call(sym, "getAddress"))
+                if sym_addr is None or sym_addr <= entry:
+                    continue
+                if sym_addr > cap:
+                    break
+                if bool(_safe_call(sym, "isExternal")):
+                    continue
+                if str(_safe_call(sym, "getSymbolType") or "").strip().lower() == "function":
+                    cap, reason = sym_addr - 1, "next_function_symbol"
+                    break
+        except Exception:
+            pass
+    return cap, reason
+
+
+def _collect_function_horizon_instructions(
+    program: Any,
+    func: Any,
+    max_instructions: int = 4000,
+    max_span_bytes: int = 262144,
+) -> dict[str, Any]:
+    """Instructions of ``func`` across its true horizon (read-only, bounded).
+
+    OLLVM indirect branches (``BR xN``) routinely truncate Ghidra's ``getBody()`` to the prefix
+    before the first unresolved jump. When the body contains an indirect branch, or its span ends
+    before the horizon (next function / FUNCTION symbol / memory block end, capped at
+    ``max_span_bytes``), the listing is scanned forward from the entry up to that horizon,
+    stopping at code owned by another function. Body instructions outside the forward range
+    (non-contiguous chunks) are kept. Returns the merged, address-ordered instructions with
+    ``horizon_expanded``, ``body_instruction_count`` and ``horizon_instruction_count``.
+    """
+
+    cap = max(1, int(max_instructions))
+    listing = _safe_call(program, "getListing")
+    body = _safe_call(func, "getBody")
+    body_insns: list[Any] = []
+    scan_truncated = False
+    if listing is not None and body is not None:
+        insn_iter = _safe_call(listing, "getInstructions", body, True)
+        if insn_iter is not None:
+            try:
+                for insn in insn_iter:
+                    if len(body_insns) >= cap:
+                        scan_truncated = True
+                        break
+                    body_insns.append(insn)
+            except TypeError:
+                pass
+
+    result: dict[str, Any] = {
+        "instructions": body_insns,
+        "horizon_expanded": False,
+        "body_instruction_count": len(body_insns),
+        "horizon_instruction_count": len(body_insns),
+        "scan_truncated": scan_truncated,
+        "horizon_end": None,
+        "horizon_boundary": None,
+        "horizon_end_int": None,
+    }
+    entry_obj = _safe_call(func, "getEntryPoint")
+    entry = _addr_int(entry_obj)
+    if listing is None or entry_obj is None or entry is None:
+        return result
+
+    horizon_end, boundary = _function_horizon_end(program, entry_obj, entry, max_span_bytes)
+    result["horizon_end"] = f"0x{horizon_end:x}"
+    result["horizon_boundary"] = boundary
+    result["horizon_end_int"] = horizon_end
+
+    body_max = _addr_int(_safe_call(body, "getMaxAddress")) if body is not None else None
+    has_indirect = any(_insn_is_indirect_branch(insn) for insn in body_insns)
+    span_short = body_max is not None and body_max < horizon_end
+    if scan_truncated or not (has_indirect or span_short):
+        return result
+
+    fwd_iter = _safe_call(listing, "getInstructions", entry_obj, True)
+    if fwd_iter is None:
+        return result
+    fm = _safe_call(program, "getFunctionManager")
+    seen: set[int] = set()
+    merged: list[tuple[int, Any]] = []
+    for insn in body_insns:
+        _, a = _insn_addr(insn)
+        if a is not None:
+            seen.add(a)
+        merged.append((a if a is not None else -1, insn))
+    added = 0
+    visited = 0
+    try:
+        for insn in fwd_iter:
+            visited += 1
+            if visited > cap * 4:
+                break
+            addr_obj, a = _insn_addr(insn)
+            if a is None or a < entry:
+                continue
+            if a > horizon_end:
+                break
+            if a in seen:
+                continue
+            if len(merged) >= cap:
+                scan_truncated = True
+                break
+            owner = _safe_call(fm, "getFunctionContaining", addr_obj) if fm is not None else None
+            if owner is not None:
+                owner_entry = _addr_int(_safe_call(owner, "getEntryPoint"))
+                if owner_entry is not None and owner_entry != entry:
+                    break
+            seen.add(a)
+            merged.append((a, insn))
+            added += 1
+    except TypeError:
+        pass
+    if added:
+        merged.sort(key=lambda pair: pair[0])
+        result["instructions"] = [insn for _, insn in merged]
+        result["horizon_expanded"] = True
+        result["horizon_instruction_count"] = len(merged)
+    result["scan_truncated"] = scan_truncated
+    return result
+
+
 def _build_degraded_skeleton(
     program: Any,
     function: Any,
     *,
     radar_finding: Any = None,
+    horizon: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bounded semantic summary of a function the decompiler could not render (read-only)."""
+    """Bounded semantic summary of a function the decompiler could not render (read-only).
+
+    Scans the full function horizon (see :func:`_collect_function_horizon_instructions`) so an
+    indirect-branch-truncated Ghidra body still yields the complete call/string/constant set.
+    """
     listing = _safe_call(program, "getListing")
     body = _safe_call(function, "getBody")
     size_bytes: int | None = None
@@ -567,9 +770,11 @@ def _build_degraded_skeleton(
             size_bytes = int(num)
         except Exception:
             size_bytes = None
-    insn_iter = None
-    if listing is not None and body is not None:
-        insn_iter = _safe_call(listing, "getInstructions", body, True)
+    if horizon is None:
+        horizon = _collect_function_horizon_instructions(
+            program, function, max_instructions=_SKELETON_MAX_SCAN_INSNS
+        )
+    insn_iter: Any = horizon.get("instructions") or ()
 
     call_counts: dict[str, int] = {}
     call_names: dict[str, str | None] = {}
@@ -581,7 +786,7 @@ def _build_degraded_skeleton(
     cmp_count = 0
     indirect_branch_count = 0
     insn_count = 0
-    scan_truncated = False
+    scan_truncated = bool(horizon.get("scan_truncated"))
     movz_regs: dict[str, int] = {}
 
     def _note_constant(value: int) -> None:
@@ -722,6 +927,14 @@ def _build_degraded_skeleton(
         "function_size": size_bytes,
         "instruction_count": insn_count,
         "instruction_scan_truncated": scan_truncated,
+        "horizon_expanded": bool(horizon.get("horizon_expanded")),
+        "body_instruction_count": int(horizon.get("body_instruction_count") or 0),
+        "horizon_instruction_count": int(horizon.get("horizon_instruction_count") or 0),
+        **(
+            {"horizon_end": horizon["horizon_end"], "horizon_boundary": horizon.get("horizon_boundary")}
+            if horizon.get("horizon_expanded") and horizon.get("horizon_end")
+            else {}
+        ),
         "ollvm_signal": cff,
         "calls": [
             {"target": addr, "name": call_names.get(addr), "count": count}
@@ -774,28 +987,36 @@ def _skeleton_next_step(entry_point: str, registry: Any) -> str:
     return "；".join(steps)
 
 
-def _radar_finding_for(workspace: Any, program_id: str, function: Any, name: str) -> Any:
-    """Best-effort OLLVM radar finding for ``function`` (no size threshold); None when unavailable."""
+def _radar_finding_for(
+    workspace: Any,
+    program_id: str,
+    function: Any,
+    name: str,
+    *,
+    horizon_end: int | None = None,
+    program: Any = None,
+) -> Any:
+    """Best-effort OLLVM radar finding for ``function`` (no size threshold); None when unavailable.
+
+    ``horizon_end`` (inclusive) widens the scan past an indirect-branch-truncated Ghidra body.
+    """
     try:
         body = _safe_call(function, "getBody")
         entry_int = ollvm_radar._coerce_addr(_safe_call(function, "getEntryPoint"))
         max_int = ollvm_radar._coerce_addr(_safe_call(body, "getMaxAddress")) if body is not None else None
+        if horizon_end is not None and (max_int is None or horizon_end > max_int):
+            max_int = horizon_end
         if entry_int is None or max_int is None or max_int < entry_int:
             return None
-        mirror = None
-        for method_name in ("get_existing_memory_mirror", "get_memory_mirror"):
-            getter = getattr(workspace, method_name, None)
-            if callable(getter):
-                try:
-                    mirror = getter(program_id)
-                except Exception:
-                    mirror = None
-                if mirror is not None:
-                    break
+        mirror = ollvm_radar.resolve_workspace_mirror(workspace, program_id)
         if mirror is None:
             return None
+        prog = program if program is not None else _safe_call(function, "getProgram")
         findings = ollvm_radar.scan_arm64_ollvm_functions(
-            mirror, [(entry_int, max_int + 1, name)], min_score=0
+            mirror,
+            [(entry_int, max_int + 1, name)],
+            min_score=0,
+            arch=ollvm_radar.radar_arch_for_program(prog),
         )
         return findings[0] if findings else None
     except Exception:
@@ -1018,10 +1239,21 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                         truncated_flag.append(True)
             if not insns and reason == "decompile_failed":
                 raise
+            horizon = _collect_function_horizon_instructions(
+                program, function, max_instructions=_SKELETON_MAX_SCAN_INSNS
+            )
             skeleton = _build_degraded_skeleton(
                 program,
                 function,
-                radar_finding=_radar_finding_for(workspace, program_id, function, identity["name"]),
+                radar_finding=_radar_finding_for(
+                    workspace,
+                    program_id,
+                    function,
+                    identity["name"],
+                    horizon_end=horizon["horizon_end_int"] if horizon["horizon_expanded"] else None,
+                    program=program,
+                ),
+                horizon=horizon,
             )
             skel_count = skeleton.get("instruction_count")
             if isinstance(skel_count, int) and skel_count > len(insns):

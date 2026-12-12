@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 import re
 from typing import Any
+import uuid
 
 from .. import search_index
 from ..patch_journal import PatchJournal, get_patch_journal
@@ -466,6 +467,317 @@ def _set_thumb_tmode(program: Any, address: Any) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# apply_deobfuscation helpers: logical vs physical edge separation, Thumb
+# normalization, best-effort disassembly and non-overlapping body expansion.
+# ---------------------------------------------------------------------------
+
+_DEOBF_LOGICAL_KINDS = frozenset(
+    {"logical", "cfg", "cff", "state", "state_transition", "dispatcher", "note"}
+)
+_DEOBF_PHYSICAL_KINDS = frozenset(
+    {"physical", "indirect", "computed_jump", "jump_table", "indirect_branch"}
+)
+# Edge ``origin`` values emitted by ollvm_strip.Edge.to_dict().
+_DEOBF_LOGICAL_ORIGINS = frozenset({"static_cff", "ghidra_listing"})
+_DEOBF_PHYSICAL_ORIGINS = frozenset({"static_indirect_table", "dynamic_trace"})
+_INDIRECT_BRANCH_MNEMONICS = frozenset(
+    {
+        "br", "braa", "brab", "braaz", "brabz",
+        "blr", "blraa", "blrab", "blraaz", "blrabz",
+        "bx", "blx", "jmp", "call", "callq", "jalr", "jr",
+    }
+)
+_JUMP_TABLE_MNEMONICS = frozenset({"tbb", "tbh", "tbb.w", "tbh.w"})
+_PC_WRITE_MNEMONICS = frozenset({"ldr", "ldr.w", "mov", "mov.w", "add", "add.w"})
+_DEOBF_NOTE_PREFIX = "[deobf] logical CFG edge -> "
+_DEOBF_MAX_RUN_INSNS = 4096
+
+# Journal record kinds stored in ``added_refs`` (missing ref_type == COMPUTED_JUMP for old records).
+_REC_COMPUTED_JUMP = "COMPUTED_JUMP"
+_REC_LOGICAL_NOTE = "LOGICAL_NOTE"
+_REC_DISASSEMBLY = "DISASSEMBLY"
+_REC_BODY_EXPANSION = "BODY_EXPANSION"
+
+
+def _edge_kind_hint(item: dict[str, Any], source_list: str) -> str | None:
+    """Caller-declared edge kind: ``"logical"``, ``"physical"`` or ``None`` (unknown)."""
+
+    for key in ("edge_kind", "kind", "edge_type"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            norm = raw.strip().lower()
+            if norm in _DEOBF_LOGICAL_KINDS:
+                return "logical"
+            if norm in _DEOBF_PHYSICAL_KINDS:
+                return "physical"
+    if item.get("state_value") is not None:
+        return "logical"
+    origin = item.get("origin")
+    if isinstance(origin, str):
+        norm_origin = origin.strip().lower()
+        if norm_origin in _DEOBF_LOGICAL_ORIGINS:
+            return "logical"
+        if norm_origin in _DEOBF_PHYSICAL_ORIGINS:
+            return "physical"
+    if source_list == "indirect_branches":
+        return "physical"
+    if any(item.get(k) is not None for k in ("br_addr", "br_offset")):
+        return "physical"
+    return None
+
+
+def _instruction_at(program: Any, address: Any) -> Any | None:
+    get_listing = getattr(program, "getListing", None)
+    listing = get_listing() if callable(get_listing) else None
+    get_insn = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    if not callable(get_insn):
+        return None
+    try:
+        return get_insn(address)
+    except Exception:
+        return None
+
+
+def _can_query_instructions(program: Any) -> bool:
+    get_listing = getattr(program, "getListing", None)
+    listing = get_listing() if callable(get_listing) else None
+    return listing is not None and callable(getattr(listing, "getInstructionAt", None))
+
+
+def _is_indirect_branch_insn(insn: Any) -> bool:
+    """True when ``insn`` is a register/memory-indirect jump or call (physical computed target)."""
+
+    get_flow = getattr(insn, "getFlowType", None)
+    flow = None
+    if callable(get_flow):
+        try:
+            flow = get_flow()
+        except Exception:
+            flow = None
+    if flow is not None:
+        is_computed = getattr(flow, "isComputed", None)
+        is_jump = getattr(flow, "isJump", None)
+        is_call = getattr(flow, "isCall", None)
+        try:
+            if callable(is_computed) and is_computed() and (
+                (callable(is_jump) and is_jump()) or (callable(is_call) and is_call())
+            ):
+                return True
+        except Exception:
+            pass
+    get_mn = getattr(insn, "getMnemonicString", None)
+    text = str(insn)
+    try:
+        mnemonic = str(get_mn()) if callable(get_mn) else text.split(None, 1)[0]
+    except Exception:
+        mnemonic = text.split(None, 1)[0] if text.strip() else ""
+    mn = mnemonic.strip().lower()
+    ops = text[len(mnemonic):].strip().lower() if text.startswith(mnemonic) else ""
+    if not ops and " " in text:
+        ops = text.split(None, 1)[1].strip().lower()
+    if mn in _JUMP_TABLE_MNEMONICS:
+        return True
+    if mn in _INDIRECT_BRANCH_MNEMONICS:
+        if not ops:
+            return False
+        first = ops.split(",", 1)[0].strip()
+        return not ("0x" in first or first.startswith("#") or first[:1].isdigit())
+    if mn in _PC_WRITE_MNEMONICS and ops:
+        return ops.split(",", 1)[0].strip() == "pc"
+    return False
+
+
+def _normalize_thumb_addr(api: Any, program: Any, address: Any, *, is_thumb: bool) -> tuple[Any, bool]:
+    """Clear the Thumb interworking bit (``addr & ~1``) on 32-bit ARM; returns (address, was_odd)."""
+
+    if not is_thumb:
+        return address, False
+    offset = _address_offset(address)
+    if offset is None or not offset & 1:
+        return address, False
+    return _align_thumb_address(api, program, address, offset & ~1), True
+
+
+def _get_comment_text(listing: Any, address: Any, comment_type: Any) -> str | None:
+    get_comment = getattr(listing, "getComment", None)
+    if not callable(get_comment):
+        return None
+    for args in ((comment_type, address), (address, comment_type)):
+        try:
+            value = get_comment(*args)
+        except Exception:
+            continue
+        return str(value) if value is not None else None
+    return None
+
+
+def _function_manager(program: Any) -> Any | None:
+    get_fm = getattr(program, "getFunctionManager", None)
+    return get_fm() if callable(get_fm) else None
+
+
+def _function_containing(program: Any, api: Any, address: Any) -> Any | None:
+    fm = _function_manager(program)
+    getter = getattr(fm, "getFunctionContaining", None) if fm is not None else None
+    if not callable(getter):
+        getter = getattr(api, "getFunctionContaining", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter(address)
+    except Exception:
+        return None
+
+
+def _same_function(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    try:
+        return str(a.getEntryPoint()) == str(b.getEntryPoint())
+    except Exception:
+        return False
+
+
+def _body_contains(body: Any, address: Any) -> bool:
+    contains = getattr(body, "contains", None)
+    if not callable(contains):
+        return False
+    try:
+        return bool(contains(address))
+    except Exception:
+        return False
+
+
+def _instruction_after(listing: Any, address: Any) -> Any | None:
+    getter = getattr(listing, "getInstructionAfter", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter(address)
+    except Exception:
+        return None
+
+
+def _flow_terminates(insn: Any) -> bool:
+    """True for an instruction after which straight-line execution does not continue."""
+
+    get_flow = getattr(insn, "getFlowType", None)
+    if callable(get_flow):
+        try:
+            flow = get_flow()
+            is_term = getattr(flow, "isTerminal", None)
+            if callable(is_term) and is_term():
+                return True
+            is_uncond = getattr(flow, "isUnConditional", None)
+            is_jump = getattr(flow, "isJump", None)
+            if callable(is_jump) and is_jump() and callable(is_uncond) and is_uncond():
+                return True
+        except Exception:
+            pass
+    get_fallthrough = getattr(insn, "getFallThrough", None)
+    if callable(get_fallthrough):
+        try:
+            return get_fallthrough() is None
+        except Exception:
+            return False
+    return False
+
+
+def _contiguous_run_end(
+    program: Any,
+    api: Any,
+    start_insn: Any,
+    *,
+    owner: Any = None,
+    stop_at_flow_end: bool = False,
+    bound_offset: int | None = None,
+) -> Any:
+    """Max address of the contiguous instruction run starting at ``start_insn``.
+
+    Stops at gaps, at ``bound_offset``, at instructions owned by a function other than
+    ``owner`` (when ``owner`` is given) and, optionally, after a flow-terminating instruction.
+    """
+
+    get_listing = getattr(program, "getListing", None)
+    listing = get_listing() if callable(get_listing) else None
+    end_addr = start_insn.getMaxAddress()
+    if stop_at_flow_end and _flow_terminates(start_insn):
+        return end_addr
+    cur = start_insn
+    for _ in range(_DEOBF_MAX_RUN_INSNS):
+        nxt = _instruction_after(listing, cur.getMaxAddress()) if listing is not None else None
+        if nxt is None:
+            break
+        end_off = _address_offset(end_addr)
+        nxt_off = _address_offset(nxt.getMinAddress())
+        if end_off is None or nxt_off is None or nxt_off != end_off + 1:
+            break
+        if bound_offset is not None and nxt_off >= bound_offset:
+            break
+        if owner is not None:
+            nxt_owner = _function_containing(program, api, nxt.getMinAddress())
+            if nxt_owner is not None and not _same_function(nxt_owner, owner):
+                break
+        end_addr = nxt.getMaxAddress()
+        cur = nxt
+        if stop_at_flow_end and _flow_terminates(nxt):
+            break
+    return end_addr
+
+
+def _executable_initialized(program: Any, address: Any) -> bool:
+    get_memory = getattr(program, "getMemory", None)
+    memory = get_memory() if callable(get_memory) else None
+    get_block = getattr(memory, "getBlock", None) if memory is not None else None
+    if not callable(get_block):
+        return True
+    block = get_block(address)
+    if block is None:
+        return False
+    is_init = getattr(block, "isInitialized", None)
+    is_exec = getattr(block, "isExecute", None)
+    return (not callable(is_init) or bool(is_init())) and (not callable(is_exec) or bool(is_exec()))
+
+
+def _revert_logical_note(api: Any, listing: Any, rec: dict[str, Any]) -> bool:
+    """Remove the ``[deobf]`` note line written by apply_deobfuscation, keeping later user edits."""
+
+    set_comment = getattr(listing, "setComment", None)
+    if not callable(set_comment):
+        return False
+    addr = _address(api, str(rec["from_addr"]))
+    ctype = _comment_type(str(rec.get("comment_kind") or "eol"))
+    note = str(rec.get("note") or "")
+    current = _get_comment_text(listing, addr, ctype)
+    if current is None and not callable(getattr(listing, "getComment", None)):
+        previous = rec.get("previous_comment")
+        set_comment(addr, ctype, previous if isinstance(previous, str) else None)
+        return True
+    if current is None:
+        return False
+    kept = [line for line in current.split("\n") if line != note]
+    set_comment(addr, ctype, "\n".join(kept) if kept else None)
+    return True
+
+
+def _revert_body_expansion(api: Any, rec: dict[str, Any]) -> bool:
+    ranges = rec.get("previous_body_ranges") or []
+    if not ranges:
+        return False
+    function = api.getFunctionAt(_address(api, str(rec["from_addr"])))
+    if function is None:
+        return False
+    restored: Any = None
+    for item in ranges:
+        part = _address_set(_address(api, str(item["start"])), _address(api, str(item["end"])))
+        restored = part if restored is None else restored.union(part)
+    function.setBody(restored)
+    return True
+
+
 def _validate_function_create_target(
     program: Any, resolved: Any, address: str, *, thumb_mode: bool = False
 ) -> None:
@@ -920,6 +1232,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         observed_edges: list[dict[str, Any]] | None = None,
         expected_generation: int | None = None,
         dry_run: bool = False,
+        disassemble_targets: bool = True,
+        expand_body: bool = False,
+        annotate_logical_edges: bool = True,
     ) -> dict[str, Any]:
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
@@ -928,7 +1243,12 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             raise ToolInputError("程序代际已变更，请重新规划后再提交")
 
         ghidra_base = _image_base_offset(program)
-        raw_pairs: list[tuple[Any, Any]] = []
+        is_thumb = _is_arm32_thumb_target(program)
+        can_verify = _can_query_instructions(program)
+        raw_items: list[tuple[Any, Any, str | None]] = []
+        skipped_unresolved = 0
+        dst_addr_keys = ("target_addr", "dst", "dst_addr", "to_addr", "to", "target")
+        dst_offset_keys = ("dst_offset", "target_offset")
 
         def _resolve_edge_addr(item: dict[str, Any], addr_keys: tuple[str, ...], offset_keys: tuple[str, ...]) -> Any | None:
             for key in addr_keys:
@@ -947,7 +1267,8 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         return _offset_to_addr(api, program, ghidra_base + parsed)
             return None
 
-        def _collect_items(items: list[dict[str, Any]] | None) -> None:
+        def _collect_items(items: list[dict[str, Any]] | None, source_list: str) -> None:
+            nonlocal skipped_unresolved
             if not items:
                 return
             if not isinstance(items, list):
@@ -962,6 +1283,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 )
                 if src_addr is None:
                     raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
+                hint = _edge_kind_hint(item, source_list)
 
                 # Multi-target fields (e.g. indirect_branches.resolved_targets or observed_edges.targets)
                 multi_targets = None
@@ -979,51 +1301,101 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         parsed_t = _parse_int_address(tgt)
                         if parsed_t is not None:
                             t_off = (ghidra_base + parsed_t) if multi_is_offset else parsed_t
-                            raw_pairs.append((src_addr, _offset_to_addr(api, program, t_off)))
+                            raw_items.append((src_addr, _offset_to_addr(api, program, t_off), hint))
                         elif isinstance(tgt, str) and tgt.strip():
-                            raw_pairs.append((src_addr, _address(api, tgt.strip())))
+                            raw_items.append((src_addr, _address(api, tgt.strip()), hint))
                     continue
 
-                dst_addr = _resolve_edge_addr(
-                    item,
-                    ("target_addr", "dst", "dst_addr", "to_addr", "to", "target"),
-                    ("dst_offset", "target_offset"),
-                )
+                dst_addr = _resolve_edge_addr(item, dst_addr_keys, dst_offset_keys)
                 if dst_addr is None:
+                    # Unresolved edges (e.g. ollvm_strip ``dst: null``) carry no target to write.
+                    if any(key in item for key in dst_addr_keys + dst_offset_keys):
+                        skipped_unresolved += 1
+                        continue
                     raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
-                raw_pairs.append((src_addr, dst_addr))
+                raw_items.append((src_addr, dst_addr, hint))
 
-        _collect_items(edges)
-        _collect_items(indirect_branches)
-        _collect_items(observed_edges)
+        _collect_items(edges, "edges")
+        _collect_items(indirect_branches, "indirect_branches")
+        _collect_items(observed_edges, "observed_edges")
 
-        # Deduplicate deterministically by canonical string representation
-        seen_keys: set[tuple[str, str]] = set()
-        unique_pairs: list[tuple[Any, Any]] = []
-        for src_addr, dst_addr in raw_pairs:
+        # Classify: COMPUTED_JUMP refs only for physical indirect-jump targets; logical CFF edges
+        # (dispatcher state transitions between real blocks) are annotated, never written as refs.
+        thumb_normalized = 0
+        physical: dict[tuple[str, str], dict[str, Any]] = {}
+        logical: dict[tuple[str, str], dict[str, Any]] = {}
+        for src_raw, dst_raw, hint in raw_items:
+            src_addr, src_odd = _normalize_thumb_addr(api, program, src_raw, is_thumb=is_thumb)
+            dst_addr, dst_odd = _normalize_thumb_addr(api, program, dst_raw, is_thumb=is_thumb)
+            thumb_normalized += int(src_odd) + int(dst_odd)
             key = (str(src_addr), str(dst_addr))
-            if key not in seen_keys:
-                seen_keys.add(key)
-                unique_pairs.append((src_addr, dst_addr))
+            insn = _instruction_at(program, src_addr) if can_verify else None
+            verdict = _is_indirect_branch_insn(insn) if insn is not None else None
+            if hint == "logical":
+                kind, reason, verified = "logical", "declared_logical", False
+            elif verdict is True:
+                kind, reason, verified = "physical", None, True
+            elif verdict is False:
+                kind, reason, verified = "logical", "source_not_indirect_branch", False
+            else:
+                kind, reason, verified = "physical", None, False
+            if kind == "physical":
+                prev = physical.get(key)
+                if prev is None:
+                    physical[key] = {
+                        "src": src_addr,
+                        "dst": dst_addr,
+                        "verified": verified,
+                        "thumb": bool(dst_odd),
+                    }
+                else:
+                    prev["verified"] = prev["verified"] or verified
+                    prev["thumb"] = prev["thumb"] or bool(dst_odd)
+                logical.pop(key, None)
+            elif key not in physical and key not in logical:
+                logical[key] = {"src": src_addr, "dst": dst_addr, "reason": reason}
 
-        if not unique_pairs:
+        if not physical and not logical:
             raise ToolInputError("至少需要提供一条有效的间接跳转边（edges / indirect_branches / observed_edges）")
 
-        unique_pairs.sort(key=lambda pair: (str(pair[0]), str(pair[1])))
+        physical_entries = [physical[k] for k in sorted(physical)]
+        logical_entries = [logical[k] for k in sorted(logical)]
         planned_refs = [
             {
-                "from_addr": str(src_addr),
-                "to_addr": str(dst_addr),
-                "ref_type": "COMPUTED_JUMP",
+                "from_addr": str(entry["src"]),
+                "to_addr": str(entry["dst"]),
+                "ref_type": _REC_COMPUTED_JUMP,
             }
-            for src_addr, dst_addr in unique_pairs
+            for entry in physical_entries
         ]
-        plan_hash = PatchJournal.compute_plan_hash("apply_deobfuscation", planned_refs)
+        planned_logical = [
+            {"from_addr": str(entry["src"]), "to_addr": str(entry["dst"]), "reason": entry["reason"]}
+            for entry in logical_entries
+        ]
+        if not planned_logical and not expand_body:
+            plan_payload: Any = planned_refs
+        else:
+            plan_payload = {
+                "refs": planned_refs,
+                "logical": [[item["from_addr"], item["to_addr"]] for item in planned_logical],
+                "expand_body": bool(expand_body),
+            }
+        plan_hash = PatchJournal.compute_plan_hash("apply_deobfuscation", plan_payload)
+        verified_count = sum(1 for entry in physical_entries if entry["verified"])
+        classification = {
+            "verified_physical_refs": verified_count,
+            "unverified_physical_refs": len(physical_entries) - verified_count,
+            "logical_edges": len(logical_entries),
+            "thumb_normalized": thumb_normalized,
+            "skipped_unresolved_edges": skipped_unresolved,
+        }
 
         if dry_run:
             return {
                 "dry_run": True,
                 "planned_refs": planned_refs,
+                "planned_logical_edges": planned_logical,
+                **classification,
                 "plan_hash": plan_hash,
                 "current_generation": current_generation,
             }
@@ -1041,26 +1413,55 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         computed_jump = _computed_jump_ref_type()
         user_source = _user_defined_source()
-        added_refs: list[dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
         skipped_refs = 0
+        disassembled: list[str] = []
+        disassembly_failed: list[str] = []
+        body_expansions: list[dict[str, Any]] = []
+        body_expansion_skipped: list[dict[str, Any]] = []
+        notes_written = 0
+        op_id = uuid.uuid4().hex
+        provisional_generation = current_generation + 1
 
         def _persist_deobf() -> None:
+            # Runs only after the ProgramDB transaction committed. The rollback log is written
+            # before the save so that a journal failure undoes the (still unsaved) transaction,
+            # and a save failure retires the just-written log entry before the undo.
+            journal.record_operation(
+                program_id,
+                action="apply_deobfuscation",
+                plan_hash=plan_hash,
+                generation_before=current_generation,
+                generation_after=provisional_generation,
+                added_refs=records,
+                op_id=op_id,
+            )
             try:
-                workspace.save(
-                    program_id,
-                    preserve_search_index=True,
-                    preserve_memory_mirror=True,
-                )
-            except TypeError:
-                workspace.save(program_id)
+                try:
+                    workspace.save(
+                        program_id,
+                        preserve_search_index=True,
+                        preserve_memory_mirror=True,
+                    )
+                except TypeError:
+                    workspace.save(program_id)
+            except BaseException:
+                try:
+                    journal.mark_reverted(program_id, op_id)
+                except Exception:
+                    pass
+                raise
             _invalidate_caches_after_write(workspace, program_id, invalidate_mirror=False)
 
         ref_mgr = program.getReferenceManager()
         get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
+        listing = program.getListing()
 
         with program_transaction(program, "Apply deobfuscation", persist=_persist_deobf):
             with _suppress_program_events(program):
-                for src_addr, dst_addr in unique_pairs:
+                # 1. COMPUTED_JUMP refs for physical indirect-branch targets only.
+                for entry in physical_entries:
+                    src_addr, dst_addr = entry["src"], entry["dst"]
                     dst_str = str(dst_addr)
                     dst_off = _address_offset(dst_addr)
                     already_exists = False
@@ -1084,28 +1485,184 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         skipped_refs += 1
                         continue
                     ref_mgr.addMemoryReference(src_addr, dst_addr, computed_jump, user_source, -1)
-                    added_refs.append(
+                    records.append(
                         {
                             "from_addr": str(src_addr),
-                            "to_addr": str(dst_addr),
-                            "ref_type": "COMPUTED_JUMP",
+                            "to_addr": dst_str,
+                            "ref_type": _REC_COMPUTED_JUMP,
                         }
                     )
 
+                # 2. Best-effort disassembly of newly reached physical targets.
+                disassemble_fn = getattr(api, "disassemble", None)
+                if disassemble_targets and can_verify and callable(disassemble_fn):
+                    seen_targets: set[str] = set()
+                    for entry in physical_entries:
+                        dst_addr = entry["dst"]
+                        dst_str = str(dst_addr)
+                        if dst_str in seen_targets:
+                            continue
+                        seen_targets.add(dst_str)
+                        if _instruction_at(program, dst_addr) is not None:
+                            continue
+                        if not _executable_initialized(program, dst_addr):
+                            continue
+                        bound = _instruction_after(listing, dst_addr)
+                        bound_off = _address_offset(bound.getMinAddress()) if bound is not None else None
+                        if entry["thumb"]:
+                            _set_thumb_tmode(program, dst_addr)
+                        try:
+                            ok = disassemble_fn(dst_addr)
+                        except Exception:
+                            ok = False
+                        insn = _instruction_at(program, dst_addr)
+                        if ok is False or insn is None:
+                            disassembly_failed.append(dst_str)
+                            continue
+                        end_addr = _contiguous_run_end(program, api, insn, bound_offset=bound_off)
+                        records.append(
+                            {
+                                "from_addr": dst_str,
+                                "to_addr": dst_str,
+                                "end_addr": str(end_addr),
+                                "ref_type": _REC_DISASSEMBLY,
+                            }
+                        )
+                        disassembled.append(dst_str)
+
+                # 3. Opt-in, non-overlapping function body expansion.
+                if expand_body and physical_entries:
+                    grouped: dict[str, tuple[Any, list[Any]]] = {}
+                    for entry in physical_entries:
+                        owner = _function_containing(program, api, entry["src"])
+                        if owner is None:
+                            body_expansion_skipped.append(
+                                {"target": str(entry["dst"]), "reason": "source_not_in_function"}
+                            )
+                            continue
+                        owner_key = str(owner.getEntryPoint())
+                        grouped.setdefault(owner_key, (owner, []))[1].append(entry["dst"])
+                    fm = _function_manager(program)
+                    get_overlapping = getattr(fm, "getFunctionsOverlapping", None) if fm is not None else None
+                    for owner_key in sorted(grouped):
+                        owner, targets = grouped[owner_key]
+                        body = owner.getBody()
+                        previous_ranges = _body_ranges(body)
+                        add_set: Any = None
+                        added_ranges: list[dict[str, str]] = []
+                        for dst_addr in targets:
+                            if _body_contains(body, dst_addr) or (
+                                add_set is not None and _body_contains(add_set, dst_addr)
+                            ):
+                                continue
+                            other = _function_containing(program, api, dst_addr)
+                            if other is not None and not _same_function(other, owner):
+                                body_expansion_skipped.append(
+                                    {
+                                        "target": str(dst_addr),
+                                        "reason": "owned_by_other_function",
+                                        "owner_entry_point": str(other.getEntryPoint()),
+                                    }
+                                )
+                                continue
+                            insn = _instruction_at(program, dst_addr)
+                            if insn is None:
+                                body_expansion_skipped.append(
+                                    {"target": str(dst_addr), "reason": "no_instruction"}
+                                )
+                                continue
+                            end_addr = _contiguous_run_end(
+                                program, api, insn, owner=owner, stop_at_flow_end=True
+                            )
+                            block_set = _address_set(dst_addr, end_addr)
+                            add_set = block_set if add_set is None else add_set.union(block_set)
+                            added_ranges.append({"start": str(dst_addr), "end": str(end_addr)})
+                        if add_set is None:
+                            continue
+                        if callable(get_overlapping):
+                            for other in list(get_overlapping(add_set) or ()):
+                                if _same_function(other, owner):
+                                    continue
+                                subtract_fn = getattr(add_set, "subtract", None)
+                                if callable(subtract_fn):
+                                    add_set = subtract_fn(other.getBody())
+                        is_empty = getattr(add_set, "isEmpty", None)
+                        if callable(is_empty) and is_empty():
+                            continue
+                        try:
+                            owner.setBody(body.union(add_set))
+                        except Exception as error:
+                            body_expansion_skipped.append(
+                                {
+                                    "function": owner_key,
+                                    "reason": "set_body_rejected",
+                                    "error_type": type(error).__name__,
+                                }
+                            )
+                            continue
+                        records.append(
+                            {
+                                "from_addr": owner_key,
+                                "to_addr": added_ranges[0]["start"],
+                                "ref_type": _REC_BODY_EXPANSION,
+                                "previous_body_ranges": previous_ranges,
+                                "added_ranges": added_ranges,
+                            }
+                        )
+                        body_expansions.append({"function": owner_key, "added_ranges": added_ranges})
+
+                # 4. Logical CFG edges: annotate as EOL notes instead of fake physical refs.
+                set_comment = getattr(listing, "setComment", None)
+                if annotate_logical_edges and logical_entries and callable(set_comment):
+                    eol_type = _comment_type("eol")
+                    by_src: dict[str, tuple[Any, list[str]]] = {}
+                    for entry in logical_entries:
+                        by_src.setdefault(str(entry["src"]), (entry["src"], []))[1].append(str(entry["dst"]))
+                    for src_key in sorted(by_src):
+                        src_addr, targets = by_src[src_key]
+                        note = _DEOBF_NOTE_PREFIX + ", ".join(targets)
+                        existing_text = _get_comment_text(listing, src_addr, eol_type)
+                        if existing_text and note in existing_text.split("\n"):
+                            continue
+                        new_text = f"{existing_text}\n{note}" if existing_text else note
+                        set_comment(src_addr, eol_type, new_text)
+                        records.append(
+                            {
+                                "from_addr": src_key,
+                                "to_addr": targets[0],
+                                "ref_type": _REC_LOGICAL_NOTE,
+                                "comment_kind": "eol",
+                                "note": note,
+                                "previous_comment": existing_text,
+                            }
+                        )
+                        notes_written += 1
+
         generation_after = _bump_program_generation(program_id)
-        op = journal.record_operation(
-            program_id,
-            action="apply_deobfuscation",
-            plan_hash=plan_hash,
-            generation_before=current_generation,
-            generation_after=generation_after,
-            added_refs=added_refs,
-        )
+        if generation_after != provisional_generation:
+            try:
+                journal.record_operation(
+                    program_id,
+                    action="apply_deobfuscation",
+                    plan_hash=plan_hash,
+                    generation_before=current_generation,
+                    generation_after=generation_after,
+                    added_refs=records,
+                    op_id=op_id,
+                )
+            except Exception:
+                pass
         return {
             "ok": True,
-            "op_id": op["op_id"],
-            "applied_refs": len(added_refs),
+            "op_id": op_id,
+            "applied_refs": sum(1 for rec in records if rec["ref_type"] == _REC_COMPUTED_JUMP),
             "skipped_refs": skipped_refs,
+            **classification,
+            "logical_notes_written": notes_written,
+            "disassembled_targets": disassembled,
+            "disassembly_failed": disassembly_failed,
+            "body_expansions": body_expansions,
+            "body_expansion_skipped": body_expansion_skipped,
             "plan_hash": plan_hash,
             "generation": generation_after,
         }
@@ -1401,6 +1958,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         reverted_refs = 0
         restored_bytes = 0
         reverted_symbols = 0
+        reverted_notes = 0
+        restored_bodies = 0
+        cleared_disassembly = 0
 
         def _persist_revert() -> None:
             try:
@@ -1415,10 +1975,27 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         with program_transaction(program, "Revert patch", persist=_persist_revert):
             with _suppress_program_events(program):
-                # 1. Remove added references
+                # 1. Remove added references (and undo deobfuscation notes/disassembly/body growth)
                 get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
                 delete_ref = getattr(ref_mgr, "delete", None)
                 for ref_rec in reversed(op.get("added_refs") or []):
+                    rec_kind = str(ref_rec.get("ref_type") or _REC_COMPUTED_JUMP)
+                    if rec_kind == _REC_LOGICAL_NOTE:
+                        if _revert_logical_note(api, listing, ref_rec):
+                            reverted_notes += 1
+                        continue
+                    if rec_kind == _REC_BODY_EXPANSION:
+                        if _revert_body_expansion(api, ref_rec):
+                            restored_bodies += 1
+                        continue
+                    if rec_kind == _REC_DISASSEMBLY:
+                        clear_units = getattr(listing, "clearCodeUnits", None)
+                        if callable(clear_units):
+                            start_addr = _address(api, str(ref_rec["from_addr"]))
+                            end_addr = _address(api, str(ref_rec.get("end_addr") or ref_rec["from_addr"]))
+                            clear_units(start_addr, end_addr, False)
+                            cleared_disassembly += 1
+                        continue
                     src_addr = _address(api, str(ref_rec["from_addr"]))
                     dst_addr = _address(api, str(ref_rec["to_addr"]))
                     dst_str = str(dst_addr)
@@ -1483,6 +2060,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             "reverted_refs": reverted_refs,
             "restored_bytes": restored_bytes,
             "reverted_symbols": reverted_symbols,
+            "reverted_notes": reverted_notes,
+            "restored_bodies": restored_bodies,
+            "cleared_disassembly": cleared_disassembly,
             "generation": generation_after,
         }
 
@@ -1551,7 +2131,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             "apply_deobfuscation",
             """将静态或动态恢复的间接跳转目标边并发安全写回 Ghidra 数据库（支持 CAS 代际校验、幂等去重与可逆回滚日志）。
 
-输入输出与副作用：输入程序会话、edges/indirect_branches/observed_edges、可选 expected_generation 与 dry_run；在短写事务内通过 ReferenceManager.addMemoryReference 写入 COMPUTED_JUMP 用户引用，记录 op_id 回滚日志并递增代际；dry_run=True 只读预览。
+输入输出与副作用：输入程序会话、edges/indirect_branches/observed_edges、可选 expected_generation、dry_run、disassemble_targets（默认 True）、expand_body（默认 False）与 annotate_logical_edges（默认 True）；仅对源指令为间接跳转（BR/BLR/BX/TBB 等）的物理目标写入 COMPUTED_JUMP 用户引用，逻辑 CFF 边（state_value/origin=static_cff 或源非间接跳转）只写 EOL 注释；ARM32 Thumb 奇地址先按 addr&~1 归一；可选反汇编新目标并以不重叠方式扩展函数体；回滚日志在事务提交后、保存前写入（失败自动撤销），记录 op_id 并递增代际；dry_run=True 只读预览。
 
 何时使用：已通过 inspect(kind='deobfuscate') 或 emulate(action='resolve_indirect') 拿到高置信间接跳转边、希望反编译器恢复清晰 CFG 时调用。
 """,

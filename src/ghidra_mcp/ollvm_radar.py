@@ -26,6 +26,8 @@ import bisect
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+import inspect
+import logging
 import mmap
 import struct
 import sys
@@ -39,6 +41,8 @@ from .memory_cache import (
 )
 from .seed_catalog import SeedCatalog
 from .xref_cache import ADDR_MASK, KIND_READ, KIND_WRITE, XrefCache
+
+_LOGGER = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # ARM64 instruction bitmasks & constants
@@ -312,6 +316,110 @@ def _coerce_addr(value: Any) -> int | None:
         except Exception:
             return None
     return None
+
+
+# ---------------------------------------------------------------------------
+# Workspace / MemoryMirror lookup adapter
+# ---------------------------------------------------------------------------
+
+
+def _required_positional_arity(fn: Any) -> int | None:
+    """Number of required positional parameters of ``fn`` (``None`` when unknowable)."""
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    count = 0
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_POSITIONAL:
+            return None
+        if (
+            param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and param.default is inspect.Parameter.empty
+        ):
+            count += 1
+    return count
+
+
+def resolve_workspace_mirror(
+    workspace: Any,
+    program_id: str,
+    *,
+    api: Any = None,
+    program: Any = None,
+    unsigned_bytes_fn: Any = None,
+    allow_build: bool = False,
+) -> Any | None:
+    """Resolve the read-only :class:`MemoryMirror` through the real ``ProgramWorkspace`` API.
+
+    ``ProgramWorkspace`` exposes ``get_existing_memory_mirror(program_id)`` (lock-free, never
+    touches Ghidra) and ``get_memory_mirror(program_id, api, blocks, unsigned_bytes_fn)`` (may
+    build the mirror). Calling the latter with only ``program_id`` raises ``TypeError``; callers
+    used to swallow that and silently lose the radar. This adapter prefers the existing mirror,
+    calls single-argument ``get_memory_mirror`` lookups (lightweight workspaces) directly, and
+    only builds via the full signature when ``allow_build`` and the Ghidra inputs are supplied.
+    Returns ``None`` (never raises) when no mirror is available.
+    """
+
+    if workspace is None:
+        return None
+    existing_fn = getattr(workspace, "get_existing_memory_mirror", None)
+    if callable(existing_fn):
+        try:
+            mirror = existing_fn(program_id)
+        except Exception:
+            _LOGGER.debug("get_existing_memory_mirror failed for %s", program_id, exc_info=True)
+            mirror = None
+        if mirror is not None:
+            return mirror
+
+    getter = getattr(workspace, "get_memory_mirror", None)
+    if not callable(getter):
+        return None
+    arity = _required_positional_arity(getter)
+    try:
+        if arity is not None and arity <= 1:
+            return getter(program_id)
+        if not allow_build or program is None or unsigned_bytes_fn is None:
+            return None
+        get_memory = getattr(program, "getMemory", None)
+        memory = get_memory() if callable(get_memory) else None
+        get_blocks = getattr(memory, "getBlocks", None) if memory is not None else None
+        if not callable(get_blocks):
+            return None
+        blocks = [
+            blk for blk in get_blocks() if blk.isInitialized() and int(blk.getSize()) > 0
+        ]
+        return getter(program_id, api, blocks, unsigned_bytes_fn)
+    except Exception:
+        _LOGGER.debug("get_memory_mirror failed for %s", program_id, exc_info=True)
+        return None
+
+
+def radar_arch_for_program(program: Any) -> str:
+    """Radar architecture (``"arm64"``/``"arm32"``/``"auto"``) from a Ghidra program's language.
+
+    Callers that pass explicit ``(entry, end, name)`` intervals lose the FunctionManager-based
+    auto-detection, so 32-bit ARM/Thumb programs would otherwise be scanned as ARM64.
+    """
+
+    get_language = getattr(program, "getLanguage", None)
+    if not callable(get_language):
+        return "auto"
+    try:
+        language = get_language()
+        get_proc = getattr(language, "getProcessor", None)
+        proc = str(get_proc()).strip().lower() if callable(get_proc) else ""
+    except Exception:
+        return "auto"
+    if "aarch64" in proc or "arm64" in proc:
+        return "arm64"
+    if "thumb" in proc:
+        return "thumb"
+    if "arm" in proc:
+        return "arm32"
+    return "auto"
 
 
 def _is_bss_block_name(name: str) -> bool:

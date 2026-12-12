@@ -1,0 +1,294 @@
+package com.ghidramcp.unidbg;
+
+import com.github.unidbg.AndroidEmulator;
+import com.github.unidbg.Module;
+import com.github.unidbg.Symbol;
+import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
+import com.github.unidbg.linux.android.AndroidResolver;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.util.zip.CRC32;
+
+/**
+ * Dependency-free end-to-end self test for {@link UniversalHarness} (no JUnit in the pom).
+ *
+ * <p>Uses the AOSP libz.so shipped inside unidbg-android as a generic, sample-agnostic target.
+ * Run with {@code UNIDBG_FILES_ROOT=<dir>} pointing at a writable directory:
+ * <pre>
+ *   UNIDBG_FILES_ROOT=/tmp/unidbg-e2e java -cp target/classes:target/test-classes:$(deps) \
+ *       com.ghidramcp.unidbg.HarnessE2ETest
+ * </pre>
+ */
+public final class HarnessE2ETest {
+
+    private static int failures = 0;
+    private static int passes = 0;
+
+    public static void main(String[] args) throws Exception {
+        unitChecks();
+        String rootEnv = System.getenv("UNIDBG_FILES_ROOT");
+        if (rootEnv == null || rootEnv.isBlank()) {
+            System.out.println("[skip] UNIDBG_FILES_ROOT not set; only unit checks executed");
+            finish();
+            return;
+        }
+        Path root = Paths.get(rootEnv).toAbsolutePath();
+        Files.createDirectories(root);
+        Path lib64 = extract("android/sdk23/lib64/libz.so", root.resolve("libz64.so"));
+        Path lib32 = extract("android/sdk23/lib/libz.so", root.resolve("libz32.so"));
+
+        UniversalHarness h = new UniversalHarness();
+        try {
+            for (String arch : new String[]{"arm64", "arm32"}) {
+                Path lib = "arm64".equals(arch) ? lib64 : lib32;
+                e2e(h, arch, lib);
+            }
+            thumbCheck(h, extract("android/sdk23/lib/libc.so", root.resolve("libc32.so")));
+        } finally {
+            h.shutdown();
+        }
+        finish();
+    }
+
+    /** ARM32 Thumb entry by raw offset: bit 0 must be preserved when thumb=true. */
+    private static void thumbCheck(UniversalHarness h, Path libc32) throws Exception {
+        long off;
+        AndroidEmulator emu = AndroidEmulatorBuilder.for32Bit().build();
+        try {
+            emu.getMemory().setLibraryResolver(new AndroidResolver(23));
+            Module m = emu.loadLibrary(libc32.toFile(), false);
+            off = m.findSymbolByName("strlen", false).getAddress() - m.base;
+        } finally {
+            emu.close();
+        }
+        if ((off & 1L) == 0L) {
+            System.out.println("[skip] libc strlen is not Thumb; thumb check skipped");
+            return;
+        }
+        JsonObject th = base("arm32", libc32, "call", String.format("0x%x", off & ~1L), "[\"abcd\"]");
+        th.addProperty("address_space", "offset");
+        th.addProperty("thumb", true);
+        JsonObject r = run(h, th);
+        check("[arm32] thumb entry by offset", r.get("ok").getAsBoolean() && intValue(r) == 4L);
+    }
+
+    private static void finish() {
+        System.out.printf("RESULT: %d passed, %d failed%n", passes, failures);
+        if (failures > 0) {
+            System.exit(1);
+        }
+    }
+
+    private static void unitChecks() {
+        check("parse unsigned 32 hex", UniversalHarness.parseIntegerText("0x80000000") == 0x80000000L);
+        check("parse unsigned 64 PAC", UniversalHarness.parseIntegerText("0xffffff8000001234") == 0xffffff8000001234L);
+        check("parse unsigned decimal 2^63", UniversalHarness.parseIntegerText("9223372036854775808") == Long.MIN_VALUE);
+        check("parse negative", UniversalHarness.parseIntegerText("-1") == -1L);
+        boolean threw = false;
+        try {
+            UniversalHarness.parseIntegerText("zz");
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check("parse invalid throws", threw);
+        JsonObject spec = new JsonObject();
+        check("watchdog auto fallback margin",
+                UdsWorkerServer.computeJoinDeadlineMs(spec, 10_000L) >= 2 * 10_000L + 2 * 2_500L);
+        spec.addProperty("backend", "unicorn2");
+        check("watchdog single attempt margin",
+                UdsWorkerServer.computeJoinDeadlineMs(spec, 10_000L) >= 10_000L + 2_500L);
+    }
+
+    private static void e2e(UniversalHarness h, String arch, Path lib) throws Exception {
+        boolean is64 = "arm64".equals(arch);
+        long crcOff;
+        long adlerOff;
+        AndroidEmulator emu = is64 ? AndroidEmulatorBuilder.for64Bit().build() : AndroidEmulatorBuilder.for32Bit().build();
+        try {
+            emu.getMemory().setLibraryResolver(new AndroidResolver(23));
+            Module m = emu.loadLibrary(lib.toFile(), false);
+            Symbol crc = m.findSymbolByName("crc32", false);
+            Symbol adler = m.findSymbolByName("adler32", false);
+            crcOff = crc.getAddress() - m.base;
+            adlerOff = adler.getAddress() - m.base;
+        } finally {
+            emu.close();
+        }
+        String tag = "[" + arch + "] ";
+        byte[] data = "hello unidbg harness".getBytes(StandardCharsets.UTF_8);
+        CRC32 c = new CRC32();
+        c.update(data);
+        long expectCrc = c.getValue();
+
+        // 1. Multi-arg ABI (ARM32 Integer boxing) + buffer type + materialized_args
+        JsonObject r = run(h, base(arch, lib, "call", "crc32",
+                "[0, {\"type\":\"buffer\",\"value\":\"hello unidbg harness\"}, " + data.length + "]"));
+        check(tag + "crc32 ok", r.get("ok").getAsBoolean());
+        check(tag + "crc32 value", (intValue(r) & 0xFFFFFFFFL) == expectCrc);
+        check(tag + "materialized_args", r.has("materialized_args")
+                && r.getAsJsonArray("materialized_args").size() == 3
+                && r.getAsJsonArray("materialized_args").get(1).getAsJsonObject().has("addr"));
+
+        // 2. Unsupported arg type must fail explicitly
+        r = run(h, base(arch, lib, "call", "crc32", "[0, {\"type\":\"bogus\",\"value\":\"x\"}, 1]"));
+        check(tag + "unsupported type rejected", !r.get("ok").getAsBoolean()
+                && r.get("error").getAsString().contains("Unsupported arg type"));
+
+        // 3. Fault on unmapped pointer must not be ok=true / -1
+        r = run(h, base(arch, lib, "call", "crc32", "[0, {\"type\":\"ptr\",\"value\":\"0x10\"}, 64]"));
+        check(tag + "fault -> ok=false", !r.get("ok").getAsBoolean());
+        // NOTE: no backend=dynarmic fault case here: the upstream dynarmic native lib terminates the JVM on an
+        // unmapped read (pre-existing behaviour, reproduced on the unmodified harness).
+
+        // 4. read_memory sees the temp arg block before it is freed
+        r = run(h, base(arch, lib, "call", "crc32", "[0, {\"type\":\"hex\",\"value\":\"41424344\"}, 4]"));
+        String addr = r.getAsJsonArray("materialized_args").get(1).getAsJsonObject().get("addr").getAsString();
+        JsonObject spec = base(arch, lib, "call", "crc32", "[0, {\"type\":\"hex\",\"value\":\"41424344\"}, 4]");
+        JsonArray rm = new JsonArray();
+        JsonObject rmItem = new JsonObject();
+        rmItem.addProperty("address", addr);
+        rmItem.addProperty("size", 4);
+        rmItem.addProperty("address_space", "runtime_va");
+        rm.add(rmItem);
+        spec.add("read_memory", rm);
+        r = run(h, spec);
+        JsonObject read0 = r.getAsJsonArray("memory_reads").get(0).getAsJsonObject();
+        check(tag + "read_memory before free", "41424344".equals(
+                read0.has("data_hex") && !read0.get("data_hex").isJsonNull() ? read0.get("data_hex").getAsString() : ""));
+
+        // 5. memory_writes + auto_map, then pointer arg into the written page
+        String mapAddr = is64 ? "0x7f0000000" : "0x30000000";
+        spec = base(arch, lib, "call", "crc32",
+                "[0, {\"type\":\"ptr\",\"value\":\"" + mapAddr + "\"}, " + data.length + "]");
+        spec.add("memory_writes", JsonParser.parseString("[{\"address\":\"" + mapAddr
+                + "\",\"address_space\":\"runtime_va\",\"value\":\"hello unidbg harness\",\"auto_map\":true}]"));
+        r = run(h, spec);
+        check(tag + "memory_writes auto_map", r.get("ok").getAsBoolean()
+                && (intValue(r) & 0xFFFFFFFFL) == expectCrc);
+
+        // 6. pre_state.registers override the length arg -> crc32(0, buf, 0) == 0
+        spec = base(arch, lib, "call", "crc32",
+                "[0, {\"type\":\"buffer\",\"value\":\"hello unidbg harness\"}, " + data.length + "]");
+        spec.add("pre_state", JsonParser.parseString("{\"registers\":{\"" + (is64 ? "x2" : "r2") + "\":\"0\"}}"));
+        r = run(h, spec);
+        check(tag + "pre_state.registers", r.get("ok").getAsBoolean() && intValue(r) == 0L);
+
+        // 7. native_hooks: replace crc32 with ret_value, tap adler32 with deref
+        spec = base(arch, lib, "call", "crc32",
+                "[0, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]");
+        spec.add("native_hooks", JsonParser.parseString("[{\"address\":\"" + String.format("0x%x", crcOff & ~1L)
+                + "\",\"address_space\":\"offset\",\"action\":\"replace\",\"ret_value\":\"0x1234\",\"deref_args\":[1]}]"));
+        r = run(h, spec);
+        check(tag + "hook replace ret", r.get("ok").getAsBoolean() && intValue(r) == 0x1234L);
+        JsonArray evs = r.has("hook_events") ? r.getAsJsonArray("hook_events") : new JsonArray();
+        check(tag + "hook_events recorded", evs.size() == 1
+                && evs.get(0).getAsJsonObject().getAsJsonArray("ptr_previews").get(0).getAsJsonObject()
+                .get("hex").getAsString().startsWith("616263"));
+
+        // 8. batch_oracle: out_buffers via captured buffer + diff_from_row0 + isolation metadata
+        String lenHex = is64 ? "0001000000000000" : "00010000";
+        int lenSize = is64 ? 8 : 4;
+        JsonObject b = base(arch, lib, "batch_oracle", "compress", null);
+        String row = "[{\"type\":\"out_buf\",\"size\":256}, {\"type\":\"out_buf\",\"size\":" + lenSize
+                + ",\"value_hex\":\"" + lenHex + "\"}, {\"type\":\"buffer\",\"value\":\"%s\"}, %d]";
+        JsonArray rows = new JsonArray();
+        rows.add(JsonParser.parseString(String.format(row, "aaaaaaaaaaaa", 12)));
+        rows.add(JsonParser.parseString(String.format(row, "aaaaaaaaaaaa", 12)));
+        rows.add(JsonParser.parseString(String.format(row, "bbbbbbbbbbbb", 12)));
+        b.add("batch_args", rows);
+        r = run(h, b);
+        JsonArray br = r.getAsJsonArray("batch_results");
+        check(tag + "batch rows ok", br.size() == 3 && br.get(0).getAsJsonObject().get("ok").getAsBoolean());
+        check(tag + "batch out_buffers", br.get(0).getAsJsonObject().has("out_buffers"));
+        check(tag + "batch diff identical row", br.get(1).getAsJsonObject().has("diff_from_row0")
+                && !br.get(1).getAsJsonObject().getAsJsonObject("diff_from_row0").get("changed").getAsBoolean());
+        check(tag + "batch diff changed row", br.get(2).getAsJsonObject().getAsJsonObject("diff_from_row0")
+                .get("out_changed").getAsBoolean());
+        check(tag + "batch isolation", r.has("batch_isolation")
+                && "snapshot".equals(r.getAsJsonObject("batch_isolation").get("mode").getAsString()));
+
+        // 9. trace normalization
+        r = run(h, base(arch, lib, "trace", "adler32", "[1, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]"));
+        JsonArray tr = r.has("trace") ? r.getAsJsonArray("trace") : new JsonArray();
+        JsonObject t0 = tr.isEmpty() ? new JsonObject() : tr.get(0).getAsJsonObject();
+        check(tag + "trace normalized", t0.has("address") && t0.has("bytes_hex")
+                && t0.has("mnemonic") && !t0.get("mnemonic").isJsonNull() && t0.has("op_str"));
+
+        // 10. Thumb entry by offset (ARM32 only)
+        if (!is64 && (adlerOff & 1L) != 0L) {
+            JsonObject th = base(arch, lib, "call", String.format("0x%x", adlerOff & ~1L),
+                    "[1, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]");
+            th.addProperty("address_space", "offset");
+            th.addProperty("thumb", true);
+            r = run(h, th);
+            check(tag + "thumb entry", r.get("ok").getAsBoolean() && (intValue(r) & 0xFFFFFFFFL) == 0x024d0127L);
+        }
+    }
+
+    private static JsonObject base(String arch, Path lib, String action, String entry, String argsJson) {
+        JsonObject s = new JsonObject();
+        s.addProperty("target", lib.toString());
+        s.addProperty("arch", arch);
+        s.addProperty("platform", "android");
+        s.addProperty("action", action);
+        s.addProperty("entry", entry);
+        s.addProperty("backend", "unicorn2");
+        if (argsJson != null) {
+            s.add("args", JsonParser.parseString(argsJson));
+        }
+        JsonObject limits = new JsonObject();
+        limits.addProperty("timeout_ms", 20_000);
+        s.add("limits", limits);
+        return s;
+    }
+
+    private static JsonObject run(UniversalHarness h, JsonObject spec) {
+        JsonObject r = h.execute(spec);
+        if (!r.has("ok") || !r.get("ok").getAsBoolean()) {
+            System.out.println("    resp(" + spec.get("action").getAsString() + "): " + truncate(r.toString()));
+        }
+        return r;
+    }
+
+    private static long intValue(JsonObject r) {
+        JsonElement res = r.get("result");
+        if (res == null || !res.isJsonObject() || !res.getAsJsonObject().has("int_value")
+                || res.getAsJsonObject().get("int_value").isJsonNull()) {
+            return Long.MIN_VALUE;
+        }
+        return res.getAsJsonObject().get("int_value").getAsLong();
+    }
+
+    private static Path extract(String resource, Path dst) throws Exception {
+        try (InputStream in = HarnessE2ETest.class.getClassLoader().getResourceAsStream(resource)) {
+            if (in == null) {
+                throw new IllegalStateException("resource missing: " + resource);
+            }
+            Files.copy(in, dst, StandardCopyOption.REPLACE_EXISTING);
+        }
+        return dst.toRealPath();
+    }
+
+    private static String truncate(String s) {
+        return s.length() > 600 ? s.substring(0, 600) + "..." : s;
+    }
+
+    private static void check(String name, boolean cond) {
+        if (cond) {
+            passes++;
+            System.out.println("[pass] " + name);
+        } else {
+            failures++;
+            System.out.println("[FAIL] " + name);
+        }
+    }
+}

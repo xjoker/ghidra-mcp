@@ -44,6 +44,8 @@ public class UdsWorkerServer {
     private static final long DEFAULT_TIMEOUT_MS = 25_000L;
     private static final long MAX_TIMEOUT_MS = 120_000L;
     private static final long JOIN_GRACE_MS = 1_500L;
+    /** Must mirror UniversalHarness.HALT_GRACE_MS (inner emu_stop -> Runtime.halt grace per backend attempt). */
+    private static final long HARNESS_HALT_GRACE_MS = 2_500L;
     private static final int HALT_EXIT_CODE = 70;
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
@@ -209,7 +211,7 @@ public class UdsWorkerServer {
                     }
 
                     long timeoutMs = extractTimeoutMs(spec);
-                    long joinDeadlineMs = timeoutMs + JOIN_GRACE_MS;
+                    long joinDeadlineMs = computeJoinDeadlineMs(spec, timeoutMs);
                     CompletableFuture<JsonObject> execFuture = new CompletableFuture<>();
                     long seq = jobSeq.incrementAndGet();
                     Thread workerThread = Thread.ofPlatform()
@@ -303,6 +305,33 @@ public class UdsWorkerServer {
         }
     }
 
+    /**
+     * Outer watchdog deadline. The harness may run up to two backend attempts (dynarmic, then an automatic
+     * unicorn2 retry under backend="auto"), each with its own full timeout_ms watchdog plus inner halt grace.
+     * The outer join must outlast all of that, otherwise a legitimate fallback is killed by a premature halt(70).
+     */
+    static long computeJoinDeadlineMs(JsonObject spec, long timeoutMs) {
+        int attempts = mayAutoFallback(spec) ? 2 : 1;
+        return attempts * (timeoutMs + HARNESS_HALT_GRACE_MS) + JOIN_GRACE_MS;
+    }
+
+    private static boolean mayAutoFallback(JsonObject spec) {
+        if (spec == null) {
+            return true;
+        }
+        String backend = "auto";
+        try {
+            if (spec.has("backend") && !spec.get("backend").isJsonNull()) {
+                backend = spec.get("backend").getAsString().trim().toLowerCase(Locale.ROOT);
+            }
+        } catch (Exception ignored) {
+            backend = "auto";
+        }
+        // Conservative: any "auto" request may fall back; over-estimating only delays the outer backstop,
+        // while the inner per-attempt watchdog still enforces timeout_ms.
+        return "auto".equals(backend) || backend.isEmpty();
+    }
+
     private static long extractTimeoutMs(JsonObject spec) {
         long timeoutMs = DEFAULT_TIMEOUT_MS;
         if (spec != null && spec.has("limits") && spec.get("limits").isJsonObject()) {
@@ -311,7 +340,15 @@ public class UdsWorkerServer {
                 try {
                     timeoutMs = limits.get("timeout_ms").getAsLong();
                 } catch (Exception ignored) {
-                    timeoutMs = DEFAULT_TIMEOUT_MS;
+                    try {
+                        // Mirror the harness, which also accepts hex / string literals for limits
+                        String raw = limits.get("timeout_ms").getAsString().trim();
+                        timeoutMs = (raw.startsWith("0x") || raw.startsWith("0X"))
+                                ? Long.parseUnsignedLong(raw.substring(2), 16)
+                                : Long.parseLong(raw);
+                    } catch (Exception ignored2) {
+                        timeoutMs = DEFAULT_TIMEOUT_MS;
+                    }
                 }
             }
         }

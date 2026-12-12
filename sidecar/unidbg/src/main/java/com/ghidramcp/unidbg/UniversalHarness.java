@@ -207,6 +207,11 @@ public class UniversalHarness {
     public JsonObject execute(JsonObject spec) {
         long startNs = System.nanoTime();
 
+        String preAction = getString(spec, "action", "unpack").toLowerCase(Locale.ROOT);
+        if ("snippet".equals(preAction)) {
+            return executeSnippet(spec, startNs);
+        }
+
         String target = getString(spec, "target", null);
         if (target == null || target.isBlank()) {
             return errorResponse("invalid_request", "Missing required field: target", startNs);
@@ -5915,5 +5920,454 @@ public class UniversalHarness {
             }
             return arr;
         }
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    // Zero-image-load micro-execution: action="snippet"
+    // ------------------------------------------------------------------------------------------------
+
+    private static final int SNIPPET_MIN_BYTES = 2;
+    private static final int SNIPPET_MAX_BYTES = 16_384;
+    private static final long SNIPPET_DEFAULT_BASE = 0x400000L;
+    private static final long SNIPPET_DEFAULT_MAX_INSNS = 10_000L;
+    private static final long SNIPPET_MAX_INSNS_CAP = 100_000L;
+    private static final long SNIPPET_PAGE_SIZE = 0x1000L;
+    private static final long SNIPPET_STACK_SIZE = 0x10000L;
+    private static final long SNIPPET_HEAP_SIZE = 0x100000L;
+    private static final long SNIPPET_SENTINEL_LR_64 = 0x7ffff0000L;
+    private static final long SNIPPET_SENTINEL_LR_32 = 0x7fff0000L;
+
+    private record SnippetOutBuf(int index, long addr, int size) {
+    }
+
+    private JsonObject executeSnippet(JsonObject spec, long startNs) {
+        String codeHex = getString(spec, "code_hex", null);
+        if (codeHex == null || codeHex.isBlank()) {
+            return errorResponse("invalid_request", "Missing required field: code_hex", startNs);
+        }
+        byte[] codeBytes;
+        try {
+            codeBytes = hexToBytes(codeHex);
+        } catch (IllegalArgumentException iae) {
+            return errorResponse("invalid_request", "Invalid code_hex: " + iae.getMessage(), startNs);
+        }
+        if (codeBytes.length < SNIPPET_MIN_BYTES || codeBytes.length > SNIPPET_MAX_BYTES) {
+            return errorResponse(
+                    "invalid_request",
+                    "code_hex must be between " + SNIPPET_MIN_BYTES + " and " + SNIPPET_MAX_BYTES + " bytes",
+                    startNs
+            );
+        }
+
+        String arch = getString(spec, "arch", "arm64").toLowerCase(Locale.ROOT);
+        if ("arm32".equals(arch) && hasNonNull(spec, "thumb") && spec.get("thumb").getAsBoolean()) {
+            arch = "thumb";
+        }
+        if (!"arm64".equals(arch) && !"arm32".equals(arch) && !"thumb".equals(arch)) {
+            return errorResponse(
+                    "invalid_request",
+                    "Unsupported snippet arch (expected arm64, arm32, or thumb): " + arch,
+                    startNs
+            );
+        }
+        boolean isArm64 = "arm64".equals(arch);
+        boolean isThumb = "thumb".equals(arch);
+
+        long baseAddress = SNIPPET_DEFAULT_BASE;
+        if (hasNonNull(spec, "base_address")) {
+            try {
+                baseAddress = parseAddressOrLong(spec.get("base_address"));
+            } catch (IllegalArgumentException iae) {
+                return errorResponse("invalid_request", "Invalid base_address: " + iae.getMessage(), startNs);
+            }
+            if (baseAddress == 0L || (baseAddress & (SNIPPET_PAGE_SIZE - 1L)) != 0L) {
+                return errorResponse("invalid_request", "base_address must be non-zero and 4KB page-aligned", startNs);
+            }
+        }
+
+        JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject()
+                ? spec.getAsJsonObject("limits")
+                : new JsonObject();
+        long requestedMaxInsns = hasNonNull(limits, "max_instructions")
+                ? getLong(limits, "max_instructions", SNIPPET_DEFAULT_MAX_INSNS)
+                : getLong(limits, "max_insns", SNIPPET_DEFAULT_MAX_INSNS);
+        long maxInstructions = clamp(requestedMaxInsns, 1L, SNIPPET_MAX_INSNS_CAP);
+        long timeoutMs = clamp(getLong(limits, "timeout_ms", 5_000L), 500L, MAX_TIMEOUT_MS);
+
+        com.github.unidbg.arm.backend.unicorn.Unicorn uc = null;
+        try {
+            // Ensure native libunicorn is loaded via Unicorn2Factory static initializer
+            new Unicorn2Factory(true);
+            int ucArch = isArm64 ? UnicornConst.UC_ARCH_ARM64 : UnicornConst.UC_ARCH_ARM;
+            int ucMode = isThumb ? UnicornConst.UC_MODE_THUMB : UnicornConst.UC_MODE_ARM;
+            uc = new com.github.unidbg.arm.backend.unicorn.Unicorn(ucArch, ucMode);
+
+            if (isArm64) {
+                try {
+                    uc.reg_write(Arm64Const.UC_ARM64_REG_CPACR_EL1, 3L << 20);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            Set<Long> mappedPages = new HashSet<>();
+            long codeMapSize = (codeBytes.length + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
+            if (codeBytes.length == codeMapSize) {
+                codeMapSize += SNIPPET_PAGE_SIZE; // guard page so codeEnd is mapped
+            }
+            snippetEnsureMapped(uc, mappedPages, baseAddress, codeMapSize,
+                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
+            uc.mem_write(baseAddress, codeBytes);
+
+            long sentinelLr = isArm64 ? SNIPPET_SENTINEL_LR_64 : SNIPPET_SENTINEL_LR_32;
+            snippetEnsureMapped(uc, mappedPages, sentinelLr, SNIPPET_PAGE_SIZE,
+                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
+
+            long stackBase = snippetChooseNonOverlapping(0x70000000L, 0x60000000L, baseAddress, codeMapSize, SNIPPET_STACK_SIZE);
+            snippetEnsureMapped(uc, mappedPages, stackBase, SNIPPET_STACK_SIZE,
+                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+            long sp = stackBase + SNIPPET_STACK_SIZE - 0x100L;
+
+            long heapBase = snippetChooseNonOverlapping(0x50000000L, 0x58000000L, baseAddress, codeMapSize, SNIPPET_HEAP_SIZE);
+            snippetEnsureMapped(uc, mappedPages, heapBase, SNIPPET_HEAP_SIZE,
+                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+
+            if (isArm64) {
+                uc.reg_write(Arm64Const.UC_ARM64_REG_SP, sp);
+                uc.reg_write(Arm64Const.UC_ARM64_REG_X30, sentinelLr);
+            } else {
+                uc.reg_write(ArmConst.UC_ARM_REG_SP, sp);
+                uc.reg_write(ArmConst.UC_ARM_REG_LR, sentinelLr);
+            }
+
+            // Apply top-level memory_writes and pre_state.memory_writes (auto-mapping RW pages)
+            JsonArray memWrites = collectMemoryWrites(spec);
+            for (int i = 0; i < memWrites.size(); i++) {
+                JsonElement el = memWrites.get(i);
+                if (el == null || !el.isJsonObject()) {
+                    throw new IllegalArgumentException("memory_writes[" + i + "] must be a JSON object");
+                }
+                JsonObject obj = el.getAsJsonObject();
+                if (!hasNonNull(obj, "address")) {
+                    throw new IllegalArgumentException("memory_writes[" + i + "] missing required field: address");
+                }
+                long va = parseAddressOrLong(obj.get("address"));
+                byte[] data = extractByteArg(obj);
+                if (data.length == 0) {
+                    throw new IllegalArgumentException("memory_writes[" + i + "] has no data");
+                }
+                snippetEnsureMapped(uc, mappedPages, va, data.length,
+                        UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+                uc.mem_write(va, data);
+            }
+
+            // Materialize call_args (or args) into registers + heap scratch
+            JsonArray rawCallArgs = null;
+            if (hasNonNull(spec, "call_args") && spec.get("call_args").isJsonArray()) {
+                rawCallArgs = spec.getAsJsonArray("call_args");
+            } else if (hasNonNull(spec, "args") && spec.get("args").isJsonArray()) {
+                rawCallArgs = spec.getAsJsonArray("args");
+            }
+            List<SnippetOutBuf> outBufSpecs = new ArrayList<>();
+            JsonArray materializedArgs = new JsonArray();
+            if (rawCallArgs != null) {
+                long[] heapCursor = new long[]{heapBase};
+                long heapEnd = heapBase + SNIPPET_HEAP_SIZE;
+                int regArgCount = isArm64 ? 8 : 4;
+                int wordSize = isArm64 ? 8 : 4;
+                for (int i = 0; i < rawCallArgs.size(); i++) {
+                    long argVal = snippetMaterializeArg(
+                            uc, rawCallArgs.get(i), i, isArm64, heapCursor, heapEnd, outBufSpecs, materializedArgs
+                    );
+                    if (i < regArgCount) {
+                        int regConst = isArm64 ? ARM64_X_REGS[i] : ARM32_R_REGS[i];
+                        uc.reg_write(regConst, isArm64 ? argVal : (argVal & 0xFFFFFFFFL));
+                    } else {
+                        long stackSlot = sp + (long) (i - regArgCount) * wordSize;
+                        byte[] word = new byte[wordSize];
+                        for (int b = 0; b < wordSize; b++) {
+                            word[b] = (byte) ((argVal >>> (b * 8)) & 0xFFL);
+                        }
+                        uc.mem_write(stackSlot, word);
+                    }
+                }
+            }
+
+            // Apply pre_state.registers (after call_args so explicit registers win)
+            JsonObject preRegs = getPreStateRegisters(spec);
+            if (preRegs != null) {
+                for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(preRegs, !isArm64)) {
+                    uc.reg_write(w.getKey().ucRegConst(), w.getValue());
+                }
+            }
+
+            long codeEnd = baseAddress + codeBytes.length;
+            AtomicLong insnsExecuted = new AtomicLong(0L);
+            uc.hook_add_new(
+                    (com.github.unidbg.arm.backend.unicorn.CodeHook) (u, address, size, user) -> {
+                        if (address == sentinelLr || address == codeEnd) {
+                            u.emu_stop();
+                            return;
+                        }
+                        insnsExecuted.incrementAndGet();
+                    },
+                    1L,
+                    0L,
+                    null
+            );
+
+            long startPc = isThumb ? (baseAddress | 1L) : baseAddress;
+            uc.emu_start(startPc, sentinelLr, timeoutMs * 1000L, maxInstructions);
+
+            JsonObject regsOut = new JsonObject();
+            long retVal;
+            if (isArm64) {
+                for (int i = 0; i < 8; i++) {
+                    long v = uc.reg_read(ARM64_X_REGS[i]);
+                    regsOut.addProperty("x" + i, String.format("0x%x", v));
+                }
+                regsOut.addProperty("sp", String.format("0x%x", uc.reg_read(Arm64Const.UC_ARM64_REG_SP)));
+                regsOut.addProperty("lr", String.format("0x%x", uc.reg_read(Arm64Const.UC_ARM64_REG_X30)));
+                regsOut.addProperty("pc", String.format("0x%x", uc.reg_read(Arm64Const.UC_ARM64_REG_PC)));
+                retVal = uc.reg_read(Arm64Const.UC_ARM64_REG_X0);
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    long v = uc.reg_read(ARM32_R_REGS[i]) & 0xFFFFFFFFL;
+                    regsOut.addProperty("r" + i, String.format("0x%x", v));
+                }
+                regsOut.addProperty("sp", String.format("0x%x", uc.reg_read(ArmConst.UC_ARM_REG_SP) & 0xFFFFFFFFL));
+                regsOut.addProperty("lr", String.format("0x%x", uc.reg_read(ArmConst.UC_ARM_REG_LR) & 0xFFFFFFFFL));
+                regsOut.addProperty("pc", String.format("0x%x", uc.reg_read(ArmConst.UC_ARM_REG_PC) & 0xFFFFFFFFL));
+                retVal = uc.reg_read(ArmConst.UC_ARM_REG_R0) & 0xFFFFFFFFL;
+            }
+
+            JsonArray outBuffersJson = new JsonArray();
+            for (SnippetOutBuf ob : outBufSpecs) {
+                byte[] bufData = uc.mem_read(ob.addr(), ob.size());
+                JsonObject obObj = new JsonObject();
+                obObj.addProperty("index", ob.index());
+                obObj.addProperty("addr", String.format("0x%x", ob.addr()));
+                obObj.addProperty("size", ob.size());
+                obObj.addProperty("hex", bytesToHex(bufData));
+                outBuffersJson.add(obObj);
+            }
+
+            JsonArray readMemJson = new JsonArray();
+            if (hasNonNull(spec, "read_memory") && spec.get("read_memory").isJsonArray()) {
+                JsonArray reqArr = spec.getAsJsonArray("read_memory");
+                int count = Math.min(reqArr.size(), MAX_READ_MEMORY_ENTRIES);
+                for (int i = 0; i < count; i++) {
+                    JsonElement el = reqArr.get(i);
+                    JsonObject item = new JsonObject();
+                    if (el == null || !el.isJsonObject()) {
+                        item.addProperty("status", "error");
+                        item.addProperty("error", "read_memory[" + i + "] must be a JSON object");
+                        readMemJson.add(item);
+                        continue;
+                    }
+                    JsonObject req = el.getAsJsonObject();
+                    try {
+                        long va = parseAddressOrLong(req.get("address"));
+                        int sz = (int) clamp(parseAddressOrLong(req.get("size")), 1L, MAX_READ_MEMORY_BYTES);
+                        item.addProperty("address", String.format("0x%x", va));
+                        item.addProperty("size", sz);
+                        byte[] data = uc.mem_read(va, sz);
+                        item.addProperty("status", "ok");
+                        item.addProperty("data_hex", bytesToHex(data));
+                        item.addProperty("data_b64", Base64.getEncoder().encodeToString(data));
+                    } catch (Throwable rmErr) {
+                        item.addProperty("status", "error");
+                        item.addProperty("error", safeMsg(rmErr));
+                    }
+                    readMemJson.add(item);
+                }
+            }
+
+            JsonObject resp = new JsonObject();
+            resp.addProperty("ok", true);
+            resp.addProperty("status", "ok");
+            resp.addProperty("action", "snippet");
+            resp.addProperty("arch", arch);
+            resp.addProperty("base_address", String.format("0x%x", baseAddress));
+            resp.addProperty("instructions_executed", insnsExecuted.get());
+            resp.addProperty("ret_hex", String.format("0x%x", retVal));
+            resp.add("registers_out", regsOut);
+            resp.add("out_buffers", outBuffersJson);
+            resp.add("read_memory", readMemJson);
+            resp.add("materialized_args", materializedArgs);
+            resp.addProperty("duration_ms", elapsedMs(startNs));
+            return resp;
+        } catch (IllegalArgumentException iae) {
+            return errorResponse("invalid_request", safeMsg(iae), startNs);
+        } catch (Throwable t) {
+            return errorResponse("sample_fault", "Snippet execution failed: " + safeMsg(t), startNs);
+        } finally {
+            if (uc != null) {
+                try {
+                    uc.closeAll();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static long snippetChooseNonOverlapping(
+            long preferred, long fallback, long otherBase, long otherSize, long thisSize
+    ) {
+        long prefEnd = preferred + thisSize;
+        long otherEnd = otherBase + otherSize;
+        boolean overlaps = Long.compareUnsigned(preferred, otherEnd) < 0
+                && Long.compareUnsigned(otherBase, prefEnd) < 0;
+        return overlaps ? fallback : preferred;
+    }
+
+    private static void snippetEnsureMapped(
+            com.github.unidbg.arm.backend.unicorn.Unicorn uc,
+            Set<Long> mappedPages,
+            long startVa,
+            long length,
+            int perms
+    ) {
+        if (length <= 0L) {
+            return;
+        }
+        long startPage = startVa & -SNIPPET_PAGE_SIZE;
+        long endPage = (startVa + length + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
+        for (long page = startPage; Long.compareUnsigned(page, endPage) < 0; page += SNIPPET_PAGE_SIZE) {
+            if (mappedPages.add(page)) {
+                uc.mem_map(page, SNIPPET_PAGE_SIZE, perms);
+            }
+        }
+    }
+
+    private static long snippetHeapAlloc(long[] cursor, long heapEnd, int size) {
+        int aligned = Math.max(16, (size + 15) & ~15);
+        long ptr = cursor[0];
+        if (ptr + aligned > heapEnd) {
+            throw new IllegalArgumentException("Snippet call_args scratch heap exhausted (max 1MB)");
+        }
+        cursor[0] = ptr + aligned;
+        return ptr;
+    }
+
+    private static long snippetMaterializeArg(
+            com.github.unidbg.arm.backend.unicorn.Unicorn uc,
+            JsonElement el,
+            int index,
+            boolean isArm64,
+            long[] heapCursor,
+            long heapEnd,
+            List<SnippetOutBuf> outBufSpecs,
+            JsonArray materialized
+    ) {
+        JsonObject mat = new JsonObject();
+        mat.addProperty("index", index);
+        if (el == null || el.isJsonNull()) {
+            mat.addProperty("type", "null");
+            mat.addProperty("value", "0x0");
+            materialized.add(mat);
+            return 0L;
+        }
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isBoolean()) {
+                long v = prim.getAsBoolean() ? 1L : 0L;
+                mat.addProperty("type", "int");
+                mat.addProperty("value", String.format("0x%x", v));
+                materialized.add(mat);
+                return v;
+            }
+            if (prim.isNumber()) {
+                long v = parseJsonIntegral(prim);
+                mat.addProperty("type", isArm64 ? "long" : "int");
+                mat.addProperty("value", String.format("0x%x", v));
+                materialized.add(mat);
+                return v;
+            }
+            byte[] raw = prim.getAsString().getBytes(StandardCharsets.UTF_8);
+            byte[] cstr = Arrays.copyOf(raw, raw.length + 1);
+            long ptr = snippetHeapAlloc(heapCursor, heapEnd, cstr.length);
+            uc.mem_write(ptr, cstr);
+            mat.addProperty("type", "cstr");
+            mat.addProperty("addr", String.format("0x%x", ptr));
+            mat.addProperty("size", cstr.length);
+            materialized.add(mat);
+            return ptr;
+        }
+        if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            String type = getString(obj, "type", "").toLowerCase(Locale.ROOT);
+            switch (type) {
+                case "null":
+                    mat.addProperty("type", "null");
+                    mat.addProperty("value", "0x0");
+                    materialized.add(mat);
+                    return 0L;
+                case "int":
+                case "int32":
+                case "long":
+                case "int64":
+                case "ptr": {
+                    long v = hasNonNull(obj, "value") ? parseAddressOrLong(obj.get("value")) : 0L;
+                    mat.addProperty("type", type);
+                    mat.addProperty("value", String.format("0x%x", v));
+                    materialized.add(mat);
+                    return v;
+                }
+                case "str":
+                case "cstr":
+                case "cstring": {
+                    String s = getString(obj, "value", "");
+                    byte[] raw = s.getBytes(StandardCharsets.UTF_8);
+                    byte[] cstr = Arrays.copyOf(raw, raw.length + 1);
+                    long ptr = snippetHeapAlloc(heapCursor, heapEnd, cstr.length);
+                    uc.mem_write(ptr, cstr);
+                    mat.addProperty("type", type);
+                    mat.addProperty("addr", String.format("0x%x", ptr));
+                    mat.addProperty("size", cstr.length);
+                    materialized.add(mat);
+                    return ptr;
+                }
+                case "buffer":
+                case "bytes":
+                case "hex":
+                case "base64": {
+                    byte[] data = extractByteArg(obj);
+                    long ptr = snippetHeapAlloc(heapCursor, heapEnd, Math.max(1, data.length));
+                    if (data.length > 0) {
+                        uc.mem_write(ptr, data);
+                    }
+                    mat.addProperty("type", type);
+                    mat.addProperty("addr", String.format("0x%x", ptr));
+                    mat.addProperty("size", data.length);
+                    materialized.add(mat);
+                    return ptr;
+                }
+                case "out_buf": {
+                    byte[] prefill = extractByteArg(obj);
+                    int size = hasNonNull(obj, "size") ? (int) parseAddressOrLong(obj.get("size")) : prefill.length;
+                    if (size <= 0 || size > MAX_OUT_BUF_BYTES) {
+                        throw new IllegalArgumentException("out_buf.size must be 1.." + MAX_OUT_BUF_BYTES);
+                    }
+                    if (prefill.length > size) {
+                        size = prefill.length;
+                    }
+                    long ptr = snippetHeapAlloc(heapCursor, heapEnd, size);
+                    byte[] init = new byte[size];
+                    if (prefill.length > 0) {
+                        System.arraycopy(prefill, 0, init, 0, prefill.length);
+                    }
+                    uc.mem_write(ptr, init);
+                    outBufSpecs.add(new SnippetOutBuf(index, ptr, size));
+                    mat.addProperty("type", "out_buf");
+                    mat.addProperty("addr", String.format("0x%x", ptr));
+                    mat.addProperty("size", size);
+                    materialized.add(mat);
+                    return ptr;
+                }
+                default:
+                    throw new IllegalArgumentException("Unsupported snippet arg type: " + type);
+            }
+        }
+        throw new IllegalArgumentException("Unsupported snippet call_args element at index " + index);
     }
 }

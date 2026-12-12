@@ -5,9 +5,11 @@ from contextlib import contextmanager
 import inspect
 from itertools import islice
 import json
+import math
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any
 
 from .. import micro_decompile, ollvm_radar, search_index
@@ -172,6 +174,90 @@ class _DecompileFailedError(RuntimeError):
         self.reason = reason
 
 
+def _try_new_pseudo_disassembler(program: Any) -> Any | None:
+    """Return a read-only Ghidra PseudoDisassembler without touching ProgramDB, or None."""
+    try:
+        return _new_pseudo_disassembler(program)
+    except Exception:
+        pass
+    try:
+        import jpype
+
+        if jpype.isJVMStarted():
+            cls = jpype.JClass("ghidra.app.util.PseudoDisassembler")
+            return cls(program)
+    except Exception:
+        pass
+    return None
+
+
+def _default_insn_step(program: Any) -> int:
+    """Fallback byte step on pseudo-disassembly decode failure."""
+    arch = ""
+    try:
+        arch = str(ollvm_radar.radar_arch_for_program(program) or "").lower()
+    except Exception:
+        arch = ""
+    lang = str(_safe_call(_safe_call(program, "getLanguage"), "getProcessor") or "").lower()
+    combined = f"{arch} {lang}"
+    if "thumb" in combined:
+        return 2
+    if any(tok in combined for tok in ("arm", "aarch64", "mips", "ppc", "powerpc", "riscv", "sparc")):
+        return 4
+    if any(tok in combined for tok in ("x86", "8086", "amd64")):
+        return 1
+    return 4
+
+
+def _addr_at_offset(base_addr: Any, base_int: int, target_int: int) -> Any | None:
+    delta = target_int - base_int
+    if delta == 0:
+        return base_addr
+    addr = _safe_call(base_addr, "add", delta)
+    if addr is not None:
+        return addr
+    return _safe_call(base_addr, "getNewAddress", target_int)
+
+
+def _block_is_exec_initialized(program: Any, addr_obj: Any) -> tuple[bool, int | None]:
+    memory = _safe_call(program, "getMemory")
+    if memory is None:
+        return False, None
+    block = _safe_call(memory, "getBlock", addr_obj)
+    if block is None:
+        return False, None
+    if _safe_call(block, "isExecute") is False:
+        return False, None
+    if _safe_call(block, "isInitialized") is False:
+        return False, None
+    return True, _addr_int(_safe_call(block, "getEnd"))
+
+
+def _uncreated_function_preview(program: Any, target_addr: Any) -> str:
+    """Read-only context summary (block name, rwx, up to 6 decoded insns) for uncreated addresses."""
+    try:
+        memory = _safe_call(program, "getMemory")
+        block = _safe_call(memory, "getBlock", target_addr) if memory is not None else None
+        if block is None:
+            return ""
+        blk_name = str(_safe_call(block, "getName") or "?").replace("/", "_")
+        r = "r" if _safe_call(block, "isRead") else "-"
+        w = "w" if _safe_call(block, "isWrite") else "-"
+        x = "x" if _safe_call(block, "isExecute") else "-"
+        parts = [f"block={blk_name}", f"perm={r}{w}{x}"]
+        is_init = _safe_call(block, "isInitialized")
+        if is_init is False:
+            parts.append("uninitialized")
+        elif _safe_call(block, "isExecute"):
+            insns = _collect_pseudo_fallback_disassembly(program, target_addr, length=64, limit=6)
+            if insns:
+                preview_text = "; ".join(f"{item['address']}: {item['text']}" for item in insns[:6])
+                parts.append(f"preview=[{preview_text}]")
+        return f"（{', '.join(parts)}）"
+    except Exception:
+        return ""
+
+
 def _collect_pseudo_fallback_disassembly(
     program: Any,
     start_addr: Any,
@@ -195,7 +281,9 @@ def _collect_pseudo_fallback_disassembly(
             source = "listing"
             if ins is None:
                 if pseudo is None:
-                    pseudo = _new_pseudo_disassembler(program)
+                    pseudo = _try_new_pseudo_disassembler(program)
+                if pseudo is None:
+                    break
                 ins = pseudo.disassemble(cursor)
                 source = "pseudo_disassembly"
             if ins is None:
@@ -303,6 +391,7 @@ def decompiled(
     max_instructions: int | None = None,
     workspace: Any = None,
     program_id: str | None = None,
+    deadline: float | None = None,
 ) -> Iterator[Any]:
     """借出或创建反编译器并产出完成的结果；健康实例归还复用池，异常或未池化时立即释放。"""
     checkout = getattr(workspace, "checkout_decompiler", None) if workspace is not None else None
@@ -316,8 +405,13 @@ def decompiled(
     decompiler = None
     try:
         if pooled:
+            rem_checkout = (
+                max(0.0, deadline - time.monotonic())
+                if deadline is not None
+                else float(timeout_seconds)
+            )
             checkout_timeout = max(
-                0.0, min(float(timeout_seconds), _DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS)
+                0.0, min(rem_checkout, _DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS)
             )
             decompiler = _checkout_decompiler_bounded(
                 workspace, checkout, program_id, max_instructions, checkout_timeout
@@ -333,7 +427,12 @@ def decompiled(
     healthy = False
     try:
         try:
-            results = decompiler.decompileFunction(function, timeout_seconds, None)
+            call_timeout = (
+                max(1, min(timeout_seconds, int(math.ceil(deadline - time.monotonic()))))
+                if deadline is not None
+                else timeout_seconds
+            )
+            results = decompiler.decompileFunction(function, call_timeout, None)
         except Exception as exc:
             if isinstance(exc, _DecompileFailedError):
                 raise
@@ -553,6 +652,7 @@ _HORIZON_INDIRECT_MNEMONICS = frozenset(
 _HORIZON_JUMP_TABLE_MNEMONICS = frozenset({"tbb", "tbh", "tbb.w", "tbh.w"})
 _HORIZON_MAX_SYMBOL_PROBES = 512
 _HORIZON_MAX_FUNCTION_PROBES = 64
+_HORIZON_MAX_PSEUDO_FAILURES = 16
 
 
 def _insn_addr(insn: Any) -> tuple[Any, int | None]:
@@ -647,21 +747,22 @@ def _collect_function_horizon_instructions(
     func: Any,
     max_instructions: int = 4000,
     max_span_bytes: int = 262144,
+    *,
+    entry_obj: Any = None,
 ) -> dict[str, Any]:
     """Instructions of ``func`` across its true horizon (read-only, bounded).
 
     OLLVM indirect branches (``BR xN``) routinely truncate Ghidra's ``getBody()`` to the prefix
-    before the first unresolved jump. When the body contains an indirect branch, or its span ends
-    before the horizon (next function / FUNCTION symbol / memory block end, capped at
-    ``max_span_bytes``), the listing is scanned forward from the entry up to that horizon,
-    stopping at code owned by another function. Body instructions outside the forward range
-    (non-contiguous chunks) are kept. Returns the merged, address-ordered instructions with
-    ``horizon_expanded``, ``body_instruction_count`` and ``horizon_instruction_count``.
+    before the first unresolved jump, and leave undefined bytes after ``br x8``. When the body
+    contains an indirect branch, its span ends before the horizon, or ``func`` is ``None``
+    (uncreated-function read-only slice), the listing is scanned forward from the entry up to
+    that horizon and any executable/initialized undefined gaps are decoded in-memory via
+    Ghidra's read-only ``PseudoDisassembler`` without mutating ProgramDB.
     """
 
     cap = max(1, int(max_instructions))
     listing = _safe_call(program, "getListing")
-    body = _safe_call(func, "getBody")
+    body = _safe_call(func, "getBody") if func is not None else None
     body_insns: list[Any] = []
     scan_truncated = False
     if listing is not None and body is not None:
@@ -681,14 +782,16 @@ def _collect_function_horizon_instructions(
         "horizon_expanded": False,
         "body_instruction_count": len(body_insns),
         "horizon_instruction_count": len(body_insns),
+        "pseudo_disassembled_count": 0,
         "scan_truncated": scan_truncated,
         "horizon_end": None,
         "horizon_boundary": None,
         "horizon_end_int": None,
     }
-    entry_obj = _safe_call(func, "getEntryPoint")
+    if entry_obj is None and func is not None:
+        entry_obj = _safe_call(func, "getEntryPoint")
     entry = _addr_int(entry_obj)
-    if listing is None or entry_obj is None or entry is None:
+    if entry_obj is None or entry is None:
         return result
 
     horizon_end, boundary = _function_horizon_end(program, entry_obj, entry, max_span_bytes)
@@ -698,13 +801,10 @@ def _collect_function_horizon_instructions(
 
     body_max = _addr_int(_safe_call(body, "getMaxAddress")) if body is not None else None
     has_indirect = any(_insn_is_indirect_branch(insn) for insn in body_insns)
-    span_short = body_max is not None and body_max < horizon_end
+    span_short = func is None or (body_max is not None and body_max < horizon_end)
     if scan_truncated or not (has_indirect or span_short):
         return result
 
-    fwd_iter = _safe_call(listing, "getInstructions", entry_obj, True)
-    if fwd_iter is None:
-        return result
     fm = _safe_call(program, "getFunctionManager")
     seen: set[int] = set()
     merged: list[tuple[int, Any]] = []
@@ -715,31 +815,140 @@ def _collect_function_horizon_instructions(
         merged.append((a if a is not None else -1, insn))
     added = 0
     visited = 0
-    try:
-        for insn in fwd_iter:
-            visited += 1
-            if visited > cap * 4:
-                break
-            addr_obj, a = _insn_addr(insn)
-            if a is None or a < entry:
-                continue
-            if a > horizon_end:
-                break
-            if a in seen:
-                continue
-            if len(merged) >= cap:
-                scan_truncated = True
-                break
-            owner = _safe_call(fm, "getFunctionContaining", addr_obj) if fm is not None else None
-            if owner is not None:
-                owner_entry = _addr_int(_safe_call(owner, "getEntryPoint"))
-                if owner_entry is not None and owner_entry != entry:
+    effective_end = horizon_end
+
+    fwd_iter = _safe_call(listing, "getInstructions", entry_obj, True) if listing is not None else None
+    if fwd_iter is not None:
+        try:
+            for insn in fwd_iter:
+                visited += 1
+                if visited > cap * 4:
                     break
-            seen.add(a)
-            merged.append((a, insn))
-            added += 1
-    except TypeError:
-        pass
+                addr_obj, a = _insn_addr(insn)
+                if a is None or a < entry:
+                    continue
+                if a > effective_end:
+                    break
+                if a in seen:
+                    continue
+                if len(merged) >= cap:
+                    scan_truncated = True
+                    break
+                owner = _safe_call(fm, "getFunctionContaining", addr_obj) if fm is not None else None
+                if owner is not None:
+                    owner_entry = _addr_int(_safe_call(owner, "getEntryPoint"))
+                    if func is None or (owner_entry is not None and owner_entry != entry):
+                        effective_end = min(effective_end, a - 1)
+                        break
+                seen.add(a)
+                merged.append((a, insn))
+                added += 1
+        except TypeError:
+            pass
+
+    # Gap-fill undefined bytes inside [entry, effective_end] using read-only PseudoDisassembler.
+    pseudo_count = 0
+    if not scan_truncated and len(merged) < cap and entry <= effective_end:
+        step_fallback = _default_insn_step(program)
+        in_range = sorted(
+            ((a, insn) for a, insn in merged if entry <= a <= effective_end),
+            key=lambda pair: pair[0],
+        )
+        gaps: list[tuple[int, int]] = []
+        cursor = entry
+        for a, insn in in_range:
+            if a > cursor:
+                gaps.append((cursor, a - 1))
+            ilen = _safe_call(insn, "getLength")
+            step = max(1, int(ilen)) if isinstance(ilen, int) and ilen > 0 else step_fallback
+            cursor = max(cursor, a + step)
+        if cursor <= effective_end:
+            gaps.append((cursor, effective_end))
+
+        if gaps:
+            pseudo = _try_new_pseudo_disassembler(program)
+            disasm_fn = getattr(pseudo, "disassemble", None) if pseudo is not None else None
+            if callable(disasm_fn):
+                get_defined_data = (
+                    getattr(listing, "getDefinedDataAt", None) if listing is not None else None
+                )
+                hit_other_func = False
+                for gap_start, gap_end in gaps:
+                    if len(merged) >= cap or hit_other_func:
+                        if len(merged) >= cap:
+                            scan_truncated = True
+                        break
+                    start_addr_obj = _addr_at_offset(entry_obj, entry, gap_start)
+                    if start_addr_obj is None:
+                        continue
+                    ok_exec, block_end = _block_is_exec_initialized(program, start_addr_obj)
+                    if not ok_exec:
+                        continue
+                    if block_end is not None:
+                        gap_end = min(gap_end, block_end)
+                    cur = gap_start
+                    consec_failures = 0
+                    while cur <= gap_end and len(merged) < cap:
+                        if cur in seen:
+                            cur += step_fallback
+                            continue
+                        cur_addr = _addr_at_offset(entry_obj, entry, cur)
+                        if cur_addr is None:
+                            break
+                        owner = (
+                            _safe_call(fm, "getFunctionContaining", cur_addr)
+                            if fm is not None
+                            else None
+                        )
+                        if owner is not None:
+                            owner_entry = _addr_int(_safe_call(owner, "getEntryPoint"))
+                            if func is None or (owner_entry is not None and owner_entry != entry):
+                                hit_other_func = True
+                                break
+                        if callable(get_defined_data):
+                            try:
+                                ddata = get_defined_data(cur_addr)
+                            except Exception:
+                                ddata = None
+                            if ddata is not None:
+                                dlen = _safe_call(ddata, "getLength")
+                                dstep = (
+                                    max(step_fallback, int(dlen))
+                                    if isinstance(dlen, int) and dlen > 0
+                                    else step_fallback
+                                )
+                                consec_failures += 1
+                                if consec_failures >= _HORIZON_MAX_PSEUDO_FAILURES:
+                                    break
+                                cur += dstep
+                                continue
+                        try:
+                            pinsn = disasm_fn(cur_addr)
+                        except Exception:
+                            pinsn = None
+                        if pinsn is not None:
+                            consec_failures = 0
+                            plen = _safe_call(pinsn, "getLength")
+                            ins_len = (
+                                max(1, int(plen))
+                                if isinstance(plen, int) and plen > 0
+                                else step_fallback
+                            )
+                            seen.add(cur)
+                            merged.append((cur, pinsn))
+                            added += 1
+                            pseudo_count += 1
+                            cur += ins_len
+                        else:
+                            consec_failures += 1
+                            if consec_failures >= _HORIZON_MAX_PSEUDO_FAILURES:
+                                break
+                            cur += step_fallback
+                    if len(merged) >= cap:
+                        scan_truncated = True
+                        break
+
+    result["pseudo_disassembled_count"] = pseudo_count
     if added:
         merged.sort(key=lambda pair: pair[0])
         result["instructions"] = [insn for _, insn in merged]
@@ -930,6 +1139,7 @@ def _build_degraded_skeleton(
         "horizon_expanded": bool(horizon.get("horizon_expanded")),
         "body_instruction_count": int(horizon.get("body_instruction_count") or 0),
         "horizon_instruction_count": int(horizon.get("horizon_instruction_count") or 0),
+        "pseudo_disassembled_count": int(horizon.get("pseudo_disassembled_count") or 0),
         **(
             {"horizon_end": horizon["horizon_end"], "horizon_boundary": horizon.get("horizon_boundary")}
             if horizon.get("horizon_expanded") and horizon.get("horizon_end")
@@ -1045,76 +1255,30 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         want_micro_slice = slice_addresses is not None or hot_path_pcs is not None
         if want_micro_slice and not slice_addresses and not hot_path_pcs:
             raise ToolInputError("slice_addresses 或 hot_path_pcs 至少需要提供一个目标地址")
+        deadline = time.monotonic() + float(timeout_seconds)
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
-        resolved = _address(api, address)
-        function = api.getFunctionContaining(resolved)
-        if function is None:
-            addr_int = _parse_addr_int(address)
-            if addr_int is None:
-                get_offset = getattr(resolved, "getOffset", None)
-                if callable(get_offset):
-                    try:
-                        addr_int = int(get_offset())
-                    except Exception:
-                        addr_int = None
-            materialize_fn = getattr(workspace, "materialize_seed_function", None)
-            if addr_int is not None and callable(materialize_fn):
-                seed_checker = getattr(workspace, "needs_seed_materialization", None)
-                if callable(seed_checker):
-                    # 仅当 _decompile_requires_write_lock 已为该请求申请独占写锁时才允许就地物化，
-                    # 绝不在共享读锁下修改 ProgramDB。
-                    if bool(seed_checker(program_id, address)):
-                        function = materialize_fn(program_id, addr_int)
-                    else:
-                        load_seeds = getattr(workspace, "load_seed_catalog", None)
-                        catalog = load_seeds(program_id) if callable(load_seeds) else None
-                        seed = (
-                            catalog.lookup_enclosing(addr_int)
-                            if catalog is not None
-                            else None
-                        )
-                        if seed is not None:
-                            raise ToolInputError(
-                                f"地址未包含在函数中：{address}"
-                                "（检测到种子函数，但当前为只读并发锁，禁止就地物化；请先使用 function_create 或重新分析）"
-                            )
-                else:
-                    function = materialize_fn(program_id, addr_int)
-            if function is None:
-                if force:
-                    insns = _collect_pseudo_fallback_disassembly(program, resolved)
-                    resolved_str = str(resolved)
-                    return {
-                        "name": f"unassigned_{resolved_str}",
-                        "entry_point": resolved_str,
-                        "function_name": None,
-                        "address": resolved_str,
-                        "c": "",
-                        "code": "",
-                        "truncated": False,
-                        "objc_messages_resolved": False,
-                        "decompile_status": "unassigned_disassembly_fallback",
-                        "degraded": True,
-                        "shielded": False,
-                        "decompile_timed_out": False,
-                        "empty_c_fallback": False,
-                        "disassembly": insns,
-                        "disassembly_source": "disassemble_range",
-                        "instruction_count": len(insns),
-                        "next_step_hint": (
-                            f"地址 {address} 未包含在任何 Ghidra 函数内，已只读反汇编降级返回；"
-                            "如需反编译，请先使用 edit(action='create_function', target=...) 创建函数或检查入口地址。"
-                        ),
-                    }
-                raise ToolInputError(f"地址未包含在函数中：{address}")
-        identity = _identity(function)
+        target_addr = _address(api, address)
+        function = api.getFunctionContaining(target_addr)
         if want_micro_slice:
-            horizon = _collect_function_horizon_instructions(
-                program, function, max_instructions=_SKELETON_MAX_SCAN_INSNS
-            )
+            # 严格只读：在任何种子函数物化或 ProgramDB 写路径之前直接执行局部微反编译。
+            if function is not None:
+                identity = _identity(function)
+                entry_obj = _safe_call(function, "getEntryPoint")
+                horizon = _collect_function_horizon_instructions(
+                    program, function, max_instructions=_SKELETON_MAX_SCAN_INSNS
+                )
+            else:
+                target_str = str(target_addr)
+                identity = {"name": f"unassigned_{target_str}", "entry_point": target_str}
+                entry_obj = target_addr
+                horizon = _collect_function_horizon_instructions(
+                    program,
+                    None,
+                    max_instructions=_SKELETON_MAX_SCAN_INSNS,
+                    entry_obj=target_addr,
+                )
             listing = _safe_call(program, "getListing")
-            entry_obj = _safe_call(function, "getEntryPoint")
             entry_int = _addr_int(entry_obj)
 
             def _va_to_addr(va: int) -> Any | None:
@@ -1166,7 +1330,70 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 "shielded": False,
                 "horizon_expanded": bool(horizon.get("horizon_expanded")),
                 "horizon_instruction_count": int(horizon.get("horizon_instruction_count") or 0),
+                "pseudo_disassembled_count": int(horizon.get("pseudo_disassembled_count") or 0),
             }
+        if function is None:
+            addr_int = _parse_addr_int(address)
+            if addr_int is None:
+                get_offset = getattr(target_addr, "getOffset", None)
+                if callable(get_offset):
+                    try:
+                        addr_int = int(get_offset())
+                    except Exception:
+                        addr_int = None
+            materialize_fn = getattr(workspace, "materialize_seed_function", None)
+            if addr_int is not None and callable(materialize_fn):
+                seed_checker = getattr(workspace, "needs_seed_materialization", None)
+                if callable(seed_checker):
+                    # 仅当 _decompile_requires_write_lock 已为该请求申请独占写锁时才允许就地物化，
+                    # 绝不在共享读锁下修改 ProgramDB。
+                    if bool(seed_checker(program_id, address)):
+                        function = materialize_fn(program_id, addr_int)
+                    else:
+                        load_seeds = getattr(workspace, "load_seed_catalog", None)
+                        catalog = load_seeds(program_id) if callable(load_seeds) else None
+                        seed = (
+                            catalog.lookup_enclosing(addr_int)
+                            if catalog is not None
+                            else None
+                        )
+                        if seed is not None:
+                            reason = _uncreated_function_preview(program, target_addr)
+                            raise ToolInputError(
+                                f"地址未包含在函数中：{address}{reason}"
+                                "（检测到种子函数，但当前为只读并发锁，禁止就地物化；请先使用 function_create 或重新分析）"
+                            )
+                else:
+                    function = materialize_fn(program_id, addr_int)
+            if function is None:
+                if force:
+                    insns = _collect_pseudo_fallback_disassembly(program, target_addr)
+                    target_str = str(target_addr)
+                    return {
+                        "name": f"unassigned_{target_str}",
+                        "entry_point": target_str,
+                        "function_name": None,
+                        "address": target_str,
+                        "c": "",
+                        "code": "",
+                        "truncated": False,
+                        "objc_messages_resolved": False,
+                        "decompile_status": "unassigned_disassembly_fallback",
+                        "degraded": True,
+                        "shielded": False,
+                        "decompile_timed_out": False,
+                        "empty_c_fallback": False,
+                        "disassembly": insns,
+                        "disassembly_source": "disassemble_range",
+                        "instruction_count": len(insns),
+                        "next_step_hint": (
+                            f"地址 {address} 未包含在任何 Ghidra 函数内，已只读反汇编降级返回；"
+                            "如需反编译，请先使用 edit(action='create_function', target=...) 创建函数或检查入口地址。"
+                        ),
+                    }
+                reason = _uncreated_function_preview(program, target_addr)
+                raise ToolInputError(f"地址未包含在函数中：{address}{reason}")
+        identity = _identity(function)
         if not force:
             shield_guard = _check_decompile_shield(workspace, program_id, function, identity)
             if shield_guard is not None:
@@ -1203,9 +1430,13 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 except TypeError:
                     pending_objc = bool(objc_checker(program_id))
             if not pending_objc:
-                messages_resolved = workspace.resolve_objc_messages(
-                    program_id, function, timeout_seconds=timeout_seconds
-                )
+                remaining_for_objc = max(0.0, deadline - time.monotonic())
+                objc_cap = min(remaining_for_objc * 0.3, 8.0)
+                if objc_cap > 0.0:
+                    objc_budget = max(1, int(objc_cap))
+                    messages_resolved = workspace.resolve_objc_messages(
+                        program_id, function, timeout_seconds=objc_budget
+                    )
 
         search_path_fn = getattr(workspace, "search_index_path", None)
         index_path = search_path_fn(program_id) if callable(search_path_fn) else None
@@ -1236,13 +1467,17 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 )
                 if cached_text is not None and cached_text.strip():
                     return cached_text
+            remaining_decomp = max(
+                1, min(timeout_seconds, int(math.ceil(deadline - time.monotonic())))
+            )
             with decompiled(
                 program,
                 function,
-                timeout_seconds,
+                remaining_decomp,
                 max_instructions=max_instructions,
                 workspace=workspace,
                 program_id=program_id,
+                deadline=deadline,
             ) as results:
                 decompiled_function = results.getDecompiledFunction()
                 if decompiled_function is None:
@@ -1285,7 +1520,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             insns = _collect_fallback_disassembly(program, function, truncated_out=truncated_flag)
             fallback_source = "listing"
             if not insns:
-                fallback_addr = resolved
+                fallback_addr = target_addr
                 get_ep = getattr(function, "getEntryPoint", None)
                 if callable(get_ep):
                     try:
@@ -1295,8 +1530,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     except Exception:
                         pass
                 insns = _collect_pseudo_fallback_disassembly(program, fallback_addr)
-                if not insns and fallback_addr is not resolved:
-                    insns = _collect_pseudo_fallback_disassembly(program, resolved)
+                if not insns and fallback_addr is not target_addr:
+                    insns = _collect_pseudo_fallback_disassembly(program, target_addr)
                 if insns:
                     fallback_source = "disassemble_range"
                     if len(insns) >= _DECOMPILE_FALLBACK_MAX_INSNS:

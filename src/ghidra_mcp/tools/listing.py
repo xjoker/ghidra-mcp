@@ -350,6 +350,73 @@ def _format_address_like(resolved: Any, offset: int) -> str:
     return f"{prefix}{offset:0{max(width, 1)}x}"
 
 
+def filter_instructions_with_context(
+    instructions: list[dict[str, object]],
+    *,
+    filter_pattern: str,
+    context_lines: int = 2,
+) -> tuple[list[dict[str, object]], int]:
+    """Filter serialized instructions by case-insensitive regex or substring with context lines.
+
+    Returns ``(filtered_instructions, matched_count)``.
+    """
+
+    if isinstance(context_lines, bool) or not isinstance(context_lines, int) or not 0 <= context_lines <= 10:
+        raise ToolInputError("context_lines 必须在 0 到 10 之间")
+    pattern_text = str(filter_pattern).strip()
+    if not pattern_text:
+        raise ToolInputError("filter_pattern 不能为空字符串")
+
+    compiled: re.Pattern[str] | None = None
+    try:
+        compiled = re.compile(pattern_text, re.IGNORECASE)
+    except re.error:
+        compiled = None
+    needle_cf = pattern_text.casefold()
+
+    def _insn_text(item: dict[str, object]) -> str:
+        text = item.get("text")
+        if isinstance(text, str) and text:
+            return text
+        mnem = str(item.get("mnemonic") or "")
+        ops = item.get("operands")
+        if isinstance(ops, (list, tuple)):
+            ops_str = ", ".join(str(op) for op in ops)
+        elif ops is None:
+            ops_str = ""
+        else:
+            ops_str = str(ops)
+        return f"{mnem} {ops_str}".strip()
+
+    def _matches(text: str) -> bool:
+        if compiled is not None:
+            return compiled.search(text) is not None
+        return needle_cf in text.casefold()
+
+    total = len(instructions)
+    matched_indices: set[int] = set()
+    for idx, item in enumerate(instructions):
+        if _matches(_insn_text(item)):
+            matched_indices.add(idx)
+
+    if not matched_indices:
+        return [], 0
+
+    keep_indices: set[int] = set()
+    for idx in matched_indices:
+        lo = max(0, idx - context_lines)
+        hi = min(total - 1, idx + context_lines)
+        for pos in range(lo, hi + 1):
+            keep_indices.add(pos)
+
+    filtered: list[dict[str, object]] = []
+    for idx in sorted(keep_indices):
+        entry = dict(instructions[idx])
+        entry["matched"] = idx in matched_indices
+        filtered.append(entry)
+    return filtered, len(matched_indices)
+
+
 def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def instructions_list(
         program_id: str,
@@ -357,8 +424,19 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         offset: int = 0,
         limit: int = 100,
         require_exact_start: bool = False,
+        filter_pattern: str | None = None,
+        context_lines: int = 2,
     ) -> dict[str, object]:
         _validate_page(offset=offset, limit=limit)
+        if filter_pattern is not None:
+            if (
+                isinstance(context_lines, bool)
+                or not isinstance(context_lines, int)
+                or not 0 <= context_lines <= 10
+            ):
+                raise ToolInputError("context_lines 必须在 0 到 10 之间")
+            if not str(filter_pattern).strip():
+                raise ToolInputError("filter_pattern 不能为空字符串")
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         requested = None if address is None else _address(api, address)
@@ -386,7 +464,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     )
                 _validate_page(offset=offset, limit=limit)
                 instruction_json = list(payload.get("instructions") or ())
-                return {
+                out: dict[str, object] = {
                     "requested_address": None if requested is None else str(requested),
                     "effective_address": None if effective_text is None else str(effective_text),
                     "returned_start_address": (
@@ -396,6 +474,18 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "skipped_bytes": skipped_bytes,
                     "instructions": instruction_json,
                 }
+                if filter_pattern is not None:
+                    total_before = len(instruction_json)
+                    filtered_insns, matched_count = filter_instructions_with_context(
+                        instruction_json,
+                        filter_pattern=filter_pattern,
+                        context_lines=context_lines,
+                    )
+                    out["instructions"] = filtered_insns
+                    out["instruction_count"] = len(filtered_insns)
+                    out["matched_count"] = matched_count
+                    out["total_before_filter"] = total_before
+                return out
         listing = program.getListing()
         iterator = iter(
             listing.getInstructions(True)
@@ -418,7 +508,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         instructions = _page(
             () if first is None else chain((first,), iterator), offset=offset, limit=limit
         )
-        instruction_json = [
+        instruction_json: list[dict[str, object]] = [
             {
                 "address": str(instruction.getAddress()),
                 "mnemonic": str(instruction.getMnemonicString()),
@@ -430,7 +520,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             }
             for instruction in instructions
         ]
-        return {
+        result_out: dict[str, object] = {
             "requested_address": None if requested is None else str(requested),
             "effective_address": None if effective is None else str(effective),
             "returned_start_address": (
@@ -440,6 +530,18 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "skipped_bytes": skipped_bytes,
             "instructions": instruction_json,
         }
+        if filter_pattern is not None:
+            total_before = len(instruction_json)
+            filtered_insns, matched_count = filter_instructions_with_context(
+                instruction_json,
+                filter_pattern=filter_pattern,
+                context_lines=context_lines,
+            )
+            result_out["instructions"] = filtered_insns
+            result_out["instruction_count"] = len(filtered_insns)
+            result_out["matched_count"] = matched_count
+            result_out["total_before_filter"] = total_before
+        return result_out
 
     def symbols_list(
         program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100

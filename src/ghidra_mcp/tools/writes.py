@@ -633,13 +633,17 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         _validate_function_create_target(
             program, resolved, address, thumb_mode=is_thumb_interworking
         )
-        if name is None or not name.strip():
+        if name is None or not str(name).strip():
             resolved_offset = _address_offset(resolved)
-            new_name = (
-                f"FUN_{resolved_offset:08x}"
-                if resolved_offset is not None
-                else f"FUN_{resolved}"
-            )
+            if resolved_offset is not None:
+                new_name = f"FUN_{resolved_offset:08x}"
+            else:
+                raw_addr = str(resolved).strip()
+                if ":" in raw_addr:
+                    raw_addr = raw_addr.rsplit(":", 1)[-1].strip()
+                if raw_addr.lower().startswith("0x"):
+                    raw_addr = raw_addr[2:]
+                new_name = f"FUN_{raw_addr}"
         else:
             new_name = _name(name)
         created_meta: dict[str, Any] = {}

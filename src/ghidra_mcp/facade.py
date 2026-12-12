@@ -19,6 +19,7 @@ from .files import FileStoreError
 from .registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
 from .server import InternalToolRunner
 from .tools.navigation import ToolInputError
+from .tools.operations import enrich_immediate_search_result
 from .tools.triage import normalize_security_categories
 
 _READ_ONLY = ToolAnnotations(
@@ -664,6 +665,36 @@ def build_facade_registry(
                 pass
         return None
 
+    def _enrich_immediate_payload(result: Any, pid: str | None) -> Any:
+        if not isinstance(result, dict) or not pid or workspace is None:
+            return result
+        matches = result.get("matches")
+        if not isinstance(matches, list) or not matches:
+            return result
+        enriched = enrich_immediate_search_result(result, workspace, pid)
+        needs_api = any(
+            isinstance(item, dict)
+            and (item.get("function") is None or item.get("entry_point") is None)
+            for item in enriched.get("matches", [])
+        )
+        if needs_api:
+            busy = any(
+                callable(getattr(workspace, attr, None)) and getattr(workspace, attr)(pid)
+                for attr in ("is_analyzing", "is_program_busy")
+            )
+            if not busy:
+                get_fn = getattr(workspace, "get", None)
+                if callable(get_fn):
+                    try:
+                        api = get_fn(pid)
+                    except Exception:
+                        api = None
+                    if api is not None:
+                        enriched = enrich_immediate_search_result(
+                            enriched, workspace, pid, api=api
+                        )
+        return enriched
+
     # 1. files
     async def files(
         action: str,
@@ -681,6 +712,16 @@ def build_facade_registry(
             available = ", ".join(sorted(_FILES_ACTIONS))
             raise ToolInputError(f"未知 files action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
+        if action == "analysis_cancel":
+            if "analysis_job_id" not in call_kwargs and "job_id" in call_kwargs:
+                call_kwargs["analysis_job_id"] = call_kwargs.pop("job_id")
+            raw_job_id = call_kwargs.get("analysis_job_id")
+            if not isinstance(raw_job_id, str) or not raw_job_id.strip():
+                raise ToolInputError(
+                    "program(action='analysis_cancel') 缺少必填参数 analysis_job_id；"
+                    "请传入 args={'analysis_job_id': '<任务ID>'}（可先调用 program(action='analysis_status') 获取活跃任务 ID）"
+                )
+            call_kwargs["analysis_job_id"] = raw_job_id.strip()
         params = _tool_params(internal_registry, internal_name)
         upload_path_warning: str | None = None
         if canonical_action == "upload_create":
@@ -732,6 +773,16 @@ def build_facade_registry(
             available = ", ".join(sorted(_PROGRAM_ACTIONS))
             raise ToolInputError(f"未知 program action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
+        if action == "analysis_cancel":
+            if "analysis_job_id" not in call_kwargs and "job_id" in call_kwargs:
+                call_kwargs["analysis_job_id"] = call_kwargs.pop("job_id")
+            raw_job_id = call_kwargs.get("analysis_job_id")
+            if not isinstance(raw_job_id, str) or not raw_job_id.strip():
+                raise ToolInputError(
+                    "program(action='analysis_cancel') 缺少必填参数 analysis_job_id；"
+                    "请传入 args={'analysis_job_id': '<任务ID>'}（可先调用 program(action='analysis_status') 获取活跃任务 ID）"
+                )
+            call_kwargs["analysis_job_id"] = raw_job_id.strip()
         params = _tool_params(internal_registry, internal_name)
         if program_id is not None and "program_id" in params and "program_id" not in call_kwargs:
             call_kwargs["program_id"] = program_id
@@ -802,6 +853,7 @@ def build_facade_registry(
                     call_kwargs["limit"] = call_kwargs.pop("max_results")
                 else:
                     call_kwargs.pop("max_results", None)
+                call_kwargs.pop("align", None)
         call_kwargs["program_id"] = program_id
         if internal_name == "objc_classes":
             if default_objc_kind is not None and "kind" not in call_kwargs:
@@ -832,6 +884,8 @@ def build_facade_registry(
 
         del focus, triage_flag
         result = await runner.run_async(internal_name, call_kwargs)
+        if internal_name == "memory_search_immediate":
+            return _enrich_immediate_payload(result, call_kwargs.get("program_id"))
         if internal_name == "memory_search" and mem_offset > 0 and isinstance(result, dict):
             all_matches = result.get("matches")
             if isinstance(all_matches, list):
@@ -840,13 +894,17 @@ def build_facade_registry(
                 next_start = result.get("next_address")
                 if len(all_matches) > mem_offset + eff_limit:
                     next_start = all_matches[mem_offset + eff_limit]
-                return {
+                out = {
                     **result,
                     "matches": sliced,
                     "offset": mem_offset,
                     "limit": eff_limit,
                     "next_start_address": next_start,
                 }
+                all_hits = result.get("hits")
+                if isinstance(all_hits, list):
+                    out["hits"] = all_hits[mem_offset : mem_offset + eff_limit]
+                return out
         return result
 
     # 4. xrefs
@@ -1294,7 +1352,10 @@ def build_facade_registry(
                 else:
                     call_kw = dict(kw)
                 _resolve_id_kwargs(call_kw)
-                return runner.run_sync(tool_name, call_kw)
+                res = runner.run_sync(tool_name, call_kw)
+                if tool_name == "memory_search_immediate":
+                    return _enrich_immediate_payload(res, call_kw.get("program_id"))
+                return res
 
             _proxy.__name__ = tool_name
             return _proxy

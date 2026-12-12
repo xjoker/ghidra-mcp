@@ -148,6 +148,75 @@ def _resolve_hits_from_index(
     return out
 
 
+def _resolve_functions_for_addresses(
+    matches: list[str],
+    workspace: Any,
+    program_id: str,
+    api: Any | None = None,
+) -> list[tuple[str | None, str | None]]:
+    if not matches:
+        return []
+
+    resolved: list[tuple[str | None, str | None]] = [(None, None)] * len(matches)
+
+    if api is not None:
+        get_fn = getattr(api, "getFunctionContaining", None)
+        if not callable(get_fn):
+            get_prog = getattr(api, "getCurrentProgram", None)
+            prog = get_prog() if callable(get_prog) else None
+            get_fm = getattr(prog, "getFunctionManager", None) if prog is not None else None
+            fm = get_fm() if callable(get_fm) else None
+            get_fn = getattr(fm, "getFunctionContaining", None) if fm is not None else None
+        to_addr = getattr(api, "toAddr", None)
+        if callable(get_fn) and callable(to_addr):
+            for idx, addr_text in enumerate(matches):
+                try:
+                    addr_obj = to_addr(addr_text)
+                    fn = get_fn(addr_obj) if addr_obj is not None else None
+                except Exception:
+                    fn = None
+                if fn is not None:
+                    get_name = getattr(fn, "getName", None)
+                    get_ep = getattr(fn, "getEntryPoint", None)
+                    fn_name = str(get_name()) if callable(get_name) else None
+                    fn_ep = str(get_ep()) if callable(get_ep) else None
+                    resolved[idx] = (fn_name, fn_ep)
+
+    missing_idxs = [
+        idx for idx, (fn_name, fn_ep) in enumerate(resolved) if fn_name is None or fn_ep is None
+    ]
+    if missing_idxs:
+        db_path = search_index.existing_ready_index(workspace, program_id, domain="functions")
+        if db_path is not None:
+            idx_pairs = _resolve_hits_from_index(db_path, [matches[i] for i in missing_idxs])
+            for idx, (fn_name, fn_ep) in zip(missing_idxs, idx_pairs):
+                cur_name, cur_ep = resolved[idx]
+                resolved[idx] = (cur_name or fn_name, cur_ep or fn_ep)
+
+    missing_idxs = [
+        idx for idx, (fn_name, fn_ep) in enumerate(resolved) if fn_name is None or fn_ep is None
+    ]
+    if missing_idxs:
+        load_seed = getattr(workspace, "load_seed_catalog", None)
+        catalog = None
+        if callable(load_seed):
+            try:
+                catalog = load_seed(program_id)
+            except Exception:
+                catalog = None
+        if catalog is not None and callable(getattr(catalog, "lookup_enclosing", None)):
+            for idx in missing_idxs:
+                off = _parse_addr_offset(matches[idx])
+                seed = catalog.lookup_enclosing(off) if off is not None else None
+                if seed is not None:
+                    cur_name, cur_ep = resolved[idx]
+                    seed_name = seed.name or f"sub_{seed.entry:x}"
+                    seed_ep = f"0x{seed.entry:x}"
+                    resolved[idx] = (cur_name or seed_name, cur_ep or seed_ep)
+
+    return resolved
+
+
 def _enrich_memory_search_result(
     payload: dict[str, object],
     workspace: Any,
@@ -162,55 +231,7 @@ def _enrich_memory_search_result(
         return result
 
     matches = [str(m) for m in raw_matches]
-    resolved_pairs: list[tuple[str | None, str | None]] | None = None
-
-    if api is not None:
-        get_fn = getattr(api, "getFunctionContaining", None)
-        to_addr = getattr(api, "toAddr", None)
-        if callable(get_fn) and callable(to_addr):
-            pairs: list[tuple[str | None, str | None]] = []
-            for addr_text in matches:
-                try:
-                    addr_obj = to_addr(addr_text)
-                    fn = get_fn(addr_obj) if addr_obj is not None else None
-                except Exception:
-                    fn = None
-                if fn is not None:
-                    get_name = getattr(fn, "getName", None)
-                    get_ep = getattr(fn, "getEntryPoint", None)
-                    fn_name = str(get_name()) if callable(get_name) else None
-                    fn_ep = str(get_ep()) if callable(get_ep) else None
-                    pairs.append((fn_name, fn_ep))
-                else:
-                    pairs.append((None, None))
-            resolved_pairs = pairs
-
-    if resolved_pairs is None:
-        db_path = search_index.existing_ready_index(workspace, program_id, domain="functions")
-        if db_path is not None:
-            resolved_pairs = _resolve_hits_from_index(db_path, matches)
-
-    if resolved_pairs is None:
-        load_seed = getattr(workspace, "load_seed_catalog", None)
-        catalog = None
-        if callable(load_seed):
-            try:
-                catalog = load_seed(program_id)
-            except Exception:
-                catalog = None
-        if catalog is not None and callable(getattr(catalog, "lookup_enclosing", None)):
-            pairs = []
-            for addr_text in matches:
-                off = _parse_addr_offset(addr_text)
-                seed = catalog.lookup_enclosing(off) if off is not None else None
-                if seed is not None:
-                    pairs.append((seed.name or f"sub_{seed.entry:x}", f"0x{seed.entry:x}"))
-                else:
-                    pairs.append((None, None))
-            resolved_pairs = pairs
-
-    if resolved_pairs is None:
-        resolved_pairs = [(None, None)] * len(matches)
+    resolved_pairs = _resolve_functions_for_addresses(matches, workspace, program_id, api=api)
 
     result["hits"] = [
         {
@@ -221,6 +242,157 @@ def _enrich_memory_search_result(
         for addr_text, (fn_name, entry_point) in zip(matches, resolved_pairs)
     ]
     return result
+
+
+def enrich_immediate_search_result(
+    payload: dict[str, Any],
+    workspace: Any,
+    program_id: str,
+    api: Any | None = None,
+) -> dict[str, Any]:
+    raw_matches = payload.get("matches")
+    if not isinstance(raw_matches, list) or not raw_matches:
+        return payload
+
+    need_idxs: list[int] = []
+    need_addrs: list[str] = []
+    for idx, item in enumerate(raw_matches):
+        if not isinstance(item, dict):
+            continue
+        addr = item.get("address")
+        if not isinstance(addr, str) or not addr:
+            continue
+        if item.get("function") is None or item.get("entry_point") is None:
+            need_idxs.append(idx)
+            need_addrs.append(addr)
+
+    if not need_idxs:
+        return payload
+
+    resolved_pairs = _resolve_functions_for_addresses(need_addrs, workspace, program_id, api=api)
+    enriched_matches = list(raw_matches)
+    for idx, (fn_name, entry_point) in zip(need_idxs, resolved_pairs):
+        item = dict(enriched_matches[idx])
+        if item.get("function") is None:
+            item["function"] = fn_name
+        if item.get("entry_point") is None:
+            item["entry_point"] = entry_point
+        enriched_matches[idx] = item
+
+    return {**payload, "matches": enriched_matches}
+
+
+def _matches_alignment(addr: Any, align: int | None) -> bool:
+    if align is None or align <= 1:
+        return True
+    off = _parse_addr_offset(addr)
+    return off is not None and (off % align) == 0
+
+
+def _search_mirror_aligned(
+    mirror: Any,
+    compiled: memory_cache.BytePattern,
+    *,
+    start_address: str | None,
+    max_results: int,
+    scan_limit: int,
+    align: int | None,
+) -> dict[str, object] | None:
+    if align is None or align <= 1:
+        return memory_cache.search_bytes_in_mirror(
+            mirror,
+            compiled,
+            start_address=start_address,
+            max_results=max_results,
+            scan_limit=scan_limit,
+        )
+
+    aligned_matches: list[str] = []
+    total_scanned = 0
+    total_bytes = int(getattr(mirror, "total_bytes", 0))
+    cur_start = start_address
+    while total_scanned < scan_limit and len(aligned_matches) < max_results:
+        remaining_scan = scan_limit - total_scanned
+        batch_limit = min(1000, max(max_results - len(aligned_matches), 256))
+        batch = memory_cache.search_bytes_in_mirror(
+            mirror,
+            compiled,
+            start_address=cur_start,
+            max_results=batch_limit,
+            scan_limit=remaining_scan,
+        )
+        if batch is None:
+            return None
+        total_scanned += int(batch.get("bytes_scanned", 0))
+        total_bytes = int(batch.get("total_bytes", total_bytes))
+        raw_matches = batch.get("matches")
+        matches_list = [str(m) for m in raw_matches] if isinstance(raw_matches, list) else []
+        for idx, addr_text in enumerate(matches_list):
+            if _matches_alignment(addr_text, align):
+                aligned_matches.append(addr_text)
+                if len(aligned_matches) >= max_results:
+                    if idx + 1 < len(matches_list):
+                        addr_off = _parse_addr_offset(addr_text)
+                        next_addr: str | None = (
+                            memory_cache._format_hex_address(addr_off + 1, addr_text)
+                            if addr_off is not None
+                            else matches_list[idx + 1]
+                        )
+                    else:
+                        raw_next = batch.get("next_address")
+                        next_addr = str(raw_next) if raw_next is not None else None
+                    truncated = next_addr is not None
+                    return _search_result(
+                        aligned_matches,
+                        bytes_scanned=min(total_scanned, scan_limit),
+                        truncated=truncated,
+                        truncated_reason="max_results" if truncated else None,
+                        scan_limit=scan_limit,
+                        total_bytes=total_bytes,
+                        next_address=next_addr,
+                    )
+        raw_next = batch.get("next_address")
+        next_cur = str(raw_next) if raw_next is not None else None
+        if not batch.get("truncated") or next_cur is None:
+            return _search_result(
+                aligned_matches,
+                bytes_scanned=min(total_scanned, scan_limit),
+                truncated=False,
+                truncated_reason=None,
+                scan_limit=scan_limit,
+                total_bytes=total_bytes,
+                next_address=None,
+            )
+        if batch.get("truncated_reason") == "scan_limit" or total_scanned >= scan_limit:
+            return _search_result(
+                aligned_matches,
+                bytes_scanned=min(total_scanned, scan_limit),
+                truncated=True,
+                truncated_reason="scan_limit",
+                scan_limit=scan_limit,
+                total_bytes=total_bytes,
+                next_address=next_cur,
+            )
+        if next_cur == cur_start:
+            return _search_result(
+                aligned_matches,
+                bytes_scanned=min(total_scanned, scan_limit),
+                truncated=True,
+                truncated_reason="scan_limit",
+                scan_limit=scan_limit,
+                total_bytes=total_bytes,
+                next_address=next_cur,
+            )
+        cur_start = next_cur
+    return _search_result(
+        aligned_matches,
+        bytes_scanned=min(total_scanned, scan_limit),
+        truncated=False,
+        truncated_reason=None,
+        scan_limit=scan_limit,
+        total_bytes=total_bytes,
+        next_address=None,
+    )
 
 
 def _find_in_buf(buf: bytes, compiled: memory_cache.BytePattern, start: int, end: int) -> int:
@@ -248,6 +420,7 @@ def register_operation_tools(
         hex_pattern: str,
         max_results: int = 100,
         start_address: str | None = None,
+        align: int | None = None,
     ) -> dict[str, object]:
         try:
             compiled = memory_cache.compile_hex_pattern(hex_pattern)
@@ -267,18 +440,22 @@ def register_operation_tools(
         pat_len = compiled.length
         if not 1 <= max_results <= 1000:
             raise ToolInputError("max_results 必须在 1 到 1000 之间")
+        if align is not None:
+            if isinstance(align, bool) or not isinstance(align, int) or not 1 <= align <= 4096:
+                raise ToolInputError("align 必须是 1 到 4096 之间的整数")
         scan_limit = _MEMORY_SEARCH_SCAN_LIMIT
         existing_mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
         existing_mirror = (
             existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
         )
         if existing_mirror is not None:
-            fast_res = memory_cache.search_bytes_in_mirror(
+            fast_res = _search_mirror_aligned(
                 existing_mirror,
                 compiled,
                 start_address=start_address,
                 max_results=max_results,
                 scan_limit=scan_limit,
+                align=align,
             )
             if fast_res is not None:
                 return _enrich_memory_search_result(fast_res, workspace, program_id)
@@ -304,12 +481,13 @@ def register_operation_tools(
             else None
         )
         if mirror is not None:
-            mirror_res = memory_cache.search_bytes_in_mirror(
+            mirror_res = _search_mirror_aligned(
                 mirror,
                 compiled,
                 start_address=start_address,
                 max_results=max_results,
                 scan_limit=scan_limit,
+                align=align,
             )
             if mirror_res is not None:
                 return _enrich_memory_search_result(mirror_res, workspace, program_id, api=api)
@@ -399,15 +577,17 @@ def register_operation_tools(
                 cursor = offset
                 next_blk = cached_blocks[index + 1][0] if index + 1 < len(cached_blocks) else None
                 while (found := _find_in_buf(data, compiled, cursor, window_end)) >= 0:
-                    results.append(str(block_start.add(found)))
-                    if len(results) >= max_results:
-                        return _make_max_results_reply(
-                            block_start,
-                            next_blk,
-                            size,
-                            found,
-                            scanned + min(window_len, max(0, found + 1 - offset)),
-                        )
+                    hit_addr = block_start.add(found)
+                    if _matches_alignment(hit_addr, align):
+                        results.append(str(hit_addr))
+                        if len(results) >= max_results:
+                            return _make_max_results_reply(
+                                block_start,
+                                next_blk,
+                                size,
+                                found,
+                                scanned + min(window_len, max(0, found + 1 - offset)),
+                            )
                     cursor = found + 1
                 scanned += window_len
                 if window_end < size:
@@ -469,15 +649,17 @@ def register_operation_tools(
                 cursor = 0
                 while (found := _find_in_buf(data, compiled, cursor, len(data))) >= 0:
                     absolute = offset - len(carry) + found
-                    results.append(str(block_start.add(absolute)))
-                    if len(results) >= max_results:
-                        return _make_max_results_reply(
-                            block_start,
-                            next_blk,
-                            size,
-                            absolute,
-                            scanned + min(length, max(0, absolute + 1 - offset)),
-                        )
+                    hit_addr = block_start.add(absolute)
+                    if _matches_alignment(hit_addr, align):
+                        results.append(str(hit_addr))
+                        if len(results) >= max_results:
+                            return _make_max_results_reply(
+                                block_start,
+                                next_blk,
+                                size,
+                                absolute,
+                                scanned + min(length, max(0, absolute + 1 - offset)),
+                            )
                     cursor = found + 1
                 carry = data[-(pat_len - 1) :] if pat_len > 1 else b""
                 offset += length
@@ -606,11 +788,18 @@ def register_operation_tools(
             raise ToolInputError(str(error)) from error
         return {"mode": "functions", **outcome}
 
-    def analysis_cancel(analysis_job_id: str, force: bool = False) -> dict[str, str | None]:
+    def analysis_cancel(
+        analysis_job_id: str | None = None, force: bool = False
+    ) -> dict[str, str | None]:
+        if not isinstance(analysis_job_id, str) or not analysis_job_id.strip():
+            raise ToolInputError(
+                "analysis_cancel 缺少必填参数 analysis_job_id；请传入 args={'analysis_job_id': '<任务ID>'}"
+            )
+        job_id = analysis_job_id.strip()
         try:
-            return analysis_jobs.cancel(analysis_job_id, force=force)
+            return analysis_jobs.cancel(job_id, force=force)
         except TypeError:
-            return analysis_jobs.cancel(analysis_job_id)
+            return analysis_jobs.cancel(job_id)
 
     def data_type_get(program_id: str, path: str) -> dict[str, object]:
         program = workspace.get(program_id).getCurrentProgram()

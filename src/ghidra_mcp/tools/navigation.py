@@ -1,6 +1,7 @@
 """内存与函数的只读导航工具。"""
 
 from itertools import islice
+from pathlib import Path
 import re
 from typing import Any
 
@@ -72,6 +73,216 @@ def _is_memory_access_error(exc: BaseException) -> bool:
         if "MemoryAccessException" in cls.__name__:
             return True
     return False
+
+
+def _resolve_raw_program_file(workspace: Any, program_id: str, program: Any) -> Path | None:
+    source_of = getattr(workspace, "source_of", None)
+    store = getattr(workspace, "file_store", None) or getattr(workspace, "_file_store", None)
+    if callable(source_of) and store is not None:
+        try:
+            source = source_of(program_id)
+        except Exception:
+            source = None
+        if isinstance(source, dict) and source.get("file_id") and not source.get("member"):
+            blob_path_fn = getattr(store, "blob_path", None)
+            if callable(blob_path_fn):
+                try:
+                    candidate = Path(blob_path_fn(str(source["file_id"])))
+                    if candidate.is_file():
+                        return candidate
+                except Exception:
+                    pass
+    if program is not None:
+        get_exec = getattr(program, "getExecutablePath", None)
+        if callable(get_exec):
+            try:
+                exec_path = get_exec()
+                if exec_path:
+                    candidate = Path(str(exec_path))
+                    if candidate.is_file():
+                        return candidate
+            except Exception:
+                pass
+    return None
+
+
+def _read_from_ghidra_file_bytes(file_bytes_obj: Any, file_offset: int, length: int) -> bytes | None:
+    fb = file_bytes_obj
+    if fb is None:
+        return None
+    is_present = getattr(fb, "isPresent", None)
+    if callable(is_present):
+        try:
+            if not is_present():
+                return None
+            fb = fb.get()
+        except Exception:
+            return None
+    if fb is None:
+        return None
+    for method_name in ("getModifiedBytes", "getOriginalBytes"):
+        reader = getattr(fb, method_name, None)
+        if not callable(reader):
+            continue
+        try:
+            buf = bytearray(length)
+            count = reader(file_offset, buf)
+            if isinstance(count, int) and count > 0:
+                return bytes(buf[:count])
+        except Exception:
+            continue
+    return None
+
+
+def _try_raw_file_fallback(
+    workspace: Any,
+    program_id: str,
+    api: Any,
+    resolved: Any,
+    length: int,
+) -> bytes | None:
+    get_program = getattr(api, "getCurrentProgram", None)
+    program = None
+    if callable(get_program):
+        try:
+            program = get_program()
+        except Exception:
+            program = None
+
+    addr_off = _parse_addr_offset(resolved)
+    resolved_file_offset: int | None = None
+
+    if program is not None:
+        get_memory = getattr(program, "getMemory", None)
+        memory = None
+        if callable(get_memory):
+            try:
+                memory = get_memory()
+            except Exception:
+                memory = None
+        get_block = getattr(memory, "getBlock", None) if memory is not None else None
+        block = None
+        if callable(get_block):
+            try:
+                block = get_block(resolved)
+            except Exception:
+                block = None
+
+        if block is not None:
+            blk_start_off = None
+            get_start = getattr(block, "getStart", None)
+            if callable(get_start):
+                try:
+                    blk_start_off = _parse_addr_offset(get_start())
+                except Exception:
+                    blk_start_off = None
+
+            get_sources = getattr(block, "getSourceInfos", None)
+            if callable(get_sources):
+                try:
+                    sources = list(get_sources())
+                except Exception:
+                    sources = []
+                for info in sources:
+                    min_off: int | None = None
+                    max_off: int | None = None
+                    get_min = getattr(info, "getMinAddress", None)
+                    get_max = getattr(info, "getMaxAddress", None)
+                    if callable(get_min) and callable(get_max):
+                        try:
+                            min_off = _parse_addr_offset(get_min())
+                            max_off = _parse_addr_offset(get_max())
+                        except Exception:
+                            min_off = max_off = None
+                    if (
+                        addr_off is not None
+                        and min_off is not None
+                        and max_off is not None
+                        and not (min_off <= addr_off <= max_off)
+                    ):
+                        continue
+
+                    file_off: int | None = None
+                    get_fo = getattr(info, "getFileBytesOffset", None)
+                    if callable(get_fo):
+                        try:
+                            fo_val = int(get_fo(resolved))
+                            if fo_val >= 0:
+                                file_off = fo_val
+                        except TypeError:
+                            try:
+                                base_fo = int(get_fo())
+                                base_addr = min_off if min_off is not None else blk_start_off
+                                if (
+                                    base_fo >= 0
+                                    and addr_off is not None
+                                    and base_addr is not None
+                                    and addr_off >= base_addr
+                                ):
+                                    file_off = base_fo + (addr_off - base_addr)
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+
+                    if file_off is not None and file_off >= 0:
+                        get_fb = getattr(info, "getFileBytes", None)
+                        if callable(get_fb):
+                            try:
+                                fb_data = _read_from_ghidra_file_bytes(get_fb(), file_off, length)
+                                if fb_data:
+                                    return fb_data
+                            except Exception:
+                                pass
+                        resolved_file_offset = file_off
+                        break
+
+            if resolved_file_offset is None:
+                raw_fo = getattr(block, "file_offset", None)
+                if (
+                    isinstance(raw_fo, int)
+                    and raw_fo >= 0
+                    and addr_off is not None
+                    and blk_start_off is not None
+                    and addr_off >= blk_start_off
+                ):
+                    resolved_file_offset = raw_fo + (addr_off - blk_start_off)
+
+    file_path = _resolve_raw_program_file(workspace, program_id, program)
+    if file_path is None:
+        return None
+    try:
+        file_size = file_path.stat().st_size
+    except OSError:
+        return None
+
+    if resolved_file_offset is None and addr_off is not None:
+        image_base_off: int | None = None
+        if program is not None:
+            get_base = getattr(program, "getImageBase", None)
+            if callable(get_base):
+                try:
+                    image_base_off = _parse_addr_offset(get_base())
+                except Exception:
+                    image_base_off = None
+        if (
+            image_base_off is not None
+            and addr_off >= image_base_off
+            and (addr_off - image_base_off) < file_size
+        ):
+            resolved_file_offset = addr_off - image_base_off
+        elif 0 <= addr_off < file_size:
+            resolved_file_offset = addr_off
+
+    if resolved_file_offset is None or resolved_file_offset < 0 or resolved_file_offset >= file_size:
+        return None
+    try:
+        with file_path.open("rb") as handle:
+            handle.seek(resolved_file_offset)
+            raw = handle.read(length)
+        return raw if raw else None
+    except OSError:
+        return None
 
 
 def _new_pseudo_disassembler(program: Any) -> Any:
@@ -208,6 +419,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         interpret: bool = False,
         unit_size: int = 8,
         byte_order: str = "little",
+        file_fallback: bool = False,
     ) -> dict[str, object]:
         if not 1 <= length <= 1_048_576:
             raise ToolInputError("length 必须在 1 到 1048576 之间")
@@ -221,6 +433,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         mirror = existing_mirror_fn(program_id) if callable(existing_mirror_fn) else None
         resolved_text: str
         data: bytes
+        used_raw_file_fallback = False
         mirrored = (
             memory_cache.read_bytes_from_mirror(mirror, address, length)
             if mirror is not None
@@ -237,16 +450,36 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 raw_bytes = api.getBytes(resolved, length)
             except Exception as exc:
                 if _is_memory_access_error(exc):
-                    raise ToolInputError(
-                        f"无法读取内存：地址 {address} 超出已初始化内存范围或不可访问"
-                    ) from exc
-                raise
-            data = unsigned_bytes(raw_bytes)
+                    if file_fallback:
+                        fallback_data = _try_raw_file_fallback(
+                            workspace, program_id, api, resolved, length
+                        )
+                        if fallback_data is not None:
+                            data = fallback_data
+                            used_raw_file_fallback = True
+                        else:
+                            raise ToolInputError(
+                                f"无法读取内存：地址 {address} 超出已初始化内存范围或不可访问，且原始文件回退不可用"
+                            ) from exc
+                    else:
+                        raise ToolInputError(
+                            f"无法读取内存：地址 {address} 超出已初始化内存范围或不可访问"
+                        ) from exc
+                else:
+                    raise
+            else:
+                data = unsigned_bytes(raw_bytes)
         result: dict[str, object] = {
             "address": resolved_text,
             "length": len(data),
             "hex": data.hex(),
         }
+        if used_raw_file_fallback:
+            result["source"] = "raw_file_fallback"
+            result["warning"] = (
+                "Ghidra 内存读取失败（未初始化或不可访问），已从程序原始文件偏移回退读取字节，"
+                "可能与运行时或重定位后内存内容存在差异"
+            )
         if not interpret:
             return result
         complete_length = len(data) - (len(data) % unit_size)

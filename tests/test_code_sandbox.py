@@ -509,9 +509,9 @@ result = {
     ]
     assert out["result"]["triage_ns"] == ["triage.evaluate"]
 
-    # Internals on proxy callables remain completely inaccessible.
+    # Internals on proxy callables remain completely inaccessible
+    # (read-only ``__doc__`` is intentionally allowed on API callables, opt59).
     for blocked in (
-        "ghidra.decompile_function.__doc__",
         "ghidra.decompile_function.name",
         "ghidra.decompile_function.fn",
     ):

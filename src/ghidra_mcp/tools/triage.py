@@ -700,9 +700,16 @@ def register_triage_tools(
         names: list[str] | None = None,
         limit: int = 200,
         offset: int = 0,
+        max_symbols: int = 500,
     ) -> dict[str, Any]:
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+        if (
+            isinstance(max_symbols, bool)
+            or not isinstance(max_symbols, int)
+            or not 1 <= max_symbols <= _MAX_IMPORTS
+        ):
+            raise ToolInputError("max_symbols 必须在 1 到 20000 之间")
         if offset < 0:
             raise ToolInputError("offset 不得小于 0")
         if names is not None and (not names or len(names) > _MAX_NAMES):
@@ -713,6 +720,9 @@ def register_triage_tools(
         program_locks = getattr(analysis_jobs, "program_locks", None)
         hold_read = getattr(program_locks, "hold_read", None)
         wanted = None if names is None else {item.strip() for item in names}
+        # Unfiltered scans are bounded so a huge import table cannot stall the
+        # program read lock; callers narrow with ``names`` to go past the cap.
+        scan_cap = max_symbols if wanted is None else _MAX_IMPORTS
         entries: list[ImportEntry] = []
         truncated = False
         guard = hold_read(program_id) if callable(hold_read) else nullcontext()
@@ -728,7 +738,7 @@ def register_triage_tools(
                     crossbinary.name_variants(str(row["name"]))
                 ):
                     continue
-                if len(entries) >= _MAX_IMPORTS:
+                if len(entries) >= scan_cap:
                     truncated = True
                     break
                 entries.append(
@@ -760,6 +770,15 @@ def register_triage_tools(
             *(item.identifiers for item in siblings if crossbinary.same_arch(item, arch))
         )
         end = offset + limit
+        hint_payload = (
+            {
+                "truncated": True,
+                "max_symbols": max_symbols,
+                "hint": "导入表扫描已在 max_symbols 处截断；传入 names 精确查询或调大 max_symbols。",
+            }
+            if truncated and wanted is None
+            else {"truncated": truncated}
+        )
         return {
             "program_id": program_id,
             "format": format_name,
@@ -776,6 +795,7 @@ def register_triage_tools(
             + [{**item, "busy": True} for item in busy],
             "imports_total": len(entries),
             "imports_truncated": truncated,
+            **hint_payload,
             "resolved_total": len(resolved),
             "unresolved_total": len(unresolved),
             "offset": offset,
@@ -1035,7 +1055,7 @@ def register_triage_tools(
             "imports_resolve",
             """把程序导入的符号对到同一个压缩包里已打开的兄弟程序的导出，用来从应用的调用跳进框架或 .so 的实现。
 
-输入输出与副作用：输入程序会话（必须是用 program_open(file_id=<IPA 或 APK>, member=...) 打开的）、可选 names（符号名列表，Mach-O 带或不带前导下划线均可，缺省处理全部导入，最多 20000 个）、limit（1 到 1000，默认 200）与 offset；兄弟程序是以同一个压缩包 file_id 与不同 member 打开的其余会话（IPA 的主程序与 Frameworks 里的框架，APK 的各个 lib/<abi>/*.so），正在分析的兄弟被跳过并标 busy；只在与本程序同架构（处理器与指针宽度相同，APK 不跨 ABI）的兄弟里查找，其余标 same_arch=false；对每个导入在兄弟的全局符号里按名字（含 Mach-O 下划线写法）查找导出，Objective-C 类导入 _OBJC_CLASS_$_X 同样解析（kind=objc_class，给出类对象符号地址）；返回 siblings、导入与已解析数量、resolved（每个导入的名字、所属库、导入地址、kind 与命中列表：program_id、member、地址、符号、函数名，库名与兄弟文件名相符的 library_matched 排在前面）、未解析名字（缺省只给前 50 个）、names 里不是导入的 names_not_imported，以及依赖库（Mach-O 的 LC_LOAD_DYLIB、ELF 的 DT_NEEDED）里还没有打开的 linked_libraries_not_open（系统库不列），提示该先打开哪些成员；只读，不修改任何程序，只在名字查找时读取兄弟的符号表。
+输入输出与副作用：输入程序会话（必须是用 program_open(file_id=<IPA 或 APK>, member=...) 打开的）、可选 names（符号名列表，Mach-O 带或不带前导下划线均可，缺省时有界扫描前 max_symbols 个导入（默认 500，最大 20000，超出返回 truncated=true 与 hint，避免大型二进制长时间占用读锁），传入 names 时最多 20000 个）、limit（1 到 1000，默认 200）与 offset；兄弟程序是以同一个压缩包 file_id 与不同 member 打开的其余会话（IPA 的主程序与 Frameworks 里的框架，APK 的各个 lib/<abi>/*.so），正在分析的兄弟被跳过并标 busy；只在与本程序同架构（处理器与指针宽度相同，APK 不跨 ABI）的兄弟里查找，其余标 same_arch=false；对每个导入在兄弟的全局符号里按名字（含 Mach-O 下划线写法）查找导出，Objective-C 类导入 _OBJC_CLASS_$_X 同样解析（kind=objc_class，给出类对象符号地址）；返回 siblings、导入与已解析数量、resolved（每个导入的名字、所属库、导入地址、kind 与命中列表：program_id、member、地址、符号、函数名，库名与兄弟文件名相符的 library_matched 排在前面）、未解析名字（缺省只给前 50 个）、names 里不是导入的 names_not_imported，以及依赖库（Mach-O 的 LC_LOAD_DYLIB、ELF 的 DT_NEEDED）里还没有打开的 linked_libraries_not_open（系统库不列），提示该先打开哪些成员；只读，不修改任何程序，只在名字查找时读取兄弟的符号表。
 
 何时使用：在应用里看到对 _ProbeAdd、某个 Objective-C 类或某个 JNI 依赖库函数的调用、想跳到框架或 .so 里的实现时调用，拿到 program_id 与地址后用 decompile_function 阅读；先用 program_list 的 parent_file_id 确认同组成员都已打开，还没打开的按 linked_libraries_not_open 提示补开；只想列导入表时改用 imports_exports_list。
 """,

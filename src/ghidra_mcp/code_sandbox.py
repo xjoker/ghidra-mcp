@@ -68,6 +68,87 @@ class SandboxTimeoutError(SandboxError):
     """Raised when a script exceeds its wall-clock ``timeout_seconds`` limit."""
 
 
+# Built-in runtime exception types raised by user-script code whose message is
+# annotated with the offending script line number and source snippet.  Only
+# exact types are annotated (subclasses such as ``ToolInputError`` keep their
+# original message contract untouched).
+_LINENO_ANNOTATE_TYPES: frozenset[type[BaseException]] = frozenset(
+    {
+        TypeError,
+        ValueError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        ZeroDivisionError,
+        NameError,
+        UnboundLocalError,
+        OverflowError,
+        LookupError,
+        ArithmeticError,
+        UnicodeError,
+    }
+)
+_LINENO_ATTR = "_sandbox_script_lineno"
+_LINENO_DONE_ATTR = "_sandbox_script_lineno_done"
+_SNIPPET_MAX_CHARS = 120
+_MAX_STEPS_HINT = (
+    "Hint: avoid iterating thousands of instructions in Python; use "
+    "ghidra.disassemble_range(..., filter_pattern=...) or "
+    "ghidra.inspect(program_id, kind='call_sites', target=...) to filter natively."
+)
+
+
+def _mark_exc_lineno(exc: BaseException, node: ast.AST) -> None:
+    """Record the innermost script statement that raised ``exc`` (first wins)."""
+    if type(exc) not in _LINENO_ANNOTATE_TYPES:
+        return
+    if getattr(exc, _LINENO_ATTR, None) is not None:
+        return
+    lineno = getattr(node, "lineno", None)
+    if not isinstance(lineno, int):
+        return
+    try:
+        setattr(exc, _LINENO_ATTR, (lineno, node))
+    except (AttributeError, TypeError):
+        pass
+
+
+def _script_snippet(lineno: int, node: ast.AST, source_lines: list[str] | None) -> str:
+    text = ""
+    if source_lines is not None and 1 <= lineno <= len(source_lines):
+        text = source_lines[lineno - 1].strip()
+    if not text:
+        try:
+            unparsed = ast.unparse(node)
+        except Exception:  # pragma: no cover - defensive
+            unparsed = ""
+        text = unparsed.strip().splitlines()[0].strip() if unparsed.strip() else ""
+    text = " ".join(text.split())
+    if len(text) > _SNIPPET_MAX_CHARS:
+        text = text[: _SNIPPET_MAX_CHARS - 3] + "..."
+    return text
+
+
+def _annotate_exc_lineno(exc: BaseException, source_lines: list[str] | None) -> None:
+    """Rewrite ``exc`` message in place to include script line + snippet."""
+    marker = getattr(exc, _LINENO_ATTR, None)
+    if marker is None or getattr(exc, _LINENO_DONE_ATTR, False):
+        return
+    lineno, node = marker
+    snippet = _script_snippet(lineno, node, source_lines)
+    if isinstance(exc, KeyError) and len(exc.args) == 1:
+        original = repr(exc.args[0])
+    else:
+        original = str(exc)
+    where = f"line {lineno}" + (f" (`{snippet}`)" if snippet else "")
+    message = f"{type(exc).__name__} at {where}: {original}"
+    try:
+        exc.args = (message,)
+        setattr(exc, _LINENO_DONE_ATTR, True)
+    except (AttributeError, TypeError):  # pragma: no cover - defensive
+        pass
+
+
 _MAX_CALL_DEPTH = 32
 _MAX_AST_DEPTH = 128
 _MAX_REGEX_PATTERN_LEN = 2_000
@@ -532,6 +613,41 @@ class _ApiCallable:
                             break
         return translated
 
+    def doc_summary(self) -> str:
+        """Sanitized read-only ``signature — summary`` string for introspection."""
+        sig_line = self._signature_hint()
+        if not sig_line.startswith(self.name):
+            short = self.name.rsplit(".", 1)[-1]
+            if sig_line.startswith(short + "("):
+                sig_line = self.name.rsplit(".", 1)[0] + "." + sig_line
+        summary = ""
+        doc_src = self._doc if isinstance(self._doc, str) and self._doc.strip() else None
+        if doc_src is None:
+            raw = getattr(self.fn, "__doc__", None)
+            doc_src = raw if isinstance(raw, str) and raw.strip() else None
+        if doc_src is not None:
+            for line in doc_src.strip().splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped == sig_line or (
+                    "(" in stripped and stripped.split("(", 1)[0].endswith(self.name.rsplit(".", 1)[-1])
+                ):
+                    # Signature-like line; strip it but keep any trailing summary.
+                    for sep in (" — ", " - ", " -- "):
+                        if sep in stripped:
+                            summary = stripped.split(sep, 1)[1].strip()
+                            break
+                    if summary:
+                        break
+                    continue
+                summary = stripped
+                break
+        summary = " ".join(summary.split())
+        if len(summary) > 200:
+            summary = summary[:197] + "..."
+        return f"{sig_line} — {summary}" if summary else sig_line
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._evaluator.check_timeout()
         effective_kwargs = self._translate_kwargs(args, kwargs)
@@ -890,7 +1006,13 @@ def _validate_ast(tree: ast.AST) -> None:
                     )
             return
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_") and node.attr != "__name__":
+            # ``__doc__`` is only statically permitted for reads; the runtime
+            # evaluator restricts it to sandbox API callables.
+            if (
+                node.attr.startswith("_")
+                and node.attr != "__name__"
+                and not (node.attr == "__doc__" and isinstance(node.ctx, ast.Load))
+            ):
                 raise SandboxSecurityError(
                     f"Access to private attribute '{node.attr}' is forbidden"
                 )
@@ -1100,6 +1222,7 @@ class _SandboxEvaluator:
         self._max_str_chars = max(limits.max_output_chars * 4, limits.max_collection_items, 65_536)
         self._lock = threading.Lock()
         self._thread_local = threading.local()
+        self._source_lines: list[str] | None = None
         self._steps = 0
         self._start_time = time.monotonic()
         self._deadline = self._start_time + limits.timeout_seconds
@@ -1394,6 +1517,7 @@ class _SandboxEvaluator:
             "falsify": (("artifact_falsify",), "target", True),
             "deobfuscate": (("ollvm_deobfuscate",), "address", True),
             "symbols": (("symbols_list",), "contains", True),
+            "call_sites": (("inspect_call_sites",), "address", True),
         }
         if "inspect" not in ghidra_entries and any(
             cand in ghidra_entries
@@ -1424,6 +1548,14 @@ class _SandboxEvaluator:
                         f"No backing tool available for ghidra.inspect(kind='{kind}')"
                     )
                 accepted = target_callable._accepted_params
+                if (
+                    kind == "call_sites"
+                    and target_param is not None
+                    and accepted
+                    and target_param not in accepted
+                    and "target" in accepted
+                ):
+                    target_param = "target"
                 call_kwargs = dict(extra)
                 if (
                     "args" in call_kwargs
@@ -1577,7 +1709,8 @@ class _SandboxEvaluator:
         if current > self.limits.max_steps:
             raise SandboxError(
                 f"Execution exceeded max_steps limit "
-                f"(steps={current}, max_steps={self.limits.max_steps})"
+                f"(steps={current}, max_steps={self.limits.max_steps}). "
+                f"{_MAX_STEPS_HINT}"
             )
         if current % _TIMEOUT_CHECK_STRIDE == 0:
             self.check_timeout()
@@ -2319,8 +2452,11 @@ class _SandboxEvaluator:
                     if not k.startswith("_")
                 )
             if isinstance(name, _ApiCallable):
-                lookup_name = name.name
-            elif isinstance(name, _SafeBuiltin):
+                for key in (name.name, name.name.split(".", 1)[-1]):
+                    if key in self._api_docs:
+                        return self._api_docs[key]
+                return name.doc_summary()
+            if isinstance(name, _SafeBuiltin):
                 lookup_name = name.name
             elif isinstance(name, str):
                 lookup_name = name
@@ -3982,7 +4118,12 @@ class _SandboxEvaluator:
             for stmt in tree.body:
                 if isinstance(stmt, ast.Expr):
                     self._step()
-                    last_expr_value = self._eval_expr(stmt.value, module_scope)
+                    try:
+                        last_expr_value = self._eval_expr(stmt.value, module_scope)
+                    except Exception as exc:
+                        if type(exc) in _LINENO_ANNOTATE_TYPES:
+                            _mark_exc_lineno(exc, stmt)
+                        raise
                 else:
                     last_expr_value = None
                     self._exec_stmt(stmt, module_scope)
@@ -3992,6 +4133,10 @@ class _SandboxEvaluator:
             raise SandboxError("'break' outside loop") from exc
         except _ContinueSignal as exc:
             raise SandboxError("'continue' outside loop") from exc
+        except Exception as exc:
+            if type(exc) in _LINENO_ANNOTATE_TYPES:
+                _annotate_exc_lineno(exc, self._source_lines)
+            raise
 
         if "result" in module_scope.values:
             return module_scope.values["result"]
@@ -4102,6 +4247,14 @@ class _SandboxEvaluator:
     # ------------------------------------------------------------------
 
     def _exec_stmt(self, stmt: ast.stmt, scope: _Scope) -> None:
+        try:
+            self._exec_stmt_inner(stmt, scope)
+        except Exception as exc:
+            if type(exc) in _LINENO_ANNOTATE_TYPES:
+                _mark_exc_lineno(exc, stmt)
+            raise
+
+    def _exec_stmt_inner(self, stmt: ast.stmt, scope: _Scope) -> None:
         self._step()
 
         if isinstance(stmt, ast.Expr):
@@ -4488,6 +4641,13 @@ class _SandboxEvaluator:
             return self._eval_expr(expr.orelse, scope)
 
         if isinstance(expr, ast.Attribute):
+            if expr.attr == "__doc__":
+                obj = self._eval_expr(expr.value, scope)
+                if isinstance(obj, _ApiCallable):
+                    return obj.doc_summary()
+                raise SandboxSecurityError(
+                    f"Access to private attribute '{expr.attr}' is forbidden"
+                )
             if expr.attr == "__name__":
                 obj = self._eval_expr(expr.value, scope)
                 if isinstance(obj, _SafeType):
@@ -4851,6 +5011,7 @@ def execute_sandbox_script(
         parallel_workers=parallel_workers,
         limits=effective_limits,
     )
+    evaluator._source_lines = code.splitlines()
     with audit_sandbox_execution(), obs_span("sandbox.exec") as sandbox_span:
         try:
             raw_result = evaluator.execute(tree)

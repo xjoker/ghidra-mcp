@@ -879,7 +879,16 @@ async def _dispatch_jadx_action(
 
     if act == "status":
         probe_timeout = eff_timeout if eff_timeout is not None else 1.5
-        return await plugin.health_check(timeout_seconds=probe_timeout)
+        hc = await plugin.health_check(timeout_seconds=probe_timeout, file_store=file_store)
+        eff_load_token = _pick(None, "load_token")
+        eff_status_sha = _pick(sha256, "sha256", _pick(None, "apk_sha256"))
+        if eff_load_token is not None or eff_status_sha is not None:
+            hc = dict(hc)
+            hc["load_status"] = plugin.get_load_status(
+                load_token=str(eff_load_token) if eff_load_token is not None else None,
+                sha256=str(eff_status_sha) if eff_status_sha is not None else None,
+            )
+        return hc
 
     eff_program_id = _pick(program_id, "program_id")
     eff_file_id = _pick(file_id, "file_id")
@@ -1525,10 +1534,61 @@ async def _dispatch_jadx_action(
 
             if isinstance(lit_res, Exception) and isinstance(xml_res, Exception):
                 raise lit_res
-            combined: dict[str, Any] = (
-                dict(lit_res) if isinstance(lit_res, Mapping) else {"ok": True, "matches": []}
-            )
-            if isinstance(xml_res, Mapping) and xml_res.get("ok") is not False:
+
+            def _side_failed(value: Any) -> bool:
+                return isinstance(value, Exception) or (
+                    isinstance(value, Mapping) and value.get("ok") is False
+                )
+
+            def _describe_side_error(value: Any) -> tuple[dict[str, Any], str]:
+                if isinstance(value, Exception):
+                    err_type = type(value).__name__
+                    return {"error": err_type, "type": err_type}, err_type
+                if isinstance(value, Mapping):
+                    status_str = str(value.get("status") or "").strip() or None
+                    err_val = value.get("error") or value.get("reason") or status_str or "request_failed"
+                    info: dict[str, Any] = {"error": str(err_val)}
+                    if status_str:
+                        info["status"] = status_str
+                    if value.get("http_status") is not None:
+                        info["http_status"] = value.get("http_status")
+                    if value.get("retry_after_seconds") is not None:
+                        info["retry_after_seconds"] = value.get("retry_after_seconds")
+                    return info, str(err_val)
+                return {"error": "unexpected_response"}, "unexpected_response"
+
+            lit_failed = _side_failed(lit_res)
+            xml_failed = _side_failed(xml_res)
+
+            errors: dict[str, Any] = {}
+            warnings: list[str] = []
+            if lit_failed:
+                lit_err_info, lit_err_label = _describe_side_error(lit_res)
+                errors["string_literals"] = lit_err_info
+                warnings.append(f"string_literals search failed ({lit_err_label}); returning partial results")
+            if xml_failed:
+                xml_err_info, xml_err_label = _describe_side_error(xml_res)
+                errors["resource_strings"] = xml_err_info
+                warnings.append(f"resource_strings search failed ({xml_err_label}); returning partial results")
+
+            if lit_failed and xml_failed:
+                combined = dict(lit_res) if isinstance(lit_res, Mapping) else dict(xml_res)  # type: ignore[arg-type]
+                combined["ok"] = False
+                combined.setdefault("matches", [])
+                combined["resource_strings"] = []
+                combined["errors"] = errors
+                combined["warnings"] = warnings
+                return combined
+
+            if not lit_failed and isinstance(lit_res, Mapping):
+                combined = dict(lit_res)
+                combined.setdefault("ok", True)
+            else:
+                combined = {"ok": True, "matches": []}
+                if isinstance(xml_res, Mapping) and xml_res.get("instance_id") is not None:
+                    combined["instance_id"] = xml_res.get("instance_id")
+
+            if not xml_failed and isinstance(xml_res, Mapping):
                 combined["resource_strings"] = (
                     xml_res.get("strings")
                     or xml_res.get("matches")
@@ -1537,6 +1597,11 @@ async def _dispatch_jadx_action(
                 )
             else:
                 combined["resource_strings"] = []
+
+            if errors:
+                combined["partial"] = True
+                combined["errors"] = errors
+                combined["warnings"] = warnings
             return combined
 
         search_in_map = {

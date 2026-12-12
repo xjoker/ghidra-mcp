@@ -19,7 +19,7 @@ x-delamain-common: &delamain-common
     JADX_INTERNAL_TOKEN: ${GHIDRA_MCP_JADX_TOKEN:?GHIDRA_MCP_JADX_TOKEN must be set}
     DELAMAIN_HEAP_PERCENT: "75"
     DELAMAIN_WARMUP_ON_START: ${DELAMAIN_WARMUP_ON_START:-true}
-  mem_limit: 12g
+  mem_limit: 16g
   restart: unless-stopped
   logging:
     driver: json-file

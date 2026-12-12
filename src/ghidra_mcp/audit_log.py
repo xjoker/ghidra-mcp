@@ -42,6 +42,19 @@ _STOP_SENTINEL = object()
 _ERROR_PAYLOAD_STATUSES = frozenset({"invalid_request", "sample_fault", "error", "timeout"})
 _TIMEOUT_ERROR_TYPES = frozenset({"TimeoutError", "SandboxTimeoutError", "FutureTimeoutError"})
 
+# Errors raised by the tool itself: the request reached the tool cleanly over HTTP/MCP.
+_APPLICATION_ERROR_TYPES = frozenset(
+    {
+        "ToolInputError",
+        "SandboxError",
+        "SandboxSecurityError",
+        "SandboxTimeoutError",
+        "ProgramBusyError",
+        "ValueError",
+        "TypeError",
+    }
+)
+
 _SENSITIVE_KEY_PARTS = ("token", "secret", "password", "auth", "cookie", "api_key", "apikey")
 _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+\S+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
@@ -194,7 +207,7 @@ def classify_audit_statuses(
     """Compute layered ``(transport_status, execution_status, analysis_status)``."""
     del error_message
     is_exception = status != "ok" or bool(error_type)
-    transport_status = "error" if is_exception else "ok"
+    transport_status = "error" if is_exception and error_type not in _APPLICATION_ERROR_TYPES else "ok"
 
     payload = outputs if isinstance(outputs, Mapping) else None
     payload_status = str(payload.get("status") or "").strip().lower() if payload is not None else ""

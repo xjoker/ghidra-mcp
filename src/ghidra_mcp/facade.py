@@ -1156,6 +1156,8 @@ def build_facade_registry(
         filter_pattern: str | None = None,
         context_lines: int | None = None,
         length_bytes: int | None = None,
+        max_sites: int | None = None,
+        limit: int | None = None,
         args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
@@ -1193,6 +1195,8 @@ def build_facade_registry(
                             filter_pattern=filter_pattern,
                             context_lines=context_lines,
                             length_bytes=length_bytes,
+                            max_sites=max_sites,
+                            limit=limit,
                             args=args,
                         )
                         if isinstance(res, dict):
@@ -1296,7 +1300,23 @@ def build_facade_registry(
                 lb_val = call_kwargs.pop("length_bytes")
                 if "length" not in call_kwargs:
                     call_kwargs["length"] = lb_val
+        if kind == "call_sites":
+            eff_sites = max_sites if max_sites is not None else limit
+            if eff_sites is not None:
+                existing = call_kwargs.get("max_sites")
+                if existing is not None and existing != eff_sites:
+                    raise ToolInputError(
+                        "inspect 参数冲突：顶层 max_sites/limit 与 args['max_sites'] 同时传入且值不同，请只在一处提供"
+                    )
+                call_kwargs["max_sites"] = eff_sites
         if kind == "memory":
+            if length_bytes is not None:
+                existing_len = call_kwargs.get("length")
+                if existing_len is not None and existing_len != length_bytes:
+                    raise ToolInputError(
+                        "inspect 参数冲突：顶层 length_bytes 与 args['length'] 同时传入且值不同，请只在一处提供"
+                    )
+                call_kwargs["length"] = length_bytes
             if "size" in call_kwargs and "size" not in params:
                 size_val = call_kwargs.pop("size")
                 if "length" not in call_kwargs:
@@ -1669,7 +1689,8 @@ def build_facade_registry(
                 "底层细节检查入口（支持批量 target <=32）。\n\n"
                 "输入输出与副作用：输入 program_id、kind（function/instructions/disassemble/pcode/memory/data/"
                 "variables/macho/elf/pe/swift_demangle/data_type/falsify/deobfuscate/call_sites/help）、"
-                "可选 target（function/memory/instructions/disassemble/data 支持列表 <=32 并发隔离返回）与 args；只读。\n\n"
+                "可选 target（function/memory/instructions/disassemble/data 支持列表 <=32 并发隔离返回）、顶层 length_bytes（memory/disassemble）、"
+                "call_sites 的 max_sites/limit、disassemble 的 filter_pattern 与 args；只读。\n\n"
                 "何时使用：核对指令/平坦反汇编/P-code/原始内存/数据结构/二进制头或 Swift demangle 时调用；不确定参数传 kind='help'。"
             ),
             handler=inspect_tool,
@@ -1730,7 +1751,7 @@ def build_facade_registry(
                     else ""
                 )
                 + "parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；"
-                "地址参数均支持 '0x...' 字符串或 Python int，返回值固定为 JSON 对象 {result, stdout, steps, ...}；调用写 API 会修改程序。\n\n"
+                "地址参数均支持 '0x...' 字符串或 Python int，返回值固定为 JSON 对象 {result, logs, steps, ...}；调用写 API 会修改程序。\n\n"
                 "何时使用：多步过滤、跨表关联、并发反编译或批量写回时优先使用；"
                 "例：`parallel(lambda a: ghidra.decompile(pid, a), addrs[:16], ignore_errors=True)`；"
                 + (
@@ -1904,8 +1925,18 @@ def build_facade_registry(
             mode: str | None = None,
             instance_id: str | None = None,
             timeout_seconds: float | None = None,
+            target_reg: str | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
+            merged_args = _copy_args(args)
+            if target_reg is not None:
+                existing_reg = merged_args.get("target_reg")
+                if existing_reg is not None and existing_reg != target_reg:
+                    raise ToolInputError(
+                        "sym_analyze 参数冲突：顶层 target_reg 与 args['target_reg'] 同时传入且值不同，请只在一处提供"
+                    )
+                merged_args["target_reg"] = target_reg
+            args = merged_args
             call_kwargs: dict[str, Any] = {
                 "action": action,
                 "program_id": program_id,
@@ -1978,8 +2009,18 @@ def build_facade_registry(
             length: int | None = None,
             arch: str | None = None,
             timeout_seconds: float | None = None,
+            target_reg: str | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
+            merged_args = _copy_args(args)
+            if target_reg is not None:
+                existing_reg = merged_args.get("target_reg")
+                if existing_reg is not None and existing_reg != target_reg:
+                    raise ToolInputError(
+                        "sym_analyze 参数冲突：顶层 target_reg 与 args['target_reg'] 同时传入且值不同，请只在一处提供"
+                    )
+                merged_args["target_reg"] = target_reg
+            args = merged_args
             call_kwargs: dict[str, Any] = {
                 "action": action,
                 "program_id": program_id,

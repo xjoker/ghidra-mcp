@@ -281,12 +281,14 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
 
     def imports_exports_list(
         program_id: str,
-        kind: Literal["imports", "libraries", "exports"] = "imports",
+        kind: Literal["imports", "libraries", "exports"] | None = "imports",
         library: str | None = None,
         contains: str | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> list[dict[str, object]]:
+        if kind is None or (isinstance(kind, str) and not kind.strip()):
+            kind = "imports"
         if kind not in {"imports", "libraries", "exports"}:
             raise ToolInputError("kind 必须是 imports、libraries 或 exports")
         program = workspace.get(program_id).getCurrentProgram()

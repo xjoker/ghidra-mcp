@@ -97,6 +97,20 @@ class StorageRootLock:
             os.close(fd)
 
 
+DEFAULT_KEEP_ALIVE_SECONDS = 65
+
+
+def keep_alive_seconds() -> int:
+    """HTTP keep-alive idle timeout; ``GHIDRA_MCP_KEEP_ALIVE_SECONDS`` overrides the default."""
+
+    raw = os.environ.get("GHIDRA_MCP_KEEP_ALIVE_SECONDS", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_KEEP_ALIVE_SECONDS
+    except ValueError:
+        return DEFAULT_KEEP_ALIVE_SECONDS
+    return value if value > 0 else DEFAULT_KEEP_ALIVE_SECONDS
+
+
 @dataclass(slots=True)
 class MCPService:
     settings: Settings
@@ -134,13 +148,37 @@ class MCPService:
 
         with self._sigterm_handling():
             try:
-                self.app.run(transport="streamable-http")
+                self._serve_http()
             finally:
                 self._draining.set()
                 _LOGGER.info("shutdown: transport stopped; draining running tool calls")
                 self.shutdown()
         if self._terminate_requested.is_set():
             raise SystemExit(_SIGTERM_EXIT_STATUS)
+
+    def _serve_http(self) -> None:
+        """Serve streamable HTTP with a long uvicorn keep-alive (avoids ECONNRESET on idle reuse)."""
+
+        app = self.app
+        build = getattr(app, "streamable_http_app", None)
+        settings = getattr(app, "settings", None)
+        if not callable(build) or settings is None:
+            app.run(transport="streamable-http")
+            return
+        import anyio
+        import uvicorn
+
+        async def _serve() -> None:
+            config = uvicorn.Config(
+                build(),
+                host=settings.host,
+                port=settings.port,
+                log_level=str(settings.log_level).lower(),
+                timeout_keep_alive=keep_alive_seconds(),
+            )
+            await uvicorn.Server(config).serve()
+
+        anyio.run(_serve)
 
     def shutdown(self) -> None:
         """Cancel analysis, drain running calls, close all programs, release the storage lock.

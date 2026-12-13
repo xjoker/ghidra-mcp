@@ -352,8 +352,8 @@ def _resolve_wasm_input(
     if provided > 1:
         raise ToolInputError("file_id、program_id、wasm_base64 和 wasm_path 请只提供一项")
 
-    max_bytes = plugin.config.max_input_bytes
-    mount = PurePosixPath(plugin.config.files_mount)
+    max_bytes = int(getattr(getattr(plugin, "config", None), "max_input_bytes", 33554432))
+    mount = PurePosixPath(str(getattr(getattr(plugin, "config", None), "files_mount", "/files")))
 
     if eff_b64 is not None:
         compact_b64 = re.sub(r"\s+", "", eff_b64)
@@ -583,12 +583,21 @@ async def _dispatch_wasm_action(
 
     if clean_action == "status":
         probe_timeout = eff_timeout if eff_timeout is not None else DEFAULT_HEALTH_TIMEOUT_SECONDS
-        health = await plugin.health_check(timeout_seconds=probe_timeout)
+        health_fn = getattr(plugin, "health_check", None)
+        if callable(health_fn):
+            health = await health_fn(timeout_seconds=probe_timeout)
+            stats_payload = health["stats"]
+            workers_payload = health["workers"]
+        else:
+            stats_fn = getattr(plugin, "stats", None)
+            stats_payload = stats_fn() if callable(stats_fn) else {"enabled": bool(getattr(plugin, "enabled", False))}
+            workers_payload = stats_payload.get("worker_slots", [])
         return {
             "ok": True,
             "action": "status",
-            "stats": health["stats"],
-            "workers": health["workers"],
+            "stats": stats_payload,
+            "workers": workers_payload,
+            **({k: v for k, v in stats_payload.items() if k not in {"ok", "action", "stats", "workers"}} if isinstance(stats_payload, Mapping) else {}),
         }
 
     input_payload = await asyncio.to_thread(

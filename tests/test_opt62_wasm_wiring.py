@@ -75,7 +75,13 @@ class _DuckWasmPlugin:
             "p95_latency_ms": 28.0,
         }
 
-    def run_job(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def run_job(
+        self,
+        action: str,
+        payload: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
         self.calls.append((action, dict(payload)))
         return {"ok": True, "action": action, "echo": payload}
 

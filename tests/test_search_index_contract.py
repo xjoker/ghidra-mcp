@@ -151,9 +151,13 @@ def test_strings_list_never_touches_program_db_in_busy_bypass(
             assert len(rows) == 1
             assert rows[0]["value"] == "hello_mirror_string"
 
-            # Even if the mirror disappears mid-bypass, must return [] and NEVER touch ProgramDB.
+            # Even if the mirror disappears mid-bypass, must return explicit building status and NEVER touch ProgramDB.
             ws._mirror = None
-            assert strings_list("p1", contains="hello_mirror") == []
+            building_res = strings_list("p1", contains="hello_mirror")
+            assert isinstance(building_res, dict)
+            assert building_res["index_status"] == "building"
+            assert building_res["partial"] is True
+            assert building_res["strings"] == []
         finally:
             _IN_BUSY_BYPASS.reset(token)
         assert not ensure_called

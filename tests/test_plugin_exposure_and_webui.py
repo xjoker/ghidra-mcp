@@ -118,10 +118,10 @@ def test_strict_conditional_plugin_exposure_all_four_combinations(
 
     internal_tools = registry.internal_registry.all_tools()
     if unidbg_enabled:
-        assert len(internal_tools) == 87
+        assert len(internal_tools) == 88
         assert registry.internal_registry.get("unidbg_emulate") is not None
     else:
-        assert len(internal_tools) == 86
+        assert len(internal_tools) == 87
         assert registry.internal_registry.get("unidbg_emulate") is None
 
     app = create_mcp_app(
@@ -393,11 +393,11 @@ def test_api_dashboard_works_without_auth_when_unconfigured(transfer: Any) -> No
 @pytest.mark.parametrize(
     ("triage_enabled", "unidbg_enabled", "jadx_enabled", "expected_count", "expected_internal", "expected_extras"),
     [
-        (False, False, False, 9, 86, []),
-        (False, False, True, 10, 87, ["jadx_analyze"]),
-        (True, False, True, 11, 87, ["jadx_analyze", "triage"]),
-        (False, True, True, 11, 88, ["emulate", "jadx_analyze"]),
-        (True, True, True, 12, 88, ["emulate", "jadx_analyze", "triage"]),
+        (False, False, False, 9, 87, []),
+        (False, False, True, 10, 88, ["jadx_analyze"]),
+        (True, False, True, 11, 88, ["jadx_analyze", "triage"]),
+        (False, True, True, 11, 89, ["emulate", "jadx_analyze"]),
+        (True, True, True, 12, 89, ["emulate", "jadx_analyze", "triage"]),
     ],
 )
 def test_strict_conditional_jadx_plugin_exposure(
@@ -1418,9 +1418,9 @@ def test_disassemble_range_read_lock_and_rb141_rows_49_54_56(tmp_path: Path) -> 
         "expected_extras",
     ),
     [
-        (False, False, False, False, 9, 86, []),
-        (False, False, False, True, 10, 87, ["sym_analyze"]),
-        (True, True, True, True, 13, 89, ["emulate", "jadx_analyze", "sym_analyze", "triage"]),
+        (False, False, False, False, 9, 87, []),
+        (False, False, False, True, 10, 88, ["sym_analyze"]),
+        (True, True, True, True, 13, 90, ["emulate", "jadx_analyze", "sym_analyze", "triage"]),
     ],
 )
 def test_strict_conditional_symexec_plugin_exposure(

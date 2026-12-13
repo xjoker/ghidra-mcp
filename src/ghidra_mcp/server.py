@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 from threading import Condition, Lock
+from collections.abc import Mapping
 from time import monotonic, time as wall_time
 from typing import Any, Callable, Iterable
 
@@ -49,6 +50,7 @@ from .observability import (
     record_enrich_ms,
     record_lock_wait_ms,
     record_sub_tool,
+    record_sub_tool_ms,
     span as obs_span,
     start_timing_scope,
 )
@@ -690,6 +692,7 @@ class InternalToolRunner:
         call_kwargs = dict(kwargs or {})
         enricher = post_unlock_enricher or tool.post_unlock_enricher
         record_sub_tool(name)
+        t_sub_core: float | None = None
         try:
             ensure_context_class_loader()
         except Exception:  # noqa: BLE001
@@ -705,7 +708,9 @@ class InternalToolRunner:
                 try:
                     result = tool.handler(**call_kwargs)
                 finally:
-                    record_core_ms((monotonic() - t_core) * 1000.0)
+                    t_sub_core = (monotonic() - t_core) * 1000.0
+                    record_core_ms(t_sub_core)
+                    record_sub_tool_ms(name, t_sub_core)
         else:
             program_id = _program_id_argument(tool, (), call_kwargs)
             guard = self._program_guard
@@ -726,7 +731,9 @@ class InternalToolRunner:
                                 result = tool.handler(**call_kwargs)
                             finally:
                                 _IN_BUSY_BYPASS.reset(token)
-                                record_core_ms((monotonic() - t_core) * 1000.0)
+                                t_sub_core = (monotonic() - t_core) * 1000.0
+                                record_core_ms(t_sub_core)
+                                record_sub_tool_ms(name, t_sub_core)
                         bypassed = True
                     else:
                         raise
@@ -746,7 +753,9 @@ class InternalToolRunner:
                                 _IN_BUSY_BYPASS.reset(token)
                             except ValueError:
                                 pass
-                            record_core_ms((monotonic() - t_core) * 1000.0)
+                            t_sub_core = (monotonic() - t_core) * 1000.0
+                            record_core_ms(t_sub_core)
+                            record_sub_tool_ms(name, t_sub_core)
                 else:
                     is_read = _uses_read_lock(tool)
                     if is_read:
@@ -781,7 +790,9 @@ class InternalToolRunner:
                                     guard(program_id)
                                 result = tool.handler(**call_kwargs)
                             finally:
-                                record_core_ms((monotonic() - t_core) * 1000.0)
+                                t_sub_core = (monotonic() - t_core) * 1000.0
+                                record_core_ms(t_sub_core)
+                                record_sub_tool_ms(name, t_sub_core)
 
         if enricher is not None:
             t_enrich = monotonic()
@@ -817,7 +828,9 @@ class InternalToolRunner:
                 try:
                     result = await tool.handler(**call_kwargs)
                 finally:
-                    record_core_ms((monotonic() - t_core) * 1000.0)
+                    t_sub_core = (monotonic() - t_core) * 1000.0
+                    record_core_ms(t_sub_core)
+                    record_sub_tool_ms(name, t_sub_core)
         elif tool.execution_lane == "control":
             record_sub_tool(name)
             record_lock_wait_ms(0.0)
@@ -842,7 +855,9 @@ class InternalToolRunner:
                             _on_worker(partial(tool.handler, **call_kwargs))
                         )
                 finally:
-                    record_core_ms((monotonic() - t_core) * 1000.0)
+                    t_sub_core = (monotonic() - t_core) * 1000.0
+                    record_core_ms(t_sub_core)
+                    record_sub_tool_ms(name, t_sub_core)
         elif tool.scope == "workspace":
             record_sub_tool(name)
             record_lock_wait_ms(0.0)
@@ -859,7 +874,9 @@ class InternalToolRunner:
                             _on_worker(partial(tool.handler, **call_kwargs))
                         )
                 finally:
-                    record_core_ms((monotonic() - t_core) * 1000.0)
+                    t_sub_core = (monotonic() - t_core) * 1000.0
+                    record_core_ms(t_sub_core)
+                    record_sub_tool_ms(name, t_sub_core)
         else:
             program_id = _program_id_argument(tool, (), call_kwargs)
             guard = self._program_guard
@@ -891,7 +908,9 @@ class InternalToolRunner:
                                     _IN_BUSY_BYPASS.reset(token)
                                 except ValueError:
                                     pass
-                                record_core_ms((monotonic() - t_core) * 1000.0)
+                                t_sub_core = (monotonic() - t_core) * 1000.0
+                                record_core_ms(t_sub_core)
+                                record_sub_tool_ms(name, t_sub_core)
                         bypassed = True
                     else:
                         raise
@@ -921,7 +940,9 @@ class InternalToolRunner:
                                 _IN_BUSY_BYPASS.reset(token)
                             except ValueError:
                                 pass
-                            record_core_ms((monotonic() - t_core) * 1000.0)
+                            t_sub_core = (monotonic() - t_core) * 1000.0
+                            record_core_ms(t_sub_core)
+                            record_sub_tool_ms(name, t_sub_core)
                 elif self._executor is not None and self._locks is not None:
                     record_sub_tool(name)
                     result, _, wait_ms, run_ms = await _run_holding_turn(
@@ -935,6 +956,7 @@ class InternalToolRunner:
                     )
                     record_lock_wait_ms(wait_ms)
                     record_core_ms(run_ms)
+                    record_sub_tool_ms(name, run_ms)
                 else:
                     delegated_to_sync = True
                     result = await asyncio.to_thread(
@@ -1280,8 +1302,13 @@ def _async_handler(
                             trace_id_hex = f"{sc.trace_id:032x}"
                     except Exception:
                         trace_id_hex = None
+                resolved_client_name = _resolve_request_client_name()
                 call_ctx = (
-                    audit_call_context(trace_id=trace_id_hex, tool=effective_tool_name)
+                    audit_call_context(
+                        trace_id=trace_id_hex,
+                        tool=effective_tool_name,
+                        client_name=resolved_client_name,
+                    )
                     if audit is not None and audit.enabled
                     else nullcontext("")
                 )
@@ -1333,6 +1360,7 @@ def _async_handler(
                                 error_message=str(reported),
                                 timing=timings or None,
                                 trace_id=trace_id_hex,
+                                client_name=resolved_client_name,
                             )
                         if obs is not None:
                             obs.record_tool_call(
@@ -1400,6 +1428,7 @@ def _async_handler(
                             analysis_status=a_status,
                             timing=timings,
                             trace_id=trace_id_hex,
+                            client_name=resolved_client_name,
                         )
                     if obs is not None:
                         obs.record_tool_call(
@@ -1529,6 +1558,107 @@ def _convert_mcp_tool_result(tool: Any, raw_result: Any) -> Any:
     return tool.fn_metadata.convert_result(raw_result)
 
 
+_EXPLICIT_CLIENT_NAME_HEADERS = (
+    "x-mcp-client-name",
+    "x-client-name",
+    "mcp-client-name",
+)
+
+
+def _extract_session_client_name(sess: Any) -> str | None:
+    if sess is None:
+        return None
+    cp = getattr(sess, "client_params", None)
+    if cp is None:
+        cp = getattr(sess, "_client_params", None)
+    if cp is not None:
+        if isinstance(cp, Mapping):
+            ci = cp.get("clientInfo") or cp.get("client_info")
+        else:
+            ci = getattr(cp, "clientInfo", None) or getattr(cp, "client_info", None)
+        if ci is not None:
+            name = ci.get("name") if isinstance(ci, Mapping) else getattr(ci, "name", None)
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return None
+
+
+def _extract_headers_client_name(headers: Any, *, allow_user_agent: bool = False) -> str | None:
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return None
+    for hname in _EXPLICIT_CLIENT_NAME_HEADERS:
+        val = getter(hname)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:128]
+    if allow_user_agent:
+        ua = getter("user-agent")
+        if isinstance(ua, str) and ua.strip():
+            return ua.strip()[:128]
+    return None
+
+
+def _extract_context_client_name(context: Any) -> str | None:
+    if context is None:
+        return None
+    try:
+        rc = getattr(context, "request_context", None)
+    except Exception:
+        rc = None
+    req = getattr(rc, "request", None) if rc is not None else None
+    headers = getattr(req, "headers", None) if req is not None else None
+
+    explicit = _extract_headers_client_name(headers, allow_user_agent=False)
+    if explicit:
+        return explicit
+
+    sess = getattr(rc, "session", None) if rc is not None else None
+    if sess is None:
+        try:
+            sess = getattr(context, "session", None)
+        except Exception:
+            sess = None
+    from_session = _extract_session_client_name(sess)
+    if from_session:
+        return from_session
+
+    try:
+        cid = getattr(context, "client_id", None)
+    except Exception:
+        cid = None
+    if isinstance(cid, str) and cid.strip():
+        return cid.strip()
+
+    return _extract_headers_client_name(headers, allow_user_agent=True)
+
+
+def _resolve_request_client_name() -> str:
+    ctx_val = current_audit_context().get("client_name")
+    if isinstance(ctx_val, str) and ctx_val.strip():
+        return ctx_val.strip()
+    try:
+        from mcp.server.lowlevel.server import request_ctx  # type: ignore[import-untyped]
+
+        rc = request_ctx.get(None)
+    except Exception:
+        rc = None
+    if rc is not None:
+        req = getattr(rc, "request", None)
+        headers = getattr(req, "headers", None) if req is not None else None
+        explicit = _extract_headers_client_name(headers, allow_user_agent=False)
+        if explicit:
+            return explicit
+        from_session = _extract_session_client_name(getattr(rc, "session", None))
+        if from_session:
+            return from_session
+        from_ua = _extract_headers_client_name(headers, allow_user_agent=True)
+        if from_ua:
+            return from_ua
+    return ""
+
+
 def _extract_context_session_id(context: Any) -> str | None:
     if context is None:
         return None
@@ -1567,12 +1697,19 @@ class _GhidraFastMCP(FastMCP):
         ctx_sid = None
         if not current_audit_context().get("mcp_session_id"):
             ctx_sid = _extract_context_session_id(context)
+        ctx_client_name = None
+        if not current_audit_context().get("client_name"):
+            ctx_client_name = _extract_context_client_name(context)
         resolved_req_tool = (
             name.strip() if isinstance(name, str) and name.strip() and name.strip() != "?" else None
         )
         http_ctx = (
-            audit_http_context(mcp_session_id=ctx_sid, tool=resolved_req_tool)
-            if (ctx_sid or resolved_req_tool)
+            audit_http_context(
+                mcp_session_id=ctx_sid,
+                client_name=ctx_client_name,
+                tool=resolved_req_tool,
+            )
+            if (ctx_sid or ctx_client_name or resolved_req_tool)
             else nullcontext()
         )
         with http_ctx:
@@ -1593,6 +1730,7 @@ def create_mcp_app(
     public_url: str | None = None,
     version: str | None = None,
     git_commit: str | None = None,
+    git_sha: str | None = None,
     tool_executor: GhidraToolExecutor | None = None,
     control_executor: ControlToolExecutor | None = None,
     program_locks: ProgramLocks | None = None,
@@ -1700,14 +1838,18 @@ def create_mcp_app(
 
     resolved_version = version or _runtime_version()
     resolved_git_commit = git_commit or _git_commit()
+    env_git_sha = os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip()
+    resolved_git_sha = git_sha if git_sha is not None else (env_git_sha or None)
     app_started_at = wall_time()
 
-    health_payload = {
+    health_payload: dict[str, Any] = {
         "status": "ok",
         "version": resolved_version,
         "git_commit": resolved_git_commit,
         "schema_version": _schema_version(registry),
     }
+    if resolved_git_sha is not None:
+        health_payload["git_sha"] = resolved_git_sha
 
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
@@ -1809,12 +1951,16 @@ def create_mcp_app(
         async def _audit_session_middleware(scope: Any, receive: Any, send: Any) -> Any:
             if scope.get("type") == "http":
                 sid: str | None = None
+                cname: str | None = None
+                explicit_set = {h.encode("latin-1") for h in _EXPLICIT_CLIENT_NAME_HEADERS}
                 for hk, hv in scope.get("headers") or ():
-                    if hk.lower() == b"mcp-session-id":
+                    lower_k = hk.lower()
+                    if lower_k == b"mcp-session-id" and sid is None:
                         sid = hv.decode("latin-1", errors="ignore").strip() or None
-                        break
-                if sid:
-                    with audit_http_context(mcp_session_id=sid):
+                    elif lower_k in explicit_set and cname is None:
+                        cname = (hv.decode("latin-1", errors="ignore").strip() or "")[:128] or None
+                if sid or cname:
+                    with audit_http_context(mcp_session_id=sid, client_name=cname):
                         return await starlette_app(scope, receive, send)
             return await starlette_app(scope, receive, send)
 

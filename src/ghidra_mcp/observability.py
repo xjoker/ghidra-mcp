@@ -272,6 +272,9 @@ class RotatingJsonlSpanExporter(SpanExporter):
                 pass
 
 
+_SUB_TOOL_INLINE_CAP = 20
+
+
 @dataclass(slots=True)
 class RequestTimingScope:
     """单次 MCP 工具请求内部的细粒度耗时与状态汇总容器。"""
@@ -285,6 +288,9 @@ class RequestTimingScope:
     cache_misses: int = 0
     sandbox_steps: int | None = None
     sandbox_sub_calls: int | None = None
+    _sub_tool_stats: dict[str, tuple[int, float, float]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
     _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def to_timings_dict(self) -> dict[str, Any]:
@@ -297,9 +303,24 @@ class RequestTimingScope:
             if self.enrich_ms is not None:
                 timings["enrich_ms"] = round(self.enrich_ms, 2)
             if self.sub_tools:
-                timings["sub_tool"] = (
-                    self.sub_tools[0] if len(self.sub_tools) == 1 else list(self.sub_tools)
-                )
+                if len(self.sub_tools) == 1:
+                    timings["sub_tool"] = self.sub_tools[0]
+                elif len(self.sub_tools) <= _SUB_TOOL_INLINE_CAP:
+                    timings["sub_tool"] = list(self.sub_tools)
+                else:
+                    counts: dict[str, int] = {}
+                    for name in self.sub_tools:
+                        counts[name] = counts.get(name, 0) + 1
+                    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                    summary: dict[str, dict[str, int | float]] = {}
+                    for name, cnt in ordered:
+                        _, total_ms, max_ms = self._sub_tool_stats.get(name, (0, 0.0, 0.0))
+                        summary[name] = {
+                            "count": cnt,
+                            "total_ms": round(total_ms, 2),
+                            "max_ms": round(max_ms, 2),
+                        }
+                    timings["sub_tool"] = summary
             if self.cache_hit is not None:
                 timings["cache_hit"] = self.cache_hit
             if self.sandbox_steps is not None:
@@ -351,11 +372,31 @@ def record_enrich_ms(ms: float) -> None:
             scope.enrich_ms = (scope.enrich_ms or 0.0) + float(ms)
 
 
-def record_sub_tool(name: str) -> None:
+def record_sub_tool(name: str, duration_ms: float | None = None) -> None:
     scope = _TIMING_SCOPE.get()
     if scope is not None and name:
         with scope._lock:
             scope.sub_tools.append(name)
+            cnt, total_ms, max_ms = scope._sub_tool_stats.get(name, (0, 0.0, 0.0))
+            if duration_ms is not None:
+                ms = max(0.0, float(duration_ms))
+                total_ms += ms
+                if ms > max_ms:
+                    max_ms = ms
+            scope._sub_tool_stats[name] = (cnt + 1, total_ms, max_ms)
+
+
+def record_sub_tool_ms(name: str, duration_ms: float) -> None:
+    scope = _TIMING_SCOPE.get()
+    if scope is not None and name:
+        ms = max(0.0, float(duration_ms))
+        with scope._lock:
+            cnt, total_ms, max_ms = scope._sub_tool_stats.get(name, (0, 0.0, 0.0))
+            scope._sub_tool_stats[name] = (
+                cnt,
+                total_ms + ms,
+                ms if ms > max_ms else max_ms,
+            )
 
 
 def record_cache_hit(hit: bool = True, *, cache: str = "default") -> None:
@@ -711,6 +752,7 @@ __all__ = [
     "record_lock_wait_ms",
     "record_sandbox_stats",
     "record_sub_tool",
+    "record_sub_tool_ms",
     "set_active_observability",
     "span",
     "start_timing_scope",

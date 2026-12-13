@@ -52,6 +52,11 @@ _APPLICATION_ERROR_TYPES = frozenset(
         "ProgramBusyError",
         "ValueError",
         "TypeError",
+        "NameError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "ZeroDivisionError",
     }
 )
 
@@ -197,6 +202,87 @@ def _resolve_tool_name(
     return fallback
 
 
+def _batch_counts(payload: Mapping[str, Any] | None) -> tuple[int, int] | None:
+    if payload is None:
+        return None
+    raw_ok = payload.get("ok_count")
+    raw_err = payload.get("error_count")
+    if isinstance(raw_ok, bool) or isinstance(raw_err, bool):
+        return None
+    if isinstance(raw_ok, int) and isinstance(raw_err, int):
+        return raw_ok, raw_err
+    return None
+
+
+def _first_batch_error_message(payload: Mapping[str, Any]) -> str:
+    sub_errors = payload.get("sub_errors")
+    candidates: list[Any] = []
+    if isinstance(sub_errors, Mapping):
+        for key in ("samples", "errors", "items"):
+            seq = sub_errors.get(key)
+            if isinstance(seq, (list, tuple)):
+                candidates.extend(seq)
+        for key in ("error", "error_message", "message", "detail"):
+            val = sub_errors.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    elif isinstance(sub_errors, (list, tuple)):
+        candidates.extend(sub_errors)
+
+    results = payload.get("results")
+    if isinstance(results, (list, tuple)):
+        for item in results:
+            if isinstance(item, Mapping):
+                if item.get("ok") is False or "error" in item or "error_message" in item:
+                    candidates.append(item)
+
+    for item in candidates:
+        if isinstance(item, str) and item.strip():
+            return item.strip()
+        if isinstance(item, Mapping):
+            for key in ("error", "error_message", "message", "detail"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+
+    for key in ("error", "error_message", "message"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "batch_failed"
+
+
+def _extract_payload_error(
+    outputs: Any,
+    error_type: str | None,
+    error_message: str | None,
+) -> tuple[str | None, str | None]:
+    eff_type = error_type
+    eff_msg = error_message
+    if not isinstance(outputs, Mapping):
+        return eff_type, eff_msg
+
+    if outputs.get("ok") is False:
+        if not eff_type:
+            raw_status = outputs.get("status")
+            cleaned = str(raw_status).strip() if raw_status is not None else ""
+            eff_type = cleaned or "tool_error"
+        if not eff_msg:
+            raw_err = outputs.get("error") or outputs.get("message")
+            cleaned_err = str(raw_err).strip() if raw_err is not None else ""
+            eff_msg = cleaned_err or str(eff_type)
+        return eff_type, eff_msg
+
+    batch = _batch_counts(outputs)
+    if batch is not None and batch[0] == 0 and batch[1] > 0:
+        if not eff_type:
+            eff_type = "batch_failed"
+        if not eff_msg:
+            eff_msg = _first_batch_error_message(outputs)
+
+    return eff_type, eff_msg
+
+
 def classify_audit_statuses(
     *,
     outputs: Any = None,
@@ -211,6 +297,9 @@ def classify_audit_statuses(
 
     payload = outputs if isinstance(outputs, Mapping) else None
     payload_status = str(payload.get("status") or "").strip().lower() if payload is not None else ""
+    batch = _batch_counts(payload)
+    is_batch_all_failed = batch is not None and batch[0] == 0 and batch[1] > 0
+    is_batch_partial = batch is not None and batch[0] > 0 and batch[1] > 0
 
     is_timeout = (
         status == "timeout"
@@ -224,6 +313,7 @@ def classify_audit_statuses(
         is_exception
         or (payload is not None and payload.get("ok") is False)
         or payload_status in _ERROR_PAYLOAD_STATUSES
+        or is_batch_all_failed
     ):
         execution_status = "error"
     else:
@@ -233,6 +323,8 @@ def classify_audit_statuses(
         payload.get("degraded") is True or payload.get("decompile_timed_out") is True
     ):
         analysis_status = "degraded"
+    elif is_batch_partial and execution_status == "ok":
+        analysis_status = "partial"
     elif execution_status != "ok":
         analysis_status = "failed"
     else:
@@ -389,14 +481,20 @@ def audit_call_context(
     trace_id: str | None = None,
     tool: str | None = None,
     mcp_session_id: str | None = None,
+    client_name: str | None = None,
 ) -> Iterator[str]:
     cid = call_id or uuid.uuid4().hex
     http_ctx = _AUDIT_HTTP_CTX.get() or {}
     resolved_sid = mcp_session_id or http_ctx.get("mcp_session_id") or _fastmcp_request_session_id()
+    resolved_client = (
+        client_name
+        if client_name
+        else (http_ctx.get("client_name") or ("" if client_name == "" else None))
+    )
     payload: dict[str, Any] = {
         "call_id": cid,
         "mcp_session_id": resolved_sid,
-        "client_name": http_ctx.get("client_name"),
+        "client_name": resolved_client,
     }
     if trace_id:
         payload["trace_id"] = trace_id
@@ -651,6 +749,20 @@ class FullAuditLogger:
             error_type=error_type,
             error_message=error_message,
         )
+        final_transport = transport_status or calc_transport
+        final_execution = execution_status or calc_execution
+        final_analysis = analysis_status or calc_analysis
+        eff_error_type, eff_error_message = _extract_payload_error(
+            outputs,
+            error_type,
+            error_message,
+        )
+        effective_status = "error" if (status == "ok" and final_execution != "ok") else status
+        resolved_client_name = (
+            client_name
+            if client_name
+            else (ctx.get("client_name") or ("" if client_name == "" else None))
+        )
         bounded_in, in_bytes, in_trunc = _bound_payload(dict(inputs or {}), self.config.max_payload_bytes)
         bounded_out, out_bytes, out_trunc = _bound_payload(outputs, self.config.max_payload_bytes)
         record: dict[str, Any] = {
@@ -658,16 +770,16 @@ class FullAuditLogger:
             "call_id": call_id,
             "trace_id": trace_id or ctx.get("trace_id"),
             "mcp_session_id": mcp_session_id or ctx.get("mcp_session_id"),
-            "client_name": client_name or ctx.get("client_name"),
+            "client_name": resolved_client_name,
             "ts_start": _now_iso(started_at),
             "ts_end": _now_iso(ended_at),
             "duration_ms": round(max(0.0, (ended_at - started_at) * 1000.0), 3),
             "tool": resolved_tool,
             "mode": mode,
-            "status": status,
-            "transport_status": transport_status or calc_transport,
-            "execution_status": execution_status or calc_execution,
-            "analysis_status": analysis_status or calc_analysis,
+            "status": effective_status,
+            "transport_status": final_transport,
+            "execution_status": final_execution,
+            "analysis_status": final_analysis,
             "inputs": bounded_in,
             "input_bytes": in_bytes,
             "input_truncated": in_trunc,
@@ -677,10 +789,10 @@ class FullAuditLogger:
         }
         if timing:
             record["timing"] = dict(timing)
-        if error_type:
-            record["error_type"] = error_type
-        if error_message:
-            record["error_message"] = _redact_string(error_message)
+        if eff_error_type:
+            record["error_type"] = eff_error_type
+        if eff_error_message:
+            record["error_message"] = _redact_string(eff_error_message)
         self._enqueue(record)
 
     def _fallback_sandbox_scope(self, call_id: str | None) -> SandboxStepAuditScope | None:
@@ -731,8 +843,11 @@ class FullAuditLogger:
         now = time.time()
         ts_s = started_at if started_at is not None else now
         ts_e = ended_at if ended_at is not None else now
+        resolved_tool = _resolve_tool_name(None, ctx, fallback="ghidra_exec")
         record: dict[str, Any] = {
             "event_type": "sandbox_step_summary",
+            "tool": resolved_tool,
+            "status": "error" if error_steps else "ok",
             "parent_call_id": ctx.get("call_id"),
             "trace_id": ctx.get("trace_id"),
             "mcp_session_id": ctx.get("mcp_session_id"),
@@ -824,10 +939,13 @@ class FullAuditLogger:
         if not self.enabled:
             return
         ctx = current_audit_context()
+        parent_tool = _resolve_tool_name(None, ctx, fallback="") or None
         bounded_in, in_bytes, in_trunc = _bound_payload(request_payload, self.config.max_payload_bytes)
         bounded_out, out_bytes, out_trunc = _bound_payload(response_payload, self.config.max_payload_bytes)
         record: dict[str, Any] = {
             "event_type": "sidecar_call",
+            "tool": f"sidecar:{engine}.{operation}",
+            "parent_tool": parent_tool,
             "parent_call_id": ctx.get("call_id"),
             "trace_id": ctx.get("trace_id"),
             "mcp_session_id": ctx.get("mcp_session_id"),

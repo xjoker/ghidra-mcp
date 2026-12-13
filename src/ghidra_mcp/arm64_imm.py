@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 import mmap
 import re
 import struct
+import sys
+from time import monotonic
 from typing import Any
 
 from .memory_cache import (
@@ -52,6 +55,20 @@ _CMN_SHIFTED_REG_BASE = 0x2B00001F
 
 # Standalone immediate scan safety cap per buffer (prevents runaway on common offsets like #0x8)
 _MAX_STANDALONE_IMM_HITS = 2048
+_MAX_RAW_DATA_HITS = 2048
+_MAX_LITERAL_POOL_HITS = 2048
+
+# ARM64 Load Register (literal): bits [29:27]=011, [25:24]=00 -> mask 0x3B000000, base 0x18000000
+_LDR_LITERAL_MASK = 0x3B000000
+_LDR_LITERAL_BASE = 0x18000000
+_LITERAL_REACH_BYTES = 0x100000  # +-1 MiB signed imm19 << 2
+_EXEC_SCAN_CHUNK_BYTES = 131_072  # 128 KiB cooperative chunk
+
+_ENCODING_KIND_ORDER: dict[str, int] = {
+    "insn_imm": 0,
+    "literal_pool": 1,
+    "raw_data": 2,
+}
 
 # ARM64 Load/Store Register (unsigned immediate):
 # bits 29..27 == 111, bits 25..24 == 01 -> mask 0x3B000000, base 0x39000000
@@ -95,6 +112,18 @@ class Arm64ImmMatch:
     start_offset: int
     register: str
     instructions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Arm64ConstantMatch:
+    address: str
+    end_address: str
+    start_offset: int
+    encoding_kind: str  # "insn_imm" | "literal_pool" | "raw_data"
+    register: str | None = None
+    instructions: tuple[str, ...] = ()
+    pool_address: str | None = None
+    width_bytes: int | None = None
 
 
 def parse_immediate_value(value: str | int) -> int:
@@ -872,3 +901,710 @@ def find_mirror_block_for(
         if fallback is None:
             fallback = blk
     return fallback
+
+
+@dataclass(frozen=True, slots=True)
+class ConstantScanSlice:
+    """单个已初始化内存切片视图，统一抽象 mmap 镜像块与回退内存块字节。"""
+
+    base_address: int
+    address_template: str
+    buf: bytes | bytearray | mmap.mmap
+    buf_start: int
+    size: int
+    is_exec: bool = True
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _read_from_sorted_slices(
+    slices: list[ConstantScanSlice],
+    starts: list[int],
+    va: int,
+    nbytes: int,
+) -> tuple[bytes, str] | None:
+    idx = bisect_right(starts, va) - 1
+    if idx < 0:
+        return None
+    slc = slices[idx]
+    rel = va - slc.base_address
+    if rel < 0 or rel + nbytes > slc.size:
+        return None
+    off = slc.buf_start + rel
+    raw = slc.buf[off : off + nbytes]
+    return (bytes(raw), slc.address_template)
+
+
+def _match_ldr_literal_value(
+    word: int,
+    raw_pool: bytes,
+    target: int,
+    *,
+    big_endian: bool = False,
+) -> tuple[str, str] | None:
+    """Verify if ARM64 ``LDR (literal)`` instruction *word* loading *raw_pool* yields *target*.
+
+    Returns ``(mnemonic, reg_name)`` on match, or ``None``.
+    """
+
+    opc = (word >> 30) & 0x3
+    v_bit = (word >> 26) & 0x1
+    rt = word & 0x1F
+    endian = ">" if big_endian else "<"
+
+    if v_bit == 0:
+        if opc == 0:  # LDR Wt, label
+            if len(raw_pool) < 4 or not (MIN_INT32 <= target <= MAX_UINT32):
+                return None
+            u32 = struct.unpack_from(f"{endian}I", raw_pool, 0)[0]
+            if u32 != (target & MAX_UINT32):
+                return None
+            return ("ldr", "wzr" if rt == 31 else f"w{rt}")
+        if opc == 1:  # LDR Xt, label
+            if len(raw_pool) < 8:
+                return None
+            u64 = struct.unpack_from(f"{endian}Q", raw_pool, 0)[0]
+            if u64 != (target & MAX_UINT64):
+                return None
+            return ("ldr", "xzr" if rt == 31 else f"x{rt}")
+        if opc == 2:  # LDRSW Xt, label
+            if len(raw_pool) < 4:
+                return None
+            s32 = struct.unpack_from(f"{endian}i", raw_pool, 0)[0]
+            sext64 = s32 & MAX_UINT64
+            if not (
+                (MIN_INT32 <= target <= 0x7FFFFFFF and s32 == target)
+                or (target > MAX_UINT32 and sext64 == target)
+            ):
+                return None
+            return ("ldrsw", "xzr" if rt == 31 else f"x{rt}")
+        return None  # opc == 3 is PRFM (literal)
+
+    # SIMD & FP (V = 1)
+    if opc == 0:  # LDR St, label (32-bit)
+        if len(raw_pool) < 4 or not (MIN_INT32 <= target <= MAX_UINT32):
+            return None
+        u32 = struct.unpack_from(f"{endian}I", raw_pool, 0)[0]
+        if u32 != (target & MAX_UINT32):
+            return None
+        return ("ldr", f"s{rt}")
+    if opc == 1:  # LDR Dt, label (64-bit)
+        if len(raw_pool) < 8:
+            return None
+        u64 = struct.unpack_from(f"{endian}Q", raw_pool, 0)[0]
+        if u64 != (target & MAX_UINT64):
+            return None
+        return ("ldr", f"d{rt}")
+    if opc == 2:  # LDR Qt, label (128-bit)
+        if len(raw_pool) < 16:
+            return None
+        lanes64 = struct.unpack_from(f"{endian}2Q", raw_pool, 0)
+        if MIN_INT32 <= target <= MAX_UINT32:
+            lanes32 = struct.unpack_from(f"{endian}4I", raw_pool, 0)
+            if (target & MAX_UINT32) not in lanes32 and (target & MAX_UINT64) not in lanes64:
+                return None
+        else:
+            if (target & MAX_UINT64) not in lanes64:
+                return None
+        return ("ldr", f"q{rt}")
+    return None
+
+
+def scan_slices_arm64_constants(
+    slices: list[ConstantScanSlice],
+    target: int,
+    *,
+    window: int = 8,
+    include_immediates: bool = True,
+    include_literal_loads: bool = True,
+    include_raw_data: bool = True,
+    align: int | None = None,
+    big_endian: bool = False,
+) -> list[Arm64ConstantMatch]:
+    """在内存切片集合上搜索常量：指令立即数 (insn_imm)、PC 相对文字池加载 (literal_pool) 与对齐原始数据 (raw_data)。"""
+
+    if not slices:
+        return []
+
+    ordered_slices = sorted(
+        (s for s in slices if s.size > 0),
+        key=lambda item: item.base_address,
+    )
+    if not ordered_slices:
+        return []
+    slice_starts = [s.base_address for s in ordered_slices]
+
+    results: list[Arm64ConstantMatch] = []
+    insn_addrs: set[int] = set()
+
+    # 1. Instruction immediates (MOVZ/MOVN+MOVK, folded ALU imm, standalone ADD/SUB/CMP/CMN/LDR/STR)
+    if include_immediates and not big_endian:
+        needles = build_start_needles(target)
+        for slc in ordered_slices:
+            if not slc.is_exec or slc.size < 4:
+                continue
+            imm_hits = scan_buffer_arm64_immediates(
+                slc.buf,
+                buf_start=slc.buf_start,
+                buf_end=slc.buf_start + slc.size,
+                base_address=slc.base_address,
+                address_template=slc.address_template,
+                target=target,
+                window=window,
+                needles=needles,
+            )
+            for hit in imm_hits:
+                insn_addrs.add(hit.start_offset)
+                results.append(
+                    Arm64ConstantMatch(
+                        address=hit.address,
+                        end_address=hit.end_address,
+                        start_offset=hit.start_offset,
+                        encoding_kind="insn_imm",
+                        register=hit.register,
+                        instructions=hit.instructions,
+                    )
+                )
+
+    # 2. Initialized memory byte search -> raw_data & candidate literal-pool addresses
+    if include_literal_loads or include_raw_data:
+        endian = ">" if big_endian else "<"
+        is_32bit_val = MIN_INT32 <= target <= MAX_UINT32
+        primary_width = 4 if is_32bit_val else 8
+        primary_needle = (
+            struct.pack(f"{endian}I", target & MAX_UINT32)
+            if is_32bit_val
+            else struct.pack(f"{endian}Q", target & MAX_UINT64)
+        )
+        eff_align = 4 if align is None else max(1, int(align))
+
+        raw_data_hits: dict[int, Arm64ConstantMatch] = {}
+        candidate_labels: set[int] = set()
+
+        for slc in ordered_slices:
+            if slc.size < primary_width:
+                continue
+            s_start = slc.buf_start
+            s_end = slc.buf_start + slc.size
+            pos = slc.buf.find(primary_needle, s_start, s_end)
+            while pos >= 0:
+                rel = pos - s_start
+                hit_va = slc.base_address + rel
+                if include_raw_data and (hit_va % eff_align) == 0:
+                    if hit_va not in raw_data_hits and len(raw_data_hits) < _MAX_RAW_DATA_HITS:
+                        raw_data_hits[hit_va] = Arm64ConstantMatch(
+                            address=_format_hex_address(hit_va, slc.address_template),
+                            end_address=_format_hex_address(
+                                hit_va + primary_width - 1, slc.address_template
+                            ),
+                            start_offset=hit_va,
+                            encoding_kind="raw_data",
+                            width_bytes=primary_width,
+                        )
+                if include_literal_loads and (hit_va & 3) == 0:
+                    if len(candidate_labels) < _MAX_LITERAL_POOL_HITS * 4:
+                        candidate_labels.add(hit_va)
+                        # Support 128-bit LDR Qt, label where target sits in lane 1/2/3 (+4/+8/+12)
+                        for lane_back in (4, 8, 12):
+                            cand_q = hit_va - lane_back
+                            if cand_q >= slc.base_address and (cand_q & 3) == 0:
+                                candidate_labels.add(cand_q)
+                pos = slc.buf.find(primary_needle, pos + 1, s_end)
+
+            # Big-endian widened 64-bit literal pool slot for 32-bit target (upper 32 bits 0 or -1)
+            if big_endian and is_32bit_val and include_literal_loads and slc.size >= 8:
+                needle64_be = struct.pack(">Q", target & MAX_UINT64)
+                pos64 = slc.buf.find(needle64_be, s_start, s_end)
+                while pos64 >= 0:
+                    hit_va64 = slc.base_address + (pos64 - s_start)
+                    if (hit_va64 & 3) == 0 and len(candidate_labels) < _MAX_LITERAL_POOL_HITS * 4:
+                        candidate_labels.add(hit_va64)
+                    pos64 = slc.buf.find(needle64_be, pos64 + 1, s_end)
+
+        # 3. ARM64 PC-relative literal pool loads (LDR Wt/Xt/LDRSW/St/Dt/Qt, label)
+        if include_literal_loads and candidate_labels:
+            windows = _merge_intervals(
+                [
+                    (max(0, lbl - _LITERAL_REACH_BYTES), lbl + _LITERAL_REACH_BYTES)
+                    for lbl in candidate_labels
+                ]
+            )
+            host_little = sys.byteorder == "little"
+            lit_count = 0
+
+            for slc in ordered_slices:
+                if not slc.is_exec or slc.size < 4 or lit_count >= _MAX_LITERAL_POOL_HITS:
+                    continue
+                slc_lo = slc.base_address
+                slc_hi = slc.base_address + slc.size
+                for win_lo, win_hi in windows:
+                    if win_hi <= slc_lo:
+                        continue
+                    if win_lo >= slc_hi:
+                        break
+                    seg_va_start = max(slc_lo, win_lo)
+                    pad = (-seg_va_start) & 3
+                    seg_va_start += pad
+                    seg_va_end = min(slc_hi, win_hi)
+                    seg_bytes = seg_va_end - seg_va_start
+                    if seg_bytes < 4:
+                        continue
+                    seg_bytes -= seg_bytes % 4
+                    file_start = slc.buf_start + (seg_va_start - slc_lo)
+                    file_end = file_start + seg_bytes
+
+                    mv = words_mv = None
+                    try:
+                        if host_little and not big_endian:
+                            mv = memoryview(slc.buf)[file_start:file_end]
+                            words_mv = mv.cast("I")
+                            pc = seg_va_start
+                            for word in words_mv:
+                                if (word & _LDR_LITERAL_MASK) == _LDR_LITERAL_BASE:
+                                    imm19 = (word >> 5) & 0x7FFFF
+                                    if imm19 & 0x40000:
+                                        imm19 -= 0x80000
+                                    label_va = (pc + (imm19 << 2)) & MAX_UINT64
+                                    if label_va in candidate_labels:
+                                        opc = (word >> 30) & 0x3
+                                        v_bit = (word >> 26) & 0x1
+                                        need_len = (
+                                            16
+                                            if (v_bit == 1 and opc == 2)
+                                            else (8 if opc == 1 else 4)
+                                        )
+                                        pool_read = _read_from_sorted_slices(
+                                            ordered_slices, slice_starts, label_va, need_len
+                                        )
+                                        if pool_read is not None:
+                                            raw_pool, pool_tmpl = pool_read
+                                            matched = _match_ldr_literal_value(
+                                                word, raw_pool, target, big_endian=False
+                                            )
+                                            if matched is not None:
+                                                mnem, reg_name = matched
+                                                addr_text = _format_hex_address(
+                                                    pc, slc.address_template
+                                                )
+                                                pool_text = _format_hex_address(label_va, pool_tmpl)
+                                                insn_addrs.add(pc)
+                                                results.append(
+                                                    Arm64ConstantMatch(
+                                                        address=addr_text,
+                                                        end_address=addr_text,
+                                                        start_offset=pc,
+                                                        encoding_kind="literal_pool",
+                                                        register=reg_name,
+                                                        instructions=(
+                                                            f"{mnem} {reg_name}, 0x{label_va:x}",
+                                                        ),
+                                                        pool_address=pool_text,
+                                                    )
+                                                )
+                                                lit_count += 1
+                                                if lit_count >= _MAX_LITERAL_POOL_HITS:
+                                                    break
+                                pc += 4
+                        else:
+                            unpack_fmt = ">I" if big_endian else "<I"
+                            for rel_off in range(0, seg_bytes, 4):
+                                word = struct.unpack_from(unpack_fmt, slc.buf, file_start + rel_off)[0]
+                                if (word & _LDR_LITERAL_MASK) != _LDR_LITERAL_BASE:
+                                    continue
+                                pc = seg_va_start + rel_off
+                                imm19 = (word >> 5) & 0x7FFFF
+                                if imm19 & 0x40000:
+                                    imm19 -= 0x80000
+                                label_va = (pc + (imm19 << 2)) & MAX_UINT64
+                                if label_va not in candidate_labels:
+                                    continue
+                                opc = (word >> 30) & 0x3
+                                v_bit = (word >> 26) & 0x1
+                                need_len = (
+                                    16 if (v_bit == 1 and opc == 2) else (8 if opc == 1 else 4)
+                                )
+                                pool_read = _read_from_sorted_slices(
+                                    ordered_slices, slice_starts, label_va, need_len
+                                )
+                                if pool_read is None:
+                                    continue
+                                raw_pool, pool_tmpl = pool_read
+                                matched = _match_ldr_literal_value(
+                                    word, raw_pool, target, big_endian=big_endian
+                                )
+                                if matched is None:
+                                    continue
+                                mnem, reg_name = matched
+                                addr_text = _format_hex_address(pc, slc.address_template)
+                                pool_text = _format_hex_address(label_va, pool_tmpl)
+                                insn_addrs.add(pc)
+                                results.append(
+                                    Arm64ConstantMatch(
+                                        address=addr_text,
+                                        end_address=addr_text,
+                                        start_offset=pc,
+                                        encoding_kind="literal_pool",
+                                        register=reg_name,
+                                        instructions=(f"{mnem} {reg_name}, 0x{label_va:x}",),
+                                        pool_address=pool_text,
+                                    )
+                                )
+                                lit_count += 1
+                                if lit_count >= _MAX_LITERAL_POOL_HITS:
+                                    break
+                    finally:
+                        if words_mv is not None:
+                            words_mv.release()
+                        if mv is not None:
+                            mv.release()
+                    if lit_count >= _MAX_LITERAL_POOL_HITS:
+                        break
+
+        if include_raw_data:
+            for va, hit in raw_data_hits.items():
+                if va not in insn_addrs:
+                    results.append(hit)
+
+    results.sort(key=lambda item: (item.start_offset, _ENCODING_KIND_ORDER.get(item.encoding_kind, 9)))
+    return results
+
+
+def scan_mirror_arm64_constants(
+    mirror: MemoryMirror,
+    target: int,
+    *,
+    window: int = 8,
+    include_immediates: bool = True,
+    include_literal_loads: bool = True,
+    include_raw_data: bool = True,
+    align: int | None = None,
+    exec_ranges: set[tuple[int, int]] | None = None,
+    big_endian: bool = False,
+) -> list[Arm64ConstantMatch] | None:
+    """在只读 MemoryMirror 上零拷贝搜索常量（insn_imm + literal_pool + raw_data）。"""
+
+    with _lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        has_non_overlay = any(not _is_overlay_block(blk) and blk.size > 0 for blk in mirror.blocks)
+        slices: list[ConstantScanSlice] = []
+        for blk in mirror.blocks:
+            if blk.size <= 0:
+                continue
+            if has_non_overlay and _is_overlay_block(blk):
+                continue
+            blk_start = _parse_hex_address(blk.start_text)
+            if blk_start is None:
+                continue
+            is_exec = True if exec_ranges is None else ((blk_start, blk.size) in exec_ranges)
+            slices.append(
+                ConstantScanSlice(
+                    base_address=blk_start,
+                    address_template=blk.start_text,
+                    buf=mm,
+                    buf_start=blk.file_offset,
+                    size=blk.size,
+                    is_exec=is_exec,
+                )
+            )
+        return scan_slices_arm64_constants(
+            slices,
+            target,
+            window=window,
+            include_immediates=include_immediates,
+            include_literal_loads=include_literal_loads,
+            include_raw_data=include_raw_data,
+            align=align,
+            big_endian=big_endian,
+        )
+
+
+def scan_mirror_arm64_exec_refs_bounded(
+    mirror: MemoryMirror,
+    target_addr: int,
+    *,
+    exec_ranges: set[tuple[int, int]] | None = None,
+    limit: int = 100,
+    budget_seconds: float = 3.0,
+) -> tuple[list[dict[str, object]], dict[str, object]] | None:
+    """在只读 MemoryMirror 的可执行段中有界扫描指向 ``target_addr`` 的 ARM64 入向引用。
+
+    覆盖 ADRP+ADD/LDR/STR、ADR、B/BL、B.cond、CBZ/CBNZ、TBZ/TBNZ 与 LDR (literal)，
+    通过 128 KiB 分块锚点与协作式单调时钟预算避免大二进制全表阻塞。
+    """
+
+    t0 = monotonic()
+    deadline = t0 + max(0.001, float(budget_seconds))
+    with _lease_mapping(mirror) as mm:
+        if mm is None or target_addr < 0:
+            return None
+        has_non_overlay = any(not _is_overlay_block(blk) and blk.size > 0 for blk in mirror.blocks)
+        target_blocks: list[tuple[int, MappedBlockMeta]] = []
+        for blk in mirror.blocks:
+            if blk.size < 4:
+                continue
+            if has_non_overlay and _is_overlay_block(blk):
+                continue
+            blk_start = _parse_hex_address(blk.start_text)
+            if blk_start is None:
+                continue
+            if exec_ranges is not None and (blk_start, blk.size) not in exec_ranges:
+                continue
+            target_blocks.append((blk_start, blk))
+
+        if not target_blocks:
+            return None
+
+        target_blocks.sort(key=lambda item: item[0])
+        addr_template = target_blocks[0][1].start_text
+        target_text = _format_hex_address(target_addr, addr_template)
+        target_page = target_addr & ~0xFFF
+        target_aligned4 = (target_addr & 3) == 0
+
+        matches_by_pc: dict[int, dict[str, object]] = {}
+        scanned_bytes = 0
+        blocks_scanned = 0
+        timed_out = False
+        limit_reached = False
+        unpack_u32 = struct.unpack_from
+        host_little = sys.byteorder == "little"
+
+        def _record_hit(from_pc: int, tmpl: str, ref_type: str) -> bool:
+            if from_pc not in matches_by_pc:
+                matches_by_pc[from_pc] = {
+                    "from": _format_hex_address(from_pc, tmpl),
+                    "to": target_text,
+                    "type": ref_type,
+                    "operand_index": -1,
+                    "primary": False,
+                    "direction": "to",
+                    "provenance": "mmap_arm64_scan",
+                    "source": "mmap_arm64_scan",
+                    "confidence": "inferred",
+                }
+            return len(matches_by_pc) >= limit
+
+        for blk_start, blk in target_blocks:
+            if timed_out or limit_reached:
+                break
+            pad = (-blk_start) & 3
+            aligned_va_start = blk_start + pad
+            avail = blk.size - pad
+            if avail < 4:
+                continue
+            avail -= avail % 4
+            blk_file_start = blk.file_offset + pad
+            blk_file_end = blk_file_start + avail
+            blocks_scanned += 1
+            tmpl = blk.start_text
+
+            for rel_chunk in range(0, avail, _EXEC_SCAN_CHUNK_BYTES):
+                if (scanned_bytes > 0) and monotonic() >= deadline:
+                    timed_out = True
+                    break
+                c_file_start = blk_file_start + rel_chunk
+                c_len = min(_EXEC_SCAN_CHUNK_BYTES, avail - rel_chunk)
+                c_file_end = c_file_start + c_len
+                c_va_start = aligned_va_start + rel_chunk
+                c_va_end = c_va_start + c_len
+                scanned_bytes += c_len
+
+                # A. ADRP Rd, target_page (+-4 GiB): 2-byte (byte1, byte2) anchor per 128 KiB chunk
+                p_first = c_va_start & ~0xFFF
+                p_last = (c_va_end - 4) & ~0xFFF
+                imm_max = (target_page - p_first) >> 12
+                imm_min = (target_page - p_last) >> 12
+                if not (imm_max < -(1 << 20) or imm_min >= (1 << 20)):
+                    hi_min = max(imm_min, -(1 << 20)) >> 5
+                    hi_max = min(imm_max, (1 << 20) - 1) >> 5
+                    for hi16 in range(hi_min, hi_max + 1):
+                        u16 = hi16 & 0xFFFF
+                        n2 = bytes((u16 & 0xFF, (u16 >> 8) & 0xFF))
+                        pos = mm.find(n2, c_file_start + 1, c_file_end)
+                        while pos >= 0:
+                            insn_off = pos - 1
+                            pos = mm.find(n2, pos + 1, c_file_end)
+                            if ((insn_off - blk_file_start) & 3) != 0 or insn_off + 4 > blk_file_end:
+                                continue
+                            word = unpack_u32("<I", mm, insn_off)[0]
+                            if (word & 0x9F000000) != 0x90000000:
+                                continue
+                            rd = word & 0x1F
+                            if rd == 31:
+                                continue
+                            imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 0x3)
+                            if imm21 & 0x100000:
+                                imm21 -= 0x200000
+                            adrp_pc = aligned_va_start + (insn_off - blk_file_start)
+                            if ((adrp_pc & ~0xFFF) + (imm21 << 12)) != target_page:
+                                continue
+                            # Look ahead up to 16 instructions (safely crossing chunk boundary inside block)
+                            max_step_off = min(blk_file_end, insn_off + 17 * 4)
+                            for next_off in range(insn_off + 4, max_step_off, 4):
+                                nw = unpack_u32("<I", mm, next_off)[0]
+                                use_pc = aligned_va_start + (next_off - blk_file_start)
+                                if (nw & 0xFF800000) == 0x91000000:  # ADD Xd, Xn, #imm12{, lsl #12}
+                                    if ((nw >> 5) & 0x1F) == rd:
+                                        imm = ((nw >> 10) & 0xFFF) << (
+                                            12 if (nw & 0x00400000) else 0
+                                        )
+                                        if target_page + imm == target_addr:
+                                            if _record_hit(use_pc, tmpl, "DATA"):
+                                                limit_reached = True
+                                                break
+                                    if (nw & 0x1F) == rd:
+                                        break
+                                elif (nw & 0x3B000000) == 0x39000000:  # LDR/STR unsigned offset
+                                    if ((nw >> 5) & 0x1F) == rd:
+                                        sz = (nw >> 30) & 3
+                                        vb = (nw >> 26) & 1
+                                        opc = (nw >> 22) & 3
+                                        scale = 4 if (vb and opc >= 2) else sz
+                                        if target_page + (((nw >> 10) & 0xFFF) << scale) == target_addr:
+                                            if _record_hit(use_pc, tmpl, "DATA"):
+                                                limit_reached = True
+                                                break
+                                    if ((nw >> 26) & 1) == 0 and ((nw >> 22) & 3) != 0 and (nw & 0x1F) == rd:
+                                        break
+                                elif _is_control_flow(nw) or _overwrites_gpr(nw, rd):
+                                    break
+                            if limit_reached:
+                                break
+                        if limit_reached:
+                            break
+                if limit_reached:
+                    break
+
+                # B. Within +-1 MiB: single zero-copy word pass covers ADR, B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, LDR (literal)
+                d_min = target_addr - (c_va_end - 4)
+                d_max = target_addr - c_va_start
+                if not (d_max < -_LITERAL_REACH_BYTES or d_min > _LITERAL_REACH_BYTES):
+                    mv = words_mv = None
+                    try:
+                        if host_little:
+                            mv = memoryview(mm)[c_file_start:c_file_end]
+                            words_mv = mv.cast("I")
+                            seq: Any = words_mv
+                        else:
+                            seq = (
+                                unpack_u32("<I", mm, pos)[0]
+                                for pos in range(c_file_start, c_file_end, 4)
+                            )
+                        pc = c_va_start
+                        for word in seq:
+                            top = word & 0x1F000000
+                            if top == 0x10000000:  # ADR (op=0 -> bit 31 == 0)
+                                if (word & 0x9F000000) == 0x10000000:
+                                    imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 0x3)
+                                    if imm21 & 0x100000:
+                                        imm21 -= 0x200000
+                                    if pc + imm21 == target_addr:
+                                        if _record_hit(pc, tmpl, "DATA"):
+                                            limit_reached = True
+                                            break
+                            elif target_aligned4:
+                                if (word & 0x7C000000) == 0x14000000:  # B / BL
+                                    imm26 = word & 0x03FFFFFF
+                                    if imm26 & 0x02000000:
+                                        imm26 -= 0x04000000
+                                    if pc + (imm26 << 2) == target_addr:
+                                        rtype = (
+                                            "UNCONDITIONAL_CALL"
+                                            if (word & 0x80000000)
+                                            else "UNCONDITIONAL_JUMP"
+                                        )
+                                        if _record_hit(pc, tmpl, rtype):
+                                            limit_reached = True
+                                            break
+                                elif (word & _LDR_LITERAL_MASK) == _LDR_LITERAL_BASE:
+                                    # Exclude unallocated V=1, opc=3
+                                    if not (((word >> 26) & 1) == 1 and ((word >> 30) & 3) == 3):
+                                        imm19 = (word >> 5) & 0x7FFFF
+                                        if imm19 & 0x40000:
+                                            imm19 -= 0x80000
+                                        if pc + (imm19 << 2) == target_addr:
+                                            if _record_hit(pc, tmpl, "DATA"):
+                                                limit_reached = True
+                                                break
+                                elif (word & 0xFF000010) == 0x54000000 or (
+                                    word & 0x7E000000
+                                ) == 0x34000000:  # B.cond or CBZ/CBNZ
+                                    imm19 = (word >> 5) & 0x7FFFF
+                                    if imm19 & 0x40000:
+                                        imm19 -= 0x80000
+                                    if pc + (imm19 << 2) == target_addr:
+                                        if _record_hit(pc, tmpl, "CONDITIONAL_JUMP"):
+                                            limit_reached = True
+                                            break
+                                elif (word & 0x7E000000) == 0x36000000:  # TBZ / TBNZ
+                                    imm14 = (word >> 5) & 0x3FFF
+                                    if imm14 & 0x2000:
+                                        imm14 -= 0x4000
+                                    if pc + (imm14 << 2) == target_addr:
+                                        if _record_hit(pc, tmpl, "CONDITIONAL_JUMP"):
+                                            limit_reached = True
+                                            break
+                            pc += 4
+                    finally:
+                        if words_mv is not None:
+                            words_mv.release()
+                        if mv is not None:
+                            mv.release()
+                elif target_aligned4 and not (d_max < -(1 << 27) or d_min >= (1 << 27)):
+                    # C. Between 1 MiB and 128 MiB: 2-byte (byte2, byte3) anchor for B / BL
+                    hi_lo = max(d_min, -(1 << 27)) >> 18
+                    hi_hi = min(d_max, (1 << 27) - 4) >> 18
+                    for hi10 in range(hi_lo, hi_hi + 1):
+                        u10 = hi10 & 0x3FF
+                        b2 = u10 & 0xFF
+                        b3_low = (u10 >> 8) & 0x3
+                        for opc_byte, rtype in (
+                            (0x14 | b3_low, "UNCONDITIONAL_JUMP"),
+                            (0x94 | b3_low, "UNCONDITIONAL_CALL"),
+                        ):
+                            n2 = bytes((b2, opc_byte))
+                            pos = mm.find(n2, c_file_start + 2, c_file_end)
+                            while pos >= 0:
+                                insn_off = pos - 2
+                                pos = mm.find(n2, pos + 1, c_file_end)
+                                if ((insn_off - blk_file_start) & 3) != 0 or insn_off + 4 > blk_file_end:
+                                    continue
+                                word = unpack_u32("<I", mm, insn_off)[0]
+                                imm26 = word & 0x03FFFFFF
+                                if imm26 & 0x02000000:
+                                    imm26 -= 0x04000000
+                                b_pc = aligned_va_start + (insn_off - blk_file_start)
+                                if b_pc + (imm26 << 2) == target_addr:
+                                    if _record_hit(b_pc, tmpl, rtype):
+                                        limit_reached = True
+                                        break
+                            if limit_reached:
+                                break
+                        if limit_reached:
+                            break
+                if limit_reached:
+                    break
+
+        ordered_matches = [matches_by_pc[k] for k in sorted(matches_by_pc)]
+        scan_meta: dict[str, object] = {
+            "source": "mmap_arm64_scan",
+            "blocks_scanned": blocks_scanned,
+            "scanned_bytes": scanned_bytes,
+            "elapsed_seconds": round(monotonic() - t0, 4),
+            "timed_out": timed_out,
+            "complete": not (timed_out or limit_reached),
+        }
+        return ordered_matches, scan_meta

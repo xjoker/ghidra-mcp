@@ -102,10 +102,14 @@ _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     "ollvm": ("ollvm_scan", "obf_type", "limit", "offset"),
     "magic_tables": ("magic_tables_scan", None, None, None),
     "computed_const": ("const_prop_search", "value", "limit", "offset"),
+    "constant": ("memory_search_constant", "value", "limit", "offset"),
 }
 
 _SEARCH_ALIASES: dict[str, tuple[str, str | None]] = {
     "funcs": ("functions", None),
+    "string": ("strings", None),
+    "symbol": ("symbols", None),
+    "constants": ("constant", None),
     "bytes": ("memory", None),
     "objc": ("objc_classes", None),
     "objc_protocols": ("objc_classes", "protocols"),
@@ -124,6 +128,8 @@ _XREFS_KINDS: dict[str, tuple[str, str | None, bool]] = {
 # kind -> (internal_tool_name, target_param, needs_program_id)
 _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "function": ("function_get", "address", True),
+    "function_at": ("function_get", "address", True),
+    "function_containing": ("function_get", "address", True),
     "instructions": ("instructions_list", "address", True),
     "disassemble": ("disassemble_range", "address", True),
     "pcode": ("pcode_list", "address", True),
@@ -148,6 +154,7 @@ _EDIT_ACTIONS: dict[str, str] = {
     "variable_update": "variable_update",
     "comment_set": "comment_set",
     "function_create": "function_create",
+    "create_function": "function_create",
     "function_delete": "function_delete",
     "function_body_add": "function_body_add",
     "data_type_define": "data_type_define",
@@ -180,6 +187,18 @@ def _tool_params(registry: ToolRegistry, name: str) -> set[str]:
     if tool is None:
         return set()
     return set(inspect.signature(tool.handler).parameters)
+
+
+def _explicit_tool_params(registry: ToolRegistry, name: str) -> set[str]:
+    tool = registry.get(name)
+    if tool is None:
+        return set()
+    return {
+        p.name
+        for p in inspect.signature(tool.handler).parameters.values()
+        if p.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    }
 
 
 def _extract_upload_basename(raw_path: Any) -> str | None:
@@ -677,14 +696,23 @@ def build_facade_registry(
         args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
+            search_help_map = {
+                k: (
+                    "memory_search_immediate"
+                    if k == "constant" and internal_registry.get("memory_search_constant") is None
+                    else v[0]
+                )
+                for k, v in _SEARCH_KINDS.items()
+            }
             help_payload = _build_help(
                 internal_registry,
                 "search",
-                {k: v[0] for k, v in _SEARCH_KINDS.items()},
+                search_help_map,
                 param_name="kind",
             )
             for search_kind, detail in help_payload["details"].items():
-                internal_name, query_param, _, _ = _SEARCH_KINDS[search_kind]
+                internal_name = search_help_map[search_kind]
+                _, query_param, _, _ = _SEARCH_KINDS[search_kind]
                 tool = internal_registry.get(internal_name)
                 if tool is not None:
                     accepted_args = [
@@ -708,6 +736,11 @@ def build_facade_registry(
             raise ToolInputError(f"未知 search kind={kind!r}；支持：{available}、help")
         internal_name, query_param, limit_param, offset_param = spec
         call_kwargs = _copy_args(args)
+        if kind == "constant" and internal_registry.get("memory_search_constant") is None:
+            internal_name = "memory_search_immediate"
+            imm_params = _explicit_tool_params(internal_registry, "memory_search_immediate")
+            if "include_literal_loads" in imm_params and "include_literal_loads" not in call_kwargs:
+                call_kwargs["include_literal_loads"] = True
         triage_flag = call_kwargs.pop("triage", None)
         split_immediate = bool(call_kwargs.pop("split_immediate", False))
         # Normalize ergonomic args aliases: args.pattern -> hex_pattern, args.limit -> max_results, args.query -> query_param
@@ -773,7 +806,7 @@ def build_facade_registry(
 
         del focus, triage_flag
         result = await runner.run_async(internal_name, call_kwargs)
-        if internal_name == "memory_search_immediate":
+        if internal_name in {"memory_search_immediate", "memory_search_constant"}:
             return _enrich_immediate_payload(result, call_kwargs.get("program_id"))
         if internal_name == "memory_search" and mem_offset > 0 and isinstance(result, dict):
             all_matches = result.get("matches")
@@ -1014,7 +1047,17 @@ def build_facade_registry(
         return await _decompile_one(str(eff_address))
 
     # 6. inspect
-    _INSPECT_BATCH_KINDS = frozenset({"function", "memory", "instructions", "disassemble", "data"})
+    _INSPECT_BATCH_KINDS = frozenset(
+        {
+            "function",
+            "function_at",
+            "function_containing",
+            "memory",
+            "instructions",
+            "disassemble",
+            "data",
+        }
+    )
 
     async def inspect_tool(
         program_id: str,
@@ -1025,6 +1068,7 @@ def build_facade_registry(
         length_bytes: int | None = None,
         max_sites: int | None = None,
         limit: int | None = None,
+        extract: dict[str, Any] | None = None,
         args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
@@ -1064,6 +1108,7 @@ def build_facade_registry(
                             length_bytes=length_bytes,
                             max_sites=max_sites,
                             limit=limit,
+                            extract=extract,
                             args=args,
                         )
                         if isinstance(res, dict):
@@ -1155,6 +1200,7 @@ def build_facade_registry(
                 ("filter_pattern", filter_pattern),
                 ("context_lines", context_lines),
                 ("length_bytes", length_bytes),
+                ("extract", extract),
             ):
                 if val is None:
                     continue
@@ -1198,6 +1244,9 @@ def build_facade_registry(
     async def edit(
         program_id: str,
         action: str,
+        target: str | None = None,
+        address: str | None = None,
+        name: str | None = None,
         args: dict[str, Any] | None = None,
     ) -> Any:
         """Per-program serialized write entry point backed by Phase-Fair ProgramLocks RWLock.
@@ -1221,6 +1270,28 @@ def build_facade_registry(
             available = ", ".join(sorted(_EDIT_ACTIONS))
             raise ToolInputError(f"未知 edit action={value!r}；支持：{available}、help")
         call_kwargs = _copy_args(args)
+        params = _explicit_tool_params(internal_registry, internal_name)
+        if "target" in call_kwargs and "target" not in params and ("address" in params or not params):
+            arg_target = call_kwargs.pop("target")
+            if "address" not in call_kwargs and arg_target is not None:
+                call_kwargs["address"] = arg_target
+        if address is not None:
+            if "address" not in params and "function_address" in params:
+                if "function_address" not in call_kwargs:
+                    call_kwargs["function_address"] = address
+            elif "address" not in call_kwargs:
+                call_kwargs["address"] = address
+        if target is not None:
+            if "target" in params and "address" not in params:
+                if "target" not in call_kwargs:
+                    call_kwargs["target"] = target
+            elif "address" not in params and "function_address" in params:
+                if "function_address" not in call_kwargs:
+                    call_kwargs["function_address"] = target
+            elif "address" not in call_kwargs:
+                call_kwargs["address"] = target
+        if name is not None and "name" not in call_kwargs:
+            call_kwargs["name"] = name
         if action == "comment_set":
             if "text" not in call_kwargs and "comment" in call_kwargs:
                 call_kwargs["text"] = call_kwargs.pop("comment")
@@ -1325,42 +1396,86 @@ def build_facade_registry(
             def _disassemble_proxy(
                 program_id: str,
                 address: str,
-                length: int = 64,
+                length: int | None = None,
                 max_instructions: int | None = None,
+                length_bytes: int | None = None,
+                filter_pattern: str | None = None,
+                context_lines: int = 2,
+                extract: dict[str, Any] | None = None,
             ) -> Any:
-                if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= 16384:
-                    raise ToolInputError("length 必须在 1 到 16384 之间")
-                if max_instructions is None:
-                    eff_max = min(4096, max(64, length // 2))
-                else:
+                if length is not None and length_bytes is not None and length != length_bytes:
+                    raise ToolInputError("length 与 length_bytes 不能同时提供且值不同")
+                eff_length = (
+                    length
+                    if length is not None
+                    else (length_bytes if length_bytes is not None else 64)
+                )
+                has_filter = filter_pattern is not None and bool(str(filter_pattern).strip())
+                selective = has_filter or extract is not None
+                max_length = 131072 if selective else 65536
+                if (
+                    isinstance(eff_length, bool)
+                    or not isinstance(eff_length, int)
+                    or not 1 <= eff_length <= max_length
+                ):
+                    if selective:
+                        raise ToolInputError(
+                            "length 必须在 1 到 131072 之间（已提供 filter_pattern/extract）"
+                        )
+                    raise ToolInputError(
+                        "length 必须在 1 到 65536 之间（未过滤）；提供 filter_pattern 或 extract 时最大 131072"
+                    )
+                if max_instructions is not None:
                     if (
                         isinstance(max_instructions, bool)
                         or not isinstance(max_instructions, int)
                         or not 1 <= max_instructions <= 4096
                     ):
                         raise ToolInputError("max_instructions 必须在 1 到 4096 之间")
-                    eff_max = max_instructions
+                eff_max = (
+                    min(4096, max(64, eff_length // 2))
+                    if max_instructions is None
+                    else max_instructions
+                )
                 resolved_pid = _maybe_resolve_program_id(program_id) or program_id
                 if internal_registry.get("disassemble_range") is not None:
                     dr_params = _tool_params(internal_registry, "disassemble_range")
-                    if length <= 512 and eff_max <= 256:
+                    if "extract" in dr_params or "filter_pattern" in dr_params:
                         dr_kw: dict[str, Any] = {
                             "program_id": resolved_pid,
                             "address": address,
                         }
                         if "length" in dr_params:
-                            dr_kw["length"] = length
+                            dr_kw["length"] = eff_length
+                        elif "length_bytes" in dr_params:
+                            dr_kw["length_bytes"] = eff_length
+                        if max_instructions is not None and "max_instructions" in dr_params:
+                            dr_kw["max_instructions"] = max_instructions
+                        if filter_pattern is not None and "filter_pattern" in dr_params:
+                            dr_kw["filter_pattern"] = filter_pattern
+                            if "context_lines" in dr_params:
+                                dr_kw["context_lines"] = context_lines
+                        if extract is not None and "extract" in dr_params:
+                            dr_kw["extract"] = extract
+                        return runner.run_sync("disassemble_range", dr_kw)
+                    if eff_length <= 512 and eff_max <= 256:
+                        dr_kw = {
+                            "program_id": resolved_pid,
+                            "address": address,
+                        }
+                        if "length" in dr_params:
+                            dr_kw["length"] = eff_length
                         if "max_instructions" in dr_params:
                             dr_kw["max_instructions"] = eff_max
                         return runner.run_sync("disassemble_range", dr_kw)
-                    # Chunk larger ranges across disassemble_range's 512B/256-ins window.
+                    # Chunk larger ranges across legacy disassemble_range 512B/256-ins window.
                     cursor_addr = address
                     bytes_done = 0
                     all_ins: list[Any] = []
                     stopped_reason: str | None = None
                     first_req: str | None = None
-                    while bytes_done < length and len(all_ins) < eff_max:
-                        chunk_len = min(512, length - bytes_done)
+                    while bytes_done < eff_length and len(all_ins) < eff_max:
+                        chunk_len = min(512, eff_length - bytes_done)
                         chunk_max = min(256, eff_max - len(all_ins))
                         dr_kw = {"program_id": resolved_pid, "address": cursor_addr}
                         if "length" in dr_params:
@@ -1395,10 +1510,10 @@ def build_facade_registry(
                         cursor_addr = hex(next_int)
                     return {
                         "requested_address": first_req or str(address),
-                        "length": length,
+                        "length": eff_length,
                         "bytes_disassembled": bytes_done,
                         "count": len(all_ins),
-                        "truncated": bytes_done < length and len(all_ins) >= eff_max,
+                        "truncated": bytes_done < eff_length and len(all_ins) >= eff_max,
                         "stopped_reason": stopped_reason,
                         "instructions": all_ins,
                     }
@@ -1431,8 +1546,9 @@ def build_facade_registry(
         api_docs = _build_api_docs(internal_registry, triage_api, extra_namespaces)
         api_docs.setdefault(
             "disassemble",
-            "ghidra.disassemble(program_id: str, address: str, length: int = 64, max_instructions: int | None = None) "
-            "— 反汇编指定地址起最多 16384 字节区间（支持未归属函数的平坦块，max_instructions 默认自适应）",
+            "ghidra.disassemble(program_id: str, address: str, length: int | None = None, max_instructions: int | None = None, "
+            "length_bytes: int | None = None, filter_pattern: str | None = None, context_lines: int = 2, extract: dict[str, Any] | None = None) "
+            "— 反汇编指定地址起最多 65536 字节区间（提供 filter_pattern 或 extract 时最多 131072 字节；支持未归属函数的平坦块）",
         )
         limits_obj = limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds))
 
@@ -1500,13 +1616,14 @@ def build_facade_registry(
             name="search",
             description=(
                 "程序内全域只读检索（SQLite 索引 + ARM64 mmap）。\n\n"
-                "输入输出与副作用：输入 program_id、kind（functions/strings/symbols/memory/bytes/immediate/"
+                "输入输出与副作用：输入 program_id、kind（functions/strings/symbols/memory/bytes/immediate/constant/"
                 "imports_exports/objc_classes/swift_types/rtti/syscalls/jni_natives/data/blocks/"
-                "data_types/comments/bookmarks/tags/ollvm/magic_tables/computed_const/help）、"
-                "可选 query、focus、limit、offset 与 args；immediate 支持 window(1-64) 与 value；"
+                "data_types/comments/bookmarks/tags/ollvm/magic_tables/computed_const/help，"
+                "别名 funcs/string/symbol）、可选 query、focus、limit、offset 与 args；"
+                "immediate/constant 支持 window(1-64) 与 value；"
                 "memory/bytes 支持 hex_pattern（或 args.pattern）、max_results、start_address、split_immediate"
                 "（True 路由到 ARM64 MOVZ/MOVN+MOVK 拆分立即数检索）；只读。\n\n"
-                "何时使用：查找函数/字符串/符号/字节模式/ObjC/Swift/JNI/立即数常量时调用；不确定参数传 kind='help'。"
+                "何时使用：查找函数/字符串/符号/字节模式/ObjC/Swift/JNI/立即数与字面量池常量时调用；不确定参数传 kind='help'。"
             ),
             handler=search,
             execution_lane="ghidra",
@@ -1531,7 +1648,9 @@ def build_facade_registry(
             description=(
                 "函数反编译入口（支持单地址或最多 16 地址批量并发）。\n\n"
                 "输入输出与副作用：输入 program_id、address（单地址或地址列表 <=16，别名 target/targets/entry_point）、"
-                "max_chars（默认 24000）、可选 focus/triage/force、timeout_seconds（1-300）、max_instructions（1000-10000000，超大/混淆函数提高预算重试）"
+                "max_chars（默认 24000）、"
+                + ("可选 focus/triage/force、" if triage_on else "可选 focus/force、")
+                + "timeout_seconds（1-300）、max_instructions（1000-10000000，超大/混淆函数提高预算重试）"
                 "与 slice_addresses/hot_path_pcs（按目标地址或热路径 PC 切片反编译）；"
                 "反编译失败/超时/被混淆门禁拦截时返回 degraded_skeleton（调用目标、字符串、全局引用、魔数常量与 OLLVM 信号）及 next_step；"
                 "批量列表逐项隔离返回 {address, ok, ...}；只读。\n\n"
@@ -1547,11 +1666,13 @@ def build_facade_registry(
             name="inspect",
             description=(
                 "底层细节检查入口（支持批量 target <=32）。\n\n"
-                "输入输出与副作用：输入 program_id、kind（function/instructions/disassemble/pcode/memory/data/"
-                "variables/macho/elf/pe/swift_demangle/data_type/falsify/deobfuscate/call_sites/help）、"
-                "可选 target（function/memory/instructions/disassemble/data 支持列表 <=32 并发隔离返回）、顶层 length_bytes（memory/disassemble）、"
-                "call_sites 的 max_sites/limit、disassemble 的 filter_pattern 与 args；只读。\n\n"
-                "何时使用：核对指令/平坦反汇编/P-code/原始内存/数据结构/二进制头或 Swift demangle 时调用；不确定参数传 kind='help'。"
+                "输入输出与副作用：输入 program_id、kind（function/function_at/function_containing/instructions/"
+                "disassemble/pcode/memory/data/variables/binary/macho/elf/pe/demangle/swift_demangle/data_type/"
+                "falsify/deobfuscate/call_sites/help）、可选 target（function/memory/instructions/disassemble/data "
+                "支持列表 <=32 并发隔离返回）、顶层 length_bytes（memory 最大 1MB；disassemble 未过滤最大 64KB/65536B，"
+                "配合 filter_pattern 或 extract 如 {'mnemonics':['bl','blr']} 最大 128KB/131072B）、"
+                "call_sites（函数内调用点汇总，支持 max_sites/limit）与 args；只读。\n\n"
+                "何时使用：核对指令、大范围平坦反汇编与助记符提取、调用点、P-code、原始内存、数据结构或二进制头时调用；不确定参数传 kind='help'。"
             ),
             handler=inspect_tool,
             execution_lane="ghidra",
@@ -1563,9 +1684,10 @@ def build_facade_registry(
             description=(
                 "程序写操作入口（重命名、签名、类型、注释、补丁等）。\n\n"
                 "输入输出与副作用：输入 program_id、action（function_rename/symbol_rename/function_signature/"
-                "variable_update/comment_set/function_create/function_delete/function_body_add/"
+                "variable_update/comment_set/function_create/create_function/function_delete/function_body_add/"
                 "data_type_define/data_type_apply/jni_apply_types/equate_set/tag_update/bookmark_set/"
-                "memory_patch/apply_recovered/apply_deobfuscation/apply_unpack/revert_patch/help）与 args；修改并持久化程序。\n\n"
+                "memory_patch/apply_recovered/apply_deobfuscation/apply_unpack/revert_patch/help）、"
+                "可选顶层 target/address/name 与 args；修改并持久化程序。\n\n"
                 "并发语义：按 program_id 隔离的 Phase-Fair RWLock（ProgramLocks）保证同一程序并发写严格 FIFO 串行"
                 "（支持 15+ 并行 Agent 安全写回），只读走 MVCC 免锁直读。\n\n"
                 "何时使用：将逆向结论写回数据库时调用；批量写入优先用 ghidra_exec；不确定参数传 action='help'。"
@@ -1592,11 +1714,11 @@ def build_facade_registry(
             description=(
                 "服务端零逃逸 Python 沙箱代码模式（Code Mode）：1 次调用编排多步流水线。\n\n"
                 "输入输出与副作用：输入 Python 脚本 code、timeout_seconds（1-120s，默认 30s）、max_steps（默认 250000）；"
-                "注入 ghidra（全部底层 API 及 disassemble/search/xrefs/inspect/edit/memory_read_bytes；"
+                "注入 ghidra（全部底层 API 及 disassemble/search/xrefs/inspect/edit/memory_read_bytes/memory_read_batch；"
                 "不注入 currentProgram/toAddr）、"
                 + ("triage（filter/classify/evaluate）、" if triage_on else "")
                 + (
-                    "emu（unidbg：unpack/call/batch_oracle/dump/trace/resolve_indirect/rules/status）、"
+                    "emu（unidbg：unpack/call/snippet/batch_oracle/dump/trace[fold_trace]/resolve_indirect/rules/status）、"
                     if _unidbg_active(unidbg_plugin)
                     else ""
                 )
@@ -1606,7 +1728,7 @@ def build_facade_registry(
                     else ""
                 )
                 + (
-                    "sym（Z3+Capstone：simplify_mba/prove_opaque/solve_path/slice_trace/solve_indirect/solve_constraints/status）、"
+                    "sym（Z3+Capstone：simplify_mba/prove_opaque/solve_path/flip_branch/slice_trace/solve_indirect/solve_constraints/status）、"
                     if _symexec_active(symexec_plugin)
                     else ""
                 )
@@ -1751,11 +1873,13 @@ def build_facade_registry(
                 description=(
                     "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
                     "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、"
-                    "batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令上限追踪）、"
+                    "snippet（免完整装载直接仿真指令片段 code_hex 或 address+size）、"
+                    "batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、"
+                    "trace（Unicorn2 指令追踪，支持 fold_trace=True 折叠循环与平坦化分发器）、"
                     "resolve_indirect（定向单指令间接跳转边采集，自动换算 Ghidra VA/模块偏移）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、"
                     "unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；"
                     "dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
-                    "何时使用：遇到加壳二进制、加密字符串或复杂原生签名算法需动态仿真验证时调用；"
+                    "何时使用：遇到加壳二进制、加密字符串、孤立算术片段或复杂原生签名算法需动态仿真验证时调用；"
                     "亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"
                 ),
                 handler=emulate,
@@ -1943,10 +2067,11 @@ def build_facade_registry(
                     "隔离 Z3+Capstone+SymPy 有界符号执行与 MBA/不透明谓词去混淆侧车统一入口（仅显式启用 symexec 插件后暴露，严格锁外执行，只读）。\n\n"
                     "输入输出与副作用：按 action 分发到 simplify_mba（MBA 表达式化简与 Z3 等价性证明）、"
                     "prove_opaque（不透明谓词恒真/恒假判定与反例见证）、solve_path（有界路径约束求解）、"
+                    "flip_branch（基于动态执行轨迹逆推翻转指定条件分支所需输入）、"
                     "slice_trace（指令追踪后向切片与化简）、solve_indirect（算术间接跳转目标解析）、"
                     "solve_constraints（通用位向量约束求解）、status（worker 池状态）与 help；"
                     "传入 program_id 与 address 时自动从 Ghidra 读取字节与架构；只读，不修改程序。\n\n"
-                    "何时使用：遇到 MBA 算术混淆、不透明谓词、算术间接跳转或需 Z3 约束求解时调用；"
+                    "何时使用：遇到 MBA 算术混淆、不透明谓词、分支条件翻转求解、算术间接跳转或需 Z3 约束求解时调用；"
                     "亦可在 ghidra_exec 沙箱中直接调用 sym.* 方法；不确定参数时传 action='help'。"
                 ),
                 handler=sym_analyze,

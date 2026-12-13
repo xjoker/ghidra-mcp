@@ -116,13 +116,17 @@ def _format_error_code(error: BaseException) -> str:
     return "_".join(code_text.split())[:64] or type(error).__name__
 
 
-def _format_error_log_msg(error: BaseException, limit: int = _MAX_LOG_ERROR_CHARS) -> str:
-    single_line = " ".join(str(error).split())
+def _format_error_text_log_msg(text: str, limit: int = _MAX_LOG_ERROR_CHARS) -> str:
+    single_line = " ".join(str(text).split())
     redacted = _BEARER_SECRET_RE.sub(r"\1 <redacted>", single_line)
     redacted = _KV_SECRET_RE.sub(r"\1\2<redacted>", redacted)
     if len(redacted) <= limit:
         return redacted
     return redacted[: max(0, limit - 3)] + "..."
+
+
+def _format_error_log_msg(error: BaseException, limit: int = _MAX_LOG_ERROR_CHARS) -> str:
+    return _format_error_text_log_msg(str(error), limit=limit)
 
 
 def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
@@ -398,14 +402,35 @@ class ToolTelemetry:
     ) -> None:
         if not self.enabled:
             return
-        status = "error" if error is not None else "ok"
+        payload_failed = error is None and isinstance(result, dict) and result.get("ok") is False
+        is_failed = error is not None or payload_failed
+        status = "error" if is_failed else "ok"
         now_ts = _now_iso()
         run_ms_val = round(max(0.0, float(run_ms)), 2)
         error_code: str | None = None
         redacted_error: str | None = None
+        payload_error_type: str | None = None
+        payload_error_msg: str | None = None
         if error is not None:
             error_code = _format_error_code(error)
             redacted_error = _format_error_log_msg(error)
+        elif payload_failed:
+            raw_status = result.get("status")
+            cleaned_status = str(raw_status).strip() if raw_status is not None else ""
+            if not cleaned_status:
+                raw_etype = result.get("error_type")
+                cleaned_status = str(raw_etype).strip() if raw_etype is not None else ""
+            payload_error_type = "_".join((cleaned_status or "tool_error").split())[:64] or "tool_error"
+            raw_err = result.get("error")
+            if raw_err is None or (isinstance(raw_err, str) and not raw_err.strip()):
+                raw_err = result.get("message")
+            payload_error_msg = (
+                str(raw_err)
+                if raw_err is not None and str(raw_err).strip()
+                else payload_error_type
+            )
+            error_code = payload_error_type
+            redacted_error = _format_error_text_log_msg(payload_error_msg)
 
         with self._stats_lock:
             self._total_calls += 1
@@ -415,14 +440,14 @@ class ToolTelemetry:
                 self._tool_metrics[tool] = bucket
             bucket.calls += 1
             bucket.latencies_ms.append(run_ms_val)
-            if error is not None:
+            if is_failed:
                 self._total_errors += 1
                 bucket.errors += 1
                 self._recent_errors.appendleft(
                     {
                         "ts": now_ts,
                         "tool": tool,
-                        "error_code": error_code or type(error).__name__,
+                        "error_code": error_code or (type(error).__name__ if error is not None else "tool_error"),
                         "error": redacted_error or "",
                         "run_ms": run_ms_val,
                     }
@@ -449,6 +474,10 @@ class ToolTelemetry:
         if error is not None:
             entry["error_type"] = type(error).__name__
             entry["error"] = _clip_str(str(error), _MAX_ERROR_CHARS)
+        elif payload_failed:
+            entry["error_type"] = payload_error_type or "tool_error"
+            entry["error"] = _clip_str(payload_error_msg or "tool_error", _MAX_ERROR_CHARS)
+            entry["result"] = summarize_result(result)
         else:
             entry["result"] = summarize_result(result)
 
@@ -456,7 +485,7 @@ class ToolTelemetry:
             args_compact = json.dumps(safe_args, ensure_ascii=False, separators=(",", ":"))
             if len(args_compact) > 300:
                 args_compact = args_compact[:300] + "..."
-            if error is not None:
+            if is_failed:
                 _LOGGER.info(
                     "tool=%s mode=%s status=%s wait_ms=%.1f run_ms=%.1f args=%s error_code=%s error=%s",
                     tool,
@@ -465,8 +494,8 @@ class ToolTelemetry:
                     wait_ms,
                     run_ms,
                     args_compact,
-                    error_code or _format_error_code(error),
-                    redacted_error if redacted_error is not None else _format_error_log_msg(error),
+                    error_code or (type(error).__name__ if error is not None else "tool_error"),
+                    redacted_error if redacted_error is not None else "",
                 )
             else:
                 _LOGGER.info(

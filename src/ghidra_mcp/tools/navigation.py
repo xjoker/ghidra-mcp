@@ -1,8 +1,10 @@
 """内存与函数的只读导航工具。"""
 
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import struct
+import sys
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -74,6 +76,21 @@ def _is_memory_access_error(exc: BaseException) -> bool:
     return False
 
 
+def _program_source_member(workspace: Any, program_id: str) -> str:
+    source_of = getattr(workspace, "source_of", None)
+    if not callable(source_of):
+        return ""
+    try:
+        source = source_of(program_id)
+    except Exception:
+        return ""
+    if isinstance(source, dict):
+        raw_member = source.get("member")
+        if isinstance(raw_member, str) and raw_member.strip():
+            return raw_member.strip()
+    return ""
+
+
 def _resolve_raw_program_file(workspace: Any, program_id: str, program: Any) -> Path | None:
     source_of = getattr(workspace, "source_of", None)
     store = getattr(workspace, "file_store", None) or getattr(workspace, "_file_store", None)
@@ -82,15 +99,32 @@ def _resolve_raw_program_file(workspace: Any, program_id: str, program: Any) -> 
             source = source_of(program_id)
         except Exception:
             source = None
-        if isinstance(source, dict) and source.get("file_id") and not source.get("member"):
+        if isinstance(source, dict) and source.get("file_id"):
             blob_path_fn = getattr(store, "blob_path", None)
-            if callable(blob_path_fn):
-                try:
-                    candidate = Path(blob_path_fn(str(source["file_id"])))
-                    if candidate.is_file():
-                        return candidate
-                except Exception:
-                    pass
+            raw_member = source.get("member")
+            member_text = str(raw_member).strip() if isinstance(raw_member, str) else ""
+            if not member_text:
+                if callable(blob_path_fn):
+                    try:
+                        candidate = Path(blob_path_fn(str(source["file_id"])))
+                        if candidate.is_file():
+                            return candidate
+                    except Exception:
+                        pass
+            else:
+                # Archive member (IPA/APK/ZIP): never return parent archive container bytes;
+                # resolve extracted member blob if still present in FileStore.
+                find_extracted = getattr(store, "find_extracted", None)
+                if callable(find_extracted) and callable(blob_path_fn):
+                    try:
+                        extracted = find_extracted(str(source["file_id"]), member_text)
+                        ext_fid = getattr(extracted, "file_id", None) if extracted is not None else None
+                        if ext_fid:
+                            candidate = Path(blob_path_fn(str(ext_fid)))
+                            if candidate.is_file():
+                                return candidate
+                    except Exception:
+                        pass
     if program is not None:
         get_exec = getattr(program, "getExecutablePath", None)
         if callable(get_exec):
@@ -113,7 +147,7 @@ def _read_from_ghidra_file_bytes(
     prefer_original: bool = False,
 ) -> bytes | None:
     fb = file_bytes_obj
-    if fb is None:
+    if fb is None or file_offset < 0 or length <= 0:
         return None
     is_present = getattr(fb, "isPresent", None)
     if callable(is_present):
@@ -125,6 +159,28 @@ def _read_from_ghidra_file_bytes(
             return None
     if fb is None:
         return None
+    wanted = length
+    get_size = getattr(fb, "getSize", None)
+    if callable(get_size):
+        try:
+            fb_size = int(get_size())
+            if fb_size <= 0 or file_offset >= fb_size:
+                return None
+            wanted = min(length, fb_size - file_offset)
+        except Exception:
+            wanted = length
+    if wanted <= 0:
+        return None
+
+    use_jarray = False
+    jpype_mod = sys.modules.get("jpype")
+    if jpype_mod is not None:
+        try:
+            if jpype_mod.isJVMStarted() and isinstance(fb, jpype_mod.JObject):
+                use_jarray = True
+        except Exception:
+            use_jarray = False
+
     methods = (
         ("getOriginalBytes", "getModifiedBytes")
         if prefer_original
@@ -135,16 +191,186 @@ def _read_from_ghidra_file_bytes(
         if not callable(reader):
             continue
         try:
-            buf = bytearray(length)
-            count = reader(file_offset, buf)
-            if isinstance(count, (bytes, bytearray)):
-                raw = bytes(count[:length])
-                if raw:
-                    return raw
-            elif isinstance(count, int) and count > 0:
-                return bytes(buf[:count])
+            if use_jarray:
+                jbuf = jpype_mod.JArray(jpype_mod.JByte)(wanted)  # type: ignore[union-attr]
+                count = int(reader(file_offset, jbuf))
+                if count > 0:
+                    return unsigned_bytes(jbuf)[:count]
+            else:
+                buf = bytearray(wanted)
+                count = reader(file_offset, buf)
+                if isinstance(count, (bytes, bytearray)):
+                    raw = bytes(count[:wanted])
+                    if raw:
+                        return raw
+                elif isinstance(count, int) and count > 0:
+                    return bytes(buf[:count])
         except Exception:
             continue
+    return None
+
+
+def _ordered_ghidra_file_bytes(memory: Any, member_name: str) -> list[Any]:
+    if memory is None:
+        return []
+    get_all_fb = getattr(memory, "getAllFileBytes", None)
+    if not callable(get_all_fb):
+        return []
+    try:
+        all_fb = list(get_all_fb())
+    except Exception:
+        return []
+    if not all_fb or not member_name or len(all_fb) <= 1:
+        return all_fb
+    member_norm = member_name.strip().lstrip("/")
+    member_base = PurePosixPath(member_norm).name
+    preferred: list[Any] = []
+    others: list[Any] = []
+    for fb in all_fb:
+        fb_name = ""
+        get_fn = getattr(fb, "getFilename", None)
+        if callable(get_fn):
+            try:
+                fb_name = str(get_fn() or "").strip()
+            except Exception:
+                fb_name = ""
+        fb_norm = fb_name.lstrip("/")
+        if fb_norm and (
+            fb_norm == member_norm
+            or fb_norm.endswith(f"/{member_norm}")
+            or PurePosixPath(fb_norm).name == member_base
+        ):
+            preferred.append(fb)
+        else:
+            others.append(fb)
+    return preferred + others
+
+
+def _map_va_in_container_file_bytes(fb: Any, program: Any, addr_off: int) -> int | None:
+    """Map virtual address ``addr_off`` to raw file offset using Mach-O / ELF segment headers in ``fb``."""
+
+    head = _read_from_ghidra_file_bytes(fb, 0, 16384, prefer_original=True)
+    if not head or len(head) < 32:
+        return None
+    image_base_off: int | None = None
+    if program is not None:
+        get_base = getattr(program, "getImageBase", None)
+        if callable(get_base):
+            try:
+                image_base_off = _parse_addr_offset(get_base())
+            except Exception:
+                image_base_off = None
+
+    magic_le = struct.unpack_from("<I", head, 0)[0]
+    # Mach-O 64-bit / 32-bit (little-endian & big-endian)
+    if magic_le in (0xFEEDFACF, 0xFEEDFACE, 0xCFFAEDFE, 0xCEFAEDFE):
+        is_64 = magic_le in (0xFEEDFACF, 0xCFFAEDFE)
+        endian = "<" if magic_le in (0xFEEDFACF, 0xFEEDFACE) else ">"
+        hdr_size = 32 if is_64 else 28
+        if len(head) < hdr_size:
+            return None
+        ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", head, 16)
+        total_need = hdr_size + int(sizeofcmds)
+        if total_need > len(head) and total_need <= 262_144:
+            full_head = _read_from_ghidra_file_bytes(fb, 0, total_need, prefer_original=True)
+            if full_head and len(full_head) >= hdr_size:
+                head = full_head
+        lc_seg = 0x19 if is_64 else 0x1
+        segments: list[tuple[str, int, int, int, int]] = []
+        text_vmaddr: int | None = None
+        pos = hdr_size
+        for _ in range(min(int(ncmds), 512)):
+            if pos + 8 > len(head):
+                break
+            cmd, cmdsize = struct.unpack_from(f"{endian}II", head, pos)
+            if cmdsize < 8 or pos + cmdsize > len(head):
+                break
+            if (cmd & 0xFFFFFFFF) == lc_seg:
+                min_seg_sz = 56 if is_64 else 40
+                if cmdsize >= min_seg_sz:
+                    raw_name = head[pos + 8 : pos + 24].split(b"\x00", 1)[0].decode("latin1")
+                    if is_64:
+                        vmaddr, vmsize, fileoff, filesize = struct.unpack_from(
+                            f"{endian}QQQQ", head, pos + 24
+                        )
+                    else:
+                        vmaddr, vmsize, fileoff, filesize = struct.unpack_from(
+                            f"{endian}IIII", head, pos + 24
+                        )
+                    segments.append((raw_name, int(vmaddr), int(vmsize), int(fileoff), int(filesize)))
+                    if text_vmaddr is None and raw_name == "__TEXT":
+                        text_vmaddr = int(vmaddr)
+            pos += cmdsize
+        slide = (image_base_off - text_vmaddr) if (image_base_off is not None and text_vmaddr is not None) else 0
+        for seg_name, vmaddr, _vmsize, fileoff, filesize in segments:
+            if filesize <= 0:
+                continue
+            eff_va = vmaddr if seg_name == "__PAGEZERO" else (vmaddr + slide)
+            if eff_va <= addr_off < eff_va + filesize:
+                return fileoff + (addr_off - eff_va)
+        return None
+
+    # ELF 64-bit / 32-bit
+    if head[:4] == b"\x7fELF" and len(head) >= 52:
+        ei_class = head[4]
+        ei_data = head[5]
+        if ei_class not in (1, 2) or ei_data not in (1, 2):
+            return None
+        endian = "<" if ei_data == 1 else ">"
+        is_64 = ei_class == 2
+        if is_64 and len(head) >= 64:
+            e_type = struct.unpack_from(f"{endian}H", head, 16)[0]
+            e_phoff = struct.unpack_from(f"{endian}Q", head, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", head, 54)
+        elif not is_64 and len(head) >= 52:
+            e_type = struct.unpack_from(f"{endian}H", head, 16)[0]
+            e_phoff = struct.unpack_from(f"{endian}I", head, 28)[0]
+            e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", head, 42)
+        else:
+            return None
+        if e_phnum == 0 or e_phentsize < (56 if is_64 else 32):
+            return None
+        ph_end = int(e_phoff) + int(e_phentsize) * min(int(e_phnum), 256)
+        ph_buf = (
+            head
+            if ph_end <= len(head)
+            else (
+                _read_from_ghidra_file_bytes(fb, 0, ph_end, prefer_original=True)
+                if ph_end <= 262_144
+                else None
+            )
+        )
+        if not ph_buf or len(ph_buf) < ph_end:
+            return None
+        pt_loads: list[tuple[int, int, int]] = []
+        for idx in range(min(int(e_phnum), 256)):
+            off = int(e_phoff) + idx * int(e_phentsize)
+            p_type = struct.unpack_from(f"{endian}I", ph_buf, off)[0]
+            if p_type != 1:  # PT_LOAD
+                continue
+            if is_64:
+                p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                    f"{endian}QQQQ", ph_buf, off + 8
+                )
+            else:
+                p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                    f"{endian}IIII", ph_buf, off + 4
+                )
+            pt_loads.append((int(p_vaddr), int(p_offset), int(p_filesz)))
+        if not pt_loads:
+            return None
+        min_vaddr = min(v for v, _, _ in pt_loads)
+        slide = (
+            (image_base_off - min_vaddr)
+            if (image_base_off is not None and e_type == 3 and image_base_off >= min_vaddr)
+            else 0
+        )
+        for p_vaddr, p_offset, p_filesz in pt_loads:
+            if p_filesz <= 0:
+                continue
+            eff_va = p_vaddr + slide
+            if eff_va <= addr_off < eff_va + p_filesz:
+                return p_offset + (addr_off - eff_va)
     return None
 
 
@@ -373,19 +599,52 @@ def _try_raw_file_fallback(
                 ):
                     resolved_file_offset = raw_fo + (addr_off - blk_start_off)
 
-        if resolved_file_offset is not None and resolved_file_offset >= 0 and memory is not None:
-            get_all_fb = getattr(memory, "getAllFileBytes", None)
-            if callable(get_all_fb):
-                try:
-                    all_fb = list(get_all_fb())
-                except Exception:
-                    all_fb = []
+        member_name = _program_source_member(workspace, program_id)
+        all_fb = _ordered_ghidra_file_bytes(memory, member_name)
+        if all_fb:
+            if resolved_file_offset is not None and resolved_file_offset >= 0:
                 for fb in all_fb:
                     fb_data = _read_from_ghidra_file_bytes(
                         fb, resolved_file_offset, length, prefer_original=prefer_original
                     )
                     if fb_data:
                         return fb_data
+            elif addr_off is not None:
+                is_structured = _is_structured_container_format(program)
+                image_base_off: int | None = None
+                if not is_structured and program is not None:
+                    get_base = getattr(program, "getImageBase", None)
+                    if callable(get_base):
+                        try:
+                            image_base_off = _parse_addr_offset(get_base())
+                        except Exception:
+                            image_base_off = None
+                for fb in all_fb:
+                    cand_fo: int | None = None
+                    if is_structured:
+                        cand_fo = _map_va_in_container_file_bytes(fb, program, addr_off)
+                    else:
+                        fb_size: int | None = None
+                        get_sz = getattr(fb, "getSize", None)
+                        if callable(get_sz):
+                            try:
+                                fb_size = int(get_sz())
+                            except Exception:
+                                fb_size = None
+                        if (
+                            image_base_off is not None
+                            and addr_off >= image_base_off
+                            and (fb_size is None or (addr_off - image_base_off) < fb_size)
+                        ):
+                            cand_fo = addr_off - image_base_off
+                        elif addr_off >= 0 and (fb_size is None or addr_off < fb_size):
+                            cand_fo = addr_off
+                    if cand_fo is not None and cand_fo >= 0:
+                        fb_data = _read_from_ghidra_file_bytes(
+                            fb, cand_fo, length, prefer_original=prefer_original
+                        )
+                        if fb_data:
+                            return fb_data
 
     file_path = _resolve_raw_program_file(workspace, program_id, program)
     if file_path is None:
@@ -452,6 +711,155 @@ def _assert_not_busy_for_fallback(workspace: Any, program_id: str) -> None:
             )
 
 
+def _try_cross_block_stitch_read(
+    api: Any,
+    mirror: Any,
+    resolved: Any,
+    length: int,
+) -> tuple[bytes, dict[str, object]] | None:
+    """Stitch cross-boundary reads spanning initialized memory and mapped uninitialized (.bss) blocks."""
+
+    try:
+        program = api.getCurrentProgram()
+        memory = program.getMemory()
+        get_block = getattr(memory, "getBlock", None)
+    except Exception:
+        return None
+    if not callable(get_block):
+        return None
+
+    start_space: Any = None
+    get_space = getattr(resolved, "getAddressSpace", None)
+    if callable(get_space):
+        try:
+            start_space = get_space()
+        except Exception:
+            start_space = None
+
+    cur_addr = resolved
+    remaining = length
+    chunks: list[bytes] = []
+    saw_initialized = False
+    saw_uninitialized = False
+    init_bytes_total = 0
+    zero_bytes_total = 0
+    uninit_names: list[str] = []
+    truncated_at_end = False
+
+    while remaining > 0:
+        try:
+            blk = get_block(cur_addr)
+        except Exception:
+            blk = None
+        if blk is None:
+            if saw_initialized and saw_uninitialized:
+                truncated_at_end = True
+                break
+            return None
+
+        if start_space is not None:
+            try:
+                blk_start = blk.getStart()
+                blk_get_space = getattr(blk_start, "getAddressSpace", None)
+                if callable(blk_get_space) and blk_get_space() != start_space:
+                    return None
+            except Exception:
+                pass
+
+        is_init_fn = getattr(blk, "isInitialized", None)
+        if not callable(is_init_fn):
+            return None
+        try:
+            blk_init = bool(is_init_fn())
+        except Exception:
+            return None
+
+        avail: int | None = None
+        try:
+            end_obj = blk.getEnd()
+            sub_fn = getattr(end_obj, "subtract", None)
+            if callable(sub_fn):
+                avail = int(sub_fn(cur_addr)) + 1
+            else:
+                e_off = _parse_addr_offset(end_obj)
+                c_off = _parse_addr_offset(cur_addr)
+                if e_off is not None and c_off is not None:
+                    avail = e_off - c_off + 1
+        except Exception:
+            avail = None
+        if avail is None or avail <= 0:
+            return None
+
+        step = min(remaining, avail)
+        if blk_init:
+            piece: bytes | None = None
+            if mirror is not None:
+                mir = memory_cache.read_bytes_from_mirror(mirror, str(cur_addr), step)
+                if mir is not None:
+                    piece = mir[1]
+            if piece is None:
+                try:
+                    piece = unsigned_bytes(api.getBytes(cur_addr, step))
+                except Exception:
+                    return None
+            if len(piece) != step:
+                return None
+            chunks.append(piece)
+            saw_initialized = True
+            init_bytes_total += step
+        else:
+            chunks.append(bytes(step))
+            saw_uninitialized = True
+            zero_bytes_total += step
+            try:
+                bname = str(blk.getName())
+                if bname and bname not in uninit_names:
+                    uninit_names.append(bname)
+            except Exception:
+                pass
+
+        remaining -= step
+        if remaining > 0:
+            next_addr: Any = None
+            add_fn = getattr(cur_addr, "add", None)
+            if callable(add_fn):
+                try:
+                    next_addr = add_fn(step)
+                except Exception:
+                    next_addr = None
+            if next_addr is None:
+                c_off = _parse_addr_offset(cur_addr)
+                if c_off is not None:
+                    try:
+                        next_addr = _address(api, f"0x{c_off + step:x}")
+                    except Exception:
+                        next_addr = None
+            if next_addr is None or _parse_addr_offset(next_addr) == _parse_addr_offset(cur_addr):
+                if saw_initialized and saw_uninitialized:
+                    truncated_at_end = True
+                    break
+                return None
+            cur_addr = next_addr
+
+    if not (saw_initialized and saw_uninitialized):
+        return None
+
+    meta: dict[str, object] = {
+        "zero_filled": True,
+        "partial_zero_fill": True,
+        "initialized_bytes": init_bytes_total,
+        "zero_filled_bytes": zero_bytes_total,
+        "block_name": (
+            uninit_names[0] if len(uninit_names) == 1 else (uninit_names if uninit_names else None)
+        ),
+        "note": (
+            "Read spans initialized memory and mapped uninitialized section (.bss); "
+            "uninitialized bytes are zero-filled and runtime memory may differ."
+        ),
+    }
+    if truncated_at_end:
+        meta["truncated_at_block_end"] = True
+    return b"".join(chunks), meta
 def _uninitialized_block_at(api: Any, address: Any) -> tuple[Any, int | None] | None:
     """Return ``(block, bytes_remaining)`` when *address* lies in a mapped but
     uninitialized memory block (e.g. ``.bss``); ``None`` otherwise."""
@@ -602,8 +1010,20 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             try:
                 raw_bytes = api.getBytes(resolved, length)
             except Exception as exc:
-                uninit = _uninitialized_block_at(api, resolved) if _is_memory_access_error(exc) else None
-                if uninit is not None:
+                is_mem_err = _is_memory_access_error(exc)
+                stitched = (
+                    _try_cross_block_stitch_read(api, mirror, resolved, length)
+                    if is_mem_err
+                    else None
+                )
+                uninit = (
+                    _uninitialized_block_at(api, resolved)
+                    if (is_mem_err and stitched is None)
+                    else None
+                )
+                if stitched is not None:
+                    data, uninitialized_meta = stitched
+                elif uninit is not None:
                     block, remaining = uninit
                     fill_len = length if remaining is None else min(length, remaining)
                     data = bytes(fill_len)
@@ -619,7 +1039,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     }
                     if fill_len < length:
                         uninitialized_meta["truncated_at_block_end"] = True
-                elif _is_memory_access_error(exc):
+                elif is_mem_err:
                     if file_fallback:
                         fallback_data = _try_raw_file_fallback(
                             workspace, program_id, api, resolved, length

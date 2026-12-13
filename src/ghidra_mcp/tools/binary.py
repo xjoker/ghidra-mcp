@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
 from itertools import islice
+from time import monotonic
 from typing import Any, Literal
 import uuid
 
@@ -13,11 +14,12 @@ from mcp.types import ToolAnnotations
 from .. import macho, objc_chained
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
-from .listing import _page
+from .listing import _page, _validate_page
 from .navigation import ToolInputError
 
 _MAX_LISTED_DYLIBS = 512
 _MAX_LISTED_RPATHS = 512
+_OBJC_DEFAULT_TIMEOUT_SECONDS = 20.0
 _ENCRYPTION_COMMANDS = (macho.LC_ENCRYPTION_INFO, macho.LC_ENCRYPTION_INFO_64)
 _LEGACY_PLATFORMS = {
     macho.LC_VERSION_MIN_MACOSX: "macOS",
@@ -323,6 +325,35 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
 
         return _page(exports(), offset=offset, limit=limit)
 
+    def _objc_timeout_response(
+        kind_key: str,
+        items: list[dict[str, object]],
+        *,
+        offset: int,
+        limit: int,
+        scanned_entries: int,
+        timeout_seconds: float,
+        elapsed: float,
+    ) -> dict[str, object]:
+        return {
+            "items": items,
+            kind_key: items,
+            "count": len(items),
+            "offset": offset,
+            "limit": limit,
+            "next_offset": offset + len(items),
+            "truncated": True,
+            "timed_out": True,
+            "partial": True,
+            "scanned_entries": scanned_entries,
+            "timeout_seconds": float(timeout_seconds),
+            "elapsed_seconds": round(elapsed, 3),
+            "hint": (
+                "ObjC 元数据/Chained-Fixups 冷启动扫描达到时间预算上限，已返回当前已解析的部分结果；"
+                "可传入 contains/name/query 缩小过滤范围、设 include_methods=False 快速枚举类名，或使用 next_offset 继续分页。"
+            ),
+        }
+
     def objc_classes(
         program_id: str,
         kind: Literal["classes", "protocols", "categories"] = "classes",
@@ -332,29 +363,48 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         offset: int = 0,
         limit: int = 50,
         include_added_components: bool = False,
-    ) -> list[dict[str, object]]:
+        name: str | None = None,
+        query: str | None = None,
+        timeout_seconds: float = _OBJC_DEFAULT_TIMEOUT_SECONDS,
+    ) -> list[dict[str, object]] | dict[str, object]:
         if kind not in {"classes", "protocols", "categories"}:
             raise ToolInputError("kind 必须是 classes、protocols 或 categories")
         if not 1 <= max_methods <= 5000:
             raise ToolInputError("max_methods 必须在 1 到 5000 之间")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not (0.0 < float(timeout_seconds) <= 300.0)
+        ):
+            raise ToolInputError("timeout_seconds 必须是 (0, 300] 之间的数值")
+        _validate_page(offset=offset, limit=limit)
+        non_none_filters = [val for val in (contains, name, query) if val is not None]
+        if len(set(non_none_filters)) > 1:
+            raise ToolInputError("contains、name 与 query 不能同时传入不同值")
+        effective_contains = non_none_filters[0] if non_none_filters else None
+
+        t0 = monotonic()
+        deadline = t0 + float(timeout_seconds)
+
         program = workspace.get(program_id).getCurrentProgram()
         _require_macho(program, "objc_classes")
         own_only = (
             not include_added_components
             and str(program.getExecutableFormat()) == _DYLD_COMPONENT_FORMAT
         )
-        wanted = None if contains is None else contains.lower()
+        wanted = None if effective_contains is None else effective_contains.lower()
         api = workspace.get(program_id)
 
-        def _load_entries(metadata: Any) -> list[Any]:
-            raw = {
-                "classes": metadata.getClasses,
-                "protocols": metadata.getProtocols,
-                "categories": metadata.getCategories,
-            }[kind]()
+        def _iter_entries(metadata: Any) -> Iterator[Any]:
+            method_name = {
+                "classes": "getClasses",
+                "protocols": "getProtocols",
+                "categories": "getCategories",
+            }[kind]
+            raw = getattr(metadata, method_name)()
             if own_only:
-                raw = _own_image_entries(raw, _own_image_ranges(program))
-            return list(raw)
+                return iter(_own_image_entries(raw, _own_image_ranges(program)))
+            return iter(raw)
 
         cached_artifact = getattr(workspace, "cached_artifact", None)
         if callable(cached_artifact):
@@ -365,40 +415,54 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             )
             records_cache: dict[str, dict[str, object]] = objc_cache["records"]
             superclass_fn = partial(_superclass_name, api)
+            timed_out = False
+            scanned_entries = 0
 
             if objc_cache["names"] is None:
                 metadata = _load_objc_metadata(workspace, program)
                 try:
-                    entries = _load_entries(metadata)
-                    names = tuple(
-                        (idx, _entry_name(kind, entry).lower())
-                        for idx, entry in enumerate(entries)
-                    )
-                    objc_cache["names"] = names
+                    entries: list[Any] = []
+                    names_acc: list[tuple[int, str]] = []
+                    for idx, entry in enumerate(_iter_entries(metadata)):
+                        if idx > 0 and monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        scanned_entries += 1
+                        entries.append(entry)
+                        names_acc.append((idx, _entry_name(kind, entry).lower()))
+                    if not timed_out:
+                        objc_cache["names"] = tuple(names_acc)
                     matched_indices = (
                         idx
-                        for idx, lower_name in names
+                        for idx, lower_name in names_acc
                         if wanted is None or wanted in lower_name
                     )
                     page_indices = _page(matched_indices, offset=offset, limit=limit)
-                    if page_indices:
-                        chained_ctx = (
-                            _build_chained_fixup_context(workspace, program_id, api, program)
-                            if kind == "classes" and include_methods
-                            else None
-                        )
-                        for idx in page_indices:
-                            records_cache[str(idx)] = _extract_objc_record(
-                                kind,
-                                entries[idx],
-                                superclass_name=superclass_fn,
-                                chained_ctx=chained_ctx,
-                                include_methods=include_methods,
+                    if page_indices and not timed_out:
+                        if scanned_entries > 0 and monotonic() >= deadline:
+                            timed_out = True
+                        else:
+                            chained_ctx = (
+                                _build_chained_fixup_context(workspace, program_id, api, program)
+                                if kind == "classes" and include_methods
+                                else None
                             )
+                            for pos, idx in enumerate(page_indices):
+                                if (pos > 0 or scanned_entries > 0) and monotonic() >= deadline:
+                                    timed_out = True
+                                    break
+                                records_cache[str(idx)] = _extract_objc_record(
+                                    kind,
+                                    entries[idx],
+                                    superclass_name=superclass_fn,
+                                    chained_ctx=chained_ctx,
+                                    include_methods=include_methods,
+                                )
                 finally:
                     metadata.close()
             else:
                 names = objc_cache["names"]
+                scanned_entries = len(names)
                 matched_indices = (
                     idx
                     for idx, lower_name in names
@@ -415,64 +479,134 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                     )
                 ]
                 if missing_indices:
+                    max_needed = max(missing_indices)
                     metadata = _load_objc_metadata(workspace, program)
                     try:
-                        entries = _load_entries(metadata)
-                        chained_ctx = (
-                            _build_chained_fixup_context(workspace, program_id, api, program)
-                            if kind == "classes" and include_methods
-                            else None
-                        )
-                        for idx in missing_indices:
-                            if 0 <= idx < len(entries):
-                                records_cache[str(idx)] = _extract_objc_record(
-                                    kind,
-                                    entries[idx],
-                                    superclass_name=superclass_fn,
-                                    chained_ctx=chained_ctx,
-                                    include_methods=include_methods,
+                        entries = []
+                        for idx, entry in enumerate(_iter_entries(metadata)):
+                            if idx > 0 and monotonic() >= deadline:
+                                timed_out = True
+                                break
+                            entries.append(entry)
+                            if idx >= max_needed:
+                                break
+                        if entries and not timed_out:
+                            if monotonic() >= deadline:
+                                timed_out = True
+                            else:
+                                chained_ctx = (
+                                    _build_chained_fixup_context(workspace, program_id, api, program)
+                                    if kind == "classes" and include_methods
+                                    else None
                                 )
+                                for pos, idx in enumerate(missing_indices):
+                                    if pos > 0 and monotonic() >= deadline:
+                                        timed_out = True
+                                        break
+                                    if 0 <= idx < len(entries):
+                                        records_cache[str(idx)] = _extract_objc_record(
+                                            kind,
+                                            entries[idx],
+                                            superclass_name=superclass_fn,
+                                            chained_ctx=chained_ctx,
+                                            include_methods=include_methods,
+                                        )
                     finally:
                         metadata.close()
 
-            return [
+            rendered_cached = [
                 _render_objc_record(kind, records_cache[str(idx)], include_methods, max_methods)
                 for idx in page_indices
                 if str(idx) in records_cache
             ]
+            if timed_out:
+                return _objc_timeout_response(
+                    kind,
+                    rendered_cached,
+                    offset=offset,
+                    limit=limit,
+                    scanned_entries=scanned_entries,
+                    timeout_seconds=timeout_seconds,
+                    elapsed=monotonic() - t0,
+                )
+            return rendered_cached
 
         metadata = _load_objc_metadata(workspace, program)
         try:
-            entries = _load_entries(metadata)
-            matched_entries = (
-                entry
-                for entry in entries
-                if wanted is None or wanted in _entry_name(kind, entry).lower()
-            )
-            page_entries = _page(matched_entries, offset=offset, limit=limit)
+            timed_out = False
+            scanned_entries = 0
+            matched_seen = 0
+            page_entries: list[Any] = []
+            target_end = offset + limit
+            for idx, entry in enumerate(_iter_entries(metadata)):
+                if idx > 0 and monotonic() >= deadline:
+                    timed_out = True
+                    break
+                scanned_entries += 1
+                if wanted is not None and wanted not in _entry_name(kind, entry).lower():
+                    continue
+                if matched_seen >= offset:
+                    page_entries.append(entry)
+                    if len(page_entries) >= limit:
+                        matched_seen += 1
+                        break
+                matched_seen += 1
+                if matched_seen >= target_end:
+                    break
+
             if not page_entries:
-                return []
-            chained_ctx = (
-                _build_chained_fixup_context(workspace, program_id, api, program)
-                if kind == "classes" and include_methods
-                else None
-            )
-            superclass_fn = partial(_superclass_name, api)
-            return [
-                _render_objc_record(
-                    kind,
-                    _extract_objc_record(
+                if timed_out:
+                    return _objc_timeout_response(
                         kind,
-                        entry,
-                        superclass_name=superclass_fn,
-                        chained_ctx=chained_ctx,
-                        include_methods=include_methods,
-                    ),
-                    include_methods,
-                    max_methods,
+                        [],
+                        offset=offset,
+                        limit=limit,
+                        scanned_entries=scanned_entries,
+                        timeout_seconds=timeout_seconds,
+                        elapsed=monotonic() - t0,
+                    )
+                return []
+
+            rendered_uncached: list[dict[str, object]] = []
+            if not timed_out:
+                if scanned_entries > 0 and monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    chained_ctx = (
+                        _build_chained_fixup_context(workspace, program_id, api, program)
+                        if kind == "classes" and include_methods
+                        else None
+                    )
+                    superclass_fn = partial(_superclass_name, api)
+                    for pos, entry in enumerate(page_entries):
+                        if (pos > 0 or scanned_entries > 0) and monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        rendered_uncached.append(
+                            _render_objc_record(
+                                kind,
+                                _extract_objc_record(
+                                    kind,
+                                    entry,
+                                    superclass_name=superclass_fn,
+                                    chained_ctx=chained_ctx,
+                                    include_methods=include_methods,
+                                ),
+                                include_methods,
+                                max_methods,
+                            )
+                        )
+            if timed_out:
+                return _objc_timeout_response(
+                    kind,
+                    rendered_uncached,
+                    offset=offset,
+                    limit=limit,
+                    scanned_entries=scanned_entries,
+                    timeout_seconds=timeout_seconds,
+                    elapsed=monotonic() - t0,
                 )
-                for entry in page_entries
-            ]
+            return rendered_uncached
         finally:
             metadata.close()
 
@@ -503,7 +637,7 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             "objc_classes",
             """分页列出 Mach-O 程序中的 Objective-C 类、协议与分类及其方法。
 
-输入输出与副作用：输入程序会话标识与 kind（classes、protocols 或 categories，默认 classes），可按名称片段 contains 过滤（忽略大小写），用 offset 与 limit（1 到 1000）分页，并用 include_methods 与 max_methods（每个列表的上限，默认 200）控制方法输出；对 dyld_shared_cache 镜像默认只列元数据位于本镜像内的条目，include_added_components=true 时连同一并导入的 libobjc 等组件一起列出；类返回父类名、实例方法与类方法（选择子、实现地址与类型编码）和协议，分类返回所属类，协议返回必选与可选方法；只读，只解析元数据而不修改程序；父类为外部类（如 NSObject）时按其类符号给出名称，无法解析时为 null；程序不是 Mach-O 或没有 Objective-C 元数据时分别报错或返回空列表。
+输入输出与副作用：输入程序会话标识与 kind（classes、protocols 或 categories，默认 classes），可按名称片段 contains（或别名 name / query）过滤（忽略大小写），用 offset 与 limit（1 到 1000）分页，并用 include_methods、max_methods（每个列表的上限，默认 200）与 timeout_seconds（默认 20s 协作式扫描时间预算，超时返回部分结果及 truncated=true、timed_out=true）控制输出；对 dyld_shared_cache 镜像默认只列元数据位于本镜像内的条目，include_added_components=true 时连同一并导入的 libobjc 等组件一起列出；类返回父类名、实例方法与类方法（选择子、实现地址与类型编码）和协议，分类返回所属类，协议返回必选与可选方法；只读，只解析元数据而不修改程序；父类为外部类（如 NSObject）时按其类符号给出名称，无法解析时为 null；程序不是 Mach-O 或没有 Objective-C 元数据时分别报错或返回空列表。
 
 何时使用：逆向 iOS 应用时按类名或选择子定位业务入口、再用 function_get 与 decompile_function 查看实现地址；需要 Swift 类型时改用 swift_types，需要找谁调用某个选择子时改用 objc_xrefs，需要 C 函数时改用 functions_list；被链接器合并进类的分类没有独立条目，其方法直接出现在类的方法列表里。
 """,

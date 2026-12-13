@@ -101,6 +101,13 @@ class StorageRootLock:
 DEFAULT_KEEP_ALIVE_SECONDS = 65
 
 
+def _git_sha() -> str:
+    """Resolve deployment git SHA from ``GHIDRA_MCP_GIT_SHA`` (fallback ``"unknown"``)."""
+
+    configured = os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip()
+    return configured or "unknown"
+
+
 def keep_alive_seconds() -> int:
     """HTTP keep-alive idle timeout; ``GHIDRA_MCP_KEEP_ALIVE_SECONDS`` overrides the default."""
 
@@ -461,6 +468,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         service_ref: list[MCPService | None] = [None]
         resolved_version = _runtime_version()
         resolved_git_commit = _git_commit()
+        resolved_git_sha = _git_sha()
 
         def _dashboard_snapshot() -> dict[str, Any]:
             return collect_dashboard_snapshot(
@@ -480,6 +488,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             public_url=public_url,
             version=resolved_version,
             git_commit=resolved_git_commit,
+            git_sha=resolved_git_sha,
             tool_executor=tool_executor,
             control_executor=control_executor,
             program_locks=program_locks,

@@ -2805,9 +2805,12 @@ class _SandboxEvaluator:
                     if not k.startswith("_")
                 )
             if isinstance(name, _ApiCallable):
-                for key in (name.name, name.name.split(".", 1)[-1]):
-                    if key in self._api_docs:
-                        return self._api_docs[key]
+                if name.name in self._api_docs:
+                    return self._api_docs[name.name]
+                if name.name.startswith("ghidra."):
+                    short = name.name.split(".", 1)[-1]
+                    if short in self._api_docs:
+                        return self._api_docs[short]
                 return name.doc_summary()
             if isinstance(name, _SafeBuiltin):
                 lookup_name = name.name
@@ -2816,6 +2819,13 @@ class _SandboxEvaluator:
             else:
                 raise TypeError(
                     "help() expects a string, namespace, API callable, or None"
+                )
+            if lookup_name in self._extra_namespaces:
+                ns = self._extra_namespaces[lookup_name]
+                return sorted(
+                    f"{ns._ns_name}.{k}"
+                    for k in {*ns._entries, *ns._aliases}
+                    if not k.startswith("_")
                 )
             if lookup_name == "parallel":
                 return (
@@ -5349,6 +5359,7 @@ def execute_sandbox_script(
     *,
     ghidra_api: Mapping[str, Callable[..., Any]],
     triage_api: Mapping[str, Callable[..., Any]] | None = None,
+    wasm_api: Mapping[str, Callable[..., Any]] | None = None,
     api_docs: Mapping[str, str] | None = None,
     parallel_workers: int = 8,
     limits: SandboxLimits | None = None,
@@ -5368,13 +5379,22 @@ def execute_sandbox_script(
 
     _validate_ast(tree)
 
+    effective_extra: dict[str, Mapping[str, Callable[..., Any]]] | None = (
+        dict(extra_namespaces) if extra_namespaces else None
+    )
+    if wasm_api:
+        if effective_extra is None:
+            effective_extra = {"wasm": wasm_api}
+        else:
+            effective_extra.setdefault("wasm", wasm_api)
+
     evaluator = _SandboxEvaluator(
         ghidra_api=ghidra_api,
         triage_api=triage_api,
         api_docs=api_docs,
         parallel_workers=parallel_workers,
         limits=effective_limits,
-        extra_namespaces=extra_namespaces,
+        extra_namespaces=effective_extra,
     )
     evaluator._source_lines = code.splitlines()
     with audit_sandbox_execution(), obs_span("sandbox.exec") as sandbox_span:

@@ -976,6 +976,18 @@ class InternalToolRunner:
         return result
 
 
+def _wasm_enabled_flag(wasm_enabled: bool = False, wasm_plugin: Any | None = None) -> bool:
+    if wasm_enabled:
+        return True
+    if wasm_plugin is None:
+        return False
+    direct = getattr(wasm_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(wasm_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
 def build_server_instructions(
     *,
     triage_enabled: bool = False,
@@ -983,6 +995,8 @@ def build_server_instructions(
     jadx_enabled: bool = False,
     symexec_enabled: bool = False,
     dotnet_enabled: bool = False,
+    wasm_enabled: bool = False,
+    wasm_plugin: Any | None = None,
 ) -> str:
     """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
 
@@ -1026,6 +1040,14 @@ def build_server_instructions(
         if dotnet_enabled
         else ""
     )
+    wasm_on = _wasm_enabled_flag(wasm_enabled, wasm_plugin)
+    wasm_block = (
+        "- **WebAssembly 分析与动态执行（wasm_analyze / wasm.*）**：分析 `.wasm` 模块时，用 `file_id`、`program_id` 或 `wasm_base64` 指定模块，"
+        "可调用 `wasm_analyze(action='inspect'|'decompile'|'disasm'|'strings'|'search'|'call'|'batch_oracle'|'memory_dump'|'status'|'help')` "
+        "或在 `ghidra_exec` 中使用 `wasm.*`（`wasm.inspect` / `wasm.decompile` / `wasm.call` / `wasm.batch_oracle` / `wasm.memory_dump`）进行锁外反编译与 Wasmtime 有界执行。\n"
+        if wasm_on
+        else ""
+    )
     return (
         "ghidra-mcp AI-Native 逆向工作流：\n"
         "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 "
@@ -1037,6 +1059,7 @@ def build_server_instructions(
         f"{jadx_block}"
         f"{symexec_block}"
         f"{dotnet_block}"
+        f"{wasm_block}"
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 "
         "`parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / "
@@ -1054,7 +1077,10 @@ def _select_server_instructions(
     jadx_enabled: bool = False,
     symexec_enabled: bool = False,
     dotnet_enabled: bool = False,
+    wasm_enabled: bool = False,
+    wasm_plugin: Any | None = None,
 ) -> str:
+    effective_wasm = _wasm_enabled_flag(wasm_enabled, wasm_plugin)
     if not instructions:
         return build_server_instructions(
             triage_enabled=triage_enabled,
@@ -1062,6 +1088,7 @@ def _select_server_instructions(
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
             dotnet_enabled=dotnet_enabled,
+            wasm_enabled=effective_wasm,
         )
     # 兼容旧调用方（如 service.py）仍传入提及已下线 66 工具名的指令时，自动升级为新版指南。
     legacy_markers = ("triage_behavior_matrix", "strings_list", "triage_rank_functions")
@@ -1072,6 +1099,7 @@ def _select_server_instructions(
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
             dotnet_enabled=dotnet_enabled,
+            wasm_enabled=effective_wasm,
         )
     return instructions
 
@@ -1747,6 +1775,8 @@ def create_mcp_app(
     jadx_enabled: bool = False,
     symexec_enabled: bool = False,
     dotnet_enabled: bool = False,
+    wasm_enabled: bool = False,
+    wasm_plugin: Any | None = None,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。
 
@@ -1782,6 +1812,7 @@ def create_mcp_app(
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
             dotnet_enabled=dotnet_enabled,
+            wasm_enabled=_wasm_enabled_flag(wasm_enabled, wasm_plugin),
         ),
         host=host,
         port=port,

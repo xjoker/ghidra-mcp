@@ -322,6 +322,43 @@ def _symexec_active(symexec_plugin: Any | None) -> bool:
     return bool(getattr(cfg, "enabled", False))
 
 
+def _wasm_active(wasm_plugin: Any | None) -> bool:
+    if wasm_plugin is None:
+        return False
+    direct = getattr(wasm_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(wasm_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
+_WASM_FALLBACK_ACTIONS: tuple[str, ...] = (
+    "inspect",
+    "decompile",
+    "disasm",
+    "strings",
+    "search",
+    "call",
+    "batch_oracle",
+    "memory_dump",
+    "status",
+    "help",
+)
+
+_WASM_FALLBACK_DOCS: dict[str, str] = {
+    "wasm.inspect": "wasm.inspect(file_id=None, program_id=None, wasm_base64=None, **kwargs) — 检查 WASM 模块段、导入、导出、函数与线性内存布局",
+    "wasm.decompile": "wasm.decompile(file_id=None, program_id=None, wasm_base64=None, function=None, optimize=True, **kwargs) — 反编译 WASM 函数为 C 风格伪代码（默认 optimize=True）",
+    "wasm.disasm": "wasm.disasm(file_id=None, program_id=None, wasm_base64=None, function=None, **kwargs) — 反汇编 WASM 函数为 WAT 指令",
+    "wasm.strings": "wasm.strings(file_id=None, program_id=None, wasm_base64=None, **kwargs) — 提取 WASM 数据段中的可读字符串",
+    "wasm.search": "wasm.search(file_id=None, program_id=None, wasm_base64=None, **kwargs) — 在 WASM 函数、字符串与常量中检索目标",
+    "wasm.call": "wasm.call(export, args=None, *, file_id=None, program_id=None, wasm_base64=None, auto_stub=True, max_fuel=None, **kwargs) — 在 Wasmtime 沙箱中有界调用 WASM 导出函数",
+    "wasm.batch_oracle": "wasm.batch_oracle(export, inputs, *, file_id=None, program_id=None, wasm_base64=None, **kwargs) — 批量输入动态执行 WASM 导出函数预言机",
+    "wasm.memory_dump": "wasm.memory_dump(offset=0, length=256, *, file_id=None, program_id=None, wasm_base64=None, **kwargs) — 读取并转储 WASM 线性内存片段",
+    "wasm.status": "wasm.status() — 查询 WASM 侧车 worker 池状态与统计",
+    "wasm.help": "wasm.help() — 返回 wasm_analyze 支持的全部动作与参数说明",
+}
+
+
 def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
     if isinstance(raw_result, list):
         return len(raw_result) >= max(1, limit)
@@ -423,6 +460,73 @@ def _build_sym_api(
     return None
 
 
+def _run_wasm_sync_or_awaitable(res: Any) -> Any:
+    if inspect.isawaitable(res):
+        return asyncio.run(res)
+    return res
+
+
+def _build_wasm_api_and_docs(
+    wasm_plugin: Any | None,
+    file_store: Any | None = None,
+    workspace: Any | None = None,
+) -> tuple[dict[str, Callable[..., Any]] | None, dict[str, str]]:
+    if not _wasm_active(wasm_plugin):
+        return None, {}
+    try:
+        module = importlib.import_module("ghidra_mcp.tools.wasm_plugin_tools")
+        builder = getattr(module, "build_wasm_sandbox_api", None)
+        raw_docs = getattr(module, "WASM_SANDBOX_DOCS", None)
+        if callable(builder):
+            sig = inspect.signature(builder)
+            kwargs: dict[str, Any] = {}
+            if "file_store" in sig.parameters:
+                kwargs["file_store"] = file_store
+            if "workspace" in sig.parameters:
+                kwargs["workspace"] = workspace
+            api = dict(builder(wasm_plugin, **kwargs))
+            docs: dict[str, str] = {}
+            if isinstance(raw_docs, dict):
+                for key, val in raw_docs.items():
+                    if isinstance(key, str) and isinstance(val, str):
+                        qualified = key if key.startswith("wasm.") else f"wasm.{key}"
+                        docs[qualified] = val
+            return api, docs
+    except ImportError:
+        pass
+
+    def _make_fallback_action(action_name: str) -> Callable[..., Any]:
+        def _fn(**kwargs: Any) -> Any:
+            if action_name == "help":
+                return {
+                    "ok": True,
+                    "tool": "wasm_analyze",
+                    "action": "help",
+                    "actions": list(_WASM_FALLBACK_ACTIONS),
+                }
+            if action_name == "status":
+                for attr in ("stats", "status_summary", "status"):
+                    fn = getattr(wasm_plugin, attr, None)
+                    if callable(fn):
+                        out = _run_wasm_sync_or_awaitable(fn())
+                        return (
+                            {"ok": True, "action": "status", **out}
+                            if isinstance(out, dict)
+                            else {"ok": True, "action": "status", "status": out}
+                        )
+                return {"ok": True, "action": "status", "enabled": True}
+            run_job = getattr(wasm_plugin, "run_job", None)
+            if callable(run_job):
+                return _run_wasm_sync_or_awaitable(run_job(action_name, dict(kwargs)))
+            raise ToolInputError("wasm_plugin 不可用：缺少 run_job 接口")
+
+        _fn.__name__ = action_name
+        return _fn
+
+    fallback_api = {name: _make_fallback_action(name) for name in _WASM_FALLBACK_ACTIONS}
+    return fallback_api, dict(_WASM_FALLBACK_DOCS)
+
+
 def _build_triage_api(
     triage_plugin: Any | None,
     workspace: Any,
@@ -465,6 +569,7 @@ def build_facade_registry(
     jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None,
     dotnet_plugin: DotNetPlugin | None = None,
+    wasm_plugin: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
@@ -1533,6 +1638,7 @@ def build_facade_registry(
         emu_api = _build_emu_api(unidbg_plugin, workspace, resolved_store, runner)
         jadx_api = _build_jadx_api(jadx_plugin, resolved_store, workspace)
         sym_api = _build_sym_api(symexec_plugin, workspace)
+        wasm_api, wasm_docs = _build_wasm_api_and_docs(wasm_plugin, resolved_store, workspace)
         extra_namespaces = {
             name: api
             for name, api in (
@@ -1540,10 +1646,13 @@ def build_facade_registry(
                 ("jadx", jadx_api),
                 ("sym", sym_api),
                 ("dotnet", dotnet_actions.sandbox_api() if dotnet_actions is not None else None),
+                ("wasm", wasm_api),
             )
             if api
         }
         api_docs = _build_api_docs(internal_registry, triage_api, extra_namespaces)
+        if wasm_api and wasm_docs:
+            api_docs.update(wasm_docs)
         api_docs.setdefault(
             "disassemble",
             "ghidra.disassemble(program_id: str, address: str, length: int | None = None, max_instructions: int | None = None, "
@@ -1735,6 +1844,11 @@ def build_facade_registry(
                 + (
                     "dotnet（DotNetMCP：triage/decompile/pinvoke_bridge/help 等）、"
                     if dotnet_actions is not None
+                    else ""
+                )
+                + (
+                    "wasm（WebAssembly：inspect/decompile/disasm/strings/search/call/batch_oracle/memory_dump/status/help）、"
+                    if _wasm_active(wasm_plugin)
                     else ""
                 )
                 + "parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；"
@@ -2075,6 +2189,126 @@ def build_facade_registry(
                     "亦可在 ghidra_exec 沙箱中直接调用 sym.* 方法；不确定参数时传 action='help'。"
                 ),
                 handler=sym_analyze,
+                annotations=_READ_ONLY,
+            )
+        )
+
+    if _wasm_active(wasm_plugin):
+        async def wasm_analyze(
+            action: str,
+            file_id: str | None = None,
+            program_id: str | None = None,
+            wasm_base64: str | None = None,
+            export: str | None = None,
+            function: str | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> Any:
+            call_kwargs: dict[str, Any] = {
+                "action": action,
+                "file_id": file_id,
+                "program_id": program_id,
+                "wasm_base64": wasm_base64,
+                "export": export,
+                "function": function,
+                "args": _copy_args(args) or None,
+            }
+            _resolve_id_kwargs(call_kwargs)
+            if internal_registry.get("wasm_analyze") is not None:
+                params = _tool_params(internal_registry, "wasm_analyze")
+                forwarded: dict[str, Any] = {}
+                extra_args = dict(call_kwargs.get("args") or {})
+                for key, val in call_kwargs.items():
+                    if key == "args":
+                        continue
+                    if key in params:
+                        forwarded[key] = val
+                    elif val is not None and key not in extra_args:
+                        extra_args[key] = val
+                if "args" in params:
+                    forwarded["args"] = extra_args or None
+                return await runner.run_async("wasm_analyze", forwarded)
+            try:
+                module = importlib.import_module("ghidra_mcp.tools.wasm_plugin_tools")
+                dispatcher = getattr(module, "_dispatch_wasm_action", None)
+            except ImportError:
+                dispatcher = None
+            if callable(dispatcher):
+                dispatch_params = set(inspect.signature(dispatcher).parameters)
+                dispatch_kwargs: dict[str, Any] = {}
+                dispatch_extra = dict(call_kwargs.get("args") or {})
+                for key, val in call_kwargs.items():
+                    if key == "args":
+                        continue
+                    if key in dispatch_params:
+                        dispatch_kwargs[key] = val
+                    elif val is not None and key not in dispatch_extra:
+                        dispatch_extra[key] = val
+                if "args" in dispatch_params:
+                    dispatch_kwargs["args"] = dispatch_extra or None
+                if "wasm_plugin" in dispatch_params:
+                    dispatch_kwargs["wasm_plugin"] = wasm_plugin
+                elif "plugin" in dispatch_params:
+                    dispatch_kwargs["plugin"] = wasm_plugin
+                if "file_store" in dispatch_params:
+                    dispatch_kwargs["file_store"] = _resolve_file_store()
+                if "workspace" in dispatch_params:
+                    dispatch_kwargs["workspace"] = workspace
+                res = dispatcher(**dispatch_kwargs)
+                return await res if inspect.isawaitable(res) else res
+
+            if action == "help":
+                return {
+                    "ok": True,
+                    "tool": "wasm_analyze",
+                    "action": "help",
+                    "actions": list(_WASM_FALLBACK_ACTIONS),
+                }
+            if action == "status":
+                for attr in ("stats", "status_summary", "status"):
+                    fn = getattr(wasm_plugin, attr, None)
+                    if callable(fn):
+                        res = fn()
+                        if inspect.isawaitable(res):
+                            res = await res
+                        return (
+                            {"ok": True, "action": "status", **res}
+                            if isinstance(res, dict)
+                            else {"ok": True, "action": "status", "status": res}
+                        )
+                return {"ok": True, "action": "status", "enabled": True}
+            if action not in _WASM_FALLBACK_ACTIONS:
+                value = action
+                available = ", ".join(_WASM_FALLBACK_ACTIONS)
+                raise ToolInputError(f"未知 wasm_analyze action={value!r}；支持：{available}")
+            payload = dict(call_kwargs.get("args") or {})
+            for key in ("file_id", "program_id", "wasm_base64", "export", "function"):
+                if call_kwargs.get(key) is not None:
+                    payload.setdefault(key, call_kwargs[key])
+            run_job = getattr(wasm_plugin, "run_job", None)
+            if callable(run_job):
+                res = run_job(action, payload)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+            raise ToolInputError("wasm_plugin 不可用：缺少 run_job 接口")
+
+        public.register(
+            ToolDefinition(
+                name="wasm_analyze",
+                group="wasm",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "隔离 WebAssembly (WASM) 静态反编译与有界动态执行侧车统一入口（仅显式启用 wasm 插件后暴露，严格锁外执行，只读）。\n\n"
+                    "输入输出与副作用：支持通过 file_id、program_id 或 wasm_base64 指定模块，按 action 分发到 "
+                    "inspect（模块段/导入/导出/函数与内存概览）、decompile（反编译为 C 风格伪代码，支持 optimize=True）、"
+                    "disasm（WAT 指令反汇编）、strings（数据段字符串提取）、search（函数/字符串/常量检索）、"
+                    "call（Wasmtime 有界调用导出函数，支持 auto_stub/max_fuel）、batch_oracle（批量输入动态预言机）、"
+                    "memory_dump（线性内存读取转储）、status（worker 池状态）与 help；只读，不修改程序。\n\n"
+                    "何时使用：分析 .wasm 模块需反编译、反汇编、字符串检索或有界动态调用导出函数时调用；"
+                    "亦可在 ghidra_exec 沙箱中直接调用 wasm.* 方法；不确定参数时传 action='help'。"
+                ),
+                handler=wasm_analyze,
                 annotations=_READ_ONLY,
             )
         )

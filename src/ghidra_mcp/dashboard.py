@@ -129,7 +129,7 @@ def _collect_secret_literals(service: Any) -> tuple[str, ...]:
             if isinstance(val, str) and len(val.strip()) >= 4:
                 secrets.add(val.strip())
 
-    for plugin_name in ("jadx_plugin", "dotnet_plugin"):
+    for plugin_name in ("jadx_plugin", "dotnet_plugin", "wasm_plugin"):
         config = getattr(getattr(service, plugin_name, None), "config", None)
         for attr in ("token", "api_key", "auth_token"):
             val = getattr(config, attr, None)
@@ -1458,6 +1458,185 @@ def _collect_symexec_plugin(
     }
 
 
+def _collect_wasm_plugin(
+    service: Any,
+    telemetry_snapshot: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = (),
+    *,
+    secret_literals: tuple[str, ...] = (),
+    host_roots: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    if isinstance(telemetry_snapshot, Mapping):
+        raw_tools = telemetry_snapshot.get("tools")
+        if isinstance(raw_tools, Mapping):
+            telemetry_tools: Sequence[Mapping[str, Any]] = [
+                {"tool": str(k), **v}
+                for k, v in raw_tools.items()
+                if isinstance(v, Mapping)
+            ]
+        elif isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
+            telemetry_tools = [t for t in raw_tools if isinstance(t, Mapping)]
+        else:
+            telemetry_tools = ()
+    elif isinstance(telemetry_snapshot, Sequence) and not isinstance(telemetry_snapshot, (str, bytes)):
+        telemetry_tools = telemetry_snapshot
+    else:
+        telemetry_tools = ()
+
+    w_metrics = _aggregate_plugin_tool_metrics(telemetry_tools, "wasm")
+    plugin = getattr(service, "wasm_plugin", None) or getattr(service, "wasm", None)
+    if plugin is None:
+        return {
+            "name": "wasm",
+            "label": "WASM Sidecar Pool",
+            "enabled": False,
+            "status": "DISABLED",
+            "workers_total": 0,
+            "workers_healthy": 0,
+            "workers_busy": 0,
+            "worker_slots": [],
+            "calls": w_metrics["calls"],
+            "errors": w_metrics["errors"],
+            "success_rate": w_metrics["success_rate"],
+            "avg_latency_ms": w_metrics["avg_latency_ms"],
+            "p95_latency_ms": w_metrics["p95_latency_ms"],
+            "active_tasks": [],
+        }
+
+    summary: dict[str, Any] = {}
+    for fn_name in ("stats", "status_summary", "status"):
+        fn = getattr(plugin, fn_name, None)
+        if callable(fn):
+            try:
+                raw = fn()
+                if isinstance(raw, Mapping):
+                    for k, v in raw.items():
+                        if k not in summary:
+                            summary[k] = v
+            except Exception:
+                continue
+
+    enabled = bool(summary.get("enabled", getattr(plugin, "enabled", False)))
+
+    raw_slots = summary.get("worker_slots")
+    if not isinstance(raw_slots, Sequence) or isinstance(raw_slots, (str, bytes)):
+        raw_slots = summary.get("workers")
+    worker_slots: list[dict[str, Any]] = []
+    if isinstance(raw_slots, Sequence) and not isinstance(raw_slots, (str, bytes)):
+        for idx, slot in enumerate(raw_slots[:32]):
+            if isinstance(slot, Mapping):
+                raw_state = str(slot.get("state") or slot.get("status") or "").lower()
+                if not raw_state:
+                    if slot.get("busy"):
+                        raw_state = "busy"
+                    elif slot.get("healthy") is False:
+                        raw_state = "down"
+                    else:
+                        raw_state = "idle"
+                if raw_state in {"busy", "running", "active"}:
+                    slot_state = "busy"
+                elif raw_state in {"down", "unhealthy", "error", "dead", "offline", "open"}:
+                    slot_state = "down"
+                else:
+                    slot_state = "idle"
+                slot_id = _redact_text(
+                    slot.get("id") or slot.get("worker_id") or slot.get("name") or f"wasm-{idx + 1}",
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=24,
+                )
+                worker_slots.append({"id": slot_id, "state": slot_state})
+            elif isinstance(slot, str):
+                worker_slots.append({"id": f"wasm-{idx + 1}", "state": "idle"})
+
+    workers_total = int(
+        summary.get("workers_total", summary.get("pool_size", len(worker_slots))) or 0
+    )
+    workers_busy = int(
+        summary.get(
+            "workers_busy",
+            sum(1 for s in worker_slots if s["state"] == "busy"),
+        )
+        or 0
+    )
+    workers_healthy = int(
+        summary.get(
+            "workers_healthy",
+            sum(1 for s in worker_slots if s["state"] != "down")
+            if worker_slots
+            else workers_total,
+        )
+        or 0
+    )
+
+    if not worker_slots and workers_total > 0:
+        capped_total = min(workers_total, 32)
+        busy_n = min(workers_busy, capped_total)
+        healthy_n = min(workers_healthy, capped_total)
+        idle_n = max(0, healthy_n - busy_n)
+        down_n = max(0, capped_total - healthy_n)
+        for i in range(busy_n):
+            worker_slots.append({"id": f"wasm-{i + 1}", "state": "busy"})
+        for i in range(idle_n):
+            worker_slots.append({"id": f"wasm-{busy_n + i + 1}", "state": "idle"})
+        for i in range(down_n):
+            worker_slots.append({"id": f"wasm-{busy_n + idle_n + i + 1}", "state": "down"})
+
+    if not enabled:
+        status = "DISABLED"
+    elif workers_total <= 0 or workers_healthy <= 0:
+        status = "DISCONNECTED"
+    elif workers_healthy < workers_total:
+        status = "DEGRADED"
+    else:
+        status = "CONNECTED"
+
+    raw_calls = summary.get("total_jobs", summary.get("total_calls", summary.get("calls")))
+    raw_errors = summary.get(
+        "failed_jobs",
+        summary.get("failed_calls", summary.get("errors", summary.get("total_errors"))),
+    )
+    calls = int(
+        raw_calls
+        if isinstance(raw_calls, (int, float))
+        else w_metrics["calls"]
+        or 0
+    )
+    errors = int(
+        raw_errors
+        if isinstance(raw_errors, (int, float))
+        else w_metrics["errors"]
+        or 0
+    )
+    raw_avg_lat = summary.get("avg_latency_ms")
+    if isinstance(raw_avg_lat, (int, float)) and float(raw_avg_lat) > 0:
+        avg_latency_ms = round(float(raw_avg_lat), 1)
+    else:
+        avg_latency_ms = w_metrics["avg_latency_ms"]
+    raw_p95_lat = summary.get("p95_latency_ms")
+    if isinstance(raw_p95_lat, (int, float)) and float(raw_p95_lat) > 0:
+        p95_latency_ms = round(float(raw_p95_lat), 1)
+    else:
+        p95_latency_ms = w_metrics["p95_latency_ms"]
+    success_rate = round((max(0, calls - errors) / calls) * 100.0, 1) if calls > 0 else None
+
+    return {
+        "name": "wasm",
+        "label": "WASM Sidecar Pool",
+        "enabled": enabled,
+        "status": status,
+        "workers_total": workers_total,
+        "workers_healthy": workers_healthy,
+        "workers_busy": workers_busy,
+        "worker_slots": worker_slots,
+        "calls": calls,
+        "errors": errors,
+        "success_rate": success_rate,
+        "avg_latency_ms": avg_latency_ms,
+        "p95_latency_ms": p95_latency_ms,
+        "active_tasks": [],
+    }
+
+
 def _round_mb(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
         return round(float(val), 1)
@@ -2077,6 +2256,12 @@ def collect_dashboard_snapshot(
         secret_literals=secret_literals,
         host_roots=host_roots,
     )
+    wasm_status = _collect_wasm_plugin(
+        service,
+        telemetry["tools"],
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
 
     plugins_map: dict[str, dict[str, Any]] = {
         "triage": triage_status,
@@ -2084,6 +2269,7 @@ def collect_dashboard_snapshot(
         "jadx": jadx_status,
         "symexec": symexec_status,
         "dotnet": dotnet_status,
+        "wasm": wasm_status,
     }
     enabled_plugins: set[str] | None = (
         {name for name, pdata in plugins_map.items() if bool(pdata.get("enabled"))}
@@ -2109,6 +2295,7 @@ def collect_dashboard_snapshot(
         or jadx_status["status"] in {"DEGRADED", "DISCONNECTED"}
         or symexec_status["status"] in {"DEGRADED", "DISCONNECTED"}
         or dotnet_status["status"] in {"DEGRADED", "DISCONNECTED"}
+        or wasm_status["status"] in {"DEGRADED", "DISCONNECTED"}
     ):
         engine_status = "degraded"
     elif (
@@ -3435,6 +3622,7 @@ tbody tr:last-child td {
             <button type="button" class="seg-btn" data-task-plugin="symexec" id="task-pill-symexec">SymExec</button>
             <button type="button" class="seg-btn" data-task-plugin="jadx" id="task-pill-jadx">JADX</button>
             <button type="button" class="seg-btn" data-task-plugin="dotnet" id="task-pill-dotnet">DotNet</button>
+            <button type="button" class="seg-btn" data-task-plugin="wasm" id="task-pill-wasm">WASM</button>
             <button type="button" class="seg-btn" data-task-plugin="triage" id="task-pill-triage">Triage</button>
           </div>
           <div class="seg-group feed-pane-hidden" id="error-filters" role="group" aria-label="Filter errors by severity">
@@ -3564,6 +3752,7 @@ tbody tr:last-child td {
     symexec: "SymExec",
     jadx: "JADX",
     dotnet: "DotNet",
+    wasm: "WASM",
     triage: "Triage"
   };
 
@@ -4082,6 +4271,7 @@ tbody tr:last-child td {
     const symexec = plugins.symexec || { label: "SymExec (Z3+Capstone) Pool", status: "DISABLED" };
 
     const dotnet = plugins.dotnet || { label: "DotNetMCP Sidecar Pool", status: "DISABLED" };
+    const wasm = plugins.wasm || { label: "WASM Sidecar Pool", status: "DISABLED" };
     const pluginStatuses = Object.values(plugins);
     const enabledCount = pluginStatuses.filter(function (p) { return Boolean(p && p.enabled); }).length;
     const metaEl = $("plugins-meta");
@@ -4208,6 +4398,24 @@ tbody tr:last-child td {
     const dLat = dotnet.avg_latency_ms > 0 ? fmtMs(dotnet.avg_latency_ms) : "--";
     const dInline = (dotnet.instances_healthy || 0) + "/" + (dotnet.instances_total || 0) + " · " + (dotnet.calls || 0) + "/" + (dotnet.errors || 0) + (dLat !== "--" ? " · " + dLat : "");
 
+    const wTotal = Number(wasm.workers_total || 0);
+    const wHealthy = Number(wasm.workers_healthy || 0);
+    const wBusy = Number(wasm.workers_busy || 0);
+    const wCalls = Number(wasm.calls || 0);
+    const wErrors = Number(wasm.errors || 0);
+    const wSuccess = wasm.success_rate != null ? Number(wasm.success_rate).toFixed(1) + "%" : "--";
+    const wLat = Number(wasm.avg_latency_ms || 0) > 0 ? fmtMs(wasm.avg_latency_ms) : "--";
+    const wP95 = Number(wasm.p95_latency_ms || 0) > 0 ? fmtMs(wasm.p95_latency_ms) : "--";
+    const wSlots = Array.isArray(wasm.worker_slots) ? wasm.worker_slots : [];
+    const wSlotsHtml = wSlots.length > 0
+      ? '<div class="slot-dots" aria-label="WASM worker slots">' + wSlots.map(function (s) {
+          const isBusy = s.state === "busy" || Boolean(s.current_task);
+          const cls = s.state === "down" ? "down" : (isBusy ? "busy" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state + fmtSlotTask(s.current_task)) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+    const wInline = wHealthy + "/" + wTotal + " · " + wCalls + "/" + wErrors + (wLat !== "--" ? " · " + wLat : "");
+
     $("plugins-container").innerHTML =
       renderPluginRow(
         "triage",
@@ -4282,6 +4490,20 @@ tbody tr:last-child td {
         renderKv("Failovers", dotnet.failovers || 0) +
         renderKv("Avg Latency", dLat),
         dotnet
+      ) +
+      renderPluginRow(
+        "wasm",
+        "WASM",
+        wasm.label || "WASM Sidecar Pool",
+        wasm.status,
+        wInline,
+        wSlotsHtml,
+        renderKv("Workers", wHealthy + "/" + wTotal + (wBusy > 0 ? " (" + wBusy + " busy)" : "")) +
+        renderKv("Calls / Err", wCalls + " / " + wErrors) +
+        renderKv("Success", wSuccess) +
+        renderKv("Avg Latency", wLat) +
+        renderKv("P95 Latency", wP95),
+        wasm
       );
   }
 

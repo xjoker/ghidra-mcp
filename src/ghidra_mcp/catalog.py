@@ -66,6 +66,128 @@ def _symexec_active(symexec_plugin: Any | None) -> bool:
     return bool(getattr(cfg, "enabled", False))
 
 
+def _wasm_active(wasm_plugin: Any | None) -> bool:
+    if wasm_plugin is None:
+        return False
+    direct = getattr(wasm_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(wasm_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
+_WASM_FALLBACK_ACTIONS = (
+    "inspect",
+    "decompile",
+    "disasm",
+    "strings",
+    "search",
+    "call",
+    "batch_oracle",
+    "memory_dump",
+    "status",
+    "help",
+)
+
+
+def _register_wasm_tools_with_fallback(
+    registry: ToolRegistry,
+    *,
+    wasm_plugin: Any,
+    file_store: Any | None = None,
+    workspace: Any | None = None,
+) -> None:
+    try:
+        from .tools.wasm_plugin_tools import register_wasm_tools
+    except ImportError:
+        from mcp.types import ToolAnnotations
+        from .registry import ToolDefinition
+        from .tools.navigation import ToolInputError
+
+        async def _fallback_wasm_analyze(
+            action: str,
+            file_id: str | None = None,
+            program_id: str | None = None,
+            wasm_base64: str | None = None,
+            export: str | None = None,
+            function: str | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            if action == "help":
+                return {
+                    "ok": True,
+                    "tool": "wasm_analyze",
+                    "action": "help",
+                    "actions": list(_WASM_FALLBACK_ACTIONS),
+                }
+            if action == "status":
+                for attr in ("stats", "status_summary", "status"):
+                    fn = getattr(wasm_plugin, attr, None)
+                    if callable(fn):
+                        res = fn()
+                        if inspect.isawaitable(res):
+                            res = await res
+                        if isinstance(res, dict):
+                            return {"ok": True, "action": "status", **res}
+                        return {"ok": True, "action": "status", "status": res}
+                return {"ok": True, "action": "status", "enabled": True}
+            if action not in _WASM_FALLBACK_ACTIONS:
+                value = action
+                available = ", ".join(_WASM_FALLBACK_ACTIONS)
+                raise ToolInputError(f"未知 wasm_analyze action={value!r}；支持：{available}")
+            payload: dict[str, Any] = dict(args or {})
+            if file_id is not None:
+                payload.setdefault("file_id", file_id)
+            if program_id is not None:
+                payload.setdefault("program_id", program_id)
+            if wasm_base64 is not None:
+                payload.setdefault("wasm_base64", wasm_base64)
+            if export is not None:
+                payload.setdefault("export", export)
+            if function is not None:
+                payload.setdefault("function", function)
+            run_job = getattr(wasm_plugin, "run_job", None)
+            if callable(run_job):
+                res = run_job(action, payload)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+            raise ToolInputError("wasm_plugin 不可用：缺少 run_job 接口")
+
+        registry.register(
+            ToolDefinition(
+                name="wasm_analyze",
+                group="wasm",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "输入输出与副作用：可选 WebAssembly (WASM) 侧车分析与执行工具（只读）。\n"
+                    "何时使用：分析 .wasm 模块时调用。"
+                ),
+                handler=_fallback_wasm_analyze,
+                annotations=ToolAnnotations(
+                    readOnlyHint=True,
+                    destructiveHint=False,
+                    idempotentHint=True,
+                    openWorldHint=False,
+                ),
+            )
+        )
+        return
+
+    sig = inspect.signature(register_wasm_tools)
+    kwargs: dict[str, Any] = {}
+    if "wasm_plugin" in sig.parameters:
+        kwargs["wasm_plugin"] = wasm_plugin
+    elif "plugin" in sig.parameters:
+        kwargs["plugin"] = wasm_plugin
+    if "file_store" in sig.parameters:
+        kwargs["file_store"] = file_store
+    if "workspace" in sig.parameters:
+        kwargs["workspace"] = workspace
+    register_wasm_tools(registry, **kwargs)
+
+
 def build_internal_registry(
     workspace: ProgramWorkspace,
     analysis_jobs: Any,
@@ -77,6 +199,7 @@ def build_internal_registry(
     jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None,
     dotnet_plugin: DotNetPlugin | None = None,
+    wasm_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
     """注册全部底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
@@ -138,6 +261,13 @@ def build_internal_registry(
             plugin=symexec_plugin,
             workspace=workspace,
         )
+    if _wasm_active(wasm_plugin):
+        _register_wasm_tools_with_fallback(
+            registry,
+            wasm_plugin=wasm_plugin,
+            file_store=transfer.store,
+            workspace=workspace,
+        )
     return registry
 
 
@@ -152,6 +282,7 @@ def build_default_registry(
     jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None,
     dotnet_plugin: DotNetPlugin | None = None,
+    wasm_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
     """装配公开 MCP 门面和已启用的可选插件。"""
@@ -166,6 +297,7 @@ def build_default_registry(
         jadx_plugin=jadx_plugin,
         symexec_plugin=symexec_plugin,
         dotnet_plugin=dotnet_plugin,
+        wasm_plugin=wasm_plugin,
         program_locks=program_locks,
     )
     runner = InternalToolRunner(
@@ -177,6 +309,7 @@ def build_default_registry(
     unidbg_enabled = _unidbg_active(unidbg_plugin)
     jadx_enabled = _jadx_active(jadx_plugin)
     symexec_enabled = _symexec_active(symexec_plugin)
+    wasm_enabled = _wasm_active(wasm_plugin)
     groups: list[str] = []
     if triage_enabled:
         groups.append("triage")
@@ -188,6 +321,8 @@ def build_default_registry(
         groups.append("symexec")
     if dotnet_plugin is not None and dotnet_plugin.enabled:
         groups.append("dotnet")
+    if wasm_enabled:
+        groups.append("wasm")
     enabled_groups = tuple(groups)
     facade_kwargs: dict[str, Any] = {
         "workspace": workspace,
@@ -203,6 +338,8 @@ def build_default_registry(
         facade_kwargs["symexec_plugin"] = symexec_plugin
     if "dotnet_plugin" in facade_sig.parameters:
         facade_kwargs["dotnet_plugin"] = dotnet_plugin
+    if "wasm_plugin" in facade_sig.parameters:
+        facade_kwargs["wasm_plugin"] = wasm_plugin
     if "file_store" in facade_sig.parameters:
         facade_kwargs["file_store"] = transfer.store
     public_registry = build_facade_registry(

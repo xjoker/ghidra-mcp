@@ -138,6 +138,7 @@ class MCPService:
     symexec_plugin: SymExecPlugin | None = None
     prewarm: PreWarmCoordinator | None = None
     dotnet_plugin: DotNetPlugin | None = None
+    wasm_plugin: Any | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
         default_factory=threading.Event, init=False, repr=False
@@ -240,6 +241,10 @@ class MCPService:
                                     close_symexec()
                             if self.dotnet_plugin is not None:
                                 self.dotnet_plugin.close()
+                            if self.wasm_plugin is not None:
+                                close_wasm = getattr(self.wasm_plugin, "close", None)
+                                if callable(close_wasm):
+                                    close_wasm()
                             self.storage_lock.release()
                             _LOGGER.info("shutdown: finished")
 
@@ -290,7 +295,27 @@ class MCPService:
             )
 
 
-def create_service(settings: Settings, *, pyghidra_module: Any | None = None) -> MCPService:
+def _load_wasm_plugin_from_env() -> Any | None:
+    try:
+        from .wasm_plugin import WasmPlugin
+    except ImportError:
+        return None
+    from_env = getattr(WasmPlugin, "from_env", None)
+    if callable(from_env):
+        return from_env()
+    try:
+        from .wasm_plugin import WasmPluginConfig
+    except ImportError:
+        return None
+    return WasmPlugin(WasmPluginConfig.from_env())
+
+
+def create_service(
+    settings: Settings,
+    *,
+    pyghidra_module: Any | None = None,
+    wasm_plugin: Any | None = None,
+) -> MCPService:
     if settings.install_dir is None:
         raise ConfigurationError("必须通过 GHIDRA_INSTALL_DIR 或 TOML 配置 Ghidra 安装目录")
     validate_http_auth_token(settings.auth_token)
@@ -387,6 +412,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
     jadx_plugin: JadxPlugin | None = None
     symexec_plugin: SymExecPlugin | None = None
     dotnet_plugin: DotNetPlugin | None = None
+    resolved_wasm_plugin: Any | None = wasm_plugin
     started_at = time.time()
     try:
         observability = ObservabilityManager(
@@ -434,6 +460,16 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
         symexec_enabled = bool(
             getattr(symexec_plugin, "enabled", getattr(symexec_plugin.config, "enabled", False))
         )
+        if resolved_wasm_plugin is None:
+            resolved_wasm_plugin = _load_wasm_plugin_from_env()
+        wasm_enabled = bool(
+            resolved_wasm_plugin is not None
+            and getattr(
+                resolved_wasm_plugin,
+                "enabled",
+                getattr(getattr(resolved_wasm_plugin, "config", None), "enabled", False),
+            )
+        )
         set_close_hook = getattr(workspace, "set_close_hook", None)
         if callable(set_close_hook):
             set_close_hook(triage_plugin.clear_program)
@@ -447,6 +483,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             jadx_plugin=jadx_plugin,
             symexec_plugin=symexec_plugin,
             dotnet_plugin=dotnet_plugin,
+            wasm_plugin=resolved_wasm_plugin,
             program_locks=program_locks,
         )
         telemetry = ToolTelemetry(
@@ -461,6 +498,12 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             stats["jadx_plugin"] = jadx_plugin.status_summary()
             stats["symexec_plugin"] = symexec_plugin.status_summary()
             stats["dotnet_plugin"] = dotnet_plugin.status_summary()
+            if resolved_wasm_plugin is not None:
+                wasm_summary = getattr(resolved_wasm_plugin, "status_summary", None) or getattr(
+                    resolved_wasm_plugin, "stats", None
+                )
+                if callable(wasm_summary):
+                    stats["wasm_plugin"] = wasm_summary()
             stats["hardware"] = hardware_profile.summary()
             stats["prewarm"] = prewarm.stats()
             return stats
@@ -504,6 +547,8 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled,
             dotnet_enabled=dotnet_plugin.enabled,
+            wasm_enabled=wasm_enabled,
+            wasm_plugin=resolved_wasm_plugin,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -532,6 +577,7 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
             jadx_plugin=jadx_plugin,
             symexec_plugin=symexec_plugin,
             dotnet_plugin=dotnet_plugin,
+            wasm_plugin=resolved_wasm_plugin,
             prewarm=prewarm,
         )
         service_ref[0] = service
@@ -569,5 +615,9 @@ def create_service(settings: Settings, *, pyghidra_module: Any | None = None) ->
                     close_symexec = getattr(symexec_plugin, "close", None)
                     if callable(close_symexec):
                         close_symexec()
+                if resolved_wasm_plugin is not None:
+                    close_wasm = getattr(resolved_wasm_plugin, "close", None)
+                    if callable(close_wasm):
+                        close_wasm()
                 storage_lock.release()
         raise

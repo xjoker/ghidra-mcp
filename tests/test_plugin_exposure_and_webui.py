@@ -623,9 +623,10 @@ def test_dashboard_jadx_plugin_card_and_snapshot_states() -> None:
     assert snap_disc["plugins"]["jadx"]["status"] == "DISCONNECTED"
     assert snap_disc["engine"]["status"] == "degraded"
 
-    # 4. HTML renders 3rd plugin card and adaptive grid
+    # 4. HTML renders compact expandable plugin rows
     html = render_dashboard_html()
-    assert "repeat(auto-fit, minmax(280px, 1fr))" in html
+    assert "data-plugin-toggle" in html
+    assert "plugin-inline-stat" in html
     assert "Delamain (JADX) Pool" in html
     assert "Loaded APKs" in html
     assert "DEGRADED" in html

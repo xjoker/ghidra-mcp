@@ -2800,20 +2800,20 @@ tbody tr:last-child td {
   height: 14px;
 }
 
-/* Plugins Adaptive Grid (1, 2, or 3 cards) */
+/* Plugins Compact Expandable Rows */
 .plugins-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  display: flex;
+  flex-direction: column;
   gap: 1px;
   background: var(--border-hairline);
 }
 
 .plugin-card {
-  padding: 12px 16px;
+  padding: 6px 12px;
   background: var(--bg-surface-alt);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -2821,7 +2821,34 @@ tbody tr:last-child td {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  min-height: 22px;
+}
+
+.plugin-top:hover .plugin-name {
+  color: var(--accent);
+}
+
+.plugin-left {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.plugin-chevron {
+  font-size: 9px;
+  color: var(--text-muted);
+  width: 10px;
+  flex-shrink: 0;
+  transition: transform 0.12s;
+}
+
+.plugin-card.expanded .plugin-chevron {
+  transform: rotate(90deg);
 }
 
 .plugin-name {
@@ -2833,10 +2860,32 @@ tbody tr:last-child td {
   text-overflow: ellipsis;
 }
 
+.plugin-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.plugin-inline-stat {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .plugin-kv-grid {
+  display: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px 10px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.plugin-card.expanded .plugin-kv-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 10px;
 }
 
 .plugin-kv {
@@ -3427,6 +3476,7 @@ tbody tr:last-child td {
     feedTab: "tasks",
     taskPluginFilter: "all",
     errorFilter: "all",
+    expandedPlugins: {},
     lastSnapshot: null,
     theme: (function () {
       try {
@@ -4130,85 +4180,109 @@ tbody tr:last-child td {
         }).join("") + "</div>"
       : "";
 
+    function renderPluginRow(key, shortTitle, fullTitle, statusText, inlineStat, slotsMarkup, kvMarkup, pluginObj) {
+      const isExpanded = Boolean(state.expandedPlugins[key]);
+      return (
+        '<div class="plugin-card' + (isExpanded ? " expanded" : "") + '" data-plugin-key="' + esc(key) + '">' +
+          '<div class="plugin-top" data-plugin-toggle="' + esc(key) + '" title="' + esc(fullTitle + " — click to expand details") + '">' +
+            '<span class="plugin-left">' +
+              '<span class="plugin-chevron" aria-hidden="true">&#9654;</span>' +
+              '<span class="plugin-name">' + esc(shortTitle) + "</span>" +
+              slotsMarkup +
+            "</span>" +
+            '<span class="plugin-right">' +
+              '<span class="plugin-inline-stat">' + esc(inlineStat) + "</span>" +
+              pluginBadge(statusText) +
+            "</span>" +
+          "</div>" +
+          '<div class="plugin-kv-grid">' + kvMarkup + "</div>" +
+          renderPluginLiveBar(pluginObj) +
+        "</div>"
+      );
+    }
+
+    const tInline = (triage.model ? String(triage.model).slice(0, 16) + " · " : "") + tCalls + "/" + tErrors;
+    const uInline = uWorkersHealthy + "/" + uWorkersTotal + " · " + uJobs + "/" + uFailed + (uLat !== "--" ? " · " + uLat : "");
+    const jInline = jHealthy + "/" + jTotal + " · " + jCalls + "/" + jErrors + (jLat !== "--" ? " · " + jLat : "");
+    const sInline = sHealthy + "/" + sTotal + " · " + sCalls + "/" + sErrors + (sLat !== "--" ? " · " + sLat : "");
+    const dLat = dotnet.avg_latency_ms > 0 ? fmtMs(dotnet.avg_latency_ms) : "--";
+    const dInline = (dotnet.instances_healthy || 0) + "/" + (dotnet.instances_total || 0) + " · " + (dotnet.calls || 0) + "/" + (dotnet.errors || 0) + (dLat !== "--" ? " · " + dLat : "");
+
     $("plugins-container").innerHTML =
-      '<div class="plugin-card">' +
-        '<div class="plugin-top">' +
-          '<span class="plugin-name" title="' + esc(triage.label || "Triage Decision Engine") + '">' + esc(triage.label || "Triage Decision Engine") + "</span>" +
-          pluginBadge(triage.status) +
-        "</div>" +
-        '<div class="plugin-kv-grid">' +
-          renderKv("Model", triage.model || "--") +
-          renderKv("Breaker", tBreaker) +
-          renderKv("Calls / Err", tCalls + " / " + tErrors) +
-          renderKv("Success", tSuccess) +
-          renderKv("Avg / P95", tLat) +
-          renderKv("Rules / Presets", tRules) +
-        "</div>" +
-        renderPluginLiveBar(triage) +
-      "</div>" +
-      '<div class="plugin-card">' +
-        '<div class="plugin-top">' +
-          '<span class="plugin-name" title="' + esc(unidbg.label || "Unidbg Sidecar Pool") + '">' + esc(unidbg.label || "Unidbg Sidecar Pool") + "</span>" +
-          pluginBadge(unidbg.status) +
-        "</div>" +
-        '<div class="plugin-kv-grid">' +
-          renderKv("Workers", uWorkersHealthy + "/" + uWorkersTotal + (uWorkersBusy > 0 ? " (" + uWorkersBusy + " busy)" : "")) +
-          renderKv("Breaker", uBreaker) +
-          renderKv("Jobs / Fail", uJobs + " / " + uFailed) +
-          renderKv("Success", uSuccess) +
-          renderKv("Avg Latency", uLat) +
-          renderKv("Quarantine", String(uQuarantine)) +
-        "</div>" +
-        slotsHtml +
-        renderPluginLiveBar(unidbg) +
-      "</div>" +
-      '<div class="plugin-card">' +
-        '<div class="plugin-top">' +
-          '<span class="plugin-name" title="' + esc(jadx.label || "Delamain (JADX) Pool") + '">' + esc(jadx.label || "Delamain (JADX) Pool") + "</span>" +
-          pluginBadge(jadx.status) +
-        "</div>" +
-        '<div class="plugin-kv-grid">' +
-          renderKv("Instances", jHealthy + "/" + jTotal + (jBusy > 0 ? " (" + jBusy + " busy)" : "")) +
-          renderKv("Loaded APKs", jLoadedText, jLoadedTitle) +
-          renderKv("Calls / Err", jCalls + " / " + jErrors) +
-          renderKv("Success", jSuccess) +
-          renderKv("Avg Latency", jLat) +
-          renderKv("P95 Latency", jP95) +
-        "</div>" +
-        jSlotsHtml +
-        renderPluginLiveBar(jadx) +
-      "</div>" +
-      '<div class="plugin-card">' +
-        '<div class="plugin-top">' +
-          '<span class="plugin-name" title="' + esc(symexec.label || "SymExec (Z3+Capstone) Pool") + '">' + esc(symexec.label || "SymExec (Z3+Capstone) Pool") + "</span>" +
-          pluginBadge(symexec.status) +
-        "</div>" +
-        '<div class="plugin-kv-grid">' +
-          renderKv("Workers", sHealthy + "/" + sTotal + (sBusy > 0 ? " (" + sBusy + " busy)" : "")) +
-          renderKv("Calls / Err", sCalls + " / " + sErrors) +
-          renderKv("Success", sSuccess) +
-          renderKv("Avg Latency", sLat) +
-          renderKv("P95 Latency", sP95) +
-        "</div>" +
-        sSlotsHtml +
-        renderPluginLiveBar(symexec) +
-      "</div>" +
-      '<div class="plugin-card">' +
-        '<div class="plugin-top">' +
-          '<span class="plugin-name" title="' + esc(dotnet.label) + '">' + esc(dotnet.label) + "</span>" +
-          pluginBadge(dotnet.status) +
-        "</div>" +
-        '<div class="plugin-kv-grid">' +
-          renderKv("Instances", (dotnet.instances_healthy || 0) + "/" + (dotnet.instances_total || 0) + (dBusy > 0 ? " (" + dBusy + " busy)" : "")) +
-          renderKv("Assemblies", dotnet.loaded_assemblies || 0, dAsmTitle) +
-          renderKv("Calls / Err", (dotnet.calls || 0) + " / " + (dotnet.errors || 0)) +
-          renderKv("Busy Retries", dotnet.busy_retries || 0) +
-          renderKv("Failovers", dotnet.failovers || 0) +
-          renderKv("Avg Latency", dotnet.avg_latency_ms > 0 ? fmtMs(dotnet.avg_latency_ms) : "--") +
-        "</div>" +
-        dSlotsHtml +
-        renderPluginLiveBar(dotnet) +
-      "</div>";
+      renderPluginRow(
+        "triage",
+        "Triage",
+        triage.label || "Triage Decision Engine",
+        triage.status,
+        tInline,
+        "",
+        renderKv("Model", triage.model || "--") +
+        renderKv("Breaker", tBreaker) +
+        renderKv("Calls / Err", tCalls + " / " + tErrors) +
+        renderKv("Success", tSuccess) +
+        renderKv("Avg / P95", tLat) +
+        renderKv("Rules / Presets", tRules),
+        triage
+      ) +
+      renderPluginRow(
+        "unidbg",
+        "Unidbg",
+        unidbg.label || "Unidbg Sidecar Pool",
+        unidbg.status,
+        uInline,
+        slotsHtml,
+        renderKv("Workers", uWorkersHealthy + "/" + uWorkersTotal + (uWorkersBusy > 0 ? " (" + uWorkersBusy + " busy)" : "")) +
+        renderKv("Breaker", uBreaker) +
+        renderKv("Jobs / Fail", uJobs + " / " + uFailed) +
+        renderKv("Success", uSuccess) +
+        renderKv("Avg Latency", uLat) +
+        renderKv("Quarantine", String(uQuarantine)),
+        unidbg
+      ) +
+      renderPluginRow(
+        "jadx",
+        "Delamain",
+        jadx.label || "Delamain (JADX) Pool",
+        jadx.status,
+        jInline,
+        jSlotsHtml,
+        renderKv("Instances", jHealthy + "/" + jTotal + (jBusy > 0 ? " (" + jBusy + " busy)" : "")) +
+        renderKv("Loaded APKs", jLoadedText, jLoadedTitle) +
+        renderKv("Calls / Err", jCalls + " / " + jErrors) +
+        renderKv("Success", jSuccess) +
+        renderKv("Avg Latency", jLat) +
+        renderKv("P95 Latency", jP95),
+        jadx
+      ) +
+      renderPluginRow(
+        "symexec",
+        "SymExec",
+        symexec.label || "SymExec (Z3+Capstone) Pool",
+        symexec.status,
+        sInline,
+        sSlotsHtml,
+        renderKv("Workers", sHealthy + "/" + sTotal + (sBusy > 0 ? " (" + sBusy + " busy)" : "")) +
+        renderKv("Calls / Err", sCalls + " / " + sErrors) +
+        renderKv("Success", sSuccess) +
+        renderKv("Avg Latency", sLat) +
+        renderKv("P95 Latency", sP95),
+        symexec
+      ) +
+      renderPluginRow(
+        "dotnet",
+        "DotNetMCP",
+        dotnet.label || "DotNetMCP Sidecar Pool",
+        dotnet.status,
+        dInline,
+        dSlotsHtml,
+        renderKv("Instances", (dotnet.instances_healthy || 0) + "/" + (dotnet.instances_total || 0) + (dBusy > 0 ? " (" + dBusy + " busy)" : "")) +
+        renderKv("Assemblies", dotnet.loaded_assemblies || 0, dAsmTitle) +
+        renderKv("Calls / Err", (dotnet.calls || 0) + " / " + (dotnet.errors || 0)) +
+        renderKv("Busy Retries", dotnet.busy_retries || 0) +
+        renderKv("Failovers", dotnet.failovers || 0) +
+        renderKv("Avg Latency", dLat),
+        dotnet
+      );
   }
 
   function renderSnapshot(data) {
@@ -4365,6 +4439,15 @@ tbody tr:last-child td {
   $("programs-search").addEventListener("input", function (ev) {
     state.programSearch = ev.target.value || "";
     if (state.lastSnapshot) renderProgramsSection(state.lastSnapshot);
+  });
+
+  $("plugins-container").addEventListener("click", function (ev) {
+    const toggle = ev.target && ev.target.closest ? ev.target.closest("[data-plugin-toggle]") : null;
+    if (!toggle) return;
+    const key = toggle.getAttribute("data-plugin-toggle");
+    if (!key) return;
+    state.expandedPlugins[key] = !state.expandedPlugins[key];
+    if (state.lastSnapshot) renderPluginsSection(state.lastSnapshot);
   });
 
   document.querySelectorAll("[data-feed-tab]").forEach(function (btn) {

@@ -194,6 +194,7 @@ def test_wasm_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) ->
         "wasm_base64",
         "export",
         "function",
+        "timeout_seconds",
         "args",
     ]
     desc = wasm_tool.description

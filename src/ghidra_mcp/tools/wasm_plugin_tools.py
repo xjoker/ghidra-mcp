@@ -54,9 +54,9 @@ _SRC_REQ = ("file_id OR program_id OR wasm_base64",)
 _WASM_HELP_ACTIONS: dict[str, tuple[Any, ...]] = {
     "inspect": ("解析 WASM 二进制结构元数据（sections / types / imports / exports / functions / memories / tables / globals / data_segments / call_graph）。", _SRC_REQ, ("args.include_call_graph", "args.validate", "args.max_output_bytes", "args.timeout_ms"), {"action": "inspect", "file_id": "<32-hex-file-id>"}),
     "decompile": ("反编译 WASM 为类 C 伪代码（wasm-decompile）或文本格式（format='wat'），支持 optimize=True 预跑 wasm-opt -O3。", _SRC_REQ, ("function", "args.format('decompile'|'wat')", "args.optimize(bool)", "args.max_chars(默认 60000)"), {"action": "decompile", "file_id": "<32-hex-file-id>", "function": "check_flag", "args": {"optimize": True, "max_chars": 60000}}),
-    "disasm": ("通过 wasm-objdump -d（或 wasm2wat 回退）反汇编 WASM 模块或指定函数。", _SRC_REQ, ("function", "args.max_lines", "args.max_insns", "args.max_chars"), {"action": "disasm", "file_id": "<32-hex-file-id>", "function": "transform"}),
+    "disasm": ("通过 wasm-objdump -d（或 wasm2wat 回退）反汇编 WASM 模块或指定函数。", _SRC_REQ, ("function", "args.max_lines", "args.max_instructions / args.max_insns", "args.max_chars"), {"action": "disasm", "file_id": "<32-hex-file-id>", "function": "transform"}),
     "strings": ("扫描 WASM data_segments 提取可打印 ASCII/UTF-8 字符串及线性内存偏移。", _SRC_REQ, ("args.min_length(默认 4)", "args.contains", "args.limit(默认 200)"), {"action": "strings", "file_id": "<32-hex-file-id>", "args": {"min_length": 4, "limit": 100}}),
-    "search": ("检索 data_segments 中的十六进制字节模式或 32/64 位小端整数，或检索反汇编指令/模式。", (*_SRC_REQ, "args.hex_pattern OR args.int_value OR args.mnemonic OR args.pattern OR args.contains"), ("function", "args.bitwidth(32|64)", "args.limit(默认 200)"), {"action": "search", "file_id": "<32-hex-file-id>", "args": {"hex_pattern": "deadbeef"}}),
+    "search": ("检索 data_segments 中的十六进制字节模式、ASCII 子串或 32/64 位小端整数，或检索反汇编指令/模式。", (*_SRC_REQ, "args.hex_pattern OR args.int_value OR args.ascii/args.contains OR args.mnemonic OR args.pattern"), ("function", "args.bitwidth(32|64)", "args.regex(bool)", "args.limit(默认 200)"), {"action": "search", "file_id": "<32-hex-file-id>", "args": {"hex_pattern": "deadbeef"}}),
     "call": ("在隔离 Wasmtime 中按 fuel 预算调用导出函数（支持 auto_stub、import_stubs、线性内存读写与类型化缓冲参数）。", (*_SRC_REQ, "export"), ("args.args / args.call_args", "args.memory_writes([{offset, hex}])", "args.read_memory([{offset, size}])", "args.max_fuel(默认 5000000)", "args.init_max_fuel(默认 15000000)", "args.auto_stub(默认 True)", "args.import_stubs({mod.name: val})"), {"action": "call", "file_id": "<32-hex-file-id>", "export": "add", "args": {"args": [19, 23], "max_fuel": 1000000, "auto_stub": True}}),
     "batch_oracle": ("对最多 64 组独立输入在全新隔离 Wasmtime Store 中批量求值，并可选与 row0 差分。", (*_SRC_REQ, "export", "args.rows(1..64)"), ("args.diff_from_row0(bool)", "args.max_fuel", "args.init_max_fuel", "args.auto_stub", "args.import_stubs"), {"action": "batch_oracle", "file_id": "<32-hex-file-id>", "export": "hash_u32", "args": {"rows": [{"tag": "a", "args": [1]}, {"tag": "b", "args": [2]}], "diff_from_row0": True}}),
     "memory_dump": ("实例化 WASM 模块并转储指定线性内存区间或活跃数据段（含 hex、SHA-256 与内存页数）。", _SRC_REQ, ("args.offset", "args.size", "args.init_max_fuel", "args.auto_stub", "args.import_stubs"), {"action": "memory_dump", "file_id": "<32-hex-file-id>", "args": {"offset": "0x1000", "size": 256}}),
@@ -172,9 +172,9 @@ _WASM_EXEC_SPECS: dict[str, Any] = {
 _ACTION_FIELD_SPECS: dict[str, dict[str, Any]] = {
     "inspect": {"include_call_graph": ("bool",), "validate": ("bool",)},
     "decompile": {"format": ("enum", _DECOMPILE_FORMATS), "optimize": ("bool",), "max_chars": ("int", 1, 500_000)},
-    "disasm": {"max_lines": ("int", 1, 20_000), "max_insns": ("int", 1, 50_000), "max_chars": ("int", 1, 500_000)},
+    "disasm": {"max_lines": ("int", 1, 20_000), "max_instructions": ("int", 1, 50_000), "max_insns": ("int", 1, 50_000), "max_chars": ("int", 1, 500_000)},
     "strings": {"min_length": ("int", 1, 256), "contains": ("str", None), "limit": ("int", 1, 2_000)},
-    "search": {"hex_pattern": ("hex", 4_096), "int_value": _validate_int_value, "bitwidth": _validate_bitwidth_32_64, "mnemonic": ("non_empty_str", None), "pattern": ("non_empty_str", None), "contains": ("non_empty_str", None), "limit": ("int", 1, 2_000)},
+    "search": {"hex_pattern": ("hex", 4_096), "int_value": _validate_int_value, "bitwidth": _validate_bitwidth_32_64, "ascii": ("non_empty_str", None), "contains": ("non_empty_str", None), "mnemonic": ("non_empty_str", None), "pattern": ("non_empty_str", None), "regex": ("bool",), "limit": ("int", 1, 2_000)},
     "call": {"memory_writes": _validate_memory_writes, "read_memory": _validate_read_memory},
     "batch_oracle": {"diff_from_row0": ("bool",)},
     "memory_dump": {"offset": _validate_offset, "size": ("int", 1, _MAX_MEM_BYTES)},
@@ -256,8 +256,13 @@ async def _dispatch_wasm_action(
         payload["function"] = _validate_function_selector(eff_function)
 
     apply_field_specs(merged, payload, _ACTION_FIELD_SPECS[clean_action])
-    if clean_action == "search" and not any(k in payload for k in ("hex_pattern", "int_value", "mnemonic", "pattern", "contains")):
-        raise ToolInputError("search 必须至少提供 hex_pattern、int_value、mnemonic、pattern 或 contains 之一")
+    if clean_action == "disasm" and "max_insns" in payload:
+        payload.setdefault("max_instructions", payload.pop("max_insns"))
+    if clean_action == "search":
+        if "contains" in payload:
+            payload.setdefault("ascii", payload.pop("contains"))
+        if not any(k in payload for k in ("hex_pattern", "int_value", "ascii", "mnemonic", "pattern")):
+            raise ToolInputError("search 必须至少提供 hex_pattern、int_value、ascii、contains、mnemonic 或 pattern 之一")
     if clean_action in ("call", "batch_oracle"):
         payload["export"] = validate_str(eff_export, non_empty=True)
     if clean_action == "call":

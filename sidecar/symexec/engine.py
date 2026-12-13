@@ -548,6 +548,10 @@ _X86_64_REGS, _X86_32_REGS = _build_x86_regs()
 _ARM32_ALIASES = {"sb": "r9", "sl": "r10", "fp": "r11", "ip": "r12", "sp": "r13", "lr": "r14", "pc": "r15"}
 _ARM64_FIXED_REGS = {"xzr": ("xzr", 64, 0), "wzr": ("wzr", 32, 0), "sp": ("sp", 64, 0), "wsp": ("sp", 32, 0), "lr": ("x30", 64, 0), "fp": ("x29", 64, 0), "pc": ("pc", 64, 0)}
 _ARM64_SIMD_FP_REG_RE = re.compile(r"(?<![a-z0-9_])(?:[qvdshb](?:[0-9]|[12][0-9]|3[01]))(?:\.[0-9a-z]+)?(?:\[\d+\])?(?![a-z0-9_])", re.IGNORECASE)
+
+
+def _find_arm64_simd_fp_regs(ops: list[str]) -> list[str]:
+    return list(dict.fromkeys(mt.group(0).lower() for op in ops for mt in _ARM64_SIMD_FP_REG_RE.finditer(op)))
 _ARM64_INDIRECT_BRANCH_MNEMONICS = frozenset({"br", "blr", "braa", "brab", "blraa", "blrab", "braaz", "brabz", "blraaz", "blrabz"})
 _ARM_COND_NAMES = frozenset({"eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"})
 _X86_COND_NAMES = frozenset({"e", "z", "ne", "nz", "b", "c", "nae", "ae", "nb", "nc", "be", "na", "a", "nbe", "s", "ns", "o", "no", "l", "nge", "ge", "nl", "le", "ng", "g", "nle"})
@@ -864,7 +868,7 @@ class SymbolicLifter:
         if not ops:
             return False, None, False
 
-        if simd := list(dict.fromkeys(mt.group(0).lower() for op in ops for mt in _ARM64_SIMD_FP_REG_RE.finditer(op))):
+        if simd := _find_arm64_simd_fp_regs(ops):
             self._cur_skip_reason = f"unsupported_simd_fp_register:{','.join(simd)}"
             dc, dw, _ = st._reg_info(ops[0])
             if dc is not None and dc not in ("xzr", "wzr") and m not in ("str", "stur", "strb", "sturb", "strh", "sturh", "stp", "cmp", "cmn", "tst", "fcmp", "fcmpe"):
@@ -1286,7 +1290,7 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
     except SymExecInputError:
         simplified_expr, proved_eq = raw_expr, False
 
-    skipped = [{"index": s.index, "address": hex(s.address), "mnemonic": s.mnemonic, "op_str": s.op_str, "reason": s.skip_reason or "unsupported_instruction"} for s in lifter.steps if not s.supported]
+    skipped_instructions = [{"index": s.index, "address": hex(s.address), "mnemonic": s.mnemonic, "op_str": s.op_str, "reason": s.skip_reason or "unsupported_instruction"} for s in lifter.steps if not s.supported]
     ind_steps = [
         s for s in lifter.steps if (
             (s.mnemonic in _ARM64_INDIRECT_BRANCH_MNEMONICS) if arch == "arm64" else (
@@ -1298,8 +1302,8 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
     warnings = [f"Encountered computed indirect branch '{s.mnemonic} {s.op_str}' at {hex(s.address)} in linear_window mode; PC advances linearly and window-end PC is NOT the branch target" for s in ind_steps]
     if state.saw_unknown_call:
         warnings.append(f"Encountered {state.unknown_call_count} call instruction(s); caller-saved registers were clobbered with fresh symbolic values (memory side effects of callees are not modelled)")
-    if skipped:
-        warnings.append(f"Skipped {len(skipped)} unsupported/SIMD/FP instruction(s); inspect skipped_instructions for details")
+    if skipped_instructions:
+        warnings.append(f"Skipped {len(skipped_instructions)} unsupported/SIMD/FP instruction(s); inspect skipped_instructions for details")
     if ind_steps and canon_target in _PC_CANONS:
         warnings.append("target_reg is the program counter; in linear_window mode after a computed indirect branch, window-end PC reflects linear fallthrough rather than the dynamic branch target")
 
@@ -1308,7 +1312,7 @@ def slice_trace(payload: dict[str, Any]) -> dict[str, Any]:
         "expression": raw_expr, "simplified": simplified_expr, "proved_equivalent": proved_eq,
         "depends_on": depends_on, "slice_length": len(sliced_indices), "total_insns": len(lifter.steps),
         "sliced_insns": [{"index": lifter.steps[i].index, "address": hex(lifter.steps[i].address), "mnemonic": lifter.steps[i].mnemonic, "op_str": lifter.steps[i].op_str} for i in sliced_indices],
-        "skipped_instructions": skipped, "saw_unknown_call": state.saw_unknown_call, "warnings": warnings,
+        "skipped_instructions": skipped_instructions, "saw_unknown_call": state.saw_unknown_call, "warnings": warnings,
     }
 
 # Action 5: solve_indirect

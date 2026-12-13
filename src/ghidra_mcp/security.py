@@ -223,6 +223,12 @@ def _match_batch(batch: list[tuple[int, str]], active: tuple[tuple[StringRule, r
         yield from _emit_string_hits(*batch[li], active, sorted(cands.get(li, ())), li in ent)
 
 
+def _match_single_string(
+    address: int, text: str, active: tuple[tuple[StringRule, re.Pattern[str]], ...], entropy_on: bool
+) -> Iterator[Hit]:
+    yield from _emit_string_hits(address, text, active, range(len(active)), entropy_on)
+
+
 def match_strings(strings: Iterable[tuple[int, str]], *, categories: frozenset[str] | None = None, rules: tuple[tuple[StringRule, re.Pattern[str]], ...] = _COMPILED_STRINGS) -> Iterator[Hit]:
     active = tuple((r, p) for r, p in rules if _selected(r.category, categories))
     entropy_on = _selected(HIGH_ENTROPY["category"], categories)

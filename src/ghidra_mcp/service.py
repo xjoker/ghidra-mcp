@@ -139,6 +139,7 @@ class MCPService:
     prewarm: PreWarmCoordinator | None = None
     dotnet_plugin: DotNetPlugin | None = None
     wasm_plugin: Any | None = None
+    js_plugin: Any | None = None
     _shutdown: bool = field(default=False, init=False, repr=False)
     _terminate_requested: threading.Event = field(
         default_factory=threading.Event, init=False, repr=False
@@ -245,6 +246,10 @@ class MCPService:
                                 close_wasm = getattr(self.wasm_plugin, "close", None)
                                 if callable(close_wasm):
                                     close_wasm()
+                            if self.js_plugin is not None:
+                                close_js = getattr(self.js_plugin, "close", None)
+                                if callable(close_js):
+                                    close_js()
                             self.storage_lock.release()
                             _LOGGER.info("shutdown: finished")
 
@@ -310,11 +315,27 @@ def _load_wasm_plugin_from_env() -> Any | None:
     return WasmPlugin(WasmPluginConfig.from_env())
 
 
+def _load_js_plugin_from_env() -> Any | None:
+    try:
+        from .js_plugin import JsPlugin
+    except ImportError:
+        return None
+    from_env = getattr(JsPlugin, "from_env", None)
+    if callable(from_env):
+        return from_env()
+    try:
+        from .js_plugin import JsPluginConfig
+    except ImportError:
+        return None
+    return JsPlugin(JsPluginConfig.from_env())
+
+
 def create_service(
     settings: Settings,
     *,
     pyghidra_module: Any | None = None,
     wasm_plugin: Any | None = None,
+    js_plugin: Any | None = None,
 ) -> MCPService:
     if settings.install_dir is None:
         raise ConfigurationError("必须通过 GHIDRA_INSTALL_DIR 或 TOML 配置 Ghidra 安装目录")
@@ -413,6 +434,7 @@ def create_service(
     symexec_plugin: SymExecPlugin | None = None
     dotnet_plugin: DotNetPlugin | None = None
     resolved_wasm_plugin: Any | None = wasm_plugin
+    resolved_js_plugin: Any | None = js_plugin
     started_at = time.time()
     try:
         observability = ObservabilityManager(
@@ -470,6 +492,16 @@ def create_service(
                 getattr(getattr(resolved_wasm_plugin, "config", None), "enabled", False),
             )
         )
+        if resolved_js_plugin is None:
+            resolved_js_plugin = _load_js_plugin_from_env()
+        js_enabled = bool(
+            resolved_js_plugin is not None
+            and getattr(
+                resolved_js_plugin,
+                "enabled",
+                getattr(getattr(resolved_js_plugin, "config", None), "enabled", False),
+            )
+        )
         set_close_hook = getattr(workspace, "set_close_hook", None)
         if callable(set_close_hook):
             set_close_hook(triage_plugin.clear_program)
@@ -484,6 +516,7 @@ def create_service(
             symexec_plugin=symexec_plugin,
             dotnet_plugin=dotnet_plugin,
             wasm_plugin=resolved_wasm_plugin,
+            js_plugin=resolved_js_plugin,
             program_locks=program_locks,
         )
         telemetry = ToolTelemetry(
@@ -504,6 +537,12 @@ def create_service(
                 )
                 if callable(wasm_summary):
                     stats["wasm_plugin"] = wasm_summary()
+            if resolved_js_plugin is not None:
+                js_summary = getattr(resolved_js_plugin, "status_summary", None) or getattr(
+                    resolved_js_plugin, "stats", None
+                )
+                if callable(js_summary):
+                    stats["js_plugin"] = js_summary()
             stats["hardware"] = hardware_profile.summary()
             stats["prewarm"] = prewarm.stats()
             return stats
@@ -549,6 +588,8 @@ def create_service(
             dotnet_enabled=dotnet_plugin.enabled,
             wasm_enabled=wasm_enabled,
             wasm_plugin=resolved_wasm_plugin,
+            js_enabled=js_enabled,
+            js_plugin=resolved_js_plugin,
             # Configured roots as given and as resolved: foreign errors naming any of them are
             # hidden from clients even when the text does not look like an absolute path.
             host_paths=(
@@ -578,6 +619,7 @@ def create_service(
             symexec_plugin=symexec_plugin,
             dotnet_plugin=dotnet_plugin,
             wasm_plugin=resolved_wasm_plugin,
+            js_plugin=resolved_js_plugin,
             prewarm=prewarm,
         )
         service_ref[0] = service
@@ -619,5 +661,9 @@ def create_service(
                     close_wasm = getattr(resolved_wasm_plugin, "close", None)
                     if callable(close_wasm):
                         close_wasm()
+                if resolved_js_plugin is not None:
+                    close_js = getattr(resolved_js_plugin, "close", None)
+                    if callable(close_js):
+                        close_js()
                 storage_lock.release()
         raise

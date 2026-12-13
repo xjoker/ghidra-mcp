@@ -31,6 +31,7 @@ from typing import Any
 
 import httpx
 from .audit_log import record_sidecar_audit
+from .plugin_activity import compact_basename, get_plugin_activity_tracker
 
 from .tools.navigation import ToolInputError
 
@@ -625,6 +626,88 @@ def _build_idempotent_cache_key(
     return (identity, arch, platform, profile, action, entry, args_hash, rules_hash, limits_hash, backend)
 
 
+def _format_unidbg_target(payload: Mapping[str, Any]) -> str:
+    raw_path = (
+        payload.get("so_path")
+        or payload.get("binary_path")
+        or payload.get("target")
+        or payload.get("path")
+    )
+    base = compact_basename(raw_path)
+    raw_entry = payload.get("entry") or payload.get("symbol") or payload.get("address")
+    entry = str(raw_entry).strip() if raw_entry is not None else ""
+    arch = str(payload.get("arch") or "").strip()
+    if base and entry:
+        return f"{base}@{entry}"
+    if base:
+        return base
+    if arch and entry:
+        return f"{arch}@{entry}"
+    if arch:
+        return arch
+    return entry
+
+
+def _summarize_unidbg_result(action: str, res: Mapping[str, Any]) -> str:
+    del action
+    parts: list[str] = []
+    ret_obj = res.get("result")
+    if isinstance(ret_obj, Mapping):
+        if ret_obj.get("hex") is not None:
+            parts.append(f"ret={ret_obj['hex']}")
+        elif isinstance(ret_obj.get("int_value"), int) and not isinstance(ret_obj.get("int_value"), bool):
+            parts.append(f"ret=0x{ret_obj['int_value']:x}")
+        elif isinstance(ret_obj.get("str_value"), str) and ret_obj["str_value"]:
+            parts.append(f"ret={ret_obj['str_value'][:32]}")
+    else:
+        raw_ret = res.get("ret") if "ret" in res else res.get("return_value")
+        if isinstance(raw_ret, int) and not isinstance(raw_ret, bool):
+            parts.append(f"ret=0x{raw_ret:x}")
+        elif raw_ret is not None and str(raw_ret).strip():
+            parts.append(f"ret={str(raw_ret).strip()[:32]}")
+
+    insns: int | None = None
+    for key in ("insns", "insn_count", "instructions_executed", "trace_count"):
+        val = res.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            insns = val
+            break
+    if insns is None and isinstance(res.get("trace"), list):
+        insns = len(res["trace"])
+    if insns is not None:
+        parts.append(f"{insns} insns")
+
+    rows = res.get("rows") if isinstance(res.get("rows"), list) else (
+        res.get("results") if isinstance(res.get("results"), list) else None
+    )
+    if rows is not None:
+        parts.append(f"{len(rows)} rows")
+
+    natives = res.get("registered_natives") if isinstance(res.get("registered_natives"), list) else (
+        res.get("natives") if isinstance(res.get("natives"), list) else None
+    )
+    if natives is not None:
+        parts.append(f"{len(natives)} natives")
+
+    targets = res.get("resolved_targets") if isinstance(res.get("resolved_targets"), list) else (
+        res.get("targets") if isinstance(res.get("targets"), list) else None
+    )
+    if targets is not None:
+        parts.append(f"{len(targets)} targets")
+
+    dumps = res.get("dumped_files") if isinstance(res.get("dumped_files"), list) else (
+        res.get("dumps") if isinstance(res.get("dumps"), list) else None
+    )
+    if dumps is not None:
+        parts.append(f"{len(dumps)} dumps")
+    elif isinstance(res.get("dump_size"), int) and not isinstance(res.get("dump_size"), bool):
+        parts.append(f"{res['dump_size']}B dump")
+
+    if res.get("degraded"):
+        parts.append("unicorn2 fallback")
+    return " · ".join(parts)
+
+
 async def _apply_result_transform(
     result: dict[str, Any],
     transform: Callable[[dict[str, Any]], Any] | None,
@@ -1024,6 +1107,51 @@ class UnidbgPlugin:
     ) -> dict[str, Any]:
         """执行单次逻辑仿真作业（含 dynarmic -> unicorn2 崩溃自动降级与精确单次计数）。"""
 
+        tracker = get_plugin_activity_tracker()
+        action = str(payload.get("action") or "job").strip() or "job"
+        target = _format_unidbg_target(payload)
+        task_id = tracker.start("unidbg", action, target=target)
+        status = "error"
+        summary = ""
+        error = ""
+        try:
+            res = await self._execute_job_uncached_body(
+                payload,
+                norm_sha=norm_sha,
+                eff_timeout=eff_timeout,
+                tracker=tracker,
+                task_id=task_id,
+            )
+            worker_id = res.get("worker_id")
+            if isinstance(worker_id, str) and worker_id:
+                tracker.update_worker(task_id, worker_id)
+            if res.get("ok"):
+                status = "ok"
+            else:
+                status = str(res.get("status") or "error")
+                error = str(res.get("error") or res.get("message") or res.get("reason") or "")
+            summary = _summarize_unidbg_result(action, res)
+            return res
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error = "cancelled"
+            raise
+        except BaseException as exc:
+            status = "error"
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            tracker.finish(task_id, status=status, summary=summary, error=error)
+
+    async def _execute_job_uncached_body(
+        self,
+        payload: dict[str, Any],
+        *,
+        norm_sha: str | None,
+        eff_timeout: float,
+        tracker: Any,
+        task_id: str,
+    ) -> dict[str, Any]:
         started = self._clock()
         exclude: set[str] = set()
         last_error: Exception | None = None
@@ -1055,6 +1183,7 @@ class UnidbgPlugin:
                     break
                 raise
             attempt_idx += 1
+            tracker.update_worker(task_id, slot.worker_id)
 
             try:
                 # 客户端读超时 = worker 作业超时 + 余量，避免与 worker 自身超时赛跑

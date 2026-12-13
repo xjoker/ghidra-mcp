@@ -37,6 +37,7 @@ import zlib
 
 from .audit_log import audit_sandbox_execution, record_sandbox_step_audit
 from .observability import record_sandbox_stats, span as obs_span
+from .tools._address import ToolInputError
 
 try:
     from re import _parser as _re_parser  # type: ignore[attr-defined]
@@ -58,6 +59,28 @@ class SandboxSecurityError(SandboxError):
     """Raised when a script attempts a disallowed AST construct or escape."""
 class SandboxTimeoutError(SandboxError):
     """Raised when a script exceeds its wall-clock ``timeout_seconds`` limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        committed_operations: list[dict[str, Any]] | None = None,
+        partial_side_effects: bool = False,
+        retry_safe: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.committed_operations: list[dict[str, Any]] = list(committed_operations or [])
+        self.partial_side_effects: bool = bool(partial_side_effects)
+        self.retry_safe: bool = bool(retry_safe)
+        self.detail: dict[str, Any] = {
+            "committed_operations": list(self.committed_operations),
+            "partial_side_effects": self.partial_side_effects,
+            "retry_safe": self.retry_safe,
+        }
+
+
+class _ParallelCancelledError(SandboxError):
+    """Internal signal raised in sibling ``parallel()`` workers after batch cancellation."""
 
 
 _LINENO_ANNOTATE_TYPES: frozenset[type[BaseException]] = frozenset({
@@ -91,16 +114,21 @@ _ALLOWED_EXCEPT_TYPES: dict[str, type[Exception]] = {
         IndexError, RuntimeError, ZeroDivisionError, AttributeError,
     )
 }
-_ALLOWED_TEXT_ENCODINGS = frozenset({"utf-8", "utf8", "ascii", "latin-1", "latin1"})
+_ALLOWED_TEXT_ENCODINGS = frozenset({
+    "utf-8", "utf8", "ascii", "latin-1", "latin1",
+    "utf-16", "utf-16-le", "utf-16le", "utf-16-be", "utf-16be",
+})
 _ALLOWED_TEXT_ERRORS = frozenset({"strict", "replace", "ignore"})
 _CONCURRENCY_BLOCKED_MODULES = frozenset({
     "concurrent", "concurrent.futures", "threading", "multiprocessing", "asyncio",
 })
 _PARALLEL_HINT = " Use built-in parallel(lambda x: ..., items, max_workers=8, ignore_errors=True)."
 _SANDBOX_COOKBOOK_LINES = (
+    "# Cookbook 0: pid = program_id  # pass program_id='...' to ghidra_exec to pre-bind pid/program_id/PID (or pid = ghidra.program_list()[0]['program_id'])",
     "# Cookbook 1: res = parallel(lambda a: ghidra.decompile(pid, a), addrs[:16], max_workers=8, ignore_errors=True)",
     "# Cookbook 2: raw = ghidra.memory_read_bytes(pid, addr, 64)  # returns bytes",
     "# Cookbook 3: hits = ghidra.search(pid, 'strings', query='key', limit=50)",
+    "# Cookbook 4: chunks = ghidra.memory_read_batch(pid, [(addr1, 64), (addr2, 64)], ignore_errors=True)  # batch reads in 1 step",
 )
 _FACADE_ONLY_KWARGS = frozenset({"focus", "triage"})
 _ALLOWED_IMPORT_MODULES = frozenset({
@@ -109,8 +137,11 @@ _ALLOWED_IMPORT_MODULES = frozenset({
 })
 _GHIDRA_KWARG_ALIASES: dict[str, tuple[str, ...]] = {
     "query": ("contains", "hex_pattern"), "pattern": ("hex_pattern", "contains"),
-    "hex": ("hex_pattern",), "bytes_hex": ("hex_pattern",), "filter": ("contains",),
-    "search": ("contains",), "target": ("address", "start_address"), "addr": ("address", "start_address"),
+    "pattern_hex": ("hex_pattern",), "hex": ("hex_pattern",), "bytes_hex": ("hex_pattern",),
+    "filter": ("contains",), "search": ("contains",),
+    "text": ("text", "contains"), "comment": ("text",),
+    "start": ("offset",),
+    "target": ("address", "start_address"), "addr": ("address", "start_address"),
     "start_address": ("address",), "address": ("start_address",),
     "count": ("limit", "max_results", "length"), "max_results": ("limit",),
     "limit": ("max_results",), "size": ("length",), "num_bytes": ("length",),
@@ -167,6 +198,13 @@ _GHIDRA_EDIT_ROUTES: dict[str, str] = {
     )},
     "function_signature": "function_signature_set", "create_function": "function_create", "tag_update": "function_tag_update",
 }
+_WRITE_SUB_TOOLS: frozenset[str] = frozenset({
+    *_GHIDRA_EDIT_ROUTES.values(),
+    "data_type_set", "memory_write", "patch_bytes",
+    "reference_add", "reference_delete", "program_delete", "program_close", "file_delete",
+})
+_HEX_0X_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
+_PROGRAM_ID_32HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _BUILTIN_ALIAS_DOCS: dict[str, str] = {
     "ghidra.memory_read_bytes": "ghidra.memory_read_bytes(program_id, address, length=64, resolve_fixups=False, file_fallback=True) -> bytes — read raw memory (up to 1 MiB) and decode hex into bytes.",
     "ghidra.memory_read_batch": "ghidra.memory_read_batch(program_id, items, *, resolve_fixups=False, file_fallback=True, ignore_errors=False) -> list[bytes] — read up to 2000 (address, length) slots (max 4 MiB total) in one sandbox step.",
@@ -381,6 +419,16 @@ def _extract_callable_params(fn: Callable[..., Any], doc: str | None = None) -> 
     return frozenset(), ()
 
 
+def _looks_like_address_not_program_id(val: Any) -> bool:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return True
+    if isinstance(val, str):
+        s = val.strip()
+        if _HEX_0X_RE.fullmatch(s) and not _PROGRAM_ID_32HEX_RE.fullmatch(s):
+            return True
+    return False
+
+
 class _ApiCallable:
     __slots__ = ("name", "fn", "_evaluator", "_doc", "_accepted_params", "_positional_params", "_kwarg_aliases")
 
@@ -445,14 +493,58 @@ class _ApiCallable:
             summary = summary[:197] + "..."
         return f"{sig_line} — {summary}" if summary else sig_line
 
+    def _would_fail_arity(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+        try:
+            sig = inspect.signature(self.fn)
+            if any(
+                p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                for p in sig.parameters.values()
+            ):
+                return False
+            sig.bind(*args, **kwargs)
+            return False
+        except TypeError:
+            return True
+        except ValueError:
+            return False
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._evaluator.check_cancelled()
         self._evaluator.check_timeout()
+        short_name = self.name.rsplit(".", 1)[-1]
+        bad_first_err: Exception | None = None
+        if (
+            args
+            and self._positional_params
+            and self._positional_params[0] == "program_id"
+            and "program_id" not in kwargs
+            and _looks_like_address_not_program_id(args[0])
+        ):
+            default_pid = self._evaluator.resolve_default_program_id()
+            if default_pid is not None:
+                args = (default_pid, *args)
+            elif isinstance(args[0], int) and not isinstance(args[0], bool):
+                tool, address, expected = self.name, hex(args[0]), self._signature_hint()
+                bad_first_err = ToolInputError(
+                    f"{tool}() first argument must be a 32-hex program_id, not an integer address ({address}). "
+                    f"Pass program_id first or bind program_id=... in ghidra_exec. | Signature: {expected}"
+                )
+            else:
+                probe_kw = self._translate_kwargs(args, kwargs)
+                if not self._would_fail_arity(args, probe_kw):
+                    tool, value, expected = self.name, args[0], self._signature_hint()
+                    bad_first_err = ToolInputError(
+                        f"{tool}() first argument must be a 32-hex program_id, not an address ({value!r}). "
+                        f"Pass program_id first or bind program_id=... in ghidra_exec. | Signature: {expected}"
+                    )
         effective_kwargs = self._translate_kwargs(args, kwargs)
         self._evaluator.mark_sub_tool_start(self.name)
         t0, wall_start, step_idx = time.monotonic(), time.time(), int(getattr(self._evaluator, "steps", 0))
         result: Any = None
         out_exc: BaseException | None = None
         try:
+            if bad_first_err is not None:
+                raise bad_first_err
             result = self.fn(*args, **effective_kwargs)
         except BaseException as exc:
             out_exc = exc
@@ -478,6 +570,9 @@ class _ApiCallable:
                 error_type=type(out_exc).__name__ if out_exc is not None else None,
                 error_message=str(out_exc) if out_exc is not None else None,
             )
+        if short_name in _WRITE_SUB_TOOLS and effective_kwargs.get("dry_run") is not True:
+            if not (isinstance(result, Mapping) and result.get("ok") is False):
+                self._evaluator.record_committed_write(self.name, args, effective_kwargs)
         return result
 
     def __repr__(self) -> str:
@@ -784,6 +879,7 @@ class _SandboxEvaluator:
         triage_api: Mapping[str, Callable[..., Any]] | None, api_docs: Mapping[str, str] | None,
         parallel_workers: int, limits: SandboxLimits,
         extra_namespaces: Mapping[str, Mapping[str, Callable[..., Any]]] | None = None,
+        program_id: str | None = None,
     ) -> None:
         self.limits = limits
         self.parallel_workers = max(1, min(int(parallel_workers), 16))
@@ -799,6 +895,12 @@ class _SandboxEvaluator:
         self._sub_tool_ms: dict[str, float] = {}
         self._last_sub_tool: str | None = None
         self._sub_errors: list[dict[str, Any]] = []
+        self._committed_writes: list[dict[str, Any]] = []
+        self._committed_write_count = 0
+        self._default_program_id: str | None = program_id.strip() if isinstance(program_id, str) and program_id.strip() else None
+        self._program_list_fn: Callable[..., Any] | None = (
+            ghidra_api.get("program_list") if callable(ghidra_api.get("program_list")) else None
+        )
         self._ghidra_names = sorted(k for k in ghidra_api if not k.startswith("_"))
         self._triage_names = sorted(k for k in (triage_api or {}) if not k.startswith("_"))
         self._api_docs = dict(api_docs) if api_docs else {}
@@ -823,7 +925,14 @@ class _SandboxEvaluator:
         self._safe_methods = self._build_safe_methods()
         self._safe_type_methods: dict[type, dict[str, Callable[..., Any]]] = {}
         self._importable_modules: dict[str, _Namespace] = {}
-        self._builtins_scope = _Scope({**self._build_builtins(), **self._extra_namespaces})
+        bound_globals: dict[str, Any] = {}
+        if self._default_program_id is not None:
+            bound_globals = {
+                "program_id": self._default_program_id,
+                "pid": self._default_program_id,
+                "PID": self._default_program_id,
+            }
+        self._builtins_scope = _Scope({**self._build_builtins(), **self._extra_namespaces, **bound_globals})
 
     def _decode_bytes_mapping(
         self, mapping: Mapping[str, Any], *, hex_err: str, payload_err: str,
@@ -909,6 +1018,18 @@ class _SandboxEvaluator:
                     program_id: str, address: str | int | None = None, length: int = 64,
                     resolve_fixups: bool = False, file_fallback: bool = True, **extra: Any,
                 ) -> bytes:
+                    if _looks_like_address_not_program_id(program_id):
+                        if (default_pid := self.resolve_default_program_id()) is not None:
+                            if address is not None and isinstance(address, int) and not isinstance(address, bool):
+                                length = address
+                            address, program_id = program_id, default_pid
+                        elif isinstance(program_id, int) and not isinstance(program_id, bool):
+                            value = hex(program_id)
+                            expected = _BUILTIN_ALIAS_DOCS["ghidra.memory_read_bytes"]
+                            raise ToolInputError(
+                                f"ghidra.memory_read_bytes() first argument must be a 32-hex program_id, not an integer address ({value}). "
+                                f"Pass program_id first or bind program_id=... in ghidra_exec. | Signature: {expected}"
+                            )
                     if address is None:
                         address = next((extra.pop(k) for k in ("start_address", "target", "addr") if k in extra), None)
                     if address is None:
@@ -966,6 +1087,7 @@ class _SandboxEvaluator:
                         slots.append((hex(addr) if isinstance(addr, int) else addr, length))
                     if not slots:
                         return []
+                    self.check_cancelled()
                     self.check_timeout()
                     self.mark_sub_tool_start("ghidra.memory_read_batch")
                     mr_kw = _mr_kw(resolve_fixups, file_fallback)
@@ -975,6 +1097,7 @@ class _SandboxEvaluator:
                     total_read, err_exc = 0, None
                     try:
                         for addr_str, length in slots:
+                            self.check_cancelled()
                             self.check_timeout()
                             try:
                                 chunk = _decode_mr(
@@ -1157,7 +1280,60 @@ class _SandboxEvaluator:
         with self._lock:
             ranked = sorted(self._sub_tool_ms.items(), key=lambda x: x[1], reverse=True)[: max(1, int(limit))]
             return [{"tool": n, "count": self._sub_tool_counts.get(n, 0), "ms": round(ms, 2)} for n, ms in ranked]
+    def resolve_default_program_id(self) -> str | None:
+        if self._default_program_id is not None:
+            return self._default_program_id
+        if self._program_list_fn is None:
+            return None
+        try:
+            raw = self._program_list_fn()
+        except Exception:
+            return None
+        items = raw if isinstance(raw, list) else (
+            raw.get("programs") or raw.get("items") or [] if isinstance(raw, Mapping) else []
+        )
+        if not isinstance(items, list):
+            return None
+        open_ids: list[str] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("open") is False or item.get("state") in {"closed", "restorable"}:
+                continue
+            pid = item.get("program_id")
+            if isinstance(pid, str) and pid.strip():
+                open_ids.append(pid.strip())
+        return open_ids[0] if len(open_ids) == 1 else None
+
+    def record_committed_write(self, tool: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:
+        entry: dict[str, Any] = {"tool": tool}
+        addr = kwargs.get("address") or kwargs.get("function_address") or kwargs.get("target")
+        if addr is None and len(args) >= 2 and isinstance(args[1], (str, int)) and not isinstance(args[1], bool):
+            addr = hex(args[1]) if isinstance(args[1], int) else args[1]
+        if isinstance(addr, (str, int)) and not isinstance(addr, bool):
+            addr_s = hex(addr) if isinstance(addr, int) else str(addr)
+            if len(addr_s) <= 64 and "/" not in addr_s and "\\" not in addr_s:
+                entry["address"] = addr_s
+        name = kwargs.get("new_name") or kwargs.get("name")
+        if isinstance(name, str) and name.strip() and len(name) <= 80 and "/" not in name and "\\" not in name:
+            entry["name"] = name.strip()
+        with self._lock:
+            self._committed_write_count += 1
+            if len(self._committed_writes) < 50:
+                self._committed_writes.append(entry)
+
+    def committed_writes_snapshot(self) -> tuple[list[dict[str, Any]], int]:
+        with self._lock:
+            return list(self._committed_writes), self._committed_write_count
+
+    def check_cancelled(self) -> None:
+        if cancels := getattr(self._thread_local, "parallel_cancel_events", None):
+            for ev in cancels:
+                if ev.is_set():
+                    raise _ParallelCancelledError("parallel() batch cancelled after sibling task error")
+
     def _step(self) -> None:
+        self.check_cancelled()
         with self._lock:
             self._steps += 1
             current = self._steps
@@ -1165,15 +1341,35 @@ class _SandboxEvaluator:
             raise SandboxError(f"Execution exceeded max_steps limit (steps={current}, max_steps={self.limits.max_steps}). {_MAX_STEPS_HINT}")
         if current % _TIMEOUT_CHECK_STRIDE == 0:
             self.check_timeout()
+
     def _timeout_message(self) -> str:
         steps, last_tool = self.steps, self.last_sub_tool
         prefix = f"Execution exceeded timeout_seconds limit ({self.limits.timeout_seconds}s) after {steps} steps{f' (last sub-tool: {last_tool})' if last_tool else ''}. "
         if steps <= 20:
             return prefix + f"Hint: {f'{last_tool!r}' if last_tool else 'a blocking sub-tool call'} exceeded the time budget; increase timeout_seconds (up to 120s) or narrow query/filter parameters."
         return prefix + "Hint: prefer native search(kind='memory') or chunked parallel() instead of large single-script loops."
+
+    def _make_timeout_error(self) -> SandboxTimeoutError:
+        msg = self._timeout_message()
+        committed, total = self.committed_writes_snapshot()
+        if committed:
+            ops_json = json.dumps(committed, ensure_ascii=False, separators=(",", ":"))
+            extra = f" (total={total})" if total > len(committed) else ""
+            msg += (
+                f" WARNING: partial_side_effects=True retry_safe=False; "
+                f"committed_operations={ops_json}{extra}. Do not blindly retry already-committed writes."
+            )
+            return SandboxTimeoutError(
+                msg,
+                committed_operations=committed,
+                partial_side_effects=True,
+                retry_safe=False,
+            )
+        return SandboxTimeoutError(msg)
+
     def check_timeout(self) -> None:
         if time.monotonic() > self._deadline:
-            raise SandboxTimeoutError(self._timeout_message())
+            raise self._make_timeout_error()
     def _check_collection_size(self, count: int) -> None:
         if count > self.limits.max_collection_items:
             raise SandboxError(f"Collection size {count} exceeds max_collection_items ({self.limits.max_collection_items})")
@@ -1512,21 +1708,39 @@ class _SandboxEvaluator:
                 return []
             workers = max(1, min(int(max_workers), self.parallel_workers, 16, _SANDBOX_POOL_MAX_WORKERS, len(item_list)))
             results: list[Any] = [None] * len(item_list)
+            cancel_event = threading.Event()
+            trigger_exc: list[BaseException] = []
 
             def _run_one(item: Any) -> Any:
+                if cancel_event.is_set():
+                    raise _ParallelCancelledError("parallel() batch cancelled after sibling task error")
+                self.check_cancelled()
                 self.check_timeout()
                 prev = getattr(self._thread_local, "in_parallel_worker", False)
+                prev_cancels = getattr(self._thread_local, "parallel_cancel_events", ())
                 self._thread_local.in_parallel_worker = True
+                self._thread_local.parallel_cancel_events = (*prev_cancels, cancel_event)
                 try:
                     return fn(item)
-                except SandboxError:
+                except _ParallelCancelledError:
+                    raise
+                except SandboxError as exc:
+                    with self._lock:
+                        if not trigger_exc:
+                            trigger_exc.append(exc)
+                    cancel_event.set()
                     raise
                 except Exception as exc:
                     if ignore_errors:
-                        return {"error": str(exc)}
+                        return {"__error__": True, "error": str(exc), "error_type": type(exc).__name__}
+                    with self._lock:
+                        if not trigger_exc:
+                            trigger_exc.append(exc)
+                    cancel_event.set()
                     raise
                 finally:
                     self._thread_local.in_parallel_worker = prev
+                    self._thread_local.parallel_cancel_events = prev_cancels
 
             if workers == 1 or getattr(self._thread_local, "in_parallel_worker", False):
                 return [_run_one(item) for item in item_list]
@@ -1535,7 +1749,7 @@ class _SandboxEvaluator:
 
             def _fill() -> None:
                 nonlocal next_idx
-                while next_idx < total and len(in_flight) < workers:
+                while not cancel_event.is_set() and next_idx < total and len(in_flight) < workers:
                     in_flight[pool.submit(contextvars.copy_context().run, _run_one, item_list[next_idx])] = next_idx
                     next_idx += 1
 
@@ -1543,14 +1757,28 @@ class _SandboxEvaluator:
                 _fill()
                 while in_flight:
                     if (rem := self._deadline - time.monotonic()) <= 0.0:
-                        raise SandboxTimeoutError(self._timeout_message())
+                        raise self._make_timeout_error()
                     done, _ = futures_wait(in_flight, timeout=rem, return_when=FIRST_COMPLETED)
                     if not done:
-                        raise SandboxTimeoutError(self._timeout_message())
+                        raise self._make_timeout_error()
+                    saw_cancel: _ParallelCancelledError | None = None
                     for fut in done:
-                        results[in_flight.pop(fut)] = fut.result()
+                        idx = in_flight.pop(fut)
+                        try:
+                            results[idx] = fut.result()
+                        except _ParallelCancelledError as cexc:
+                            if saw_cancel is None:
+                                saw_cancel = cexc
+                        except BaseException:
+                            cancel_event.set()
+                            raise
+                    if saw_cancel is not None:
+                        with self._lock:
+                            real_exc = trigger_exc[0] if trigger_exc else None
+                        raise real_exc if real_exc is not None else saw_cancel
                     _fill()
             except BaseException:
+                cancel_event.set()
                 for fut in in_flight:
                     fut.cancel()
                 raise
@@ -1614,7 +1842,7 @@ class _SandboxEvaluator:
             bytearray: {"fromhex": lambda s: bytearray(_safe_bytes_fromhex(s))},
             int: {"from_bytes": _safe_int_from_bytes},
         }
-        allowed_isinst = (bool, int, float, str, bytes, bytearray, list, dict, set, tuple)
+        allowed_isinst = (bool, int, float, str, bytes, bytearray, list, dict, set, tuple, *_ALLOWED_EXCEPT_TYPES.values())
 
         def _safe_isinstance(obj: Any, classinfo: Any) -> bool:
             if isinstance(classinfo, _SafeBuiltin) and classinfo.type_obj in allowed_isinst:
@@ -1676,6 +1904,12 @@ class _SandboxEvaluator:
             self._populate_mapping(out, "update", args, kwargs, label="dict")
             return out
 
+        def _make_exc_ctor(cls: type[Exception]) -> Callable[..., Exception]:
+            def _ctor(*args: Any) -> Exception:
+                self._check_collection_size(len(args))
+                return cls(*args)
+            return _ctor
+
         type_builtins: dict[type, _SafeBuiltin] = {
             list: _SafeBuiltin("list", lambda it=(): self._bounded_materialize(it), list),
             dict: _SafeBuiltin("dict", _safe_dict, dict),
@@ -1685,6 +1919,7 @@ class _SandboxEvaluator:
             bytes: _SafeBuiltin("bytes", _safe_bytes, bytes),
             bytearray: _SafeBuiltin("bytearray", lambda *a, **kw: bytearray(_safe_bytes(*a, **kw)), bytearray),
             int: _SafeBuiltin("int", int, int), float: _SafeBuiltin("float", float, float), bool: _SafeBuiltin("bool", bool, bool),
+            **{cls: _SafeBuiltin(name, _make_exc_ctor(cls), cls) for name, cls in _ALLOWED_EXCEPT_TYPES.items()},
         }
         other_types: dict[str, _SafeType] = {}
 
@@ -2619,10 +2854,13 @@ def execute_sandbox_script(
     api_docs: Mapping[str, str] | None = None, parallel_workers: int = 8,
     limits: SandboxLimits | None = None,
     extra_namespaces: Mapping[str, Mapping[str, Callable[..., Any]]] | None = None,
+    program_id: str | None = None,
 ) -> dict[str, Any]:
     """Parse, statically validate, and execute ``code`` inside the AST sandbox."""
     if not isinstance(code, str):
         raise SandboxError("code must be a string")
+    if program_id is not None and not isinstance(program_id, str):
+        raise ToolInputError("program_id must be a string or None")
     effective_limits, start = limits or SandboxLimits(), time.monotonic()
     try:
         tree = ast.parse(code, mode="exec")
@@ -2638,6 +2876,7 @@ def execute_sandbox_script(
     evaluator = _SandboxEvaluator(
         ghidra_api=ghidra_api, triage_api=triage_api, api_docs=api_docs,
         parallel_workers=parallel_workers, limits=effective_limits, extra_namespaces=effective_extra,
+        program_id=program_id,
     )
     evaluator._source_lines = code.splitlines()
     with audit_sandbox_execution(), obs_span("sandbox.exec") as sandbox_span:

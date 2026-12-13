@@ -62,6 +62,8 @@ _MAX_RECENT_ERRORS = 40
 _MAX_PROGRAMS = 200
 _MAX_JOBS = 100
 _MAX_TOOLS = 64
+_MAX_PLUGIN_TASKS_ACTIVE = 64
+_MAX_PLUGIN_TASKS_RECENT = 50
 
 _CLIENT_ERROR_TYPES = frozenset(
     {
@@ -1456,6 +1458,12 @@ def _collect_symexec_plugin(
     }
 
 
+def _round_mb(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return round(float(val), 1)
+    return None
+
+
 def _collect_dotnet_plugin(
     service: Any,
     *,
@@ -1463,22 +1471,65 @@ def _collect_dotnet_plugin(
     host_roots: tuple[str, ...],
 ) -> dict[str, Any]:
     plugin = getattr(service, "dotnet_plugin", None)
-    summary = plugin.status_summary() if plugin is not None else {}
-    slots = [
-        {
-            "instance_id": _redact_text(
-                slot["instance_id"], secret_literals=secret_literals, host_roots=host_roots
-            ),
-            "status": slot["status"],
-            "heap_mb": slot.get("heap_mb"),
-            "max_heap_mb": slot.get("max_heap_mb"),
-        }
-        for slot in summary.get("instance_slots", [])[:32]
-    ]
-    return {
+    summary: Mapping[str, Any] = {}
+    if plugin is not None:
+        summary_fn = getattr(plugin, "status_summary", None)
+        if callable(summary_fn):
+            try:
+                raw = summary_fn()
+                if isinstance(raw, Mapping):
+                    summary = raw
+            except Exception:
+                summary = {}
+
+    raw_slots = summary.get("instance_slots", [])
+    slots: list[dict[str, Any]] = []
+    if isinstance(raw_slots, Sequence) and not isinstance(raw_slots, (str, bytes)):
+        for idx, slot in enumerate(raw_slots[:32]):
+            if not isinstance(slot, Mapping):
+                continue
+            slots.append(
+                {
+                    "instance_id": _redact_text(
+                        slot.get("instance_id") or slot.get("id") or f"dotnet-{idx + 1}",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=32,
+                    ),
+                    "status": slot.get("status", "UNKNOWN"),
+                    "heap_mb": _round_mb(slot.get("heap_mb")),
+                    "max_heap_mb": _round_mb(slot.get("max_heap_mb")),
+                }
+            )
+
+    loaded_assembly_names: list[str] = []
+    raw_names = summary.get("loaded_assembly_names")
+    if not isinstance(raw_names, Sequence) or isinstance(raw_names, (str, bytes)):
+        raw_names = summary.get("loaded_assemblies_detail")
+    if isinstance(raw_names, Sequence) and not isinstance(raw_names, (str, bytes)):
+        for item in raw_names[:32]:
+            if isinstance(item, Mapping):
+                raw_label = (
+                    item.get("name")
+                    or item.get("assembly_name")
+                    or item.get("assembly")
+                    or ""
+                )
+            else:
+                raw_label = item
+            cleaned = _redact_text(
+                raw_label,
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=96,
+            )
+            if cleaned:
+                loaded_assembly_names.append(cleaned)
+
+    result: dict[str, Any] = {
         "name": "dotnet",
         "label": "DotNetMCP Sidecar Pool",
-        "enabled": summary.get("enabled", False),
+        "enabled": bool(summary.get("enabled", False)),
         "status": summary.get("status", "DISABLED"),
         "instance_slots": slots,
         **{
@@ -1496,6 +1547,259 @@ def _collect_dotnet_plugin(
             )
         },
     }
+    if loaded_assembly_names or "loaded_assembly_names" in summary:
+        result["loaded_assembly_names"] = loaded_assembly_names
+    return result
+
+
+def _resolve_plugin_activity_tracker(
+    service: Any,
+    plugin_activity: Any | None,
+) -> Any | None:
+    if plugin_activity is not None:
+        return plugin_activity
+    if service is not None:
+        svc_tracker = getattr(service, "plugin_activity", None)
+        if svc_tracker is not None:
+            return svc_tracker
+    try:
+        from ghidra_mcp.plugin_activity import get_plugin_activity_tracker
+
+        return get_plugin_activity_tracker()
+    except ImportError:
+        return None
+    except Exception:
+        return None
+
+
+def _safe_float_ms(val: Any) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return round(max(0.0, float(val)), 2)
+    return 0.0
+
+
+def _collect_plugin_tasks(
+    service: Any,
+    plugin_activity: Any | None,
+    enabled_plugins: set[str] | None,
+    *,
+    secret_literals: tuple[str, ...],
+    host_roots: tuple[str, ...],
+) -> dict[str, Any]:
+    empty: dict[str, Any] = {
+        "active": [],
+        "recent": [],
+        "active_count": 0,
+        "recent_count": 0,
+    }
+    tracker = _resolve_plugin_activity_tracker(service, plugin_activity)
+    if tracker is None:
+        return empty
+
+    raw: Mapping[str, Any] | None = None
+    if isinstance(tracker, Mapping):
+        raw = tracker
+    else:
+        snap_fn = getattr(tracker, "snapshot", None)
+        if callable(snap_fn):
+            try:
+                res = snap_fn(limit_recent=_MAX_PLUGIN_TASKS_RECENT)
+                if isinstance(res, Mapping):
+                    raw = res
+            except TypeError:
+                try:
+                    res = snap_fn()
+                    if isinstance(res, Mapping):
+                        raw = res
+                except Exception:
+                    return empty
+            except Exception:
+                return empty
+
+    if raw is None:
+        return empty
+
+    def _allowed(plugin_name: str) -> bool:
+        if enabled_plugins is None:
+            return True
+        return plugin_name in enabled_plugins
+
+    active_out: list[dict[str, Any]] = []
+    raw_active = raw.get("active")
+    if isinstance(raw_active, Sequence) and not isinstance(raw_active, (str, bytes)):
+        for item in raw_active[:_MAX_PLUGIN_TASKS_ACTIVE]:
+            if not isinstance(item, Mapping):
+                continue
+            plugin_name = _redact_text(
+                item.get("plugin") or "",
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=24,
+            ).lower()
+            if not plugin_name or not _allowed(plugin_name):
+                continue
+            active_out.append(
+                {
+                    "task_id": _redact_text(
+                        item.get("task_id") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=32,
+                    ),
+                    "plugin": plugin_name,
+                    "worker": _redact_text(
+                        item.get("worker") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=48,
+                    ),
+                    "action": _redact_text(
+                        item.get("action") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=48,
+                    ),
+                    "target": _redact_text(
+                        item.get("target") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=160,
+                    ),
+                    "client_name": _redact_text(
+                        item.get("client_name") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=48,
+                    ),
+                    "started_at": str(item.get("started_at") or ""),
+                    "elapsed_ms": _safe_float_ms(item.get("elapsed_ms")),
+                }
+            )
+
+    recent_out: list[dict[str, Any]] = []
+    raw_recent = raw.get("recent")
+    if isinstance(raw_recent, Sequence) and not isinstance(raw_recent, (str, bytes)):
+        for item in raw_recent[:_MAX_PLUGIN_TASKS_RECENT]:
+            if not isinstance(item, Mapping):
+                continue
+            plugin_name = _redact_text(
+                item.get("plugin") or "",
+                secret_literals=secret_literals,
+                host_roots=host_roots,
+                max_chars=24,
+            ).lower()
+            if not plugin_name or not _allowed(plugin_name):
+                continue
+            recent_out.append(
+                {
+                    "task_id": _redact_text(
+                        item.get("task_id") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=32,
+                    ),
+                    "plugin": plugin_name,
+                    "worker": _redact_text(
+                        item.get("worker") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=48,
+                    ),
+                    "action": _redact_text(
+                        item.get("action") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=48,
+                    ),
+                    "target": _redact_text(
+                        item.get("target") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=160,
+                    ),
+                    "client_name": _redact_text(
+                        item.get("client_name") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=48,
+                    ),
+                    "status": _redact_text(
+                        item.get("status") or "ok",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=32,
+                    ),
+                    "summary": _redact_text(
+                        item.get("summary") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=160,
+                    ),
+                    "error": _redact_text(
+                        item.get("error") or "",
+                        secret_literals=secret_literals,
+                        host_roots=host_roots,
+                        max_chars=180,
+                    ),
+                    "duration_ms": _safe_float_ms(item.get("duration_ms")),
+                    "finished_at": str(item.get("finished_at") or ""),
+                }
+            )
+
+    return {
+        "active": active_out,
+        "recent": recent_out,
+        "active_count": len(active_out),
+        "recent_count": len(recent_out),
+    }
+
+
+def _enrich_plugins_with_active_tasks(
+    plugins_map: Mapping[str, dict[str, Any]],
+    active_tasks: Sequence[Mapping[str, Any]],
+) -> None:
+    by_plugin: dict[str, list[dict[str, Any]]] = {}
+    for task in active_tasks:
+        pname = str(task.get("plugin") or "").lower()
+        if not pname:
+            continue
+        compact = {
+            "task_id": task.get("task_id", ""),
+            "worker": task.get("worker", ""),
+            "action": task.get("action", ""),
+            "target": task.get("target", ""),
+            "client_name": task.get("client_name", ""),
+            "elapsed_ms": task.get("elapsed_ms", 0.0),
+        }
+        by_plugin.setdefault(pname, []).append(compact)
+
+    for pname, pdata in plugins_map.items():
+        p_tasks = by_plugin.get(pname, [])
+        pdata["active_tasks"] = list(p_tasks)
+
+        by_worker_exact: dict[str, dict[str, Any]] = {}
+        by_worker_lower: dict[str, dict[str, Any]] = {}
+        for t in p_tasks:
+            w = str(t.get("worker") or "").strip()
+            if not w:
+                continue
+            by_worker_exact.setdefault(w, t)
+            by_worker_lower.setdefault(w.lower(), t)
+
+        for slots_key, id_key in (
+            ("worker_slots", "id"),
+            ("instance_slots", "id"),
+            ("instance_slots", "instance_id"),
+        ):
+            slots = pdata.get(slots_key)
+            if not isinstance(slots, list):
+                continue
+            for slot in slots:
+                if not isinstance(slot, dict) or id_key not in slot:
+                    continue
+                sid = str(slot.get(id_key) or "").strip()
+                matched = by_worker_exact.get(sid) or by_worker_lower.get(sid.lower())
+                slot["current_task"] = matched
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
@@ -1697,6 +2001,7 @@ def collect_dashboard_snapshot(
     started_at: float | None = None,
     git_commit: str = "unknown",
     version: str = "0.0.0",
+    plugin_activity: Any | None = None,
 ) -> dict[str, Any]:
     """Collect a lock-safe, redacted, JSON-serializable operational dashboard snapshot.
 
@@ -1773,6 +2078,27 @@ def collect_dashboard_snapshot(
         host_roots=host_roots,
     )
 
+    plugins_map: dict[str, dict[str, Any]] = {
+        "triage": triage_status,
+        "unidbg": unidbg_status,
+        "jadx": jadx_status,
+        "symexec": symexec_status,
+        "dotnet": dotnet_status,
+    }
+    enabled_plugins: set[str] | None = (
+        {name for name, pdata in plugins_map.items() if bool(pdata.get("enabled"))}
+        if service is not None
+        else None
+    )
+    plugin_tasks = _collect_plugin_tasks(
+        service,
+        plugin_activity,
+        enabled_plugins,
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
+    _enrich_plugins_with_active_tasks(plugins_map, plugin_tasks["active"])
+
     active_jobs = sum(1 for j in jobs if j["status"] in {"running", "queued", "cancelling"})
     completed_jobs = sum(1 for j in jobs if j["status"] == "completed")
     failed_jobs = sum(1 for j in jobs if j["status"] == "failed")
@@ -1785,7 +2111,12 @@ def collect_dashboard_snapshot(
         or dotnet_status["status"] in {"DEGRADED", "DISCONNECTED"}
     ):
         engine_status = "degraded"
-    elif active_jobs > 0 or decompiler_pool["active"] > 0 or dotnet_status["status"] == "BUSY":
+    elif (
+        active_jobs > 0
+        or decompiler_pool["active"] > 0
+        or dotnet_status["status"] == "BUSY"
+        or plugin_tasks["active_count"] > 0
+    ):
         engine_status = "busy"
     else:
         engine_status = "healthy"
@@ -1837,13 +2168,8 @@ def collect_dashboard_snapshot(
         "programs": programs,
         "analysis_jobs": jobs,
         "tools": telemetry["tools"],
-        "plugins": {
-            "triage": triage_status,
-            "unidbg": unidbg_status,
-            "jadx": jadx_status,
-            "symexec": symexec_status,
-            "dotnet": dotnet_status,
-        },
+        "plugins": plugins_map,
+        "plugin_tasks": plugin_tasks,
         "audit_io": (
             service.audit_logger.stats()
             if service is not None and getattr(service, "audit_logger", None) is not None
@@ -2561,12 +2887,243 @@ tbody tr:last-child td {
   background: var(--status-err);
 }
 
+/* Inline Plugin Card Live Task Strip (only shown while active) */
+.plugin-live-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 4px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--status-client-border);
+  background: var(--status-busy-bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.task-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-busy);
+  flex-shrink: 0;
+  animation: pulse-busy 1.5s infinite;
+}
+
+.plugin-live-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.plugin-live-more {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--status-busy);
+}
+
+/* Tabbed Right-Bottom Live Feed */
+.feed-head {
+  padding: 0 14px;
+  min-height: 36px;
+  gap: 8px;
+}
+
+.feed-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+
+.feed-tab {
+  appearance: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  padding: 9px 10px 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: color 0.12s, border-color 0.12s;
+}
+
+.feed-tab:hover {
+  color: var(--text-primary);
+}
+
+.feed-tab.active {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent);
+}
+
+.tab-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--badge-muted-bg);
+  color: var(--text-secondary);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.tab-badge.busy {
+  background: var(--status-busy-bg);
+  color: var(--status-busy);
+}
+
+.tab-badge.err {
+  background: var(--status-err-bg);
+  color: var(--status-err);
+}
+
+.feed-toolbar {
+  padding: 6px 14px;
+  gap: 6px;
+}
+
+.feed-pane-hidden {
+  display: none !important;
+}
+
+/* Plugin Tasks Live Feed */
+.task-list {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 280px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.task-item {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  border-left: 3px solid var(--status-ok);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.task-item:last-child {
+  border-bottom: none;
+}
+
+.task-item.task-running {
+  border-left-color: var(--status-busy);
+  background: var(--status-busy-bg);
+}
+
+.task-item.task-warn {
+  border-left-color: var(--status-client-border);
+}
+
+.task-item.task-err {
+  border-left-color: var(--status-err);
+}
+
+.task-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.task-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.task-action {
+  font-weight: 600;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.task-target {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.task-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.task-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.task-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-summary.is-error {
+  color: var(--status-err);
+}
+
+.task-worker {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  padding: 0 4px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 2px;
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
 /* Live Error Feed */
 .error-list {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 280px;
+  max-height: 420px;
   overflow-y: auto;
 }
 
@@ -2811,15 +3368,36 @@ tbody tr:last-child td {
       </section>
 
       <section class="section">
-        <div class="section-head">
-          <span class="section-title">Live Error Feed</span>
-          <div class="seg-group" id="error-filters" role="group" aria-label="Filter errors by severity">
+        <div class="section-head feed-head">
+          <div class="feed-tabs" id="feed-tabs" role="tablist" aria-label="Live feed tabs">
+            <button type="button" class="feed-tab active" role="tab" aria-selected="true" data-feed-tab="tasks" id="tab-feed-tasks">
+              Plugin Tasks <span id="feed-tasks-badge" class="tab-badge">0</span>
+            </button>
+            <button type="button" class="feed-tab" role="tab" aria-selected="false" data-feed-tab="errors" id="tab-feed-errors">
+              Error Feed <span id="feed-errors-badge" class="tab-badge">0</span>
+            </button>
+          </div>
+          <span id="feed-meta" class="section-meta"></span>
+        </div>
+        <div class="section-toolbar feed-toolbar">
+          <div class="seg-group" id="task-filters" role="group" aria-label="Filter plugin tasks">
+            <button type="button" class="seg-btn active" data-task-plugin="all" id="task-pill-all">All</button>
+            <button type="button" class="seg-btn" data-task-plugin="unidbg" id="task-pill-unidbg">Unidbg</button>
+            <button type="button" class="seg-btn" data-task-plugin="symexec" id="task-pill-symexec">SymExec</button>
+            <button type="button" class="seg-btn" data-task-plugin="jadx" id="task-pill-jadx">JADX</button>
+            <button type="button" class="seg-btn" data-task-plugin="dotnet" id="task-pill-dotnet">DotNet</button>
+            <button type="button" class="seg-btn" data-task-plugin="triage" id="task-pill-triage">Triage</button>
+          </div>
+          <div class="seg-group feed-pane-hidden" id="error-filters" role="group" aria-label="Filter errors by severity">
             <button type="button" class="seg-btn active" data-err-filter="all" id="err-pill-all">All (0)</button>
             <button type="button" class="seg-btn" data-err-filter="server" id="err-pill-server">Server (0)</button>
             <button type="button" class="seg-btn" data-err-filter="client" id="err-pill-client">Client (0)</button>
           </div>
         </div>
-        <div id="errors-container" class="error-list">
+        <div id="tasks-container" class="task-list">
+          <div class="empty-row">No plugin tasks recorded yet.</div>
+        </div>
+        <div id="errors-container" class="error-list feed-pane-hidden">
           <div class="empty-row">No recent errors.</div>
         </div>
       </section>
@@ -2846,6 +3424,8 @@ tbody tr:last-child td {
     qpsHistory: [],
     programTab: "active",
     programSearch: "",
+    feedTab: "tasks",
+    taskPluginFilter: "all",
     errorFilter: "all",
     lastSnapshot: null,
     theme: (function () {
@@ -2920,6 +3500,102 @@ tbody tr:last-child td {
     if (!isFinite(n)) return "--";
     if (n >= 1000) return (n / 1000).toFixed(2) + "s";
     return n.toFixed(1) + "ms";
+  }
+
+  function fmtMb(val) {
+    if (val == null || val === "") return "--";
+    const n = Number(val);
+    if (!isFinite(n)) return "--";
+    return n.toFixed(1);
+  }
+
+  const PLUGIN_LABELS = {
+    unidbg: "Unidbg",
+    symexec: "SymExec",
+    jadx: "JADX",
+    dotnet: "DotNet",
+    triage: "Triage"
+  };
+
+  function fmtSlotTask(ct) {
+    if (!ct || typeof ct !== "object") return "";
+    const parts = [];
+    if (ct.action) parts.push(ct.action);
+    if (ct.target) parts.push(ct.target);
+    const main = parts.join(" ");
+    const dur = ct.elapsed_ms != null ? " (" + fmtMs(ct.elapsed_ms) + ")" : "";
+    return main ? " — " + main + dur : "";
+  }
+
+  function renderPluginLiveBar(plugin) {
+    const tasks = plugin && Array.isArray(plugin.active_tasks) ? plugin.active_tasks : [];
+    if (tasks.length === 0) return "";
+    const t = tasks[0];
+    const prefix = t.worker ? (t.worker + ": ") : "";
+    const body = [t.action || "running", t.target || ""].filter(Boolean).join(" ");
+    const dur = t.elapsed_ms != null ? (" · " + fmtMs(t.elapsed_ms)) : "";
+    const line = prefix + body + dur;
+    const fullTitle = tasks.map(function (item) {
+      const w = item.worker ? (item.worker + ": ") : "";
+      const b = [item.action || "running", item.target || ""].filter(Boolean).join(" ");
+      const d = item.elapsed_ms != null ? (" · " + fmtMs(item.elapsed_ms)) : "";
+      const c = item.client_name ? (" [" + item.client_name + "]") : "";
+      return w + b + d + c;
+    }).join("\n");
+    const moreHtml = tasks.length > 1
+      ? '<span class="plugin-live-more">+' + esc(tasks.length - 1) + " more</span>"
+      : "";
+    return (
+      '<div class="plugin-live-bar" title="' + esc(fullTitle) + '">' +
+        '<span class="task-pulse-dot" aria-hidden="true"></span>' +
+        '<span class="plugin-live-text">' + esc(line) + "</span>" +
+        moreHtml +
+      "</div>"
+    );
+  }
+
+  function taskStatusMeta(status) {
+    const raw = String(status || "ok").trim();
+    const norm = raw.toLowerCase();
+    const label = raw.toUpperCase() || "OK";
+    if (norm === "ok" || norm === "done" || norm === "completed" || norm === "sat") {
+      return { badgeCls: "badge-ok", itemCls: "task-item", label: label };
+    }
+    if (
+      norm === "insn_limit" ||
+      norm === "timeout" ||
+      norm === "timed_out" ||
+      norm === "partial" ||
+      norm === "cancelled" ||
+      norm === "canceled" ||
+      norm === "busy" ||
+      norm === "unsat"
+    ) {
+      return { badgeCls: "badge-busy", itemCls: "task-item task-warn", label: label };
+    }
+    return { badgeCls: "badge-err", itemCls: "task-item task-err", label: label };
+  }
+
+  function applyFeedTab(tab) {
+    state.feedTab = tab === "errors" ? "errors" : "tasks";
+    document.querySelectorAll("[data-feed-tab]").forEach(function (b) {
+      const active = b.getAttribute("data-feed-tab") === state.feedTab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    const showTasks = state.feedTab === "tasks";
+    const taskFilters = $("task-filters");
+    const errFilters = $("error-filters");
+    const taskBox = $("tasks-container");
+    const errBox = $("errors-container");
+    if (taskFilters) taskFilters.classList.toggle("feed-pane-hidden", !showTasks);
+    if (errFilters) errFilters.classList.toggle("feed-pane-hidden", showTasks);
+    if (taskBox) taskBox.classList.toggle("feed-pane-hidden", !showTasks);
+    if (errBox) errBox.classList.toggle("feed-pane-hidden", showTasks);
+    if (state.lastSnapshot) {
+      renderPluginTasksSection(state.lastSnapshot);
+      renderErrorsSection(state.lastSnapshot);
+    }
   }
 
   function fmtTimeShort(iso) {
@@ -3181,10 +3857,125 @@ tbody tr:last-child td {
     pTbody.innerHTML = rows.join("");
   }
 
+  function renderPluginTasksSection(data) {
+    const pt = data && data.plugin_tasks && typeof data.plugin_tasks === "object" ? data.plugin_tasks : {};
+    const allActive = Array.isArray(pt.active) ? pt.active : [];
+    const allRecent = Array.isArray(pt.recent) ? pt.recent : [];
+
+    const tasksBadge = $("feed-tasks-badge");
+    if (tasksBadge) {
+      if (allActive.length > 0) {
+        tasksBadge.textContent = allActive.length + " running";
+        tasksBadge.classList.add("busy");
+      } else {
+        tasksBadge.textContent = String(allRecent.length);
+        tasksBadge.classList.remove("busy");
+      }
+    }
+
+    const feedMeta = $("feed-meta");
+    if (feedMeta && state.feedTab === "tasks") {
+      feedMeta.textContent = allActive.length + " running · " + allRecent.length + " recent";
+    }
+
+    const filter = state.taskPluginFilter || "all";
+    const active = filter === "all"
+      ? allActive
+      : allActive.filter(function (t) { return String(t.plugin || "").toLowerCase() === filter; });
+    const recent = filter === "all"
+      ? allRecent
+      : allRecent.filter(function (t) { return String(t.plugin || "").toLowerCase() === filter; });
+
+    const container = $("tasks-container");
+    if (!container) return;
+
+    if (active.length === 0 && recent.length === 0) {
+      const msg = (allActive.length === 0 && allRecent.length === 0)
+        ? "No plugin tasks recorded yet."
+        : "No " + (PLUGIN_LABELS[filter] || filter) + " tasks recorded.";
+      container.innerHTML = '<div class="empty-row">' + esc(msg) + "</div>";
+      return;
+    }
+
+    const rows = [];
+    active.forEach(function (t) {
+      const pKey = String(t.plugin || "").toLowerCase();
+      const pLabel = PLUGIN_LABELS[pKey] || pKey || "plugin";
+      const workerHtml = t.worker ? '<span class="task-worker">' + esc(t.worker) + "</span>" : "";
+      const clientHtml = t.client_name ? '<span class="text-muted">' + esc(t.client_name) + "</span>" : "";
+      const targetTxt = t.target || "";
+      rows.push(
+        '<div class="task-item task-running">' +
+          '<div class="task-head">' +
+            '<span class="task-main">' +
+              '<span class="badge badge-busy"><span class="task-pulse-dot" aria-hidden="true"></span>RUNNING</span>' +
+              '<span class="badge badge-accent">' + esc(pLabel) + "</span>" +
+              '<span class="task-action">' + esc(t.action || "task") + "</span>" +
+              (targetTxt ? '<span class="task-target" title="' + esc(targetTxt) + '">' + esc(targetTxt) + "</span>" : "") +
+            "</span>" +
+            '<span class="task-meta">' +
+              workerHtml +
+              "<span>" + esc(fmtMs(t.elapsed_ms)) + "</span>" +
+            "</span>" +
+          "</div>" +
+          (clientHtml
+            ? '<div class="task-sub"><span class="task-summary"></span>' + clientHtml + "</div>"
+            : "") +
+        "</div>"
+      );
+    });
+
+    recent.forEach(function (t) {
+      const pKey = String(t.plugin || "").toLowerCase();
+      const pLabel = PLUGIN_LABELS[pKey] || pKey || "plugin";
+      const sm = taskStatusMeta(t.status);
+      const workerHtml = t.worker ? '<span class="task-worker">' + esc(t.worker) + "</span>" : "";
+      const targetTxt = t.target || "";
+      const detailTxt = t.error ? t.error : (t.summary || "");
+      const detailCls = t.error ? "task-summary is-error" : "task-summary";
+      const clientHtml = t.client_name ? '<span class="text-muted">' + esc(t.client_name) + "</span>" : "";
+      rows.push(
+        '<div class="' + sm.itemCls + '">' +
+          '<div class="task-head">' +
+            '<span class="task-main">' +
+              '<span class="badge ' + sm.badgeCls + '">' + esc(sm.label) + "</span>" +
+              '<span class="badge badge-muted">' + esc(pLabel) + "</span>" +
+              '<span class="task-action">' + esc(t.action || "task") + "</span>" +
+              (targetTxt ? '<span class="task-target" title="' + esc(targetTxt) + '">' + esc(targetTxt) + "</span>" : "") +
+            "</span>" +
+            '<span class="task-meta">' +
+              workerHtml +
+              "<span>" + esc(fmtMs(t.duration_ms)) + "</span>" +
+              "<span>" + esc(fmtTimeShort(t.finished_at)) + "</span>" +
+            "</span>" +
+          "</div>" +
+          ((detailTxt || clientHtml)
+            ? '<div class="task-sub">' +
+                '<span class="' + detailCls + '" title="' + esc(detailTxt) + '">' + esc(detailTxt) + "</span>" +
+                clientHtml +
+              "</div>"
+            : "") +
+        "</div>"
+      );
+    });
+
+    container.innerHTML = rows.join("");
+  }
+
   function renderErrorsSection(data) {
     const errors = Array.isArray(data.recent_errors) ? data.recent_errors : [];
     const serverErrs = errors.filter(function (e) { return (e.severity || "server") !== "client"; });
     const clientErrs = errors.filter(function (e) { return e.severity === "client"; });
+
+    const errBadge = $("feed-errors-badge");
+    if (errBadge) {
+      errBadge.textContent = String(errors.length);
+      errBadge.classList.toggle("err", serverErrs.length > 0);
+    }
+    const feedMeta = $("feed-meta");
+    if (feedMeta && state.feedTab === "errors") {
+      feedMeta.textContent = errors.length + " total (" + serverErrs.length + " server)";
+    }
 
     $("err-pill-all").textContent = "All (" + errors.length + ")";
     $("err-pill-server").textContent = "Server (" + serverErrs.length + ")";
@@ -3271,8 +4062,9 @@ tbody tr:last-child td {
     const slots = Array.isArray(unidbg.worker_slots) ? unidbg.worker_slots : [];
     const slotsHtml = slots.length > 0
       ? '<div class="slot-dots" aria-label="Worker slots">' + slots.map(function (s) {
-          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
-          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
+          const isBusy = s.state === "busy" || Boolean(s.current_task);
+          const cls = s.state === "down" ? "down" : (isBusy ? "busy" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state + fmtSlotTask(s.current_task)) + '"></span>';
         }).join("") + "</div>"
       : "";
 
@@ -3295,10 +4087,12 @@ tbody tr:last-child td {
     const jSlotsHtml = jSlots.length > 0
       ? '<div class="slot-dots" aria-label="Delamain instance slots">' + jSlots.map(function (s) {
           const isDown = s.state === "down" || s.state === "oom" || s.state === "misconfigured";
-          const cls = s.state === "busy" ? "busy" : (isDown ? "down" : "");
+          const isBusy = s.state === "busy" || Boolean(s.current_task);
+          const cls = isDown ? "down" : (isBusy ? "busy" : "");
           const detail = s.id + ": " + s.state +
             (s.package_name ? " (" + s.package_name + ")" : "") +
-            (s.warmup_status ? " [" + s.warmup_status + "]" : "");
+            (s.warmup_status ? " [" + s.warmup_status + "]" : "") +
+            fmtSlotTask(s.current_task);
           return '<span class="slot-dot ' + cls + '" title="' + esc(detail) + '"></span>';
         }).join("") + "</div>"
       : "";
@@ -3315,19 +4109,24 @@ tbody tr:last-child td {
     const sSlots = Array.isArray(symexec.worker_slots) ? symexec.worker_slots : [];
     const sSlotsHtml = sSlots.length > 0
       ? '<div class="slot-dots" aria-label="SymExec worker slots">' + sSlots.map(function (s) {
-          const cls = s.state === "busy" ? "busy" : (s.state === "down" ? "down" : "");
-          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state) + '"></span>';
+          const isBusy = s.state === "busy" || Boolean(s.current_task);
+          const cls = s.state === "down" ? "down" : (isBusy ? "busy" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state + fmtSlotTask(s.current_task)) + '"></span>';
         }).join("") + "</div>"
       : "";
 
     const dBusy = Number(dotnet.instances_busy || 0);
+    const dAsmNames = Array.isArray(dotnet.loaded_assembly_names) ? dotnet.loaded_assembly_names : [];
+    const dAsmTitle = dAsmNames.length > 0 ? dAsmNames.join(", ") : String(dotnet.loaded_assemblies || 0);
     const dSlots = Array.isArray(dotnet.instance_slots) ? dotnet.instance_slots : [];
     const dSlotsHtml = dSlots.length > 0
       ? '<div class="slot-dots" aria-label="DotNetMCP instance slots">' + dSlots.map(function (s) {
           const status = String(s.status).toUpperCase();
-          const cls = status === "BUSY" ? "busy" : (["DOWN", "DISCONNECTED", "OPEN", "BREAKER OPEN"].includes(status) ? "down" : "");
-          const heap = s.heap_mb != null ? " (" + s.heap_mb + " / " + (s.max_heap_mb ?? "--") + " MB)" : "";
-          return '<span class="slot-dot ' + cls + '" title="' + esc(s.instance_id + ": " + s.status + heap) + '"></span>';
+          const isDown = ["DOWN", "DISCONNECTED", "OPEN", "BREAKER OPEN"].includes(status);
+          const isBusy = status === "BUSY" || Boolean(s.current_task);
+          const cls = isDown ? "down" : (isBusy ? "busy" : "");
+          const heap = s.heap_mb != null ? " (" + fmtMb(s.heap_mb) + " / " + fmtMb(s.max_heap_mb) + " MB)" : "";
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.instance_id + ": " + s.status + heap + fmtSlotTask(s.current_task)) + '"></span>';
         }).join("") + "</div>"
       : "";
 
@@ -3345,6 +4144,7 @@ tbody tr:last-child td {
           renderKv("Avg / P95", tLat) +
           renderKv("Rules / Presets", tRules) +
         "</div>" +
+        renderPluginLiveBar(triage) +
       "</div>" +
       '<div class="plugin-card">' +
         '<div class="plugin-top">' +
@@ -3360,6 +4160,7 @@ tbody tr:last-child td {
           renderKv("Quarantine", String(uQuarantine)) +
         "</div>" +
         slotsHtml +
+        renderPluginLiveBar(unidbg) +
       "</div>" +
       '<div class="plugin-card">' +
         '<div class="plugin-top">' +
@@ -3375,6 +4176,7 @@ tbody tr:last-child td {
           renderKv("P95 Latency", jP95) +
         "</div>" +
         jSlotsHtml +
+        renderPluginLiveBar(jadx) +
       "</div>" +
       '<div class="plugin-card">' +
         '<div class="plugin-top">' +
@@ -3389,6 +4191,7 @@ tbody tr:last-child td {
           renderKv("P95 Latency", sP95) +
         "</div>" +
         sSlotsHtml +
+        renderPluginLiveBar(symexec) +
       "</div>" +
       '<div class="plugin-card">' +
         '<div class="plugin-top">' +
@@ -3397,13 +4200,14 @@ tbody tr:last-child td {
         "</div>" +
         '<div class="plugin-kv-grid">' +
           renderKv("Instances", (dotnet.instances_healthy || 0) + "/" + (dotnet.instances_total || 0) + (dBusy > 0 ? " (" + dBusy + " busy)" : "")) +
-          renderKv("Assemblies", dotnet.loaded_assemblies || 0) +
+          renderKv("Assemblies", dotnet.loaded_assemblies || 0, dAsmTitle) +
           renderKv("Calls / Err", (dotnet.calls || 0) + " / " + (dotnet.errors || 0)) +
           renderKv("Busy Retries", dotnet.busy_retries || 0) +
           renderKv("Failovers", dotnet.failovers || 0) +
           renderKv("Avg Latency", dotnet.avg_latency_ms > 0 ? fmtMs(dotnet.avg_latency_ms) : "--") +
         "</div>" +
         dSlotsHtml +
+        renderPluginLiveBar(dotnet) +
       "</div>";
   }
 
@@ -3447,6 +4251,7 @@ tbody tr:last-child td {
     // Sections
     renderProgramsSection(data);
     renderPluginsSection(data);
+    renderPluginTasksSection(data);
     renderErrorsSection(data);
 
     // Tools table
@@ -3562,6 +4367,21 @@ tbody tr:last-child td {
     if (state.lastSnapshot) renderProgramsSection(state.lastSnapshot);
   });
 
+  document.querySelectorAll("[data-feed-tab]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyFeedTab(btn.getAttribute("data-feed-tab") || "tasks");
+    });
+  });
+
+  document.querySelectorAll("[data-task-plugin]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll("[data-task-plugin]").forEach(function (b) { b.classList.remove("active"); });
+      btn.classList.add("active");
+      state.taskPluginFilter = btn.getAttribute("data-task-plugin") || "all";
+      if (state.lastSnapshot) renderPluginTasksSection(state.lastSnapshot);
+    });
+  });
+
   document.querySelectorAll("[data-err-filter]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       document.querySelectorAll("[data-err-filter]").forEach(function (b) { b.classList.remove("active"); });
@@ -3624,6 +4444,7 @@ tbody tr:last-child td {
   });
 
   applyTheme(state.theme);
+  applyFeedTab(state.feedTab);
   updateAuthButton();
   fetchSnapshot();
 })();

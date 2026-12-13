@@ -570,7 +570,7 @@ def test_source_of_exception_not_swallowed_and_diagnostics_preserved(tmp_path: P
         def source_of(self, pid: str) -> dict[str, Any] | None:
             raise RuntimeError("sqlite metadata store locked")
 
-    with pytest.raises(ToolInputError, match="sqlite metadata store locked"):
+    with pytest.raises(ToolInputError, match="workspace.source_of"):
         _resolve_file_target(plugin=plugin, file_store=store, workspace=_ExplodingWorkspace(), program_id="prog_broken")
 
     class _EmptySourceWorkspace:
@@ -580,7 +580,7 @@ def test_source_of_exception_not_swallowed_and_diagnostics_preserved(tmp_path: P
         def source_of(self, pid: str) -> dict[str, Any] | None:
             return None
 
-    with pytest.raises(ToolInputError, match="workspace.source_of"):
+    with pytest.raises(ToolInputError, match="无法将 program_id 映射到源 APK"):
         asyncio.run(
             _dispatch_jadx_action(
                 plugin=plugin, file_store=store, workspace=_EmptySourceWorkspace(),

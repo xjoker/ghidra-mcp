@@ -243,7 +243,7 @@ def _resolve_file_target(
         except Exception as exc:
             err_msg = f"workspace.source_of({resolved_pid!r}) failed: {type(exc).__name__}: {exc}"
             if not cleaned_path and not norm_sha:
-                raise ToolInputError(f"无法将 program_id '{resolved_pid}' 映射到源 APK：{err_msg}") from exc
+                raise ToolInputError("无法将 program_id 映射到源 APK（workspace.source_of 解析失败，请确认程序来源于 APK 或改传 file_id）") from exc
             source_error = err_msg
         else:
             if isinstance(source, Mapping) and source.get("file_id"):
@@ -872,7 +872,7 @@ async def _dispatch_jadx_action(
     if act == "load":
         if not resolved.mount_path:
             if resolved.source_error:
-                raise ToolInputError(f"无法将 program_id 映射到源 APK：{resolved.source_error}")
+                raise ToolInputError("无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path）")
             raise ToolInputError("load 动作必须提供 program_id、file_id 或 path")
         if (eff_mode := str(_first(m, "mode", default="replace")).strip().lower()) not in _LOAD_MODES:
             raise ToolInputError("mode 必须是 replace 或 append")
@@ -930,7 +930,7 @@ def build_jadx_sandbox_api(plugin: JadxPlugin, file_store: Any | None = None, wo
             resolved = await asyncio.to_thread(_resolve_file_target, plugin=plugin, file_store=file_store, workspace=workspace, program_id=program_id, file_id=file_id, path=path, sha256=sha256)
             if not resolved.mount_path:
                 if resolved.source_error:
-                    raise ToolInputError(f"jadx.ensure 无法将 program_id 映射到源 APK：{resolved.source_error}")
+                    raise ToolInputError("jadx.ensure 无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path）")
                 raise ToolInputError("jadx.ensure 必须提供 program_id、file_id 或 path")
             ensure_fn = getattr(plugin, "ensure_loaded", None)
             res = await ensure_fn(resolved.mount_path, sha256=resolved.sha256, timeout_seconds=kwargs.get("timeout_seconds")) if callable(ensure_fn) else await plugin.load_file(resolved.mount_path, sha256=resolved.sha256, mode=str(kwargs.get("mode", "replace")), timeout_seconds=kwargs.get("timeout_seconds"))

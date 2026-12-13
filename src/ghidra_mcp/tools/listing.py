@@ -260,12 +260,12 @@ def _parse_batch_ref_address(raw: Any) -> tuple[str, int]:
         raise ToolInputError("addresses 中的每项都必须是有效地址字符串或非负整数")
     if isinstance(raw, int):
         if raw < 0:
-            raise ToolInputError(f"无效地址（不能为负数）：{raw}")
+            raise ToolInputError("addresses 中包含无效地址（不能为负数）")
         return f"0x{raw:x}", raw
     if isinstance(raw, str) and (text := raw.strip()):
         if (parsed := memory_cache._parse_hex_address(text)) is not None:
             return text, parsed
-        raise ToolInputError(f"无法解析地址：{raw!r}")
+        raise ToolInputError("addresses 中包含无法解析的地址（必须为十六进制或十进制地址）")
     raise ToolInputError("addresses 中的每项都必须是有效地址字符串或非负整数")
 
 
@@ -799,10 +799,10 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         if eff_contains is not None and not isinstance(eff_contains, str):
             if isinstance(eff_contains, int) and not isinstance(eff_contains, bool):
                 raise ToolInputError(
-                    f"contains 必须是字符串名称片段，不能传入整数 {eff_contains}（{hex(eff_contains)}）；"
+                    "contains 必须是字符串名称片段，不能传入整数；"
                     "按地址查询函数或符号请用 function_get / disassemble_range，或传入十六进制字符串"
                 )
-            raise ToolInputError(f"contains 必须是字符串类型，收到 {type(eff_contains).__name__}")
+            raise ToolInputError("contains 必须是字符串类型")
         db_path, busy = _resolve_ready_index(workspace, program_id, "symbols")
         if busy or (db_path is None and _is_index_building_contended(program_id)):
             if (rechecked := existing_ready_index(workspace, program_id, domain="symbols")) is not None:
@@ -849,7 +849,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             if isinstance(addresses, (str, bytes)) or not isinstance(addresses, (list, tuple)):
                 raise ToolInputError("addresses 必须是地址列表")
             if not 1 <= len(addresses) <= _MAX_BATCH_REFERENCE_ADDRESSES:
-                raise ToolInputError(f"addresses 数量必须在 1 到 {_MAX_BATCH_REFERENCE_ADDRESSES} 之间")
+                raise ToolInputError("addresses 数量必须在 1 到 128 之间")
             parsed_items = [_parse_batch_ref_address(raw) for raw in addresses]
             target_set = {off for _, off in parsed_items}
             scan_bounds: tuple[int, int] | None = None

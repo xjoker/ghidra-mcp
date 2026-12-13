@@ -611,7 +611,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         req_name = name.strip() if isinstance(name, str) and name.strip() else None
         if req_name is not None and req_name != existing_name:
             raise ToolInputError(
-                f"地址已有函数：{address}（现有名称 {existing_name} 与请求名称 {req_name} 冲突；如需改名请使用 function_rename）"
+                f"地址已有函数：{address}（请求名称与现有函数名冲突；如需改名请使用 function_rename）"
             )
         out: dict[str, Any] = {"name": existing_name, "entry_point": str(existing.getEntryPoint()), "already_existed": True}
         if is_thumb and aligned_off is not None:
@@ -657,7 +657,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 disasm(resolved)
                 fn = api.createFunction(resolved, new_name)
         if fn is None:
-            raise ToolInputError(_diagnose_fn_create_refusal(api, program, resolved, addr_lbl))
+            raise ToolInputError(
+                "Ghidra 未能在目标地址创建函数（请检查该地址是否位于可执行代码段、指令对齐或已被其他函数/数据占用）"
+            )
         sig = str(_call(fn, "getPrototypeString", False, False, default="") or "") if callable(getattr(fn, "getPrototypeString", None)) else str(_call(fn, "getSignature", default=""))
         ep, fn_name = str(fn.getEntryPoint()), str(fn.getName())
         meta = {"entry_point": ep, "name": fn_name, "signature": sig, "external": bool(_call(fn, "isExternal", default=False)), "thunk": bool(_call(fn, "isThunk", default=False))}

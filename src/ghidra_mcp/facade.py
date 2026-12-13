@@ -737,8 +737,8 @@ def build_facade_registry(
                 return enrich_fn(triage_plugin, resolved_pid, raw, focus=focus, triage=triage)  # type: ignore[misc]
             return raw
 
-        async def _decompile_one(addr: str) -> Any:
-            kw: dict[str, Any] = {"program_id": resolved_pid, "address": addr, "max_chars": max_chars}
+        async def _decompile_one(address: str) -> Any:
+            kw: dict[str, Any] = {"program_id": resolved_pid, "address": address, "max_chars": max_chars}
             if has_force:
                 kw["force"] = bool(force)
             for k, v in (
@@ -748,7 +748,14 @@ def build_facade_registry(
             ):
                 if v is not None and k in tparams:
                     kw[k] = v
-            return await runner.run_async("decompile_function", kw, post_unlock_enricher=_enrich if enrich_fn is not None else None)
+            try:
+                return await runner.run_async("decompile_function", kw, post_unlock_enricher=_enrich if enrich_fn is not None else None)
+            except ToolInputError as err:
+                if "地址未包含在函数中" in str(err) and "function_create" not in str(err):
+                    raise ToolInputError(
+                        f"地址未包含在函数中：{address}（如确认为函数入口，请先调用 edit(action='function_create') 创建函数，或用 ghidra.disassemble 查看汇编）"
+                    ) from err
+                raise
 
         if isinstance(eff_address, list):
             return await _run_batch(eff_address, tool="decompile", label="address", maximum=16, empty_item_error="空地址", worker=_decompile_one, base_result={"program_id": resolved_pid})

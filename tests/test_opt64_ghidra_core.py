@@ -352,8 +352,8 @@ def test_writes_function_create_idempotent_deferred_save_and_structured_refusal(
     assert writes.flush_deferred_saves(ws, "p1") == 1
     assert ws.saves == ["p1"]
 
-    # 5) Ghidra refusal raises structured ToolInputError (not bare RuntimeError) with data diagnosis
-    with pytest.raises(ToolInputError, match="已定义数据.*string"):
+    # 5) Ghidra refusal raises structured ToolInputError (not bare RuntimeError) with SAF-48 safe diagnosis
+    with pytest.raises(ToolInputError, match="未能在目标地址创建函数"):
         fn_create("p1", "0x400900", "bad_data_fn")
 
 

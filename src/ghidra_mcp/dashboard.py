@@ -1575,7 +1575,7 @@ html, body {
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .num { font-variant-numeric: tabular-nums; }
 .text-muted { color: var(--text-muted); }
-.shell { display: flex; flex-direction: column; min-height: 100vh; }
+.shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 
 /* Shared ellipsis truncation */
 .cell-trunc, .prog-stage, .plugin-name, .plugin-kv-val, .plugin-live-text, .task-target, .task-summary {
@@ -1669,9 +1669,9 @@ html, body {
 .kpi-bar-wrap { margin-top: 2px; height: 6px; width: 100%; }
 
 /* Workspace Split & Sections */
-.workspace { flex: 1; display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(420px, 1fr); min-height: 0; }
-.primary-pane { border-right: 1px solid var(--border-hairline); display: flex; flex-direction: column; min-width: 0; }
-.rail-pane { display: flex; flex-direction: column; min-width: 0; background: var(--bg-surface-alt); }
+.workspace { flex: 1; display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(420px, 1fr); min-height: 0; overflow: hidden; }
+.primary-pane { border-right: 1px solid var(--border-hairline); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.rail-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--bg-surface-alt); }
 .section { display: flex; flex-direction: column; border-bottom: 1px solid var(--border-hairline); min-width: 0; }
 .section:last-child { border-bottom: none; flex: 1; min-height: 0; }
 .section-head {
@@ -1687,8 +1687,8 @@ html, body {
 
 /* Tables */
 .table-wrap { width: 100%; overflow-x: auto; }
-.table-scroll-programs { max-height: 420px; overflow-y: auto; }
-.table-scroll-tools { max-height: 360px; overflow-y: auto; }
+.table-scroll-programs { max-height: 42vh; overflow-y: auto; }
+.table-scroll-tools { flex: 1 1 0; min-height: 0; overflow-y: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
 thead th { position: sticky; top: 0; z-index: 2; background: var(--bg-surface); }
 th {
@@ -1723,7 +1723,7 @@ tbody tr:last-child td { border-bottom: none; }
 .lat-svg { display: block; width: 100%; height: 14px; }
 
 /* Plugins Expandable Rows */
-.plugins-grid { display: flex; flex-direction: column; gap: 1px; background: var(--border-hairline); }
+.plugins-grid { display: flex; flex-direction: column; gap: 1px; background: var(--border-hairline); max-height: 45vh; overflow-y: auto; }
 .plugin-card { padding: 6px 12px; background: var(--bg-surface-alt); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .plugin-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; user-select: none; min-height: 22px; }
 .plugin-top:hover .plugin-name { color: var(--accent); }
@@ -1771,7 +1771,7 @@ tbody tr:last-child td { border-bottom: none; }
 .tab-badge.err { background: var(--status-err-bg); color: var(--status-err); }
 .feed-toolbar { padding: 6px 14px; gap: 6px; }
 .feed-pane-hidden { display: none !important; }
-.task-list, .error-list { display: flex; flex-direction: column; flex: 1; min-height: 280px; max-height: 420px; overflow-y: auto; }
+.task-list, .error-list { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow-y: auto; }
 .task-item { padding: 7px 14px; border-bottom: 1px solid var(--border-hairline); border-left: 3px solid var(--status-ok); display: flex; flex-direction: column; gap: 3px; }
 .task-item:last-child, .error-item:last-child { border-bottom: none; }
 .task-item.task-running { border-left-color: var(--status-busy); background: var(--status-busy-bg); }
@@ -1801,10 +1801,14 @@ tbody tr:last-child td { border-bottom: none; }
   font-size: 11px; color: var(--text-muted); flex-wrap: wrap; gap: 10px;
 }
 @media (max-width: 1180px) {
+  .shell { height: auto; min-height: 100vh; overflow: visible; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi-tile { border-bottom: 1px solid var(--border-hairline); }
-  .workspace { grid-template-columns: 1fr; }
+  .workspace { grid-template-columns: 1fr; overflow: visible; }
+  .primary-pane, .rail-pane { overflow: visible; }
   .primary-pane { border-right: none; border-bottom: 1px solid var(--border-hairline); }
+  .table-scroll-tools { max-height: 420px; }
+  .task-list, .error-list { min-height: 280px; max-height: 420px; }
 }
 @media (max-width: 640px) {
   .kpi-strip, .plugins-grid { grid-template-columns: 1fr; }

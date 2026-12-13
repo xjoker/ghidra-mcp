@@ -1179,8 +1179,10 @@ def _run_wabt_tool(
     target = str(target_path)
     if enable_all:
         rc, out, err = _run_tool([*cmd_prefix, "--enable-all", target], timeout_s=timeout_s)
-        if rc != 0 and _is_unknown_option_error(err, "--enable-all"):
-            return _run_tool([*cmd_prefix, target], timeout_s=timeout_s)
+        if rc != 0:
+            rc2, out2, err2 = _run_tool([*cmd_prefix, target], timeout_s=timeout_s)
+            if rc2 == 0 or _is_unknown_option_error(err, "--enable-all"):
+                return rc2, out2, err2
         return rc, out, err
     return _run_tool([*cmd_prefix, target], timeout_s=timeout_s)
 

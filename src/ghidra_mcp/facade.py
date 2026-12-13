@@ -359,6 +359,41 @@ _WASM_FALLBACK_DOCS: dict[str, str] = {
 }
 
 
+def _js_active(js_plugin: Any | None) -> bool:
+    if js_plugin is None:
+        return False
+    direct = getattr(js_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(js_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
+_JS_FALLBACK_ACTIONS: tuple[str, ...] = (
+    "inspect",
+    "simplify",
+    "deobfuscate",
+    "detect_vmp",
+    "env_probe",
+    "trace",
+    "batch_oracle",
+    "status",
+    "help",
+)
+
+_JS_FALLBACK_DOCS: dict[str, str] = {
+    "js.inspect": "js.inspect(file_id=None, code=None, js_base64=None, **kwargs) — 解析 JS/JSVMP 源码结构、AST 复杂度、混淆特征与导出入口",
+    "js.simplify": "js.simplify(file_id=None, code=None, js_base64=None, **kwargs) — 对混淆 JS 执行安全常量折叠与 AST 化简",
+    "js.deobfuscate": "js.deobfuscate(file_id=None, code=None, js_base64=None, **kwargs) — 执行多阶段 JS 反混淆（字符串解密/控制流还原/死代码清理）",
+    "js.detect_vmp": "js.detect_vmp(file_id=None, code=None, js_base64=None, **kwargs) — 识别 JSVMP 虚拟机调度循环、字节码表与候选解释器入口",
+    "js.env_probe": "js.env_probe(file_id=None, code=None, js_base64=None, **kwargs) — 在隔离环境中探测宿主依赖，输出 missing_env 与 fap_recommended 补环境建议",
+    "js.trace": "js.trace(file_id=None, code=None, js_base64=None, fold_trace=True, **kwargs) — 采集有界动态执行轨迹并支持 fold_trace 折叠压缩",
+    "js.batch_oracle": "js.batch_oracle(inputs, *, file_id=None, code=None, js_base64=None, **kwargs) — 批量输入动态调用 JS 目标函数预言机",
+    "js.status": "js.status() — 查询 JS/JSVMP 侧车 worker 池状态与统计",
+    "js.help": "js.help() — 返回 js_analyze 支持的全部动作与参数说明",
+}
+
+
 def _looks_high_cardinality(raw_result: Any, limit: int) -> bool:
     if isinstance(raw_result, list):
         return len(raw_result) >= max(1, limit)
@@ -527,6 +562,73 @@ def _build_wasm_api_and_docs(
     return fallback_api, dict(_WASM_FALLBACK_DOCS)
 
 
+def _run_js_sync_or_awaitable(res: Any) -> Any:
+    if inspect.isawaitable(res):
+        return asyncio.run(res)
+    return res
+
+
+def _build_js_api_and_docs(
+    js_plugin: Any | None,
+    file_store: Any | None = None,
+    workspace: Any | None = None,
+) -> tuple[dict[str, Callable[..., Any]] | None, dict[str, str]]:
+    if not _js_active(js_plugin):
+        return None, {}
+    try:
+        module = importlib.import_module("ghidra_mcp.tools.js_plugin_tools")
+        builder = getattr(module, "build_js_sandbox_api", None)
+        raw_docs = getattr(module, "JS_SANDBOX_DOCS", None)
+        if callable(builder):
+            sig = inspect.signature(builder)
+            kwargs: dict[str, Any] = {}
+            if "file_store" in sig.parameters:
+                kwargs["file_store"] = file_store
+            if "workspace" in sig.parameters:
+                kwargs["workspace"] = workspace
+            api = dict(builder(js_plugin, **kwargs))
+            docs: dict[str, str] = {}
+            if isinstance(raw_docs, dict):
+                for key, val in raw_docs.items():
+                    if isinstance(key, str) and isinstance(val, str):
+                        qualified = key if key.startswith("js.") else f"js.{key}"
+                        docs[qualified] = val
+            return api, docs
+    except ImportError:
+        pass
+
+    def _make_fallback_action(action_name: str) -> Callable[..., Any]:
+        def _fn(**kwargs: Any) -> Any:
+            if action_name == "help":
+                return {
+                    "ok": True,
+                    "tool": "js_analyze",
+                    "action": "help",
+                    "actions": list(_JS_FALLBACK_ACTIONS),
+                }
+            if action_name == "status":
+                for attr in ("stats", "status_summary", "status"):
+                    fn = getattr(js_plugin, attr, None)
+                    if callable(fn):
+                        out = _run_js_sync_or_awaitable(fn())
+                        return (
+                            {"ok": True, "action": "status", **out}
+                            if isinstance(out, dict)
+                            else {"ok": True, "action": "status", "status": out}
+                        )
+                return {"ok": True, "action": "status", "enabled": True}
+            run_job = getattr(js_plugin, "run_job", None)
+            if callable(run_job):
+                return _run_js_sync_or_awaitable(run_job(action_name, dict(kwargs)))
+            raise ToolInputError("js_plugin 不可用：缺少 run_job 接口")
+
+        _fn.__name__ = action_name
+        return _fn
+
+    fallback_api = {name: _make_fallback_action(name) for name in _JS_FALLBACK_ACTIONS}
+    return fallback_api, dict(_JS_FALLBACK_DOCS)
+
+
 def _build_triage_api(
     triage_plugin: Any | None,
     workspace: Any,
@@ -570,6 +672,7 @@ def build_facade_registry(
     symexec_plugin: Any | None = None,
     dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None,
+    js_plugin: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
@@ -1639,6 +1742,7 @@ def build_facade_registry(
         jadx_api = _build_jadx_api(jadx_plugin, resolved_store, workspace)
         sym_api = _build_sym_api(symexec_plugin, workspace)
         wasm_api, wasm_docs = _build_wasm_api_and_docs(wasm_plugin, resolved_store, workspace)
+        js_api, js_docs = _build_js_api_and_docs(js_plugin, resolved_store, workspace)
         extra_namespaces = {
             name: api
             for name, api in (
@@ -1647,12 +1751,15 @@ def build_facade_registry(
                 ("sym", sym_api),
                 ("dotnet", dotnet_actions.sandbox_api() if dotnet_actions is not None else None),
                 ("wasm", wasm_api),
+                ("js", js_api),
             )
             if api
         }
         api_docs = _build_api_docs(internal_registry, triage_api, extra_namespaces)
         if wasm_api and wasm_docs:
             api_docs.update(wasm_docs)
+        if js_api and js_docs:
+            api_docs.update(js_docs)
         api_docs.setdefault(
             "disassemble",
             "ghidra.disassemble(program_id: str, address: str, length: int | None = None, max_instructions: int | None = None, "
@@ -1849,6 +1956,11 @@ def build_facade_registry(
                 + (
                     "wasm（WebAssembly：inspect/decompile/disasm/strings/search/call/batch_oracle/memory_dump/status/help）、"
                     if _wasm_active(wasm_plugin)
+                    else ""
+                )
+                + (
+                    "js（JS/JSVMP：inspect/simplify/deobfuscate/detect_vmp/env_probe/trace/batch_oracle/status/help）、"
+                    if _js_active(js_plugin)
                     else ""
                 )
                 + "parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；"
@@ -2309,6 +2421,123 @@ def build_facade_registry(
                     "亦可在 ghidra_exec 沙箱中直接调用 wasm.* 方法；不确定参数时传 action='help'。"
                 ),
                 handler=wasm_analyze,
+                annotations=_READ_ONLY,
+            )
+        )
+
+    if _js_active(js_plugin):
+        async def js_analyze(
+            action: str,
+            file_id: str | None = None,
+            code: str | None = None,
+            js_base64: str | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> Any:
+            call_kwargs: dict[str, Any] = {
+                "action": action,
+                "file_id": file_id,
+                "code": code,
+                "js_base64": js_base64,
+                "args": _copy_args(args) or None,
+            }
+            _resolve_id_kwargs(call_kwargs)
+            if internal_registry.get("js_analyze") is not None:
+                params = _tool_params(internal_registry, "js_analyze")
+                forwarded: dict[str, Any] = {}
+                extra_args = dict(call_kwargs.get("args") or {})
+                for key, val in call_kwargs.items():
+                    if key == "args":
+                        continue
+                    if key in params:
+                        forwarded[key] = val
+                    elif val is not None and key not in extra_args:
+                        extra_args[key] = val
+                if "args" in params:
+                    forwarded["args"] = extra_args or None
+                return await runner.run_async("js_analyze", forwarded)
+            try:
+                module = importlib.import_module("ghidra_mcp.tools.js_plugin_tools")
+                dispatcher = getattr(module, "_dispatch_js_action", None)
+            except ImportError:
+                dispatcher = None
+            if callable(dispatcher):
+                dispatch_params = set(inspect.signature(dispatcher).parameters)
+                dispatch_kwargs: dict[str, Any] = {}
+                dispatch_extra = dict(call_kwargs.get("args") or {})
+                for key, val in call_kwargs.items():
+                    if key == "args":
+                        continue
+                    if key in dispatch_params:
+                        dispatch_kwargs[key] = val
+                    elif val is not None and key not in dispatch_extra:
+                        dispatch_extra[key] = val
+                if "args" in dispatch_params:
+                    dispatch_kwargs["args"] = dispatch_extra or None
+                if "js_plugin" in dispatch_params:
+                    dispatch_kwargs["js_plugin"] = js_plugin
+                elif "plugin" in dispatch_params:
+                    dispatch_kwargs["plugin"] = js_plugin
+                if "file_store" in dispatch_params:
+                    dispatch_kwargs["file_store"] = _resolve_file_store()
+                if "workspace" in dispatch_params:
+                    dispatch_kwargs["workspace"] = workspace
+                res = dispatcher(**dispatch_kwargs)
+                return await res if inspect.isawaitable(res) else res
+
+            if action == "help":
+                return {
+                    "ok": True,
+                    "tool": "js_analyze",
+                    "action": "help",
+                    "actions": list(_JS_FALLBACK_ACTIONS),
+                }
+            if action == "status":
+                for attr in ("stats", "status_summary", "status"):
+                    fn = getattr(js_plugin, attr, None)
+                    if callable(fn):
+                        res = fn()
+                        if inspect.isawaitable(res):
+                            res = await res
+                        return (
+                            {"ok": True, "action": "status", **res}
+                            if isinstance(res, dict)
+                            else {"ok": True, "action": "status", "status": res}
+                        )
+                return {"ok": True, "action": "status", "enabled": True}
+            if action not in _JS_FALLBACK_ACTIONS:
+                value = action
+                available = ", ".join(_JS_FALLBACK_ACTIONS)
+                raise ToolInputError(f"未知 js_analyze action={value!r}；支持：{available}")
+            payload = dict(call_kwargs.get("args") or {})
+            for key in ("file_id", "code", "js_base64"):
+                if call_kwargs.get(key) is not None:
+                    payload.setdefault(key, call_kwargs[key])
+            run_job = getattr(js_plugin, "run_job", None)
+            if callable(run_job):
+                res = run_job(action, payload)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+            raise ToolInputError("js_plugin 不可用：缺少 run_job 接口")
+
+        public.register(
+            ToolDefinition(
+                name="js_analyze",
+                group="js",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "隔离 JS/JSVMP 静态反混淆与有界动态分析侧车统一入口（仅显式启用 js 插件后暴露，严格锁外执行，只读）。\n\n"
+                    "输入输出与副作用：支持通过 file_id、code 或 js_base64 指定脚本，按 action 分发到 "
+                    "inspect（结构/AST 复杂度与混淆特征概览）、simplify（安全常量折叠与 AST 化简）、"
+                    "deobfuscate（多阶段反混淆与控制流还原）、detect_vmp（识别 JSVMP 调度循环与字节码表）、"
+                    "env_probe（探测浏览器/宿主依赖，输出 missing_env 与 fap_recommended 补环境建议）、"
+                    "trace（有界动态轨迹采集，支持 fold_trace 折叠压缩）、batch_oracle（批量输入动态预言机）、"
+                    "status（worker 池状态）与 help；只读，不修改程序。\n\n"
+                    "何时使用：分析混淆 JS、JSVMP 虚拟机脚本或需探测缺失宿主环境与有界动态追踪时调用；"
+                    "亦可在 ghidra_exec 沙箱中直接调用 js.* 方法；不确定参数时传 action='help'。"
+                ),
+                handler=js_analyze,
                 annotations=_READ_ONLY,
             )
         )

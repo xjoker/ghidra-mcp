@@ -129,7 +129,7 @@ def _collect_secret_literals(service: Any) -> tuple[str, ...]:
             if isinstance(val, str) and len(val.strip()) >= 4:
                 secrets.add(val.strip())
 
-    for plugin_name in ("jadx_plugin", "dotnet_plugin", "wasm_plugin"):
+    for plugin_name in ("jadx_plugin", "dotnet_plugin", "wasm_plugin", "js_plugin"):
         config = getattr(getattr(service, plugin_name, None), "config", None)
         for attr in ("token", "api_key", "auth_token"):
             val = getattr(config, attr, None)
@@ -1637,6 +1637,185 @@ def _collect_wasm_plugin(
     }
 
 
+def _collect_js_plugin(
+    service: Any,
+    telemetry_snapshot: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = (),
+    *,
+    secret_literals: tuple[str, ...] = (),
+    host_roots: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    if isinstance(telemetry_snapshot, Mapping):
+        raw_tools = telemetry_snapshot.get("tools")
+        if isinstance(raw_tools, Mapping):
+            telemetry_tools: Sequence[Mapping[str, Any]] = [
+                {"tool": str(k), **v}
+                for k, v in raw_tools.items()
+                if isinstance(v, Mapping)
+            ]
+        elif isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
+            telemetry_tools = [t for t in raw_tools if isinstance(t, Mapping)]
+        else:
+            telemetry_tools = ()
+    elif isinstance(telemetry_snapshot, Sequence) and not isinstance(telemetry_snapshot, (str, bytes)):
+        telemetry_tools = telemetry_snapshot
+    else:
+        telemetry_tools = ()
+
+    js_metrics = _aggregate_plugin_tool_metrics(telemetry_tools, "js")
+    plugin = getattr(service, "js_plugin", None) or getattr(service, "js", None)
+    if plugin is None:
+        return {
+            "name": "js",
+            "label": "JS/JSVMP Sidecar Pool",
+            "enabled": False,
+            "status": "DISABLED",
+            "workers_total": 0,
+            "workers_healthy": 0,
+            "workers_busy": 0,
+            "worker_slots": [],
+            "calls": js_metrics["calls"],
+            "errors": js_metrics["errors"],
+            "success_rate": js_metrics["success_rate"],
+            "avg_latency_ms": js_metrics["avg_latency_ms"],
+            "p95_latency_ms": js_metrics["p95_latency_ms"],
+            "active_tasks": [],
+        }
+
+    summary: dict[str, Any] = {}
+    for fn_name in ("stats", "status_summary", "status"):
+        fn = getattr(plugin, fn_name, None)
+        if callable(fn):
+            try:
+                raw = fn()
+                if isinstance(raw, Mapping):
+                    for k, v in raw.items():
+                        if k not in summary:
+                            summary[k] = v
+            except Exception:
+                continue
+
+    enabled = bool(summary.get("enabled", getattr(plugin, "enabled", False)))
+
+    raw_slots = summary.get("worker_slots")
+    if not isinstance(raw_slots, Sequence) or isinstance(raw_slots, (str, bytes)):
+        raw_slots = summary.get("workers")
+    worker_slots: list[dict[str, Any]] = []
+    if isinstance(raw_slots, Sequence) and not isinstance(raw_slots, (str, bytes)):
+        for idx, slot in enumerate(raw_slots[:32]):
+            if isinstance(slot, Mapping):
+                raw_state = str(slot.get("state") or slot.get("status") or "").lower()
+                if not raw_state:
+                    if slot.get("busy"):
+                        raw_state = "busy"
+                    elif slot.get("healthy") is False:
+                        raw_state = "down"
+                    else:
+                        raw_state = "idle"
+                if raw_state in {"busy", "running", "active"}:
+                    slot_state = "busy"
+                elif raw_state in {"down", "unhealthy", "error", "dead", "offline", "open"}:
+                    slot_state = "down"
+                else:
+                    slot_state = "idle"
+                slot_id = _redact_text(
+                    slot.get("id") or slot.get("worker_id") or slot.get("name") or f"js-{idx + 1}",
+                    secret_literals=secret_literals,
+                    host_roots=host_roots,
+                    max_chars=24,
+                )
+                worker_slots.append({"id": slot_id, "state": slot_state})
+            elif isinstance(slot, str):
+                worker_slots.append({"id": f"js-{idx + 1}", "state": "idle"})
+
+    workers_total = int(
+        summary.get("workers_total", summary.get("pool_size", len(worker_slots))) or 0
+    )
+    workers_busy = int(
+        summary.get(
+            "workers_busy",
+            sum(1 for s in worker_slots if s["state"] == "busy"),
+        )
+        or 0
+    )
+    workers_healthy = int(
+        summary.get(
+            "workers_healthy",
+            sum(1 for s in worker_slots if s["state"] != "down")
+            if worker_slots
+            else workers_total,
+        )
+        or 0
+    )
+
+    if not worker_slots and workers_total > 0:
+        capped_total = min(workers_total, 32)
+        busy_n = min(workers_busy, capped_total)
+        healthy_n = min(workers_healthy, capped_total)
+        idle_n = max(0, healthy_n - busy_n)
+        down_n = max(0, capped_total - healthy_n)
+        for i in range(busy_n):
+            worker_slots.append({"id": f"js-{i + 1}", "state": "busy"})
+        for i in range(idle_n):
+            worker_slots.append({"id": f"js-{busy_n + i + 1}", "state": "idle"})
+        for i in range(down_n):
+            worker_slots.append({"id": f"js-{busy_n + idle_n + i + 1}", "state": "down"})
+
+    if not enabled:
+        status = "DISABLED"
+    elif workers_total <= 0 or workers_healthy <= 0:
+        status = "DISCONNECTED"
+    elif workers_healthy < workers_total:
+        status = "DEGRADED"
+    else:
+        status = "CONNECTED"
+
+    raw_calls = summary.get("total_jobs", summary.get("total_calls", summary.get("calls")))
+    raw_errors = summary.get(
+        "failed_jobs",
+        summary.get("failed_calls", summary.get("errors", summary.get("total_errors"))),
+    )
+    calls = int(
+        raw_calls
+        if isinstance(raw_calls, (int, float))
+        else js_metrics["calls"]
+        or 0
+    )
+    errors = int(
+        raw_errors
+        if isinstance(raw_errors, (int, float))
+        else js_metrics["errors"]
+        or 0
+    )
+    raw_avg_lat = summary.get("avg_latency_ms")
+    if isinstance(raw_avg_lat, (int, float)) and float(raw_avg_lat) > 0:
+        avg_latency_ms = round(float(raw_avg_lat), 1)
+    else:
+        avg_latency_ms = js_metrics["avg_latency_ms"]
+    raw_p95_lat = summary.get("p95_latency_ms")
+    if isinstance(raw_p95_lat, (int, float)) and float(raw_p95_lat) > 0:
+        p95_latency_ms = round(float(raw_p95_lat), 1)
+    else:
+        p95_latency_ms = js_metrics["p95_latency_ms"]
+    success_rate = round((max(0, calls - errors) / calls) * 100.0, 1) if calls > 0 else None
+
+    return {
+        "name": "js",
+        "label": "JS/JSVMP Sidecar Pool",
+        "enabled": enabled,
+        "status": status,
+        "workers_total": workers_total,
+        "workers_healthy": workers_healthy,
+        "workers_busy": workers_busy,
+        "worker_slots": worker_slots,
+        "calls": calls,
+        "errors": errors,
+        "success_rate": success_rate,
+        "avg_latency_ms": avg_latency_ms,
+        "p95_latency_ms": p95_latency_ms,
+        "active_tasks": [],
+    }
+
+
 def _round_mb(val: Any) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
         return round(float(val), 1)
@@ -2262,6 +2441,12 @@ def collect_dashboard_snapshot(
         secret_literals=secret_literals,
         host_roots=host_roots,
     )
+    js_status = _collect_js_plugin(
+        service,
+        telemetry["tools"],
+        secret_literals=secret_literals,
+        host_roots=host_roots,
+    )
 
     plugins_map: dict[str, dict[str, Any]] = {
         "triage": triage_status,
@@ -2270,6 +2455,7 @@ def collect_dashboard_snapshot(
         "symexec": symexec_status,
         "dotnet": dotnet_status,
         "wasm": wasm_status,
+        "js": js_status,
     }
     enabled_plugins: set[str] | None = (
         {name for name, pdata in plugins_map.items() if bool(pdata.get("enabled"))}
@@ -2296,6 +2482,7 @@ def collect_dashboard_snapshot(
         or symexec_status["status"] in {"DEGRADED", "DISCONNECTED"}
         or dotnet_status["status"] in {"DEGRADED", "DISCONNECTED"}
         or wasm_status["status"] in {"DEGRADED", "DISCONNECTED"}
+        or js_status["status"] in {"DEGRADED", "DISCONNECTED"}
     ):
         engine_status = "degraded"
     elif (
@@ -3623,6 +3810,7 @@ tbody tr:last-child td {
             <button type="button" class="seg-btn" data-task-plugin="jadx" id="task-pill-jadx">JADX</button>
             <button type="button" class="seg-btn" data-task-plugin="dotnet" id="task-pill-dotnet">DotNet</button>
             <button type="button" class="seg-btn" data-task-plugin="wasm" id="task-pill-wasm">WASM</button>
+            <button type="button" class="seg-btn" data-task-plugin="js" id="task-pill-js">JS</button>
             <button type="button" class="seg-btn" data-task-plugin="triage" id="task-pill-triage">Triage</button>
           </div>
           <div class="seg-group feed-pane-hidden" id="error-filters" role="group" aria-label="Filter errors by severity">
@@ -3753,6 +3941,7 @@ tbody tr:last-child td {
     jadx: "JADX",
     dotnet: "DotNet",
     wasm: "WASM",
+    js: "JS",
     triage: "Triage"
   };
 
@@ -4272,6 +4461,7 @@ tbody tr:last-child td {
 
     const dotnet = plugins.dotnet || { label: "DotNetMCP Sidecar Pool", status: "DISABLED" };
     const wasm = plugins.wasm || { label: "WASM Sidecar Pool", status: "DISABLED" };
+    const js = plugins.js || { label: "JS/JSVMP Sidecar Pool", status: "DISABLED" };
     const pluginStatuses = Object.values(plugins);
     const enabledCount = pluginStatuses.filter(function (p) { return Boolean(p && p.enabled); }).length;
     const metaEl = $("plugins-meta");
@@ -4416,6 +4606,24 @@ tbody tr:last-child td {
       : "";
     const wInline = wHealthy + "/" + wTotal + " · " + wCalls + "/" + wErrors + (wLat !== "--" ? " · " + wLat : "");
 
+    const jsTotal = Number(js.workers_total || 0);
+    const jsHealthy = Number(js.workers_healthy || 0);
+    const jsBusy = Number(js.workers_busy || 0);
+    const jsCalls = Number(js.calls || 0);
+    const jsErrors = Number(js.errors || 0);
+    const jsSuccess = js.success_rate != null ? Number(js.success_rate).toFixed(1) + "%" : "--";
+    const jsLat = Number(js.avg_latency_ms || 0) > 0 ? fmtMs(js.avg_latency_ms) : "--";
+    const jsP95 = Number(js.p95_latency_ms || 0) > 0 ? fmtMs(js.p95_latency_ms) : "--";
+    const jsSlots = Array.isArray(js.worker_slots) ? js.worker_slots : [];
+    const jsSlotsHtml = jsSlots.length > 0
+      ? '<div class="slot-dots" aria-label="JS/JSVMP worker slots">' + jsSlots.map(function (s) {
+          const isBusy = s.state === "busy" || Boolean(s.current_task);
+          const cls = s.state === "down" ? "down" : (isBusy ? "busy" : "");
+          return '<span class="slot-dot ' + cls + '" title="' + esc(s.id + ": " + s.state + fmtSlotTask(s.current_task)) + '"></span>';
+        }).join("") + "</div>"
+      : "";
+    const jsInline = jsHealthy + "/" + jsTotal + " · " + jsCalls + "/" + jsErrors + (jsLat !== "--" ? " · " + jsLat : "");
+
     $("plugins-container").innerHTML =
       renderPluginRow(
         "triage",
@@ -4504,6 +4712,20 @@ tbody tr:last-child td {
         renderKv("Avg Latency", wLat) +
         renderKv("P95 Latency", wP95),
         wasm
+      ) +
+      renderPluginRow(
+        "js",
+        "JS/JSVMP",
+        js.label || "JS/JSVMP Sidecar Pool",
+        js.status,
+        jsInline,
+        jsSlotsHtml,
+        renderKv("Workers", jsHealthy + "/" + jsTotal + (jsBusy > 0 ? " (" + jsBusy + " busy)" : "")) +
+        renderKv("Calls / Err", jsCalls + " / " + jsErrors) +
+        renderKv("Success", jsSuccess) +
+        renderKv("Avg Latency", jsLat) +
+        renderKv("P95 Latency", jsP95),
+        js
       );
   }
 

@@ -76,6 +76,121 @@ def _wasm_active(wasm_plugin: Any | None) -> bool:
     return bool(getattr(cfg, "enabled", False))
 
 
+def _js_active(js_plugin: Any | None) -> bool:
+    if js_plugin is None:
+        return False
+    direct = getattr(js_plugin, "enabled", None)
+    if isinstance(direct, bool):
+        return direct
+    cfg = getattr(js_plugin, "config", None)
+    return bool(getattr(cfg, "enabled", False))
+
+
+_JS_FALLBACK_ACTIONS = (
+    "inspect",
+    "simplify",
+    "deobfuscate",
+    "detect_vmp",
+    "env_probe",
+    "trace",
+    "batch_oracle",
+    "status",
+    "help",
+)
+
+
+def _register_js_tools_with_fallback(
+    registry: ToolRegistry,
+    *,
+    js_plugin: Any,
+    file_store: Any | None = None,
+    workspace: Any | None = None,
+) -> None:
+    try:
+        from .tools.js_plugin_tools import register_js_tools
+    except ImportError:
+        from mcp.types import ToolAnnotations
+        from .registry import ToolDefinition
+        from .tools.navigation import ToolInputError
+
+        async def _fallback_js_analyze(
+            action: str,
+            file_id: str | None = None,
+            code: str | None = None,
+            js_base64: str | None = None,
+            args: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            if action == "help":
+                return {
+                    "ok": True,
+                    "tool": "js_analyze",
+                    "action": "help",
+                    "actions": list(_JS_FALLBACK_ACTIONS),
+                }
+            if action == "status":
+                for attr in ("stats", "status_summary", "status"):
+                    fn = getattr(js_plugin, attr, None)
+                    if callable(fn):
+                        res = fn()
+                        if inspect.isawaitable(res):
+                            res = await res
+                        if isinstance(res, dict):
+                            return {"ok": True, "action": "status", **res}
+                        return {"ok": True, "action": "status", "status": res}
+                return {"ok": True, "action": "status", "enabled": True}
+            if action not in _JS_FALLBACK_ACTIONS:
+                value = action
+                available = ", ".join(_JS_FALLBACK_ACTIONS)
+                raise ToolInputError(f"未知 js_analyze action={value!r}；支持：{available}")
+            payload: dict[str, Any] = dict(args or {})
+            if file_id is not None:
+                payload.setdefault("file_id", file_id)
+            if code is not None:
+                payload.setdefault("code", code)
+            if js_base64 is not None:
+                payload.setdefault("js_base64", js_base64)
+            run_job = getattr(js_plugin, "run_job", None)
+            if callable(run_job):
+                res = run_job(action, payload)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res if isinstance(res, dict) else {"ok": True, "result": res}
+            raise ToolInputError("js_plugin 不可用：缺少 run_job 接口")
+
+        registry.register(
+            ToolDefinition(
+                name="js_analyze",
+                group="js",
+                scope="workspace",
+                execution_lane="control",
+                description=(
+                    "输入输出与副作用：可选 JS/JSVMP 侧车反混淆与动态分析工具（只读）。\n"
+                    "何时使用：分析混淆 JS 或 JSVMP 脚本时调用。"
+                ),
+                handler=_fallback_js_analyze,
+                annotations=ToolAnnotations(
+                    readOnlyHint=True,
+                    destructiveHint=False,
+                    idempotentHint=True,
+                    openWorldHint=False,
+                ),
+            )
+        )
+        return
+
+    sig = inspect.signature(register_js_tools)
+    kwargs: dict[str, Any] = {}
+    if "js_plugin" in sig.parameters:
+        kwargs["js_plugin"] = js_plugin
+    elif "plugin" in sig.parameters:
+        kwargs["plugin"] = js_plugin
+    if "file_store" in sig.parameters:
+        kwargs["file_store"] = file_store
+    if "workspace" in sig.parameters:
+        kwargs["workspace"] = workspace
+    register_js_tools(registry, **kwargs)
+
+
 _WASM_FALLBACK_ACTIONS = (
     "inspect",
     "decompile",
@@ -200,6 +315,7 @@ def build_internal_registry(
     symexec_plugin: Any | None = None,
     dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None,
+    js_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
     """注册全部底层 Python 能力供门面与 ghidra_exec 内部调用（不直接暴露给 MCP）。"""
@@ -268,6 +384,13 @@ def build_internal_registry(
             file_store=transfer.store,
             workspace=workspace,
         )
+    if _js_active(js_plugin):
+        _register_js_tools_with_fallback(
+            registry,
+            js_plugin=js_plugin,
+            file_store=transfer.store,
+            workspace=workspace,
+        )
     return registry
 
 
@@ -283,6 +406,7 @@ def build_default_registry(
     symexec_plugin: Any | None = None,
     dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None,
+    js_plugin: Any | None = None,
     program_locks: Any | None = None,
 ) -> ToolRegistry:
     """装配公开 MCP 门面和已启用的可选插件。"""
@@ -298,6 +422,7 @@ def build_default_registry(
         symexec_plugin=symexec_plugin,
         dotnet_plugin=dotnet_plugin,
         wasm_plugin=wasm_plugin,
+        js_plugin=js_plugin,
         program_locks=program_locks,
     )
     runner = InternalToolRunner(
@@ -310,6 +435,7 @@ def build_default_registry(
     jadx_enabled = _jadx_active(jadx_plugin)
     symexec_enabled = _symexec_active(symexec_plugin)
     wasm_enabled = _wasm_active(wasm_plugin)
+    js_enabled = _js_active(js_plugin)
     groups: list[str] = []
     if triage_enabled:
         groups.append("triage")
@@ -323,6 +449,8 @@ def build_default_registry(
         groups.append("dotnet")
     if wasm_enabled:
         groups.append("wasm")
+    if js_enabled:
+        groups.append("js")
     enabled_groups = tuple(groups)
     facade_kwargs: dict[str, Any] = {
         "workspace": workspace,
@@ -340,6 +468,8 @@ def build_default_registry(
         facade_kwargs["dotnet_plugin"] = dotnet_plugin
     if "wasm_plugin" in facade_sig.parameters:
         facade_kwargs["wasm_plugin"] = wasm_plugin
+    if "js_plugin" in facade_sig.parameters:
+        facade_kwargs["js_plugin"] = js_plugin
     if "file_store" in facade_sig.parameters:
         facade_kwargs["file_store"] = transfer.store
     public_registry = build_facade_registry(

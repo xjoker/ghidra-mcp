@@ -5360,6 +5360,7 @@ def execute_sandbox_script(
     ghidra_api: Mapping[str, Callable[..., Any]],
     triage_api: Mapping[str, Callable[..., Any]] | None = None,
     wasm_api: Mapping[str, Callable[..., Any]] | None = None,
+    js_api: Mapping[str, Callable[..., Any]] | None = None,
     api_docs: Mapping[str, str] | None = None,
     parallel_workers: int = 8,
     limits: SandboxLimits | None = None,
@@ -5387,6 +5388,11 @@ def execute_sandbox_script(
             effective_extra = {"wasm": wasm_api}
         else:
             effective_extra.setdefault("wasm", wasm_api)
+    if js_api:
+        if effective_extra is None:
+            effective_extra = {"js": js_api}
+        else:
+            effective_extra.setdefault("js", js_api)
 
     evaluator = _SandboxEvaluator(
         ghidra_api=ghidra_api,

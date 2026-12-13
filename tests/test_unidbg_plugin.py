@@ -353,6 +353,7 @@ def test_uds_discovery_and_roundtrips(tmp_path: Path, uds_dir: Path) -> None:
                 "dump",
                 "trace",
                 "resolve_indirect",
+                "snippet",
                 "rules",
                 "status",
                 "help",

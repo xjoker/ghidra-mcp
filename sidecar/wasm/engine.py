@@ -1534,6 +1534,22 @@ def action_decompile(payload: dict[str, Any]) -> dict[str, Any]:
             )
         except subprocess.TimeoutExpired:
             return _make_response(False, "timeout", f"{tool_name} timed out")
+        if rc != 0 and optimized and target_path != in_path:
+            # wasm-opt --all-features may emit newer proposals (e.g. typed function-references)
+            # that wabt's wasm-decompile cannot decode yet; fail soft back to original module.
+            opt_detail = (err or f"exit code {rc}").strip()
+            optimize_warning = _format_optimize_warning(
+                f"{tool_name} rejected optimized output (rc={rc}): {opt_detail}"
+            )
+            optimized = False
+            target_path = in_path
+            meta = parse_wasm_module(data)
+            try:
+                rc, out, err = _run_wabt_tool(
+                    [tool_path], target_path, timeout_s=timeout_s, enable_all=True
+                )
+            except subprocess.TimeoutExpired:
+                return _make_response(False, "timeout", f"{tool_name} timed out")
         if rc != 0:
             return _make_response(
                 False,

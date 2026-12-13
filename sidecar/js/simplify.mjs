@@ -1,1078 +1,352 @@
-/**
- * Conservative, high-fidelity Babel AST static simplifier for JavaScript.
- *
- * Performs semantics-preserving static simplifications with UTF-16 source
- * coordinate tracking:
- * - Literal arithmetic, bitwise, logical, comparison, unary, and string folding
- * - Printable-ASCII hex/unicode string literal unescaping (outside directives)
- * - Straight-line `const` literal propagation within the same statement list
- * - Non-escaping, read-only `const` string array pool indexing
- * - Dynamic-scope hazard detection (`eval`, `with`, `Function.prototype.toString`
- *   / source reflection) returning `status: "partial"` without mutating original
- *   evidence.
- *
- * Always marks results `algorithm_certified: false`.
- */
+/** Conservative Babel AST static simplifier with UTF-16 coordinate tracking. */
 
 import { createHash } from "node:crypto";
 
-function unwrapDefault(value) {
-  let cur = value;
-  while (cur && cur.default && cur.default !== cur) {
-    cur = cur.default;
-  }
-  return cur;
-}
+const unwrapDefault = (v) => { let c = v; while (c?.default && c.default !== c) c = c.default; return c; };
 
-let parser = null;
-let generate = null;
-let traverse = null;
-let t = null;
-let babelLoadError = null;
-
+let parser = null, generate = null, traverse = null, t = null, babelLoadError = null;
 try {
-  const [parserMod, generatorMod, traverseMod, typesMod] = await Promise.all([
-    import("@babel/parser"),
-    import("@babel/generator"),
-    import("@babel/traverse"),
-    import("@babel/types"),
-  ]);
-  parser = unwrapDefault(parserMod);
-  generate = unwrapDefault(generatorMod);
-  traverse = unwrapDefault(traverseMod);
-  t = unwrapDefault(typesMod);
+  [parser, generate, traverse, t] = (await Promise.all([
+    import("@babel/parser"), import("@babel/generator"), import("@babel/traverse"), import("@babel/types"),
+  ])).map(unwrapDefault);
 } catch (err) {
   babelLoadError = err instanceof Error ? err.message : String(err);
 }
 
-export function isBabelAvailable() {
-  return Boolean(parser && generate && traverse && t);
-}
-
-export function getBabelLoadError() {
-  return babelLoadError;
-}
-
+export const isBabelAvailable = () => Boolean(parser && generate && traverse && t);
+export const getBabelLoadError = () => babelLoadError;
 export function getBabelToolchain() {
-  if (!isBabelAvailable()) {
-    throw new Error(
-      `Babel toolchain unavailable${babelLoadError ? `: ${babelLoadError}` : ""}`,
-    );
-  }
+  if (!isBabelAvailable()) throw new Error(`Babel toolchain unavailable${babelLoadError ? `: ${babelLoadError}` : ""}`);
   return { parser, generate, traverse, t };
 }
 
-const FOLDABLE_BINARY_OPERATORS = new Set([
-  "+",
-  "-",
-  "*",
-  "/",
-  "%",
-  "**",
-  "<<",
-  ">>",
-  ">>>",
-  "&",
-  "|",
-  "^",
-  "<",
-  "<=",
-  ">",
-  ">=",
-  "==",
-  "!=",
-  "===",
-  "!==",
-]);
-
 const PARSER_OPTIONS = {
-  allowAwaitOutsideFunction: true,
-  allowImportExportEverywhere: true,
-  allowReturnOutsideFunction: true,
-  allowSuperOutsideMethod: true,
-  createParenthesizedExpressions: true,
-  sourceType: "unambiguous",
-  errorRecovery: false,
+  allowAwaitOutsideFunction: true, allowImportExportEverywhere: true, allowReturnOutsideFunction: true,
+  allowSuperOutsideMethod: true, createParenthesizedExpressions: true, sourceType: "unambiguous", errorRecovery: false,
 };
+const BIN_OPS = {
+  "+": (a, b) => a + b, "-": (a, b) => a - b, "*": (a, b) => a * b, "/": (a, b) => a / b,
+  "%": (a, b) => a % b, "**": (a, b) => a ** b, "<<": (a, b) => a << b, ">>": (a, b) => a >> b,
+  ">>>": (a, b) => a >>> b, "&": (a, b) => a & b, "|": (a, b) => a | b, "^": (a, b) => a ^ b,
+  "<": (a, b) => a < b, "<=": (a, b) => a <= b, ">": (a, b) => a > b, ">=": (a, b) => a >= b,
+  "==": (a, b) => a == b, "!=": (a, b) => a != b, "===": (a, b) => a === b, "!==": (a, b) => a !== b,
+};
+const UNARY_OPS = { "!": (a) => !a, "~": (a) => ~a, "+": (a) => +a, "-": (a) => -a };
+const BOOL_BIN_OPS = new Set(["<", "<=", ">", ">=", "==", "!=", "===", "!=="]);
+const BIT_BIN_OPS = new Set(["<<", ">>", ">>>", "&", "|", "^"]);
+const FUNC_BODY_PARENTS = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression", "ObjectMethod", "ClassMethod", "ClassPrivateMethod"]);
+const TO_STRING_OBJECTS = new Set(["Identifier", "FunctionExpression", "ArrowFunctionExpression", "ClassExpression"]);
 
-/**
- * Parse JS source with permissive unambiguous Babel parser options.
- */
-export function parseJavaScript(source) {
-  const { parser: babelParser } = getBabelToolchain();
-  return babelParser.parse(source, PARSER_OPTIONS);
-}
+export const parseJavaScript = (source) => getBabelToolchain().parser.parse(source, PARSER_OPTIONS);
 
-/**
- * Run conservative static simplification on a JavaScript source string.
- *
- * @param {string} source - UTF-8/UTF-16 JavaScript source text.
- * @returns {{
- *   code: string,
- *   sha256: string,
- *   source_sha256: string,
- *   transformations: Array<{start: number, end: number, original: string, replacement: string, kind: string, coord_unit: "utf16"}>,
- *   transforms_count: number,
- *   status: "complete" | "partial",
- *   partial_reason: string | null,
- *   limitations: string[],
- *   algorithm_certified: false
- * }}
- */
+const partialResult = (source, sha, reason) => ({
+  code: source, sha256: sha, source_sha256: sha, transformations: [], transforms_count: 0,
+  status: "partial", partial_reason: reason, limitations: [reason], algorithm_certified: false,
+});
+
 export function simplifyJavaScript(source) {
-  if (typeof source !== "string") {
-    throw new TypeError("source must be a string");
-  }
-
-  const source_sha256 = createHash("sha256").update(source, "utf8").digest("hex");
-
-  if (!isBabelAvailable()) {
-    const reason = `Babel AST toolchain unavailable${babelLoadError ? `: ${babelLoadError}` : ""}`;
-    return {
-      code: source,
-      sha256: source_sha256,
-      source_sha256,
-      transformations: [],
-      transforms_count: 0,
-      status: "partial",
-      partial_reason: reason,
-      limitations: [reason],
-      algorithm_certified: false,
-    };
-  }
+  if (typeof source !== "string") throw new TypeError("source must be a string");
+  const sha = createHash("sha256").update(source, "utf8").digest("hex");
+  if (!isBabelAvailable()) return partialResult(source, sha, `Babel AST toolchain unavailable${babelLoadError ? `: ${babelLoadError}` : ""}`);
 
   let ast;
-  try {
-    ast = parser.parse(source, PARSER_OPTIONS);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "parse error";
-    const reason = `source could not be parsed safely: ${detail}`;
-    return {
-      code: source,
-      sha256: source_sha256,
-      source_sha256,
-      transformations: [],
-      transforms_count: 0,
-      status: "partial",
-      partial_reason: reason,
-      limitations: [reason],
-      algorithm_certified: false,
-    };
-  }
+  try { ast = parser.parse(source, PARSER_OPTIONS); }
+  catch (err) { return partialResult(source, sha, `source could not be parsed safely: ${err instanceof Error ? err.message : "parse error"}`); }
 
   const hazard = findDynamicScopeHazard(ast);
-  if (hazard) {
-    return {
-      code: source,
-      sha256: source_sha256,
-      source_sha256,
-      transformations: [],
-      transforms_count: 0,
-      status: "partial",
-      partial_reason: hazard,
-      limitations: [hazard],
-      algorithm_certified: false,
-    };
-  }
+  if (hazard) return partialResult(source, sha, hazard);
 
   const transformations = [];
   const limitations = [];
-
-  // Phase 1: Fold non-escaping, read-only `const` string array pools first so
-  // concatenated pool lookups (e.g., _s[0] + _s[1]) fold cleanly in Phase 2.
   const poolTransformations = propagateStringPools(ast, source, limitations);
 
-  // Phase 2: Fold literal arithmetic / bitwise / logical / unary / string expressions
-  // and clean up printable-ASCII hex/unicode escaped string literals.
+  const fold = (p) => {
+    const ev = evaluateLiteral(p.node);
+    if (ev.ok) replacePathWithLiteral(p, source, transformations, ev.value, transformationKind(p.node, ev.value));
+  };
   traverse(ast, {
-    BinaryExpression(path) {
-      foldPath(path, source, transformations);
-    },
-    LogicalExpression(path) {
-      foldPath(path, source, transformations);
-    },
-    ParenthesizedExpression(path) {
-      foldPath(path, source, transformations);
-    },
-    UnaryExpression(path) {
-      foldPath(path, source, transformations);
-    },
-    StringLiteral(path) {
-      unescapePrintableStringLiteral(path, source, transformations);
-    },
+    "BinaryExpression|LogicalExpression|ParenthesizedExpression|UnaryExpression": fold,
+    StringLiteral(p) { unescapePrintableStringLiteral(p, source, transformations); },
   });
-
-  // Phase 3: Straight-line `const` literal propagation.
   propagateConstants(ast, source, transformations);
 
-  // Merge non-covered pool transformations.
-  for (const change of poolTransformations) {
-    const covered = transformations.some(
-      (other) => other.start <= change.start && other.end >= change.end,
-    );
-    if (!covered) {
-      transformations.push(change);
-    }
+  for (const ch of poolTransformations) {
+    if (!transformations.some((o) => o.start <= ch.start && o.end >= ch.end)) transformations.push(ch);
   }
-
   transformations.sort((a, b) => a.start - b.start || a.end - b.end);
 
-  // Guard against any accidental overlapping edits before slicing UTF-16 source.
-  const nonOverlapping = filterNonOverlapping(transformations);
-  const code = applyTransformations(source, nonOverlapping);
-
-  const status = limitations.length > 0 ? "partial" : "complete";
+  const kept = [];
+  let lastEnd = -1;
+  for (const ch of transformations) {
+    if (ch.start >= lastEnd) { kept.push(ch); lastEnd = ch.end; }
+  }
+  let code = source;
+  for (let i = kept.length - 1; i >= 0; i -= 1) {
+    code = code.slice(0, kept[i].start) + kept[i].replacement + code.slice(kept[i].end);
+  }
   return {
-    code,
-    sha256: source_sha256,
-    source_sha256,
-    transformations: nonOverlapping,
-    transforms_count: nonOverlapping.length,
-    status,
+    code, sha256: sha, source_sha256: sha, transformations: kept, transforms_count: kept.length,
+    status: limitations.length > 0 ? "partial" : "complete",
     partial_reason: limitations.length > 0 ? limitations.join("; ") : null,
-    limitations,
-    algorithm_certified: false,
+    limitations, algorithm_certified: false,
   };
 }
 
+const staticMemberName = (n) =>
+  n?.type !== "MemberExpression" ? null
+    : !n.computed && n.property?.type === "Identifier" ? n.property.name
+      : n.computed && n.property?.type === "StringLiteral" ? n.property.value : null;
+
+const isFnProto = (n) =>
+  n?.type === "MemberExpression" && staticMemberName(n) === "prototype" && n.object?.type === "Identifier" && n.object.name === "Function";
+
+const isFnReflection = (n) => {
+  if (n?.type !== "MemberExpression") return false;
+  const p = staticMemberName(n);
+  return (p === "toString" && isFnProto(n.object)) ||
+    (p === "call" && n.object?.type === "MemberExpression" && staticMemberName(n.object) === "toString" && isFnProto(n.object.object));
+};
+
 function findDynamicScopeHazard(ast) {
   let hazard = "";
+  const hit = (p, msg) => { hazard = msg; p.stop(); };
   traverse(ast, {
-    CallExpression(path) {
-      if (isDirectEval(path.node)) {
-        hazard = "direct eval requires preserving the original source";
-        path.stop();
-        return;
-      }
-      if (isFunctionSourceReflection(path.node.callee)) {
-        hazard = "source reflection requires preserving the original source";
-        path.stop();
-        return;
-      }
-      if (isPotentialFunctionToStringCall(path.node)) {
-        hazard = "source reflection requires preserving the original source";
-        path.stop();
+    CallExpression(p) {
+      const c = p.node.callee;
+      if (c?.type === "Identifier" && c.name === "eval") return hit(p, "direct eval requires preserving the original source");
+      if (isFnReflection(c) || (c?.type === "MemberExpression" && staticMemberName(c) === "toString" && TO_STRING_OBJECTS.has(c.object?.type))) {
+        hit(p, "source reflection requires preserving the original source");
       }
     },
-    MemberExpression(path) {
-      if (isFunctionSourceReflection(path.node)) {
-        hazard = "source reflection requires preserving the original source";
-        path.stop();
-      }
-    },
-    WithStatement(path) {
-      hazard = "with requires preserving the original source";
-      path.stop();
-    },
+    MemberExpression(p) { if (isFnReflection(p.node)) hit(p, "source reflection requires preserving the original source"); },
+    WithStatement(p) { hit(p, "with requires preserving the original source"); },
   });
   return hazard;
 }
 
-function isDirectEval(node) {
-  return (
-    node?.type === "CallExpression" &&
-    node.callee?.type === "Identifier" &&
-    node.callee.name === "eval"
-  );
-}
+const validRange = (n, src, nonEmpty = false) =>
+  Number.isInteger(n?.start) && Number.isInteger(n?.end) && n.start >= 0 && (nonEmpty ? n.end > n.start : n.end >= n.start) && n.end <= src.length;
 
-function isFunctionSourceReflection(node) {
-  if (!node || node.type !== "MemberExpression") return false;
-  const property = staticMemberName(node);
-  if (property === "toString" && isFunctionPrototype(node.object)) return true;
-  return property === "call" && isFunctionToStringMember(node.object);
-}
+const hasOverlap = (n, list) =>
+  !Number.isInteger(n?.start) || !Number.isInteger(n?.end) || list.some((c) => n.start < c.end && c.start < n.end);
 
-function isPotentialFunctionToStringCall(node) {
-  const callee = node?.callee;
-  return (
-    callee?.type === "MemberExpression" &&
-    staticMemberName(callee) === "toString" &&
-    [
-      "Identifier",
-      "FunctionExpression",
-      "ArrowFunctionExpression",
-      "ClassExpression",
-    ].includes(callee.object?.type)
-  );
-}
-
-function isFunctionToStringMember(node) {
-  return (
-    node?.type === "MemberExpression" &&
-    staticMemberName(node) === "toString" &&
-    isFunctionPrototype(node.object)
-  );
-}
-
-function isFunctionPrototype(node) {
-  return (
-    node?.type === "MemberExpression" &&
-    staticMemberName(node) === "prototype" &&
-    node.object?.type === "Identifier" &&
-    node.object.name === "Function"
-  );
-}
-
-function staticMemberName(node) {
-  if (!node || node.type !== "MemberExpression") return null;
-  if (!node.computed && node.property?.type === "Identifier") {
-    return node.property.name;
+function unescapePrintableStringLiteral(p, source, transformations) {
+  const n = p.node;
+  if (!validRange(n, source, true) || hasOverlap(n, transformations) || p.parentPath?.isJSXAttribute?.() || createsDirective(p, n.value)) return;
+  const original = source.slice(n.start, n.end);
+  if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(original)) return;
+  if (typeof n.value !== "string" || !/^[\x20-\x7e]+$/.test(n.value)) return;
+  const replacement = JSON.stringify(n.value);
+  if (replacement !== original) {
+    transformations.push({ start: n.start, end: n.end, original, replacement, kind: "literal-string-unescape", coord_unit: "utf16" });
   }
-  if (node.computed && node.property?.type === "StringLiteral") {
-    return node.property.value;
-  }
-  return null;
 }
 
-function foldPath(path, source, transformations) {
-  const originalNode = path.node;
-  const evaluated = evaluateLiteral(originalNode);
-  if (!evaluated.ok) return;
-
-  replacePathWithLiteral(
-    path,
-    source,
-    transformations,
-    evaluated.value,
-    transformationKind(originalNode, evaluated.value),
-  );
-}
-
-function unescapePrintableStringLiteral(path, source, transformations) {
-  const node = path.node;
-  const start = node?.start;
-  const end = node?.end;
-  if (
-    !Number.isInteger(start) ||
-    !Number.isInteger(end) ||
-    start < 0 ||
-    end <= start ||
-    end > source.length
-  ) {
-    return;
-  }
-  if (hasTransformationOverlap(node, transformations)) return;
-  if (path.parentPath?.isJSXAttribute?.()) return;
-  if (createsDirective(path, node.value)) return;
-
+function replacePathWithLiteral(p, source, transformations, value, kind) {
+  const repNode = literalNode(value);
+  if (!repNode || createsDirective(p, value) || !validRange(p.node, source)) return;
+  const { start, end } = p.node;
   const original = source.slice(start, end);
-  // Only decode literals that actually contain hex/unicode escapes.
-  if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(original)) {
-    return;
-  }
-  // Only unescape when the decoded value is clean printable ASCII (0x20..0x7E).
-  const val = node.value;
-  if (typeof val !== "string" || !/^[\x20-\x7e]+$/.test(val)) {
-    return;
-  }
-
-  const replacement = JSON.stringify(val);
+  const replacement = `(${generate(repNode, {}, source).code})`;
   if (replacement === original) return;
-
-  transformations.push({
-    start,
-    end,
-    original,
-    replacement,
-    kind: "literal-string-unescape",
-    coord_unit: "utf16",
-  });
+  p.replaceWith(repNode);
+  p.skip();
+  transformations.push({ start, end, original, replacement, kind, coord_unit: "utf16" });
 }
 
-function replacePathWithLiteral(path, source, transformations, value, kind) {
-  const originalNode = path.node;
-
-  const replacementNode = literalNode(value);
-  if (!replacementNode || createsDirective(path, value)) return;
-
-  const start = originalNode.start;
-  const end = originalNode.end;
-  if (
-    !Number.isInteger(start) ||
-    !Number.isInteger(end) ||
-    start < 0 ||
-    end < start ||
-    end > source.length
-  ) {
-    return;
-  }
-
-  const original = source.slice(start, end);
-  const replacement = `(${generate(replacementNode, {}, source).code})`;
-  if (replacement === original) return;
-
-  path.replaceWith(replacementNode);
-  path.skip();
-  transformations.push({
-    start,
-    end,
-    original,
-    replacement,
-    kind,
-    coord_unit: "utf16",
-  });
-}
-
-function propagateConstants(ast, source, transformations) {
-  const bindings = [];
+function collectConstBindings(ast) {
+  const out = [];
   const seen = new Set();
   traverse(ast, {
-    ReferencedIdentifier(path) {
-      const binding = path.scope.getBinding(path.node.name);
-      if (binding && !seen.has(binding)) {
-        seen.add(binding);
-        bindings.push(binding);
+    ReferencedIdentifier(p) {
+      const b = p.scope.getBinding(p.node.name);
+      if (!b || seen.has(b) || b.kind !== "const") return;
+      seen.add(b);
+      const decl = b.path?.isVariableDeclarator()
+        ? b.path
+        : b.path?.parentPath?.isVariableDeclarator() && b.path.parentPath.node.id === b.path.node
+          ? b.path.parentPath
+          : null;
+      if (decl?.node.init && decl.node.id.type === "Identifier") {
+        let init = decl.node.init;
+        while (init?.type === "ParenthesizedExpression") init = init.expression;
+        out.push({ binding: b, decl, init });
       }
     },
   });
+  return out;
+}
 
-  for (const binding of bindings) {
-    if (binding.kind !== "const" || binding.constantViolations?.length) continue;
-    const declaratorPath = variableDeclaratorPath(binding);
-    if (
-      !declaratorPath ||
-      !declaratorPath.node.init ||
-      declaratorPath.node.id.type !== "Identifier"
-    ) {
-      continue;
-    }
+const isStringPoolInit = (n) =>
+  n?.type === "ArrayExpression" && n.elements.length > 0 && n.elements.every((e) => e?.type === "StringLiteral");
 
-    const initializer = unwrapParenthesized(declaratorPath.node.init);
-    if (isStringPoolInitializer(initializer)) continue;
-
-    const literal = evaluateLiteral(initializer);
-    if (literal.ok && literalNode(literal.value)) {
-      propagateLiteralBinding(
-        binding,
-        declaratorPath,
-        literal.value,
-        source,
-        transformations,
-      );
+function propagateConstants(ast, source, transformations) {
+  for (const { binding, decl, init } of collectConstBindings(ast)) {
+    if (binding.constantViolations?.length || isStringPoolInit(init)) continue;
+    const lit = evaluateLiteral(init);
+    if (!lit.ok || !literalNode(lit.value)) continue;
+    const refs = binding.referencePaths ?? [];
+    if (refs.some((r) => !isSafeStraightLine(decl, r) || isShorthandRef(r) || isWriteSite(r) || isNonExprRef(r))) continue;
+    for (const r of refs) {
+      if (!hasOverlap(r.node, transformations)) replacePathWithLiteral(r, source, transformations, lit.value, "constant-propagation");
     }
   }
 }
 
 function propagateStringPools(ast, source, limitations) {
-  const bindings = [];
-  const seen = new Set();
-  traverse(ast, {
-    ReferencedIdentifier(path) {
-      const binding = path.scope.getBinding(path.node.name);
-      if (binding && !seen.has(binding)) {
-        seen.add(binding);
-        bindings.push(binding);
+  const addLim = (msg) => { if (!limitations.includes(msg)) limitations.push(msg); };
+  const transforms = [];
+  for (const { binding, decl, init } of collectConstBindings(ast)) {
+    if (!isStringPoolInit(init)) continue;
+    if (binding.constantViolations?.length) { addLim("string pool binding is mutable; pool reads were not folded"); continue; }
+    const candidates = [];
+    let lim = null;
+    for (const ref of binding.referencePaths ?? []) {
+      const par = ref.parentPath;
+      const member = par?.isMemberExpression() && par.node.object === ref.node && par.node.computed ? par : null;
+      if (!isSafeStraightLine(decl, ref)) { lim = "string pool reference is outside a proven straight-line scope"; break; }
+      if (!member) { lim = "string pool is used outside a statically indexed read"; break; }
+      if (isUnsafeArrayMemberUse(member)) { lim = "string pool is mutable or escapes; pool reads were not folded"; break; }
+      const idx = evaluateLiteral(member.node.property);
+      if (!idx.ok || typeof idx.value !== "number" || !Number.isSafeInteger(idx.value) || idx.value < 0) {
+        lim = "string pool index is not statically provable"; break;
       }
-    },
-  });
-
-  const transformations = [];
-  for (const binding of bindings) {
-    if (binding.kind !== "const") continue;
-    const declaratorPath = variableDeclaratorPath(binding);
-    if (
-      !declaratorPath ||
-      !declaratorPath.node.init ||
-      declaratorPath.node.id.type !== "Identifier"
-    ) {
-      continue;
+      if (idx.value >= init.elements.length) { lim = "string pool index is outside the literal pool"; break; }
+      candidates.push({ path: member, value: init.elements[idx.value].value });
     }
-
-    const initializer = unwrapParenthesized(declaratorPath.node.init);
-    if (!isStringPoolInitializer(initializer)) continue;
-    if (binding.constantViolations?.length) {
-      addLimitation(
-        limitations,
-        "string pool binding is mutable; pool reads were not folded",
-      );
-      continue;
-    }
-    transformations.push(
-      ...propagateStringPoolBinding(
-        binding,
-        declaratorPath,
-        initializer.elements,
-        source,
-        limitations,
-      ),
-    );
-  }
-  return transformations;
-}
-
-function variableDeclaratorPath(binding) {
-  if (binding.path?.isVariableDeclarator()) return binding.path;
-  if (
-    binding.path?.parentPath?.isVariableDeclarator() &&
-    binding.path.parentPath.node.id === binding.path.node
-  ) {
-    return binding.path.parentPath;
-  }
-  return null;
-}
-
-function propagateLiteralBinding(
-  binding,
-  declaratorPath,
-  value,
-  source,
-  transformations,
-) {
-  const references = binding.referencePaths ?? [];
-  for (const referencePath of references) {
-    if (
-      !isSafeStraightLineReference(declaratorPath, referencePath) ||
-      isShorthandReference(referencePath) ||
-      isBindingWrite(referencePath) ||
-      isNonExpressionReference(referencePath)
-    ) {
-      return;
+    if (lim) { addLim(lim); continue; }
+    for (const { path: mp, value } of candidates) {
+      const repNode = literalNode(value);
+      if (!repNode || !validRange(mp.node, source) || createsDirective(mp, value)) continue;
+      transforms.push({
+        start: mp.node.start, end: mp.node.end, original: source.slice(mp.node.start, mp.node.end),
+        replacement: `(${generate(repNode, {}, source).code})`, kind: "constant-string-pool", coord_unit: "utf16",
+      });
+      mp.replaceWith(repNode);
+      mp.skip();
     }
   }
-  for (const referencePath of references) {
-    if (!hasTransformationOverlap(referencePath.node, transformations)) {
-      replacePathWithLiteral(
-        referencePath,
-        source,
-        transformations,
-        value,
-        "constant-propagation",
-      );
-    }
-  }
+  return transforms;
 }
 
-function isStringPoolInitializer(node) {
-  return (
-    node?.type === "ArrayExpression" &&
-    node.elements.length > 0 &&
-    node.elements.every((element) => element?.type === "StringLiteral")
-  );
+function isSafeStraightLine(declPath, refPath) {
+  if (!Number.isInteger(declPath.node.end) || !Number.isInteger(refPath.node.start)) return false;
+  if (refPath.node.start <= declPath.node.end) return false;
+  if (declPath.getFunctionParent()?.node !== refPath.getFunctionParent()?.node) return false;
+  const ds = declPath.getStatementParent(), rs = refPath.getStatementParent();
+  return Boolean(ds && rs && ds.parentPath?.node === rs.parentPath?.node);
 }
 
-function propagateStringPoolBinding(
-  binding,
-  declaratorPath,
-  elements,
-  source,
-  limitations,
-) {
-  const candidates = [];
-  for (const referencePath of binding.referencePaths ?? []) {
-    if (!isSafeStraightLineReference(declaratorPath, referencePath)) {
-      addLimitation(
-        limitations,
-        "string pool reference is outside a proven straight-line scope",
-      );
-      return [];
-    }
-    const memberPath = safeArrayMemberPath(referencePath);
-    if (!memberPath) {
-      addLimitation(
-        limitations,
-        "string pool is used outside a statically indexed read",
-      );
-      return [];
-    }
-    if (isUnsafeArrayMemberUse(memberPath)) {
-      addLimitation(
-        limitations,
-        "string pool is mutable or escapes; pool reads were not folded",
-      );
-      return [];
-    }
-    const index = constantArrayIndex(memberPath.node.property);
-    if (index === null) {
-      addLimitation(limitations, "string pool index is not statically provable");
-      return [];
-    }
-    if (index >= elements.length) {
-      addLimitation(limitations, "string pool index is outside the literal pool");
-      return [];
-    }
-    candidates.push({ path: memberPath, value: elements[index].value });
-  }
-  const transformations = [];
-  for (const candidate of candidates) {
-    const change = literalTransformation(
-      candidate.path.node,
-      source,
-      candidate.value,
-      "constant-string-pool",
-    );
-    if (!change || createsDirective(candidate.path, candidate.value)) continue;
-    transformations.push(change);
-    replacePathWithLiteralNode(candidate.path, candidate.value);
-  }
-  return transformations;
-}
-
-function addLimitation(limitations, message) {
-  if (!limitations.includes(message)) limitations.push(message);
-}
-
-function literalTransformation(node, source, value, kind) {
-  const replacementNode = literalNode(value);
-  if (!replacementNode) return null;
-  const start = node?.start;
-  const end = node?.end;
-  if (
-    !Number.isInteger(start) ||
-    !Number.isInteger(end) ||
-    start < 0 ||
-    end < start ||
-    end > source.length
-  ) {
-    return null;
-  }
-  return {
-    start,
-    end,
-    original: source.slice(start, end),
-    replacement: `(${generate(replacementNode, {}, source).code})`,
-    kind,
-    coord_unit: "utf16",
-  };
-}
-
-function replacePathWithLiteralNode(path, value) {
-  const replacementNode = literalNode(value);
-  if (!replacementNode) return false;
-  path.replaceWith(replacementNode);
-  path.skip();
-  return true;
-}
-
-function unwrapParenthesized(node) {
-  let cur = node;
-  while (cur?.type === "ParenthesizedExpression") cur = cur.expression;
-  return cur;
-}
-
-function isSafeStraightLineReference(declaratorPath, referencePath) {
-  if (
-    !Number.isInteger(declaratorPath.node.end) ||
-    !Number.isInteger(referencePath.node.start)
-  ) {
-    return false;
-  }
-  if (referencePath.node.start <= declaratorPath.node.end) return false;
-  if (
-    declaratorPath.getFunctionParent()?.node !==
-    referencePath.getFunctionParent()?.node
-  ) {
-    return false;
-  }
-
-  const declarationStatement = declaratorPath.getStatementParent();
-  const referenceStatement = referencePath.getStatementParent();
-  return Boolean(
-    declarationStatement &&
-      referenceStatement &&
-      declarationStatement.parentPath?.node ===
-        referenceStatement.parentPath?.node,
-  );
-}
-
-function isShorthandReference(referencePath) {
-  const parent = referencePath.parentPath;
-  return (
-    parent?.isObjectProperty() &&
-    parent.node.shorthand &&
-    parent.node.value === referencePath.node
-  );
-}
-
-function isBindingWrite(referencePath) {
-  const parent = referencePath.parentPath;
-  if (!parent) return false;
-  if (parent.isAssignmentExpression() && parent.node.left === referencePath.node)
-    return true;
-  if (parent.isAssignmentPattern() && parent.node.left === referencePath.node)
-    return true;
-  if (parent.isUpdateExpression()) return true;
-  if (parent.isUnaryExpression() && parent.node.operator === "delete")
-    return true;
-  return isPatternTargetPath(referencePath);
-}
-
-function isNonExpressionReference(referencePath) {
-  const parent = referencePath.parentPath;
-  if (!parent) return true;
-  if (
-    parent.isExportSpecifier() &&
-    (parent.node.local === referencePath.node ||
-      parent.node.exported === referencePath.node)
-  ) {
-    return true;
-  }
-  if (
-    parent.isExportDefaultSpecifier() &&
-    parent.node.exported === referencePath.node
-  ) {
-    return true;
-  }
-  if (
-    parent.isExportNamespaceSpecifier() &&
-    parent.node.exported === referencePath.node
-  ) {
-    return true;
-  }
-  if (parent.isLabeledStatement() && parent.node.label === referencePath.node)
-    return true;
-  if (parent.isBreakStatement() && parent.node.label === referencePath.node)
-    return true;
-  if (parent.isContinueStatement() && parent.node.label === referencePath.node)
-    return true;
-  if (
-    parent.isMetaProperty() &&
-    (parent.node.meta === referencePath.node ||
-      parent.node.property === referencePath.node)
-  ) {
-    return true;
-  }
-  if (parent.isPrivateName() && parent.node.id === referencePath.node)
-    return true;
-  if (
-    parent.isObjectProperty() &&
-    parent.node.key === referencePath.node &&
-    !parent.node.computed
-  ) {
-    return true;
-  }
-  return false;
-}
+const isShorthandRef = (r) =>
+  Boolean(r.parentPath?.isObjectProperty() && r.parentPath.node.shorthand && r.parentPath.node.value === r.node);
 
 function isPatternTargetPath(path) {
   let child = path;
-  let parent = path.parentPath;
-  while (parent) {
-    if (
-      parent.isParenthesizedExpression() &&
-      parent.node.expression === child.node
-    ) {
-      child = parent;
-      parent = parent.parentPath;
-      continue;
-    }
-    if (parent.isAssignmentPattern()) {
-      if (parent.node.left !== child.node) return false;
-      child = parent;
-      parent = parent.parentPath;
-      continue;
-    }
-    if (parent.isRestElement()) {
-      if (parent.node.argument !== child.node) return false;
-      child = parent;
-      parent = parent.parentPath;
-      continue;
-    }
-    if (parent.isArrayPattern()) {
-      if (!parent.node.elements.includes(child.node)) return false;
-      child = parent;
-      parent = parent.parentPath;
-      continue;
-    }
-    if (parent.isObjectPattern()) {
-      if (!parent.node.properties.includes(child.node)) return false;
-      child = parent;
-      parent = parent.parentPath;
-      continue;
-    }
-    if (parent.isObjectProperty()) {
-      if (parent.node.key === child.node && parent.node.computed) return false;
-      if (parent.node.value !== child.node) return false;
-      child = parent;
-      parent = parent.parentPath;
-      continue;
-    }
-    if (parent.isAssignmentExpression() && parent.node.left === child.node)
-      return true;
-    if (
-      (parent.isForInStatement() || parent.isForOfStatement()) &&
-      parent.node.left === child.node
-    ) {
-      return true;
-    }
-    return false;
+  for (let p = path.parentPath; p; child = p, p = p.parentPath) {
+    const n = p.node, cn = child.node;
+    if (p.isParenthesizedExpression() && n.expression === cn) continue;
+    if (p.isAssignmentPattern()) { if (n.left === cn) continue; return false; }
+    if (p.isRestElement()) { if (n.argument === cn) continue; return false; }
+    if (p.isArrayPattern()) { if (n.elements.includes(cn)) continue; return false; }
+    if (p.isObjectPattern()) { if (n.properties.includes(cn)) continue; return false; }
+    if (p.isObjectProperty()) { if (!(n.key === cn && n.computed) && n.value === cn) continue; return false; }
+    return Boolean((p.isAssignmentExpression() || p.isForInStatement() || p.isForOfStatement()) && n.left === cn);
   }
   return false;
 }
 
-function safeArrayMemberPath(referencePath) {
-  const parent = referencePath.parentPath;
-  if (
-    !parent?.isMemberExpression() ||
-    parent.node.object !== referencePath.node ||
-    !parent.node.computed
-  ) {
-    return null;
-  }
-  return parent;
-}
-
-function constantArrayIndex(node) {
-  const evaluated = evaluateLiteral(node);
-  if (
-    !evaluated.ok ||
-    typeof evaluated.value !== "number" ||
-    !Number.isSafeInteger(evaluated.value) ||
-    evaluated.value < 0
-  ) {
-    return null;
-  }
-  return evaluated.value;
-}
-
-function isUnsafeArrayMemberUse(memberPath) {
-  if (isPatternTargetPath(memberPath)) return true;
-  const parent = memberPath.parentPath;
-  if (!parent) return false;
-  if (parent.isAssignmentExpression() && parent.node.left === memberPath.node)
-    return true;
-  if (parent.isAssignmentPattern() && parent.node.left === memberPath.node)
-    return true;
-  if (parent.isUpdateExpression()) return true;
-  if (parent.isUnaryExpression() && parent.node.operator === "delete")
-    return true;
-  if (
-    (parent.isForInStatement() || parent.isForOfStatement()) &&
-    parent.node.left === memberPath.node
-  ) {
-    return true;
-  }
-  if (
-    (parent.isCallExpression() || parent.isNewExpression()) &&
-    parent.node.callee === memberPath.node
-  ) {
-    return true;
-  }
-  return (
-    parent.isTaggedTemplateExpression() && parent.node.tag === memberPath.node
+function isWriteSite(path) {
+  const p = path.parentPath;
+  if (!p) return false;
+  return Boolean(
+    ((p.isAssignmentExpression() || p.isAssignmentPattern()) && p.node.left === path.node) ||
+      p.isUpdateExpression() ||
+      (p.isUnaryExpression() && p.node.operator === "delete") ||
+      isPatternTargetPath(path),
   );
 }
 
-function hasTransformationOverlap(node, transformations) {
-  if (!Number.isInteger(node?.start) || !Number.isInteger(node?.end))
-    return true;
-  return transformations.some(
-    (change) => node.start < change.end && change.start < node.end,
+function isUnsafeArrayMemberUse(mp) {
+  if (isWriteSite(mp)) return true;
+  const p = mp.parentPath;
+  if (!p) return false;
+  const n = p.node, mn = mp.node;
+  return Boolean(
+    ((p.isForInStatement() || p.isForOfStatement()) && n.left === mn) ||
+      ((p.isCallExpression() || p.isNewExpression()) && n.callee === mn) ||
+      (p.isTaggedTemplateExpression() && n.tag === mn),
   );
 }
 
-function filterNonOverlapping(sortedTransformations) {
-  const kept = [];
-  let lastEnd = -1;
-  for (const change of sortedTransformations) {
-    if (change.start >= lastEnd) {
-      kept.push(change);
-      lastEnd = change.end;
-    }
-  }
-  return kept;
-}
-
-function applyTransformations(source, transformations) {
-  let code = source;
-  for (let i = transformations.length - 1; i >= 0; i -= 1) {
-    const change = transformations[i];
-    code =
-      code.slice(0, change.start) + change.replacement + code.slice(change.end);
-  }
-  return code;
+function isNonExprRef(r) {
+  const p = r.parentPath;
+  if (!p) return true;
+  const n = p.node, rn = r.node;
+  return Boolean(
+    (p.isExportSpecifier() && (n.local === rn || n.exported === rn)) ||
+      ((p.isExportDefaultSpecifier() || p.isExportNamespaceSpecifier()) && n.exported === rn) ||
+      ((p.isLabeledStatement() || p.isBreakStatement() || p.isContinueStatement()) && n.label === rn) ||
+      (p.isMetaProperty() && (n.meta === rn || n.property === rn)) ||
+      (p.isPrivateName() && n.id === rn) ||
+      (p.isObjectProperty() && n.key === rn && !n.computed),
+  );
 }
 
 function createsDirective(path, value) {
   if (typeof value !== "string") return false;
-  let statementPath = path.parentPath;
-  while (statementPath?.isParenthesizedExpression()) {
-    statementPath = statementPath.parentPath;
-  }
-  if (!statementPath?.isExpressionStatement()) return false;
-  const containerPath = statementPath.parentPath;
-  const container = containerPath?.node;
-  if (
-    !container ||
-    (container.type !== "Program" && !isFunctionBody(containerPath))
-  ) {
-    return false;
-  }
-
-  const index = container.body.indexOf(statementPath.node);
-  if (index < 0) return false;
-  for (let i = 0; i < index; i += 1) {
-    const statement = container.body[i];
-    if (
-      statement.type !== "ExpressionStatement" ||
-      statement.expression.type !== "StringLiteral"
-    ) {
-      return false;
-    }
+  let stmt = path.parentPath;
+  while (stmt?.isParenthesizedExpression()) stmt = stmt.parentPath;
+  if (!stmt?.isExpressionStatement()) return false;
+  const cp = stmt.parentPath, c = cp?.node;
+  const isFnBody = cp?.isBlockStatement() && FUNC_BODY_PARENTS.has(cp.parentPath?.node?.type) && cp.parentPath.node.body === c;
+  if (!c || (c.type !== "Program" && !isFnBody)) return false;
+  const idx = c.body.indexOf(stmt.node);
+  if (idx < 0) return false;
+  for (let i = 0; i < idx; i += 1) {
+    if (c.body[i].type !== "ExpressionStatement" || c.body[i].expression.type !== "StringLiteral") return false;
   }
   return true;
 }
 
-function isFunctionBody(path) {
-  if (!path?.isBlockStatement()) return false;
-  const parent = path.parentPath?.node;
-  return (
-    [
-      "FunctionDeclaration",
-      "FunctionExpression",
-      "ArrowFunctionExpression",
-      "ObjectMethod",
-      "ClassMethod",
-      "ClassPrivateMethod",
-    ].includes(parent?.type) && parent.body === path.node
-  );
-}
-
 function transformationKind(node, value) {
   if (typeof value === "string") return "literal-string";
-  if (node.type === "ParenthesizedExpression") {
-    return transformationKind(node.expression, value);
-  }
-  if (node.type === "UnaryExpression" && node.operator === "!") {
-    return "literal-boolean";
-  }
-  if (node.type === "UnaryExpression" && node.operator === "~") {
-    return "literal-bitwise";
-  }
-  if (
-    node.type === "LogicalExpression" ||
-    ["<", "<=", ">", ">=", "==", "!=", "===", "!=="].includes(node.operator)
-  ) {
-    return "literal-boolean";
-  }
-  if (
-    node.type === "BinaryExpression" &&
-    ["<<", ">>", ">>>", "&", "|", "^"].includes(node.operator)
-  ) {
-    return "literal-bitwise";
-  }
-  return "literal-arithmetic";
+  if (node.type === "ParenthesizedExpression") return transformationKind(node.expression, value);
+  if (node.type === "UnaryExpression" && node.operator === "!") return "literal-boolean";
+  if (node.type === "UnaryExpression" && node.operator === "~") return "literal-bitwise";
+  if (node.type === "LogicalExpression" || BOOL_BIN_OPS.has(node.operator)) return "literal-boolean";
+  return node.type === "BinaryExpression" && BIT_BIN_OPS.has(node.operator) ? "literal-bitwise" : "literal-arithmetic";
 }
 
 function evaluateLiteral(node) {
   switch (node?.type) {
-    case "NumericLiteral":
-    case "StringLiteral":
-    case "BooleanLiteral":
-      return { ok: true, value: node.value };
-    case "NullLiteral":
-      return { ok: true, value: null };
-    case "ParenthesizedExpression":
-      return evaluateLiteral(node.expression);
+    case "NumericLiteral": case "StringLiteral": case "BooleanLiteral": return { ok: true, value: node.value };
+    case "NullLiteral": return { ok: true, value: null };
+    case "ParenthesizedExpression": return evaluateLiteral(node.expression);
     case "UnaryExpression": {
-      const argument = evaluateLiteral(node.argument);
-      if (!argument.ok) return argument;
-      switch (node.operator) {
-        case "!":
-          return { ok: true, value: !argument.value };
-        case "~":
-          return { ok: true, value: ~argument.value };
-        case "+":
-          return { ok: true, value: +argument.value };
-        case "-":
-          return { ok: true, value: -argument.value };
-        default:
-          return { ok: false };
-      }
+      const fn = UNARY_OPS[node.operator], arg = fn ? evaluateLiteral(node.argument) : null;
+      return arg?.ok ? { ok: true, value: fn(arg.value) } : { ok: false };
     }
-    case "BinaryExpression":
-      if (!FOLDABLE_BINARY_OPERATORS.has(node.operator)) return { ok: false };
-      return evaluateBinary(node);
-    case "LogicalExpression":
-      return evaluateLogical(node);
-    default:
-      return { ok: false };
-  }
-}
-
-function evaluateBinary(node) {
-  const left = evaluateLiteral(node.left);
-  const right = evaluateLiteral(node.right);
-  if (!left.ok || !right.ok) return { ok: false };
-
-  try {
-    switch (node.operator) {
-      case "+":
-        return { ok: true, value: left.value + right.value };
-      case "-":
-        return { ok: true, value: left.value - right.value };
-      case "*":
-        return { ok: true, value: left.value * right.value };
-      case "/":
-        return { ok: true, value: left.value / right.value };
-      case "%":
-        return { ok: true, value: left.value % right.value };
-      case "**":
-        return { ok: true, value: left.value ** right.value };
-      case "<<":
-        return { ok: true, value: left.value << right.value };
-      case ">>":
-        return { ok: true, value: left.value >> right.value };
-      case ">>>":
-        return { ok: true, value: left.value >>> right.value };
-      case "&":
-        return { ok: true, value: left.value & right.value };
-      case "|":
-        return { ok: true, value: left.value | right.value };
-      case "^":
-        return { ok: true, value: left.value ^ right.value };
-      case "<":
-        return { ok: true, value: left.value < right.value };
-      case "<=":
-        return { ok: true, value: left.value <= right.value };
-      case ">":
-        return { ok: true, value: left.value > right.value };
-      case ">=":
-        return { ok: true, value: left.value >= right.value };
-      case "==":
-        return { ok: true, value: left.value == right.value };
-      case "!=":
-        return { ok: true, value: left.value != right.value };
-      case "===":
-        return { ok: true, value: left.value === right.value };
-      case "!==":
-        return { ok: true, value: left.value !== right.value };
-      default:
-        return { ok: false };
+    case "BinaryExpression": {
+      const fn = BIN_OPS[node.operator];
+      if (!fn) return { ok: false };
+      const l = evaluateLiteral(node.left), r = l.ok ? evaluateLiteral(node.right) : l;
+      if (!l.ok || !r.ok) return { ok: false };
+      try { return { ok: true, value: fn(l.value, r.value) }; } catch { return { ok: false }; }
     }
-  } catch {
-    return { ok: false };
+    case "LogicalExpression": {
+      const l = evaluateLiteral(node.left);
+      if (!l.ok) return { ok: false };
+      if ((node.operator === "&&" && !l.value) || (node.operator === "||" && l.value) || (node.operator === "??" && l.value != null)) return l;
+      const r = evaluateLiteral(node.right);
+      return r.ok ? r : { ok: false };
+    }
+    default: return { ok: false };
   }
 }
 
-function evaluateLogical(node) {
-  const left = evaluateLiteral(node.left);
-  if (!left.ok) return { ok: false };
-
-  if (node.operator === "&&" && !left.value) return left;
-  if (node.operator === "||" && left.value) return left;
-  if (
-    node.operator === "??" &&
-    left.value !== null &&
-    left.value !== undefined
-  ) {
-    return left;
-  }
-
-  const right = evaluateLiteral(node.right);
-  return right.ok ? right : { ok: false };
-}
-
-function literalNode(value) {
-  if (value === null) return t.nullLiteral();
-  if (typeof value === "boolean") return t.booleanLiteral(value);
-  if (typeof value === "string") return t.stringLiteral(value);
-  if (
-    typeof value === "number" &&
-    Number.isFinite(value) &&
-    !Object.is(value, -0)
-  ) {
-    return t.numericLiteral(value);
-  }
-  return null;
+function literalNode(v) {
+  if (v === null) return t.nullLiteral();
+  if (typeof v === "boolean") return t.booleanLiteral(v);
+  if (typeof v === "string") return t.stringLiteral(v);
+  return typeof v === "number" && Number.isFinite(v) && !Object.is(v, -0) ? t.numericLiteral(v) : null;
 }

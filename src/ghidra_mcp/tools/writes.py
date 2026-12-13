@@ -6,6 +6,8 @@ import re
 from typing import Any
 import uuid
 
+from ghidra_mcp.tools._address import parse_address as _address
+
 from .. import evidence_store as _evidence_store
 from .. import search_index
 from ..patch_journal import PatchJournal, get_patch_journal
@@ -14,11 +16,41 @@ from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
 from .navigation import ToolInputError
 
+_DEOBF_LOGICAL_KINDS = frozenset({"logical", "cfg", "cff", "state", "state_transition", "dispatcher", "note"})
+_DEOBF_PHYSICAL_KINDS = frozenset({"physical", "indirect", "computed_jump", "jump_table", "indirect_branch"})
+_DEOBF_LOGICAL_ORIGINS = frozenset({"static_cff", "ghidra_listing"})
+_DEOBF_PHYSICAL_ORIGINS = frozenset({"static_indirect_table", "dynamic_trace"})
+_INDIRECT_BRANCH_MNEMONICS = frozenset({
+    "br", "braa", "brab", "braaz", "brabz", "blr", "blraa", "blrab", "blraaz", "blrabz",
+    "bx", "blx", "jmp", "call", "callq", "jalr", "jr",
+})
+_JUMP_TABLE_MNEMONICS = frozenset({"tbb", "tbh", "tbb.w", "tbh.w"})
+_PC_WRITE_MNEMONICS = frozenset({"ldr", "ldr.w", "mov", "mov.w", "add", "add.w"})
+_DEOBF_NOTE_PREFIX = "[deobf] logical CFG edge -> "
+_DEOBF_MAX_RUN_INSNS = 4096
+_MAX_BATCH_FUNCTION_CREATE = 4096
+_REC_COMPUTED_JUMP, _REC_LOGICAL_NOTE, _REC_DISASSEMBLY, _REC_BODY_EXPANSION = (
+    "COMPUTED_JUMP", "LOGICAL_NOTE", "DISASSEMBLY", "BODY_EXPANSION",
+)
+
+
+class _EmptyBatchRollback(Exception):
+    pass
+
+
+def _call(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
+    fn = getattr(obj, attr, None) if obj is not None else None
+    if not callable(fn):
+        return default
+    try:
+        return fn(*args)
+    except Exception:
+        return default
+
 
 def _user_defined_source() -> Any:
     try:
         from ghidra.program.model.symbol import SourceType
-
         return SourceType.USER_DEFINED
     except ImportError:
         return "USER_DEFINED"
@@ -27,41 +59,32 @@ def _user_defined_source() -> Any:
 def _computed_jump_ref_type() -> Any:
     try:
         from ghidra.program.model.symbol import RefType
-
         return RefType.COMPUTED_JUMP
     except ImportError:
         return "COMPUTED_JUMP"
 
 
 def _comment_type(value: str) -> Any:
+    upper = value.upper()
     try:
         from ghidra.program.model.listing import CommentType
     except ImportError:
-        upper = value.upper()
         if upper not in {"EOL", "PRE", "POST", "PLATE", "REPEATABLE"}:
             raise ToolInputError("kind 必须是 eol、pre、post、plate 或 repeatable")
         return upper
-
     try:
-        return getattr(CommentType, value.upper())
+        return getattr(CommentType, upper)
     except AttributeError as error:
         raise ToolInputError("kind 必须是 eol、pre、post、plate 或 repeatable") from error
 
 
 def _address_set(start: Any, end: Any) -> Any:
     from ghidra.program.model.address import AddressSet
-
     return AddressSet(start, end)
 
 
 def _body_ranges(body: Any) -> list[dict[str, str]]:
-    return [
-        {"start": str(address_range.getMinAddress()), "end": str(address_range.getMaxAddress())}
-        for address_range in body.getAddressRanges()
-    ]
-
-
-from ghidra_mcp.tools._address import parse_address as _address
+    return [{"start": str(r.getMinAddress()), "end": str(r.getMaxAddress())} for r in body.getAddressRanges()]
 
 
 def _name(value: str) -> str:
@@ -71,19 +94,35 @@ def _name(value: str) -> str:
     return name
 
 
-def _get_program_generation(program_id: str) -> int:
+def _gen_get(program_id: str) -> int:
     fn = getattr(search_index, "get_program_generation", None)
-    if callable(fn):
-        return int(fn(program_id))
-    return 0
+    return int(fn(program_id)) if callable(fn) else 0
 
 
-def _bump_program_generation(program_id: str) -> int:
+def _gen_bump(program_id: str) -> int:
     fn = getattr(search_index, "bump_program_generation", None)
     if callable(fn):
         res = fn(program_id)
-        return int(res) if res is not None else _get_program_generation(program_id)
+        return int(res) if res is not None else _gen_get(program_id)
     return 0
+
+
+def _save_program(workspace: Any, program_id: str, **kwargs: Any) -> None:
+    try:
+        workspace.save(program_id, **kwargs)
+    except TypeError:
+        workspace.save(program_id)
+
+
+def _sync_search_index(workspace: Any, program_id: str, callback: Any) -> bool:
+    db_path = _call(workspace, "search_index_path", program_id)
+    if db_path is None or not db_path.is_file():
+        return True
+    lock_fn = getattr(workspace, "search_index_lock", None)
+    if callable(lock_fn):
+        with lock_fn(program_id):
+            return bool(callback(db_path))
+    return bool(callback(db_path))
 
 
 @contextmanager
@@ -105,52 +144,51 @@ def _parse_int_address(raw: Any) -> int | None:
     if isinstance(raw, int):
         return raw if raw >= 0 else None
     if isinstance(raw, str):
-        text = raw.strip()
+        text = raw.strip().rsplit(":", 1)[-1].strip()
         if not text:
             return None
-        if ":" in text:
-            text = text.rsplit(":", 1)[-1].strip()
         try:
-            val = int(text, 16) if text.lower().startswith("0x") else int(text, 16)
+            val = int(text, 16)
             return val if val >= 0 else None
         except ValueError:
             return None
     return None
 
 
+def _address_offset(resolved: Any) -> int | None:
+    if callable(get_offset := getattr(resolved, "getOffset", None)):
+        return int(get_offset())
+    try:
+        return int(str(resolved).strip().rsplit(":", 1)[-1], 16)
+    except ValueError:
+        return None
+
+
 def _offset_to_addr(api: Any, program: Any, offset: int) -> Any:
-    addr = api.toAddr(f"0x{offset:x}")
-    if addr is not None:
+    if (addr := api.toAddr(f"0x{offset:x}")) is not None:
         return addr
-    get_af = getattr(program, "getAddressFactory", None)
-    if callable(get_af):
-        space = get_af().getDefaultAddressSpace()
-        return space.getAddress(offset)
+    if callable(get_af := getattr(program, "getAddressFactory", None)):
+        return get_af().getDefaultAddressSpace().getAddress(offset)
     raise ToolInputError("无法解析目标地址")
 
 
-def _image_base_offset(program: Any) -> int:
-    get_base = getattr(program, "getImageBase", None)
-    if callable(get_base):
-        base = get_base()
-        if base is not None:
-            parsed = _address_offset(base)
-            if parsed is not None:
-                return parsed
-    return 0
-
-
 def _read_memory_bytes(api: Any, memory: Any, start_addr: Any, length: int) -> bytes:
-    get_bytes_api = getattr(api, "getBytes", None)
-    if callable(get_bytes_api):
-        raw = get_bytes_api(start_addr, length)
-        return bytes(int(b) & 0xFF for b in raw)
-    get_bytes_mem = getattr(memory, "getBytes", None)
-    if callable(get_bytes_mem):
+    if callable(get_api := getattr(api, "getBytes", None)):
+        return bytes(int(b) & 0xFF for b in get_api(start_addr, length))
+    if callable(get_mem := getattr(memory, "getBytes", None)):
         buf = bytearray(length)
-        get_bytes_mem(start_addr, buf)
+        get_mem(start_addr, buf)
         return bytes(buf)
     return b"\x00" * length
+
+
+def _clear_code_units_range(listing: Any, start_addr: Any, end_addr: Any) -> None:
+    if not callable(clear_fn := getattr(listing, "clearCodeUnits", None)):
+        return
+    get_cu = getattr(listing, "getCodeUnitContaining", None)
+    first = get_cu(start_addr) if callable(get_cu) else None
+    last = get_cu(end_addr) if callable(get_cu) else None
+    clear_fn(first.getMinAddress() if first is not None else start_addr, last.getMaxAddress() if last is not None else end_addr, False)
 
 
 def _decode_patch_bytes(region: dict[str, Any]) -> bytes:
@@ -178,157 +216,74 @@ def _decode_patch_bytes(region: dict[str, Any]) -> bytes:
 
 
 def _extract_ghidra_blocks_meta(program: Any) -> list[dict[str, Any]]:
-    get_memory = getattr(program, "getMemory", None)
-    if not callable(get_memory):
-        return []
-    memory = get_memory()
-    get_blocks = getattr(memory, "getBlocks", None)
-    if not callable(get_blocks):
-        return []
     metas: list[dict[str, Any]] = []
-    for block in get_blocks():
-        start_off = _address_offset(block.getStart())
-        end_off = _address_offset(block.getEnd())
+    for block in _call(_call(program, "getMemory"), "getBlocks") or ():
+        start_off, end_off = _address_offset(block.getStart()), _address_offset(block.getEnd())
         if start_off is None or end_off is None:
             continue
-        size = end_off - start_off + 1
-        get_size = getattr(block, "getSize", None)
-        if callable(get_size):
-            try:
-                size = int(get_size())
-            except Exception:
-                pass
-        file_offset: int | None = None
-        get_sources = getattr(block, "getSourceInfos", None)
-        if callable(get_sources):
-            try:
-                sources = list(get_sources())
-                if sources:
-                    get_fo = getattr(sources[0], "getFileBytesOffset", None)
-                    if callable(get_fo):
-                        fo = int(get_fo())
-                        if fo >= 0:
-                            file_offset = fo
-            except Exception:
-                pass
-        if file_offset is None:
-            raw_fo = getattr(block, "file_offset", None)
-            if isinstance(raw_fo, int) and raw_fo >= 0:
-                file_offset = raw_fo
-        get_name = getattr(block, "getName", None)
-        metas.append(
-            {
-                "block": block,
-                "name": str(get_name()) if callable(get_name) else "",
-                "start": start_off,
-                "end": end_off,
-                "size": size,
-                "file_offset": file_offset,
-            }
+        raw_size = _call(block, "getSize")
+        size = int(raw_size) if raw_size is not None else (end_off - start_off + 1)
+        sources = list(_call(block, "getSourceInfos") or ())
+        fo = _call(sources[0], "getFileBytesOffset") if sources else None
+        file_offset = int(fo) if (fo is not None and int(fo) >= 0) else (
+            raw_fo if isinstance((raw_fo := getattr(block, "file_offset", None)), int) and raw_fo >= 0 else None
         )
+        metas.append({"block": block, "name": str(_call(block, "getName", default="")), "start": start_off, "end": end_off, "size": size, "file_offset": file_offset})
     return metas
 
 
-def _va_in_blocks(va: int, blocks_meta: list[dict[str, Any]]) -> bool:
-    return any(m["start"] <= va <= m["end"] for m in blocks_meta)
-
-
 def _translate_va_to_ghidra(
-    raw_va: int,
-    *,
-    is_relative_offset: bool,
-    segments: list[dict[str, Any]] | None,
-    module_base_int: int | None,
-    ghidra_image_base: int,
-    blocks_meta: list[dict[str, Any]],
+    raw_va: int, *, is_relative_offset: bool, segments: list[dict[str, Any]] | None,
+    module_base_int: int | None, ghidra_image_base: int, blocks_meta: list[dict[str, Any]],
 ) -> int:
-    """Translate dynamic VA or relative offset to Ghidra VA using segment-wise mapping."""
+    def _in_blocks(va: int) -> bool:
+        return any(m["start"] <= va <= m["end"] for m in blocks_meta)
 
+    seg_dicts = [s for s in (segments or ()) if isinstance(s, dict)]
     if is_relative_offset:
-        # Check if any segment matches by file_offset first.
-        if segments:
-            for seg in segments:
-                if not isinstance(seg, dict):
-                    continue
-                seg_fo = _parse_int_address(seg.get("file_offset"))
-                seg_sz = _parse_int_address(seg.get("size") if seg.get("size") is not None else seg.get("memsz"))
-                if seg_fo is not None and seg_sz is not None and seg_fo <= raw_va < seg_fo + seg_sz:
-                    delta = raw_va - seg_fo
-                    if seg.get("ghidra_vaddr") is not None:
-                        gv = _parse_int_address(seg["ghidra_vaddr"])
-                        if gv is not None:
-                            return gv + delta
-                    for bm in blocks_meta:
-                        if bm["file_offset"] is not None and bm["file_offset"] <= seg_fo < bm["file_offset"] + bm["size"]:
-                            return bm["start"] + (seg_fo - bm["file_offset"]) + delta
-        candidate = ghidra_image_base + raw_va
-        if _va_in_blocks(candidate, blocks_meta) or not _va_in_blocks(raw_va, blocks_meta):
-            return candidate
-        return raw_va
-
-    # Strategy 1: Segment-wise mapping (seg.ghidra_vaddr + (emu_vaddr - seg.emu_vaddr))
-    if segments:
-        for seg in segments:
-            if not isinstance(seg, dict):
-                continue
-            seg_emu_va = _parse_int_address(
-                seg.get("emu_vaddr") if seg.get("emu_vaddr") is not None else seg.get("vaddr")
-            )
-            seg_size = _parse_int_address(
-                seg.get("size") if seg.get("size") is not None else seg.get("memsz")
-            )
-            if seg_emu_va is None or seg_size is None or seg_size <= 0:
-                continue
-            if not (seg_emu_va <= raw_va < seg_emu_va + seg_size):
-                continue
-            delta = raw_va - seg_emu_va
-            # 1a. Explicit ghidra_vaddr on segment
-            if seg.get("ghidra_vaddr") is not None:
-                gv = _parse_int_address(seg["ghidra_vaddr"])
-                if gv is not None:
-                    return gv + delta
-            # 1b. Match Ghidra block by file_offset
+        for seg in seg_dicts:
             seg_fo = _parse_int_address(seg.get("file_offset"))
-            if seg_fo is not None:
+            seg_sz = _parse_int_address(seg.get("size") if seg.get("size") is not None else seg.get("memsz"))
+            if seg_fo is not None and seg_sz is not None and seg_fo <= raw_va < seg_fo + seg_sz:
+                delta = raw_va - seg_fo
+                if (gv := _parse_int_address(seg.get("ghidra_vaddr"))) is not None:
+                    return gv + delta
                 for bm in blocks_meta:
-                    bfo = bm["file_offset"]
-                    if bfo is not None and bfo == seg_fo:
-                        return bm["start"] + delta
-                for bm in blocks_meta:
-                    bfo = bm["file_offset"]
-                    if bfo is not None and bfo <= seg_fo < bfo + bm["size"]:
-                        return bm["start"] + (seg_fo - bfo) + delta
-            # 1c. Match Ghidra block by segment name
-            seg_name = str(seg.get("name") or "").strip().lower()
-            if seg_name:
-                for bm in blocks_meta:
-                    if bm["name"].strip().lower() == seg_name:
-                        return bm["start"] + delta
-            # 1d. Fallback via module_base delta
-            if module_base_int is not None and seg_emu_va >= module_base_int:
-                return ghidra_image_base + (seg_emu_va - module_base_int) + delta
-            # 1e. Fallback via ghidra_image_base + file_offset
-            if seg_fo is not None:
-                candidate = ghidra_image_base + seg_fo + delta
-                if _va_in_blocks(candidate, blocks_meta):
-                    return candidate
+                    if bm["file_offset"] is not None and bm["file_offset"] <= seg_fo < bm["file_offset"] + bm["size"]:
+                        return bm["start"] + (seg_fo - bm["file_offset"]) + delta
+        cand = ghidra_image_base + raw_va
+        return cand if (_in_blocks(cand) or not _in_blocks(raw_va)) else raw_va
 
-    # Strategy 2: module_base delta
-    if module_base_int is not None and raw_va >= module_base_int:
-        candidate = ghidra_image_base + (raw_va - module_base_int)
-        if _va_in_blocks(candidate, blocks_meta):
-            return candidate
+    for seg in seg_dicts:
+        seg_va = _parse_int_address(seg.get("emu_vaddr") if seg.get("emu_vaddr") is not None else seg.get("vaddr"))
+        seg_sz = _parse_int_address(seg.get("size") if seg.get("size") is not None else seg.get("memsz"))
+        if seg_va is None or seg_sz is None or seg_sz <= 0 or not (seg_va <= raw_va < seg_va + seg_sz):
+            continue
+        delta = raw_va - seg_va
+        if (gv := _parse_int_address(seg.get("ghidra_vaddr"))) is not None:
+            return gv + delta
+        if (seg_fo := _parse_int_address(seg.get("file_offset"))) is not None:
+            for bm in blocks_meta:
+                if bm["file_offset"] == seg_fo:
+                    return bm["start"] + delta
+            for bm in blocks_meta:
+                if bm["file_offset"] is not None and bm["file_offset"] <= seg_fo < bm["file_offset"] + bm["size"]:
+                    return bm["start"] + (seg_fo - bm["file_offset"]) + delta
+        if (seg_name := str(seg.get("name") or "").strip().lower()):
+            for bm in blocks_meta:
+                if bm["name"].strip().lower() == seg_name:
+                    return bm["start"] + delta
+        if module_base_int is not None and seg_va >= module_base_int:
+            return ghidra_image_base + (seg_va - module_base_int) + delta
+        if seg_fo is not None and _in_blocks(ghidra_image_base + seg_fo + delta):
+            return ghidra_image_base + seg_fo + delta
 
-    # Strategy 3: direct Ghidra VA
-    if _va_in_blocks(raw_va, blocks_meta):
+    if module_base_int is not None and raw_va >= module_base_int and _in_blocks(cand := ghidra_image_base + (raw_va - module_base_int)):
+        return cand
+    if _in_blocks(raw_va):
         return raw_va
-
-    # Strategy 4: relative offset fallback if ghidra_image_base > 0
-    if ghidra_image_base > 0:
-        candidate = ghidra_image_base + raw_va
-        if _va_in_blocks(candidate, blocks_meta):
-            return candidate
-
+    if ghidra_image_base > 0 and _in_blocks(cand := ghidra_image_base + raw_va):
+        return cand
     return raw_va
 
 
@@ -337,123 +292,41 @@ def _clean_jni_symbol_name(cls_name: str, method_name: str) -> str:
     if cls.startswith("L") and cls.endswith(";"):
         cls = cls[1:-1]
     cls = re.sub(r"[/$.]+", "_", cls).strip("_")
-    method = method_name.strip()
-    combined = f"{cls}_{method}" if cls else method
-    sanitized = re.sub(r"[^A-Za-z0-9_]", "_", combined)
-    sanitized = re.sub(r"_+", "_", sanitized).strip("_")
-    if not sanitized:
-        return "jni_native"
-    if sanitized[0].isdigit():
-        sanitized = f"jni_{sanitized}"
-    return sanitized
-
-
-def _invalidate_caches_after_write(workspace: Any, program_id: str, *, invalidate_mirror: bool) -> None:
-    if invalidate_mirror:
-        inv_mirror = getattr(workspace, "invalidate_memory_mirror", None)
-        if callable(inv_mirror):
-            try:
-                inv_mirror(program_id)
-            except Exception:
-                pass
-    inv_xref = getattr(workspace, "invalidate_xref_cache", None)
-    if callable(inv_xref):
-        try:
-            inv_xref(program_id)
-        except Exception:
-            pass
-
-
-def _address_offset(resolved: Any) -> int | None:
-    get_offset = getattr(resolved, "getOffset", None)
-    if callable(get_offset):
-        return int(get_offset())
-    text = str(resolved).strip()
-    if ":" in text:
-        text = text.rsplit(":", 1)[-1]
-    try:
-        return int(text, 16)
-    except ValueError:
-        return None
+    combined = f"{cls}_{method_name.strip()}" if cls else method_name.strip()
+    sanitized = re.sub(r"_+", "_", re.sub(r"[^A-Za-z0-9_]", "_", combined)).strip("_")
+    return "jni_native" if not sanitized else (f"jni_{sanitized}" if sanitized[0].isdigit() else sanitized)
 
 
 def _is_arm32_thumb_target(program: Any) -> bool:
-    """判断目标程序是否为 32 位 ARM（支持 Thumb interworking 奇地址）。"""
-
-    get_ptr_size = getattr(program, "getDefaultPointerSize", None)
-    ptr_size = int(get_ptr_size()) if callable(get_ptr_size) else None
+    get_ptr = getattr(program, "getDefaultPointerSize", None)
+    ptr_size = int(get_ptr()) if callable(get_ptr) else None
     if ptr_size is not None and ptr_size != 4:
         return False
-
-    get_language = getattr(program, "getLanguage", None)
-    language = get_language() if callable(get_language) else None
-    get_proc = getattr(language, "getProcessor", None) if language is not None else None
-    if callable(get_proc):
-        proc = str(get_proc()).strip().upper()
-        if proc == "ARM":
-            return True if ptr_size is None else ptr_size == 4
-        return False
-
-    lang_id = None
-    for candidate in (program, language):
-        if candidate is None:
-            continue
-        get_lid = getattr(candidate, "getLanguageID", None)
-        if callable(get_lid):
-            lang_id = get_lid()
-            if lang_id is not None:
-                break
-    if lang_id is not None:
-        lid = str(lang_id).strip().upper()
-        if lid.startswith(("AARCH64", "ARM64")):
-            return False
-        if lid == "ARM" or lid.startswith("ARM:") or "THUMB" in lid:
-            return True if ptr_size is None else ptr_size == 4
+    language = _call(program, "getLanguage")
+    if callable(get_proc := getattr(language, "getProcessor", None)):
+        return str(get_proc()).strip().upper() == "ARM"
+    for cand in (program, language):
+        if (lid := _call(cand, "getLanguageID")) is not None:
+            text = str(lid).strip().upper()
+            return not text.startswith(("AARCH64", "ARM64")) and (text == "ARM" or text.startswith("ARM:") or "THUMB" in text)
     return False
 
 
 def _align_thumb_address(api: Any, program: Any, resolved: Any, aligned_offset: int) -> Any:
-    """将 ARM32 Thumb 奇地址对齐到偶数入口地址（offset & ~1）。"""
-
-    get_new = getattr(resolved, "getNewAddress", None)
-    if callable(get_new):
-        return get_new(aligned_offset)
-    subtract = getattr(resolved, "subtract", None)
-    if callable(subtract):
-        return subtract(1)
-    to_addr = getattr(api, "toAddr", None)
-    if callable(to_addr):
-        addr = to_addr(f"0x{aligned_offset:x}")
-        if addr is not None:
-            return addr
-    get_af = getattr(program, "getAddressFactory", None)
-    if callable(get_af):
-        space = get_af().getDefaultAddressSpace()
-        return space.getAddress(aligned_offset)
-    return resolved
+    for obj, attr, arg in ((resolved, "getNewAddress", aligned_offset), (resolved, "subtract", 1), (api, "toAddr", f"0x{aligned_offset:x}")):
+        if callable(fn := getattr(obj, attr, None)) and (res := fn(arg)) is not None:
+            return res
+    return get_af().getDefaultAddressSpace().getAddress(aligned_offset) if callable(get_af := getattr(program, "getAddressFactory", None)) else resolved
 
 
 def _set_thumb_tmode(program: Any, address: Any) -> bool:
-    """在 ARM32 Thumb 入口地址设置 ProgramContext 的 TMode=1；mock 缺少接口时静默跳过。"""
-
-    get_ctx = getattr(program, "getProgramContext", None)
-    if not callable(get_ctx):
+    ctx = _call(program, "getProgramContext")
+    get_reg, set_val = getattr(ctx, "getRegister", None), getattr(ctx, "setValue", None)
+    if not callable(get_reg) or not callable(set_val) or (tmode := get_reg("TMode")) is None:
         return False
-    ctx = get_ctx()
-    if ctx is None:
-        return False
-    get_reg = getattr(ctx, "getRegister", None)
-    set_val = getattr(ctx, "setValue", None)
-    if not callable(get_reg) or not callable(set_val):
-        return False
-    tmode = get_reg("TMode")
-    if tmode is None:
-        return False
-    value: Any = 1
     try:
         from java.math import BigInteger
-
-        value = BigInteger.ONE
+        value: Any = BigInteger.ONE
     except Exception:
         value = 1
     try:
@@ -468,115 +341,34 @@ def _set_thumb_tmode(program: Any, address: Any) -> bool:
         return False
 
 
-# ---------------------------------------------------------------------------
-# apply_deobfuscation helpers: logical vs physical edge separation, Thumb
-# normalization, best-effort disassembly and non-overlapping body expansion.
-# ---------------------------------------------------------------------------
-
-_DEOBF_LOGICAL_KINDS = frozenset(
-    {"logical", "cfg", "cff", "state", "state_transition", "dispatcher", "note"}
-)
-_DEOBF_PHYSICAL_KINDS = frozenset(
-    {"physical", "indirect", "computed_jump", "jump_table", "indirect_branch"}
-)
-# Edge ``origin`` values emitted by ollvm_strip.Edge.to_dict().
-_DEOBF_LOGICAL_ORIGINS = frozenset({"static_cff", "ghidra_listing"})
-_DEOBF_PHYSICAL_ORIGINS = frozenset({"static_indirect_table", "dynamic_trace"})
-_INDIRECT_BRANCH_MNEMONICS = frozenset(
-    {
-        "br", "braa", "brab", "braaz", "brabz",
-        "blr", "blraa", "blrab", "blraaz", "blrabz",
-        "bx", "blx", "jmp", "call", "callq", "jalr", "jr",
-    }
-)
-_JUMP_TABLE_MNEMONICS = frozenset({"tbb", "tbh", "tbb.w", "tbh.w"})
-_PC_WRITE_MNEMONICS = frozenset({"ldr", "ldr.w", "mov", "mov.w", "add", "add.w"})
-_DEOBF_NOTE_PREFIX = "[deobf] logical CFG edge -> "
-_DEOBF_MAX_RUN_INSNS = 4096
-
-# Journal record kinds stored in ``added_refs`` (missing ref_type == COMPUTED_JUMP for old records).
-_REC_COMPUTED_JUMP = "COMPUTED_JUMP"
-_REC_LOGICAL_NOTE = "LOGICAL_NOTE"
-_REC_DISASSEMBLY = "DISASSEMBLY"
-_REC_BODY_EXPANSION = "BODY_EXPANSION"
-
-
 def _edge_kind_hint(item: dict[str, Any], source_list: str) -> str | None:
-    """Caller-declared edge kind: ``"logical"``, ``"physical"`` or ``None`` (unknown)."""
-
     for key in ("edge_kind", "kind", "edge_type"):
-        raw = item.get(key)
-        if isinstance(raw, str) and raw.strip():
-            norm = raw.strip().lower()
+        if isinstance((raw := item.get(key)), str) and (norm := raw.strip().lower()):
             if norm in _DEOBF_LOGICAL_KINDS:
                 return "logical"
             if norm in _DEOBF_PHYSICAL_KINDS:
                 return "physical"
     if item.get("state_value") is not None:
         return "logical"
-    origin = item.get("origin")
-    if isinstance(origin, str):
+    if isinstance((origin := item.get("origin")), str):
         norm_origin = origin.strip().lower()
         if norm_origin in _DEOBF_LOGICAL_ORIGINS:
             return "logical"
         if norm_origin in _DEOBF_PHYSICAL_ORIGINS:
             return "physical"
-    if source_list == "indirect_branches":
-        return "physical"
-    if any(item.get(k) is not None for k in ("br_addr", "br_offset")):
+    if source_list == "indirect_branches" or any(item.get(k) is not None for k in ("br_addr", "br_offset")):
         return "physical"
     return None
 
 
-def _instruction_at(program: Any, address: Any) -> Any | None:
-    get_listing = getattr(program, "getListing", None)
-    listing = get_listing() if callable(get_listing) else None
-    get_insn = getattr(listing, "getInstructionAt", None) if listing is not None else None
-    if not callable(get_insn):
-        return None
-    try:
-        return get_insn(address)
-    except Exception:
-        return None
-
-
-def _can_query_instructions(program: Any) -> bool:
-    get_listing = getattr(program, "getListing", None)
-    listing = get_listing() if callable(get_listing) else None
-    return listing is not None and callable(getattr(listing, "getInstructionAt", None))
-
-
 def _is_indirect_branch_insn(insn: Any) -> bool:
-    """True when ``insn`` is a register/memory-indirect jump or call (physical computed target)."""
-
-    get_flow = getattr(insn, "getFlowType", None)
-    flow = None
-    if callable(get_flow):
-        try:
-            flow = get_flow()
-        except Exception:
-            flow = None
-    if flow is not None:
-        is_computed = getattr(flow, "isComputed", None)
-        is_jump = getattr(flow, "isJump", None)
-        is_call = getattr(flow, "isCall", None)
-        try:
-            if callable(is_computed) and is_computed() and (
-                (callable(is_jump) and is_jump()) or (callable(is_call) and is_call())
-            ):
-                return True
-        except Exception:
-            pass
-    get_mn = getattr(insn, "getMnemonicString", None)
+    flow = _call(insn, "getFlowType")
+    if flow is not None and _call(flow, "isComputed") and (_call(flow, "isJump") or _call(flow, "isCall")):
+        return True
     text = str(insn)
-    try:
-        mnemonic = str(get_mn()) if callable(get_mn) else text.split(None, 1)[0]
-    except Exception:
-        mnemonic = text.split(None, 1)[0] if text.strip() else ""
+    mnemonic = str(_call(insn, "getMnemonicString") or (text.split(None, 1)[0] if text.strip() else ""))
     mn = mnemonic.strip().lower()
-    ops = text[len(mnemonic):].strip().lower() if text.startswith(mnemonic) else ""
-    if not ops and " " in text:
-        ops = text.split(None, 1)[1].strip().lower()
+    ops = text[len(mnemonic):].strip().lower() if text.startswith(mnemonic) else (text.split(None, 1)[1].strip().lower() if " " in text else "")
     if mn in _JUMP_TABLE_MNEMONICS:
         return True
     if mn in _INDIRECT_BRANCH_MNEMONICS:
@@ -584,51 +376,24 @@ def _is_indirect_branch_insn(insn: Any) -> bool:
             return False
         first = ops.split(",", 1)[0].strip()
         return not ("0x" in first or first.startswith("#") or first[:1].isdigit())
-    if mn in _PC_WRITE_MNEMONICS and ops:
-        return ops.split(",", 1)[0].strip() == "pc"
-    return False
-
-
-def _normalize_thumb_addr(api: Any, program: Any, address: Any, *, is_thumb: bool) -> tuple[Any, bool]:
-    """Clear the Thumb interworking bit (``addr & ~1``) on 32-bit ARM; returns (address, was_odd)."""
-
-    if not is_thumb:
-        return address, False
-    offset = _address_offset(address)
-    if offset is None or not offset & 1:
-        return address, False
-    return _align_thumb_address(api, program, address, offset & ~1), True
+    return mn in _PC_WRITE_MNEMONICS and bool(ops) and ops.split(",", 1)[0].strip() == "pc"
 
 
 def _get_comment_text(listing: Any, address: Any, comment_type: Any) -> str | None:
-    get_comment = getattr(listing, "getComment", None)
-    if not callable(get_comment):
+    if not callable(get_comment := getattr(listing, "getComment", None)):
         return None
     for args in ((comment_type, address), (address, comment_type)):
         try:
             value = get_comment(*args)
+            return str(value) if value is not None else None
         except Exception:
             continue
-        return str(value) if value is not None else None
     return None
 
 
-def _function_manager(program: Any) -> Any | None:
-    get_fm = getattr(program, "getFunctionManager", None)
-    return get_fm() if callable(get_fm) else None
-
-
 def _function_containing(program: Any, api: Any, address: Any) -> Any | None:
-    fm = _function_manager(program)
-    getter = getattr(fm, "getFunctionContaining", None) if fm is not None else None
-    if not callable(getter):
-        getter = getattr(api, "getFunctionContaining", None)
-    if not callable(getter):
-        return None
-    try:
-        return getter(address)
-    except Exception:
-        return None
+    fm = _call(program, "getFunctionManager")
+    return _call(fm, "getFunctionContaining", address) if (fm is not None and callable(getattr(fm, "getFunctionContaining", None))) else _call(api, "getFunctionContaining", address)
 
 
 def _same_function(a: Any, b: Any) -> bool:
@@ -642,123 +407,56 @@ def _same_function(a: Any, b: Any) -> bool:
         return False
 
 
-def _body_contains(body: Any, address: Any) -> bool:
-    contains = getattr(body, "contains", None)
-    if not callable(contains):
-        return False
-    try:
-        return bool(contains(address))
-    except Exception:
-        return False
-
-
-def _instruction_after(listing: Any, address: Any) -> Any | None:
-    getter = getattr(listing, "getInstructionAfter", None)
-    if not callable(getter):
-        return None
-    try:
-        return getter(address)
-    except Exception:
-        return None
-
-
 def _flow_terminates(insn: Any) -> bool:
-    """True for an instruction after which straight-line execution does not continue."""
-
-    get_flow = getattr(insn, "getFlowType", None)
-    if callable(get_flow):
+    flow = _call(insn, "getFlowType")
+    if flow is not None and (_call(flow, "isTerminal") or (_call(flow, "isJump") and _call(flow, "isUnConditional"))):
+        return True
+    if callable(get_ft := getattr(insn, "getFallThrough", None)):
         try:
-            flow = get_flow()
-            is_term = getattr(flow, "isTerminal", None)
-            if callable(is_term) and is_term():
-                return True
-            is_uncond = getattr(flow, "isUnConditional", None)
-            is_jump = getattr(flow, "isJump", None)
-            if callable(is_jump) and is_jump() and callable(is_uncond) and is_uncond():
-                return True
-        except Exception:
-            pass
-    get_fallthrough = getattr(insn, "getFallThrough", None)
-    if callable(get_fallthrough):
-        try:
-            return get_fallthrough() is None
+            return get_ft() is None
         except Exception:
             return False
     return False
 
 
 def _contiguous_run_end(
-    program: Any,
-    api: Any,
-    start_insn: Any,
-    *,
-    owner: Any = None,
-    stop_at_flow_end: bool = False,
-    bound_offset: int | None = None,
+    program: Any, api: Any, start_insn: Any, *, owner: Any = None,
+    stop_at_flow_end: bool = False, bound_offset: int | None = None,
 ) -> Any:
-    """Max address of the contiguous instruction run starting at ``start_insn``.
-
-    Stops at gaps, at ``bound_offset``, at instructions owned by a function other than
-    ``owner`` (when ``owner`` is given) and, optionally, after a flow-terminating instruction.
-    """
-
-    get_listing = getattr(program, "getListing", None)
-    listing = get_listing() if callable(get_listing) else None
-    end_addr = start_insn.getMaxAddress()
+    listing, end_addr, cur = _call(program, "getListing"), start_insn.getMaxAddress(), start_insn
     if stop_at_flow_end and _flow_terminates(start_insn):
         return end_addr
-    cur = start_insn
     for _ in range(_DEOBF_MAX_RUN_INSNS):
-        nxt = _instruction_after(listing, cur.getMaxAddress()) if listing is not None else None
-        if nxt is None:
+        if (nxt := _call(listing, "getInstructionAfter", cur.getMaxAddress())) is None:
             break
-        end_off = _address_offset(end_addr)
-        nxt_off = _address_offset(nxt.getMinAddress())
-        if end_off is None or nxt_off is None or nxt_off != end_off + 1:
+        end_off, nxt_off = _address_offset(end_addr), _address_offset(nxt.getMinAddress())
+        if end_off is None or nxt_off is None or nxt_off != end_off + 1 or (bound_offset is not None and nxt_off >= bound_offset):
             break
-        if bound_offset is not None and nxt_off >= bound_offset:
+        if owner is not None and (nxt_owner := _function_containing(program, api, nxt.getMinAddress())) is not None and not _same_function(nxt_owner, owner):
             break
-        if owner is not None:
-            nxt_owner = _function_containing(program, api, nxt.getMinAddress())
-            if nxt_owner is not None and not _same_function(nxt_owner, owner):
-                break
-        end_addr = nxt.getMaxAddress()
-        cur = nxt
+        end_addr, cur = nxt.getMaxAddress(), nxt
         if stop_at_flow_end and _flow_terminates(nxt):
             break
     return end_addr
 
 
-def _executable_initialized(program: Any, address: Any) -> bool:
-    get_memory = getattr(program, "getMemory", None)
-    memory = get_memory() if callable(get_memory) else None
-    get_block = getattr(memory, "getBlock", None) if memory is not None else None
-    if not callable(get_block):
-        return True
-    block = get_block(address)
-    if block is None:
-        return False
-    is_init = getattr(block, "isInitialized", None)
-    is_exec = getattr(block, "isExecute", None)
-    return (not callable(is_init) or bool(is_init())) and (not callable(is_exec) or bool(is_exec()))
+def _block_flags(block: Any) -> tuple[bool, bool]:
+    is_init, is_exec = getattr(block, "isInitialized", None), getattr(block, "isExecute", None)
+    return (bool(is_init()) if callable(is_init) else True), (bool(is_exec()) if callable(is_exec) else True)
 
 
 def _revert_logical_note(api: Any, listing: Any, rec: dict[str, Any]) -> bool:
-    """Remove the ``[deobf]`` note line written by apply_deobfuscation, keeping later user edits."""
-
-    set_comment = getattr(listing, "setComment", None)
-    if not callable(set_comment):
+    if not callable(set_comment := getattr(listing, "setComment", None)):
         return False
-    addr = _address(api, str(rec["from_addr"]))
-    ctype = _comment_type(str(rec.get("comment_kind") or "eol"))
-    note = str(rec.get("note") or "")
+    addr, ctype = _address(api, str(rec["from_addr"])), _comment_type(str(rec.get("comment_kind") or "eol"))
     current = _get_comment_text(listing, addr, ctype)
-    if current is None and not callable(getattr(listing, "getComment", None)):
-        previous = rec.get("previous_comment")
-        set_comment(addr, ctype, previous if isinstance(previous, str) else None)
-        return True
     if current is None:
-        return False
+        if callable(getattr(listing, "getComment", None)):
+            return False
+        prev = rec.get("previous_comment")
+        set_comment(addr, ctype, prev if isinstance(prev, str) else None)
+        return True
+    note = str(rec.get("note") or "")
     kept = [line for line in current.split("\n") if line != note]
     set_comment(addr, ctype, "\n".join(kept) if kept else None)
     return True
@@ -766,310 +464,136 @@ def _revert_logical_note(api: Any, listing: Any, rec: dict[str, Any]) -> bool:
 
 def _revert_body_expansion(api: Any, rec: dict[str, Any]) -> bool:
     ranges = rec.get("previous_body_ranges") or []
-    if not ranges:
-        return False
-    function = api.getFunctionAt(_address(api, str(rec["from_addr"])))
-    if function is None:
+    if not ranges or (fn := api.getFunctionAt(_address(api, str(rec["from_addr"])))) is None:
         return False
     restored: Any = None
     for item in ranges:
         part = _address_set(_address(api, str(item["start"])), _address(api, str(item["end"])))
         restored = part if restored is None else restored.union(part)
-    function.setBody(restored)
+    fn.setBody(restored)
     return True
 
 
-_MAX_BATCH_FUNCTION_CREATE = 4096
+def _validate_function_create_target(program: Any, resolved: Any, address: str, *, thumb_mode: bool = False) -> None:
+    if callable(get_block := getattr(_call(program, "getMemory"), "getBlock", None)):
+        if (block := get_block(resolved)) is None:
+            raise ToolInputError(f"地址不在任何已映射内存段中，不能创建函数：{address}")
+        is_init, is_exec = _block_flags(block)
+        if not is_init or not is_exec:
+            name = str(_call(block, "getName", default="<unknown>"))
+            r, w, x = ("r" if _call(block, "isRead") else "-"), ("w" if _call(block, "isWrite") else "-"), ("x" if is_exec else "-")
+            reason = f"rwx={r}{w}{x}，{'已初始化' if is_init else '未初始化'}"
+            raise ToolInputError(f"地址位于非可执行/未初始化段 {name}（{reason}），不能创建函数：{address}")
+    if callable(get_align := getattr(_call(program, "getLanguage"), "getInstructionAlignment", None)):
+        eff_align = min(int(get_align()), 2) if thumb_mode else int(get_align())
+        if eff_align > 1 and (offset := _address_offset(resolved)) is not None and offset % eff_align != 0:
+            reason = f"需要 {eff_align} 字节对齐，当前偏移 0x{offset:x}"
+            raise ToolInputError(f"地址未按指令对齐（{reason}），不能创建函数：{address}")
 
 
-class _EmptyBatchRollback(Exception):
-    """Internal sentinel used to roll back a batch transaction that created 0 functions."""
-
-
-def _validate_function_create_target(
-    program: Any, resolved: Any, address: str, *, thumb_mode: bool = False
-) -> None:
-    """校验 function_create 目标地址位于已初始化可执行段且满足架构指令对齐。"""
-
-    get_memory = getattr(program, "getMemory", None)
-    if callable(get_memory):
-        memory = get_memory()
-        get_block = getattr(memory, "getBlock", None)
-        if callable(get_block):
-            block = get_block(resolved)
-            if block is None:
-                raise ToolInputError(f"地址不在任何已映射内存段中，不能创建函数：{address}")
-            is_init_fn = getattr(block, "isInitialized", None)
-            is_exec_fn = getattr(block, "isExecute", None)
-            is_init = bool(is_init_fn()) if callable(is_init_fn) else True
-            is_exec = bool(is_exec_fn()) if callable(is_exec_fn) else True
-            if not is_init or not is_exec:
-                get_name = getattr(block, "getName", None)
-                name = str(get_name()) if callable(get_name) else "<unknown>"
-                is_read_fn = getattr(block, "isRead", None)
-                is_write_fn = getattr(block, "isWrite", None)
-                r = "r" if (callable(is_read_fn) and is_read_fn()) else "-"
-                w = "w" if (callable(is_write_fn) and is_write_fn()) else "-"
-                x = "x" if is_exec else "-"
-                init_label = "已初始化" if is_init else "未初始化"
-                reason = f"rwx={r}{w}{x}，{init_label}"
-                raise ToolInputError(
-                    f"地址位于非可执行/未初始化段 {name}（{reason}），"
-                    f"不能创建函数：{address}"
-                )
-
-    get_language = getattr(program, "getLanguage", None)
-    if callable(get_language):
-        language = get_language()
-        get_align = getattr(language, "getInstructionAlignment", None)
-        if callable(get_align):
-            alignment = int(get_align())
-            effective_alignment = min(alignment, 2) if thumb_mode else alignment
-            if effective_alignment > 1:
-                offset = _address_offset(resolved)
-                if offset is not None and offset % effective_alignment != 0:
-                    reason = f"需要 {effective_alignment} 字节对齐，当前偏移 0x{offset:x}"
-                    raise ToolInputError(
-                        f"地址未按指令对齐（{reason}），"
-                        f"不能创建函数：{address}"
-                    )
+def _ref_matches_dst(existing: Any, dst_str: str, dst_off: int | None) -> bool:
+    ex_to = _call(existing, "getToAddress")
+    return ex_to is not None and (str(ex_to) == dst_str or (dst_off is not None and _address_offset(ex_to) == dst_off))
 
 
 def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
+    def _invalidate(program_id: str, *, mirror: bool) -> None:
+        if mirror:
+            _call(workspace, "invalidate_memory_mirror", program_id)
+        _call(workspace, "invalidate_xref_cache", program_id)
+
+    def _persist_rename(program_id: str, address: str, old_name: str, new_name: str, is_function: bool) -> Any:
+        save_rename = getattr(workspace, "save_after_rename", None)
+        return (
+            (lambda: save_rename(program_id, address=address, old_name=old_name, new_name=new_name, is_function=is_function))
+            if callable(save_rename) else (lambda: workspace.save(program_id))
+        )
+
     def function_rename(program_id: str, address: str, name: str) -> dict[str, str]:
         api = workspace.get(program_id)
-        resolved = _address(api, address)
-        function = api.getFunctionContaining(resolved)
-        if function is None:
+        if (function := api.getFunctionContaining(_address(api, address))) is None:
             raise ToolInputError(f"地址未包含在函数中：{address}")
-        program = api.getCurrentProgram()
-        old_name = str(function.getName())
-        new_name = _name(name)
-        entry_point = str(function.getEntryPoint())
-        save_rename = getattr(workspace, "save_after_rename", None)
-
-        def _persist_fn_rename() -> None:
-            if callable(save_rename):
-                save_rename(
-                    program_id,
-                    address=entry_point,
-                    old_name=old_name,
-                    new_name=new_name,
-                    is_function=True,
-                )
-            else:
-                workspace.save(program_id)
-
-        with program_transaction(program, "Rename function", persist=_persist_fn_rename):
+        old_name, new_name, entry_point = str(function.getName()), _name(name), str(function.getEntryPoint())
+        with program_transaction(api.getCurrentProgram(), "Rename function", persist=_persist_rename(program_id, entry_point, old_name, new_name, True)):
             function.setName(new_name, _user_defined_source())
-        _bump_program_generation(program_id)
-        return {
-            "entry_point": entry_point,
-            "old_name": old_name,
-            "name": new_name,
-        }
+        _gen_bump(program_id)
+        return {"entry_point": entry_point, "old_name": old_name, "name": new_name}
 
     def symbol_rename(program_id: str, address: str, name: str) -> dict[str, str]:
         api = workspace.get(program_id)
-        resolved = _address(api, address)
         program = api.getCurrentProgram()
-        symbol = program.getSymbolTable().getPrimarySymbol(resolved)
-        if symbol is None:
+        if (symbol := program.getSymbolTable().getPrimarySymbol(_address(api, address))) is None:
             raise ToolInputError(f"地址没有主符号：{address}")
-        old_name = str(symbol.getName())
-        new_name = _name(name)
-        sym_addr = str(symbol.getAddress())
-        save_rename = getattr(workspace, "save_after_rename", None)
-
-        def _persist_sym_rename() -> None:
-            if callable(save_rename):
-                save_rename(
-                    program_id,
-                    address=sym_addr,
-                    old_name=old_name,
-                    new_name=new_name,
-                    is_function=False,
-                )
-            else:
-                workspace.save(program_id)
-
-        with program_transaction(program, "Rename symbol", persist=_persist_sym_rename):
+        old_name, new_name, sym_addr = str(symbol.getName()), _name(name), str(symbol.getAddress())
+        with program_transaction(program, "Rename symbol", persist=_persist_rename(program_id, sym_addr, old_name, new_name, False)):
             symbol.setName(new_name, _user_defined_source())
-        _bump_program_generation(program_id)
-        return {
-            "address": sym_addr,
-            "old_name": old_name,
-            "name": new_name,
-        }
+        _gen_bump(program_id)
+        return {"address": sym_addr, "old_name": old_name, "name": new_name}
 
-    def comment_set(
-        program_id: str, address: str, kind: str, text: str | None
-    ) -> dict[str, str | None]:
+    def comment_set(program_id: str, address: str, kind: str, text: str | None) -> dict[str, str | None]:
         api = workspace.get(program_id)
-        resolved = _address(api, address)
-        program = api.getCurrentProgram()
-        normalized_kind = kind.lower()
+        resolved, program, normalized_kind = _address(api, address), api.getCurrentProgram(), kind.lower()
         comment_type = _comment_type(normalized_kind)
-        def _persist_comment() -> None:
-            try:
-                workspace.save(
-                    program_id,
-                    preserve_search_index=True,
-                    preserve_memory_mirror=True,
-                    preserve_decompilers=True,
-                )
-            except TypeError:
-                workspace.save(program_id)
-
-        with program_transaction(program, "Set comment", persist=_persist_comment):
+        with program_transaction(program, "Set comment", persist=lambda: _save_program(workspace, program_id, preserve_search_index=True, preserve_memory_mirror=True, preserve_decompilers=True)):
             program.getListing().setComment(resolved, comment_type, text)
-        _bump_program_generation(program_id)
+        _gen_bump(program_id)
         return {"address": str(resolved), "kind": normalized_kind, "text": text}
 
-    def _prepare_function_create_item(
-        api: Any,
-        program: Any,
-        address: str,
-        name: str | None = None,
-    ) -> tuple[Any, str, bool, int | None]:
+    def _prepare_fn_create(api: Any, program: Any, address: str, name: str | None = None) -> tuple[Any, str, bool, int | None]:
         resolved = _address(api, address)
-        raw_offset = _address_offset(resolved)
-        is_thumb_interworking = (
-            _is_arm32_thumb_target(program)
-            and raw_offset is not None
-            and (raw_offset & 1) == 1
-        )
-        aligned_offset = (
-            (raw_offset & ~1)
-            if (is_thumb_interworking and raw_offset is not None)
-            else raw_offset
-        )
-        if is_thumb_interworking and aligned_offset is not None:
-            resolved = _align_thumb_address(api, program, resolved, aligned_offset)
+        raw_off = _address_offset(resolved)
+        is_thumb = _is_arm32_thumb_target(program) and raw_off is not None and (raw_off & 1) == 1
+        aligned_off = (raw_off & ~1) if (is_thumb and raw_off is not None) else raw_off
+        if is_thumb and aligned_off is not None:
+            resolved = _align_thumb_address(api, program, resolved, aligned_off)
         if api.getFunctionAt(resolved) is not None:
             raise ToolInputError(f"地址已有函数：{address}")
-        get_containing = getattr(api, "getFunctionContaining", None)
-        if callable(get_containing) and get_containing(resolved) is not None:
+        if callable(gc := getattr(api, "getFunctionContaining", None)) and gc(resolved) is not None:
             raise ToolInputError(f"地址位于已有函数内部，不能创建重叠函数：{address}")
-        _validate_function_create_target(
-            program, resolved, address, thumb_mode=is_thumb_interworking
-        )
+        _validate_function_create_target(program, resolved, address, thumb_mode=is_thumb)
         if name is None or not str(name).strip():
-            resolved_offset = _address_offset(resolved)
-            if resolved_offset is not None:
-                new_name = f"FUN_{resolved_offset:08x}"
+            off = _address_offset(resolved)
+            if off is not None:
+                new_name = f"FUN_{off:08x}"
             else:
-                raw_addr = str(resolved).strip()
-                if ":" in raw_addr:
-                    raw_addr = raw_addr.rsplit(":", 1)[-1].strip()
-                if raw_addr.lower().startswith("0x"):
-                    raw_addr = raw_addr[2:]
-                new_name = f"FUN_{raw_addr}"
+                raw_addr = str(resolved).strip().rsplit(":", 1)[-1].strip()
+                new_name = f"FUN_{raw_addr[2:] if raw_addr.lower().startswith('0x') else raw_addr}"
         else:
             new_name = _name(name)
-        return resolved, new_name, is_thumb_interworking, aligned_offset
+        return resolved, new_name, is_thumb, aligned_off
 
-    def _execute_function_create_in_tx(
-        api: Any,
-        program: Any,
-        resolved: Any,
-        new_name: str,
-        address_label: str,
-        *,
-        is_thumb_interworking: bool,
-        aligned_offset: int | None,
-    ) -> tuple[dict[str, Any], dict[str, str]]:
-        if is_thumb_interworking:
+    def _create_fn_in_tx(api: Any, program: Any, resolved: Any, new_name: str, addr_lbl: str, is_thumb: bool, aligned_off: int | None) -> tuple[dict[str, Any], dict[str, str]]:
+        if is_thumb:
             _set_thumb_tmode(program, resolved)
-        function = api.createFunction(resolved, new_name)
-        if function is None:
+        fn = api.createFunction(resolved, new_name)
+        if fn is None and callable(disasm := getattr(api, "disassemble", None)):
             get_insn = getattr(api, "getInstructionAt", None)
-            disassemble = getattr(api, "disassemble", None)
-            if callable(disassemble) and (
-                not callable(get_insn) or get_insn(resolved) is None
-            ):
-                disassemble(resolved)
-                function = api.createFunction(resolved, new_name)
-        if function is None:
-            raise RuntimeError(f"Ghidra 未能在 {address_label} 创建函数")
-        proto_fn = getattr(function, "getPrototypeString", None)
-        if callable(proto_fn):
-            try:
-                sig = str(proto_fn(False, False) or "")
-            except Exception:
-                sig = ""
-        else:
-            get_sig = getattr(function, "getSignature", None)
-            sig = str(get_sig()) if callable(get_sig) else ""
-        is_ext = getattr(function, "isExternal", None)
-        is_thunk = getattr(function, "isThunk", None)
-        meta: dict[str, Any] = {
-            "entry_point": str(function.getEntryPoint()),
-            "name": str(function.getName()),
-            "signature": sig,
-            "external": bool(is_ext()) if callable(is_ext) else False,
-            "thunk": bool(is_thunk()) if callable(is_thunk) else False,
-        }
-        item_result: dict[str, str] = {
-            "name": str(function.getName()),
-            "entry_point": str(function.getEntryPoint()),
-        }
-        if is_thumb_interworking and aligned_offset is not None:
-            item_result["isa_mode"] = "thumb"
-            item_result["interworking_address"] = hex(aligned_offset | 1)
-        return meta, item_result
+            if not callable(get_insn) or get_insn(resolved) is None:
+                disasm(resolved)
+                fn = api.createFunction(resolved, new_name)
+        if fn is None:
+            raise RuntimeError(f"Ghidra 未能在 {addr_lbl} 创建函数")
+        sig = str(_call(fn, "getPrototypeString", False, False, default="") or "") if callable(getattr(fn, "getPrototypeString", None)) else str(_call(fn, "getSignature", default=""))
+        ep, fn_name = str(fn.getEntryPoint()), str(fn.getName())
+        meta = {"entry_point": ep, "name": fn_name, "signature": sig, "external": bool(_call(fn, "isExternal", default=False)), "thunk": bool(_call(fn, "isThunk", default=False))}
+        res: dict[str, str] = {"name": fn_name, "entry_point": ep}
+        if is_thumb and aligned_off is not None:
+            res["isa_mode"], res["interworking_address"] = "thumb", hex(aligned_off | 1)
+        return meta, res
 
-    def _persist_created_functions(
-        program_id: str, created_metas: list[dict[str, Any]]
-    ) -> None:
-        index_synced = True
-        path_fn = getattr(workspace, "search_index_path", None)
-        lock_fn = getattr(workspace, "search_index_lock", None)
-        db_path = path_fn(program_id) if callable(path_fn) else None
-        if db_path is not None and db_path.is_file() and created_metas:
-            def _sync_all() -> bool:
-                all_ok = True
-                for meta in created_metas:
-                    ok_one = search_index.insert_function(
-                        db_path,
-                        meta["entry_point"],
-                        meta["name"],
-                        signature=meta["signature"],
-                        external=meta["external"],
-                        thunk=meta["thunk"],
-                    )
-                    all_ok = all_ok and bool(ok_one)
-                return all_ok
-
-            if callable(lock_fn):
-                with lock_fn(program_id):
-                    index_synced = _sync_all()
-            else:
-                index_synced = _sync_all()
-        try:
-            workspace.save(
-                program_id,
-                preserve_search_index=index_synced,
-                preserve_memory_mirror=True,
-            )
-        except TypeError:
-            workspace.save(program_id)
+    def _persist_created_fns(program_id: str, metas: list[dict[str, Any]]) -> None:
+        synced = _sync_search_index(workspace, program_id, lambda db: all(bool(search_index.insert_function(db, m["entry_point"], m["name"], signature=m["signature"], external=m["external"], thunk=m["thunk"])) for m in metas)) if metas else True
+        _save_program(workspace, program_id, preserve_search_index=synced, preserve_memory_mirror=True)
 
     def function_create(
-        program_id: str,
-        address: str | list[Any] | None = None,
-        name: str | None = None,
-        addresses: list[Any] | None = None,
-        names: list[str | None] | dict[str, str] | None = None,
+        program_id: str, address: str | list[Any] | None = None, name: str | None = None,
+        addresses: list[Any] | None = None, names: list[str | None] | dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if address is not None and addresses is not None:
             raise ToolInputError("address 与 addresses 不能同时提供，请只传其一")
-
         raw_batch: list[Any] | None = None
         if addresses is not None:
-            if isinstance(addresses, (str, bytes)) or not isinstance(
-                addresses, (list, tuple)
-            ):
+            if isinstance(addresses, (str, bytes)) or not isinstance(addresses, (list, tuple)):
                 raise ToolInputError("addresses 必须是地址列表")
             raw_batch = list(addresses)
         elif isinstance(address, (list, tuple)):
@@ -1083,30 +607,13 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             single_addr = f"0x{address:x}" if isinstance(address, int) else address
             api = workspace.get(program_id)
             program = api.getCurrentProgram()
-            resolved, new_name, is_thumb_interworking, aligned_offset = (
-                _prepare_function_create_item(api, program, single_addr, name)
-            )
+            resolved, new_name, is_thumb, aligned_off = _prepare_fn_create(api, program, single_addr, name)
             created_metas: list[dict[str, Any]] = []
             created_out: dict[str, str] = {}
-
-            def _persist_single() -> None:
-                _persist_created_functions(program_id, created_metas)
-
-            with program_transaction(
-                program, "Create function", persist=_persist_single
-            ):
-                meta, item_res = _execute_function_create_in_tx(
-                    api,
-                    program,
-                    resolved,
-                    new_name,
-                    single_addr,
-                    is_thumb_interworking=is_thumb_interworking,
-                    aligned_offset=aligned_offset,
-                )
+            with program_transaction(program, "Create function", persist=lambda: _persist_created_fns(program_id, created_metas)):
+                meta, created_out = _create_fn_in_tx(api, program, resolved, new_name, single_addr, is_thumb, aligned_off)
                 created_metas.append(meta)
-                created_out = item_res
-            _bump_program_generation(program_id)
+            _gen_bump(program_id)
             return created_out
 
         if not raw_batch:
@@ -1120,37 +627,17 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             elif not isinstance(names, dict):
                 raise ToolInputError("names 必须是名称列表或地址到名称的字典")
 
-        base_prefix_name: str | None = None
-        if name is not None and str(name).strip():
-            base_prefix_name = _name(str(name))
-
+        base_prefix = _name(str(name)) if (name is not None and str(name).strip()) else None
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
 
-        def _extract_batch_item(
-            idx: int, raw_item: Any
-        ) -> tuple[str | None, str | None, str | None]:
-            """Return ``(addr_str, item_name, err_msg)``."""
-            item_addr_raw: Any = raw_item
-            item_name: str | None = None
+        def _extract_item(idx: int, raw_item: Any) -> tuple[str | None, str | None, str | None]:
+            item_addr_raw, item_name = raw_item, None
             if isinstance(raw_item, dict):
-                item_addr_raw = (
-                    raw_item.get("address")
-                    if raw_item.get("address") is not None
-                    else (
-                        raw_item.get("entry_point")
-                        if raw_item.get("entry_point") is not None
-                        else raw_item.get("target")
-                    )
-                )
-                raw_n = raw_item.get("name")
-                if raw_n is not None:
-                    item_name = str(raw_n)
+                item_addr_raw = next((raw_item[k] for k in ("address", "entry_point", "target") if raw_item.get(k) is not None), None)
+                item_name = str(raw_item["name"]) if raw_item.get("name") is not None else None
             elif isinstance(raw_item, (list, tuple)) and len(raw_item) == 2:
-                item_addr_raw = raw_item[0]
-                if raw_item[1] is not None:
-                    item_name = str(raw_item[1])
-
+                item_addr_raw, item_name = raw_item[0], (str(raw_item[1]) if raw_item[1] is not None else None)
             if isinstance(item_addr_raw, bool) or item_addr_raw is None:
                 return None, None, "批量函数项缺少有效地址"
             if isinstance(item_addr_raw, int):
@@ -1158,482 +645,266 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                     return hex(item_addr_raw), None, "地址不能为负数"
                 addr_str = f"0x{item_addr_raw:x}"
             elif isinstance(item_addr_raw, str):
-                addr_str = item_addr_raw.strip()
-                if not addr_str:
+                if not (addr_str := item_addr_raw.strip()):
                     return "", None, "地址不得为空"
             else:
                 return None, None, "批量函数项地址类型无效"
-
             if item_name is None and names is not None:
                 if isinstance(names, (list, tuple)):
-                    cand_n = names[idx]
-                    if cand_n is not None:
-                        item_name = str(cand_n)
+                    item_name = str(names[idx]) if names[idx] is not None else None
                 elif isinstance(names, dict):
-                    if addr_str in names and names[addr_str] is not None:
+                    if names.get(addr_str) is not None:
                         item_name = str(names[addr_str])
-                    else:
-                        parsed_int = _parse_int_address(addr_str)
-                        if parsed_int is not None:
-                            for key_cand in (
-                                f"0x{parsed_int:x}",
-                                f"0x{parsed_int:08x}",
-                                f"{parsed_int:x}",
-                                f"{parsed_int:08x}",
-                            ):
-                                if key_cand in names and names[key_cand] is not None:
-                                    item_name = str(names[key_cand])
-                                    break
-
-            if item_name is None and base_prefix_name is not None:
-                item_name = (
-                    base_prefix_name
-                    if len(raw_batch) == 1
-                    else f"{base_prefix_name}_{idx}"
-                )
+                    elif (pi := _parse_int_address(addr_str)) is not None:
+                        for kc in (f"0x{pi:x}", f"0x{pi:08x}", f"{pi:x}", f"{pi:08x}"):
+                            if names.get(kc) is not None:
+                                item_name = str(names[kc])
+                                break
+            if item_name is None and base_prefix is not None:
+                item_name = base_prefix if len(raw_batch) == 1 else f"{base_prefix}_{idx}"
             return addr_str, item_name, None
 
         results: list[dict[str, Any]] = [{} for _ in range(len(raw_batch))]
-        pending_indices: list[tuple[int, str, str | None]] = []
-        first_prepared_idx: int | None = None
-        first_prepared_tuple: tuple[Any, str, bool, int | None] | None = None
-
+        pending: list[tuple[int, str, str | None]] = []
+        first_idx: int | None = None
+        first_prep: tuple[Any, str, bool, int | None] | None = None
         for idx, raw_item in enumerate(raw_batch):
-            addr_str, item_name, parse_err = _extract_batch_item(idx, raw_item)
+            addr_str, item_name, parse_err = _extract_item(idx, raw_item)
             if parse_err is not None or addr_str is None:
-                results[idx] = {
-                    "address": addr_str if addr_str is not None else raw_item,
-                    "ok": False,
-                    "error": parse_err or "无效地址",
-                }
-                continue
-            if first_prepared_idx is None:
+                results[idx] = {"address": addr_str if addr_str is not None else raw_item, "ok": False, "error": parse_err or "无效地址"}
+            elif first_idx is None:
                 try:
-                    first_prepared_tuple = _prepare_function_create_item(
-                        api, program, addr_str, item_name
-                    )
-                    first_prepared_idx = idx
-                    pending_indices.append((idx, addr_str, item_name))
+                    first_prep = _prepare_fn_create(api, program, addr_str, item_name)
+                    first_idx = idx
+                    pending.append((idx, addr_str, item_name))
                 except ToolInputError as exc:
-                    results[idx] = {
-                        "address": addr_str,
-                        "ok": False,
-                        "error": str(exc),
-                    }
+                    results[idx] = {"address": addr_str, "ok": False, "error": str(exc)}
             else:
-                pending_indices.append((idx, addr_str, item_name))
+                pending.append((idx, addr_str, item_name))
 
-        batch_created_metas: list[dict[str, Any]] = []
-
-        if first_prepared_idx is not None and pending_indices:
-            def _persist_batch() -> None:
-                _persist_created_functions(program_id, batch_created_metas)
-
+        batch_metas: list[dict[str, Any]] = []
+        if first_idx is not None and pending:
             try:
-                with program_transaction(
-                    program, "Batch create functions", persist=_persist_batch
-                ):
+                with program_transaction(program, "Batch create functions", persist=lambda: _persist_created_fns(program_id, batch_metas)):
                     with _suppress_program_events(program):
-                        for idx, addr_str, item_name in pending_indices:
+                        for idx, addr_str, item_name in pending:
                             try:
-                                if (
-                                    idx == first_prepared_idx
-                                    and first_prepared_tuple is not None
-                                ):
-                                    prep = first_prepared_tuple
-                                else:
-                                    prep = _prepare_function_create_item(
-                                        api, program, addr_str, item_name
-                                    )
-                                (
-                                    resolved,
-                                    new_name,
-                                    is_thumb_interworking,
-                                    aligned_offset,
-                                ) = prep
-                                meta, item_res = _execute_function_create_in_tx(
-                                    api,
-                                    program,
-                                    resolved,
-                                    new_name,
-                                    addr_str,
-                                    is_thumb_interworking=is_thumb_interworking,
-                                    aligned_offset=aligned_offset,
+                                resolved, new_name, is_thumb, aligned_off = (
+                                    first_prep if (idx == first_idx and first_prep is not None)
+                                    else _prepare_fn_create(api, program, addr_str, item_name)
                                 )
-                                batch_created_metas.append(meta)
-                                results[idx] = {
-                                    "address": addr_str,
-                                    "ok": True,
-                                    **item_res,
-                                }
+                                meta, item_res = _create_fn_in_tx(api, program, resolved, new_name, addr_str, is_thumb, aligned_off)
+                                batch_metas.append(meta)
+                                results[idx] = {"address": addr_str, "ok": True, **item_res}
                             except ToolInputError as exc:
-                                results[idx] = {
-                                    "address": addr_str,
-                                    "ok": False,
-                                    "error": str(exc),
-                                }
+                                results[idx] = {"address": addr_str, "ok": False, "error": str(exc)}
                             except RuntimeError:
-                                results[idx] = {
-                                    "address": addr_str,
-                                    "ok": False,
-                                    "error": f"Ghidra 未能在 {addr_str} 创建函数",
-                                }
-                        if not batch_created_metas:
+                                results[idx] = {"address": addr_str, "ok": False, "error": f"Ghidra 未能在 {addr_str} 创建函数"}
+                        if not batch_metas:
                             raise _EmptyBatchRollback()
             except _EmptyBatchRollback:
                 pass
 
-        if batch_created_metas:
-            _bump_program_generation(program_id)
-
-        created_count = len(batch_created_metas)
-        failed_count = len(results) - created_count
-        payload: dict[str, Any] = {
-            "ok": created_count > 0,
-            "created_count": created_count,
-            "failed_count": failed_count,
-            "results": results,
-        }
+        if batch_metas:
+            _gen_bump(program_id)
+        created_count, failed_count = len(batch_metas), len(results) - len(batch_metas)
+        payload: dict[str, Any] = {"ok": created_count > 0, "created_count": created_count, "failed_count": failed_count, "results": results}
         if created_count == 0 and failed_count > 0:
-            first_err = next(
-                (str(r.get("error")) for r in results if r.get("error")),
-                "批量创建函数全部失败",
-            )
-            payload["status"] = "batch_failed"
-            payload["error"] = first_err
+            payload["status"], payload["error"] = "batch_failed", next((str(r["error"]) for r in results if r.get("error")), "批量创建函数全部失败")
         return payload
 
     def function_delete(program_id: str, address: str) -> dict[str, str]:
         api = workspace.get(program_id)
-        resolved = _address(api, address)
-        function = api.getFunctionAt(resolved)
-        if function is None:
+        if (function := api.getFunctionAt(_address(api, address))) is None:
             raise ToolInputError(f"地址不是函数入口：{address}")
         entry_point = str(function.getEntryPoint())
-        program = api.getCurrentProgram()
-
-        def _persist_fn_delete() -> None:
-            index_synced = True
-            path_fn = getattr(workspace, "search_index_path", None)
-            lock_fn = getattr(workspace, "search_index_lock", None)
-            db_path = path_fn(program_id) if callable(path_fn) else None
-            if db_path is not None and db_path.is_file():
-                if callable(lock_fn):
-                    with lock_fn(program_id):
-                        index_synced = search_index.delete_function(db_path, entry_point)
-                else:
-                    index_synced = search_index.delete_function(db_path, entry_point)
-            try:
-                workspace.save(
-                    program_id,
-                    preserve_search_index=index_synced,
-                    preserve_memory_mirror=True,
-                )
-            except TypeError:
-                workspace.save(program_id)
-
-        with program_transaction(program, "Delete function", persist=_persist_fn_delete):
+        with program_transaction(
+            api.getCurrentProgram(), "Delete function",
+            persist=lambda: _save_program(
+                workspace, program_id,
+                preserve_search_index=_sync_search_index(workspace, program_id, lambda db: search_index.delete_function(db, entry_point)),
+                preserve_memory_mirror=True,
+            ),
+        ):
             api.removeFunction(function)
-        _bump_program_generation(program_id)
+        _gen_bump(program_id)
         return {"deleted": entry_point}
 
     def function_body_add(
-        program_id: str,
-        entry_point: str | None = None,
-        start: str | None = None,
-        end: str | None = None,
-        ranges: list[dict[str, Any]] | None = None,
-        skip_overlapping: bool = True,
-        function_address: str | None = None,
-        address: str | None = None,
-        size: int | None = None,
-        length: int | None = None,
+        program_id: str, entry_point: str | None = None, start: str | None = None, end: str | None = None,
+        ranges: list[dict[str, Any]] | None = None, skip_overlapping: bool = True,
+        function_address: str | None = None, address: str | None = None, size: int | None = None, length: int | None = None,
     ) -> dict[str, object]:
         eff_entry = entry_point if entry_point is not None else function_address
         if eff_entry is None or not str(eff_entry).strip():
             raise ToolInputError("必须提供 entry_point 或 function_address")
-
         api = workspace.get(program_id)
         resolved_entry = _address(api, str(eff_entry))
 
-        def _resolve_range_pair(
-            s_raw: Any,
-            e_raw: Any,
-            addr_raw: Any,
-            size_raw: Any,
-            len_raw: Any,
-        ) -> tuple[Any, Any]:
-            eff_s = s_raw if s_raw is not None else addr_raw
+        def _resolve_pair(s_raw: Any, e_raw: Any, a_raw: Any, sz_raw: Any, ln_raw: Any) -> tuple[Any, Any]:
+            eff_s = s_raw if s_raw is not None else a_raw
             if eff_s is None or not str(eff_s).strip():
                 raise ToolInputError("每个范围必须提供 start 或 address")
             res_s = _address(api, str(eff_s))
             if e_raw is not None:
                 res_e = _address(api, str(e_raw))
             else:
-                eff_span = size_raw if size_raw is not None else len_raw
-                if eff_span is None:
+                span = sz_raw if sz_raw is not None else ln_raw
+                if span is None:
                     raise ToolInputError("每个范围必须提供 end 或 size/length")
-                if isinstance(eff_span, bool) or not isinstance(eff_span, int) or eff_span < 1:
+                if isinstance(span, bool) or not isinstance(span, int) or span < 1:
                     raise ToolInputError("size/length 必须是正整数")
-                add_fn = getattr(res_s, "add", None)
-                if callable(add_fn):
-                    res_e = add_fn(eff_span - 1)
+                if callable(add_fn := getattr(res_s, "add", None)):
+                    res_e = add_fn(span - 1)
                 else:
-                    s_off = _parse_int_address(res_s)
-                    if s_off is None:
+                    if (s_off := _parse_int_address(res_s)) is None:
                         raise ToolInputError("无法根据 size/length 计算结束地址")
-                    res_e = _address(api, f"0x{s_off + eff_span - 1:x}")
+                    res_e = _address(api, f"0x{s_off + span - 1:x}")
             if res_s.compareTo(res_e) > 0:
                 raise ToolInputError("start 不得大于 end")
             return res_s, res_e
 
-        requested_pairs: list[tuple[Any, Any]] = []
+        pairs: list[tuple[Any, Any]] = []
         if any(v is not None for v in (start, end, address, size, length)):
-            requested_pairs.append(_resolve_range_pair(start, end, address, size, length))
+            pairs.append(_resolve_pair(start, end, address, size, length))
         if ranges is not None:
             if not isinstance(ranges, list):
                 raise ToolInputError("ranges 必须是列表")
             for item in ranges:
                 if not isinstance(item, dict):
                     raise ToolInputError("ranges 元素必须是字典")
-                requested_pairs.append(
-                    _resolve_range_pair(
-                        item.get("start"),
-                        item.get("end"),
-                        item.get("address"),
-                        item.get("size"),
-                        item.get("length"),
-                    )
-                )
-        if not requested_pairs:
+                pairs.append(_resolve_pair(item.get("start"), item.get("end"), item.get("address"), item.get("size"), item.get("length")))
+        if not pairs:
             raise ToolInputError("必须提供 start/end、address+size 或 ranges")
 
-        function = api.getFunctionAt(resolved_entry)
-        if function is None:
+        if (function := api.getFunctionAt(resolved_entry)) is None:
             entry_point = str(eff_entry)
             raise ToolInputError(f"地址不是函数入口：{entry_point}")
-
-        previous_body = function.getBody()
-        previous_ranges = _body_ranges(previous_body)
-
-        requested_set = _address_set(requested_pairs[0][0], requested_pairs[0][1])
-        for req_start, req_end in requested_pairs[1:]:
-            requested_set = requested_set.union(_address_set(req_start, req_end))
+        previous_body, previous_ranges = function.getBody(), _body_ranges(function.getBody())
+        requested_set = _address_set(pairs[0][0], pairs[0][1])
+        for req_s, req_e in pairs[1:]:
+            requested_set = requested_set.union(_address_set(req_s, req_e))
 
         program = api.getCurrentProgram()
-        get_fm = getattr(program, "getFunctionManager", None)
-        fm = get_fm() if callable(get_fm) else None
-        get_overlapping = getattr(fm, "getFunctionsOverlapping", None) if fm is not None else None
-
         target_ep_str = str(function.getEntryPoint())
         skipped_overlaps: list[dict[str, object]] = []
         effective_add_set = requested_set
-
-        if callable(get_overlapping):
-            for other in get_overlapping(requested_set):
-                other_ep = str(other.getEntryPoint())
-                if other_ep == target_ep_str:
+        if callable(get_ov := getattr(_call(program, "getFunctionManager"), "getFunctionsOverlapping", None)):
+            for other in get_ov(requested_set):
+                if (other_ep := str(other.getEntryPoint())) == target_ep_str:
                     continue
                 other_body = other.getBody()
-                intersect_fn = getattr(requested_set, "intersect", None)
-                if callable(intersect_fn):
-                    overlap_set = intersect_fn(other_body)
-                    overlap_ranges = _body_ranges(overlap_set)
-                else:
-                    overlap_ranges = _body_ranges(other_body)
+                overlap_ranges = _body_ranges(requested_set.intersect(other_body) if callable(getattr(requested_set, "intersect", None)) else other_body)
                 if overlap_ranges:
-                    skipped_overlaps.append(
-                        {
-                            "owner_function": str(other.getName()),
-                            "owner_entry_point": other_ep,
-                            "ranges": overlap_ranges,
-                        }
-                    )
-                    if skip_overlapping:
-                        subtract_fn = getattr(effective_add_set, "subtract", None)
-                        if callable(subtract_fn):
-                            effective_add_set = subtract_fn(other_body)
+                    skipped_overlaps.append({"owner_function": str(other.getName()), "owner_entry_point": other_ep, "ranges": overlap_ranges})
+                    if skip_overlapping and callable(getattr(effective_add_set, "subtract", None)):
+                        effective_add_set = effective_add_set.subtract(other_body)
 
         if not skip_overlapping and skipped_overlaps:
             return {
-                "entry_point": target_ep_str,
-                "applied": False,
-                "conflict": True,
-                "conflicts": skipped_overlaps,
-                "added_range": None,
-                "added_ranges": [],
-                "skipped_overlaps": skipped_overlaps,
-                "previous_body_ranges": previous_ranges,
-                "body_ranges": previous_ranges,
+                "entry_point": target_ep_str, "applied": False, "conflict": True, "conflicts": skipped_overlaps,
+                "added_range": None, "added_ranges": [], "skipped_overlaps": skipped_overlaps,
+                "previous_body_ranges": previous_ranges, "body_ranges": previous_ranges,
             }
 
         added_ranges = _body_ranges(effective_add_set)
         if added_ranges:
-            new_body = previous_body.union(effective_add_set)
-
-            def _persist_fn_body_add() -> None:
-                try:
-                    workspace.save(
-                        program_id, preserve_search_index=True, preserve_memory_mirror=True
-                    )
-                except TypeError:
-                    workspace.save(program_id)
-
-            with program_transaction(
-                program, "Add function body range", persist=_persist_fn_body_add
-            ):
-                function.setBody(new_body)
-            _bump_program_generation(program_id)
+            with program_transaction(program, "Add function body range", persist=lambda: _save_program(workspace, program_id, preserve_search_index=True, preserve_memory_mirror=True)):
+                function.setBody(previous_body.union(effective_add_set))
+            _gen_bump(program_id)
 
         return {
-            "entry_point": str(function.getEntryPoint()),
-            "added_range": added_ranges[0] if len(added_ranges) == 1 else None,
-            "added_ranges": added_ranges,
-            "skipped_overlaps": skipped_overlaps,
-            "previous_body_ranges": previous_ranges,
-            "body_ranges": _body_ranges(function.getBody()),
+            "entry_point": str(function.getEntryPoint()), "added_range": added_ranges[0] if len(added_ranges) == 1 else None,
+            "added_ranges": added_ranges, "skipped_overlaps": skipped_overlaps,
+            "previous_body_ranges": previous_ranges, "body_ranges": _body_ranges(function.getBody()),
         }
 
     def apply_deobfuscation(
-        program_id: str,
-        edges: list[dict[str, Any]] | None = None,
-        indirect_branches: list[dict[str, Any]] | None = None,
-        observed_edges: list[dict[str, Any]] | None = None,
-        expected_generation: int | None = None,
-        dry_run: bool = False,
-        disassemble_targets: bool = True,
-        expand_body: bool = False,
-        annotate_logical_edges: bool = True,
-        evidence_run_id: str | None = None,
-        evidence_level: str | None = None,
+        program_id: str, edges: list[dict[str, Any]] | None = None, indirect_branches: list[dict[str, Any]] | None = None,
+        observed_edges: list[dict[str, Any]] | None = None, expected_generation: int | None = None, dry_run: bool = False,
+        disassemble_targets: bool = True, expand_body: bool = False, annotate_logical_edges: bool = True,
+        evidence_run_id: str | None = None, evidence_level: str | None = None,
     ) -> dict[str, Any]:
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
-        current_generation = _get_program_generation(program_id)
+        current_generation = _gen_get(program_id)
         if expected_generation is not None and current_generation != int(expected_generation):
             raise ToolInputError("程序代际已变更，请重新规划后再提交")
 
-        # Evidence provenance: observed_partial is never upgraded to proved_complete.
         try:
             explicit_level = _evidence_store.normalize_level(evidence_level)
         except ValueError:
             raise ToolInputError("evidence_level 必须是 observed_partial、proved_complete 或 heuristic") from None
         evidence_run = None
         if evidence_run_id:
-            evidence_run = _evidence_store.get_evidence_run(program_id, str(evidence_run_id))
-            if evidence_run is None:
+            if (evidence_run := _evidence_store.get_evidence_run(program_id, str(evidence_run_id))) is None:
                 raise ToolInputError("未找到 evidence_run_id 对应的证据记录")
             if not edges and not indirect_branches and not observed_edges:
                 edges = [dict(item) for item in evidence_run.indirect_edges]
-        edge_levels: list[str | None] = []
-        for item in list(edges or []) + list(indirect_branches or []) + list(observed_edges or []):
-            lvl = item.get("evidence_level") if isinstance(item, dict) else None
-            if isinstance(lvl, str) and lvl.strip().lower() in _evidence_store.EVIDENCE_LEVELS:
-                edge_levels.append(lvl.strip().lower())
-        effective_level = _evidence_store.weakest_level(
-            explicit_level,
-            evidence_run.evidence_level if evidence_run is not None else None,
-            *edge_levels,
-        )
-        note_prefix = (
-            f"[deobf:{effective_level}] logical CFG edge -> "
-            if effective_level
-            else _DEOBF_NOTE_PREFIX
-        )
-        provenance: dict[str, Any] = {}
-        if effective_level:
-            provenance["evidence_level"] = effective_level
-        if evidence_run is not None:
-            provenance["evidence_run_id"] = evidence_run.run_id
+        edge_levels = [
+            lvl.strip().lower()
+            for item in list(edges or []) + list(indirect_branches or []) + list(observed_edges or [])
+            if isinstance(item, dict) and isinstance((lvl := item.get("evidence_level")), str) and lvl.strip().lower() in _evidence_store.EVIDENCE_LEVELS
+        ]
+        effective_level = _evidence_store.weakest_level(explicit_level, evidence_run.evidence_level if evidence_run is not None else None, *edge_levels)
+        note_prefix = f"[deobf:{effective_level}] logical CFG edge -> " if effective_level else _DEOBF_NOTE_PREFIX
+        provenance = {k: v for k, v in (("evidence_level", effective_level), ("evidence_run_id", evidence_run.run_id if evidence_run else None)) if v}
 
-        ghidra_base = _image_base_offset(program)
+        ghidra_base = _address_offset(_call(program, "getImageBase")) or 0
         is_thumb = _is_arm32_thumb_target(program)
-        can_verify = _can_query_instructions(program)
+        listing_obj = _call(program, "getListing")
+        can_verify = listing_obj is not None and callable(getattr(listing_obj, "getInstructionAt", None))
         raw_items: list[tuple[Any, Any, str | None]] = []
         skipped_unresolved = 0
-        dst_addr_keys = ("target_addr", "dst", "dst_addr", "to_addr", "to", "target")
-        dst_offset_keys = ("dst_offset", "target_offset")
+        dst_addr_keys, dst_offset_keys = ("target_addr", "dst", "dst_addr", "to_addr", "to", "target"), ("dst_offset", "target_offset")
 
         def _resolve_edge_addr(item: dict[str, Any], addr_keys: tuple[str, ...], offset_keys: tuple[str, ...]) -> Any | None:
             for key in addr_keys:
-                val = item.get(key)
-                if val is not None:
-                    parsed = _parse_int_address(val)
-                    if parsed is not None:
+                if (val := item.get(key)) is not None:
+                    if (parsed := _parse_int_address(val)) is not None:
                         return _offset_to_addr(api, program, parsed)
                     if isinstance(val, str) and val.strip():
                         return _address(api, val.strip())
             for key in offset_keys:
-                val = item.get(key)
-                if val is not None:
-                    parsed = _parse_int_address(val)
-                    if parsed is not None:
-                        return _offset_to_addr(api, program, ghidra_base + parsed)
+                if (val := item.get(key)) is not None and (parsed := _parse_int_address(val)) is not None:
+                    return _offset_to_addr(api, program, ghidra_base + parsed)
             return None
 
-        def _collect_items(items: list[dict[str, Any]] | None, source_list: str) -> None:
-            nonlocal skipped_unresolved
+        for items, source_list in ((edges, "edges"), (indirect_branches, "indirect_branches"), (observed_edges, "observed_edges")):
             if not items:
-                return
+                continue
             if not isinstance(items, list):
                 raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
             for item in items:
-                if not isinstance(item, dict):
-                    raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
-                src_addr = _resolve_edge_addr(
-                    item,
-                    ("br_addr", "src", "from_addr", "from", "source"),
-                    ("br_offset", "src_offset"),
-                )
-                if src_addr is None:
+                if not isinstance(item, dict) or (src_addr := _resolve_edge_addr(item, ("br_addr", "src", "from_addr", "from", "source"), ("br_offset", "src_offset"))) is None:
                     raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
                 hint = _edge_kind_hint(item, source_list)
-
-                # Multi-target fields (e.g. indirect_branches.resolved_targets or observed_edges.targets)
-                multi_targets = None
+                multi_targets = next((item[k] for k in ("resolved_targets", "targets", "destinations") if isinstance(item.get(k), list)), None)
                 multi_is_offset = False
-                for mkey in ("resolved_targets", "targets", "destinations"):
-                    if isinstance(item.get(mkey), list):
-                        multi_targets = item[mkey]
-                        break
                 if multi_targets is None and isinstance(item.get("dst_offsets"), list):
-                    multi_targets = item["dst_offsets"]
-                    multi_is_offset = True
-
+                    multi_targets, multi_is_offset = item["dst_offsets"], True
                 if multi_targets is not None:
                     for tgt in multi_targets:
-                        parsed_t = _parse_int_address(tgt)
-                        if parsed_t is not None:
-                            t_off = (ghidra_base + parsed_t) if multi_is_offset else parsed_t
-                            raw_items.append((src_addr, _offset_to_addr(api, program, t_off), hint))
+                        if (pt := _parse_int_address(tgt)) is not None:
+                            raw_items.append((src_addr, _offset_to_addr(api, program, (ghidra_base + pt) if multi_is_offset else pt), hint))
                         elif isinstance(tgt, str) and tgt.strip():
                             raw_items.append((src_addr, _address(api, tgt.strip()), hint))
-                    continue
-
-                dst_addr = _resolve_edge_addr(item, dst_addr_keys, dst_offset_keys)
-                if dst_addr is None:
-                    # Unresolved edges (e.g. ollvm_strip ``dst: null``) carry no target to write.
-                    if any(key in item for key in dst_addr_keys + dst_offset_keys):
-                        skipped_unresolved += 1
-                        continue
+                elif (dst_addr := _resolve_edge_addr(item, dst_addr_keys, dst_offset_keys)) is not None:
+                    raw_items.append((src_addr, dst_addr, hint))
+                elif any(key in item for key in dst_addr_keys + dst_offset_keys):
+                    skipped_unresolved += 1
+                else:
                     raise ToolInputError("边定义格式无效，每条边必须包含源地址与目标地址")
-                raw_items.append((src_addr, dst_addr, hint))
 
-        _collect_items(edges, "edges")
-        _collect_items(indirect_branches, "indirect_branches")
-        _collect_items(observed_edges, "observed_edges")
-
-        # Classify: COMPUTED_JUMP refs only for physical indirect-jump targets; logical CFF edges
-        # (dispatcher state transitions between real blocks) are annotated, never written as refs.
         thumb_normalized = 0
         physical: dict[tuple[str, str], dict[str, Any]] = {}
         logical: dict[tuple[str, str], dict[str, Any]] = {}
         for src_raw, dst_raw, hint in raw_items:
-            src_addr, src_odd = _normalize_thumb_addr(api, program, src_raw, is_thumb=is_thumb)
-            dst_addr, dst_odd = _normalize_thumb_addr(api, program, dst_raw, is_thumb=is_thumb)
+            src_addr, src_odd = (_align_thumb_address(api, program, src_raw, off & ~1), True) if (is_thumb and (off := _address_offset(src_raw)) is not None and (off & 1)) else (src_raw, False)
+            dst_addr, dst_odd = (_align_thumb_address(api, program, dst_raw, off & ~1), True) if (is_thumb and (off := _address_offset(dst_raw)) is not None and (off & 1)) else (dst_raw, False)
             thumb_normalized += int(src_odd) + int(dst_odd)
             key = (str(src_addr), str(dst_addr))
-            insn = _instruction_at(program, src_addr) if can_verify else None
+            insn = _call(listing_obj, "getInstructionAt", src_addr) if can_verify else None
             verdict = _is_indirect_branch_insn(insn) if insn is not None else None
             if hint == "logical":
                 kind, reason, verified = "logical", "declared_logical", False
@@ -1646,15 +917,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             if kind == "physical":
                 prev = physical.get(key)
                 if prev is None:
-                    physical[key] = {
-                        "src": src_addr,
-                        "dst": dst_addr,
-                        "verified": verified,
-                        "thumb": bool(dst_odd),
-                    }
+                    physical[key] = {"src": src_addr, "dst": dst_addr, "verified": verified, "thumb": bool(dst_odd)}
                 else:
-                    prev["verified"] = prev["verified"] or verified
-                    prev["thumb"] = prev["thumb"] or bool(dst_odd)
+                    prev["verified"], prev["thumb"] = prev["verified"] or verified, prev["thumb"] or bool(dst_odd)
                 logical.pop(key, None)
             elif key not in physical and key not in logical:
                 logical[key] = {"src": src_addr, "dst": dst_addr, "reason": reason}
@@ -1662,263 +927,126 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         if not physical and not logical:
             raise ToolInputError("至少需要提供一条有效的间接跳转边（edges / indirect_branches / observed_edges）")
 
-        physical_entries = [physical[k] for k in sorted(physical)]
-        logical_entries = [logical[k] for k in sorted(logical)]
-        planned_refs = [
-            {
-                "from_addr": str(entry["src"]),
-                "to_addr": str(entry["dst"]),
-                "ref_type": _REC_COMPUTED_JUMP,
-            }
-            for entry in physical_entries
-        ]
-        planned_logical = [
-            {"from_addr": str(entry["src"]), "to_addr": str(entry["dst"]), "reason": entry["reason"]}
-            for entry in logical_entries
-        ]
-        if not planned_logical and not expand_body:
-            plan_payload: Any = planned_refs
-        else:
-            plan_payload = {
-                "refs": planned_refs,
-                "logical": [[item["from_addr"], item["to_addr"]] for item in planned_logical],
-                "expand_body": bool(expand_body),
-            }
+        physical_entries, logical_entries = [physical[k] for k in sorted(physical)], [logical[k] for k in sorted(logical)]
+        planned_refs = [{"from_addr": str(e["src"]), "to_addr": str(e["dst"]), "ref_type": _REC_COMPUTED_JUMP} for e in physical_entries]
+        planned_logical = [{"from_addr": str(e["src"]), "to_addr": str(e["dst"]), "reason": e["reason"]} for e in logical_entries]
+        plan_payload: Any = planned_refs if (not planned_logical and not expand_body) else {"refs": planned_refs, "logical": [[i["from_addr"], i["to_addr"]] for i in planned_logical], "expand_body": bool(expand_body)}
         plan_hash = PatchJournal.compute_plan_hash("apply_deobfuscation", plan_payload)
-        verified_count = sum(1 for entry in physical_entries if entry["verified"])
+        verified_count = sum(1 for e in physical_entries if e["verified"])
         classification = {
-            "verified_physical_refs": verified_count,
-            "unverified_physical_refs": len(physical_entries) - verified_count,
-            "logical_edges": len(logical_entries),
-            "thumb_normalized": thumb_normalized,
-            "skipped_unresolved_edges": skipped_unresolved,
+            "verified_physical_refs": verified_count, "unverified_physical_refs": len(physical_entries) - verified_count,
+            "logical_edges": len(logical_entries), "thumb_normalized": thumb_normalized, "skipped_unresolved_edges": skipped_unresolved,
         }
-
         if dry_run:
-            return {
-                "dry_run": True,
-                "planned_refs": planned_refs,
-                "planned_logical_edges": planned_logical,
-                **classification,
-                "plan_hash": plan_hash,
-                "current_generation": current_generation,
-                **provenance,
-            }
+            return {"dry_run": True, "planned_refs": planned_refs, "planned_logical_edges": planned_logical, **classification, "plan_hash": plan_hash, "current_generation": current_generation, **provenance}
 
         journal = get_patch_journal(workspace)
-        existing_op = journal.find_applied_by_plan_hash(program_id, plan_hash)
-        if existing_op is not None:
-            return {
-                "ok": True,
-                "status": "noop_already_applied",
-                "op_id": existing_op["op_id"],
-                "plan_hash": plan_hash,
-                "generation": current_generation,
-            }
+        if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
+            return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
 
-        computed_jump = _computed_jump_ref_type()
-        user_source = _user_defined_source()
+        computed_jump, user_source = _computed_jump_ref_type(), _user_defined_source()
         records: list[dict[str, Any]] = []
-        skipped_refs = 0
+        skipped_refs = notes_written = 0
         disassembled: list[str] = []
         disassembly_failed: list[str] = []
         body_expansions: list[dict[str, Any]] = []
         body_expansion_skipped: list[dict[str, Any]] = []
-        notes_written = 0
-        op_id = uuid.uuid4().hex
-        provisional_generation = current_generation + 1
+        op_id, provisional_generation = uuid.uuid4().hex, current_generation + 1
 
         def _persist_deobf() -> None:
-            # Runs only after the ProgramDB transaction committed. The rollback log is written
-            # before the save so that a journal failure undoes the (still unsaved) transaction,
-            # and a save failure retires the just-written log entry before the undo.
-            journal.record_operation(
-                program_id,
-                action="apply_deobfuscation",
-                plan_hash=plan_hash,
-                generation_before=current_generation,
-                generation_after=provisional_generation,
-                added_refs=records,
-                op_id=op_id,
-            )
+            journal.record_operation(program_id, action="apply_deobfuscation", plan_hash=plan_hash, generation_before=current_generation, generation_after=provisional_generation, added_refs=records, op_id=op_id)
             try:
-                try:
-                    workspace.save(
-                        program_id,
-                        preserve_search_index=True,
-                        preserve_memory_mirror=True,
-                    )
-                except TypeError:
-                    workspace.save(program_id)
+                _save_program(workspace, program_id, preserve_search_index=True, preserve_memory_mirror=True)
             except BaseException:
-                try:
-                    journal.mark_reverted(program_id, op_id)
-                except Exception:
-                    pass
+                _call(journal, "mark_reverted", program_id, op_id)
                 raise
-            _invalidate_caches_after_write(workspace, program_id, invalidate_mirror=False)
+            _invalidate(program_id, mirror=False)
 
-        ref_mgr = program.getReferenceManager()
+        ref_mgr, listing = program.getReferenceManager(), program.getListing()
         get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
-        listing = program.getListing()
-
         with program_transaction(program, "Apply deobfuscation", persist=_persist_deobf):
             with _suppress_program_events(program):
-                # 1. COMPUTED_JUMP refs for physical indirect-branch targets only.
                 for entry in physical_entries:
                     src_addr, dst_addr = entry["src"], entry["dst"]
-                    dst_str = str(dst_addr)
-                    dst_off = _address_offset(dst_addr)
-                    already_exists = False
-                    if callable(get_refs_from):
-                        for existing in get_refs_from(src_addr) or ():
-                            get_to = getattr(existing, "getToAddress", None)
-                            if not callable(get_to):
-                                continue
-                            ex_to = get_to()
-                            same_dst = str(ex_to) == dst_str or (
-                                dst_off is not None and _address_offset(ex_to) == dst_off
-                            )
-                            if not same_dst:
-                                continue
-                            get_rt = getattr(existing, "getReferenceType", None)
-                            ex_rt = get_rt() if callable(get_rt) else None
-                            if ex_rt == computed_jump or "COMPUTED_JUMP" in str(ex_rt or ""):
-                                already_exists = True
-                                break
-                    if already_exists:
+                    dst_str, dst_off = str(dst_addr), _address_offset(dst_addr)
+                    if callable(get_refs_from) and any(
+                        _ref_matches_dst(ex, dst_str, dst_off) and ((rt := _call(ex, "getReferenceType")) == computed_jump or "COMPUTED_JUMP" in str(rt or ""))
+                        for ex in (get_refs_from(src_addr) or ())
+                    ):
                         skipped_refs += 1
                         continue
                     ref_mgr.addMemoryReference(src_addr, dst_addr, computed_jump, user_source, -1)
-                    records.append(
-                        {
-                            "from_addr": str(src_addr),
-                            "to_addr": dst_str,
-                            "ref_type": _REC_COMPUTED_JUMP,
-                        }
-                    )
+                    records.append({"from_addr": str(src_addr), "to_addr": dst_str, "ref_type": _REC_COMPUTED_JUMP})
 
-                # 2. Best-effort disassembly of newly reached physical targets.
-                disassemble_fn = getattr(api, "disassemble", None)
-                if disassemble_targets and can_verify and callable(disassemble_fn):
+                if disassemble_targets and can_verify and callable(disasm_fn := getattr(api, "disassemble", None)):
                     seen_targets: set[str] = set()
+                    get_block = getattr(_call(program, "getMemory"), "getBlock", None)
                     for entry in physical_entries:
-                        dst_addr = entry["dst"]
-                        dst_str = str(dst_addr)
+                        dst_addr, dst_str = entry["dst"], str(entry["dst"])
                         if dst_str in seen_targets:
                             continue
                         seen_targets.add(dst_str)
-                        if _instruction_at(program, dst_addr) is not None:
+                        if _call(listing, "getInstructionAt", dst_addr) is not None:
                             continue
-                        if not _executable_initialized(program, dst_addr):
+                        if callable(get_block) and ((blk := get_block(dst_addr)) is None or not all(_block_flags(blk))):
                             continue
-                        bound = _instruction_after(listing, dst_addr)
+                        bound = _call(listing, "getInstructionAfter", dst_addr)
                         bound_off = _address_offset(bound.getMinAddress()) if bound is not None else None
                         if entry["thumb"]:
                             _set_thumb_tmode(program, dst_addr)
                         try:
-                            ok = disassemble_fn(dst_addr)
+                            ok = disasm_fn(dst_addr)
                         except Exception:
                             ok = False
-                        insn = _instruction_at(program, dst_addr)
-                        if ok is False or insn is None:
+                        if ok is False or (insn := _call(listing, "getInstructionAt", dst_addr)) is None:
                             disassembly_failed.append(dst_str)
                             continue
                         end_addr = _contiguous_run_end(program, api, insn, bound_offset=bound_off)
-                        records.append(
-                            {
-                                "from_addr": dst_str,
-                                "to_addr": dst_str,
-                                "end_addr": str(end_addr),
-                                "ref_type": _REC_DISASSEMBLY,
-                            }
-                        )
+                        records.append({"from_addr": dst_str, "to_addr": dst_str, "end_addr": str(end_addr), "ref_type": _REC_DISASSEMBLY})
                         disassembled.append(dst_str)
 
-                # 3. Opt-in, non-overlapping function body expansion.
                 if expand_body and physical_entries:
                     grouped: dict[str, tuple[Any, list[Any]]] = {}
                     for entry in physical_entries:
-                        owner = _function_containing(program, api, entry["src"])
-                        if owner is None:
-                            body_expansion_skipped.append(
-                                {"target": str(entry["dst"]), "reason": "source_not_in_function"}
-                            )
-                            continue
-                        owner_key = str(owner.getEntryPoint())
-                        grouped.setdefault(owner_key, (owner, []))[1].append(entry["dst"])
-                    fm = _function_manager(program)
-                    get_overlapping = getattr(fm, "getFunctionsOverlapping", None) if fm is not None else None
+                        if (owner := _function_containing(program, api, entry["src"])) is None:
+                            body_expansion_skipped.append({"target": str(entry["dst"]), "reason": "source_not_in_function"})
+                        else:
+                            grouped.setdefault(str(owner.getEntryPoint()), (owner, []))[1].append(entry["dst"])
+                    get_ov = getattr(_call(program, "getFunctionManager"), "getFunctionsOverlapping", None)
                     for owner_key in sorted(grouped):
                         owner, targets = grouped[owner_key]
                         body = owner.getBody()
-                        previous_ranges = _body_ranges(body)
-                        add_set: Any = None
-                        added_ranges: list[dict[str, str]] = []
+                        previous_ranges, add_set, added_ranges = _body_ranges(body), None, []
                         for dst_addr in targets:
-                            if _body_contains(body, dst_addr) or (
-                                add_set is not None and _body_contains(add_set, dst_addr)
-                            ):
+                            if _call(body, "contains", dst_addr, default=False) or (add_set is not None and _call(add_set, "contains", dst_addr, default=False)):
                                 continue
-                            other = _function_containing(program, api, dst_addr)
-                            if other is not None and not _same_function(other, owner):
-                                body_expansion_skipped.append(
-                                    {
-                                        "target": str(dst_addr),
-                                        "reason": "owned_by_other_function",
-                                        "owner_entry_point": str(other.getEntryPoint()),
-                                    }
-                                )
+                            if (other := _function_containing(program, api, dst_addr)) is not None and not _same_function(other, owner):
+                                body_expansion_skipped.append({"target": str(dst_addr), "reason": "owned_by_other_function", "owner_entry_point": str(other.getEntryPoint())})
                                 continue
-                            insn = _instruction_at(program, dst_addr)
-                            if insn is None:
-                                body_expansion_skipped.append(
-                                    {"target": str(dst_addr), "reason": "no_instruction"}
-                                )
+                            if (insn := _call(listing, "getInstructionAt", dst_addr)) is None:
+                                body_expansion_skipped.append({"target": str(dst_addr), "reason": "no_instruction"})
                                 continue
-                            end_addr = _contiguous_run_end(
-                                program, api, insn, owner=owner, stop_at_flow_end=True
-                            )
+                            end_addr = _contiguous_run_end(program, api, insn, owner=owner, stop_at_flow_end=True)
                             block_set = _address_set(dst_addr, end_addr)
                             add_set = block_set if add_set is None else add_set.union(block_set)
                             added_ranges.append({"start": str(dst_addr), "end": str(end_addr)})
                         if add_set is None:
                             continue
-                        if callable(get_overlapping):
-                            for other in list(get_overlapping(add_set) or ()):
-                                if _same_function(other, owner):
-                                    continue
-                                subtract_fn = getattr(add_set, "subtract", None)
-                                if callable(subtract_fn):
-                                    add_set = subtract_fn(other.getBody())
-                        is_empty = getattr(add_set, "isEmpty", None)
-                        if callable(is_empty) and is_empty():
+                        if callable(get_ov):
+                            for other in list(get_ov(add_set) or ()):
+                                if not _same_function(other, owner) and callable(getattr(add_set, "subtract", None)):
+                                    add_set = add_set.subtract(other.getBody())
+                        if _call(add_set, "isEmpty"):
                             continue
                         try:
                             owner.setBody(body.union(add_set))
                         except Exception as error:
-                            body_expansion_skipped.append(
-                                {
-                                    "function": owner_key,
-                                    "reason": "set_body_rejected",
-                                    "error_type": type(error).__name__,
-                                }
-                            )
+                            body_expansion_skipped.append({"function": owner_key, "reason": "set_body_rejected", "error_type": type(error).__name__})
                             continue
-                        records.append(
-                            {
-                                "from_addr": owner_key,
-                                "to_addr": added_ranges[0]["start"],
-                                "ref_type": _REC_BODY_EXPANSION,
-                                "previous_body_ranges": previous_ranges,
-                                "added_ranges": added_ranges,
-                            }
-                        )
+                        records.append({"from_addr": owner_key, "to_addr": added_ranges[0]["start"], "ref_type": _REC_BODY_EXPANSION, "previous_body_ranges": previous_ranges, "added_ranges": added_ranges})
                         body_expansions.append({"function": owner_key, "added_ranges": added_ranges})
 
-                # 4. Logical CFG edges: annotate as EOL notes instead of fake physical refs.
-                set_comment = getattr(listing, "setComment", None)
-                if annotate_logical_edges and logical_entries and callable(set_comment):
+                if annotate_logical_edges and logical_entries and callable(set_comment := getattr(listing, "setComment", None)):
                     eol_type = _comment_type("eol")
                     by_src: dict[str, tuple[Any, list[str]]] = {}
                     for entry in logical_entries:
@@ -1929,67 +1057,33 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         existing_text = _get_comment_text(listing, src_addr, eol_type)
                         if existing_text and note in existing_text.split("\n"):
                             continue
-                        new_text = f"{existing_text}\n{note}" if existing_text else note
-                        set_comment(src_addr, eol_type, new_text)
-                        records.append(
-                            {
-                                "from_addr": src_key,
-                                "to_addr": targets[0],
-                                "ref_type": _REC_LOGICAL_NOTE,
-                                "comment_kind": "eol",
-                                "note": note,
-                                "previous_comment": existing_text,
-                            }
-                        )
+                        set_comment(src_addr, eol_type, f"{existing_text}\n{note}" if existing_text else note)
+                        records.append({"from_addr": src_key, "to_addr": targets[0], "ref_type": _REC_LOGICAL_NOTE, "comment_kind": "eol", "note": note, "previous_comment": existing_text})
                         notes_written += 1
 
                 if provenance:
                     for rec in records:
                         rec.update(provenance)
 
-        generation_after = _bump_program_generation(program_id)
+        generation_after = _gen_bump(program_id)
         if generation_after != provisional_generation:
-            try:
-                journal.record_operation(
-                    program_id,
-                    action="apply_deobfuscation",
-                    plan_hash=plan_hash,
-                    generation_before=current_generation,
-                    generation_after=generation_after,
-                    added_refs=records,
-                    op_id=op_id,
-                )
-            except Exception:
-                pass
+            _call(journal, "record_operation", program_id, action="apply_deobfuscation", plan_hash=plan_hash, generation_before=current_generation, generation_after=generation_after, added_refs=records, op_id=op_id)
         return {
-            "ok": True,
-            "op_id": op_id,
-            "applied_refs": sum(1 for rec in records if rec["ref_type"] == _REC_COMPUTED_JUMP),
-            "skipped_refs": skipped_refs,
-            **classification,
-            "logical_notes_written": notes_written,
-            "disassembled_targets": disassembled,
-            "disassembly_failed": disassembly_failed,
-            "body_expansions": body_expansions,
-            "body_expansion_skipped": body_expansion_skipped,
-            "plan_hash": plan_hash,
-            "generation": generation_after,
-            **provenance,
+            "ok": True, "op_id": op_id, "applied_refs": sum(1 for r in records if r["ref_type"] == _REC_COMPUTED_JUMP),
+            "skipped_refs": skipped_refs, **classification, "logical_notes_written": notes_written,
+            "disassembled_targets": disassembled, "disassembly_failed": disassembly_failed,
+            "body_expansions": body_expansions, "body_expansion_skipped": body_expansion_skipped,
+            "plan_hash": plan_hash, "generation": generation_after, **provenance,
         }
 
     def apply_unpack(
-        program_id: str,
-        segments: list[dict[str, Any]] | None = None,
-        dirty_regions: list[dict[str, Any]] | None = None,
-        patches: list[dict[str, Any]] | None = None,
-        registered_natives: list[dict[str, Any]] | None = None,
-        module_base: str | int | None = None,
-        expected_generation: int | None = None,
-        dry_run: bool = False,
+        program_id: str, segments: list[dict[str, Any]] | None = None, dirty_regions: list[dict[str, Any]] | None = None,
+        patches: list[dict[str, Any]] | None = None, registered_natives: list[dict[str, Any]] | None = None,
+        module_base: str | int | None = None, expected_generation: int | None = None, dry_run: bool = False,
     ) -> dict[str, Any]:
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
-        current_generation = _get_program_generation(program_id)
+        current_generation = _gen_get(program_id)
         if expected_generation is not None and current_generation != int(expected_generation):
             raise ToolInputError("程序代际已变更，请重新规划后再提交")
 
@@ -2003,470 +1097,184 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         if not raw_regions and not raw_natives:
             raise ToolInputError("至少需要提供 dirty_regions、patches 或 registered_natives 中的一项")
 
-        memory = program.getMemory()
-        listing = program.getListing()
+        memory, listing = program.getMemory(), program.getListing()
         blocks_meta = _extract_ghidra_blocks_meta(program)
-        ghidra_base = _image_base_offset(program)
+        ghidra_base = _address_offset(_call(program, "getImageBase")) or 0
         module_base_int = _parse_int_address(module_base) if module_base is not None else None
 
-        # Plan and validate all memory patches before touching ProgramDB
         resolved_patches: list[dict[str, Any]] = []
         for region in raw_regions:
             if not isinstance(region, dict):
                 raise ToolInputError("补丁区域格式无效，每个区域必须包含目标地址与字节数据")
-            is_rel = False
-            raw_va: int | None = None
-            if region.get("vaddr") is not None:
-                raw_va = _parse_int_address(region["vaddr"])
-            elif region.get("address") is not None:
-                raw_va = _parse_int_address(region["address"])
-            elif region.get("offset") is not None:
-                raw_va = _parse_int_address(region["offset"])
-                is_rel = True
+            is_rel = region.get("vaddr") is None and region.get("address") is None and region.get("offset") is not None
+            raw_va = _parse_int_address(region["offset"] if is_rel else (region.get("vaddr") if region.get("vaddr") is not None else region.get("address")))
             if raw_va is None:
                 raise ToolInputError("补丁区域格式无效，每个区域必须包含目标地址与字节数据")
             data = _decode_patch_bytes(region)
-            target_va = _translate_va_to_ghidra(
-                raw_va,
-                is_relative_offset=is_rel,
-                segments=segments,
-                module_base_int=module_base_int,
-                ghidra_image_base=ghidra_base,
-                blocks_meta=blocks_meta,
-            )
+            target_va = _translate_va_to_ghidra(raw_va, is_relative_offset=is_rel, segments=segments, module_base_int=module_base_int, ghidra_image_base=ghidra_base, blocks_meta=blocks_meta)
             start_addr = _offset_to_addr(api, program, target_va)
             end_addr = start_addr.add(len(data) - 1)
-            block = memory.getBlock(start_addr)
-            if block is None or not block.contains(end_addr):
+            if (block := memory.getBlock(start_addr)) is None or not block.contains(end_addr):
                 raise ToolInputError("目标写入范围未完整落在已映射内存段内")
-            resolved_patches.append(
-                {
-                    "target_va": target_va,
-                    "start_addr": start_addr,
-                    "end_addr": end_addr,
-                    "data": data,
-                    "data_b64": base64.b64encode(data).decode("ascii"),
-                }
-            )
+            resolved_patches.append({"target_va": target_va, "start_addr": start_addr, "end_addr": end_addr, "data": data, "data_b64": base64.b64encode(data).decode("ascii")})
 
-        # Plan all registered_natives
         resolved_natives: list[dict[str, Any]] = []
         is_arm32 = _is_arm32_thumb_target(program)
         for native in raw_natives:
             if not isinstance(native, dict):
                 raise ToolInputError("registered_natives 条目必须是对象")
-            is_rel = False
-            raw_fn: int | None = None
-            if native.get("fn_addr") is not None:
-                raw_fn = _parse_int_address(native["fn_addr"])
-            elif native.get("vaddr") is not None:
-                raw_fn = _parse_int_address(native["vaddr"])
-            elif native.get("address") is not None:
-                raw_fn = _parse_int_address(native["address"])
-            elif native.get("fn_offset") is not None:
-                raw_fn = _parse_int_address(native["fn_offset"])
-                is_rel = True
-            if raw_fn is None:
+            abs_raw = next((native[k] for k in ("fn_addr", "vaddr", "address") if native.get(k) is not None), None)
+            is_rel = abs_raw is None and native.get("fn_offset") is not None
+            if (raw_fn := _parse_int_address(native["fn_offset"] if is_rel else abs_raw)) is None:
                 raise ToolInputError("registered_natives 条目缺少有效函数地址或偏移")
             thumb_bit = bool(is_arm32 and (raw_fn & 1) == 1)
-            aligned_raw = (raw_fn & ~1) if thumb_bit else raw_fn
-            target_va = _translate_va_to_ghidra(
-                aligned_raw,
-                is_relative_offset=is_rel,
-                segments=segments,
-                module_base_int=module_base_int,
-                ghidra_image_base=ghidra_base,
-                blocks_meta=blocks_meta,
-            )
-            fn_addr = _offset_to_addr(api, program, target_va)
-            cls_name = str(native.get("class") or "")
-            method_name = str(native.get("method") or "")
-            signature = str(native.get("signature") or "")
-            clean_name = _clean_jni_symbol_name(cls_name, method_name)
-            plate_comment = f"JNI RegisterNatives: {cls_name}.{method_name}{signature}"
-            resolved_natives.append(
-                {
-                    "target_va": target_va,
-                    "fn_addr": fn_addr,
-                    "clean_name": clean_name,
-                    "plate_comment": plate_comment,
-                    "thumb_bit": thumb_bit,
-                }
-            )
+            target_va = _translate_va_to_ghidra((raw_fn & ~1) if thumb_bit else raw_fn, is_relative_offset=is_rel, segments=segments, module_base_int=module_base_int, ghidra_image_base=ghidra_base, blocks_meta=blocks_meta)
+            cls_name, method_name, sig = str(native.get("class") or ""), str(native.get("method") or ""), str(native.get("signature") or "")
+            resolved_natives.append({"target_va": target_va, "fn_addr": _offset_to_addr(api, program, target_va), "clean_name": _clean_jni_symbol_name(cls_name, method_name), "plate_comment": f"JNI RegisterNatives: {cls_name}.{method_name}{sig}", "thumb_bit": thumb_bit})
 
-        canonical_plan = {
-            "patches": [
-                {"address": str(p["start_addr"]), "data_b64": p["data_b64"]}
-                for p in resolved_patches
-            ],
-            "natives": [
-                {"address": str(n["fn_addr"]), "name": n["clean_name"], "plate": n["plate_comment"]}
-                for n in resolved_natives
-            ],
-        }
-        plan_hash = PatchJournal.compute_plan_hash("apply_unpack", canonical_plan)
-
+        plan_hash = PatchJournal.compute_plan_hash("apply_unpack", {
+            "patches": [{"address": str(p["start_addr"]), "data_b64": p["data_b64"]} for p in resolved_patches],
+            "natives": [{"address": str(n["fn_addr"]), "name": n["clean_name"], "plate": n["plate_comment"]} for n in resolved_natives],
+        })
         if dry_run:
             return {
                 "dry_run": True,
-                "planned_patches": [
-                    {"address": str(p["start_addr"]), "size": len(p["data"])}
-                    for p in resolved_patches
-                ],
-                "planned_natives": [
-                    {"address": str(n["fn_addr"]), "name": n["clean_name"]}
-                    for n in resolved_natives
-                ],
-                "plan_hash": plan_hash,
-                "current_generation": current_generation,
+                "planned_patches": [{"address": str(p["start_addr"]), "size": len(p["data"])} for p in resolved_patches],
+                "planned_natives": [{"address": str(n["fn_addr"]), "name": n["clean_name"]} for n in resolved_natives],
+                "plan_hash": plan_hash, "current_generation": current_generation,
             }
 
         journal = get_patch_journal(workspace)
-        existing_op = journal.find_applied_by_plan_hash(program_id, plan_hash)
-        if existing_op is not None:
-            return {
-                "ok": True,
-                "status": "noop_already_applied",
-                "op_id": existing_op["op_id"],
-                "plan_hash": plan_hash,
-                "generation": current_generation,
-            }
+        if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
+            return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
 
         memory_patches_recorded: list[dict[str, Any]] = []
         renamed_symbols_recorded: list[dict[str, Any]] = []
         total_patched_bytes = 0
-        user_source = _user_defined_source()
-        plate_type = _comment_type("plate")
+        user_source, plate_type = _user_defined_source(), _comment_type("plate")
 
         def _persist_unpack() -> None:
-            try:
-                workspace.save(program_id)
-            except TypeError:
-                workspace.save(program_id)
-            _invalidate_caches_after_write(workspace, program_id, invalidate_mirror=True)
+            _save_program(workspace, program_id)
+            _invalidate(program_id, mirror=True)
 
         with program_transaction(program, "Apply unpack", persist=_persist_unpack):
             with _suppress_program_events(program):
                 for patch in resolved_patches:
-                    start_addr = patch["start_addr"]
-                    end_addr = patch["end_addr"]
-                    data = patch["data"]
+                    start_addr, end_addr, data = patch["start_addr"], patch["end_addr"], patch["data"]
                     block = memory.getBlock(start_addr)
-                    is_init_fn = getattr(block, "isInitialized", None)
-                    is_initialized = bool(is_init_fn()) if callable(is_init_fn) else True
-                    if not is_initialized:
+                    if not _block_flags(block)[0]:
                         orig_bytes = b"\x00" * len(data)
-                        convert_fn = getattr(memory, "convertToInitialized", None)
-                        if not callable(convert_fn):
+                        if not callable(convert_fn := getattr(memory, "convertToInitialized", None)):
                             raise ToolInputError("当前内存管理器不支持初始化未初始化段")
                         convert_fn(block, 0)
                     else:
                         orig_bytes = _read_memory_bytes(api, memory, start_addr, len(data))
-
-                    clear_fn = getattr(listing, "clearCodeUnits", None)
-                    if callable(clear_fn):
-                        get_cu = getattr(listing, "getCodeUnitContaining", None)
-                        first = get_cu(start_addr) if callable(get_cu) else None
-                        last = get_cu(end_addr) if callable(get_cu) else None
-                        clear_start = first.getMinAddress() if first is not None else start_addr
-                        clear_end = last.getMaxAddress() if last is not None else end_addr
-                        clear_fn(clear_start, clear_end, False)
-
+                    _clear_code_units_range(listing, start_addr, end_addr)
                     memory.setBytes(start_addr, data)
                     total_patched_bytes += len(data)
-                    memory_patches_recorded.append(
-                        {
-                            "address": str(start_addr),
-                            "original_b64": base64.b64encode(orig_bytes).decode("ascii"),
-                            "size": len(data),
-                        }
-                    )
+                    memory_patches_recorded.append({"address": str(start_addr), "original_b64": base64.b64encode(orig_bytes).decode("ascii"), "size": len(data)})
 
                 for native in resolved_natives:
-                    fn_addr = native["fn_addr"]
-                    clean_name = native["clean_name"]
-                    plate_comment = native["plate_comment"]
-                    fn = api.getFunctionAt(fn_addr)
-                    created_function = False
-                    old_name: str | None = None
+                    fn_addr, clean_name = native["fn_addr"], native["clean_name"]
+                    fn, created_fn, old_name = api.getFunctionAt(fn_addr), False, None
                     if fn is None:
-                        block = memory.getBlock(fn_addr)
-                        if block is None:
-                            continue
-                        is_init_fn = getattr(block, "isInitialized", None)
-                        is_exec_fn = getattr(block, "isExecute", None)
-                        is_init = bool(is_init_fn()) if callable(is_init_fn) else True
-                        is_exec = bool(is_exec_fn()) if callable(is_exec_fn) else True
-                        if not is_init or not is_exec:
+                        if (block := memory.getBlock(fn_addr)) is None or not all(_block_flags(block)):
                             continue
                         if native["thumb_bit"]:
                             _set_thumb_tmode(program, fn_addr)
                         fn = api.createFunction(fn_addr, clean_name)
-                        if fn is None:
-                            disassemble = getattr(api, "disassemble", None)
-                            if callable(disassemble):
-                                disassemble(fn_addr)
-                                fn = api.createFunction(fn_addr, clean_name)
+                        if fn is None and callable(getattr(api, "disassemble", None)):
+                            api.disassemble(fn_addr)
+                            fn = api.createFunction(fn_addr, clean_name)
                         if fn is None:
                             continue
-                        created_function = True
-                    else:
-                        old_name = str(fn.getName())
-                        if old_name != clean_name:
-                            fn.setName(clean_name, user_source)
+                        created_fn = True
+                    elif (old_name := str(fn.getName())) != clean_name:
+                        fn.setName(clean_name, user_source)
+                    _call(listing, "setComment", fn_addr, plate_type, native["plate_comment"])
+                    renamed_symbols_recorded.append({"address": str(fn_addr), "old_name": old_name, "new_name": clean_name, "created_function": created_fn})
 
-                    set_comment = getattr(listing, "setComment", None)
-                    if callable(set_comment):
-                        set_comment(fn_addr, plate_type, plate_comment)
-                    renamed_symbols_recorded.append(
-                        {
-                            "address": str(fn_addr),
-                            "old_name": old_name,
-                            "new_name": clean_name,
-                            "created_function": created_function,
-                        }
-                    )
-
-        generation_after = _bump_program_generation(program_id)
-        op = journal.record_operation(
-            program_id,
-            action="apply_unpack",
-            plan_hash=plan_hash,
-            generation_before=current_generation,
-            generation_after=generation_after,
-            memory_patches=memory_patches_recorded,
-            renamed_symbols=renamed_symbols_recorded,
-        )
-        return {
-            "ok": True,
-            "op_id": op["op_id"],
-            "patched_bytes": total_patched_bytes,
-            "patched_regions": len(memory_patches_recorded),
-            "renamed_natives": len(renamed_symbols_recorded),
-            "plan_hash": plan_hash,
-            "generation": generation_after,
-        }
+        generation_after = _gen_bump(program_id)
+        op = journal.record_operation(program_id, action="apply_unpack", plan_hash=plan_hash, generation_before=current_generation, generation_after=generation_after, memory_patches=memory_patches_recorded, renamed_symbols=renamed_symbols_recorded)
+        return {"ok": True, "op_id": op["op_id"], "patched_bytes": total_patched_bytes, "patched_regions": len(memory_patches_recorded), "renamed_natives": len(renamed_symbols_recorded), "plan_hash": plan_hash, "generation": generation_after}
 
     def revert_patch(program_id: str, op_id: str) -> dict[str, Any]:
         clean_op_id = op_id.strip() if isinstance(op_id, str) else ""
         if not clean_op_id:
             raise ToolInputError("op_id 不得为空")
         journal = get_patch_journal(workspace)
-        op = journal.get_operation(program_id, clean_op_id)
-        if op is None:
+        if (op := journal.get_operation(program_id, clean_op_id)) is None:
             raise ToolInputError("未找到对应的补丁日志记录，请确认 op_id 是否正确")
         if op.get("reverted"):
             raise ToolInputError("该补丁记录已回滚，无需重复回滚")
 
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
-        memory = program.getMemory()
-        listing = program.getListing()
-        ref_mgr = program.getReferenceManager()
-        user_source = _user_defined_source()
-
-        reverted_refs = 0
-        restored_bytes = 0
-        reverted_symbols = 0
-        reverted_notes = 0
-        restored_bodies = 0
-        cleared_disassembly = 0
+        memory, listing, ref_mgr, user_source = program.getMemory(), program.getListing(), program.getReferenceManager(), _user_defined_source()
+        reverted_refs = restored_bytes = reverted_symbols = reverted_notes = restored_bodies = cleared_disassembly = 0
 
         def _persist_revert() -> None:
-            try:
-                workspace.save(program_id)
-            except TypeError:
-                workspace.save(program_id)
-            _invalidate_caches_after_write(
-                workspace,
-                program_id,
-                invalidate_mirror=bool(op.get("memory_patches")),
-            )
+            _save_program(workspace, program_id)
+            _invalidate(program_id, mirror=bool(op.get("memory_patches")))
 
         with program_transaction(program, "Revert patch", persist=_persist_revert):
             with _suppress_program_events(program):
-                # 1. Remove added references (and undo deobfuscation notes/disassembly/body growth)
-                get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
-                delete_ref = getattr(ref_mgr, "delete", None)
+                get_refs_from, delete_ref = getattr(ref_mgr, "getReferencesFrom", None), getattr(ref_mgr, "delete", None)
                 for ref_rec in reversed(op.get("added_refs") or []):
                     rec_kind = str(ref_rec.get("ref_type") or _REC_COMPUTED_JUMP)
                     if rec_kind == _REC_LOGICAL_NOTE:
-                        if _revert_logical_note(api, listing, ref_rec):
-                            reverted_notes += 1
-                        continue
-                    if rec_kind == _REC_BODY_EXPANSION:
-                        if _revert_body_expansion(api, ref_rec):
-                            restored_bodies += 1
-                        continue
-                    if rec_kind == _REC_DISASSEMBLY:
-                        clear_units = getattr(listing, "clearCodeUnits", None)
-                        if callable(clear_units):
-                            start_addr = _address(api, str(ref_rec["from_addr"]))
-                            end_addr = _address(api, str(ref_rec.get("end_addr") or ref_rec["from_addr"]))
-                            clear_units(start_addr, end_addr, False)
+                        reverted_notes += int(_revert_logical_note(api, listing, ref_rec))
+                    elif rec_kind == _REC_BODY_EXPANSION:
+                        restored_bodies += int(_revert_body_expansion(api, ref_rec))
+                    elif rec_kind == _REC_DISASSEMBLY:
+                        if callable(clear_units := getattr(listing, "clearCodeUnits", None)):
+                            clear_units(_address(api, str(ref_rec["from_addr"])), _address(api, str(ref_rec.get("end_addr") or ref_rec["from_addr"])), False)
                             cleared_disassembly += 1
-                        continue
-                    src_addr = _address(api, str(ref_rec["from_addr"]))
-                    dst_addr = _address(api, str(ref_rec["to_addr"]))
-                    dst_str = str(dst_addr)
-                    dst_off = _address_offset(dst_addr)
-                    if callable(get_refs_from) and callable(delete_ref):
-                        for existing in list(get_refs_from(src_addr) or ()):
-                            get_to = getattr(existing, "getToAddress", None)
-                            if not callable(get_to):
-                                continue
-                            ex_to = get_to()
-                            if str(ex_to) == dst_str or (
-                                dst_off is not None and _address_offset(ex_to) == dst_off
-                            ):
-                                delete_ref(existing)
+                    elif callable(get_refs_from) and callable(delete_ref):
+                        src_addr, dst_addr = _address(api, str(ref_rec["from_addr"])), _address(api, str(ref_rec["to_addr"]))
+                        dst_str, dst_off = str(dst_addr), _address_offset(dst_addr)
+                        for ex in list(get_refs_from(src_addr) or ()):
+                            if _ref_matches_dst(ex, dst_str, dst_off):
+                                delete_ref(ex)
                                 reverted_refs += 1
                                 break
 
-                # 2. Restore original memory bytes (reverse order for overlapping patches)
-                clear_fn = getattr(listing, "clearCodeUnits", None)
-                get_cu = getattr(listing, "getCodeUnitContaining", None)
                 for patch_rec in reversed(op.get("memory_patches") or []):
                     orig_bytes = base64.b64decode(str(patch_rec["original_b64"]))
                     start_addr = _address(api, str(patch_rec["address"]))
-                    end_addr = start_addr.add(len(orig_bytes) - 1)
-                    if callable(clear_fn):
-                        first = get_cu(start_addr) if callable(get_cu) else None
-                        last = get_cu(end_addr) if callable(get_cu) else None
-                        clear_start = first.getMinAddress() if first is not None else start_addr
-                        clear_end = last.getMaxAddress() if last is not None else end_addr
-                        clear_fn(clear_start, clear_end, False)
+                    _clear_code_units_range(listing, start_addr, start_addr.add(len(orig_bytes) - 1))
                     memory.setBytes(start_addr, orig_bytes)
                     restored_bytes += len(orig_bytes)
 
-                # 3. Restore renamed/created symbols
                 for sym_rec in reversed(op.get("renamed_symbols") or []):
                     sym_addr = _address(api, str(sym_rec["address"]))
                     if sym_rec.get("created_function"):
-                        fn = api.getFunctionAt(sym_addr)
-                        if fn is not None:
+                        if (fn := api.getFunctionAt(sym_addr)) is not None:
                             api.removeFunction(fn)
                             reverted_symbols += 1
-                    else:
-                        old_name = sym_rec.get("old_name")
-                        if isinstance(old_name, str) and old_name:
-                            fn = api.getFunctionAt(sym_addr)
-                            if fn is not None:
-                                fn.setName(old_name, user_source)
-                                reverted_symbols += 1
-                            else:
-                                get_sym_tab = getattr(program, "getSymbolTable", None)
-                                if callable(get_sym_tab):
-                                    sym = get_sym_tab().getPrimarySymbol(sym_addr)
-                                    if sym is not None:
-                                        sym.setName(old_name, user_source)
-                                        reverted_symbols += 1
+                    elif isinstance((old_name := sym_rec.get("old_name")), str) and old_name:
+                        target = api.getFunctionAt(sym_addr) or (_call(_call(program, "getSymbolTable"), "getPrimarySymbol", sym_addr))
+                        if target is not None:
+                            target.setName(old_name, user_source)
+                            reverted_symbols += 1
 
-        generation_after = _bump_program_generation(program_id)
+        generation_after = _gen_bump(program_id)
         journal.mark_reverted(program_id, clean_op_id)
         return {
-            "ok": True,
-            "op_id": clean_op_id,
-            "reverted_refs": reverted_refs,
-            "restored_bytes": restored_bytes,
-            "reverted_symbols": reverted_symbols,
-            "reverted_notes": reverted_notes,
-            "restored_bodies": restored_bodies,
-            "cleared_disassembly": cleared_disassembly,
-            "generation": generation_after,
+            "ok": True, "op_id": clean_op_id, "reverted_refs": reverted_refs, "restored_bytes": restored_bytes,
+            "reverted_symbols": reverted_symbols, "reverted_notes": reverted_notes,
+            "restored_bodies": restored_bodies, "cleared_disassembly": cleared_disassembly, "generation": generation_after,
         }
 
-    definitions = (
-        ToolDefinition(
-            "function_rename",
-            """重命名包含指定地址的函数。
-
-输入输出与副作用：输入程序会话、函数内地址和新名称；返回入口与新旧名称；在单个 Ghidra 事务中修改并在失败时回滚。
-
-何时使用：已确认函数语义后赋予稳定名称；只需改非函数标签时改用 symbol_rename。
-""",
-            function_rename,
-        ),
-        ToolDefinition(
-            "symbol_rename",
-            """重命名指定地址的主符号。
-
-输入输出与副作用：输入程序会话、符号地址和新名称；返回地址与新旧名称；在单个事务中修改并在失败时回滚。
-
-何时使用：修改标签、数据或外部符号名称；目标是函数语义名称时优先使用 function_rename。
-""",
-            symbol_rename,
-        ),
-        ToolDefinition(
-            "comment_set",
-            """设置或删除指定地址的一类注释。
-
-输入输出与副作用：输入程序会话、地址、注释类型和文本；返回写入内容，text 为 null 时删除；事务失败自动回滚。
-
-何时使用：保存可验证分析结论；重命名实体时改用 function_rename 或 symbol_rename。
-""",
-            comment_set,
-        ),
-        ToolDefinition(
-            "function_create",
-            """在尚无函数的入口地址创建单个或批量函数（name 可选，留空时自动生成 FUN_<addr>）。
-
-输入输出与副作用：输入程序会话、单个入口 address（及可选 name）或批量 addresses 列表（支持地址字符串或 {address, name} 项，也可将列表直接传给 address，可选 names 列表/字典）；单个模式返回新函数名称与入口，批量模式在单次写锁、单个事务与单次 save() 内完成并返回 {ok, created_count, failed_count, results}；持久化失败自动原子回滚。
-
-何时使用：分析遗漏但已确认代码入口（或需一次性批量恢复多个未建函数）时调用；入口已有函数时改用 function_rename。
-""",
-            function_create,
-        ),
-        ToolDefinition(
-            "function_delete",
-            """删除入口地址精确匹配的函数定义。
-
-输入输出与副作用：输入程序会话和函数入口；返回删除的入口；事务失败自动回滚，不删除底层字节。
-
-何时使用：确认函数定义错误或误识别时调用；仅需改名时不要删除，改用 function_rename。
-""",
-            function_delete,
-        ),
-        ToolDefinition(
-            "function_body_add",
-            """向入口地址精确匹配的函数体添加一个已确认的地址范围。
-
-输入输出与副作用：输入程序会话、函数入口和闭区间起止地址；返回新增范围及修改前后的完整函数体范围；在单个事务中修改并保存，范围与其他函数重叠时由 Ghidra 拒绝并回滚。
-
-何时使用：已用控制流证据确认 detached continuation 属于目标函数时调用；归属尚不确定时先用 function_get，不得凭邻近地址猜测。
-""",
-            function_body_add,
-        ),
-        ToolDefinition(
-            "apply_deobfuscation",
-            """将静态或动态恢复的间接跳转目标边并发安全写回 Ghidra 数据库（支持 CAS 代际校验、幂等去重与可逆回滚日志）。
-
-输入输出与副作用：输入程序会话、edges/indirect_branches/observed_edges、可选 expected_generation、dry_run、disassemble_targets（默认 True）、expand_body（默认 False）与 annotate_logical_edges（默认 True）；仅对源指令为间接跳转（BR/BLR/BX/TBB 等）的物理目标写入 COMPUTED_JUMP 用户引用，逻辑 CFF 边（state_value/origin=static_cff 或源非间接跳转）只写 EOL 注释；ARM32 Thumb 奇地址先按 addr&~1 归一；可选反汇编新目标并以不重叠方式扩展函数体；回滚日志在事务提交后、保存前写入（失败自动撤销），记录 op_id 并递增代际；dry_run=True 只读预览。
-
-何时使用：已通过 inspect(kind='deobfuscate') 或 emulate(action='resolve_indirect') 拿到高置信间接跳转边、希望反编译器恢复清晰 CFG 时调用。
-""",
-            apply_deobfuscation,
-        ),
-        ToolDefinition(
-            "apply_unpack",
-            """按段映射将动态脱壳脏页与 RegisterNatives 符号并发安全写回 Ghidra 数据库（支持 CAS、幂等与可逆回滚日志）。
-
-输入输出与副作用：输入程序会话、segments、dirty_regions/patches、registered_natives、可选 module_base/expected_generation/dry_run；写入前自动快照原始字节（含 .bss convertToInitialized），清空阻塞代码单元后原地写入 ram:，并为可执行入口建函数/命名与写 JNI 签名注释，记录 op_id 回滚日志。
-
-何时使用：已通过 emulate(action='unpack') 获取运行时解密后的脏页或动态注册的 JNI 函数表，需要永久回写到 Ghidra 数据库时调用。
-""",
-            apply_unpack,
-        ),
-        ToolDefinition(
-            "revert_patch",
-            """按 op_id 精确回滚 apply_deobfuscation 或 apply_unpack 写入的引用、内存字节与符号变更。
-
-输入输出与副作用：输入程序会话与 op_id；从持久化 PatchJournal 读取原始快照，在单个写事务内删除新增引用、恢复原始内存字节并还原符号名/移除新建函数，标记日志已回滚并递增代际。
-
-何时使用：确认某次去混淆或脱壳写回不符合预期需要精确撤销时调用。
-""",
-            revert_patch,
-        ),
-    )
-    for definition in definitions:
+    for definition in (
+        ToolDefinition("function_rename", "重命名包含指定地址的函数。\n\n输入输出与副作用：输入程序会话、函数内地址和新名称；返回入口与新旧名称；在单个 Ghidra 事务中修改并在失败时回滚。\n\n何时使用：已确认函数语义后赋予稳定名称；只需改非函数标签时改用 symbol_rename。\n", function_rename),
+        ToolDefinition("symbol_rename", "重命名指定地址的主符号。\n\n输入输出与副作用：输入程序会话、符号地址和新名称；返回地址与新旧名称；在单个事务中修改并在失败时回滚。\n\n何时使用：修改标签、数据或外部符号名称；目标是函数语义名称时优先使用 function_rename。\n", symbol_rename),
+        ToolDefinition("comment_set", "设置或删除指定地址的一类注释。\n\n输入输出与副作用：输入程序会话、地址、注释类型和文本；返回写入内容，text 为 null 时删除；事务失败自动回滚。\n\n何时使用：保存可验证分析结论；重命名实体时改用 function_rename 或 symbol_rename。\n", comment_set),
+        ToolDefinition("function_create", "在尚无函数的入口地址创建单个或批量函数（name 可选，留空时自动生成 FUN_<addr>）。\n\n输入输出与副作用：输入程序会话、单个入口 address（及可选 name）或批量 addresses 列表（支持地址字符串或 {address, name} 项，也可将列表直接传给 address，可选 names 列表/字典）；单个模式返回新函数名称与入口，批量模式在单次写锁、单个事务与单次 save() 内完成并返回 {ok, created_count, failed_count, results}；持久化失败自动原子回滚。\n\n何时使用：分析遗漏但已确认代码入口（或需一次性批量恢复多个未建函数）时调用；入口已有函数时改用 function_rename。\n", function_create),
+        ToolDefinition("function_delete", "删除入口地址精确匹配的函数定义。\n\n输入输出与副作用：输入程序会话和函数入口；返回删除的入口；事务失败自动回滚，不删除底层字节。\n\n何时使用：确认函数定义错误或误识别时调用；仅需改名时不要删除，改用 function_rename。\n", function_delete),
+        ToolDefinition("function_body_add", "向入口地址精确匹配的函数体添加一个已确认的地址范围。\n\n输入输出与副作用：输入程序会话、函数入口和闭区间起止地址；返回新增范围及修改前后的完整函数体范围；在单个事务中修改并保存，范围与其他函数重叠时由 Ghidra 拒绝并回滚。\n\n何时使用：已用控制流证据确认 detached continuation 属于目标函数时调用；归属尚不确定时先用 function_get，不得凭邻近地址猜测。\n", function_body_add),
+        ToolDefinition("apply_deobfuscation", "将静态或动态恢复的间接跳转目标边并发安全写回 Ghidra 数据库（支持 CAS 代际校验、幂等去重与可逆回滚日志）。\n\n输入输出与副作用：输入程序会话、edges/indirect_branches/observed_edges、可选 expected_generation、dry_run、disassemble_targets（默认 True）、expand_body（默认 False）与 annotate_logical_edges（默认 True）；仅对源指令为间接跳转（BR/BLR/BX/TBB 等）的物理目标写入 COMPUTED_JUMP 用户引用，逻辑 CFF 边（state_value/origin=static_cff 或源非间接跳转）只写 EOL 注释；ARM32 Thumb 奇地址先按 addr&~1 归一；可选反汇编新目标并以不重叠方式扩展函数体；回滚日志在事务提交后、保存前写入（失败自动撤销），记录 op_id 并递增代际；dry_run=True 只读预览。\n\n何时使用：已通过 inspect(kind='deobfuscate') 或 emulate(action='resolve_indirect') 拿到高置信间接跳转边、希望反编译器恢复清晰 CFG 时调用。\n", apply_deobfuscation),
+        ToolDefinition("apply_unpack", "按段映射将动态脱壳脏页与 RegisterNatives 符号并发安全写回 Ghidra 数据库（支持 CAS、幂等与可逆回滚日志）。\n\n输入输出与副作用：输入程序会话、segments、dirty_regions/patches、registered_natives、可选 module_base/expected_generation/dry_run；写入前自动快照原始字节（含 .bss convertToInitialized），清空阻塞代码单元后原地写入 ram:，并为可执行入口建函数/命名与写 JNI 签名注释，记录 op_id 回滚日志。\n\n何时使用：已通过 emulate(action='unpack') 获取运行时解密后的脏页或动态注册的 JNI 函数表，需要永久回写到 Ghidra 数据库时调用。\n", apply_unpack),
+        ToolDefinition("revert_patch", "按 op_id 精确回滚 apply_deobfuscation 或 apply_unpack 写入的引用、内存字节与符号变更。\n\n输入输出与副作用：输入程序会话与 op_id；从持久化 PatchJournal 读取原始快照，在单个写事务内删除新增引用、恢复原始内存字节并还原符号名/移除新建函数，标记日志已回滚并递增代际。\n\n何时使用：确认某次去混淆或脱壳写回不符合预期需要精确撤销时调用。\n", revert_patch),
+    ):
         registry.register(definition)

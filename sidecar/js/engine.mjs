@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { types as utilTypes } from "node:util";
 import vm from "node:vm";
 import { getBabelToolchain, isBabelAvailable, parseJavaScript, simplifyJavaScript } from "./simplify.mjs";
 
@@ -25,7 +26,7 @@ export const DEFAULT_TIMEOUT_MS = 15_000, MIN_TIMEOUT_MS = 50, MAX_TIMEOUT_MS = 
 export const DEFAULT_VM_TIMEOUT_MS = 3_000, MIN_VM_TIMEOUT_MS = 10, MAX_VM_TIMEOUT_MS = 15_000;
 export const DEFAULT_MAX_EVENTS = 50_000, HARD_MAX_EVENTS = 200_000;
 export const DEFAULT_FOLD_MAX_LINES = 200, HARD_FOLD_MAX_LINES = 2_000;
-export const MAX_BATCH_ROWS = 64, MAX_CONSOLE_LOGS = 200, MAX_SINKS = 500, MAX_MISSING_ENV = 500;
+export const MAX_BATCH_ROWS = 64, MAX_CONSOLE_LOGS = 200, MAX_SINKS = 500, MAX_MISSING_ENV = 500, MAX_WASM_MODULES = 64, MAX_WASM_BYTES = 16 * 1024 * 1024;
 export const SUPPORTED_ACTIONS = Object.freeze(["inspect", "simplify", "deobfuscate", "detect_vmp", "env_probe", "trace", "batch_oracle"]);
 
 export class JsInputError extends Error {
@@ -331,7 +332,7 @@ export function actionSimplify(payload) {
 export async function actionDeobfuscate(payload) {
   const input = resolveJsInput(payload);
   const maxChars = clampInt(payload.max_chars ?? payload.max_output_chars, DEFAULT_MAX_OUTPUT_CHARS, 256, HARD_MAX_OUTPUT_CHARS, "max_chars");
-  const timeoutMs = clampInt(payload.timeout_ms, 10_000, 100, 30_000, "timeout_ms");
+  const timeoutMs = clampInt(payload.timeout_ms ?? payload.webcrack_timeout_ms, 10_000, 100, 30_000, "timeout_ms");
   const unpack = parseBool(payload.unpack, true), mangle = parseBool(payload.mangle, false);
   const forceFallback = parseBool(payload._force_fallback, false);
   const warnings = [];
@@ -555,6 +556,20 @@ const STANDARD_JS_BUILTINS = new Set(
     "encodeURI decodeURI encodeURIComponent decodeURIComponent escape unescape globalThis eval").split(" "),
 );
 const RESERVED_BROWSER_GLOBALS = new Set(["document", "navigator", "location", "screen", "history", "localStorage", "sessionStorage", "crypto", "performance"]);
+const KNOWN_BROWSER_NAMESPACES = new Set(
+  ("document navigator location screen history performance crypto localStorage sessionStorage " +
+    "XMLHttpRequest fetch WebSocket Worker SharedWorker ServiceWorker Intl URL URLSearchParams " +
+    "Blob File FileReader Image Audio AudioContext webkitAudioContext RTCPeerConnection " +
+    "CanvasRenderingContext2D WebGLRenderingContext WebGL2RenderingContext OffscreenCanvas " +
+    "HTMLElement Element Node Document Window DOMParser XMLSerializer Event CustomEvent EventTarget " +
+    "FormData Headers Request Response MessageChannel BroadcastChannel " +
+    "MutationObserver ResizeObserver IntersectionObserver PerformanceObserver AbortController " +
+    "TextEncoder TextDecoder atob btoa console indexedDB caches visualViewport CSS " +
+    "setTimeout clearTimeout setInterval clearInterval requestAnimationFrame cancelAnimationFrame " +
+    "requestIdleCallback cancelIdleCallback addEventListener removeEventListener dispatchEvent " +
+    "getComputedStyle matchMedia postMessage alert confirm prompt open close focus blur scrollTo " +
+    "chrome webkit WebAssembly").split(" "),
+);
 const FAP_MISSING_RULES = [
   [/Canvas|WebGL|getContext|toDataURL|getImageData|fillText|AudioContext|RTCPeerConnection/i, "canvas_or_webgl_fingerprint"],
   [/webdriver|plugins|mimeTypes|permissions|chrome\.runtime|outerWidth|deviceMemory/i, "anti_bot_browser_probe"],
@@ -595,8 +610,40 @@ function createMulberry32(seed) {
   };
 }
 
-function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {}) {
+function toHostWasmBytes(src) {
+  let view;
+  if (ArrayBuffer.isView(src)) view = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+  else if (utilTypes.isAnyArrayBuffer(src)) view = new Uint8Array(src);
+  else throw new TypeError("WebAssembly source must be an ArrayBuffer or ArrayBufferView");
+  if (view.byteLength > MAX_WASM_BYTES) throw new RangeError(`WebAssembly module size (${view.byteLength} bytes) exceeds limit (${MAX_WASM_BYTES})`);
+  return new Uint8Array(view);
+}
+
+function mergePayloadEnvOverrides(envStubs, payload) {
+  const base = {};
+  if (typeof payload?.url === "string" && payload.url.trim()) {
+    const rawUrl = payload.url.trim();
+    try {
+      const u = new URL(rawUrl);
+      Object.assign(base, {
+        "location.href": u.href, "location.protocol": u.protocol, "location.host": u.host,
+        "location.hostname": u.hostname, "location.port": u.port, "location.pathname": u.pathname,
+        "location.search": u.search, "location.hash": u.hash, "location.origin": u.origin,
+        "document.URL": u.href, "document.domain": u.hostname,
+      });
+    } catch {
+      base["location.href"] = rawUrl;
+      base["document.URL"] = rawUrl;
+    }
+  }
+  if (typeof payload?.user_agent === "string" && payload.user_agent.trim()) base["navigator.userAgent"] = payload.user_agent;
+  if (isPlainObj(envStubs)) Object.assign(base, envStubs);
+  return Object.keys(base).length > 0 ? base : null;
+}
+
+function createBrowserSandbox({ envStubs = null, deterministicEnv = true, allowWasm = true, aggressiveProxy = false } = {}) {
   const stubMap = flattenEnvStubs(envStubs), missingMap = new Map(), sinks = [], consoleLogs = [], fapTriggers = new Set();
+  const wasmModules = [], pendingWasm = [];
   const stubKey = (p) => {
     if (stubMap.has(p)) return p;
     const stripped = p.replace(/^(?:window|self|globalThis)\./, "");
@@ -604,6 +651,12 @@ function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {})
   };
   const hasStub = (p) => stubKey(p) !== null;
   const getStub = (p, fb) => { const k = stubKey(p); return k !== null ? stubMap.get(k) : fb; };
+  const hasStubPrefix = (p) => {
+    const prefix = `${p}.`, stripped = p.replace(/^(?:window|self|globalThis)\./, "");
+    const sPrefix = `${stripped}.`, wPrefix = `window.${stripped}.`;
+    for (const k of stubMap.keys()) if (k.startsWith(prefix) || k.startsWith(sPrefix) || k.startsWith(wPrefix)) return true;
+    return false;
+  };
 
   const recordMissing = (propPath, kind) => {
     if (hasStub(propPath)) return;
@@ -779,8 +832,99 @@ function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {})
   };
   const makeTimerStub = (name) => () => (recordMissing(name, "method"), nextTimerId++);
   const setTimeoutStub = makeTimerStub("setTimeout");
+  const cjsModule = { exports: {} };
+
+  const recordWasmModule = (bytes, mod) => {
+    fapTriggers.add("wasm_host_interaction");
+    if (wasmModules.length >= MAX_WASM_MODULES) return;
+    const HostWasm = globalThis.WebAssembly;
+    wasmModules.push({
+      byteLength: bytes.byteLength,
+      sha256: sha256Hex(bytes),
+      imports: HostWasm.Module.imports(mod).slice(0, 200).map((i) => ({ module: i.module, name: i.name, kind: i.kind })),
+      exports: HostWasm.Module.exports(mod).slice(0, 200).map((e) => ({ name: e.name, kind: e.kind })),
+    });
+  };
+
+  const makeWebAssemblyHook = () => {
+    const HostWasm = globalThis.WebAssembly;
+    if (!allowWasm || !HostWasm) return makeRecursiveProxy("WebAssembly");
+    const handledReject = (err) => { const p = Promise.reject(err); p.catch(() => {}); return p; };
+    return {
+      Module: new Proxy(HostWasm.Module, {
+        construct(Target, args) {
+          fapTriggers.add("wasm_host_interaction");
+          const bytes = toHostWasmBytes(args[0]);
+          const mod = Reflect.construct(Target, [bytes]);
+          recordWasmModule(bytes, mod);
+          return mod;
+        },
+      }),
+      Instance: new Proxy(HostWasm.Instance, {
+        construct(Target, args) { fapTriggers.add("wasm_host_interaction"); return Reflect.construct(Target, args); },
+      }),
+      Memory: new Proxy(HostWasm.Memory, {
+        construct(Target, args) {
+          fapTriggers.add("wasm_host_interaction");
+          if (args[0]?.initial > 4096) throw new RangeError("WebAssembly.Memory initial pages exceed sandbox limit");
+          return Reflect.construct(Target, args);
+        },
+      }),
+      Table: new Proxy(HostWasm.Table, {
+        construct(Target, args) {
+          fapTriggers.add("wasm_host_interaction");
+          if (args[0]?.initial > 65536) throw new RangeError("WebAssembly.Table initial size exceeds sandbox limit");
+          return Reflect.construct(Target, args);
+        },
+      }),
+      Global: new Proxy(HostWasm.Global, {
+        construct(Target, args) { fapTriggers.add("wasm_host_interaction"); return Reflect.construct(Target, args); },
+      }),
+      CompileError: HostWasm.CompileError,
+      LinkError: HostWasm.LinkError,
+      RuntimeError: HostWasm.RuntimeError,
+      validate(src) { fapTriggers.add("wasm_host_interaction"); return HostWasm.validate(toHostWasmBytes(src)); },
+      compile(src) {
+        fapTriggers.add("wasm_host_interaction");
+        try {
+          const bytes = toHostWasmBytes(src), mod = new HostWasm.Module(bytes);
+          recordWasmModule(bytes, mod);
+          return Promise.resolve(mod);
+        } catch (err) { return handledReject(err); }
+      },
+      instantiate(src, importObject) {
+        fapTriggers.add("wasm_host_interaction");
+        try {
+          if (src instanceof HostWasm.Module) return Promise.resolve(new HostWasm.Instance(src, importObject));
+          const bytes = toHostWasmBytes(src), mod = new HostWasm.Module(bytes);
+          recordWasmModule(bytes, mod);
+          return Promise.resolve({ module: mod, instance: new HostWasm.Instance(mod, importObject) });
+        } catch (err) { return handledReject(err); }
+      },
+      instantiateStreaming(source, importObject) {
+        fapTriggers.add("wasm_host_interaction");
+        const p = Promise.resolve(source).then(async (resp) => {
+          const buf = resp && typeof resp.arrayBuffer === "function" ? await resp.arrayBuffer() : resp;
+          const bytes = toHostWasmBytes(buf), mod = new HostWasm.Module(bytes);
+          recordWasmModule(bytes, mod);
+          return { module: mod, instance: new HostWasm.Instance(mod, importObject) };
+        });
+        p.catch(() => {});
+        pendingWasm.push(p);
+        return p;
+      },
+    };
+  };
 
   const sandbox = {
+    module: cjsModule,
+    exports: cjsModule.exports,
+    require: (id) => {
+      const reqPath = `require(${String(id)})`;
+      if (hasStub(reqPath)) { const v = getStub(reqPath); return isProtoPlainObj(v) ? makeRecursiveProxy(reqPath, v) : v; }
+      recordMissing(reqPath, "cjs_require");
+      return makeRecursiveProxy(reqPath);
+    },
     document: documentProxy,
     navigator: makeObjProxy("navigator", {
       userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
@@ -812,7 +956,7 @@ function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {})
     setTimeout: setTimeoutStub, clearTimeout: noop, setInterval: makeTimerStub("setInterval"), clearInterval: noop,
     requestAnimationFrame: setTimeoutStub, cancelAnimationFrame: noop,
     console: { log: makeLogFn("log"), info: makeLogFn("info"), warn: makeLogFn("warn"), error: makeLogFn("error"), debug: makeLogFn("debug") },
-    WebAssembly: makeRecursiveProxy("WebAssembly"),
+    WebAssembly: makeWebAssemblyHook(),
     addEventListener: (ev) => recordMissing(`window.addEventListener(${String(ev)})`, "method"),
     removeEventListener: noop,
     getComputedStyle: () => (recordMissing("window.getComputedStyle", "method"), fapTriggers.add("real_dom_layout_probe"), makeRecursiveProxy("CSSStyleDeclaration")),
@@ -823,25 +967,37 @@ function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {})
     if (m && !RESERVED_BROWSER_GLOBALS.has(m[1])) sandbox[m[1]] = v;
   }
 
+  let vmGlobal = null;
   const windowProxy = new Proxy(sandbox, {
     get(tgt, prop, receiver) {
       if (typeof prop === "symbol") return Reflect.get(tgt, prop, receiver);
       if (prop === "window" || prop === "self" || prop === "top" || prop === "parent" || prop === "frames") return windowProxy;
       if (prop in tgt) return tgt[prop];
-      if (hasStub(`window.${prop}`)) return getStub(`window.${prop}`);
-      if (IGNORED_PROXY_PROPS.has(prop) || STANDARD_JS_BUILTINS.has(prop)) return undefined;
-      recordMissing(`window.${prop}`, "property");
-      return makeRecursiveProxy(`window.${prop}`);
+      if (hasStub(`window.${prop}`)) { const v = getStub(`window.${prop}`); return isProtoPlainObj(v) ? makeRecursiveProxy(`window.${prop}`, v) : v; }
+      if (hasStubPrefix(`window.${prop}`)) return makeRecursiveProxy(`window.${prop}`);
+      if (IGNORED_PROXY_PROPS.has(prop)) return undefined;
+      if (STANDARD_JS_BUILTINS.has(prop)) return vmGlobal ? vmGlobal[prop] : undefined;
+      if (aggressiveProxy || KNOWN_BROWSER_NAMESPACES.has(prop)) {
+        recordMissing(`window.${prop}`, "property");
+        return makeRecursiveProxy(`window.${prop}`);
+      }
+      recordMissing(`window.${prop}`, "window_prop");
+      return undefined;
     },
     set(tgt, prop, val) { tgt[prop] = val; return true; },
   });
   sandbox.window = sandbox.self = sandbox.top = sandbox.parent = sandbox.frames = windowProxy;
 
-  const context = vm.createContext(sandbox, { name: "js-sidecar-sandbox", codeGeneration: { strings: true, wasm: false } });
-  Object.assign(sandbox, { __sidecar_record_sink: recordSink, __sidecar_next_rand: nextRand, __sidecar_fixed_epoch: FIXED_EPOCH_MS });
+  const context = vm.createContext(sandbox, { name: "js-sidecar-sandbox", codeGeneration: { strings: true, wasm: allowWasm } });
+  Object.assign(sandbox, {
+    __sidecar_record_sink: recordSink, __sidecar_next_rand: nextRand,
+    __sidecar_fixed_epoch: FIXED_EPOCH_MS, __sidecar_set_global: (g) => { vmGlobal = g; },
+  });
   vm.runInContext(`(function(){
     const __rec=__sidecar_record_sink, __rand=__sidecar_next_rand, __ep=__sidecar_fixed_epoch;
-    delete globalThis.__sidecar_record_sink; delete globalThis.__sidecar_next_rand; delete globalThis.__sidecar_fixed_epoch;
+    __sidecar_set_global(globalThis);
+    delete globalThis.__sidecar_record_sink; delete globalThis.__sidecar_next_rand;
+    delete globalThis.__sidecar_fixed_epoch; delete globalThis.__sidecar_set_global;
     ${deterministicEnv ? `
       Math.random = function random(){ return __rand(); };
       const __OD = Date;
@@ -862,6 +1018,8 @@ function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {})
     getMissingEnv: () => Array.from(missingMap.values()).sort((a, b) => b.count - a.count || a.path.localeCompare(b.path)),
     getSinks: () => sinks,
     getConsoleLogs: () => consoleLogs,
+    getWasmModules: () => wasmModules,
+    drainPending: () => (pendingWasm.length ? Promise.allSettled(pendingWasm.splice(0)) : null),
     evaluateFapRecommendation(hadError, errorMsg) {
       const missing = Array.from(missingMap.values());
       const reasons = FAP_REASON_LABELS.filter(([k]) => fapTriggers.has(k)).map(([, label]) => label);
@@ -877,21 +1035,39 @@ function createBrowserSandbox({ envStubs = null, deterministicEnv = true } = {})
 const isVmTimeoutError = (err) => Boolean(err && (err.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" || /Script execution timed out/i.test(errMsg(err))));
 
 function parseVmOptions(payload) {
-  const timeoutMs = clampInt(payload.timeout_ms, DEFAULT_VM_TIMEOUT_MS, MIN_VM_TIMEOUT_MS, MAX_VM_TIMEOUT_MS, "timeout_ms");
+  const timeoutMs = clampInt(payload.timeout_ms ?? payload.vm_timeout_ms, DEFAULT_VM_TIMEOUT_MS, MIN_VM_TIMEOUT_MS, MAX_VM_TIMEOUT_MS, "timeout_ms");
   const deterministicEnv = parseBool(payload.deterministic_env, true);
-  const envStubs = payload.env_stubs ?? null;
-  if (envStubs !== null && !isPlainObj(envStubs)) throw new JsInputError("'env_stubs' must be a JSON object");
+  const allowWasm = parseBool(payload.allow_wasm, true);
+  const aggressiveProxy = parseBool(payload.aggressive_proxy, false);
+  const rawStubs = payload.env_stubs ?? null;
+  if (rawStubs !== null && !isPlainObj(rawStubs)) throw new JsInputError("'env_stubs' must be a JSON object");
+  const envStubs = mergePayloadEnvOverrides(rawStubs, payload);
   const callExpr = payload.call_expr != null ? String(payload.call_expr) : null;
-  return { timeoutMs, deterministicEnv, envStubs, callExpr };
+  return { timeoutMs, deterministicEnv, envStubs, callExpr, allowWasm, aggressiveProxy };
 }
 
-function runVmTarget(code, filename, context, timeoutMs, callExpr) {
+async function runVmTarget(code, filename, context, timeoutMs, callExpr, drainPending = null) {
   const started = Date.now();
+  const remaining = () => Math.max(10, timeoutMs - (Date.now() - started));
+  const raceTimeout = (promise) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(Object.assign(new Error(`Script execution timed out after ${timeoutMs}ms`), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" })), remaining());
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
   try {
     let ret = new vm.Script(code, { filename }).runInContext(context, { timeout: timeoutMs });
     if (callExpr && callExpr.trim()) {
-      ret = new vm.Script(callExpr, { filename: "call_expr.js" }).runInContext(context, { timeout: Math.max(10, timeoutMs - (Date.now() - started)) });
+      ret = new vm.Script(callExpr, { filename: "call_expr.js" }).runInContext(context, { timeout: remaining() });
     }
+    if (ret && (typeof ret === "object" || typeof ret === "function") && typeof ret.then === "function") {
+      ret = await raceTimeout(ret);
+    }
+    const pending = typeof drainPending === "function" ? drainPending() : null;
+    if (pending) await raceTimeout(pending);
     return { ok: true, status: "ok", error: null, ret };
   } catch (err) {
     return isVmTimeoutError(err)
@@ -902,16 +1078,16 @@ function runVmTarget(code, filename, context, timeoutMs, callExpr) {
 
 // Action 5: `env_probe`
 
-export function actionEnvProbe(payload) {
+export async function actionEnvProbe(payload) {
   const input = resolveJsInput(payload);
-  const { timeoutMs, deterministicEnv, envStubs, callExpr } = parseVmOptions(payload);
-  const env = createBrowserSandbox({ envStubs, deterministicEnv });
-  const run = runVmTarget(input.code, "target.js", env.context, timeoutMs, callExpr);
+  const { timeoutMs, deterministicEnv, envStubs, callExpr, allowWasm, aggressiveProxy } = parseVmOptions(payload);
+  const env = createBrowserSandbox({ envStubs, deterministicEnv, allowWasm, aggressiveProxy });
+  const run = await runVmTarget(input.code, "target.js", env.context, timeoutMs, callExpr, env.drainPending);
   const missingEnv = env.getMissingEnv(), fap = env.evaluateFapRecommendation(!run.ok, run.error);
   return makeResponse(run.ok, run.status, run.error, {
     sha256: input.sha256, ret: serializeSafe(run.ret), missing_env: missingEnv, missing_env_count: missingEnv.length,
-    sinks: env.getSinks(), console_logs: env.getConsoleLogs(), deterministic_env: deterministicEnv,
-    fap_recommended: fap.fap_recommended, fap_reason: fap.fap_reason, algorithm_certified: false,
+    sinks: env.getSinks(), console_logs: env.getConsoleLogs(), wasm_modules: env.getWasmModules(),
+    deterministic_env: deterministicEnv, fap_recommended: fap.fap_recommended, fap_reason: fap.fap_reason, algorithm_certified: false,
   });
 }
 
@@ -1032,12 +1208,12 @@ function foldTraceEvents(events, sites, foldMaxLines) {
 
 const TRACE_OPS_ALL = new Set(["switch", "call", "binary", "prop_read", "prop_write"]);
 
-export function actionTrace(payload) {
+export async function actionTrace(payload) {
   const input = resolveJsInput(payload);
   if (!isBabelAvailable()) {
     return makeResponse(false, "unavailable", "Babel AST toolchain unavailable for trace", { sha256: input.sha256, algorithm_certified: false });
   }
-  const { timeoutMs, deterministicEnv, envStubs, callExpr } = parseVmOptions(payload);
+  const { timeoutMs, deterministicEnv, envStubs, callExpr, allowWasm, aggressiveProxy } = parseVmOptions(payload);
   const maxEvents = clampInt(payload.max_events, DEFAULT_MAX_EVENTS, 1, HARD_MAX_EVENTS, "max_events");
   const foldTrace = parseBool(payload.fold_trace, true);
   const foldMaxLines = clampInt(payload.fold_max_lines, DEFAULT_FOLD_MAX_LINES, 1, HARD_FOLD_MAX_LINES, "fold_max_lines");
@@ -1057,7 +1233,7 @@ export function actionTrace(payload) {
   const push = (ev) => (events.length < maxEvents ? events.push(ev) : (eventsDropped += 1));
   const baseOf = (sid) => (instrumented.sites.get(sid)?.label || "<obj>").replace(/\[\]$/, "").split(".")[0];
 
-  const env = createBrowserSandbox({ envStubs, deterministicEnv });
+  const env = createBrowserSandbox({ envStubs, deterministicEnv, allowWasm, aggressiveProxy });
   Object.assign(env.sandbox, {
     __tr_sw: (sid, v) => (push({ sid, kind: "switch", val: shortValuePreview(v, 48) }), v),
     __tr_call: (sid, v) => (push({ sid, kind: "call", val: shortValuePreview(v, 48) }), v),
@@ -1066,14 +1242,14 @@ export function actionTrace(payload) {
     __tr_set: (sid, obj, key, v) => { obj[key] = v; push({ sid, kind: "prop_write", target: `${baseOf(sid)}.${String(key)}`, val: shortValuePreview(v, 48) }); return v; },
   });
 
-  const run = runVmTarget(instrumented.code, "traced.js", env.context, timeoutMs, callExpr);
+  const run = await runVmTarget(instrumented.code, "traced.js", env.context, timeoutMs, callExpr, env.drainPending);
   const folded = foldTraceEvents(events, instrumented.sites, foldMaxLines);
   const extra = {
     sha256: input.sha256, ret: serializeSafe(run.ret), events_count: events.length, events_dropped: eventsDropped,
     sites_count: instrumented.sites.size, fold_trace: foldTrace, opcode_histogram: folded.opcode_histogram,
     hot_sites: folded.hot_sites, property_accesses: folded.property_accesses, folded_lines: folded.folded_lines,
     truncated: eventsDropped > 0 || folded.folded_truncated, missing_env_count: env.getMissingEnv().length,
-    sinks: env.getSinks(), console_logs: env.getConsoleLogs(), algorithm_certified: false,
+    sinks: env.getSinks(), console_logs: env.getConsoleLogs(), wasm_modules: env.getWasmModules(), algorithm_certified: false,
   };
   if (!foldTrace) extra.events = events.slice(0, foldMaxLines);
   return makeResponse(run.ok, run.status, run.error, extra);
@@ -1096,10 +1272,12 @@ export function actionBatchOracle(payload) {
   if (!Array.isArray(rows) || rows.length === 0) throw new JsInputError("'rows' must be a non-empty array of row specs");
   if (rows.length > MAX_BATCH_ROWS) throw new JsInputError(`rows count (${rows.length}) exceeds maximum of ${MAX_BATCH_ROWS}`);
 
-  const perRowTimeoutMs = clampInt(payload.timeout_ms, DEFAULT_VM_TIMEOUT_MS, MIN_VM_TIMEOUT_MS, MAX_VM_TIMEOUT_MS, "timeout_ms");
+  const perRowTimeoutMs = clampInt(payload.timeout_ms ?? payload.vm_timeout_ms, DEFAULT_VM_TIMEOUT_MS, MIN_VM_TIMEOUT_MS, MAX_VM_TIMEOUT_MS, "timeout_ms");
   const deterministicEnv = parseBool(payload.deterministic_env, true);
+  const allowWasm = parseBool(payload.allow_wasm, true);
+  const aggressiveProxy = parseBool(payload.aggressive_proxy, false);
   const diffFromRow0 = parseBool(payload.diff_from_row0, false);
-  const baseEnvStubs = isPlainObj(payload.env_stubs) ? payload.env_stubs : {};
+  const baseEnvStubs = mergePayloadEnvOverrides(isPlainObj(payload.env_stubs) ? payload.env_stubs : null, payload) || {};
   const defaultCallExpr = typeof payload.call_expr === "string" && payload.call_expr.trim() ? payload.call_expr.trim() : null;
   const entryFn = typeof payload.entry_fn === "string" && payload.entry_fn.trim() ? payload.entry_fn.trim() : null;
 
@@ -1117,7 +1295,9 @@ export function actionBatchOracle(payload) {
     const row = rows[i];
     if (!isPlainObj(row)) throw new JsInputError(`rows[${i}] must be a JSON object`);
     const tag = row.tag != null ? String(row.tag) : `row_${i}`;
-    const env = createBrowserSandbox({ envStubs: isPlainObj(row.env_stubs) ? { ...baseEnvStubs, ...row.env_stubs } : { ...baseEnvStubs }, deterministicEnv });
+    const rowOverride = mergePayloadEnvOverrides(isPlainObj(row.env_stubs) ? row.env_stubs : null, row);
+    const rowStubs = rowOverride ? { ...baseEnvStubs, ...rowOverride } : { ...baseEnvStubs };
+    const env = createBrowserSandbox({ envStubs: rowStubs, deterministicEnv, allowWasm, aggressiveProxy });
     let rowOk = true, rowRet = null, rowError = null;
     const started = Date.now();
     try {

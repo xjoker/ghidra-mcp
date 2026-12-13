@@ -16,14 +16,16 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from ..dex_strings import search_apk_dex_strings
 from ..files import FileStoreError
-from ..jadx_plugin import JadxPlugin
+from ..jadx_plugin import JadxInstanceError, JadxPlugin
 from ..registry import ToolDefinition, ToolRegistry
 from ._plugin_common import build_sandbox_api, plugin_stats_snapshot
 from .navigation import ToolInputError
 
 _JADX_ANNOTATIONS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
 _SEARCH_KINDS = frozenset({"code", "classes", "methods", "fields", "symbols", "strings"})
+_SEARCH_SCOPES = frozenset({"source", "resources", "both"})
 _SEARCH_MATCH_MODES = frozenset({"substring", "exact", "prefix", "regex"})
 _LOAD_MODES = frozenset({"replace", "append"})
 _SOURCE_DECOMPILE_MODES = frozenset({"SIMPLE", "FALLBACK"})
@@ -56,9 +58,9 @@ _JADX_HELP_ACTIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "load": (("program_id OR file_id OR path",), ("mode(replace|append)", "sha256", "timeout_seconds"), "将 APK/DEX/JAR（支持传入已打开 .so 的 program_id 自动回溯父 APK，并通过 by-sha 内容寻址共享索引）加载到 sha256 粘性 Delamain 实例。"),
     "status": ((), ("timeout_seconds",), "并发探测所有 Delamain 实例的 /health 与 /index-stats，返回已加载 APK 与预热状态。"),
     "info": ((), ("kind(file|apk|package_tree|class|methods|fields|symbol|diag|warmup)", "program_id", "file_id", "sha256", "class_name", "method_name", "method_signature", "package", "offset", "count", "limit"), "查询文件/APK 元信息、包树聚类、类/方法/字段结构、方法符号视图、反编译诊断或预热进度。"),
-    "native_surface": ((), ("program_id", "file_id", "sha256", "timeout_seconds"), "返回 APK 中全部 native 方法清单（含 JNI 符号候选名）及 System.loadLibrary 目标列表。"),
-    "jni_bridge": (("program_id OR file_id",), ("sha256", "limit", "timeout_seconds"), "融合 Delamain /native-surface（含关键调用链）与 Ghidra jni_natives（含 Unidbg apply_unpack 注释），输出已桥接列表与未解析 native 提示。"),
-    "search": (("query",), ("kind(code|classes|methods|fields|symbols|strings)", "program_id", "file_id", "sha256", "package", "exclude", "match_mode(substring|exact|prefix|regex)", "class_name", "offset", "count", "limit", "min_length"), "按 kind 检索代码（异步提交+服务端有界轮询）、类名、方法名、字段名、全符号或字符串（合并源码常量与 strings.xml）。"),
+    "native_surface": ((), ("program_id", "file_id", "sha256", "package", "timeout_seconds"), "返回 APK 中全部 native 方法清单（含 JNI 符号候选名）及 System.loadLibrary 目标列表。"),
+    "jni_bridge": (("program_id OR file_id",), ("sha256", "package", "limit", "timeout_seconds"), "融合 Delamain /native-surface（含关键调用链）与 Ghidra jni_natives（含 Unidbg apply_unpack 注释），输出已桥接列表与未解析 native 提示；支持 package 前缀过滤。"),
+    "search": (("query",), ("kind(code|classes|methods|fields|symbols|strings)", "scope(source|resources|both)", "program_id", "file_id", "sha256", "package", "exclude", "match_mode(substring|exact|prefix|regex)", "class_name", "offset", "count", "limit", "min_length"), "按 kind 检索代码（异步提交+服务端有界轮询）、类名、方法名、字段名、全符号或字符串（合并源码常量与 strings.xml，支持 scope 跳过资源扫描及 DEX 快路径兜底）。"),
     "source": (("class_name",), ("method_name", "method_signature", "smali", "mode(SIMPLE|FALLBACK)", "chunk", "program_id", "file_id", "sha256"), "获取指定类或方法的反编译 Java 源码（支持 SIMPLE/FALLBACK 模式，反编译失败时自动降级返回 Smali）。"),
     "xrefs": (("class_name",), ("method_name", "field_name", "include_snippet", "context_lines", "offset", "count", "program_id", "file_id", "sha256"), "查询类、方法或字段的交叉引用。"),
     "call_graph": (("class_name",), ("kind(callers_chain|callees_chain|method_callees|export)", "method_name", "method_signature", "limit", "count", "offset", "program_id", "file_id", "sha256", "args(depth/max_depth/max_nodes)"), "查询多跳调用者链、被调用者链、方法直接被调或导出调用图。"),
@@ -71,7 +73,7 @@ _JADX_HELP_ACTIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
 }
 _JADX_ACTIONS = frozenset(_JADX_HELP_ACTIONS)
 _DISPATCH_PARAM_NAMES = frozenset({
-    "action", "program_id", "file_id", "path", "sha256", "query", "kind", "class_name", "method_name",
+    "action", "program_id", "file_id", "path", "sha256", "query", "kind", "scope", "class_name", "method_name",
     "method_signature", "field_name", "package", "exclude", "match_mode", "smali", "include_snippet",
     "context_lines", "chunk", "offset", "count", "limit", "min_length", "mode", "instance_id", "timeout_seconds", "args",
 })
@@ -113,6 +115,8 @@ class _ResolvedJadxTarget:
     file_id: str | None = None
     name: str | None = None
     program_id: str | None = None
+    local_path: Path | None = None
+    source_error: str | None = None
 
 
 def _walk_to_jadx_container(file_store: Any, stored: Any) -> Any:
@@ -176,6 +180,45 @@ def _try_content_addressed_mount_path(file_store: Any, stored: Any, eff_sha: str
         return fallback
 
 
+def _map_mount_to_local_path(mount_path: str | None, *, files_mount: str, file_store: Any | None) -> Path | None:
+    if not mount_path:
+        return None
+    cleaned = mount_path.strip()
+    if not cleaned:
+        return None
+    prefix = (files_mount or "/files").rstrip("/") or "/files"
+    store_root = getattr(file_store, "root", None) if file_store is not None else None
+    if store_root is not None and cleaned.startswith(f"{prefix}/"):
+        rel = cleaned[len(prefix) + 1 :]
+        cand = Path(store_root) / rel
+        if cand.is_file():
+            return cand
+    direct = Path(cleaned)
+    return direct if direct.is_file() else None
+
+
+def _resolve_local_apk_path(plugin: JadxPlugin, file_store: Any | None, resolved: _ResolvedJadxTarget) -> Path | None:
+    if resolved.local_path is not None and resolved.local_path.is_file():
+        return resolved.local_path
+    files_mount = getattr(getattr(plugin, "config", None), "files_mount", "/files") or "/files"
+    if (mapped := _map_mount_to_local_path(resolved.mount_path, files_mount=files_mount, file_store=file_store)) is not None:
+        return mapped
+    instances = getattr(plugin, "instances", ())
+    if not instances:
+        return None
+    cands = [s for s in instances if getattr(s, "loaded_path", None)]
+    if resolved.sha256:
+        matched = [s for s in cands if getattr(s, "loaded_sha256", None) == resolved.sha256]
+        if matched:
+            cands = matched
+    elif len({getattr(s, "loaded_sha256", None) or getattr(s, "loaded_path", None) for s in cands}) != 1:
+        return None
+    for slot in cands:
+        if (mapped := _map_mount_to_local_path(getattr(slot, "loaded_path", None), files_mount=files_mount, file_store=file_store)) is not None:
+            return mapped
+    return None
+
+
 def _resolve_file_target(
     *, plugin: JadxPlugin, file_store: Any | None, workspace: Any | None = None,
     program_id: str | None = None, file_id: str | None = None, path: str | None = None, sha256: str | None = None,
@@ -183,18 +226,30 @@ def _resolve_file_target(
     """解析 `program_id` / `file_id` / `path` 到 Delamain 挂载路径（支持父 APK 自动回溯与 `by-sha` 内容寻址）。"""
     norm_sha = s.lower() if (s := _str_opt(sha256)) else None
     resolved_pid: str | None = None
+    source_error: str | None = None
     if program_id is not None and (raw_pid := str(program_id).strip()):
         if callable(resolver := getattr(workspace, "resolve_program_id", None) if workspace is not None else None):
-            with suppress(Exception):
+            try:
                 raw_pid = str(resolver(raw_pid))
+            except Exception as exc:
+                source_error = f"resolve_program_id({raw_pid!r}) failed: {type(exc).__name__}: {exc}"
         resolved_pid = raw_pid
 
     eff_fid = str(file_id).strip() if file_id is not None and str(file_id).strip() else None
+    cleaned_path = str(path).strip() if path is not None and str(path).strip() else None
     if eff_fid is None and resolved_pid is not None and callable(source_of := getattr(workspace, "source_of", None)):
-        with suppress(Exception):
+        try:
             source = source_of(resolved_pid)
+        except Exception as exc:
+            err_msg = f"workspace.source_of({resolved_pid!r}) failed: {type(exc).__name__}: {exc}"
+            if not cleaned_path and not norm_sha:
+                raise ToolInputError(f"无法将 program_id '{resolved_pid}' 映射到源 APK：{err_msg}") from exc
+            source_error = err_msg
+        else:
             if isinstance(source, Mapping) and source.get("file_id"):
                 eff_fid = str(source["file_id"]).strip()
+            elif not cleaned_path and not norm_sha and source_error is None:
+                source_error = f"program_id '{resolved_pid}' 未关联到源 APK/文件（workspace.source_of 未返回 file_id）"
 
     if eff_fid:
         if file_store is None:
@@ -209,13 +264,28 @@ def _resolve_file_target(
         if stored_sha is not None and norm_sha is not None and norm_sha != stored_sha:
             raise ToolInputError("传入的 sha256 与已存储文件的 sha256 不一致")
         eff_sha = stored_sha if stored_sha is not None else norm_sha
-        return _ResolvedJadxTarget(_try_content_addressed_mount_path(file_store, stored, eff_sha, mount), eff_sha, stored.file_id, stored.name, resolved_pid)
+        local_path: Path | None = None
+        if callable(blob_path_fn := getattr(file_store, "blob_path", None)):
+            with suppress(Exception):
+                cand = Path(blob_path_fn(stored.file_id))
+                if cand.is_file():
+                    local_path = cand
+        if local_path is None and (store_root := getattr(file_store, "root", None)) is not None:
+            cand = Path(store_root) / str(stored.file_id) / "data" / str(stored.name)
+            if cand.is_file():
+                local_path = cand
+        return _ResolvedJadxTarget(
+            _try_content_addressed_mount_path(file_store, stored, eff_sha, mount),
+            eff_sha, stored.file_id, stored.name, resolved_pid, local_path=local_path,
+        )
 
-    if path is not None and (cleaned := str(path).strip()):
-        if ".." in cleaned or "\\" in cleaned:
+    if cleaned_path:
+        if ".." in cleaned_path or "\\" in cleaned_path:
             raise ToolInputError("path 不能包含 '..' 或反斜杠")
-        return _ResolvedJadxTarget(mount_path=cleaned, sha256=norm_sha, program_id=resolved_pid)
-    return _ResolvedJadxTarget(mount_path=None, sha256=norm_sha, program_id=resolved_pid)
+        mount = (plugin.config.files_mount or "/files").rstrip("/") or "/files"
+        local_path = _map_mount_to_local_path(cleaned_path, files_mount=mount, file_store=file_store)
+        return _ResolvedJadxTarget(mount_path=cleaned_path, sha256=norm_sha, program_id=resolved_pid, local_path=local_path)
+    return _ResolvedJadxTarget(mount_path=None, sha256=norm_sha, program_id=resolved_pid, source_error=source_error)
 
 
 async def _plugin_request(
@@ -375,11 +445,18 @@ def _extract_native_methods_from_surface(surface: Mapping[str, Any]) -> list[dic
 
 async def _dispatch_jni_bridge(req: Callable[..., Any], m: Mapping[str, Any], resolved: _ResolvedJadxTarget, workspace: Any | None, eff_timeout: float | None) -> dict[str, Any]:
     eff_limit = _opt_int(_first(m, "limit", "count"), "limit", positive=True) or 50
-    surface = await req("GET", "/native-surface")
+    eff_pkg = _str_opt(_first(m, "package"))
+    surface = await req("GET", "/native-surface", {"package": eff_pkg} if eff_pkg else None)
     if isinstance(surface, Mapping) and surface.get("ok") is False:
         return {"program_id": resolved.program_id, "file_id": resolved.file_id, **dict(surface)}
 
     java_natives = _extract_native_methods_from_surface(surface)
+    if eff_pkg:
+        pkg_prefix = eff_pkg.rstrip(".")
+        java_natives = [
+            item for item in java_natives
+            if item["class_name"] == pkg_prefix or item["class_name"].startswith(pkg_prefix + ".")
+        ]
     idx: dict[str, Any] = {"by_symbol": {}, "by_class_method": {}, "by_class_method_sig": {}, "by_method_sig": {}}
     if resolved.program_id and workspace is not None:
         with suppress(Exception):
@@ -422,7 +499,9 @@ async def _dispatch_jni_bridge(req: Callable[..., Any], m: Mapping[str, Any], re
 
     libs = surface.get("loaded_libraries") or surface.get("load_libraries") or surface.get("libraries") or []
     out: dict[str, Any] = {
-        "ok": True, "program_id": resolved.program_id, "file_id": resolved.file_id, "loaded_libraries": libs, "load_libraries": libs,
+        "ok": True, "program_id": resolved.program_id, "file_id": resolved.file_id,
+        **({"package": eff_pkg} if eff_pkg else {}),
+        "loaded_libraries": libs, "load_libraries": libs,
         "resolved_bridges": resolved_bridges[:eff_limit], "unresolved_java_natives": unresolved[:eff_limit],
         "summary": {"java_natives_total": len(java_natives), "resolved_count": len(resolved_bridges), "unresolved_count": len(unresolved)},
     }
@@ -431,10 +510,54 @@ async def _dispatch_jni_bridge(req: Callable[..., Any], m: Mapping[str, Any], re
     return out
 
 
-async def _dispatch_search(req: Callable[..., Any], m: Mapping[str, Any], eff_instance_id: str | None, eff_timeout: float | None) -> dict[str, Any]:
+def _needs_dex_fallback(lit_res: Any) -> tuple[bool, bool]:
+    if not isinstance(lit_res, Mapping):
+        return False, False
+    cov = lit_res.get("coverage_pct")
+    low_cov = isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 100.0
+    is_partial = lit_res.get("partial") is True
+    is_timed_out = (
+        lit_res.get("timed_out") is True
+        or str(lit_res.get("status") or "").strip().lower() in {"timeout", "timed_out"}
+    )
+    return (low_cov or is_partial or is_timed_out), low_cov
+
+
+def _merge_dex_matches(primary: Any, fallback: Sequence[Mapping[str, Any]], *, limit: int | None) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str | None, str | None, str]] = set()
+    prim_seq = primary if isinstance(primary, Sequence) and not isinstance(primary, (str, bytes)) else ()
+    for seq in (prim_seq, fallback):
+        for item in seq:
+            if not isinstance(item, Mapping):
+                continue
+            val = str(item.get("value") or "")
+            cls_n = _str_opt(item.get("class_name") or item.get("class"))
+            m_n = _str_opt(item.get("method_name") or item.get("method"))
+            key = (cls_n, m_n, val)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(dict(item))
+            if limit is not None and len(merged) >= limit:
+                return merged
+    return merged
+
+
+async def _dispatch_search(
+    req: Callable[..., Any], m: Mapping[str, Any], eff_instance_id: str | None, eff_timeout: float | None,
+    *, plugin: JadxPlugin | None = None, file_store: Any | None = None, resolved: _ResolvedJadxTarget | None = None,
+) -> dict[str, Any]:
     if not (eff_query := _str_opt(_first(m, "query", "search_term", "pattern"))):
         raise ToolInputError("search 动作必须提供非空 query")
-    eff_kind = str(_first(m, "kind", "scope", default="classes")).strip().lower()
+    raw_kind, raw_scope = _first(m, "kind"), _first(m, "scope")
+    if raw_kind is None and isinstance(raw_scope, str) and raw_scope.strip().lower() in _SEARCH_KINDS:
+        eff_kind, eff_scope = raw_scope.strip().lower(), "both"
+    else:
+        eff_kind = str(raw_kind or "classes").strip().lower()
+        eff_scope = str(raw_scope or "both").strip().lower()
+        if eff_scope not in _SEARCH_SCOPES:
+            raise ToolInputError("search 的 scope 必须是 source、resources 或 both")
     if eff_kind not in _SEARCH_KINDS:
         raise ToolInputError("search 的 kind 必须是 code、classes、methods、fields、symbols 或 strings")
 
@@ -470,18 +593,68 @@ async def _dispatch_search(req: Callable[..., Any], m: Mapping[str, Any], eff_in
 
     if eff_kind == "strings":
         lit_params: dict[str, Any] = {"pattern": eff_query}
-        if bool(m.get("regex", False)) or (isinstance(eff_mm := _first(m, "match_mode"), str) and eff_mm.strip().lower() == "regex"):
+        is_regex = bool(m.get("regex", False)) or (isinstance(eff_mm := _first(m, "match_mode"), str) and eff_mm.strip().lower() == "regex")
+        if is_regex:
             lit_params["regex"] = "true"
         _fill_params(lit_params, m, (("min_length", "pos"), ("limit", "pos", ("limit", "count")), ("class", "str", ("class_name", "class"))))
         res_params: dict[str, Any] = {"mode": "search", "query": eff_query, **({"limit": lit_params["limit"]} if "limit" in lit_params else {})}
-        lit_res, xml_res = await asyncio.gather(req("GET", "/search-string-literals", lit_params), req("GET", "/strings", res_params), return_exceptions=True)
-        if isinstance(lit_res, Exception) and isinstance(xml_res, Exception):
-            raise lit_res
-        lit_failed = isinstance(lit_res, Exception) or (isinstance(lit_res, Mapping) and lit_res.get("ok") is False)
-        xml_failed = isinstance(xml_res, Exception) or (isinstance(xml_res, Mapping) and xml_res.get("ok") is False)
+        run_lit, run_xml = eff_scope in {"source", "both"}, eff_scope in {"resources", "both"}
+
+        lit_res: Any = None
+        xml_res: Any = None
+        if run_lit and run_xml:
+            lit_res, xml_res = await asyncio.gather(req("GET", "/search-string-literals", lit_params), req("GET", "/strings", res_params), return_exceptions=True)
+            if isinstance(lit_res, Exception) and isinstance(xml_res, Exception):
+                raise lit_res
+        elif run_lit:
+            lit_res = await req("GET", "/search-string-literals", lit_params)
+        else:
+            xml_res = await req("GET", "/strings", res_params)
+
+        dex_used = False
+        needs_fb, low_cov = _needs_dex_fallback(lit_res) if run_lit else (False, False)
+        if needs_fb:
+            local_apk = (
+                _resolve_local_apk_path(plugin, file_store, resolved)
+                if plugin is not None and resolved is not None else None
+            )
+            if local_apk is not None:
+                eff_lim = lit_params.get("limit")
+                dex_res = await asyncio.to_thread(
+                    search_apk_dex_strings,
+                    local_apk,
+                    eff_query,
+                    regex=is_regex,
+                    min_length=int(lit_params.get("min_length") or 0),
+                    limit=int(eff_lim or 200),
+                    class_filter=lit_params.get("class"),
+                    package_filter=_str_opt(_first(m, "package")),
+                )
+                if dex_res.get("ok") is True:
+                    dex_used = True
+                    base_lit = dict(lit_res) if isinstance(lit_res, Mapping) else {}
+                    merged = _merge_dex_matches(base_lit.get("matches"), dex_res.get("matches") or (), limit=eff_lim)
+                    base_lit.pop("partial", None)
+                    base_lit.pop("timed_out", None)
+                    if base_lit.get("status") in {"timeout", "timed_out"}:
+                        base_lit.pop("status", None)
+                    lit_res = {
+                        **base_lit,
+                        "ok": True,
+                        "matches": merged,
+                        "total": max(len(merged), int(dex_res.get("total") or 0)),
+                        "source_channel": "dex_fast_path",
+                        "complete": True,
+                        "coverage_pct": 100.0,
+                        "dex_files_scanned": dex_res.get("dex_files_scanned", 0),
+                        "truncated": bool(dex_res.get("truncated", False)),
+                    }
+
+        lit_failed = run_lit and (isinstance(lit_res, Exception) or (isinstance(lit_res, Mapping) and lit_res.get("ok") is False))
+        xml_failed = run_xml and (isinstance(xml_res, Exception) or (isinstance(xml_res, Mapping) and xml_res.get("ok") is False))
         errors, warnings = {}, []
-        for failed, val, label in ((lit_failed, lit_res, "string_literals"), (xml_failed, xml_res, "resource_strings")):
-            if not failed:
+        for active, failed, val, label in ((run_lit, lit_failed, lit_res, "string_literals"), (run_xml, xml_failed, xml_res, "resource_strings")):
+            if not active or not failed:
                 continue
             if isinstance(val, Exception):
                 err_label = type(val).__name__
@@ -494,11 +667,31 @@ async def _dispatch_search(req: Callable[..., Any], m: Mapping[str, Any], eff_in
                 info, err_label = {"error": "unexpected_response"}, "unexpected_response"
             errors[label] = info
             warnings.append(f"{label} search failed ({err_label}); returning partial results")
-        if lit_failed and xml_failed:
-            base = dict(lit_res) if isinstance(lit_res, Mapping) else dict(xml_res)  # type: ignore[arg-type]
-            return {**base, "ok": False, "matches": base.get("matches", []), "resource_strings": [], "errors": errors, "warnings": warnings}
-        combined: dict[str, Any] = {"ok": True, **dict(lit_res)} if (not lit_failed and isinstance(lit_res, Mapping)) else {"ok": True, "matches": [], **({"instance_id": xml_res.get("instance_id")} if isinstance(xml_res, Mapping) and xml_res.get("instance_id") is not None else {})}
-        combined["resource_strings"] = xml_res.get("strings") or xml_res.get("matches") or xml_res.get("results") or xml_res if (not xml_failed and isinstance(xml_res, Mapping)) else []
+
+        if (run_lit and run_xml and lit_failed and xml_failed) or (run_lit and not run_xml and lit_failed) or (run_xml and not run_lit and xml_failed):
+            base = dict(lit_res) if isinstance(lit_res, Mapping) else (dict(xml_res) if isinstance(xml_res, Mapping) else {})
+            out_fail: dict[str, Any] = {**base, "ok": False, "matches": base.get("matches", []), "resource_strings": [], "errors": errors, "warnings": warnings}
+            if eff_scope != "both":
+                out_fail["scope"] = eff_scope
+            if needs_fb and not dex_used:
+                out_fail["complete"], out_fail["truncated"] = False, True
+            return out_fail
+
+        combined: dict[str, Any] = (
+            {"ok": True, **dict(lit_res)} if (run_lit and not lit_failed and isinstance(lit_res, Mapping))
+            else {"ok": True, "matches": [], **({"instance_id": xml_res.get("instance_id")} if isinstance(xml_res, Mapping) and xml_res.get("instance_id") is not None else {})}
+        )
+        combined["resource_strings"] = (
+            xml_res.get("strings") or xml_res.get("matches") or xml_res.get("results") or xml_res
+            if (run_xml and not xml_failed and isinstance(xml_res, Mapping)) else []
+        )
+        if eff_scope != "both":
+            combined["scope"] = eff_scope
+        if needs_fb and not dex_used:
+            combined["complete"] = False
+            combined["truncated"] = True
+            if low_cov:
+                combined.setdefault("partial", True)
         return {**combined, "partial": True, "errors": errors, "warnings": warnings} if errors else combined
 
     params: dict[str, Any] = {"search_term": eff_query, "search_in": _SEARCH_IN_MAP[eff_kind]}
@@ -536,7 +729,9 @@ async def _dispatch_source(req: Callable[..., Any], m: Mapping[str, Any]) -> dic
 
 def _build_simple_get(act: str, m: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
     if act == "native_surface":
-        return "/native-surface", {}
+        p_ns: dict[str, Any] = {}
+        _fill_params(p_ns, m, (("package", "str"),))
+        return "/native-surface", p_ns
     if act == "attack_surface":
         return "/attack-surface", {}
     if act == "manifest":
@@ -641,7 +836,7 @@ def _build_simple_get(act: str, m: Mapping[str, Any]) -> tuple[str, dict[str, An
 async def _dispatch_jadx_action(
     *, plugin: JadxPlugin, file_store: Any | None = None, workspace: Any | None = None, action: str,
     program_id: str | None = None, file_id: str | None = None, path: str | None = None, sha256: str | None = None,
-    query: str | None = None, kind: str | None = None, class_name: str | None = None, method_name: str | None = None,
+    query: str | None = None, kind: str | None = None, scope: str | None = None, class_name: str | None = None, method_name: str | None = None,
     method_signature: str | None = None, field_name: str | None = None, package: str | None = None, exclude: str | None = None,
     match_mode: str | None = None, smali: bool = False, include_snippet: bool = False, context_lines: int | None = None,
     chunk: int | None = None, offset: int | None = None, count: int | None = None, limit: int | None = None,
@@ -676,6 +871,8 @@ async def _dispatch_jadx_action(
 
     if act == "load":
         if not resolved.mount_path:
+            if resolved.source_error:
+                raise ToolInputError(f"无法将 program_id 映射到源 APK：{resolved.source_error}")
             raise ToolInputError("load 动作必须提供 program_id、file_id 或 path")
         if (eff_mode := str(_first(m, "mode", default="replace")).strip().lower()) not in _LOAD_MODES:
             raise ToolInputError("mode 必须是 replace 或 append")
@@ -686,14 +883,19 @@ async def _dispatch_jadx_action(
         return result
 
     async def _req(method: str, endpoint: str, params: Mapping[str, Any] | None = None, *, instance_id: str | None = eff_instance_id, timeout: float | None = eff_timeout, auto_load: bool = True) -> dict[str, Any]:
-        return await _plugin_request(plugin, method, endpoint, params=params or None, sha256=resolved.sha256, instance_id=instance_id, timeout_seconds=timeout, auto_load_path=resolved.mount_path if auto_load else None)
+        try:
+            return await _plugin_request(plugin, method, endpoint, params=params or None, sha256=resolved.sha256, instance_id=instance_id, timeout_seconds=timeout, auto_load_path=resolved.mount_path if auto_load else None)
+        except JadxInstanceError as exc:
+            if resolved.source_error:
+                raise JadxInstanceError(f"{exc}（{resolved.source_error}）", http_status=getattr(exc, "http_status", None)) from exc
+            raise
 
     if (built := _build_simple_get(act, m)) is not None:
         return await _req("GET", built[0], built[1])
     if act == "jni_bridge":
         return await _dispatch_jni_bridge(_req, m, resolved, workspace, eff_timeout)
     if act == "search":
-        return await _dispatch_search(_req, m, eff_instance_id, eff_timeout)
+        return await _dispatch_search(_req, m, eff_instance_id, eff_timeout, plugin=plugin, file_store=file_store, resolved=resolved)
     if act == "source":
         return await _dispatch_source(_req, m)
     raise ToolInputError("不支持的 jadx_analyze action")
@@ -727,6 +929,8 @@ def build_jadx_sandbox_api(plugin: JadxPlugin, file_store: Any | None = None, wo
         async def _do() -> dict[str, Any]:
             resolved = await asyncio.to_thread(_resolve_file_target, plugin=plugin, file_store=file_store, workspace=workspace, program_id=program_id, file_id=file_id, path=path, sha256=sha256)
             if not resolved.mount_path:
+                if resolved.source_error:
+                    raise ToolInputError(f"jadx.ensure 无法将 program_id 映射到源 APK：{resolved.source_error}")
                 raise ToolInputError("jadx.ensure 必须提供 program_id、file_id 或 path")
             ensure_fn = getattr(plugin, "ensure_loaded", None)
             res = await ensure_fn(resolved.mount_path, sha256=resolved.sha256, timeout_seconds=kwargs.get("timeout_seconds")) if callable(ensure_fn) else await plugin.load_file(resolved.mount_path, sha256=resolved.sha256, mode=str(kwargs.get("mode", "replace")), timeout_seconds=kwargs.get("timeout_seconds"))
@@ -751,11 +955,12 @@ def register_jadx_plugin_tools(registry: ToolRegistry, *, plugin: JadxPlugin, fi
     """将可选 `jadx_analyze` 工具注册到 group='jadx'（仅显式启用时挂载）。"""
     async def jadx_analyze(
         action: str, program_id: str | None = None, file_id: str | None = None, path: str | None = None,
-        sha256: str | None = None, query: str | None = None, kind: str | None = None, class_name: str | None = None,
-        method_name: str | None = None, method_signature: str | None = None, field_name: str | None = None,
-        package: str | None = None, exclude: str | None = None, match_mode: str | None = None, smali: bool = False,
-        include_snippet: bool = False, context_lines: int | None = None, chunk: int | None = None,
-        offset: int | None = None, count: int | None = None, limit: int | None = None, min_length: int | None = None,
+        sha256: str | None = None, query: str | None = None, kind: str | None = None, scope: str | None = None,
+        class_name: str | None = None, method_name: str | None = None, method_signature: str | None = None,
+        field_name: str | None = None, package: str | None = None, exclude: str | None = None,
+        match_mode: str | None = None, smali: bool = False, include_snippet: bool = False,
+        context_lines: int | None = None, chunk: int | None = None, offset: int | None = None,
+        count: int | None = None, limit: int | None = None, min_length: int | None = None,
         mode: str | None = None, instance_id: str | None = None, timeout_seconds: float | None = None,
         args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:

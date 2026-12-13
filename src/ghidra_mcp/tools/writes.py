@@ -3,6 +3,7 @@
 import base64
 from contextlib import contextmanager
 import re
+import threading
 from typing import Any
 import uuid
 
@@ -29,6 +30,9 @@ _PC_WRITE_MNEMONICS = frozenset({"ldr", "ldr.w", "mov", "mov.w", "add", "add.w"}
 _DEOBF_NOTE_PREFIX = "[deobf] logical CFG edge -> "
 _DEOBF_MAX_RUN_INSNS = 4096
 _MAX_BATCH_FUNCTION_CREATE = 4096
+_DEFERRED_SAVE_LOCK = threading.Lock()
+_DEFERRED_SAVE_TIMERS: dict[tuple[int, str], tuple[threading.Timer, Any, bool]] = {}
+_DEFERRED_SAVE_DEBOUNCE_SECONDS = 0.25
 _REC_COMPUTED_JUMP, _REC_LOGICAL_NOTE, _REC_DISASSEMBLY, _REC_BODY_EXPANSION = (
     "COMPUTED_JUMP", "LOGICAL_NOTE", "DISASSEMBLY", "BODY_EXPANSION",
 )
@@ -112,6 +116,67 @@ def _save_program(workspace: Any, program_id: str, **kwargs: Any) -> None:
         workspace.save(program_id, **kwargs)
     except TypeError:
         workspace.save(program_id)
+
+
+def _cancel_deferred_save(workspace: Any, program_id: str) -> bool:
+    key = (id(workspace), program_id)
+    with _DEFERRED_SAVE_LOCK:
+        prev = _DEFERRED_SAVE_TIMERS.pop(key, None)
+    if prev is not None:
+        prev[0].cancel()
+        return prev[2]
+    return True
+
+
+def _schedule_deferred_save(
+    workspace: Any, program_id: str, *, preserve_search_index: bool, delay: float = _DEFERRED_SAVE_DEBOUNCE_SECONDS
+) -> None:
+    key = (id(workspace), program_id)
+    with _DEFERRED_SAVE_LOCK:
+        prev = _DEFERRED_SAVE_TIMERS.pop(key, None)
+        eff_preserve = (prev[2] if prev is not None else True) and preserve_search_index
+        if prev is not None:
+            prev[0].cancel()
+
+        def _flush() -> None:
+            with _DEFERRED_SAVE_LOCK:
+                cur = _DEFERRED_SAVE_TIMERS.get(key)
+                if cur is None or cur[0] is not timer:
+                    return
+                _DEFERRED_SAVE_TIMERS.pop(key, None)
+            try:
+                _save_program(workspace, program_id, preserve_search_index=eff_preserve, preserve_memory_mirror=True)
+            except Exception:
+                pass
+
+        timer = threading.Timer(max(0.01, float(delay)), _flush)
+        timer.daemon = True
+        _DEFERRED_SAVE_TIMERS[key] = (timer, workspace, eff_preserve)
+        timer.start()
+
+
+def flush_deferred_saves(workspace: Any, program_id: str | None = None) -> int:
+    with _DEFERRED_SAVE_LOCK:
+        keys = [k for k in _DEFERRED_SAVE_TIMERS if k[0] == id(workspace) and (program_id is None or k[1] == program_id)]
+        items = [(k[1], _DEFERRED_SAVE_TIMERS.pop(k)) for k in keys]
+    flushed = 0
+    for pid, (timer, ws, eff_preserve) in items:
+        timer.cancel()
+        _save_program(ws, pid, preserve_search_index=eff_preserve, preserve_memory_mirror=True)
+        flushed += 1
+    return flushed
+
+
+def _diagnose_fn_create_refusal(api: Any, program: Any, resolved: Any, addr_lbl: str) -> str:
+    listing = _call(program, "getListing")
+    if (data := _call(listing, "getDefinedDataContaining", resolved)) is not None:
+        dtype = str(_call(data, "getDataType", default="data") or "data")
+        return f"地址 {addr_lbl} 存在已定义数据（{dtype}），需先清理数据单元再创建函数"
+    if callable(get_insn := getattr(api, "getInstructionAt", None)) and get_insn(resolved) is None:
+        if _call(listing, "getInstructionContaining", resolved) is not None:
+            return f"地址 {addr_lbl} 位于已有指令内部（非指令起点）"
+        return f"地址 {addr_lbl} 处无法反汇编为有效机器指令"
+    return f"Ghidra 未能在 {addr_lbl} 创建函数（可能存在无效指令、数据冲突或函数体边界重叠）"
 
 
 def _sync_search_index(workspace: Any, program_id: str, callback: Any) -> bool:
@@ -539,14 +604,34 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         _gen_bump(program_id)
         return {"address": str(resolved), "kind": normalized_kind, "text": text}
 
-    def _prepare_fn_create(api: Any, program: Any, address: str, name: str | None = None) -> tuple[Any, str, bool, int | None]:
+    def _existing_fn_response(
+        existing: Any, address: str, name: str | None, *, is_thumb: bool, aligned_off: int | None
+    ) -> dict[str, Any]:
+        existing_name = str(existing.getName())
+        req_name = name.strip() if isinstance(name, str) and name.strip() else None
+        if req_name is not None and req_name != existing_name:
+            raise ToolInputError(
+                f"地址已有函数：{address}（现有名称 {existing_name} 与请求名称 {req_name} 冲突；如需改名请使用 function_rename）"
+            )
+        out: dict[str, Any] = {"name": existing_name, "entry_point": str(existing.getEntryPoint()), "already_existed": True}
+        if is_thumb and aligned_off is not None:
+            out["isa_mode"], out["interworking_address"] = "thumb", hex(aligned_off | 1)
+        return out
+
+    def _prepare_fn_create(
+        api: Any, program: Any, address: str, name: str | None = None, *, if_exists: str = "error"
+    ) -> tuple[Any, str, bool, int | None, dict[str, Any] | None]:
         resolved = _address(api, address)
         raw_off = _address_offset(resolved)
         is_thumb = _is_arm32_thumb_target(program) and raw_off is not None and (raw_off & 1) == 1
         aligned_off = (raw_off & ~1) if (is_thumb and raw_off is not None) else raw_off
         if is_thumb and aligned_off is not None:
             resolved = _align_thumb_address(api, program, resolved, aligned_off)
-        if api.getFunctionAt(resolved) is not None:
+        if (existing := api.getFunctionAt(resolved)) is not None:
+            if if_exists == "return":
+                return resolved, str(existing.getName()), is_thumb, aligned_off, _existing_fn_response(
+                    existing, address, name, is_thumb=is_thumb, aligned_off=aligned_off
+                )
             raise ToolInputError(f"地址已有函数：{address}")
         if callable(gc := getattr(api, "getFunctionContaining", None)) and gc(resolved) is not None:
             raise ToolInputError(f"地址位于已有函数内部，不能创建重叠函数：{address}")
@@ -560,9 +645,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 new_name = f"FUN_{raw_addr[2:] if raw_addr.lower().startswith('0x') else raw_addr}"
         else:
             new_name = _name(name)
-        return resolved, new_name, is_thumb, aligned_off
+        return resolved, new_name, is_thumb, aligned_off, None
 
-    def _create_fn_in_tx(api: Any, program: Any, resolved: Any, new_name: str, addr_lbl: str, is_thumb: bool, aligned_off: int | None) -> tuple[dict[str, Any], dict[str, str]]:
+    def _create_fn_in_tx(api: Any, program: Any, resolved: Any, new_name: str, addr_lbl: str, is_thumb: bool, aligned_off: int | None) -> tuple[dict[str, Any], dict[str, Any]]:
         if is_thumb:
             _set_thumb_tmode(program, resolved)
         fn = api.createFunction(resolved, new_name)
@@ -572,23 +657,30 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 disasm(resolved)
                 fn = api.createFunction(resolved, new_name)
         if fn is None:
-            raise RuntimeError(f"Ghidra 未能在 {addr_lbl} 创建函数")
+            raise ToolInputError(_diagnose_fn_create_refusal(api, program, resolved, addr_lbl))
         sig = str(_call(fn, "getPrototypeString", False, False, default="") or "") if callable(getattr(fn, "getPrototypeString", None)) else str(_call(fn, "getSignature", default=""))
         ep, fn_name = str(fn.getEntryPoint()), str(fn.getName())
         meta = {"entry_point": ep, "name": fn_name, "signature": sig, "external": bool(_call(fn, "isExternal", default=False)), "thunk": bool(_call(fn, "isThunk", default=False))}
-        res: dict[str, str] = {"name": fn_name, "entry_point": ep}
+        res: dict[str, Any] = {"name": fn_name, "entry_point": ep}
         if is_thumb and aligned_off is not None:
             res["isa_mode"], res["interworking_address"] = "thumb", hex(aligned_off | 1)
         return meta, res
 
-    def _persist_created_fns(program_id: str, metas: list[dict[str, Any]]) -> None:
+    def _persist_created_fns(program_id: str, metas: list[dict[str, Any]], *, defer_save: bool = False) -> None:
         synced = _sync_search_index(workspace, program_id, lambda db: all(bool(search_index.insert_function(db, m["entry_point"], m["name"], signature=m["signature"], external=m["external"], thunk=m["thunk"])) for m in metas)) if metas else True
-        _save_program(workspace, program_id, preserve_search_index=synced, preserve_memory_mirror=True)
+        if defer_save:
+            _schedule_deferred_save(workspace, program_id, preserve_search_index=synced)
+        else:
+            prev_preserve = _cancel_deferred_save(workspace, program_id)
+            _save_program(workspace, program_id, preserve_search_index=synced and prev_preserve, preserve_memory_mirror=True)
 
     def function_create(
         program_id: str, address: str | list[Any] | None = None, name: str | None = None,
         addresses: list[Any] | None = None, names: list[str | None] | dict[str, str] | None = None,
+        if_exists: str | None = None, defer_save: bool = False,
     ) -> dict[str, Any]:
+        if if_exists is not None and if_exists not in {"return", "error"}:
+            raise ToolInputError("if_exists 必须是 return 或 error")
         if address is not None and addresses is not None:
             raise ToolInputError("address 与 addresses 不能同时提供，请只传其一")
         raw_batch: list[Any] | None = None
@@ -604,16 +696,26 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         if raw_batch is None:
             if isinstance(address, bool) or not isinstance(address, (str, int)):
                 raise ToolInputError("address 必须是有效的地址字符串")
+            eff_if_exists = "return" if if_exists is None else if_exists
             single_addr = f"0x{address:x}" if isinstance(address, int) else address
             api = workspace.get(program_id)
             program = api.getCurrentProgram()
-            resolved, new_name, is_thumb, aligned_off = _prepare_fn_create(api, program, single_addr, name)
+            resolved, new_name, is_thumb, aligned_off, existing_res = _prepare_fn_create(
+                api, program, single_addr, name, if_exists=eff_if_exists
+            )
+            if existing_res is not None:
+                return existing_res
             created_metas: list[dict[str, Any]] = []
-            created_out: dict[str, str] = {}
-            with program_transaction(program, "Create function", persist=lambda: _persist_created_fns(program_id, created_metas)):
+            created_out: dict[str, Any] = {}
+            with program_transaction(
+                program, "Create function",
+                persist=lambda: _persist_created_fns(program_id, created_metas, defer_save=defer_save),
+            ):
                 meta, created_out = _create_fn_in_tx(api, program, resolved, new_name, single_addr, is_thumb, aligned_off)
                 created_metas.append(meta)
             _gen_bump(program_id)
+            if defer_save:
+                created_out["save_deferred"] = True
             return created_out
 
         if not raw_batch:
@@ -627,6 +729,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             elif not isinstance(names, dict):
                 raise ToolInputError("names 必须是名称列表或地址到名称的字典")
 
+        eff_if_exists = "error" if if_exists is None else if_exists
         base_prefix = _name(str(name)) if (name is not None and str(name).strip()) else None
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
@@ -667,16 +770,22 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         results: list[dict[str, Any]] = [{} for _ in range(len(raw_batch))]
         pending: list[tuple[int, str, str | None]] = []
         first_idx: int | None = None
-        first_prep: tuple[Any, str, bool, int | None] | None = None
+        first_prep: tuple[Any, str, bool, int | None, dict[str, Any] | None] | None = None
+        already_existed_count = 0
         for idx, raw_item in enumerate(raw_batch):
             addr_str, item_name, parse_err = _extract_item(idx, raw_item)
             if parse_err is not None or addr_str is None:
                 results[idx] = {"address": addr_str if addr_str is not None else raw_item, "ok": False, "error": parse_err or "无效地址"}
             elif first_idx is None:
                 try:
-                    first_prep = _prepare_fn_create(api, program, addr_str, item_name)
-                    first_idx = idx
-                    pending.append((idx, addr_str, item_name))
+                    prep = _prepare_fn_create(api, program, addr_str, item_name, if_exists=eff_if_exists)
+                    if prep[4] is not None:
+                        results[idx] = {"address": addr_str, "ok": True, **prep[4]}
+                        already_existed_count += 1
+                    else:
+                        first_prep = prep
+                        first_idx = idx
+                        pending.append((idx, addr_str, item_name))
                 except ToolInputError as exc:
                     results[idx] = {"address": addr_str, "ok": False, "error": str(exc)}
             else:
@@ -685,14 +794,21 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         batch_metas: list[dict[str, Any]] = []
         if first_idx is not None and pending:
             try:
-                with program_transaction(program, "Batch create functions", persist=lambda: _persist_created_fns(program_id, batch_metas)):
+                with program_transaction(
+                    program, "Batch create functions",
+                    persist=lambda: _persist_created_fns(program_id, batch_metas, defer_save=defer_save),
+                ):
                     with _suppress_program_events(program):
                         for idx, addr_str, item_name in pending:
                             try:
-                                resolved, new_name, is_thumb, aligned_off = (
+                                resolved, new_name, is_thumb, aligned_off, existing_res = (
                                     first_prep if (idx == first_idx and first_prep is not None)
-                                    else _prepare_fn_create(api, program, addr_str, item_name)
+                                    else _prepare_fn_create(api, program, addr_str, item_name, if_exists=eff_if_exists)
                                 )
+                                if existing_res is not None:
+                                    results[idx] = {"address": addr_str, "ok": True, **existing_res}
+                                    already_existed_count += 1
+                                    continue
                                 meta, item_res = _create_fn_in_tx(api, program, resolved, new_name, addr_str, is_thumb, aligned_off)
                                 batch_metas.append(meta)
                                 results[idx] = {"address": addr_str, "ok": True, **item_res}
@@ -707,9 +823,19 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         if batch_metas:
             _gen_bump(program_id)
-        created_count, failed_count = len(batch_metas), len(results) - len(batch_metas)
-        payload: dict[str, Any] = {"ok": created_count > 0, "created_count": created_count, "failed_count": failed_count, "results": results}
-        if created_count == 0 and failed_count > 0:
+        created_count = len(batch_metas)
+        failed_count = len(results) - created_count - already_existed_count
+        payload: dict[str, Any] = {
+            "ok": (created_count + already_existed_count) > 0,
+            "created_count": created_count,
+            "failed_count": failed_count,
+            "results": results,
+        }
+        if already_existed_count:
+            payload["already_existed_count"] = already_existed_count
+        if defer_save and batch_metas:
+            payload["save_deferred"] = True
+        if created_count == 0 and already_existed_count == 0 and failed_count > 0:
             payload["status"], payload["error"] = "batch_failed", next((str(r["error"]) for r in results if r.get("error")), "批量创建函数全部失败")
         return payload
 

@@ -40,6 +40,8 @@ MAX_TIMEOUT_SECONDS = 300.0
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 1.5
 DEFAULT_LOAD_WAIT_SECONDS = 8.0
 DEFAULT_WARMING_RETRY_AFTER_SECONDS = 3.0
+DEFAULT_WARMING_RETRY_MAX_SECONDS = 15.0
+DEFAULT_WARMING_RETRY_INITIAL_SECONDS = 0.25
 DEFAULT_BACKGROUND_LOAD_MAX_WAIT_SECONDS = 600.0
 DEFAULT_POLL_INITIAL_SECONDS = 0.2
 DEFAULT_POLL_MAX_SECONDS = 0.5
@@ -47,6 +49,16 @@ DEFAULT_TRANSIENT_503_DELAYS: tuple[float, ...] = (0.4, 0.8)
 _LATENCY_RING_SIZE = 256
 _INPUT_PATH_FILE_ID_RE = re.compile(r"/([^/]+)/data/[^/]+$")
 _BY_SHA_PATH_RE = re.compile(r"/by-sha/([0-9a-fA-F]{64})(?:\.[^/]+)?$")
+_HEAVY_ENDPOINT_PREFIXES: tuple[str, ...] = (
+    "/native-surface",
+    "/search-string-literals",
+    "/xrefs",
+    "/batch-xrefs",
+    "/call-graph",
+    "/callers-chain",
+    "/callees-chain",
+    "/export-callgraph",
+)
 
 _OWNER = OwnerEventLoop(thread_name="jadx-plugin-owner-loop", label="JADX")
 _hop_to_owner_loop = _OWNER.hop
@@ -61,6 +73,31 @@ class JadxUnavailableError(JadxError):
 
 class JadxInstanceError(JadxError):
     """Delamain 实例传输层故障、路由未命中或返回 5xx 错误。"""
+
+    def __init__(self, message: str, *, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def _is_heavy_endpoint(endpoint: str) -> bool:
+    path = str(endpoint or "").strip().split("?", 1)[0]
+    if not path.startswith("/"):
+        path = f"/{path}"
+    return path.startswith(_HEAVY_ENDPOINT_PREFIXES)
+
+
+def _is_connection_reset_error(exc: BaseException) -> bool:
+    if isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError, ConnectionResetError, BrokenPipeError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("reset by peer", "connection reset", "broken pipe", "unexpected eof"))
+
+
+def _extract_sha_from_path(path: str | None) -> str | None:
+    if not path:
+        return None
+    m = _BY_SHA_PATH_RE.search(path.strip())
+    return _normalize_sha256(m.group(1)) if m else None
 
 
 def _extract_file_id_from_path(path: str | None) -> str | None:
@@ -201,9 +238,12 @@ class JadxInstanceSlot:
     cached_sha256s: set[str] = field(default_factory=set)
     oom_detected: bool = False
     misconfigured: bool = False
+    stale: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _client: httpx.AsyncClient | None = field(default=None, repr=False)
     _client_loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
+    _heavy_sem: asyncio.Semaphore | None = field(default=None, repr=False)
+    _heavy_sem_loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
 
     @property
     def busy(self) -> bool:
@@ -264,6 +304,8 @@ class JadxPlugin:
         poll_max_seconds: float = DEFAULT_POLL_MAX_SECONDS,
         transient_503_delays: tuple[float, ...] = DEFAULT_TRANSIENT_503_DELAYS,
         background_load_max_wait_seconds: float = DEFAULT_BACKGROUND_LOAD_MAX_WAIT_SECONDS,
+        warming_retry_max_seconds: float = DEFAULT_WARMING_RETRY_MAX_SECONDS,
+        warming_retry_initial_seconds: float = DEFAULT_WARMING_RETRY_INITIAL_SECONDS,
         file_store: Any | None = None,
     ) -> None:
         self.config, self._file_store, self._clock = config, file_store, clock
@@ -274,6 +316,8 @@ class JadxPlugin:
         self._poll_max_seconds = max(self._poll_initial_seconds, float(poll_max_seconds))
         self._transient_503_delays = tuple(max(0.0, float(d)) for d in transient_503_delays)
         self._background_load_max_wait_seconds = max(0.5, float(background_load_max_wait_seconds))
+        self._warming_retry_max_seconds = max(0.0, float(warming_retry_max_seconds))
+        self._warming_retry_initial_seconds = max(0.005, float(warming_retry_initial_seconds))
         self._lock = threading.Lock()
         used: set[str] = set()
         self._instances = [
@@ -318,6 +362,15 @@ class JadxPlugin:
         with self._lock:
             slot._client, slot._client_loop = client, loop
         return client
+
+    def _get_heavy_sem(self, slot: JadxInstanceSlot) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if slot._heavy_sem is not None and slot._heavy_sem_loop is loop:
+                return slot._heavy_sem
+            sem = asyncio.Semaphore(1)
+            slot._heavy_sem, slot._heavy_sem_loop = sem, loop
+            return sem
 
     async def aclose(self) -> None:
         """异步关闭全部槽位的持久化 HTTP 客户端。"""
@@ -451,6 +504,8 @@ class JadxPlugin:
                 raise JadxUnavailableError("当前无可用 Delamain/JADX 实例（全部断路器熔断、OOM 或未配置）")
             if norm_sha and (sticky := [s for s in healthy if s.loaded_sha256 == norm_sha]):
                 return next((s for s in sticky if not s.busy), min(sticky, key=lambda s: s.inflight))
+            if norm_sha and (pending := [s for s in healthy if s.pending_sha256 == norm_sha]):
+                return min(pending, key=lambda s: s.inflight)
             if empty := [s for s in healthy if s.loaded_sha256 is None and s.pending_sha256 is None and not s.busy]:
                 return _pick_rendezvous(empty, norm_sha)
             idle_all = [s for s in healthy if not s.busy]
@@ -490,12 +545,14 @@ class JadxPlugin:
                 raise JadxUnavailableError("当前无可用 Delamain/JADX 实例（全部断路器熔断、OOM 或未配置）")
             if norm_sha is not None:
                 ms = [s for s in healthy if s.loaded_sha256 == norm_sha]
-                return min(ms, key=lambda s: (1 if s.reloading else 0, s.inflight)) if ms else None
+                return min(ms, key=lambda s: (1 if s.reloading else 0, 1 if s.stale else 0, s.inflight)) if ms else None
             loaded = [s for s in healthy if s.loaded_sha256 is not None or s.loaded_path is not None]
-            if len(loaded) == 1:
-                return loaded[0]
             if not loaded:
                 raise JadxInstanceError("当前无已加载 APK 的健康 Delamain 实例，请先调用 load 或传入 file_id/sha256")
+            if len(loaded) == 1:
+                return loaded[0]
+            if len({s.loaded_sha256 or s.loaded_path for s in loaded}) == 1:
+                return min(loaded, key=lambda s: (1 if s.reloading else 0, 1 if s.stale else 0, s.inflight))
             desc = ", ".join(
                 f"{s.instance_id}(sha256={s.loaded_sha256[:12] if s.loaded_sha256 else 'unknown'}, pkg={s.package_name or 'unknown'})"
                 for s in loaded
@@ -621,7 +678,8 @@ class JadxPlugin:
         wait_seconds: float | None = None, _client_name: str = "",
     ) -> dict[str, Any]:
         self._require_enabled()
-        norm_sha, norm_mode = _normalize_sha256(sha256), (mode or "replace").strip().lower()
+        norm_sha = _normalize_sha256(sha256) or _extract_sha_from_path(path)
+        norm_mode = (mode or "replace").strip().lower()
         if norm_mode not in {"replace", "append"}:
             raise ToolInputError("mode 必须为 replace 或 append")
         if norm_mode == "replace" and norm_sha and (sticky := self._find_sticky_slot(norm_sha)):
@@ -817,9 +875,21 @@ class JadxPlugin:
         res: dict[str, Any] = {}
         async with slot.lock:
             with self._lock:
-                if mode == "replace" and norm_sha and slot.loaded_sha256 == norm_sha and not slot.reloading:
-                    slot.last_used_ts = self._clock()
-                    return self._already_loaded_resp(slot, path)
+                if mode == "replace" and norm_sha:
+                    if (other_sticky := next(
+                        (s for s in self._instances if s.loaded_sha256 == norm_sha and not s.reloading and self._is_slot_healthy_locked(s)),
+                        None,
+                    )) is not None:
+                        other_sticky.last_used_ts = self._clock()
+                        return self._already_loaded_resp(other_sticky, path)
+                    if (other_pending := next(
+                        (s for s in self._instances if s is not slot and s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)),
+                        None,
+                    )) is not None:
+                        return self._build_warming_response(
+                            slot=other_pending, norm_sha=norm_sha, path=path,
+                            load_token=other_pending.pending_load_token, ok=not wait_ready,
+                        )
                 if (slot.inflight > 0 and slot.loaded_sha256 != norm_sha) or (
                     slot.pending_sha256 is not None and slot.pending_sha256 != norm_sha
                 ):
@@ -898,47 +968,121 @@ class JadxPlugin:
         timeout_seconds: float | None = None, _client_name: str = "",
     ) -> dict[str, Any]:
         self._require_enabled()
-        norm_sha = _normalize_sha256(sha256)
-        slot = self._select_instance_for_read(norm_sha, instance_id=instance_id)
-        if slot is None:
-            assert norm_sha is not None
-            if not auto_load_path:
-                raise JadxInstanceError(
-                    f"APK ({norm_sha[:12]}) 未在任何健康 Delamain 实例加载，请先调用 load 或提供 auto_load_path"
-                )
-            auto_wait = (
-                DEFAULT_LOAD_WAIT_SECONDS if timeout_seconds is None
-                else min(max(0.05, float(timeout_seconds)), DEFAULT_LOAD_WAIT_SECONDS)
-            )
-            load_res = await self._load_file_impl(
-                auto_load_path, sha256=norm_sha, wait_ready=True,
-                wait_seconds=auto_wait, _client_name=_client_name,
-            )
-            if not load_res.get("ok"):
-                return load_res
-            if (slot := self._select_instance_for_read(norm_sha)) is None:
-                raise JadxInstanceError(f"自动加载 APK ({norm_sha[:12]}) 后未命中健康 Delamain 实例")
-        return await self._send_to_slot(
-            slot, method, endpoint, params=params, json_body=json_body,
-            timeout_seconds=timeout_seconds, _client_name=_client_name,
+        norm_sha = _normalize_sha256(sha256) or _extract_sha_from_path(auto_load_path)
+        eff_to = (
+            self.config.timeout_seconds if timeout_seconds is None
+            else max(0.5, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
         )
+        req_started = time.monotonic()
+        req_deadline = req_started + eff_to
+        warming_deadline = req_started + min(self._warming_retry_max_seconds, eff_to)
+        backoff = self._warming_retry_initial_seconds
+        auto_reload_attempted = False
 
-    async def _probe_and_clear_if_unloaded(self, slot: JadxInstanceSlot) -> None:
+        def _structured_warming(base: Mapping[str, Any]) -> dict[str, Any]:
+            ra = base.get("retry_after") or base.get("retry_after_seconds") or DEFAULT_WARMING_RETRY_AFTER_SECONDS
+            return {**dict(base), "ok": False, "status": "warming", "retry_after": ra, "retry_after_seconds": ra}
+
+        while True:
+            slot = self._select_instance_for_read(norm_sha, instance_id=instance_id)
+            if slot is None:
+                assert norm_sha is not None
+                if (sticky := self._find_sticky_slot(norm_sha)) is not None:
+                    slot = sticky
+                else:
+                    if not auto_load_path:
+                        with self._lock:
+                            pending = next(
+                                (s for s in self._instances if s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)),
+                                None,
+                            )
+                        if pending is None:
+                            raise JadxInstanceError(
+                                f"APK ({norm_sha[:12]}) 未在任何健康 Delamain 实例加载，请先调用 load 或提供 auto_load_path"
+                            )
+                        load_res = await self._probe_pending_slot_once(pending, path=pending.loaded_path or "", norm_sha=norm_sha)
+                    else:
+                        rem_load = max(0.05, min(DEFAULT_LOAD_WAIT_SECONDS, req_deadline - time.monotonic()))
+                        load_res = await self._load_file_impl(
+                            auto_load_path, sha256=norm_sha, wait_ready=True,
+                            wait_seconds=rem_load, _client_name=_client_name,
+                        )
+                    if not load_res.get("ok"):
+                        if load_res.get("status") == "warming":
+                            rem_warm = warming_deadline - time.monotonic()
+                            if rem_warm > 0.01:
+                                await asyncio.sleep(min(backoff, rem_warm))
+                                backoff = min(2.0, backoff * 1.8)
+                                continue
+                            return _structured_warming(load_res)
+                        return load_res
+                    if (slot := self._select_instance_for_read(norm_sha)) is None:
+                        raise JadxInstanceError(f"自动加载 APK ({norm_sha[:12]}) 后未命中健康 Delamain 实例")
+
+            rem_to = max(0.5, req_deadline - time.monotonic()) if timeout_seconds is not None else None
+            res = await self._send_to_slot(
+                slot, method, endpoint, params=params, json_body=json_body,
+                timeout_seconds=rem_to, _client_name=_client_name,
+            )
+            if res.get("ok"):
+                return res
+
+            err_lower = str(res.get("error") or "").strip().lower()
+            is_apk_not_ready = res.get("http_status") == 503 and err_lower == "apk_not_ready"
+            if is_apk_not_ready and slot.loaded_sha256 is None and slot.warmup_status == "idle":
+                if auto_load_path and norm_sha and not auto_reload_attempted and time.monotonic() < warming_deadline:
+                    auto_reload_attempted = True
+                    continue
+                return res
+            is_warming = (
+                res.get("status") == "warming"
+                or is_apk_not_ready
+                or (
+                    res.get("http_status") == 503
+                    and err_lower in {"warming", "warming_up", "index_warming"}
+                    and bool(self._transient_503_delays)
+                )
+            )
+            if not is_warming:
+                return res
+            rem_warm = warming_deadline - time.monotonic()
+            if rem_warm <= 0.01:
+                return _structured_warming(res)
+            await asyncio.sleep(min(backoff, rem_warm))
+            backoff = min(2.0, backoff * 1.8)
+
+    async def _probe_and_clear_if_unloaded(self, slot: JadxInstanceSlot) -> str:
         try:
             resp = await self._get_client(slot).get(
                 "/health", timeout=_build_httpx_timeout(DEFAULT_HEALTH_TIMEOUT_SECONDS)
             )
         except Exception:
-            return
+            return "unknown"
         body = _safe_json_dict(resp)
         if _is_oom_payload(body):
             self._mark_slot_oom(slot)
-        elif resp.status_code == 200:
+            with self._lock:
+                slot.stale = False
+            return "oom"
+        if resp.status_code == 200:
             ls = str(body.get("load_state") or "").strip().lower()
             if ls == "idle" or (body.get("apk_loaded") is False and body.get("busy") is not True):
                 with self._lock:
+                    slot.stale = False
                     if not slot.reloading:
                         self._clear_slot_loaded_locked(slot, warmup_status=ls or "idle")
+                return "idle"
+            if _is_loaded_ready_payload(body):
+                self._update_slot_from_payload(slot, body)
+                self._reconcile_input_paths(slot, body)
+                with self._lock:
+                    slot.stale = False
+                return "loaded"
+            with self._lock:
+                slot.stale = False
+                slot.warmup_status = ls or "warming"
+            return "warming"
+        return "unknown"
 
     async def _send_to_slot(
         self, slot: JadxInstanceSlot, method: str, endpoint: str, *,
@@ -950,26 +1094,54 @@ class JadxPlugin:
             "jadx", action, target=_format_jadx_target(slot, endpoint, params, json_body),
             worker=slot.instance_id, client_name=_client_name,
         )
+        wall_started = time.time()
         status, summary, error = "error", "", ""
+        audit_status = "error"
+        audit_http_status: int | None = None
+        audit_resp: Any = None
+        audit_error_type: str | None = None
+        audit_error_message: str | None = None
         try:
             res = await self._send_to_slot_body(
                 slot, method, endpoint, params=params, json_body=json_body, timeout_seconds=timeout_seconds
             )
+            audit_resp = res
+            raw_hs = res.get("http_status")
+            audit_http_status = raw_hs if isinstance(raw_hs, int) else None
             if res.get("ok"):
-                status = "ok"
+                status = audit_status = "ok"
             else:
                 status = str(res.get("status") or "error")
                 error = str(res.get("error") or res.get("message") or res.get("reason") or "")
+                audit_status = "timeout" if status == "timeout" else "error"
+                audit_error_type = "ReadTimeout" if status == "timeout" else status
+                audit_error_message = error or status
             summary = _summarize_jadx_result(action, res)
             return res
         except asyncio.CancelledError:
-            status = error = "cancelled"
+            status = error = audit_status = "cancelled"
+            audit_error_type = "CancelledError"
+            audit_error_message = "cancelled"
             raise
         except BaseException as exc:
             status, error = "error", f"{type(exc).__name__}: {exc}"
+            cause = exc.__cause__ if exc.__cause__ is not None else exc
+            audit_status = "timeout" if isinstance(cause, (TimeoutError, httpx.TimeoutException)) else "error"
+            audit_error_type = type(cause).__name__
+            audit_error_message = str(exc)
+            if isinstance(hs := getattr(exc, "http_status", None), int):
+                audit_http_status = hs
             raise
         finally:
             tracker.finish(task_id, status=status, summary=summary, error=error)
+            wall_ended = time.time()
+            record_sidecar_audit(
+                engine="jadx", target=slot.instance_id, operation=f"{method.upper()} {endpoint}",
+                started_at=wall_started, ended_at=max(wall_started, wall_ended),
+                request_payload={"params": dict(params or {}), "body": dict(json_body or {})},
+                response_payload=audit_resp, status=audit_status, http_status=audit_http_status,
+                error_type=audit_error_type, error_message=audit_error_message,
+            )
 
     async def _send_to_slot_body(
         self, slot: JadxInstanceSlot, method: str, endpoint: str, *,
@@ -980,7 +1152,9 @@ class JadxPlugin:
             self.config.timeout_seconds if timeout_seconds is None
             else max(0.5, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
         )
-        req_to, started = _build_httpx_timeout(eff_to), self._clock()
+        req_to, started, wall_mono = _build_httpx_timeout(eff_to), self._clock(), time.monotonic()
+        heavy_sem = self._get_heavy_sem(slot) if _is_heavy_endpoint(endpoint) else None
+        heavy_acquired = False
         with self._lock:
             slot.inflight += 1
             slot.last_used_ts = started
@@ -996,6 +1170,17 @@ class JadxPlugin:
             return out
 
         try:
+            if heavy_sem is not None:
+                try:
+                    await asyncio.wait_for(heavy_sem.acquire(), timeout=eff_to)
+                except asyncio.TimeoutError:
+                    return _fail(
+                        "timeout", (self._clock() - started) * 1000.0,
+                        reason="jadx_heavy_route_queue_timeout", timeout_seconds=eff_to,
+                    )
+                heavy_acquired = True
+                req_to = _build_httpx_timeout(max(0.5, eff_to - (time.monotonic() - wall_mono)))
+
             response: httpx.Response | None = None
             for attempt in range(1 + len(self._transient_503_delays)):
                 try:
@@ -1013,6 +1198,10 @@ class JadxPlugin:
                 except _TRANSPORT_ERRORS as exc:
                     slot.breaker.record_failure()
                     self._record_metrics(elapsed_ms=(self._clock() - started) * 1000.0, failed=True)
+                    if _is_connection_reset_error(exc):
+                        with self._lock:
+                            slot.stale = True
+                        await self._probe_and_clear_if_unloaded(slot)
                     _LOGGER.warning("Delamain 实例 %s (%s) 请求传输失败: %s", slot.instance_id, slot.url, exc)
                     raise JadxInstanceError(f"Delamain 实例请求失败：{type(exc).__name__}") from exc
 
@@ -1038,7 +1227,7 @@ class JadxPlugin:
                     slot.breaker.record_failure()
                     self._record_metrics(elapsed_ms=ms, failed=True)
                     _LOGGER.warning("Delamain 实例 %s 返回 HTTP %d", slot.instance_id, code)
-                    raise JadxInstanceError(f"Delamain 实例返回服务端错误 HTTP {code}")
+                    raise JadxInstanceError(f"Delamain 实例返回服务端错误 HTTP {code}", http_status=code)
                 body = _safe_json_dict(response)
                 if code == 409:
                     return _fail(
@@ -1074,28 +1263,23 @@ class JadxPlugin:
             slot.breaker.record_success()
             with self._lock:
                 slot.misconfigured = False
+                slot.stale = False
             try:
                 data = response.json()
             except ValueError as exc:
                 self._record_metrics(elapsed_ms=ms, failed=True)
-                raise JadxInstanceError("Delamain 实例返回非 JSON 响应") from exc
+                raise JadxInstanceError("Delamain 实例返回非 JSON 响应", http_status=code) from exc
             if not isinstance(data, dict):
                 self._record_metrics(elapsed_ms=ms, failed=True)
-                raise JadxInstanceError("Delamain 实例响应顶层必须是 JSON 对象")
+                raise JadxInstanceError("Delamain 实例响应顶层必须是 JSON 对象", http_status=code)
 
             if code != 202 and data.get("ready") is not False:
                 self._update_slot_from_payload(slot, data)
             self._record_metrics(elapsed_ms=ms, failed=False)
-            result = {"ok": True, "http_status": code, "instance_id": slot.instance_id, "latency_ms": round(ms, 2), **data}
-            wall_end = time.time()
-            record_sidecar_audit(
-                engine="jadx", target=slot.instance_id, operation=f"{method.upper()} {endpoint}",
-                started_at=wall_end - (ms / 1000.0), ended_at=wall_end,
-                request_payload={"params": dict(params or {}), "body": dict(json_body or {})},
-                response_payload=result, status="ok" if result.get("ok") else "error", http_status=code,
-            )
-            return result
+            return {"ok": True, "http_status": code, "instance_id": slot.instance_id, "latency_ms": round(ms, 2), **data}
         finally:
+            if heavy_acquired and heavy_sem is not None:
+                heavy_sem.release()
             with self._lock:
                 slot.inflight = max(0, slot.inflight - 1)
                 slot.last_used_ts = self._clock()
@@ -1180,6 +1364,7 @@ class JadxPlugin:
                     elif h_resp.status_code == 200:
                         with self._lock:
                             slot.oom_detected = False
+                            slot.stale = False
                         info.update({"healthy": True, "oom_detected": False})
                         if h_body:
                             info["detail"] = h_body
@@ -1321,6 +1506,7 @@ __all__ = [
     "DEFAULT_BACKGROUND_LOAD_MAX_WAIT_SECONDS", "DEFAULT_FILES_MOUNT",
     "DEFAULT_HEALTH_TIMEOUT_SECONDS", "DEFAULT_LOAD_WAIT_SECONDS",
     "DEFAULT_TIMEOUT_SECONDS", "DEFAULT_WARMING_RETRY_AFTER_SECONDS",
+    "DEFAULT_WARMING_RETRY_MAX_SECONDS",
     "JadxError", "JadxInstanceError", "JadxInstanceSlot",
     "JadxPlugin", "JadxPluginConfig", "JadxUnavailableError",
     "MAX_TIMEOUT_SECONDS", "run_coro_on_jadx_loop",

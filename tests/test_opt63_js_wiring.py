@@ -195,6 +195,7 @@ def test_js_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) -> N
         "file_id",
         "code",
         "js_base64",
+        "timeout_seconds",
         "args",
     ]
     desc = js_tool.description

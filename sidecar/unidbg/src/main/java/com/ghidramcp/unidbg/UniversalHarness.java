@@ -2498,7 +2498,13 @@ public class UniversalHarness {
     private static MemoryBlock allocFilledBlock(Memory memory, byte[] data, int size, List<MemoryBlock> tempBlocks, long[] totalAllocated) {
         int allocSize = Math.max(1, size);
         totalAllocated[0] = checkNativeAllocCap(totalAllocated[0], allocSize);
-        MemoryBlock blk = memory.malloc(allocSize, true);
+        // Explicitly allocate via host-side mmap (MemoryBlockImpl.alloc == memory.malloc(len, runtime=true))
+        // rather than memory.malloc(len, false) which invokes guest _malloc/_free and faults on iOS when
+        // libsystem_malloc is uninitialized or absent.
+        MemoryBlock blk = MemoryBlockImpl.alloc(memory, allocSize);
+        if (blk == null || blk.getPointer() == null || blk.getPointer().peer == 0L || blk.getPointer().peer == -1L) {
+            throw new IllegalStateException("Host-side buffer allocation failed for " + allocSize + " bytes");
+        }
         tempBlocks.add(blk);
         byte[] buf = new byte[allocSize];
         if (data != null && data.length > 0) System.arraycopy(data, 0, buf, 0, Math.min(data.length, allocSize));

@@ -408,7 +408,7 @@ def test_dashboard_plugin_total_and_sidecar_status(sidecar_pool):
     plugin.health_check()
     snapshot = collect_dashboard_snapshot(service=SimpleNamespace(dotnet_plugin=plugin))
     plugins = snapshot["plugins"]
-    assert set(plugins) == {"triage", "unidbg", "jadx", "symexec", "dotnet"}
+    assert set(plugins) == {"triage", "unidbg", "jadx", "symexec", "dotnet", "wasm", "js"}
     assert sum(item["enabled"] for item in plugins.values()) == 1
     assert plugins["dotnet"]["instances_healthy"] == 2
     assert plugins["dotnet"]["instance_slots"][0]["heap_mb"] == 10.5

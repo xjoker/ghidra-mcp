@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+import difflib
 import importlib
 import inspect
 from pathlib import Path
@@ -74,10 +75,14 @@ _XREFS_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "imports_resolve": ("imports_resolve", "names", True),
 }
 _XREFS_ALIASES: dict[str, tuple[str, str | None]] = {
-    "refs": ("references", None), "to": ("references", "to"), "refs_to": ("references", "to"),
+    "refs": ("references", None), "data_refs": ("references", None), "to": ("references", "to"), "refs_to": ("references", "to"),
     "from": ("references", "from"), "refs_from": ("references", "from"),
     "callgraph": ("call_graph", None), "callers": ("call_graph", None), "callees": ("call_graph", None),
 }
+_INSPECT_ALIASES: dict[str, str] = {
+    "disassembly": "disassemble", "disassemble_range": "disassemble", "disasm": "disassemble",
+}
+_INSPECT_EXTRA_KINDS: tuple[str, ...] = ("binary", "symbols", "help")
 _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     **{k: (t, "address", True) for k, t in (
         ("function", "function_get"), ("function_at", "function_get"),
@@ -112,8 +117,9 @@ _EMULATE_TOP_KEYS = (
 )
 _EMULATE_ARG_KEYS = (
     "dump_address", "dump_size", "read_memory", "capture_dirty", "br_offsets", "br_regs", "max_hits_per_site",
-    "setup_calls", "pre_state", "memory_writes", "native_hooks", "address", "size", "batch_args", "backend",
-    "thumb", "deterministic_env", "fold_trace", "dump_relocated_data", "inline_overlay", "code_hex",
+    "setup_calls", "stop_on_setup_error", "pre_state", "memory_writes", "native_hooks", "address", "size",
+    "batch_args", "backend", "thumb", "deterministic_env", "fold_trace", "dump_relocated_data", "inline_overlay",
+    "code_hex", "trace_mode", "trace_include_init", "max_trace_entries", "address_space",
 )
 _JADX_TOP_KEYS = (
     "action", "program_id", "file_id", "path", "sha256", "query", "kind", "class_name", "method_name",
@@ -121,8 +127,8 @@ _JADX_TOP_KEYS = (
     "context_lines", "chunk", "offset", "count", "limit", "min_length", "mode", "instance_id", "timeout_seconds",
 )
 _SYM_TOP_KEYS = ("action", "program_id", "address", "length", "arch", "timeout_seconds")
-_WASM_TOP_KEYS = ("action", "file_id", "program_id", "wasm_base64", "export", "function")
-_JS_TOP_KEYS = ("action", "file_id", "code", "js_base64")
+_WASM_TOP_KEYS = ("action", "file_id", "program_id", "wasm_base64", "export", "function", "timeout_seconds")
+_JS_TOP_KEYS = ("action", "file_id", "code", "js_base64", "timeout_seconds")
 
 _WASM_FALLBACK_ACTIONS: tuple[str, ...] = (
     "inspect", "decompile", "disasm", "strings", "search", "call", "batch_oracle", "memory_dump", "status", "help",
@@ -153,6 +159,13 @@ _JS_FALLBACK_DOCS: dict[str, str] = {
     "js.status": "js.status() — 查询 JS/JSVMP 侧车 worker 池状态与统计",
     "js.help": "js.help() — 返回 js_analyze 支持的全部动作与参数说明",
 }
+
+
+def _did_you_mean(value: str, candidates: Iterable[str]) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    matches = difflib.get_close_matches(value.strip().lower(), sorted(set(candidates)), n=3, cutoff=0.5)
+    return f"；did you mean: {', '.join(matches)}?" if matches else ""
 
 
 def _copy_args(args: dict[str, Any] | None) -> dict[str, Any]:
@@ -495,7 +508,8 @@ def build_facade_registry(
             return {"ok": True, "action": "status", "enabled": True}
         if action not in fallback_actions:
             value, available, tool = action, ", ".join(fallback_actions), fallback_tool
-            raise ToolInputError(f"未知 {tool} action={value!r}；支持：{available}")
+            text = _did_you_mean(action, fallback_actions)
+            raise ToolInputError(f"未知 {tool} action={value!r}{text}；支持：{available}")
         payload = {**{k: call_kwargs[k] for k in fallback_keys if call_kwargs.get(k) is not None}, **dict(call_kwargs.get("args") or {})}
         if callable(run_job := getattr(plugin, "run_job", None)):
             res = run_job(action, payload)
@@ -507,6 +521,7 @@ def build_facade_registry(
     # 1. files
     async def files(
         action: str, file_id: str | None = None, paths: list[str] | None = None,
+        filename: str | None = None, path: str | None = None,
         goal: str | None = None, args: dict[str, Any] | None = None,
     ) -> Any:
         if action == "help":
@@ -515,24 +530,32 @@ def build_facade_registry(
         internal_name = _FILES_ACTIONS.get(canonical)
         if internal_name is None:
             value, available = action, ", ".join(sorted(_FILES_ACTIONS))
-            raise ToolInputError(f"未知 files action={value!r}；支持：{available}、help")
+            text = _did_you_mean(action, (*_FILES_ACTIONS, *_FILES_ACTION_ALIASES, "help"))
+            raise ToolInputError(f"未知 files action={value!r}{text}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         params = _tool_params(internal_registry, internal_name)
         upload_warning: str | None = None
+        if filename is not None:
+            _merge_no_conflict(call_kwargs, "filename", filename, "files")
         if canonical == "upload_create":
-            raw_path = call_kwargs.pop("path", None)
+            arg_path = call_kwargs.pop("path", None)
             alt_path = call_kwargs.pop("file_path", None)
-            raw_path = alt_path if raw_path is None else raw_path
+            raw_path = path if path is not None else (arg_path if arg_path is not None else alt_path)
             raw_name = call_kwargs.pop("name", None) if "name" not in params else None
             if not call_kwargs.get("filename"):
                 if raw_path is not None:
                     basename = _extract_upload_basename(raw_path)
                     if basename is None:
-                        raise ToolInputError("upload_create 无法读取客户端本地路径；请传入 args={'filename': '<文件名>'} 获取上传票据后再通过 HTTP PUT 上传文件")
+                        raise ToolInputError("upload_create 无法读取客户端本地路径；请传入 filename='<文件名>' 或 args={'filename': '<文件名>'} 获取上传票据后再通过 HTTP PUT 上传文件")
                     call_kwargs["filename"] = basename
-                    upload_warning = f"已从 args.path 提取文件名 {basename!r} 生成上传票据；服务端无法直接读取客户端本地路径，请使用返回的 url/headers 通过 HTTP PUT（参见 example）上传本地文件。"
+                    upload_warning = f"已从 path 提取文件名 {basename!r} 生成上传票据；服务端无法直接读取客户端本地路径，请使用返回的 url/headers 通过 HTTP PUT（参见 example）上传本地文件。"
                 elif isinstance(raw_name, str) and raw_name.strip():
                     call_kwargs["filename"] = raw_name.strip()
+        elif path is not None:
+            if "path" in params:
+                call_kwargs.setdefault("path", path)
+            elif "paths" in params and paths is None and not call_kwargs.get("paths"):
+                call_kwargs["paths"] = [path]
         for k, v in (("file_id", file_id), ("paths", paths)):
             if v is not None and k in params:
                 call_kwargs.setdefault(k, v)
@@ -551,7 +574,8 @@ def build_facade_registry(
         internal_name = _PROGRAM_ACTIONS.get(action)
         if internal_name is None:
             value, available = action, ", ".join(sorted(_PROGRAM_ACTIONS))
-            raise ToolInputError(f"未知 program action={value!r}；支持：{available}、help")
+            text = _did_you_mean(action, (*_PROGRAM_ACTIONS, "help"))
+            raise ToolInputError(f"未知 program action={value!r}{text}；支持：{available}、help")
         call_kwargs = _copy_args(args)
         if action == "analysis_cancel":
             if "analysis_job_id" not in call_kwargs and "job_id" in call_kwargs:
@@ -591,7 +615,8 @@ def build_facade_registry(
         spec = _SEARCH_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_SEARCH_KINDS))
-            raise ToolInputError(f"未知 search kind={kind!r}；支持：{available}、help")
+            text = _did_you_mean(kind, (*_SEARCH_KINDS, *_SEARCH_ALIASES, "help"))
+            raise ToolInputError(f"未知 search kind={kind!r}{text}；支持：{available}、help")
         internal_name, query_param, limit_param, offset_param = spec
         call_kwargs = _copy_args(args)
         if kind == "constant" and internal_registry.get("memory_search_constant") is None:
@@ -668,7 +693,8 @@ def build_facade_registry(
         spec = _XREFS_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_XREFS_KINDS))
-            raise ToolInputError(f"未知 xrefs kind={kind!r}；支持：{available}、help")
+            text = _did_you_mean(kind, (*_XREFS_KINDS, *_XREFS_ALIASES, "help"))
+            raise ToolInputError(f"未知 xrefs kind={kind!r}{text}；支持：{available}、help")
         internal_name, target_param, supports_limit = spec
         call_kwargs = {**_copy_args(args), "program_id": program_id}
         if default_dir is not None:
@@ -697,7 +723,7 @@ def build_facade_registry(
         entry_point: str | None = None, target: str | list[str] | None = None,
         targets: list[str] | None = None, max_instructions: int | None = None,
         timeout_seconds: int | None = None, slice_addresses: list[Any] | None = None,
-        hot_path_pcs: list[Any] | None = None,
+        hot_path_pcs: list[Any] | None = None, auto_synthesize: bool | None = None,
     ) -> Any:
         eff_address = next((x for x in (address, target, targets, entry_point) if x is not None), None)
         resolved_pid = _maybe_resolve_program_id(program_id) or program_id
@@ -715,19 +741,14 @@ def build_facade_registry(
             kw: dict[str, Any] = {"program_id": resolved_pid, "address": addr, "max_chars": max_chars}
             if has_force:
                 kw["force"] = bool(force)
-            for k, v in (("max_instructions", max_instructions), ("timeout_seconds", timeout_seconds), ("slice_addresses", slice_addresses), ("hot_path_pcs", hot_path_pcs)):
+            for k, v in (
+                ("max_instructions", max_instructions), ("timeout_seconds", timeout_seconds),
+                ("slice_addresses", slice_addresses), ("hot_path_pcs", hot_path_pcs),
+                ("auto_synthesize", auto_synthesize),
+            ):
                 if v is not None and k in tparams:
                     kw[k] = v
-            try:
-                return await runner.run_async("decompile_function", kw, post_unlock_enricher=_enrich if enrich_fn is not None else None)
-            except ToolInputError as exc:
-                if force and "地址未包含在函数中" in str(exc):
-                    raise ToolInputError(
-                        "地址未包含在任何 Ghidra 函数中（force=True 仅绕过混淆门禁，无法反编译未建函数的地址）；"
-                        "请先调用 edit(action='function_create', args={'address': ...}) 创建函数，"
-                        "或在 ghidra_exec 中使用 ghidra.disassemble(program_id, address) 查看指令。"
-                    ) from exc
-                raise
+            return await runner.run_async("decompile_function", kw, post_unlock_enricher=_enrich if enrich_fn is not None else None)
 
         if isinstance(eff_address, list):
             return await _run_batch(eff_address, tool="decompile", label="address", maximum=16, empty_item_error="空地址", worker=_decompile_one, base_result={"program_id": resolved_pid})
@@ -738,6 +759,8 @@ def build_facade_registry(
     # 6. inspect
     async def inspect_tool(
         program_id: str, kind: str, target: str | list[str] | None = None,
+        address: str | list[str] | None = None, start: str | list[str] | None = None,
+        length: int | None = None,
         filter_pattern: str | None = None, context_lines: int | None = None,
         length_bytes: int | None = None, max_sites: int | None = None,
         limit: int | None = None, extract: dict[str, Any] | None = None,
@@ -747,13 +770,19 @@ def build_facade_registry(
             hp = _build_help(internal_registry, "inspect", {k: v[0] for k, v in _INSPECT_KINDS.items()}, param_name="kind")
             hp["supported"] = sorted({*hp["supported"], "binary"})
             return hp
-        if isinstance(target, list) and kind in _INSPECT_BATCH_KINDS:
+        kind = _INSPECT_ALIASES.get(kind, kind)
+        eff_target = next((v for v in (target, address, start) if v is not None), None)
+        if length is not None and length_bytes is not None and length != length_bytes:
+            raise ToolInputError("inspect 参数冲突：顶层 length 与 length_bytes 同时传入且值不同，请只在一处提供")
+        eff_length = length if length is not None else length_bytes
+        if isinstance(eff_target, list) and kind in _INSPECT_BATCH_KINDS:
             resolved_pid = _maybe_resolve_program_id(program_id) or program_id
             return await _run_batch(
-                target, tool="inspect", label="target", maximum=32, empty_item_error="空目标",
+                eff_target, tool="inspect", label="target", maximum=32, empty_item_error="空目标",
                 worker=lambda t_str: inspect_tool(
-                    program_id=resolved_pid, kind=kind, target=t_str, filter_pattern=filter_pattern,
-                    context_lines=context_lines, length_bytes=length_bytes, max_sites=max_sites,
+                    program_id=resolved_pid, kind=kind, target=t_str, length=length,
+                    filter_pattern=filter_pattern, context_lines=context_lines,
+                    length_bytes=length_bytes, max_sites=max_sites,
                     limit=limit, extract=extract, args=args,
                 ),
                 base_result={"program_id": resolved_pid, "kind": kind},
@@ -778,7 +807,7 @@ def build_facade_registry(
             return {"format": fmt_key, **res} if isinstance(res, dict) and "format" not in res else res
         if kind == "symbols":
             kw = {**_copy_args(args), "program_id": program_id}
-            rsym = _resolve_target_from_args(kw, target=target, target_param="contains", internal_params=_tool_params(internal_registry, "symbols_list"))
+            rsym = _resolve_target_from_args(kw, target=eff_target, target_param="contains", internal_params=_tool_params(internal_registry, "symbols_list"))
             if kw.get("contains") is None and rsym is not None:
                 kw["contains"] = rsym
             _normalize_inspect_count(kw, "symbols_list")
@@ -787,7 +816,8 @@ def build_facade_registry(
         spec = _INSPECT_KINDS.get(kind)
         if spec is None:
             available = ", ".join(sorted(_INSPECT_KINDS))
-            raise ToolInputError(f"未知 inspect kind={kind!r}；支持：{available}、help")
+            text = _did_you_mean(kind, (*_INSPECT_KINDS, *_INSPECT_ALIASES, *_INSPECT_EXTRA_KINDS))
+            raise ToolInputError(f"未知 inspect kind={kind!r}{text}；支持：{available}、help")
         internal_name, target_param, needs_pid = spec
         kw = _copy_args(args)
         if needs_pid:
@@ -796,14 +826,19 @@ def build_facade_registry(
         if kind == "call_sites" and target_param is not None and target_param not in params and "target" in params:
             target_param = "target"
         if target_param is not None:
-            rt = _resolve_target_from_args(kw, target=target, target_param=target_param, internal_params=params)
+            rt = _resolve_target_from_args(kw, target=eff_target, target_param=target_param, internal_params=params, fallback_keys=("address", "start", "target", "symbol"))
             if kw.get(target_param) is None and rt is not None:
                 kw["names" if (kind in {"swift_demangle", "demangle"} and isinstance(rt, str)) else target_param] = (
                     [rt] if (kind in {"swift_demangle", "demangle"} and isinstance(rt, str)) else rt
                 )
         if kind == "disassemble":
-            for lbl, val in (("filter_pattern", filter_pattern), ("context_lines", context_lines), ("length_bytes", length_bytes), ("extract", extract)):
+            for lbl, val in (("filter_pattern", filter_pattern), ("context_lines", context_lines), ("extract", extract)):
                 _merge_no_conflict(kw, lbl, val, "inspect")
+            if eff_length is not None:
+                for ex_k in ("length", "length_bytes"):
+                    if (ex := kw.get(ex_k)) is not None and ex != eff_length:
+                        raise ToolInputError("inspect 参数冲突：顶层 length/length_bytes 与 args 中长度参数同时传入且值不同，请只在一处提供")
+                kw["length_bytes" if "length_bytes" in params else "length"] = eff_length
             if "length_bytes" in kw and "length_bytes" not in params and "length" in params:
                 kw.setdefault("length", kw.pop("length_bytes"))
         elif kind == "call_sites" and (eff_sites := max_sites if max_sites is not None else limit) is not None:
@@ -811,13 +846,15 @@ def build_facade_registry(
                 raise ToolInputError("inspect 参数冲突：顶层 max_sites/limit 与 args['max_sites'] 同时传入且值不同，请只在一处提供")
             kw["max_sites"] = eff_sites
         elif kind == "memory":
-            if length_bytes is not None:
-                if (ex := kw.get("length")) is not None and ex != length_bytes:
-                    raise ToolInputError("inspect 参数冲突：顶层 length_bytes 与 args['length'] 同时传入且值不同，请只在一处提供")
-                kw["length"] = length_bytes
+            if eff_length is not None:
+                if (ex := kw.get("length")) is not None and ex != eff_length:
+                    raise ToolInputError("inspect 参数冲突：顶层 length/length_bytes 与 args['length'] 同时传入且值不同，请只在一处提供")
+                kw["length"] = eff_length
             if "size" in kw and "size" not in params:
                 kw.setdefault("length", kw.pop("size"))
             kw.setdefault("length", 64)
+        elif eff_length is not None and "length" in params:
+            _merge_no_conflict(kw, "length", eff_length, "inspect")
         _normalize_inspect_count(kw, internal_name)
         _resolve_id_kwargs(kw)
         return await runner.run_async(internal_name, kw)
@@ -836,7 +873,8 @@ def build_facade_registry(
         internal_name = _EDIT_ACTIONS.get(action)
         if internal_name is None:
             value, available = action, ", ".join(sorted(_EDIT_ACTIONS))
-            raise ToolInputError(f"未知 edit action={value!r}；支持：{available}、help")
+            text = _did_you_mean(action, (*_EDIT_ACTIONS, "help"))
+            raise ToolInputError(f"未知 edit action={value!r}{text}；支持：{available}、help")
         kw = _copy_args(args)
         params = _explicit_tool_params(internal_registry, internal_name)
         if "target" in kw and "target" not in params and ("address" in params or not params):
@@ -889,7 +927,10 @@ def build_facade_registry(
         })
 
     # 9. ghidra_exec
-    async def ghidra_exec(code: str, timeout_seconds: float = 30.0, max_steps: int = 250_000) -> Any:
+    async def ghidra_exec(
+        code: str, timeout_seconds: float = 30.0, max_steps: int = 250_000,
+        program_id: str | None = None,
+    ) -> Any:
         if not isinstance(code, str) or not code.strip():
             raise ToolInputError("code 必须是非空 Python 脚本字符串")
         if not 1.0 <= float(timeout_seconds) <= 120.0:
@@ -1025,12 +1066,20 @@ def build_facade_registry(
             "length_bytes: int | None = None, filter_pattern: str | None = None, context_lines: int = 2, extract: dict[str, Any] | None = None) "
             "— 反汇编指定地址起最多 65536 字节区间（提供 filter_pattern 或 extract 时最多 131072 字节；支持未归属函数的平坦块）",
         )
+        exec_kw: dict[str, Any] = {
+            "ghidra_api": ghidra_api,
+            "triage_api": triage_api,
+            "api_docs": api_docs,
+            "limits": limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds)),
+            **({"extra_namespaces": extra_ns} if extra_ns else {}),
+        }
+        if isinstance(program_id, str) and program_id.strip():
+            resolved_exec_pid = _maybe_resolve_program_id(program_id.strip()) or program_id.strip()
+            exec_params = inspect.signature(execute_fn).parameters
+            if "program_id" in exec_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in exec_params.values()):
+                exec_kw["program_id"] = resolved_exec_pid
         try:
-            return await asyncio.to_thread(
-                execute_fn, code, ghidra_api=ghidra_api, triage_api=triage_api, api_docs=api_docs,
-                limits=limits_cls(max_steps=max_steps, timeout_seconds=float(timeout_seconds)),
-                **({"extra_namespaces": extra_ns} if extra_ns else {}),
-            )
+            return await asyncio.to_thread(execute_fn, code, **exec_kw)
         except Exception as exc:
             if any(m in str(exc) for m in ("currentProgram", "getCurrentProgram", "toAddr", "currentAddress")):
                 raise ToolInputError(
@@ -1105,12 +1154,15 @@ def build_facade_registry(
             timeout_seconds: float | None = None, dump_address: str | int | None = None, dump_size: int | None = None,
             read_memory: list[dict[str, Any]] | None = None, capture_dirty: bool | None = None,
             br_offsets: list[Any] | None = None, br_regs: list[str] | None = None, max_hits_per_site: int | None = None,
-            setup_calls: list[dict[str, Any]] | None = None, pre_state: dict[str, Any] | None = None,
+            setup_calls: list[dict[str, Any]] | None = None, stop_on_setup_error: bool | None = None,
+            pre_state: dict[str, Any] | None = None,
             memory_writes: list[dict[str, Any]] | None = None, native_hooks: dict[str, Any] | list[Any] | None = None,
             address: str | int | None = None, size: int | None = None, backend: str | None = None,
             thumb: bool | None = None, deterministic_env: bool | dict[str, Any] | None = None,
             fold_trace: bool | None = None, dump_relocated_data: bool | None = None,
             inline_overlay: dict[str, Any] | list[Any] | None = None, code_hex: str | None = None,
+            trace_mode: str | None = None, trace_include_init: bool | None = None,
+            max_trace_entries: int | None = None, address_space: str | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
             loc = dict(locals())
@@ -1143,15 +1195,13 @@ def build_facade_registry(
             context_lines: int | None = None, chunk: int | None = None, offset: int | None = None,
             count: int | None = None, limit: int | None = None, min_length: int | None = None,
             mode: str | None = None, instance_id: str | None = None, timeout_seconds: float | None = None,
-            target_reg: str | None = None, args: dict[str, Any] | None = None,
+            args: dict[str, Any] | None = None,
         ) -> Any:
             loc = dict(locals())
-            merged = _copy_args(args)
-            _merge_no_conflict(merged, "target_reg", target_reg, "sym_analyze")
             return await _dispatch_plugin_tool(
                 internal_name="jadx_analyze", plugin=jadx_plugin, plugin_param_names=("plugin",),
                 module_name="ghidra_mcp.tools.jadx_plugin_tools", dispatcher_name="_dispatch_jadx_action",
-                call_kwargs={**{k: loc[k] for k in _JADX_TOP_KEYS}, "args": merged},
+                call_kwargs={**{k: loc[k] for k in _JADX_TOP_KEYS}, "args": _copy_args(args)},
                 extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
             )
 
@@ -1195,7 +1245,8 @@ def build_facade_registry(
     if _plugin_active(wasm_plugin):
         async def wasm_analyze(
             action: str, file_id: str | None = None, program_id: str | None = None, wasm_base64: str | None = None,
-            export: str | None = None, function: str | None = None, args: dict[str, Any] | None = None,
+            export: str | None = None, function: str | None = None, timeout_seconds: float | None = None,
+            args: dict[str, Any] | None = None,
         ) -> Any:
             loc = dict(locals())
             return await _dispatch_plugin_tool(
@@ -1203,7 +1254,7 @@ def build_facade_registry(
                 module_name="ghidra_mcp.tools.wasm_plugin_tools", dispatcher_name="_dispatch_wasm_action",
                 call_kwargs={**{k: loc[k] for k in _WASM_TOP_KEYS}, "args": _copy_args(args) or None},
                 pack_args=True, extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
-                fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_keys=_WASM_TOP_KEYS[1:],
+                fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_keys=("file_id", "program_id", "wasm_base64", "export", "function"),
                 fallback_tool="wasm_analyze", fallback_plugin_label="wasm_plugin",
             )
 
@@ -1219,7 +1270,8 @@ def build_facade_registry(
     if _plugin_active(js_plugin):
         async def js_analyze(
             action: str, file_id: str | None = None, code: str | None = None,
-            js_base64: str | None = None, args: dict[str, Any] | None = None,
+            js_base64: str | None = None, timeout_seconds: float | None = None,
+            args: dict[str, Any] | None = None,
         ) -> Any:
             loc = dict(locals())
             return await _dispatch_plugin_tool(
@@ -1227,7 +1279,7 @@ def build_facade_registry(
                 module_name="ghidra_mcp.tools.js_plugin_tools", dispatcher_name="_dispatch_js_action",
                 call_kwargs={**{k: loc[k] for k in _JS_TOP_KEYS}, "args": _copy_args(args) or None},
                 pack_args=True, extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
-                fallback_actions=_JS_FALLBACK_ACTIONS, fallback_keys=_JS_TOP_KEYS[1:],
+                fallback_actions=_JS_FALLBACK_ACTIONS, fallback_keys=("file_id", "code", "js_base64"),
                 fallback_tool="js_analyze", fallback_plugin_label="js_plugin",
             )
 

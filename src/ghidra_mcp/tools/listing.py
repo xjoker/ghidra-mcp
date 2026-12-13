@@ -6,6 +6,8 @@ from itertools import chain, islice
 import json
 from pathlib import Path
 import re
+import struct
+import sys
 from time import monotonic
 from typing import Any, Iterable, Literal
 
@@ -28,8 +30,14 @@ _PSEUDO_SCAN_MAX_CANDIDATES = 65_536
 _MMAP_ARM64_SCAN_MAX_CANDIDATES = 4_194_304
 _MMAP_X86_SCAN_MAX_BYTES = 16 * 1024 * 1024
 _AUTO_MIRROR_SCAN_BUDGET_SECONDS = 3.0
+_BATCH_MULTI_REF_BUDGET_SECONDS = 5.0
+_MAX_BATCH_REFERENCE_ADDRESSES = 128
 _AUTO_X86_CHUNK_BYTES = 1024 * 1024
 _STRINGS_COLD_SCAN_DEFAULT_SECONDS = 15.0
+_IMMEDIATE_ZERO_HITS_HINT = (
+    "未命中拆分立即数（MOVZ/MOVN+MOVK）；该常量可能存储在文字池或只读数据段中，"
+    '请重试并传 include_literal_loads=True，或改用 search(kind="constant") 跨立即数/文字池/原始数据联合搜索。'
+)
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
 _FALLBACK_SCAN_MODES = frozenset({"auto", "always", "never"})
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
@@ -245,6 +253,181 @@ def _extract_exec_ranges_from_program(program: Any) -> set[tuple[int, int]] | No
         except Exception:
             continue
     return exec_ranges
+
+
+def _parse_batch_ref_address(raw: Any) -> tuple[str, int]:
+    if isinstance(raw, bool) or raw is None:
+        raise ToolInputError("addresses 中的每项都必须是有效地址字符串或非负整数")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ToolInputError(f"无效地址（不能为负数）：{raw}")
+        return f"0x{raw:x}", raw
+    if isinstance(raw, str) and (text := raw.strip()):
+        if (parsed := memory_cache._parse_hex_address(text)) is not None:
+            return text, parsed
+        raise ToolInputError(f"无法解析地址：{raw!r}")
+    raise ToolInputError("addresses 中的每项都必须是有效地址字符串或非负整数")
+
+
+def _scan_mirror_arm64_multi_refs(
+    mirror: Any,
+    target_addrs: set[int],
+    *,
+    exec_ranges: set[tuple[int, int]] | None = None,
+    scan_range: tuple[int, int] | None = None,
+    limit_per_target: int = 100,
+    budget_seconds: float = _BATCH_MULTI_REF_BUDGET_SECONDS,
+) -> tuple[dict[int, list[dict[str, object]]], dict[str, object]] | None:
+    """单趟无锁扫描 MemoryMirror 可执行段，同时匹配 set[int] 中所有目标的 ARM64 ADRP/ADR/BL/B/LDR 引用。"""
+    t0 = monotonic()
+    deadline = t0 + max(0.001, float(budget_seconds))
+    with memory_cache._lease_mapping(mirror) as mm:
+        if mm is None or not target_addrs:
+            return None
+        has_non_overlay = any(not memory_cache._is_overlay_block(b) and b.size > 0 for b in mirror.blocks)
+        target_blocks = sorted(
+            (
+                (b_start, blk) for blk in mirror.blocks
+                if blk.size >= 4 and not (has_non_overlay and memory_cache._is_overlay_block(blk))
+                and (b_start := memory_cache._parse_hex_address(blk.start_text)) is not None
+                and (exec_ranges is None or (b_start, blk.size) in exec_ranges)
+            ),
+            key=lambda item: item[0],
+        )
+        if not target_blocks:
+            return None
+        target_pages = {t & ~0xFFF for t in target_addrs}
+        per_cap = max(1, int(limit_per_target)) + 1
+        hits_by_target: dict[int, dict[int, dict[str, object]]] = {t: {} for t in target_addrs}
+        saturated: set[int] = set()
+        scanned_bytes = blocks_scanned = 0
+        timed_out = False
+        is_le = sys.byteorder == "little"
+        chunk_bytes = 262_144
+
+        def _record(dst: int, from_pc: int, tmpl: str, ref_type: str) -> None:
+            if dst in saturated:
+                return
+            bucket = hits_by_target[dst]
+            if from_pc not in bucket:
+                bucket[from_pc] = {
+                    "from": memory_cache._format_hex_address(from_pc, tmpl),
+                    "to": memory_cache._format_hex_address(dst, tmpl),
+                    "type": ref_type, "operand_index": -1, "primary": False, "direction": "to",
+                    "provenance": "mmap_arm64_multi_scan", "source": "mmap_arm64_multi_scan", "confidence": "inferred",
+                }
+                if len(bucket) >= per_cap:
+                    saturated.add(dst)
+
+        for blk_start, blk in target_blocks:
+            if timed_out or len(saturated) >= len(target_addrs):
+                break
+            lo_va = blk_start if scan_range is None else max(blk_start, scan_range[0])
+            hi_va = (blk_start + blk.size) if scan_range is None else min(blk_start + blk.size, scan_range[1] + 4)
+            lo_va += (-lo_va) & 3
+            avail = (hi_va - lo_va) & ~3
+            if avail < 4:
+                continue
+            blocks_scanned += 1
+            base_fo, tmpl = blk.file_offset + (lo_va - blk_start), blk.start_text
+            adrp_regs: dict[int, tuple[int, int]] = {}
+            idx = 0
+            for rel in range(0, avail, chunk_bytes):
+                if scanned_bytes > 0 and monotonic() >= deadline:
+                    timed_out = True
+                    break
+                c_len = min(chunk_bytes, avail - rel)
+                c_fs, c_fe, pc = base_fo + rel, base_fo + rel + c_len, lo_va + rel
+                scanned_bytes += c_len
+                mv = words_mv = None
+                try:
+                    if is_le:
+                        mv = memoryview(mm)[c_fs:c_fe]
+                        words_mv = mv.cast("I")
+                        seq: Any = words_mv
+                    else:
+                        seq = (struct.unpack_from("<I", mm, pos)[0] for pos in range(c_fs, c_fe, 4))
+                    for word in seq:
+                        op_b = word & 0x7C000000
+                        if op_b == 0x14000000:  # B / BL
+                            imm26 = word & 0x03FFFFFF
+                            if imm26 & 0x02000000:
+                                imm26 -= 0x04000000
+                            dst = pc + (imm26 << 2)
+                            if dst in target_addrs:
+                                _record(dst, pc, tmpl, "UNCONDITIONAL_CALL" if (word & 0x80000000) else "UNCONDITIONAL_JUMP")
+                            if not (word & 0x80000000):
+                                adrp_regs.clear()
+                        else:
+                            op_adr = word & 0x9F000000
+                            if op_adr == 0x90000000:  # ADRP
+                                rd = word & 0x1F
+                                if rd != 31:
+                                    imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3)
+                                    if imm21 & 0x100000:
+                                        imm21 -= 0x200000
+                                    page = (pc & ~0xFFF) + (imm21 << 12)
+                                    if page in target_pages:
+                                        adrp_regs[rd] = (page, idx)
+                                    else:
+                                        adrp_regs.pop(rd, None)
+                            elif op_adr == 0x10000000:  # ADR
+                                adrp_regs.pop(word & 0x1F, None)
+                                imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 3)
+                                if imm21 & 0x100000:
+                                    imm21 -= 0x200000
+                                if (dst := pc + imm21) in target_addrs:
+                                    _record(dst, pc, tmpl, "DATA")
+                            elif (word & 0x3B000000) == 0x18000000 and not (((word >> 26) & 1) == 1 and ((word >> 30) & 3) == 3):
+                                imm19 = (word >> 5) & 0x7FFFF
+                                if imm19 & 0x40000:
+                                    imm19 -= 0x80000
+                                if (dst := pc + (imm19 << 2)) in target_addrs:
+                                    _record(dst, pc, tmpl, "DATA")
+                            elif (word & 0xFF000010) == 0x54000000 or (word & 0x7E000000) == 0x34000000:
+                                imm19 = (word >> 5) & 0x7FFFF
+                                if imm19 & 0x40000:
+                                    imm19 -= 0x80000
+                                if (dst := pc + (imm19 << 2)) in target_addrs:
+                                    _record(dst, pc, tmpl, "CONDITIONAL_JUMP")
+                            elif (word & 0x7E000000) == 0x36000000:
+                                imm14 = (word >> 5) & 0x3FFF
+                                if imm14 & 0x2000:
+                                    imm14 -= 0x4000
+                                if (dst := pc + (imm14 << 2)) in target_addrs:
+                                    _record(dst, pc, tmpl, "CONDITIONAL_JUMP")
+                            elif adrp_regs:
+                                is_add = (word & 0xFF800000) == 0x91000000
+                                if is_add or (word & 0x3B000000) == 0x39000000:
+                                    rn = (word >> 5) & 0x1F
+                                    if (entry := adrp_regs.get(rn)) is not None:
+                                        if idx - entry[1] <= 16:
+                                            scale = (12 if (word & 0x00400000) else 0) if is_add else (4 if (((word >> 26) & 1) and ((word >> 22) & 3) >= 2) else ((word >> 30) & 3))
+                                            if (dst := entry[0] + (((word >> 10) & 0xFFF) << scale)) in target_addrs:
+                                                _record(dst, pc, tmpl, "DATA")
+                                        else:
+                                            del adrp_regs[rn]
+                                    if is_add or (((word >> 26) & 1) == 0 and ((word >> 22) & 3) != 0):
+                                        adrp_regs.pop(word & 0x1F, None)
+                                elif (word & 0xFFFFFC1F) in (0xD61F0000, 0xD65F0000) or (word & 0xFFFFFBFF) == 0xD65F0BFF:
+                                    adrp_regs.clear()
+                        pc += 4
+                        idx += 1
+                finally:
+                    if words_mv is not None:
+                        words_mv.release()
+                    if mv is not None:
+                        mv.release()
+                if len(saturated) >= len(target_addrs):
+                    break
+
+        out_map = {t: [bucket[k] for k in sorted(bucket)] for t, bucket in hits_by_target.items()}
+        return out_map, {
+            "source": "mmap_arm64_multi_scan", "target_count": len(target_addrs),
+            "blocks_scanned": blocks_scanned, "scanned_bytes": scanned_bytes,
+            "elapsed_seconds": round(monotonic() - t0, 4), "timed_out": timed_out,
+            "complete": not (timed_out or bool(saturated)),
+        }
 
 
 def _run_auto_mirror_exec_scan(
@@ -589,30 +772,63 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             out.update(instructions=filtered, instruction_count=len(filtered), matched_count=matched_count, total_before_filter=len(instruction_json))
         return out
 
+    def _is_index_building_contended(program_id: str) -> bool:
+        idx_lock = _safe_call(workspace, "search_index_lock", program_id)
+        acquire, release = getattr(idx_lock, "acquire", None), getattr(idx_lock, "release", None)
+        if not (callable(acquire) and callable(release)):
+            return False
+        try:
+            got = bool(acquire(blocking=False))
+        except TypeError:
+            got = bool(_safe_call(idx_lock, "acquire", False, default=True))
+        except Exception:
+            return False
+        if got:
+            _safe_call(idx_lock, "release")
+            return False
+        return True
+
     def symbols_list(
-        program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100
-    ) -> list[dict[str, object]]:
+        program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100,
+        name: str | None = None,
+    ) -> list[dict[str, object]] | dict[str, object]:
         _validate_page(offset=offset, limit=limit)
+        if contains is not None and name is not None and contains != name:
+            raise ToolInputError("contains 与 name 不能同时提供不同值")
+        eff_contains = contains if contains is not None else name
+        if eff_contains is not None and not isinstance(eff_contains, str):
+            if isinstance(eff_contains, int) and not isinstance(eff_contains, bool):
+                raise ToolInputError(
+                    f"contains 必须是字符串名称片段，不能传入整数 {eff_contains}（{hex(eff_contains)}）；"
+                    "按地址查询函数或符号请用 function_get / disassemble_range，或传入十六进制字符串"
+                )
+            raise ToolInputError(f"contains 必须是字符串类型，收到 {type(eff_contains).__name__}")
         db_path, busy = _resolve_ready_index(workspace, program_id, "symbols")
-        if busy:
-            return []
+        if busy or (db_path is None and _is_index_building_contended(program_id)):
+            if (rechecked := existing_ready_index(workspace, program_id, domain="symbols")) is not None:
+                return query_symbols(rechecked, offset=offset, limit=limit, contains=eff_contains)
+            return {
+                "items": [], "symbols": [], "index_status": "building", "partial": True, "retry_after_seconds": 3,
+                "note": "符号索引正在后台构建中，请约 3 秒后重试 (symbol index is still building).",
+            }
         if db_path is not None:
-            return query_symbols(db_path, offset=offset, limit=limit, contains=contains)
+            return query_symbols(db_path, offset=offset, limit=limit, contains=eff_contains)
         if callable(cached_loader := getattr(workspace, "cached_artifact", None)):
             entries = cached_loader(
                 program_id,
                 "symbols_index",
                 lambda: tuple(_symbol_entry(s) for s in workspace.get(program_id).getCurrentProgram().getSymbolTable().getAllSymbols(True)),
             )
-            return _page((row for name, row in entries if contains is None or contains in name), offset=offset, limit=limit)
+            return _page((row for sym_name, row in entries if eff_contains is None or eff_contains in sym_name), offset=offset, limit=limit)
         symbols = workspace.get(program_id).getCurrentProgram().getSymbolTable().getAllSymbols(True)
-        if contains is not None:
-            symbols = (s for s in symbols if contains in str(s.getName()))
+        if eff_contains is not None:
+            symbols = (s for s in symbols if eff_contains in str(s.getName()))
         return [_symbol_entry(s)[1] for s in _page(symbols, offset=offset, limit=limit)]
 
     def references_list(
-        program_id: str, address: str, direction: Literal["from", "to", "both"] = "both", limit: int = 100,
+        program_id: str, address: str | None = None, direction: Literal["from", "to", "both"] = "both", limit: int = 100,
         scan_start: str | None = None, scan_end: str | None = None, fallback_scan: Literal["auto", "always", "never"] = "auto",
+        addresses: list[str | int] | None = None,
     ) -> dict[str, object]:
         if direction not in {"from", "to", "both"}:
             raise ToolInputError("direction 必须是 from、to 或 both")
@@ -620,6 +836,137 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             raise ToolInputError("fallback_scan 必须是 auto、always 或 never")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+        if (scan_start is None) != (scan_end is None):
+            raise ToolInputError("scan_start 与 scan_end 必须同时提供")
+        if scan_start is not None and direction == "from":
+            raise ToolInputError("伪反汇编扫描仅用于 to 或 both 方向")
+        if address is not None and addresses is not None:
+            raise ToolInputError("address 与 addresses 不能同时提供，请只传其一")
+        if address is None and addresses is None:
+            raise ToolInputError("必须提供 address 或 addresses")
+
+        if addresses is not None:
+            if isinstance(addresses, (str, bytes)) or not isinstance(addresses, (list, tuple)):
+                raise ToolInputError("addresses 必须是地址列表")
+            if not 1 <= len(addresses) <= _MAX_BATCH_REFERENCE_ADDRESSES:
+                raise ToolInputError(f"addresses 数量必须在 1 到 {_MAX_BATCH_REFERENCE_ADDRESSES} 之间")
+            parsed_items = [_parse_batch_ref_address(raw) for raw in addresses]
+            target_set = {off for _, off in parsed_items}
+            scan_bounds: tuple[int, int] | None = None
+            if scan_start is not None and scan_end is not None:
+                _, s_off = _parse_batch_ref_address(scan_start)
+                _, e_off = _parse_batch_ref_address(scan_end)
+                if e_off < s_off:
+                    raise ToolInputError("scan_end 不得小于 scan_start")
+                scan_bounds = (s_off, e_off)
+
+            from ..server import in_busy_bypass
+
+            if in_busy_bypass():
+                mirror = _safe_call(workspace, "get_existing_memory_mirror", program_id)
+                multi_out = (
+                    _scan_mirror_arm64_multi_refs(
+                        mirror, target_set, scan_range=scan_bounds,
+                        limit_per_target=limit, budget_seconds=_BATCH_MULTI_REF_BUDGET_SECONDS,
+                    )
+                    if mirror is not None and direction in {"to", "both"} and fallback_scan != "never"
+                    else None
+                )
+                multi_map, scan_meta = multi_out if multi_out is not None else ({}, None)
+                by_addr: dict[str, dict[str, object]] = {}
+                total_refs = 0
+                for req_str, off in parsed_items:
+                    raw_refs = list(multi_map.get(off, ()))
+                    is_trunc = len(raw_refs) > limit
+                    refs = raw_refs[:limit]
+                    total_refs += len(refs)
+                    by_addr[req_str] = {"references": refs, "count": len(refs), "truncated": is_trunc}
+                return {
+                    "addresses": [s for s, _ in parsed_items], "count": len(parsed_items),
+                    "results": by_addr, "total_references": total_refs,
+                    "coverage": {"mode": "mmap_arm64_multi_scan" if scan_meta is not None else "busy_no_mirror", "scan": scan_meta},
+                    "incomplete": True, "incomplete_reasons": ["lock_free_memory_mirror_batch_scan"],
+                }
+
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            manager, listing = program.getReferenceManager(), program.getListing()
+            lang = _language_id(program)
+            mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+            multi_map: dict[int, list[dict[str, object]]] = {}
+            scan_meta: dict[str, object] | None = None
+            if mirror is not None and direction in {"to", "both"} and fallback_scan != "never" and ("aarch64" in lang or not lang):
+                if (multi_out := _scan_mirror_arm64_multi_refs(
+                    mirror, target_set, exec_ranges=_extract_exec_ranges_from_program(program),
+                    scan_range=scan_bounds, limit_per_target=limit, budget_seconds=_BATCH_MULTI_REF_BUDGET_SECONDS,
+                )) is not None:
+                    multi_map, scan_meta = multi_out
+
+            xref_cache_obj = _open_xref_cache(workspace, program_id)
+            try:
+                by_addr = {}
+                total_refs = 0
+                for req_str, off in parsed_items:
+                    resolved_item = _address(api, req_str)
+                    res_str = str(resolved_item)
+                    item_refs = list(islice((
+                        _reference_json(ref, d, listing)
+                        for d, m in (("from", "getReferencesFrom"), ("to", "getReferencesTo"))
+                        if direction in {d, "both"}
+                        for ref in getattr(manager, m)(resolved_item)
+                    ), limit + 1))
+                    item_trunc = len(item_refs) > limit
+                    item_refs = item_refs[:limit]
+                    seen_pairs = {(str(it["from"]), str(it["to"])) for it in item_refs}
+                    if xref_cache_obj is not None:
+                        try:
+                            for entry_dir, method, attr in (("from", "query_from", "to_addr"), ("to", "query_to", "from_addr")):
+                                if direction not in {entry_dir, "both"}:
+                                    continue
+                                for edge in getattr(xref_cache_obj, method)(off, limit=limit + 1):
+                                    other_addr, kind_str = _edge_parts(edge, attr)
+                                    other_str = _format_address_like(resolved_item, other_addr)
+                                    f_t, t_t = (res_str, other_str) if entry_dir == "from" else (other_str, res_str)
+                                    if (f_t, t_t) in seen_pairs:
+                                        continue
+                                    if len(item_refs) >= limit:
+                                        item_trunc = True
+                                        break
+                                    seen_pairs.add((f_t, t_t))
+                                    item_refs.append({
+                                        "from": f_t, "to": t_t, "type": kind_str, "operand_index": -1,
+                                        "primary": False, "direction": entry_dir, "provenance": "xref_cache",
+                                        "source": "XREF_CACHE", "confidence": "inferred",
+                                    })
+                        except Exception:
+                            pass
+                    for entry in multi_map.get(off, ()):
+                        f_t = str(entry["from"])
+                        if (f_t, res_str) in seen_pairs:
+                            continue
+                        if len(item_refs) >= limit:
+                            item_trunc = True
+                            break
+                        seen_pairs.add((f_t, res_str))
+                        item_refs.append({**entry, "to": res_str})
+                    total_refs += len(item_refs)
+                    by_addr[req_str] = {"references": item_refs, "count": len(item_refs), "truncated": item_trunc}
+            finally:
+                if xref_cache_obj is not None:
+                    _safe_call(xref_cache_obj, "close")
+
+            cov_mode = (
+                "mmap_arm64_multi_scan" if scan_meta is not None
+                else "listing_and_xref_cache" if xref_cache_obj is not None
+                else "listing_only"
+            )
+            return {
+                "addresses": [s for s, _ in parsed_items], "count": len(parsed_items),
+                "results": by_addr, "total_references": total_refs,
+                "coverage": {"mode": cov_mode, "scan": scan_meta},
+                "incomplete": True, "incomplete_reasons": ["ghidra_reference_manager_depends_on_defined_listing"],
+            }
+
         api = workspace.get(program_id)
         resolved = _address(api, address)
         resolved_str, program = str(resolved), api.getCurrentProgram()
@@ -631,10 +978,6 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             for ref in getattr(manager, m)(resolved)
         ), limit + 1))
         truncated, found, scan = len(found) > limit, found[:limit], None
-        if (scan_start is None) != (scan_end is None):
-            raise ToolInputError("scan_start 与 scan_end 必须同时提供")
-        if scan_start is not None and direction == "from":
-            raise ToolInputError("伪反汇编扫描仅用于 to 或 both 方向")
         existing_pairs = {(str(item["from"]), str(item["to"])) for item in found}
 
         def _merge_refs(entries: Iterable[dict[str, object]]) -> bool:
@@ -807,22 +1150,6 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 )
         return result
 
-    def _is_strings_index_building_contended(program_id: str) -> bool:
-        idx_lock = _safe_call(workspace, "search_index_lock", program_id)
-        acquire, release = getattr(idx_lock, "acquire", None), getattr(idx_lock, "release", None)
-        if not (callable(acquire) and callable(release)):
-            return False
-        try:
-            got = bool(acquire(blocking=False))
-        except TypeError:
-            got = bool(_safe_call(idx_lock, "acquire", False, default=True))
-        except Exception:
-            return False
-        if got:
-            _safe_call(idx_lock, "release")
-            return False
-        return True
-
     def strings_list(
         program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100,
         match_mode: Literal["contains", "exact", "prefix", "suffix", "regex"] = "contains",
@@ -844,7 +1171,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         from ..server import in_busy_bypass
 
         program_busy = in_busy_bypass() or any(bool(_safe_call(workspace, a, program_id, default=False)) for a in ("is_analyzing", "is_program_busy"))
-        if program_busy or _is_strings_index_building_contended(program_id):
+        if program_busy or _is_index_building_contended(program_id):
             if (rechecked := existing_ready_index(workspace, program_id, domain="strings")) is not None:
                 return _query(rechecked)
             mirror = _safe_call(workspace, "get_existing_memory_mirror", program_id)
@@ -1026,10 +1353,13 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             mirror = _safe_call(workspace, "get_existing_memory_mirror", program_id)
             hits = (arm64_imm.scan_mirror_arm64_immediates(mirror, target, window=window) or []) if mirror is not None else []
             page_hits = hits[offset : offset + limit]
-            return _format_constant_response(
+            out = _format_constant_response(
                 target, hits, page_hits, _resolve_page_functions(program_id, page_hits),
                 limit=limit, offset=offset, include_encoding_kind=False, include_counts=False,
             )
+            if out["total"] == 0:
+                out["hint"] = _IMMEDIATE_ZERO_HITS_HINT
+            return out
 
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
@@ -1067,10 +1397,13 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         all_hits.sort(key=lambda item: item.start_offset)
         page_hits = all_hits[offset : offset + limit]
-        return _format_constant_response(
+        out = _format_constant_response(
             target, all_hits, page_hits, _resolve_page_functions(program_id, page_hits, api, program),
             limit=limit, offset=offset, include_encoding_kind=False, include_counts=False,
         )
+        if out["total"] == 0:
+            out["hint"] = _IMMEDIATE_ZERO_HITS_HINT
+        return out
 
     def memory_search_constant(
         program_id: str, value: str | int, limit: int = 50, offset: int = 0, window: int = 8,
@@ -1083,6 +1416,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         )
 
     symbols_list._can_bypass_program_busy = lambda a: isinstance((p := a.get("program_id")), str) and existing_ready_index(workspace, p, domain="symbols") is not None  # type: ignore[attr-defined]
+    references_list._can_bypass_program_busy = lambda a: a.get("addresses") is not None and a.get("direction", "both") in {"to", "both"} and _has_mirror(a.get("program_id"))  # type: ignore[attr-defined]
     strings_list._can_bypass_program_busy = lambda a: isinstance((p := a.get("program_id")), str) and (existing_ready_index(workspace, p, domain="strings") is not None or _has_mirror(p))  # type: ignore[attr-defined]
     memory_search_immediate._can_bypass_program_busy = lambda a: _has_mirror(a.get("program_id"))  # type: ignore[attr-defined]
     memory_search_constant._can_bypass_program_busy = memory_search_immediate._can_bypass_program_busy  # type: ignore[attr-defined]

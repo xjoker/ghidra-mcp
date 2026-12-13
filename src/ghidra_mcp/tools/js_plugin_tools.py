@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..js_plugin import (
     DEFAULT_FILES_MOUNT,
@@ -33,6 +34,7 @@ from ._plugin_common import (
 from .navigation import ToolInputError
 
 _SOURCE_TYPES = frozenset({"script", "module", "unambiguous"})
+_VALID_TRACE_OPS = frozenset({"switch", "call", "binary", "prop_read", "prop_write"})
 
 JS_SANDBOX_DOCS: dict[str, str] = {
     "js.inspect": "js.inspect(file_id=None, *, code=None, js_base64=None, timeout_seconds=None, **kwargs) -> dict — Parse JS AST metadata: SHA-256, line/byte counts, functions, classes, eval/Function/with/Proxy/WebAssembly counts, and bundler/obfuscator/JSVMP heuristics.",
@@ -53,8 +55,8 @@ _JS_HELP_ACTIONS: dict[str, tuple[Any, ...]] = {
     "deobfuscate": ("调用 webcrack 进行反混淆与 webpack/browserify 解包（带超时保护，失败时 fail-soft 回退至 simplify）。", _SRC_REQ, ("args.unpack", "args.deobfuscate", "args.max_chars", "args.fallback_simplify", "args.webcrack_timeout_ms"), {"action": "deobfuscate", "file_id": "<32-hex-file-id>", "args": {"unpack": True}}),
     "detect_vmp": ("使用 Babel AST 检测 JSVMP 分发器结构（while/for+switch、handler 映射表、PC 变量、字节码数组、嵌套 VM 与 WASM 胶水）。", _SRC_REQ, ("args.max_candidates", "args.min_switch_cases", "args.min_score", "args.snippet_chars", "args.source_type"), {"action": "detect_vmp", "file_id": "<32-hex-file-id>", "args": {"max_candidates": 20}}),
     "env_probe": ("在隔离 node:vm 递归 Proxy 浏览器补环境中执行 JS，输出 missing_env、sinks、console_logs、ret 与 fap_recommended。", _SRC_REQ, ("args.call_expr", "args.env_stubs", "args.deterministic_env(默认 True)", "args.vm_timeout_ms(默认 3000, 上限 15000)", "args.url", "args.user_agent"), {"action": "env_probe", "file_id": "<32-hex-file-id>", "args": {"call_expr": "sign('abc')", "deterministic_env": True, "env_stubs": {"navigator.userAgent": "Mozilla/5.0"}}}),
-    "trace": ("Babel AST 自动插桩（switch 分发、函数调用、二元运算与属性读写）并在隔离 node:vm 中追踪，支持 fold_trace 折叠摘要。", _SRC_REQ, ("args.call_expr", "args.env_stubs", "args.deterministic_env(默认 True)", "args.max_events(默认 50000)", "args.fold_trace(默认 True)", "args.fold_max_lines(默认 200)", "args.vm_timeout_ms"), {"action": "trace", "file_id": "<32-hex-file-id>", "args": {"call_expr": "runVm(1, 2)", "fold_trace": True, "max_events": 50000}}),
-    "batch_oracle": ("对最多 64 组独立输入在全新隔离 node:vm Context 中批量求值，并可选与 row0 差分。", (*_SRC_REQ, "args.rows(1..64)"), ("args.call_expr", "args.env_stubs", "args.deterministic_env(默认 True)", "args.diff_from_row0(bool)", "args.vm_timeout_ms"), {"action": "batch_oracle", "file_id": "<32-hex-file-id>", "args": {"rows": [{"tag": "a", "call_expr": "sign('1')"}, {"tag": "b", "call_expr": "sign('2')"}], "diff_from_row0": True}}),
+    "trace": ("Babel AST 自动插桩（switch 分发、函数调用、二元运算与属性读写）并在隔离 node:vm 中追踪，支持 fold_trace 折叠摘要。", _SRC_REQ, ("args.call_expr", "args.entry_fn", "args.env_stubs", "args.deterministic_env(默认 True)", "args.max_events(默认 50000)", "args.fold_trace(默认 True)", "args.fold_max_lines(默认 200)", "args.trace_ops", "args.vm_timeout_ms", "args.url", "args.user_agent"), {"action": "trace", "file_id": "<32-hex-file-id>", "args": {"call_expr": "runVm(1, 2)", "fold_trace": True, "max_events": 50000}}),
+    "batch_oracle": ("对最多 64 组独立输入在全新隔离 node:vm Context 中批量求值，并可选与 row0 差分。", (*_SRC_REQ, "args.rows(1..64)"), ("args.call_expr", "args.entry_fn", "args.env_stubs", "args.deterministic_env(默认 True)", "args.diff_from_row0(bool)", "args.vm_timeout_ms", "args.url", "args.user_agent"), {"action": "batch_oracle", "file_id": "<32-hex-file-id>", "args": {"rows": [{"tag": "a", "call_expr": "sign('1')"}, {"tag": "b", "call_expr": "sign('2')"}], "diff_from_row0": True}}),
     "status": ("并发探测 JS/JSVMP UDS worker 池健康状态、忙碌态、断路器与 P95 延迟。", (), ("timeout_seconds",), {"action": "status"}),
     "help": ("返回 js_analyze 全部 action 的 schema 说明与示例。", (), (), {"action": "help"}),
 }
@@ -107,17 +109,56 @@ def _validate_batch_rows(raw_rows: Any) -> list[dict[str, Any]]:
     return norm_rows
 
 
+def _validate_trace_ops(raw: Any) -> list[str]:
+    items = validate_sequence(raw, min_len=1, max_len=16)
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or (clean := item.strip().lower()) not in _VALID_TRACE_OPS:
+            raise ToolInputError("trace_ops 仅支持 switch、call、binary、prop_read、prop_write")
+        if clean not in out:
+            out.append(clean)
+    return out
+
+
+def _merge_url_ua_into_env_stubs(payload: dict[str, Any]) -> None:
+    raw_url = payload.get("url")
+    raw_ua = payload.get("user_agent")
+    clean_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else ""
+    clean_ua = raw_ua.strip() if isinstance(raw_ua, str) and raw_ua.strip() else ""
+    if not clean_url and not clean_ua:
+        return
+    stubs = dict(payload.get("env_stubs") or {})
+    if clean_ua:
+        stubs.setdefault("navigator.userAgent", clean_ua)
+    if clean_url:
+        stubs.setdefault("location.href", clean_url)
+        parsed = urlsplit(clean_url)
+        if parsed.scheme and parsed.netloc:
+            stubs.setdefault("location.protocol", f"{parsed.scheme}:")
+            stubs.setdefault("location.host", parsed.netloc)
+            stubs.setdefault("location.hostname", parsed.hostname or "")
+            stubs.setdefault("location.origin", f"{parsed.scheme}://{parsed.netloc}")
+            stubs.setdefault("location.pathname", parsed.path or "/")
+            stubs.setdefault("location.search", f"?{parsed.query}" if parsed.query else "")
+            stubs.setdefault("location.hash", f"#{parsed.fragment}" if parsed.fragment else "")
+            if parsed.port:
+                stubs.setdefault("location.port", str(parsed.port))
+    payload["env_stubs"] = stubs
+
+
 _VM_SHARED_SPECS: dict[str, Any] = {
-    "call_expr": ("non_empty_str", 4_096), "env_stubs": _validate_env_stubs,
-    "deterministic_env": ("bool",), "vm_timeout_ms": ("int", 50, 15_000),
+    "call_expr": ("non_empty_str", 4_096), "entry_fn": ("non_empty_str", 512),
+    "env_stubs": _validate_env_stubs, "deterministic_env": ("bool",),
+    "vm_timeout_ms": ("int", 50, 15_000), "url": ("str", 2_048), "user_agent": ("str", 1_024),
+    "aggressive_proxy": ("bool",), "allow_wasm": ("bool",),
 }
 _ACTION_FIELD_SPECS: dict[str, dict[str, Any]] = {
     "inspect": {"max_strings": ("int", 1, 5_000), "max_functions": ("int", 1, 5_000), "include_strings": ("bool",), "source_type": ("enum", _SOURCE_TYPES)},
     "simplify": {"max_chars": ("int", 1, 500_000), "max_passes": ("int", 1, 32), "preserve_comments": ("bool",), "source_type": ("enum", _SOURCE_TYPES)},
     "deobfuscate": {"max_chars": ("int", 1, 500_000), "webcrack_timeout_ms": ("int", 100, 30_000), **{k: ("bool",) for k in ("unpack", "deobfuscate", "jsx", "mangle", "fallback_simplify")}},
     "detect_vmp": {"max_candidates": ("int", 1, 200), "min_switch_cases": ("int", 1, 1_000), "min_score": ("nonneg",), "snippet_chars": ("int", 32, 4_000), "source_type": ("enum", _SOURCE_TYPES)},
-    "env_probe": {**_VM_SHARED_SPECS, "max_missing_env": ("int", 1, 2_000), "max_console_logs": ("int", 1, 1_000), "max_sinks": ("int", 1, 1_000), "url": ("str", 2_048), "user_agent": ("str", 1_024)},
-    "trace": {**_VM_SHARED_SPECS, "max_events": ("int", 1, 200_000), "fold_trace": ("bool",), "fold_max_lines": ("int", 1, 5_000), "source_type": ("enum", _SOURCE_TYPES), **{k: ("bool",) for k in ("instrument_switches", "instrument_calls", "instrument_binary", "instrument_props")}},
+    "env_probe": {**_VM_SHARED_SPECS, "max_missing_env": ("int", 1, 2_000), "max_console_logs": ("int", 1, 1_000), "max_sinks": ("int", 1, 1_000)},
+    "trace": {**_VM_SHARED_SPECS, "max_events": ("int", 1, 200_000), "fold_trace": ("bool",), "fold_max_lines": ("int", 1, 5_000), "trace_ops": _validate_trace_ops, "source_type": ("enum", _SOURCE_TYPES), **{k: ("bool",) for k in ("instrument_switches", "instrument_calls", "instrument_binary", "instrument_props")}},
     "batch_oracle": {**_VM_SHARED_SPECS, "diff_from_row0": ("bool",)},
 }
 
@@ -183,6 +224,11 @@ async def _dispatch_js_action(
         payload["rows"] = _validate_batch_rows(merged.get("rows"))
     apply_field_specs(merged, payload, _ACTION_FIELD_SPECS[clean_action])
     apply_field_specs(merged, payload, COMMON_EXEC_SPECS)
+    for timeout_alias in ("vm_timeout_ms", "webcrack_timeout_ms"):
+        if timeout_alias in payload:
+            payload.setdefault("timeout_ms", payload.pop(timeout_alias))
+    if clean_action in ("env_probe", "trace", "batch_oracle"):
+        _merge_url_ua_into_env_stubs(payload)
     return await plugin.run_job(clean_action, payload, timeout_seconds=eff_timeout)
 
 

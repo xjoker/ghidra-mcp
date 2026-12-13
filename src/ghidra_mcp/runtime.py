@@ -1421,12 +1421,13 @@ class ProgramWorkspace:
             return {str(r.path) for r in self._programs.values() if r.path is not None}
 
     def source_of(self, program_id: str) -> dict[str, object] | None:
-        resolved_id = self._resolve_open_id(program_id)
+        resolved_id = self.resolve_program_id(program_id, include_restorable=True)
         with self._lock:
-            try:
-                return self._programs[resolved_id].source
-            except KeyError as error:
-                raise WorkspaceError(f"程序会话不存在：{program_id}") from error
+            if (rec := self._programs.get(resolved_id)) is not None:
+                return rec.source
+        if (found := self._find_restorable_manifest(resolved_id)) is not None:
+            return found[1]
+        raise WorkspaceError(f"程序会话不存在：{program_id}")
 
     def describe(self, program_id: str) -> dict[str, object]:
         program_id = self.resolve_program_id(program_id, include_restorable=True)
@@ -1741,7 +1742,7 @@ class ProgramWorkspace:
             if program_id not in self._programs:
                 return False
             profile, materialized = self._program_analysis_profiles.get(program_id), self._materialized_seed_entries.get(program_id, ())
-        if profile not in (None, "turbo") or (catalog := self.load_seed_catalog(program_id)) is None:
+        if profile == "full" or (catalog := self.load_seed_catalog(program_id)) is None:
             return False
         if address is None:
             return True

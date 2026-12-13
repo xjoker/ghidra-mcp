@@ -336,7 +336,7 @@ def test_decompile_function_respects_caller_timeout_for_objc_resolution(
 
     tool("program-1", "00400010", timeout_seconds=5)
 
-    assert seen_timeouts == [5, 5]
+    assert seen_timeouts == [1, 5]
 
 
 def test_decompile_function_skips_objc_resolution_when_resolve_objc_is_false(

@@ -537,7 +537,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         ]
 
     def memory_read(
-        program_id: str, address: str, length: int, interpret: bool = False, unit_size: int = 8,
+        program_id: str, address: str, length: int = 64, interpret: bool = False, unit_size: int = 8,
         byte_order: str = "little", file_fallback: bool = False, resolve_fixups: bool = False,
         relocation_overlay: list[dict] | dict | None = None, evidence_run_id: str | None = None,
     ) -> dict[str, object]:
@@ -642,7 +642,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             return False
         if not callable(get_mir := getattr(workspace, "get_existing_memory_mirror", None)):
             return True
-        addr, length = bound_args.get("address"), bound_args.get("length")
+        addr, length = bound_args.get("address"), bound_args.get("length", 64)
         return (
             (mir := get_mir(pid)) is not None and isinstance(addr, str) and isinstance(length, int)
             and 1 <= length <= 1_048_576 and memory_cache.read_bytes_from_mirror(mir, addr, length) is not None

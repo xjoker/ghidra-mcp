@@ -53,6 +53,7 @@ from .transfer_routes import register_transfer_routes
 
 _LOGGER = logging.getLogger(__name__)
 _CLIENT_SAFE_ERRORS = (WorkspaceError, ToolInputError)
+_INLINE_REDACT_ERRORS = (NameError, TypeError, ValueError, KeyError, IndexError, AttributeError, ZeroDivisionError)
 
 _WELL_KNOWN_ROOTS = "home|Users|tmp|var|opt|srv|data|workspace|root|mnt|private|etc|usr|Volumes|media"
 _LONE_ESCAPE = (
@@ -63,6 +64,16 @@ _ABSOLUTE_PATH = re.compile(
     rf"(?<![A-Za-z0-9_.])/(?=[^\s/])|[/\\](?:{_WELL_KNOWN_ROOTS})(?=[/\\])"
     rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\|(?<![A-Za-z0-9_\\])\\(?=[^\s\\])(?!{_LONE_ESCAPE})"
     r"|(?<![A-Za-z0-9_.])~[A-Za-z0-9_.-]*[/\\]"
+)
+_PATH_TAIL = r"[^\s'\"`()\[\]{},;<>]*"
+_HOST_PATH_SPAN = re.compile(
+    rf"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"`()\[\]{{}},;<>]+"
+    rf"|(?<![A-Za-z0-9_.])/+[^\s'\"`()\[\]{{}},;<>]+"
+    rf"|[/\\](?:{_WELL_KNOWN_ROOTS})(?=[/\\]){_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]{_PATH_TAIL}"
+    rf"|\\\\{_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9_\\])\\(?=[^\s\\])(?!{_LONE_ESCAPE}){_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9_.])~[A-Za-z0-9_.-]*[/\\]{_PATH_TAIL}"
 )
 _FAST_CONTROL_TOOLS = frozenset({"analysis_status", "file_list", "file_upload_create", "file_download_create"})
 _PARALLEL_READ_TOOLS = frozenset({
@@ -105,18 +116,44 @@ def _shows_host_path(text: str, host_paths: tuple[str, ...]) -> bool:
     return _ABSOLUTE_PATH.search(text) is not None or any(path in text for path in host_paths)
 
 
+def _is_inline_redact_error(error: Exception) -> bool:
+    return isinstance(error, _INLINE_REDACT_ERRORS) or any(c.__name__ == "SandboxError" for c in type(error).__mro__)
+
+
+def _redact_host_paths(text: str, host_paths: tuple[str, ...] = ()) -> str:
+    redacted = text
+    for hp in host_paths:
+        if hp and hp in redacted:
+            redacted = re.sub(rf"(?:[A-Za-z][A-Za-z0-9+.-]*://)?{re.escape(hp)}{_PATH_TAIL}", "<path>", redacted)
+    redacted = _HOST_PATH_SPAN.sub("<path>", redacted)
+    return re.sub(r"(?:<path>){2,}", "<path>", redacted)
+
+
 class _ClientSafeToolError(RuntimeError):
     """Replaces an error whose text would show host paths to the MCP client."""
+
+    def __init__(self, message: str, *, original_error_type: str | None = None) -> None:
+        super().__init__(message)
+        self.original_error_type = original_error_type
 
 
 def _client_safe_error(tool_name: str, error: Exception, host_paths: tuple[str, ...] = ()) -> Exception | None:
     if isinstance(error, _CLIENT_SAFE_ERRORS) or not _shows_host_path(text := str(error), host_paths):
         return None
     _LOGGER.error("工具 %s 失败，错误信息含服务端路径，已对客户端隐去：%s", tool_name, text, exc_info=error)
+    orig_type = type(error).__name__
+    if _is_inline_redact_error(error):
+        redacted = _redact_host_paths(text, host_paths)
+        if not _shows_host_path(redacted, host_paths):
+            msg = redacted if redacted.startswith(orig_type) else f"{orig_type}: {redacted}"
+            return _ClientSafeToolError(msg, original_error_type=orig_type)
     reason = ""
     if isinstance(error, OSError) and error.strerror and not _shows_host_path(s := str(error.strerror), host_paths):
         reason = f"{s}；"
-    return _ClientSafeToolError(f"{type(error).__name__}：{reason}错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志")
+    return _ClientSafeToolError(
+        f"{orig_type}：{reason}错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志",
+        original_error_type=orig_type,
+    )
 
 
 def _on_worker(call: Callable[[], Any]) -> Callable[[], Any]:
@@ -662,7 +699,7 @@ def _record_tool_outcome(
 ) -> None:
     recorder.record(tool=tool_name, mode=mode, wait_ms=eff_wait, run_ms=run_ms, args=bound_args, result=result if error is None else None, error=error, timings=timings or None)
     if audit is not None and audit.enabled:
-        err_type = type(error).__name__ if error is not None else None
+        err_type = (getattr(error, "original_error_type", None) or type(error).__name__) if error is not None else None
         err_msg = str(error) if error is not None else None
         t_st, e_st, a_st = classify_audit_statuses(outputs=result if error is None else None, status=status, error_type=err_type, error_message=err_msg)
         extra: dict[str, Any] = {"error_type": err_type, "error_message": err_msg} if error is not None else {"outputs": result}
@@ -736,7 +773,7 @@ def _async_handler(
                         reported = replacement if replacement is not None else error
                         if root_span is not None:
                             try:
-                                root_span.set_attribute("error.type", type(reported).__name__)
+                                root_span.set_attribute("error.type", getattr(reported, "original_error_type", None) or type(reported).__name__)
                             except Exception:
                                 pass
                         _record_tool_outcome(
@@ -902,6 +939,53 @@ def _extract_context_session_id(context: Any) -> str | None:
     return val.strip() if sess is not None and isinstance(val := getattr(sess, "session_id", None), str) and val.strip() else None
 
 
+def _declared_tool_params(tool: Any) -> set[str]:
+    arg_model = getattr(getattr(tool, "fn_metadata", None), "arg_model", None)
+    if isinstance(fields := getattr(arg_model, "model_fields", None), Mapping) and fields:
+        return {str(k) for k in fields}
+    if isinstance(schema := getattr(tool, "parameters", None), Mapping):
+        props_key = "prop" + "erties"
+        if isinstance(declared := schema.get(props_key), Mapping) and declared:
+            return {str(k) for k in declared}
+    fn = getattr(tool, "fn", None)
+    if callable(fn):
+        try:
+            return {
+                p.name for p in inspect.signature(fn).parameters.values()
+                if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            }
+        except (TypeError, ValueError):
+            pass
+    return set()
+
+
+def _normalize_tool_arguments(name: str, tool: Any, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+    raw = dict(arguments) if isinstance(arguments, Mapping) else {}
+    declared = _declared_tool_params(tool)
+    if not declared or not raw:
+        return raw
+    unknown = sorted(set(raw) - declared)
+    if not unknown:
+        return raw
+    if "args" in declared:
+        existing = raw.get("args")
+        if existing is None:
+            merged: dict[str, Any] = {}
+        elif isinstance(existing, Mapping):
+            merged = dict(existing)
+        else:
+            return raw
+        cleaned = {k: v for k, v in raw.items() if k in declared}
+        for key in unknown:
+            if key not in merged:
+                merged[key] = raw[key]
+        cleaned["args"] = merged
+        return cleaned
+    value = ", ".join(unknown)
+    available = ", ".join(sorted(declared))
+    raise ToolInputError(f"工具 {name} 收到未知顶层参数：{value}；允许的参数：{available}")
+
+
 class _GhidraFastMCP(FastMCP):
     """FastMCP subclass preserving JSON arrays for lists and structuredContent for dicts."""
 
@@ -914,7 +998,8 @@ class _GhidraFastMCP(FastMCP):
         with http_ctx:
             if tool is None:
                 return await self._tool_manager.call_tool(name, arguments, context=context, convert_result=True)
-            return _convert_mcp_tool_result(tool, await tool.run(arguments, context=context, convert_result=False))
+            normalized = _normalize_tool_arguments(name, tool, arguments)
+            return _convert_mcp_tool_result(tool, await tool.run(normalized, context=context, convert_result=False))
 
 
 def create_mcp_app(

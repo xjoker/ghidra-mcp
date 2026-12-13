@@ -25,7 +25,11 @@ _DEFAULT_MAX_TOTAL_GB, _DEFAULT_QUEUE_MAXSIZE, _DEFAULT_MAX_SANDBOX_STEPS_PER_EX
 _WRITER_BATCH_SIZE, _STOP_SENTINEL = 64, object()
 _ERROR_PAYLOAD_STATUSES = frozenset({"invalid_request", "sample_fault", "error", "timeout"})
 _TIMEOUT_ERROR_TYPES = frozenset({"TimeoutError", "SandboxTimeoutError", "FutureTimeoutError"})
-_APPLICATION_ERROR_TYPES = frozenset({"ToolInputError", "SandboxError", "SandboxSecurityError", "SandboxTimeoutError", "ProgramBusyError", "ValueError", "TypeError", "NameError", "KeyError", "IndexError", "AttributeError", "ZeroDivisionError"})
+_APPLICATION_ERROR_TYPES = frozenset({
+    "ToolInputError", "WorkspaceError", "JadxError", "JadxInstanceError", "JadxUnavailableError",
+    "SandboxError", "SandboxSecurityError", "SandboxTimeoutError", "ProgramBusyError",
+    "ValueError", "TypeError", "NameError", "KeyError", "IndexError", "AttributeError", "ZeroDivisionError",
+})
 _SENSITIVE_KEY_PARTS = ("token", "secret", "password", "auth", "cookie", "api_key", "apikey")
 _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+\S+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(r"\b([A-Za-z0-9_]*(?:token|secret|password|auth|cookie|api_key|apikey)[A-Za-z0-9_]*)(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)", re.IGNORECASE)
@@ -112,12 +116,33 @@ def _extract_payload_error(outputs: Any, error_type: str | None, error_message: 
     if (b := _batch_counts(outputs)) is not None and b[0] == 0 and b[1] > 0:
         return error_type or "batch_failed", error_message or _first_batch_error_message(outputs)
     return error_type, error_message
+def _is_application_error_type(error_type: str | None) -> bool:
+    if not error_type:
+        return False
+    return error_type in _APPLICATION_ERROR_TYPES or (error_type.startswith("Jadx") and error_type.endswith("Error"))
+def _extract_sub_error_count(p: Mapping[str, Any] | None) -> int:
+    if p is None:
+        return 0
+    raw = p.get("sub_error_count")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    sub = p.get("sub_errors")
+    if isinstance(sub, Mapping):
+        if isinstance(c := sub.get("count"), int) and not isinstance(c, bool) and c > 0:
+            return c
+        for k in ("samples", "errors", "items"):
+            if isinstance(seq := sub.get(k), (list, tuple)) and seq:
+                return len(seq)
+        return 1 if sub else 0
+    if isinstance(sub, (list, tuple)) and sub:
+        return len(sub)
+    return 0
 def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_type: str | None = None, error_message: str | None = None) -> tuple[str, str, str]:
     del error_message
     is_exc = status != "ok" or bool(error_type)
-    transport = "error" if is_exc and error_type not in _APPLICATION_ERROR_TYPES else "ok"
+    transport = "error" if is_exc and not _is_application_error_type(error_type) else "ok"
     p = outputs if isinstance(outputs, Mapping) else None
-    p_st, b = (str(p.get("status") or "").strip().lower() if p is not None else ""), _batch_counts(p)
+    p_st, b, sub_err_count = (str(p.get("status") or "").strip().lower() if p is not None else ""), _batch_counts(p), _extract_sub_error_count(p)
     if status == "timeout" or error_type in _TIMEOUT_ERROR_TYPES or p_st == "timeout" or (bool(error_type) and "timeout" in str(error_type).lower()):
         execution = "timeout"
     elif is_exc or (p is not None and p.get("ok") is False) or p_st in _ERROR_PAYLOAD_STATUSES or (b is not None and b[0] == 0 and b[1] > 0):
@@ -126,7 +151,13 @@ def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_ty
         execution = "ok"
     if p is not None and (p.get("degraded") is True or p.get("decompile_timed_out") is True):
         analysis = "degraded"
-    elif b is not None and b[0] > 0 and b[1] > 0 and execution == "ok":
+    elif execution == "ok" and p is not None and (
+        (b is not None and b[0] > 0 and b[1] > 0)
+        or p.get("partial") is True
+        or p.get("incomplete") is True
+        or p_st == "partial"
+        or sub_err_count > 0
+    ):
         analysis = "partial"
     else:
         analysis = "failed" if execution != "ok" else "complete"
@@ -378,12 +409,14 @@ class FullAuditLogger:
         ct, ce, ca = classify_audit_statuses(outputs=outputs, status=status, error_type=error_type, error_message=error_message)
         fe = execution_status or ce
         et, em = _extract_payload_error(outputs, error_type, error_message)
+        sub_err_count = _extract_sub_error_count(outputs if isinstance(outputs, Mapping) else None)
         self._enqueue({
             **self._base_record("mcp_tool", ctx, started_at, ended_at, include_parent=False),
             "call_id": call_id, "trace_id": trace_id or ctx.get("trace_id"),
             "mcp_session_id": mcp_session_id or ctx.get("mcp_session_id"), "client_name": _resolve_client_name(client_name, ctx.get("client_name")),
             "tool": _resolve_tool_name(tool, ctx), "mode": mode, "status": "error" if (status == "ok" and fe != "ok") else status,
             "transport_status": transport_status or ct, "execution_status": fe, "analysis_status": analysis_status or ca,
+            **({"sub_error_count": sub_err_count} if sub_err_count > 0 else {}),
             **self._io_fields(dict(inputs or {}), outputs), **({"timing": dict(timing)} if timing else {}), **self._error_fields(et, em),
         })
     def _fallback_sandbox_scope(self, call_id: str | None) -> SandboxStepAuditScope | None:

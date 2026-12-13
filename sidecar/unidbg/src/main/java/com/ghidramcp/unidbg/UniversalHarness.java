@@ -1,160 +1,95 @@
 package com.ghidramcp.unidbg;
 
-import com.github.unidbg.AndroidEmulator;
-import com.github.unidbg.Emulator;
-import com.github.unidbg.LongJumpException;
+import com.github.unidbg.*;
 import com.github.unidbg.Module;
-import com.github.unidbg.StopEmulatorException;
-import com.github.unidbg.Symbol;
-import com.github.unidbg.arm.ARMEmulator;
-import com.github.unidbg.arm.Arm64Svc;
-import com.github.unidbg.arm.ArmSvc;
-import com.github.unidbg.debugger.DebugRunnable;
-import com.github.unidbg.debugger.Debugger;
+import com.github.unidbg.arm.*;
+import com.github.unidbg.arm.backend.*;
+import com.github.unidbg.arm.context.RegisterContext;
+import com.github.unidbg.debugger.*;
 import com.github.unidbg.file.ios.DarwinFileIO;
 import com.github.unidbg.file.linux.AndroidFileIO;
-import com.github.unidbg.hook.HookListener;
-import com.github.unidbg.memory.SvcMemory;
-import com.github.unidbg.arm.backend.Backend;
-import com.github.unidbg.arm.backend.BackendException;
-import com.github.unidbg.arm.backend.BackendFactory;
-import com.github.unidbg.arm.backend.BlockHook;
-import com.github.unidbg.arm.backend.CodeHook;
-import com.github.unidbg.arm.backend.DynarmicFactory;
-import com.github.unidbg.arm.backend.EventMemHook;
-import com.github.unidbg.arm.backend.UnHook;
-import com.github.unidbg.arm.backend.Unicorn2Factory;
-import com.github.unidbg.arm.context.RegisterContext;
-import com.github.unidbg.ios.DarwinARM64Emulator;
-import com.github.unidbg.ios.DarwinARMEmulator;
-import com.github.unidbg.ios.DarwinEmulatorBuilder;
-import com.github.unidbg.ios.DarwinResolver;
-import com.github.unidbg.ios.MachOModule;
+import com.github.unidbg.ios.*;
 import com.github.unidbg.linux.ARM32SyscallHandler;
 import com.github.unidbg.linux.ARM64SyscallHandler;
 import com.github.unidbg.linux.LinuxModule;
-import com.github.unidbg.linux.android.AndroidARM64Emulator;
-import com.github.unidbg.linux.android.AndroidARMEmulator;
-import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
-import com.github.unidbg.linux.android.AndroidResolver;
-import com.github.unidbg.unix.UnixSyscallHandler;
-import com.github.unidbg.linux.android.dvm.BaseVM;
-import com.github.unidbg.linux.android.dvm.DalvikModule;
-import com.github.unidbg.linux.android.dvm.DvmClass;
-import com.github.unidbg.linux.android.dvm.DvmObject;
-import com.github.unidbg.linux.android.dvm.StringObject;
-import com.github.unidbg.linux.android.dvm.VM;
-import com.github.unidbg.linux.android.dvm.array.ArrayObject;
-import com.github.unidbg.linux.android.dvm.array.ByteArray;
-import com.github.unidbg.linux.android.dvm.array.IntArray;
+import com.github.unidbg.linux.android.*;
+import com.github.unidbg.linux.android.dvm.*;
+import com.github.unidbg.linux.android.dvm.array.*;
 import com.github.unidbg.linux.android.dvm.jni.ProxyDvmObject;
-import com.github.unidbg.memory.MemRegion;
-import com.github.unidbg.memory.Memory;
-import com.github.unidbg.memory.MemoryBlock;
+import com.github.unidbg.memory.*;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.spi.InitFunction;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonNull;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonPrimitive;
+import com.github.unidbg.unix.UnixSyscallHandler;
+import com.google.gson.*;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 import unicorn.UnicornConst;
 
 import java.io.File;
 import java.io.IOException;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
+import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Base64;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 
-/**
- * Universal data-driven unidbg execution harness supporting Android (.so) and iOS (Mach-O)
- * targets without per-sample Java code generation.
- */
+/** Universal data-driven unidbg execution harness for Android (.so) and iOS (Mach-O) targets. */
 public class UniversalHarness {
 
-    private static final long DEFAULT_TIMEOUT_MS = 25_000L;
-    private static final long MAX_TIMEOUT_MS = 120_000L;
-    private static final long DEFAULT_INIT_MAX_INSNS = 15_000_000L;
-    private static final long HALT_GRACE_MS = 2_500L;
-    private static final int DEFAULT_MAX_DUMP_MB = 32;
-    private static final int MAX_DUMP_MB_CAP = 128;
-    private static final int DEFAULT_MAX_TRACE_ENTRIES = 2_048;
-    private static final int MAX_TRACE_ENTRIES_CAP = 16_384;
-    private static final int MAX_READ_MEMORY_ENTRIES = 16;
-    private static final int MAX_READ_MEMORY_BYTES = 64 * 1024;
-    private static final int MAX_EXTRACTED_STRINGS = 200;
-    private static final int MAX_DIRTY_REGIONS = 128;
-    private static final int DIRTY_PAGE_SIZE = 4096;
-    private static final int HALT_EXIT_CODE = 70;
-    private static final int MAX_OUT_BUF_BYTES = 1024 * 1024;
-    private static final int MAX_TOTAL_NATIVE_ARG_BYTES = 4 * 1024 * 1024;
-    private static final int MAX_BATCH_ARGS = 256;
-    private static final int MAX_SETUP_CALLS = 64;
-    private static final int MAX_ARRAY_NESTING_DEPTH = 16;
-    private static final int MAX_INDIRECT_BRANCH_SITES = 256;
-    private static final int DEFAULT_MAX_HITS_PER_SITE = 64;
-    private static final int MAX_HITS_PER_SITE_CAP = 256;
-    private static final int DEFAULT_MAX_TOTAL_HITS = 4_096;
-    private static final int MAX_TOTAL_HITS_CAP = 65_536;
-    private static final int MAX_INLINE_DIRTY_BYTES_DEFAULT = 64 * 1024;
-    private static final int MAX_INLINE_DIRTY_BYTES_HARD_CAP = 256 * 1024;
+    private static final long DEFAULT_TIMEOUT_MS = 25_000L, MAX_TIMEOUT_MS = 120_000L;
+    private static final long DEFAULT_INIT_MAX_INSNS = 15_000_000L, HALT_GRACE_MS = 2_500L;
+    private static final int DEFAULT_MAX_DUMP_MB = 32, MAX_DUMP_MB_CAP = 128, HALT_EXIT_CODE = 70;
+    private static final int DEFAULT_MAX_TRACE_ENTRIES = 2_048, MAX_TRACE_ENTRIES_CAP = 16_384;
+    private static final int MAX_READ_MEMORY_ENTRIES = 16, MAX_READ_MEMORY_BYTES = 64 * 1024;
+    private static final int MAX_EXTRACTED_STRINGS = 200, MAX_DIRTY_REGIONS = 128, DIRTY_PAGE_SIZE = 4096;
+    private static final int MAX_OUT_BUF_BYTES = 1024 * 1024, MAX_TOTAL_NATIVE_ARG_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_BATCH_ARGS = 256, MAX_SETUP_CALLS = 64, MAX_ARRAY_NESTING_DEPTH = 16;
+    private static final int MAX_INDIRECT_BRANCH_SITES = 256, DEFAULT_MAX_HITS_PER_SITE = 64, MAX_HITS_PER_SITE_CAP = 256;
+    private static final int DEFAULT_MAX_TOTAL_HITS = 4_096, MAX_TOTAL_HITS_CAP = 65_536;
+    private static final int MAX_INLINE_DIRTY_BYTES_DEFAULT = 64 * 1024, MAX_INLINE_DIRTY_BYTES_HARD_CAP = 256 * 1024;
     private static final int MAX_DUMP_HEX_BYTES = 4096;
     private static final String DEFAULT_FILES_ROOT = "/files";
 
     private static final int[] ARM64_X_REGS = {
-            Arm64Const.UC_ARM64_REG_X0, Arm64Const.UC_ARM64_REG_X1, Arm64Const.UC_ARM64_REG_X2,
-            Arm64Const.UC_ARM64_REG_X3, Arm64Const.UC_ARM64_REG_X4, Arm64Const.UC_ARM64_REG_X5,
-            Arm64Const.UC_ARM64_REG_X6, Arm64Const.UC_ARM64_REG_X7, Arm64Const.UC_ARM64_REG_X8,
-            Arm64Const.UC_ARM64_REG_X9, Arm64Const.UC_ARM64_REG_X10, Arm64Const.UC_ARM64_REG_X11,
-            Arm64Const.UC_ARM64_REG_X12, Arm64Const.UC_ARM64_REG_X13, Arm64Const.UC_ARM64_REG_X14,
-            Arm64Const.UC_ARM64_REG_X15, Arm64Const.UC_ARM64_REG_X16, Arm64Const.UC_ARM64_REG_X17,
-            Arm64Const.UC_ARM64_REG_X18, Arm64Const.UC_ARM64_REG_X19, Arm64Const.UC_ARM64_REG_X20,
-            Arm64Const.UC_ARM64_REG_X21, Arm64Const.UC_ARM64_REG_X22, Arm64Const.UC_ARM64_REG_X23,
-            Arm64Const.UC_ARM64_REG_X24, Arm64Const.UC_ARM64_REG_X25, Arm64Const.UC_ARM64_REG_X26,
-            Arm64Const.UC_ARM64_REG_X27, Arm64Const.UC_ARM64_REG_X28, Arm64Const.UC_ARM64_REG_X29,
-            Arm64Const.UC_ARM64_REG_X30
+            Arm64Const.UC_ARM64_REG_X0, Arm64Const.UC_ARM64_REG_X1, Arm64Const.UC_ARM64_REG_X2, Arm64Const.UC_ARM64_REG_X3,
+            Arm64Const.UC_ARM64_REG_X4, Arm64Const.UC_ARM64_REG_X5, Arm64Const.UC_ARM64_REG_X6, Arm64Const.UC_ARM64_REG_X7,
+            Arm64Const.UC_ARM64_REG_X8, Arm64Const.UC_ARM64_REG_X9, Arm64Const.UC_ARM64_REG_X10, Arm64Const.UC_ARM64_REG_X11,
+            Arm64Const.UC_ARM64_REG_X12, Arm64Const.UC_ARM64_REG_X13, Arm64Const.UC_ARM64_REG_X14, Arm64Const.UC_ARM64_REG_X15,
+            Arm64Const.UC_ARM64_REG_X16, Arm64Const.UC_ARM64_REG_X17, Arm64Const.UC_ARM64_REG_X18, Arm64Const.UC_ARM64_REG_X19,
+            Arm64Const.UC_ARM64_REG_X20, Arm64Const.UC_ARM64_REG_X21, Arm64Const.UC_ARM64_REG_X22, Arm64Const.UC_ARM64_REG_X23,
+            Arm64Const.UC_ARM64_REG_X24, Arm64Const.UC_ARM64_REG_X25, Arm64Const.UC_ARM64_REG_X26, Arm64Const.UC_ARM64_REG_X27,
+            Arm64Const.UC_ARM64_REG_X28, Arm64Const.UC_ARM64_REG_X29, Arm64Const.UC_ARM64_REG_X30
     };
 
     private static final int[] ARM32_R_REGS = {
-            ArmConst.UC_ARM_REG_R0, ArmConst.UC_ARM_REG_R1, ArmConst.UC_ARM_REG_R2,
-            ArmConst.UC_ARM_REG_R3, ArmConst.UC_ARM_REG_R4, ArmConst.UC_ARM_REG_R5,
-            ArmConst.UC_ARM_REG_R6, ArmConst.UC_ARM_REG_R7, ArmConst.UC_ARM_REG_R8,
-            ArmConst.UC_ARM_REG_R9, ArmConst.UC_ARM_REG_R10, ArmConst.UC_ARM_REG_R11,
-            ArmConst.UC_ARM_REG_R12, ArmConst.UC_ARM_REG_SP, ArmConst.UC_ARM_REG_LR,
-            ArmConst.UC_ARM_REG_PC
+            ArmConst.UC_ARM_REG_R0, ArmConst.UC_ARM_REG_R1, ArmConst.UC_ARM_REG_R2, ArmConst.UC_ARM_REG_R3,
+            ArmConst.UC_ARM_REG_R4, ArmConst.UC_ARM_REG_R5, ArmConst.UC_ARM_REG_R6, ArmConst.UC_ARM_REG_R7,
+            ArmConst.UC_ARM_REG_R8, ArmConst.UC_ARM_REG_R9, ArmConst.UC_ARM_REG_R10, ArmConst.UC_ARM_REG_R11,
+            ArmConst.UC_ARM_REG_R12, ArmConst.UC_ARM_REG_SP, ArmConst.UC_ARM_REG_LR, ArmConst.UC_ARM_REG_PC
     };
 
-    private static final Map<String, Map<String, String>> DEVICE_PROFILES = buildDeviceProfiles();
+    private static final Map<String, Map<String, String>> DEVICE_PROFILES = Map.of(
+            "pixel7_a13", Map.ofEntries(
+                    Map.entry("profile", "pixel7_a13"), Map.entry("platform", "android"), Map.entry("model", "Pixel 7"),
+                    Map.entry("brand", "google"), Map.entry("manufacturer", "Google"), Map.entry("device", "panther"),
+                    Map.entry("product", "panther"), Map.entry("board", "panther"), Map.entry("hardware", "panther"),
+                    Map.entry("sdk_int", "33"), Map.entry("release", "13"), Map.entry("abi", "arm64-v8a"),
+                    Map.entry("fingerprint", "google/panther/panther:13/TQ3A.230901.001/10750268:user/release-keys"),
+                    Map.entry("android_id", "9774d56d682e549c"), Map.entry("process_name", "com.ghidramcp.target")),
+            "generic_a10", Map.ofEntries(
+                    Map.entry("profile", "generic_a10"), Map.entry("platform", "android"), Map.entry("model", "AOSP on ARM64"),
+                    Map.entry("brand", "Android"), Map.entry("manufacturer", "Google"), Map.entry("device", "generic_arm64"),
+                    Map.entry("product", "aosp_arm64"), Map.entry("board", "goldfish_arm64"), Map.entry("hardware", "ranchu"),
+                    Map.entry("sdk_int", "29"), Map.entry("release", "10"), Map.entry("abi", "arm64-v8a"),
+                    Map.entry("fingerprint", "Android/aosp_arm64/generic_arm64:10/QP1A.190711.020/eng:userdebug/test-keys"),
+                    Map.entry("android_id", "0123456789abcdef"), Map.entry("process_name", "com.ghidramcp.target")),
+            "ios_default", Map.ofEntries(
+                    Map.entry("profile", "ios_default"), Map.entry("platform", "ios"), Map.entry("model", "iPhone15,2"),
+                    Map.entry("brand", "Apple"), Map.entry("manufacturer", "Apple"), Map.entry("device", "D73AP"),
+                    Map.entry("os_version", "17.0"), Map.entry("abi", "arm64"), Map.entry("process_name", "com.ghidramcp.target"))
+    );
 
     private final ScheduledExecutorService watchdogExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "unidbg-watchdog");
@@ -162,203 +97,93 @@ public class UniversalHarness {
         return t;
     });
 
-    private static Map<String, Map<String, String>> buildDeviceProfiles() {
-        Map<String, Map<String, String>> profiles = new HashMap<>();
+    public void shutdown() { watchdogExecutor.shutdownNow(); }
 
-        Map<String, String> pixel7 = new LinkedHashMap<>();
-        pixel7.put("profile", "pixel7_a13");
-        pixel7.put("platform", "android");
-        pixel7.put("model", "Pixel 7");
-        pixel7.put("brand", "google");
-        pixel7.put("manufacturer", "Google");
-        pixel7.put("device", "panther");
-        pixel7.put("product", "panther");
-        pixel7.put("board", "panther");
-        pixel7.put("hardware", "panther");
-        pixel7.put("sdk_int", "33");
-        pixel7.put("release", "13");
-        pixel7.put("abi", "arm64-v8a");
-        pixel7.put("fingerprint", "google/panther/panther:13/TQ3A.230901.001/10750268:user/release-keys");
-        pixel7.put("android_id", "9774d56d682e549c");
-        pixel7.put("process_name", "com.ghidramcp.target");
-        profiles.put("pixel7_a13", Collections.unmodifiableMap(pixel7));
+    public JsonObject execute(JsonObject spec) { return reorderResponseHeaderFirst(executeInternal(spec)); }
 
-        Map<String, String> generic10 = new LinkedHashMap<>();
-        generic10.put("profile", "generic_a10");
-        generic10.put("platform", "android");
-        generic10.put("model", "AOSP on ARM64");
-        generic10.put("brand", "Android");
-        generic10.put("manufacturer", "Google");
-        generic10.put("device", "generic_arm64");
-        generic10.put("product", "aosp_arm64");
-        generic10.put("board", "goldfish_arm64");
-        generic10.put("hardware", "ranchu");
-        generic10.put("sdk_int", "29");
-        generic10.put("release", "10");
-        generic10.put("abi", "arm64-v8a");
-        generic10.put("fingerprint", "Android/aosp_arm64/generic_arm64:10/QP1A.190711.020/eng:userdebug/test-keys");
-        generic10.put("android_id", "0123456789abcdef");
-        generic10.put("process_name", "com.ghidramcp.target");
-        profiles.put("generic_a10", Collections.unmodifiableMap(generic10));
-
-        Map<String, String> iosDefault = new LinkedHashMap<>();
-        iosDefault.put("profile", "ios_default");
-        iosDefault.put("platform", "ios");
-        iosDefault.put("model", "iPhone15,2");
-        iosDefault.put("brand", "Apple");
-        iosDefault.put("manufacturer", "Apple");
-        iosDefault.put("device", "D73AP");
-        iosDefault.put("os_version", "17.0");
-        iosDefault.put("abi", "arm64");
-        iosDefault.put("process_name", "com.ghidramcp.target");
-        profiles.put("ios_default", Collections.unmodifiableMap(iosDefault));
-
-        return Collections.unmodifiableMap(profiles);
-    }
-
-    public void shutdown() {
-        watchdogExecutor.shutdownNow();
-    }
-
-    public JsonObject execute(JsonObject spec) {
-        return reorderResponseHeaderFirst(executeInternal(spec));
-    }
+    private record JobSpec(
+            JsonObject spec, File targetFile, String arch, String platform, String profileName,
+            Map<String, String> profileVars, File apkFile, String action, String entry,
+            Map<String, JsonElement> rules, boolean autoStub, String outboxDir,
+            long timeoutMs, long maxInsns, long initMaxInsns, boolean explicitInitMaxInsns,
+            int maxDumpMb, long startNs) {}
 
     private JsonObject executeInternal(JsonObject spec) {
         long startNs = System.nanoTime();
-
-        String preAction = getString(spec, "action", "unpack").toLowerCase(Locale.ROOT);
-        if ("snippet".equals(preAction)) {
-            return executeSnippet(spec, startNs);
-        }
+        String action = getString(spec, "action", "unpack").toLowerCase(Locale.ROOT);
+        if ("snippet".equals(action)) return executeSnippet(spec, startNs);
 
         String target = getString(spec, "target", null);
-        if (target == null || target.isBlank()) {
-            return errorResponse("invalid_request", "Missing required field: target", startNs);
-        }
+        if (target == null || target.isBlank()) return errorResponse("invalid_request", "Missing required field: target", startNs);
 
         Path filesRoot = resolveCanonicalRoot();
-        File targetFile;
+        File targetFile, apkFile = null;
         try {
-            Path canonicalTarget = validatePathWithinRoot(target, filesRoot, "target");
-            targetFile = canonicalTarget.toFile();
+            targetFile = validatePathWithinRoot(target, filesRoot, "target").toFile();
+            String apkPath = getString(spec, "apk_path", null);
+            if (apkPath != null && !apkPath.isBlank()) apkFile = validatePathWithinRoot(apkPath, filesRoot, "apk_path").toFile();
         } catch (SecurityException se) {
             return errorResponse("sample_fault", se.getMessage(), startNs);
         } catch (IllegalArgumentException iae) {
             return errorResponse("invalid_request", iae.getMessage(), startNs);
         }
-
         if (!targetFile.isFile() || !targetFile.canRead()) {
             return errorResponse("invalid_request", "Target binary not found or unreadable: " + target, startNs);
-        }
-
-        String apkPath = getString(spec, "apk_path", null);
-        File apkFile = null;
-        if (apkPath != null && !apkPath.isBlank()) {
-            try {
-                Path canonicalApk = validatePathWithinRoot(apkPath, filesRoot, "apk_path");
-                apkFile = canonicalApk.toFile();
-            } catch (SecurityException se) {
-                return errorResponse("sample_fault", se.getMessage(), startNs);
-            } catch (IllegalArgumentException iae) {
-                return errorResponse("invalid_request", iae.getMessage(), startNs);
-            }
         }
 
         String arch = getString(spec, "arch", "arm64").toLowerCase(Locale.ROOT);
         if (!"arm64".equals(arch) && !"arm32".equals(arch)) {
             return errorResponse("invalid_request", "Unsupported arch (expected arm64 or arm32): " + arch, startNs);
         }
-
         String platform = getString(spec, "platform", "android").toLowerCase(Locale.ROOT);
         if (!"android".equals(platform) && !"ios".equals(platform)) {
             return errorResponse("invalid_request", "Unsupported platform (expected android or ios): " + platform, startNs);
         }
 
         String defaultProfile = "ios".equals(platform) ? "ios_default" : "pixel7_a13";
-        String requestedProfile = getString(spec, "profile", null);
-        String profileName;
-        if (requestedProfile == null || requestedProfile.isBlank()) {
-            profileName = defaultProfile;
-        } else if (DEVICE_PROFILES.containsKey(requestedProfile)) {
-            Map<String, String> candidate = DEVICE_PROFILES.get(requestedProfile);
-            // Do not silently apply an Android profile to iOS if default fallback was passed
-            if ("ios".equals(platform) && "android".equals(candidate.get("platform"))
-                    && "pixel7_a13".equals(requestedProfile)) {
-                profileName = "ios_default";
-            } else {
-                profileName = requestedProfile;
-            }
-        } else {
-            profileName = defaultProfile;
-        }
+        String reqProfile = getString(spec, "profile", null);
+        String profileName = (reqProfile != null && DEVICE_PROFILES.containsKey(reqProfile))
+                ? (("ios".equals(platform) && "android".equals(DEVICE_PROFILES.get(reqProfile).get("platform")) && "pixel7_a13".equals(reqProfile))
+                        ? "ios_default" : reqProfile)
+                : defaultProfile;
         Map<String, String> profileVars = DEVICE_PROFILES.get(profileName);
 
-        String action = getString(spec, "action", "unpack").toLowerCase(Locale.ROOT);
         String entry = getString(spec, "entry", null);
         boolean autoStub = !spec.has("auto_stub") || spec.get("auto_stub").getAsBoolean();
-        String outboxDir = getString(spec, "outbox_dir",
-                System.getenv().getOrDefault("UNIDBG_OUTBOX_DIR", "/outbox"));
-
-        JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject()
-                ? spec.getAsJsonObject("limits")
-                : new JsonObject();
+        String outboxDir = getString(spec, "outbox_dir", System.getenv().getOrDefault("UNIDBG_OUTBOX_DIR", "/outbox"));
+        JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : new JsonObject();
         long timeoutMs = clamp(getLong(limits, "timeout_ms", DEFAULT_TIMEOUT_MS), 500L, MAX_TIMEOUT_MS);
         long maxInsns = Math.max(0L, getLong(limits, "max_insns", 0L));
         boolean explicitInitMaxInsns = hasNonNull(limits, "init_max_insns");
-        long initMaxInsns = explicitInitMaxInsns
-                ? Math.max(0L, getLong(limits, "init_max_insns", DEFAULT_INIT_MAX_INSNS))
-                : DEFAULT_INIT_MAX_INSNS;
+        long initMaxInsns = explicitInitMaxInsns ? Math.max(0L, getLong(limits, "init_max_insns", DEFAULT_INIT_MAX_INSNS)) : DEFAULT_INIT_MAX_INSNS;
         int maxDumpMb = (int) clamp(getLong(limits, "max_dump_mb", DEFAULT_MAX_DUMP_MB), 1L, MAX_DUMP_MB_CAP);
 
-        Map<String, JsonElement> rules = extractRules(spec);
-
-        String requestedBackend = getString(spec, "backend", "auto").toLowerCase(Locale.ROOT);
-        if (!"auto".equals(requestedBackend) && !"dynarmic".equals(requestedBackend)
-                && !"unicorn2".equals(requestedBackend)) {
-            return errorResponse("invalid_request",
-                    "Unsupported backend (expected auto, dynarmic, or unicorn2): " + requestedBackend, startNs);
+        String reqBackend = getString(spec, "backend", "auto").toLowerCase(Locale.ROOT);
+        if (!"auto".equals(reqBackend) && !"dynarmic".equals(reqBackend) && !"unicorn2".equals(reqBackend)) {
+            return errorResponse("invalid_request", "Unsupported backend (expected auto, dynarmic, or unicorn2): " + reqBackend, startNs);
         }
-
         boolean needsCodeHooks = hasNativeHooks(spec);
-        try {
-            needsCodeHooks = needsCodeHooks || getPreStateRegisters(spec) != null;
-        } catch (IllegalArgumentException iae) {
-            return errorResponse("invalid_request", iae.getMessage(), startNs);
+        try { needsCodeHooks = needsCodeHooks || getPreStateRegisters(spec) != null; }
+        catch (IllegalArgumentException iae) { return errorResponse("invalid_request", iae.getMessage(), startNs); }
+        if (needsCodeHooks && "dynarmic".equals(reqBackend)) {
+            return errorResponse("invalid_request", "native_hooks / pre_state.registers require code hooks; use backend=auto or unicorn2", startNs);
         }
-        boolean needsUnicorn = "unicorn2".equals(requestedBackend)
-                || "trace".equals(action)
-                || "resolve_indirect".equals(action)
-                || maxInsns > 0
-                || (explicitInitMaxInsns && initMaxInsns > 0)
-                || needsCodeHooks;
-        if (needsCodeHooks && "dynarmic".equals(requestedBackend)) {
-            return errorResponse("invalid_request",
-                    "native_hooks / pre_state.registers require code hooks; use backend=auto or unicorn2", startNs);
-        }
+        boolean needsUnicorn = "unicorn2".equals(reqBackend) || "trace".equals(action) || "resolve_indirect".equals(action)
+                || maxInsns > 0 || (explicitInitMaxInsns && initMaxInsns > 0) || needsCodeHooks;
         String backendChoice = needsUnicorn ? "unicorn2" : "dynarmic";
-        boolean allowAutoFallback = "auto".equals(requestedBackend) && !needsUnicorn;
+        boolean allowAutoFallback = "auto".equals(reqBackend) && !needsUnicorn;
 
+        JobSpec job = new JobSpec(spec, targetFile, arch, platform, profileName, profileVars, apkFile, action,
+                entry, extractRules(spec), autoStub, outboxDir, timeoutMs, maxInsns, initMaxInsns, explicitInitMaxInsns, maxDumpMb, startNs);
         try {
-            return runWithBackend(
-                    spec, targetFile, arch, platform, profileName, profileVars, apkFile, action,
-                    entry, rules, autoStub, outboxDir, timeoutMs, maxInsns, initMaxInsns,
-                    explicitInitMaxInsns, maxDumpMb, backendChoice, startNs
-            );
+            return runWithBackend(job, backendChoice);
         } catch (UnsatisfiedLinkError | NoClassDefFoundError | BackendException e) {
-            // If Dynarmic fails to initialize or execute under backend="auto", retry once on Unicorn2
             if (allowAutoFallback && "dynarmic".equals(backendChoice)) {
-                JsonObject fallbackResp = runWithBackend(
-                        spec, targetFile, arch, platform, profileName, profileVars, apkFile, action,
-                        entry, rules, autoStub, outboxDir, timeoutMs, maxInsns, initMaxInsns,
-                        explicitInitMaxInsns, maxDumpMb, "unicorn2", startNs
-                );
+                JsonObject fallbackResp = runWithBackend(job, "unicorn2");
                 fallbackResp.addProperty("degraded", true);
                 fallbackResp.addProperty("degraded_reason", "backend_fallback_dynarmic_to_unicorn2");
                 JsonObject fb = new JsonObject();
-                fb.addProperty("from", "dynarmic");
-                fb.addProperty("to", "unicorn2");
-                fb.addProperty("reason", e.getClass().getSimpleName());
+                fb.addProperty("from", "dynarmic"); fb.addProperty("to", "unicorn2"); fb.addProperty("reason", e.getClass().getSimpleName());
                 fallbackResp.add("backend_fallback", fb);
                 return fallbackResp;
             }
@@ -368,72 +193,60 @@ public class UniversalHarness {
         }
     }
 
-    private JsonObject runWithBackend(
-            JsonObject spec,
-            File targetFile,
-            String arch,
-            String platform,
-            String profileName,
-            Map<String, String> profileVars,
-            File apkFile,
-            String action,
-            String entry,
-            Map<String, JsonElement> rules,
-            boolean autoStub,
-            String outboxDir,
-            long timeoutMs,
-            long maxInsns,
-            long initMaxInsns,
-            boolean explicitInitMaxInsns,
-            int maxDumpMb,
-            String backendChoice,
-            long startNs
-    ) {
-        JsonObject response = new JsonObject();
-        response.addProperty("action", action);
-        response.addProperty("arch", arch);
-        response.addProperty("platform", platform);
-        response.addProperty("profile", profileName);
+    private static void attachInvokeResult(JsonObject response, InvokeOutcome outcome) {
+        response.add("result", outcome.result);
+        if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) response.add("out_buffers", outcome.outBuffers);
+        if (outcome.materializedArgs() != null) response.add("materialized_args", outcome.materializedArgs());
+    }
+
+    private static JsonObject finalizeFailure(
+            JsonObject response, Emulator<?> emulator, VM vm, Module module, IndirectBranchCollector indirectCollector,
+            RuleJni ruleJni, HookRuntime hookRuntime, FaultCapture faultCapture, InsnBudgetTracker budgetTracker,
+            boolean hasInsnCounting, String executionPhase, String status, String error,
+            boolean attachFullTelemetry, boolean attachFault, Throwable faultErr, long startNs) {
+        response.addProperty("execution_phase", executionPhase);
+        if (attachFullTelemetry) {
+            if (vm != null && module != null) response.add("registered_natives", extractRegisteredNatives(vm, module));
+            if (indirectCollector != null) attachIndirectBranchTelemetry(response, indirectCollector);
+            if (attachFault) attachFaultTelemetry(response, emulator, module, faultCapture, faultErr);
+        }
+        attachJniTelemetry(response, ruleJni);
+        attachHookTelemetry(response, hookRuntime);
+        response.addProperty("ok", false);
+        response.addProperty("status", status);
+        response.addProperty("error", error);
+        if (attachFullTelemetry) attachInsnsExecuted(response, budgetTracker, hasInsnCounting);
+        response.addProperty("duration_ms", elapsedMs(startNs));
+        return response;
+    }
+
+    private JsonObject runWithBackend(JobSpec j, String backendChoice) {
+        JsonObject spec = j.spec(), response = new JsonObject();
+        String action = j.action(), arch = j.arch(), platform = j.platform(), entry = j.entry();
+        response.addProperty("action", action); response.addProperty("arch", arch);
+        response.addProperty("platform", platform); response.addProperty("profile", j.profileName());
         response.addProperty("backend", backendChoice);
 
-        AtomicBoolean finished = new AtomicBoolean(false);
-        AtomicBoolean timedOut = new AtomicBoolean(false);
-        AtomicBoolean insnLimitHit = new AtomicBoolean(false);
-        AtomicBoolean standardTraceTruncated = new AtomicBoolean(false);
+        AtomicBoolean finished = new AtomicBoolean(false), timedOut = new AtomicBoolean(false);
+        AtomicBoolean insnLimitHit = new AtomicBoolean(false), standardTraceTruncated = new AtomicBoolean(false);
         boolean hasInsnCounting = false;
         List<JsonObject> traceEntries = new ArrayList<>();
         String traceMode = getString(spec, "trace_mode", "instructions").toLowerCase(Locale.ROOT);
-        boolean isIndirectBranchMode = "resolve_indirect".equals(action)
-                || ("trace".equals(action) && "indirect_branches".equals(traceMode));
+        boolean isIndirectBranchMode = "resolve_indirect".equals(action) || ("trace".equals(action) && "indirect_branches".equals(traceMode));
         boolean isStandardTrace = "trace".equals(action) && !isIndirectBranchMode;
-        JsonObject limitsObj = spec.has("limits") && spec.get("limits").isJsonObject()
-                ? spec.getAsJsonObject("limits")
-                : null;
-        int maxTraceEntries = (int) clamp(
-                getLongWithFallback(limitsObj, spec, "max_trace_entries", DEFAULT_MAX_TRACE_ENTRIES),
-                1L,
-                MAX_TRACE_ENTRIES_CAP
-        );
-        boolean traceIncludeInit = hasNonNull(spec, "trace_include_init")
-                && spec.get("trace_include_init").getAsBoolean();
-        boolean hasTargetEntry = "call".equals(action)
-                || "batch_oracle".equals(action)
-                || isStandardTrace
-                || (entry != null && !entry.isBlank());
+        JsonObject limitsObj = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : null;
+        int maxTraceEntries = (int) clamp(getLongWithFallback(limitsObj, spec, "max_trace_entries", DEFAULT_MAX_TRACE_ENTRIES), 1L, MAX_TRACE_ENTRIES_CAP);
+        boolean traceIncludeInit = hasNonNull(spec, "trace_include_init") && spec.get("trace_include_init").getAsBoolean();
+        boolean hasTargetEntry = "call".equals(action) || "batch_oracle".equals(action) || isStandardTrace || (entry != null && !entry.isBlank());
         boolean resetCounterAtEntry = hasTargetEntry && !(isStandardTrace && traceIncludeInit);
         InsnBudgetTracker budgetTracker = new InsnBudgetTracker(
-                initMaxInsns, maxInsns, explicitInitMaxInsns, hasTargetEntry,
-                isStandardTrace && traceIncludeInit, insnLimitHit
-        );
-        AtomicLong insnCounter = budgetTracker.insnCounter;
-        boolean captureDirty = hasNonNull(spec, "capture_dirty")
-                && spec.get("capture_dirty").getAsBoolean();
-        boolean captureDirtyForAction = captureDirty
+                j.initMaxInsns(), j.maxInsns(), j.explicitInitMaxInsns(), hasTargetEntry, isStandardTrace && traceIncludeInit, insnLimitHit);
+        boolean captureDirtyForAction = hasNonNull(spec, "capture_dirty") && spec.get("capture_dirty").getAsBoolean()
                 && ("call".equals(action) || "batch_oracle".equals(action) || "trace".equals(action));
+
         IndirectBranchCollector indirectCollector = null;
         RuleJni ruleJni = null;
         FaultCapture faultCapture = new FaultCapture();
-
         Emulator<?> emulator = null;
         Module module = null;
         VM vm = null;
@@ -446,978 +259,475 @@ public class UniversalHarness {
         DeterministicEnv detEnv = null;
 
         try {
-            BackendFactory factory = "unicorn2".equals(backendChoice)
-                    ? new Unicorn2Factory(true)
-                    : new DynarmicFactory(true);
-
-            emulator = buildEmulator(platform, arch, profileVars, factory, faultCapture);
+            BackendFactory factory = "unicorn2".equals(backendChoice) ? new Unicorn2Factory(true) : new DynarmicFactory(true);
+            emulator = buildEmulator(platform, arch, j.profileVars(), factory, faultCapture);
             final Emulator<?> emuRef = emulator;
             String actualBackend = detectActualBackend(emulator.getBackend());
             response.addProperty("actual_backend", actualBackend);
-
-            // Install fault hook for structured fault telemetry AND per-call fault detection on every backend
-            // (unidbg swallows faults into a silent -1 return otherwise).
             installFaultHook(emulator, faultCapture);
 
-            // Watchdog timer: emu_stop() at timeout_ms, Runtime.halt(70) after grace period
             watchdogFuture = watchdogExecutor.schedule(() -> {
-                if (finished.get()) {
-                    return;
-                }
+                if (finished.get()) return;
                 timedOut.set(true);
-                try {
-                    emuRef.getBackend().emu_stop();
-                } catch (Throwable ignored) {
-                }
+                try { emuRef.getBackend().emu_stop(); } catch (Throwable ignored) {}
                 ScheduledFuture<?> hf = watchdogExecutor.schedule(() -> {
-                    if (!finished.get()) {
-                        Runtime.getRuntime().halt(HALT_EXIT_CODE);
-                    }
+                    if (!finished.get()) Runtime.getRuntime().halt(HALT_EXIT_CODE);
                 }, HALT_GRACE_MS, TimeUnit.MILLISECONDS);
                 haltFutureRef.set(hf);
-                if (finished.get()) {
-                    hf.cancel(false);
-                }
-            }, timeoutMs, TimeUnit.MILLISECONDS);
+                if (finished.get()) hf.cancel(false);
+            }, j.timeoutMs(), TimeUnit.MILLISECONDS);
 
             Memory memory = emulator.getMemory();
             DalvikModule dm = null;
-
-            // Disable automatic init function execution so pre_init baseline snapshot is exact
             memory.setCallInitFunction(false);
 
-            // deterministic_env: redirect entropy / wall-clock imports at symbol-resolution time (all backends)
             detEnv = parseDeterministicEnv(spec);
-            if (detEnv != null) {
-                detEnv.installImportListener(emulator, memory);
-            }
+            if (detEnv != null) detEnv.installImportListener(emulator, memory);
 
             List<Module> siblingModules = new ArrayList<>();
-            JsonArray siblingStatus = null;
-
+            JsonArray siblingStatus;
             if ("android".equals(platform)) {
                 AndroidEmulator androidEmu = (AndroidEmulator) emulator;
-                int sdkInt = parseIntOrDefault(profileVars.get("sdk_int"), 33);
-                memory.setLibraryResolver(new AndroidResolver(sdkInt >= 23 ? 23 : 19));
-
-                if (apkFile != null && apkFile.isFile()) {
-                    vm = androidEmu.createDalvikVM(apkFile);
-                } else {
-                    vm = androidEmu.createDalvikVM();
-                }
+                memory.setLibraryResolver(new AndroidResolver(parseIntOrDefault(j.profileVars().get("sdk_int"), 33) >= 23 ? 23 : 19));
+                vm = (j.apkFile() != null && j.apkFile().isFile()) ? androidEmu.createDalvikVM(j.apkFile()) : androidEmu.createDalvikVM();
                 vm.setVerbose(false);
-
-                Map<String, String> apkFields = extractApkFields(vm, apkFile);
-                ruleJni = new RuleJni(rules, profileVars, apkFields, autoStub);
+                ruleJni = new RuleJni(j.rules(), j.profileVars(), extractApkFields(vm, j.apkFile()), j.autoStub());
                 faultCapture.ruleJni = ruleJni;
                 vm.setJni(ruleJni);
-
                 siblingStatus = loadSiblingLibs(spec, emulator, siblingModules);
-                dm = vm.loadLibrary(targetFile, false);
+                dm = vm.loadLibrary(j.targetFile(), false);
                 module = dm.getModule();
             } else {
                 memory.setLibraryResolver(new DarwinResolver());
                 siblingStatus = loadSiblingLibs(spec, emulator, siblingModules);
-                module = emulator.loadLibrary(targetFile, false);
+                module = emulator.loadLibrary(j.targetFile(), false);
             }
             faultCapture.module = module;
-            if (siblingStatus != null) {
-                response.add("sibling_libs", siblingStatus);
-            }
+            if (siblingStatus != null) response.add("sibling_libs", siblingStatus);
 
+            boolean isUnicorn = "unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend);
             if (detEnv != null) {
-                // Patch exported definitions in every loaded module before any guest code (init) runs
-                detEnv.patchExports(emulator, memory.getLoadedModules(),
-                        "unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend));
+                detEnv.patchExports(emulator, memory.getLoadedModules(), isUnicorn);
                 response.add("deterministic_env_applied", detEnv.toJson());
             }
 
             executionPhase = "pre_init";
-            response.addProperty("module_base", String.format("0x%x", module.base));
+            response.addProperty("module_base", hex(module.base));
             response.add("segments", extractSegments(module));
 
             boolean needsModuleSnapshot = "unpack".equals(action) || "dump".equals(action);
-            int maxDumpBytes = maxDumpMb * 1024 * 1024;
+            int maxDumpBytes = j.maxDumpMb() * 1024 * 1024;
             int snapshotLen = needsModuleSnapshot ? (int) Math.min(Math.max(0L, module.size), maxDumpBytes) : 0;
-            byte[] beforeSnapshot = needsModuleSnapshot
-                    ? safeReadMemoryPages(emulator.getBackend(), module, module.base, snapshotLen)
-                    : new byte[0];
+            byte[] beforeSnapshot = needsModuleSnapshot ? safeReadMemoryPages(emulator.getBackend(), module, module.base, snapshotLen) : new byte[0];
 
-            // Install Unicorn2 code/block hooks:
-            // - For resolve_indirect / trace_mode="indirect_branches", NEVER register a module-wide
-            //   UC_HOOK_CODE; instead install single-instruction CodeHook(va, va) strictly at requested br_offsets,
-            //   plus a lightweight BlockHook for honest insns_executed counting.
-            // - For standard trace, defer CodeHook installation until AFTER init + JNI_OnLoad + setup_calls
-            //   unless trace_include_init=true, so init instructions do not exhaust the trace buffer.
-            // - For other actions on unicorn2 without max_insns, attach a lightweight BlockHook for insns_executed.
             String jobAddressSpace = getAddressSpace(spec);
             long jobGhidraImageBase = getGhidraImageBase(spec);
-            boolean isUnicorn = "unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend);
             AtomicReference<UnHook> preInitInsnHookRef = new AtomicReference<>(null);
             if (isIndirectBranchMode) {
-                indirectCollector = installIndirectBranchHooks(
-                        spec, limitsObj, emulator.getBackend(), module, arch, platform
-                );
+                indirectCollector = installIndirectBranchHooks(spec, limitsObj, emulator.getBackend(), module, arch, platform);
                 if ("resolve_indirect".equals(action) && indirectCollector.sitesHooked == 0) {
-                    executionPhase = "pre_init_aborted";
-                    response.addProperty("execution_phase", executionPhase);
+                    response.addProperty("execution_phase", "pre_init_aborted");
                     attachIndirectBranchTelemetry(response, indirectCollector);
-                    response.addProperty("insns_executed", 0L);
-                    response.addProperty("duration_ms", elapsedMs(startNs));
-                    response.addProperty("ok", false);
-                    response.addProperty("status", "no_sites_hooked");
-                    response.addProperty(
-                            "error",
-                            "No indirect branch sites could be hooked; aborted before init/entry. Inspect site_resolutions."
-                    );
+                    response.addProperty("insns_executed", 0L); response.addProperty("duration_ms", elapsedMs(j.startNs()));
+                    response.addProperty("ok", false); response.addProperty("status", "no_sites_hooked");
+                    response.addProperty("error", "No indirect branch sites could be hooked; aborted before init/entry. Inspect site_resolutions.");
                     return response;
                 }
-                if (isUnicorn) {
-                    installBlockInsnCounterHook(
-                            emulator.getBackend(), module, arch, budgetTracker, null
-                    );
-                    hasInsnCounting = true;
-                }
-            } else if (isUnicorn && isStandardTrace && traceIncludeInit) {
-                installStandardTraceHook(
-                        emulator, module, budgetTracker, traceEntries, maxTraceEntries,
-                        standardTraceTruncated, true, null
-                );
-                hasInsnCounting = true;
-            } else if (isUnicorn && isStandardTrace) {
-                installBlockInsnCounterHook(
-                        emulator.getBackend(), module, arch, budgetTracker, preInitInsnHookRef
-                );
-                hasInsnCounting = true;
+                if (isUnicorn) { installBlockInsnCounterHook(emulator.getBackend(), module, arch, budgetTracker, null); hasInsnCounting = true; }
             } else if (isUnicorn) {
-                installBlockInsnCounterHook(
-                        emulator.getBackend(), module, arch, budgetTracker, null
-                );
+                if (isStandardTrace && traceIncludeInit) {
+                    installStandardTraceHook(emulator, module, budgetTracker, traceEntries, maxTraceEntries, standardTraceTruncated, true, null);
+                } else {
+                    installBlockInsnCounterHook(emulator.getBackend(), module, arch, budgetTracker, isStandardTrace ? preInitInsnHookRef : null);
+                }
                 hasInsnCounting = true;
             }
 
-            // Run initializers and JNI_OnLoad (for Android) or __mod_init_func (for iOS)
+            // Run initializers & JNI_OnLoad (Android) or __mod_init_func (iOS)
             if ("android".equals(platform) && dm != null) {
-                executionPhase = "init_array";
-                faultCapture.currentPhase = executionPhase;
+                executionPhase = "init_array"; faultCapture.currentPhase = executionPhase;
                 runAndroidInitFunctions(emulator, module, siblingModules, timedOut, insnLimitHit, faultCapture);
-                if (faultCapture.missingJniException != null) {
-                    throw faultCapture.missingJniException;
-                }
+                if (faultCapture.missingJniException != null) throw faultCapture.missingJniException;
                 if (faultCapture.hasJniFault()) {
-                    return buildJniFaultResponse(
-                            response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                            faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                            "JNI fault during .init_array: " + faultCapture.jniFaultReason, startNs
-                    );
+                    return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                            faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during .init_array: " + faultCapture.jniFaultReason, j.startNs());
                 }
-                executionPhase = "post_init";
-                faultCapture.currentPhase = executionPhase;
+                executionPhase = "post_init"; faultCapture.currentPhase = executionPhase;
 
-                if (!timedOut.get() && !insnLimitHit.get()
-                        && (indirectCollector == null || !indirectCollector.isStopped())) {
-                    Symbol jniOnLoadSym = module.findSymbolByName("JNI_OnLoad", false);
-                    if (jniOnLoadSym == null) {
+                if (!timedOut.get() && !insnLimitHit.get() && (indirectCollector == null || !indirectCollector.isStopped())) {
+                    if (module.findSymbolByName("JNI_OnLoad", false) == null) {
                         response.addProperty("jni_onload_status", "not_exported");
                     } else {
-                        executionPhase = "jni_onload";
-                        faultCapture.currentPhase = executionPhase;
+                        executionPhase = "jni_onload"; faultCapture.currentPhase = executionPhase;
+                        Throwable onLoadErr = null;
                         try {
                             dm.callJNI_OnLoad(emulator);
-                            if (faultCapture.missingJniException != null) {
-                                throw faultCapture.missingJniException;
-                            }
-                            if (timedOut.get() || insnLimitHit.get()) {
-                                response.addProperty("jni_onload_status",
-                                        timedOut.get() ? "timeout" : "init_insn_limit");
-                            } else if (faultCapture.hasJniFault()) {
-                                response.addProperty("jni_onload_status", "jni_fault");
-                                response.addProperty("jni_onload_error", faultCapture.jniFaultReason);
-                                return buildJniFaultResponse(
-                                        response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                                        faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                                        "JNI fault during JNI_OnLoad: " + faultCapture.jniFaultReason, startNs
-                                );
-                            } else {
-                                response.addProperty("jni_onload_status", "ok");
-                                executionPhase = "post_jni_onload";
-                                faultCapture.currentPhase = executionPhase;
-                            }
-                        } catch (UnsupportedOperationException e) {
-                            // Propagate missing JNI cleanly when autoStub=false
-                            throw e;
-                        } catch (BackendException be) {
-                            if (timedOut.get() || insnLimitHit.get()) {
-                                response.addProperty("jni_onload_status",
-                                        timedOut.get() ? "timeout" : "init_insn_limit");
-                            } else if (faultCapture.hasJniFault() || isJniThrowable(be)) {
-                                if (!faultCapture.hasJniFault()) {
-                                    faultCapture.recordJniFault(emulator, be, 2, 0);
-                                }
-                                response.addProperty("jni_onload_status", "jni_fault");
-                                response.addProperty("jni_onload_error", faultCapture.jniFaultReason);
-                                return buildJniFaultResponse(
-                                        response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                                        faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                                        "JNI fault during JNI_OnLoad: " + faultCapture.jniFaultReason, startNs
-                                );
-                            } else {
-                                response.addProperty("jni_onload_status", "error");
-                                response.addProperty("jni_onload_error", safeMsg(be));
-                                if ("unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend)) {
-                                    throw be;
-                                }
-                            }
-                        } catch (Throwable jniErr) {
-                            if (timedOut.get() || insnLimitHit.get()) {
-                                response.addProperty("jni_onload_status",
-                                        timedOut.get() ? "timeout" : "init_insn_limit");
-                            } else if (faultCapture.hasJniFault() || isJniThrowable(jniErr)) {
-                                if (!faultCapture.hasJniFault()) {
-                                    faultCapture.recordJniFault(emulator, jniErr, 2, 0);
-                                }
-                                response.addProperty("jni_onload_status", "jni_fault");
-                                response.addProperty("jni_onload_error", faultCapture.jniFaultReason);
-                                return buildJniFaultResponse(
-                                        response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                                        faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                                        "JNI fault during JNI_OnLoad: " + faultCapture.jniFaultReason, startNs
-                                );
-                            } else {
-                                response.addProperty("jni_onload_status", "error");
-                                response.addProperty("jni_onload_error", safeMsg(jniErr));
-                            }
+                            if (faultCapture.missingJniException != null) throw faultCapture.missingJniException;
+                        } catch (UnsupportedOperationException e) { throw e; }
+                        catch (Throwable t) { onLoadErr = t; }
+
+                        if (timedOut.get() || insnLimitHit.get()) {
+                            response.addProperty("jni_onload_status", timedOut.get() ? "timeout" : "init_insn_limit");
+                        } else if (faultCapture.hasJniFault() || (onLoadErr != null && isJniThrowable(onLoadErr))) {
+                            if (!faultCapture.hasJniFault()) faultCapture.recordJniFault(emulator, onLoadErr, 2, 0);
+                            response.addProperty("jni_onload_status", "jni_fault");
+                            response.addProperty("jni_onload_error", faultCapture.jniFaultReason);
+                            return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                                    faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during JNI_OnLoad: " + faultCapture.jniFaultReason, j.startNs());
+                        } else if (onLoadErr != null) {
+                            response.addProperty("jni_onload_status", "error");
+                            response.addProperty("jni_onload_error", safeMsg(onLoadErr));
+                            if (onLoadErr instanceof BackendException be && isUnicorn) throw be;
+                        } else {
+                            response.addProperty("jni_onload_status", "ok");
+                            executionPhase = "post_jni_onload"; faultCapture.currentPhase = executionPhase;
                         }
                     }
                 }
             } else if ("ios".equals(platform)) {
-                executionPhase = "mod_init";
-                faultCapture.currentPhase = executionPhase;
+                executionPhase = "mod_init"; faultCapture.currentPhase = executionPhase;
                 for (Module sib : siblingModules) {
-                    try {
-                        runIosInitializers(emulator, sib, timedOut, insnLimitHit);
-                    } catch (Throwable sibErr) {
-                        response.addProperty("sibling_init_error", safeMsg(sibErr));
-                    }
+                    try { runIosInitializers(emulator, sib, timedOut, insnLimitHit); }
+                    catch (Throwable sibErr) { response.addProperty("sibling_init_error", safeMsg(sibErr)); }
                 }
                 runIosInitializers(emulator, module, timedOut, insnLimitHit);
-                executionPhase = "post_mod_init";
-                faultCapture.currentPhase = executionPhase;
+                executionPhase = "post_mod_init"; faultCapture.currentPhase = executionPhase;
             }
 
-            // Capture registered natives right after JNI_OnLoad for smart JNI shorthand matching
-            List<RegisteredNative> registeredNatives = vm != null
-                    ? collectRegisteredNatives(vm, module)
-                    : Collections.emptyList();
+            List<RegisteredNative> registeredNatives = vm != null ? collectRegisteredNatives(vm, module) : Collections.emptyList();
 
-            // Optional stateful init-chain (setup_calls): executes sequentially in the SAME emulator
-            // right after JNI_OnLoad / __mod_init_func and before the main action.
+            // Optional stateful init-chain (setup_calls)
             JsonArray setupCalls = null;
-            if (spec.has("setup_calls") && !spec.get("setup_calls").isJsonNull()) {
-                if (!spec.get("setup_calls").isJsonArray()) {
-                    throw new IllegalArgumentException("setup_calls must be a JSON array");
-                }
+            if (hasNonNull(spec, "setup_calls")) {
+                if (!spec.get("setup_calls").isJsonArray()) throw new IllegalArgumentException("setup_calls must be a JSON array");
                 setupCalls = spec.getAsJsonArray("setup_calls");
-                if (setupCalls.size() > MAX_SETUP_CALLS) {
-                    throw new IllegalArgumentException(
-                            "setup_calls exceeds maximum allowed calls (" + MAX_SETUP_CALLS + "): " + setupCalls.size()
-                    );
-                }
+                if (setupCalls.size() > MAX_SETUP_CALLS) throw new IllegalArgumentException("setup_calls exceeds maximum allowed calls (" + MAX_SETUP_CALLS + "): " + setupCalls.size());
             }
-            boolean stopOnSetupError = !spec.has("stop_on_setup_error")
-                    || spec.get("stop_on_setup_error").isJsonNull()
-                    || spec.get("stop_on_setup_error").getAsBoolean();
-
+            boolean stopOnSetupError = !hasNonNull(spec, "stop_on_setup_error") || spec.get("stop_on_setup_error").getAsBoolean();
             if (setupCalls != null) {
                 JsonArray setupResults = new JsonArray();
-                boolean setupFailed = false;
-                int failedSetupIndex = -1;
-                String failedSetupError = null;
-                Throwable failedSetupThrowable = null;
-
+                boolean setupFailed = false; int failedSetupIndex = -1;
+                String failedSetupError = null; Throwable failedSetupThrowable = null;
                 for (int i = 0; i < setupCalls.size(); i++) {
-                    if (timedOut.get() || insnLimitHit.get()
-                            || (indirectCollector != null && indirectCollector.isStopped())) {
-                        break;
-                    }
+                    if (timedOut.get() || insnLimitHit.get() || (indirectCollector != null && indirectCollector.isStopped())) break;
                     JsonElement itemEl = setupCalls.get(i);
-                    JsonObject stepOut = new JsonObject();
-                    stepOut.addProperty("index", i);
+                    JsonObject stepOut = new JsonObject(); stepOut.addProperty("index", i);
+                    String errMsg = null;
                     if (itemEl == null || !itemEl.isJsonObject()) {
-                        String msg = "setup_calls[" + i + "] must be a JSON object";
-                        stepOut.addProperty("entry", "");
-                        stepOut.addProperty("ok", false);
-                        stepOut.add("return_value", JsonNull.INSTANCE);
-                        stepOut.addProperty("error", msg);
-                        setupResults.add(stepOut);
-                        if (stopOnSetupError) {
-                            setupFailed = true;
-                            failedSetupIndex = i;
-                            failedSetupError = msg;
-                            break;
-                        }
-                        continue;
-                    }
-                    JsonObject callObj = itemEl.getAsJsonObject();
-                    String setupEntry = getString(callObj, "entry", null);
-                    stepOut.addProperty("entry", setupEntry != null ? setupEntry : "");
-                    if (setupEntry == null || setupEntry.isBlank()) {
-                        String msg = "setup_calls[" + i + "] missing required field: entry";
-                        stepOut.addProperty("ok", false);
-                        stepOut.add("return_value", JsonNull.INSTANCE);
-                        stepOut.addProperty("error", msg);
-                        setupResults.add(stepOut);
-                        if (stopOnSetupError) {
-                            setupFailed = true;
-                            failedSetupIndex = i;
-                            failedSetupError = msg;
-                            break;
-                        }
-                        continue;
-                    }
-                    JsonArray setupArgs;
-                    if (callObj.has("call_args") && callObj.get("call_args").isJsonArray()) {
-                        setupArgs = callObj.getAsJsonArray("call_args");
-                    } else if (callObj.has("args") && callObj.get("args").isJsonArray()) {
-                        setupArgs = callObj.getAsJsonArray("args");
+                        stepOut.addProperty("entry", ""); errMsg = "setup_calls[" + i + "] must be a JSON object";
                     } else {
-                        setupArgs = new JsonArray();
-                    }
-                    boolean setupIsStatic = !callObj.has("is_static")
-                            || callObj.get("is_static").isJsonNull()
-                            || callObj.get("is_static").getAsBoolean();
-                    boolean setupThumb = hasNonNull(callObj, "thumb")
-                            ? callObj.get("thumb").getAsBoolean()
-                            : thumbEntry;
-
-                    try {
-                        InvokeOutcome setupOutcome = invokeEntry(
-                                emulator, vm, module, platform, setupEntry, setupArgs,
-                                setupIsStatic, registeredNatives, jobAddressSpace, jobGhidraImageBase,
-                                new CallOptions(faultCapture, setupThumb, null, null)
-                        );
-                        stepOut.addProperty("ok", true);
-                        stepOut.add("return_value",
-                                setupOutcome.result != null ? setupOutcome.result : JsonNull.INSTANCE);
-                        if (setupOutcome.outBuffers != null && !setupOutcome.outBuffers.isEmpty()) {
-                            stepOut.add("out_buffers", setupOutcome.outBuffers);
-                        }
-                        stepOut.add("error", JsonNull.INSTANCE);
-                        setupResults.add(stepOut);
-                        if (vm != null) {
-                            registeredNatives = collectRegisteredNatives(vm, module);
-                        }
-                    } catch (Throwable setupErr) {
-                        if (setupErr instanceof UnsupportedOperationException && faultCapture.missingJniException != null) {
-                            response.add("setup_results", setupResults);
-                            throw (UnsupportedOperationException) setupErr;
-                        }
-                        String errMsg = safeMsg(setupErr);
-                        stepOut.addProperty("ok", false);
-                        stepOut.add("return_value", JsonNull.INSTANCE);
-                        stepOut.addProperty("error", errMsg);
-                        if (setupErr instanceof JniFaultException || faultCapture.hasJniFault()) {
-                            stepOut.addProperty("status", "jni_fault");
-                            setupResults.add(stepOut);
-                            response.add("setup_results", setupResults);
-                            response.addProperty("failed_setup_index", i);
-                            return buildJniFaultResponse(
-                                    response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                                    faultCapture, budgetTracker, hasInsnCounting, "setup_calls[" + i + "]",
-                                    errMsg, startNs
-                            );
-                        }
-                        setupResults.add(stepOut);
-                        if (stopOnSetupError) {
-                            setupFailed = true;
-                            failedSetupIndex = i;
-                            failedSetupError = errMsg;
-                            failedSetupThrowable = setupErr;
-                            break;
+                        JsonObject callObj = itemEl.getAsJsonObject();
+                        String setupEntry = getString(callObj, "entry", null);
+                        stepOut.addProperty("entry", setupEntry != null ? setupEntry : "");
+                        if (setupEntry == null || setupEntry.isBlank()) {
+                            errMsg = "setup_calls[" + i + "] missing required field: entry";
+                        } else {
+                            JsonArray setupArgs = callObj.has("call_args") && callObj.get("call_args").isJsonArray() ? callObj.getAsJsonArray("call_args")
+                                    : (callObj.has("args") && callObj.get("args").isJsonArray() ? callObj.getAsJsonArray("args") : new JsonArray());
+                            boolean setupIsStatic = !hasNonNull(callObj, "is_static") || callObj.get("is_static").getAsBoolean();
+                            boolean setupThumb = hasNonNull(callObj, "thumb") ? callObj.get("thumb").getAsBoolean() : thumbEntry;
+                            try {
+                                InvokeOutcome so = invokeEntry(emulator, vm, module, platform, setupEntry, setupArgs, setupIsStatic,
+                                        registeredNatives, jobAddressSpace, jobGhidraImageBase, new CallOptions(faultCapture, setupThumb, null, null));
+                                stepOut.addProperty("ok", true);
+                                stepOut.add("return_value", so.result != null ? so.result : JsonNull.INSTANCE);
+                                if (so.outBuffers != null && !so.outBuffers.isEmpty()) stepOut.add("out_buffers", so.outBuffers);
+                                stepOut.add("error", JsonNull.INSTANCE);
+                                setupResults.add(stepOut);
+                                if (vm != null) registeredNatives = collectRegisteredNatives(vm, module);
+                                continue;
+                            } catch (Throwable setupErr) {
+                                if (setupErr instanceof UnsupportedOperationException uoe && faultCapture.missingJniException != null) {
+                                    response.add("setup_results", setupResults); throw uoe;
+                                }
+                                errMsg = safeMsg(setupErr);
+                                failedSetupThrowable = setupErr;
+                                if (setupErr instanceof JniFaultException || faultCapture.hasJniFault()) {
+                                    stepOut.addProperty("ok", false); stepOut.add("return_value", JsonNull.INSTANCE);
+                                    stepOut.addProperty("error", errMsg); stepOut.addProperty("status", "jni_fault");
+                                    setupResults.add(stepOut); response.add("setup_results", setupResults); response.addProperty("failed_setup_index", i);
+                                    return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                                            faultCapture, budgetTracker, hasInsnCounting, "setup_calls[" + i + "]", errMsg, j.startNs());
+                                }
+                            }
                         }
                     }
+                    stepOut.addProperty("ok", false); stepOut.add("return_value", JsonNull.INSTANCE); stepOut.addProperty("error", errMsg);
+                    setupResults.add(stepOut);
+                    if (stopOnSetupError) { setupFailed = true; failedSetupIndex = i; failedSetupError = errMsg; break; }
                 }
-
                 response.add("setup_results", setupResults);
                 if (setupFailed) {
-                    executionPhase = "setup_fault";
-                    response.addProperty("execution_phase", executionPhase);
-                    if (vm != null) {
-                        response.add("registered_natives", extractRegisteredNatives(vm, module));
-                    }
-                    if (isIndirectBranchMode) {
-                        attachIndirectBranchTelemetry(response, indirectCollector);
-                    }
-                    if (faultCapture.captured || "unicorn2".equals(backendChoice)) {
-                        attachFaultTelemetry(response, emulator, module, faultCapture, failedSetupThrowable);
-                    }
-                    attachJniTelemetry(response, ruleJni);
-                    attachHookTelemetry(response, hookRuntime);
-                    response.add("dirty_regions", new JsonArray());
-                    response.addProperty("dirty_regions_truncated", false);
-                    response.add("extracted_strings", new JsonArray());
-                    attachInsnsExecuted(response, budgetTracker, hasInsnCounting);
-                    response.addProperty("duration_ms", elapsedMs(startNs));
-                    response.addProperty("ok", false);
-                    response.addProperty("status", "setup_fault");
-                    response.addProperty("failed_setup_index", failedSetupIndex);
-                    response.addProperty("error", failedSetupError);
-                    return response;
+                    response.add("dirty_regions", new JsonArray()); response.addProperty("dirty_regions_truncated", false);
+                    response.add("extracted_strings", new JsonArray()); response.addProperty("failed_setup_index", failedSetupIndex);
+                    return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                            budgetTracker, hasInsnCounting, "setup_fault", "setup_fault", failedSetupError,
+                            true, faultCapture.captured || "unicorn2".equals(backendChoice), failedSetupThrowable, j.startNs());
                 }
-                if (!setupCalls.isEmpty()) {
-                    executionPhase = "post_setup";
-                    faultCapture.currentPhase = executionPhase;
-                }
+                if (!setupCalls.isEmpty()) { executionPhase = "post_setup"; faultCapture.currentPhase = executionPhase; }
             }
 
-            // Reset entry instruction counter before entering target entry so heavy .init_array / JNI_OnLoad
-            // never starves max_insns or fold_trace.
-            if (resetCounterAtEntry
-                    && !timedOut.get() && !insnLimitHit.get() && !faultCapture.hasJniFault()
-                    && (indirectCollector == null || !indirectCollector.isStopped())) {
-                budgetTracker.enterEntryPhase();
-            }
+            boolean canContinue = !timedOut.get() && !insnLimitHit.get() && !faultCapture.hasJniFault()
+                    && (indirectCollector == null || !indirectCollector.isStopped());
+            if (resetCounterAtEntry && canContinue) budgetTracker.enterEntryPhase();
 
-            // Install post-init standard trace hook right before invoking user's entry
-            if (isUnicorn && isStandardTrace && !traceIncludeInit
-                    && !timedOut.get() && !insnLimitHit.get()
-                    && (indirectCollector == null || !indirectCollector.isStopped())) {
-                UnHook prevHook = preInitInsnHookRef.getAndSet(null);
-                if (prevHook != null) {
-                    try {
-                        prevHook.unhook();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                installStandardTraceHook(
-                        emulator, module, budgetTracker, traceEntries, maxTraceEntries,
-                        standardTraceTruncated, true, null
-                );
+            if (isUnicorn && isStandardTrace && !traceIncludeInit && canContinue) {
+                UnHook prev = preInitInsnHookRef.getAndSet(null);
+                if (prev != null) { try { prev.unhook(); } catch (Throwable ignored) {} }
+                installStandardTraceHook(emulator, module, budgetTracker, traceEntries, maxTraceEntries, standardTraceTruncated, true, null);
                 hasInsnCounting = true;
             }
 
-            // pre_state / memory_writes: applied once, after init + setup_calls and before the entry (and before the
-            // batch_oracle isolation snapshot, so every row starts from the same caller-defined state).
             JsonObject preRegisters = getPreStateRegisters(spec);
             JsonArray memoryWrites = collectMemoryWrites(spec);
             if (!memoryWrites.isEmpty() && !timedOut.get() && !insnLimitHit.get()) {
-                response.add("memory_writes_applied", applyMemoryWrites(
-                        memoryWrites, emulator, module, platform, jobAddressSpace, jobGhidraImageBase
-                ));
+                response.add("memory_writes_applied", applyMemoryWrites(memoryWrites, emulator, module, platform, jobAddressSpace, jobGhidraImageBase));
             }
-            // Declarative native_hooks are installed after init/setup so they only observe the main action
             hookRuntime = installNativeHooks(spec, emulator, module, platform, jobAddressSpace, jobGhidraImageBase);
             CallOptions mainCallOpts = new CallOptions(faultCapture, thumbEntry, deferredBlocks, preRegisters);
+            List<RegionSnapshot> preEntryWritableSnapshots = (captureDirtyForAction && canContinue)
+                    ? snapshotWritableModuleRegions(emulator.getBackend(), module, maxDumpBytes) : null;
 
-            // Optional pre-entry snapshot of writable loaded module regions for capture_dirty on call / batch_oracle / trace
-            List<RegionSnapshot> preEntryWritableSnapshots = null;
-            if (captureDirtyForAction
-                    && !timedOut.get() && !insnLimitHit.get()
-                    && (indirectCollector == null || !indirectCollector.isStopped())) {
-                preEntryWritableSnapshots = snapshotWritableModuleRegions(
-                        emulator.getBackend(), module, maxDumpBytes
-                );
-            }
-
-            // Dispatch action
-            if (!timedOut.get() && !insnLimitHit.get() && !faultCapture.hasJniFault()
-                    && (indirectCollector == null || !indirectCollector.isStopped())) {
+            if (canContinue) {
                 faultCapture.currentPhase = "entry";
-                boolean isStatic = !spec.has("is_static") || spec.get("is_static").isJsonNull()
-                        || spec.get("is_static").getAsBoolean();
+                boolean isStatic = !hasNonNull(spec, "is_static") || spec.get("is_static").getAsBoolean();
                 switch (action) {
-                    case "unpack":
-                    case "dump":
-                    case "resolve_indirect":
-                        if (entry != null && !entry.isBlank()) {
-                            JsonArray entryArgs = spec.has("args") && spec.get("args").isJsonArray()
-                                    ? spec.getAsJsonArray("args") : new JsonArray();
-                            InvokeOutcome outcome = invokeEntry(
-                                    emulator, vm, module, platform, entry, entryArgs, isStatic, registeredNatives,
-                                    jobAddressSpace, jobGhidraImageBase, mainCallOpts
-                            );
-                            response.add("result", outcome.result);
-                            if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) {
-                                response.add("out_buffers", outcome.outBuffers);
-                            }
-                            if (outcome.materializedArgs() != null) {
-                                response.add("materialized_args", outcome.materializedArgs());
-                            }
-                            executionPhase = "post_call";
-                        }
-                        break;
-                    case "call":
-                    case "trace": {
+                    case "unpack", "dump", "resolve_indirect", "call", "trace" -> {
+                        boolean entryRequired = ("call".equals(action) || "trace".equals(action)) && !isIndirectBranchMode;
                         if (entry == null || entry.isBlank()) {
-                            if (isIndirectBranchMode) {
-                                break;
-                            }
-                            throw new IllegalArgumentException("Action '" + action + "' requires 'entry'");
+                            if (entryRequired) throw new IllegalArgumentException("Action '" + action + "' requires 'entry'");
+                            break;
                         }
-                        JsonArray callArgs = spec.has("args") && spec.get("args").isJsonArray()
-                                ? spec.getAsJsonArray("args")
-                                : new JsonArray();
-                        InvokeOutcome outcome = invokeEntry(
-                                emulator, vm, module, platform, entry, callArgs, isStatic, registeredNatives,
-                                jobAddressSpace, jobGhidraImageBase, mainCallOpts
-                        );
-                        response.add("result", outcome.result);
-                        if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) {
-                            response.add("out_buffers", outcome.outBuffers);
-                        }
-                        if (outcome.materializedArgs() != null) {
-                            response.add("materialized_args", outcome.materializedArgs());
-                        }
+                        JsonArray callArgs = spec.has("args") && spec.get("args").isJsonArray() ? spec.getAsJsonArray("args") : new JsonArray();
+                        attachInvokeResult(response, invokeEntry(emulator, vm, module, platform, entry, callArgs, isStatic,
+                                registeredNatives, jobAddressSpace, jobGhidraImageBase, mainCallOpts));
                         executionPhase = "post_call";
-                        break;
                     }
-                    case "batch_oracle": {
-                        if (entry == null || entry.isBlank()) {
-                            throw new IllegalArgumentException("Action 'batch_oracle' requires 'entry'");
-                        }
-                        JsonArray batchArgs = spec.has("batch_args") && spec.get("batch_args").isJsonArray()
-                                ? spec.getAsJsonArray("batch_args")
-                                : new JsonArray();
-                        if (batchArgs.size() > MAX_BATCH_ARGS) {
-                            throw new IllegalArgumentException(
-                                    "batch_args exceeds maximum allowed rows (" + MAX_BATCH_ARGS + "): " + batchArgs.size()
-                            );
-                        }
-                        JsonArray batchResults = new JsonArray();
+                    case "batch_oracle" -> {
+                        if (entry == null || entry.isBlank()) throw new IllegalArgumentException("Action 'batch_oracle' requires 'entry'");
+                        JsonArray batchArgs = spec.has("batch_args") && spec.get("batch_args").isJsonArray() ? spec.getAsJsonArray("batch_args") : new JsonArray();
+                        if (batchArgs.size() > MAX_BATCH_ARGS) throw new IllegalArgumentException("batch_args exceeds maximum allowed rows (" + MAX_BATCH_ARGS + "): " + batchArgs.size());
                         String isolation = getString(spec, "batch_isolation", "snapshot").trim().toLowerCase(Locale.ROOT);
                         if (!"snapshot".equals(isolation) && !"none".equals(isolation)) {
-                            throw new IllegalArgumentException(
-                                    "Unsupported batch_isolation '" + isolation + "' (expected snapshot or none)"
-                            );
+                            throw new IllegalArgumentException("Unsupported batch_isolation '" + isolation + "' (expected snapshot or none)");
                         }
-                        List<MemSnapshot> batchSnapshot = null;
                         boolean[] snapTruncated = new boolean[1];
-                        int restoreFailures = 0;
-                        if ("snapshot".equals(isolation) && batchArgs.size() > 1) {
-                            long capMb = clamp(
-                                    getLongWithFallback(limitsObj, spec, "batch_snapshot_mb", DEFAULT_BATCH_SNAPSHOT_MB),
-                                    1L, MAX_BATCH_SNAPSHOT_MB
-                            );
-                            batchSnapshot = snapshotWritableMemory(emulator, module, capMb * 1024L * 1024L, snapTruncated);
-                        }
+                        List<MemSnapshot> batchSnapshot = ("snapshot".equals(isolation) && batchArgs.size() > 1)
+                                ? snapshotWritableMemory(emulator, module,
+                                        clamp(getLongWithFallback(limitsObj, spec, "batch_snapshot_mb", DEFAULT_BATCH_SNAPSHOT_MB), 1L, MAX_BATCH_SNAPSHOT_MB) * 1024L * 1024L,
+                                        snapTruncated) : null;
+                        JsonArray batchResults = new JsonArray();
+                        int restoreFailures = 0, rowIndex = 0;
                         JsonElement row0Result = null;
                         Map<Integer, byte[]> row0Bufs = new LinkedHashMap<>();
                         boolean row0Ok = false;
-                        int rowIndex = 0;
                         for (JsonElement item : batchArgs) {
-                            if (timedOut.get() || insnLimitHit.get()) {
-                                break;
-                            }
-                            if (batchSnapshot != null && rowIndex > 0) {
-                                restoreFailures += restoreWritableMemory(emulator.getBackend(), batchSnapshot);
-                            }
-                            if (hookRuntime != null) {
-                                hookRuntime.currentRow = rowIndex;
-                            }
+                            if (timedOut.get() || insnLimitHit.get()) break;
+                            if (batchSnapshot != null && rowIndex > 0) restoreFailures += restoreWritableMemory(emulator.getBackend(), batchSnapshot);
+                            if (hookRuntime != null) hookRuntime.currentRow = rowIndex;
                             JsonArray rowArgs = item.isJsonArray() ? item.getAsJsonArray() : singleElementArray(item);
-                            JsonObject rowOut = new JsonObject();
-                            rowOut.addProperty("row", rowIndex);
+                            JsonObject rowOut = new JsonObject(); rowOut.addProperty("row", rowIndex);
                             try {
-                                InvokeOutcome outcome = invokeEntry(
-                                        emulator, vm, module, platform, entry, rowArgs, isStatic, registeredNatives,
-                                        jobAddressSpace, jobGhidraImageBase,
-                                        new CallOptions(faultCapture, thumbEntry, null, preRegisters)
-                                );
+                                InvokeOutcome outcome = invokeEntry(emulator, vm, module, platform, entry, rowArgs, isStatic,
+                                        registeredNatives, jobAddressSpace, jobGhidraImageBase, new CallOptions(faultCapture, thumbEntry, null, preRegisters));
                                 rowOut.addProperty("ok", true);
-                                rowOut.add("result", outcome.result);
-                                if (outcome.outBuffers != null && !outcome.outBuffers.isEmpty()) {
-                                    rowOut.add("out_buffers", outcome.outBuffers);
-                                }
-                                if (outcome.materializedArgs() != null) {
-                                    rowOut.add("materialized_args", outcome.materializedArgs());
-                                }
+                                attachInvokeResult(rowOut, outcome);
                                 Map<Integer, byte[]> rowBufs = outBufferBytes(outcome.outBuffers);
                                 if (rowIndex == 0) {
-                                    row0Result = outcome.result;
-                                    row0Bufs = rowBufs;
-                                    row0Ok = true;
-                                    JsonObject baseline = new JsonObject();
-                                    baseline.addProperty("baseline", true);
+                                    row0Result = outcome.result; row0Bufs = rowBufs; row0Ok = true;
+                                    JsonObject baseline = new JsonObject(); baseline.addProperty("baseline", true);
                                     rowOut.add("diff_from_row0", baseline);
                                 } else {
-                                    // Always attach (even when row 0 faulted or produced no out buffers)
                                     JsonObject d = diffFromRow0(row0Result, row0Bufs, outcome.result, rowBufs);
-                                    if (!row0Ok) {
-                                        d.addProperty("baseline_ok", false);
-                                    }
+                                    if (!row0Ok) d.addProperty("baseline_ok", false);
                                     rowOut.add("diff_from_row0", d);
                                 }
                             } catch (Throwable rowErr) {
-                                if (rowErr instanceof UnsupportedOperationException && faultCapture.missingJniException != null) {
-                                    throw (UnsupportedOperationException) rowErr;
-                                }
-                                rowOut.addProperty("ok", false);
-                                rowOut.addProperty("error", safeMsg(rowErr));
+                                if (rowErr instanceof UnsupportedOperationException uoe && faultCapture.missingJniException != null) throw uoe;
+                                rowOut.addProperty("ok", false); rowOut.addProperty("error", safeMsg(rowErr));
                                 if (rowErr instanceof JniFaultException || faultCapture.hasJniFault()) {
                                     rowOut.addProperty("status", "jni_fault");
-                                    batchResults.add(rowOut);
-                                    response.add("batch_results", batchResults);
-                                    throw (rowErr instanceof JniFaultException jfe)
-                                            ? jfe
-                                            : new JniFaultException("JNI fault in batch_oracle row " + rowIndex
-                                                    + ": " + faultCapture.jniFaultReason);
+                                    batchResults.add(rowOut); response.add("batch_results", batchResults);
+                                    throw (rowErr instanceof JniFaultException jfe) ? jfe
+                                            : new JniFaultException("JNI fault in batch_oracle row " + rowIndex + ": " + faultCapture.jniFaultReason);
                                 }
-                                if (rowErr instanceof NativeFaultException) {
-                                    rowOut.addProperty("status", "sample_fault");
-                                }
+                                if (rowErr instanceof NativeFaultException) rowOut.addProperty("status", "sample_fault");
                             }
-                            batchResults.add(rowOut);
-                            rowIndex++;
+                            batchResults.add(rowOut); rowIndex++;
                         }
-                        if (hookRuntime != null) {
-                            hookRuntime.currentRow = -1;
-                        }
+                        if (hookRuntime != null) hookRuntime.currentRow = -1;
                         response.add("batch_results", batchResults);
-                        JsonObject iso = new JsonObject();
-                        iso.addProperty("mode", isolation);
+                        JsonObject iso = new JsonObject(); iso.addProperty("mode", isolation);
                         if (batchSnapshot != null) {
-                            long snapBytes = 0L;
-                            for (MemSnapshot s : batchSnapshot) {
-                                snapBytes += s.data().length;
-                            }
                             iso.addProperty("regions", batchSnapshot.size());
-                            iso.addProperty("bytes", snapBytes);
+                            iso.addProperty("bytes", batchSnapshot.stream().mapToLong(s -> s.data().length).sum());
                             iso.addProperty("truncated", snapTruncated[0]);
                             iso.addProperty("restore_failures", restoreFailures);
-                            iso.addProperty("note", "writable guest memory restored before each row; "
-                                    + "Java-side DVM objects and mappings created by earlier rows persist");
+                            iso.addProperty("note", "writable guest memory restored before each row; Java-side DVM objects and mappings created by earlier rows persist");
                         }
                         response.add("batch_isolation", iso);
                         executionPhase = "post_call";
-                        break;
                     }
-                    default:
-                        throw new IllegalArgumentException("Unknown action: " + action);
+                    default -> throw new IllegalArgumentException("Unknown action: " + action);
                 }
             }
 
             response.addProperty("execution_phase", executionPhase);
+            if (vm != null) response.add("registered_natives", extractRegisteredNatives(vm, module));
 
-            // Capture RegisterNatives for Android targets
-            if (vm != null) {
-                response.add("registered_natives", extractRegisteredNatives(vm, module));
-            }
-
-            // Capture post-execution memory snapshot for unpack / dump, or post-entry diff when capture_dirty=true
             boolean dumpFailed = false;
             if (needsModuleSnapshot) {
                 byte[] afterSnapshot = safeReadMemoryPages(emulator.getBackend(), module, module.base, snapshotLen);
                 boolean[] dirtyTruncated = new boolean[1];
-                List<JsonObject> dirtyRegions = computeDirtyRegions(
-                        beforeSnapshot, afterSnapshot, module.base, dirtyTruncated
-                );
-                if ("unpack".equals(action) && !dirtyRegions.isEmpty()) {
-                    attachInlineDirtyBytesIfEligible(spec, dirtyRegions, afterSnapshot);
-                }
+                List<JsonObject> dirtyRegions = computeDirtyRegions(beforeSnapshot, afterSnapshot, module.base, dirtyTruncated);
+                if ("unpack".equals(action) && !dirtyRegions.isEmpty()) attachInlineDirtyBytesIfEligible(spec, dirtyRegions, afterSnapshot);
                 response.add("dirty_regions", toJsonArray(dirtyRegions));
                 response.addProperty("dirty_regions_truncated", dirtyTruncated[0]);
-
-                List<String> extractedStrings = extractPrintableStrings(beforeSnapshot, afterSnapshot, dirtyRegions);
-                JsonArray stringsArr = new JsonArray();
-                for (String s : extractedStrings) {
-                    stringsArr.add(s);
-                }
-                response.add("extracted_strings", stringsArr);
-
+                response.add("extracted_strings", toStringArray(extractPrintableStrings(beforeSnapshot, afterSnapshot, dirtyRegions)));
                 if ("dump".equals(action) && hasDumpAddressOrSize(spec)) {
                     long dumpAddr = resolveDumpAddress(spec, module, platform);
-                    int dumpSize = resolveDumpSize(spec, module, dumpAddr, maxDumpBytes);
-                    byte[] dumpBytes = safeReadMemoryPages(emulator.getBackend(), module, dumpAddr, dumpSize);
-                    response.addProperty("dump_address", String.format("0x%x", dumpAddr));
-                    if (dumpBytes.length == 0) {
-                        dumpFailed = true;
-                    } else {
-                        writeOutboxDump(response, outboxDir, targetFile.getName(), dumpBytes);
-                    }
+                    byte[] dumpBytes = safeReadMemoryPages(emulator.getBackend(), module, dumpAddr, resolveDumpSize(spec, module, dumpAddr, maxDumpBytes));
+                    response.addProperty("dump_address", hex(dumpAddr));
+                    if (dumpBytes.length == 0) dumpFailed = true;
+                    else writeOutboxDump(response, j.outboxDir(), j.targetFile().getName(), dumpBytes);
                 } else {
-                    response.addProperty("dump_address", String.format("0x%x", module.base));
-                    if ("dump".equals(action) && afterSnapshot.length == 0) {
-                        dumpFailed = true;
-                    } else {
-                        writeOutboxDump(response, outboxDir, targetFile.getName(), afterSnapshot);
-                    }
+                    response.addProperty("dump_address", hex(module.base));
+                    if ("dump".equals(action) && afterSnapshot.length == 0) dumpFailed = true;
+                    else writeOutboxDump(response, j.outboxDir(), j.targetFile().getName(), afterSnapshot);
                 }
-            } else if (captureDirtyForAction
-                    && preEntryWritableSnapshots != null && !preEntryWritableSnapshots.isEmpty()) {
+            } else if (captureDirtyForAction && preEntryWritableSnapshots != null && !preEntryWritableSnapshots.isEmpty()) {
                 boolean[] dirtyTruncated = new boolean[1];
                 List<String> extractedStrings = new ArrayList<>();
-                List<JsonObject> dirtyRegions = diffWritableRegionSnapshots(
-                        spec, emulator.getBackend(), module, preEntryWritableSnapshots,
-                        dirtyTruncated, extractedStrings
-                );
+                List<JsonObject> dirtyRegions = diffWritableRegionSnapshots(spec, emulator.getBackend(), module, preEntryWritableSnapshots, dirtyTruncated, extractedStrings);
                 response.add("dirty_regions", toJsonArray(dirtyRegions));
                 response.addProperty("dirty_regions_truncated", dirtyTruncated[0]);
-
-                JsonArray stringsArr = new JsonArray();
-                for (String s : extractedStrings) {
-                    stringsArr.add(s);
-                }
-                response.add("extracted_strings", stringsArr);
+                response.add("extracted_strings", toStringArray(extractedStrings));
             } else {
-                response.add("dirty_regions", new JsonArray());
-                response.addProperty("dirty_regions_truncated", false);
+                response.add("dirty_regions", new JsonArray()); response.addProperty("dirty_regions_truncated", false);
                 response.add("extracted_strings", new JsonArray());
             }
 
-            // Optional post-call memory dump when dump_address (and optional dump_size) is specified on call
-            if ("call".equals(action)
-                    && (hasNonNull(spec, "dump_address") || hasNonNull(spec, "address"))
-                    && !timedOut.get() && !insnLimitHit.get()) {
+            if ("call".equals(action) && (hasNonNull(spec, "dump_address") || hasNonNull(spec, "address")) && !timedOut.get() && !insnLimitHit.get()) {
                 long dumpAddr = resolveDumpAddress(spec, module, platform);
-                int dumpSize = resolveDumpSize(spec, module, dumpAddr, maxDumpBytes);
-                byte[] dumpBytes = safeReadMemoryPages(emulator.getBackend(), module, dumpAddr, dumpSize);
-                response.addProperty("dump_address", String.format("0x%x", dumpAddr));
+                byte[] dumpBytes = safeReadMemoryPages(emulator.getBackend(), module, dumpAddr, resolveDumpSize(spec, module, dumpAddr, maxDumpBytes));
+                response.addProperty("dump_address", hex(dumpAddr));
                 if (dumpBytes.length == 0) {
                     response.addProperty("dump_status", "empty_or_unmapped");
                     response.addProperty("dump_size", 0);
                 } else {
-                    writeOutboxDump(response, outboxDir, targetFile.getName(), dumpBytes);
+                    writeOutboxDump(response, j.outboxDir(), j.targetFile().getName(), dumpBytes);
                     int hexLen = Math.min(dumpBytes.length, MAX_DUMP_HEX_BYTES);
-                    byte[] hexSlice = (hexLen == dumpBytes.length)
-                            ? dumpBytes
-                            : Arrays.copyOf(dumpBytes, hexLen);
+                    byte[] hexSlice = hexLen == dumpBytes.length ? dumpBytes : Arrays.copyOf(dumpBytes, hexLen);
                     response.addProperty("dump_hex", bytesToHex(hexSlice));
-                    if (dumpBytes.length > MAX_DUMP_HEX_BYTES) {
-                        response.addProperty("dump_hex_truncated", true);
-                    }
+                    if (dumpBytes.length > MAX_DUMP_HEX_BYTES) response.addProperty("dump_hex_truncated", true);
                     response.addProperty("dump_status", "ok");
                 }
             }
 
-            if (hasNonNull(spec, "dump_relocated_data") && spec.get("dump_relocated_data").isJsonPrimitive()
-                    && spec.get("dump_relocated_data").getAsBoolean()) {
-                response.add("relocation_overlay", dumpRelocationOverlay(
-                        emulator, module, memory.getLoadedModules(), jobGhidraImageBase
-                ));
+            if (hasNonNull(spec, "dump_relocated_data") && spec.get("dump_relocated_data").isJsonPrimitive() && spec.get("dump_relocated_data").getAsBoolean()) {
+                response.add("relocation_overlay", dumpRelocationOverlay(emulator, module, memory.getLoadedModules(), jobGhidraImageBase));
             }
-            if (hasNonNull(spec, "read_memory")) {
-                response.add("memory_reads", executeReadMemory(spec, emulator.getBackend(), module, platform));
-            }
-            // Temp arg blocks of the main call stay alive until read_memory has observed them
+            if (hasNonNull(spec, "read_memory")) response.add("memory_reads", executeReadMemory(spec, emulator.getBackend(), module, platform));
             freeBlocks(deferredBlocks);
-            attachHookTelemetry(response, hookRuntime);
 
-            if (isIndirectBranchMode) {
-                attachIndirectBranchTelemetry(response, indirectCollector);
-            } else if ("trace".equals(action)) {
+            if (isIndirectBranchMode) attachIndirectBranchTelemetry(response, indirectCollector);
+            else if ("trace".equals(action)) {
                 response.add("trace", toJsonArray(traceEntries));
-                response.addProperty(
-                        "trace_truncated",
-                        standardTraceTruncated.get() || traceEntries.size() >= maxTraceEntries
-                );
+                response.addProperty("trace_truncated", standardTraceTruncated.get() || traceEntries.size() >= maxTraceEntries);
             }
 
             attachJniTelemetry(response, ruleJni);
             attachHookTelemetry(response, hookRuntime);
             attachInsnsExecuted(response, budgetTracker, hasInsnCounting);
-            if (detEnv != null) {
-                response.add("deterministic_env_applied", detEnv.toJson());
-            }
-            response.addProperty("duration_ms", elapsedMs(startNs));
+            if (detEnv != null) response.add("deterministic_env_applied", detEnv.toJson());
+            response.addProperty("duration_ms", elapsedMs(j.startNs()));
 
-            if (faultCapture.missingJniException != null) {
-                throw faultCapture.missingJniException;
-            }
+            if (faultCapture.missingJniException != null) throw faultCapture.missingJniException;
             if (faultCapture.hasJniFault()) {
-                return buildJniFaultResponse(
-                        response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                        faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                        "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, startNs
-                );
+                return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                        faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, j.startNs());
             }
             if (timedOut.get()) {
-                response.addProperty("ok", false);
-                response.addProperty("status", "timeout");
-                response.addProperty("error", "Emulation timed out after " + timeoutMs + " ms");
+                response.addProperty("ok", false); response.addProperty("status", "timeout");
+                response.addProperty("error", "Emulation timed out after " + j.timeoutMs() + " ms");
             } else if (budgetTracker.initLimitHit.get()) {
-                response.addProperty("ok", false);
-                response.addProperty("status", "init_insn_limit");
-                String targetNote = (entry != null && !entry.isBlank())
-                        ? "; target entry '" + entry + "' was not reached"
-                        : "; target entry was not reached";
-                response.addProperty(
-                        "error",
-                        "Init instruction limit reached (" + initMaxInsns + ") during " + executionPhase + targetNote
-                );
+                response.addProperty("ok", false); response.addProperty("status", "init_insn_limit");
+                response.addProperty("error", "Init instruction limit reached (" + j.initMaxInsns() + ") during " + executionPhase
+                        + ((entry != null && !entry.isBlank()) ? "; target entry '" + entry + "' was not reached" : "; target entry was not reached"));
             } else if (insnLimitHit.get()) {
-                response.addProperty("ok", false);
-                response.addProperty("status", "insn_limit");
-                response.addProperty("error", "Instruction limit reached: " + maxInsns);
+                response.addProperty("ok", false); response.addProperty("status", "insn_limit");
+                response.addProperty("error", "Instruction limit reached: " + j.maxInsns());
             } else if (dumpFailed) {
-                response.addProperty("ok", false);
-                response.addProperty("status", "sample_fault");
+                response.addProperty("ok", false); response.addProperty("status", "sample_fault");
                 response.addProperty("error", "dump_read_empty_or_unmapped");
             } else {
-                response.addProperty("ok", true);
-                response.addProperty("status", "ok");
+                response.addProperty("ok", true); response.addProperty("status", "ok");
             }
             return response;
-
         } catch (JniFaultException jfe) {
-            return buildJniFaultResponse(
-                    response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                    faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                    jfe.getMessage(), startNs
-            );
+            return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                    faultCapture, budgetTracker, hasInsnCounting, executionPhase, jfe.getMessage(), j.startNs());
         } catch (UnsupportedOperationException e) {
-            response.addProperty("execution_phase", executionPhase);
-            if (vm != null && module != null) {
-                response.add("registered_natives", extractRegisteredNatives(vm, module));
-            }
-            if (indirectCollector != null) {
-                attachIndirectBranchTelemetry(response, indirectCollector);
-            }
-            attachJniTelemetry(response, ruleJni);
-            attachHookTelemetry(response, hookRuntime);
-            response.addProperty("ok", false);
-            response.addProperty("status", "missing_jni");
-            response.addProperty("error", safeMsg(e));
-            attachInsnsExecuted(response, budgetTracker, hasInsnCounting);
-            response.addProperty("duration_ms", elapsedMs(startNs));
-            return response;
+            return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                    budgetTracker, hasInsnCounting, executionPhase, "missing_jni", safeMsg(e), true, false, null, j.startNs());
         } catch (IllegalArgumentException e) {
-            response.addProperty("execution_phase", executionPhase);
-            attachJniTelemetry(response, ruleJni);
-            attachHookTelemetry(response, hookRuntime);
-            response.addProperty("ok", false);
-            response.addProperty("status", "invalid_request");
-            response.addProperty("error", safeMsg(e));
-            response.addProperty("duration_ms", elapsedMs(startNs));
-            return response;
+            return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                    budgetTracker, hasInsnCounting, executionPhase, "invalid_request", safeMsg(e), false, false, null, j.startNs());
         } catch (BackendException be) {
             if (faultCapture.hasJniFault()) {
-                return buildJniFaultResponse(
-                        response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                        faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                        "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, startNs
-                );
+                return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                        faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, j.startNs());
             }
-            // Re-throw under dynarmic so execute() can auto-fallback to unicorn2 when backend="auto"
-            if ("dynarmic".equals(backendChoice)) {
-                throw be;
-            }
-            response.addProperty("execution_phase", executionPhase);
-            if (vm != null && module != null) {
-                response.add("registered_natives", extractRegisteredNatives(vm, module));
-            }
-            if (indirectCollector != null) {
-                attachIndirectBranchTelemetry(response, indirectCollector);
-            }
-            attachFaultTelemetry(response, emulator, module, faultCapture, be);
-            attachJniTelemetry(response, ruleJni);
-            attachHookTelemetry(response, hookRuntime);
-            response.addProperty("ok", false);
-            response.addProperty("status", timedOut.get() ? "timeout" : "sample_fault");
-            response.addProperty("error", safeMsg(be));
-            attachInsnsExecuted(response, budgetTracker, hasInsnCounting);
-            response.addProperty("duration_ms", elapsedMs(startNs));
-            return response;
+            if ("dynarmic".equals(backendChoice)) throw be;
+            return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                    budgetTracker, hasInsnCounting, executionPhase, timedOut.get() ? "timeout" : "sample_fault", safeMsg(be),
+                    true, true, be, j.startNs());
         } catch (Throwable t) {
             if (faultCapture.hasJniFault() || (module != null && isJniThrowable(t))) {
-                if (!faultCapture.hasJniFault()) {
-                    faultCapture.recordJniFault(emulator, t, 2, 0);
-                }
-                return buildJniFaultResponse(
-                        response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                        faultCapture, budgetTracker, hasInsnCounting, executionPhase,
-                        "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, startNs
-                );
+                if (!faultCapture.hasJniFault()) faultCapture.recordJniFault(emulator, t, 2, 0);
+                return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                        faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, j.startNs());
             }
-            response.addProperty("execution_phase", executionPhase);
-            if (vm != null && module != null) {
-                response.add("registered_natives", extractRegisteredNatives(vm, module));
-            }
-            if (indirectCollector != null) {
-                attachIndirectBranchTelemetry(response, indirectCollector);
-            }
-            if (faultCapture.captured || "unicorn2".equals(backendChoice)) {
-                attachFaultTelemetry(response, emulator, module, faultCapture, t);
-            }
-            attachJniTelemetry(response, ruleJni);
-            attachHookTelemetry(response, hookRuntime);
-            response.addProperty("ok", false);
-            response.addProperty("status", timedOut.get() ? "timeout" : "sample_fault");
-            response.addProperty("error", safeMsg(t));
-            attachInsnsExecuted(response, budgetTracker, hasInsnCounting);
-            response.addProperty("duration_ms", elapsedMs(startNs));
-            return response;
+            return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                    budgetTracker, hasInsnCounting, executionPhase, timedOut.get() ? "timeout" : "sample_fault", safeMsg(t),
+                    true, faultCapture.captured || "unicorn2".equals(backendChoice), t, j.startNs());
         } finally {
             finished.set(true);
-            if (watchdogFuture != null) {
-                watchdogFuture.cancel(false);
-            }
+            if (watchdogFuture != null) watchdogFuture.cancel(false);
             ScheduledFuture<?> haltFuture = haltFutureRef.getAndSet(null);
-            if (haltFuture != null) {
-                haltFuture.cancel(false);
-            }
-            if (emulator != null) {
-                try {
-                    emulator.close();
-                } catch (IOException ignored) {
-                }
-            }
+            if (haltFuture != null) haltFuture.cancel(false);
+            if (emulator != null) { try { emulator.close(); } catch (IOException ignored) {} }
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
     // deterministic_env: generic entropy / wall-clock interception
-    // ---------------------------------------------------------------------------------------------
-
-    private static final long DEFAULT_DET_SEED = 0x5eed1234L;
-    private static final long DEFAULT_DET_EPOCH_SEC = 1_700_000_000L;
-    private static final int MAX_DET_FILL_BYTES = 1024 * 1024;
-    private static final int MAX_RELOC_SLOTS = 4096;
+    private static final long DEFAULT_DET_SEED = 0x5eed1234L, DEFAULT_DET_EPOCH_SEC = 1_700_000_000L;
+    private static final int MAX_DET_FILL_BYTES = 1024 * 1024, MAX_RELOC_SLOTS = 4096, MAX_SIBLING_LIBS = 16;
     private static final long MAX_RELOC_SCAN_BYTES = 64L * 1024L * 1024L;
     private static final List<String> DET_SYMBOLS = List.of(
             "arc4random", "arc4random_buf", "arc4random_uniform", "SecRandomCopyBytes",
             "getrandom", "getentropy", "rand", "random", "rand_r", "lrand48", "mrand48",
-            "time", "gettimeofday", "clock_gettime", "mach_absolute_time"
-    );
+            "time", "gettimeofday", "clock_gettime", "mach_absolute_time");
 
     static DeterministicEnv parseDeterministicEnv(JsonObject spec) {
-        if (!hasNonNull(spec, "deterministic_env")) {
-            return null;
-        }
+        if (!hasNonNull(spec, "deterministic_env")) return null;
         JsonElement el = spec.get("deterministic_env");
-        long seed = DEFAULT_DET_SEED;
-        long epoch = DEFAULT_DET_EPOCH_SEC;
+        long seed = DEFAULT_DET_SEED, epoch = DEFAULT_DET_EPOCH_SEC;
         if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isBoolean()) {
-            if (!el.getAsBoolean()) {
-                return null;
-            }
+            if (!el.getAsBoolean()) return null;
         } else if (el.isJsonObject()) {
             JsonObject o = el.getAsJsonObject();
-            if (hasNonNull(o, "enabled") && !o.get("enabled").getAsBoolean()) {
-                return null;
-            }
-            if (hasNonNull(o, "seed")) {
-                seed = parseAddressOrLong(o.get("seed"));
-            }
-            if (hasNonNull(o, "epoch_sec")) {
-                epoch = parseAddressOrLong(o.get("epoch_sec"));
-            }
+            if (hasNonNull(o, "enabled") && !o.get("enabled").getAsBoolean()) return null;
+            if (hasNonNull(o, "seed")) seed = parseAddressOrLong(o.get("seed"));
+            if (hasNonNull(o, "epoch_sec")) epoch = parseAddressOrLong(o.get("epoch_sec"));
         } else {
             throw new IllegalArgumentException("deterministic_env must be a boolean or an object {seed, epoch_sec}");
         }
         return new DeterministicEnv(seed, epoch);
     }
 
-    /**
-     * Replaces well-known entropy and wall-clock functions with deterministic SVC-backed stubs:
-     * (1) imports are redirected at symbol-resolution time via a {@link HookListener} (works on every backend
-     * and for symbols with no definition in the emulated environment, e.g. SecRandomCopyBytes), and
-     * (2) exported definitions in already-loaded modules are patched with an absolute-jump trampoline
-     * (or, when the function is too small to patch, a unicorn code hook), catching direct / intra-library calls.
-     * Every step is best-effort: absent symbols are simply skipped.
-     */
     static final class DeterministicEnv {
-        final long seed;
-        final long epochSec;
+        final long seed, epochSec;
         private long state;
         private final Map<String, UnidbgPointer> stubs = new HashMap<>();
         private final Set<String> hooked = new LinkedHashSet<>();
@@ -1425,13 +735,8 @@ public class UniversalHarness {
         private final Map<String, AtomicLong> hits = new LinkedHashMap<>();
         private final Set<Long> patchedAddrs = new HashSet<>();
 
-        DeterministicEnv(long seed, long epochSec) {
-            this.seed = seed;
-            this.epochSec = epochSec;
-            this.state = seed;
-        }
+        DeterministicEnv(long seed, long epochSec) { this.seed = seed; this.epochSec = epochSec; this.state = seed; }
 
-        /** SplitMix64. */
         synchronized long next() {
             state += 0x9E3779B97F4A7C15L;
             long z = state;
@@ -1442,114 +747,61 @@ public class UniversalHarness {
 
         byte[] bytes(int n) {
             byte[] out = new byte[n];
-            int i = 0;
-            while (i < n) {
+            for (int i = 0; i < n; ) {
                 long v = next();
-                for (int k = 0; k < 8 && i < n; k++, i++) {
-                    out[i] = (byte) (v >>> (8 * k));
-                }
+                for (int k = 0; k < 8 && i < n; k++, i++) out[i] = (byte) (v >>> (8 * k));
             }
             return out;
         }
 
         private static String normalize(String symbolName) {
-            if (symbolName == null) {
-                return null;
-            }
-            String n = symbolName;
-            int at = n.indexOf('@');
-            if (at > 0) {
-                n = n.substring(0, at);
-            }
-            if (!DET_SYMBOLS.contains(n) && n.startsWith("_") && DET_SYMBOLS.contains(n.substring(1))) {
-                n = n.substring(1);
-            }
+            if (symbolName == null) return null;
+            int at = symbolName.indexOf('@');
+            String n = at > 0 ? symbolName.substring(0, at) : symbolName;
+            if (!DET_SYMBOLS.contains(n) && n.startsWith("_") && DET_SYMBOLS.contains(n.substring(1))) n = n.substring(1);
             return DET_SYMBOLS.contains(n) ? n : null;
         }
 
         synchronized UnidbgPointer stubFor(Emulator<?> emulator, String name) {
             UnidbgPointer p = stubs.get(name);
-            if (p != null) {
-                return p;
-            }
+            if (p != null) return p;
             final DeterministicEnv self = this;
-            if (emulator.is64Bit()) {
-                p = emulator.getSvcMemory().registerSvc(new Arm64Svc("det_" + name) {
-                    @Override
-                    public long handle(Emulator<?> e) {
-                        return self.onCall(e, name);
-                    }
-                });
-            } else {
-                p = emulator.getSvcMemory().registerSvc(new ArmSvc("det_" + name) {
-                    @Override
-                    public long handle(Emulator<?> e) {
-                        return self.onCall(e, name);
-                    }
-                });
-            }
+            p = emulator.is64Bit()
+                    ? emulator.getSvcMemory().registerSvc(new Arm64Svc("det_" + name) { @Override public long handle(Emulator<?> e) { return self.onCall(e, name); } })
+                    : emulator.getSvcMemory().registerSvc(new ArmSvc("det_" + name) { @Override public long handle(Emulator<?> e) { return self.onCall(e, name); } });
             stubs.put(name, p);
             return p;
         }
 
         void installImportListener(Emulator<?> emulator, Memory memory) {
             try {
-                memory.addHookListener(new HookListener() {
-                    @Override
-                    public long hook(SvcMemory svcMemory, String libraryName, String symbolName, long old) {
-                        try {
-                            String n = normalize(symbolName);
-                            if (n == null) {
-                                return 0L;
-                            }
-                            UnidbgPointer p = stubFor(emulator, n);
-                            synchronized (DeterministicEnv.this) {
-                                hooked.add(n + "@import");
-                            }
-                            return p.peer;
-                        } catch (Throwable t) {
-                            return 0L;
-                        }
-                    }
+                memory.addHookListener((svcMemory, libraryName, symbolName, old) -> {
+                    try {
+                        String n = normalize(symbolName);
+                        if (n == null) return 0L;
+                        UnidbgPointer p = stubFor(emulator, n);
+                        synchronized (DeterministicEnv.this) { hooked.add(n + "@import"); }
+                        return p.peer;
+                    } catch (Throwable t) { return 0L; }
                 });
-            } catch (Throwable t) {
-                skipped.add("import_listener: " + safeMsg(t));
-            }
+            } catch (Throwable t) { skipped.add("import_listener: " + safeMsg(t)); }
         }
 
         void patchExports(Emulator<?> emulator, Collection<Module> modules, boolean codeHooksAvailable) {
-            if (modules == null) {
-                return;
-            }
+            if (modules == null) return;
             for (Module m : new ArrayList<>(modules)) {
                 for (String name : DET_SYMBOLS) {
                     try {
                         Symbol s = m.findSymbolByName(name, false);
-                        if (s == null) {
-                            s = m.findSymbolByName("_" + name, false);
-                        }
-                        if (s == null || s.isUndef()) {
-                            continue;
-                        }
-                        long addr = s.getAddress();
-                        long clean = emulator.is64Bit() ? addr : (addr & ~1L);
-                        if (addr == 0L || clean < m.base || clean >= m.base + m.size) {
-                            continue;
-                        }
-                        if (!patchedAddrs.add(clean)) {
-                            continue;
-                        }
+                        if (s == null) s = m.findSymbolByName("_" + name, false);
+                        if (s == null || s.isUndef()) continue;
+                        long addr = s.getAddress(), clean = emulator.is64Bit() ? addr : (addr & ~1L);
+                        if (addr == 0L || clean < m.base || clean >= m.base + m.size || !patchedAddrs.add(clean)) continue;
                         String label = m.name + "!" + name;
-                        if (patchInline(emulator, addr, symbolSize(s), name)) {
-                            hooked.add(label);
-                        } else if (codeHooksAvailable && installCodeHook(emulator, clean, name)) {
-                            hooked.add(label + "@code_hook");
-                        } else {
-                            skipped.add(label);
-                        }
-                    } catch (Throwable t) {
-                        skipped.add(m.name + "!" + name + ": " + safeMsg(t));
-                    }
+                        if (patchInline(emulator, addr, symbolSize(s), name)) hooked.add(label);
+                        else if (codeHooksAvailable && installCodeHook(emulator, clean, name)) hooked.add(label + "@code_hook");
+                        else skipped.add(label);
+                    } catch (Throwable t) { skipped.add(m.name + "!" + name + ": " + safeMsg(t)); }
                 }
             }
         }
@@ -1560,659 +812,319 @@ public class UniversalHarness {
                 f.setAccessible(true);
                 Object es = f.get(s);
                 return es == null ? -1L : es.getClass().getField("size").getLong(es);
-            } catch (Throwable t) {
-                return -1L;
-            }
+            } catch (Throwable t) { return -1L; }
         }
 
         private boolean patchInline(Emulator<?> emulator, long addr, long symSize, String name) {
-            if (symSize <= 0L) {
-                return false;
-            }
+            if (symSize <= 0L) return false;
             long stub = stubFor(emulator, name).peer;
             java.nio.ByteBuffer bb;
-            long at;
+            long at = addr;
             if (emulator.is64Bit()) {
-                if (symSize < 16L || (addr & 3L) != 0L) {
-                    return false;
-                }
-                bb = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                bb.putInt(0x58000051);              // ldr x17, #8
-                bb.putInt(0xD61F0220);              // br  x17
-                bb.putLong(stub);
-                at = addr;
+                if (symSize < 16L || (addr & 3L) != 0L) return false;
+                bb = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .putInt(0x58000051).putInt(0xD61F0220).putLong(stub);
             } else if ((addr & 1L) == 0L) {
-                if (symSize < 8L || (addr & 3L) != 0L) {
-                    return false;
-                }
-                bb = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                bb.putInt(0xE51FF004);              // ldr pc, [pc, #-4]
-                bb.putInt((int) stub);
-                at = addr;
+                if (symSize < 8L || (addr & 3L) != 0L) return false;
+                bb = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .putInt(0xE51FF004).putInt((int) stub);
             } else {
                 at = addr & ~1L;
                 boolean aligned = (at & 3L) == 0L;
                 int len = aligned ? 8 : 10;
-                if (symSize < len) {
-                    return false;
-                }
+                if (symSize < len) return false;
                 bb = java.nio.ByteBuffer.allocate(len).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                if (!aligned) {
-                    bb.putShort((short) 0xBF00);    // nop (align literal)
-                }
-                bb.putShort((short) 0xF8DF);        // ldr.w pc, [pc, #0]
-                bb.putShort((short) 0xF000);
-                bb.putInt((int) stub);              // ARM-mode stub (bit0 = 0 -> interworking to ARM)
+                if (!aligned) bb.putShort((short) 0xBF00);
+                bb.putShort((short) 0xF8DF).putShort((short) 0xF000).putInt((int) stub);
             }
             emulator.getBackend().mem_write(at, bb.array());
             return true;
         }
 
         private boolean installCodeHook(Emulator<?> emulator, long va, String name) {
-            final boolean isArm32 = !emulator.is64Bit();
+            boolean isArm32 = !emulator.is64Bit();
             try {
-                emulator.getBackend().hook_add_new(new CodeHook() {
-                    @Override
-                    public void hook(Backend b, long address, int size, Object user) {
-                        long ret = onCall(emulator, name);
-                        if (isArm32) {
-                            b.reg_write(ArmConst.UC_ARM_REG_R0, ret & 0xFFFFFFFFL);
-                            writePc(b, b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL, true);
-                        } else {
-                            b.reg_write(Arm64Const.UC_ARM64_REG_X0, ret);
-                            writePc(b, b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue(), false);
-                        }
+                addCodeHook(emulator.getBackend(), va, va, (b, addr, sz) -> {
+                    long ret = onCall(emulator, name);
+                    if (isArm32) {
+                        b.reg_write(ArmConst.UC_ARM_REG_R0, ret & 0xFFFFFFFFL);
+                        writePc(b, b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL, true);
+                    } else {
+                        b.reg_write(Arm64Const.UC_ARM64_REG_X0, ret);
+                        writePc(b, b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue(), false);
                     }
-
-                    @Override
-                    public void onAttach(UnHook unHook) {
-                    }
-
-                    @Override
-                    public void detach() {
-                    }
-                }, va, va, null);
+                }, null);
                 return true;
-            } catch (Throwable t) {
-                return false;
-            }
+            } catch (Throwable t) { return false; }
         }
 
         private void fill(Backend b, long ptr, long n) {
-            if (ptr == 0L || n <= 0L) {
-                return;
-            }
-            b.mem_write(ptr, bytes((int) Math.min(n, MAX_DET_FILL_BYTES)));
+            if (ptr != 0L && n > 0L) b.mem_write(ptr, bytes((int) Math.min(n, MAX_DET_FILL_BYTES)));
         }
 
         private static void writeWord(Backend b, long ptr, long v, int ws) {
             byte[] out = new byte[ws];
-            for (int k = 0; k < ws; k++) {
-                out[k] = (byte) (v >>> (8 * k));
-            }
+            for (int k = 0; k < ws; k++) out[k] = (byte) (v >>> (8 * k));
             b.mem_write(ptr, out);
         }
 
         long onCall(Emulator<?> e, String name) {
-            synchronized (this) {
-                hits.computeIfAbsent(name, k -> new AtomicLong()).incrementAndGet();
-            }
+            synchronized (this) { hits.computeIfAbsent(name, k -> new AtomicLong()).incrementAndGet(); }
             Backend b = e.getBackend();
             boolean isArm32 = !e.is64Bit();
             int ws = isArm32 ? 4 : 8;
             try {
-                switch (name) {
-                    case "arc4random":
-                        return next() & 0xFFFFFFFFL;
-                    case "arc4random_uniform": {
-                        long n = readArgValue(b, 0, isArm32) & 0xFFFFFFFFL;
-                        return n == 0L ? 0L : Long.remainderUnsigned(next() >>> 1, n);
+                return switch (name) {
+                    case "arc4random" -> next() & 0xFFFFFFFFL;
+                    case "arc4random_uniform" -> { long n = readArgValue(b, 0, isArm32) & 0xFFFFFFFFL; yield n == 0L ? 0L : Long.remainderUnsigned(next() >>> 1, n); }
+                    case "arc4random_buf", "getentropy" -> { fill(b, readArgValue(b, 0, isArm32), readArgValue(b, 1, isArm32)); yield 0L; }
+                    case "SecRandomCopyBytes" -> { fill(b, readArgValue(b, 2, isArm32), readArgValue(b, 1, isArm32)); yield 0L; }
+                    case "getrandom" -> { long n = Math.min(readArgValue(b, 1, isArm32), MAX_DET_FILL_BYTES); fill(b, readArgValue(b, 0, isArm32), n); yield n; }
+                    case "rand", "random", "rand_r", "lrand48" -> (next() >>> 33) & 0x7FFFFFFFL;
+                    case "mrand48" -> (long) (int) (next() >>> 32);
+                    case "time" -> { long t = readArgValue(b, 0, isArm32); if (t != 0L) writeWord(b, t, epochSec, ws); yield epochSec; }
+                    case "gettimeofday", "clock_gettime" -> {
+                        long ptr = readArgValue(b, "clock_gettime".equals(name) ? 1 : 0, isArm32);
+                        if (ptr != 0L) { writeWord(b, ptr, epochSec, ws); writeWord(b, ptr + ws, 0L, ws); }
+                        yield 0L;
                     }
-                    case "arc4random_buf":
-                        fill(b, readArgValue(b, 0, isArm32), readArgValue(b, 1, isArm32));
-                        return 0L;
-                    case "SecRandomCopyBytes":
-                        fill(b, readArgValue(b, 2, isArm32), readArgValue(b, 1, isArm32));
-                        return 0L;
-                    case "getrandom": {
-                        long n = Math.min(readArgValue(b, 1, isArm32), MAX_DET_FILL_BYTES);
-                        fill(b, readArgValue(b, 0, isArm32), n);
-                        return n;
-                    }
-                    case "getentropy":
-                        fill(b, readArgValue(b, 0, isArm32), readArgValue(b, 1, isArm32));
-                        return 0L;
-                    case "rand":
-                    case "random":
-                    case "rand_r":
-                    case "lrand48":
-                        return (next() >>> 33) & 0x7FFFFFFFL;
-                    case "mrand48":
-                        return (long) (int) (next() >>> 32);
-                    case "time": {
-                        long t = readArgValue(b, 0, isArm32);
-                        if (t != 0L) {
-                            writeWord(b, t, epochSec, ws);
-                        }
-                        return epochSec;
-                    }
-                    case "gettimeofday": {
-                        long tv = readArgValue(b, 0, isArm32);
-                        if (tv != 0L) {
-                            writeWord(b, tv, epochSec, ws);
-                            writeWord(b, tv + ws, 0L, ws);
-                        }
-                        return 0L;
-                    }
-                    case "clock_gettime": {
-                        long ts = readArgValue(b, 1, isArm32);
-                        if (ts != 0L) {
-                            writeWord(b, ts, epochSec, ws);
-                            writeWord(b, ts + ws, 0L, ws);
-                        }
-                        return 0L;
-                    }
-                    case "mach_absolute_time":
-                        return epochSec * 1_000_000_000L;
-                    default:
-                        return 0L;
-                }
-            } catch (Throwable t) {
-                return -1L;
-            }
+                    case "mach_absolute_time" -> epochSec * 1_000_000_000L;
+                    default -> 0L;
+                };
+            } catch (Throwable t) { return -1L; }
         }
 
         synchronized JsonObject toJson() {
             JsonObject o = new JsonObject();
             o.addProperty("enabled", true);
-            o.addProperty("seed", String.format("0x%x", seed));
+            o.addProperty("seed", hex(seed));
             o.addProperty("epoch_sec", epochSec);
-            JsonArray hs = new JsonArray();
-            for (String h : hooked) {
-                hs.add(h);
-            }
-            o.add("hooked_symbols", hs);
-            if (!skipped.isEmpty()) {
-                JsonArray sk = new JsonArray();
-                for (String s : skipped) {
-                    sk.add(s);
-                }
-                o.add("skipped", sk);
-            }
+            o.add("hooked_symbols", toStringArray(hooked));
+            if (!skipped.isEmpty()) o.add("skipped", toStringArray(skipped));
             JsonObject ho = new JsonObject();
-            for (Map.Entry<String, AtomicLong> en : hits.entrySet()) {
-                ho.addProperty(en.getKey(), en.getValue().get());
-            }
+            hits.forEach((k, v) -> ho.addProperty(k, v.get()));
             o.add("hits", ho);
             return o;
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // dump_relocated_data: runtime-resolved pointer slots of the target module
-    // ---------------------------------------------------------------------------------------------
-
-    private static JsonObject dumpRelocationOverlay(
-            Emulator<?> emulator,
-            Module module,
-            Collection<Module> loaded,
-            long ghidraImageBase
-    ) {
+    private static JsonObject dumpRelocationOverlay(Emulator<?> emulator, Module module, Collection<Module> loaded, long ghidraImageBase) {
         JsonObject out = new JsonObject();
-        JsonArray slots = new JsonArray();
+        JsonArray slots = new JsonArray(), scanned = new JsonArray();
         boolean truncated = false;
-        int ps = emulator.is64Bit() ? 8 : 4;
+        int ps = emulator.is64Bit() ? 8 : 4, count = 0;
         Backend b = emulator.getBackend();
-
         List<Module> targets = new ArrayList<>(loaded != null ? loaded : Collections.singletonList(module));
-        long svcBase = 0L;
-        long svcEnd = 0L;
-        try {
-            svcBase = emulator.getSvcMemory().getBase();
-            svcEnd = svcBase + emulator.getSvcMemory().getSize();
-        } catch (Throwable ignored) {
-        }
+        long svcBase = 0L, svcEnd = 0L;
+        try { svcBase = emulator.getSvcMemory().getBase(); svcEnd = svcBase + emulator.getSvcMemory().getSize(); } catch (Throwable ignored) {}
 
         List<long[]> scanRanges = new ArrayList<>();
-        List<MemRegion> regions = module.getRegions();
-        if (regions != null) {
-            for (MemRegion reg : regions) {
-                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0
-                        || (reg.perms & UnicornConst.UC_PROT_EXEC) != 0) {
-                    continue;
+        if (module.getRegions() != null) {
+            for (MemRegion reg : module.getRegions()) {
+                if (reg != null && (reg.perms & UnicornConst.UC_PROT_READ) != 0 && (reg.perms & UnicornConst.UC_PROT_EXEC) == 0
+                        && Long.compareUnsigned(reg.end, reg.begin) > 0) {
+                    scanRanges.add(new long[]{reg.begin, reg.end, reg.perms});
                 }
-                if (Long.compareUnsigned(reg.end, reg.begin) <= 0) {
-                    continue;
-                }
-                scanRanges.add(new long[]{reg.begin, reg.end, reg.perms});
             }
         }
-        JsonArray scanned = new JsonArray();
         long scannedBytes = 0L;
-        int count = 0;
         outer:
         for (long[] r : scanRanges) {
             JsonObject ro = new JsonObject();
-            ro.addProperty("begin", String.format("0x%x", r[0]));
-            ro.addProperty("end", String.format("0x%x", r[1]));
-            ro.addProperty("perms", formatPerms((int) r[2]));
+            ro.addProperty("begin", hex(r[0])); ro.addProperty("end", hex(r[1])); ro.addProperty("perms", formatPerms((int) r[2]));
             scanned.add(ro);
             long start = (r[0] + ps - 1) & ~((long) ps - 1);
             for (long chunk = start; chunk < r[1]; chunk += 0x10000L) {
-                if (scannedBytes >= MAX_RELOC_SCAN_BYTES) {
-                    truncated = true;
-                    break outer;
-                }
+                if (scannedBytes >= MAX_RELOC_SCAN_BYTES) { truncated = true; break outer; }
                 int len = (int) Math.min(0x10000L, r[1] - chunk);
                 byte[] data;
-                try {
-                    data = b.mem_read(chunk, len);
-                } catch (Throwable t) {
-                    data = safeReadMemoryPages(b, module, chunk, len);
-                    if (data == null || data.length == 0) {
-                        continue;
-                    }
-                }
+                try { data = b.mem_read(chunk, len); }
+                catch (Throwable t) { data = safeReadMemoryPages(b, module, chunk, len); if (data == null || data.length == 0) continue; }
                 scannedBytes += data.length;
                 for (int off = 0; off + ps <= data.length; off += ps) {
                     long v = 0L;
-                    for (int k = ps - 1; k >= 0; k--) {
-                        v = (v << 8) | (data[off + k] & 0xFFL);
-                    }
-                    if (v == 0L) {
-                        continue;
-                    }
+                    for (int k = ps - 1; k >= 0; k--) v = (v << 8) | (data[off + k] & 0xFFL);
+                    if (v == 0L) continue;
                     long clean = ps == 4 ? (v & ~1L) : v;
                     Module tm = null;
                     for (Module m : targets) {
-                        if (Long.compareUnsigned(clean, m.base) >= 0
-                                && Long.compareUnsigned(clean, m.base + m.size) < 0) {
-                            tm = m;
-                            break;
-                        }
+                        if (Long.compareUnsigned(clean, m.base) >= 0 && Long.compareUnsigned(clean, m.base + m.size) < 0) { tm = m; break; }
                     }
-                    boolean inSvc = tm == null && svcEnd > svcBase
-                            && Long.compareUnsigned(clean, svcBase) >= 0 && Long.compareUnsigned(clean, svcEnd) < 0;
-                    if (tm == null && !inSvc) {
-                        continue;
-                    }
-                    if (count >= MAX_RELOC_SLOTS) {
-                        truncated = true;
-                        break outer;
-                    }
+                    boolean inSvc = tm == null && svcEnd > svcBase && Long.compareUnsigned(clean, svcBase) >= 0 && Long.compareUnsigned(clean, svcEnd) < 0;
+                    if (tm == null && !inSvc) continue;
+                    if (count >= MAX_RELOC_SLOTS) { truncated = true; break outer; }
                     long va = chunk + off;
                     JsonObject s = new JsonObject();
-                    s.addProperty("va", String.format("0x%x", va));
-                    s.addProperty("target_va", String.format("0x%x", v));
-                    s.addProperty("offset", String.format("0x%x", va - module.base));
-                    if (ghidraImageBase != 0L) {
-                        s.addProperty("ghidra_va", String.format("0x%x", va - module.base + ghidraImageBase));
-                    }
-                    if (tm != null) {
-                        s.addProperty("target_module", tm.name);
-                        s.addProperty("target_offset", String.format("0x%x", v - tm.base));
-                    } else {
-                        s.addProperty("target_module", "[svc]");
-                    }
-                    slots.add(s);
-                    count++;
+                    s.addProperty("va", hex(va)); s.addProperty("target_va", hex(v)); s.addProperty("offset", hex(va - module.base));
+                    if (ghidraImageBase != 0L) s.addProperty("ghidra_va", hex(va - module.base + ghidraImageBase));
+                    if (tm != null) { s.addProperty("target_module", tm.name); s.addProperty("target_offset", hex(v - tm.base)); }
+                    else s.addProperty("target_module", "[svc]");
+                    slots.add(s); count++;
                 }
             }
         }
-        out.add("slots", slots);
-        out.addProperty("count", count);
-        out.addProperty("truncated", truncated);
-        out.addProperty("pointer_size", ps);
-        out.addProperty("module_base", String.format("0x%x", module.base));
-        out.add("regions_scanned", scanned);
+        out.add("slots", slots); out.addProperty("count", count); out.addProperty("truncated", truncated);
+        out.addProperty("pointer_size", ps); out.addProperty("module_base", hex(module.base)); out.add("regions_scanned", scanned);
         return out;
     }
 
     private static Path resolveCanonicalRoot() {
         String rootEnv = System.getenv().getOrDefault("UNIDBG_FILES_ROOT", DEFAULT_FILES_ROOT);
-        if (rootEnv == null || rootEnv.isBlank()) {
-            rootEnv = DEFAULT_FILES_ROOT;
-        }
-        Path root = Paths.get(rootEnv).toAbsolutePath().normalize();
-        if (Files.exists(root)) {
-            try {
-                return root.toRealPath();
-            } catch (IOException ignored) {
-                return root;
-            }
-        }
+        Path root = Paths.get((rootEnv == null || rootEnv.isBlank()) ? DEFAULT_FILES_ROOT : rootEnv).toAbsolutePath().normalize();
+        if (Files.exists(root)) { try { return root.toRealPath(); } catch (IOException ignored) {} }
         return root;
     }
 
     private static Path validatePathWithinRoot(String rawPath, Path canonicalRoot, String fieldName) {
         Path normalized;
-        try {
-            normalized = Paths.get(rawPath).toAbsolutePath().normalize();
-        } catch (Exception e) {
-            throw new IllegalArgumentException("Invalid path for " + fieldName + ": " + rawPath, e);
-        }
+        try { normalized = Paths.get(rawPath).toAbsolutePath().normalize(); }
+        catch (Exception e) { throw new IllegalArgumentException("Invalid path for " + fieldName + ": " + rawPath, e); }
         Path resolved = normalized;
         if (Files.exists(normalized)) {
-            try {
-                resolved = normalized.toRealPath();
-            } catch (IOException e) {
-                throw new SecurityException("Cannot canonicalize " + fieldName + " path: " + e.getMessage());
-            }
+            try { resolved = normalized.toRealPath(); }
+            catch (IOException e) { throw new SecurityException("Cannot canonicalize " + fieldName + " path: " + e.getMessage()); }
         }
-        if (!resolved.startsWith(canonicalRoot)) {
-            throw new SecurityException(
-                    "Path for '" + fieldName + "' escapes allowed files root (" + canonicalRoot + ")"
-            );
-        }
+        if (!resolved.startsWith(canonicalRoot)) throw new SecurityException("Path for '" + fieldName + "' escapes allowed files root (" + canonicalRoot + ")");
         return resolved;
     }
 
     private static String detectActualBackend(Backend backend) {
-        if (backend == null) {
-            return "unknown";
-        }
+        if (backend == null) return "unknown";
         String name = backend.getClass().getSimpleName().toLowerCase(Locale.ROOT);
-        if (name.contains("dynarmic")) {
-            return "dynarmic";
-        }
-        if (name.contains("unicorn2")) {
-            return "unicorn2";
-        }
-        if (name.contains("unicorn")) {
-            return "unicorn";
-        }
+        if (name.contains("dynarmic")) return "dynarmic";
+        if (name.contains("unicorn2")) return "unicorn2";
+        if (name.contains("unicorn")) return "unicorn";
         return name;
     }
 
     private static void installFaultHook(Emulator<?> emulator, FaultCapture capture) {
         try {
             emulator.getBackend().hook_add_new(new EventMemHook() {
-                @Override
-                public boolean hook(Backend backend, long address, int size, long value,
-                                    Object user, UnmappedType unmappedType) {
-                    String evType = unmappedType != null
-                            ? "unmapped_" + unmappedType.name().toLowerCase(Locale.ROOT)
-                            : "invalid_memory_access";
-                    capture.lastFaultType = evType;
-                    capture.lastFaultVaddr = address;
-                    capture.lastHasPc = false;
-                    try {
-                        RegisterContext lctx = emulator.getContext();
-                        if (lctx != null && lctx.getPCPointer() != null) {
-                            capture.lastPc = lctx.getPCPointer().peer;
-                            capture.lastHasPc = true;
-                        }
-                    } catch (Throwable ignored) {
-                    }
+                @Override public boolean hook(Backend backend, long address, int size, long value, Object user, UnmappedType unmappedType) {
+                    String evType = unmappedType != null ? "unmapped_" + unmappedType.name().toLowerCase(Locale.ROOT) : "invalid_memory_access";
+                    PcLr r = readCtxPcLr(emulator, 0L, false, 0L, false);
+                    capture.lastFaultType = evType; capture.lastFaultVaddr = address; capture.lastPc = r.pc; capture.lastHasPc = r.hasPc;
                     capture.eventCount.incrementAndGet();
                     if (!capture.captured) {
-                        capture.captured = true;
-                        capture.faultVaddr = address;
-                        capture.faultSize = size;
-                        capture.faultType = unmappedType != null
-                                ? "unmapped_" + unmappedType.name().toLowerCase(Locale.ROOT)
-                                : "invalid_memory_access";
-                        try {
-                            RegisterContext ctx = emulator.getContext();
-                            if (ctx != null) {
-                                UnidbgPointer pcPtr = ctx.getPCPointer();
-                                UnidbgPointer lrPtr = ctx.getLRPointer();
-                                if (pcPtr != null) {
-                                    capture.pc = pcPtr.peer;
-                                    capture.hasPc = true;
-                                }
-                                if (lrPtr != null) {
-                                    capture.lr = lrPtr.peer;
-                                    capture.hasLr = true;
-                                }
-                            }
-                        } catch (Throwable ignored) {
-                        }
+                        capture.captured = true; capture.faultVaddr = address; capture.faultSize = size; capture.faultType = evType;
+                        capture.pc = r.pc; capture.hasPc = r.hasPc; capture.lr = r.lr; capture.hasLr = r.hasLr;
                     }
                     return false;
                 }
-
-                @Override
-                public void onAttach(UnHook unHook) {
-                }
-
-                @Override
-                public void detach() {
-                }
+                @Override public void onAttach(UnHook unHook) {}
+                @Override public void detach() {}
             }, UnicornConst.UC_HOOK_MEM_INVALID, null);
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
     }
 
-    private static void attachFaultTelemetry(
-            JsonObject response,
-            Emulator<?> emulator,
-            Module module,
-            FaultCapture capture,
-            Throwable err
-    ) {
-        long pc = capture.lastHasPc ? capture.lastPc : capture.pc;
-        boolean hasPc = capture.lastHasPc || capture.hasPc;
-        long lr = capture.lr;
-        boolean hasLr = capture.hasLr;
-
-        if ((!hasPc || !hasLr) && emulator != null) {
-            try {
-                RegisterContext ctx = emulator.getContext();
-                if (ctx != null) {
-                    if (!hasPc && ctx.getPCPointer() != null) {
-                        pc = ctx.getPCPointer().peer;
-                        hasPc = true;
-                    }
-                    if (!hasLr && ctx.getLRPointer() != null) {
-                        lr = ctx.getLRPointer().peer;
-                        hasLr = true;
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
+    private static void attachFaultTelemetry(JsonObject response, Emulator<?> emulator, Module module, FaultCapture capture, Throwable err) {
+        PcLr r = readCtxPcLr(emulator, capture.lastHasPc ? capture.lastPc : capture.pc, capture.lastHasPc || capture.hasPc, capture.lr, capture.hasLr);
         if (capture.captured) {
-            // Report the most recent fault (the one that aborted the entry), plus the first one if different
-            String lastType = capture.lastFaultType != null ? capture.lastFaultType : capture.faultType;
-            response.addProperty("fault_type", lastType);
-            response.addProperty("fault_vaddr", String.format("0x%x", capture.lastFaultType != null
-                    ? capture.lastFaultVaddr : capture.faultVaddr));
+            response.addProperty("fault_type", capture.lastFaultType != null ? capture.lastFaultType : capture.faultType);
+            response.addProperty("fault_vaddr", hex(capture.lastFaultType != null ? capture.lastFaultVaddr : capture.faultVaddr));
             response.addProperty("fault_events", capture.eventCount.get());
             if (capture.eventCount.get() > 1) {
                 response.addProperty("first_fault_type", capture.faultType);
-                response.addProperty("first_fault_vaddr", String.format("0x%x", capture.faultVaddr));
+                response.addProperty("first_fault_vaddr", hex(capture.faultVaddr));
             }
         } else if (err != null) {
             response.addProperty("fault_type", err.getClass().getSimpleName());
         }
-
-        if (hasPc) {
-            response.addProperty("pc", String.format("0x%x", pc));
-            if (module != null && pc >= module.base && pc < module.base + module.size) {
-                response.addProperty("pc_offset", String.format("0x%x", pc - module.base));
-            }
-        }
-        if (hasLr) {
-            response.addProperty("lr", String.format("0x%x", lr));
-            if (module != null && lr >= module.base && lr < module.base + module.size) {
-                response.addProperty("lr_offset", String.format("0x%x", lr - module.base));
-            }
-        }
+        addPcLrFields(response, module, r, false);
     }
 
-    private static void runAndroidInitFunctions(
-            Emulator<?> emulator,
-            Module targetModule,
-            List<Module> siblingModules,
-            AtomicBoolean timedOut,
-            AtomicBoolean insnLimitHit,
-            FaultCapture faultCapture
-    ) {
+    private static void runAndroidInitFunctions(Emulator<?> emulator, Module targetModule, List<Module> siblingModules,
+                                                AtomicBoolean timedOut, AtomicBoolean insnLimitHit, FaultCapture faultCapture) {
         Set<Module> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        if (siblingModules != null) {
-            // Sibling libs first (dependency-style post-order), then the target module
-            for (Module sib : siblingModules) {
-                runAndroidModuleInitPostOrder(emulator, sib, visited, timedOut, insnLimitHit, faultCapture);
-            }
-        }
+        if (siblingModules != null) for (Module sib : siblingModules) runAndroidModuleInitPostOrder(emulator, sib, visited, timedOut, insnLimitHit, faultCapture);
         runAndroidModuleInitPostOrder(emulator, targetModule, visited, timedOut, insnLimitHit, faultCapture);
     }
 
-    private static final int MAX_SIBLING_LIBS = 16;
-
-    /**
-     * Best-effort ordered pre-load of sibling libraries (e.g. DT_NEEDED companions shipped next to the target)
-     * so the main module's dependency resolution binds to them instead of failing or stubbing.
-     */
     private static JsonArray loadSiblingLibs(JsonObject spec, Emulator<?> emulator, List<Module> out) {
-        if (!hasNonNull(spec, "sibling_libs")) {
-            return null;
-        }
-        if (!spec.get("sibling_libs").isJsonArray()) {
-            throw new IllegalArgumentException("sibling_libs must be a JSON array of paths");
-        }
+        if (!hasNonNull(spec, "sibling_libs")) return null;
+        if (!spec.get("sibling_libs").isJsonArray()) throw new IllegalArgumentException("sibling_libs must be a JSON array of paths");
         JsonArray libs = spec.getAsJsonArray("sibling_libs");
-        if (libs.size() > MAX_SIBLING_LIBS) {
-            throw new IllegalArgumentException(
-                    "sibling_libs exceeds maximum (" + MAX_SIBLING_LIBS + "): " + libs.size()
-            );
-        }
+        if (libs.size() > MAX_SIBLING_LIBS) throw new IllegalArgumentException("sibling_libs exceeds maximum (" + MAX_SIBLING_LIBS + "): " + libs.size());
         Path root = resolveCanonicalRoot();
         JsonArray status = new JsonArray();
         for (int i = 0; i < libs.size(); i++) {
             JsonElement el = libs.get(i);
             JsonObject st = new JsonObject();
             st.addProperty("index", i);
-            String rawPath = null;
-            if (el != null && el.isJsonPrimitive()) {
-                rawPath = el.getAsString();
-            } else if (el != null && el.isJsonObject()) {
-                rawPath = getString(el.getAsJsonObject(), "path", null);
-            }
+            String rawPath = (el != null && el.isJsonPrimitive()) ? el.getAsString()
+                    : (el != null && el.isJsonObject() ? getString(el.getAsJsonObject(), "path", null) : null);
             st.addProperty("path", rawPath != null ? rawPath : "");
             if (rawPath == null || rawPath.isBlank()) {
-                st.addProperty("status", "error");
-                st.addProperty("error", "missing path");
-                status.add(st);
-                continue;
+                st.addProperty("status", "error"); st.addProperty("error", "missing path"); status.add(st); continue;
             }
             try {
                 File f = validatePathWithinRoot(rawPath, root, "sibling_libs[" + i + "]").toFile();
-                if (!f.isFile() || !f.canRead()) {
-                    throw new IllegalArgumentException("not found or unreadable");
-                }
+                if (!f.isFile() || !f.canRead()) throw new IllegalArgumentException("not found or unreadable");
                 Module m = emulator.loadLibrary(f, false);
                 out.add(m);
-                st.addProperty("status", "loaded");
-                st.addProperty("name", m.name);
-                st.addProperty("base", String.format("0x%x", m.base));
-                st.addProperty("size", m.size);
-            } catch (SecurityException se) {
-                throw se;
-            } catch (Throwable t) {
-                st.addProperty("status", "error");
-                st.addProperty("error", safeMsg(t));
-            }
+                st.addProperty("status", "loaded"); st.addProperty("name", m.name); st.addProperty("base", hex(m.base)); st.addProperty("size", m.size);
+            } catch (SecurityException se) { throw se; }
+            catch (Throwable t) { st.addProperty("status", "error"); st.addProperty("error", safeMsg(t)); }
             status.add(st);
         }
         return status;
     }
 
-    private static void runAndroidModuleInitPostOrder(
-            Emulator<?> emulator,
-            Module mod,
-            Set<Module> visited,
-            AtomicBoolean timedOut,
-            AtomicBoolean insnLimitHit,
-            FaultCapture faultCapture
-    ) {
-        if (mod == null || !visited.add(mod) || timedOut.get() || insnLimitHit.get()
-                || (faultCapture != null && faultCapture.shouldAbort())) {
-            return;
-        }
+    private static boolean shouldStopInit(AtomicBoolean timedOut, AtomicBoolean insnLimitHit, FaultCapture fc) {
+        return timedOut.get() || insnLimitHit.get() || (fc != null && fc.shouldAbort());
+    }
+
+    private static void runAndroidModuleInitPostOrder(Emulator<?> emulator, Module mod, Set<Module> visited,
+                                                      AtomicBoolean timedOut, AtomicBoolean insnLimitHit, FaultCapture faultCapture) {
+        if (mod == null || !visited.add(mod) || shouldStopInit(timedOut, insnLimitHit, faultCapture)) return;
         Collection<Module> needed = mod.getNeededLibraries();
         if (needed != null) {
             for (Module dep : needed) {
                 runAndroidModuleInitPostOrder(emulator, dep, visited, timedOut, insnLimitHit, faultCapture);
-                if (timedOut.get() || insnLimitHit.get()
-                        || (faultCapture != null && faultCapture.shouldAbort())) {
-                    return;
-                }
+                if (shouldStopInit(timedOut, insnLimitHit, faultCapture)) return;
             }
         }
         if (mod instanceof LinuxModule linuxModule && linuxModule.initFunctionList != null) {
             for (InitFunction initFn : linuxModule.initFunctionList) {
-                if (timedOut.get() || insnLimitHit.get()
-                        || (faultCapture != null && faultCapture.shouldAbort())) {
-                    return;
-                }
+                if (shouldStopInit(timedOut, insnLimitHit, faultCapture)) return;
                 initFn.call(emulator);
             }
         }
     }
 
-    private static void runIosInitializers(
-            Emulator<?> emulator,
-            Module module,
-            AtomicBoolean timedOut,
-            AtomicBoolean insnLimitHit
-    ) {
-        if (module == null || timedOut.get() || insnLimitHit.get()) {
+    private static void runIosInitializers(Emulator<?> emulator, Module module, AtomicBoolean timedOut, AtomicBoolean insnLimitHit) {
+        if (!(module instanceof MachOModule machOModule) || timedOut.get() || insnLimitHit.get()) return;
+        try {
+            Method doInit = MachOModule.class.getDeclaredMethod("doInitialization", Emulator.class);
+            doInit.setAccessible(true);
+            doInit.invoke(machOModule, emulator);
             return;
-        }
-        if (module instanceof MachOModule machOModule) {
-            try {
-                Method doInit = MachOModule.class.getDeclaredMethod("doInitialization", Emulator.class);
-                doInit.setAccessible(true);
-                doInit.invoke(machOModule, emulator);
-                return;
-            } catch (java.lang.reflect.InvocationTargetException ite) {
-                Throwable cause = ite.getCause();
-                if (cause instanceof RuntimeException re) {
-                    throw re;
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof RuntimeException re) throw re;
+            throw new RuntimeException("iOS initializer failed: " + safeMsg(cause != null ? cause : ite), cause);
+        } catch (ReflectiveOperationException ignored) {}
+        try {
+            Field listField = MachOModule.class.getDeclaredField("initFunctionList");
+            listField.setAccessible(true);
+            if (listField.get(machOModule) instanceof List<?> list) {
+                for (Object item : list) {
+                    if (timedOut.get() || insnLimitHit.get()) return;
+                    if (item instanceof InitFunction fn) fn.call(emulator);
                 }
-                throw new RuntimeException("iOS initializer failed: " + safeMsg(cause != null ? cause : ite), cause);
-            } catch (ReflectiveOperationException ignored) {
-                // Fallback to direct initFunctionList traversal below
             }
-            try {
-                Field listField = MachOModule.class.getDeclaredField("initFunctionList");
-                listField.setAccessible(true);
-                Object val = listField.get(machOModule);
-                if (val instanceof List<?> list) {
-                    for (Object item : list) {
-                        if (timedOut.get() || insnLimitHit.get()) {
-                            return;
-                        }
-                        if (item instanceof InitFunction fn) {
-                            fn.call(emulator);
-                        }
-                    }
-                }
-            } catch (ReflectiveOperationException ignored) {
-            }
-        }
+        } catch (ReflectiveOperationException ignored) {}
     }
 
     private static JsonArray extractSegments(Module module) {
         JsonArray arr = new JsonArray();
-        if (module == null) {
-            return arr;
-        }
-        List<MemRegion> regions = module.getRegions();
-        if (regions == null) {
-            return arr;
-        }
-        for (MemRegion reg : regions) {
-            if (reg == null) {
-                continue;
-            }
+        if (module == null || module.getRegions() == null) return arr;
+        for (MemRegion reg : module.getRegions()) {
+            if (reg == null) continue;
             JsonObject obj = new JsonObject();
             obj.addProperty("name", reg.getName() != null ? reg.getName() : "");
-            obj.addProperty("vaddr", String.format("0x%x", reg.begin));
-            obj.addProperty("file_offset", String.format("0x%x", reg.offset));
+            obj.addProperty("vaddr", hex(reg.begin));
+            obj.addProperty("file_offset", hex(reg.offset));
             obj.addProperty("size", Math.max(0L, reg.end - reg.begin));
             obj.addProperty("perms", formatPerms(reg.perms));
             arr.add(obj);
@@ -2221,50 +1133,30 @@ public class UniversalHarness {
     }
 
     private static String formatPerms(int perms) {
-        char r = (perms & UnicornConst.UC_PROT_READ) != 0 ? 'r' : '-';
-        char w = (perms & UnicornConst.UC_PROT_WRITE) != 0 ? 'w' : '-';
-        char x = (perms & UnicornConst.UC_PROT_EXEC) != 0 ? 'x' : '-';
-        return "" + r + w + x;
+        return "" + ((perms & UnicornConst.UC_PROT_READ) != 0 ? 'r' : '-')
+                + ((perms & UnicornConst.UC_PROT_WRITE) != 0 ? 'w' : '-')
+                + ((perms & UnicornConst.UC_PROT_EXEC) != 0 ? 'x' : '-');
     }
 
     private static List<RegisteredNative> collectRegisteredNatives(VM vm, Module module) {
         List<RegisteredNative> list = new ArrayList<>();
-        if (!(vm instanceof BaseVM baseVm)) {
-            return list;
-        }
+        if (!(vm instanceof BaseVM baseVm)) return list;
         try {
-            Field classMapField = BaseVM.class.getDeclaredField("classMap");
-            classMapField.setAccessible(true);
-            Object classMapObj = classMapField.get(baseVm);
-            if (!(classMapObj instanceof Map<?, ?> classMap)) {
-                return list;
-            }
-            Field nativesMapField = DvmClass.class.getDeclaredField("nativesMap");
-            nativesMapField.setAccessible(true);
-
+            Field cmf = BaseVM.class.getDeclaredField("classMap"); cmf.setAccessible(true);
+            if (!(cmf.get(baseVm) instanceof Map<?, ?> classMap)) return list;
+            Field nmf = DvmClass.class.getDeclaredField("nativesMap"); nmf.setAccessible(true);
             for (Object clsObj : classMap.values()) {
-                if (!(clsObj instanceof DvmClass dvmClass)) {
-                    continue;
-                }
-                Object nativesObj = nativesMapField.get(dvmClass);
-                if (!(nativesObj instanceof Map<?, ?> nativesMap) || nativesMap.isEmpty()) {
-                    continue;
-                }
+                if (!(clsObj instanceof DvmClass dvmClass)) continue;
+                if (!(nmf.get(dvmClass) instanceof Map<?, ?> nativesMap) || nativesMap.isEmpty()) continue;
                 String className = dvmClass.getClassName();
                 for (Map.Entry<?, ?> entry : nativesMap.entrySet()) {
+                    if (!(entry.getValue() instanceof UnidbgPointer ptr)) continue;
                     String key = String.valueOf(entry.getKey());
-                    Object val = entry.getValue();
-                    if (!(val instanceof UnidbgPointer ptr)) {
-                        continue;
-                    }
                     int paren = key.indexOf('(');
-                    String methodName = paren >= 0 ? key.substring(0, paren) : key;
-                    String methodSig = paren >= 0 ? key.substring(paren) : "";
-                    list.add(new RegisteredNative(className, methodName, methodSig, ptr.peer));
+                    list.add(new RegisteredNative(className, paren >= 0 ? key.substring(0, paren) : key, paren >= 0 ? key.substring(paren) : "", ptr.peer));
                 }
             }
-        } catch (Throwable ignored) {
-        }
+        } catch (Throwable ignored) {}
         return list;
     }
 
@@ -2272,140 +1164,62 @@ public class UniversalHarness {
         JsonArray arr = new JsonArray();
         for (RegisteredNative rn : collectRegisteredNatives(vm, module)) {
             JsonObject item = new JsonObject();
-            item.addProperty("class", rn.className);
-            item.addProperty("method", rn.methodName);
-            item.addProperty("signature", rn.signature);
-            item.addProperty("fn_addr", String.format("0x%x", rn.fnAddr));
-            if (module != null && rn.fnAddr >= module.base && rn.fnAddr < module.base + module.size) {
-                item.addProperty("fn_offset", String.format("0x%x", rn.fnAddr - module.base));
-            } else {
-                item.add("fn_offset", JsonNull.INSTANCE);
-            }
+            item.addProperty("class", rn.className); item.addProperty("method", rn.methodName);
+            item.addProperty("signature", rn.signature); item.addProperty("fn_addr", hex(rn.fnAddr));
+            if (module != null && rn.fnAddr >= module.base && rn.fnAddr < module.base + module.size) item.addProperty("fn_offset", hex(rn.fnAddr - module.base));
+            else item.add("fn_offset", JsonNull.INSTANCE);
             arr.add(item);
         }
         return arr;
     }
 
     private static boolean hasDumpAddressOrSize(JsonObject spec) {
-        return hasNonNull(spec, "address")
-                || hasNonNull(spec, "dump_address")
-                || hasNonNull(spec, "size")
-                || hasNonNull(spec, "dump_size");
+        return hasNonNull(spec, "address") || hasNonNull(spec, "dump_address") || hasNonNull(spec, "size") || hasNonNull(spec, "dump_size");
     }
 
     private static long resolveDumpAddress(JsonObject spec, Module module, String platform) {
-        JsonElement addrEl = hasNonNull(spec, "address")
-                ? spec.get("address")
-                : (hasNonNull(spec, "dump_address") ? spec.get("dump_address") : null);
-        if (addrEl == null) {
-            return effectiveModuleBase(module);
-        }
-        long raw = parseAddressOrLong(addrEl);
-        AddressResolution res = resolveTargetAddress(
-                raw, module, platform, getAddressSpace(spec), getGhidraImageBase(spec)
-        );
-        if (res.error != null) {
-            throw new IllegalArgumentException(res.error);
-        }
+        JsonElement addrEl = hasNonNull(spec, "address") ? spec.get("address") : (hasNonNull(spec, "dump_address") ? spec.get("dump_address") : null);
+        if (addrEl == null) return effectiveModuleBase(module);
+        AddressResolution res = resolveTargetAddress(parseAddressOrLong(addrEl), module, platform, getAddressSpace(spec), getGhidraImageBase(spec));
+        if (res.error != null) throw new IllegalArgumentException(res.error);
         return res.va;
     }
 
     private static int resolveDumpSize(JsonObject spec, Module module, long dumpAddr, int maxDumpBytes) {
-        long requested;
-        JsonElement sizeEl = hasNonNull(spec, "size")
-                ? spec.get("size")
-                : (hasNonNull(spec, "dump_size") ? spec.get("dump_size") : null);
-        if (sizeEl != null) {
-            requested = parseAddressOrLong(sizeEl);
-        } else {
-            long modEnd = module.base + module.size;
-            requested = (Long.compareUnsigned(dumpAddr, module.base) >= 0
-                    && Long.compareUnsigned(dumpAddr, modEnd) < 0)
-                    ? (modEnd - dumpAddr)
-                    : module.size;
-        }
-        if (requested <= 0) {
-            throw new IllegalArgumentException("Dump size must be positive: " + requested);
-        }
+        JsonElement sizeEl = hasNonNull(spec, "size") ? spec.get("size") : (hasNonNull(spec, "dump_size") ? spec.get("dump_size") : null);
+        long modEnd = module.base + module.size;
+        long requested = sizeEl != null ? parseAddressOrLong(sizeEl)
+                : ((Long.compareUnsigned(dumpAddr, module.base) >= 0 && Long.compareUnsigned(dumpAddr, modEnd) < 0) ? (modEnd - dumpAddr) : module.size);
+        if (requested <= 0) throw new IllegalArgumentException("Dump size must be positive: " + requested);
         return (int) Math.min(requested, maxDumpBytes);
     }
 
-    private static void installStandardTraceHook(
-            Emulator<?> emulator,
-            Module module,
-            InsnBudgetTracker budgetTracker,
-            List<JsonObject> traceEntries,
-            int maxTraceEntries,
-            AtomicBoolean standardTraceTruncated,
-            boolean recordTrace,
-            AtomicReference<UnHook> hookRefOut
-    ) {
-        final Backend backend = emulator.getBackend();
-        final boolean isArm32 = !emulator.is64Bit();
-        final long modBase = module.base;
-        final long modEnd = module.base + module.size;
-        backend.hook_add_new(new CodeHook() {
-            @Override
-            public void hook(Backend b, long address, int size, Object user) {
-                boolean exceeded = budgetTracker.onInstructions(1L);
-                if (recordTrace) {
-                    if (traceEntries.size() < maxTraceEntries) {
-                        traceEntries.add(buildTraceStep(emulator, b, address, size, modBase, modEnd, isArm32));
-                    } else {
-                        standardTraceTruncated.set(true);
-                    }
-                }
-                if (exceeded) {
-                    b.emu_stop();
-                }
+    private static void installStandardTraceHook(Emulator<?> emulator, Module module, InsnBudgetTracker budgetTracker,
+                                                 List<JsonObject> traceEntries, int maxTraceEntries, AtomicBoolean standardTraceTruncated,
+                                                 boolean recordTrace, AtomicReference<UnHook> hookRefOut) {
+        boolean isArm32 = !emulator.is64Bit();
+        long modBase = module.base, modEnd = module.base + module.size;
+        addCodeHook(emulator.getBackend(), modBase, modEnd, (b, address, size) -> {
+            boolean exceeded = budgetTracker.onInstructions(1L);
+            if (recordTrace) {
+                if (traceEntries.size() < maxTraceEntries) traceEntries.add(buildTraceStep(emulator, b, address, size, modBase, modEnd, isArm32));
+                else standardTraceTruncated.set(true);
             }
-
-            @Override
-            public void onAttach(UnHook unHook) {
-                if (hookRefOut != null) {
-                    hookRefOut.set(unHook);
-                }
-            }
-
-            @Override
-            public void detach() {
-            }
-        }, modBase, modEnd, null);
+            if (exceeded) b.emu_stop();
+        }, hookRefOut);
     }
 
-    /**
-     * Normalized trace step consumable by sym_analyze(action='slice_trace'):
-     * {@code address}, {@code pc} (alias), {@code offset}, {@code size}, {@code bytes_hex}, {@code mnemonic},
-     * {@code op_str} (+ {@code thumb} on ARM32).
-     */
-    private static JsonObject buildTraceStep(
-            Emulator<?> emulator,
-            Backend b,
-            long address,
-            int size,
-            long modBase,
-            long modEnd,
-            boolean isArm32
-    ) {
+    private static JsonObject buildTraceStep(Emulator<?> emulator, Backend b, long address, int size, long modBase, long modEnd, boolean isArm32) {
         JsonObject step = new JsonObject();
-        String addrHex = String.format("0x%x", address);
-        step.addProperty("address", addrHex);
-        step.addProperty("pc", addrHex);
-        if (address >= modBase && address < modEnd) {
-            step.addProperty("offset", String.format("0x%x", address - modBase));
-        }
+        String addrHex = hex(address);
+        step.addProperty("address", addrHex); step.addProperty("pc", addrHex);
+        if (address >= modBase && address < modEnd) step.addProperty("offset", hex(address - modBase));
         step.addProperty("size", size);
         boolean thumb = isArm32 && isThumbState(b);
-        if (isArm32) {
-            step.addProperty("thumb", thumb);
-        }
+        if (isArm32) step.addProperty("thumb", thumb);
         byte[] code = null;
         if (size > 0 && size <= 16) {
-            try {
-                code = b.mem_read(address, size);
-                step.addProperty("bytes_hex", bytesToHex(code));
-            } catch (Throwable ignored) {
-            }
+            try { code = b.mem_read(address, size); step.addProperty("bytes_hex", bytesToHex(code)); } catch (Throwable ignored) {}
         }
         if (code != null) {
             try {
@@ -2414,240 +1228,94 @@ public class UniversalHarness {
                     step.addProperty("mnemonic", insns[0].getMnemonic());
                     step.addProperty("op_str", insns[0].getOpStr());
                 }
-            } catch (Throwable ignored) {
-            }
+            } catch (Throwable ignored) {}
         }
-        if (!step.has("mnemonic")) {
-            step.add("mnemonic", JsonNull.INSTANCE);
-            step.add("op_str", JsonNull.INSTANCE);
-        }
+        if (!step.has("mnemonic")) { step.add("mnemonic", JsonNull.INSTANCE); step.add("op_str", JsonNull.INSTANCE); }
         return step;
     }
 
-    private static void installBlockInsnCounterHook(
-            Backend backend,
-            Module module,
-            String arch,
-            InsnBudgetTracker budgetTracker,
-            AtomicReference<UnHook> hookRefOut
-    ) {
-        final long modBase = module.base;
-        final long modEnd = module.base + module.size;
-        final boolean isArm32 = "arm32".equals(arch);
+    private static void installBlockInsnCounterHook(Backend backend, Module module, String arch, InsnBudgetTracker budgetTracker, AtomicReference<UnHook> hookRefOut) {
+        boolean isArm32 = "arm32".equals(arch);
         backend.hook_add_new(new BlockHook() {
-            @Override
-            public void hookBlock(Backend b, long address, int size, Object user) {
-                if (size <= 0) {
-                    return;
-                }
-                boolean thumb = false;
-                if (isArm32) {
-                    if ((address & 1L) != 0L) {
-                        thumb = true;
-                    } else {
-                        try {
-                            Number cpsr = b.reg_read(ArmConst.UC_ARM_REG_CPSR);
-                            if (cpsr != null && (cpsr.longValue() & 0x20L) != 0L) {
-                                thumb = true;
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                }
-                int divisor = thumb ? 2 : 4;
-                long delta = Math.max(1L, size / divisor);
-                if (budgetTracker.onInstructions(delta)) {
-                    b.emu_stop();
-                }
+            @Override public void hookBlock(Backend b, long address, int size, Object user) {
+                if (size <= 0) return;
+                boolean thumb = isArm32 && ((address & 1L) != 0L || isThumbState(b));
+                if (budgetTracker.onInstructions(Math.max(1L, size / (thumb ? 2 : 4)))) b.emu_stop();
             }
-
-            @Override
-            public void onAttach(UnHook unHook) {
-                if (hookRefOut != null) {
-                    hookRefOut.set(unHook);
-                }
-            }
-
-            @Override
-            public void detach() {
-            }
-        }, modBase, modEnd, null);
+            @Override public void onAttach(UnHook unHook) { if (hookRefOut != null) hookRefOut.set(unHook); }
+            @Override public void detach() {}
+        }, module.base, module.base + module.size, null);
     }
 
     private static void attachInsnsExecuted(JsonObject response, InsnBudgetTracker budgetTracker, boolean counted) {
         if (counted && budgetTracker != null) {
             response.addProperty("insns_executed", budgetTracker.insnCounter.get());
-            if (budgetTracker.inEntryPhase.get()) {
-                response.addProperty("init_insns_executed", budgetTracker.initInsnsExecuted.get());
-            }
+            if (budgetTracker.inEntryPhase.get()) response.addProperty("init_insns_executed", budgetTracker.initInsnsExecuted.get());
         } else {
             response.add("insns_executed", JsonNull.INSTANCE);
         }
     }
 
-    private static JsonArray executeReadMemory(
-            JsonObject spec,
-            Backend backend,
-            Module module,
-            String platform
-    ) {
+    private static JsonObject readMemError(JsonObject item, String error) {
+        if (!item.has("address")) item.add("address", JsonNull.INSTANCE);
+        if (!item.has("resolved_va")) item.add("resolved_va", JsonNull.INSTANCE);
+        item.addProperty("status", "error");
+        item.addProperty("size", 0); item.addProperty("bytes_read", 0); item.addProperty("bytes_requested", 0);
+        item.add("data_b64", JsonNull.INSTANCE); item.add("data_hex", JsonNull.INSTANCE);
+        item.add("unmapped_ranges", new JsonArray());
+        item.addProperty("error", error);
+        return item;
+    }
+
+    private static JsonArray executeReadMemory(JsonObject spec, Backend backend, Module module, String platform) {
         JsonElement raw = spec.get("read_memory");
-        if (!raw.isJsonArray()) {
-            throw new IllegalArgumentException("read_memory must be a JSON array");
-        }
-        JsonArray reqArr = raw.getAsJsonArray();
-        JsonArray results = new JsonArray();
+        if (!raw.isJsonArray()) throw new IllegalArgumentException("read_memory must be a JSON array");
+        JsonArray reqArr = raw.getAsJsonArray(), results = new JsonArray();
         int count = Math.min(reqArr.size(), MAX_READ_MEMORY_ENTRIES);
-        String defaultAddressSpace = getAddressSpace(spec);
+        String defaultSpace = getAddressSpace(spec);
         long ghidraImageBase = getGhidraImageBase(spec);
         for (int i = 0; i < count; i++) {
             JsonElement el = reqArr.get(i);
             JsonObject item = new JsonObject();
-            if (el == null || !el.isJsonObject()) {
-                item.add("address", JsonNull.INSTANCE);
-                item.add("resolved_va", JsonNull.INSTANCE);
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", "read_memory[" + i + "] must be a JSON object");
-                results.add(item);
-                continue;
-            }
+            if (el == null || !el.isJsonObject()) { results.add(readMemError(item, "read_memory[" + i + "] must be a JSON object")); continue; }
             JsonObject obj = el.getAsJsonObject();
-            if (!hasNonNull(obj, "address")) {
-                item.add("address", JsonNull.INSTANCE);
-                item.add("resolved_va", JsonNull.INSTANCE);
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", "Missing required field: address");
-                results.add(item);
-                continue;
-            }
+            if (!hasNonNull(obj, "address")) { results.add(readMemError(item, "Missing required field: address")); continue; }
             JsonElement addrEl = obj.get("address");
             long rawAddr;
-            try {
-                rawAddr = parseAddressOrLong(addrEl);
-            } catch (Exception e) {
-                item.addProperty("address", addrEl.toString());
-                item.add("resolved_va", JsonNull.INSTANCE);
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", "Invalid address: " + safeMsg(e));
-                results.add(item);
-                continue;
-            }
-            String addrLabel = addrEl.isJsonPrimitive() && addrEl.getAsJsonPrimitive().isString()
-                    ? addrEl.getAsString()
-                    : String.format("0x%x", rawAddr);
-            String itemAddressSpace = hasNonNull(obj, "address_space")
-                    ? getAddressSpace(obj)
-                    : defaultAddressSpace;
-            AddressResolution addrRes = resolveTargetAddress(
-                    rawAddr, module, platform, itemAddressSpace, ghidraImageBase
-            );
-            item.addProperty("address", addrLabel);
+            try { rawAddr = parseAddressOrLong(addrEl); }
+            catch (Exception e) { item.addProperty("address", addrEl.toString()); results.add(readMemError(item, "Invalid address: " + safeMsg(e))); continue; }
+            AddressResolution addrRes = resolveTargetAddress(rawAddr, module, platform,
+                    hasNonNull(obj, "address_space") ? getAddressSpace(obj) : defaultSpace, ghidraImageBase);
+            item.addProperty("address", addrEl.isJsonPrimitive() && addrEl.getAsJsonPrimitive().isString() ? addrEl.getAsString() : hex(rawAddr));
             item.addProperty("address_space", addrRes.resolvedSpace);
-            if (addrRes.error != null) {
-                item.add("resolved_va", JsonNull.INSTANCE);
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", addrRes.error);
-                results.add(item);
-                continue;
-            }
-            long resolvedVa = addrRes.va;
-            item.addProperty("resolved_va", String.format("0x%x", resolvedVa));
-            if (addrRes.ambiguous) {
-                item.addProperty("ambiguous", true);
-                item.addProperty("alternate_va", String.format("0x%x", addrRes.alternateVa));
-            }
+            if (addrRes.error != null) { results.add(readMemError(item, addrRes.error)); continue; }
+            item.addProperty("resolved_va", hex(addrRes.va));
+            if (addrRes.ambiguous) { item.addProperty("ambiguous", true); item.addProperty("alternate_va", hex(addrRes.alternateVa)); }
 
-            JsonElement sizeField = hasNonNull(obj, "size")
-                    ? obj.get("size")
-                    : (hasNonNull(obj, "length") ? obj.get("length") : null);
-            if (sizeField == null) {
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", "Missing required field: size");
-                results.add(item);
-                continue;
-            }
+            JsonElement sizeField = hasNonNull(obj, "size") ? obj.get("size") : (hasNonNull(obj, "length") ? obj.get("length") : null);
+            if (sizeField == null) { results.add(readMemError(item, "Missing required field: size")); continue; }
             long reqSize;
-            try {
-                reqSize = parseAddressOrLong(sizeField);
-            } catch (Exception e) {
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", "Invalid size: " + safeMsg(e));
-                results.add(item);
-                continue;
-            }
-            if (reqSize <= 0L) {
-                item.addProperty("status", "error");
-                item.addProperty("size", 0);
-                item.addProperty("bytes_read", 0);
-                item.addProperty("bytes_requested", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
-                item.add("unmapped_ranges", new JsonArray());
-                item.addProperty("error", "Size must be positive: " + reqSize);
-                results.add(item);
-                continue;
-            }
-            int readSize = (int) Math.min(reqSize, MAX_READ_MEMORY_BYTES);
-            MemoryReadResult mr = safeReadMemoryDetailed(backend, module, resolvedVa, readSize);
+            try { reqSize = parseAddressOrLong(sizeField); }
+            catch (Exception e) { results.add(readMemError(item, "Invalid size: " + safeMsg(e))); continue; }
+            if (reqSize <= 0L) { results.add(readMemError(item, "Size must be positive: " + reqSize)); continue; }
+
+            MemoryReadResult mr = safeReadMemoryDetailed(backend, module, addrRes.va, (int) Math.min(reqSize, MAX_READ_MEMORY_BYTES));
             item.addProperty("bytes_read", mr.bytesRead);
             item.addProperty("bytes_requested", mr.bytesRequested);
             item.add("unmapped_ranges", formatUnmappedRanges(mr.unmappedRanges));
             if (mr.bytesRead == 0) {
-                item.addProperty("status", "unmapped");
-                item.addProperty("partial", false);
-                item.addProperty("size", 0);
-                item.add("data_b64", JsonNull.INSTANCE);
-                item.add("data_hex", JsonNull.INSTANCE);
+                item.addProperty("status", "unmapped"); item.addProperty("partial", false); item.addProperty("size", 0);
+                item.add("data_b64", JsonNull.INSTANCE); item.add("data_hex", JsonNull.INSTANCE);
                 item.addProperty("error", "unmapped_or_unreadable");
-            } else if (mr.isPartial()) {
-                item.addProperty("status", "partial");
-                item.addProperty("partial", true);
-                item.addProperty("size", mr.data.length);
-                item.addProperty("data_b64", Base64.getEncoder().encodeToString(mr.data));
-                item.addProperty("data_hex", bytesToHex(mr.data));
-                item.addProperty(
-                        "warning",
-                        "Partial read: unmapped holes were zero-filled; inspect unmapped_ranges"
-                );
             } else {
-                item.addProperty("status", "ok");
-                item.addProperty("partial", false);
+                if (mr.isPartial()) {
+                    item.addProperty("status", "partial");
+                    item.addProperty("partial", true);
+                    item.addProperty("warning", "Partial read: unmapped holes were zero-filled; inspect unmapped_ranges");
+                } else {
+                    item.addProperty("status", "ok");
+                    item.addProperty("partial", false);
+                }
                 item.addProperty("size", mr.data.length);
                 item.addProperty("data_b64", Base64.getEncoder().encodeToString(mr.data));
                 item.addProperty("data_hex", bytesToHex(mr.data));
@@ -2658,444 +1326,188 @@ public class UniversalHarness {
     }
 
     private static long parseAddressOrLong(JsonElement el) {
-        if (el == null || el.isJsonNull()) {
-            throw new IllegalArgumentException("Expected numeric or hex address");
-        }
-        if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
-            return parseJsonIntegral(el.getAsJsonPrimitive());
-        }
-        return parseIntegerText(el.getAsString());
+        if (el == null || el.isJsonNull()) throw new IllegalArgumentException("Expected numeric or hex address");
+        return (el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) ? parseJsonIntegral(el.getAsJsonPrimitive()) : parseIntegerText(el.getAsString());
     }
 
     private static boolean hasNonNull(JsonObject obj, String key) {
         return obj != null && obj.has(key) && !obj.get(key).isJsonNull();
     }
 
-    private Emulator<?> buildEmulator(
-            String platform,
-            String arch,
-            Map<String, String> profileVars,
-            BackendFactory factory,
-            FaultCapture faultCapture
-    ) {
-        String processName = profileVars.getOrDefault("process_name", "com.ghidramcp.target");
-        boolean is64 = "arm64".equals(arch);
-        if ("ios".equals(platform)) {
-            DarwinEmulatorBuilder builder = new DarwinEmulatorBuilder(is64) {
-                @Override
-                public ARMEmulator<DarwinFileIO> build() {
-                    String[] envs = envList.toArray(new String[0]);
-                    return is64
-                            ? new HarnessDarwinARM64Emulator(processName, rootDir, backendFactories, faultCapture, envs)
-                            : new HarnessDarwinARMEmulator(processName, rootDir, backendFactories, faultCapture, envs);
-                }
-            };
-            builder.setProcessName(processName);
-            builder.addBackendFactory(factory);
-            return builder.build();
-        }
-        AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(is64) {
-            @Override
-            public AndroidEmulator build() {
-                return is64
-                        ? new HarnessAndroidARM64Emulator(processName, rootDir, backendFactories, faultCapture)
-                        : new HarnessAndroidARMEmulator(processName, rootDir, backendFactories, faultCapture);
-            }
-        };
-        builder.setProcessName(processName);
-        builder.addBackendFactory(factory);
-        return builder.build();
+    private static Debugger lazyHeadlessDebugger(Emulator<?> emu, FaultCapture fc, AtomicReference<Debugger> ref) {
+        Debugger d = ref.get();
+        if (d == null) { d = createHeadlessDebugger(emu, fc); ref.set(d); }
+        return d;
     }
 
-    private static Debugger createHeadlessDebugger(Emulator<?> emulator, FaultCapture faultCapture) {
-        return (Debugger) Proxy.newProxyInstance(
-                Debugger.class.getClassLoader(),
-                new Class<?>[]{Debugger.class},
-                (proxy, method, args) -> {
-                    String name = method.getName();
-                    switch (name) {
-                        case "debug" -> {
-                            String reason = (args != null && args.length > 0 && args[0] != null)
-                                    ? String.valueOf(args[0])
-                                    : "debugger_break";
-                            if (faultCapture != null && !faultCapture.captured && !faultCapture.hasJniFault()) {
-                                faultCapture.recordDebuggerTrap(emulator, "debugger_break", reason, null);
-                            }
-                            try {
-                                emulator.getBackend().emu_stop();
-                            } catch (Throwable ignored) {
-                            }
-                            return null;
+    private static void invokeSyscallWithCapture(Emulator<?> self, Backend backend, FaultCapture fc, boolean is64, int intno, int swi, Runnable superHook) {
+        boolean[] hasPc = new boolean[1], hasLr = new boolean[1];
+        long mask = is64 ? -1L : 0xFFFFFFFFL;
+        long prePc = readRegSafe(backend, is64 ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC, mask, hasPc);
+        long preLr = readRegSafe(backend, is64 ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR, mask, hasLr);
+        try { superHook.run(); }
+        catch (LongJumpException | StopEmulatorException e) { throw e; }
+        catch (Throwable t) { handleInterceptedSyscallThrowable(self, backend, fc, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t); }
+    }
+
+    private Emulator<?> buildEmulator(String platform, String arch, Map<String, String> profileVars, BackendFactory factory, FaultCapture fc) {
+        String processName = profileVars.getOrDefault("process_name", "com.ghidramcp.target");
+        boolean is64 = "arm64".equals(arch);
+        AtomicReference<Debugger> dbgRef = new AtomicReference<>();
+        if ("ios".equals(platform)) {
+            DarwinEmulatorBuilder builder = new DarwinEmulatorBuilder(is64) {
+                @Override public ARMEmulator<DarwinFileIO> build() {
+                    String[] envs = envList.toArray(new String[0]);
+                    return is64 ? new DarwinARM64Emulator(processName, rootDir, backendFactories, envs) {
+                        @Override protected Debugger createConsoleDebugger() { return lazyHeadlessDebugger(this, fc, dbgRef); }
+                        @Override protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svc) {
+                            var h = new com.github.unidbg.ios.ARM64SyscallHandler(svc) {
+                                @Override public void hook(Backend b, int intno, int swi, Object user) {
+                                    invokeSyscallWithCapture(self(), b, fc, true, intno, swi, () -> super.hook(b, intno, swi, user));
+                                }
+                            };
+                            h.setBreaker(createConsoleDebugger()); return h;
                         }
-                        case "brk" -> {
-                            UnidbgPointer pcPtr = (args != null && args.length > 0 && args[0] instanceof UnidbgPointer p)
-                                    ? p : null;
-                            int code = (args != null && args.length > 1 && args[1] instanceof Number n)
-                                    ? n.intValue() : 0;
-                            if (faultCapture != null && !faultCapture.hasJniFault()) {
-                                faultCapture.recordDebuggerTrap(
-                                        emulator, "trap_brk", "brk #" + code, pcPtr != null ? pcPtr.peer : null
-                                );
-                            }
-                            try {
-                                emulator.getBackend().emu_stop();
-                            } catch (Throwable ignored) {
-                            }
-                            return null;
+                        private Emulator<?> self() { return this; }
+                    } : new DarwinARMEmulator(processName, rootDir, backendFactories, envs) {
+                        @Override protected Debugger createConsoleDebugger() { return lazyHeadlessDebugger(this, fc, dbgRef); }
+                        @Override protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svc) {
+                            var h = new com.github.unidbg.ios.ARM32SyscallHandler(svc) {
+                                @Override public void hook(Backend b, int intno, int swi, Object user) {
+                                    invokeSyscallWithCapture(self(), b, fc, false, intno, swi, () -> super.hook(b, intno, swi, user));
+                                }
+                            };
+                            h.setBreaker(createConsoleDebugger()); return h;
                         }
-                        case "onBreak" -> {
-                            Long addr = (args != null && args.length > 1 && args[1] instanceof Number n)
-                                    ? n.longValue() : null;
-                            if (faultCapture != null && !faultCapture.captured && !faultCapture.hasJniFault()) {
-                                faultCapture.recordDebuggerTrap(emulator, "breakpoint", "onBreak", addr);
-                            }
-                            try {
-                                emulator.getBackend().emu_stop();
-                            } catch (Throwable ignored) {
-                            }
-                            return null;
-                        }
-                        case "isDebugging", "hasRunnable", "removeBreakPoint" -> {
-                            return Boolean.FALSE;
-                        }
-                        case "getBreakPoints" -> {
-                            return Collections.emptyMap();
-                        }
-                        case "run" -> {
-                            if (args != null && args.length == 1 && args[0] instanceof DebugRunnable<?> dr) {
-                                return dr.runWithArgs(new String[0]);
-                            }
-                            return null;
-                        }
-                        case "equals" -> {
-                            return proxy == (args != null && args.length > 0 ? args[0] : null);
-                        }
-                        case "hashCode" -> {
-                            return System.identityHashCode(proxy);
-                        }
-                        case "toString" -> {
-                            return "HeadlessDebugger";
-                        }
-                        default -> {
-                            Class<?> rt = method.getReturnType();
-                            if (rt == boolean.class) {
-                                return Boolean.FALSE;
-                            }
-                            if (rt == int.class) {
-                                return 0;
-                            }
-                            if (rt == long.class) {
-                                return 0L;
-                            }
-                            return null;
-                        }
-                    }
+                        private Emulator<?> self() { return this; }
+                    };
                 }
+            };
+            builder.setProcessName(processName); builder.addBackendFactory(factory); return builder.build();
+        }
+        AndroidEmulatorBuilder builder = new AndroidEmulatorBuilder(is64) {
+            @Override public AndroidEmulator build() {
+                return is64 ? new AndroidARM64Emulator(processName, rootDir, backendFactories) {
+                    @Override protected Debugger createConsoleDebugger() { return lazyHeadlessDebugger(this, fc, dbgRef); }
+                    @Override protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svc) {
+                        var h = new ARM64SyscallHandler(svc) {
+                            @Override public void hook(Backend b, int intno, int swi, Object user) {
+                                invokeSyscallWithCapture(self(), b, fc, true, intno, swi, () -> super.hook(b, intno, swi, user));
+                            }
+                        };
+                        h.setBreaker(createConsoleDebugger()); return h;
+                    }
+                    private Emulator<?> self() { return this; }
+                } : new AndroidARMEmulator(processName, rootDir, backendFactories) {
+                    @Override protected Debugger createConsoleDebugger() { return lazyHeadlessDebugger(this, fc, dbgRef); }
+                    @Override protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svc) {
+                        var h = new ARM32SyscallHandler(svc) {
+                            @Override public void hook(Backend b, int intno, int swi, Object user) {
+                                invokeSyscallWithCapture(self(), b, fc, false, intno, swi, () -> super.hook(b, intno, swi, user));
+                            }
+                        };
+                        h.setBreaker(createConsoleDebugger()); return h;
+                    }
+                    private Emulator<?> self() { return this; }
+                };
+            }
+        };
+        builder.setProcessName(processName); builder.addBackendFactory(factory); return builder.build();
+    }
+
+    private static void stopAfterTrap(Emulator<?> emulator, FaultCapture fc, boolean onlyIfNotCaptured, String type, String reason, Long pc) {
+        if (fc != null && !fc.hasJniFault() && (!onlyIfNotCaptured || !fc.captured)) fc.recordDebuggerTrap(emulator, type, reason, pc);
+        try { emulator.getBackend().emu_stop(); } catch (Throwable ignored) {}
+    }
+
+    private static Debugger createHeadlessDebugger(Emulator<?> emulator, FaultCapture fc) {
+        return (Debugger) Proxy.newProxyInstance(Debugger.class.getClassLoader(), new Class<?>[]{Debugger.class}, (proxy, method, args) ->
+            switch (method.getName()) {
+                case "debug" -> {
+                    String reason = (args != null && args.length > 0 && args[0] != null) ? String.valueOf(args[0]) : "debugger_break";
+                    stopAfterTrap(emulator, fc, true, "debugger_break", reason, null);
+                    yield null;
+                }
+                case "brk" -> {
+                    UnidbgPointer pcPtr = (args != null && args.length > 0 && args[0] instanceof UnidbgPointer p) ? p : null;
+                    int code = (args != null && args.length > 1 && args[1] instanceof Number n) ? n.intValue() : 0;
+                    stopAfterTrap(emulator, fc, false, "trap_brk", "brk #" + code, pcPtr != null ? pcPtr.peer : null);
+                    yield null;
+                }
+                case "onBreak" -> {
+                    Long addr = (args != null && args.length > 1 && args[1] instanceof Number n) ? n.longValue() : null;
+                    stopAfterTrap(emulator, fc, true, "breakpoint", "onBreak", addr);
+                    yield null;
+                }
+                case "isDebugging", "hasRunnable", "removeBreakPoint" -> Boolean.FALSE;
+                case "getBreakPoints" -> Collections.emptyMap();
+                case "run" -> (args != null && args.length == 1 && args[0] instanceof DebugRunnable<?> dr) ? dr.runWithArgs(new String[0]) : null;
+                case "equals" -> proxy == (args != null && args.length > 0 ? args[0] : null);
+                case "hashCode" -> System.identityHashCode(proxy);
+                case "toString" -> "HeadlessDebugger";
+                default -> {
+                    Class<?> rt = method.getReturnType();
+                    yield rt == boolean.class ? Boolean.FALSE : (rt == int.class ? 0 : (rt == long.class ? 0L : null));
+                }
+            }
         );
     }
 
     private static void handleInterceptedSyscallThrowable(
-            Emulator<?> emulator,
-            Backend backend,
-            FaultCapture faultCapture,
-            int intno,
-            int swi,
-            long prePc,
-            boolean hasPrePc,
-            long preLr,
-            boolean hasPreLr,
-            Throwable t
-    ) {
-        if (faultCapture != null) {
-            if (t instanceof UnsupportedOperationException uoe
-                    && faultCapture.ruleJni != null
-                    && !faultCapture.ruleJni.getMissingJni().isEmpty()) {
-                faultCapture.missingJniException = uoe;
+            Emulator<?> emulator, Backend backend, FaultCapture fc, int intno, int swi,
+            long prePc, boolean hasPrePc, long preLr, boolean hasPreLr, Throwable t) {
+        if (fc != null) {
+            if (t instanceof UnsupportedOperationException uoe && fc.ruleJni != null && !fc.ruleJni.getMissingJni().isEmpty()) {
+                fc.missingJniException = uoe;
             } else if (isJniThrowable(t)) {
-                faultCapture.recordJniFaultWithRegs(t, prePc, hasPrePc, preLr, hasPreLr, intno, swi);
+                fc.recordJniFaultWithRegs(t, prePc, hasPrePc, preLr, hasPreLr, intno, swi);
             } else {
-                faultCapture.recordSyscallFaultWithRegs(t, prePc, hasPrePc, preLr, hasPreLr, intno, swi);
+                fc.recordSyscallFaultWithRegs(t, prePc, hasPrePc, preLr, hasPreLr, intno, swi);
             }
         }
-        try {
-            backend.emu_stop();
-        } catch (Throwable ignored) {
-        }
+        try { backend.emu_stop(); } catch (Throwable ignored) {}
     }
 
     private static long readRegSafe(Backend backend, int regConst, long mask, boolean[] okOut) {
         try {
             Number n = backend.reg_read(regConst);
-            if (n != null) {
-                okOut[0] = true;
-                return n.longValue() & mask;
-            }
-        } catch (Throwable ignored) {
-        }
+            if (n != null) { okOut[0] = true; return n.longValue() & mask; }
+        } catch (Throwable ignored) {}
         okOut[0] = false;
         return 0L;
     }
 
-    private static final class HarnessAndroidARM64Emulator extends AndroidARM64Emulator {
-        private final FaultCapture faultCapture;
-        private Debugger headlessDebugger;
-
-        HarnessAndroidARM64Emulator(
-                String processName,
-                File rootDir,
-                Collection<BackendFactory> backendFactories,
-                FaultCapture faultCapture
-        ) {
-            super(processName, rootDir, backendFactories);
-            this.faultCapture = faultCapture;
-        }
-
-        @Override
-        protected Debugger createConsoleDebugger() {
-            if (headlessDebugger == null) {
-                headlessDebugger = createHeadlessDebugger(this, faultCapture);
-            }
-            return headlessDebugger;
-        }
-
-        @Override
-        protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
-            final Emulator<?> self = this;
-            ARM64SyscallHandler handler = new ARM64SyscallHandler(svcMemory) {
-                @Override
-                public void hook(Backend backend, int intno, int swi, Object user) {
-                    boolean[] hasPc = new boolean[1];
-                    boolean[] hasLr = new boolean[1];
-                    long prePc = readRegSafe(backend, Arm64Const.UC_ARM64_REG_PC, -1L, hasPc);
-                    long preLr = readRegSafe(backend, Arm64Const.UC_ARM64_REG_LR, -1L, hasLr);
-                    try {
-                        super.hook(backend, intno, swi, user);
-                    } catch (LongJumpException | StopEmulatorException e) {
-                        throw e;
-                    } catch (Throwable t) {
-                        handleInterceptedSyscallThrowable(
-                                self, backend, faultCapture, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t
-                        );
-                    }
-                }
-            };
-            handler.setBreaker(createConsoleDebugger());
-            return handler;
-        }
-    }
-
-    private static final class HarnessAndroidARMEmulator extends AndroidARMEmulator {
-        private final FaultCapture faultCapture;
-        private Debugger headlessDebugger;
-
-        HarnessAndroidARMEmulator(
-                String processName,
-                File rootDir,
-                Collection<BackendFactory> backendFactories,
-                FaultCapture faultCapture
-        ) {
-            super(processName, rootDir, backendFactories);
-            this.faultCapture = faultCapture;
-        }
-
-        @Override
-        protected Debugger createConsoleDebugger() {
-            if (headlessDebugger == null) {
-                headlessDebugger = createHeadlessDebugger(this, faultCapture);
-            }
-            return headlessDebugger;
-        }
-
-        @Override
-        protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svcMemory) {
-            final Emulator<?> self = this;
-            ARM32SyscallHandler handler = new ARM32SyscallHandler(svcMemory) {
-                @Override
-                public void hook(Backend backend, int intno, int swi, Object user) {
-                    boolean[] hasPc = new boolean[1];
-                    boolean[] hasLr = new boolean[1];
-                    long prePc = readRegSafe(backend, ArmConst.UC_ARM_REG_PC, 0xFFFFFFFFL, hasPc);
-                    long preLr = readRegSafe(backend, ArmConst.UC_ARM_REG_LR, 0xFFFFFFFFL, hasLr);
-                    try {
-                        super.hook(backend, intno, swi, user);
-                    } catch (LongJumpException | StopEmulatorException e) {
-                        throw e;
-                    } catch (Throwable t) {
-                        handleInterceptedSyscallThrowable(
-                                self, backend, faultCapture, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t
-                        );
-                    }
-                }
-            };
-            handler.setBreaker(createConsoleDebugger());
-            return handler;
-        }
-    }
-
-    private static final class HarnessDarwinARM64Emulator extends DarwinARM64Emulator {
-        private final FaultCapture faultCapture;
-        private Debugger headlessDebugger;
-
-        HarnessDarwinARM64Emulator(
-                String processName,
-                File rootDir,
-                Collection<BackendFactory> backendFactories,
-                FaultCapture faultCapture,
-                String... envs
-        ) {
-            super(processName, rootDir, backendFactories, envs);
-            this.faultCapture = faultCapture;
-        }
-
-        @Override
-        protected Debugger createConsoleDebugger() {
-            if (headlessDebugger == null) {
-                headlessDebugger = createHeadlessDebugger(this, faultCapture);
-            }
-            return headlessDebugger;
-        }
-
-        @Override
-        protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svcMemory) {
-            final Emulator<?> self = this;
-            com.github.unidbg.ios.ARM64SyscallHandler handler = new com.github.unidbg.ios.ARM64SyscallHandler(svcMemory) {
-                @Override
-                public void hook(Backend backend, int intno, int swi, Object user) {
-                    boolean[] hasPc = new boolean[1];
-                    boolean[] hasLr = new boolean[1];
-                    long prePc = readRegSafe(backend, Arm64Const.UC_ARM64_REG_PC, -1L, hasPc);
-                    long preLr = readRegSafe(backend, Arm64Const.UC_ARM64_REG_LR, -1L, hasLr);
-                    try {
-                        super.hook(backend, intno, swi, user);
-                    } catch (LongJumpException | StopEmulatorException e) {
-                        throw e;
-                    } catch (Throwable t) {
-                        handleInterceptedSyscallThrowable(
-                                self, backend, faultCapture, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t
-                        );
-                    }
-                }
-            };
-            handler.setBreaker(createConsoleDebugger());
-            return handler;
-        }
-    }
-
-    private static final class HarnessDarwinARMEmulator extends DarwinARMEmulator {
-        private final FaultCapture faultCapture;
-        private Debugger headlessDebugger;
-
-        HarnessDarwinARMEmulator(
-                String processName,
-                File rootDir,
-                Collection<BackendFactory> backendFactories,
-                FaultCapture faultCapture,
-                String... envs
-        ) {
-            super(processName, rootDir, backendFactories, envs);
-            this.faultCapture = faultCapture;
-        }
-
-        @Override
-        protected Debugger createConsoleDebugger() {
-            if (headlessDebugger == null) {
-                headlessDebugger = createHeadlessDebugger(this, faultCapture);
-            }
-            return headlessDebugger;
-        }
-
-        @Override
-        protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svcMemory) {
-            final Emulator<?> self = this;
-            com.github.unidbg.ios.ARM32SyscallHandler handler = new com.github.unidbg.ios.ARM32SyscallHandler(svcMemory) {
-                @Override
-                public void hook(Backend backend, int intno, int swi, Object user) {
-                    boolean[] hasPc = new boolean[1];
-                    boolean[] hasLr = new boolean[1];
-                    long prePc = readRegSafe(backend, ArmConst.UC_ARM_REG_PC, 0xFFFFFFFFL, hasPc);
-                    long preLr = readRegSafe(backend, ArmConst.UC_ARM_REG_LR, 0xFFFFFFFFL, hasLr);
-                    try {
-                        super.hook(backend, intno, swi, user);
-                    } catch (LongJumpException | StopEmulatorException e) {
-                        throw e;
-                    } catch (Throwable t) {
-                        handleInterceptedSyscallThrowable(
-                                self, backend, faultCapture, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t
-                        );
-                    }
-                }
-            };
-            handler.setBreaker(createConsoleDebugger());
-            return handler;
-        }
-    }
-
-    /** Per-invocation options (fault detection, Thumb entry, deferred temp-block free, pre_state registers). */
-    private record CallOptions(
-            FaultCapture faultCapture,
-            boolean thumb,
-            List<MemoryBlock> deferredFree,
-            JsonObject preRegisters
-    ) {
-    }
+    private record CallOptions(FaultCapture faultCapture, boolean thumb, List<MemoryBlock> deferredFree, JsonObject preRegisters) {}
 
     private InvokeOutcome invokeEntry(
-            Emulator<?> emulator,
-            VM vm,
-            Module module,
-            String platform,
-            String entry,
-            JsonArray rawArgs,
-            boolean isStaticDefault,
-            List<RegisteredNative> registeredNatives,
-            String addressSpace,
-            long ghidraImageBase,
-            CallOptions opts
-    ) {
+            Emulator<?> emulator, VM vm, Module module, String platform, String entry, JsonArray rawArgs,
+            boolean isStaticDefault, List<RegisteredNative> registeredNatives, String addressSpace, long ghidraImageBase, CallOptions opts) {
         FaultCapture fc = opts != null ? opts.faultCapture() : null;
         long faultsBefore = fc != null ? fc.eventCount.get() : 0L;
         long jniFaultsBefore = fc != null ? fc.jniFaultCount.get() : 0L;
         InvokeOutcome outcome;
         try {
-            outcome = invokeEntryInner(
-                    emulator, vm, module, platform, entry, rawArgs, isStaticDefault, registeredNatives,
-                    addressSpace, ghidraImageBase, opts
-            );
+            outcome = invokeEntryInner(emulator, vm, module, platform, entry, rawArgs, isStaticDefault, registeredNatives, addressSpace, ghidraImageBase, opts);
         } catch (UnsupportedOperationException | IllegalArgumentException | JniFaultException | NativeFaultException e) {
             throw e;
         } catch (Throwable t) {
-            if (fc != null && fc.missingJniException != null) {
-                throw fc.missingJniException;
-            }
+            if (fc != null && fc.missingJniException != null) throw fc.missingJniException;
             if ((fc != null && fc.jniFaultCount.get() > jniFaultsBefore) || isJniThrowable(t)) {
-                if (fc != null && fc.jniFaultCount.get() == jniFaultsBefore) {
-                    fc.recordJniFault(emulator, t, 2, 0);
-                }
-                String reason = fc != null && fc.jniFaultReason != null ? fc.jniFaultReason : safeMsg(t);
-                throw new JniFaultException("JNI fault during entry '" + entry + "': " + reason);
+                if (fc != null && fc.jniFaultCount.get() == jniFaultsBefore) fc.recordJniFault(emulator, t, 2, 0);
+                throw new JniFaultException("JNI fault during entry '" + entry + "': " + (fc != null && fc.jniFaultReason != null ? fc.jniFaultReason : safeMsg(t)));
             }
             throw t;
         }
-        if (fc != null && fc.missingJniException != null) {
-            throw fc.missingJniException;
-        }
-        if (fc != null && fc.jniFaultCount.get() > jniFaultsBefore) {
-            throw new JniFaultException("JNI fault during entry '" + entry + "': " + fc.jniFaultReason);
-        }
+        if (fc != null && fc.missingJniException != null) throw fc.missingJniException;
+        if (fc != null && fc.jniFaultCount.get() > jniFaultsBefore) throw new JniFaultException("JNI fault during entry '" + entry + "': " + fc.jniFaultReason);
         if (fc != null && fc.eventCount.get() > faultsBefore) {
-            // unidbg swallows CPU/memory faults inside emulate() and returns -1; never report that as success.
-            StringBuilder sb = new StringBuilder("Guest fault during entry '").append(entry).append("': ");
-            sb.append(fc.lastFaultType != null ? fc.lastFaultType : "invalid_memory_access");
-            if (fc.lastFaultReason != null && !fc.lastFaultReason.isBlank()) {
-                sb.append(" (").append(fc.lastFaultReason).append(")");
-            } else {
-                sb.append(String.format(" at vaddr 0x%x", fc.lastFaultVaddr));
-            }
+            StringBuilder sb = new StringBuilder("Guest fault during entry '").append(entry).append("': ")
+                    .append(fc.lastFaultType != null ? fc.lastFaultType : "invalid_memory_access");
+            if (fc.lastFaultReason != null && !fc.lastFaultReason.isBlank()) sb.append(" (").append(fc.lastFaultReason).append(")");
+            else sb.append(" at vaddr ").append(hex(fc.lastFaultVaddr));
             if (fc.lastHasPc) {
-                sb.append(String.format(", pc=0x%x", fc.lastPc));
-                if (module != null && fc.lastPc >= module.base && fc.lastPc < module.base + module.size) {
-                    sb.append(String.format(" (offset 0x%x)", fc.lastPc - module.base));
-                }
+                sb.append(", pc=").append(hex(fc.lastPc));
+                if (module != null && fc.lastPc >= module.base && fc.lastPc < module.base + module.size) sb.append(" (offset ").append(hex(fc.lastPc - module.base)).append(")");
             }
             sb.append(" (").append(fc.eventCount.get() - faultsBefore).append(" fault event(s))");
             throw new NativeFaultException(sb.toString());
@@ -3103,143 +1515,73 @@ public class UniversalHarness {
         return outcome;
     }
 
+    private InvokeOutcome invokeJniTarget(Emulator<?> emulator, VM vm, String className, String methodSig, JsonArray rawArgs, JsonObject preRegisters, boolean isStatic) {
+        DvmClass dvmClass = vm.resolveClass(className);
+        Object[] jniArgs = convertJniArgs(vm, rawArgs);
+        applyRegistersDirect(emulator, preRegisters);
+        return new InvokeOutcome(dispatchJniCall(emulator, dvmClass, methodSig, jniArgs, isStatic), null);
+    }
+
     private InvokeOutcome invokeEntryInner(
-            Emulator<?> emulator,
-            VM vm,
-            Module module,
-            String platform,
-            String entry,
-            JsonArray rawArgs,
-            boolean isStaticDefault,
-            List<RegisteredNative> registeredNatives,
-            String addressSpace,
-            long ghidraImageBase,
-            CallOptions opts
-    ) {
+            Emulator<?> emulator, VM vm, Module module, String platform, String entry, JsonArray rawArgs,
+            boolean isStaticDefault, List<RegisteredNative> registeredNatives, String addressSpace, long ghidraImageBase, CallOptions opts) {
         boolean thumb = opts != null && opts.thumb();
         List<MemoryBlock> deferredFree = opts != null ? opts.deferredFree() : null;
         JsonObject preRegisters = opts != null ? opts.preRegisters() : null;
-        // JNI signature invocation: "com/example/Foo->bar(Ljava/lang/String;)Ljava/lang/String;"
-        // Optional prefix: "instance:com/example/Foo->bar(...)..." or "static:..."
         String effectiveEntry = entry.trim();
         boolean isStatic = isStaticDefault;
-        if (effectiveEntry.startsWith("instance:")) {
-            isStatic = false;
-            effectiveEntry = effectiveEntry.substring("instance:".length()).trim();
-        } else if (effectiveEntry.startsWith("static:")) {
-            isStatic = true;
-            effectiveEntry = effectiveEntry.substring("static:".length()).trim();
-        }
+        if (effectiveEntry.startsWith("instance:")) { isStatic = false; effectiveEntry = effectiveEntry.substring("instance:".length()).trim(); }
+        else if (effectiveEntry.startsWith("static:")) { isStatic = true; effectiveEntry = effectiveEntry.substring("static:".length()).trim(); }
 
-        // 1. Explicit JNI arrow syntax: "class->method(sig)" or shorthand "class->method"
         if (vm != null && effectiveEntry.contains("->")) {
             int arrow = effectiveEntry.indexOf("->");
             String className = effectiveEntry.substring(0, arrow).trim().replace('.', '/');
             String methodPart = effectiveEntry.substring(arrow + 2).trim();
             if (!methodPart.contains("(")) {
-                RegisteredNative matched = resolveRegisteredNative(
-                        registeredNatives, className, methodPart, effectiveEntry
-                );
-                if (matched == null) {
-                    throw new IllegalArgumentException(
-                            "No registered native matches JNI shorthand '" + effectiveEntry
-                                    + "' (registered count: " + registeredNatives.size() + ")"
-                    );
-                }
+                RegisteredNative matched = resolveRegisteredNative(registeredNatives, className, methodPart, effectiveEntry);
+                if (matched == null) throw new IllegalArgumentException("No registered native matches JNI shorthand '" + effectiveEntry + "' (registered count: " + registeredNatives.size() + ")");
                 className = matched.className.replace('.', '/');
                 methodPart = matched.methodName + matched.signature;
             }
-            DvmClass dvmClass = vm.resolveClass(className);
-            Object[] jniArgs = convertJniArgs(vm, rawArgs);
-            applyRegistersDirect(emulator, preRegisters);
-            JsonElement ret = dispatchJniCall(emulator, dvmClass, methodPart, jniArgs, isStatic);
-            return new InvokeOutcome(ret, null);
+            return invokeJniTarget(emulator, vm, className, methodPart, rawArgs, preRegisters, isStatic);
         }
-
-        // 2. Single-point hex address resolution via module.getRegions()
         if (effectiveEntry.startsWith("0x") || effectiveEntry.startsWith("0X")) {
             long addr = Long.parseUnsignedLong(effectiveEntry.substring(2), 16);
             AddressResolution addrRes = resolveTargetAddress(addr, module, platform, addressSpace, ghidraImageBase);
-            if (addrRes.error != null) {
-                throw new IllegalArgumentException(addrRes.error);
-            }
-            long targetVa = addrRes.va;
-            if (!emulator.is64Bit() && (thumb || (addr & 1L) != 0L)) {
-                // ARM32 Thumb entry: preserve bit 0 so the backend starts in Thumb state
-                targetVa |= 1L;
-            }
-            final long callVa = targetVa;
-            return callNative(emulator, vm, rawArgs, deferredFree, preRegisters, callVa,
-                    nativeArgs -> module.callFunction(emulator, callVa - module.base, nativeArgs));
+            if (addrRes.error != null) throw new IllegalArgumentException(addrRes.error);
+            long callVa = (!emulator.is64Bit() && (thumb || (addr & 1L) != 0L)) ? (addrRes.va | 1L) : addrRes.va;
+            return callNative(emulator, vm, rawArgs, deferredFree, preRegisters, callVa, nativeArgs -> module.callFunction(emulator, callVa - module.base, nativeArgs));
         }
-
-        // 3. Exported native symbol lookup
         Symbol sym = module.findSymbolByName(effectiveEntry, false);
-        if (sym != null) {
-            return callNative(emulator, vm, rawArgs, deferredFree, preRegisters, sym.getAddress(),
-                    nativeArgs -> sym.call(emulator, nativeArgs));
-        }
+        if (sym != null) return callNative(emulator, vm, rawArgs, deferredFree, preRegisters, sym.getAddress(), nativeArgs -> sym.call(emulator, nativeArgs));
 
-        // 4. Smart JNI dot-notation / shorthand auto-matching against registered_natives
         if (vm != null) {
             int paren = effectiveEntry.indexOf('(');
             if (paren > 0) {
                 String beforeParen = effectiveEntry.substring(0, paren).trim();
-                String sigPart = effectiveEntry.substring(paren).trim();
                 int lastDot = beforeParen.lastIndexOf('.');
                 if (lastDot > 0) {
-                    String className = beforeParen.substring(0, lastDot).trim().replace('.', '/');
-                    String methodName = beforeParen.substring(lastDot + 1).trim();
-                    DvmClass dvmClass = vm.resolveClass(className);
-                    Object[] jniArgs = convertJniArgs(vm, rawArgs);
-                    applyRegistersDirect(emulator, preRegisters);
-                    JsonElement ret = dispatchJniCall(emulator, dvmClass, methodName + sigPart, jniArgs, isStatic);
-                    return new InvokeOutcome(ret, null);
+                    return invokeJniTarget(emulator, vm, beforeParen.substring(0, lastDot).trim().replace('.', '/'),
+                            beforeParen.substring(lastDot + 1).trim() + effectiveEntry.substring(paren).trim(), rawArgs, preRegisters, isStatic);
                 }
             } else {
-                String classQuery = null;
-                String methodQuery = effectiveEntry;
                 int lastDot = effectiveEntry.lastIndexOf('.');
-                if (lastDot > 0 && lastDot + 1 < effectiveEntry.length()) {
-                    classQuery = effectiveEntry.substring(0, lastDot).trim().replace('.', '/');
-                    methodQuery = effectiveEntry.substring(lastDot + 1).trim();
-                }
-                RegisteredNative matched = resolveRegisteredNative(
-                        registeredNatives, classQuery, methodQuery, effectiveEntry
-                );
+                String classQuery = (lastDot > 0 && lastDot + 1 < effectiveEntry.length()) ? effectiveEntry.substring(0, lastDot).trim().replace('.', '/') : null;
+                String methodQuery = classQuery != null ? effectiveEntry.substring(lastDot + 1).trim() : effectiveEntry;
+                RegisteredNative matched = resolveRegisteredNative(registeredNatives, classQuery, methodQuery, effectiveEntry);
                 if (matched != null) {
-                    DvmClass dvmClass = vm.resolveClass(matched.className.replace('.', '/'));
-                    Object[] jniArgs = convertJniArgs(vm, rawArgs);
-                    applyRegistersDirect(emulator, preRegisters);
-                    JsonElement ret = dispatchJniCall(
-                            emulator, dvmClass, matched.methodName + matched.signature, jniArgs, isStatic
-                    );
-                    return new InvokeOutcome(ret, null);
+                    return invokeJniTarget(emulator, vm, matched.className.replace('.', '/'), matched.methodName + matched.signature, rawArgs, preRegisters, isStatic);
                 }
             }
         }
-
-        throw new IllegalArgumentException(
-                "Symbol not found in target module"
-                        + (vm != null ? " and no registered native matches" : "")
-                        + ": " + effectiveEntry
-        );
+        throw new IllegalArgumentException("Symbol not found in target module" + (vm != null ? " and no registered native matches" : "") + ": " + effectiveEntry);
     }
 
     @FunctionalInterface
-    private interface NativeInvoker {
-        Number invoke(Object[] nativeArgs);
-    }
+    private interface NativeInvoker { Number invoke(Object[] nativeArgs); }
 
-    private InvokeOutcome callNative(
-            Emulator<?> emulator,
-            VM vm,
-            JsonArray rawArgs,
-            List<MemoryBlock> deferredFree,
-            JsonObject preRegisters,
-            long entryVa,
-            NativeInvoker invoker
-    ) {
+    private InvokeOutcome callNative(Emulator<?> emulator, VM vm, JsonArray rawArgs, List<MemoryBlock> deferredFree,
+                                     JsonObject preRegisters, long entryVa, NativeInvoker invoker) {
         List<MemoryBlock> tempBlocks = new ArrayList<>();
         List<OutBufferSpec> outBufSpecs = new ArrayList<>();
         JsonArray materialized = new JsonArray();
@@ -3248,72 +1590,31 @@ public class UniversalHarness {
             Object[] nativeArgs = convertNativeArgs(emulator, vm, rawArgs, tempBlocks, outBufSpecs, materialized);
             preHook = installPreRegisterHook(emulator, entryVa, preRegisters);
             Number retVal = invoker.invoke(nativeArgs);
-            JsonElement retJson = serializeNativeReturn(emulator, retVal);
-            JsonArray outBuffersJson = readOutBuffers(outBufSpecs);
-            return new InvokeOutcome(retJson, outBuffersJson, materialized);
+            return new InvokeOutcome(serializeNativeReturn(emulator, retVal), readOutBuffers(outBufSpecs), materialized);
         } finally {
-            if (preHook != null) {
-                try {
-                    preHook.unhook();
-                } catch (Throwable ignored) {
-                }
-            }
-            if (deferredFree != null) {
-                // Keep temp blocks alive until read_memory / post-call inspection has run
-                deferredFree.addAll(tempBlocks);
-            } else {
-                freeBlocks(tempBlocks);
-            }
+            if (preHook != null) { try { preHook.unhook(); } catch (Throwable ignored) {} }
+            if (deferredFree != null) deferredFree.addAll(tempBlocks);
+            else freeBlocks(tempBlocks);
         }
     }
 
     private static void freeBlocks(List<MemoryBlock> blocks) {
-        if (blocks == null) {
-            return;
-        }
-        for (MemoryBlock block : blocks) {
-            try {
-                block.free();
-            } catch (Throwable ignored) {
-            }
-        }
+        if (blocks == null) return;
+        for (MemoryBlock block : blocks) { try { block.free(); } catch (Throwable ignored) {} }
         blocks.clear();
     }
 
-    /**
-     * pre_state.registers: applied exactly at the first instruction of the entry via a one-shot code hook, so
-     * values override unidbg's own argument marshaling (x0..x7 / r0..r3) when the caller explicitly asks.
-     * Falls back to direct register writes when code hooks are unavailable.
-     */
     private static UnHook installPreRegisterHook(Emulator<?> emulator, long entryVa, JsonObject regs) {
-        if (regs == null || regs.size() == 0) {
-            return null;
-        }
-        final boolean isArm32 = !emulator.is64Bit();
-        final List<Map.Entry<ResolvedReg, Long>> writes = resolveRegisterWrites(regs, isArm32);
-        final long hookVa = isArm32 ? (entryVa & ~1L) : entryVa;
-        final AtomicBoolean fired = new AtomicBoolean(false);
-        final AtomicReference<UnHook> ref = new AtomicReference<>(null);
+        if (regs == null || regs.size() == 0) return null;
+        boolean isArm32 = !emulator.is64Bit();
+        List<Map.Entry<ResolvedReg, Long>> writes = resolveRegisterWrites(regs, isArm32);
+        long hookVa = isArm32 ? (entryVa & ~1L) : entryVa;
+        AtomicBoolean fired = new AtomicBoolean(false);
+        AtomicReference<UnHook> ref = new AtomicReference<>(null);
         try {
-            emulator.getBackend().hook_add_new(new CodeHook() {
-                @Override
-                public void hook(Backend b, long address, int size, Object user) {
-                    if (fired.compareAndSet(false, true)) {
-                        for (Map.Entry<ResolvedReg, Long> w : writes) {
-                            b.reg_write(w.getKey().ucRegConst(), w.getValue());
-                        }
-                    }
-                }
-
-                @Override
-                public void onAttach(UnHook unHook) {
-                    ref.set(unHook);
-                }
-
-                @Override
-                public void detach() {
-                }
-            }, hookVa, hookVa, null);
+            addCodeHook(emulator.getBackend(), hookVa, hookVa, (b, addr, sz) -> {
+                if (fired.compareAndSet(false, true)) for (var w : writes) b.reg_write(w.getKey().ucRegConst(), w.getValue());
+            }, ref);
             return ref.get();
         } catch (Throwable t) {
             applyRegistersDirect(emulator, regs);
@@ -3322,196 +1623,110 @@ public class UniversalHarness {
     }
 
     private static void applyRegistersDirect(Emulator<?> emulator, JsonObject regs) {
-        if (regs == null || regs.size() == 0) {
-            return;
-        }
-        boolean isArm32 = !emulator.is64Bit();
+        if (regs == null || regs.size() == 0) return;
         Backend b = emulator.getBackend();
-        for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(regs, isArm32)) {
-            b.reg_write(w.getKey().ucRegConst(), w.getValue());
-        }
+        for (var w : resolveRegisterWrites(regs, !emulator.is64Bit())) b.reg_write(w.getKey().ucRegConst(), w.getValue());
     }
 
     private static List<Map.Entry<ResolvedReg, Long>> resolveRegisterWrites(JsonObject regs, boolean isArm32) {
         List<Map.Entry<ResolvedReg, Long>> out = new ArrayList<>();
         for (Map.Entry<String, JsonElement> e : regs.entrySet()) {
             ResolvedReg reg = resolveRegForWrite(e.getKey(), isArm32);
-            if (reg == null) {
-                throw new IllegalArgumentException("Unsupported register name: " + e.getKey());
-            }
+            if (reg == null) throw new IllegalArgumentException("Unsupported register name: " + e.getKey());
             long v = parseAddressOrLong(e.getValue());
-            if (isArm32) {
-                v &= 0xFFFFFFFFL;
-            }
-            out.add(Map.entry(reg, v));
+            out.add(Map.entry(reg, isArm32 ? (v & 0xFFFFFFFFL) : v));
         }
         return out;
     }
 
     private static ResolvedReg resolveRegForWrite(String rawName, boolean isArm32) {
-        if (rawName == null) {
-            return null;
-        }
+        if (rawName == null) return null;
         String name = rawName.trim().toLowerCase(Locale.ROOT);
         if (!isArm32) {
-            if ("pc".equals(name)) {
-                return new ResolvedReg(Arm64Const.UC_ARM64_REG_PC, "pc");
-            }
-            if ("x30".equals(name) || "w30".equals(name)) {
-                return new ResolvedReg(Arm64Const.UC_ARM64_REG_X30, "x30");
-            }
+            if ("pc".equals(name)) return new ResolvedReg(Arm64Const.UC_ARM64_REG_PC, "pc");
+            if ("x30".equals(name) || "w30".equals(name)) return new ResolvedReg(Arm64Const.UC_ARM64_REG_X30, "x30");
         } else if ("cpsr".equals(name)) {
             return new ResolvedReg(ArmConst.UC_ARM_REG_CPSR, "cpsr");
         }
         return parseRegisterOverride(name, isArm32);
     }
 
-    // ------------------------------------------------------------------------------------------------
-    // pre_state / memory_writes
-    // ------------------------------------------------------------------------------------------------
+    // pre_state / memory_writes / native_hooks / batch_oracle constants
+    private static final int MAX_MEMORY_WRITES = 256, MAX_NATIVE_HOOKS = 64, MAX_HOOK_EVENTS = 256;
+    private static final int MAX_HOOK_DEREF_BYTES = 64, MAX_HOOK_WRITE_BYTES = 64 * 1024;
+    private static final long DEFAULT_BATCH_SNAPSHOT_MB = 64L, MAX_BATCH_SNAPSHOT_MB = 256L;
 
-    private static final int MAX_MEMORY_WRITES = 256;
-    private static final int MAX_NATIVE_HOOKS = 64;
-    private static final int MAX_HOOK_EVENTS = 256;
-    private static final int MAX_HOOK_DEREF_BYTES = 64;
-    private static final int MAX_HOOK_WRITE_BYTES = 64 * 1024;
-    private static final long DEFAULT_BATCH_SNAPSHOT_MB = 64L;
-    private static final long MAX_BATCH_SNAPSHOT_MB = 256L;
-
-    /** Collects memory_writes from top-level spec and pre_state.memory_writes (in that order). */
     private static JsonArray collectMemoryWrites(JsonObject spec) {
         JsonArray all = new JsonArray();
         if (hasNonNull(spec, "memory_writes")) {
-            if (!spec.get("memory_writes").isJsonArray()) {
-                throw new IllegalArgumentException("memory_writes must be a JSON array");
-            }
+            if (!spec.get("memory_writes").isJsonArray()) throw new IllegalArgumentException("memory_writes must be a JSON array");
             all.addAll(spec.getAsJsonArray("memory_writes"));
         }
         JsonObject pre = getPreState(spec);
         if (pre != null && hasNonNull(pre, "memory_writes")) {
-            if (!pre.get("memory_writes").isJsonArray()) {
-                throw new IllegalArgumentException("pre_state.memory_writes must be a JSON array");
-            }
+            if (!pre.get("memory_writes").isJsonArray()) throw new IllegalArgumentException("pre_state.memory_writes must be a JSON array");
             all.addAll(pre.getAsJsonArray("memory_writes"));
         }
-        if (all.size() > MAX_MEMORY_WRITES) {
-            throw new IllegalArgumentException(
-                    "memory_writes exceeds maximum entries (" + MAX_MEMORY_WRITES + "): " + all.size()
-            );
-        }
+        if (all.size() > MAX_MEMORY_WRITES) throw new IllegalArgumentException("memory_writes exceeds maximum entries (" + MAX_MEMORY_WRITES + "): " + all.size());
         return all;
     }
 
     private static JsonObject getPreState(JsonObject spec) {
-        if (!hasNonNull(spec, "pre_state")) {
-            return null;
-        }
-        if (!spec.get("pre_state").isJsonObject()) {
-            throw new IllegalArgumentException("pre_state must be a JSON object");
-        }
+        if (!hasNonNull(spec, "pre_state")) return null;
+        if (!spec.get("pre_state").isJsonObject()) throw new IllegalArgumentException("pre_state must be a JSON object");
         return spec.getAsJsonObject("pre_state");
     }
 
     private static JsonObject getPreStateRegisters(JsonObject spec) {
         JsonObject pre = getPreState(spec);
-        if (pre == null || !hasNonNull(pre, "registers")) {
-            return null;
-        }
-        if (!pre.get("registers").isJsonObject()) {
-            throw new IllegalArgumentException("pre_state.registers must be a JSON object");
-        }
+        if (pre == null || !hasNonNull(pre, "registers")) return null;
+        if (!pre.get("registers").isJsonObject()) throw new IllegalArgumentException("pre_state.registers must be a JSON object");
         JsonObject regs = pre.getAsJsonObject("registers");
         return regs.size() == 0 ? null : regs;
     }
 
     private static boolean isPageMapped(Backend backend, long page) {
-        try {
-            byte[] b = backend.mem_read(page, 1);
-            return b != null && b.length == 1;
-        } catch (Throwable t) {
-            return false;
-        }
+        try { byte[] b = backend.mem_read(page, 1); return b != null && b.length == 1; } catch (Throwable t) { return false; }
     }
 
-    /**
-     * Writes caller-provided bytes into guest memory before the entry runs. Unmapped pages fail explicitly
-     * unless {@code auto_map: true}, in which case they are mapped RW (anonymous, fixed) under a global cap.
-     */
-    private static JsonArray applyMemoryWrites(
-            JsonArray writes,
-            Emulator<?> emulator,
-            Module module,
-            String platform,
-            String defaultAddressSpace,
-            long ghidraImageBase
-    ) {
+    private static JsonArray applyMemoryWrites(JsonArray writes, Emulator<?> emulator, Module module, String platform, String defaultAddressSpace, long ghidraImageBase) {
         JsonArray results = new JsonArray();
-        if (writes == null || writes.isEmpty()) {
-            return results;
-        }
+        if (writes == null || writes.isEmpty()) return results;
         Backend backend = emulator.getBackend();
         Memory memory = emulator.getMemory();
-        long pageSize = Math.max(0x1000L, emulator.getPageAlign());
-        long totalBytes = 0L;
-        long totalMapped = 0L;
+        long pageSize = Math.max(0x1000L, emulator.getPageAlign()), totalBytes = 0L, totalMapped = 0L;
         for (int i = 0; i < writes.size(); i++) {
             JsonElement el = writes.get(i);
-            if (el == null || !el.isJsonObject()) {
-                throw new IllegalArgumentException("memory_writes[" + i + "] must be a JSON object");
-            }
+            if (el == null || !el.isJsonObject()) throw new IllegalArgumentException("memory_writes[" + i + "] must be a JSON object");
             JsonObject obj = el.getAsJsonObject();
-            if (!hasNonNull(obj, "address")) {
-                throw new IllegalArgumentException("memory_writes[" + i + "] missing required field: address");
-            }
+            if (!hasNonNull(obj, "address")) throw new IllegalArgumentException("memory_writes[" + i + "] missing required field: address");
             long raw = parseAddressOrLong(obj.get("address"));
-            String space = hasNonNull(obj, "address_space") ? getAddressSpace(obj) : defaultAddressSpace;
-            AddressResolution res = resolveTargetAddress(raw, module, platform, space, ghidraImageBase);
-            if (res.error != null) {
-                throw new IllegalArgumentException("memory_writes[" + i + "]: " + res.error);
-            }
+            AddressResolution res = resolveTargetAddress(raw, module, platform, hasNonNull(obj, "address_space") ? getAddressSpace(obj) : defaultAddressSpace, ghidraImageBase);
+            if (res.error != null) throw new IllegalArgumentException("memory_writes[" + i + "]: " + res.error);
             byte[] data = extractByteArg(obj);
-            if (data.length == 0) {
-                throw new IllegalArgumentException("memory_writes[" + i + "] has no data (value_hex/value_b64/value)");
-            }
+            if (data.length == 0) throw new IllegalArgumentException("memory_writes[" + i + "] has no data (value_hex/value_b64/value)");
             totalBytes = checkNativeAllocCap(totalBytes, data.length);
             boolean autoMap = hasNonNull(obj, "auto_map") && obj.get("auto_map").getAsBoolean();
-            long va = res.va;
-            long start = va & -pageSize;
-            long end = (va + data.length + pageSize - 1) & -pageSize;
-            long mappedHere = 0L;
-            long runStart = -1L;
+            long va = res.va, start = va & -pageSize, end = (va + data.length + pageSize - 1) & -pageSize, mappedHere = 0L, runStart = -1L;
             for (long page = start; Long.compareUnsigned(page, end) < 0; page += pageSize) {
                 boolean mapped = isPageMapped(backend, page);
-                if (!mapped && runStart == -1L) {
-                    runStart = page;
-                }
+                if (!mapped && runStart == -1L) runStart = page;
                 boolean last = Long.compareUnsigned(page + pageSize, end) >= 0;
                 if (runStart != -1L && (mapped || last)) {
-                    long runEnd = mapped ? page : page + pageSize;
-                    long runLen = runEnd - runStart;
-                    if (!autoMap) {
-                        throw new IllegalArgumentException(String.format(
-                                "memory_writes[%d]: target range 0x%x..0x%x is unmapped (set auto_map=true to map RW)",
-                                i, runStart, runEnd));
-                    }
+                    long runEnd = mapped ? page : page + pageSize, runLen = runEnd - runStart;
+                    if (!autoMap) throw new IllegalArgumentException(String.format("memory_writes[%d]: target range 0x%x..0x%x is unmapped (set auto_map=true to map RW)", i, runStart, runEnd));
                     totalMapped = checkNativeAllocCap(totalMapped, runLen);
                     int flags = "ios".equals(platform) ? (0x1000 | 0x10 | 0x02) : (0x20 | 0x10 | 0x02);
-                    long got = memory.mmap2(runStart, (int) runLen, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE,
-                            flags, -1, 0);
-                    if (got != runStart) {
-                        throw new IllegalArgumentException(String.format(
-                                "memory_writes[%d]: auto_map at 0x%x failed (mmap returned 0x%x)", i, runStart, got));
-                    }
-                    mappedHere += runLen;
-                    runStart = -1L;
+                    long got = memory.mmap2(runStart, (int) runLen, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE, flags, -1, 0);
+                    if (got != runStart) throw new IllegalArgumentException(String.format("memory_writes[%d]: auto_map at 0x%x failed (mmap returned 0x%x)", i, runStart, got));
+                    mappedHere += runLen; runStart = -1L;
                 }
             }
             backend.mem_write(va, data);
             JsonObject r = new JsonObject();
             r.addProperty("index", i);
-            r.addProperty("address", obj.get("address").isJsonPrimitive()
-                    ? obj.get("address").getAsString() : String.format("0x%x", raw));
-            r.addProperty("resolved_va", String.format("0x%x", va));
+            r.addProperty("address", obj.get("address").isJsonPrimitive() ? obj.get("address").getAsString() : hex(raw));
+            r.addProperty("resolved_va", hex(va));
             r.addProperty("address_space", res.resolvedSpace);
             r.addProperty("byte_len", data.length);
             r.addProperty("head_hex", headHex(data));
@@ -3522,17 +1737,13 @@ public class UniversalHarness {
         return results;
     }
 
-    // ------------------------------------------------------------------------------------------------
     // Declarative native_hooks
-    // ------------------------------------------------------------------------------------------------
-
     private static final class HookDef {
-        int index;
-        long va;
-        String action;
-        JsonObject spec;
-        long maxHits;
+        final int index; final long va, maxHits; final String action; final JsonObject spec;
         final AtomicLong hits = new AtomicLong(0L);
+        HookDef(int index, long va, String action, JsonObject spec, long maxHits) {
+            this.index = index; this.va = va; this.action = action; this.spec = spec; this.maxHits = maxHits;
+        }
     }
 
     private static final class HookRuntime {
@@ -3541,269 +1752,147 @@ public class UniversalHarness {
         final AtomicBoolean truncated = new AtomicBoolean(false);
         final AtomicLong totalHits = new AtomicLong(0L);
         volatile int currentRow = -1;
-
         void record(JsonObject ev) {
-            synchronized (events) {
-                if (events.size() < MAX_HOOK_EVENTS) {
-                    events.add(ev);
-                } else {
-                    truncated.set(true);
-                }
-            }
+            synchronized (events) { if (events.size() < MAX_HOOK_EVENTS) events.add(ev); else truncated.set(true); }
         }
     }
 
     private static boolean hasNativeHooks(JsonObject spec) {
-        return hasNonNull(spec, "native_hooks")
-                && spec.get("native_hooks").isJsonArray()
-                && !spec.getAsJsonArray("native_hooks").isEmpty();
+        return hasNonNull(spec, "native_hooks") && spec.get("native_hooks").isJsonArray() && !spec.getAsJsonArray("native_hooks").isEmpty();
     }
 
-    private static HookRuntime installNativeHooks(
-            JsonObject spec,
-            Emulator<?> emulator,
-            Module module,
-            String platform,
-            String defaultAddressSpace,
-            long ghidraImageBase
-    ) {
-        if (!hasNonNull(spec, "native_hooks")) {
-            return null;
-        }
-        if (!spec.get("native_hooks").isJsonArray()) {
-            throw new IllegalArgumentException("native_hooks must be a JSON array");
-        }
+    private static HookRuntime installNativeHooks(JsonObject spec, Emulator<?> emulator, Module module, String platform, String defaultAddressSpace, long ghidraImageBase) {
+        if (!hasNonNull(spec, "native_hooks")) return null;
+        if (!spec.get("native_hooks").isJsonArray()) throw new IllegalArgumentException("native_hooks must be a JSON array");
         JsonArray arr = spec.getAsJsonArray("native_hooks");
-        if (arr.isEmpty()) {
-            return null;
-        }
-        if (arr.size() > MAX_NATIVE_HOOKS) {
-            throw new IllegalArgumentException(
-                    "native_hooks exceeds maximum (" + MAX_NATIVE_HOOKS + "): " + arr.size()
-            );
-        }
-        final boolean isArm32 = !emulator.is64Bit();
+        if (arr.isEmpty()) return null;
+        if (arr.size() > MAX_NATIVE_HOOKS) throw new IllegalArgumentException("native_hooks exceeds maximum (" + MAX_NATIVE_HOOKS + "): " + arr.size());
+        boolean isArm32 = !emulator.is64Bit();
         HookRuntime rt = new HookRuntime();
         for (int i = 0; i < arr.size(); i++) {
             JsonElement el = arr.get(i);
-            if (el == null || !el.isJsonObject()) {
-                throw new IllegalArgumentException("native_hooks[" + i + "] must be a JSON object");
-            }
+            if (el == null || !el.isJsonObject()) throw new IllegalArgumentException("native_hooks[" + i + "] must be a JSON object");
             JsonObject h = el.getAsJsonObject();
-            if (!hasNonNull(h, "address")) {
-                throw new IllegalArgumentException("native_hooks[" + i + "] missing required field: address");
-            }
+            if (!hasNonNull(h, "address")) throw new IllegalArgumentException("native_hooks[" + i + "] missing required field: address");
             String action = getString(h, "action", "tap").trim().toLowerCase(Locale.ROOT);
             if (!"replace".equals(action) && !"tap".equals(action) && !"set".equals(action) && !"skip".equals(action)) {
-                throw new IllegalArgumentException(
-                        "native_hooks[" + i + "] unsupported action '" + action + "' (expected replace, tap, set, skip)"
-                );
+                throw new IllegalArgumentException("native_hooks[" + i + "] unsupported action '" + action + "' (expected replace, tap, set, skip)");
             }
-            long raw = parseAddressOrLong(h.get("address"));
-            String space = hasNonNull(h, "address_space") ? getAddressSpace(h) : defaultAddressSpace;
-            AddressResolution res = resolveTargetAddress(raw, module, platform, space, ghidraImageBase);
-            if (res.error != null) {
-                throw new IllegalArgumentException("native_hooks[" + i + "]: " + res.error);
-            }
-            // Validate declarative payloads up-front so malformed hooks fail the request instead of mid-run
+            AddressResolution res = resolveTargetAddress(parseAddressOrLong(h.get("address")), module, platform,
+                    hasNonNull(h, "address_space") ? getAddressSpace(h) : defaultAddressSpace, ghidraImageBase);
+            if (res.error != null) throw new IllegalArgumentException("native_hooks[" + i + "]: " + res.error);
             if (hasNonNull(h, "registers")) {
-                if (!h.get("registers").isJsonObject()) {
-                    throw new IllegalArgumentException("native_hooks[" + i + "].registers must be a JSON object");
-                }
+                if (!h.get("registers").isJsonObject()) throw new IllegalArgumentException("native_hooks[" + i + "].registers must be a JSON object");
                 resolveRegisterWrites(h.getAsJsonObject("registers"), isArm32);
             }
-            HookDef def = new HookDef();
-            def.index = i;
-            def.va = isArm32 ? (res.va & ~1L) : res.va;
-            def.action = action;
-            def.spec = h;
-            def.maxHits = Math.max(0L, getLong(h, "max_hits", 0L));
+            HookDef def = new HookDef(i, isArm32 ? (res.va & ~1L) : res.va, action, h, Math.max(0L, getLong(h, "max_hits", 0L)));
             rt.defs.add(def);
             try {
-                emulator.getBackend().hook_add_new(new CodeHook() {
-                    @Override
-                    public void hook(Backend b, long address, int size, Object user) {
-                        onNativeHook(emulator, b, module, rt, def, address, size, isArm32);
-                    }
-
-                    @Override
-                    public void onAttach(UnHook unHook) {
-                    }
-
-                    @Override
-                    public void detach() {
-                    }
-                }, def.va, def.va, null);
+                addCodeHook(emulator.getBackend(), def.va, def.va, (b, addr, sz) -> onNativeHook(emulator, b, module, rt, def, addr, sz, isArm32), null);
             } catch (Throwable t) {
-                throw new IllegalArgumentException(
-                        "native_hooks[" + i + "] could not be installed (requires unicorn2 code hooks): " + safeMsg(t)
-                );
+                throw new IllegalArgumentException("native_hooks[" + i + "] could not be installed (requires unicorn2 code hooks): " + safeMsg(t));
             }
         }
         return rt;
     }
 
-    private static void onNativeHook(
-            Emulator<?> emulator,
-            Backend b,
-            Module module,
-            HookRuntime rt,
-            HookDef def,
-            long address,
-            int size,
-            boolean isArm32
-    ) {
-        if (def.maxHits > 0 && def.hits.get() >= def.maxHits) {
-            return;
-        }
+    private static void onNativeHook(Emulator<?> emulator, Backend b, Module module, HookRuntime rt, HookDef def, long address, int size, boolean isArm32) {
+        if (def.maxHits > 0 && def.hits.get() >= def.maxHits) return;
         long callIndex = def.hits.getAndIncrement();
         rt.totalHits.incrementAndGet();
         JsonObject ev = new JsonObject();
         ev.addProperty("hook_index", def.index);
-        ev.addProperty("address", String.format("0x%x", address));
-        if (module != null && address >= module.base && address < module.base + module.size) {
-            ev.addProperty("offset", String.format("0x%x", address - module.base));
-        }
+        ev.addProperty("address", hex(address));
+        if (module != null && address >= module.base && address < module.base + module.size) ev.addProperty("offset", hex(address - module.base));
         ev.addProperty("action", def.action);
         ev.addProperty("call_index", callIndex);
-        if (rt.currentRow >= 0) {
-            ev.addProperty("row", rt.currentRow);
-        }
+        if (rt.currentRow >= 0) ev.addProperty("row", rt.currentRow);
         JsonObject h = def.spec;
         try {
             ev.add("regs", readHookRegs(b, isArm32));
             if (hasNonNull(h, "deref_args") && h.get("deref_args").isJsonArray()) {
                 int derefLen = (int) clamp(getLong(h, "deref_len", MAX_HOOK_DEREF_BYTES), 1L, MAX_HOOK_DEREF_BYTES);
                 JsonArray previews = new JsonArray();
-                for (JsonElement idxEl : h.getAsJsonArray("deref_args")) {
-                    int argIdx = (int) parseAddressOrLong(idxEl);
-                    previews.add(previewPointerArg(b, argIdx, derefLen, isArm32));
-                }
+                for (JsonElement idxEl : h.getAsJsonArray("deref_args")) previews.add(previewPointerArg(b, (int) parseAddressOrLong(idxEl), derefLen, isArm32));
                 ev.add("ptr_previews", previews);
             }
             switch (def.action) {
-                case "tap":
-                    break;
-                case "set": {
+                case "set" -> {
                     if (hasNonNull(h, "registers")) {
-                        for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(h.getAsJsonObject("registers"), isArm32)) {
-                            b.reg_write(w.getKey().ucRegConst(), w.getValue());
-                        }
+                        for (var w : resolveRegisterWrites(h.getAsJsonObject("registers"), isArm32)) b.reg_write(w.getKey().ucRegConst(), w.getValue());
                     }
                     if (hasNonNull(h, "memory") && h.get("memory").isJsonArray()) {
                         for (JsonElement mEl : h.getAsJsonArray("memory")) {
                             JsonObject m = mEl.getAsJsonObject();
-                            long mva = parseAddressOrLong(m.get("address"));
                             byte[] data = extractByteArg(m);
-                            if (data.length > MAX_HOOK_WRITE_BYTES) {
-                                throw new IllegalArgumentException("hook memory write exceeds " + MAX_HOOK_WRITE_BYTES);
-                            }
-                            b.mem_write(mva, data);
+                            if (data.length > MAX_HOOK_WRITE_BYTES) throw new IllegalArgumentException("hook memory write exceeds " + MAX_HOOK_WRITE_BYTES);
+                            b.mem_write(parseAddressOrLong(m.get("address")), data);
                         }
                     }
-                    if (hasNonNull(h, "write_arg_buf")) {
-                        applyWriteArgBuf(b, h.get("write_arg_buf"), isArm32);
-                    }
-                    break;
+                    if (hasNonNull(h, "write_arg_buf")) applyWriteArgBuf(b, h.get("write_arg_buf"), isArm32);
                 }
-                case "skip": {
+                case "skip" -> {
                     boolean thumb = isArm32 && isThumbState(b);
-                    int insnSize = size > 0 ? size : (thumb ? 2 : 4);
-                    long next = address + insnSize;
+                    long next = address + (size > 0 ? size : (thumb ? 2 : 4));
                     writePc(b, thumb ? (next | 1L) : next, isArm32);
-                    ev.addProperty("next_pc", String.format("0x%x", next));
-                    break;
+                    ev.addProperty("next_pc", hex(next));
                 }
-                case "replace": {
-                    if (hasNonNull(h, "write_arg_buf")) {
-                        applyWriteArgBuf(b, h.get("write_arg_buf"), isArm32);
-                    }
+                case "replace" -> {
+                    if (hasNonNull(h, "write_arg_buf")) applyWriteArgBuf(b, h.get("write_arg_buf"), isArm32);
                     long ret = hasNonNull(h, "ret_value") ? parseAddressOrLong(h.get("ret_value")) : 0L;
+                    long lr;
                     if (isArm32) {
                         b.reg_write(ArmConst.UC_ARM_REG_R0, ret & 0xFFFFFFFFL);
-                        if (hasNonNull(h, "ret_value_hi")) {
-                            b.reg_write(ArmConst.UC_ARM_REG_R1, parseAddressOrLong(h.get("ret_value_hi")) & 0xFFFFFFFFL);
-                        }
-                        long lr = b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL;
-                        writePc(b, lr, true);
-                        ev.addProperty("return_to", String.format("0x%x", lr));
+                        if (hasNonNull(h, "ret_value_hi")) b.reg_write(ArmConst.UC_ARM_REG_R1, parseAddressOrLong(h.get("ret_value_hi")) & 0xFFFFFFFFL);
+                        lr = b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL;
                     } else {
                         b.reg_write(Arm64Const.UC_ARM64_REG_X0, ret);
-                        long lr = b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue();
-                        writePc(b, lr, false);
-                        ev.addProperty("return_to", String.format("0x%x", lr));
+                        lr = b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue();
                     }
-                    ev.addProperty("ret_value", String.format("0x%x", ret));
-                    break;
+                    writePc(b, lr, isArm32);
+                    ev.addProperty("return_to", hex(lr));
+                    ev.addProperty("ret_value", hex(ret));
                 }
-                default:
-                    break;
+                default -> {}
             }
             ev.addProperty("applied", true);
         } catch (Throwable t) {
-            ev.addProperty("applied", false);
-            ev.addProperty("error", safeMsg(t));
+            ev.addProperty("applied", false); ev.addProperty("error", safeMsg(t));
         }
         rt.record(ev);
     }
 
     private static boolean isThumbState(Backend b) {
-        try {
-            Number cpsr = b.reg_read(ArmConst.UC_ARM_REG_CPSR);
-            return cpsr != null && (cpsr.longValue() & 0x20L) != 0L;
-        } catch (Throwable t) {
-            return false;
-        }
+        try { Number cpsr = b.reg_read(ArmConst.UC_ARM_REG_CPSR); return cpsr != null && (cpsr.longValue() & 0x20L) != 0L; }
+        catch (Throwable t) { return false; }
     }
 
     private static void writePc(Backend b, long pc, boolean isArm32) {
-        if (isArm32) {
-            // Unicorn derives the Thumb state from bit 0 of the written PC
-            b.reg_write(ArmConst.UC_ARM_REG_PC, pc & 0xFFFFFFFFL);
-        } else {
-            b.reg_write(Arm64Const.UC_ARM64_REG_PC, pc);
-        }
+        if (isArm32) b.reg_write(ArmConst.UC_ARM_REG_PC, pc & 0xFFFFFFFFL);
+        else b.reg_write(Arm64Const.UC_ARM64_REG_PC, pc);
     }
 
     private static JsonObject readHookRegs(Backend b, boolean isArm32) {
         JsonObject regs = new JsonObject();
-        if (isArm32) {
-            for (int r = 0; r < 4; r++) {
-                regs.addProperty("r" + r, String.format("0x%x", b.reg_read(ARM32_R_REGS[r]).longValue() & 0xFFFFFFFFL));
-            }
-            regs.addProperty("sp", String.format("0x%x", b.reg_read(ArmConst.UC_ARM_REG_SP).longValue() & 0xFFFFFFFFL));
-            regs.addProperty("lr", String.format("0x%x", b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL));
-        } else {
-            for (int r = 0; r < 8; r++) {
-                regs.addProperty("x" + r, String.format("0x%x", b.reg_read(ARM64_X_REGS[r]).longValue()));
-            }
-            regs.addProperty("sp", String.format("0x%x", b.reg_read(Arm64Const.UC_ARM64_REG_SP).longValue()));
-            regs.addProperty("lr", String.format("0x%x", b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue()));
-        }
+        long mask = isArm32 ? 0xFFFFFFFFL : -1L;
+        int cnt = isArm32 ? 4 : 8;
+        for (int r = 0; r < cnt; r++) regs.addProperty((isArm32 ? "r" : "x") + r, hex(b.reg_read(isArm32 ? ARM32_R_REGS[r] : ARM64_X_REGS[r]).longValue() & mask));
+        regs.addProperty("sp", hex(b.reg_read(isArm32 ? ArmConst.UC_ARM_REG_SP : Arm64Const.UC_ARM64_REG_SP).longValue() & mask));
+        regs.addProperty("lr", hex(b.reg_read(isArm32 ? ArmConst.UC_ARM_REG_LR : Arm64Const.UC_ARM64_REG_X30).longValue() & mask));
         return regs;
     }
 
-    /** Reads the AAPCS argument value at index (registers first, then stack slots). */
     private static long readArgValue(Backend b, int argIdx, boolean isArm32) {
-        if (argIdx < 0) {
-            throw new IllegalArgumentException("Negative arg index: " + argIdx);
-        }
+        if (argIdx < 0) throw new IllegalArgumentException("Negative arg index: " + argIdx);
         if (isArm32) {
-            if (argIdx < 4) {
-                return b.reg_read(ARM32_R_REGS[argIdx]).longValue() & 0xFFFFFFFFL;
-            }
+            if (argIdx < 4) return b.reg_read(ARM32_R_REGS[argIdx]).longValue() & 0xFFFFFFFFL;
             long sp = b.reg_read(ArmConst.UC_ARM_REG_SP).longValue() & 0xFFFFFFFFL;
             return readLittleEndian32(b.mem_read(sp + 4L * (argIdx - 4), 4)) & 0xFFFFFFFFL;
         }
-        if (argIdx < 8) {
-            return b.reg_read(ARM64_X_REGS[argIdx]).longValue();
-        }
-        long sp = b.reg_read(Arm64Const.UC_ARM64_REG_SP).longValue();
-        byte[] raw = b.mem_read(sp + 8L * (argIdx - 8), 8);
+        if (argIdx < 8) return b.reg_read(ARM64_X_REGS[argIdx]).longValue();
+        byte[] raw = b.mem_read(b.reg_read(Arm64Const.UC_ARM64_REG_SP).longValue() + 8L * (argIdx - 8), 8);
         long v = 0L;
-        for (int k = 7; k >= 0; k--) {
-            v = (v << 8) | (raw[k] & 0xFFL);
-        }
+        for (int k = 7; k >= 0; k--) v = (v << 8) | (raw[k] & 0xFFL);
         return v;
     }
 
@@ -3811,736 +1900,377 @@ public class UniversalHarness {
         JsonObject p = new JsonObject();
         p.addProperty("arg_index", argIdx);
         long ptr;
-        try {
-            ptr = readArgValue(b, argIdx, isArm32);
-        } catch (Throwable t) {
-            p.addProperty("error", "arg_unreadable: " + safeMsg(t));
-            return p;
-        }
-        p.addProperty("ptr", String.format("0x%x", ptr));
+        try { ptr = readArgValue(b, argIdx, isArm32); }
+        catch (Throwable t) { p.addProperty("error", "arg_unreadable: " + safeMsg(t)); return p; }
+        p.addProperty("ptr", hex(ptr));
         byte[] data = null;
-        int tryLen = len;
-        while (tryLen > 0 && data == null) {
-            try {
-                data = b.mem_read(ptr, tryLen);
-            } catch (Throwable t) {
-                // Shrink to the end of the current page, then give up
-                long pageEnd = (ptr | 0xFFFL) + 1L;
-                int toPageEnd = (int) Math.min(len, pageEnd - ptr);
-                tryLen = (tryLen > toPageEnd) ? toPageEnd : 0;
+        for (int tryLen = len; tryLen > 0 && data == null; ) {
+            try { data = b.mem_read(ptr, tryLen); }
+            catch (Throwable t) {
+                int toPageEnd = (int) Math.min(len, ((ptr | 0xFFFL) + 1L) - ptr);
+                tryLen = tryLen > toPageEnd ? toPageEnd : 0;
             }
         }
-        if (data == null) {
-            p.addProperty("error", "unmapped_or_unreadable");
-            return p;
-        }
+        if (data == null) { p.addProperty("error", "unmapped_or_unreadable"); return p; }
         p.addProperty("hex", bytesToHex(data));
         int nul = 0;
-        while (nul < data.length && data[nul] != 0) {
-            nul++;
-        }
+        while (nul < data.length && data[nul] != 0) nul++;
         String utf8 = new String(data, 0, nul, StandardCharsets.UTF_8);
-        if (!utf8.isEmpty() && isMostlyPrintable(utf8)) {
-            p.addProperty("utf8", utf8);
-        }
+        if (!utf8.isEmpty() && isMostlyPrintable(utf8)) p.addProperty("utf8", utf8);
         return p;
     }
 
     private static void applyWriteArgBuf(Backend b, JsonElement spec, boolean isArm32) {
         List<JsonObject> items = new ArrayList<>();
-        if (spec.isJsonArray()) {
-            for (JsonElement e : spec.getAsJsonArray()) {
-                items.add(e.getAsJsonObject());
-            }
-        } else if (spec.isJsonObject()) {
-            items.add(spec.getAsJsonObject());
-        } else {
-            throw new IllegalArgumentException("write_arg_buf must be an object or array of objects");
-        }
+        if (spec.isJsonArray()) for (JsonElement e : spec.getAsJsonArray()) items.add(e.getAsJsonObject());
+        else if (spec.isJsonObject()) items.add(spec.getAsJsonObject());
+        else throw new IllegalArgumentException("write_arg_buf must be an object or array of objects");
         for (JsonObject item : items) {
             int argIdx = (int) getLong(item, "arg_index", 0L);
             byte[] data = extractByteArg(item);
-            if (data.length > MAX_HOOK_WRITE_BYTES) {
-                throw new IllegalArgumentException("write_arg_buf exceeds " + MAX_HOOK_WRITE_BYTES + " bytes");
-            }
+            if (data.length > MAX_HOOK_WRITE_BYTES) throw new IllegalArgumentException("write_arg_buf exceeds " + MAX_HOOK_WRITE_BYTES + " bytes");
             long ptr = readArgValue(b, argIdx, isArm32) + getLong(item, "offset", 0L);
-            if (ptr == 0L) {
-                throw new IllegalArgumentException("write_arg_buf target arg " + argIdx + " is NULL");
-            }
+            if (ptr == 0L) throw new IllegalArgumentException("write_arg_buf target arg " + argIdx + " is NULL");
             b.mem_write(ptr, data);
         }
     }
 
     private static void attachHookTelemetry(JsonObject response, HookRuntime rt) {
-        if (rt == null) {
-            return;
-        }
+        if (rt == null) return;
         JsonArray events = new JsonArray();
-        synchronized (rt.events) {
-            for (JsonObject ev : rt.events) {
-                events.add(ev);
-            }
-        }
+        synchronized (rt.events) { rt.events.forEach(events::add); }
         response.add("hook_events", events);
         response.addProperty("hook_events_truncated", rt.truncated.get());
         JsonArray installed = new JsonArray();
         for (HookDef d : rt.defs) {
             JsonObject o = new JsonObject();
-            o.addProperty("index", d.index);
-            o.addProperty("va", String.format("0x%x", d.va));
-            o.addProperty("action", d.action);
-            o.addProperty("hits", d.hits.get());
+            o.addProperty("index", d.index); o.addProperty("va", hex(d.va)); o.addProperty("action", d.action); o.addProperty("hits", d.hits.get());
             installed.add(o);
         }
         response.add("hooks_installed", installed);
     }
 
-    // ------------------------------------------------------------------------------------------------
     // batch_oracle isolation
-    // ------------------------------------------------------------------------------------------------
+    private record MemSnapshot(long base, byte[] data) {}
 
-    private record MemSnapshot(long base, byte[] data) {
-    }
-
-    /**
-     * Snapshots every writable mapped region (module .data/.bss, heap, anonymous maps), module regions first,
-     * then smaller regions first, bounded by {@code capBytes}. {@code truncated[0]} is set if any writable
-     * region had to be skipped.
-     */
-    private static List<MemSnapshot> snapshotWritableMemory(
-            Emulator<?> emulator,
-            Module module,
-            long capBytes,
-            boolean[] truncated
-    ) {
+    private static List<MemSnapshot> snapshotWritableMemory(Emulator<?> emulator, Module module, long capBytes, boolean[] truncated) {
         Backend backend = emulator.getBackend();
         List<long[]> ranges = new ArrayList<>();
-        Collection<com.github.unidbg.memory.MemoryMap> maps = null;
         try {
-            maps = emulator.getMemory().getMemoryMap();
-        } catch (Throwable ignored) {
-        }
-        if (maps != null) {
-            for (com.github.unidbg.memory.MemoryMap m : maps) {
-                if (m != null && (m.prot & UnicornConst.UC_PROT_WRITE) != 0 && m.size > 0) {
-                    ranges.add(new long[]{m.base, m.size});
-                }
-            }
-        }
+            Collection<com.github.unidbg.memory.MemoryMap> maps = emulator.getMemory().getMemoryMap();
+            if (maps != null) for (var m : maps) if (m != null && (m.prot & UnicornConst.UC_PROT_WRITE) != 0 && m.size > 0) ranges.add(new long[]{m.base, m.size});
+        } catch (Throwable ignored) {}
         if (module != null && module.getRegions() != null) {
             for (MemRegion reg : module.getRegions()) {
                 if (reg != null && (reg.perms & UnicornConst.UC_PROT_WRITE) != 0 && reg.end > reg.begin) {
-                    boolean covered = false;
-                    for (long[] r : ranges) {
-                        if (reg.begin >= r[0] && reg.end <= r[0] + r[1]) {
-                            covered = true;
-                            break;
-                        }
-                    }
-                    if (!covered) {
-                        ranges.add(new long[]{reg.begin, reg.end - reg.begin});
-                    }
+                    boolean covered = ranges.stream().anyMatch(r -> reg.begin >= r[0] && reg.end <= r[0] + r[1]);
+                    if (!covered) ranges.add(new long[]{reg.begin, reg.end - reg.begin});
                 }
             }
         }
-        final long modBase = module != null ? module.base : 0L;
-        final long modEnd = module != null ? module.base + module.size : 0L;
+        long modBase = module != null ? module.base : 0L, modEnd = module != null ? module.base + module.size : 0L;
         ranges.sort((a, b) -> {
-            boolean am = a[0] < modEnd && a[0] + a[1] > modBase;
-            boolean bm = b[0] < modEnd && b[0] + b[1] > modBase;
-            if (am != bm) {
-                return am ? -1 : 1;
-            }
-            return Long.compare(a[1], b[1]);
+            boolean am = a[0] < modEnd && a[0] + a[1] > modBase, bm = b[0] < modEnd && b[0] + b[1] > modBase;
+            return am != bm ? (am ? -1 : 1) : Long.compare(a[1], b[1]);
         });
         List<MemSnapshot> snaps = new ArrayList<>();
         long total = 0L;
         for (long[] r : ranges) {
-            if (total + r[1] > capBytes || r[1] > Integer.MAX_VALUE) {
-                truncated[0] = true;
-                continue;
-            }
-            try {
-                byte[] data = backend.mem_read(r[0], r[1]);
-                snaps.add(new MemSnapshot(r[0], data));
-                total += r[1];
-            } catch (Throwable t) {
-                truncated[0] = true;
-            }
+            if (total + r[1] > capBytes || r[1] > Integer.MAX_VALUE) { truncated[0] = true; continue; }
+            try { snaps.add(new MemSnapshot(r[0], backend.mem_read(r[0], r[1]))); total += r[1]; }
+            catch (Throwable t) { truncated[0] = true; }
         }
         return snaps;
     }
 
     private static int restoreWritableMemory(Backend backend, List<MemSnapshot> snaps) {
         int failures = 0;
-        for (MemSnapshot s : snaps) {
-            try {
-                backend.mem_write(s.base(), s.data());
-            } catch (Throwable t) {
-                failures++;
-            }
-        }
+        for (MemSnapshot s : snaps) { try { backend.mem_write(s.base(), s.data()); } catch (Throwable t) { failures++; } }
         return failures;
     }
 
     private static Map<Integer, byte[]> outBufferBytes(JsonArray outBuffers) {
         Map<Integer, byte[]> map = new LinkedHashMap<>();
-        if (outBuffers == null) {
-            return map;
-        }
+        if (outBuffers == null) return map;
         for (JsonElement e : outBuffers) {
             try {
                 JsonObject o = e.getAsJsonObject();
-                byte[] data;
-                if (hasNonNull(o, "hex")) {
-                    data = hexToBytes(o.get("hex").getAsString());
-                } else if (hasNonNull(o, "base64")) {
-                    data = Base64.getDecoder().decode(o.get("base64").getAsString());
-                } else {
-                    data = new byte[0];
-                }
+                byte[] data = hasNonNull(o, "hex") ? hexToBytes(o.get("hex").getAsString())
+                        : (hasNonNull(o, "base64") ? Base64.getDecoder().decode(o.get("base64").getAsString()) : new byte[0]);
                 map.put(o.get("index").getAsInt(), data);
-            } catch (Throwable ignored) {
-                // malformed entry: never let diff bookkeeping turn a successful row into a failure
-            }
+            } catch (Throwable ignored) {}
         }
         return map;
     }
 
-    /** Compact byte-level diff of a row's return value and out buffers against row 0. */
-    private static JsonObject diffFromRow0(
-            JsonElement row0Result,
-            Map<Integer, byte[]> row0Bufs,
-            JsonElement rowResult,
-            Map<Integer, byte[]> rowBufs
-    ) {
+    private static JsonObject diffFromRow0(JsonElement row0Result, Map<Integer, byte[]> row0Bufs, JsonElement rowResult, Map<Integer, byte[]> rowBufs) {
         JsonObject d = new JsonObject();
-        boolean retChanged = !String.valueOf(row0Result).equals(String.valueOf(rowResult));
+        boolean retChanged = !String.valueOf(row0Result).equals(String.valueOf(rowResult)), outChanged = false;
         d.addProperty("ret_changed", retChanged);
-        boolean outChanged = false;
-        JsonArray perBuf = new JsonArray();
-        JsonArray compact = new JsonArray();
-        if (row0Bufs == null) {
-            row0Bufs = Collections.emptyMap();
-        }
-        if (rowBufs == null) {
-            rowBufs = Collections.emptyMap();
-        }
-        Set<Integer> keys = new LinkedHashSet<>(row0Bufs.keySet());
-        keys.addAll(rowBufs.keySet());
+        JsonArray perBuf = new JsonArray(), compact = new JsonArray();
+        Map<Integer, byte[]> m0 = row0Bufs != null ? row0Bufs : Collections.emptyMap();
+        Map<Integer, byte[]> m1 = rowBufs != null ? rowBufs : Collections.emptyMap();
+        Set<Integer> keys = new LinkedHashSet<>(m0.keySet());
+        keys.addAll(m1.keySet());
         for (Integer k : keys) {
-            byte[] a = row0Bufs.get(k);
-            byte[] b = rowBufs.get(k);
-            JsonObject bd = new JsonObject();
-            bd.addProperty("index", k);
+            byte[] a = m0.get(k), b = m1.get(k);
+            JsonObject bd = new JsonObject(), cb = new JsonObject();
+            bd.addProperty("index", k); cb.addProperty("index", k);
             if (a == null || b == null) {
-                bd.addProperty("missing_in", a == null ? "row0" : "row");
-                outChanged = true;
-                perBuf.add(bd);
-                JsonObject cb = new JsonObject();
-                cb.addProperty("index", k);
+                String missing = a == null ? "row0" : "row";
+                bd.addProperty("missing_in", missing);
                 cb.addProperty("differing_bytes", Math.max(a == null ? 0 : a.length, b == null ? 0 : b.length));
-                cb.addProperty("first_diff_offset", 0);
-                cb.addProperty("missing_in", a == null ? "row0" : "row");
-                compact.add(cb);
-                continue;
-            }
-            int n = Math.max(a.length, b.length);
-            int diffCount = 0;
-            int firstDiff = -1;
-            for (int i = 0; i < n; i++) {
-                int av = i < a.length ? (a[i] & 0xFF) : -1;
-                int bv = i < b.length ? (b[i] & 0xFF) : -1;
-                if (av != bv) {
-                    diffCount++;
-                    if (firstDiff < 0) {
-                        firstDiff = i;
+                cb.addProperty("first_diff_offset", 0); cb.addProperty("missing_in", missing);
+                outChanged = true;
+            } else {
+                int n = Math.max(a.length, b.length), diffCount = 0, firstDiff = -1;
+                for (int i = 0; i < n; i++) {
+                    if ((i < a.length ? (a[i] & 0xFF) : -1) != (i < b.length ? (b[i] & 0xFF) : -1)) {
+                        diffCount++; if (firstDiff < 0) firstDiff = i;
                     }
                 }
+                bd.addProperty("changed", diffCount > 0); bd.addProperty("differing_bytes", diffCount);
+                if (firstDiff >= 0) { bd.addProperty("first_diff_offset", firstDiff); outChanged = true; }
+                if (a.length != b.length) bd.addProperty("size_changed", true);
+                cb.addProperty("differing_bytes", diffCount); cb.addProperty("first_diff_offset", firstDiff);
             }
-            bd.addProperty("changed", diffCount > 0);
-            bd.addProperty("differing_bytes", diffCount);
-            if (firstDiff >= 0) {
-                bd.addProperty("first_diff_offset", firstDiff);
-                outChanged = true;
-            }
-            if (a.length != b.length) {
-                bd.addProperty("size_changed", true);
-            }
-            perBuf.add(bd);
-            JsonObject cb = new JsonObject();
-            cb.addProperty("index", k);
-            cb.addProperty("differing_bytes", diffCount);
-            cb.addProperty("first_diff_offset", firstDiff);
-            compact.add(cb);
+            perBuf.add(bd); compact.add(cb);
         }
         d.addProperty("out_changed", outChanged);
         d.addProperty("changed", retChanged || outChanged);
         d.add("buffers", compact);
-        if (!perBuf.isEmpty()) {
-            d.add("out_buffers", perBuf);
-        }
+        if (!perBuf.isEmpty()) d.add("out_buffers", perBuf);
         return d;
     }
 
     private static String getAddressSpace(JsonObject obj) {
-        if (obj == null || !hasNonNull(obj, "address_space")) {
-            return "auto";
-        }
+        if (obj == null || !hasNonNull(obj, "address_space")) return "auto";
         String raw = obj.get("address_space").getAsString().trim().toLowerCase(Locale.ROOT);
-        if (raw.isEmpty()) {
-            return "auto";
-        }
-        if (!"auto".equals(raw) && !"ghidra_va".equals(raw)
-                && !"runtime_va".equals(raw) && !"offset".equals(raw)) {
-            throw new IllegalArgumentException(
-                    "Unsupported address_space '" + raw + "'; expected auto, ghidra_va, runtime_va, or offset"
-            );
+        if (raw.isEmpty()) return "auto";
+        if (!"auto".equals(raw) && !"ghidra_va".equals(raw) && !"runtime_va".equals(raw) && !"offset".equals(raw)) {
+            throw new IllegalArgumentException("Unsupported address_space '" + raw + "'; expected auto, ghidra_va, runtime_va, or offset");
         }
         return raw;
     }
 
     private static long getGhidraImageBase(JsonObject spec) {
-        if (spec == null || !hasNonNull(spec, "ghidra_image_base")) {
-            return 0L;
-        }
-        try {
-            long val = parseAddressOrLong(spec.get("ghidra_image_base"));
-            return Long.compareUnsigned(val, 0L) > 0 ? val : 0L;
-        } catch (Exception ignored) {
-            return 0L;
-        }
+        if (spec == null || !hasNonNull(spec, "ghidra_image_base")) return 0L;
+        try { long v = parseAddressOrLong(spec.get("ghidra_image_base")); return Long.compareUnsigned(v, 0L) > 0 ? v : 0L; }
+        catch (Exception ignored) { return 0L; }
     }
 
     private static long effectiveModuleBase(Module module) {
-        if (module == null) {
-            return 0L;
-        }
-        if (module.base != 0L) {
-            return module.base;
-        }
+        if (module == null) return 0L;
+        if (module.base != 0L) return module.base;
         long minBegin = -1L;
         List<MemRegion> regions = module.getRegions();
         if (regions != null) {
             for (MemRegion reg : regions) {
-                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0) {
-                    continue;
-                }
-                if (Long.compareUnsigned(reg.end, reg.begin) <= 0) {
-                    continue;
-                }
-                if (minBegin == -1L || Long.compareUnsigned(reg.begin, minBegin) < 0) {
-                    minBegin = reg.begin;
-                }
+                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0 || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
+                if (minBegin == -1L || Long.compareUnsigned(reg.begin, minBegin) < 0) minBegin = reg.begin;
             }
         }
         return minBegin != -1L ? minBegin : module.base;
     }
 
     private static boolean isMappedInModuleRegions(long va, Module module) {
-        if (module == null) {
-            return false;
-        }
+        if (module == null) return false;
         List<MemRegion> regions = module.getRegions();
-        boolean sawReadableRegion = false;
         if (regions != null && !regions.isEmpty()) {
+            boolean sawReadable = false;
             for (MemRegion reg : regions) {
-                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0) {
-                    continue;
-                }
-                if (Long.compareUnsigned(reg.end, reg.begin) <= 0) {
-                    continue;
-                }
-                sawReadableRegion = true;
-                if (Long.compareUnsigned(va, reg.begin) >= 0 && Long.compareUnsigned(va, reg.end) < 0) {
-                    return true;
-                }
+                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0 || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
+                sawReadable = true;
+                if (Long.compareUnsigned(va, reg.begin) >= 0 && Long.compareUnsigned(va, reg.end) < 0) return true;
             }
-            if (sawReadableRegion) {
-                return false;
-            }
+            if (sawReadable) return false;
         }
-        long modEnd = module.base + module.size;
-        return Long.compareUnsigned(va, module.base) >= 0 && Long.compareUnsigned(va, modEnd) < 0;
+        return Long.compareUnsigned(va, module.base) >= 0 && Long.compareUnsigned(va, module.base + module.size) < 0;
     }
 
     private static final class AddressResolution {
-        final long va;
-        final String resolvedSpace;
-        final boolean inModuleRegions;
-        final boolean ambiguous;
-        final long alternateVa;
-        final String error;
-
-        AddressResolution(
-                long va,
-                String resolvedSpace,
-                boolean inModuleRegions,
-                boolean ambiguous,
-                long alternateVa,
-                String error
-        ) {
-            this.va = va;
-            this.resolvedSpace = resolvedSpace;
-            this.inModuleRegions = inModuleRegions;
-            this.ambiguous = ambiguous;
-            this.alternateVa = alternateVa;
-            this.error = error;
+        final long va, alternateVa;
+        final String resolvedSpace, error;
+        final boolean inModuleRegions, ambiguous;
+        AddressResolution(long va, String resolvedSpace, boolean inModuleRegions, boolean ambiguous, long alternateVa, String error) {
+            this.va = va; this.resolvedSpace = resolvedSpace; this.inModuleRegions = inModuleRegions;
+            this.ambiguous = ambiguous; this.alternateVa = alternateVa; this.error = error;
         }
     }
 
-    private static AddressResolution resolveTargetAddress(
-            long addr,
-            Module module,
-            String platform,
-            String addressSpace,
-            long ghidraImageBase
-    ) {
-        String space = (addressSpace == null || addressSpace.isBlank())
-                ? "auto"
-                : addressSpace.trim().toLowerCase(Locale.ROOT);
+    private static AddressResolution resolveTargetAddress(long addr, Module module, String platform, String addressSpace, long ghidraImageBase) {
+        String space = (addressSpace == null || addressSpace.isBlank()) ? "auto" : addressSpace.trim().toLowerCase(Locale.ROOT);
         long effBase = effectiveModuleBase(module);
-        long effGhidraBase = ghidraImageBase > 0L
-                ? ghidraImageBase
-                : ("ios".equals(platform) ? 0x100000000L : 0L);
-
-        if ("runtime_va".equals(space)) {
-            boolean inMod = isMappedInModuleRegions(addr, module);
-            return new AddressResolution(addr, "runtime_va", inMod, false, 0L, null);
-        }
-        if ("offset".equals(space)) {
-            long va = effBase + addr;
-            boolean inMod = isMappedInModuleRegions(va, module);
-            return new AddressResolution(va, "offset", inMod, false, 0L, null);
-        }
+        long effGhidraBase = ghidraImageBase > 0L ? ghidraImageBase : ("ios".equals(platform) ? 0x100000000L : 0L);
+        if ("runtime_va".equals(space)) return new AddressResolution(addr, "runtime_va", isMappedInModuleRegions(addr, module), false, 0L, null);
+        if ("offset".equals(space)) { long va = effBase + addr; return new AddressResolution(va, "offset", isMappedInModuleRegions(va, module), false, 0L, null); }
         if ("ghidra_va".equals(space)) {
             if (effGhidraBase > 0L && Long.compareUnsigned(addr, effGhidraBase) < 0) {
-                return new AddressResolution(
-                        0L,
-                        "ghidra_va",
-                        false,
-                        false,
-                        0L,
-                        String.format(
-                                "Address 0x%x is below ghidra_image_base 0x%x for address_space='ghidra_va'",
-                                addr, effGhidraBase
-                        )
-                );
+                return new AddressResolution(0L, "ghidra_va", false, false, 0L,
+                        String.format("Address 0x%x is below ghidra_image_base 0x%x for address_space='ghidra_va'", addr, effGhidraBase));
             }
             long va = effGhidraBase > 0L ? (effBase + (addr - effGhidraBase)) : (effBase + addr);
-            boolean inMod = isMappedInModuleRegions(va, module);
-            return new AddressResolution(va, "ghidra_va", inMod, false, 0L, null);
+            return new AddressResolution(va, "ghidra_va", isMappedInModuleRegions(va, module), false, 0L, null);
         }
-
-        // "auto" mode: resolve ONCE against actual module.getRegions()
-        // 1. Direct runtime VA inside a readable mapped module region
-        if (isMappedInModuleRegions(addr, module)) {
-            return new AddressResolution(addr, "runtime_va", true, false, 0L, null);
-        }
-
-        // 2. Module-relative offset candidate
-        long offsetVa = effBase + addr;
+        if (isMappedInModuleRegions(addr, module)) return new AddressResolution(addr, "runtime_va", true, false, 0L, null);
+        long offsetVa = effBase + addr, ghidraVa = 0L;
         boolean offsetValid = Long.compareUnsigned(addr, 0L) >= 0 && isMappedInModuleRegions(offsetVa, module);
-
-        // 3. Ghidra VA candidate (only when ghidra_image_base > 0 and addr >= ghidra_image_base)
         boolean ghidraValid = false;
-        long ghidraVa = 0L;
         if (effGhidraBase > 0L && Long.compareUnsigned(addr, effGhidraBase) >= 0) {
             ghidraVa = effBase + (addr - effGhidraBase);
             ghidraValid = isMappedInModuleRegions(ghidraVa, module);
         }
-
-        if (offsetValid && ghidraValid && offsetVa != ghidraVa) {
-            // Both offset and ghidra_va land inside mapped regions (e.g. Android ELF offset 0x1a7ba0 >= 0x100000).
-            // Do NOT erroneously subtract ghidra_image_base from an already-relative offset; flag ambiguity.
-            return new AddressResolution(offsetVa, "offset", true, true, ghidraVa, null);
-        }
-        if (offsetValid) {
-            return new AddressResolution(offsetVa, "offset", true, false, 0L, null);
-        }
-        if (ghidraValid) {
-            return new AddressResolution(ghidraVa, "ghidra_va", true, false, 0L, null);
-        }
-
-        // Fallback: external runtime VA (e.g. heap/stack pointer for read_memory)
+        if (offsetValid && ghidraValid && offsetVa != ghidraVa) return new AddressResolution(offsetVa, "offset", true, true, ghidraVa, null);
+        if (offsetValid) return new AddressResolution(offsetVa, "offset", true, false, 0L, null);
+        if (ghidraValid) return new AddressResolution(ghidraVa, "ghidra_va", true, false, 0L, null);
         return new AddressResolution(addr, "runtime_va_external", false, false, 0L, null);
     }
 
-    private static RegisteredNative resolveRegisteredNative(
-            List<RegisteredNative> registeredNatives,
-            String classQuery,
-            String methodQuery,
-            String rawEntry
-    ) {
-        if (registeredNatives == null || registeredNatives.isEmpty()
-                || methodQuery == null || methodQuery.isEmpty()) {
-            return null;
-        }
-        String normClass = (classQuery != null && !classQuery.isEmpty())
-                ? classQuery.replace('.', '/')
-                : null;
-        List<RegisteredNative> exactMatches = new ArrayList<>();
-        List<RegisteredNative> suffixMatches = new ArrayList<>();
+    private static RegisteredNative resolveRegisteredNative(List<RegisteredNative> registeredNatives, String classQuery, String methodQuery, String rawEntry) {
+        if (registeredNatives == null || registeredNatives.isEmpty() || methodQuery == null || methodQuery.isEmpty()) return null;
+        String normClass = (classQuery != null && !classQuery.isEmpty()) ? classQuery.replace('.', '/') : null;
+        List<RegisteredNative> exactMatches = new ArrayList<>(), suffixMatches = new ArrayList<>();
         for (RegisteredNative rn : registeredNatives) {
-            if (!methodQuery.equals(rn.methodName)) {
-                continue;
-            }
-            if (normClass == null) {
-                exactMatches.add(rn);
-            } else {
+            if (!methodQuery.equals(rn.methodName)) continue;
+            if (normClass == null) exactMatches.add(rn);
+            else {
                 String rnClass = rn.className != null ? rn.className.replace('.', '/') : "";
-                if (rnClass.equals(normClass)) {
-                    exactMatches.add(rn);
-                } else if (rnClass.endsWith("/" + normClass)) {
-                    suffixMatches.add(rn);
-                }
+                if (rnClass.equals(normClass)) exactMatches.add(rn);
+                else if (rnClass.endsWith("/" + normClass)) suffixMatches.add(rn);
             }
         }
         List<RegisteredNative> matches = !exactMatches.isEmpty() ? exactMatches : suffixMatches;
-        if (matches.isEmpty()) {
-            return null;
-        }
-        if (matches.size() == 1) {
-            return matches.get(0);
-        }
+        if (matches.isEmpty()) return null;
+        if (matches.size() == 1) return matches.get(0);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < matches.size(); i++) {
-            if (i > 0) {
-                sb.append(", ");
-            }
+            if (i > 0) sb.append(", ");
             RegisteredNative m = matches.get(i);
             sb.append(m.className).append("->").append(m.methodName).append(m.signature);
         }
-        throw new IllegalArgumentException(
-                "Ambiguous JNI entry '" + rawEntry + "' matches " + matches.size()
-                        + " registered natives. Specify full signature: [" + sb + "]"
-        );
+        throw new IllegalArgumentException("Ambiguous JNI entry '" + rawEntry + "' matches " + matches.size() + " registered natives. Specify full signature: [" + sb + "]");
     }
 
-    private JsonElement dispatchJniCall(
-            Emulator<?> emulator,
-            DvmClass dvmClass,
-            String methodSig,
-            Object[] jniArgs,
-            boolean isStatic
-    ) {
+    private JsonElement dispatchJniCall(Emulator<?> emulator, DvmClass dvmClass, String methodSig, Object[] jniArgs, boolean isStatic) {
         String retDesc = extractJniReturnType(methodSig);
         DvmObject<?> receiver = isStatic ? null : dvmClass.newObject(null);
         JsonObject out = new JsonObject();
-
-        if ("V".equals(retDesc)) {
-            if (isStatic) {
-                dvmClass.callStaticJniMethod(emulator, methodSig, jniArgs);
-            } else {
-                receiver.callJniMethod(emulator, methodSig, jniArgs);
+        switch (retDesc) {
+            case "V" -> {
+                if (isStatic) dvmClass.callStaticJniMethod(emulator, methodSig, jniArgs);
+                else receiver.callJniMethod(emulator, methodSig, jniArgs);
+                out.addProperty("type", "void"); out.add("value", JsonNull.INSTANCE);
+                return out;
             }
-            out.addProperty("type", "void");
-            out.add("value", JsonNull.INSTANCE);
-            return out;
+            case "Z" -> {
+                boolean v = isStatic ? dvmClass.callStaticJniMethodBoolean(emulator, methodSig, jniArgs)
+                        : receiver.callJniMethodBoolean(emulator, methodSig, jniArgs);
+                out.addProperty("type", "boolean"); out.addProperty("value", v);
+                return out;
+            }
+            case "B", "C", "S", "I", "F" -> {
+                int raw = isStatic ? dvmClass.callStaticJniMethodInt(emulator, methodSig, jniArgs)
+                        : receiver.callJniMethodInt(emulator, methodSig, jniArgs);
+                switch (retDesc) {
+                    case "B" -> { out.addProperty("type", "byte"); out.addProperty("value", (byte) raw); }
+                    case "C" -> { char c = (char) raw; out.addProperty("type", "char"); out.addProperty("value", String.valueOf(c)); out.addProperty("int_value", (int) c); }
+                    case "S" -> { out.addProperty("type", "short"); out.addProperty("value", (short) raw); }
+                    case "I" -> { out.addProperty("type", "int"); out.addProperty("value", raw); out.addProperty("hex_value", String.format("0x%x", raw)); }
+                    case "F" -> { out.addProperty("type", "float"); out.addProperty("value", readFloatReturn(emulator, raw)); }
+                }
+                return out;
+            }
+            case "J", "D" -> {
+                long raw = isStatic ? dvmClass.callStaticJniMethodLong(emulator, methodSig, jniArgs)
+                        : receiver.callJniMethodLong(emulator, methodSig, jniArgs);
+                if ("J".equals(retDesc)) {
+                    out.addProperty("type", "long"); out.addProperty("value", raw); out.addProperty("hex_value", hex(raw));
+                } else {
+                    out.addProperty("type", "double"); out.addProperty("value", readDoubleReturn(emulator, raw));
+                }
+                return out;
+            }
+            default -> {
+                DvmObject<?> ret = isStatic ? dvmClass.callStaticJniMethodObject(emulator, methodSig, jniArgs)
+                        : receiver.callJniMethodObject(emulator, methodSig, jniArgs);
+                return serializeDvmReturn(ret);
+            }
         }
-        if ("Z".equals(retDesc)) {
-            boolean v = isStatic
-                    ? dvmClass.callStaticJniMethodBoolean(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodBoolean(emulator, methodSig, jniArgs);
-            out.addProperty("type", "boolean");
-            out.addProperty("value", v);
-            return out;
-        }
-        if ("B".equals(retDesc)) {
-            int raw = isStatic
-                    ? dvmClass.callStaticJniMethodInt(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodInt(emulator, methodSig, jniArgs);
-            byte v = (byte) raw;
-            out.addProperty("type", "byte");
-            out.addProperty("value", v);
-            return out;
-        }
-        if ("C".equals(retDesc)) {
-            int raw = isStatic
-                    ? dvmClass.callStaticJniMethodInt(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodInt(emulator, methodSig, jniArgs);
-            char c = (char) raw;
-            out.addProperty("type", "char");
-            out.addProperty("value", String.valueOf(c));
-            out.addProperty("int_value", (int) c);
-            return out;
-        }
-        if ("S".equals(retDesc)) {
-            int raw = isStatic
-                    ? dvmClass.callStaticJniMethodInt(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodInt(emulator, methodSig, jniArgs);
-            short v = (short) raw;
-            out.addProperty("type", "short");
-            out.addProperty("value", v);
-            return out;
-        }
-        if ("I".equals(retDesc)) {
-            int v = isStatic
-                    ? dvmClass.callStaticJniMethodInt(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodInt(emulator, methodSig, jniArgs);
-            out.addProperty("type", "int");
-            out.addProperty("value", v);
-            out.addProperty("hex_value", String.format("0x%x", v));
-            return out;
-        }
-        if ("J".equals(retDesc)) {
-            long v = isStatic
-                    ? dvmClass.callStaticJniMethodLong(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodLong(emulator, methodSig, jniArgs);
-            out.addProperty("type", "long");
-            out.addProperty("value", v);
-            out.addProperty("hex_value", String.format("0x%x", v));
-            return out;
-        }
-        if ("F".equals(retDesc)) {
-            int bits = isStatic
-                    ? dvmClass.callStaticJniMethodInt(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodInt(emulator, methodSig, jniArgs);
-            float f = readFloatReturn(emulator, bits);
-            out.addProperty("type", "float");
-            out.addProperty("value", f);
-            return out;
-        }
-        if ("D".equals(retDesc)) {
-            long bits = isStatic
-                    ? dvmClass.callStaticJniMethodLong(emulator, methodSig, jniArgs)
-                    : receiver.callJniMethodLong(emulator, methodSig, jniArgs);
-            double d = readDoubleReturn(emulator, bits);
-            out.addProperty("type", "double");
-            out.addProperty("value", d);
-            return out;
-        }
-        // Object / Array (L...; or [... )
-        DvmObject<?> ret = isStatic
-                ? dvmClass.callStaticJniMethodObject(emulator, methodSig, jniArgs)
-                : receiver.callJniMethodObject(emulator, methodSig, jniArgs);
-        return serializeDvmReturn(ret);
     }
 
     private static float readFloatReturn(Emulator<?> emulator, int fallbackBits) {
         if (emulator.is64Bit()) {
-            try {
-                Number s0 = emulator.getBackend().reg_read(Arm64Const.UC_ARM64_REG_S0);
-                if (s0 != null) {
-                    return Float.intBitsToFloat(s0.intValue());
-                }
-            } catch (Throwable ignored) {
-            }
+            try { Number s0 = emulator.getBackend().reg_read(Arm64Const.UC_ARM64_REG_S0); if (s0 != null) return Float.intBitsToFloat(s0.intValue()); }
+            catch (Throwable ignored) {}
         }
         return Float.intBitsToFloat(fallbackBits);
     }
 
     private static double readDoubleReturn(Emulator<?> emulator, long fallbackBits) {
         if (emulator.is64Bit()) {
-            try {
-                Number d0 = emulator.getBackend().reg_read(Arm64Const.UC_ARM64_REG_D0);
-                if (d0 != null) {
-                    return Double.longBitsToDouble(d0.longValue());
-                }
-            } catch (Throwable ignored) {
-            }
+            try { Number d0 = emulator.getBackend().reg_read(Arm64Const.UC_ARM64_REG_D0); if (d0 != null) return Double.longBitsToDouble(d0.longValue()); }
+            catch (Throwable ignored) {}
         }
         return Double.longBitsToDouble(fallbackBits);
     }
 
     private static String extractJniReturnType(String methodSig) {
-        if (methodSig == null) {
-            return "Ljava/lang/Object;";
-        }
-        int paren = methodSig.lastIndexOf(')');
-        if (paren >= 0 && paren + 1 < methodSig.length()) {
-            return methodSig.substring(paren + 1).trim();
-        }
-        return "Ljava/lang/Object;";
+        int paren = methodSig != null ? methodSig.lastIndexOf(')') : -1;
+        return (paren >= 0 && paren + 1 < methodSig.length()) ? methodSig.substring(paren + 1).trim() : "Ljava/lang/Object;";
     }
 
     private Object[] convertJniArgs(VM vm, JsonArray rawArgs) {
         Object[] out = new Object[rawArgs.size()];
-        for (int i = 0; i < rawArgs.size(); i++) {
-            JsonElement el = rawArgs.get(i);
-            if (el == null || el.isJsonNull()) {
-                out[i] = null;
-            } else if (el.isJsonPrimitive()) {
-                JsonPrimitive prim = el.getAsJsonPrimitive();
-                if (prim.isBoolean()) {
-                    out[i] = prim.getAsBoolean();
-                } else if (prim.isNumber()) {
-                    out[i] = jsonPrimitiveToJavaValue(prim);
-                } else {
-                    out[i] = new StringObject(vm, prim.getAsString());
-                }
-            } else if (el.isJsonArray()) {
-                out[i] = buildDvmObjectArray(vm, el.getAsJsonArray(), 0);
-            } else if (el.isJsonObject()) {
-                JsonObject obj = el.getAsJsonObject();
-                String type = getString(obj, "type", "str").toLowerCase(Locale.ROOT);
-                String val = getString(obj, "value", "");
-                switch (type) {
-                    case "hex":
-                        out[i] = new ByteArray(vm, extractByteArg(obj, "hex"));
-                        break;
-                    case "base64":
-                        out[i] = new ByteArray(vm, extractByteArg(obj, "base64"));
-                        break;
-                    case "bytes":
-                    case "buffer":
-                        out[i] = new ByteArray(vm, extractByteArg(obj, "utf8"));
-                        break;
-                    case "jbytearray":
-                        out[i] = new ByteArray(vm, extractByteArg(obj));
-                        break;
-                    case "jintarray":
-                        out[i] = new IntArray(vm, extractIntArrayArg(obj));
-                        break;
-                    case "jstring":
-                    case "str":
-                    case "string":
-                        out[i] = (obj.has("value") && obj.get("value").isJsonNull())
-                                ? null
-                                : new StringObject(vm, val);
-                        break;
-                    case "jobjectarray":
-                        out[i] = buildDvmObjectArray(vm, extractArrayElements(obj), 0);
-                        break;
-                    case "jstringarray":
-                        out[i] = buildDvmStringArray(vm, extractArrayElements(obj));
-                        break;
-                    case "int": {
-                        long v = parseScalarValue(obj, i);
-                        checkFits32(v, type, i);
-                        out[i] = (int) v;
-                        break;
-                    }
-                    case "long":
-                        out[i] = parseScalarValue(obj, i);
-                        break;
-                    case "boolean":
-                    case "bool":
-                        out[i] = Boolean.parseBoolean(val.trim());
-                        break;
-                    case "null":
-                        out[i] = null;
-                        break;
-                    default:
-                        throw new IllegalArgumentException("Unsupported arg type: " + type + " (JNI arg index " + i + ")");
-                }
-            } else {
-                out[i] = new StringObject(vm, el.toString());
-            }
-        }
+        for (int i = 0; i < rawArgs.size(); i++) out[i] = convertJniValue(vm, rawArgs.get(i), i, 0, false);
         return out;
     }
 
+    private Object convertJniValue(VM vm, JsonElement el, int index, int depth, boolean box) {
+        if (el == null || el.isJsonNull()) return null;
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isString()) return new StringObject(vm, prim.getAsString());
+            Object v = prim.isBoolean() ? prim.getAsBoolean() : (prim.isNumber() ? jsonPrimitiveToJavaValue(prim) : prim.getAsString());
+            return box ? (v instanceof String s ? new StringObject(vm, s) : ProxyDvmObject.createObject(vm, v)) : v;
+        }
+        if (el.isJsonArray()) return buildDvmObjectArray(vm, el.getAsJsonArray(), box ? depth + 1 : 0);
+        if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            String type = getString(obj, "type", "str").toLowerCase(Locale.ROOT);
+            String val = getString(obj, "value", "");
+            return switch (type) {
+                case "hex" -> new ByteArray(vm, extractByteArg(obj, "hex"));
+                case "base64" -> new ByteArray(vm, extractByteArg(obj, "base64"));
+                case "bytes", "buffer" -> new ByteArray(vm, extractByteArg(obj, "utf8"));
+                case "jbytearray" -> new ByteArray(vm, extractByteArg(obj));
+                case "jintarray" -> new IntArray(vm, extractIntArrayArg(obj));
+                case "jstring", "str", "string" -> (obj.has("value") && obj.get("value").isJsonNull()) ? null : new StringObject(vm, val);
+                case "jobjectarray" -> buildDvmObjectArray(vm, extractArrayElements(obj), box ? depth + 1 : 0);
+                case "jstringarray" -> buildDvmStringArray(vm, extractArrayElements(obj));
+                case "int" -> {
+                    long v = parseScalarValue(obj, index);
+                    checkFits32(v, type, index);
+                    yield box ? ProxyDvmObject.createObject(vm, (int) v) : (int) v;
+                }
+                case "long" -> {
+                    long v = parseScalarValue(obj, index);
+                    yield box ? ProxyDvmObject.createObject(vm, v) : v;
+                }
+                case "boolean", "bool" -> {
+                    boolean b = Boolean.parseBoolean(val.trim());
+                    yield box ? ProxyDvmObject.createObject(vm, b) : b;
+                }
+                case "null" -> null;
+                default -> throw new IllegalArgumentException("Unsupported arg type: " + type + (box ? " (JNI array element)" : " (JNI arg index " + index + ")"));
+            };
+        }
+        return new StringObject(vm, el.toString());
+    }
+
     private ArrayObject buildDvmObjectArray(VM vm, JsonArray jsonArr, int depth) {
-        if (depth > MAX_ARRAY_NESTING_DEPTH) {
-            throw new IllegalArgumentException(
-                    "Nested JSON array exceeds maximum depth (" + MAX_ARRAY_NESTING_DEPTH + ")"
-            );
-        }
+        if (depth > MAX_ARRAY_NESTING_DEPTH) throw new IllegalArgumentException("Nested JSON array exceeds maximum depth (" + MAX_ARRAY_NESTING_DEPTH + ")");
         DvmObject<?>[] elements = new DvmObject<?>[jsonArr.size()];
-        for (int i = 0; i < jsonArr.size(); i++) {
-            elements[i] = boxToDvmObject(vm, jsonArr.get(i), depth);
-        }
+        for (int i = 0; i < jsonArr.size(); i++) elements[i] = (DvmObject<?>) convertJniValue(vm, jsonArr.get(i), -1, depth, true);
         return new ArrayObject(elements);
     }
 
@@ -4548,99 +2278,31 @@ public class UniversalHarness {
         DvmObject<?>[] elements = new DvmObject<?>[jsonArr.size()];
         for (int i = 0; i < jsonArr.size(); i++) {
             JsonElement el = jsonArr.get(i);
-            if (el == null || el.isJsonNull()) {
-                elements[i] = null;
-            } else if (el.isJsonPrimitive()) {
-                elements[i] = new StringObject(vm, el.getAsString());
-            } else if (el.isJsonObject()) {
+            if (el == null || el.isJsonNull()) elements[i] = null;
+            else if (el.isJsonPrimitive()) elements[i] = new StringObject(vm, el.getAsString());
+            else if (el.isJsonObject()) {
                 JsonObject obj = el.getAsJsonObject();
-                elements[i] = (obj.has("value") && obj.get("value").isJsonNull())
-                        ? null
-                        : new StringObject(vm, getString(obj, "value", el.toString()));
-            } else {
-                elements[i] = new StringObject(vm, el.toString());
-            }
+                elements[i] = (obj.has("value") && obj.get("value").isJsonNull()) ? null : new StringObject(vm, getString(obj, "value", el.toString()));
+            } else elements[i] = new StringObject(vm, el.toString());
         }
         return new ArrayObject(elements);
     }
 
-    private DvmObject<?> boxToDvmObject(VM vm, JsonElement el, int depth) {
-        if (el == null || el.isJsonNull()) {
-            return null;
-        }
-        if (el.isJsonPrimitive()) {
-            JsonPrimitive prim = el.getAsJsonPrimitive();
-            if (prim.isString()) {
-                return new StringObject(vm, prim.getAsString());
-            }
-            if (prim.isBoolean()) {
-                return ProxyDvmObject.createObject(vm, prim.getAsBoolean());
-            }
-            if (prim.isNumber()) {
-                return ProxyDvmObject.createObject(vm, jsonPrimitiveToJavaValue(prim));
-            }
-            return new StringObject(vm, prim.getAsString());
-        }
-        if (el.isJsonArray()) {
-            return buildDvmObjectArray(vm, el.getAsJsonArray(), depth + 1);
-        }
-        if (el.isJsonObject()) {
-            JsonObject obj = el.getAsJsonObject();
-            String type = getString(obj, "type", "str").toLowerCase(Locale.ROOT);
-            String val = getString(obj, "value", "");
-            return switch (type) {
-                case "jbytearray" -> new ByteArray(vm, extractByteArg(obj));
-                case "jintarray" -> new IntArray(vm, extractIntArrayArg(obj));
-                case "hex" -> new ByteArray(vm, extractByteArg(obj, "hex"));
-                case "base64" -> new ByteArray(vm, extractByteArg(obj, "base64"));
-                case "bytes", "buffer" -> new ByteArray(vm, extractByteArg(obj, "utf8"));
-                case "jstring", "str", "string" -> (obj.has("value") && obj.get("value").isJsonNull())
-                        ? null
-                        : new StringObject(vm, val);
-                case "jobjectarray" -> buildDvmObjectArray(vm, extractArrayElements(obj), depth + 1);
-                case "jstringarray" -> buildDvmStringArray(vm, extractArrayElements(obj));
-                case "int" -> {
-                    long v = parseScalarValue(obj, -1);
-                    checkFits32(v, type, -1);
-                    yield ProxyDvmObject.createObject(vm, (int) v);
-                }
-                case "long" -> ProxyDvmObject.createObject(vm, parseScalarValue(obj, -1));
-                case "boolean", "bool" -> ProxyDvmObject.createObject(vm, Boolean.parseBoolean(val.trim()));
-                case "null" -> null;
-                default -> throw new IllegalArgumentException("Unsupported arg type: " + type + " (JNI array element)");
-            };
-        }
-        return new StringObject(vm, el.toString());
-    }
-
     private static JsonArray extractArrayElements(JsonObject obj) {
-        if (obj == null) {
-            return new JsonArray();
-        }
-        if (obj.has("elements") && obj.get("elements").isJsonArray()) {
-            return obj.getAsJsonArray("elements");
-        }
-        if (obj.has("value") && obj.get("value").isJsonArray()) {
-            return obj.getAsJsonArray("value");
-        }
+        if (obj == null) return new JsonArray();
+        if (obj.has("elements") && obj.get("elements").isJsonArray()) return obj.getAsJsonArray("elements");
+        if (obj.has("value") && obj.get("value").isJsonArray()) return obj.getAsJsonArray("value");
         return new JsonArray();
     }
 
     private static Object jsonPrimitiveToJavaValue(JsonPrimitive prim) {
-        if (prim.isBoolean()) {
-            return prim.getAsBoolean();
-        }
+        if (prim.isBoolean()) return prim.getAsBoolean();
         if (prim.isNumber()) {
             String raw = prim.getAsString();
-            if (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0 || raw.indexOf('E') >= 0) {
-                return prim.getAsDouble();
-            }
+            if (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0 || raw.indexOf('E') >= 0) return prim.getAsDouble();
             try {
                 long lv = Long.parseLong(raw);
-                if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) {
-                    return (int) lv;
-                }
-                return lv;
+                return (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) ? (int) lv : lv;
             } catch (NumberFormatException ignored) {
                 return prim.getAsDouble();
             }
@@ -4648,54 +2310,27 @@ public class UniversalHarness {
         return prim.getAsString();
     }
 
-    private Object[] convertNativeArgs(
-            Emulator<?> emulator,
-            VM vm,
-            JsonArray rawArgs,
-            List<MemoryBlock> tempBlocks,
-            List<OutBufferSpec> outBufSpecs
-    ) {
-        return convertNativeArgs(emulator, vm, rawArgs, tempBlocks, outBufSpecs, null);
+    private static void requireVm(VM vm, String argType) {
+        if (vm == null) throw new IllegalArgumentException("Native arg type '" + argType + "' requires Android Dalvik VM");
     }
 
-    /**
-     * Converts JSON call args into unidbg native call arguments.
-     *
-     * <p>ABI notes: on 32-bit ARM, unidbg splits a boxed {@link Long} across an even-aligned register pair
-     * (AAPCS 64-bit argument rule). Therefore 32-bit scalars ({@code int}, {@code ptr}, plain JSON numbers that
-     * fit in 32 bits, booleans, null) are passed as {@link Integer} on ARM32, and only explicit {@code long}
-     * (or numbers that do not fit in 32 bits) remain {@link Long}.
-     *
-     * <p>Every argument is recorded in {@code materialized} (when non-null) so callers can verify the exact guest
-     * materialization: {@code index}, {@code type}, {@code addr} or {@code value}, {@code byte_len}, {@code head_hex}.
-     */
-    private Object[] convertNativeArgs(
-            Emulator<?> emulator,
-            VM vm,
-            JsonArray rawArgs,
-            List<MemoryBlock> tempBlocks,
-            List<OutBufferSpec> outBufSpecs,
-            JsonArray materialized
-    ) {
+    private Object[] convertNativeArgs(Emulator<?> emulator, VM vm, JsonArray rawArgs,
+                                       List<MemoryBlock> tempBlocks, List<OutBufferSpec> outBufSpecs, JsonArray materialized) {
         Memory memory = emulator.getMemory();
         final boolean is64 = emulator.is64Bit();
         Object[] out = new Object[rawArgs.size()];
-        long[] totalAllocated = new long[]{0L};
+        long[] totalAllocated = {0L};
 
         for (int i = 0; i < rawArgs.size(); i++) {
             JsonElement el = rawArgs.get(i);
             JsonObject mat = new JsonObject();
             mat.addProperty("index", i);
             if (el == null || el.isJsonNull()) {
-                out[i] = nativeWord(0L, is64);
-                mat.addProperty("type", "null");
-                mat.addProperty("value", "0x0");
+                out[i] = nativeWord(0L, is64); mat.addProperty("type", "null"); mat.addProperty("value", "0x0");
             } else if (el.isJsonPrimitive()) {
                 JsonPrimitive prim = el.getAsJsonPrimitive();
                 if (prim.isBoolean()) {
-                    out[i] = prim.getAsBoolean() ? 1 : 0;
-                    mat.addProperty("type", "bool");
-                    mat.addProperty("value", prim.getAsBoolean() ? "0x1" : "0x0");
+                    out[i] = prim.getAsBoolean() ? 1 : 0; mat.addProperty("type", "bool"); mat.addProperty("value", prim.getAsBoolean() ? "0x1" : "0x0");
                 } else if (prim.isNumber()) {
                     long v = parseJsonIntegral(prim);
                     out[i] = nativeNumber(v, is64);
@@ -4705,296 +2340,139 @@ public class UniversalHarness {
                     out[i] = allocCString(memory, prim.getAsString(), tempBlocks, totalAllocated, mat, "str");
                 }
             } else if (el.isJsonArray()) {
-                if (vm == null) {
-                    throw new IllegalArgumentException(
-                            "Native JSON array arg at index " + i + " requires Android Dalvik VM (jobjectarray)"
-                    );
-                }
-                ArrayObject arrObj = buildDvmObjectArray(vm, el.getAsJsonArray(), 0);
-                int handle = vm.addLocalObject(arrObj);
-                out[i] = handle;
-                mat.addProperty("type", "jobjectarray");
-                mat.addProperty("value", String.format("0x%x", handle));
+                if (vm == null) throw new IllegalArgumentException("Native JSON array arg at index " + i + " requires Android Dalvik VM (jobjectarray)");
+                int handle = vm.addLocalObject(buildDvmObjectArray(vm, el.getAsJsonArray(), 0));
+                out[i] = handle; mat.addProperty("type", "jobjectarray"); mat.addProperty("value", hex(handle));
             } else if (el.isJsonObject()) {
                 JsonObject obj = el.getAsJsonObject();
                 String type = getString(obj, "type", "str").trim().toLowerCase(Locale.ROOT);
                 mat.addProperty("type", type);
                 switch (type) {
-                    case "jni_env": {
-                        if (vm == null) {
-                            throw new IllegalArgumentException("Native arg type 'jni_env' requires Android Dalvik VM");
-                        }
+                    case "jni_env" -> {
+                        requireVm(vm, type);
                         Object env = vm.getJNIEnv();
                         out[i] = env;
-                        if (env instanceof UnidbgPointer p) {
-                            mat.addProperty("value", String.format("0x%x", p.peer));
-                        }
-                        break;
+                        if (env instanceof UnidbgPointer p) mat.addProperty("value", hex(p.peer));
                     }
-                    case "jstring": {
-                        if (vm == null) {
-                            throw new IllegalArgumentException("Native arg type 'jstring' requires Android Dalvik VM");
-                        }
-                        if (obj.has("value") && obj.get("value").isJsonNull()) {
-                            out[i] = nativeWord(0L, is64);
-                            mat.addProperty("value", "0x0");
-                        } else {
-                            StringObject strObj = new StringObject(vm, getString(obj, "value", ""));
-                            int handle = vm.addLocalObject(strObj);
-                            out[i] = handle;
-                            mat.addProperty("value", String.format("0x%x", handle));
-                        }
-                        break;
+                    case "jstring" -> {
+                        requireVm(vm, type);
+                        if (obj.has("value") && obj.get("value").isJsonNull()) { out[i] = nativeWord(0L, is64); mat.addProperty("value", "0x0"); }
+                        else { int h = vm.addLocalObject(new StringObject(vm, getString(obj, "value", ""))); out[i] = h; mat.addProperty("value", hex(h)); }
                     }
-                    case "jbytearray": {
-                        if (vm == null) {
-                            throw new IllegalArgumentException("Native arg type 'jbytearray' requires Android Dalvik VM");
-                        }
+                    case "jbytearray" -> {
+                        requireVm(vm, type);
                         byte[] bytes = extractByteArg(obj);
                         totalAllocated[0] = checkNativeAllocCap(totalAllocated[0], bytes.length);
-                        int handle = vm.addLocalObject(new ByteArray(vm, bytes));
-                        out[i] = handle;
-                        mat.addProperty("value", String.format("0x%x", handle));
-                        mat.addProperty("byte_len", bytes.length);
-                        mat.addProperty("head_hex", headHex(bytes));
-                        break;
+                        int h = vm.addLocalObject(new ByteArray(vm, bytes));
+                        out[i] = h; mat.addProperty("value", hex(h)); mat.addProperty("byte_len", bytes.length); mat.addProperty("head_hex", headHex(bytes));
                     }
-                    case "jintarray": {
-                        if (vm == null) {
-                            throw new IllegalArgumentException("Native arg type 'jintarray' requires Android Dalvik VM");
-                        }
+                    case "jintarray" -> {
+                        requireVm(vm, type);
                         int[] ints = extractIntArrayArg(obj);
                         totalAllocated[0] = checkNativeAllocCap(totalAllocated[0], (long) ints.length * 4L);
-                        int handle = vm.addLocalObject(new IntArray(vm, ints));
-                        out[i] = handle;
-                        mat.addProperty("value", String.format("0x%x", handle));
-                        mat.addProperty("byte_len", ints.length * 4);
-                        break;
+                        int h = vm.addLocalObject(new IntArray(vm, ints));
+                        out[i] = h; mat.addProperty("value", hex(h)); mat.addProperty("byte_len", ints.length * 4);
                     }
-                    case "jobjectarray": {
-                        if (vm == null) {
-                            throw new IllegalArgumentException("Native arg type 'jobjectarray' requires Android Dalvik VM");
-                        }
-                        int handle = vm.addLocalObject(buildDvmObjectArray(vm, extractArrayElements(obj), 0));
-                        out[i] = handle;
-                        mat.addProperty("value", String.format("0x%x", handle));
-                        break;
+                    case "jobjectarray", "jstringarray" -> {
+                        requireVm(vm, type);
+                        ArrayObject ao = "jobjectarray".equals(type) ? buildDvmObjectArray(vm, extractArrayElements(obj), 0) : buildDvmStringArray(vm, extractArrayElements(obj));
+                        int h = vm.addLocalObject(ao);
+                        out[i] = h; mat.addProperty("value", hex(h));
                     }
-                    case "jstringarray": {
-                        if (vm == null) {
-                            throw new IllegalArgumentException("Native arg type 'jstringarray' requires Android Dalvik VM");
-                        }
-                        int handle = vm.addLocalObject(buildDvmStringArray(vm, extractArrayElements(obj)));
-                        out[i] = handle;
-                        mat.addProperty("value", String.format("0x%x", handle));
-                        break;
+                    case "str", "string", "cstr", "cstring" -> {
+                        if (obj.has("value") && obj.get("value").isJsonNull()) { out[i] = nativeWord(0L, is64); mat.addProperty("value", "0x0"); }
+                        else out[i] = allocCString(memory, getString(obj, "value", ""), tempBlocks, totalAllocated, mat, type);
                     }
-                    case "str":
-                    case "string":
-                    case "cstr":
-                    case "cstring": {
-                        if (obj.has("value") && obj.get("value").isJsonNull()) {
-                            out[i] = nativeWord(0L, is64);
-                            mat.addProperty("value", "0x0");
-                        } else {
-                            out[i] = allocCString(memory, getString(obj, "value", ""), tempBlocks, totalAllocated, mat, type);
-                        }
-                        break;
-                    }
-                    case "out_buf": {
+                    case "out_buf" -> {
                         long sizeLong = getLong(obj, "size", 0L);
-                        if (sizeLong <= 0 || sizeLong > MAX_OUT_BUF_BYTES) {
-                            throw new IllegalArgumentException(
-                                    "out_buf size must be in 1.." + MAX_OUT_BUF_BYTES + " bytes, got: " + sizeLong
-                            );
-                        }
+                        if (sizeLong <= 0 || sizeLong > MAX_OUT_BUF_BYTES) throw new IllegalArgumentException("out_buf size must be in 1.." + MAX_OUT_BUF_BYTES + " bytes, got: " + sizeLong);
                         byte[] prefill = hasAnyByteValue(obj) ? extractByteArg(obj) : new byte[0];
-                        if (prefill.length > sizeLong) {
-                            throw new IllegalArgumentException(
-                                    "out_buf pre-fill (" + prefill.length + " bytes) exceeds size " + sizeLong
-                                            + " at arg index " + i
-                            );
-                        }
+                        if (prefill.length > sizeLong) throw new IllegalArgumentException("out_buf pre-fill (" + prefill.length + " bytes) exceeds size " + sizeLong + " at arg index " + i);
                         int size = (int) sizeLong;
                         MemoryBlock blk = allocFilledBlock(memory, prefill, size, tempBlocks, totalAllocated);
                         outBufSpecs.add(new OutBufferSpec(i, getString(obj, "name", null), blk, size));
                         out[i] = blk.getPointer();
                         describeBlock(mat, blk, prefill, size);
-                        if (prefill.length > 0) {
-                            mat.addProperty("prefill_len", prefill.length);
-                        }
-                        break;
+                        if (prefill.length > 0) mat.addProperty("prefill_len", prefill.length);
                     }
-                    case "buffer":
-                    case "bytes":
-                    case "hex":
-                    case "base64": {
-                        String valueEncoding = "hex".equals(type) ? "hex" : ("base64".equals(type) ? "base64" : "utf8");
-                        byte[] bytes = extractByteArg(obj, valueEncoding);
+                    case "buffer", "bytes", "hex", "base64" -> {
+                        byte[] bytes = extractByteArg(obj, "hex".equals(type) ? "hex" : ("base64".equals(type) ? "base64" : "utf8"));
                         long sizeLong = hasNonNull(obj, "size") ? parseAddressOrLong(obj.get("size")) : bytes.length;
-                        if (sizeLong < bytes.length) {
-                            throw new IllegalArgumentException(
-                                    type + " data (" + bytes.length + " bytes) exceeds declared size " + sizeLong
-                                            + " at arg index " + i
-                            );
-                        }
-                        if (sizeLong > MAX_TOTAL_NATIVE_ARG_BYTES) {
-                            throw new IllegalArgumentException(type + " size exceeds cap: " + sizeLong);
-                        }
+                        if (sizeLong < bytes.length) throw new IllegalArgumentException(type + " data (" + bytes.length + " bytes) exceeds declared size " + sizeLong + " at arg index " + i);
+                        if (sizeLong > MAX_TOTAL_NATIVE_ARG_BYTES) throw new IllegalArgumentException(type + " size exceeds cap: " + sizeLong);
                         int allocSize = (int) Math.max(1L, sizeLong);
                         MemoryBlock blk = allocFilledBlock(memory, bytes, allocSize, tempBlocks, totalAllocated);
-                        boolean capture = (hasNonNull(obj, "out") && obj.get("out").getAsBoolean())
-                                || (hasNonNull(obj, "capture") && obj.get("capture").getAsBoolean());
-                        if (capture) {
-                            if (allocSize > MAX_OUT_BUF_BYTES) {
-                                throw new IllegalArgumentException(
-                                        "Captured " + type + " exceeds " + MAX_OUT_BUF_BYTES + " bytes at arg index " + i
-                                );
-                            }
+                        if ((hasNonNull(obj, "out") && obj.get("out").getAsBoolean()) || (hasNonNull(obj, "capture") && obj.get("capture").getAsBoolean())) {
+                            if (allocSize > MAX_OUT_BUF_BYTES) throw new IllegalArgumentException("Captured " + type + " exceeds " + MAX_OUT_BUF_BYTES + " bytes at arg index " + i);
                             outBufSpecs.add(new OutBufferSpec(i, getString(obj, "name", null), blk, allocSize));
                         }
                         out[i] = blk.getPointer();
                         describeBlock(mat, blk, bytes, (int) sizeLong);
-                        break;
                     }
-                    case "int":
-                    case "int32":
-                    case "uint32": {
+                    case "int", "int32", "uint32" -> {
+                        long v = parseScalarValue(obj, i); checkFits32(v, type, i);
+                        out[i] = (int) v; mat.addProperty("value", formatWord(v, true));
+                    }
+                    case "long", "int64", "uint64" -> {
                         long v = parseScalarValue(obj, i);
-                        checkFits32(v, type, i);
-                        out[i] = (int) v;
-                        mat.addProperty("value", formatWord(v, true));
-                        break;
+                        out[i] = v; mat.addProperty("value", formatWord(v, false));
                     }
-                    case "long":
-                    case "int64":
-                    case "uint64": {
+                    case "ptr", "pointer", "addr" -> {
                         long v = parseScalarValue(obj, i);
-                        out[i] = v;
-                        mat.addProperty("value", formatWord(v, false));
-                        break;
+                        if (!is64) checkFits32(v, type, i);
+                        out[i] = nativeWord(v, is64); mat.addProperty("value", formatWord(v, !is64));
                     }
-                    case "ptr":
-                    case "pointer":
-                    case "addr": {
-                        long v = parseScalarValue(obj, i);
-                        if (!is64) {
-                            checkFits32(v, type, i);
-                        }
-                        out[i] = nativeWord(v, is64);
-                        mat.addProperty("value", formatWord(v, !is64));
-                        break;
-                    }
-                    case "bool":
-                    case "boolean": {
-                        boolean b;
+                    case "bool", "boolean" -> {
                         JsonElement ve = obj.get("value");
-                        if (ve != null && ve.isJsonPrimitive() && ve.getAsJsonPrimitive().isBoolean()) {
-                            b = ve.getAsBoolean();
-                        } else {
-                            b = Boolean.parseBoolean(getString(obj, "value", "false").trim());
-                        }
-                        out[i] = b ? 1 : 0;
-                        mat.addProperty("value", b ? "0x1" : "0x0");
-                        break;
+                        boolean b = (ve != null && ve.isJsonPrimitive() && ve.getAsJsonPrimitive().isBoolean())
+                                ? ve.getAsBoolean() : Boolean.parseBoolean(getString(obj, "value", "false").trim());
+                        out[i] = b ? 1 : 0; mat.addProperty("value", b ? "0x1" : "0x0");
                     }
-                    case "null":
-                    case "nullptr": {
-                        out[i] = nativeWord(0L, is64);
-                        mat.addProperty("value", "0x0");
-                        break;
-                    }
-                    default:
-                        throw new IllegalArgumentException("Unsupported arg type: " + type + " (arg index " + i + ")");
+                    case "null", "nullptr" -> { out[i] = nativeWord(0L, is64); mat.addProperty("value", "0x0"); }
+                    default -> throw new IllegalArgumentException("Unsupported arg type: " + type + " (arg index " + i + ")");
                 }
             } else {
                 throw new IllegalArgumentException("Unsupported native arg JSON at index " + i + ": " + el);
             }
-            if (materialized != null) {
-                materialized.add(mat);
-            }
+            if (materialized != null) materialized.add(mat);
         }
         return out;
     }
 
-    /** Pointer-width scalar: Integer on ARM32 (single register), Long on ARM64. */
-    private static Number nativeWord(long v, boolean is64) {
-        return is64 ? (Number) Long.valueOf(v) : (Number) Integer.valueOf((int) v);
-    }
-
-    /** Plain JSON number: Integer on ARM32 when it fits 32 bits (signed or unsigned), else Long. */
-    private static Number nativeNumber(long v, boolean is64) {
-        if (!is64 && fits32(v)) {
-            return Integer.valueOf((int) v);
-        }
-        return Long.valueOf(v);
-    }
-
-    private static boolean fits32(long v) {
-        return v >= Integer.MIN_VALUE && v <= 0xFFFFFFFFL;
-    }
+    private static Number nativeWord(long v, boolean is64) { return is64 ? (Number) Long.valueOf(v) : (Number) Integer.valueOf((int) v); }
+    private static Number nativeNumber(long v, boolean is64) { return (!is64 && fits32(v)) ? (Number) Integer.valueOf((int) v) : (Number) Long.valueOf(v); }
+    private static boolean fits32(long v) { return v >= Integer.MIN_VALUE && v <= 0xFFFFFFFFL; }
+    private static String formatWord(long v, boolean as32) { return hex(as32 ? (v & 0xFFFFFFFFL) : v); }
 
     private static void checkFits32(long v, String type, int index) {
-        if (!fits32(v)) {
-            throw new IllegalArgumentException(
-                    String.format("Value 0x%x does not fit 32 bits for arg type '%s' at index %d", v, type, index)
-            );
-        }
+        if (!fits32(v)) throw new IllegalArgumentException(String.format("Value 0x%x does not fit 32 bits for arg type '%s' at index %d", v, type, index));
     }
 
-    private static String formatWord(long v, boolean as32) {
-        return as32 ? String.format("0x%x", v & 0xFFFFFFFFL) : String.format("0x%x", v);
-    }
-
-    /** Parses a JSON integral number without silently truncating unsigned 64-bit values. */
     private static long parseJsonIntegral(JsonPrimitive prim) {
         String raw = prim.getAsString().trim();
         if (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0 || raw.indexOf('E') >= 0) {
-            java.math.BigDecimal bd = new java.math.BigDecimal(raw);
-            try {
-                return bd.toBigIntegerExact().longValue();
-            } catch (ArithmeticException ae) {
-                throw new IllegalArgumentException("Non-integral numeric native arg: " + raw);
-            }
+            try { return new java.math.BigDecimal(raw).toBigIntegerExact().longValue(); }
+            catch (ArithmeticException ae) { throw new IllegalArgumentException("Non-integral numeric native arg: " + raw); }
         }
         return parseIntegerText(raw);
     }
 
-    /**
-     * Parses decimal / 0x-hex / 0b-binary integer text. Non-negative values are parsed UNSIGNED so values
-     * {@code >= 0x80000000} (32-bit) and high-bit 64-bit / PAC pointers never throw or truncate to 0.
-     */
     static long parseIntegerText(String text) {
-        if (text == null) {
-            throw new IllegalArgumentException("Expected integer, got null");
-        }
+        if (text == null) throw new IllegalArgumentException("Expected integer, got null");
         String s = text.trim().replace("_", "");
-        if (s.isEmpty()) {
-            throw new IllegalArgumentException("Expected integer, got empty string");
-        }
-        boolean neg = false;
-        if (s.startsWith("-")) {
-            neg = true;
-            s = s.substring(1);
-        } else if (s.startsWith("+")) {
-            s = s.substring(1);
-        }
+        if (s.isEmpty()) throw new IllegalArgumentException("Expected integer, got empty string");
+        boolean neg = s.startsWith("-");
+        if (neg || s.startsWith("+")) s = s.substring(1);
         long v;
         try {
-            if (s.startsWith("0x") || s.startsWith("0X")) {
-                v = Long.parseUnsignedLong(s.substring(2), 16);
-            } else if (s.startsWith("0b") || s.startsWith("0B")) {
-                v = Long.parseUnsignedLong(s.substring(2), 2);
-            } else {
-                v = Long.parseUnsignedLong(s, 10);
-            }
+            if (s.startsWith("0x") || s.startsWith("0X")) v = Long.parseUnsignedLong(s.substring(2), 16);
+            else if (s.startsWith("0b") || s.startsWith("0B")) v = Long.parseUnsignedLong(s.substring(2), 2);
+            else v = Long.parseUnsignedLong(s, 10);
         } catch (NumberFormatException nfe) {
             throw new IllegalArgumentException("Invalid integer literal: '" + text + "'");
         }
         if (neg) {
-            if (Long.compareUnsigned(v, Long.MIN_VALUE) > 0) {
-                throw new IllegalArgumentException("Integer literal out of 64-bit range: '" + text + "'");
-            }
+            if (Long.compareUnsigned(v, Long.MIN_VALUE) > 0) throw new IllegalArgumentException("Integer literal out of 64-bit range: '" + text + "'");
             return -v;
         }
         return v;
@@ -5002,26 +2480,13 @@ public class UniversalHarness {
 
     private static long parseScalarValue(JsonObject obj, int index) {
         JsonElement ve = obj.has("value") ? obj.get("value") : null;
-        if (ve == null || ve.isJsonNull()) {
-            throw new IllegalArgumentException("Missing 'value' for scalar arg at index " + index);
-        }
-        if (ve.isJsonPrimitive() && ve.getAsJsonPrimitive().isNumber()) {
-            return parseJsonIntegral(ve.getAsJsonPrimitive());
-        }
-        if (ve.isJsonPrimitive() && ve.getAsJsonPrimitive().isBoolean()) {
-            return ve.getAsBoolean() ? 1L : 0L;
-        }
+        if (ve == null || ve.isJsonNull()) throw new IllegalArgumentException("Missing 'value' for scalar arg at index " + index);
+        if (ve.isJsonPrimitive() && ve.getAsJsonPrimitive().isNumber()) return parseJsonIntegral(ve.getAsJsonPrimitive());
+        if (ve.isJsonPrimitive() && ve.getAsJsonPrimitive().isBoolean()) return ve.getAsBoolean() ? 1L : 0L;
         return parseIntegerText(ve.getAsString());
     }
 
-    private static UnidbgPointer allocCString(
-            Memory memory,
-            String value,
-            List<MemoryBlock> tempBlocks,
-            long[] totalAllocated,
-            JsonObject mat,
-            String type
-    ) {
+    private static UnidbgPointer allocCString(Memory memory, String value, List<MemoryBlock> tempBlocks, long[] totalAllocated, JsonObject mat, String type) {
         byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
         byte[] withNul = Arrays.copyOf(utf8, utf8.length + 1);
         MemoryBlock blk = allocFilledBlock(memory, withNul, withNul.length, tempBlocks, totalAllocated);
@@ -5030,51 +2495,33 @@ public class UniversalHarness {
         return blk.getPointer();
     }
 
-    private static MemoryBlock allocFilledBlock(
-            Memory memory,
-            byte[] data,
-            int size,
-            List<MemoryBlock> tempBlocks,
-            long[] totalAllocated
-    ) {
+    private static MemoryBlock allocFilledBlock(Memory memory, byte[] data, int size, List<MemoryBlock> tempBlocks, long[] totalAllocated) {
         int allocSize = Math.max(1, size);
         totalAllocated[0] = checkNativeAllocCap(totalAllocated[0], allocSize);
         MemoryBlock blk = memory.malloc(allocSize, true);
         tempBlocks.add(blk);
         byte[] buf = new byte[allocSize];
-        if (data != null && data.length > 0) {
-            System.arraycopy(data, 0, buf, 0, Math.min(data.length, allocSize));
-        }
+        if (data != null && data.length > 0) System.arraycopy(data, 0, buf, 0, Math.min(data.length, allocSize));
         blk.getPointer().write(0, buf, 0, allocSize);
         return blk;
     }
 
     private static void describeBlock(JsonObject mat, MemoryBlock blk, byte[] data, int size) {
-        mat.addProperty("addr", String.format("0x%x", blk.getPointer().peer));
+        mat.addProperty("addr", hex(blk.getPointer().peer));
         mat.addProperty("byte_len", size);
         byte[] head;
-        try {
-            head = blk.getPointer().getByteArray(0, Math.min(16, Math.max(0, size)));
-        } catch (Throwable t) {
-            head = data != null ? Arrays.copyOf(data, Math.min(16, data.length)) : new byte[0];
-        }
+        try { head = blk.getPointer().getByteArray(0, Math.min(16, Math.max(0, size))); }
+        catch (Throwable t) { head = data != null ? Arrays.copyOf(data, Math.min(16, data.length)) : new byte[0]; }
         mat.addProperty("head_hex", bytesToHex(head));
     }
 
     private static String headHex(byte[] data) {
-        if (data == null) {
-            return "";
-        }
-        return bytesToHex(Arrays.copyOf(data, Math.min(16, data.length)));
+        return data == null ? "" : bytesToHex(Arrays.copyOf(data, Math.min(16, data.length)));
     }
 
     private static long checkNativeAllocCap(long currentTotal, long addBytes) {
         long next = currentTotal + Math.max(0L, addBytes);
-        if (next > MAX_TOTAL_NATIVE_ARG_BYTES) {
-            throw new IllegalArgumentException(
-                    "Total native argument allocations exceed cap (" + MAX_TOTAL_NATIVE_ARG_BYTES + " bytes)"
-            );
-        }
+        if (next > MAX_TOTAL_NATIVE_ARG_BYTES) throw new IllegalArgumentException("Total native argument allocations exceed cap (" + MAX_TOTAL_NATIVE_ARG_BYTES + " bytes)");
         return next;
     }
 
@@ -5083,128 +2530,82 @@ public class UniversalHarness {
         int[] out = new int[arr.size()];
         for (int i = 0; i < arr.size(); i++) {
             JsonElement el = arr.get(i);
-            if (el == null || el.isJsonNull()) {
-                out[i] = 0;
-            } else if (el.isJsonPrimitive()) {
-                JsonPrimitive prim = el.getAsJsonPrimitive();
-                long v;
-                if (prim.isNumber()) {
-                    v = parseJsonIntegral(prim);
-                } else if (prim.isString()) {
-                    v = parseIntegerText(prim.getAsString());
-                } else {
-                    throw new IllegalArgumentException("Invalid int element in jintarray: " + el);
-                }
-                if (!fits32(v)) {
-                    throw new IllegalArgumentException("jintarray element does not fit 32 bits: " + el);
-                }
-                out[i] = (int) v;
-            } else {
-                throw new IllegalArgumentException("Invalid int element in jintarray: " + el);
-            }
+            if (el == null || el.isJsonNull()) { out[i] = 0; continue; }
+            if (!el.isJsonPrimitive()) throw new IllegalArgumentException("Invalid int element in jintarray: " + el);
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            long v = prim.isNumber() ? parseJsonIntegral(prim) : (prim.isString() ? parseIntegerText(prim.getAsString()) : Long.MIN_VALUE);
+            if (!prim.isNumber() && !prim.isString()) throw new IllegalArgumentException("Invalid int element in jintarray: " + el);
+            if (!fits32(v)) throw new IllegalArgumentException("jintarray element does not fit 32 bits: " + el);
+            out[i] = (int) v;
         }
         return out;
     }
 
     private static boolean hasAnyByteValue(JsonObject obj) {
-        return hasNonNull(obj, "value_hex") || hasNonNull(obj, "hex")
-                || hasNonNull(obj, "value_b64") || hasNonNull(obj, "base64")
-                || hasNonNull(obj, "value");
+        return hasNonNull(obj, "value_hex") || hasNonNull(obj, "hex") || hasNonNull(obj, "value_b64")
+                || hasNonNull(obj, "base64") || hasNonNull(obj, "value");
     }
 
-    /** Unified byte extraction; a bare {@code value} is interpreted as UTF-8 text. */
-    private static byte[] extractByteArg(JsonObject obj) {
-        return extractByteArg(obj, "utf8");
-    }
+    private static byte[] extractByteArg(JsonObject obj) { return extractByteArg(obj, "utf8"); }
 
-    /**
-     * Unified byte extraction across buffer/bytes/hex/base64/out_buf/jbytearray and memory writes.
-     * Accepts {@code value_hex}, {@code hex}, {@code value_b64}, {@code base64}, then {@code value}
-     * (decoded according to {@code valueEncoding}: "hex", "base64" or "utf8"; a JSON array of byte ints
-     * is also accepted for {@code value}).
-     */
     private static byte[] extractByteArg(JsonObject obj, String valueEncoding) {
-        if (hasNonNull(obj, "value_hex")) {
-            return hexToBytes(obj.get("value_hex").getAsString());
-        }
-        if (hasNonNull(obj, "hex")) {
-            return hexToBytes(obj.get("hex").getAsString());
-        }
-        if (hasNonNull(obj, "value_b64")) {
-            return Base64.getDecoder().decode(obj.get("value_b64").getAsString().trim());
-        }
-        if (hasNonNull(obj, "base64")) {
-            return Base64.getDecoder().decode(obj.get("base64").getAsString().trim());
-        }
-        if (hasNonNull(obj, "value")) {
-            JsonElement ve = obj.get("value");
-            if (ve.isJsonArray()) {
-                JsonArray arr = ve.getAsJsonArray();
-                byte[] out = new byte[arr.size()];
-                for (int i = 0; i < arr.size(); i++) {
-                    long b = arr.get(i).isJsonPrimitive() && arr.get(i).getAsJsonPrimitive().isNumber()
-                            ? arr.get(i).getAsLong()
-                            : parseIntegerText(arr.get(i).getAsString());
-                    if (b < -128 || b > 255) {
-                        throw new IllegalArgumentException("Byte value out of range at element " + i + ": " + b);
-                    }
-                    out[i] = (byte) b;
-                }
-                return out;
+        if (hasNonNull(obj, "value_hex")) return hexToBytes(obj.get("value_hex").getAsString());
+        if (hasNonNull(obj, "hex")) return hexToBytes(obj.get("hex").getAsString());
+        if (hasNonNull(obj, "value_b64")) return Base64.getDecoder().decode(obj.get("value_b64").getAsString().trim());
+        if (hasNonNull(obj, "base64")) return Base64.getDecoder().decode(obj.get("base64").getAsString().trim());
+        if (!hasNonNull(obj, "value")) return new byte[0];
+        JsonElement ve = obj.get("value");
+        if (ve.isJsonArray()) {
+            JsonArray arr = ve.getAsJsonArray();
+            byte[] out = new byte[arr.size()];
+            for (int i = 0; i < arr.size(); i++) {
+                JsonElement item = arr.get(i);
+                long b = item.isJsonPrimitive() && item.getAsJsonPrimitive().isNumber() ? item.getAsLong() : parseIntegerText(item.getAsString());
+                if (b < -128 || b > 255) throw new IllegalArgumentException("Byte value out of range at element " + i + ": " + b);
+                out[i] = (byte) b;
             }
-            String effectiveEncoding = valueEncoding;
-            if (hasNonNull(obj, "encoding")) {
-                String explicitEnc = obj.get("encoding").getAsString().trim().toLowerCase(Locale.ROOT);
-                effectiveEncoding = switch (explicitEnc) {
-                    case "hex" -> "hex";
-                    case "base64", "b64" -> "base64";
-                    case "utf-8", "utf8", "ascii" -> "utf8";
-                    default -> throw new IllegalArgumentException("Unsupported byte encoding: " + explicitEnc);
-                };
-            }
-            String text = ve.getAsString();
-            switch (effectiveEncoding) {
-                case "hex":
-                    return hexToBytes(text);
-                case "base64":
-                    return Base64.getDecoder().decode(text.trim());
-                default:
-                    return text.getBytes(StandardCharsets.UTF_8);
-            }
+            return out;
         }
-        return new byte[0];
+        String enc = valueEncoding;
+        if (hasNonNull(obj, "encoding")) {
+            String ex = obj.get("encoding").getAsString().trim().toLowerCase(Locale.ROOT);
+            enc = switch (ex) {
+                case "hex" -> "hex";
+                case "base64", "b64" -> "base64";
+                case "utf-8", "utf8", "ascii" -> "utf8";
+                default -> throw new IllegalArgumentException("Unsupported byte encoding: " + ex);
+            };
+        }
+        String text = ve.getAsString();
+        return switch (enc) {
+            case "hex" -> hexToBytes(text);
+            case "base64" -> Base64.getDecoder().decode(text.trim());
+            default -> text.getBytes(StandardCharsets.UTF_8);
+        };
     }
 
     private static JsonArray readOutBuffers(List<OutBufferSpec> outBufSpecs) {
-        if (outBufSpecs == null || outBufSpecs.isEmpty()) {
-            return null;
-        }
+        if (outBufSpecs == null || outBufSpecs.isEmpty()) return null;
         JsonArray arr = new JsonArray();
         for (OutBufferSpec spec : outBufSpecs) {
             byte[] data = spec.block.getPointer().getByteArray(0, spec.size);
             JsonObject item = new JsonObject();
             item.addProperty("index", spec.argIndex);
-            if (spec.name != null && !spec.name.isBlank()) {
-                item.addProperty("name", spec.name);
-            }
+            if (spec.name != null && !spec.name.isBlank()) item.addProperty("name", spec.name);
             item.addProperty("size", data.length);
             item.addProperty("hex", bytesToHex(data));
             item.addProperty("base64", Base64.getEncoder().encodeToString(data));
             String utf8 = new String(data, StandardCharsets.UTF_8);
             int nul = utf8.indexOf('\0');
             String trimmed = nul >= 0 ? utf8.substring(0, nul) : utf8;
-            if (!trimmed.isEmpty() && isMostlyPrintable(trimmed)) {
-                item.addProperty("utf8", trimmed);
-            }
+            if (!trimmed.isEmpty() && isMostlyPrintable(trimmed)) item.addProperty("utf8", trimmed);
             arr.add(item);
         }
         return arr;
     }
 
     private JsonElement serializeDvmReturn(DvmObject<?> ret) {
-        if (ret == null) {
-            return JsonNull.INSTANCE;
-        }
+        if (ret == null) return JsonNull.INSTANCE;
         Object val = ret.getValue();
         JsonObject out = new JsonObject();
         out.addProperty("type", ret.getObjectType() != null ? ret.getObjectType().getClassName() : "object");
@@ -5222,328 +2623,179 @@ public class UniversalHarness {
 
     private JsonElement serializeNativeReturn(Emulator<?> emulator, Number retVal) {
         JsonObject out = new JsonObject();
-        if (retVal == null) {
-            out.add("int_value", JsonNull.INSTANCE);
-            return out;
-        }
+        if (retVal == null) { out.add("int_value", JsonNull.INSTANCE); return out; }
         long v = retVal.longValue();
         if (emulator.is32Bit()) {
-            // unidbg's ARM32 eFunc returns (r1 << 32) | r0; the C return value of a 32-bit function is r0 only.
             long r0 = v & 0xFFFFFFFFL;
             out.addProperty("int_value", (int) r0);
-            out.addProperty("hex_value", String.format("0x%x", r0));
+            out.addProperty("hex_value", hex(r0));
             out.addProperty("int64_value", v);
-            out.addProperty("int64_hex_value", String.format("0x%x", v));
+            out.addProperty("int64_hex_value", hex(v));
             v = r0;
         } else {
             out.addProperty("int_value", v);
-            out.addProperty("hex_value", String.format("0x%x", v));
+            out.addProperty("hex_value", hex(v));
         }
-        // Best-effort C-string preview if return value looks like a mapped pointer
         if (v > 0x10000L) {
             try {
                 UnidbgPointer ptr = UnidbgPointer.pointer(emulator, v);
                 if (ptr != null) {
                     String cstr = ptr.getString(0);
-                    if (cstr != null && !cstr.isEmpty() && cstr.length() <= 512 && isMostlyPrintable(cstr)) {
-                        out.addProperty("cstr_preview", cstr);
-                    }
+                    if (cstr != null && !cstr.isEmpty() && cstr.length() <= 512 && isMostlyPrintable(cstr)) out.addProperty("cstr_preview", cstr);
                 }
-            } catch (Throwable ignored) {
-            }
+            } catch (Throwable ignored) {}
         }
         return out;
     }
 
     private static Map<String, String> extractApkFields(VM vm, File apkFile) {
         Map<String, String> fields = new LinkedHashMap<>();
-        if (vm != null && vm.getPackageName() != null) {
-            fields.put("package_name", vm.getPackageName());
-        }
-        if (apkFile != null) {
-            fields.put("apk_path", apkFile.getAbsolutePath());
-            fields.put("apk_name", apkFile.getName());
-        }
+        if (vm != null && vm.getPackageName() != null) fields.put("package_name", vm.getPackageName());
+        if (apkFile != null) { fields.put("apk_path", apkFile.getAbsolutePath()); fields.put("apk_name", apkFile.getName()); }
         return fields;
     }
 
     private static final class MemoryReadResult {
         final byte[] data;
-        final int bytesRead;
-        final int bytesRequested;
+        final int bytesRead, bytesRequested;
         final List<long[]> unmappedRanges;
-
         MemoryReadResult(byte[] data, int bytesRead, int bytesRequested, List<long[]> unmappedRanges) {
-            this.data = data;
-            this.bytesRead = bytesRead;
-            this.bytesRequested = bytesRequested;
-            this.unmappedRanges = unmappedRanges;
+            this.data = data; this.bytesRead = bytesRead; this.bytesRequested = bytesRequested; this.unmappedRanges = unmappedRanges;
         }
-
-        boolean isPartial() {
-            return bytesRead > 0 && !unmappedRanges.isEmpty();
-        }
+        boolean isPartial() { return bytesRead > 0 && !unmappedRanges.isEmpty(); }
     }
 
     private static void appendUnmappedRange(List<long[]> ranges, long start, long end) {
-        if (end <= start) {
-            return;
-        }
-        if (!ranges.isEmpty()) {
-            long[] last = ranges.get(ranges.size() - 1);
-            if (last[1] == start) {
-                last[1] = end;
-                return;
-            }
-        }
+        if (end <= start) return;
+        if (!ranges.isEmpty() && ranges.get(ranges.size() - 1)[1] == start) { ranges.get(ranges.size() - 1)[1] = end; return; }
         ranges.add(new long[]{start, end});
     }
 
     private static JsonArray formatUnmappedRanges(List<long[]> ranges) {
         JsonArray arr = new JsonArray();
-        if (ranges == null) {
-            return arr;
-        }
+        if (ranges == null) return arr;
         for (long[] r : ranges) {
             JsonObject obj = new JsonObject();
-            obj.addProperty("start", String.format("0x%x", r[0]));
-            obj.addProperty("end", String.format("0x%x", r[1]));
-            obj.addProperty("size", Math.max(0L, r[1] - r[0]));
+            obj.addProperty("start", hex(r[0])); obj.addProperty("end", hex(r[1])); obj.addProperty("size", Math.max(0L, r[1] - r[0]));
             arr.add(obj);
         }
         return arr;
     }
 
-    /**
-     * Detailed page-safe memory reader for read_memory. Never silently hides unmapped holes:
-     * returns exact bytesRead and merged unmappedRanges alongside zero-filled data buffer.
-     */
-    private static MemoryReadResult safeReadMemoryDetailed(Backend backend, Module module, long base, int length) {
-        List<long[]> unmapped = new ArrayList<>();
-        if (length <= 0) {
-            return new MemoryReadResult(new byte[0], 0, 0, unmapped);
-        }
-        try {
-            byte[] direct = backend.mem_read(base, length);
-            if (direct != null && direct.length == length) {
-                return new MemoryReadResult(direct, length, length, unmapped);
-            }
-        } catch (Throwable ignored) {
-            // Fall through to page-by-page reader with exact unmapped tracking
-        }
-
-        byte[] out = new byte[length];
-        int bytesRead = 0;
-        int pos = 0;
+    private static int readPagesInto(Backend backend, long startAddr, int length, byte[] dst, int dstOffset, List<long[]> unmappedOut) {
+        int bytesRead = 0, pos = 0;
         while (pos < length) {
-            long addr = base + pos;
-            int pageRem = DIRTY_PAGE_SIZE - (int) (addr & (DIRTY_PAGE_SIZE - 1));
-            int chunkLen = Math.min(length - pos, pageRem);
+            long addr = startAddr + pos;
+            int chunkLen = Math.min(length - pos, DIRTY_PAGE_SIZE - (int) (addr & (DIRTY_PAGE_SIZE - 1)));
             try {
                 byte[] page = backend.mem_read(addr, chunkLen);
                 if (page != null && page.length > 0) {
                     int copyLen = Math.min(page.length, chunkLen);
-                    System.arraycopy(page, 0, out, pos, copyLen);
+                    System.arraycopy(page, 0, dst, dstOffset + pos, copyLen);
                     bytesRead += copyLen;
-                    if (copyLen < chunkLen) {
-                        appendUnmappedRange(unmapped, addr + copyLen, addr + chunkLen);
-                    }
-                } else {
-                    appendUnmappedRange(unmapped, addr, addr + chunkLen);
+                    if (unmappedOut != null && copyLen < chunkLen) appendUnmappedRange(unmappedOut, addr + copyLen, addr + chunkLen);
+                } else if (unmappedOut != null) {
+                    appendUnmappedRange(unmappedOut, addr, addr + chunkLen);
                 }
             } catch (Throwable ignored) {
-                appendUnmappedRange(unmapped, addr, addr + chunkLen);
+                if (unmappedOut != null) appendUnmappedRange(unmappedOut, addr, addr + chunkLen);
             }
             pos += chunkLen;
         }
+        return bytesRead;
+    }
+
+    private static MemoryReadResult safeReadMemoryDetailed(Backend backend, Module module, long base, int length) {
+        List<long[]> unmapped = new ArrayList<>();
+        if (length <= 0) return new MemoryReadResult(new byte[0], 0, 0, unmapped);
+        try {
+            byte[] direct = backend.mem_read(base, length);
+            if (direct != null && direct.length == length) return new MemoryReadResult(direct, length, length, unmapped);
+        } catch (Throwable ignored) {}
+        byte[] out = new byte[length];
+        int bytesRead = readPagesInto(backend, base, length, out, 0, unmapped);
         return new MemoryReadResult(bytesRead > 0 ? out : new byte[0], bytesRead, length, unmapped);
     }
 
-    /**
-     * Segment- and page-safe memory reader. Attempts contiguous read first; if unmapped
-     * gaps (such as Mach-O __PAGEZERO or inter-segment holes) exist, falls back to reading
-     * readable segments / 4 KiB pages and zero-filling unmapped holes.
-     */
     private static byte[] safeReadMemoryPages(Backend backend, Module module, long base, int length) {
-        if (length <= 0) {
-            return new byte[0];
-        }
-        try {
-            return backend.mem_read(base, length);
-        } catch (Throwable ignored) {
-            // Fall through to segment/page-safe reader
-        }
-
+        if (length <= 0) return new byte[0];
+        try { return backend.mem_read(base, length); } catch (Throwable ignored) {}
         byte[] out = new byte[length];
         long rangeEnd = base + length;
         boolean anyRead = false;
-
-        // First try reading mapped readable MemRegions overlapping [base, rangeEnd)
         if (module != null && module.getRegions() != null && !module.getRegions().isEmpty()) {
             for (MemRegion reg : module.getRegions()) {
-                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0) {
-                    continue;
-                }
-                long segStart = Math.max(base, reg.begin);
-                long segEnd = Math.min(rangeEnd, reg.end);
-                if (segEnd <= segStart) {
-                    continue;
-                }
-                int segLen = (int) (segEnd - segStart);
-                int dstOff = (int) (segStart - base);
+                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0) continue;
+                long segStart = Math.max(base, reg.begin), segEnd = Math.min(rangeEnd, reg.end);
+                if (segEnd <= segStart) continue;
+                int segLen = (int) (segEnd - segStart), dstOff = (int) (segStart - base);
                 try {
                     byte[] chunk = backend.mem_read(segStart, segLen);
                     System.arraycopy(chunk, 0, out, dstOff, Math.min(chunk.length, segLen));
                     anyRead = true;
                 } catch (Throwable ignored) {
-                    // Page-by-page within this segment
-                    if (readPageByPage(backend, segStart, segLen, out, dstOff)) {
-                        anyRead = true;
-                    }
+                    if (readPagesInto(backend, segStart, segLen, out, dstOff, null) > 0) anyRead = true;
                 }
             }
         }
-
-        // Fallback: full 4 KiB page-by-page scan if no regions matched
-        if (!anyRead) {
-            anyRead = readPageByPage(backend, base, length, out, 0);
-        }
+        if (!anyRead) anyRead = readPagesInto(backend, base, length, out, 0, null) > 0;
         return anyRead ? out : new byte[0];
     }
 
-    private static boolean readPageByPage(Backend backend, long startAddr, int length, byte[] dst, int dstOffset) {
-        boolean anyRead = false;
-        int pos = 0;
-        while (pos < length) {
-            long addr = startAddr + pos;
-            int pageRem = DIRTY_PAGE_SIZE - (int) (addr & (DIRTY_PAGE_SIZE - 1));
-            int chunkLen = Math.min(length - pos, pageRem);
-            try {
-                byte[] page = backend.mem_read(addr, chunkLen);
-                System.arraycopy(page, 0, dst, dstOffset + pos, Math.min(page.length, chunkLen));
-                anyRead = true;
-            } catch (Throwable ignored) {
-                // Unmapped page; leave zero-filled
-            }
-            pos += chunkLen;
-        }
-        return anyRead;
+    private static boolean rangeDirty(byte[] before, byte[] after, int start, int end) {
+        for (int i = start; i < end; i++) if (before[i] != after[i]) return true;
+        return false;
     }
 
-    private static List<JsonObject> computeDirtyRegions(
-            byte[] before,
-            byte[] after,
-            long moduleBase,
-            boolean[] truncatedOut
-    ) {
+    private static List<JsonObject> computeDirtyRegions(byte[] before, byte[] after, long moduleBase, boolean[] truncatedOut) {
         List<JsonObject> regions = new ArrayList<>();
-        int len = Math.min(before.length, after.length);
-        int offset = 0;
+        int len = Math.min(before.length, after.length), offset = 0;
         boolean truncated = false;
         while (offset < len) {
             int end = Math.min(len, offset + DIRTY_PAGE_SIZE);
-            boolean dirty = false;
-            for (int i = offset; i < end; i++) {
-                if (before[i] != after[i]) {
-                    dirty = true;
-                    break;
-                }
+            if (!rangeDirty(before, after, offset, end)) { offset = end; continue; }
+            if (regions.size() >= MAX_DIRTY_REGIONS) { truncated = true; break; }
+            int runStart = offset, runEnd = end;
+            while (runEnd < len) {
+                int nextEnd = Math.min(len, runEnd + DIRTY_PAGE_SIZE);
+                if (!rangeDirty(before, after, runEnd, nextEnd)) break;
+                runEnd = nextEnd;
             }
-            if (dirty) {
-                if (regions.size() >= MAX_DIRTY_REGIONS) {
-                    truncated = true;
-                    break;
-                }
-                int runStart = offset;
-                int runEnd = end;
-                while (runEnd < len) {
-                    int nextEnd = Math.min(len, runEnd + DIRTY_PAGE_SIZE);
-                    boolean nextDirty = false;
-                    for (int i = runEnd; i < nextEnd; i++) {
-                        if (before[i] != after[i]) {
-                            nextDirty = true;
-                            break;
-                        }
-                    }
-                    if (!nextDirty) {
-                        break;
-                    }
-                    runEnd = nextEnd;
-                }
-                JsonObject reg = new JsonObject();
-                reg.addProperty("offset", String.format("0x%x", runStart));
-                reg.addProperty("vaddr", String.format("0x%x", moduleBase + runStart));
-                reg.addProperty("size", runEnd - runStart);
-                regions.add(reg);
-                offset = runEnd;
-            } else {
-                offset = end;
-            }
+            JsonObject reg = new JsonObject();
+            reg.addProperty("offset", hex(runStart));
+            reg.addProperty("vaddr", hex(moduleBase + runStart));
+            reg.addProperty("size", runEnd - runStart);
+            regions.add(reg);
+            offset = runEnd;
         }
-        if (truncatedOut != null && truncatedOut.length > 0) {
-            truncatedOut[0] = truncated;
-        }
+        if (truncatedOut != null && truncatedOut.length > 0) truncatedOut[0] = truncated;
         return regions;
     }
 
-    private static final class RegionSnapshot {
-        final long begin;
-        final byte[] beforeBytes;
+    private record RegionSnapshot(long begin, byte[] beforeBytes) {}
+    private record DirtyRegionSlice(JsonObject regionObj, byte[] afterBytes, int localOffset, int size) {}
 
-        RegionSnapshot(long begin, byte[] beforeBytes) {
-            this.begin = begin;
-            this.beforeBytes = beforeBytes;
-        }
+    private static boolean shouldIncludeInlineDirtyBytes(JsonObject spec, long totalDirtyBytes) {
+        if (totalDirtyBytes <= 0L || totalDirtyBytes > MAX_INLINE_DIRTY_BYTES_HARD_CAP) return false;
+        return hasNonNull(spec, "include_dirty_bytes")
+                ? spec.get("include_dirty_bytes").getAsBoolean()
+                : totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_DEFAULT;
     }
 
-    private static final class DirtyRegionSlice {
-        final JsonObject regionObj;
-        final byte[] afterBytes;
-        final int localOffset;
-        final int size;
-
-        DirtyRegionSlice(JsonObject regionObj, byte[] afterBytes, int localOffset, int size) {
-            this.regionObj = regionObj;
-            this.afterBytes = afterBytes;
-            this.localOffset = localOffset;
-            this.size = size;
-        }
-    }
-
-    private static List<RegionSnapshot> snapshotWritableModuleRegions(
-            Backend backend,
-            Module module,
-            int maxTotalBytes
-    ) {
+    private static List<RegionSnapshot> snapshotWritableModuleRegions(Backend backend, Module module, int maxTotalBytes) {
         List<RegionSnapshot> snapshots = new ArrayList<>();
-        if (module == null || maxTotalBytes <= 0) {
-            return snapshots;
-        }
+        if (module == null || maxTotalBytes <= 0) return snapshots;
         int remaining = maxTotalBytes;
         List<MemRegion> regions = module.getRegions();
-        if (regions != null && !regions.isEmpty()) {
+        if (regions != null) {
             for (MemRegion reg : regions) {
-                if (remaining <= 0) {
-                    break;
-                }
-                if (reg == null
-                        || (reg.perms & UnicornConst.UC_PROT_WRITE) == 0
-                        || (reg.perms & UnicornConst.UC_PROT_READ) == 0) {
-                    continue;
-                }
-                if (Long.compareUnsigned(reg.end, reg.begin) <= 0) {
-                    continue;
-                }
-                long regLen = reg.end - reg.begin;
-                int toRead = (int) Math.min(regLen, remaining);
-                if (toRead <= 0) {
-                    continue;
-                }
+                if (remaining <= 0) break;
+                if (reg == null || (reg.perms & UnicornConst.UC_PROT_WRITE) == 0 || (reg.perms & UnicornConst.UC_PROT_READ) == 0
+                        || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
+                int toRead = (int) Math.min(reg.end - reg.begin, remaining);
+                if (toRead <= 0) continue;
                 byte[] data = safeReadMemoryPages(backend, module, reg.begin, toRead);
-                if (data.length > 0) {
-                    snapshots.add(new RegionSnapshot(reg.begin, data));
-                    remaining -= data.length;
-                }
+                if (data.length > 0) { snapshots.add(new RegionSnapshot(reg.begin, data)); remaining -= data.length; }
             }
         }
         if (snapshots.isEmpty()) {
@@ -5551,22 +2803,15 @@ public class UniversalHarness {
             int fallbackLen = (int) Math.min(Math.max(0L, module.size), maxTotalBytes);
             if (fallbackLen > 0) {
                 byte[] data = safeReadMemoryPages(backend, module, effBase, fallbackLen);
-                if (data.length > 0) {
-                    snapshots.add(new RegionSnapshot(effBase, data));
-                }
+                if (data.length > 0) snapshots.add(new RegionSnapshot(effBase, data));
             }
         }
         return snapshots;
     }
 
     private static List<JsonObject> diffWritableRegionSnapshots(
-            JsonObject spec,
-            Backend backend,
-            Module module,
-            List<RegionSnapshot> preSnapshots,
-            boolean[] truncatedOut,
-            List<String> extractedStringsOut
-    ) {
+            JsonObject spec, Backend backend, Module module, List<RegionSnapshot> preSnapshots,
+            boolean[] truncatedOut, List<String> extractedStringsOut) {
         List<JsonObject> allDirty = new ArrayList<>();
         List<DirtyRegionSlice> slices = new ArrayList<>();
         Set<String> seenStrings = new LinkedHashSet<>();
@@ -5574,164 +2819,73 @@ public class UniversalHarness {
         boolean anyTruncated = false;
 
         for (RegionSnapshot snap : preSnapshots) {
-            if (snap == null || snap.beforeBytes == null || snap.beforeBytes.length == 0) {
-                continue;
-            }
+            if (snap == null || snap.beforeBytes == null || snap.beforeBytes.length == 0) continue;
             byte[] afterBytes = safeReadMemoryPages(backend, module, snap.begin, snap.beforeBytes.length);
-            if (afterBytes.length == 0) {
-                continue;
-            }
+            if (afterBytes.length == 0) continue;
             boolean[] regTrunc = new boolean[1];
-            List<JsonObject> regDirty = computeDirtyRegions(
-                    snap.beforeBytes, afterBytes, snap.begin, regTrunc
-            );
-            if (regTrunc[0]) {
-                anyTruncated = true;
-            }
+            List<JsonObject> regDirty = computeDirtyRegions(snap.beforeBytes, afterBytes, snap.begin, regTrunc);
+            if (regTrunc[0]) anyTruncated = true;
             if (!regDirty.isEmpty() && extractedStringsOut != null && seenStrings.size() < MAX_EXTRACTED_STRINGS) {
-                List<String> regStrings = extractPrintableStrings(snap.beforeBytes, afterBytes, regDirty);
-                for (String s : regStrings) {
-                    if (seenStrings.size() >= MAX_EXTRACTED_STRINGS) {
-                        break;
-                    }
-                    if (seenStrings.add(s)) {
-                        extractedStringsOut.add(s);
-                    }
+                for (String s : extractPrintableStrings(snap.beforeBytes, afterBytes, regDirty)) {
+                    if (seenStrings.size() >= MAX_EXTRACTED_STRINGS) break;
+                    if (seenStrings.add(s)) extractedStringsOut.add(s);
                 }
             }
             for (JsonObject reg : regDirty) {
-                if (allDirty.size() >= MAX_DIRTY_REGIONS) {
-                    anyTruncated = true;
-                    break;
-                }
+                if (allDirty.size() >= MAX_DIRTY_REGIONS) { anyTruncated = true; break; }
                 int localOffset = Integer.decode(reg.get("offset").getAsString());
                 int size = reg.get("size").getAsInt();
                 long vaddr = snap.begin + localOffset;
-                long relOffset = vaddr - effBase;
-                reg.addProperty("offset", String.format("0x%x", relOffset));
-                reg.addProperty("vaddr", String.format("0x%x", vaddr));
+                reg.addProperty("offset", hex(vaddr - effBase));
+                reg.addProperty("vaddr", hex(vaddr));
                 allDirty.add(reg);
                 slices.add(new DirtyRegionSlice(reg, afterBytes, localOffset, size));
             }
-            if (allDirty.size() >= MAX_DIRTY_REGIONS) {
-                break;
-            }
+            if (allDirty.size() >= MAX_DIRTY_REGIONS) break;
         }
-
-        if (!slices.isEmpty()) {
-            long totalDirtyBytes = 0L;
+        long totalDirtyBytes = slices.stream().mapToLong(sl -> Math.max(0L, sl.size)).sum();
+        if (!slices.isEmpty() && shouldIncludeInlineDirtyBytes(spec, totalDirtyBytes)) {
             for (DirtyRegionSlice sl : slices) {
-                totalDirtyBytes += Math.max(0L, sl.size);
-            }
-            if (totalDirtyBytes > 0L && totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_HARD_CAP) {
-                boolean shouldInclude;
-                if (hasNonNull(spec, "include_dirty_bytes")) {
-                    shouldInclude = spec.get("include_dirty_bytes").getAsBoolean();
-                } else {
-                    shouldInclude = totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_DEFAULT;
-                }
-                if (shouldInclude) {
-                    for (DirtyRegionSlice sl : slices) {
-                        if (sl.localOffset >= 0 && sl.size > 0
-                                && sl.localOffset + sl.size <= sl.afterBytes.length) {
-                            byte[] slice = Arrays.copyOfRange(
-                                    sl.afterBytes, sl.localOffset, sl.localOffset + sl.size
-                            );
-                            sl.regionObj.addProperty("data_b64", Base64.getEncoder().encodeToString(slice));
-                        }
-                    }
+                if (sl.localOffset >= 0 && sl.size > 0 && sl.localOffset + sl.size <= sl.afterBytes.length) {
+                    sl.regionObj.addProperty("data_b64", Base64.getEncoder().encodeToString(Arrays.copyOfRange(sl.afterBytes, sl.localOffset, sl.localOffset + sl.size)));
                 }
             }
         }
-
-        if (truncatedOut != null && truncatedOut.length > 0) {
-            truncatedOut[0] = anyTruncated;
-        }
+        if (truncatedOut != null && truncatedOut.length > 0) truncatedOut[0] = anyTruncated;
         return allDirty;
     }
 
-    private static void attachInlineDirtyBytesIfEligible(
-            JsonObject spec,
-            List<JsonObject> dirtyRegions,
-            byte[] afterSnapshot
-    ) {
-        if (dirtyRegions == null || dirtyRegions.isEmpty() || afterSnapshot == null || afterSnapshot.length == 0) {
-            return;
-        }
-        long totalDirtyBytes = 0L;
+    private static void attachInlineDirtyBytesIfEligible(JsonObject spec, List<JsonObject> dirtyRegions, byte[] afterSnapshot) {
+        if (dirtyRegions == null || dirtyRegions.isEmpty() || afterSnapshot == null || afterSnapshot.length == 0) return;
+        long total = dirtyRegions.stream().mapToLong(r -> Math.max(0L, getLong(r, "size", 0L))).sum();
+        if (!shouldIncludeInlineDirtyBytes(spec, total)) return;
         for (JsonObject reg : dirtyRegions) {
-            totalDirtyBytes += Math.max(0L, getLong(reg, "size", 0L));
-        }
-        if (totalDirtyBytes <= 0L || totalDirtyBytes > MAX_INLINE_DIRTY_BYTES_HARD_CAP) {
-            return;
-        }
-        boolean shouldInclude;
-        if (hasNonNull(spec, "include_dirty_bytes")) {
-            shouldInclude = spec.get("include_dirty_bytes").getAsBoolean();
-        } else {
-            shouldInclude = totalDirtyBytes <= MAX_INLINE_DIRTY_BYTES_DEFAULT;
-        }
-        if (!shouldInclude) {
-            return;
-        }
-        for (JsonObject reg : dirtyRegions) {
-            int start = Integer.decode(reg.get("offset").getAsString());
-            int size = reg.get("size").getAsInt();
+            int start = Integer.decode(reg.get("offset").getAsString()), size = reg.get("size").getAsInt();
             if (start >= 0 && size > 0 && start + size <= afterSnapshot.length) {
-                byte[] slice = Arrays.copyOfRange(afterSnapshot, start, start + size);
-                reg.addProperty("data_b64", Base64.getEncoder().encodeToString(slice));
+                reg.addProperty("data_b64", Base64.getEncoder().encodeToString(Arrays.copyOfRange(afterSnapshot, start, start + size)));
             }
         }
     }
 
     private static IndirectBranchCollector installIndirectBranchHooks(
-            JsonObject spec,
-            JsonObject limits,
-            Backend backend,
-            Module module,
-            String arch,
-            String platform
-    ) {
-        int maxHitsPerSite = (int) clamp(
-                getLongWithFallback(spec, limits, "max_hits_per_site", DEFAULT_MAX_HITS_PER_SITE),
-                1L,
-                MAX_HITS_PER_SITE_CAP
-        );
-        int maxTotalHits = (int) clamp(
-                getLongWithFallback(spec, limits, "max_total_hits", DEFAULT_MAX_TOTAL_HITS),
-                1L,
-                MAX_TOTAL_HITS_CAP
-        );
-
+            JsonObject spec, JsonObject limits, Backend backend, Module module, String arch, String platform) {
+        int maxHitsPerSite = (int) clamp(getLongWithFallback(spec, limits, "max_hits_per_site", DEFAULT_MAX_HITS_PER_SITE), 1L, MAX_HITS_PER_SITE_CAP);
+        int maxTotalHits = (int) clamp(getLongWithFallback(spec, limits, "max_total_hits", DEFAULT_MAX_TOTAL_HITS), 1L, MAX_TOTAL_HITS_CAP);
         String addressSpace = getAddressSpace(spec);
-        long ghidraImageBase = getGhidraImageBase(spec);
-        long effBase = effectiveModuleBase(module);
+        long ghidraImageBase = getGhidraImageBase(spec), effBase = effectiveModuleBase(module);
 
         List<Long> brOffsets = new ArrayList<>();
         List<String> brLabels = new ArrayList<>();
         if (hasNonNull(spec, "br_offsets")) {
-            if (!spec.get("br_offsets").isJsonArray()) {
-                throw new IllegalArgumentException("br_offsets must be a JSON array of hex offsets");
-            }
+            if (!spec.get("br_offsets").isJsonArray()) throw new IllegalArgumentException("br_offsets must be a JSON array of hex offsets");
             Set<Long> seen = new LinkedHashSet<>();
             for (JsonElement el : spec.getAsJsonArray("br_offsets")) {
-                if (el == null || el.isJsonNull()) {
-                    continue;
-                }
+                if (el == null || el.isJsonNull()) continue;
                 long off = parseAddressOrLong(el);
-                if (off < 0L) {
-                    continue;
-                }
-                if (seen.add(off)) {
-                    brOffsets.add(off);
-                    String label = (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString())
-                            ? el.getAsString().trim()
-                            : String.format("0x%x", off);
-                    brLabels.add(label);
-                    if (brOffsets.size() >= MAX_INDIRECT_BRANCH_SITES) {
-                        break;
-                    }
-                }
+                if (off < 0L || !seen.add(off)) continue;
+                brOffsets.add(off);
+                brLabels.add(el.isJsonPrimitive() && el.getAsJsonPrimitive().isString() ? el.getAsString().trim() : hex(off));
+                if (brOffsets.size() >= MAX_INDIRECT_BRANCH_SITES) break;
             }
         }
 
@@ -5740,158 +2894,89 @@ public class UniversalHarness {
             JsonElement brRegsEl = spec.get("br_regs");
             if (brRegsEl.isJsonObject()) {
                 for (Map.Entry<String, JsonElement> entry : brRegsEl.getAsJsonObject().entrySet()) {
-                    if (entry.getValue() == null || entry.getValue().isJsonNull()) {
-                        continue;
-                    }
-                    long keyOff = parseAddressOrLong(new com.google.gson.JsonPrimitive(entry.getKey()));
+                    if (entry.getValue() == null || entry.getValue().isJsonNull()) continue;
                     String regName = entry.getValue().getAsString().trim();
-                    if (!regName.isEmpty()) {
-                        regOverrides.put(keyOff, regName);
-                    }
+                    if (!regName.isEmpty()) regOverrides.put(parseAddressOrLong(new JsonPrimitive(entry.getKey())), regName);
                 }
             } else if (brRegsEl.isJsonArray()) {
                 JsonArray arr = brRegsEl.getAsJsonArray();
                 if (arr.size() == 1 && !brOffsets.isEmpty()) {
                     String regName = arr.get(0).getAsString().trim();
-                    if (!regName.isEmpty()) {
-                        for (long off : brOffsets) {
-                            regOverrides.put(off, regName);
-                        }
-                    }
+                    if (!regName.isEmpty()) for (long off : brOffsets) regOverrides.put(off, regName);
                 } else if (arr.size() == brOffsets.size()) {
                     for (int i = 0; i < arr.size(); i++) {
                         if (arr.get(i) != null && !arr.get(i).isJsonNull()) {
-                            String regName = arr.get(i).getAsString().trim();
-                            if (!regName.isEmpty()) {
-                                regOverrides.put(brOffsets.get(i), regName);
-                            }
+                            String rn = arr.get(i).getAsString().trim();
+                            if (!rn.isEmpty()) regOverrides.put(brOffsets.get(i), rn);
                         }
                     }
                 } else if (arr.size() > 0) {
-                    throw new IllegalArgumentException(
-                            "br_regs array length must be 1 or match br_offsets length"
-                    );
+                    throw new IllegalArgumentException("br_regs array length must be 1 or match br_offsets length");
                 }
             } else {
-                throw new IllegalArgumentException(
-                        "br_regs must be a JSON object mapping offset -> reg_name or a JSON array of register names"
-                );
+                throw new IllegalArgumentException("br_regs must be a JSON object mapping offset -> reg_name or a JSON array of register names");
             }
         }
 
         boolean isArm32 = "arm32".equals(arch);
-        IndirectBranchCollector collector = new IndirectBranchCollector(
-                effBase, module.base + module.size, isArm32, maxHitsPerSite, maxTotalHits
-        );
+        IndirectBranchCollector collector = new IndirectBranchCollector(effBase, module.base + module.size, isArm32, maxHitsPerSite, maxTotalHits);
 
         for (int i = 0; i < brOffsets.size(); i++) {
             long rawRequested = brOffsets.get(i);
             String requestedLabel = brLabels.get(i);
-            AddressResolution addrRes = resolveTargetAddress(
-                    rawRequested, module, platform, addressSpace, ghidraImageBase
-            );
+            AddressResolution addrRes = resolveTargetAddress(rawRequested, module, platform, addressSpace, ghidraImageBase);
             if (addrRes.error != null) {
-                collector.siteResolutions.add(new SiteResolution(
-                        requestedLabel, null, addrRes.resolvedSpace, false, addrRes.error, null
-                ));
+                collector.siteResolutions.add(new SiteResolution(requestedLabel, null, addrRes.resolvedSpace, false, addrRes.error, null));
                 continue;
             }
-
             long hookVa = isArm32 ? (addrRes.va & ~1L) : addrRes.va;
             String resolvedSpace = addrRes.resolvedSpace;
             if (!isMappedInModuleRegions(hookVa, module)) {
-                collector.siteResolutions.add(new SiteResolution(
-                        requestedLabel, hookVa, resolvedSpace, false, "out_of_module_regions", null
-                ));
+                collector.siteResolutions.add(new SiteResolution(requestedLabel, hookVa, resolvedSpace, false, "out_of_module_regions", null));
                 continue;
             }
-
             String overrideRegName = regOverrides.get(rawRequested);
-            if (overrideRegName == null && isArm32) {
-                overrideRegName = regOverrides.get(rawRequested & ~1L);
-            }
-
-            ResolvedReg resolvedReg = null;
-            String rejectReason = null;
+            if (overrideRegName == null && isArm32) overrideRegName = regOverrides.get(rawRequested & ~1L);
+            ResolvedReg resolvedReg;
+            String rejectReason;
             if (overrideRegName != null) {
                 resolvedReg = parseRegisterOverride(overrideRegName, isArm32);
-                if (resolvedReg == null) {
-                    rejectReason = "invalid_override_register";
-                }
+                rejectReason = resolvedReg == null ? "invalid_override_register" : null;
             } else {
                 DecodeRegOutcome decoded = decodeIndirectBranchRegDetailed(backend, hookVa, rawRequested, isArm32);
-                resolvedReg = decoded.reg;
-                rejectReason = decoded.rejectReason;
-                // Disambiguate offset vs ghidra_va in "auto" mode using actual instruction decoding
+                resolvedReg = decoded.reg; rejectReason = decoded.rejectReason;
                 if (resolvedReg == null && addrRes.ambiguous && addrRes.alternateVa != 0L) {
                     long altVa = isArm32 ? (addrRes.alternateVa & ~1L) : addrRes.alternateVa;
                     if (isMappedInModuleRegions(altVa, module)) {
-                        DecodeRegOutcome altDecoded = decodeIndirectBranchRegDetailed(
-                                backend, altVa, rawRequested, isArm32
-                        );
-                        if (altDecoded.reg != null) {
-                            hookVa = altVa;
-                            resolvedSpace = "ghidra_va";
-                            resolvedReg = altDecoded.reg;
-                            rejectReason = null;
-                        }
+                        DecodeRegOutcome alt = decodeIndirectBranchRegDetailed(backend, altVa, rawRequested, isArm32);
+                        if (alt.reg != null) { hookVa = altVa; resolvedSpace = "ghidra_va"; resolvedReg = alt.reg; rejectReason = null; }
                     }
                 }
             }
-
             if (resolvedReg == null) {
-                collector.siteResolutions.add(new SiteResolution(
-                        requestedLabel,
-                        hookVa,
-                        resolvedSpace,
-                        false,
-                        rejectReason != null ? rejectReason : "not_indirect_branch_insn",
-                        null
-                ));
+                collector.siteResolutions.add(new SiteResolution(requestedLabel, hookVa, resolvedSpace, false,
+                        rejectReason != null ? rejectReason : "not_indirect_branch_insn", null));
                 continue;
             }
-
-            final long siteOffset = hookVa - effBase;
-            final long siteVa = hookVa;
+            final long siteOffset = hookVa - effBase, siteVa = hookVa;
             final ResolvedReg targetReg = resolvedReg;
             try {
-                backend.hook_add_new(new CodeHook() {
-                    @Override
-                    public void hook(Backend b, long address, int size, Object user) {
-                        collector.onSiteHit(b, siteOffset, siteVa, targetReg);
-                    }
-
-                    @Override
-                    public void onAttach(UnHook unHook) {
-                    }
-
-                    @Override
-                    public void detach() {
-                    }
-                }, hookVa, hookVa, null);
+                addCodeHook(backend, hookVa, hookVa, (b, addr, sz) -> collector.onSiteHit(b, siteOffset, siteVa, targetReg), null);
                 collector.sitesHooked++;
-                collector.siteResolutions.add(new SiteResolution(
-                        requestedLabel, hookVa, resolvedSpace, true, null, resolvedReg.regName
-                ));
+                collector.siteResolutions.add(new SiteResolution(requestedLabel, hookVa, resolvedSpace, true, null, resolvedReg.regName));
             } catch (Throwable hookErr) {
-                collector.siteResolutions.add(new SiteResolution(
-                        requestedLabel, hookVa, resolvedSpace, false, "hook_install_failed", null
-                ));
+                collector.siteResolutions.add(new SiteResolution(requestedLabel, hookVa, resolvedSpace, false, "hook_install_failed", null));
             }
         }
-
         return collector;
     }
 
     private static void attachIndirectBranchTelemetry(JsonObject response, IndirectBranchCollector collector) {
         if (collector == null) {
             response.add("observed_edges", new JsonArray());
-            response.addProperty("sites_requested", 0);
-            response.addProperty("sites_hooked", 0);
-            response.addProperty("sites_hit", 0);
+            response.addProperty("sites_requested", 0); response.addProperty("sites_hooked", 0); response.addProperty("sites_hit", 0);
             response.add("site_resolutions", new JsonArray());
-            response.addProperty("total_hits", 0);
-            response.addProperty("trace_truncated", false);
+            response.addProperty("total_hits", 0); response.addProperty("trace_truncated", false);
             return;
         }
         response.add("observed_edges", collector.toEdgesJsonArray());
@@ -5903,79 +2988,32 @@ public class UniversalHarness {
         response.addProperty("trace_truncated", collector.truncated);
     }
 
-    private static final class DecodeRegOutcome {
-        final ResolvedReg reg;
-        final String rejectReason;
+    private record DecodeRegOutcome(ResolvedReg reg, String rejectReason) {}
 
-        DecodeRegOutcome(ResolvedReg reg, String rejectReason) {
-            this.reg = reg;
-            this.rejectReason = rejectReason;
-        }
+    private static byte[] readMemOrNull(Backend b, long va, int len) {
+        try { byte[] d = b.mem_read(va, len); return (d != null && d.length >= len) ? d : null; } catch (Throwable ignored) { return null; }
     }
 
-    private static DecodeRegOutcome decodeIndirectBranchRegDetailed(
-            Backend backend,
-            long hookVa,
-            long brOffset,
-            boolean isArm32
-    ) {
+    private static DecodeRegOutcome decodeIndirectBranchRegDetailed(Backend backend, long hookVa, long brOffset, boolean isArm32) {
         if (!isArm32) {
-            byte[] insn;
-            try {
-                insn = backend.mem_read(hookVa, 4);
-            } catch (Throwable ignored) {
-                return new DecodeRegOutcome(null, "mem_read_failed");
-            }
-            if (insn == null || insn.length < 4) {
-                return new DecodeRegOutcome(null, "mem_read_failed");
-            }
+            byte[] insn = readMemOrNull(backend, hookVa, 4);
+            if (insn == null) return new DecodeRegOutcome(null, "mem_read_failed");
             int w = readLittleEndian32(insn);
-            boolean isBr = (w & 0xFFFFFC1F) == 0xD61F0000;
-            boolean isBlr = (w & 0xFFFFFC1F) == 0xD63F0000;
-            boolean isPacBr = (w & 0xFFBFF000) == 0xD71F0000
-                    || (w & 0xFFDFF800) == 0xD71F0800
-                    || (w & 0xFFDFF81F) == 0xD61F081F;
-            if (isBr || isBlr || isPacBr) {
-                int rn = (w >>> 5) & 0x1F;
-                if (rn <= 30) {
-                    return new DecodeRegOutcome(new ResolvedReg(ARM64_X_REGS[rn], "x" + rn), null);
-                }
-            }
+            boolean match = (w & 0xFFFFFC1F) == 0xD61F0000 || (w & 0xFFFFFC1F) == 0xD63F0000
+                    || (w & 0xFFBFF000) == 0xD71F0000 || (w & 0xFFDFF800) == 0xD71F0800 || (w & 0xFFDFF81F) == 0xD61F081F;
+            int rn = (w >>> 5) & 0x1F;
+            if (match && rn <= 30) return new DecodeRegOutcome(new ResolvedReg(ARM64_X_REGS[rn], "x" + rn), null);
             return new DecodeRegOutcome(null, "not_indirect_branch_insn");
         }
-
         boolean thumbHint = (brOffset & 1L) != 0L;
-        if (thumbHint) {
-            byte[] insn;
-            try {
-                insn = backend.mem_read(hookVa, 2);
-            } catch (Throwable ignored) {
-                return new DecodeRegOutcome(null, "mem_read_failed");
-            }
-            if (insn == null || insn.length < 2) {
-                return new DecodeRegOutcome(null, "mem_read_failed");
-            }
-            int h = readLittleEndian16(insn);
-            if ((h & 0xFF07) == 0x4700) {
-                int rm = (h >>> 3) & 0xF;
+        byte[] insn = readMemOrNull(backend, hookVa, thumbHint ? 2 : 4);
+        if (insn == null) return new DecodeRegOutcome(null, "mem_read_failed");
+        if (!thumbHint) {
+            int w = readLittleEndian32(insn);
+            if ((w & 0x0FFFFFF0) == 0x012FFF10 || (w & 0x0FFFFFF0) == 0x012FFF30) {
+                int rm = w & 0xF;
                 return new DecodeRegOutcome(new ResolvedReg(ARM32_R_REGS[rm], arm32RegName(rm)), null);
             }
-            return new DecodeRegOutcome(null, "not_indirect_branch_insn");
-        }
-
-        byte[] insn;
-        try {
-            insn = backend.mem_read(hookVa, 4);
-        } catch (Throwable ignored) {
-            return new DecodeRegOutcome(null, "mem_read_failed");
-        }
-        if (insn == null || insn.length < 4) {
-            return new DecodeRegOutcome(null, "mem_read_failed");
-        }
-        int w = readLittleEndian32(insn);
-        if ((w & 0x0FFFFFF0) == 0x012FFF10 || (w & 0x0FFFFFF0) == 0x012FFF30) {
-            int rm = w & 0xF;
-            return new DecodeRegOutcome(new ResolvedReg(ARM32_R_REGS[rm], arm32RegName(rm)), null);
         }
         int h = readLittleEndian16(insn);
         if ((h & 0xFF07) == 0x4700) {
@@ -5986,103 +3024,62 @@ public class UniversalHarness {
     }
 
     private static ResolvedReg parseRegisterOverride(String rawName, boolean isArm32) {
-        if (rawName == null || rawName.isBlank()) {
-            return null;
-        }
+        if (rawName == null || rawName.isBlank()) return null;
         String name = rawName.trim().toLowerCase(Locale.ROOT);
         if (!isArm32) {
-            if ("fp".equals(name)) {
-                return new ResolvedReg(Arm64Const.UC_ARM64_REG_X29, "x29");
-            }
-            if ("lr".equals(name)) {
-                return new ResolvedReg(Arm64Const.UC_ARM64_REG_X30, "x30");
-            }
-            if ("sp".equals(name)) {
-                return new ResolvedReg(Arm64Const.UC_ARM64_REG_SP, "sp");
-            }
-            if ((name.startsWith("x") || name.startsWith("w")) && name.length() >= 2) {
-                int idx = parseIntOrDefault(name.substring(1), -1);
-                if (idx >= 0 && idx <= 30) {
-                    return new ResolvedReg(ARM64_X_REGS[idx], "x" + idx);
+            return switch (name) {
+                case "fp" -> new ResolvedReg(Arm64Const.UC_ARM64_REG_X29, "x29");
+                case "lr" -> new ResolvedReg(Arm64Const.UC_ARM64_REG_X30, "x30");
+                case "sp" -> new ResolvedReg(Arm64Const.UC_ARM64_REG_SP, "sp");
+                default -> {
+                    if ((name.startsWith("x") || name.startsWith("w")) && name.length() >= 2) {
+                        int idx = parseIntOrDefault(name.substring(1), -1);
+                        if (idx >= 0 && idx <= 30) yield new ResolvedReg(ARM64_X_REGS[idx], "x" + idx);
+                    }
+                    yield null;
                 }
-            }
-            return null;
+            };
         }
-        switch (name) {
-            case "sb":
-                return new ResolvedReg(ARM32_R_REGS[9], "r9");
-            case "sl":
-                return new ResolvedReg(ARM32_R_REGS[10], "r10");
-            case "fp":
-                return new ResolvedReg(ARM32_R_REGS[11], "r11");
-            case "ip":
-                return new ResolvedReg(ARM32_R_REGS[12], "r12");
-            case "sp":
-                return new ResolvedReg(ARM32_R_REGS[13], "sp");
-            case "lr":
-                return new ResolvedReg(ARM32_R_REGS[14], "lr");
-            case "pc":
-                return new ResolvedReg(ARM32_R_REGS[15], "pc");
-            default:
+        return switch (name) {
+            case "sb" -> new ResolvedReg(ARM32_R_REGS[9], "r9");
+            case "sl" -> new ResolvedReg(ARM32_R_REGS[10], "r10");
+            case "fp" -> new ResolvedReg(ARM32_R_REGS[11], "r11");
+            case "ip" -> new ResolvedReg(ARM32_R_REGS[12], "r12");
+            case "sp" -> new ResolvedReg(ARM32_R_REGS[13], "sp");
+            case "lr" -> new ResolvedReg(ARM32_R_REGS[14], "lr");
+            case "pc" -> new ResolvedReg(ARM32_R_REGS[15], "pc");
+            default -> {
                 if (name.startsWith("r") && name.length() >= 2) {
                     int idx = parseIntOrDefault(name.substring(1), -1);
-                    if (idx >= 0 && idx <= 15) {
-                        return new ResolvedReg(ARM32_R_REGS[idx], arm32RegName(idx));
-                    }
+                    if (idx >= 0 && idx <= 15) yield new ResolvedReg(ARM32_R_REGS[idx], arm32RegName(idx));
                 }
-                return null;
-        }
-    }
-
-    private static String arm32RegName(int rm) {
-        return switch (rm) {
-            case 13 -> "sp";
-            case 14 -> "lr";
-            case 15 -> "pc";
-            default -> "r" + rm;
+                yield null;
+            }
         };
     }
 
+    private static String arm32RegName(int rm) {
+        return switch (rm) { case 13 -> "sp"; case 14 -> "lr"; case 15 -> "pc"; default -> "r" + rm; };
+    }
+
     private static int readLittleEndian32(byte[] b) {
-        return (b[0] & 0xFF)
-                | ((b[1] & 0xFF) << 8)
-                | ((b[2] & 0xFF) << 16)
-                | ((b[3] & 0xFF) << 24);
+        return (b[0] & 0xFF) | ((b[1] & 0xFF) << 8) | ((b[2] & 0xFF) << 16) | ((b[3] & 0xFF) << 24);
     }
 
-    private static int readLittleEndian16(byte[] b) {
-        return (b[0] & 0xFF) | ((b[1] & 0xFF) << 8);
+    private static int readLittleEndian16(byte[] b) { return (b[0] & 0xFF) | ((b[1] & 0xFF) << 8); }
+
+    private static long getLongWithFallback(JsonObject primary, JsonObject secondary, String key, long def) {
+        return hasNonNull(primary, key) ? getLong(primary, key, def) : (hasNonNull(secondary, key) ? getLong(secondary, key, def) : def);
     }
 
-    private static long getLongWithFallback(JsonObject primary, JsonObject secondary, String key, long defaultValue) {
-        if (hasNonNull(primary, key)) {
-            return getLong(primary, key, defaultValue);
-        }
-        if (hasNonNull(secondary, key)) {
-            return getLong(secondary, key, defaultValue);
-        }
-        return defaultValue;
-    }
-
-    private static List<String> extractPrintableStrings(
-            byte[] before,
-            byte[] after,
-            List<JsonObject> dirtyRegions
-    ) {
+    private static List<String> extractPrintableStrings(byte[] before, byte[] after, List<JsonObject> dirtyRegions) {
         Set<String> result = new LinkedHashSet<>();
-        // Prioritize strings from dirty regions first
         for (JsonObject reg : dirtyRegions) {
-            int start = Integer.decode(reg.get("offset").getAsString());
-            int size = reg.get("size").getAsInt();
+            int start = Integer.decode(reg.get("offset").getAsString()), size = reg.get("size").getAsInt();
             scanStrings(after, start, Math.min(after.length, start + size), result);
-            if (result.size() >= MAX_EXTRACTED_STRINGS) {
-                break;
-            }
+            if (result.size() >= MAX_EXTRACTED_STRINGS) break;
         }
-        // Fallback: scan up to first 1 MiB of after snapshot if dirty regions yielded few strings
-        if (result.size() < 20 && after.length > 0) {
-            scanStrings(after, 0, Math.min(after.length, 1024 * 1024), result);
-        }
+        if (result.size() < 20 && after.length > 0) scanStrings(after, 0, Math.min(after.length, 1024 * 1024), result);
         return new ArrayList<>(result);
     }
 
@@ -6090,33 +3087,17 @@ public class UniversalHarness {
         StringBuilder sb = new StringBuilder();
         for (int i = start; i < end && out.size() < MAX_EXTRACTED_STRINGS; i++) {
             int b = data[i] & 0xFF;
-            if (b >= 0x20 && b <= 0x7E) {
-                sb.append((char) b);
-            } else {
-                if (sb.length() >= 6 && sb.length() <= 256) {
-                    out.add(sb.toString());
-                }
-                sb.setLength(0);
-            }
+            if (b >= 0x20 && b <= 0x7E) sb.append((char) b);
+            else { if (sb.length() >= 6 && sb.length() <= 256) out.add(sb.toString()); sb.setLength(0); }
         }
-        if (sb.length() >= 6 && sb.length() <= 256 && out.size() < MAX_EXTRACTED_STRINGS) {
-            out.add(sb.toString());
-        }
+        if (sb.length() >= 6 && sb.length() <= 256 && out.size() < MAX_EXTRACTED_STRINGS) out.add(sb.toString());
     }
 
-    private static void writeOutboxDump(
-            JsonObject response,
-            String outboxDir,
-            String targetName,
-            byte[] data
-    ) throws IOException {
-        if (data == null || data.length == 0) {
-            return;
-        }
+    private static void writeOutboxDump(JsonObject response, String outboxDir, String targetName, byte[] data) throws IOException {
+        if (data == null || data.length == 0) return;
         Path outDir = Paths.get(outboxDir);
         Files.createDirectories(outDir);
-        String safeName = targetName.replaceAll("[^A-Za-z0-9._-]", "_");
-        String fileName = UUID.randomUUID().toString().substring(0, 8) + "_" + safeName + ".dump.bin";
+        String fileName = UUID.randomUUID().toString().substring(0, 8) + "_" + targetName.replaceAll("[^A-Za-z0-9._-]", "_") + ".dump.bin";
         Path dumpPath = outDir.resolve(fileName);
         Files.write(dumpPath, data);
         response.addProperty("dump_path", dumpPath.toAbsolutePath().toString());
@@ -6130,9 +3111,7 @@ public class UniversalHarness {
         JsonArray autoStubArr = new JsonArray();
         int hits = 0;
         if (ruleJni != null) {
-            for (String sig : ruleJni.getMissingJni()) {
-                missingArr.add(sig);
-            }
+            for (String sig : ruleJni.getMissingJni()) missingArr.add(sig);
             for (Map<String, Object> call : ruleJni.getAutoStubbedCalls()) {
                 JsonObject obj = new JsonObject();
                 obj.addProperty("callback", String.valueOf(call.get("callback")));
@@ -6148,160 +3127,95 @@ public class UniversalHarness {
     }
 
     private static Map<String, JsonElement> extractRules(JsonObject spec) {
-        if (!spec.has("rules") || !spec.get("rules").isJsonObject()) {
-            return Collections.emptyMap();
-        }
+        if (!spec.has("rules") || !spec.get("rules").isJsonObject()) return Collections.emptyMap();
         Map<String, JsonElement> map = new LinkedHashMap<>();
-        for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("rules").entrySet()) {
-            map.put(e.getKey(), e.getValue());
-        }
+        for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("rules").entrySet()) map.put(e.getKey(), e.getValue());
         return map;
     }
 
     private static JsonObject reorderResponseHeaderFirst(JsonObject raw) {
-        if (raw == null) {
-            return null;
-        }
+        if (raw == null) return null;
         Map<String, JsonElement> ordered = new LinkedHashMap<>();
         ordered.put("ok", raw.has("ok") ? raw.get("ok") : new JsonPrimitive(false));
         ordered.put("status", raw.has("status") ? raw.get("status") : new JsonPrimitive("error"));
         ordered.put("error", raw.has("error") ? raw.get("error") : JsonNull.INSTANCE);
-        if (raw.has("fault_detail")) {
-            ordered.put("fault_detail", raw.get("fault_detail"));
-        }
-        for (Map.Entry<String, JsonElement> entry : raw.entrySet()) {
-            ordered.putIfAbsent(entry.getKey(), entry.getValue());
-        }
+        if (raw.has("fault_detail")) ordered.put("fault_detail", raw.get("fault_detail"));
+        for (Map.Entry<String, JsonElement> entry : raw.entrySet()) ordered.putIfAbsent(entry.getKey(), entry.getValue());
         JsonObject out = new JsonObject();
-        for (Map.Entry<String, JsonElement> entry : ordered.entrySet()) {
-            out.add(entry.getKey(), entry.getValue());
-        }
+        ordered.forEach(out::add);
         return out;
     }
 
     private static boolean isJniThrowable(Throwable t) {
-        if (t instanceof IOException || (t != null && t.getClass().getName().startsWith("net.fornwall.jelf."))) {
-            return false;
-        }
         Throwable cur = t;
-        int depth = 0;
-        while (cur != null && depth < 8) {
-            if (cur instanceof IOException || cur.getClass().getName().startsWith("net.fornwall.jelf.")) {
-                return false;
-            }
+        for (int depth = 0; cur != null && depth < 8; depth++) {
+            if (cur instanceof IOException || cur.getClass().getName().startsWith("net.fornwall.jelf.")) return false;
             String msg = cur.getMessage();
-            if (msg != null && (msg.contains("jmethodID") || msg.contains("jfieldID") || msg.contains("JNIEnv"))) {
-                return true;
-            }
+            if (msg != null && (msg.contains("jmethodID") || msg.contains("jfieldID") || msg.contains("JNIEnv"))) return true;
             for (StackTraceElement frame : cur.getStackTrace()) {
                 String cls = frame.getClassName();
-                if (cls.startsWith("com.github.unidbg.linux.android.dvm.")
-                        || cls.startsWith("com.ghidramcp.unidbg.RuleJni")) {
-                    return true;
-                }
+                if (cls.startsWith("com.github.unidbg.linux.android.dvm.") || cls.startsWith("com.ghidramcp.unidbg.RuleJni")) return true;
             }
             cur = cur.getCause() == cur ? null : cur.getCause();
-            depth++;
         }
         return false;
     }
 
-    private static JsonObject buildJniFaultDetail(
-            Emulator<?> emulator,
-            Module module,
-            FaultCapture capture,
-            String fallbackPhase
-    ) {
-        JsonObject detail = new JsonObject();
-        long pc = capture.jniFaultPc;
-        boolean hasPc = capture.jniFaultHasPc;
-        long lr = capture.jniFaultLr;
-        boolean hasLr = capture.jniFaultHasLr;
+    private record PcLr(long pc, boolean hasPc, long lr, boolean hasLr) {}
+
+    private static PcLr readCtxPcLr(Emulator<?> emulator, long pc, boolean hasPc, long lr, boolean hasLr) {
         if ((!hasPc || !hasLr) && emulator != null) {
             try {
                 RegisterContext ctx = emulator.getContext();
                 if (ctx != null) {
-                    if (!hasPc && ctx.getPCPointer() != null) {
-                        pc = ctx.getPCPointer().peer;
-                        hasPc = true;
-                    }
-                    if (!hasLr && ctx.getLRPointer() != null) {
-                        lr = ctx.getLRPointer().peer;
-                        hasLr = true;
-                    }
+                    if (!hasPc && ctx.getPCPointer() != null) { pc = ctx.getPCPointer().peer; hasPc = true; }
+                    if (!hasLr && ctx.getLRPointer() != null) { lr = ctx.getLRPointer().peer; hasLr = true; }
                 }
-            } catch (Throwable ignored) {
-            }
+            } catch (Throwable ignored) {}
         }
-        if (hasPc) {
-            detail.addProperty("pc", String.format("0x%x", pc));
-            if (module != null && pc >= module.base && pc < module.base + module.size) {
-                detail.addProperty("pc_offset", String.format("0x%x", pc - module.base));
-            }
-        } else {
-            detail.add("pc", JsonNull.INSTANCE);
+        return new PcLr(pc, hasPc, lr, hasLr);
+    }
+
+    private static void addPcLrFields(JsonObject target, Module module, PcLr r, boolean nullWhenMissing) {
+        if (r.hasPc) {
+            target.addProperty("pc", hex(r.pc));
+            if (module != null && r.pc >= module.base && r.pc < module.base + module.size) target.addProperty("pc_offset", hex(r.pc - module.base));
+        } else if (nullWhenMissing) {
+            target.add("pc", JsonNull.INSTANCE);
         }
-        if (hasLr) {
-            detail.addProperty("lr", String.format("0x%x", lr));
-            if (module != null && lr >= module.base && lr < module.base + module.size) {
-                detail.addProperty("lr_offset", String.format("0x%x", lr - module.base));
-            }
-        } else {
-            detail.add("lr", JsonNull.INSTANCE);
+        if (r.hasLr) {
+            target.addProperty("lr", hex(r.lr));
+            if (module != null && r.lr >= module.base && r.lr < module.base + module.size) target.addProperty("lr_offset", hex(r.lr - module.base));
+        } else if (nullWhenMissing) {
+            target.add("lr", JsonNull.INSTANCE);
         }
-        String reason = capture.jniFaultReason != null ? capture.jniFaultReason : "unknown_jni_fault";
-        detail.addProperty("reason", reason);
-        if (capture.jniFaultExceptionClass != null) {
-            detail.addProperty("exception", capture.jniFaultExceptionClass);
-        }
+    }
+
+    private static JsonObject buildJniFaultDetail(Emulator<?> emulator, Module module, FaultCapture capture, String fallbackPhase) {
+        JsonObject detail = new JsonObject();
+        PcLr r = readCtxPcLr(emulator, capture.jniFaultPc, capture.jniFaultHasPc, capture.jniFaultLr, capture.jniFaultHasLr);
+        addPcLrFields(detail, module, r, true);
+        detail.addProperty("reason", capture.jniFaultReason != null ? capture.jniFaultReason : "unknown_jni_fault");
+        if (capture.jniFaultExceptionClass != null) detail.addProperty("exception", capture.jniFaultExceptionClass);
         String phase = capture.jniFaultPhase != null ? capture.jniFaultPhase : fallbackPhase;
-        if (phase != null) {
-            detail.addProperty("phase", phase);
-        }
-        if (capture.jniFaultIntno >= 0) {
-            detail.addProperty("intno", capture.jniFaultIntno);
-        }
-        if (capture.jniFaultSwi >= 0) {
-            detail.addProperty("svc_number", String.format("0x%x", capture.jniFaultSwi));
-        }
+        if (phase != null) detail.addProperty("phase", phase);
+        if (capture.jniFaultIntno >= 0) detail.addProperty("intno", capture.jniFaultIntno);
+        if (capture.jniFaultSwi >= 0) detail.addProperty("svc_number", hex(capture.jniFaultSwi));
         return detail;
     }
 
     private static JsonObject buildJniFaultResponse(
-            JsonObject response,
-            Emulator<?> emulator,
-            VM vm,
-            Module module,
-            IndirectBranchCollector indirectCollector,
-            RuleJni ruleJni,
-            HookRuntime hookRuntime,
-            FaultCapture faultCapture,
-            InsnBudgetTracker budgetTracker,
-            boolean hasInsnCounting,
-            String executionPhase,
-            String errorMessage,
-            long startNs
-    ) {
+            JsonObject response, Emulator<?> emulator, VM vm, Module module,
+            IndirectBranchCollector indirectCollector, RuleJni ruleJni, HookRuntime hookRuntime,
+            FaultCapture faultCapture, InsnBudgetTracker budgetTracker, boolean hasInsnCounting,
+            String executionPhase, String errorMessage, long startNs) {
         response.addProperty("execution_phase", executionPhase);
-        if (vm != null && module != null && !response.has("registered_natives")) {
-            response.add("registered_natives", extractRegisteredNatives(vm, module));
-        }
-        if (indirectCollector != null && !response.has("site_resolutions")) {
-            attachIndirectBranchTelemetry(response, indirectCollector);
-        }
+        if (vm != null && module != null && !response.has("registered_natives")) response.add("registered_natives", extractRegisteredNatives(vm, module));
+        if (indirectCollector != null && !response.has("site_resolutions")) attachIndirectBranchTelemetry(response, indirectCollector);
         JsonObject detail = buildJniFaultDetail(emulator, module, faultCapture, executionPhase);
         response.add("fault_detail", detail);
-        if (detail.has("pc") && !detail.get("pc").isJsonNull()) {
-            response.addProperty("pc", detail.get("pc").getAsString());
-        }
-        if (detail.has("pc_offset")) {
-            response.addProperty("pc_offset", detail.get("pc_offset").getAsString());
-        }
-        if (detail.has("lr") && !detail.get("lr").isJsonNull()) {
-            response.addProperty("lr", detail.get("lr").getAsString());
-        }
-        if (detail.has("lr_offset")) {
-            response.addProperty("lr_offset", detail.get("lr_offset").getAsString());
+        for (String k : new String[]{"pc", "pc_offset", "lr", "lr_offset"}) {
+            if (hasNonNull(detail, k)) response.addProperty(k, detail.get(k).getAsString());
         }
         response.addProperty("fault_type", "jni_fault");
         attachJniTelemetry(response, ruleJni);
@@ -6325,56 +3239,35 @@ public class UniversalHarness {
         return err;
     }
 
-    private static JsonArray toJsonArray(List<JsonObject> items) {
-        JsonArray arr = new JsonArray();
-        for (JsonObject item : items) {
-            arr.add(item);
-        }
-        return arr;
+    @FunctionalInterface
+    private interface CodeHookFn { void onCode(Backend b, long address, int size); }
+
+    private static void addCodeHook(Backend backend, long begin, long end, CodeHookFn fn, AtomicReference<UnHook> refOut) {
+        backend.hook_add_new(new CodeHook() {
+            @Override public void hook(Backend b, long address, int size, Object user) { fn.onCode(b, address, size); }
+            @Override public void onAttach(UnHook unHook) { if (refOut != null) refOut.set(unHook); }
+            @Override public void detach() {}
+        }, begin, end, null);
     }
 
-    private static JsonArray singleElementArray(JsonElement el) {
-        JsonArray arr = new JsonArray();
-        arr.add(el);
-        return arr;
-    }
+    private static String hex(long v) { return "0x" + Long.toHexString(v); }
+    private static JsonArray toJsonArray(List<JsonObject> items) { JsonArray a = new JsonArray(); items.forEach(a::add); return a; }
+    private static JsonArray toStringArray(Iterable<String> items) { JsonArray a = new JsonArray(); items.forEach(a::add); return a; }
+    private static JsonArray singleElementArray(JsonElement el) { JsonArray a = new JsonArray(); a.add(el); return a; }
+    private static String getString(JsonObject obj, String key, String def) { return hasNonNull(obj, key) ? obj.get(key).getAsString() : def; }
 
-    private static String getString(JsonObject obj, String key, String defaultValue) {
-        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) {
-            return defaultValue;
-        }
-        return obj.get(key).getAsString();
-    }
-
-    private static long getLong(JsonObject obj, String key, long defaultValue) {
-        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) {
-            return defaultValue;
-        }
-        try {
-            return parseAddressOrLong(obj.get(key));
-        } catch (Exception ignored) {
-            return defaultValue;
-        }
+    private static long getLong(JsonObject obj, String key, long def) {
+        if (!hasNonNull(obj, key)) return def;
+        try { return parseAddressOrLong(obj.get(key)); } catch (Exception ignored) { return def; }
     }
 
     private static int parseIntOrDefault(String value, int def) {
-        if (value == null) {
-            return def;
-        }
-        try {
-            return Integer.parseInt(value.trim());
-        } catch (NumberFormatException ignored) {
-            return def;
-        }
+        if (value == null) return def;
+        try { return Integer.parseInt(value.trim()); } catch (NumberFormatException ignored) { return def; }
     }
 
-    private static long clamp(long val, long min, long max) {
-        return Math.max(min, Math.min(max, val));
-    }
-
-    private static long elapsedMs(long startNs) {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-    }
+    private static long clamp(long val, long min, long max) { return Math.max(min, Math.min(max, val)); }
+    private static long elapsedMs(long startNs) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs); }
 
     private static String safeMsg(Throwable t) {
         String m = t.getMessage();
@@ -6385,29 +3278,20 @@ public class UniversalHarness {
         int printable = 0;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if ((c >= 0x20 && c <= 0x7E) || c == '\t' || c == '\n' || c == '\r') {
-                printable++;
-            }
+            if ((c >= 0x20 && c <= 0x7E) || c == '\t' || c == '\n' || c == '\r') printable++;
         }
-        return s.length() > 0 && (printable * 10 >= s.length() * 8);
+        return s.length() > 0 && printable * 10 >= s.length() * 8;
     }
 
     private static byte[] hexToBytes(String hex) {
         String clean = hex.replaceAll("\\s+", "");
-        if (clean.startsWith("0x") || clean.startsWith("0X")) {
-            clean = clean.substring(2);
-        }
+        if (clean.startsWith("0x") || clean.startsWith("0X")) clean = clean.substring(2);
         int len = clean.length();
-        if ((len & 1) != 0) {
-            throw new IllegalArgumentException("Invalid hex string length: " + len);
-        }
+        if ((len & 1) != 0) throw new IllegalArgumentException("Invalid hex string length: " + len);
         byte[] out = new byte[len / 2];
         for (int i = 0; i < len; i += 2) {
-            int hi = Character.digit(clean.charAt(i), 16);
-            int lo = Character.digit(clean.charAt(i + 1), 16);
-            if (hi < 0 || lo < 0) {
-                throw new IllegalArgumentException("Invalid hex character");
-            }
+            int hi = Character.digit(clean.charAt(i), 16), lo = Character.digit(clean.charAt(i + 1), 16);
+            if (hi < 0 || lo < 0) throw new IllegalArgumentException("Invalid hex character");
             out[i / 2] = (byte) ((hi << 4) + lo);
         }
         return out;
@@ -6415,27 +3299,18 @@ public class UniversalHarness {
 
     private static String bytesToHex(byte[] bytes) {
         StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b & 0xFF));
-        }
+        for (byte b : bytes) sb.append(String.format("%02x", b & 0xFF));
         return sb.toString();
     }
 
     private static String sha256Hex(byte[] bytes) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            return bytesToHex(md.digest(bytes));
-        } catch (NoSuchAlgorithmException e) {
-            return "";
-        }
+        try { return bytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
+        catch (NoSuchAlgorithmException e) { return ""; }
     }
 
     private static final class InsnBudgetTracker {
-        final long initMaxInsns;
-        final long entryMaxInsns;
-        final boolean explicitInitMaxInsns;
-        final boolean hasTargetEntry;
-        final boolean combinedInitAndEntryTrace;
+        final long initMaxInsns, entryMaxInsns;
+        final boolean explicitInitMaxInsns, hasTargetEntry, combinedInitAndEntryTrace;
         final AtomicBoolean anyLimitHit;
         final AtomicBoolean inEntryPhase = new AtomicBoolean(false);
         final AtomicBoolean initLimitHit = new AtomicBoolean(false);
@@ -6443,14 +3318,8 @@ public class UniversalHarness {
         final AtomicLong insnCounter = new AtomicLong(0L);
         final AtomicLong initInsnsExecuted = new AtomicLong(0L);
 
-        InsnBudgetTracker(
-                long initMaxInsns,
-                long entryMaxInsns,
-                boolean explicitInitMaxInsns,
-                boolean hasTargetEntry,
-                boolean combinedInitAndEntryTrace,
-                AtomicBoolean anyLimitHit
-        ) {
+        InsnBudgetTracker(long initMaxInsns, long entryMaxInsns, boolean explicitInitMaxInsns,
+                          boolean hasTargetEntry, boolean combinedInitAndEntryTrace, AtomicBoolean anyLimitHit) {
             this.initMaxInsns = Math.max(0L, initMaxInsns);
             this.entryMaxInsns = Math.max(0L, entryMaxInsns);
             this.explicitInitMaxInsns = explicitInitMaxInsns;
@@ -6460,382 +3329,158 @@ public class UniversalHarness {
         }
 
         void enterEntryPhase() {
-            if (inEntryPhase.compareAndSet(false, true)) {
-                initInsnsExecuted.set(insnCounter.getAndSet(0L));
-            }
+            if (inEntryPhase.compareAndSet(false, true)) initInsnsExecuted.set(insnCounter.getAndSet(0L));
+        }
+
+        private boolean checkLimit(long count, long limit, AtomicBoolean flag) {
+            if (limit > 0L && count >= limit) { flag.set(true); anyLimitHit.set(true); return true; }
+            return false;
         }
 
         boolean onInstructions(long delta) {
             long count = insnCounter.addAndGet(Math.max(1L, delta));
-            if (inEntryPhase.get()) {
-                if (entryMaxInsns > 0L && count >= entryMaxInsns) {
-                    entryLimitHit.set(true);
-                    anyLimitHit.set(true);
-                    return true;
-                }
-                return false;
-            }
-            // Init phase (.init_array + JNI_OnLoad + setup_calls)
-            if (hasTargetEntry && !combinedInitAndEntryTrace) {
-                if (initMaxInsns > 0L && count >= initMaxInsns) {
-                    initLimitHit.set(true);
-                    anyLimitHit.set(true);
-                    return true;
-                }
-                return false;
-            }
-            // No separate entry (e.g. unpack/dump without entry) or trace_include_init=true
-            if (explicitInitMaxInsns) {
-                if (initMaxInsns > 0L && count >= initMaxInsns) {
-                    initLimitHit.set(true);
-                    anyLimitHit.set(true);
-                    return true;
-                }
-            } else if (entryMaxInsns > 0L) {
-                if (count >= entryMaxInsns) {
-                    entryLimitHit.set(true);
-                    anyLimitHit.set(true);
-                    return true;
-                }
-            } else if (initMaxInsns > 0L && count >= initMaxInsns) {
-                initLimitHit.set(true);
-                anyLimitHit.set(true);
-                return true;
-            }
-            return false;
+            if (inEntryPhase.get()) return checkLimit(count, entryMaxInsns, entryLimitHit);
+            if (hasTargetEntry && !combinedInitAndEntryTrace) return checkLimit(count, initMaxInsns, initLimitHit);
+            if (explicitInitMaxInsns) return checkLimit(count, initMaxInsns, initLimitHit);
+            if (entryMaxInsns > 0L) return checkLimit(count, entryMaxInsns, entryLimitHit);
+            return checkLimit(count, initMaxInsns, initLimitHit);
         }
     }
 
     private static final class FaultCapture {
-        volatile boolean captured;
-        volatile String faultType;
-        volatile long faultVaddr;
+        volatile boolean captured, hasPc, hasLr, lastHasPc;
+        volatile String faultType, lastFaultType, lastFaultReason;
+        volatile long faultVaddr, pc, lr, lastFaultVaddr, lastPc;
         volatile int faultSize;
-        volatile boolean hasPc;
-        volatile long pc;
-        volatile boolean hasLr;
-        volatile long lr;
-        // Monotonic count of every invalid-memory / trap event (not only the first), plus the most recent one,
-        // so each entry invocation can detect a fault that unidbg swallowed into a silent -1 return.
         final AtomicLong eventCount = new AtomicLong(0L);
-        volatile String lastFaultType;
-        volatile String lastFaultReason;
-        volatile long lastFaultVaddr;
-        volatile long lastPc;
-        volatile boolean lastHasPc;
-
         volatile RuleJni ruleJni;
         volatile Module module;
         volatile String currentPhase = "init";
         volatile UnsupportedOperationException missingJniException;
-
         final AtomicLong jniFaultCount = new AtomicLong(0L);
-        volatile String jniFaultReason;
-        volatile String jniFaultExceptionClass;
-        volatile String jniFaultPhase;
-        volatile long jniFaultPc;
-        volatile boolean jniFaultHasPc;
-        volatile long jniFaultLr;
-        volatile boolean jniFaultHasLr;
-        volatile int jniFaultIntno = -1;
-        volatile int jniFaultSwi = -1;
+        volatile String jniFaultReason, jniFaultExceptionClass, jniFaultPhase;
+        volatile long jniFaultPc, jniFaultLr;
+        volatile boolean jniFaultHasPc, jniFaultHasLr;
+        volatile int jniFaultIntno = -1, jniFaultSwi = -1;
 
-        boolean hasJniFault() {
-            return jniFaultCount.get() > 0L;
-        }
-
-        boolean shouldAbort() {
-            return hasJniFault() || missingJniException != null;
-        }
+        boolean hasJniFault() { return jniFaultCount.get() > 0L; }
+        boolean shouldAbort() { return hasJniFault() || missingJniException != null; }
 
         void recordJniFault(Emulator<?> emulator, Throwable t, int intno, int swi) {
-            long curPc = 0L;
-            boolean gotPc = false;
-            long curLr = 0L;
-            boolean gotLr = false;
-            if (emulator != null) {
-                try {
-                    RegisterContext ctx = emulator.getContext();
-                    if (ctx != null) {
-                        if (ctx.getPCPointer() != null) {
-                            curPc = ctx.getPCPointer().peer;
-                            gotPc = true;
-                        }
-                        if (ctx.getLRPointer() != null) {
-                            curLr = ctx.getLRPointer().peer;
-                            gotLr = true;
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-            recordJniFaultWithRegs(t, curPc, gotPc, curLr, gotLr, intno, swi);
+            PcLr r = readCtxPcLr(emulator, 0L, false, 0L, false);
+            recordJniFaultWithRegs(t, r.pc, r.hasPc, r.lr, r.hasLr, intno, swi);
         }
 
-        void recordJniFaultWithRegs(
-                Throwable t,
-                long regPc,
-                boolean gotPc,
-                long regLr,
-                boolean gotLr,
-                int intno,
-                int swi
-        ) {
+        void recordJniFaultWithRegs(Throwable t, long regPc, boolean gotPc, long regLr, boolean gotLr, int intno, int swi) {
             if (jniFaultCount.get() == 0L) {
-                this.jniFaultReason = safeMsg(t);
-                this.jniFaultExceptionClass = t != null ? t.getClass().getSimpleName() : "Unknown";
-                this.jniFaultPhase = this.currentPhase;
-                this.jniFaultPc = regPc;
-                this.jniFaultHasPc = gotPc;
-                this.jniFaultLr = regLr;
-                this.jniFaultHasLr = gotLr;
-                this.jniFaultIntno = intno;
-                this.jniFaultSwi = swi;
+                jniFaultReason = safeMsg(t);
+                jniFaultExceptionClass = t != null ? t.getClass().getSimpleName() : "Unknown";
+                jniFaultPhase = currentPhase;
+                jniFaultPc = regPc; jniFaultHasPc = gotPc;
+                jniFaultLr = regLr; jniFaultHasLr = gotLr;
+                jniFaultIntno = intno; jniFaultSwi = swi;
             }
-            this.jniFaultCount.incrementAndGet();
+            jniFaultCount.incrementAndGet();
         }
 
-        void recordSyscallFaultWithRegs(
-                Throwable t,
-                long regPc,
-                boolean gotPc,
-                long regLr,
-                boolean gotLr,
-                int intno,
-                int swi
-        ) {
-            String reason = safeMsg(t) + " (intno=" + intno + ", svc=0x" + Integer.toHexString(swi) + ")";
-            this.lastFaultType = "syscall_fault";
-            this.lastFaultReason = reason;
-            this.lastFaultVaddr = gotPc ? regPc : 0L;
-            this.lastPc = regPc;
-            this.lastHasPc = gotPc;
-            if (!this.captured) {
-                this.captured = true;
-                this.faultType = "syscall_fault";
-                this.faultVaddr = gotPc ? regPc : 0L;
-                this.pc = regPc;
-                this.hasPc = gotPc;
-                this.lr = regLr;
-                this.hasLr = gotLr;
+        private void recordGuestFault(String type, String reason, long regPc, boolean gotPc, long regLr, boolean gotLr) {
+            long vaddr = gotPc ? regPc : 0L;
+            lastFaultType = type; lastFaultReason = reason; lastFaultVaddr = vaddr; lastPc = regPc; lastHasPc = gotPc;
+            if (!captured) {
+                captured = true; faultType = type; faultVaddr = vaddr;
+                pc = regPc; hasPc = gotPc; lr = regLr; hasLr = gotLr;
             }
-            this.eventCount.incrementAndGet();
+            eventCount.incrementAndGet();
+        }
+
+        void recordSyscallFaultWithRegs(Throwable t, long regPc, boolean gotPc, long regLr, boolean gotLr, int intno, int swi) {
+            recordGuestFault("syscall_fault", safeMsg(t) + " (intno=" + intno + ", svc=0x" + Integer.toHexString(swi) + ")",
+                    regPc, gotPc, regLr, gotLr);
         }
 
         void recordDebuggerTrap(Emulator<?> emulator, String trapType, String reason, Long explicitPc) {
-            long curPc = explicitPc != null ? explicitPc : 0L;
-            boolean gotPc = explicitPc != null;
-            long curLr = 0L;
-            boolean gotLr = false;
-            if (emulator != null) {
-                try {
-                    RegisterContext ctx = emulator.getContext();
-                    if (ctx != null) {
-                        if (!gotPc && ctx.getPCPointer() != null) {
-                            curPc = ctx.getPCPointer().peer;
-                            gotPc = true;
-                        }
-                        if (ctx.getLRPointer() != null) {
-                            curLr = ctx.getLRPointer().peer;
-                            gotLr = true;
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-            this.lastFaultType = trapType;
-            this.lastFaultReason = reason;
-            this.lastFaultVaddr = gotPc ? curPc : 0L;
-            this.lastPc = curPc;
-            this.lastHasPc = gotPc;
-            if (!this.captured) {
-                this.captured = true;
-                this.faultType = trapType;
-                this.faultVaddr = gotPc ? curPc : 0L;
-                this.pc = curPc;
-                this.hasPc = gotPc;
-                this.lr = curLr;
-                this.hasLr = gotLr;
-            }
-            this.eventCount.incrementAndGet();
+            PcLr r = readCtxPcLr(emulator, explicitPc != null ? explicitPc : 0L, explicitPc != null, 0L, false);
+            recordGuestFault(trapType, reason, r.pc, r.hasPc, r.lr, r.hasLr);
         }
     }
 
-    /** Raised when a Java/JNI exception occurs inside DalvikVM/RuleJni during emulation. */
-    private static final class JniFaultException extends RuntimeException {
-        JniFaultException(String message) {
-            super(message);
-        }
-    }
-
-    /** Raised when a guest CPU/memory fault occurred during an entry invocation (never reported as ok=true). */
-    private static final class NativeFaultException extends RuntimeException {
-        NativeFaultException(String message) {
-            super(message);
-        }
-    }
-
-    private record OutBufferSpec(int argIndex, String name, MemoryBlock block, int size) {
-    }
-
+    private static final class JniFaultException extends RuntimeException { JniFaultException(String m) { super(m); } }
+    private static final class NativeFaultException extends RuntimeException { NativeFaultException(String m) { super(m); } }
+    private record OutBufferSpec(int argIndex, String name, MemoryBlock block, int size) {}
     private record InvokeOutcome(JsonElement result, JsonArray outBuffers, JsonArray materializedArgs) {
-        InvokeOutcome(JsonElement result, JsonArray outBuffers) {
-            this(result, outBuffers, null);
-        }
+        InvokeOutcome(JsonElement result, JsonArray outBuffers) { this(result, outBuffers, null); }
     }
-
-    private record RegisteredNative(String className, String methodName, String signature, long fnAddr) {
-    }
-
-    private record ResolvedReg(int ucRegConst, String regName) {
-    }
-
-    private record EdgeKey(long brOffset, long targetVa) {
-    }
+    private record RegisteredNative(String className, String methodName, String signature, long fnAddr) {}
+    private record ResolvedReg(int ucRegConst, String regName) {}
+    private record EdgeKey(long brOffset, long targetVa) {}
 
     private static final class EdgeEntry {
-        final long brOffset;
-        final long brVa;
-        final long targetVa;
+        final long brOffset, brVa, targetVa;
         final String targetReg;
         final boolean inModule;
         int hitCount;
-
         EdgeEntry(long brOffset, long brVa, long targetVa, String targetReg, boolean inModule) {
-            this.brOffset = brOffset;
-            this.brVa = brVa;
-            this.targetVa = targetVa;
-            this.targetReg = targetReg;
-            this.inModule = inModule;
+            this.brOffset = brOffset; this.brVa = brVa; this.targetVa = targetVa; this.targetReg = targetReg; this.inModule = inModule;
         }
     }
 
     private static final class SiteResolution {
-        final String requested;
+        final String requested, addressSpace, rejectedReason, targetReg;
         final Long resolvedVa;
-        final String addressSpace;
         final boolean hooked;
-        final String rejectedReason;
-        final String targetReg;
-
-        SiteResolution(
-                String requested,
-                Long resolvedVa,
-                String addressSpace,
-                boolean hooked,
-                String rejectedReason,
-                String targetReg
-        ) {
-            this.requested = requested;
-            this.resolvedVa = resolvedVa;
-            this.addressSpace = addressSpace;
-            this.hooked = hooked;
-            this.rejectedReason = rejectedReason;
-            this.targetReg = targetReg;
+        SiteResolution(String requested, Long resolvedVa, String addressSpace, boolean hooked, String rejectedReason, String targetReg) {
+            this.requested = requested; this.resolvedVa = resolvedVa; this.addressSpace = addressSpace;
+            this.hooked = hooked; this.rejectedReason = rejectedReason; this.targetReg = targetReg;
         }
-
         JsonObject toJson() {
             JsonObject obj = new JsonObject();
             obj.addProperty("requested", requested);
-            if (resolvedVa != null) {
-                obj.addProperty("resolved_va", String.format("0x%x", resolvedVa));
-            } else {
-                obj.add("resolved_va", JsonNull.INSTANCE);
-            }
-            if (addressSpace != null) {
-                obj.addProperty("address_space", addressSpace);
-            } else {
-                obj.add("address_space", JsonNull.INSTANCE);
-            }
+            if (resolvedVa != null) obj.addProperty("resolved_va", hex(resolvedVa)); else obj.add("resolved_va", JsonNull.INSTANCE);
+            if (addressSpace != null) obj.addProperty("address_space", addressSpace); else obj.add("address_space", JsonNull.INSTANCE);
             obj.addProperty("hooked", hooked);
-            if (rejectedReason != null) {
-                obj.addProperty("rejected_reason", rejectedReason);
-            } else {
-                obj.add("rejected_reason", JsonNull.INSTANCE);
-            }
-            if (targetReg != null) {
-                obj.addProperty("target_reg", targetReg);
-            } else {
-                obj.add("target_reg", JsonNull.INSTANCE);
-            }
+            if (rejectedReason != null) obj.addProperty("rejected_reason", rejectedReason); else obj.add("rejected_reason", JsonNull.INSTANCE);
+            if (targetReg != null) obj.addProperty("target_reg", targetReg); else obj.add("target_reg", JsonNull.INSTANCE);
             return obj;
         }
     }
 
     private static final class IndirectBranchCollector {
-        final long modBase;
-        final long modEnd;
+        final long modBase, modEnd;
         final boolean isArm32;
-        final int maxHitsPerSite;
-        final int maxTotalHits;
+        final int maxHitsPerSite, maxTotalHits;
         final Map<EdgeKey, EdgeEntry> edges = new LinkedHashMap<>();
         final Map<Long, Integer> siteHitCounts = new HashMap<>();
         final List<SiteResolution> siteResolutions = new ArrayList<>();
-        int sitesHooked;
-        int totalHits;
-        boolean truncated;
-        boolean stopped;
+        int sitesHooked, totalHits;
+        boolean truncated, stopped;
 
         IndirectBranchCollector(long modBase, long modEnd, boolean isArm32, int maxHitsPerSite, int maxTotalHits) {
-            this.modBase = modBase;
-            this.modEnd = modEnd;
-            this.isArm32 = isArm32;
-            this.maxHitsPerSite = maxHitsPerSite;
-            this.maxTotalHits = maxTotalHits;
+            this.modBase = modBase; this.modEnd = modEnd; this.isArm32 = isArm32;
+            this.maxHitsPerSite = maxHitsPerSite; this.maxTotalHits = maxTotalHits;
         }
 
-        boolean isStopped() {
-            return stopped;
-        }
+        boolean isStopped() { return stopped; }
 
         void onSiteHit(Backend backend, long brOffset, long brVa, ResolvedReg reg) {
-            if (totalHits >= maxTotalHits) {
-                truncated = true;
-                stopped = true;
-                backend.emu_stop();
-                return;
-            }
+            if (totalHits >= maxTotalHits) { truncated = true; stopped = true; backend.emu_stop(); return; }
             int currentSiteHits = siteHitCounts.getOrDefault(brOffset, 0);
-            if (currentSiteHits >= maxHitsPerSite) {
-                truncated = true;
-                return;
-            }
+            if (currentSiteHits >= maxHitsPerSite) { truncated = true; return; }
             Number regVal;
-            try {
-                regVal = backend.reg_read(reg.ucRegConst);
-            } catch (Throwable ignored) {
-                return;
-            }
-            if (regVal == null) {
-                return;
-            }
+            try { regVal = backend.reg_read(reg.ucRegConst); } catch (Throwable ignored) { return; }
+            if (regVal == null) return;
             long targetVa = isArm32 ? (regVal.longValue() & 0xFFFFFFFFL) : regVal.longValue();
             long targetCheckVa = isArm32 ? (targetVa & ~1L) : targetVa;
             boolean inModule = targetCheckVa >= modBase && targetCheckVa < modEnd;
-
             siteHitCounts.put(brOffset, currentSiteHits + 1);
             totalHits++;
-
             EdgeKey key = new EdgeKey(brOffset, targetVa);
-            EdgeEntry entry = edges.get(key);
-            if (entry == null) {
-                entry = new EdgeEntry(brOffset, brVa, targetVa, reg.regName, inModule);
-                edges.put(key, entry);
-            }
-            entry.hitCount++;
-
-            if (totalHits >= maxTotalHits) {
-                truncated = true;
-                stopped = true;
-                backend.emu_stop();
-            }
+            edges.computeIfAbsent(key, k -> new EdgeEntry(brOffset, brVa, targetVa, reg.regName, inModule)).hitCount++;
+            if (totalHits >= maxTotalHits) { truncated = true; stopped = true; backend.emu_stop(); }
         }
 
         JsonArray toSiteResolutionsJsonArray() {
             JsonArray arr = new JsonArray();
-            for (SiteResolution sr : siteResolutions) {
-                arr.add(sr.toJson());
-            }
+            for (SiteResolution sr : siteResolutions) arr.add(sr.toJson());
             return arr;
         }
 
@@ -6843,14 +3488,11 @@ public class UniversalHarness {
             JsonArray arr = new JsonArray();
             for (EdgeEntry e : edges.values()) {
                 JsonObject obj = new JsonObject();
-                obj.addProperty("br_offset", String.format("0x%x", e.brOffset));
-                obj.addProperty("br_va", String.format("0x%x", e.brVa));
-                if (e.inModule) {
-                    obj.addProperty("target_offset", String.format("0x%x", e.targetVa - modBase));
-                } else {
-                    obj.add("target_offset", JsonNull.INSTANCE);
-                }
-                obj.addProperty("target_va", String.format("0x%x", e.targetVa));
+                obj.addProperty("br_offset", hex(e.brOffset));
+                obj.addProperty("br_va", hex(e.brVa));
+                if (e.inModule) obj.addProperty("target_offset", hex(e.targetVa - modBase));
+                else obj.add("target_offset", JsonNull.INSTANCE);
+                obj.addProperty("target_va", hex(e.targetVa));
                 obj.addProperty("target_reg", e.targetReg);
                 obj.addProperty("hit_count", e.hitCount);
                 obj.addProperty("in_module", e.inModule);
@@ -6862,262 +3504,161 @@ public class UniversalHarness {
         }
     }
 
-    // ------------------------------------------------------------------------------------------------
     // Zero-image-load micro-execution: action="snippet"
-    // ------------------------------------------------------------------------------------------------
+    private static final int SNIPPET_MIN_BYTES = 2, SNIPPET_MAX_BYTES = 16_384;
+    private static final long SNIPPET_DEFAULT_BASE = 0x400000L, SNIPPET_DEFAULT_MAX_INSNS = 10_000L, SNIPPET_MAX_INSNS_CAP = 100_000L;
+    private static final long SNIPPET_PAGE_SIZE = 0x1000L, SNIPPET_STACK_SIZE = 0x10000L, SNIPPET_HEAP_SIZE = 0x100000L;
+    private static final long SNIPPET_SENTINEL_LR_64 = 0x7ffff0000L, SNIPPET_SENTINEL_LR_32 = 0x7fff0000L;
 
-    private static final int SNIPPET_MIN_BYTES = 2;
-    private static final int SNIPPET_MAX_BYTES = 16_384;
-    private static final long SNIPPET_DEFAULT_BASE = 0x400000L;
-    private static final long SNIPPET_DEFAULT_MAX_INSNS = 10_000L;
-    private static final long SNIPPET_MAX_INSNS_CAP = 100_000L;
-    private static final long SNIPPET_PAGE_SIZE = 0x1000L;
-    private static final long SNIPPET_STACK_SIZE = 0x10000L;
-    private static final long SNIPPET_HEAP_SIZE = 0x100000L;
-    private static final long SNIPPET_SENTINEL_LR_64 = 0x7ffff0000L;
-    private static final long SNIPPET_SENTINEL_LR_32 = 0x7fff0000L;
-
-    private record SnippetOutBuf(int index, long addr, int size) {
-    }
+    private record SnippetOutBuf(int index, long addr, int size) {}
 
     private JsonObject executeSnippet(JsonObject spec, long startNs) {
         String codeHex = getString(spec, "code_hex", null);
-        if (codeHex == null || codeHex.isBlank()) {
-            return errorResponse("invalid_request", "Missing required field: code_hex", startNs);
-        }
+        if (codeHex == null || codeHex.isBlank()) return errorResponse("invalid_request", "Missing required field: code_hex", startNs);
         byte[] codeBytes;
-        try {
-            codeBytes = hexToBytes(codeHex);
-        } catch (IllegalArgumentException iae) {
-            return errorResponse("invalid_request", "Invalid code_hex: " + iae.getMessage(), startNs);
-        }
+        try { codeBytes = hexToBytes(codeHex); }
+        catch (IllegalArgumentException iae) { return errorResponse("invalid_request", "Invalid code_hex: " + iae.getMessage(), startNs); }
         if (codeBytes.length < SNIPPET_MIN_BYTES || codeBytes.length > SNIPPET_MAX_BYTES) {
-            return errorResponse(
-                    "invalid_request",
-                    "code_hex must be between " + SNIPPET_MIN_BYTES + " and " + SNIPPET_MAX_BYTES + " bytes",
-                    startNs
-            );
+            return errorResponse("invalid_request", "code_hex must be between " + SNIPPET_MIN_BYTES + " and " + SNIPPET_MAX_BYTES + " bytes", startNs);
         }
-
         String arch = getString(spec, "arch", "arm64").toLowerCase(Locale.ROOT);
-        if ("arm32".equals(arch) && hasNonNull(spec, "thumb") && spec.get("thumb").getAsBoolean()) {
-            arch = "thumb";
-        }
+        if ("arm32".equals(arch) && hasNonNull(spec, "thumb") && spec.get("thumb").getAsBoolean()) arch = "thumb";
         if (!"arm64".equals(arch) && !"arm32".equals(arch) && !"thumb".equals(arch)) {
-            return errorResponse(
-                    "invalid_request",
-                    "Unsupported snippet arch (expected arm64, arm32, or thumb): " + arch,
-                    startNs
-            );
+            return errorResponse("invalid_request", "Unsupported snippet arch (expected arm64, arm32, or thumb): " + arch, startNs);
         }
-        boolean isArm64 = "arm64".equals(arch);
-        boolean isThumb = "thumb".equals(arch);
-
+        boolean isArm64 = "arm64".equals(arch), isThumb = "thumb".equals(arch);
         long baseAddress = SNIPPET_DEFAULT_BASE;
         if (hasNonNull(spec, "base_address")) {
-            try {
-                baseAddress = parseAddressOrLong(spec.get("base_address"));
-            } catch (IllegalArgumentException iae) {
-                return errorResponse("invalid_request", "Invalid base_address: " + iae.getMessage(), startNs);
-            }
+            try { baseAddress = parseAddressOrLong(spec.get("base_address")); }
+            catch (IllegalArgumentException iae) { return errorResponse("invalid_request", "Invalid base_address: " + iae.getMessage(), startNs); }
             if (baseAddress == 0L || (baseAddress & (SNIPPET_PAGE_SIZE - 1L)) != 0L) {
                 return errorResponse("invalid_request", "base_address must be non-zero and 4KB page-aligned", startNs);
             }
         }
-
-        JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject()
-                ? spec.getAsJsonObject("limits")
-                : new JsonObject();
-        long requestedMaxInsns = hasNonNull(limits, "max_instructions")
+        JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : new JsonObject();
+        long maxInstructions = clamp(hasNonNull(limits, "max_instructions")
                 ? getLong(limits, "max_instructions", SNIPPET_DEFAULT_MAX_INSNS)
-                : getLong(limits, "max_insns", SNIPPET_DEFAULT_MAX_INSNS);
-        long maxInstructions = clamp(requestedMaxInsns, 1L, SNIPPET_MAX_INSNS_CAP);
+                : getLong(limits, "max_insns", SNIPPET_DEFAULT_MAX_INSNS), 1L, SNIPPET_MAX_INSNS_CAP);
         long timeoutMs = clamp(getLong(limits, "timeout_ms", 5_000L), 500L, MAX_TIMEOUT_MS);
 
         com.github.unidbg.arm.backend.unicorn.Unicorn uc = null;
         try {
-            // Ensure native libunicorn is loaded via Unicorn2Factory static initializer
             new Unicorn2Factory(true);
-            int ucArch = isArm64 ? UnicornConst.UC_ARCH_ARM64 : UnicornConst.UC_ARCH_ARM;
-            int ucMode = isThumb ? UnicornConst.UC_MODE_THUMB : UnicornConst.UC_MODE_ARM;
-            uc = new com.github.unidbg.arm.backend.unicorn.Unicorn(ucArch, ucMode);
-
-            if (isArm64) {
-                try {
-                    uc.reg_write(Arm64Const.UC_ARM64_REG_CPACR_EL1, 3L << 20);
-                } catch (Throwable ignored) {
-                }
-            }
+            uc = new com.github.unidbg.arm.backend.unicorn.Unicorn(
+                    isArm64 ? UnicornConst.UC_ARCH_ARM64 : UnicornConst.UC_ARCH_ARM,
+                    isThumb ? UnicornConst.UC_MODE_THUMB : UnicornConst.UC_MODE_ARM);
+            if (isArm64) { try { uc.reg_write(Arm64Const.UC_ARM64_REG_CPACR_EL1, 3L << 20); } catch (Throwable ignored) {} }
 
             Set<Long> mappedPages = new HashSet<>();
             long codeMapSize = (codeBytes.length + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
-            if (codeBytes.length == codeMapSize) {
-                codeMapSize += SNIPPET_PAGE_SIZE; // guard page so codeEnd is mapped
-            }
-            snippetEnsureMapped(uc, mappedPages, baseAddress, codeMapSize,
-                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
+            if (codeBytes.length == codeMapSize) codeMapSize += SNIPPET_PAGE_SIZE;
+            int rx = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC;
+            int rw = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE;
+            snippetEnsureMapped(uc, mappedPages, baseAddress, codeMapSize, rx);
             uc.mem_write(baseAddress, codeBytes);
-
             long sentinelLr = isArm64 ? SNIPPET_SENTINEL_LR_64 : SNIPPET_SENTINEL_LR_32;
-            snippetEnsureMapped(uc, mappedPages, sentinelLr, SNIPPET_PAGE_SIZE,
-                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC);
-
+            snippetEnsureMapped(uc, mappedPages, sentinelLr, SNIPPET_PAGE_SIZE, rx);
             long stackBase = snippetChooseNonOverlapping(0x70000000L, 0x60000000L, baseAddress, codeMapSize, SNIPPET_STACK_SIZE);
-            snippetEnsureMapped(uc, mappedPages, stackBase, SNIPPET_STACK_SIZE,
-                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+            snippetEnsureMapped(uc, mappedPages, stackBase, SNIPPET_STACK_SIZE, rw);
             long sp = stackBase + SNIPPET_STACK_SIZE - 0x100L;
-
             long heapBase = snippetChooseNonOverlapping(0x50000000L, 0x58000000L, baseAddress, codeMapSize, SNIPPET_HEAP_SIZE);
-            snippetEnsureMapped(uc, mappedPages, heapBase, SNIPPET_HEAP_SIZE,
-                    UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+            snippetEnsureMapped(uc, mappedPages, heapBase, SNIPPET_HEAP_SIZE, rw);
 
-            if (isArm64) {
-                uc.reg_write(Arm64Const.UC_ARM64_REG_SP, sp);
-                uc.reg_write(Arm64Const.UC_ARM64_REG_X30, sentinelLr);
-            } else {
-                uc.reg_write(ArmConst.UC_ARM_REG_SP, sp);
-                uc.reg_write(ArmConst.UC_ARM_REG_LR, sentinelLr);
-            }
+            uc.reg_write(isArm64 ? Arm64Const.UC_ARM64_REG_SP : ArmConst.UC_ARM_REG_SP, sp);
+            uc.reg_write(isArm64 ? Arm64Const.UC_ARM64_REG_X30 : ArmConst.UC_ARM_REG_LR, sentinelLr);
 
-            // Apply top-level memory_writes and pre_state.memory_writes (auto-mapping RW pages)
             JsonArray memWrites = collectMemoryWrites(spec);
             for (int i = 0; i < memWrites.size(); i++) {
                 JsonElement el = memWrites.get(i);
-                if (el == null || !el.isJsonObject()) {
-                    throw new IllegalArgumentException("memory_writes[" + i + "] must be a JSON object");
-                }
+                if (el == null || !el.isJsonObject()) throw new IllegalArgumentException("memory_writes[" + i + "] must be a JSON object");
                 JsonObject obj = el.getAsJsonObject();
-                if (!hasNonNull(obj, "address")) {
-                    throw new IllegalArgumentException("memory_writes[" + i + "] missing required field: address");
-                }
+                if (!hasNonNull(obj, "address")) throw new IllegalArgumentException("memory_writes[" + i + "] missing required field: address");
                 long va = parseAddressOrLong(obj.get("address"));
                 byte[] data = extractByteArg(obj);
-                if (data.length == 0) {
-                    throw new IllegalArgumentException("memory_writes[" + i + "] has no data");
-                }
-                snippetEnsureMapped(uc, mappedPages, va, data.length,
-                        UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE);
+                if (data.length == 0) throw new IllegalArgumentException("memory_writes[" + i + "] has no data");
+                snippetEnsureMapped(uc, mappedPages, va, data.length, rw);
                 uc.mem_write(va, data);
             }
 
-            // Materialize call_args (or args) into registers + heap scratch
-            JsonArray rawCallArgs = null;
-            if (hasNonNull(spec, "call_args") && spec.get("call_args").isJsonArray()) {
-                rawCallArgs = spec.getAsJsonArray("call_args");
-            } else if (hasNonNull(spec, "args") && spec.get("args").isJsonArray()) {
-                rawCallArgs = spec.getAsJsonArray("args");
-            }
+            JsonArray rawCallArgs = hasNonNull(spec, "call_args") && spec.get("call_args").isJsonArray()
+                    ? spec.getAsJsonArray("call_args")
+                    : (hasNonNull(spec, "args") && spec.get("args").isJsonArray() ? spec.getAsJsonArray("args") : null);
             List<SnippetOutBuf> outBufSpecs = new ArrayList<>();
             JsonArray materializedArgs = new JsonArray();
             if (rawCallArgs != null) {
-                long[] heapCursor = new long[]{heapBase};
+                long[] heapCursor = {heapBase};
                 long heapEnd = heapBase + SNIPPET_HEAP_SIZE;
-                int regArgCount = isArm64 ? 8 : 4;
-                int wordSize = isArm64 ? 8 : 4;
+                int regArgCount = isArm64 ? 8 : 4, wordSize = isArm64 ? 8 : 4;
                 for (int i = 0; i < rawCallArgs.size(); i++) {
-                    long argVal = snippetMaterializeArg(
-                            uc, rawCallArgs.get(i), i, isArm64, heapCursor, heapEnd, outBufSpecs, materializedArgs
-                    );
+                    long argVal = snippetMaterializeArg(uc, rawCallArgs.get(i), i, isArm64, heapCursor, heapEnd, outBufSpecs, materializedArgs);
                     if (i < regArgCount) {
-                        int regConst = isArm64 ? ARM64_X_REGS[i] : ARM32_R_REGS[i];
-                        uc.reg_write(regConst, isArm64 ? argVal : (argVal & 0xFFFFFFFFL));
+                        uc.reg_write(isArm64 ? ARM64_X_REGS[i] : ARM32_R_REGS[i], isArm64 ? argVal : (argVal & 0xFFFFFFFFL));
                     } else {
-                        long stackSlot = sp + (long) (i - regArgCount) * wordSize;
                         byte[] word = new byte[wordSize];
-                        for (int b = 0; b < wordSize; b++) {
-                            word[b] = (byte) ((argVal >>> (b * 8)) & 0xFFL);
-                        }
-                        uc.mem_write(stackSlot, word);
+                        for (int b = 0; b < wordSize; b++) word[b] = (byte) ((argVal >>> (b * 8)) & 0xFFL);
+                        uc.mem_write(sp + (long) (i - regArgCount) * wordSize, word);
                     }
                 }
             }
 
-            // Apply pre_state.registers (after call_args so explicit registers win)
             JsonObject preRegs = getPreStateRegisters(spec);
             if (preRegs != null) {
-                for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(preRegs, !isArm64)) {
-                    uc.reg_write(w.getKey().ucRegConst(), w.getValue());
-                }
+                for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(preRegs, !isArm64)) uc.reg_write(w.getKey().ucRegConst(), w.getValue());
             }
 
             long codeEnd = baseAddress + codeBytes.length;
             AtomicLong insnsExecuted = new AtomicLong(0L);
-            uc.hook_add_new(
-                    (com.github.unidbg.arm.backend.unicorn.CodeHook) (u, address, size, user) -> {
-                        if (address == sentinelLr || address == codeEnd) {
-                            u.emu_stop();
-                            return;
-                        }
-                        insnsExecuted.incrementAndGet();
-                    },
-                    1L,
-                    0L,
-                    null
-            );
-
-            long startPc = isThumb ? (baseAddress | 1L) : baseAddress;
-            uc.emu_start(startPc, sentinelLr, timeoutMs * 1000L, maxInstructions);
+            uc.hook_add_new((com.github.unidbg.arm.backend.unicorn.CodeHook) (u, address, size, user) -> {
+                if (address == sentinelLr || address == codeEnd) { u.emu_stop(); return; }
+                insnsExecuted.incrementAndGet();
+            }, 1L, 0L, null);
+            uc.emu_start(isThumb ? (baseAddress | 1L) : baseAddress, sentinelLr, timeoutMs * 1000L, maxInstructions);
 
             JsonObject regsOut = new JsonObject();
-            long retVal;
-            if (isArm64) {
-                for (int i = 0; i < 8; i++) {
-                    long v = uc.reg_read(ARM64_X_REGS[i]);
-                    regsOut.addProperty("x" + i, String.format("0x%x", v));
-                }
-                regsOut.addProperty("sp", String.format("0x%x", uc.reg_read(Arm64Const.UC_ARM64_REG_SP)));
-                regsOut.addProperty("lr", String.format("0x%x", uc.reg_read(Arm64Const.UC_ARM64_REG_X30)));
-                regsOut.addProperty("pc", String.format("0x%x", uc.reg_read(Arm64Const.UC_ARM64_REG_PC)));
-                retVal = uc.reg_read(Arm64Const.UC_ARM64_REG_X0);
-            } else {
-                for (int i = 0; i < 4; i++) {
-                    long v = uc.reg_read(ARM32_R_REGS[i]) & 0xFFFFFFFFL;
-                    regsOut.addProperty("r" + i, String.format("0x%x", v));
-                }
-                regsOut.addProperty("sp", String.format("0x%x", uc.reg_read(ArmConst.UC_ARM_REG_SP) & 0xFFFFFFFFL));
-                regsOut.addProperty("lr", String.format("0x%x", uc.reg_read(ArmConst.UC_ARM_REG_LR) & 0xFFFFFFFFL));
-                regsOut.addProperty("pc", String.format("0x%x", uc.reg_read(ArmConst.UC_ARM_REG_PC) & 0xFFFFFFFFL));
-                retVal = uc.reg_read(ArmConst.UC_ARM_REG_R0) & 0xFFFFFFFFL;
+            long mask = isArm64 ? -1L : 0xFFFFFFFFL;
+            int regCnt = isArm64 ? 8 : 4;
+            for (int i = 0; i < regCnt; i++) {
+                regsOut.addProperty((isArm64 ? "x" : "r") + i, hex(uc.reg_read(isArm64 ? ARM64_X_REGS[i] : ARM32_R_REGS[i]) & mask));
             }
+            regsOut.addProperty("sp", hex(uc.reg_read(isArm64 ? Arm64Const.UC_ARM64_REG_SP : ArmConst.UC_ARM_REG_SP) & mask));
+            regsOut.addProperty("lr", hex(uc.reg_read(isArm64 ? Arm64Const.UC_ARM64_REG_X30 : ArmConst.UC_ARM_REG_LR) & mask));
+            regsOut.addProperty("pc", hex(uc.reg_read(isArm64 ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC) & mask));
+            long retVal = uc.reg_read(isArm64 ? Arm64Const.UC_ARM64_REG_X0 : ArmConst.UC_ARM_REG_R0) & mask;
 
             JsonArray outBuffersJson = new JsonArray();
             for (SnippetOutBuf ob : outBufSpecs) {
-                byte[] bufData = uc.mem_read(ob.addr(), ob.size());
                 JsonObject obObj = new JsonObject();
                 obObj.addProperty("index", ob.index());
-                obObj.addProperty("addr", String.format("0x%x", ob.addr()));
+                obObj.addProperty("addr", hex(ob.addr()));
                 obObj.addProperty("size", ob.size());
-                obObj.addProperty("hex", bytesToHex(bufData));
+                obObj.addProperty("hex", bytesToHex(uc.mem_read(ob.addr(), ob.size())));
                 outBuffersJson.add(obObj);
             }
 
             JsonArray readMemJson = new JsonArray();
             if (hasNonNull(spec, "read_memory") && spec.get("read_memory").isJsonArray()) {
                 JsonArray reqArr = spec.getAsJsonArray("read_memory");
-                int count = Math.min(reqArr.size(), MAX_READ_MEMORY_ENTRIES);
-                for (int i = 0; i < count; i++) {
+                for (int i = 0; i < Math.min(reqArr.size(), MAX_READ_MEMORY_ENTRIES); i++) {
                     JsonElement el = reqArr.get(i);
                     JsonObject item = new JsonObject();
                     if (el == null || !el.isJsonObject()) {
                         item.addProperty("status", "error");
                         item.addProperty("error", "read_memory[" + i + "] must be a JSON object");
-                        readMemJson.add(item);
-                        continue;
-                    }
-                    JsonObject req = el.getAsJsonObject();
-                    try {
-                        long va = parseAddressOrLong(req.get("address"));
-                        JsonElement szEl = hasNonNull(req, "size") ? req.get("size") : req.get("length");
-                        int sz = (int) clamp(parseAddressOrLong(szEl), 1L, MAX_READ_MEMORY_BYTES);
-                        item.addProperty("address", String.format("0x%x", va));
-                        item.addProperty("size", sz);
-                        byte[] data = uc.mem_read(va, sz);
-                        item.addProperty("status", "ok");
-                        item.addProperty("data_hex", bytesToHex(data));
-                        item.addProperty("data_b64", Base64.getEncoder().encodeToString(data));
-                    } catch (Throwable rmErr) {
-                        item.addProperty("status", "error");
-                        item.addProperty("error", safeMsg(rmErr));
+                    } else {
+                        JsonObject req = el.getAsJsonObject();
+                        try {
+                            long va = parseAddressOrLong(req.get("address"));
+                            int sz = (int) clamp(parseAddressOrLong(hasNonNull(req, "size") ? req.get("size") : req.get("length")), 1L, MAX_READ_MEMORY_BYTES);
+                            item.addProperty("address", hex(va));
+                            item.addProperty("size", sz);
+                            byte[] data = uc.mem_read(va, sz);
+                            item.addProperty("status", "ok");
+                            item.addProperty("data_hex", bytesToHex(data));
+                            item.addProperty("data_b64", Base64.getEncoder().encodeToString(data));
+                        } catch (Throwable rmErr) {
+                            item.addProperty("status", "error");
+                            item.addProperty("error", safeMsg(rmErr));
+                        }
                     }
                     readMemJson.add(item);
                 }
@@ -7128,9 +3669,9 @@ public class UniversalHarness {
             resp.addProperty("status", "ok");
             resp.addProperty("action", "snippet");
             resp.addProperty("arch", arch);
-            resp.addProperty("base_address", String.format("0x%x", baseAddress));
+            resp.addProperty("base_address", hex(baseAddress));
             resp.addProperty("instructions_executed", insnsExecuted.get());
-            resp.addProperty("ret_hex", String.format("0x%x", retVal));
+            resp.addProperty("ret_hex", hex(retVal));
             resp.add("registers_out", regsOut);
             resp.add("out_buffers", outBuffersJson);
             resp.add("read_memory", readMemJson);
@@ -7142,173 +3683,100 @@ public class UniversalHarness {
         } catch (Throwable t) {
             return errorResponse("sample_fault", "Snippet execution failed: " + safeMsg(t), startNs);
         } finally {
-            if (uc != null) {
-                try {
-                    uc.closeAll();
-                } catch (Throwable ignored) {
-                }
-            }
+            if (uc != null) { try { uc.closeAll(); } catch (Throwable ignored) {} }
         }
     }
 
-    private static long snippetChooseNonOverlapping(
-            long preferred, long fallback, long otherBase, long otherSize, long thisSize
-    ) {
-        long prefEnd = preferred + thisSize;
-        long otherEnd = otherBase + otherSize;
-        boolean overlaps = Long.compareUnsigned(preferred, otherEnd) < 0
-                && Long.compareUnsigned(otherBase, prefEnd) < 0;
-        return overlaps ? fallback : preferred;
+    private static long snippetChooseNonOverlapping(long preferred, long fallback, long otherBase, long otherSize, long thisSize) {
+        return (Long.compareUnsigned(preferred, otherBase + otherSize) < 0
+                && Long.compareUnsigned(otherBase, preferred + thisSize) < 0) ? fallback : preferred;
     }
 
-    private static void snippetEnsureMapped(
-            com.github.unidbg.arm.backend.unicorn.Unicorn uc,
-            Set<Long> mappedPages,
-            long startVa,
-            long length,
-            int perms
-    ) {
-        if (length <= 0L) {
-            return;
-        }
+    private static void snippetEnsureMapped(com.github.unidbg.arm.backend.unicorn.Unicorn uc, Set<Long> mappedPages, long startVa, long length, int perms) {
+        if (length <= 0L) return;
         long startPage = startVa & -SNIPPET_PAGE_SIZE;
         long endPage = (startVa + length + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
         for (long page = startPage; Long.compareUnsigned(page, endPage) < 0; page += SNIPPET_PAGE_SIZE) {
-            if (mappedPages.add(page)) {
-                uc.mem_map(page, SNIPPET_PAGE_SIZE, perms);
-            }
+            if (mappedPages.add(page)) uc.mem_map(page, SNIPPET_PAGE_SIZE, perms);
         }
     }
 
     private static long snippetHeapAlloc(long[] cursor, long heapEnd, int size) {
         int aligned = Math.max(16, (size + 15) & ~15);
         long ptr = cursor[0];
-        if (ptr + aligned > heapEnd) {
-            throw new IllegalArgumentException("Snippet call_args scratch heap exhausted (max 1MB)");
-        }
+        if (ptr + aligned > heapEnd) throw new IllegalArgumentException("Snippet call_args scratch heap exhausted (max 1MB)");
         cursor[0] = ptr + aligned;
         return ptr;
     }
 
+    private static long snippetAllocCstr(com.github.unidbg.arm.backend.unicorn.Unicorn uc, long[] cursor, long heapEnd, String s, String type, JsonObject mat) {
+        byte[] raw = s.getBytes(StandardCharsets.UTF_8);
+        byte[] cstr = Arrays.copyOf(raw, raw.length + 1);
+        long ptr = snippetHeapAlloc(cursor, heapEnd, cstr.length);
+        uc.mem_write(ptr, cstr);
+        mat.addProperty("type", type);
+        mat.addProperty("addr", hex(ptr));
+        mat.addProperty("size", cstr.length);
+        return ptr;
+    }
+
     private static long snippetMaterializeArg(
-            com.github.unidbg.arm.backend.unicorn.Unicorn uc,
-            JsonElement el,
-            int index,
-            boolean isArm64,
-            long[] heapCursor,
-            long heapEnd,
-            List<SnippetOutBuf> outBufSpecs,
-            JsonArray materialized
-    ) {
+            com.github.unidbg.arm.backend.unicorn.Unicorn uc, JsonElement el, int index, boolean isArm64,
+            long[] heapCursor, long heapEnd, List<SnippetOutBuf> outBufSpecs, JsonArray materialized) {
         JsonObject mat = new JsonObject();
         mat.addProperty("index", index);
+        long result;
         if (el == null || el.isJsonNull()) {
-            mat.addProperty("type", "null");
-            mat.addProperty("value", "0x0");
-            materialized.add(mat);
-            return 0L;
-        }
-        if (el.isJsonPrimitive()) {
+            mat.addProperty("type", "null"); mat.addProperty("value", "0x0");
+            result = 0L;
+        } else if (el.isJsonPrimitive()) {
             JsonPrimitive prim = el.getAsJsonPrimitive();
             if (prim.isBoolean()) {
-                long v = prim.getAsBoolean() ? 1L : 0L;
-                mat.addProperty("type", "int");
-                mat.addProperty("value", String.format("0x%x", v));
-                materialized.add(mat);
-                return v;
+                result = prim.getAsBoolean() ? 1L : 0L;
+                mat.addProperty("type", "int"); mat.addProperty("value", hex(result));
+            } else if (prim.isNumber()) {
+                result = parseJsonIntegral(prim);
+                mat.addProperty("type", isArm64 ? "long" : "int"); mat.addProperty("value", hex(result));
+            } else {
+                result = snippetAllocCstr(uc, heapCursor, heapEnd, prim.getAsString(), "cstr", mat);
             }
-            if (prim.isNumber()) {
-                long v = parseJsonIntegral(prim);
-                mat.addProperty("type", isArm64 ? "long" : "int");
-                mat.addProperty("value", String.format("0x%x", v));
-                materialized.add(mat);
-                return v;
-            }
-            byte[] raw = prim.getAsString().getBytes(StandardCharsets.UTF_8);
-            byte[] cstr = Arrays.copyOf(raw, raw.length + 1);
-            long ptr = snippetHeapAlloc(heapCursor, heapEnd, cstr.length);
-            uc.mem_write(ptr, cstr);
-            mat.addProperty("type", "cstr");
-            mat.addProperty("addr", String.format("0x%x", ptr));
-            mat.addProperty("size", cstr.length);
-            materialized.add(mat);
-            return ptr;
-        }
-        if (el.isJsonObject()) {
+        } else if (el.isJsonObject()) {
             JsonObject obj = el.getAsJsonObject();
             String type = getString(obj, "type", "").toLowerCase(Locale.ROOT);
-            switch (type) {
-                case "null":
-                    mat.addProperty("type", "null");
-                    mat.addProperty("value", "0x0");
-                    materialized.add(mat);
-                    return 0L;
-                case "int":
-                case "int32":
-                case "long":
-                case "int64":
-                case "ptr": {
+            result = switch (type) {
+                case "null" -> { mat.addProperty("type", "null"); mat.addProperty("value", "0x0"); yield 0L; }
+                case "int", "int32", "long", "int64", "ptr" -> {
                     long v = hasNonNull(obj, "value") ? parseAddressOrLong(obj.get("value")) : 0L;
-                    mat.addProperty("type", type);
-                    mat.addProperty("value", String.format("0x%x", v));
-                    materialized.add(mat);
-                    return v;
+                    mat.addProperty("type", type); mat.addProperty("value", hex(v));
+                    yield v;
                 }
-                case "str":
-                case "cstr":
-                case "cstring": {
-                    String s = getString(obj, "value", "");
-                    byte[] raw = s.getBytes(StandardCharsets.UTF_8);
-                    byte[] cstr = Arrays.copyOf(raw, raw.length + 1);
-                    long ptr = snippetHeapAlloc(heapCursor, heapEnd, cstr.length);
-                    uc.mem_write(ptr, cstr);
-                    mat.addProperty("type", type);
-                    mat.addProperty("addr", String.format("0x%x", ptr));
-                    mat.addProperty("size", cstr.length);
-                    materialized.add(mat);
-                    return ptr;
-                }
-                case "buffer":
-                case "bytes":
-                case "hex":
-                case "base64": {
+                case "str", "cstr", "cstring" -> snippetAllocCstr(uc, heapCursor, heapEnd, getString(obj, "value", ""), type, mat);
+                case "buffer", "bytes", "hex", "base64" -> {
                     byte[] data = extractByteArg(obj);
                     long ptr = snippetHeapAlloc(heapCursor, heapEnd, Math.max(1, data.length));
-                    if (data.length > 0) {
-                        uc.mem_write(ptr, data);
-                    }
-                    mat.addProperty("type", type);
-                    mat.addProperty("addr", String.format("0x%x", ptr));
-                    mat.addProperty("size", data.length);
-                    materialized.add(mat);
-                    return ptr;
+                    if (data.length > 0) uc.mem_write(ptr, data);
+                    mat.addProperty("type", type); mat.addProperty("addr", hex(ptr)); mat.addProperty("size", data.length);
+                    yield ptr;
                 }
-                case "out_buf": {
+                case "out_buf" -> {
                     byte[] prefill = extractByteArg(obj);
                     int size = hasNonNull(obj, "size") ? (int) parseAddressOrLong(obj.get("size")) : prefill.length;
-                    if (size <= 0 || size > MAX_OUT_BUF_BYTES) {
-                        throw new IllegalArgumentException("out_buf.size must be 1.." + MAX_OUT_BUF_BYTES);
-                    }
-                    if (prefill.length > size) {
-                        size = prefill.length;
-                    }
+                    if (size <= 0 || size > MAX_OUT_BUF_BYTES) throw new IllegalArgumentException("out_buf.size must be 1.." + MAX_OUT_BUF_BYTES);
+                    if (prefill.length > size) size = prefill.length;
                     long ptr = snippetHeapAlloc(heapCursor, heapEnd, size);
                     byte[] init = new byte[size];
-                    if (prefill.length > 0) {
-                        System.arraycopy(prefill, 0, init, 0, prefill.length);
-                    }
+                    if (prefill.length > 0) System.arraycopy(prefill, 0, init, 0, prefill.length);
                     uc.mem_write(ptr, init);
                     outBufSpecs.add(new SnippetOutBuf(index, ptr, size));
-                    mat.addProperty("type", "out_buf");
-                    mat.addProperty("addr", String.format("0x%x", ptr));
-                    mat.addProperty("size", size);
-                    materialized.add(mat);
-                    return ptr;
+                    mat.addProperty("type", "out_buf"); mat.addProperty("addr", hex(ptr)); mat.addProperty("size", size);
+                    yield ptr;
                 }
-                default:
-                    throw new IllegalArgumentException("Unsupported snippet arg type: " + type);
-            }
+                default -> throw new IllegalArgumentException("Unsupported snippet arg type: " + type);
+            };
+        } else {
+            throw new IllegalArgumentException("Unsupported snippet call_args element at index " + index);
         }
-        throw new IllegalArgumentException("Unsupported snippet call_args element at index " + index);
+        materialized.add(mat);
+        return result;
     }
 }

@@ -561,15 +561,42 @@ def _is_unconditional_terminator(mn: str, ops: str) -> bool:
     return mn in {"ldr", "ldr.w", "mov", "mov.w"} and low.split(",", 1)[0].strip() == "pc"
 
 
+def _is_prologue_or_returning_fn(collected: list[tuple[int, int, Any]]) -> bool:
+    if len(collected) < 2:
+        return False
+    try:
+        mn0, ops0 = _insn_mnemonic_ops(collected[0][2])
+    except Exception:
+        mn0, ops0 = "", ""
+    low0 = ops0.strip().lower()
+    if mn0 in {"pacibsp", "paciasp", "bti", "stp", "endbr64", "endbr32", "push", "stmdb", "stmfd"}:
+        return True
+    if mn0 == "sub" and low0.startswith(("sp", "rsp", "esp")):
+        return True
+    if mn0 in {"str", "stur"} and "sp" in low0:
+        return True
+    try:
+        mn_last, ops_last = _insn_mnemonic_ops(collected[-1][2])
+    except Exception:
+        mn_last, ops_last = "", ""
+    low_last = ops_last.strip().lower()
+    if mn_last in _SYNTH_RET_MNEMONICS or (mn_last == "bx" and low_last == "lr"):
+        return True
+    return mn_last in {"pop", "ldmia", "ldmfd", "ldm"} and "pc" in low_last
+
+
 def _synthesize_readonly_function(
     workspace: Any, api: Any, program: Any, program_id: str, target_addr: Any, *,
     requested_address: str, max_chars: int, trampoline_hops: list[dict[str, str]] | None = None,
+    require_function_like: bool = False,
 ) -> dict[str, Any] | None:
     target_va = _addr_int(target_addr) if target_addr is not None else None
-    if target_va is None or not _block_exec_ok(program, target_addr, allow_no_memory=True)[0]:
+    if target_va is None:
         return None
     catalog = _safe_call(workspace, "load_seed_catalog", program_id)
     seed = catalog.lookup_enclosing(target_va) if catalog is not None else None
+    if not _block_exec_ok(program, target_addr, allow_no_memory=(not require_function_like or seed is not None))[0]:
+        return None
     synth_start_va, synth_start_addr, seed_end_incl, has_seed = target_va, target_addr, None, False
     if seed is not None:
         s_entry = int(seed.entry)
@@ -627,6 +654,8 @@ def _synthesize_readonly_function(
         cur_va += ins_len
 
     if not collected:
+        return None
+    if require_function_like and not has_seed and not _is_prologue_or_returning_fn(collected):
         return None
     resolve_sym, resolve_str, arch_name = _micro_resolvers(api, program, synth_start_addr, synth_start_va)
     try:
@@ -961,6 +990,63 @@ def _build_degraded_skeleton(
     }
 
 
+def _suggest_slice_addresses(
+    function: Any, horizon: dict[str, Any] | None, insns: list[dict[str, str]] | None = None, *, max_slices: int = 8
+) -> tuple[list[str], list[dict[str, str]]]:
+    hints: list[dict[str, str]] = []
+    seen: set[int] = set()
+
+    def _add(va: int | None, reason: str, preview: str = "") -> None:
+        if va is None or va in seen or len(hints) >= max_slices:
+            return
+        seen.add(va)
+        entry: dict[str, str] = {"address": f"0x{va:x}", "reason": reason}
+        if preview:
+            entry["preview"] = preview[:80]
+        hints.append(entry)
+
+    ep_va = _addr_int(_safe_call(function, "getEntryPoint")) if function is not None else None
+    _add(ep_va, "entry")
+    h_insns = _safe_list((horizon or {}).get("instructions"))
+    call_cands: list[tuple[int, str]] = []
+    block_cands: list[tuple[int, str]] = []
+    all_pts: list[tuple[int, str]] = []
+    prev_was_branch = False
+    for ins in h_insns:
+        va = _addr_int(_safe_call(ins, "getAddress") or _safe_call(ins, "getMinAddress"))
+        if va is None:
+            continue
+        text = str(ins).strip()
+        all_pts.append((va, text))
+        try:
+            mn, ops = _insn_mnemonic_ops(ins)
+        except Exception:
+            mn, ops = "", ""
+        if prev_was_branch:
+            block_cands.append((va, text))
+        is_call = bool(_safe_call(_safe_call(ins, "getFlowType"), "isCall")) or mn in _CALL_MNEMONIC_SET
+        if is_call:
+            call_cands.append((va, text))
+        prev_was_branch = (
+            mn in _TRAMPOLINE_BRANCH_MNEMONICS or mn in _COND_BRANCH_MNEMONICS
+            or mn in _HORIZON_INDIRECT_MNEMONICS or (mn.startswith("b.") and len(mn) > 2)
+        )
+        if not prev_was_branch and (br := _extract_local_branch_target_va(ins, mn, ops)) is not None:
+            block_cands.append((br, ""))
+    for va, text in call_cands:
+        _add(va, "call_site", text)
+    for va, text in block_cands:
+        _add(va, "branch_target", text)
+    if len(hints) < max_slices and all_pts:
+        step = max(1, len(all_pts) // max(1, max_slices - len(hints) + 1))
+        for idx in range(0, len(all_pts), step):
+            _add(all_pts[idx][0], "sample", all_pts[idx][1])
+    if not hints and insns:
+        for item in insns[:max_slices]:
+            _add(_addr_int(item.get("address")), "sample", str(item.get("text") or ""))
+    return [h["address"] for h in hints], hints
+
+
 def _skeleton_next_step(entry_point: str, registry: Any) -> str:
     steps = [
         f"inspect(kind='deobfuscate', target='{entry_point}') 恢复真实 CFG/跳表",
@@ -1012,7 +1098,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         want_micro_slice = slice_addresses is not None or hot_path_pcs is not None
         if want_micro_slice and not slice_addresses and not hot_path_pcs:
             raise ToolInputError("slice_addresses 或 hot_path_pcs 至少需要提供一个目标地址")
-        should_synthesize = bool(force) if auto_synthesize is None else bool(auto_synthesize)
+        should_synthesize = True if auto_synthesize is None else bool(auto_synthesize)
+        strict_auto_synth = auto_synthesize is None and not force
         deadline = time.monotonic() + float(timeout_seconds)
         api = workspace.get(program_id)
         program, target_addr = api.getCurrentProgram(), _address(api, address)
@@ -1061,19 +1148,15 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             addr_int = _parse_addr_int(address)
             if addr_int is None:
                 addr_int = _addr_int(target_addr)
+            seed_readonly_blocked = False
             if addr_int is not None and callable(materialize_fn := getattr(workspace, "materialize_seed_function", None)) and auto_synthesize is not True:
                 if callable(seed_checker := getattr(workspace, "needs_seed_materialization", None)):
                     if bool(seed_checker(program_id, address)):
                         function = materialize_fn(program_id, addr_int)
-                    elif not should_synthesize and not force:
+                    elif not force:
                         catalog = _safe_call(workspace, "load_seed_catalog", program_id)
                         if catalog is not None and catalog.lookup_enclosing(addr_int) is not None:
-                            reason = _uncreated_function_preview(program, target_addr)
-                            raise ToolInputError(
-                                f"地址未包含在函数中：{address}{reason}"
-                                "（检测到种子函数，但当前为只读并发锁，禁止就地物化；"
-                                "请先使用 edit(action='function_create', args={'address': ...}) 或重新分析）"
-                            )
+                            seed_readonly_blocked = True
                 else:
                     function = materialize_fn(program_id, addr_int)
             if function is None:
@@ -1082,9 +1165,10 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                         if (synthesized := _synthesize_readonly_function(
                             workspace, api, program, program_id, cand_addr,
                             requested_address=address, max_chars=max_chars, trampoline_hops=cand_hops,
+                            require_function_like=strict_auto_synth,
                         )) is not None:
                             return synthesized
-                if force or should_synthesize:
+                if force or auto_synthesize is True:
                     insns, target_str = _collect_pseudo_fallback_disassembly(program, target_addr), str(target_addr)
                     return _with_hops(
                         {
@@ -1100,14 +1184,23 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                         trampoline_tail_hops,
                     )
                 reason = _uncreated_function_preview(program, target_addr)
+                if seed_readonly_blocked:
+                    raise ToolInputError(
+                        f"地址未包含在函数中：{address}{reason}"
+                        "（检测到种子函数，但当前为只读并发锁，禁止就地物化；"
+                        "请先使用 edit(action='function_create', args={'address': ...}) 或重新分析）"
+                    )
                 raise ToolInputError(f"地址未包含在函数中：{address}{reason}")
 
         identity = _identity(function)
         if not force and (shield := _check_decompile_shield(workspace, program_id, function, identity)) is not None:
+            shield_horizon = _collect_function_horizon_instructions(program, function, max_instructions=_SKELETON_MAX_SCAN_INSNS)
+            slice_addrs, slice_blocks = _suggest_slice_addresses(function, shield_horizon)
             return _with_hops(
                 {
                     **identity, "c": "", "truncated": False, **_status_fields("shielded", degraded=True, shielded=True),
-                    "decompile_guard": shield.to_dict(), "degraded_skeleton": _build_degraded_skeleton(program, function),
+                    "decompile_guard": shield.to_dict(), "degraded_skeleton": _build_degraded_skeleton(program, function, horizon=shield_horizon),
+                    "suggested_slice_addresses": slice_addrs, "suggested_slice_blocks": slice_blocks,
                     "next_step": _skeleton_next_step(identity["entry_point"], registry),
                     "recommended_action": shield.recommended_action,
                     "next_step_hint": (
@@ -1201,13 +1294,15 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 truncated_flag.append(True)
             is_timed_out, is_empty_c = reason_code == "decompile_timed_out", reason_code == "empty_c_fallback"
             status = "decompile_timed_out" if is_timed_out else "empty_c_fallback" if is_empty_c else "degraded_fallback"
+            slice_addrs, slice_blocks = _suggest_slice_addresses(function, horizon, insns)
             degraded_payload: dict[str, Any] = {
                 **identity, "function_name": identity["name"], "address": identity["entry_point"],
                 "c": "", "code": "", "truncated": bool(truncated_flag),
                 **_status_fields(status, degraded=True, timed_out=is_timed_out, empty_c=is_empty_c, objc=messages_resolved),
                 "decompile_error": str(exc), "disassembly": insns, "disassembly_source": fallback_source,
                 "instruction_count": len(insns), "disassembly_truncated": bool(truncated_flag),
-                "degraded_skeleton": skeleton, "next_step": _skeleton_next_step(identity["entry_point"], registry),
+                "degraded_skeleton": skeleton, "suggested_slice_addresses": slice_addrs,
+                "suggested_slice_blocks": slice_blocks, "next_step": _skeleton_next_step(identity["entry_point"], registry),
                 "next_step_hint": _DECOMPILE_FALLBACK_HINT,
             }
             if is_timed_out:

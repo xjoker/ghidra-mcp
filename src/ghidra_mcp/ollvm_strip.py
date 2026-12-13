@@ -12,8 +12,8 @@ from typing import Any
 
 _MASK32, _MASK64, _SIGN64, _MOD64 = 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 1 << 63, 1 << 64
 
-_HEX_RE = re.compile(r"(?:^|[^0-9a-zA-Z_])#?(-?0x[0-9a-fA-F]+)(?:$|[^0-9a-fA-F])")
-_PLAIN_INT_RE = re.compile(r"^#?(-?(?:0x[0-9a-fA-F]+|\d+))$")
+_HEX_RE = re.compile(r"(?:^|[^0-9a-zA-Z_])#?(-?0[xX][0-9a-fA-F]+)(?:$|[^0-9a-fA-F])")
+_PLAIN_INT_RE = re.compile(r"^#?(-?(?:0[xX][0-9a-fA-F]+|\d+))$")
 _DAT_ADDR_RE = re.compile(r"\b(?:DAT|LAB|FUN|PTR)_([0-9a-fA-F]{4,16})\b")
 _ARM_REG_RE = re.compile(r"^([wx])(\d{1,2}|zr)$", re.IGNORECASE)
 _ARM32_REG_RE = re.compile(r"^r(\d{1,2})$", re.IGNORECASE)
@@ -415,12 +415,29 @@ def _parse_addr_token(token: str) -> int | None:
     return int(m.group(1), 16) if (m := _DAT_ADDR_RE.search(token)) is not None else None
 
 
-def _parse_shift(ops: list[str], start_idx: int) -> int:
-    for tok in ops[start_idx:]:
-        up = tok.strip().upper()
-        if up.startswith("LSL") and (v := _parse_int(up[3:].strip())) is not None:
+def _parse_shift(ops: list[str], start_idx: int) -> int | None:
+    if start_idx >= len(ops):
+        return 0
+    if len(ops) - start_idx > 1:
+        return None
+    raw = ops[start_idx].strip()
+    if not raw:
+        return 0
+    up = raw.upper()
+    if up.startswith("LSL"):
+        rest = raw[3:].strip()
+        if rest and (v := _parse_int(rest)) is not None and 0 <= v <= 63:
             return v
-    return 0
+        return None
+    for kw in ("UXTW", "SXTW", "SXTX", "UXTX"):
+        if up.startswith(kw):
+            rest = raw[len(kw) :].strip()
+            if not rest:
+                return 0
+            if (v := _parse_int(rest)) is not None and 0 <= v <= 4:
+                return v
+            return None
+    return None
 
 
 def _detect_arch(blocks: Sequence[BasicBlockNode]) -> str:
@@ -568,7 +585,7 @@ def _parse_branch_target(insn: InstructionNode, successors: Sequence[int]) -> in
     return successors[0] if len(successors) == 1 else None
 
 
-def _parse_indexed_mem_operand(operand: str, *, arch: str = "arm64") -> tuple[str | None, str | None, int | None, int]:
+def _parse_indexed_mem_operand(operand: str, *, arch: str = "arm64") -> tuple[str | None, str | None, int | None, int | None]:
     s = _strip_ptr_prefix(operand)
     if not (s.startswith("[") and s.endswith("]")):
         return None, None, None, 0
@@ -581,14 +598,20 @@ def _parse_indexed_mem_operand(operand: str, *, arch: str = "arm64") -> tuple[st
         return base, None, imm, 0
     if (idx_reg := _canon_reg(parts[1], arch=arch)) is None:
         return base, None, None, 0
-    shift = 0
+    shift: int | None = 0
     if len(parts) >= 3:
-        ext_tok = parts[2].strip().upper()
-        for kw in ("LSL", "SXTW", "UXTW", "SXTX"):
-            if ext_tok.startswith(kw):
-                if (rest := ext_tok[len(kw) :].strip()) and (ps := _parse_int(rest)) is not None and 0 <= ps <= 4:
-                    shift = ps
-                break
+        shift = None
+        if len(parts) == 3:
+            raw_ext = parts[2].strip()
+            up_ext = raw_ext.upper()
+            for kw in ("LSL", "SXTW", "UXTW", "SXTX", "UXTX"):
+                if up_ext.startswith(kw):
+                    rest = raw_ext[len(kw) :].strip()
+                    if not rest:
+                        shift = 0 if kw != "LSL" else None
+                    elif (ps := _parse_int(rest)) is not None and 0 <= ps <= 4:
+                        shift = ps
+                    break
     return base, idx_reg, None, shift
 
 
@@ -755,7 +778,10 @@ def _analyze_switch_block(
             mask = _MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32
             if (imm := _insn_operand_scalar(insn, 1, ops[1])) is not None:
                 shift = _parse_shift(ops, 2)
-                if mn == "MOVK":
+                if shift is None:
+                    reg_consts.pop(dst, None)
+                    reg_from_slot.pop(dst, None)
+                elif mn == "MOVK":
                     reg_consts[dst] = _eval_movk(reg_consts.get(dst, 0), imm, shift, mask)
                 else:
                     reg_consts[dst] = ((~(imm << shift)) if mn == "MOVN" else (imm << shift)) & mask
@@ -950,8 +976,10 @@ def _eval_block_local(
             imm = _insn_operand_scalar(insn, 1, ops[1])
             if imm is not None or _is_zero_reg(ops[1]):
                 _kill(dst)
-                reg_vals[dst] = 0 if imm is None else ((imm << _parse_shift(ops, 2)) & mask)
-                reg_defs[dst] = {idx}
+                shift = 0 if imm is None else _parse_shift(ops, 2)
+                if shift is not None:
+                    reg_vals[dst] = 0 if imm is None else ((imm << shift) & mask)
+                    reg_defs[dst] = {idx}
             elif (src := _canon_reg(ops[1], arch=arch)) is not None and src in reg_vals:
                 reg_vals[dst], reg_defs[dst] = reg_vals[src], set(reg_defs.get(src, set())) | {idx}
                 for d in (reg_guard, reg_addr):
@@ -967,7 +995,9 @@ def _eval_block_local(
             dst, imm = _canon_reg(ops[0], arch=arch), _insn_operand_scalar(insn, 1, ops[1])
             if dst is not None and imm is not None:
                 mask, shift = (_MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32), _parse_shift(ops, 2)
-                if mn == "MOVN":
+                if shift is None:
+                    _kill(dst)
+                elif mn == "MOVN":
                     _kill(dst)
                     reg_vals[dst], reg_defs[dst] = (~(imm << shift)) & mask, {idx}
                     _mark_state(dst, idx, reg_vals[dst])
@@ -1173,15 +1203,20 @@ class _SymBlockState:
     reg_table_load: dict[str, _TableLoadExpr]
     slot_vals: dict[str, int | _CondState]
     killed_regs: set[str]
+    unresolved_reasons: dict[str, str]
 
     @classmethod
     def empty(cls) -> _SymBlockState:
-        return cls({}, {}, {}, {}, {}, set())
+        return cls({}, {}, {}, {}, {}, set(), {})
 
-    def kill(self, rk: str | None, *, mark_killed: bool = False) -> None:
+    def kill(self, rk: str | None, *, mark_killed: bool = False, reason: str | None = None) -> None:
         if rk is not None:
             for d in (self.reg_addr, self.reg_vals, self.reg_indexed_ptr, self.reg_table_load):
                 d.pop(rk, None)
+            if reason is not None:
+                self.unresolved_reasons[rk] = reason
+            else:
+                self.unresolved_reasons.pop(rk, None)
             if mark_killed:
                 self.killed_regs.add(rk)
 
@@ -1190,6 +1225,7 @@ class _SymBlockState:
         if val is not None:
             target_dict[dst] = val
             self.killed_regs.discard(dst)
+            self.unresolved_reasons.pop(dst, None)
 
     def base_addr_of(self, reg: str | None) -> int | None:
         if reg is None:
@@ -1316,6 +1352,9 @@ def _step_block_sym_state(
                     val = ((base_cur & 0xFFFF) | ((imm & 0xFFFF) << 16)) & _MASK32
                 else:
                     mask, sh = (_MASK64 if _is_64bit_reg(ops[0]) else _MASK32), _parse_shift(ops, 2)
+                    if sh is None:
+                        state.kill(dst, mark_killed=True, reason="unresolved_shift_expression")
+                        continue
                     val = (~(imm << sh)) & mask if mn == "MOVN" else _eval_movk(base_cur, imm, sh, mask)
                 state.set_field(dst, state.reg_vals, val)
             continue
@@ -1324,13 +1363,17 @@ def _step_block_sym_state(
                 continue
             mask = _MASK64 if _is_64bit_reg(ops[0]) else _MASK32
             if (imm := _parse_int(ops[1])) is not None:
-                state.set_field(dst, state.reg_vals, (imm << _parse_shift(ops, 2)) & mask)
+                if (sh := _parse_shift(ops, 2)) is None:
+                    state.kill(dst, mark_killed=True, reason="unresolved_shift_expression")
+                else:
+                    state.set_field(dst, state.reg_vals, (imm << sh) & mask)
             elif _is_zero_reg(ops[1]):
                 state.set_field(dst, state.reg_vals, 0)
             elif (src := _canon_reg(ops[1], arch=arch)) is not None:
                 copies = [(d, d.get(src)) for d in (state.reg_table_load, state.reg_addr, state.reg_vals, state.reg_indexed_ptr)]
                 has_any = any(v is not None for _, v in copies)
-                state.kill(dst, mark_killed=(not has_any and src in state.killed_regs))
+                src_reason = state.unresolved_reasons.get(src) if not has_any else None
+                state.kill(dst, mark_killed=(not has_any and src in state.killed_regs), reason=src_reason)
                 if has_any:
                     state.killed_regs.discard(dst)
                     for d, v in copies:
@@ -1382,6 +1425,9 @@ def _step_block_sym_state(
                 continue
             esize, signed = _LDR_SIZE_SIGN.get(mn.split(".", 1)[0], (8, False) if _is_64bit_arm_reg(ops[0]) else (4, False))
             br, ir, imm_off, ishift = _parse_indexed_mem_operand(ops[1], arch=arch)
+            if ishift is None:
+                state.kill(dst, mark_killed=True, reason="unresolved_shift_expression")
+                continue
             new_tl: _TableLoadExpr | None = None
             restored: int | _CondState | None = None
             if (tb := state.base_addr_of(br)) is not None:
@@ -1402,6 +1448,9 @@ def _step_block_sym_state(
         if mn in ("TBB", "TBH") and ops:
             if collect_branches:
                 br, ir, imm_off, ishift = _parse_indexed_mem_operand(ops[0], arch="arm32")
+                if ishift is None:
+                    events.append(_ObservedBranchEvent(insn.address, block.address, ops[0].strip().lower(), None, unresolved_reason="unresolved_shift_expression"))
+                    continue
                 tb = (insn.address + 4) if br == "r15" else state.base_addr_of(br)
                 tl = _TableLoadExpr(tb, 1 if mn == "TBB" else 2, False, state.reg_vals.get(ir) if ir is not None else imm_off, ishift if ishift > 0 else (1 if mn == "TBH" else 0), insn.address + 4, mn.lower()) if tb is not None else None
                 events.append(_ObservedBranchEvent(insn.address, block.address, ops[0].strip().lower(), tl, unresolved_reason=None if tl else "unknown_table_base"))
@@ -1409,6 +1458,12 @@ def _step_block_sym_state(
         if mn in ("ADD", "SUB", "EOR") and len(ops) >= 3:
             dst_tok, dst = ops[0].strip().lower(), _canon_reg(ops[0], arch=arch)
             lr, rr, rimm, shift = _canon_reg(ops[1], arch=arch), _canon_reg(ops[2], arch=arch), _parse_int(ops[2]), _parse_shift(ops, 3)
+            if shift is None:
+                if mn == "ADD" and dst_tok == "pc" and collect_branches:
+                    events.append(_ObservedBranchEvent(insn.address, block.address, "pc", None, unresolved_reason="unresolved_shift_expression"))
+                elif dst is not None:
+                    state.kill(dst, mark_killed=True, reason="unresolved_shift_expression")
+                continue
             if mn == "ADD" and lr in state.reg_addr and rimm is not None:
                 if dst is not None:
                     state.set_field(dst, state.reg_addr, (state.reg_addr[lr] + (rimm << shift)) & _MASK64)
@@ -1441,7 +1496,10 @@ def _step_block_sym_state(
                 elif (direct := state.base_addr_of(breg)) is not None:
                     events.append(_ObservedBranchEvent(insn.address, block.address, btok, None, direct_target=direct))
                 else:
-                    events.append(_ObservedBranchEvent(insn.address, block.address, btok, None, unresolved_reason="killed_by_call_or_overwrite" if (breg in state.killed_regs) else "unknown_target_register"))
+                    reason = (state.unresolved_reasons.get(breg) if breg is not None else None) or (
+                        "killed_by_call_or_overwrite" if (breg in state.killed_regs) else "unknown_target_register"
+                    )
+                    events.append(_ObservedBranchEvent(insn.address, block.address, btok, None, unresolved_reason=reason))
             continue
         if mn in _CALL_MNEMONICS:
             for rk in caller_saved:
@@ -1531,12 +1589,18 @@ def _resolve_table_load_targets(
             target = _apply_table_arithmetic(ev, tload.magic, tload.op)
             valid = is_valid_target(target)
             if not valid and tload.entry_size == 8:
-                dec = _try_decode_chained_fixup_target(int.from_bytes(raw, "little", signed=False), valid_ranges, image_base, is_valid_target=is_valid_target)
-                if dec is not None:
-                    if tload.op == "direct" or tload.magic is None:
+                raw_u64 = int.from_bytes(raw, "little", signed=False)
+                if tload.op == "direct" or tload.magic is None:
+                    dec = _try_decode_chained_fixup_target(raw_u64, valid_ranges, image_base, is_valid_target=is_valid_target)
+                    if dec is not None:
                         target, valid, used_fixup = dec, True, True
-                    elif tload.op in ("add", "sub", "base_add") and is_valid_target(sh := _apply_table_arithmetic(dec, tload.magic, tload.op)):
-                        target, valid, used_fixup = sh, True, True
+                elif tload.op in ("add", "sub", "base_add", "eor"):
+                    dec = _try_decode_chained_fixup_target(
+                        raw_u64, valid_ranges, image_base,
+                        is_valid_target=lambda cand: cand != 0 and is_valid_target(_apply_table_arithmetic(cand, tload.magic, tload.op)),
+                    )
+                    if dec is not None:
+                        target, valid, used_fixup = _apply_table_arithmetic(dec, tload.magic, tload.op), True, True
         if valid:
             results.append((target, off, cond))
             bad_streak = 0
@@ -1556,7 +1620,9 @@ def _analyze_indirect_branches(
     cand_blocks = [block_map[a] for a in ordered_addrs if _block_has_indirect_branch(block_map[a])]
     if not cand_blocks:
         return [], {}
-    ranges = [(min(b.address for b in blocks), max(b.end_address for b in blocks))] + [(int(lo), int(hi)) for lo, hi in (valid_target_ranges or ()) if hi > lo]
+    func_lo, func_hi = min(b.address for b in blocks), max(b.end_address for b in blocks)
+    nbr_pad = max(0x10000, (func_hi - func_lo) * 4)
+    ranges = [(func_lo, func_hi)] + [(int(lo), int(hi)) for lo, hi in (valid_target_ranges or ()) if hi > lo]
     is_arm32 = arch == "arm32"
 
     def _is_valid(t: int) -> bool:
@@ -1634,7 +1700,13 @@ def _analyze_indirect_branches(
                 chosen_tl.op if chosen_tl else ("direct" if targets else None),
                 targets, offsets, s_adv, s_reason, any_fixup,
             ))
-            ev_lbl = "inferred" if s_adv else "proved_complete"
+            outside_neighborhood = any(
+                (t not in block_map)
+                and not (is_arm32 and (t & ~1) in block_map)
+                and not (func_lo - nbr_pad <= t < func_hi + nbr_pad)
+                for t in targets
+            )
+            ev_lbl = "inferred" if (s_adv or any_adv or any_fixup or outside_neighborhood) else "proved_complete"
             if len(all_pairs) == 1:
                 t, _, c = all_pairs[0]
                 ibr_edges[blk.address].append(Edge(blk.address, t, "conditional" if c is not None else "resolved", c, None, "indirect_jump_table", "static_indirect_table", ev_lbl))

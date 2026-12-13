@@ -268,18 +268,18 @@ def _build_recording_facade() -> tuple[dict[str, Any], dict[str, str], list[tupl
 def test_files_accepts_top_level_paths_and_preserves_args_compat() -> None:
     handlers, descriptions, calls = _build_recording_facade()
 
-    # New top-level paths ergonomic form
+    # Top-level path ergonomic form
     res1 = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="extract",
         file_id="a" * 32,
-        paths=["Payload/App.app/App"],
+        path="Payload/App.app/App",
     )
     assert res1["kwargs"] == {"file_id": "a" * 32, "paths": ["Payload/App.app/App"]}
 
     # Existing args={...} form still works unchanged
     res2 = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="extract",
         file_id="a" * 32,
         args={"paths": ["Payload/App.app/Other"]},
@@ -288,19 +288,18 @@ def test_files_accepts_top_level_paths_and_preserves_args_compat() -> None:
 
     # Explicit args["paths"] wins when both are supplied
     res3 = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="extract",
         file_id="a" * 32,
-        paths=["ignored"],
+        path="ignored",
         args={"paths": ["from_args"]},
     )
     assert res3["kwargs"]["paths"] == ["from_args"]
     assert len(calls) == 3
 
-    # Description includes concise examples for list and extract
-    assert "action='list'" in descriptions["files"]
-    assert "action='extract'" in descriptions["files"]
-    assert "paths=" in descriptions["files"]
+    # Description documents file_list and extract actions
+    assert "file_list" in descriptions["workspace"]
+    assert "extract" in descriptions["workspace"]
 
 
 # ---------------------------------------------------------------------------
@@ -311,23 +310,23 @@ def test_files_accepts_top_level_paths_and_preserves_args_compat() -> None:
 def test_program_accepts_top_level_file_id_and_preserves_args_compat() -> None:
     handlers, descriptions, calls = _build_recording_facade()
 
-    # New top-level file_id ergonomic form
-    res1 = _call(handlers["program"], action="open", file_id="b" * 32)
+    # Top-level file_id ergonomic form
+    res1 = _call(handlers["workspace"], action="open", file_id="b" * 32)
     assert res1["kwargs"]["file_id"] == "b" * 32
 
     # Merging top-level file_id with additional args (e.g. analyze=False)
-    res2 = _call(handlers["program"], action="open", file_id="b" * 32, args={"analyze": False})
+    res2 = _call(handlers["workspace"], action="open", file_id="b" * 32, args={"analyze": False})
     assert res2["kwargs"]["file_id"] == "b" * 32
     assert res2["kwargs"]["analyze"] is False
 
     # Existing args={"file_id": ...} form still works unchanged
-    res3 = _call(handlers["program"], action="open", args={"file_id": "c" * 32})
+    res3 = _call(handlers["workspace"], action="open", args={"file_id": "c" * 32})
     assert res3["kwargs"]["file_id"] == "c" * 32
     assert len(calls) == 3
 
-    # Description includes concise examples for open and analysis_start
-    assert "action='open'" in descriptions["program"]
-    assert "action='analysis_start'" in descriptions["program"]
+    # Description documents open and analysis_start
+    assert "open" in descriptions["workspace"]
+    assert "analysis_start" in descriptions["workspace"]
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +579,7 @@ def test_xrefs_normalizes_target_from_args() -> None:
     handlers, _, _ = _build_recording_facade()
 
     res_addr = _call(
-        handlers["xrefs"],
+        handlers["inspect"],
         program_id="p1",
         kind="references",
         target=None,
@@ -589,7 +588,7 @@ def test_xrefs_normalizes_target_from_args() -> None:
     assert res_addr["kwargs"]["address"] == "0x1000"
 
     res_sym = _call(
-        handlers["xrefs"],
+        handlers["inspect"],
         program_id="p1",
         kind="references",
         target=None,
@@ -599,7 +598,7 @@ def test_xrefs_normalizes_target_from_args() -> None:
     assert "symbol" not in res_sym["kwargs"]
 
     res_objc = _call(
-        handlers["xrefs"],
+        handlers["inspect"],
         program_id="p1",
         kind="objc_xrefs",
         target=None,
@@ -619,22 +618,25 @@ def test_security_scan_normalizes_intuitive_category_aliases_and_deduplicates() 
 
     # Exact live prod patterns
     res1 = _call(
-        handlers["security_scan"],
+        handlers["inspect"],
         program_id="p1",
+        kind="security_scan",
         categories=["crypto", "keys", "weak_crypto"],
     )
     assert res1["kwargs"]["categories"] == ["crypto_constants", "weak_crypto", "secrets"]
 
     res2 = _call(
-        handlers["security_scan"],
+        handlers["inspect"],
         program_id="p1",
+        kind="security_scan",
         categories=["crypto_constants", "weak_algorithms", "keys"],
     )
     assert res2["kwargs"]["categories"] == ["crypto_constants", "weak_crypto", "secrets"]
 
     res3 = _call(
-        handlers["security_scan"],
+        handlers["inspect"],
         program_id="p1",
+        kind="security_scan",
         categories=["anti_debug", "crypto", "tls"],
     )
     assert res3["kwargs"]["categories"] == [
@@ -645,8 +647,9 @@ def test_security_scan_normalizes_intuitive_category_aliases_and_deduplicates() 
     ]
 
     res4 = _call(
-        handlers["security_scan"],
+        handlers["inspect"],
         program_id="p1",
+        kind="security_scan",
         categories=["keys", "urls", "crypto"],
     )
     assert res4["kwargs"]["categories"] == [
@@ -658,8 +661,9 @@ def test_security_scan_normalizes_intuitive_category_aliases_and_deduplicates() 
 
     # Case & hyphen normalization
     res5 = _call(
-        handlers["security_scan"],
+        handlers["inspect"],
         program_id="p1",
+        kind="security_scan",
         categories=["Anti-Debug", "SSL", "Jailbreak"],
     )
     assert res5["kwargs"]["categories"] == [
@@ -671,8 +675,9 @@ def test_security_scan_normalizes_intuitive_category_aliases_and_deduplicates() 
     # Unknown category raises crisp ToolInputError listing valid categories
     with pytest.raises(ToolInputError) as exc_info:
         _call(
-            handlers["security_scan"],
+            handlers["inspect"],
             program_id="p1",
+            kind="security_scan",
             categories=["crypto", "totally_unknown_cat"],
         )
     msg = str(exc_info.value)
@@ -682,11 +687,11 @@ def test_security_scan_normalizes_intuitive_category_aliases_and_deduplicates() 
 
     # Empty list raises ToolInputError
     with pytest.raises(ToolInputError, match="categories"):
-        _call(handlers["security_scan"], program_id="p1", categories=[])
+        _call(handlers["inspect"], program_id="p1", kind="security_scan", categories=[])
 
 
 # ---------------------------------------------------------------------------
-# 8. files action aliases & upload_create args.path handling
+# 8. workspace file action aliases & upload_create args.path handling
 # ---------------------------------------------------------------------------
 
 
@@ -694,23 +699,23 @@ def test_files_upload_aliases_and_local_path_handling() -> None:
     handlers, _, _ = _build_recording_facade()
 
     # action="upload" and action="upload_ticket" route to file_upload_create
-    res_upload = _call(handlers["files"], action="upload", args={"filename": "libfoo.so"})
+    res_upload = _call(handlers["workspace"], action="upload", args={"filename": "libfoo.so"})
     assert res_upload["tool"] == "file_upload_create"
     assert res_upload["kwargs"]["filename"] == "libfoo.so"
     assert "warning" not in res_upload
 
-    res_ticket = _call(handlers["files"], action="upload_ticket", args={"filename": "app.ipa"})
+    res_ticket = _call(handlers["workspace"], action="upload_ticket", args={"filename": "app.ipa"})
     assert res_ticket["tool"] == "file_upload_create"
     assert res_ticket["kwargs"]["filename"] == "app.ipa"
 
     # action="download" routes to file_download_create
-    res_dl = _call(handlers["files"], action="download", file_id="d" * 32)
+    res_dl = _call(handlers["workspace"], action="download", file_id="d" * 32)
     assert res_dl["tool"] == "file_download_create"
     assert res_dl["kwargs"]["file_id"] == "d" * 32
 
     # args={"path": "/Users/.../foo.so"} extracts basename safely and attaches HTTP PUT warning
     res_path = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="upload",
         args={"path": "/Users/alice/work/libcrypto.so"},
     )
@@ -723,7 +728,7 @@ def test_files_upload_aliases_and_local_path_handling() -> None:
 
     # Windows-style client path also extracts basename cleanly
     res_win = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="upload_create",
         args={"path": r"C:\Users\alice\target.dll"},
     )
@@ -732,7 +737,7 @@ def test_files_upload_aliases_and_local_path_handling() -> None:
 
     # Explicit filename wins over path and strips path without warning
     res_explicit = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="upload_create",
         args={"filename": "chosen.so", "path": "/Users/alice/ignored.so"},
     )
@@ -743,7 +748,7 @@ def test_files_upload_aliases_and_local_path_handling() -> None:
     # Invalid / empty path without filename raises clear actionable ToolInputError
     for bad_path in ("/", "", "   ", ".."):
         with pytest.raises(ToolInputError, match="HTTP PUT"):
-            _call(handlers["files"], action="upload_create", args={"path": bad_path})
+            _call(handlers["workspace"], action="upload_create", args={"path": bad_path})
 
 
 # ---------------------------------------------------------------------------
@@ -854,7 +859,7 @@ def test_program_delete_route_and_help() -> None:
     handlers, descriptions, _ = _build_recording_facade()
 
     res = _call(
-        handlers["program"],
+        handlers["workspace"],
         action="delete",
         program_id="p1",
         args={"force": True},
@@ -862,9 +867,9 @@ def test_program_delete_route_and_help() -> None:
     assert res["tool"] == "program_delete"
     assert res["kwargs"] == {"program_id": "p1", "force": True}
 
-    help_payload = _call(handlers["program"], action="help")
+    help_payload = _call(handlers["workspace"], action="help")
     assert "delete" in help_payload["supported"]
-    assert "delete" in descriptions["program"]
+    assert "delete" in descriptions["workspace"]
 
 
 def test_lock_classifications_for_immediate_search_and_program_delete() -> None:
@@ -943,8 +948,8 @@ def test_search_and_program_docs_and_help_expose_args_and_lifecycle_defaults() -
     assert "split_immediate" in mem_detail["args"]
     assert mem_detail["query_param"] == "hex_pattern"
 
-    # B7: program description clarifies list defaults to open sessions only + delete force=True
-    prog_desc = descriptions["program"]
+    # B7: workspace description clarifies list defaults to open sessions only + delete force=True
+    prog_desc = descriptions["workspace"]
     assert "include_restorable" in prog_desc
     assert "已打开会话" in prog_desc
     assert "'force': True" in prog_desc

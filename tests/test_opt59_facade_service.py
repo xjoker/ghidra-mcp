@@ -76,8 +76,8 @@ def test_sym_analyze_target_reg_merged_into_args() -> None:
         enabled = True
 
     public = _build(_tool("sym_analyze", sym_analyze), symexec_plugin=_Plugin())
-    handler = public.get("sym_analyze").handler
-    asyncio.run(handler(action="solve", program_id="p", target_reg="x0"))
+    handler = public.get("analyze").handler
+    asyncio.run(handler(engine="symexec", action="solve", program_id="p", args={"target_reg": "x0"}))
     assert captured[-1]["args"]["target_reg"] == "x0"
 
 

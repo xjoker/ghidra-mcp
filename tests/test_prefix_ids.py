@@ -25,7 +25,7 @@ from ghidra_mcp.files import (
     parse_file_id,
 )
 from ghidra_mcp.formats import DetectedFormat
-from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, WorkspaceError, _ProgramRecord
+from ghidra_mcp.runtime import ProgramWorkspace, WorkspaceError, _ProgramRecord
 from ghidra_mcp.tools.navigation import ToolInputError
 
 
@@ -380,26 +380,26 @@ def test_facade_resolves_8_char_file_and_program_prefixes(tmp_path: Path) -> Non
     )
     handlers = {t.name: t.handler for t in reg.enabled_tools()}
 
-    # files(action="inspect", file_id=<8-char>) resolves to full 32-char ID
-    inspect_res = _call(handlers["files"], action="inspect", file_id=stored_zip.file_id[:8])
+    # workspace(action="file_inspect", file_id=<8-char>) resolves to full 32-char ID
+    inspect_res = _call(handlers["workspace"], action="file_inspect", file_id=stored_zip.file_id[:8])
     assert inspect_res["file_id"] == zip_id
 
-    # files(action="extract", file_id=<8-char>, paths=[...]) resolves prefix + top-level paths
+    # workspace(action="extract", file_id=<8-char>, args={"paths": [...]}) resolves prefix
     extracted = _call(
-        handlers["files"],
+        handlers["workspace"],
         action="extract",
         file_id=zip_id[:8],
-        paths=["inner.txt"],
+        args={"paths": ["inner.txt"]},
     )
     assert len(extracted) == 1
     assert extracted[0]["name"] == "inner.txt"
 
-    # program(action="analysis_status", program_id=<8-char>) passes resolved 32-char ID to analysis_jobs
-    status_res = _call(handlers["program"], action="analysis_status", program_id=full_pid[:8])
+    # workspace(action="analysis_status", program_id=<8-char>) passes resolved 32-char ID to analysis_jobs
+    status_res = _call(handlers["workspace"], action="analysis_status", program_id=full_pid[:8])
     assert seen_status_pids == [full_pid]
     assert status_res["active_job"]["program_id"] == full_pid
 
     # Ambiguous file_id prefix surfaces ToolInputError cleanly in facade
     _seed_stored_file(store, "c0ffee00ffffffffffffffffffffffff", name="dup.bin")
     with pytest.raises(ToolInputError, match="歧义"):
-        _call(handlers["files"], action="inspect", file_id="c0ffee00")
+        _call(handlers["workspace"], action="file_inspect", file_id="c0ffee00")

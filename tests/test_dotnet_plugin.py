@@ -199,13 +199,13 @@ def test_zero_exposure_and_conditional_clr_hint(transfer, monkeypatch, sidecar_p
         baseline_app, off_app, on_app = make_app(base), make_app(off), make_app(on, True)
         baseline_tools = [tool.model_dump_json() for tool in await baseline_app.list_tools()]
         assert [tool.model_dump_json() for tool in await off_app.list_tools()] == baseline_tools
-        assert len(baseline_tools) == 9
-        assert [
-            tool.name for tool in await on_app.list_tools() if tool.name.startswith("dotnet")
-        ] == ["dotnet_analyze"]
-        assert "dotnet_analyze" not in build_server_instructions()
+        assert len(baseline_tools) == 6
+        assert [tool.name for tool in await on_app.list_tools() if tool.name == "analyze"] == [
+            "analyze"
+        ]
+        assert "dotnet" not in build_server_instructions()
         assert "dotnet." not in build_server_instructions()
-        assert "dotnet_analyze" in on_app._mcp_server.instructions
+        assert "engine='dotnet'" in on_app._mcp_server.instructions
         assert on_app._mcp_server.instructions != off_app._mcp_server.instructions
         for enabled_here, reg in [(False, off), (True, on)]:
             api = handlers(reg)
@@ -298,7 +298,9 @@ def test_wire_actions_and_file_store_resolution(transfer, sidecar_pool):
         async with create_connected_server_and_client_session(app._mcp_server) as client:
 
             async def call(action, **args):
-                result = await client.call_tool("dotnet_analyze", {"action": action, **args})
+                result = await client.call_tool(
+                    "analyze", {"engine": "dotnet", "action": action, **args}
+                )
                 assert not result.isError, result.content
                 return result.structuredContent
 
@@ -355,10 +357,12 @@ def test_wire_actions_and_file_store_resolution(transfer, sidecar_pool):
         )
         assert result["result"]["items"] == ["Utility"]
         with pytest.raises(ToolInputError, match="共享挂载"):
-            await handlers(reg)["dotnet_analyze"](action="load", path="/files/../../outside")
+            await handlers(reg)["analyze"](
+                engine="dotnet", action="load", args={"path": "/files/../../outside"}
+            )
         with pytest.raises(ToolInputError, match="摘要"):
-            await handlers(reg)["dotnet_analyze"](
-                action="load", file_id=stored.file_id, sha256="0" * 64
+            await handlers(reg)["analyze"](
+                engine="dotnet", action="load", file_id=stored.file_id, args={"sha256": "0" * 64}
             )
 
     asyncio.run(verify())
@@ -383,9 +387,9 @@ def test_pinvoke_bridge_matches_native_exports_after_http(transfer, sidecar_pool
         },
     )
     reg = registry(transfer, plugin, workspace=ws, locks=locks)
-    handler = handlers(reg)["dotnet_analyze"]
+    handler = handlers(reg)["analyze"]
     stored = transfer.store.add_export("assembly.dll", lambda stream: stream.write(_DATA))
-    result = asyncio.run(handler(action="pinvoke_bridge", file_id=stored.file_id))
+    result = asyncio.run(handler(engine="dotnet", action="pinvoke_bridge", file_id=stored.file_id))
 
     assert result["native_programs_checked"] == 2
     assert [row["matches"][0]["match"] for row in result["matched"]] == ["exact", "fuzzy", "fuzzy"]
@@ -422,15 +426,15 @@ def test_dashboard_plugin_total_and_sidecar_status(sidecar_pool):
 def test_failed_sidecar_requests_return_safe_errors(transfer, sidecar_pool, monkeypatch):
     sidecar, plugin = sidecar_pool
     monkeypatch.setattr(dotnet_plugin, "sleep", lambda _: None)
-    handler = handlers(registry(transfer, plugin))["dotnet_analyze"]
+    handler = handlers(registry(transfer, plugin))["analyze"]
     sidecar.busy.update({"analysis-a": 3, "analysis-b": 3})
     with pytest.raises(ToolInputError, match="侧车繁忙"):
-        asyncio.run(handler(action="load", path="/files/data/managed.dll"))
+        asyncio.run(handler(engine="dotnet", action="load", args={"path": "/files/data/managed.dll"}))
     assert plugin.status_summary()["status"] == "BUSY"
 
     sidecar.offline.update({"analysis-a", "analysis-b"})
     with pytest.raises(ToolInputError, match="请求未完成") as raised:
-        asyncio.run(handler(action="load", path="/files/data/managed.dll"))
+        asyncio.run(handler(engine="dotnet", action="load", args={"path": "/files/data/managed.dll"}))
     assert "/srv/sidecar/secret" not in str(raised.value)
     assert _TOKEN not in str(raised.value)
     assert plugin.status_summary()["status"] == "DISCONNECTED"
@@ -444,7 +448,7 @@ def test_service_wires_dotnet_plugin_from_env(monkeypatch, tmp_path):
     service = make_service(tmp_path, FakePyGhidra())
     try:
         assert service.dotnet_plugin is not None and service.dotnet_plugin.enabled
-        assert "dotnet_analyze" in service.app._mcp_server.instructions
-        assert "dotnet_analyze" in {tool.name for tool in asyncio.run(service.app.list_tools())}
+        assert "engine='dotnet'" in service.app._mcp_server.instructions
+        assert "analyze" in {tool.name for tool in asyncio.run(service.app.list_tools())}
     finally:
         service.shutdown()

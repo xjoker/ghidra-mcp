@@ -12,7 +12,7 @@ import pytest
 
 from ghidra_mcp import memory_cache, ollvm_strip
 from ghidra_mcp.catalog import build_default_registry
-from ghidra_mcp.registry import MAX_DEFAULT_TOOLS
+from ghidra_mcp.facade import MAX_PUBLIC_CORE_TOOLS
 from ghidra_mcp.server import _PARALLEL_READ_TOOLS, _uses_read_lock, create_mcp_app
 from ghidra_mcp.tools.navigation import ToolInputError
 
@@ -278,7 +278,7 @@ def test_zero_new_top_level_tools_and_parallel_read_lock_classification(transfer
 
         app = create_mcp_app(reg, host="127.0.0.1", port=8765, transfer=transfer)
         exposed = asyncio.run(app.list_tools())
-        assert len(exposed) == MAX_DEFAULT_TOOLS == 9
+        assert len(exposed) == MAX_PUBLIC_CORE_TOOLS == 6
 
         for name in PHASE3_INTERNAL_TOOLS:
             tool_def = reg.internal_registry.get(name)

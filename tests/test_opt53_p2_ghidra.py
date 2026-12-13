@@ -455,7 +455,7 @@ def test_facade_program_analysis_cancel_validates_job_id_without_leaking_locals(
     operations.register_operation_tools(internal, object(), _Jobs(), lambda _p: {})  # type: ignore[arg-type]
     runner = _SyncRunner(internal)
     facade = build_facade_registry(internal, runner)
-    program_tool = facade.get("program")
+    program_tool = facade.get("workspace")
     assert program_tool is not None
 
     # Missing analysis_job_id raises clean ToolInputError and never leaks register_operation_tools.<locals>

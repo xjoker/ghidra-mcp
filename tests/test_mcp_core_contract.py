@@ -994,7 +994,7 @@ def test_mcp_call_tool_serializes_empty_and_nonempty_lists_and_structured_dicts(
     async def exercise() -> None:
         # 1. Empty list over real MCP client session -> single TextContent("[]"), never empty/null
         async with create_connected_server_and_client_session(app._mcp_server) as client:
-            empty_res = await client.call_tool("program", {"action": "list"})
+            empty_res = await client.call_tool("workspace", {"action": "list"})
             assert empty_res.isError is False
             assert len(empty_res.content) == 1
             assert empty_res.content[0].text == "[]"
@@ -1007,14 +1007,14 @@ def test_mcp_call_tool_serializes_empty_and_nonempty_lists_and_structured_dicts(
                     {"program_id": "p2", "name": "b.bin"},
                 ]
             )
-            nonempty_res = await client.call_tool("program", {"action": "list"})
+            nonempty_res = await client.call_tool("workspace", {"action": "list"})
             assert nonempty_res.isError is False
             assert len(nonempty_res.content) == 1
             assert json.loads(nonempty_res.content[0].text) == sessions
 
             # 3. Dict result -> valid JSON text AND structuredContent on CallToolResult
             info_res = await client.call_tool(
-                "program", {"action": "info", "program_id": "p1"}
+                "workspace", {"action": "info", "program_id": "p1"}
             )
             assert info_res.isError is False
             assert len(info_res.content) == 1
@@ -1023,20 +1023,20 @@ def test_mcp_call_tool_serializes_empty_and_nonempty_lists_and_structured_dicts(
             assert info_res.structuredContent == expected_info
 
         # 4. Direct FastMCP app.call_tool matches the same contract
-        direct_list = await app.call_tool("program", {"action": "list"})
+        direct_list = await app.call_tool("workspace", {"action": "list"})
         assert len(direct_list) == 1
         assert json.loads(direct_list[0].text) == sessions
 
         direct_content, direct_structured = await app.call_tool(
-            "program", {"action": "info", "program_id": "p1"}
+            "workspace", {"action": "info", "program_id": "p1"}
         )
         assert len(direct_content) == 1
         assert direct_structured == {"program_id": "p1", "name": "sample.bin", "status": "open"}
 
         # 5. Direct tool.run (convert_result=False) still returns native Python list/dict
-        program_tool = app._tool_manager._tools["program"]
-        assert await program_tool.run({"action": "list"}) == sessions
-        assert await program_tool.run({"action": "info", "program_id": "p1"}) == {
+        workspace_tool = app._tool_manager._tools["workspace"]
+        assert await workspace_tool.run({"action": "list"}) == sessions
+        assert await workspace_tool.run({"action": "info", "program_id": "p1"}) == {
             "program_id": "p1",
             "name": "sample.bin",
             "status": "open",

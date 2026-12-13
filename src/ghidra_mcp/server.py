@@ -589,7 +589,7 @@ def build_server_instructions(
 ) -> str:
     """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
     triage_block = (
-        "- **10 候选法则（Rule of 10）与批量决策最划算用法**：候选函数/类/配置键 > 10 个时，严禁串行逐个 `decompile` 或逐个小请求；优先在 `ghidra_exec` 内一次收集候选并直接调 `triage.filter(goal, program_id=pid, addresses=addrs[:50])` 或 `triage.classify(choices, program_id=pid, addresses=addrs[:50])`（0 output tokens，最多 50 函数并发反编译筛选），只把 Top 5 返回主上下文。\n"
+        "- **10 候选法则（Rule of 10）与批量决策最划算用法**：候选函数/类/配置键 > 10 个时，严禁串行逐个 `decompile` 或逐个小请求；可调用 `inspect(kind='triage', args={'action': 'filter'|'classify'|'evaluate', ...})` 或在 `ghidra_exec` 内调 `triage.filter(goal, program_id=pid, addresses=addrs[:50])` / `triage.classify(choices, program_id=pid, addresses=addrs[:50])`（0 output tokens，最多 50 函数并发反编译筛选），只把 Top 5 返回主上下文。\n"
         "- **超大函数大纲（focus）**：在 `decompile` 中传入 `focus='你的分析目标'`，仅当伪代码 >= 16KB 或被截断时服务端自动分块导航，中小函数 0ms 直返。\n"
         if triage_enabled else
         "- **10 候选法则（Rule of 10）**：候选函数/类/发现 > 10 个时，严禁串行逐个 `decompile`；改用 `ghidra_exec` 在服务端一次脚本过滤、关联并并发反编译，把结果收敛到 Top 5。\n"
@@ -597,20 +597,20 @@ def build_server_instructions(
     plugin_blocks = "".join(
         text for active, text in (
             (unidbg_enabled, "- **隔离动态仿真（emulate / emu.*）**：遇到加壳 `.init_array`/`JNI_OnLoad`、加密字符串或复杂原生签名算法时，可调用 `emulate(action='unpack'|'call'|'batch_oracle'|'dump'|'trace'|'rules'|'status'|'help')` 或在 `ghidra_exec` 中使用 `emu.*` 进行锁外动态仿真与脱壳。\n"),
-            (jadx_enabled, "- **Android Java/APK 静态分析（jadx_analyze / jadx.*）**：当 `jadx_analyze` 已启用时，**严禁在本地终端运行 `jadx` CLI**；分析 APK/DEX 或追踪已打开 `.so` 的 Java 调用方时，直接传入 `program_id`（自动回溯父 APK 并惰性加载）调用 `jadx_analyze(action='jni_bridge'|'info'|'search'|'source'|'call_graph'|'batch'|'resources'|'native_surface'|'attack_surface'|'route'|'help')`，或在 `ghidra_exec` 中用 `jadx.*`（`jadx.ensure` / `jadx.jni_bridge` / `jadx.batch_source` / `jadx.call_graph` / `jadx.resources`）与 `ghidra.*` 跨引擎联动。\n"),
-            (symexec_enabled, "- **有界符号执行与反混淆（sym_analyze / sym.*）**：遇到 MBA 算术混淆、不透明谓词、算术间接跳转（`br`）或指令追踪切片时，可调用 `sym_analyze(action='simplify_mba'|'prove_opaque'|'solve_path'|'slice_trace'|'solve_indirect'|'solve_constraints'|'status'|'help')` 或在 `ghidra_exec` 中使用 `sym.*`（`sym.simplify_mba` / `sym.prove_opaque` / `sym.solve_path` / `sym.slice_trace` / `sym.solve_indirect` / `sym.solve_constraints` / `sym.status`）进行锁外 Z3+Capstone 符号求解与等价性证明。\n"),
-            (dotnet_enabled, "- **CLR 程序集分析（dotnet_analyze / dotnet.*）**：用 file_id 或 program_id 指定程序集，以 `dotnet_analyze(action='triage')` 查看格式，以 `action='pinvoke_bridge'` 关联原生库导出。\n"),
-            (_plugin_flag(wasm_enabled, wasm_plugin), "- **WebAssembly 分析与动态执行（wasm_analyze / wasm.*）**：分析 `.wasm` 模块时，用 `file_id`、`program_id` 或 `wasm_base64` 指定模块，可调用 `wasm_analyze(action='inspect'|'decompile'|'disasm'|'strings'|'search'|'call'|'batch_oracle'|'memory_dump'|'status'|'help')` 或在 `ghidra_exec` 中使用 `wasm.*`（`wasm.inspect` / `wasm.decompile` / `wasm.call` / `wasm.batch_oracle` / `wasm.memory_dump`）进行锁外反编译与 Wasmtime 有界执行。\n"),
-            (_plugin_flag(js_enabled, js_plugin), "- **JS/JSVMP 反混淆与动态分析（js_analyze / js.*）**：分析混淆 JS 或 JSVMP 脚本时，用 `file_id`、`code` 或 `js_base64` 指定脚本，可调用 `js_analyze(action='inspect'|'simplify'|'deobfuscate'|'detect_vmp'|'env_probe'|'trace'|'batch_oracle'|'status'|'help')` 或在 `ghidra_exec` 中使用 `js.*`（`js.inspect` / `js.simplify` / `js.deobfuscate` / `js.detect_vmp` / `js.env_probe` / `js.trace` / `js.batch_oracle`）进行锁外 AST 化简、环境探测与有界轨迹分析。\n"),
+            (jadx_enabled, "- **Android Java/APK 静态分析（analyze[engine='jadx'] / jadx.*）**：当 `jadx` 引擎已启用时，**严禁在本地终端运行 `jadx` CLI**；分析 APK/DEX 或追踪已打开 `.so` 的 Java 调用方时，直接传入 `program_id`（自动回溯父 APK 并惰性加载）调用 `analyze(engine='jadx', action='jni_bridge'|'info'|'search'|'source'|'call_graph'|'batch'|'resources'|'native_surface'|'attack_surface'|'route'|'help')`，或在 `ghidra_exec` 中用 `jadx.*`（`jadx.ensure` / `jadx.jni_bridge` / `jadx.batch_source` / `jadx.call_graph` / `jadx.resources`）与 `ghidra.*` 跨引擎联动。\n"),
+            (symexec_enabled, "- **有界符号执行与反混淆（analyze[engine='symexec'] / sym.*）**：遇到 MBA 算术混淆、不透明谓词、算术间接跳转（`br`）或指令追踪切片时，可调用 `analyze(engine='symexec', action='simplify_mba'|'prove_opaque'|'solve_path'|'slice_trace'|'solve_indirect'|'solve_constraints'|'status'|'help')` 或在 `ghidra_exec` 中使用 `sym.*`（`sym.simplify_mba` / `sym.prove_opaque` / `sym.solve_path` / `sym.slice_trace` / `sym.solve_indirect` / `sym.solve_constraints` / `sym.status`）进行锁外 Z3+Capstone 符号求解与等价性证明。\n"),
+            (dotnet_enabled, "- **CLR 程序集分析（analyze[engine='dotnet'] / dotnet.*）**：用 file_id 或 program_id 指定程序集，以 `analyze(engine='dotnet', action='triage')` 查看格式，以 `action='pinvoke_bridge'` 关联原生库导出。\n"),
+            (_plugin_flag(wasm_enabled, wasm_plugin), "- **WebAssembly 分析与动态执行（analyze[engine='wasm'] / wasm.*）**：分析 `.wasm` 模块时，用 `file_id`、`program_id` 或 `args.wasm_base64` 指定模块，可调用 `analyze(engine='wasm', action='inspect'|'decompile'|'disasm'|'strings'|'search'|'call'|'batch_oracle'|'memory_dump'|'status'|'help')` 或在 `ghidra_exec` 中使用 `wasm.*`（`wasm.inspect` / `wasm.decompile` / `wasm.call` / `wasm.batch_oracle` / `wasm.memory_dump`）进行锁外反编译与 Wasmtime 有界执行。\n"),
+            (_plugin_flag(js_enabled, js_plugin), "- **JS/JSVMP 反混淆与动态分析（analyze[engine='js'] / js.*）**：分析混淆 JS 或 JSVMP 脚本时，用 `file_id`、`code` 或 `args.js_base64` 指定脚本，可调用 `analyze(engine='js', action='inspect'|'simplify'|'deobfuscate'|'detect_vmp'|'env_probe'|'trace'|'batch_oracle'|'status'|'help')` 或在 `ghidra_exec` 中使用 `js.*`（`js.inspect` / `js.simplify` / `js.deobfuscate` / `js.detect_vmp` / `js.env_probe` / `js.trace` / `js.batch_oracle`）进行锁外 AST 化简、环境探测与有界轨迹分析。\n"),
         ) if active
     )
     return (
         "ghidra-mcp AI-Native 逆向工作流：\n"
-        "- **标准链路**：`files`（上传/查看包结构）→ `program(action='open')`（打开并分析，重启后可 `program(action='list', args={'include_restorable': True})` 恢复）→ 找加密/反调试/硬编码先用 `security_scan`（零拷贝毫秒级扫描），查导入 API 调用方先用 `xrefs(kind='call_graph')`，再按需 `search` / `xrefs` / `decompile` / `inspect`。\n"
+        "- **标准链路**：`workspace`（上传/查看文件包、打开并分析程序；重启后可 `workspace(action='list', args={'include_restorable': True})` 恢复）→ 找加密/反调试/硬编码先用 `inspect(kind='security_scan')`（零拷贝毫秒级扫描），查导入 API 调用方先用 `inspect(kind='call_graph')`，再按需 `search` / `inspect` / `decompile`。\n"
         f"{triage_block}{plugin_blocks}"
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 `parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / `data_type_define` / `function_signature`）写回 Ghidra，后续全员 `decompile` 自动获得清晰符号与字段名。\n"
-        "- **自描述帮助**：不确定子动作参数时，对任意门面工具传 `action='help'` / `kind='help'`，或调用 `ghidra_exec(code='help()')` 查看精确签名。"
+        "- **自描述帮助**：不确定子动作参数时，对任意门面工具传 `action='help'` / `kind='help'` / `engine='help'`，或调用 `ghidra_exec(code='help()')` 查看精确签名。"
     )
 
 

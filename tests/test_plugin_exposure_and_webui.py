@@ -19,15 +19,12 @@ from ghidra_mcp.telemetry import ToolTelemetry
 from ghidra_mcp.triage_plugin import TriagePlugin, TriagePluginConfig
 from ghidra_mcp.unidbg_plugin import UnidbgPlugin, UnidbgPluginConfig
 
-_BASE_NINE_TOOLS = [
-    "files",
-    "program",
-    "search",
-    "xrefs",
+_BASE_SIX_TOOLS = [
+    "workspace",
     "decompile",
     "inspect",
+    "search",
     "edit",
-    "security_scan",
     "ghidra_exec",
 ]
 
@@ -85,10 +82,10 @@ def _make_symexec(enabled: bool, tmp_path: Path) -> SymExecPlugin:
 @pytest.mark.parametrize(
     ("triage_enabled", "unidbg_enabled", "expected_count", "expected_extras"),
     [
-        (False, False, 9, []),
-        (True, False, 10, ["triage"]),
-        (False, True, 10, ["emulate"]),
-        (True, True, 11, ["emulate", "triage"]),
+        (False, False, 6, []),
+        (True, False, 6, []),
+        (False, True, 7, ["emulate"]),
+        (True, True, 7, ["emulate"]),
     ],
 )
 def test_strict_conditional_plugin_exposure_all_four_combinations(
@@ -113,8 +110,8 @@ def test_strict_conditional_plugin_exposure_all_four_combinations(
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
     assert len(enabled_names) == expected_count
-    assert enabled_names[:9] == _BASE_NINE_TOOLS
-    assert sorted(enabled_names[9:]) == sorted(expected_extras)
+    assert enabled_names[:6] == _BASE_SIX_TOOLS
+    assert sorted(enabled_names[6:]) == sorted(expected_extras)
 
     internal_tools = registry.internal_registry.all_tools()
     if unidbg_enabled:
@@ -393,11 +390,11 @@ def test_api_dashboard_works_without_auth_when_unconfigured(transfer: Any) -> No
 @pytest.mark.parametrize(
     ("triage_enabled", "unidbg_enabled", "jadx_enabled", "expected_count", "expected_internal", "expected_extras"),
     [
-        (False, False, False, 9, 87, []),
-        (False, False, True, 10, 88, ["jadx_analyze"]),
-        (True, False, True, 11, 88, ["jadx_analyze", "triage"]),
-        (False, True, True, 11, 89, ["emulate", "jadx_analyze"]),
-        (True, True, True, 12, 89, ["emulate", "jadx_analyze", "triage"]),
+        (False, False, False, 6, 87, []),
+        (False, False, True, 7, 88, ["analyze"]),
+        (True, False, True, 7, 88, ["analyze"]),
+        (False, True, True, 8, 89, ["analyze", "emulate"]),
+        (True, True, True, 8, 89, ["analyze", "emulate"]),
     ],
 )
 def test_strict_conditional_jadx_plugin_exposure(
@@ -422,8 +419,8 @@ def test_strict_conditional_jadx_plugin_exposure(
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
     assert len(enabled_names) == expected_count
-    assert enabled_names[:9] == _BASE_NINE_TOOLS
-    assert sorted(enabled_names[9:]) == sorted(expected_extras)
+    assert enabled_names[:6] == _BASE_SIX_TOOLS
+    assert sorted(enabled_names[6:]) == sorted(expected_extras)
 
     internal_tools = registry.internal_registry.all_tools()
     assert len(internal_tools) == expected_internal
@@ -446,6 +443,7 @@ def test_strict_conditional_jadx_plugin_exposure(
     assert mcp_tools == enabled_names
 
     if not jadx_enabled:
+        assert "analyze" not in mcp_tools
         assert "jadx_analyze" not in mcp_tools
 
     instructions = build_server_instructions(
@@ -454,15 +452,15 @@ def test_strict_conditional_jadx_plugin_exposure(
         jadx_enabled=jadx_enabled,
     )
     if jadx_enabled:
-        assert "jadx_analyze" in instructions
+        assert "engine='jadx'" in instructions
         assert "jadx." in instructions
     else:
-        assert "jadx_analyze" not in instructions
+        assert "engine='jadx'" not in instructions
         assert "jadx." not in instructions
 
 
 def test_jadx_tool_and_ghidra_exec_jadx_isolation(transfer: Any, tmp_path: Path) -> None:
-    # 1. Disabled: zero jadx tool and zero jadx sandbox symbols.
+    # 1. Disabled: zero analyze/jadx tool and zero jadx sandbox symbols.
     reg_disabled = build_default_registry(
         workspace=object(),
         analysis_jobs=object(),
@@ -473,6 +471,7 @@ def test_jadx_tool_and_ghidra_exec_jadx_isolation(transfer: Any, tmp_path: Path)
         jadx_plugin=_make_jadx(False),
     )
     handlers_disabled = {t.name: t.handler for t in reg_disabled.enabled_tools()}
+    assert "analyze" not in handlers_disabled
     assert "jadx_analyze" not in handlers_disabled
 
     help_disabled = asyncio.run(handlers_disabled["ghidra_exec"](code="result = help()"))
@@ -484,7 +483,7 @@ def test_jadx_tool_and_ghidra_exec_jadx_isolation(transfer: Any, tmp_path: Path)
     with pytest.raises(Exception, match="jadx"):
         asyncio.run(handlers_disabled["ghidra_exec"](code="result = jadx.help()"))
 
-    # 2. Enabled (alongside unidbg): jadx_analyze works and ghidra_exec exposes both jadx.* and emu.*.
+    # 2. Enabled (alongside unidbg): analyze(engine="jadx") works and ghidra_exec exposes both jadx.* and emu.*.
     reg_enabled = build_default_registry(
         workspace=object(),
         analysis_jobs=object(),
@@ -495,10 +494,10 @@ def test_jadx_tool_and_ghidra_exec_jadx_isolation(transfer: Any, tmp_path: Path)
         jadx_plugin=_make_jadx(True),
     )
     handlers_enabled = {t.name: t.handler for t in reg_enabled.enabled_tools()}
-    assert "jadx_analyze" in handlers_enabled
+    assert "analyze" in handlers_enabled
     assert "emulate" in handlers_enabled
 
-    jadx_help = asyncio.run(handlers_enabled["jadx_analyze"](action="help"))
+    jadx_help = asyncio.run(handlers_enabled["analyze"](engine="jadx", action="help"))
     assert jadx_help["tool"] == "jadx_analyze"
     assert "native_surface" in jadx_help["actions"]
     assert "attack_surface" in jadx_help["actions"]
@@ -918,9 +917,9 @@ def test_feedback_rows_40_41_42_46_and_prompts_jadx_enabled(transfer: Any) -> No
     dec = asyncio.run(handlers["decompile"](program_id="p1", entry_point="0x401000"))
     assert dec["kwargs"]["address"] == "0x401000"
 
-    # Row 41: xrefs accepts callers & callees aliases
-    xr1 = asyncio.run(handlers["xrefs"](program_id="p1", kind="callers", target="0x401000"))
-    xr2 = asyncio.run(handlers["xrefs"](program_id="p1", kind="callees", target="0x401000"))
+    # Row 41: inspect accepts callers & callees aliases
+    xr1 = asyncio.run(handlers["inspect"](program_id="p1", kind="callers", target="0x401000"))
+    xr2 = asyncio.run(handlers["inspect"](program_id="p1", kind="callees", target="0x401000"))
     assert xr1["tool"] == "call_graph" and xr1["kwargs"]["address"] == "0x401000"
     assert xr2["tool"] == "call_graph" and xr2["kwargs"]["address"] == "0x401000"
 
@@ -1343,17 +1342,17 @@ def test_disassemble_range_read_lock_and_rb141_rows_49_54_56(tmp_path: Path) -> 
     )
     handlers = {t.name: t.handler for t in public.enabled_tools()}
 
-    # Row 56: xrefs(kind="help") works without program_id; kind="refs" aliases "references"
-    xr_help = asyncio.run(handlers["xrefs"](kind="help"))
-    assert xr_help["tool"] == "xrefs"
+    # Row 56: inspect(kind="help") works without program_id; kind="refs" aliases "references"
+    xr_help = asyncio.run(handlers["inspect"](kind="help"))
+    assert xr_help["tool"] == "inspect"
     assert "references" in xr_help["supported"]
 
-    xr_refs = asyncio.run(handlers["xrefs"](program_id="p1", kind="refs", target="0x401000"))
+    xr_refs = asyncio.run(handlers["inspect"](program_id="p1", kind="refs", target="0x401000"))
     assert xr_refs["tool"] == "references_list"
     assert xr_refs["kwargs"]["address"] == "0x401000"
 
     with pytest.raises(ToolInputError, match="program_id"):
-        asyncio.run(handlers["xrefs"](kind="refs", target="0x401000"))
+        asyncio.run(handlers["inspect"](kind="refs", target="0x401000"))
 
     # Row 54: decompile(force=True) on unassigned address gives actionable hint
     with pytest.raises(ToolInputError) as exc_info:
@@ -1419,9 +1418,9 @@ def test_disassemble_range_read_lock_and_rb141_rows_49_54_56(tmp_path: Path) -> 
         "expected_extras",
     ),
     [
-        (False, False, False, False, 9, 87, []),
-        (False, False, False, True, 10, 88, ["sym_analyze"]),
-        (True, True, True, True, 13, 90, ["emulate", "jadx_analyze", "sym_analyze", "triage"]),
+        (False, False, False, False, 6, 87, []),
+        (False, False, False, True, 7, 88, ["analyze"]),
+        (True, True, True, True, 8, 90, ["analyze", "emulate"]),
     ],
 )
 def test_strict_conditional_symexec_plugin_exposure(
@@ -1448,8 +1447,8 @@ def test_strict_conditional_symexec_plugin_exposure(
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
     assert len(enabled_names) == expected_count
-    assert enabled_names[:9] == _BASE_NINE_TOOLS
-    assert sorted(enabled_names[9:]) == sorted(expected_extras)
+    assert enabled_names[:6] == _BASE_SIX_TOOLS
+    assert sorted(enabled_names[6:]) == sorted(expected_extras)
 
     internal_tools = registry.internal_registry.all_tools()
     assert len(internal_tools) == expected_internal
@@ -1478,8 +1477,9 @@ def test_strict_conditional_symexec_plugin_exposure(
     mcp_tools = [tool.name for tool in asyncio.run(app.list_tools())]
     assert len(mcp_tools) == expected_count
     assert mcp_tools == enabled_names
-    if not symexec_enabled:
-        assert "sym_analyze" not in mcp_tools
+    if not symexec_enabled and not jadx_enabled:
+        assert "analyze" not in mcp_tools
+    assert "sym_analyze" not in mcp_tools
 
     instructions = build_server_instructions(
         triage_enabled=triage_enabled,
@@ -1488,26 +1488,26 @@ def test_strict_conditional_symexec_plugin_exposure(
         symexec_enabled=symexec_enabled,
     )
     if symexec_enabled:
-        assert "sym_analyze" in instructions
+        assert "engine='symexec'" in instructions
         assert "sym." in instructions
     else:
-        assert "sym_analyze" not in instructions
+        assert "engine='symexec'" not in instructions
         assert "sym." not in instructions
 
     prompt_res = asyncio.run(app.get_prompt("deobfuscate_and_analyze", {"program_id": "p1"}))
     prompt_text = "\n".join(str(m.content.text) for m in prompt_res.messages)
     if symexec_enabled:
-        assert "sym_analyze" in prompt_text
+        assert "engine='symexec'" in prompt_text
         assert "sym." in prompt_text
     else:
-        assert "sym_analyze" not in prompt_text
+        assert "engine='symexec'" not in prompt_text
         assert "sym." not in prompt_text
 
 
 def test_symexec_tool_and_ghidra_exec_sym_isolation_and_coexistence(
     transfer: Any, tmp_path: Path
 ) -> None:
-    # 1. Disabled: zero sym_analyze tool and zero sym.* sandbox symbols.
+    # 1. Disabled: zero analyze/sym_analyze tool and zero sym.* sandbox symbols.
     reg_disabled = build_default_registry(
         workspace=object(),
         analysis_jobs=object(),
@@ -1519,6 +1519,7 @@ def test_symexec_tool_and_ghidra_exec_sym_isolation_and_coexistence(
         symexec_plugin=_make_symexec(False, tmp_path),
     )
     handlers_disabled = {t.name: t.handler for t in reg_disabled.enabled_tools()}
+    assert "analyze" not in handlers_disabled
     assert "sym_analyze" not in handlers_disabled
 
     help_disabled = asyncio.run(handlers_disabled["ghidra_exec"](code="result = help()"))
@@ -1530,7 +1531,7 @@ def test_symexec_tool_and_ghidra_exec_sym_isolation_and_coexistence(
     with pytest.raises(Exception, match="sym"):
         asyncio.run(handlers_disabled["ghidra_exec"](code="result = sym.status()"))
 
-    # 2. Enabled alongside unidbg & jadx: sym_analyze works and ghidra_exec exposes sym.*, emu.*, jadx.*.
+    # 2. Enabled alongside unidbg & jadx: analyze(engine="symexec") works and ghidra_exec exposes sym.*, emu.*, jadx.*.
     reg_enabled = build_default_registry(
         workspace=object(),
         analysis_jobs=object(),
@@ -1542,11 +1543,12 @@ def test_symexec_tool_and_ghidra_exec_sym_isolation_and_coexistence(
         symexec_plugin=_make_symexec(True, tmp_path),
     )
     handlers_enabled = {t.name: t.handler for t in reg_enabled.enabled_tools()}
-    assert "sym_analyze" in handlers_enabled
+    assert "analyze" in handlers_enabled
     assert "emulate" in handlers_enabled
-    assert "jadx_analyze" in handlers_enabled
+    assert "jadx_analyze" not in handlers_enabled
+    assert "sym_analyze" not in handlers_enabled
 
-    sym_help = asyncio.run(handlers_enabled["sym_analyze"](action="help"))
+    sym_help = asyncio.run(handlers_enabled["analyze"](engine="symexec", action="help"))
     assert sym_help.get("tool") == "sym_analyze" or "actions" in sym_help
 
     sandbox_res = asyncio.run(

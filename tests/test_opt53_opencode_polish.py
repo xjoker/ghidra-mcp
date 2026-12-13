@@ -58,7 +58,7 @@ def _make_xrefs_facade() -> tuple[Any, list[tuple[str, dict[str, Any]]]]:
     internal.register(ToolDefinition("call_graph", desc, call_graph))
     runner = InternalToolRunner(internal)
     facade = build_facade_registry(internal, runner)
-    xrefs_tool = {t.name: t.handler for t in facade.enabled_tools()}["xrefs"]
+    xrefs_tool = {t.name: t.handler for t in facade.enabled_tools()}["inspect"]
     return xrefs_tool, recorded
 
 
@@ -83,7 +83,7 @@ def test_xrefs_accepts_address_top_level_and_in_args() -> None:
 def test_xrefs_help_does_not_require_program_id() -> None:
     xrefs_fn, _ = _make_xrefs_facade()
     res = _call(xrefs_fn, kind="help")
-    assert res["tool"] == "xrefs"
+    assert res["tool"] == "inspect"
     assert "references" in res["supported"]
 
 

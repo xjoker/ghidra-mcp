@@ -9,7 +9,7 @@ from typing import Callable
 from mcp.types import ToolAnnotations
 
 
-# 公开 MCP 门面默认工具数上限（9 个默认工具 + 1 个可选 group="triage" 工具 = 最多 10 个）。
+# ToolRegistry 单组默认工具上限（供内部工具子模块测试；公开门面由 facade.py 强制收紧到 6 核心 + 最多 2 可选 = 8 上限）。
 MAX_DEFAULT_TOOLS = 9
 
 

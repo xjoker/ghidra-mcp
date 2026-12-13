@@ -1,4 +1,4 @@
-"""内部 66 项能力目录与公开 <=10 工具 AI-Native 门面的唯一装配入口。"""
+"""内部能力目录与公开 <=8 工具 AI-Native 门面的唯一装配入口。"""
 from __future__ import annotations
 from collections.abc import Callable
 import importlib
@@ -28,7 +28,6 @@ from .tools.swift import register_swift_tools
 from .tools.symbols import register_symbol_tools
 from .tools.symexec_plugin_tools import register_symexec_plugin_tools
 from .tools.triage import register_triage_tools
-from .tools.triage_plugin_tools import register_triage_plugin_tools
 from .tools.unidbg_plugin_tools import register_unidbg_plugin_tools
 from .tools.windows import register_windows_tools
 from .tools.writes import register_write_tools
@@ -141,11 +140,16 @@ def build_default_registry(
     )
     runner = InternalToolRunner(internal_registry, program_locks=program_locks, program_guard=getattr(analysis_jobs, "ensure_idle", None))
     triage_enabled = bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
+    analyze_active = any((
+        _plugin_active(jadx_plugin), _plugin_active(symexec_plugin),
+        bool(dotnet_plugin is not None and dotnet_plugin.enabled),
+        _plugin_active(wasm_plugin), _plugin_active(js_plugin),
+    ))
     enabled_groups = tuple(
         g for g, active in (
             ("triage", triage_enabled), ("unidbg", _plugin_active(unidbg_plugin)), ("jadx", _plugin_active(jadx_plugin)),
             ("symexec", _plugin_active(symexec_plugin)), ("dotnet", bool(dotnet_plugin is not None and dotnet_plugin.enabled)),
-            ("wasm", _plugin_active(wasm_plugin)), ("js", _plugin_active(js_plugin)),
+            ("wasm", _plugin_active(wasm_plugin)), ("js", _plugin_active(js_plugin)), ("analyze", analyze_active),
         ) if active
     )
     facade_params = inspect.signature(build_facade_registry).parameters
@@ -155,11 +159,4 @@ def build_default_registry(
         **{k: v for k, v in cand.items() if k in facade_params},
     )
     public_registry.internal_registry, public_registry.internal_runner = internal_registry, runner  # type: ignore[attr-defined]
-    if triage_enabled:
-        sp = inspect.signature(register_triage_plugin_tools).parameters
-        register_triage_plugin_tools(
-            public_registry, workspace, triage_plugin, program_locks=program_locks,
-            **({"internal_registry": internal_registry} if "internal_registry" in sp else {}),
-            **({"runner": runner} if "runner" in sp else {}),
-        )
     return public_registry

@@ -11,7 +11,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult
 
-from ghidra_mcp.registry import MAX_DEFAULT_TOOLS
+from ghidra_mcp.facade import MAX_PUBLIC_CORE_TOOLS
 
 
 def _payload(result: CallToolResult) -> Any:
@@ -29,7 +29,7 @@ async def _wait_analysis(session: ClientSession, job_id: str) -> dict[str, Any]:
     while anyio.current_time() < deadline:
         status = _payload(
             await session.call_tool(
-                "program",
+                "workspace",
                 {"action": "analysis_status", "args": {"analysis_job_id": job_id}},
             )
         )
@@ -58,11 +58,11 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     listed = await session.list_tools()
-                    assert len(listed.tools) == MAX_DEFAULT_TOOLS
+                    assert len(listed.tools) == MAX_PUBLIC_CORE_TOOLS
 
                     opened = _payload(
                         await session.call_tool(
-                            "program",
+                            "workspace",
                             {
                                 "action": "open",
                                 "args": {"binary_path": binary_path, "analyze": True},
@@ -127,13 +127,13 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                         )
                     _payload(
                         await session.call_tool(
-                            "program", {"action": "close", "program_id": program_id}
+                            "workspace", {"action": "close", "program_id": program_id}
                         )
                     )
 
                     reopened = _payload(
                         await session.call_tool(
-                            "program",
+                            "workspace",
                             {
                                 "action": "open",
                                 "args": {"binary_path": binary_path, "analyze": False},
@@ -153,7 +153,7 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                     assert persisted["function"]["name"] == (rename_to or expected_name)
                     _payload(
                         await session.call_tool(
-                            "program",
+                            "workspace",
                             {"action": "close", "program_id": reopened["program_id"]},
                         )
                     )
@@ -187,7 +187,7 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
             await session.initialize()
             ticket = _payload(
                 await session.call_tool(
-                    "files",
+                    "workspace",
                     {
                         "action": "upload_create",
                         "args": {
@@ -211,7 +211,7 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
             file_id = ticket["file_id"]
             opened = _payload(
                 await session.call_tool(
-                    "program",
+                    "workspace",
                     {"action": "open", "args": {"file_id": file_id, "analyze": True}},
                 )
             )
@@ -242,13 +242,13 @@ def test_container_transfers_files_over_ticketed_http_and_analyzes_upload() -> N
             assert any(item["name"] == "fixture_symbolic" for item in functions)
             _payload(
                 await session.call_tool(
-                    "program", {"action": "close", "program_id": opened["program_id"]}
+                    "workspace", {"action": "close", "program_id": opened["program_id"]}
                 )
             )
 
             download = _payload(
                 await session.call_tool(
-                    "files", {"action": "download_create", "file_id": file_id}
+                    "workspace", {"action": "download_create", "file_id": file_id}
                 )
             )
             fetched = await raw.get(download["url"], headers=download["headers"])

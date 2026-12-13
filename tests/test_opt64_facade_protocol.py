@@ -270,8 +270,8 @@ def test_facade_protocol_alignment_signatures_aliases_and_hints() -> None:
     plug = SimpleNamespace(enabled=True)
     handlers, calls = _build_stub_facade(unidbg_plugin=plug, jadx_plugin=plug, wasm_plugin=plug, js_plugin=plug)
 
-    # 3a. jadx_analyze must NOT have accidental target_reg param
-    assert "target_reg" not in inspect.signature(handlers["jadx_analyze"]).parameters
+    # 3a. analyze must NOT have accidental target_reg param
+    assert "target_reg" not in inspect.signature(handlers["analyze"]).parameters
 
     # 3b. emulate has the 5 missing top-level params and forwards them
     emu_params = inspect.signature(handlers["emulate"]).parameters
@@ -289,11 +289,10 @@ def test_facade_protocol_alignment_signatures_aliases_and_hints() -> None:
         "stop_on_setup_error": False, "address_space": "ghidra_va",
     }
 
-    # 3c. wasm_analyze and js_analyze expose & forward timeout_seconds
-    assert "timeout_seconds" in inspect.signature(handlers["wasm_analyze"]).parameters
-    assert "timeout_seconds" in inspect.signature(handlers["js_analyze"]).parameters
-    assert asyncio.run(handlers["wasm_analyze"](action="status", timeout_seconds=12.5))["timeout_seconds"] == 12.5
-    assert asyncio.run(handlers["js_analyze"](action="status", timeout_seconds=9.0))["timeout_seconds"] == 9.0
+    # 3c. analyze exposes & forwards timeout_seconds for wasm & js
+    assert "timeout_seconds" in inspect.signature(handlers["analyze"]).parameters
+    assert asyncio.run(handlers["analyze"](engine="wasm", action="status", timeout_seconds=12.5))["timeout_seconds"] == 12.5
+    assert asyncio.run(handlers["analyze"](engine="js", action="status", timeout_seconds=9.0))["timeout_seconds"] == 9.0
 
     # 3d. inspect top-level address, start, length + aliases disassembly/disassemble_range/disasm
     for alias, kw in (
@@ -306,25 +305,25 @@ def test_facade_protocol_alignment_signatures_aliases_and_hints() -> None:
     batch_out = asyncio.run(handlers["inspect"](program_id="p1", kind="disasm", address=["0x1000", "0x2000"], length=32))
     assert batch_out["ok_count"] == 2
 
-    # 3d. xrefs alias data_refs -> references
-    xref_out = asyncio.run(handlers["xrefs"](program_id="p1", kind="data_refs", address="0x4000"))
+    # 3d. inspect merged xrefs alias data_refs -> references
+    xref_out = asyncio.run(handlers["inspect"](program_id="p1", kind="data_refs", address="0x4000"))
     assert xref_out["address"] == "0x4000"
 
     # 3d. did-you-mean hints on unknown kind/action
     with pytest.raises(ToolInputError, match=r"did you mean:.*disassemble"):
         asyncio.run(handlers["inspect"](program_id="p1", kind="disasemble"))
     with pytest.raises(ToolInputError, match=r"did you mean:.*references"):
-        asyncio.run(handlers["xrefs"](program_id="p1", kind="refernces"))
+        asyncio.run(handlers["inspect"](program_id="p1", kind="refernces"))
     with pytest.raises(ToolInputError, match=r"did you mean:.*upload_create"):
-        asyncio.run(handlers["files"](action="upload_creat"))
+        asyncio.run(handlers["workspace"](action="upload_creat"))
 
-    # 3e. files top-level filename & path
-    up_fn = asyncio.run(handlers["files"](action="upload_create", filename="demo.so"))
+    # 3e. workspace top-level filename & path
+    up_fn = asyncio.run(handlers["workspace"](action="upload_create", filename="demo.so"))
     assert up_fn["filename"] == "demo.so"
-    up_path = asyncio.run(handlers["files"](action="upload_create", path="/local/dir/sample.apk"))
+    up_path = asyncio.run(handlers["workspace"](action="upload_create", path="/local/dir/sample.apk"))
     assert up_path["filename"] == "sample.apk"
     assert "warning" in up_path
-    ext_path = asyncio.run(handlers["files"](action="extract", file_id="a" * 32, path="Payload/App.app/App"))
+    ext_path = asyncio.run(handlers["workspace"](action="extract", file_id="a" * 32, path="Payload/App.app/App"))
     assert ext_path["paths"] == ["Payload/App.app/App"]
 
     # 3g. decompile exposes auto_synthesize and removes stale force=True unassigned error text

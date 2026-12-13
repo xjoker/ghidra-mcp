@@ -14,7 +14,8 @@ import pytest
 
 from ghidra_mcp.catalog import build_default_registry
 from ghidra_mcp.concurrency import ProgramLocks
-from ghidra_mcp.registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
+from ghidra_mcp.facade import MAX_PUBLIC_CORE_TOOLS
+from ghidra_mcp.registry import ToolDefinition, ToolRegistry
 from ghidra_mcp.search_index import build_sqlite_from_tsvs
 from ghidra_mcp.server import (
     InternalToolRunner,
@@ -158,38 +159,35 @@ def test_facade_exposes_exact_9_default_or_10_with_triage_and_shrinks_schema(tra
         transfer,
         triage_plugin=disabled_plugin,
     )
-    app_9 = create_mcp_app(reg_9, host="127.0.0.1", port=8765, transfer=transfer)
-    tools_9 = asyncio.run(app_9.list_tools())
-    assert len(tools_9) == MAX_DEFAULT_TOOLS == 9
-    assert [t.name for t in tools_9] == [
-        "files",
-        "program",
-        "search",
-        "xrefs",
+    app_6 = create_mcp_app(reg_9, host="127.0.0.1", port=8765, transfer=transfer)
+    tools_6 = asyncio.run(app_6.list_tools())
+    assert len(tools_6) == MAX_PUBLIC_CORE_TOOLS == 6
+    assert [t.name for t in tools_6] == [
+        "workspace",
         "decompile",
         "inspect",
+        "search",
         "edit",
-        "security_scan",
         "ghidra_exec",
     ]
 
     enabled_plugin, _ = _make_plugin()
-    reg_10 = build_default_registry(
+    reg_triage = build_default_registry(
         _FakeWorkspace(),  # type: ignore[arg-type]
         object(),
         lambda _jid: None,
         transfer,
         triage_plugin=enabled_plugin,
     )
-    app_10 = create_mcp_app(
-        reg_10, host="127.0.0.1", port=8765, transfer=transfer, triage_enabled=True
+    app_triage = create_mcp_app(
+        reg_triage, host="127.0.0.1", port=8765, transfer=transfer, triage_enabled=True
     )
-    tools_10 = asyncio.run(app_10.list_tools())
-    assert len(tools_10) == 10
-    assert [t.name for t in tools_10][-1] == "triage"
+    tools_triage = asyncio.run(app_triage.list_tools())
+    assert len(tools_triage) == 6
+    assert "triage" in (reg_triage.get("inspect").description or "")
 
     legacy_desc_chars = sum(len(t.description) for t in reg_9.internal_registry.all_tools())
-    facade_desc_chars = sum(len(t.description or "") for t in tools_9)
+    facade_desc_chars = sum(len(t.description or "") for t in tools_6)
     assert len(reg_9.internal_registry.all_tools()) == 87
     assert facade_desc_chars < legacy_desc_chars * 0.5
 
@@ -217,13 +215,11 @@ def test_help_introspection_on_all_facade_tools_and_triage(transfer) -> None:
     )
     handlers = {t.name: t.handler for t in reg.enabled_tools()}
 
-    files_help = _call(handlers["files"], action="help")
-    assert files_help["tool"] == "files"
-    assert {"upload_create", "list", "ipa_inspect", "apk_inspect"} <= set(files_help["supported"])
-
-    program_help = _call(handlers["program"], action="help")
-    assert program_help["tool"] == "program"
-    assert {"open", "list", "info", "close", "analysis_start"} <= set(program_help["supported"])
+    ws_help = _call(handlers["workspace"], action="help")
+    assert ws_help["tool"] == "workspace"
+    assert {"upload_create", "file_list", "ipa_inspect", "apk_inspect", "open", "list", "info", "close", "analysis_start"} <= set(
+        ws_help["supported"]
+    )
 
     search_help = _call(handlers["search"], program_id="p1", kind="help")
     assert search_help["tool"] == "search"
@@ -231,17 +227,13 @@ def test_help_introspection_on_all_facade_tools_and_triage(transfer) -> None:
         search_help["supported"]
     )
 
-    xrefs_help = _call(handlers["xrefs"], program_id="p1", kind="help")
-    assert xrefs_help["tool"] == "xrefs"
-    assert {"references", "objc_xrefs", "call_graph", "cfg", "imports_resolve"} <= set(
-        xrefs_help["supported"]
-    )
-
     inspect_help = _call(handlers["inspect"], program_id="p1", kind="help")
     assert inspect_help["tool"] == "inspect"
-    assert {"function", "instructions", "pcode", "memory", "macho", "elf"} <= set(
-        inspect_help["supported"]
-    )
+    assert {
+        "function", "instructions", "pcode", "memory", "macho", "elf",
+        "references", "objc_xrefs", "call_graph", "cfg", "imports_resolve",
+        "security_scan", "triage",
+    } <= set(inspect_help["supported"])
 
     edit_help = _call(handlers["edit"], program_id="p1", action="help")
     assert edit_help["tool"] == "edit"
@@ -249,19 +241,19 @@ def test_help_introspection_on_all_facade_tools_and_triage(transfer) -> None:
         edit_help["supported"]
     )
 
-    triage_help = _call(handlers["triage"], action="help")
+    triage_help = _call(handlers["inspect"], kind="triage", args={"action": "help"})
     assert triage_help["tool"] == "triage"
     assert set(triage_help["actions"]) == {"evaluate", "filter", "classify", "help"}
     assert set(triage_help["presets"]) == set(PRESET_REGISTRY)
 
     # status / presets aliases resolve cleanly to help payload
-    assert _call(handlers["triage"], action="status")["tool"] == "triage"
-    assert _call(handlers["triage"], action="presets")["presets"] == triage_help["presets"]
+    assert _call(handlers["inspect"], kind="triage", args={"action": "status"})["tool"] == "triage"
+    assert _call(handlers["inspect"], kind="triage", args={"action": "presets"})["presets"] == triage_help["presets"]
 
     # Pruned low-value actions are rejected cleanly
     for removed_action in ("rank_functions", "filter_findings", "behavior_matrix", "patch_diff"):
         with pytest.raises(Exception, match="未知 triage action"):
-            _call(handlers["triage"], action=removed_action, program_id="p1")
+            _call(handlers["inspect"], kind="triage", program_id="p1", args={"action": removed_action})
 
 
 # ---------------------------------------------------------------------------
@@ -654,21 +646,27 @@ def test_triage_filter_and_classify_facade_and_sandbox(transfer) -> None:
     handlers = {t.name: t.handler for t in reg.enabled_tools()}
 
     filtered = _call(
-        handlers["triage"],
-        action="filter",
-        goal="performs AES encryption",
-        items=[{"name": "aes_encrypt"}, {"name": "log_msg"}],
-        args={"min_prob": 0.5},
+        handlers["inspect"],
+        kind="triage",
+        args={
+            "action": "filter",
+            "goal": "performs AES encryption",
+            "items": [{"name": "aes_encrypt"}, {"name": "log_msg"}],
+            "min_prob": 0.5,
+        },
     )
     assert filtered["total_evaluated"] == 2
     assert filtered["matched_count"] == 1
     assert filtered["matched"][0]["item"]["name"] == "aes_encrypt"
 
     classified = _call(
-        handlers["triage"],
-        action="classify",
-        items=[{"name": "aes_encrypt"}],
-        args={"choices": {"crypto": "cryptographic routine", "ui": "UI glue"}},
+        handlers["inspect"],
+        kind="triage",
+        args={
+            "action": "classify",
+            "items": [{"name": "aes_encrypt"}],
+            "choices": {"crypto": "cryptographic routine", "ui": "UI glue"},
+        },
     )
     assert classified["evaluated"] == 1
     assert classified["results"][0]["choice"] == "crypto"
@@ -776,7 +774,7 @@ def test_five_mcp_prompts_registered_and_renderable(transfer, triage_enabled: bo
         text = "\n".join(getattr(m.content, "text", "") for m in rendered.messages)
         assert "p1" in text
         if triage_enabled:
-            assert "triage(" in text or "triage." in text
+            assert "triage" in text
         else:
             assert "ghidra_exec" in text
 
@@ -908,19 +906,18 @@ def test_facade_xrefs_and_inspect_target_mapping_and_args_fallback() -> None:
     runner = InternalToolRunner(internal)
     try:
         public = build_facade_registry(internal, runner)
-        xrefs_fn = public.get("xrefs").handler
         inspect_fn = public.get("inspect").handler
 
-        # xrefs(kind="objc_xrefs"): both flat target and nested args={"selector": ...} work
-        assert _call(xrefs_fn, program_id="p1", kind="objc_xrefs", target="foo:")["selector"] == "foo:"
+        # inspect(kind="objc_xrefs"): both flat target and nested args={"selector": ...} work
+        assert _call(inspect_fn, program_id="p1", kind="objc_xrefs", target="foo:")["selector"] == "foo:"
         assert (
-            _call(xrefs_fn, program_id="p1", kind="objc_xrefs", target=None, args={"selector": "foo:"})[
+            _call(inspect_fn, program_id="p1", kind="objc_xrefs", target=None, args={"selector": "foo:"})[
                 "selector"
             ]
             == "foo:"
         )
         assert (
-            _call(xrefs_fn, program_id="p1", kind="objc_xrefs", target="foo:", args={"selector": None})[
+            _call(inspect_fn, program_id="p1", kind="objc_xrefs", target="foo:", args={"selector": None})[
                 "selector"
             ]
             == "foo:"
@@ -1062,8 +1059,8 @@ def test_facade_xrefs_and_inspect_common_aliases() -> None:
 
     runner = InternalToolRunner(internal)
     facade = build_facade_registry(internal, runner)
-    _call(facade.get("xrefs").handler, program_id="p1", kind="refs_to", target="0x1000")
-    _call(facade.get("xrefs").handler, program_id="p1", kind="to", target="0x2000")
+    _call(facade.get("inspect").handler, program_id="p1", kind="refs_to", target="0x1000")
+    _call(facade.get("inspect").handler, program_id="p1", kind="to", target="0x2000")
     _call(facade.get("inspect").handler, program_id="p1", kind="symbols", target="Auth")
 
     assert calls == [
@@ -1115,7 +1112,7 @@ def test_facade_async_control_lane_isolation_when_ghidra_pool_saturated(transfer
     )
 
     decompile_tool = app._tool_manager._tools["decompile"]
-    program_tool = app._tool_manager._tools["program"]
+    workspace_tool = app._tool_manager._tools["workspace"]
 
     async def _exercise() -> None:
         slow_task = asyncio.create_task(
@@ -1123,10 +1120,10 @@ def test_facade_async_control_lane_isolation_when_ghidra_pool_saturated(transfer
         )
         assert await asyncio.to_thread(started.wait, 2.0)
         # GhidraToolExecutor (max_workers=1) is completely saturated; control-lane
-        # program(action="analysis_status") must still return immediately!
+        # workspace(action="analysis_status") must still return immediately!
         t0 = time.monotonic()
         status_res = await asyncio.wait_for(
-            program_tool.run({"action": "analysis_status", "program_id": "p1"}),
+            workspace_tool.run({"action": "analysis_status", "program_id": "p1"}),
             timeout=0.5,
         )
         assert time.monotonic() - t0 < 0.5
@@ -1195,13 +1192,13 @@ def test_facade_security_scan_yara_resolves_file_store_and_executable_path(tmp_p
             workspace=_FakeYaraWorkspace(),
             file_store=_FakeStore(),
         )
-        scan = public.get("security_scan").handler
+        scan = public.get("inspect").handler
 
         res_uploaded = _call(
             scan,
             program_id="p_uploaded",
-            engine="yara",
-            yara_file_id="f_yar",
+            kind="security_scan",
+            args={"engine": "yara", "yara_file_id": "f_yar"},
         )
         assert res_uploaded["engine"] == "yara-x"
         assert res_uploaded["total_matches"] == 1
@@ -1211,8 +1208,11 @@ def test_facade_security_scan_yara_resolves_file_store_and_executable_path(tmp_p
         res_member = _call(
             scan,
             program_id="p_member",
-            engine="yara",
-            yara_rules='rule find_marker { strings: $a = "YARA_MARKER_1234" condition: $a }',
+            kind="security_scan",
+            args={
+                "engine": "yara",
+                "yara_rules": 'rule find_marker { strings: $a = "YARA_MARKER_1234" condition: $a }',
+            },
         )
         assert res_member["total_matches"] == 1
     finally:
@@ -1239,19 +1239,19 @@ def test_facade_xrefs_forwards_depth_when_supported() -> None:
     runner = InternalToolRunner(internal)
     try:
         public = build_facade_registry(internal, runner)
-        xrefs_fn = public.get("xrefs").handler
+        inspect_fn = public.get("inspect").handler
 
-        cg = _call(xrefs_fn, program_id="p1", kind="call_graph", target="0x1000", depth=3)
+        cg = _call(inspect_fn, program_id="p1", kind="call_graph", target="0x1000", depth=3)
         assert cg["depth"] == 3
 
         # Explicit args["depth"] still takes precedence.
         cg_override = _call(
-            xrefs_fn, program_id="p1", kind="call_graph", target="0x1000", depth=3, args={"depth": 5}
+            inspect_fn, program_id="p1", kind="call_graph", target="0x1000", depth=3, args={"depth": 5}
         )
         assert cg_override["depth"] == 5
 
         # Tools without a depth parameter do not receive an unexpected depth kwarg.
-        refs = _call(xrefs_fn, program_id="p1", kind="references", target="0x1000", depth=3)
+        refs = _call(inspect_fn, program_id="p1", kind="references", target="0x1000", depth=3)
         assert refs == {"program_id": "p1", "address": "0x1000", "limit": 50}
     finally:
         runner.circuit_breaker.shutdown()

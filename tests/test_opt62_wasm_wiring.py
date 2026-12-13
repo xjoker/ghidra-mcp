@@ -23,15 +23,12 @@ from ghidra_mcp.registry import ToolDefinition, ToolRegistry
 from ghidra_mcp.server import build_server_instructions, create_mcp_app
 from ghidra_mcp.tools.navigation import ToolInputError
 
-_BASE_NINE_TOOLS = [
-    "files",
-    "program",
-    "search",
-    "xrefs",
+_BASE_SIX_TOOLS = [
+    "workspace",
     "decompile",
     "inspect",
+    "search",
     "edit",
-    "security_scan",
     "ghidra_exec",
 ]
 
@@ -114,7 +111,8 @@ def test_wasm_strict_zero_exposure_when_disabled(
     )
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
-    assert enabled_names == _BASE_NINE_TOOLS
+    assert enabled_names == _BASE_SIX_TOOLS
+    assert "analyze" not in enabled_names
     assert "wasm_analyze" not in enabled_names
     assert len(registry.internal_registry.all_tools()) == 87
     assert registry.internal_registry.get("wasm_analyze") is None
@@ -131,7 +129,8 @@ def test_wasm_strict_zero_exposure_when_disabled(
         wasm_plugin=wasm_plugin,
     )
     mcp_tools = [tool.name for tool in asyncio.run(app.list_tools())]
-    assert mcp_tools == _BASE_NINE_TOOLS
+    assert mcp_tools == _BASE_SIX_TOOLS
+    assert "analyze" not in mcp_tools
     assert "wasm_analyze" not in mcp_tools
 
     for instr in (
@@ -141,6 +140,7 @@ def test_wasm_strict_zero_exposure_when_disabled(
         app.instructions or "",
     ):
         assert "wasm_analyze" not in instr
+        assert "engine='wasm'" not in instr
         assert "wasm." not in instr
 
     handlers = {t.name: t.handler for t in registry.enabled_tools()}
@@ -179,41 +179,28 @@ def test_wasm_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) ->
     )
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
-    assert enabled_names == [*_BASE_NINE_TOOLS, "wasm_analyze"]
+    assert enabled_names == [*_BASE_SIX_TOOLS, "analyze"]
     assert len(registry.internal_registry.all_tools()) == 88
     assert registry.internal_registry.get("wasm_analyze") is not None
 
-    wasm_tool = registry.get("wasm_analyze")
-    assert wasm_tool is not None
-    assert wasm_tool.group == "wasm"
-    assert wasm_tool.annotations is not None and wasm_tool.annotations.readOnlyHint is True
-    assert list(inspect.signature(wasm_tool.handler).parameters) == [
+    analyze_tool = registry.get("analyze")
+    assert analyze_tool is not None
+    assert analyze_tool.group == "analyze"
+    assert analyze_tool.annotations is not None and analyze_tool.annotations.readOnlyHint is True
+    assert list(inspect.signature(analyze_tool.handler).parameters) == [
+        "engine",
         "action",
-        "file_id",
         "program_id",
-        "wasm_base64",
-        "export",
-        "function",
+        "file_id",
+        "target",
+        "address",
+        "code",
         "timeout_seconds",
         "args",
     ]
-    desc = wasm_tool.description
-    for required_token in (
-        "inspect",
-        "decompile",
-        "optimize=True",
-        "disasm",
-        "strings",
-        "search",
-        "call",
-        "auto_stub",
-        "max_fuel",
-        "batch_oracle",
-        "memory_dump",
-        "status",
-        "help",
-    ):
-        assert required_token in desc, f"missing {required_token!r} in wasm_analyze description"
+    desc = analyze_tool.description
+    for required_token in ("wasm", "WebAssembly", "memory_dump", "help"):
+        assert required_token in desc, f"missing {required_token!r} in analyze description"
 
     ghidra_exec_tool = registry.get("ghidra_exec")
     assert ghidra_exec_tool is not None
@@ -227,34 +214,34 @@ def test_wasm_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) ->
         wasm_plugin=plugin,
     )
     mcp_tools = [tool.name for tool in asyncio.run(app.list_tools())]
-    assert mcp_tools == [*_BASE_NINE_TOOLS, "wasm_analyze"]
+    assert mcp_tools == [*_BASE_SIX_TOOLS, "analyze"]
 
     for instr in (
         build_server_instructions(wasm_enabled=True),
         build_server_instructions(wasm_plugin=plugin),
         app.instructions or "",
     ):
-        assert "wasm_analyze" in instr
+        assert "engine='wasm'" in instr
         assert "wasm." in instr
 
     handlers = {t.name: t.handler for t in registry.enabled_tools()}
 
-    # Top-level wasm_analyze invocations
-    help_payload = asyncio.run(handlers["wasm_analyze"](action="help"))
+    # Top-level analyze(engine="wasm") invocations
+    help_payload = asyncio.run(handlers["analyze"](engine="wasm", action="help"))
     assert help_payload["ok"] is True
     assert help_payload["tool"] == "wasm_analyze"
     assert set(_WASM_ACTIONS).issubset(set(help_payload["actions"]))
 
-    status_payload = asyncio.run(handlers["wasm_analyze"](action="status"))
+    status_payload = asyncio.run(handlers["analyze"](engine="wasm", action="status"))
     assert status_payload["ok"] is True
     assert status_payload["workers_total"] == 2
 
     call_payload = asyncio.run(
-        handlers["wasm_analyze"](
+        handlers["analyze"](
+            engine="wasm",
             action="call",
-            wasm_base64="AGFzbQEAAAA=",
-            export="add",
-            args={"auto_stub": True, "max_fuel": 50000, "call_args": [1, 2]},
+            target="add",
+            args={"wasm_base64": "AGFzbQEAAAA=", "auto_stub": True, "max_fuel": 50000, "call_args": [1, 2]},
         )
     )
     assert call_payload["ok"] is True
@@ -264,7 +251,7 @@ def test_wasm_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) ->
     assert call_payload["echo"]["max_fuel"] == 50000
 
     with pytest.raises(ToolInputError):
-        asyncio.run(handlers["wasm_analyze"](action="unknown_action"))
+        asyncio.run(handlers["analyze"](engine="wasm", action="unknown_action"))
 
     # Sandbox wasm.* exposure, help(), dir(), and dispatch
     sandbox_res = asyncio.run(
@@ -385,7 +372,7 @@ def test_wasm_lazy_tools_module_integration(
 
     handlers = {t.name: t.handler for t in registry.enabled_tools()}
     out = asyncio.run(
-        handlers["wasm_analyze"](action="decompile", function="f0", args={"optimize": True})
+        handlers["analyze"](engine="wasm", action="decompile", target="f0", args={"optimize": True})
     )
     assert out["source"] == "real_wasm_plugin_tools"
     assert out["function"] == "f0"
@@ -435,8 +422,8 @@ def test_service_wires_wasm_plugin_and_closes_on_shutdown(
     try:
         assert service.wasm_plugin is plugin
         tools = [t.name for t in asyncio.run(service.app.list_tools())]
-        assert "wasm_analyze" in tools
-        assert "wasm_analyze" in (service.app.instructions or "")
+        assert "analyze" in tools
+        assert "engine='wasm'" in (service.app.instructions or "")
     finally:
         service.shutdown()
     assert plugin.closed is True
@@ -464,8 +451,8 @@ def test_service_wires_wasm_plugin_and_closes_on_shutdown(
     try:
         assert service2.wasm_plugin is env_plugin
         tools2 = [t.name for t in asyncio.run(service2.app.list_tools())]
-        assert "wasm_analyze" not in tools2
-        assert "wasm_analyze" not in (service2.app.instructions or "")
+        assert "analyze" not in tools2
+        assert "engine='wasm'" not in (service2.app.instructions or "")
     finally:
         service2.shutdown()
     assert env_plugin.closed is True

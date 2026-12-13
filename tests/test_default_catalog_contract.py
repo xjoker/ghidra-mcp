@@ -14,14 +14,11 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
     definitions = registry.enabled_tools()
 
     assert [tool.name for tool in definitions] == [
-        "files",
-        "program",
-        "search",
-        "xrefs",
+        "workspace",
         "decompile",
         "inspect",
+        "search",
         "edit",
-        "security_scan",
         "ghidra_exec",
     ]
     assert all(callable(tool.handler) for tool in definitions)
@@ -29,9 +26,7 @@ def test_default_catalog_has_one_registration_path_and_no_placeholders(transfer)
     assert all("何时使用：" in tool.description for tool in definitions)
     assert {
         tool.name: tool.execution_lane for tool in definitions if tool.execution_lane == "control"
-    } == {
-        "files": "control",
-    }
+    } == {}
     internal_definitions = registry.internal_registry.all_tools()
     assert len(internal_definitions) == 87
     assert {

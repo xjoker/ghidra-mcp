@@ -431,8 +431,8 @@ def test_facade_sym_analyze_fallback_carries_arch_in_args(monkeypatch: pytest.Mo
     public = build_facade_registry(  # type: ignore[arg-type]
         ToolRegistry(max_default_tools=None), _Runner(), symexec_plugin=_Plugin()
     )
-    handler = {t.name: t.handler for t in public.all_tools()}["sym_analyze"]
-    _call(handler, action="status", arch="arm64")
+    handler = {t.name: t.handler for t in public.all_tools()}["analyze"]
+    _call(handler, engine="symexec", action="status", args={"arch": "arm64"})
     assert seen["action"] == "status"
     assert seen["args"] == {"arch": "arm64"}
 

@@ -342,7 +342,7 @@ def test_description_drift_and_strict_optional_plugin_zero_exposure(
     # 1) All optional plugins disabled: 0 leaks + inspect 64KB/128KB/extract/call_sites present
     reg_off = _build_all()
     tools_off = {t.name: t.description for t in reg_off.enabled_tools()}
-    assert len(tools_off) == 9
+    assert len(tools_off) == 6
     assert sum(len(d.encode("utf-8")) for d in tools_off.values()) <= 8649
 
     inspect_desc = tools_off["inspect"]
@@ -384,12 +384,12 @@ def test_description_drift_and_strict_optional_plugin_zero_exposure(
     for sym_leak in ("sym_analyze", "sym（", "flip_branch", "simplify_mba"):
         assert sym_leak not in "\n".join(tools_emu.values())
 
-    # 3) SymExec enabled (Unidbg disabled): sym_analyze & ghidra_exec mention flip_branch/simplify_mba/solve_indirect, 0 emu leaks
+    # 3) SymExec enabled (Unidbg disabled): analyze & ghidra_exec mention flip_branch/simplify_mba/solve_indirect, 0 emu leaks
     reg_sym = _build_all(symexec_on=True)
     tools_sym = {t.name: t.description for t in reg_sym.enabled_tools()}
-    assert "sym_analyze" in tools_sym
+    assert "analyze" in tools_sym
     for token in ("flip_branch", "simplify_mba", "solve_indirect"):
-        assert token in tools_sym["sym_analyze"], f"sym_analyze description missing {token!r}"
+        assert token in tools_sym["analyze"], f"analyze description missing {token!r}"
         assert token in tools_sym["ghidra_exec"], f"ghidra_exec description missing {token!r}"
     for emu_leak in ("emulate", "unidbg", "emu（", "snippet", "fold_trace", "batch_oracle"):
         assert emu_leak not in "\n".join(tools_sym.values())

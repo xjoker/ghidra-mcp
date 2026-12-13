@@ -1,9 +1,9 @@
-"""AI-Native 9 默认工具门面 + ghidra_exec Code Mode（底层全部委托给 66 项内部能力与锁安全执行器）。"""
+"""AI-Native 6+2 工具门面（workspace/decompile/inspect/search/edit/ghidra_exec + 按需 analyze/emulate）。"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 import difflib
 import importlib
 import inspect
@@ -15,28 +15,20 @@ from mcp.types import ToolAnnotations
 
 from .dotnet_plugin import DotNetPlugin
 from .files import FileStoreError
-from .registry import MAX_DEFAULT_TOOLS, ToolDefinition, ToolRegistry
+from .registry import ToolDefinition, ToolRegistry
 from .server import InternalToolRunner
-from .tools.dotnet_plugin_tools import DotNetActions, register_dotnet_plugin_tools
+from .tools.dotnet_plugin_tools import DotNetActions
 from .tools.navigation import ToolInputError
 from .tools.operations import enrich_immediate_search_result
 from .tools.triage import normalize_security_categories
+
+MAX_PUBLIC_CORE_TOOLS = 6
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _MUTABLE_LIFECYCLE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 _WRITE_TOOL = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 
-_FILES_ACTIONS: dict[str, str] = {
-    "upload_create": "file_upload_create", "download_create": "file_download_create",
-    "list": "file_list", "inspect": "file_inspect", "delete": "file_delete",
-    "extract": "archive_extract", "ipa_inspect": "ipa_inspect", "apk_inspect": "apk_inspect",
-    "bundle_inspect": "bundle_inspect", "dyld_cache_images": "dyld_cache_images",
-}
-_FILES_ACTION_ALIASES: dict[str, str] = {
-    "upload": "upload_create", "upload_ticket": "upload_create",
-    "download": "download_create", "download_ticket": "download_create",
-}
-_PROGRAM_ACTIONS: dict[str, str] = {
+_WORKSPACE_PROGRAM_ACTIONS: dict[str, str] = {
     "open": "program_open", "list": "program_list", "info": "program_info",
     "close": "program_close", "delete": "program_delete", "loaders": "program_loaders",
     "export": "program_export", "analysis_start": "analysis_start",
@@ -44,6 +36,26 @@ _PROGRAM_ACTIONS: dict[str, str] = {
     "analyzers_list": "analyzers_list", "analyzer_run": "analyzer_run",
     "load_symbols": "program_load_symbols", "diff": "program_diff",
 }
+_WORKSPACE_FILE_ACTIONS: dict[str, str] = {
+    "file_list": "file_list", "file_inspect": "file_inspect", "file_delete": "file_delete",
+    "file_read": "file_read", "upload_create": "file_upload_create",
+    "upload_complete": "file_upload_complete", "upload_chunk": "file_upload_chunk",
+    "download_create": "file_download_create", "extract": "archive_extract",
+    "ipa_inspect": "ipa_inspect", "apk_inspect": "apk_inspect",
+    "bundle_inspect": "bundle_inspect", "dyld_cache_images": "dyld_cache_images",
+}
+_WORKSPACE_OPTIONAL_ACTIONS = frozenset({"file_read", "upload_complete", "upload_chunk"})
+_WORKSPACE_ACTIONS: dict[str, str] = {**_WORKSPACE_PROGRAM_ACTIONS, **_WORKSPACE_FILE_ACTIONS}
+_WORKSPACE_ACTION_ALIASES: dict[str, str] = {
+    "programs": "list", "program_list": "list", "program_open": "open", "program_close": "close",
+    "program_delete": "delete", "program_info": "info", "program_loaders": "loaders",
+    "program_export": "export", "program_load_symbols": "load_symbols", "program_diff": "diff",
+    "files": "file_list", "file_info": "file_inspect", "inspect": "file_inspect",
+    "archive_extract": "extract", "file_extract": "extract",
+    "upload": "upload_create", "upload_ticket": "upload_create", "file_upload_create": "upload_create",
+    "download": "download_create", "download_ticket": "download_create", "file_download_create": "download_create",
+}
+
 _SEARCH_KINDS: dict[str, tuple[str, str | None, str | None, str | None]] = {
     **{k: (t, "contains", "limit", "offset") for k, t in (
         ("functions", "functions_list"), ("strings", "strings_list"), ("symbols", "symbols_list"),
@@ -69,20 +81,25 @@ _SEARCH_ALIASES: dict[str, tuple[str, str | None]] = {
     "constants": ("constant", None), "bytes": ("memory", None), "objc": ("objc_classes", None),
     "objc_protocols": ("objc_classes", "protocols"), "objc_categories": ("objc_classes", "categories"),
 }
+
 _XREFS_KINDS: dict[str, tuple[str, str | None, bool]] = {
-    "references": ("references_list", "address", True), "objc_xrefs": ("objc_xrefs", "selector", True),
-    "call_graph": ("call_graph", "address", True), "cfg": ("control_flow_graph", "address", False),
+    "references": ("references_list", "address", True),
+    "objc_xrefs": ("objc_xrefs", "selector", True),
+    "call_graph": ("call_graph", "address", True),
+    "cfg": ("control_flow_graph", "address", False),
     "imports_resolve": ("imports_resolve", "names", True),
 }
 _XREFS_ALIASES: dict[str, tuple[str, str | None]] = {
-    "refs": ("references", None), "data_refs": ("references", None), "to": ("references", "to"), "refs_to": ("references", "to"),
+    "refs": ("references", None), "xrefs": ("references", None), "data_refs": ("references", None),
+    "to": ("references", "to"), "refs_to": ("references", "to"),
     "from": ("references", "from"), "refs_from": ("references", "from"),
     "callgraph": ("call_graph", None), "callers": ("call_graph", None), "callees": ("call_graph", None),
 }
 _INSPECT_ALIASES: dict[str, str] = {
     "disassembly": "disassemble", "disassemble_range": "disassemble", "disasm": "disassemble",
+    "security": "security_scan",
 }
-_INSPECT_EXTRA_KINDS: tuple[str, ...] = ("binary", "symbols", "help")
+_INSPECT_EXTRA_KINDS: tuple[str, ...] = ("binary", "symbols", "security_scan", "help")
 _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     **{k: (t, "address", True) for k, t in (
         ("function", "function_get"), ("function_at", "function_get"),
@@ -98,6 +115,7 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
 _INSPECT_BATCH_KINDS = frozenset({
     "function", "function_at", "function_containing", "memory", "instructions", "disassemble", "data",
 })
+
 _EDIT_ACTIONS: dict[str, str] = {
     "function_rename": "function_rename", "symbol_rename": "symbol_rename",
     "function_signature": "function_signature_set", "variable_update": "variable_update",
@@ -121,14 +139,26 @@ _EMULATE_ARG_KEYS = (
     "batch_args", "backend", "thumb", "deterministic_env", "fold_trace", "dump_relocated_data", "inline_overlay",
     "code_hex", "trace_mode", "trace_include_init", "max_trace_entries", "address_space",
 )
-_JADX_TOP_KEYS = (
-    "action", "program_id", "file_id", "path", "sha256", "query", "kind", "class_name", "method_name",
-    "method_signature", "field_name", "package", "exclude", "match_mode", "smali", "include_snippet",
-    "context_lines", "chunk", "offset", "count", "limit", "min_length", "mode", "instance_id", "timeout_seconds",
+_JADX_ARG_KEYS = (
+    "path", "sha256", "query", "kind", "scope", "class_name", "method_name", "method_signature",
+    "field_name", "package", "exclude", "match_mode", "smali", "include_snippet", "context_lines",
+    "chunk", "offset", "count", "limit", "min_length", "mode", "instance_id",
 )
-_SYM_TOP_KEYS = ("action", "program_id", "address", "length", "arch", "timeout_seconds")
-_WASM_TOP_KEYS = ("action", "file_id", "program_id", "wasm_base64", "export", "function", "timeout_seconds")
-_JS_TOP_KEYS = ("action", "file_id", "code", "js_base64", "timeout_seconds")
+_ANALYZE_GROUPS = frozenset({"jadx", "symexec", "dotnet", "wasm", "js", "analyze"})
+_ENGINE_ALIASES_SPEC: dict[str, tuple[str, ...]] = {
+    "jadx": ("apk", "dex"),
+    "wasm": (),
+    "js": ("jsvmp",),
+    "dotnet": ("il", "csharp"),
+    "symexec": ("sym", "z3", "mba"),
+}
+_ENGINE_DESC_PARTS: dict[str, str] = {
+    "jadx": "jadx（APK/DEX Java 反编译、jni_bridge、search/source/resources/attack_surface，别名 apk/dex）",
+    "wasm": "wasm（WebAssembly 反编译/WAT/字符串/Wasmtime 有界调用与 memory_dump）",
+    "js": "js（JS/JSVMP 反混淆、AST 化简、detect_vmp、env_probe 与有界轨迹追踪，别名 jsvmp）",
+    "dotnet": "dotnet（CLR/.NET 程序集 triage/outline/decompile/search/pinvoke_bridge，别名 il/csharp）",
+    "symexec": "symexec（Z3+Capstone 符号执行、simplify_mba、prove_opaque、flip_branch、solve_path/solve_indirect，别名 sym/z3/mba）",
+}
 
 _WASM_FALLBACK_ACTIONS: tuple[str, ...] = (
     "inspect", "decompile", "disasm", "strings", "search", "call", "batch_oracle", "memory_dump", "status", "help",
@@ -143,7 +173,7 @@ _WASM_FALLBACK_DOCS: dict[str, str] = {
     "wasm.batch_oracle": "wasm.batch_oracle(export, inputs, *, file_id=None, program_id=None, wasm_base64=None, **kwargs) — 批量输入动态执行 WASM 导出函数预言机",
     "wasm.memory_dump": "wasm.memory_dump(offset=0, length=256, *, file_id=None, program_id=None, wasm_base64=None, **kwargs) — 读取并转储 WASM 线性内存片段",
     "wasm.status": "wasm.status() — 查询 WASM 侧车 worker 池状态与统计",
-    "wasm.help": "wasm.help() — 返回 wasm_analyze 支持的全部动作与参数说明",
+    "wasm.help": "wasm.help() — 返回 wasm 引擎支持的全部动作与参数说明",
 }
 _JS_FALLBACK_ACTIONS: tuple[str, ...] = (
     "inspect", "simplify", "deobfuscate", "detect_vmp", "env_probe", "trace", "batch_oracle", "status", "help",
@@ -157,7 +187,7 @@ _JS_FALLBACK_DOCS: dict[str, str] = {
     "js.trace": "js.trace(file_id=None, code=None, js_base64=None, fold_trace=True, **kwargs) — 采集有界动态执行轨迹并支持 fold_trace 折叠压缩",
     "js.batch_oracle": "js.batch_oracle(inputs, *, file_id=None, code=None, js_base64=None, **kwargs) — 批量输入动态调用 JS 目标函数预言机",
     "js.status": "js.status() — 查询 JS/JSVMP 侧车 worker 池状态与统计",
-    "js.help": "js.help() — 返回 js_analyze 支持的全部动作与参数说明",
+    "js.help": "js.help() — 返回 js 引擎支持的全部动作与参数说明",
 }
 
 
@@ -179,6 +209,10 @@ def _copy_args(args: dict[str, Any] | None) -> dict[str, Any]:
 def _tool_params(registry: ToolRegistry, name: str) -> set[str]:
     tool = registry.get(name)
     return set(inspect.signature(tool.handler).parameters) if tool is not None else set()
+
+
+def _handler_has_var_keyword(fn: Callable[..., Any]) -> bool:
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(fn).parameters.values())
 
 
 def _explicit_tool_params(registry: ToolRegistry, name: str) -> set[str]:
@@ -394,16 +428,27 @@ def build_facade_registry(
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
-    """构建公开的 AI-Native MCP 门面注册表。"""
+    """构建公开的 AI-Native MCP 门面注册表（6 核心 + 最多 2 可选插件工具 = 8 上限）。"""
 
-    public = ToolRegistry(enabled_groups=enabled_groups, max_default_tools=MAX_DEFAULT_TOOLS)
+    eff_groups = tuple(dict.fromkeys((
+        *enabled_groups,
+        *(("analyze",) if any(g in _ANALYZE_GROUPS for g in enabled_groups) else ()),
+    )))
+    public = ToolRegistry(enabled_groups=eff_groups, max_default_tools=MAX_PUBLIC_CORE_TOOLS)
 
     def _resolve_file_store() -> Any | None:
         if file_store is not None:
             return file_store
         return (getattr(workspace, "file_store", None) or getattr(workspace, "_file_store", None)) if workspace is not None else None
 
+    triage_on = _plugin_active(triage_plugin, check_config=False)
+    jadx_on = _plugin_active(jadx_plugin)
+    wasm_on = _plugin_active(wasm_plugin)
+    js_on = _plugin_active(js_plugin)
     dotnet_actions = DotNetActions(dotnet_plugin, _resolve_file_store(), workspace, runner) if dotnet_plugin is not None and dotnet_plugin.enabled else None
+    dotnet_on = dotnet_actions is not None
+    symexec_on = _plugin_active(symexec_plugin)
+    unidbg_on = _plugin_active(unidbg_plugin)
 
     def _maybe_resolve_program_id(pid: str | None) -> str | None:
         resolver = getattr(workspace, "resolve_program_id", None) if pid is not None and workspace is not None else None
@@ -474,15 +519,18 @@ def build_facade_registry(
         fallback_tool: str = "", fallback_plugin_label: str = "",
     ) -> Any:
         _resolve_id_kwargs(call_kwargs)
-        if internal_registry.get(internal_name) is not None:
-            forwarded = _split_for_params(call_kwargs, _tool_params(internal_registry, internal_name)) if pack_args else call_kwargs
+        if (tool_def := internal_registry.get(internal_name)) is not None:
+            if pack_args and not _handler_has_var_keyword(tool_def.handler):
+                forwarded = _split_for_params(call_kwargs, _tool_params(internal_registry, internal_name))
+            else:
+                forwarded = call_kwargs
             return await runner.run_async(internal_name, forwarded)
         try:
             dispatcher = getattr(importlib.import_module(module_name), dispatcher_name, None)
         except ImportError:
             dispatcher = None
         if callable(dispatcher):
-            if pack_args:
+            if pack_args and not _handler_has_var_keyword(dispatcher):
                 d_params = set(inspect.signature(dispatcher).parameters)
                 d_kwargs = _split_for_params(call_kwargs, d_params)
                 for pname in plugin_param_names:
@@ -518,30 +566,135 @@ def build_facade_registry(
         name = fallback_plugin_label
         raise ToolInputError(f"{name} 不可用：缺少 run_job 接口")
 
-    # 1. files
-    async def files(
-        action: str, file_id: str | None = None, paths: list[str] | None = None,
-        filename: str | None = None, path: str | None = None,
-        goal: str | None = None, args: dict[str, Any] | None = None,
+    async def _dispatch_triage_inspect(
+        *, program_id: str | None, eff_target: Any, limit: int | None, offset: int | None, args: dict[str, Any] | None,
+    ) -> Any:
+        kw = _copy_args(args)
+        raw_action = kw.pop("action", None)
+        if raw_action is not None:
+            sub_action = str(raw_action).strip().lower()
+        elif internal_registry.get("triage_overview") is not None and not any(
+            k in kw for k in ("goal", "choices", "preset", "questions", "items", "decompile_addresses", "addresses")
+        ):
+            sub_action = "overview"
+        elif "choices" in kw:
+            sub_action = "classify"
+        elif "preset" in kw or "questions" in kw:
+            sub_action = "evaluate"
+        elif "goal" in kw:
+            sub_action = "filter"
+        else:
+            sub_action = "help"
+
+        internal_triage = f"triage_{sub_action}"
+        if internal_registry.get(internal_triage) is not None:
+            params = _tool_params(internal_registry, internal_triage)
+            for k, v in (("program_id", program_id), ("limit", limit), ("offset", offset)):
+                if v is not None and k in params:
+                    kw.setdefault(k, v)
+            if eff_target is not None and "target" in params:
+                kw.setdefault("target", eff_target)
+            _resolve_id_kwargs(kw)
+            return await runner.run_async(internal_triage, kw)
+
+        from .tools.triage_plugin_tools import _build_help_payload, _pick_str, build_triage_sandbox_api
+
+        if sub_action in {"help", "status", "presets"}:
+            return _build_help_payload(triage_plugin)
+        if sub_action in {"overview", "report"}:
+            has_eval_inputs = any(kw.get(k) is not None for k in ("items", "decompile_addresses", "addresses", "questions", "preset", "goal", "focus"))
+            if not has_eval_inputs:
+                return _build_help_payload(triage_plugin)
+            eff_action = "evaluate"
+        elif sub_action == "focus":
+            eff_action = "filter" if (kw.get("goal") or kw.get("focus")) and any(kw.get(k) for k in ("items", "decompile_addresses", "addresses")) else "evaluate"
+        elif sub_action in {"filter", "classify", "evaluate"}:
+            eff_action = sub_action
+        else:
+            value, available = sub_action, "classify, evaluate, filter, focus, help, overview, presets, report, status"
+            raise ToolInputError(f"未知 triage action={value!r}；支持：{available}")
+
+        api = build_triage_sandbox_api(
+            triage_plugin, workspace, runner, program_locks=getattr(runner, "_locks", None),
+        )
+        eff_pid = _pick_str(program_id, kw, "program_id")
+        eff_goal = _pick_str(None, kw, "goal")
+        eff_preset = _pick_str(None, kw, "preset")
+        eff_focus = _pick_str(None, kw, "focus")
+        eff_ctx = _pick_str(None, kw, "shared_context", strip=False)
+        eff_items = kw.get("items") if isinstance(kw.get("items"), list) else None
+        eff_questions = kw.get("questions") if isinstance(kw.get("questions"), Mapping) else None
+        eff_addrs = (
+            (kw.get("decompile_addresses") if isinstance(kw.get("decompile_addresses"), list) else None)
+            or (kw.get("addresses") if isinstance(kw.get("addresses"), list) else None)
+            or (eff_target if isinstance(eff_target, list) else None)
+        )
+        raw_lim = kw.get("limit")
+        eff_limit = limit if limit is not None else (int(raw_lim) if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) else 20)
+        top_k = int(kw.get("top_k", max(1, eff_limit)))
+
+        if eff_action == "filter":
+            return await asyncio.to_thread(
+                api["filter"], (eff_goal or eff_focus or kw.get("question") or "").strip(),
+                items=eff_items, program_id=eff_pid, addresses=eff_addrs,
+                min_prob=float(kw.get("min_prob", 0.5)), top_k=top_k, shared_context=eff_ctx,
+            )
+        if eff_action == "classify":
+            return await asyncio.to_thread(
+                api["classify"], kw.get("choices"),
+                items=eff_items, program_id=eff_pid, addresses=eff_addrs,
+                focus=eff_focus or eff_goal or kw.get("question"), top_k=top_k, shared_context=eff_ctx,
+            )
+        return await asyncio.to_thread(
+            api["evaluate"], shared_context=eff_ctx, items=eff_items, program_id=eff_pid,
+            decompile_addresses=eff_addrs, question=kw.get("question") or eff_goal,
+            mode=str(kw.get("mode", "noul")), choices=kw.get("choices"), rubric=kw.get("rubric"),
+            questions=eff_questions, preset=eff_preset, focus=eff_focus, top_k=top_k,
+        )
+
+    # 1. workspace (merges program + files)
+    async def workspace_tool(
+        action: str, program_id: str | None = None, file_id: str | None = None,
+        path: str | None = None, filename: str | None = None, name: str | None = None,
+        program_ids: list[str] | None = None, limit: int | None = None, offset: int | None = None,
+        args: dict[str, Any] | None = None,
     ) -> Any:
         if action == "help":
-            return _build_help(internal_registry, "files", _FILES_ACTIONS, param_name="action")
-        canonical = _FILES_ACTION_ALIASES.get(action, action)
-        internal_name = _FILES_ACTIONS.get(canonical)
-        if internal_name is None:
-            value, available = action, ", ".join(sorted(_FILES_ACTIONS))
-            text = _did_you_mean(action, (*_FILES_ACTIONS, *_FILES_ACTION_ALIASES, "help"))
-            raise ToolInputError(f"未知 files action={value!r}{text}；支持：{available}、help")
+            return _build_help(internal_registry, "workspace", _WORKSPACE_ACTIONS, param_name="action")
+        canonical = _WORKSPACE_ACTION_ALIASES.get(action, action)
+        internal_name = _WORKSPACE_ACTIONS.get(canonical)
+        if internal_name is None or (canonical in _WORKSPACE_OPTIONAL_ACTIONS and internal_registry.get(internal_name) is None):
+            supported_actions = sorted(
+                k for k, internal in _WORKSPACE_ACTIONS.items()
+                if k not in _WORKSPACE_OPTIONAL_ACTIONS or internal_registry.get(internal) is not None
+            )
+            value, available = action, ", ".join(supported_actions)
+            text = _did_you_mean(action, (*supported_actions, *_WORKSPACE_ACTION_ALIASES, "help"))
+            raise ToolInputError(f"未知 workspace action={value!r}{text}；支持：{available}、help")
+
         call_kwargs = _copy_args(args)
         params = _tool_params(internal_registry, internal_name)
         upload_warning: str | None = None
+
+        if canonical == "analysis_cancel":
+            if "analysis_job_id" not in call_kwargs and "job_id" in call_kwargs:
+                call_kwargs["analysis_job_id"] = call_kwargs.pop("job_id")
+            raw_job_id = call_kwargs.get("analysis_job_id")
+            if not isinstance(raw_job_id, str) or not raw_job_id.strip():
+                raise ToolInputError(
+                    "workspace(action='analysis_cancel') 缺少必填参数 analysis_job_id；"
+                    "请传入 args={'analysis_job_id': '<任务ID>'}（可先调用 workspace(action='analysis_status') 获取活跃任务 ID）"
+                )
+            call_kwargs["analysis_job_id"] = raw_job_id.strip()
+
         if filename is not None:
-            _merge_no_conflict(call_kwargs, "filename", filename, "files")
+            _merge_no_conflict(call_kwargs, "filename", filename, "workspace")
+
         if canonical == "upload_create":
             arg_path = call_kwargs.pop("path", None)
             alt_path = call_kwargs.pop("file_path", None)
             raw_path = path if path is not None else (arg_path if arg_path is not None else alt_path)
-            raw_name = call_kwargs.pop("name", None) if "name" not in params else None
+            raw_name = name if name is not None else (call_kwargs.pop("name", None) if "name" not in params else None)
             if not call_kwargs.get("filename"):
                 if raw_path is not None:
                     basename = _extract_upload_basename(raw_path)
@@ -554,47 +707,313 @@ def build_facade_registry(
         elif path is not None:
             if "path" in params:
                 call_kwargs.setdefault("path", path)
-            elif "paths" in params and paths is None and not call_kwargs.get("paths"):
+            elif "paths" in params and not call_kwargs.get("paths"):
                 call_kwargs["paths"] = [path]
-        for k, v in (("file_id", file_id), ("paths", paths)):
+            elif "binary_path" in params and program_id is None and file_id is None:
+                call_kwargs.setdefault("binary_path", path)
+
+        if canonical == "diff" and program_ids is not None:
+            if not isinstance(program_ids, list) or len(program_ids) != 2:
+                raise ToolInputError("workspace(action='diff') 的 program_ids 必须包含 2 个程序 ID")
+            call_kwargs.setdefault("program_id", program_ids[0])
+            call_kwargs.setdefault("compare_program_id", program_ids[1])
+
+        for k, v in (("program_id", program_id), ("file_id", file_id), ("name", name), ("limit", limit), ("offset", offset)):
             if v is not None and k in params:
                 call_kwargs.setdefault(k, v)
+
         _resolve_id_kwargs(call_kwargs)
-        del goal
         result = await runner.run_async(internal_name, call_kwargs)
         return {**result, "warning": upload_warning} if upload_warning and isinstance(result, dict) else result
 
-    # 2. program
-    async def program(
-        action: str, program_id: str | None = None, file_id: str | None = None,
-        args: dict[str, Any] | None = None,
+    # 2. decompile
+    async def decompile(
+        program_id: str, address: str | list[str] | None = None, max_chars: int = 24000,
+        focus: str | None = None, triage: bool | None = None, force: bool = False,
+        entry_point: str | None = None, target: str | list[str] | None = None,
+        targets: list[str] | None = None, max_instructions: int | None = None,
+        timeout_seconds: int | None = None, slice_addresses: list[Any] | None = None,
+        hot_path_pcs: list[Any] | None = None, auto_synthesize: bool | None = None,
     ) -> Any:
-        if action == "help":
-            return _build_help(internal_registry, "program", _PROGRAM_ACTIONS, param_name="action")
-        internal_name = _PROGRAM_ACTIONS.get(action)
-        if internal_name is None:
-            value, available = action, ", ".join(sorted(_PROGRAM_ACTIONS))
-            text = _did_you_mean(action, (*_PROGRAM_ACTIONS, "help"))
-            raise ToolInputError(f"未知 program action={value!r}{text}；支持：{available}、help")
-        call_kwargs = _copy_args(args)
-        if action == "analysis_cancel":
-            if "analysis_job_id" not in call_kwargs and "job_id" in call_kwargs:
-                call_kwargs["analysis_job_id"] = call_kwargs.pop("job_id")
-            raw_job_id = call_kwargs.get("analysis_job_id")
-            if not isinstance(raw_job_id, str) or not raw_job_id.strip():
-                raise ToolInputError(
-                    "program(action='analysis_cancel') 缺少必填参数 analysis_job_id；"
-                    "请传入 args={'analysis_job_id': '<任务ID>'}（可先调用 program(action='analysis_status') 获取活跃任务 ID）"
-                )
-            call_kwargs["analysis_job_id"] = raw_job_id.strip()
-        params = _tool_params(internal_registry, internal_name)
-        for k, v in (("program_id", program_id), ("file_id", file_id)):
-            if v is not None and k in params:
-                call_kwargs.setdefault(k, v)
-        _resolve_id_kwargs(call_kwargs)
-        return await runner.run_async(internal_name, call_kwargs)
+        eff_address = next((x for x in (address, target, targets, entry_point) if x is not None), None)
+        resolved_pid = _maybe_resolve_program_id(program_id) or program_id
+        tparams = _tool_params(internal_registry, "decompile_function")
+        has_force = force or "force" in tparams
+        enrich_fn = _load_enricher("enrich_decompile_outline") if (triage_on and triage is not False) else None
 
-    # 3. search
+        def _enrich(raw: Any) -> Any:
+            code_text = str(raw.get("code") or raw.get("c") or raw.get("decompiled_c") or "") if isinstance(raw, dict) else ""
+            if focus is not None or triage is True or (isinstance(raw, dict) and raw.get("truncated")) or len(code_text) >= 16_000:
+                return enrich_fn(triage_plugin, resolved_pid, raw, focus=focus, triage=triage)  # type: ignore[misc]
+            return raw
+
+        async def _decompile_one(address: str) -> Any:
+            kw: dict[str, Any] = {"program_id": resolved_pid, "address": address, "max_chars": max_chars}
+            if has_force:
+                kw["force"] = bool(force)
+            for k, v in (
+                ("max_instructions", max_instructions), ("timeout_seconds", timeout_seconds),
+                ("slice_addresses", slice_addresses), ("hot_path_pcs", hot_path_pcs),
+                ("auto_synthesize", auto_synthesize),
+            ):
+                if v is not None and k in tparams:
+                    kw[k] = v
+            try:
+                return await runner.run_async("decompile_function", kw, post_unlock_enricher=_enrich if enrich_fn is not None else None)
+            except ToolInputError as err:
+                if "地址未包含在函数中" in str(err) and "function_create" not in str(err):
+                    raise ToolInputError(
+                        f"地址未包含在函数中：{address}（如确认为函数入口，请先调用 edit(action='function_create') 创建函数，或用 ghidra.disassemble 查看汇编）"
+                    ) from err
+                raise
+
+        if isinstance(eff_address, list):
+            return await _run_batch(eff_address, tool="decompile", label="address", maximum=16, empty_item_error="空地址", worker=_decompile_one, base_result={"program_id": resolved_pid})
+        if eff_address is None or not str(eff_address).strip():
+            raise ToolInputError("decompile 必须提供 address（或别名 target / targets / entry_point）")
+        return await _decompile_one(str(eff_address))
+
+    # 3. inspect (merges inspect + xrefs + security_scan + conditional triage)
+    async def inspect_tool(
+        program_id: str | None = None, kind: str = "help",
+        target: str | list[str] | None = None, address: str | list[str] | None = None,
+        start: str | list[str] | None = None, length: int | None = None,
+        direction: str | None = None, depth: int | None = None,
+        limit: int | None = None, offset: int | None = None,
+        filter_pattern: str | None = None, context_lines: int | None = None,
+        length_bytes: int | None = None, max_sites: int | None = None,
+        extract: dict[str, Any] | None = None, categories: list[str] | None = None,
+        triage: bool | None = None, args: dict[str, Any] | None = None,
+    ) -> Any:
+        if kind == "help":
+            help_map = {
+                **{k: v[0] for k, v in _INSPECT_KINDS.items()},
+                **{k: v[0] for k, v in _XREFS_KINDS.items()},
+                "symbols": "symbols_list",
+                "security_scan": "security_scan",
+            }
+            hp = _build_help(internal_registry, "inspect", help_map, param_name="kind")
+            extra_supported = {"binary", "symbols", "security_scan", *(("triage",) if triage_on else ())}
+            hp["supported"] = sorted({*hp["supported"], *extra_supported})
+            if triage_on:
+                hp["details"]["triage"] = {
+                    "actions": ["filter", "classify", "evaluate", "help", "status", "presets"],
+                    "summary": "内置 AI 批量语义筛选、分类与研判协处理器（通过 args={'action': ...} 分发）",
+                }
+            return hp
+
+        eff_target = next((v for v in (target, address, start) if v is not None), None)
+
+        if kind == "triage" and triage_on:
+            return await _dispatch_triage_inspect(
+                program_id=program_id, eff_target=eff_target, limit=limit, offset=offset, args=args,
+            )
+
+        kind = _INSPECT_ALIASES.get(kind, kind)
+
+        if kind == "security_scan":
+            if program_id is None or not str(program_id).strip():
+                raise ToolInputError("inspect(kind='security_scan') 必须提供 program_id")
+            resolved_pid = _maybe_resolve_program_id(program_id) or program_id
+            kw = _copy_args(args)
+            engine = kw.pop("engine", "builtin")
+            eff_limit = limit if limit is not None else kw.pop("limit", 200)
+            if engine == "yara":
+                from . import yara_engine
+
+                store, rules_text = _resolve_file_store(), kw.get("yara_rules")
+                yara_file_id = kw.get("yara_file_id")
+                if rules_text is None and yara_file_id is not None:
+                    if store is None:
+                        raise ToolInputError("当前会话不支持通过 yara_file_id 读取规则，请直接传入 yara_rules")
+                    rules_text = store.blob_path(_maybe_resolve_file_id(yara_file_id) or yara_file_id).read_text(encoding="utf-8")
+                if not rules_text:
+                    raise ToolInputError("engine='yara' 必须提供 yara_rules 或 yara_file_id")
+                if (src_path := _resolve_yara_target_path(resolved_pid, store)) is None:
+                    raise ToolInputError("当前程序未保留磁盘源文件，无法运行 yara 扫描")
+                try:
+                    return await asyncio.to_thread(yara_engine.scan_path_with_yara, src_path, rules_text, max_matches=max(1, min(int(eff_limit), 500)))
+                except yara_engine.YaraError as exc:
+                    raise ToolInputError("YARA 规则编译或扫描失败") from exc
+            if engine != "builtin":
+                raise ToolInputError("engine 必须是 builtin 或 yara")
+            if categories is not None:
+                _merge_no_conflict(kw, "categories", categories, "inspect")
+            del triage
+            sec_kw: dict[str, Any] = {
+                "program_id": resolved_pid,
+                "categories": normalize_security_categories(kw.get("categories")),
+                "limit": eff_limit,
+                "triage": False,
+            }
+            eff_offset = offset if offset is not None else kw.get("offset")
+            if eff_offset is not None and "offset" in _tool_params(internal_registry, "security_scan"):
+                sec_kw["offset"] = eff_offset
+            return await runner.run_async("security_scan", sec_kw)
+
+        xref_kind, default_dir = _XREFS_ALIASES.get(kind, (kind, None))
+        if (xspec := _XREFS_KINDS.get(xref_kind)) is not None:
+            if program_id is None or not str(program_id).strip():
+                raise ToolInputError("inspect 必须提供 program_id（仅 kind='help' 可省略）")
+            internal_name, target_param, supports_limit = xspec
+            call_kwargs = {**_copy_args(args), "program_id": program_id}
+            call_kwargs.pop("focus", None)
+            call_kwargs.pop("triage", None)
+            if direction is not None:
+                _merge_no_conflict(call_kwargs, "direction", direction, "inspect")
+            if default_dir is not None:
+                call_kwargs.setdefault("direction", default_dir)
+            params = _tool_params(internal_registry, internal_name)
+            if isinstance(eff_target, list):
+                if xref_kind == "references" and "addresses" in params and call_kwargs.get("addresses") is None:
+                    call_kwargs["addresses"] = eff_target
+                elif xref_kind == "imports_resolve":
+                    call_kwargs["names"] = eff_target
+                else:
+                    resolved_pid = _maybe_resolve_program_id(program_id) or program_id
+                    return await _run_batch(
+                        eff_target, tool="inspect", label="target", maximum=32, empty_item_error="空目标",
+                        worker=lambda t_str: inspect_tool(
+                            program_id=resolved_pid, kind=kind, target=t_str, direction=direction,
+                            depth=depth, limit=limit, offset=offset, args=args,
+                        ),
+                        base_result={"program_id": resolved_pid, "kind": xref_kind},
+                    )
+            elif target_param is not None:
+                resolved_t = _resolve_target_from_args(
+                    call_kwargs, target=eff_target, target_param=target_param, internal_params=params,
+                    fallback_keys=("address", "start", "target", "symbol"),
+                )
+                if call_kwargs.get(target_param) is None and resolved_t is not None:
+                    if xref_kind == "imports_resolve" and isinstance(resolved_t, str):
+                        if (s := resolved_t.strip()) and s not in {"*", "all"}:
+                            call_kwargs["names"] = [s]
+                    else:
+                        call_kwargs[target_param] = resolved_t
+            if supports_limit:
+                if limit is not None:
+                    _merge_no_conflict(call_kwargs, "limit", limit, "inspect")
+                else:
+                    call_kwargs.setdefault("limit", 50)
+            if offset is not None and "offset" in params:
+                _merge_no_conflict(call_kwargs, "offset", offset, "inspect")
+            if "depth" in params:
+                call_kwargs.setdefault("depth", depth if depth is not None else 1)
+            _resolve_id_kwargs(call_kwargs)
+            return await runner.run_async(internal_name, call_kwargs)
+
+        if length is not None and length_bytes is not None and length != length_bytes:
+            raise ToolInputError("inspect 参数冲突：顶层 length 与 length_bytes 同时传入且值不同，请只在一处提供")
+        eff_length = length if length is not None else length_bytes
+
+        if isinstance(eff_target, list) and kind in _INSPECT_BATCH_KINDS:
+            if program_id is None or not str(program_id).strip():
+                raise ToolInputError("inspect 必须提供 program_id（仅 kind='help' 可省略）")
+            resolved_pid = _maybe_resolve_program_id(program_id) or program_id
+            return await _run_batch(
+                eff_target, tool="inspect", label="target", maximum=32, empty_item_error="空目标",
+                worker=lambda t_str: inspect_tool(
+                    program_id=resolved_pid, kind=kind, target=t_str, length=length,
+                    filter_pattern=filter_pattern, context_lines=context_lines,
+                    length_bytes=length_bytes, max_sites=max_sites,
+                    limit=limit, offset=offset, extract=extract, args=args,
+                ),
+                base_result={"program_id": resolved_pid, "kind": kind},
+            )
+
+        if kind == "binary":
+            if program_id is None or not str(program_id).strip():
+                raise ToolInputError("inspect(kind='binary') 必须提供 program_id")
+            resolved_pid = _maybe_resolve_program_id(program_id) or program_id
+            fmt = ""
+            if workspace is not None:
+                try:
+                    fmt = str(workspace.get(resolved_pid).getCurrentProgram().getExecutableFormat() or "").lower()
+                except Exception:
+                    fmt = ""
+            if "portable executable" in fmt or fmt == "pe":
+                target_internal, fmt_key = "pe_info", "pe"
+            elif "elf" in fmt:
+                target_internal, fmt_key = "elf_info", "elf"
+            elif "mach-o" in fmt or "macho" in fmt:
+                target_internal, fmt_key = "macho_info", "macho"
+            else:
+                raise ToolInputError("无法自动识别程序格式以执行 inspect(kind='binary')；请显式指定 pe、elf 或 macho")
+            res = await runner.run_async(target_internal, {**_copy_args(args), "program_id": resolved_pid})
+            return {"format": fmt_key, **res} if isinstance(res, dict) and "format" not in res else res
+
+        if kind == "symbols":
+            if program_id is None or not str(program_id).strip():
+                raise ToolInputError("inspect(kind='symbols') 必须提供 program_id")
+            kw = {**_copy_args(args), "program_id": program_id}
+            sym_params = _tool_params(internal_registry, "symbols_list")
+            rsym = _resolve_target_from_args(kw, target=eff_target, target_param="contains", internal_params=sym_params)
+            if kw.get("contains") is None and rsym is not None:
+                kw["contains"] = rsym
+            for k, v in (("limit", limit), ("offset", offset)):
+                if v is not None and k in sym_params:
+                    kw.setdefault(k, v)
+            _normalize_inspect_count(kw, "symbols_list")
+            _resolve_id_kwargs(kw)
+            return await runner.run_async("symbols_list", kw)
+
+        spec = _INSPECT_KINDS.get(kind)
+        if spec is None:
+            all_canonical = sorted({*_INSPECT_KINDS, *_XREFS_KINDS, "binary", "symbols", "security_scan", *(("triage",) if triage_on else ())})
+            available = ", ".join(all_canonical)
+            candidates = (*all_canonical, *_INSPECT_ALIASES, *_XREFS_ALIASES, "help")
+            text = _did_you_mean(kind, candidates)
+            raise ToolInputError(f"未知 inspect kind={kind!r}{text}；支持：{available}、help")
+
+        internal_name, target_param, needs_pid = spec
+        kw = _copy_args(args)
+        if needs_pid:
+            if program_id is None or not str(program_id).strip():
+                raise ToolInputError("inspect 必须提供 program_id（仅 kind='help' 可省略）")
+            kw["program_id"] = program_id
+        params = _tool_params(internal_registry, internal_name)
+        if kind == "call_sites" and target_param is not None and target_param not in params and "target" in params:
+            target_param = "target"
+        if target_param is not None:
+            rt = _resolve_target_from_args(kw, target=eff_target, target_param=target_param, internal_params=params, fallback_keys=("address", "start", "target", "symbol"))
+            if kw.get(target_param) is None and rt is not None:
+                kw["names" if (kind in {"swift_demangle", "demangle"} and isinstance(rt, str)) else target_param] = (
+                    [rt] if (kind in {"swift_demangle", "demangle"} and isinstance(rt, str)) else rt
+                )
+        if kind == "disassemble":
+            for lbl, val in (("filter_pattern", filter_pattern), ("context_lines", context_lines), ("extract", extract)):
+                _merge_no_conflict(kw, lbl, val, "inspect")
+            if eff_length is not None:
+                for ex_k in ("length", "length_bytes"):
+                    if (ex := kw.get(ex_k)) is not None and ex != eff_length:
+                        raise ToolInputError("inspect 参数冲突：顶层 length/length_bytes 与 args 中长度参数同时传入且值不同，请只在一处提供")
+                kw["length_bytes" if "length_bytes" in params else "length"] = eff_length
+            if "length_bytes" in kw and "length_bytes" not in params and "length" in params:
+                kw.setdefault("length", kw.pop("length_bytes"))
+        elif kind == "call_sites" and (eff_sites := max_sites if max_sites is not None else limit) is not None:
+            if (ex := kw.get("max_sites")) is not None and ex != eff_sites:
+                raise ToolInputError("inspect 参数冲突：顶层 max_sites/limit 与 args['max_sites'] 同时传入且值不同，请只在一处提供")
+            kw["max_sites"] = eff_sites
+        elif kind == "memory":
+            if eff_length is not None:
+                if (ex := kw.get("length")) is not None and ex != eff_length:
+                    raise ToolInputError("inspect 参数冲突：顶层 length/length_bytes 与 args['length'] 同时传入且值不同，请只在一处提供")
+                kw["length"] = eff_length
+            if "size" in kw and "size" not in params:
+                kw.setdefault("length", kw.pop("size"))
+            kw.setdefault("length", 64)
+        else:
+            if eff_length is not None and "length" in params:
+                _merge_no_conflict(kw, "length", eff_length, "inspect")
+            if limit is not None and "limit" in params:
+                _merge_no_conflict(kw, "limit", limit, "inspect")
+            if offset is not None and "offset" in params:
+                _merge_no_conflict(kw, "offset", offset, "inspect")
+        _normalize_inspect_count(kw, internal_name)
+        _resolve_id_kwargs(kw)
+        return await runner.run_async(internal_name, kw)
+
+    # 4. search
     async def search(
         program_id: str, kind: str, query: str | None = None, hex_pattern: str | None = None,
         focus: str | None = None, limit: int = 50, offset: int = 0, args: dict[str, Any] | None = None,
@@ -679,194 +1098,7 @@ def build_facade_registry(
             return out
         return result
 
-    # 4. xrefs
-    async def xrefs(
-        program_id: str | None = None, kind: str = "help", target: str | None = None,
-        address: str | None = None, focus: str | None = None, depth: int = 1,
-        limit: int = 50, triage: bool | None = None, args: dict[str, Any] | None = None,
-    ) -> Any:
-        if kind == "help":
-            return _build_help(internal_registry, "xrefs", {k: v[0] for k, v in _XREFS_KINDS.items()}, param_name="kind")
-        if program_id is None or not str(program_id).strip():
-            raise ToolInputError("xrefs 必须提供 program_id（仅 kind='help' 可省略）")
-        kind, default_dir = _XREFS_ALIASES.get(kind, (kind, None))
-        spec = _XREFS_KINDS.get(kind)
-        if spec is None:
-            available = ", ".join(sorted(_XREFS_KINDS))
-            text = _did_you_mean(kind, (*_XREFS_KINDS, *_XREFS_ALIASES, "help"))
-            raise ToolInputError(f"未知 xrefs kind={kind!r}{text}；支持：{available}、help")
-        internal_name, target_param, supports_limit = spec
-        call_kwargs = {**_copy_args(args), "program_id": program_id}
-        if default_dir is not None:
-            call_kwargs.setdefault("direction", default_dir)
-        params = _tool_params(internal_registry, internal_name)
-        if target_param is not None:
-            resolved_t = _resolve_target_from_args(call_kwargs, target=target if target is not None else address, target_param=target_param, internal_params=params)
-            if call_kwargs.get(target_param) is None and resolved_t is not None:
-                if kind == "imports_resolve" and isinstance(resolved_t, str):
-                    if (s := resolved_t.strip()) and s not in {"*", "all"}:
-                        call_kwargs["names"] = [s]
-                else:
-                    call_kwargs[target_param] = resolved_t
-        if supports_limit:
-            call_kwargs.setdefault("limit", limit)
-        if "depth" in params:
-            call_kwargs.setdefault("depth", depth)
-        _resolve_id_kwargs(call_kwargs)
-        del focus, triage
-        return await runner.run_async(internal_name, call_kwargs)
-
-    # 5. decompile
-    async def decompile(
-        program_id: str, address: str | list[str] | None = None, max_chars: int = 24000,
-        focus: str | None = None, triage: bool | None = None, force: bool = False,
-        entry_point: str | None = None, target: str | list[str] | None = None,
-        targets: list[str] | None = None, max_instructions: int | None = None,
-        timeout_seconds: int | None = None, slice_addresses: list[Any] | None = None,
-        hot_path_pcs: list[Any] | None = None, auto_synthesize: bool | None = None,
-    ) -> Any:
-        eff_address = next((x for x in (address, target, targets, entry_point) if x is not None), None)
-        resolved_pid = _maybe_resolve_program_id(program_id) or program_id
-        tparams = _tool_params(internal_registry, "decompile_function")
-        has_force = force or "force" in tparams
-        enrich_fn = _load_enricher("enrich_decompile_outline") if (_plugin_active(triage_plugin, check_config=False) and triage is not False) else None
-
-        def _enrich(raw: Any) -> Any:
-            code_text = str(raw.get("code") or raw.get("c") or raw.get("decompiled_c") or "") if isinstance(raw, dict) else ""
-            if focus is not None or triage is True or (isinstance(raw, dict) and raw.get("truncated")) or len(code_text) >= 16_000:
-                return enrich_fn(triage_plugin, resolved_pid, raw, focus=focus, triage=triage)  # type: ignore[misc]
-            return raw
-
-        async def _decompile_one(address: str) -> Any:
-            kw: dict[str, Any] = {"program_id": resolved_pid, "address": address, "max_chars": max_chars}
-            if has_force:
-                kw["force"] = bool(force)
-            for k, v in (
-                ("max_instructions", max_instructions), ("timeout_seconds", timeout_seconds),
-                ("slice_addresses", slice_addresses), ("hot_path_pcs", hot_path_pcs),
-                ("auto_synthesize", auto_synthesize),
-            ):
-                if v is not None and k in tparams:
-                    kw[k] = v
-            try:
-                return await runner.run_async("decompile_function", kw, post_unlock_enricher=_enrich if enrich_fn is not None else None)
-            except ToolInputError as err:
-                if "地址未包含在函数中" in str(err) and "function_create" not in str(err):
-                    raise ToolInputError(
-                        f"地址未包含在函数中：{address}（如确认为函数入口，请先调用 edit(action='function_create') 创建函数，或用 ghidra.disassemble 查看汇编）"
-                    ) from err
-                raise
-
-        if isinstance(eff_address, list):
-            return await _run_batch(eff_address, tool="decompile", label="address", maximum=16, empty_item_error="空地址", worker=_decompile_one, base_result={"program_id": resolved_pid})
-        if eff_address is None or not str(eff_address).strip():
-            raise ToolInputError("decompile 必须提供 address（或别名 target / targets / entry_point）")
-        return await _decompile_one(str(eff_address))
-
-    # 6. inspect
-    async def inspect_tool(
-        program_id: str, kind: str, target: str | list[str] | None = None,
-        address: str | list[str] | None = None, start: str | list[str] | None = None,
-        length: int | None = None,
-        filter_pattern: str | None = None, context_lines: int | None = None,
-        length_bytes: int | None = None, max_sites: int | None = None,
-        limit: int | None = None, extract: dict[str, Any] | None = None,
-        args: dict[str, Any] | None = None,
-    ) -> Any:
-        if kind == "help":
-            hp = _build_help(internal_registry, "inspect", {k: v[0] for k, v in _INSPECT_KINDS.items()}, param_name="kind")
-            hp["supported"] = sorted({*hp["supported"], "binary"})
-            return hp
-        kind = _INSPECT_ALIASES.get(kind, kind)
-        eff_target = next((v for v in (target, address, start) if v is not None), None)
-        if length is not None and length_bytes is not None and length != length_bytes:
-            raise ToolInputError("inspect 参数冲突：顶层 length 与 length_bytes 同时传入且值不同，请只在一处提供")
-        eff_length = length if length is not None else length_bytes
-        if isinstance(eff_target, list) and kind in _INSPECT_BATCH_KINDS:
-            resolved_pid = _maybe_resolve_program_id(program_id) or program_id
-            return await _run_batch(
-                eff_target, tool="inspect", label="target", maximum=32, empty_item_error="空目标",
-                worker=lambda t_str: inspect_tool(
-                    program_id=resolved_pid, kind=kind, target=t_str, length=length,
-                    filter_pattern=filter_pattern, context_lines=context_lines,
-                    length_bytes=length_bytes, max_sites=max_sites,
-                    limit=limit, extract=extract, args=args,
-                ),
-                base_result={"program_id": resolved_pid, "kind": kind},
-            )
-        if kind == "binary":
-            resolved_pid = _maybe_resolve_program_id(program_id) or program_id
-            fmt = ""
-            if workspace is not None:
-                try:
-                    fmt = str(workspace.get(resolved_pid).getCurrentProgram().getExecutableFormat() or "").lower()
-                except Exception:
-                    fmt = ""
-            if "portable executable" in fmt or fmt == "pe":
-                target_internal, fmt_key = "pe_info", "pe"
-            elif "elf" in fmt:
-                target_internal, fmt_key = "elf_info", "elf"
-            elif "mach-o" in fmt or "macho" in fmt:
-                target_internal, fmt_key = "macho_info", "macho"
-            else:
-                raise ToolInputError("无法自动识别程序格式以执行 inspect(kind='binary')；请显式指定 pe、elf 或 macho")
-            res = await runner.run_async(target_internal, {**_copy_args(args), "program_id": resolved_pid})
-            return {"format": fmt_key, **res} if isinstance(res, dict) and "format" not in res else res
-        if kind == "symbols":
-            kw = {**_copy_args(args), "program_id": program_id}
-            rsym = _resolve_target_from_args(kw, target=eff_target, target_param="contains", internal_params=_tool_params(internal_registry, "symbols_list"))
-            if kw.get("contains") is None and rsym is not None:
-                kw["contains"] = rsym
-            _normalize_inspect_count(kw, "symbols_list")
-            _resolve_id_kwargs(kw)
-            return await runner.run_async("symbols_list", kw)
-        spec = _INSPECT_KINDS.get(kind)
-        if spec is None:
-            available = ", ".join(sorted(_INSPECT_KINDS))
-            text = _did_you_mean(kind, (*_INSPECT_KINDS, *_INSPECT_ALIASES, *_INSPECT_EXTRA_KINDS))
-            raise ToolInputError(f"未知 inspect kind={kind!r}{text}；支持：{available}、help")
-        internal_name, target_param, needs_pid = spec
-        kw = _copy_args(args)
-        if needs_pid:
-            kw["program_id"] = program_id
-        params = _tool_params(internal_registry, internal_name)
-        if kind == "call_sites" and target_param is not None and target_param not in params and "target" in params:
-            target_param = "target"
-        if target_param is not None:
-            rt = _resolve_target_from_args(kw, target=eff_target, target_param=target_param, internal_params=params, fallback_keys=("address", "start", "target", "symbol"))
-            if kw.get(target_param) is None and rt is not None:
-                kw["names" if (kind in {"swift_demangle", "demangle"} and isinstance(rt, str)) else target_param] = (
-                    [rt] if (kind in {"swift_demangle", "demangle"} and isinstance(rt, str)) else rt
-                )
-        if kind == "disassemble":
-            for lbl, val in (("filter_pattern", filter_pattern), ("context_lines", context_lines), ("extract", extract)):
-                _merge_no_conflict(kw, lbl, val, "inspect")
-            if eff_length is not None:
-                for ex_k in ("length", "length_bytes"):
-                    if (ex := kw.get(ex_k)) is not None and ex != eff_length:
-                        raise ToolInputError("inspect 参数冲突：顶层 length/length_bytes 与 args 中长度参数同时传入且值不同，请只在一处提供")
-                kw["length_bytes" if "length_bytes" in params else "length"] = eff_length
-            if "length_bytes" in kw and "length_bytes" not in params and "length" in params:
-                kw.setdefault("length", kw.pop("length_bytes"))
-        elif kind == "call_sites" and (eff_sites := max_sites if max_sites is not None else limit) is not None:
-            if (ex := kw.get("max_sites")) is not None and ex != eff_sites:
-                raise ToolInputError("inspect 参数冲突：顶层 max_sites/limit 与 args['max_sites'] 同时传入且值不同，请只在一处提供")
-            kw["max_sites"] = eff_sites
-        elif kind == "memory":
-            if eff_length is not None:
-                if (ex := kw.get("length")) is not None and ex != eff_length:
-                    raise ToolInputError("inspect 参数冲突：顶层 length/length_bytes 与 args['length'] 同时传入且值不同，请只在一处提供")
-                kw["length"] = eff_length
-            if "size" in kw and "size" not in params:
-                kw.setdefault("length", kw.pop("size"))
-            kw.setdefault("length", 64)
-        elif eff_length is not None and "length" in params:
-            _merge_no_conflict(kw, "length", eff_length, "inspect")
-        _normalize_inspect_count(kw, internal_name)
-        _resolve_id_kwargs(kw)
-        return await runner.run_async(internal_name, kw)
-
-    # 7. edit
+    # 5. edit
     async def edit(
         program_id: str, action: str, target: str | None = None, address: str | None = None,
         name: str | None = None, args: dict[str, Any] | None = None,
@@ -903,37 +1135,7 @@ def build_facade_registry(
         _resolve_id_kwargs(kw)
         return await runner.run_async(internal_name, kw)
 
-    # 8. security_scan
-    async def security_scan(
-        program_id: str, categories: list[str] | None = None, limit: int = 200,
-        triage: bool | None = None, engine: str = "builtin",
-        yara_rules: str | None = None, yara_file_id: str | None = None,
-    ) -> Any:
-        resolved_pid = _maybe_resolve_program_id(program_id) or program_id
-        if engine == "yara":
-            from . import yara_engine
-
-            store, rules_text = _resolve_file_store(), yara_rules
-            if rules_text is None and yara_file_id is not None:
-                if store is None:
-                    raise ToolInputError("当前会话不支持通过 yara_file_id 读取规则，请直接传入 yara_rules")
-                rules_text = store.blob_path(_maybe_resolve_file_id(yara_file_id) or yara_file_id).read_text(encoding="utf-8")
-            if not rules_text:
-                raise ToolInputError("engine='yara' 必须提供 yara_rules 或 yara_file_id")
-            if (src_path := _resolve_yara_target_path(resolved_pid, store)) is None:
-                raise ToolInputError("当前程序未保留磁盘源文件，无法运行 yara 扫描")
-            try:
-                return await asyncio.to_thread(yara_engine.scan_path_with_yara, src_path, rules_text, max_matches=max(1, min(int(limit), 500)))
-            except yara_engine.YaraError as exc:
-                raise ToolInputError("YARA 规则编译或扫描失败") from exc
-        if engine != "builtin":
-            raise ToolInputError("engine 必须是 builtin 或 yara")
-        del triage
-        return await runner.run_async("security_scan", {
-            "program_id": resolved_pid, "categories": normalize_security_categories(categories), "limit": limit, "triage": False,
-        })
-
-    # 9. ghidra_exec
+    # 6. ghidra_exec
     async def ghidra_exec(
         code: str, timeout_seconds: float = 30.0, max_steps: int = 250_000,
         program_id: str | None = None,
@@ -1038,7 +1240,7 @@ def build_facade_registry(
             triage_plugin, "ghidra_mcp.tools.triage_plugin_tools", "build_triage_sandbox_api",
             workspace, runner, optional_kw={"program_locks": getattr(runner, "_locks", None)}, check_config=False,
         )
-        if triage_api is None and _plugin_active(triage_plugin, check_config=False) and callable(m := getattr(triage_plugin, "evaluate_batch", None)):
+        if triage_api is None and triage_on and callable(m := getattr(triage_plugin, "evaluate_batch", None)):
             triage_api = {"evaluate": m}
         emu_api = _load_sandbox_api(
             unidbg_plugin, "ghidra_mcp.tools.unidbg_plugin_tools", "build_emu_sandbox_api", workspace,
@@ -1048,12 +1250,12 @@ def build_facade_registry(
         sym_api = _load_sandbox_api(symexec_plugin, "ghidra_mcp.tools.symexec_plugin_tools", "build_sym_sandbox_api", optional_kw={"workspace": workspace})
         wasm_api, wasm_docs = _build_sidecar_api_and_docs(
             wasm_plugin, module_name="ghidra_mcp.tools.wasm_plugin_tools", builder_name="build_wasm_sandbox_api",
-            docs_attr="WASM_SANDBOX_DOCS", namespace="wasm", tool_name="wasm_analyze",
+            docs_attr="WASM_SANDBOX_DOCS", namespace="wasm", tool_name="analyze",
             fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_docs=_WASM_FALLBACK_DOCS, file_store=resolved_store, workspace=workspace,
         )
         js_api, js_docs = _build_sidecar_api_and_docs(
             js_plugin, module_name="ghidra_mcp.tools.js_plugin_tools", builder_name="build_js_sandbox_api",
-            docs_attr="JS_SANDBOX_DOCS", namespace="js", tool_name="js_analyze",
+            docs_attr="JS_SANDBOX_DOCS", namespace="js", tool_name="analyze",
             fallback_actions=_JS_FALLBACK_ACTIONS, fallback_docs=_JS_FALLBACK_DOCS, file_store=resolved_store, workspace=workspace,
         )
         extra_ns = {
@@ -1096,62 +1298,192 @@ def build_facade_registry(
                 ) from exc
             raise
 
-    triage_on = _plugin_active(triage_plugin, check_config=False)
     ghidra_exec_plugins = "".join(
         text for active, text in (
             (triage_on, "triage（filter/classify/evaluate）、"),
-            (_plugin_active(unidbg_plugin), "emu（unidbg：unpack/call/snippet/batch_oracle/dump/trace[fold_trace]/resolve_indirect/rules/status）、"),
-            (_plugin_active(jadx_plugin), "jadx（Delamain：ensure/info/search/source/call_graph/batch_source/batch_methods/resources/jni_bridge/route）、"),
-            (_plugin_active(symexec_plugin), "sym（Z3+Capstone：simplify_mba/prove_opaque/solve_path/flip_branch/slice_trace/solve_indirect/solve_constraints/status）、"),
-            (dotnet_actions is not None, "dotnet（DotNetMCP：triage/decompile/pinvoke_bridge/help 等）、"),
-            (_plugin_active(wasm_plugin), "wasm（WebAssembly：inspect/decompile/disasm/strings/search/call/batch_oracle/memory_dump/status/help）、"),
-            (_plugin_active(js_plugin), "js（JS/JSVMP：inspect/simplify/deobfuscate/detect_vmp/env_probe/trace/batch_oracle/status/help）、"),
+            (unidbg_on, "emu（unidbg：unpack/call/snippet/batch_oracle/dump/trace[fold_trace]/resolve_indirect/rules/status）、"),
+            (jadx_on, "jadx（Delamain：ensure/info/search/source/call_graph/batch_source/batch_methods/resources/jni_bridge/route）、"),
+            (symexec_on, "sym（Z3+Capstone：simplify_mba/prove_opaque/solve_path/flip_branch/slice_trace/solve_indirect/solve_constraints/status）、"),
+            (dotnet_on, "dotnet（DotNetMCP：triage/decompile/pinvoke_bridge/help 等）、"),
+            (wasm_on, "wasm（WebAssembly：inspect/decompile/disasm/strings/search/call/batch_oracle/memory_dump/status/help）、"),
+            (js_on, "js（JS/JSVMP：inspect/simplify/deobfuscate/detect_vmp/env_probe/trace/batch_oracle/status/help）、"),
         ) if active
     )
+
+    inspect_triage_kind = "/triage" if triage_on else ""
+    inspect_triage_when = "或调用 kind='triage' 批量语义筛选/分类" if triage_on else ""
     for name, fn, lane, ann, desc in (
-        ("files", files, "control", _WRITE_TOOL,
-         "文件与安装包（IPA/APK/dyld）管理入口。\n\n"
-         "输入输出与副作用：action 支持 upload_create/download_create/list/inspect/delete/extract/ipa_inspect/apk_inspect/dyld_cache_images/help；可选顶层 file_id（>=8 位前缀）、paths（extract 成员列表）与 args；upload_create/delete/extract 写文件区，其余只读。\n\n"
-         "示例：files(action='list')；files(action='extract', file_id='<id>', paths=['Payload/App.app/App'])。\n"
-         "何时使用：上传二进制、查看文件、探索或解压 IPA/APK/压缩包时调用；不确定参数传 action='help'。"),
-        ("program", program, "ghidra", _MUTABLE_LIFECYCLE,
-         "程序会话生命周期、分析与导出入口。\n\n"
-         "输入输出与副作用：action 支持 open/list/info/close/delete/loaders/export/analysis_start/analysis_status/analysis_cancel/analyzers_list/analyzer_run/load_symbols/diff/help；可选 program_id、file_id（>=8 位前缀）与 args；list 默认仅返回当前已打开会话（传 args={'include_restorable': True} 包含可恢复程序）；delete 传 args={'force': True} 一步关闭并删除；open/close/delete/analysis_start/analyzer_run 有写/分析副作用，其余只读。\n\n"
-         "示例：program(action='open', file_id='<id>')；program(action='analysis_start', program_id='<id>', args={'profile': 'fast'})。\n"
-         "何时使用：打开/恢复程序、查进度、导出或删除项目时调用；不确定参数传 action='help'。"),
-        ("search", search, "ghidra", _READ_ONLY,
-         "程序内全域只读检索（SQLite 索引 + ARM64 mmap）。\n\n"
-         "输入输出与副作用：输入 program_id、kind（functions/strings/symbols/memory/bytes/immediate/constant/imports_exports/objc_classes/swift_types/rtti/syscalls/jni_natives/data/blocks/data_types/comments/bookmarks/tags/ollvm/magic_tables/computed_const/help，别名 funcs/string/symbol）、可选 query、focus、limit、offset 与 args；immediate/constant 支持 window(1-64) 与 value；memory/bytes 支持 hex_pattern（或 args.pattern）、max_results、start_address、split_immediate（True 路由到 ARM64 MOVZ/MOVN+MOVK 拆分立即数检索）；只读。\n\n"
-         "何时使用：查找函数/字符串/符号/字节模式/ObjC/Swift/JNI/立即数与字面量池常量时调用；不确定参数传 kind='help'。"),
-        ("xrefs", xrefs, "ghidra", _READ_ONLY,
-         "交叉引用、调用图、CFG 与跨库导入解析入口。\n\n"
-         "输入输出与副作用：输入 program_id、kind（references/objc_xrefs/call_graph/cfg/imports_resolve/help，别名 to/from/callers/callees/callgraph）、target、depth、limit 与 args；只读直返。\n\n"
-         "何时使用：追踪字符串/地址/ObjC 选择子引用、上下游调用图、基本块 CFG 或跨库符号解析时调用；不确定参数传 kind='help'。"),
+        ("workspace", workspace_tool, "ghidra", _WRITE_TOOL,
+         "程序会话生命周期与文件/安装包（IPA/APK/dyld）统一管理入口。\n\n"
+         "输入输出与副作用：程序动作支持 open/list/info/close/delete/loaders/export/analysis_start/analysis_status/analysis_cancel/analyzers_list/analyzer_run/load_symbols/diff（别名 programs/program_open 等）；"
+         "文件动作支持 file_list/file_inspect/file_delete/upload_create/download_create/extract/ipa_inspect/apk_inspect/bundle_inspect/dyld_cache_images（别名 files/file_info/upload/download 等）；"
+         "支持 program_id、file_id（>=8 位前缀）、path、filename、name、program_ids、limit、offset 与 args；list 默认仅返回当前已打开会话（传 args={'include_restorable': True} 包含可恢复程序），delete 传 args={'force': True} 强制删除；open/close/delete/analysis_start/upload_create/file_delete/extract 有写或分析副作用，其余只读。\n\n"
+         "何时使用：上传/下载/查看/解压文件包、打开或恢复程序、查分析进度、做程序 diff 或清理会话时调用；不确定参数传 action='help'。"),
         ("decompile", decompile, "ghidra", _READ_ONLY,
          "函数反编译入口（支持单地址或最多 16 地址批量并发）。\n\n"
-         f"输入输出与副作用：输入 program_id、address（单地址或地址列表 <=16，别名 target/targets/entry_point）、max_chars（默认 24000）、{'可选 focus/triage/force、' if triage_on else '可选 focus/force、'}timeout_seconds（1-300）、max_instructions（1000-10000000，超大/混淆函数提高预算重试）与 slice_addresses/hot_path_pcs（按目标地址或热路径 PC 切片反编译）；反编译失败/超时/被混淆门禁拦截时返回 degraded_skeleton（调用目标、字符串、全局引用、魔数常量与 OLLVM 信号）及 next_step；批量列表逐项隔离返回 {{address, ok, ...}}；只读。\n\n"
-         f"何时使用：精读已锁定函数 C 伪代码或一次并发反编译少量候选（<=16）；更多候选请用 ghidra_exec{' 或 triage 筛选。' if triage_on else ' 筛选。'}"),
+         f"输入输出与副作用：输入 program_id、address（单地址或列表 <=16，别名 target/targets/entry_point）、max_chars（默认 24000）、{'可选 focus/triage/force、' if triage_on else '可选 focus/force、'}timeout_seconds（1-300）、max_instructions（1000-10000000）与 slice_addresses/hot_path_pcs（切片反编译）；失败/超时/混淆门禁拦截时返回 degraded_skeleton 与 next_step；只读。\n\n"
+         f"何时使用：精读已锁定函数 C 伪代码或批量反编译少量候选（<=16）；更多候选请用 ghidra_exec{' 或 inspect(kind=triage) 筛选。' if triage_on else ' 筛选。'}"),
         ("inspect", inspect_tool, "ghidra", _READ_ONLY,
-         "底层细节检查入口（支持批量 target <=32）。\n\n"
-         "输入输出与副作用：输入 program_id、kind（function/function_at/function_containing/instructions/disassemble/pcode/memory/data/variables/binary/macho/elf/pe/demangle/swift_demangle/data_type/falsify/deobfuscate/call_sites/help）、可选 target（function/memory/instructions/disassemble/data 支持列表 <=32 并发隔离返回）、顶层 length_bytes（memory 最大 1MB；disassemble 未过滤最大 64KB/65536B，配合 filter_pattern 或 extract 如 {'mnemonics':['bl','blr']} 最大 128KB/131072B）、call_sites（函数内调用点汇总，支持 max_sites/limit）与 args；只读。\n\n"
-         "何时使用：核对指令、大范围平坦反汇编与助记符提取、调用点、P-code、原始内存、数据结构或二进制头时调用；不确定参数传 kind='help'。"),
+         "底层检查、交叉引用、调用图与安全扫描统一只读入口（支持批量 target <=32）。\n\n"
+         f"输入输出与副作用：输入 program_id（kind='help'/demangle 可省略）、kind（function/function_at/function_containing/instructions/disassemble/pcode/memory/data/variables/binary/macho/elf/pe/symbols/demangle/swift_demangle/data_type/falsify/deobfuscate/call_sites/references/objc_xrefs/call_graph/cfg/imports_resolve/security_scan{inspect_triage_kind}/help；别名 disasm/refs/xrefs/to/from/data_refs/callers/callees/security）、"
+         "可选 target/address/start（支持列表 <=32）、length/length_bytes（memory 最大 1MB；disassemble 64KB，带 filter_pattern 或 extract 最大 128KB）、direction、depth、limit、offset、max_sites、categories 与 args；security_scan 支持 builtin/yara；只读。\n\n"
+         f"何时使用：核对汇编/P-code/内存/二进制头/调用点、追踪交叉引用/调用图/CFG/跨库导入、做安全分诊{inspect_triage_when}时调用；不确定参数传 kind='help'。"),
+        ("search", search, "ghidra", _READ_ONLY,
+         "程序内全域只读检索（SQLite 索引 + ARM64 mmap）。\n\n"
+         "输入输出与副作用：输入 program_id、kind（functions/strings/symbols/memory/bytes/immediate/constant/imports_exports/objc_classes/swift_types/rtti/syscalls/jni_natives/data/blocks/data_types/comments/bookmarks/tags/ollvm/magic_tables/computed_const/help，别名 funcs/string/symbol）、可选 query、hex_pattern、focus、limit、offset 与 args；immediate/constant 支持 window(1-64) 与 value；memory 支持 hex_pattern、split_immediate（路由到 ARM64 MOVZ/MOVN+MOVK 拆分立即数检索）；只读。\n\n"
+         "何时使用：查找函数/字符串/符号/字节模式/ObjC/Swift/JNI/立即数与字面量池常量时调用；不确定参数传 kind='help'。"),
         ("edit", edit, "ghidra", _WRITE_TOOL,
          "程序写操作入口（重命名、签名、类型、注释、补丁等）。\n\n"
-         "输入输出与副作用：输入 program_id、action（function_rename/symbol_rename/function_signature/variable_update/comment_set/function_create/create_function/function_delete/function_body_add/data_type_define/data_type_apply/jni_apply_types/equate_set/tag_update/bookmark_set/memory_patch/apply_recovered/apply_deobfuscation/apply_unpack/revert_patch/help）、可选顶层 target/address/name 与 args；修改并持久化程序。\n\n"
-         "并发语义：按 program_id 隔离的 Phase-Fair RWLock（ProgramLocks）保证同一程序并发写严格 FIFO 串行（支持 15+ 并行 Agent 安全写回），只读走 MVCC 免锁直读。\n\n"
+         "输入输出与副作用：输入 program_id、action（function_rename/symbol_rename/function_signature/variable_update/comment_set/function_create/create_function/function_delete/function_body_add/data_type_define/data_type_apply/jni_apply_types/equate_set/tag_update/bookmark_set/memory_patch/apply_recovered/apply_deobfuscation/apply_unpack/revert_patch/help）、可选 target/address/name 与 args；按 program_id 隔离的 Phase-Fair RWLock（ProgramLocks）保证 FIFO 串行写回（支持 15+ 并行 Agent），只读走 MVCC 免锁直读。\n\n"
          "何时使用：将逆向结论写回数据库时调用；批量写入优先用 ghidra_exec；不确定参数传 action='help'。"),
-        ("security_scan", security_scan, "ghidra", _READ_ONLY,
-         "规则驱动安全扫描（反调试、越狱/Root、加密常量、弱算法、TLS、密钥与 URL）。\n\n"
-         "输入输出与副作用：输入 program_id、可选 categories、limit（默认 200）与 engine（builtin/yara）；短读锁只读扫描。\n\n"
-         "何时使用：对 Mach-O/ELF/PE 做安全分诊并定位高危线索及其调用函数时调用。"),
         ("ghidra_exec", ghidra_exec, "ghidra", _WRITE_TOOL,
          "服务端零逃逸 Python 沙箱代码模式（Code Mode）：1 次调用编排多步流水线。\n\n"
-         f"输入输出与副作用：输入 Python 脚本 code、timeout_seconds（1-120s，默认 30s）、max_steps（默认 250000）；注入 ghidra（全部底层 API 及 disassemble/search/xrefs/inspect/edit/memory_read_bytes/memory_read_batch；不注入 currentProgram/toAddr）、{ghidra_exec_plugins}parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；地址参数均支持 '0x...' 字符串或 Python int，返回值固定为 JSON 对象 {{result, logs, steps, ...}}；调用写 API 会修改程序。\n\n"
-         f"何时使用：多步过滤、跨表关联、并发反编译或批量写回时优先使用；例：`parallel(lambda a: ghidra.decompile(pid, a), addrs[:16], ignore_errors=True)`；{'批量筛选优先用 `triage.filter` / `triage.classify`；' if triage_on else ''}调 `help()` 或 `dir(ghidra)` 查全部 API。"),
+         f"输入输出与副作用：输入 Python 脚本 code、timeout_seconds（1-120s，默认 30s）、max_steps（默认 250000）、可选 program_id；注入 ghidra（全部底层 API 及 disassemble/search/xrefs/inspect/edit/memory_read_bytes/memory_read_batch；不注入 currentProgram/toAddr）、{ghidra_exec_plugins}parallel(fn, items, max_workers=8, ignore_errors=False)、help() 与安全内置函数；返回值固定为 JSON 对象 {{result, logs, steps, ...}}；调用写 API 会修改程序。\n\n"
+         f"何时使用：多步过滤、跨表关联、并发反编译或批量写回时优先使用；{'批量筛选优先用 `triage.filter` / `triage.classify`；' if triage_on else ''}调 `help()` 或 `dir(ghidra)` 查全部 API。"),
     ):
         public.register(ToolDefinition(name=name, description=desc, handler=fn, execution_lane=lane, scope="workspace", annotations=ann))
 
-    if _plugin_active(unidbg_plugin):
+    # 7. analyze (strict zero-exposure: ONLY registered if >=1 of jadx/wasm/js/dotnet/symexec is active)
+    enabled_engines = [
+        eng for eng, active in (
+            ("jadx", jadx_on), ("wasm", wasm_on), ("js", js_on), ("dotnet", dotnet_on), ("symexec", symexec_on),
+        ) if active
+    ]
+    if enabled_engines:
+        engine_aliases = {alias: eng for eng in enabled_engines for alias in _ENGINE_ALIASES_SPEC[eng]}
+
+        async def analyze(
+            engine: str, action: str = "help", program_id: str | None = None, file_id: str | None = None,
+            target: str | None = None, address: str | None = None, code: str | None = None,
+            timeout_seconds: float | None = None, args: dict[str, Any] | None = None,
+        ) -> Any:
+            raw_eng = str(engine or "").strip().lower()
+            if raw_eng == "help":
+                return {
+                    "tool": "analyze",
+                    "enabled_engines": list(enabled_engines),
+                    "aliases": dict(engine_aliases),
+                    "usage": f"analyze(engine=<{'|'.join(enabled_engines)}>, action='help'|..., ...)",
+                }
+            canonical_eng = engine_aliases.get(raw_eng, raw_eng)
+            if canonical_eng not in enabled_engines:
+                value, available = engine, ", ".join(enabled_engines)
+                text = _did_you_mean(raw_eng, (*enabled_engines, *engine_aliases, "help"))
+                raise ToolInputError(f"未知或未启用的 analyze engine={value!r}{text}；当前可用：{available}、help")
+
+            extra = _copy_args(args)
+            if canonical_eng == "jadx":
+                call_kwargs: dict[str, Any] = {
+                    "action": action, "program_id": program_id, "file_id": file_id, "timeout_seconds": timeout_seconds,
+                }
+                for key in _JADX_ARG_KEYS:
+                    if key in extra:
+                        call_kwargs[key] = extra.pop(key)
+                if target is not None and call_kwargs.get("class_name") is None:
+                    if str(action).strip().lower() in {"source", "xrefs", "call_graph"}:
+                        call_kwargs["class_name"] = target
+                    else:
+                        extra.setdefault("target", target)
+                if address is not None:
+                    extra.setdefault("address", address)
+                call_kwargs["args"] = extra
+                return await _dispatch_plugin_tool(
+                    internal_name="jadx_analyze", plugin=jadx_plugin, plugin_param_names=("plugin",),
+                    module_name="ghidra_mcp.tools.jadx_plugin_tools", dispatcher_name="_dispatch_jadx_action",
+                    call_kwargs=call_kwargs, pack_args=True,
+                    extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
+                )
+
+            if canonical_eng == "wasm":
+                call_kwargs = {
+                    "action": action, "file_id": file_id, "program_id": program_id, "timeout_seconds": timeout_seconds,
+                }
+                for key in ("wasm_base64", "export", "function"):
+                    if key in extra:
+                        call_kwargs[key] = extra.pop(key)
+                if target is not None:
+                    act_low = str(action).strip().lower()
+                    if act_low in {"call", "batch_oracle"} and call_kwargs.get("export") is None:
+                        call_kwargs["export"] = target
+                    elif act_low in {"decompile", "disasm", "search"} and call_kwargs.get("function") is None:
+                        call_kwargs["function"] = target
+                    else:
+                        extra.setdefault("target", target)
+                call_kwargs["args"] = extra or None
+                return await _dispatch_plugin_tool(
+                    internal_name="wasm_analyze", plugin=wasm_plugin, plugin_param_names=("wasm_plugin", "plugin"),
+                    module_name="ghidra_mcp.tools.wasm_plugin_tools", dispatcher_name="_dispatch_wasm_action",
+                    call_kwargs=call_kwargs, pack_args=True,
+                    extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
+                    fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_keys=("file_id", "program_id", "wasm_base64", "export", "function"),
+                    fallback_tool="analyze", fallback_plugin_label="wasm_plugin",
+                )
+
+            if canonical_eng == "js":
+                call_kwargs = {
+                    "action": action, "file_id": file_id, "code": code, "timeout_seconds": timeout_seconds,
+                }
+                if "js_base64" in extra:
+                    call_kwargs["js_base64"] = extra.pop("js_base64")
+                if target is not None:
+                    extra.setdefault("target", target)
+                call_kwargs["args"] = extra or None
+                return await _dispatch_plugin_tool(
+                    internal_name="js_analyze", plugin=js_plugin, plugin_param_names=("js_plugin", "plugin"),
+                    module_name="ghidra_mcp.tools.js_plugin_tools", dispatcher_name="_dispatch_js_action",
+                    call_kwargs=call_kwargs, pack_args=True,
+                    extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
+                    fallback_actions=_JS_FALLBACK_ACTIONS, fallback_keys=("file_id", "code", "js_base64"),
+                    fallback_tool="analyze", fallback_plugin_label="js_plugin",
+                )
+
+            if canonical_eng == "dotnet":
+                assert dotnet_actions is not None
+                dn_kwargs: dict[str, Any] = {"action": action}
+                for key, top_val in (("program_id", program_id), ("file_id", file_id)):
+                    if top_val is not None:
+                        _merge_no_conflict(extra, key, top_val, "analyze")
+                for key in ("program_id", "file_id", "path", "sha256", "assembly_id"):
+                    if key in extra:
+                        dn_kwargs[key] = extra.pop(key)
+                if target is not None and not any(k in extra for k in ("member_id", "type_name", "method_name")):
+                    if str(action).strip().lower() in {"decompile", "xrefs", "call_graph"}:
+                        extra["member_id"] = target
+                _resolve_id_kwargs(dn_kwargs)
+                dn_kwargs["args"] = extra or None
+                return await asyncio.to_thread(dotnet_actions.dispatch, **dn_kwargs)
+
+            # symexec
+            eff_addr = address if address is not None else target
+            call_kwargs = {
+                "action": action, "program_id": program_id, "address": eff_addr, "timeout_seconds": timeout_seconds,
+            }
+            for key in ("length", "arch"):
+                if key in extra:
+                    call_kwargs[key] = extra.pop(key)
+            call_kwargs["args"] = extra or None
+            return await _dispatch_plugin_tool(
+                internal_name="sym_analyze", plugin=symexec_plugin, plugin_param_names=("plugin",),
+                module_name="ghidra_mcp.tools.symexec_plugin_tools", dispatcher_name="_dispatch_symexec_action",
+                call_kwargs=call_kwargs, pack_args=True, extra_ctx={"workspace": workspace},
+            )
+
+        eng_list = "/".join(enabled_engines)
+        eng_details = "；".join(_ENGINE_DESC_PARTS[e] for e in enabled_engines)
+        analyze_ann = _MUTABLE_LIFECYCLE if (jadx_on or dotnet_on) else _READ_ONLY
+        public.register(ToolDefinition(
+            name="analyze", group="analyze", scope="workspace", execution_lane="control",
+            handler=analyze, annotations=analyze_ann,
+            description=(
+                f"可选专项分析侧车统一入口（严格锁外执行；当前启用引擎：{eng_list}）。\n\n"
+                f"输入输出与副作用：输入 engine（{eng_list}/help）、action（默认 'help'）、可选 program_id/file_id/target/address/code/timeout_seconds 与 args；"
+                f"支持引擎：{eng_details}；{'load 会加载/切换目标侧车缓存，其余只读。' if (jadx_on or dotnet_on) else '纯只读，不修改程序。'}\n\n"
+                f"何时使用：需要调用已启用的专项引擎（{eng_list}）进行静态反编译、反混淆或有界求解/执行时调用；传 engine='help' 查可用引擎，传 action='help' 查该引擎动作清单。"
+            ),
+        ))
+
+    # 8. emulate (strict zero-exposure: ONLY registered if unidbg is active)
+    if unidbg_on:
         async def emulate(
             action: str, target: str | None = None, file_id: str | None = None, program_id: str | None = None,
             entry: str | None = None, arch: str = "auto", platform: str = "auto", profile: str | None = None,
@@ -1189,113 +1521,6 @@ def build_facade_registry(
                 "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
                 "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、snippet（免完整装载直接仿真指令片段 code_hex 或 address+size）、batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令追踪，支持 fold_trace=True 折叠循环与平坦化分发器）、resolve_indirect（定向单指令间接跳转边采集，自动换算 Ghidra VA/模块偏移）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
                 "何时使用：遇到加壳二进制、加密字符串、孤立算术片段或复杂原生签名算法需动态仿真验证时调用；亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"
-            ),
-        ))
-
-    if _plugin_active(jadx_plugin):
-        async def jadx_analyze(
-            action: str, program_id: str | None = None, file_id: str | None = None, path: str | None = None,
-            sha256: str | None = None, query: str | None = None, kind: str | None = None,
-            class_name: str | None = None, method_name: str | None = None, method_signature: str | None = None,
-            field_name: str | None = None, package: str | None = None, exclude: str | None = None,
-            match_mode: str | None = None, smali: bool = False, include_snippet: bool = False,
-            context_lines: int | None = None, chunk: int | None = None, offset: int | None = None,
-            count: int | None = None, limit: int | None = None, min_length: int | None = None,
-            mode: str | None = None, instance_id: str | None = None, timeout_seconds: float | None = None,
-            args: dict[str, Any] | None = None,
-        ) -> Any:
-            loc = dict(locals())
-            return await _dispatch_plugin_tool(
-                internal_name="jadx_analyze", plugin=jadx_plugin, plugin_param_names=("plugin",),
-                module_name="ghidra_mcp.tools.jadx_plugin_tools", dispatcher_name="_dispatch_jadx_action",
-                call_kwargs={**{k: loc[k] for k in _JADX_TOP_KEYS}, "args": _copy_args(args)},
-                extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
-            )
-
-        public.register(ToolDefinition(
-            name="jadx_analyze", group="jadx", scope="workspace", execution_lane="control", handler=jadx_analyze, annotations=_MUTABLE_LIFECYCLE,
-            description=(
-                "多实例 Delamain (JADX) Java/APK 静态反编译侧车统一入口（仅显式启用 JADX 插件后暴露，sha256 粘性路由，支持直接传已打开 .so 的 program_id 自动回溯父 APK 与惰性加载，严格锁外执行）。\n\n"
-                "输入输出与副作用：按 action 分发到 load、status、info（file|apk|package_tree|class|methods|fields|symbol|diag|warmup）、native_surface、jni_bridge（融合 Java native_surface 与 Ghidra jni_natives/Unidbg 注释）、search（code 异步轮询|classes|methods|fields|symbols|strings 合并源码与 strings.xml）、source（支持 SIMPLE/FALLBACK 模式与失败自动降级 Smali）、xrefs、call_graph（callers_chain|callees_chain|method_callees|export）、batch（classes|methods|xrefs）、resources（manifest|strings|resolve_id|list|xml|config_strings）、manifest、attack_surface、route（只读白名单 GET 逃生舱）与 help；load 会在目标 Delamain 实例切换已加载 APK，其余动作只读。\n\n"
-                "何时使用：分析 Android APK/DEX Java 层逻辑、映射 Java native 声明到 Ghidra .so 或定位导出攻击面时直接调用（切勿调用本地 jadx CLI）；亦可在 ghidra_exec 沙箱中直接调用 jadx.* 方法；不确定参数时传 action='help'。"
-            ),
-        ))
-
-    if dotnet_actions is not None:
-        register_dotnet_plugin_tools(public, dotnet_actions)
-
-    if _plugin_active(symexec_plugin):
-        async def sym_analyze(
-            action: str, program_id: str | None = None, address: str | None = None, length: int | None = None,
-            arch: str | None = None, timeout_seconds: float | None = None, target_reg: str | None = None,
-            args: dict[str, Any] | None = None,
-        ) -> Any:
-            loc = dict(locals())
-            merged = _copy_args(args)
-            _merge_no_conflict(merged, "target_reg", target_reg, "sym_analyze")
-            return await _dispatch_plugin_tool(
-                internal_name="sym_analyze", plugin=symexec_plugin, plugin_param_names=("plugin",),
-                module_name="ghidra_mcp.tools.symexec_plugin_tools", dispatcher_name="_dispatch_symexec_action",
-                call_kwargs={**{k: loc[k] for k in _SYM_TOP_KEYS}, "args": merged or None},
-                pack_args=True, extra_ctx={"workspace": workspace},
-            )
-
-        public.register(ToolDefinition(
-            name="sym_analyze", group="symexec", scope="workspace", execution_lane="control", handler=sym_analyze, annotations=_READ_ONLY,
-            description=(
-                "隔离 Z3+Capstone+SymPy 有界符号执行与 MBA/不透明谓词去混淆侧车统一入口（仅显式启用 symexec 插件后暴露，严格锁外执行，只读）。\n\n"
-                "输入输出与副作用：按 action 分发到 simplify_mba（MBA 表达式化简与 Z3 等价性证明）、prove_opaque（不透明谓词恒真/恒假判定与反例见证）、solve_path（有界路径约束求解）、flip_branch（基于动态执行轨迹逆推翻转指定条件分支所需输入）、slice_trace（指令追踪后向切片与化简）、solve_indirect（算术间接跳转目标解析）、solve_constraints（通用位向量约束求解）、status（worker 池状态）与 help；传入 program_id 与 address 时自动从 Ghidra 读取字节与架构；只读，不修改程序。\n\n"
-                "何时使用：遇到 MBA 算术混淆、不透明谓词、分支条件翻转求解、算术间接跳转或需 Z3 约束求解时调用；亦可在 ghidra_exec 沙箱中直接调用 sym.* 方法；不确定参数时传 action='help'。"
-            ),
-        ))
-
-    if _plugin_active(wasm_plugin):
-        async def wasm_analyze(
-            action: str, file_id: str | None = None, program_id: str | None = None, wasm_base64: str | None = None,
-            export: str | None = None, function: str | None = None, timeout_seconds: float | None = None,
-            args: dict[str, Any] | None = None,
-        ) -> Any:
-            loc = dict(locals())
-            return await _dispatch_plugin_tool(
-                internal_name="wasm_analyze", plugin=wasm_plugin, plugin_param_names=("wasm_plugin", "plugin"),
-                module_name="ghidra_mcp.tools.wasm_plugin_tools", dispatcher_name="_dispatch_wasm_action",
-                call_kwargs={**{k: loc[k] for k in _WASM_TOP_KEYS}, "args": _copy_args(args) or None},
-                pack_args=True, extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
-                fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_keys=("file_id", "program_id", "wasm_base64", "export", "function"),
-                fallback_tool="wasm_analyze", fallback_plugin_label="wasm_plugin",
-            )
-
-        public.register(ToolDefinition(
-            name="wasm_analyze", group="wasm", scope="workspace", execution_lane="control", handler=wasm_analyze, annotations=_READ_ONLY,
-            description=(
-                "隔离 WebAssembly (WASM) 静态反编译与有界动态执行侧车统一入口（仅显式启用 wasm 插件后暴露，严格锁外执行，只读）。\n\n"
-                "输入输出与副作用：支持通过 file_id、program_id 或 wasm_base64 指定模块，按 action 分发到 inspect（模块段/导入/导出/函数与内存概览）、decompile（反编译为 C 风格伪代码，支持 optimize=True）、disasm（WAT 指令反汇编）、strings（数据段字符串提取）、search（函数/字符串/常量检索）、call（Wasmtime 有界调用导出函数，支持 auto_stub/max_fuel）、batch_oracle（批量输入动态预言机）、memory_dump（线性内存读取转储）、status（worker 池状态）与 help；只读，不修改程序。\n\n"
-                "何时使用：分析 .wasm 模块需反编译、反汇编、字符串检索或有界动态调用导出函数时调用；亦可在 ghidra_exec 沙箱中直接调用 wasm.* 方法；不确定参数时传 action='help'。"
-            ),
-        ))
-
-    if _plugin_active(js_plugin):
-        async def js_analyze(
-            action: str, file_id: str | None = None, code: str | None = None,
-            js_base64: str | None = None, timeout_seconds: float | None = None,
-            args: dict[str, Any] | None = None,
-        ) -> Any:
-            loc = dict(locals())
-            return await _dispatch_plugin_tool(
-                internal_name="js_analyze", plugin=js_plugin, plugin_param_names=("js_plugin", "plugin"),
-                module_name="ghidra_mcp.tools.js_plugin_tools", dispatcher_name="_dispatch_js_action",
-                call_kwargs={**{k: loc[k] for k in _JS_TOP_KEYS}, "args": _copy_args(args) or None},
-                pack_args=True, extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
-                fallback_actions=_JS_FALLBACK_ACTIONS, fallback_keys=("file_id", "code", "js_base64"),
-                fallback_tool="js_analyze", fallback_plugin_label="js_plugin",
-            )
-
-        public.register(ToolDefinition(
-            name="js_analyze", group="js", scope="workspace", execution_lane="control", handler=js_analyze, annotations=_READ_ONLY,
-            description=(
-                "隔离 JS/JSVMP 静态反混淆与有界动态分析侧车统一入口（仅显式启用 js 插件后暴露，严格锁外执行，只读）。\n\n"
-                "输入输出与副作用：支持通过 file_id、code 或 js_base64 指定脚本，按 action 分发到 inspect（结构/AST 复杂度与混淆特征概览）、simplify（安全常量折叠与 AST 化简）、deobfuscate（多阶段反混淆与控制流还原）、detect_vmp（识别 JSVMP 调度循环与字节码表）、env_probe（探测浏览器/宿主依赖，输出 missing_env 与 fap_recommended 补环境建议）、trace（有界动态轨迹采集，支持 fold_trace 折叠压缩）、batch_oracle（批量输入动态预言机）、status（worker 池状态）与 help；只读，不修改程序。\n\n"
-                "何时使用：分析混淆 JS、JSVMP 虚拟机脚本或需探测缺失宿主环境与有界动态追踪时调用；亦可在 ghidra_exec 沙箱中直接调用 js.* 方法；不确定参数时传 action='help'。"
             ),
         ))
 

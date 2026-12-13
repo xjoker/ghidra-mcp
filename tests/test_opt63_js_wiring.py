@@ -23,15 +23,12 @@ from ghidra_mcp.registry import ToolDefinition, ToolRegistry
 from ghidra_mcp.server import build_server_instructions, create_mcp_app
 from ghidra_mcp.tools.navigation import ToolInputError
 
-_BASE_NINE_TOOLS = [
-    "files",
-    "program",
-    "search",
-    "xrefs",
+_BASE_SIX_TOOLS = [
+    "workspace",
     "decompile",
     "inspect",
+    "search",
     "edit",
-    "security_scan",
     "ghidra_exec",
 ]
 
@@ -114,7 +111,8 @@ def test_js_strict_zero_exposure_when_disabled(
     )
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
-    assert enabled_names == _BASE_NINE_TOOLS
+    assert enabled_names == _BASE_SIX_TOOLS
+    assert "analyze" not in enabled_names
     assert "js_analyze" not in enabled_names
     assert len(registry.internal_registry.all_tools()) == 87
     assert registry.internal_registry.get("js_analyze") is None
@@ -134,7 +132,8 @@ def test_js_strict_zero_exposure_when_disabled(
         js_plugin=js_plugin,
     )
     mcp_tools = [tool.name for tool in asyncio.run(app.list_tools())]
-    assert mcp_tools == _BASE_NINE_TOOLS
+    assert mcp_tools == _BASE_SIX_TOOLS
+    assert "analyze" not in mcp_tools
     assert "js_analyze" not in mcp_tools
 
     for instr in (
@@ -144,6 +143,7 @@ def test_js_strict_zero_exposure_when_disabled(
         app.instructions or "",
     ):
         assert "js_analyze" not in instr
+        assert "engine='js'" not in instr
         assert "js." not in instr
 
     handlers = {t.name: t.handler for t in registry.enabled_tools()}
@@ -182,38 +182,28 @@ def test_js_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) -> N
     )
 
     enabled_names = [tool.name for tool in registry.enabled_tools()]
-    assert enabled_names == [*_BASE_NINE_TOOLS, "js_analyze"]
+    assert enabled_names == [*_BASE_SIX_TOOLS, "analyze"]
     assert len(registry.internal_registry.all_tools()) == 88
     assert registry.internal_registry.get("js_analyze") is not None
 
-    js_tool = registry.get("js_analyze")
-    assert js_tool is not None
-    assert js_tool.group == "js"
-    assert js_tool.annotations is not None and js_tool.annotations.readOnlyHint is True
-    assert list(inspect.signature(js_tool.handler).parameters) == [
+    analyze_tool = registry.get("analyze")
+    assert analyze_tool is not None
+    assert analyze_tool.group == "analyze"
+    assert analyze_tool.annotations is not None and analyze_tool.annotations.readOnlyHint is True
+    assert list(inspect.signature(analyze_tool.handler).parameters) == [
+        "engine",
         "action",
+        "program_id",
         "file_id",
+        "target",
+        "address",
         "code",
-        "js_base64",
         "timeout_seconds",
         "args",
     ]
-    desc = js_tool.description
-    for required_token in (
-        "inspect",
-        "simplify",
-        "deobfuscate",
-        "detect_vmp",
-        "env_probe",
-        "missing_env",
-        "fap_recommended",
-        "trace",
-        "fold_trace",
-        "batch_oracle",
-        "status",
-        "help",
-    ):
-        assert required_token in desc, f"missing {required_token!r} in js_analyze description"
+    desc = analyze_tool.description
+    for required_token in ("js", "JSVMP", "detect_vmp", "env_probe", "help"):
+        assert required_token in desc, f"missing {required_token!r} in analyze description"
 
     ghidra_exec_tool = registry.get("ghidra_exec")
     assert ghidra_exec_tool is not None
@@ -227,30 +217,31 @@ def test_js_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) -> N
         js_plugin=plugin,
     )
     mcp_tools = [tool.name for tool in asyncio.run(app.list_tools())]
-    assert mcp_tools == [*_BASE_NINE_TOOLS, "js_analyze"]
+    assert mcp_tools == [*_BASE_SIX_TOOLS, "analyze"]
 
     for instr in (
         build_server_instructions(js_enabled=True),
         build_server_instructions(js_plugin=plugin),
         app.instructions or "",
     ):
-        assert "js_analyze" in instr
+        assert "engine='js'" in instr
         assert "js." in instr
 
     handlers = {t.name: t.handler for t in registry.enabled_tools()}
 
-    # Top-level js_analyze invocations
-    help_payload = asyncio.run(handlers["js_analyze"](action="help"))
+    # Top-level analyze(engine="js") invocations
+    help_payload = asyncio.run(handlers["analyze"](engine="js", action="help"))
     assert help_payload["ok"] is True
     assert help_payload["tool"] == "js_analyze"
     assert set(_JS_ACTIONS).issubset(set(help_payload["actions"]))
 
-    status_payload = asyncio.run(handlers["js_analyze"](action="status"))
+    status_payload = asyncio.run(handlers["analyze"](engine="js", action="status"))
     assert status_payload["ok"] is True
     assert status_payload["workers_total"] == 2
 
     probe_payload = asyncio.run(
-        handlers["js_analyze"](
+        handlers["analyze"](
+            engine="js",
             action="env_probe",
             code="window.navigator.userAgent",
             args={"deterministic_env": True, "call_expr": "probe()"},
@@ -263,10 +254,10 @@ def test_js_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) -> N
     assert probe_payload["echo"]["call_expr"] == "probe()"
 
     trace_payload = asyncio.run(
-        handlers["js_analyze"](
+        handlers["analyze"](
+            engine="js",
             action="trace",
-            js_base64="Y29uc3QgeCA9IDEgKyAyOw==",
-            args={"fold_trace": True},
+            args={"js_base64": "Y29uc3QgeCA9IDEgKyAyOw==", "fold_trace": True},
         )
     )
     assert trace_payload["ok"] is True
@@ -274,7 +265,7 @@ def test_js_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) -> N
     assert trace_payload["echo"]["fold_trace"] is True
 
     with pytest.raises(ToolInputError):
-        asyncio.run(handlers["js_analyze"](action="unknown_action"))
+        asyncio.run(handlers["analyze"](engine="js", action="unknown_action"))
 
     # Sandbox js.* exposure, help(), dir(), and dispatch
     sandbox_res = asyncio.run(
@@ -395,7 +386,8 @@ def test_js_lazy_tools_module_integration(
 
     handlers = {t.name: t.handler for t in registry.enabled_tools()}
     out = asyncio.run(
-        handlers["js_analyze"](
+        handlers["analyze"](
+            engine="js",
             action="detect_vmp",
             code="while(1){switch(op){}}",
             args={"min_cases": 8},
@@ -450,8 +442,8 @@ def test_service_wires_js_plugin_and_closes_on_shutdown(
     try:
         assert service.js_plugin is plugin
         tools = [t.name for t in asyncio.run(service.app.list_tools())]
-        assert "js_analyze" in tools
-        assert "js_analyze" in (service.app.instructions or "")
+        assert "analyze" in tools
+        assert "engine='js'" in (service.app.instructions or "")
     finally:
         service.shutdown()
     assert plugin.closed is True
@@ -479,8 +471,8 @@ def test_service_wires_js_plugin_and_closes_on_shutdown(
     try:
         assert service2.js_plugin is env_plugin
         tools2 = [t.name for t in asyncio.run(service2.app.list_tools())]
-        assert "js_analyze" not in tools2
-        assert "js_analyze" not in (service2.app.instructions or "")
+        assert "analyze" not in tools2
+        assert "engine='js'" not in (service2.app.instructions or "")
     finally:
         service2.shutdown()
     assert env_plugin.closed is True

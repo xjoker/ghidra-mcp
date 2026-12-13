@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from ghidra_mcp.catalog import build_default_registry
-from ghidra_mcp.registry import MAX_DEFAULT_TOOLS
+from ghidra_mcp.facade import MAX_PUBLIC_CORE_TOOLS
 from ghidra_mcp.triage_plugin import (
     DecisionAPIError,
     DecisionClient,
@@ -107,7 +107,7 @@ def test_triage_plugin_disabled_by_default_keeps_default_tools(monkeypatch: pyte
         triage_plugin=plugin,
     )
     enabled = reg.enabled_tools()
-    assert len(enabled) == MAX_DEFAULT_TOOLS
+    assert len(enabled) == MAX_PUBLIC_CORE_TOOLS
     assert not any(t.name == "triage" or t.name.startswith("triage_") for t in enabled)
 
 
@@ -139,10 +139,10 @@ def test_triage_plugin_enabled_registers_three_workspace_tools_and_proxy_config(
         triage_plugin=plugin,
     )
     enabled = reg.enabled_tools()
-    assert len(enabled) == MAX_DEFAULT_TOOLS + 1
-    triage_tools = {t.name: t for t in enabled if t.group == "triage"}
-    assert set(triage_tools) == {"triage"}
-    assert all(t.scope == "workspace" for t in triage_tools.values())
+    assert len(enabled) == MAX_PUBLIC_CORE_TOOLS
+    assert not any(t.name == "triage" for t in enabled)
+    inspect_tool = reg.get("inspect")
+    assert inspect_tool is not None and "triage" in inspect_tool.description
 
 
 def test_decision_client_http_and_retry() -> None:

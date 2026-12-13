@@ -6,14 +6,17 @@ import base64
 import http.client
 import json
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Ensure sibling imports work regardless of invocation directory
 _THIS_DIR = Path(__file__).resolve().parent
@@ -25,6 +28,9 @@ import worker  # noqa: E402
 
 DIAGNOSTIC_WASM_PATH = Path(
     "/Users/xjoker/Developer/Repos/firefox-analysis-platform/bench/public/v1/public/wasm/W0/diagnostic/target.wasm"
+)
+W2_DIAGNOSTIC_WASM_PATH = Path(
+    "/Users/xjoker/Developer/Repos/firefox-analysis-platform/bench/public/v1/public/wasm/W2/diagnostic/target.wasm"
 )
 
 
@@ -233,6 +239,33 @@ def _build_fixed_mem_xor_wasm() -> bytes:
     seg0 = b"\x00\x41" + _sleb(0x100) + b"\x0b" + _uleb(8) + b"STATIC!!"
     data_sec = _sec(11, _vec([seg0]))
     return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + export_sec + code_sec + data_sec
+
+
+def _build_reference_types_wasm() -> bytes:
+    """Build a valid WASM module using reference-types (`ref.func` + `table.set`)."""
+    # type 0: (i32) -> (i32)
+    type_sec = _sec(1, _vec([b"\x60\x01\x7f\x01\x7f"]))
+    # func 0: helper(x) = x + 1, func 1: apply(x) sets table[0] = ref.func 0 and calls indirect
+    func_sec = _sec(3, _vec([_uleb(0), _uleb(0)]))
+    # table 0: funcref min=2
+    table_sec = _sec(4, _vec([b"\x70\x00\x02"]))
+    export_sec = _sec(7, _vec([_wstr("apply") + b"\x00" + _uleb(1)]))
+    # elem 0: active table 0 offset 0 -> [func 0] (also declares func 0 for ref.func)
+    elem_sec = _sec(9, _vec([b"\x00\x41\x00\x0b" + _vec([_uleb(0)])]))
+    # body 0: local.get 0; i32.const 1; i32.add; end
+    body0 = b"\x00\x20\x00\x41\x01\x6a\x0b"
+    # body 1: i32.const 1; ref.func 0; table.set 0; local.get 0; i32.const 1; call_indirect (type 0) (table 0); end
+    body1 = b"\x00\x41\x01\xd2\x00\x26\x00\x20\x00\x41\x01\x11\x00\x00\x0b"
+    code_sec = _sec(10, _vec([_uleb(len(body0)) + body0, _uleb(len(body1)) + body1]))
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + type_sec
+        + func_sec
+        + table_sec
+        + export_sec
+        + elem_sec
+        + code_sec
+    )
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -477,6 +510,164 @@ class TestWabtAndBinaryenActions(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertTrue(res["optimized"])
+        self.assertIsNone(res["optimize_warning"])
+
+    def test_decompile_optimize_passes_all_features_on_reference_types(self) -> None:
+        samples: list[tuple[str, bytes]] = [("synthetic_ref_types", _build_reference_types_wasm())]
+        if W2_DIAGNOSTIC_WASM_PATH.is_file():
+            samples.append(("w2_diagnostic", W2_DIAGNOSTIC_WASM_PATH.read_bytes()))
+
+        real_wasm2wat = engine._find_tool("wasm2wat")
+        real_wasm_opt = engine._find_tool("wasm-opt")
+
+        for label, ref_bytes in samples:
+            with self.subTest(sample=label):
+                ref_b64 = base64.b64encode(ref_bytes).decode("ascii")
+
+                # Validate with real wabt wasm-validate --enable-all when installed
+                insp = engine.dispatch_action("inspect", {"wasm_base64": ref_b64})
+                self.assertTrue(insp["ok"])
+                self.assertTrue(insp["validated"], insp.get("validation_error"))
+
+                if real_wasm_opt and real_wasm2wat:
+                    res = engine.dispatch_action(
+                        "decompile", {"wasm_base64": ref_b64, "format": "wat", "optimize": True}
+                    )
+                    _assert_response_key_order(self, res)
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["optimized"])
+                    self.assertIsNone(res["optimize_warning"])
+                    self.assertTrue(res["text"].strip())
+                    continue
+
+                # Verify `--all-features` is passed to wasm-opt and `--enable-all` to wasm2wat
+                seen_cmds: list[list[str]] = []
+                real_run_tool = engine._run_tool
+
+                def fake_find_tool(name: str) -> str | None:
+                    if name == "wasm-opt":
+                        return "/mock/wasm-opt"
+                    if name == "wasm2wat":
+                        return real_wasm2wat or "/mock/wasm2wat"
+                    return None
+
+                def fake_run_tool(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str, str]:
+                    seen_cmds.append(list(cmd))
+                    if cmd[0] == "/mock/wasm-opt":
+                        # Simulate successful optimization by copying input -> output
+                        out_idx = cmd.index("-o") + 1
+                        in_idx = out_idx - 2
+                        shutil.copyfile(cmd[in_idx], cmd[out_idx])
+                        return 0, "", ""
+                    if real_wasm2wat and cmd[0] == real_wasm2wat:
+                        return real_run_tool(cmd, timeout_s=timeout_s)
+                    return 0, "(module (func (export \"apply\") ref.func 0 table.set 0))", ""
+
+                with (
+                    mock.patch.object(engine, "_find_tool", side_effect=fake_find_tool),
+                    mock.patch.object(engine, "_run_tool", side_effect=fake_run_tool),
+                ):
+                    res = engine.dispatch_action(
+                        "decompile", {"wasm_base64": ref_b64, "format": "wat", "optimize": True}
+                    )
+
+                _assert_response_key_order(self, res)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["optimized"])
+                self.assertIsNone(res["optimize_warning"])
+                self.assertIn("ref.func", res["text"])
+                self.assertIn("table.set", res["text"])
+                opt_cmds = [c for c in seen_cmds if c[0] == "/mock/wasm-opt"]
+                self.assertEqual(len(opt_cmds), 1)
+                self.assertIn("-O3", opt_cmds[0])
+                self.assertIn("--all-features", opt_cmds[0])
+                wat_cmds = [c for c in seen_cmds if c[0] != "/mock/wasm-opt"]
+                self.assertEqual(len(wat_cmds), 1)
+                self.assertIn("--enable-all", wat_cmds[0])
+
+    def test_decompile_optimize_fail_soft_on_wasm_opt_error_and_timeout(self) -> None:
+        real_wasm2wat = engine._find_tool("wasm2wat")
+        real_run_tool = engine._run_tool
+
+        def fake_find_tool(name: str) -> str | None:
+            if name == "wasm-opt":
+                return "/mock/wasm-opt"
+            if name == "wasm2wat":
+                return real_wasm2wat or "/mock/wasm2wat"
+            return None
+
+        # Case 1: wasm-opt returns non-zero exit with multi-line long stderr
+        long_err = "Fatal: exotic feature unsupported\nsecond line\n" + ("E" * 260)
+
+        def fake_run_fail(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str, str]:
+            if cmd[0] == "/mock/wasm-opt":
+                return 1, "", long_err
+            if real_wasm2wat and cmd[0] == real_wasm2wat:
+                return real_run_tool(cmd, timeout_s=timeout_s)
+            return 0, "(module (func (export \"add_with_bias\") i32.add))", ""
+
+        with (
+            mock.patch.object(engine, "_find_tool", side_effect=fake_find_tool),
+            mock.patch.object(engine, "_run_tool", side_effect=fake_run_fail),
+        ):
+            res = engine.dispatch_action(
+                "decompile", {"wasm_base64": self.wasm_b64, "format": "wat", "optimize": True}
+            )
+
+        _assert_response_key_order(self, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse(res["optimized"])
+        self.assertTrue(res["text"].strip())
+        self.assertIsInstance(res["optimize_warning"], str)
+        self.assertTrue(res["optimize_warning"].startswith("wasm-opt skipped: "))
+        self.assertNotIn("\n", res["optimize_warning"])
+        self.assertLessEqual(len(res["optimize_warning"]), 200)
+
+        # Case 2: wasm-opt times out -> still fails soft
+        def fake_run_timeout(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str, str]:
+            if cmd[0] == "/mock/wasm-opt":
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s)
+            if real_wasm2wat and cmd[0] == real_wasm2wat:
+                return real_run_tool(cmd, timeout_s=timeout_s)
+            return 0, "(module (func (export \"add_with_bias\") i32.add))", ""
+
+        with (
+            mock.patch.object(engine, "_find_tool", side_effect=fake_find_tool),
+            mock.patch.object(engine, "_run_tool", side_effect=fake_run_timeout),
+        ):
+            res_to = engine.dispatch_action(
+                "decompile", {"wasm_base64": self.wasm_b64, "format": "wat", "optimize": True}
+            )
+
+        _assert_response_key_order(self, res_to)
+        self.assertTrue(res_to["ok"])
+        self.assertFalse(res_to["optimized"])
+        self.assertTrue(res_to["text"].strip())
+        self.assertIn("timed out", res_to["optimize_warning"])
+        self.assertLessEqual(len(res_to["optimize_warning"]), 200)
+
+    def test_wabt_enable_all_graceful_retry_on_older_binary(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str, str]:
+            calls.append(list(cmd))
+            if "--enable-all" in cmd:
+                return 1, "", "wasm2wat: unknown option '--enable-all'"
+            return 0, "(module)", ""
+
+        with mock.patch.object(engine, "_run_tool", side_effect=fake_run):
+            rc, out, _err = engine._run_wabt_tool(["/old/wasm2wat"], "/tmp/a.wasm", enable_all=True)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "(module)")
+        self.assertEqual(
+            calls,
+            [
+                ["/old/wasm2wat", "--enable-all", "/tmp/a.wasm"],
+                ["/old/wasm2wat", "/tmp/a.wasm"],
+            ],
+        )
 
     def test_disasm_and_search_mnemonic(self) -> None:
         if not (engine._find_tool("wasm-objdump") or engine._find_tool("wasm2wat")):

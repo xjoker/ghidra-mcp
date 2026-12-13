@@ -1159,6 +1159,40 @@ def _run_tool(
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _is_unknown_option_error(stderr: str, option: str) -> bool:
+    low = (stderr or "").lower()
+    return option.lower() in low and (
+        "unknown option" in low
+        or "unrecognized option" in low
+        or "invalid option" in low
+    )
+
+
+def _run_wabt_tool(
+    cmd_prefix: list[str],
+    target_path: Path | str,
+    timeout_s: float = 15.0,
+    *,
+    enable_all: bool = True,
+) -> tuple[int, str, str]:
+    """Run a wabt CLI tool, passing `--enable-all` when supported with graceful retry."""
+    target = str(target_path)
+    if enable_all:
+        rc, out, err = _run_tool([*cmd_prefix, "--enable-all", target], timeout_s=timeout_s)
+        if rc != 0 and _is_unknown_option_error(err, "--enable-all"):
+            return _run_tool([*cmd_prefix, target], timeout_s=timeout_s)
+        return rc, out, err
+    return _run_tool([*cmd_prefix, target], timeout_s=timeout_s)
+
+
+def _format_optimize_warning(detail: str) -> str:
+    single_line = re.sub(r"\s+", " ", detail).strip()
+    msg = f"wasm-opt skipped: {single_line}" if single_line else "wasm-opt skipped"
+    if len(msg) > 200:
+        return msg[:197] + "..."
+    return msg
+
+
 def _resolve_function_target(
     meta: dict[str, Any],
     func_spec: Any,
@@ -1383,7 +1417,9 @@ def action_inspect(payload: dict[str, Any]) -> dict[str, Any]:
             p = Path(tmp) / "input.wasm"
             p.write_bytes(data)
             try:
-                rc, _out, err = _run_tool([validator, str(p)], timeout_s=min(timeout_s, 15.0))
+                rc, _out, err = _run_wabt_tool(
+                    [validator], p, timeout_s=min(timeout_s, 15.0), enable_all=True
+                )
                 validated = rc == 0
                 if not validated:
                     validation_error = (err or "wasm-validate failed").strip()[:1000]
@@ -1467,31 +1503,35 @@ def action_decompile(payload: dict[str, Any]) -> dict[str, Any]:
         in_path = Path(tmp) / "input.wasm"
         in_path.write_bytes(data)
         target_path = in_path
+        optimized = False
+        optimize_warning: str | None = None
 
         if optimize and wasm_opt:
             opt_path = Path(tmp) / "optimized.wasm"
             try:
                 rc, _out, err = _run_tool(
-                    [wasm_opt, "-O3", str(in_path), "-o", str(opt_path)],
+                    [wasm_opt, "-O3", "--all-features", str(in_path), "-o", str(opt_path)],
                     timeout_s=timeout_s,
                 )
             except subprocess.TimeoutExpired:
-                return _make_response(False, "timeout", "wasm-opt -O3 timed out")
-            if rc != 0 or not opt_path.exists():
-                return _make_response(
-                    False,
-                    "tool_error",
-                    f"wasm-opt -O3 failed (rc={rc}): {(err or '').strip()[:500]}",
-                )
-            target_path = opt_path
-            # Re-parse optimized module so function indices match optimized output
-            try:
-                meta = parse_wasm_module(opt_path.read_bytes())
-            except WasmParseError:
-                pass
+                optimize_warning = _format_optimize_warning("wasm-opt -O3 timed out")
+            else:
+                if rc != 0 or not opt_path.exists():
+                    detail = (err or f"exit code {rc}").strip()
+                    optimize_warning = _format_optimize_warning(f"rc={rc}: {detail}")
+                else:
+                    target_path = opt_path
+                    optimized = True
+                    # Re-parse optimized module so function indices match optimized output
+                    try:
+                        meta = parse_wasm_module(opt_path.read_bytes())
+                    except WasmParseError:
+                        pass
 
         try:
-            rc, out, err = _run_tool([tool_path, str(target_path)], timeout_s=timeout_s)
+            rc, out, err = _run_wabt_tool(
+                [tool_path], target_path, timeout_s=timeout_s, enable_all=True
+            )
         except subprocess.TimeoutExpired:
             return _make_response(False, "timeout", f"{tool_name} timed out")
         if rc != 0:
@@ -1517,7 +1557,8 @@ def action_decompile(payload: dict[str, Any]) -> dict[str, Any]:
                 f"function {func_filter!r} not found in {tool_name} output",
                 tool=tool_name,
                 format=actual_format,
-                optimized=optimize,
+                optimized=optimized,
+                optimize_warning=optimize_warning,
             )
         text = extracted
         matched_function = str(func_filter)
@@ -1534,7 +1575,8 @@ def action_decompile(payload: dict[str, Any]) -> dict[str, Any]:
         tool=tool_name,
         format=actual_format,
         fallback_used=fallback_used,
-        optimized=optimize,
+        optimized=optimized,
+        optimize_warning=optimize_warning,
         function=matched_function,
         total_chars=total_chars,
         truncated=truncated,
@@ -1580,7 +1622,12 @@ def action_disasm(payload: dict[str, Any]) -> dict[str, Any]:
         in_path = Path(tmp) / "input.wasm"
         in_path.write_bytes(data)
         try:
-            rc, out, err = _run_tool(cmd_prefix + [str(in_path)], timeout_s=timeout_s)
+            rc, out, err = _run_wabt_tool(
+                cmd_prefix,
+                in_path,
+                timeout_s=timeout_s,
+                enable_all=(tool_name != "wasm-objdump"),
+            )
         except subprocess.TimeoutExpired:
             return _make_response(False, "timeout", f"{tool_name} timed out")
         if rc != 0:
@@ -1832,7 +1879,12 @@ def action_search(payload: dict[str, Any]) -> dict[str, Any]:
             p = Path(tmp) / "input.wasm"
             p.write_bytes(data)
             try:
-                rc, out, err = _run_tool(cmd + [str(p)], timeout_s=timeout_s)
+                rc, out, err = _run_wabt_tool(
+                    cmd,
+                    p,
+                    timeout_s=timeout_s,
+                    enable_all=(tool_name != "wasm-objdump"),
+                )
             except subprocess.TimeoutExpired:
                 return _make_response(False, "timeout", f"{tool_name} timed out")
             if rc != 0:

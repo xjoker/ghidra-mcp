@@ -51,7 +51,18 @@ DEFAULT_CACHE_MAX_ENTRIES = 128
 _SAFE_RULE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CRASH_STATUSES = frozenset({"crash", "segfault", "sigsegv", "worker_crash", "oom"})
 _SAMPLE_FAULT_STATUSES = frozenset(
-    {"fault", "sample_fault", "missing_jni", "timeout", "unimplemented_jni", "jni_error", "error"}
+    {
+        "fault",
+        "sample_fault",
+        "jni_fault",
+        "init_insn_limit",
+        "insn_limit",
+        "missing_jni",
+        "timeout",
+        "unimplemented_jni",
+        "jni_error",
+        "error",
+    }
 )
 _IDEMPOTENT_CACHE_ACTIONS = frozenset({"unpack", "resolve_indirect"})
 DEGRADED_REASON_BACKEND_FALLBACK = "backend_fallback_dynarmic_to_unicorn2"
@@ -72,12 +83,13 @@ def requested_or_auto_dynarmic(payload: Mapping[str, Any]) -> bool:
         return False
     limits = payload.get("limits")
     if isinstance(limits, Mapping):
-        raw_max_insns = limits.get("max_insns")
-        try:
-            if raw_max_insns is not None and int(raw_max_insns) > 0:
-                return False
-        except (TypeError, ValueError):
-            pass
+        for limit_key in ("max_insns", "init_max_insns"):
+            raw_limit = limits.get(limit_key)
+            try:
+                if raw_limit is not None and int(raw_limit) > 0:
+                    return False
+            except (TypeError, ValueError):
+                pass
     return True
 
 
@@ -888,8 +900,40 @@ class UnidbgPlugin:
 
         cache_key = _build_idempotent_cache_key(payload, sha256=norm_sha)
         if cache_key is None:
-            res = await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
-            return await _apply_result_transform(res, result_transform)
+            wall_start = time.time()
+            try:
+                res = await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout)
+                res = await _apply_result_transform(res, result_transform)
+            except BaseException as exc:
+                record_sidecar_audit(
+                    engine="unidbg",
+                    target=str(payload.get("action") or "job"),
+                    operation=str(payload.get("action") or "execute_job"),
+                    started_at=wall_start,
+                    ended_at=time.time(),
+                    request_payload=payload,
+                    status="error",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                )
+                raise
+            res_ok = bool(res.get("ok"))
+            res_err_type = res.get("status") if not res_ok else None
+            res_err_msg = res.get("error") if not res_ok else None
+            record_sidecar_audit(
+                engine="unidbg",
+                target=str(res.get("worker_id") or "pool"),
+                operation=str(payload.get("action") or "execute_job"),
+                started_at=wall_start,
+                ended_at=time.time(),
+                request_payload=payload,
+                response_payload=res,
+                status="ok" if res_ok else "error",
+                http_status=res.get("http_status") if isinstance(res.get("http_status"), int) else None,
+                error_type=str(res_err_type) if res_err_type is not None else None,
+                error_message=str(res_err_msg) if res_err_msg is not None else None,
+            )
+            return res
 
         cached = self._cache_get(cache_key)
         if cached is not None:
@@ -945,6 +989,9 @@ class UnidbgPlugin:
                 wait_future.exception()
             raise
 
+        res_ok = bool(result.get("ok"))
+        res_err_type = result.get("status") if not res_ok else None
+        res_err_msg = result.get("error") if not res_ok else None
         record_sidecar_audit(
             engine="unidbg",
             target=str(result.get("worker_id") or "pool"),
@@ -953,8 +1000,10 @@ class UnidbgPlugin:
             ended_at=time.time(),
             request_payload=payload,
             response_payload=result,
-            status="ok" if result.get("ok") else "error",
+            status="ok" if res_ok else "error",
             http_status=result.get("http_status") if isinstance(result.get("http_status"), int) else None,
+            error_type=str(res_err_type) if res_err_type is not None else None,
+            error_message=str(res_err_msg) if res_err_msg is not None else None,
         )
 
         if result.get("ok") is True and not result.get("quarantined"):

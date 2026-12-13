@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import inspect
 from pathlib import Path, PurePosixPath
+import re
 import struct
 from typing import Any
 
@@ -1537,8 +1538,24 @@ def _normalize_setup_calls(raw: Any) -> list[dict[str, Any]] | None:
     if not raw:
         return []
 
+def _normalize_setup_calls(
+    raw: Any,
+    *,
+    warnings: list[str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """校验并规范化 setup_calls 列表（最多 64 项，每项必含非空 entry）。"""
+
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ToolInputError("setup_calls 必须为调用项列表（最多 64 项）")
+    if len(raw) > _MAX_SETUP_CALLS:
+        raise ToolInputError("setup_calls 最多支持 64 个前置初始化调用")
+    if not raw:
+        return []
+
     normalized: list[dict[str, Any]] = []
-    for item in raw:
+    for idx, item in enumerate(raw):
         if not isinstance(item, Mapping):
             raise ToolInputError("setup_calls 元素必须为包含 entry 的 JSON 对象")
         raw_entry = item.get("entry")
@@ -1549,7 +1566,10 @@ def _normalize_setup_calls(raw: Any) -> list[dict[str, Any]] | None:
         if raw_call_args is not None:
             if not isinstance(raw_call_args, Sequence) or isinstance(raw_call_args, (str, bytes)):
                 raise ToolInputError("setup_calls 元素的 call_args 必须为参数列表")
-            entry_spec["call_args"] = list(raw_call_args)
+            entry_spec["call_args"] = [
+                _validate_call_arg(a, f"setup_calls[{idx}].call_args[{j}]", warnings=warnings)
+                for j, a in enumerate(raw_call_args)
+            ]
         if "is_static" in item and item["is_static"] is not None:
             if not isinstance(item["is_static"], bool):
                 raise ToolInputError("setup_calls 元素的 is_static 必须为布尔值")
@@ -1606,13 +1626,13 @@ def _normalize_read_memory(raw: Any) -> list[dict[str, Any]] | None:
         if "address" not in item or item["address"] is None:
             raise ToolInputError("read_memory 元素必须提供 address")
         addr_val = _parse_memory_address(item["address"])
-        raw_size = item.get("size")
+        raw_size = item.get("size") if item.get("size") is not None else item.get("length")
         if (
             isinstance(raw_size, bool)
             or not isinstance(raw_size, int)
             or not (1 <= raw_size <= _MAX_READ_MEMORY_SIZE)
         ):
-            raise ToolInputError("read_memory 元素的 size 必须为 1 到 65536 之间的整数")
+            raise ToolInputError("read_memory 元素的 size（或 length）必须为 1 到 65536 之间的整数")
         entry_obj: dict[str, Any] = {"address": f"0x{addr_val:x}", "size": raw_size}
         if item.get("address_space") is not None:
             entry_obj["address_space"] = _normalize_address_space(item.get("address_space"))
@@ -1661,9 +1681,42 @@ _MAX_MEMORY_WRITES = 256
 _MAX_NATIVE_HOOKS = 64
 
 
+_BARE_EVEN_HEX_MIN8_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+_FOLD_TRACE_NON_TRACE_WARNING = "fold_trace is only active when action='trace'"
+
+
+def _append_warnings(result: dict[str, Any], warnings: Sequence[str]) -> dict[str, Any]:
+    if not warnings:
+        return result
+    existing = result.get("warnings")
+    merged: list[str] = [str(w) for w in existing] if isinstance(existing, list) else []
+    for w in warnings:
+        if w not in merged:
+            merged.append(w)
+    if merged:
+        result["warnings"] = merged
+    return result
+
+
+def _normalize_bytes_encoding(raw_encoding: Any) -> str | None:
+    if raw_encoding is None:
+        return None
+    if not isinstance(raw_encoding, str) or not raw_encoding.strip():
+        raise ToolInputError("call_args 字节描述符的 encoding 仅支持 utf-8、ascii、hex 或 base64")
+    norm = raw_encoding.strip().lower()
+    if norm in {"utf-8", "utf8", "ascii"}:
+        return "utf-8"
+    if norm == "hex":
+        return "hex"
+    if norm in {"base64", "b64"}:
+        return "base64"
+    raise ToolInputError("call_args 字节描述符的 encoding 仅支持 utf-8、ascii、hex 或 base64")
+
+
 def _decode_bytes_field(item: Mapping[str, Any], where: str) -> bytes | None:
     """从 value_hex/hex/value_b64/base64/value 中解出字节；均缺省返回 None。"""
 
+    explicit_enc = _normalize_bytes_encoding(item.get("encoding"))
     for key in _BYTES_VALUE_KEYS:
         raw = item.get(key)
         if raw is None:
@@ -1673,18 +1726,21 @@ def _decode_bytes_field(item: Mapping[str, Any], where: str) -> bytes | None:
         if not isinstance(raw, str):
             raise ToolInputError("字节预填字段必须为字符串")
         text = raw.strip()
-        if key in {"value_hex", "hex"} or (key == "value" and _looks_hex(text)):
+        if key in {"value_hex", "hex"} or (
+            key == "value"
+            and (explicit_enc == "hex" or (explicit_enc is None and _looks_hex(text)))
+        ):
             body = text[2:] if text.lower().startswith("0x") else text
             try:
                 return bytes.fromhex(body)
             except ValueError:
                 raise ToolInputError("字节预填字段不是合法十六进制（hex/value_hex）") from None
-        if key in {"value_b64", "base64"}:
+        if key in {"value_b64", "base64"} or (key == "value" and explicit_enc == "base64"):
             try:
                 return base64.b64decode(text, validate=True)
             except (ValueError, binascii.Error):
                 raise ToolInputError("字节预填字段不是合法 base64（base64/value_b64）") from None
-        return text.encode("utf-8")
+        return raw.encode("utf-8")
     return None
 
 
@@ -1692,7 +1748,20 @@ def _looks_hex(text: str) -> bool:
     return text.lower().startswith("0x") and len(text) > 2 and len(text) % 2 == 0
 
 
-def _validate_call_arg(arg: Any, path: str) -> Any:
+def _is_bare_even_hex_min8(raw_val: Any) -> bool:
+    if not isinstance(raw_val, str):
+        return False
+    if raw_val.lower().startswith("0x"):
+        return False
+    return len(raw_val) >= 8 and len(raw_val) % 2 == 0 and _BARE_EVEN_HEX_MIN8_RE.fullmatch(raw_val) is not None
+
+
+def _validate_call_arg(
+    arg: Any,
+    path: str,
+    *,
+    warnings: list[str] | None = None,
+) -> Any:
     """递归校验 call_args 描述符：未知 type / 非法预填一律显式拒绝，不静默丢弃。"""
 
     if isinstance(arg, Mapping):
@@ -1727,6 +1796,23 @@ def _validate_call_arg(arg: Any, path: str) -> Any:
                             "long/int64/ptr 参数值超出 64 位范围（-0x8000000000000000..0xFFFFFFFFFFFFFFFF）"
                         )
             if norm in _BYTES_ARG_TYPES:
+                explicit_enc = _normalize_bytes_encoding(out.get("encoding"))
+                has_explicit_byte_key = any(
+                    out.get(k) is not None for k in ("value_hex", "hex", "value_b64", "base64")
+                )
+                if (
+                    norm in {"buffer", "bytes"}
+                    and explicit_enc is None
+                    and not has_explicit_byte_key
+                    and _is_bare_even_hex_min8(out.get("value"))
+                    and warnings is not None
+                ):
+                    raw_v = str(out["value"])
+                    warnings.append(
+                        f"{path}: bare hex-looking value on type='{norm}' is encoded as UTF-8 bytes "
+                        f"({len(raw_v)} bytes); use value_hex / type='hex' (or encoding='hex') for raw hex bytes, "
+                        f"or encoding='utf-8' to silence this warning."
+                    )
                 data = _decode_bytes_field(out, path)
                 if norm == "out_buf":
                     size = out.get("size")
@@ -1735,32 +1821,49 @@ def _validate_call_arg(arg: Any, path: str) -> Any:
                     if data is not None:
                         for k in _BYTES_VALUE_KEYS:
                             out.pop(k, None)
+                        out.pop("encoding", None)
                         out["value_hex"] = data.hex()
                         if size is None or size < len(data):
                             out["size"] = len(data)
                     elif size is None:
                         raise ToolInputError("out_buf 必须提供 size 或预填值（value_hex/hex/value_b64/base64/value）")
-                elif norm in {"buffer", "bytes", "hex", "base64"} and data is None:
-                    raise ToolInputError("buffer/bytes/hex/base64 描述符必须提供 value_hex/hex/value_b64/base64/value 之一")
+                elif norm in {"buffer", "bytes", "hex", "base64"}:
+                    if data is None:
+                        raise ToolInputError("buffer/bytes/hex/base64 描述符必须提供 value_hex/hex/value_b64/base64/value 之一")
+                    if norm in {"buffer", "bytes"} and not has_explicit_byte_key and explicit_enc in {"hex", "base64"}:
+                        out.pop("value", None)
+                        out.pop("encoding", None)
+                        out["value_hex"] = data.hex()
             for ek in ("elements", "values"):
                 if isinstance(out.get(ek), list) and ek == "elements":
-                    out[ek] = [_validate_call_arg(e, f"{path}.elements[{i}]") for i, e in enumerate(out[ek])]
+                    out[ek] = [
+                        _validate_call_arg(e, f"{path}.elements[{i}]", warnings=warnings)
+                        for i, e in enumerate(out[ek])
+                    ]
             return out
         return dict(arg)
     if isinstance(arg, list):
-        return [_validate_call_arg(e, f"{path}[{i}]") for i, e in enumerate(arg)]
+        return [_validate_call_arg(e, f"{path}[{i}]", warnings=warnings) for i, e in enumerate(arg)]
     return arg
 
 
-def _normalize_call_args(raw: Any) -> list[Any] | None:
+def _normalize_call_args(
+    raw: Any,
+    *,
+    warnings: list[str] | None = None,
+) -> list[Any] | None:
     if raw is None:
         return None
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
         return None
-    return [_validate_call_arg(a, f"call_args[{i}]") for i, a in enumerate(raw)]
+    return [_validate_call_arg(a, f"call_args[{i}]", warnings=warnings) for i, a in enumerate(raw)]
 
 
-def _normalize_batch_args(raw: Any) -> tuple[list[Any] | None, list[str | None]]:
+def _normalize_batch_args(
+    raw: Any,
+    *,
+    warnings: list[str] | None = None,
+) -> tuple[list[Any] | None, list[str | None]]:
     """统一校验顶层或 args.batch_args，支持普通参数列表行与带 tag 的命名对象行。"""
 
     if raw is None:
@@ -1783,16 +1886,19 @@ def _normalize_batch_args(raw: Any) -> tuple[list[Any] | None, list[str | None]]
                     raise ToolInputError("batch_args 对象行的 tag 必须为非空字符串")
                 tag_val = raw_tag.strip()
             plain_rows.append(
-                [_validate_call_arg(a, f"batch_args[{i}][{j}]") for j, a in enumerate(raw_row_args)]
+                [
+                    _validate_call_arg(a, f"batch_args[{i}][{j}]", warnings=warnings)
+                    for j, a in enumerate(raw_row_args)
+                ]
             )
             row_tags.append(tag_val)
         elif isinstance(row, Sequence) and not isinstance(row, (str, bytes)):
             plain_rows.append(
-                [_validate_call_arg(a, f"batch_args[{i}][{j}]") for j, a in enumerate(row)]
+                [_validate_call_arg(a, f"batch_args[{i}][{j}]", warnings=warnings) for j, a in enumerate(row)]
             )
             row_tags.append(None)
         else:
-            plain_rows.append(_validate_call_arg(row, f"batch_args[{i}]"))
+            plain_rows.append(_validate_call_arg(row, f"batch_args[{i}]", warnings=warnings))
             row_tags.append(None)
     return plain_rows, row_tags
 
@@ -2656,39 +2762,53 @@ async def _dispatch_unidbg_action(
         if _sec_val is not None and _sec_key not in extra:
             extra[_sec_key] = _sec_val
 
+    request_warnings: list[str] = []
+    if extra.get("fold_trace") is True and act != "trace":
+        request_warnings.append(_FOLD_TRACE_NON_TRACE_WARNING)
+
     if act == "help":
         raw_topic = extra.get("topic")
-        return _build_help_payload(plugin, topic=str(raw_topic) if raw_topic is not None else None)
+        return _append_warnings(
+            _build_help_payload(plugin, topic=str(raw_topic) if raw_topic is not None else None),
+            request_warnings,
+        )
 
     if act == "status":
-        return await plugin.health_check()
+        return _append_warnings(dict(await plugin.health_check()), request_warnings)
 
     if act == "unquarantine":
         clear_all = bool(extra.get("all", False))
         eff_sha = sha256 or (str(extra["sha256"]) if extra.get("sha256") else None)
         if eff_sha and str(eff_sha).strip():
-            return plugin.unquarantine(str(eff_sha))
+            return _append_warnings(dict(plugin.unquarantine(str(eff_sha))), request_warnings)
         if clear_all:
-            return plugin.unquarantine(None)
+            return _append_warnings(dict(plugin.unquarantine(None)), request_warnings)
         raise ToolInputError("unquarantine 操作需要提供 sha256 或 args={'all': True}")
 
     if act == "rules":
         key = extra.get("key") or sha256 or package_name
         rule_body = rules if rules is not None else extra.get("rules") or extra.get("rule")
         merge_flag = bool(extra.get("merge", True))
-        return _handle_rules_action(
-            plugin,
-            op=extra.get("op"),
-            key=str(key) if key is not None else None,
-            rules=rule_body if isinstance(rule_body, Mapping) else None,
-            merge=merge_flag,
+        return _append_warnings(
+            _handle_rules_action(
+                plugin,
+                op=extra.get("op"),
+                key=str(key) if key is not None else None,
+                rules=rule_body if isinstance(rule_body, Mapping) else None,
+                merge=merge_flag,
+            ),
+            request_warnings,
         )
 
     _validate_extra_keys(extra)
     eff_entry = entry or (str(extra["entry"]) if extra.get("entry") else None)
-    eff_call_args = _normalize_call_args(call_args if call_args is not None else extra.get("call_args"))
+    eff_call_args = _normalize_call_args(
+        call_args if call_args is not None else extra.get("call_args"),
+        warnings=request_warnings,
+    )
     eff_batch_args, batch_row_tags = _normalize_batch_args(
-        batch_args if batch_args is not None else extra.get("batch_args")
+        batch_args if batch_args is not None else extra.get("batch_args"),
+        warnings=request_warnings,
     )
     eff_open = bool(open or extra.get("open", False))
     eff_br_offsets_raw = extra.get("br_offsets")
@@ -2714,7 +2834,7 @@ async def _dispatch_unidbg_action(
         eff_setup_calls_raw = extra.get("setup_calls")
         eff_stop_on_setup_error_raw = extra.get("stop_on_setup_error")
         if eff_setup_calls_raw is not None:
-            norm_setup_calls = _normalize_setup_calls(eff_setup_calls_raw)
+            norm_setup_calls = _normalize_setup_calls(eff_setup_calls_raw, warnings=request_warnings)
         if eff_stop_on_setup_error_raw is not None or norm_setup_calls:
             norm_stop_on_setup_error = _normalize_stop_on_setup_error(eff_stop_on_setup_error_raw)
 
@@ -2825,7 +2945,7 @@ async def _dispatch_unidbg_action(
         for _resp_key in ("materialized_args", "hook_events"):
             if _resp_key in result and not isinstance(result[_resp_key], list):
                 result[_resp_key] = [result[_resp_key]]
-        return result
+        return _append_warnings(result, request_warnings)
 
     raw_arch_input = arch
     if (not raw_arch_input or str(raw_arch_input).strip().lower() == "auto") and extra.get("arch"):
@@ -3018,7 +3138,7 @@ async def _dispatch_unidbg_action(
         inline_overlay=bool(extra.get("inline_overlay", False)),
     )
 
-    return result
+    return _append_warnings(result, request_warnings)
 
 
 def build_emu_sandbox_api(

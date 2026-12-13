@@ -9,13 +9,20 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.CRC32;
 
 /**
@@ -34,12 +41,24 @@ public final class HarnessE2ETest {
     private static int passes = 0;
 
     public static void main(String[] args) throws Exception {
+        runAllChecks(true);
+    }
+
+    /** Maven Surefire JUnit 5 entry point so {@code mvn -f sidecar/unidbg/pom.xml test} runs the full E2E suite. */
+    @Test
+    public void testHarnessE2E() throws Exception {
+        failures = 0;
+        passes = 0;
+        runAllChecks(false);
+    }
+
+    private static void runAllChecks(boolean exitOnFailure) throws Exception {
         unitChecks();
         snippetCheck();
         String rootEnv = System.getenv("UNIDBG_FILES_ROOT");
         if (rootEnv == null || rootEnv.isBlank()) {
             System.out.println("[skip] UNIDBG_FILES_ROOT not set; only unit checks executed");
-            finish();
+            finish(exitOnFailure);
             return;
         }
         Path root = Paths.get(rootEnv).toAbsolutePath();
@@ -56,10 +75,11 @@ public final class HarnessE2ETest {
             thumbCheck(h, extract("android/sdk23/lib/libc.so", root.resolve("libc32.so")));
             detCheck(h, "arm64", extract("android/sdk23/lib64/libc.so", root.resolve("libc64.so")));
             detCheck(h, "arm32", extract("android/sdk23/lib/libc.so", root.resolve("libc32.so")));
+            opt60Checks(h, root);
         } finally {
             h.shutdown();
         }
-        finish();
+        finish(exitOnFailure);
     }
 
     /** ARM32 Thumb entry by raw offset: bit 0 must be preserved when thumb=true. */
@@ -147,11 +167,258 @@ public final class HarnessE2ETest {
         return "";
     }
 
-    private static void finish() {
+    private static void finish(boolean exitOnFailure) {
         System.out.printf("RESULT: %d passed, %d failed%n", passes, failures);
         if (failures > 0) {
-            System.exit(1);
+            if (exitOnFailure) {
+                System.exit(1);
+            }
+            throw new AssertionError("HarnessE2ETest had " + failures + " failure(s)");
         }
+    }
+
+    /**
+     * opt60 regression suite (100% generic synthetic ARM64 ELF64 .so):
+     * 1. DalvikVM64 null jmethodID NPE -> ok:false, status:"jni_fault", fault_detail:{pc,lr,reason}, zero stdout debugger flood.
+     * 2. Split limits.init_max_insns vs entry limits.max_insns -> heavy JNI_OnLoad never starves entry max_insns or trace.
+     * 3. Init phase exceeding limits.init_max_insns -> ok:false, status:"init_insn_limit" noting target entry not reached.
+     * 4. Top-level response keys begin with ["ok", "status", "error"] on both success and failure responses.
+     * 5. read_memory accepts "length" alias for "size".
+     */
+    private static void opt60Checks(UniversalHarness h, Path root) throws Exception {
+        Path synthSo = buildSyntheticOpt60Arm64So(root.resolve("libopt60_synth.so"));
+
+        // 1. JNI fault (DalvikVM64 jmethodID is null) without ConsoleDebugger stdout spam
+        // (tested on unicorn2; upstream dynarmic native lib aborts the host JVM on Apple Silicon W^X)
+        for (String backend : new String[]{"unicorn2"}) {
+            JsonObject faultSpec = base("arm64", synthSo, "call",
+                    "com/example/Probe->nullMethodFault()Ljava/lang/Object;", "[]");
+            faultSpec.addProperty("backend", backend);
+            faultSpec.getAsJsonObject("limits").addProperty("timeout_ms", 3_000);
+
+            PrintStream origOut = System.out;
+            ByteArrayOutputStream capturedOut = new ByteArrayOutputStream();
+            JsonObject r;
+            try (PrintStream ps = new PrintStream(capturedOut, true, StandardCharsets.UTF_8)) {
+                System.setOut(ps);
+                r = h.execute(faultSpec);
+            } finally {
+                System.setOut(origOut);
+            }
+            String stdoutText = capturedOut.toString(StandardCharsets.UTF_8);
+            check("[opt60 " + backend + "] jni_fault zero ConsoleDebugger stdout flood",
+                    !stdoutText.contains("debugger break at") && !stdoutText.contains(">>> x0="));
+            check("[opt60 " + backend + "] jni_fault ok=false & status=jni_fault",
+                    !r.get("ok").getAsBoolean()
+                            && "jni_fault".equals(r.get("status").getAsString())
+                            && r.get("error").getAsString().contains("jmethodID"));
+            JsonObject fd = r.has("fault_detail") && r.get("fault_detail").isJsonObject()
+                    ? r.getAsJsonObject("fault_detail") : null;
+            check("[opt60 " + backend + "] jni_fault structured fault_detail",
+                    fd != null
+                            && fd.has("pc") && !fd.get("pc").isJsonNull()
+                            && fd.has("lr") && fd.get("lr").getAsString().startsWith("0x")
+                            && fd.has("lr_offset") && "0x450".equals(fd.get("lr_offset").getAsString())
+                            && fd.has("reason") && fd.get("reason").getAsString().contains("jmethodID"));
+            List<String> keys = new ArrayList<>(r.keySet());
+            check("[opt60 " + backend + "] ok,status,error inserted first on error",
+                    keys.size() >= 3
+                            && "ok".equals(keys.get(0))
+                            && "status".equals(keys.get(1))
+                            && "error".equals(keys.get(2)));
+        }
+
+        // 2. Heavy JNI_OnLoad (~604 insns) does NOT starve entry max_insns=20 on call or trace(trace_include_init=false)
+        JsonObject callSpec = base("arm64", synthSo, "call", "fast_add", "[35]");
+        callSpec.getAsJsonObject("limits").addProperty("max_insns", 20);
+        JsonObject callResp = run(h, callSpec);
+        List<String> okKeys = new ArrayList<>(callResp.keySet());
+        check("[opt60] ok,status,error inserted first on success",
+                okKeys.size() >= 3
+                        && "ok".equals(okKeys.get(0))
+                        && "status".equals(okKeys.get(1))
+                        && "error".equals(okKeys.get(2)));
+        check("[opt60] call entry budget not starved by 604-insn JNI_OnLoad",
+                callResp.get("ok").getAsBoolean()
+                        && intValue(callResp) == 42L
+                        && callResp.get("insns_executed").getAsLong() <= 5L
+                        && callResp.has("init_insns_executed")
+                        && callResp.get("init_insns_executed").getAsLong() >= 600L);
+
+        JsonObject traceSpec = base("arm64", synthSo, "trace", "fast_add", "[35]");
+        traceSpec.addProperty("trace_include_init", false);
+        traceSpec.getAsJsonObject("limits").addProperty("max_insns", 20);
+        JsonObject traceResp = run(h, traceSpec);
+        JsonArray tr = traceResp.has("trace") ? traceResp.getAsJsonArray("trace") : new JsonArray();
+        check("[opt60] trace(trace_include_init=false) resets counter at entry",
+                traceResp.get("ok").getAsBoolean()
+                        && intValue(traceResp) == 42L
+                        && tr.size() == 2
+                        && traceResp.get("insns_executed").getAsLong() == 2L);
+
+        // 3. Init phase exceeding limits.init_max_insns=100 returns status="init_insn_limit"
+        JsonObject initLimitSpec = base("arm64", synthSo, "call", "fast_add", "[35]");
+        initLimitSpec.getAsJsonObject("limits").addProperty("init_max_insns", 100);
+        initLimitSpec.getAsJsonObject("limits").addProperty("max_insns", 50);
+        JsonObject initLimitResp = h.execute(initLimitSpec);
+        check("[opt60] init_max_insns exceeded -> status=init_insn_limit",
+                !initLimitResp.get("ok").getAsBoolean()
+                        && "init_insn_limit".equals(initLimitResp.get("status").getAsString())
+                        && initLimitResp.get("error").getAsString().contains("fast_add")
+                        && initLimitResp.get("error").getAsString().contains("not reached"));
+
+        // 4. read_memory length alias on Java harness
+        JsonObject rmSpec = base("arm64", synthSo, "call", "fast_add", "[1]");
+        rmSpec.add("read_memory", JsonParser.parseString("[{\"address\":\"0x0\",\"address_space\":\"offset\",\"length\":4}]"));
+        JsonObject rmResp = run(h, rmSpec);
+        JsonArray rmArr = rmResp.has("memory_reads") ? rmResp.getAsJsonArray("memory_reads") : new JsonArray();
+        JsonObject rm0 = rmArr.isEmpty() ? new JsonObject() : rmArr.get(0).getAsJsonObject();
+        check("[opt60] read_memory accepts length alias",
+                rmResp.get("ok").getAsBoolean()
+                        && rm0.has("data_hex")
+                        && "7f454c46".equals(rm0.get("data_hex").getAsString()));
+    }
+
+    /** Builds a minimal 4KB ARM64 ELF64 ET_DYN shared library in pure Java (zero sample dependency). */
+    private static Path buildSyntheticOpt60Arm64So(Path dst) throws Exception {
+        ByteBuffer buf = ByteBuffer.allocate(0x1000).order(ByteOrder.LITTLE_ENDIAN);
+
+        // .dynstr at 0x300
+        String s0 = "\0";
+        String soName = "libopt60_synth.so";
+        String symJniOnLoad = "JNI_OnLoad";
+        String symNullMethod = "Java_com_example_Probe_nullMethodFault";
+        String symFastAdd = "fast_add";
+        ByteArrayOutputStream dynstr = new ByteArrayOutputStream();
+        dynstr.write(s0.getBytes(StandardCharsets.US_ASCII));
+        int offSoName = dynstr.size();
+        dynstr.write((soName + "\0").getBytes(StandardCharsets.US_ASCII));
+        int offJniOnLoad = dynstr.size();
+        dynstr.write((symJniOnLoad + "\0").getBytes(StandardCharsets.US_ASCII));
+        int offNullMethod = dynstr.size();
+        dynstr.write((symNullMethod + "\0").getBytes(StandardCharsets.US_ASCII));
+        int offFastAdd = dynstr.size();
+        dynstr.write((symFastAdd + "\0").getBytes(StandardCharsets.US_ASCII));
+        byte[] dynstrBytes = dynstr.toByteArray();
+
+        // ELF64 header at 0x00
+        buf.position(0);
+        buf.put(new byte[]{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        buf.putShort((short) 3);     // ET_DYN
+        buf.putShort((short) 183);   // EM_AARCH64
+        buf.putInt(1);               // EV_CURRENT
+        buf.putLong(0L);             // e_entry
+        buf.putLong(0x40L);          // e_phoff
+        buf.putLong(0x600L);         // e_shoff
+        buf.putInt(0);               // e_flags
+        buf.putShort((short) 64);    // e_ehsize
+        buf.putShort((short) 56);    // e_phentsize
+        buf.putShort((short) 2);     // e_phnum
+        buf.putShort((short) 64);    // e_shentsize
+        buf.putShort((short) 2);     // e_shnum (SHT_NULL + .shstrtab)
+        buf.putShort((short) 1);     // e_shstrndx = 1
+
+        // PHDR 0: PT_LOAD (0..0x1000 RWX)
+        buf.position(0x40);
+        buf.putInt(1);               // PT_LOAD
+        buf.putInt(7);               // PF_R | PF_W | PF_X
+        buf.putLong(0L);             // p_offset
+        buf.putLong(0L);             // p_vaddr
+        buf.putLong(0L);             // p_paddr
+        buf.putLong(0x1000L);        // p_filesz
+        buf.putLong(0x1000L);        // p_memsz
+        buf.putLong(0x1000L);        // p_align
+
+        // PHDR 1: PT_DYNAMIC (0x100..0x180 RW)
+        buf.putInt(2);               // PT_DYNAMIC
+        buf.putInt(6);               // PF_R | PF_W
+        buf.putLong(0x100L);         // p_offset
+        buf.putLong(0x100L);         // p_vaddr
+        buf.putLong(0x100L);         // p_paddr
+        buf.putLong(0x80L);          // p_filesz
+        buf.putLong(0x80L);          // p_memsz
+        buf.putLong(8L);             // p_align
+
+        // .dynamic at 0x100
+        buf.position(0x100);
+        buf.putLong(4L).putLong(0x200L);              // DT_HASH
+        buf.putLong(5L).putLong(0x300L);              // DT_STRTAB
+        buf.putLong(6L).putLong(0x240L);              // DT_SYMTAB
+        buf.putLong(10L).putLong(dynstrBytes.length); // DT_STRSZ
+        buf.putLong(11L).putLong(24L);                // DT_SYMENT
+        buf.putLong(14L).putLong(offSoName);          // DT_SONAME
+        buf.putLong(0L).putLong(0L);                  // DT_NULL
+
+        // SysV DT_HASH at 0x200 (1 bucket -> chain 1 -> 2 -> 3 -> 0)
+        buf.position(0x200);
+        buf.putInt(1); // nbuckets
+        buf.putInt(4); // nchains
+        buf.putInt(1); // buckets[0] = 1
+        buf.putInt(0); // chains[0] = 0
+        buf.putInt(2); // chains[1] = 2
+        buf.putInt(3); // chains[2] = 3
+        buf.putInt(0); // chains[3] = 0
+
+        // .dynsym at 0x240 (4 * 24 bytes)
+        // Sym 1: JNI_OnLoad @ 0x400
+        buf.position(0x240 + 24);
+        buf.putInt(offJniOnLoad).put((byte) 0x12).put((byte) 0).putShort((short) 1).putLong(0x400L).putLong(24L);
+        // Sym 2: Java_com_example_Probe_nullMethodFault @ 0x440
+        buf.putInt(offNullMethod).put((byte) 0x12).put((byte) 0).putShort((short) 1).putLong(0x440L).putLong(20L);
+        // Sym 3: fast_add @ 0x480
+        buf.putInt(offFastAdd).put((byte) 0x12).put((byte) 0).putShort((short) 1).putLong(0x480L).putLong(8L);
+
+        // .dynstr at 0x300
+        buf.position(0x300);
+        buf.put(dynstrBytes);
+
+        // JNI_OnLoad @ 0x400: 300-iteration loop (~604 insns) returning JNI_VERSION_1_6 (0x00010006)
+        buf.position(0x400);
+        buf.putInt(0x52802589); // mov w9, #300
+        buf.putInt(0x71000529); // subs w9, w9, #1
+        buf.putInt(0x54FFFFE1); // b.ne -4
+        buf.putInt(0x528000C0); // mov w0, #6
+        buf.putInt(0x72A00020); // movk w0, #1, lsl #16
+        buf.putInt(0xD65F03C0); // ret
+
+        // Java_com_example_Probe_nullMethodFault @ 0x440: (*env)->CallObjectMethod(env, cls, NULL)
+        // 0x440: ldr x9, [x0]
+        // 0x444: ldr x9, [x9, #0x110]
+        // 0x448: mov x2, #0
+        // 0x44c: blr x9  (return LR = base + 0x450)
+        // 0x450: ret
+        buf.position(0x440);
+        buf.putInt(0xF9400009);
+        buf.putInt(0xF9408929);
+        buf.putInt(0xD2800002);
+        buf.putInt(0xD63F0120);
+        buf.putInt(0xD65F03C0);
+
+        // fast_add @ 0x480: add x0, x0, #7; ret
+        buf.position(0x480);
+        buf.putInt(0x91001C00);
+        buf.putInt(0xD65F03C0);
+
+        // .shstrtab bytes at 0x500 + minimal section header table at 0x600 (satisfies jelf e_shnum > 0 check)
+        byte[] shstr = "\0.shstrtab\0".getBytes(StandardCharsets.US_ASCII);
+        buf.position(0x500);
+        buf.put(shstr);
+        // Section 0 @ 0x600: SHT_NULL (64 zero bytes)
+        // Section 1 @ 0x640: .shstrtab (SHT_STRTAB = 3)
+        buf.position(0x640);
+        buf.putInt(1);               // sh_name = ".shstrtab"
+        buf.putInt(3);               // sh_type = SHT_STRTAB
+        buf.putLong(0L);             // sh_flags
+        buf.putLong(0L);             // sh_addr
+        buf.putLong(0x500L);         // sh_offset
+        buf.putLong(shstr.length);   // sh_size
+        buf.putInt(0);               // sh_link
+        buf.putInt(0);               // sh_info
+        buf.putLong(1L);             // sh_addralign
+        buf.putLong(0L);             // sh_entsize
+
+        Files.write(dst, buf.array());
+        return dst.toRealPath();
     }
 
     private static void unitChecks() {

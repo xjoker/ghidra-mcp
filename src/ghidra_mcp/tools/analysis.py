@@ -654,6 +654,459 @@ _HORIZON_MAX_SYMBOL_PROBES = 512
 _HORIZON_MAX_FUNCTION_PROBES = 64
 _HORIZON_MAX_PSEUDO_FAILURES = 16
 
+_SYNTH_MAX_BYTES = 4096
+_SYNTH_MAX_INSNS = 512
+_TRAMPOLINE_MAX_HOPS = 3
+_TRAMPOLINE_BRANCH_MNEMONICS = frozenset(
+    {"b", "b.w", "ba", "bal", "b.al", "jmp", "jmpq", "j", "bra"}
+)
+_SYNTH_RET_MNEMONICS = frozenset({"ret", "retaa", "retab", "eret", "retq", "retn"})
+_SYNTH_TRAP_MNEMONICS = frozenset({"udf", "brk", "hlt", "int3", "ud2"})
+_BRANCH_TARGET_LABEL_RE = re.compile(
+    r"\b(?:LAB|FUN|SUB|sub|loc|thunk|code|switchD|caseD)_(?:[\w]*_)?([0-9a-fA-F]{4,16})\b"
+)
+
+
+def _resolve_va_to_addr(api: Any, ref_addr: Any, ref_va: int | None, target_va: int) -> Any | None:
+    if ref_addr is not None and ref_va is not None:
+        cand = _addr_at_offset(ref_addr, ref_va, target_va)
+        if cand is not None:
+            return cand
+    if ref_addr is not None:
+        cand = _safe_call(ref_addr, "getNewAddress", target_va)
+        if cand is not None:
+            return cand
+    cand = _safe_call(api, "toAddr", f"0x{target_va:x}")
+    if cand is not None:
+        return cand
+    return _safe_call(api, "toAddr", f"{target_va:x}")
+
+
+def _parse_direct_branch_operand_va(ops: str) -> int | None:
+    tok = ops.strip()
+    if not tok or "[" in tok or "]" in tok or "*" in tok:
+        return None
+    low = tok.lower()
+    if "ptr" in low.split():
+        return None
+    if tok.startswith("#"):
+        tok = tok[1:].strip()
+    if re.fullmatch(r"0x[0-9a-fA-F]+", tok):
+        return int(tok, 16)
+    m = _BRANCH_TARGET_LABEL_RE.search(tok)
+    if m:
+        return int(m.group(1), 16)
+    if re.fullmatch(r"[0-9a-fA-F]{6,16}", tok):
+        return int(tok, 16)
+    return None
+
+
+def _extract_unconditional_trampoline_target(
+    api: Any, ins: Any, cur_addr: Any, cur_va: int | None
+) -> tuple[Any, int] | None:
+    """If ``ins`` is a pure direct unconditional branch (``b <target>`` / ``jmp <target>``), return ``(addr_obj, va)``."""
+    flow_type = _safe_call(ins, "getFlowType")
+    if flow_type is not None:
+        if (
+            bool(_safe_call(flow_type, "isCall"))
+            or bool(_safe_call(flow_type, "isConditional"))
+            or bool(_safe_call(flow_type, "isComputed"))
+        ):
+            return None
+    try:
+        mn, ops = _insn_mnemonic_ops(ins)
+    except Exception:
+        return None
+    if mn not in _TRAMPOLINE_BRANCH_MNEMONICS:
+        return None
+    op_clean = ops.strip()
+    if "," in op_clean or "[" in op_clean or "]" in op_clean or "*" in op_clean:
+        return None
+    if "ptr" in op_clean.lower().split():
+        return None
+
+    flows = _safe_call(ins, "getFlows")
+    if flows is not None:
+        try:
+            flow_list = list(flows)[:2]
+        except TypeError:
+            flow_list = []
+        if len(flow_list) == 1:
+            f0 = flow_list[0]
+            fva = _addr_int(f0)
+            if fva is not None:
+                faddr = (
+                    f0
+                    if not isinstance(f0, int)
+                    else _resolve_va_to_addr(api, cur_addr, cur_va, fva)
+                )
+                if faddr is not None:
+                    return faddr, fva
+
+    target_va = _parse_direct_branch_operand_va(op_clean)
+    if target_va is None:
+        return None
+    target_addr = _resolve_va_to_addr(api, cur_addr, cur_va, target_va)
+    if target_addr is None:
+        return None
+    return target_addr, target_va
+
+
+def _lookup_defined_function(api: Any, program: Any, addr_obj: Any) -> Any | None:
+    fn = _safe_call(api, "getFunctionContaining", addr_obj)
+    if fn is not None:
+        return fn
+    fn = _safe_call(api, "getFunctionAt", addr_obj)
+    if fn is not None:
+        return fn
+    fm = _safe_call(program, "getFunctionManager")
+    if fm is not None:
+        fn = _safe_call(fm, "getFunctionContaining", addr_obj)
+        if fn is not None:
+            return fn
+        return _safe_call(fm, "getFunctionAt", addr_obj)
+    return None
+
+
+def _follow_readonly_trampoline(
+    api: Any,
+    program: Any,
+    start_addr: Any,
+    *,
+    max_hops: int = _TRAMPOLINE_MAX_HOPS,
+) -> tuple[Any | None, Any, list[dict[str, str]]]:
+    """Read-only follow up to ``max_hops`` pure unconditional branch trampolines without ProgramDB writes."""
+    if start_addr is None or max_hops <= 0:
+        return None, start_addr, []
+    listing = _safe_call(program, "getListing")
+    get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    memory = _safe_call(program, "getMemory")
+    pseudo: Any | None = None
+    cur_addr = start_addr
+    cur_va = _addr_int(cur_addr)
+    visited: set[int] = {cur_va} if cur_va is not None else set()
+    hops: list[dict[str, str]] = []
+
+    for _ in range(max_hops):
+        if memory is not None:
+            block = _safe_call(memory, "getBlock", cur_addr)
+            if block is None:
+                break
+            if _safe_call(block, "isExecute") is False or _safe_call(block, "isInitialized") is False:
+                break
+        ins = get_ins_at(cur_addr) if callable(get_ins_at) else None
+        if ins is None:
+            if pseudo is None:
+                pseudo = _try_new_pseudo_disassembler(program)
+            if pseudo is None:
+                break
+            try:
+                ins = pseudo.disassemble(cur_addr)
+            except Exception:
+                ins = None
+        if ins is None:
+            break
+        resolved_hop = _extract_unconditional_trampoline_target(api, ins, cur_addr, cur_va)
+        if resolved_hop is None:
+            break
+        next_addr, next_va = resolved_hop
+        if next_va in visited:
+            break
+        visited.add(next_va)
+        hops.append(
+            {
+                "from": f"0x{cur_va:x}" if cur_va is not None else str(cur_addr),
+                "to": f"0x{next_va:x}",
+                "instruction": str(ins).strip(),
+            }
+        )
+        cur_addr = next_addr
+        cur_va = next_va
+        fn = _lookup_defined_function(api, program, cur_addr)
+        if fn is not None:
+            return fn, cur_addr, hops
+    return None, cur_addr, hops
+
+
+def _extract_local_branch_target_va(ins: Any, mn: str, ops: str) -> int | None:
+    if mn in {"bl", "blx", "call", "callq", "jal", "blr", "blraa", "blrab", "jalr"}:
+        return None
+    is_cond = (
+        (mn.startswith("b.") and len(mn) > 2)
+        or (mn.startswith("b") and len(mn) == 3 and mn not in {"brk", "bic", "bfi", "bfm", "bti"})
+        or mn in {"cbz", "cbnz", "tbz", "tbnz", "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle", "ja", "jae", "jb", "jbe", "js", "jns"}
+    )
+    if not (is_cond or mn in _TRAMPOLINE_BRANCH_MNEMONICS):
+        return None
+    flows = _safe_call(ins, "getFlows")
+    if flows is not None:
+        try:
+            for f in list(flows)[:2]:
+                fva = _addr_int(f)
+                if fva is not None:
+                    return fva
+        except TypeError:
+            pass
+    parts = [p.strip() for p in ops.split(",") if p.strip()]
+    if not parts:
+        return None
+    return _parse_direct_branch_operand_va(parts[-1])
+
+
+def _is_unconditional_terminator(mn: str, ops: str) -> bool:
+    if mn in _SYNTH_RET_MNEMONICS or mn in _TRAMPOLINE_BRANCH_MNEMONICS:
+        return True
+    if mn in {"br", "braa", "brab", "braaz", "brabz", "jr"}:
+        return True
+    low_ops = ops.strip().lower()
+    if mn == "bx":
+        return True
+    if mn in {"pop", "ldmia", "ldmfd", "ldm"} and "pc" in [
+        tok.strip().strip("{}") for tok in low_ops.split(",")
+    ]:
+        return True
+    if mn in {"ldr", "ldr.w", "mov", "mov.w"} and low_ops.split(",", 1)[0].strip() == "pc":
+        return True
+    return False
+
+
+def _synthesize_readonly_function(
+    workspace: Any,
+    api: Any,
+    program: Any,
+    program_id: str,
+    target_addr: Any,
+    *,
+    requested_address: str,
+    max_chars: int,
+    trampoline_hops: list[dict[str, str]] | None = None,
+) -> dict[str, Any] | None:
+    """Zero-write read-only function synthesis via seed_catalog or bounded pseudo-disassembly + micro_decompile."""
+    if target_addr is None:
+        return None
+    target_va = _addr_int(target_addr)
+    if target_va is None:
+        return None
+
+    memory = _safe_call(program, "getMemory")
+    if memory is not None:
+        block = _safe_call(memory, "getBlock", target_addr)
+        if block is None:
+            return None
+        if _safe_call(block, "isExecute") is False or _safe_call(block, "isInitialized") is False:
+            return None
+
+    load_seeds = getattr(workspace, "load_seed_catalog", None)
+    catalog = load_seeds(program_id) if callable(load_seeds) else None
+    seed = catalog.lookup_enclosing(target_va) if catalog is not None else None
+
+    synth_start_va = target_va
+    synth_start_addr = target_addr
+    seed_end_incl: int | None = None
+    has_seed = False
+
+    if seed is not None:
+        s_entry = int(seed.entry)
+        if s_entry <= target_va < s_entry + _SYNTH_MAX_BYTES:
+            cand_addr = _resolve_va_to_addr(api, target_addr, target_va, s_entry)
+            if cand_addr is not None:
+                if memory is None or _block_is_exec_initialized(program, cand_addr)[0]:
+                    synth_start_va = s_entry
+                    synth_start_addr = cand_addr
+                    has_seed = True
+        if seed.end is not None and int(seed.end) > synth_start_va:
+            seed_end_incl = int(seed.end) - 1
+        elif catalog is not None and getattr(catalog, "functions", None):
+            for fn_item in catalog.functions:
+                if int(fn_item.entry) > synth_start_va:
+                    seed_end_incl = int(fn_item.entry) - 1
+                    break
+
+    if catalog is not None and getattr(catalog, "data_in_code", None):
+        for dic_start, dic_end in catalog.data_in_code:
+            d_lo, d_hi = int(dic_start), int(dic_end)
+            if d_lo <= synth_start_va < d_hi:
+                return None
+            if d_lo > synth_start_va:
+                if seed_end_incl is None or d_lo - 1 < seed_end_incl:
+                    seed_end_incl = d_lo - 1
+                break
+
+    horizon_end, _ = _function_horizon_end(
+        program, synth_start_addr, synth_start_va, _SYNTH_MAX_BYTES
+    )
+    upper_va = min(horizon_end, synth_start_va + _SYNTH_MAX_BYTES - 1)
+    if seed_end_incl is not None:
+        upper_va = min(upper_va, seed_end_incl)
+    if upper_va < synth_start_va:
+        return None
+
+    listing = _safe_call(program, "getListing")
+    get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    get_defined_data = (
+        getattr(listing, "getDefinedDataAt", None) if listing is not None else None
+    )
+    fm = _safe_call(program, "getFunctionManager")
+    pseudo_disasm: Any | None = None
+    step_fallback = _default_insn_step(program)
+
+    collected: list[tuple[int, int, Any]] = []
+    cur_va = synth_start_va
+    max_local_target = synth_start_va
+    scan_truncated = False
+
+    while cur_va <= upper_va:
+        if len(collected) >= _SYNTH_MAX_INSNS:
+            scan_truncated = True
+            break
+        cur_addr = _resolve_va_to_addr(api, synth_start_addr, synth_start_va, cur_va)
+        if cur_addr is None:
+            break
+        if fm is not None and cur_va > synth_start_va:
+            owner = _safe_call(fm, "getFunctionContaining", cur_addr) or _safe_call(
+                fm, "getFunctionAt", cur_addr
+            )
+            if owner is not None:
+                break
+        if callable(get_defined_data):
+            try:
+                if get_defined_data(cur_addr) is not None:
+                    break
+            except Exception:
+                pass
+        ins = get_ins_at(cur_addr) if callable(get_ins_at) else None
+        if ins is None:
+            if pseudo_disasm is None:
+                pseudo_disasm = _try_new_pseudo_disassembler(program)
+            if pseudo_disasm is None:
+                break
+            try:
+                ins = pseudo_disasm.disassemble(cur_addr)
+            except Exception:
+                ins = None
+        if ins is None:
+            break
+        raw_len = _safe_call(ins, "getLength")
+        ins_len = (
+            max(1, int(raw_len))
+            if isinstance(raw_len, int) and raw_len > 0
+            else step_fallback
+        )
+        if cur_va + ins_len - 1 > synth_start_va + _SYNTH_MAX_BYTES - 1:
+            scan_truncated = True
+            break
+        try:
+            mn, ops = _insn_mnemonic_ops(ins)
+        except Exception:
+            mn, ops = "", ""
+        if mn in _SYNTH_TRAP_MNEMONICS and collected and cur_va > max_local_target:
+            break
+        collected.append((cur_va, ins_len, ins))
+        br_target = _extract_local_branch_target_va(ins, mn, ops)
+        if br_target is not None and synth_start_va < br_target <= upper_va:
+            max_local_target = max(max_local_target, br_target)
+        if seed_end_incl is None and _is_unconditional_terminator(mn, ops):
+            if cur_va >= max_local_target:
+                break
+        cur_va += ins_len
+
+    if not collected:
+        return None
+
+    def _va_to_addr(va: int) -> Any | None:
+        return _resolve_va_to_addr(api, synth_start_addr, synth_start_va, va)
+
+    def _resolve_symbol(va: int) -> str | None:
+        addr_obj = _va_to_addr(va)
+        return _target_name(program, addr_obj) if addr_obj is not None else None
+
+    def _resolve_string(va: int) -> str | None:
+        addr_obj = _va_to_addr(va)
+        return _string_at(listing, addr_obj) if addr_obj is not None else None
+
+    try:
+        arch_name = str(ollvm_radar.radar_arch_for_program(program) or "arm64")
+    except Exception:
+        arch_name = "arm64"
+
+    try:
+        slice_result = micro_decompile.micro_decompile_slice(
+            [ins for _, _, ins in collected],
+            entry_va=synth_start_va,
+            slice_addrs=[va for va, _, _ in collected],
+            arch=arch_name,
+            symbol_resolver=_resolve_symbol,
+            string_resolver=_resolve_string,
+            max_lines=1024,
+        )
+    except Exception:
+        return None
+
+    raw_pseudo = str(slice_result.get("pseudocode") or "")
+    raw_lines = raw_pseudo.splitlines()
+    meaningful_c_lines = [
+        ln
+        for ln in raw_lines
+        if ln.startswith("    ") and not ln.lstrip().startswith(("//", "__asm__("))
+    ]
+    if not meaningful_c_lines:
+        return None
+
+    actual_start = collected[0][0]
+    last_va, last_len, _ = collected[-1]
+    actual_end = last_va + last_len - 1
+    bounds_source = "seed_catalog" if has_seed else "pseudo_disassembly"
+    header = (
+        f"// synthesized_readonly function @ 0x{actual_start:x}..0x{actual_end:x} "
+        f"({len(collected)} insns, {slice_result.get('blocks_included', 1)} blocks, "
+        f"bounds={bounds_source}; zero-write read-only view)"
+    )
+    body_lines = (
+        raw_lines[1:]
+        if (raw_lines and raw_lines[0].startswith("// micro_slice"))
+        else raw_lines
+    )
+    pseudo = "\n".join([header, *body_lines])
+    truncated = bool(slice_result.get("truncated")) or scan_truncated or len(pseudo) > max_chars
+
+    entry_str = str(synth_start_addr)
+    seed_name = str(seed.name) if (has_seed and seed is not None and getattr(seed, "name", "")) else None
+    sym_name = _target_name(program, synth_start_addr)
+    synth_name = seed_name or sym_name or f"synthesized_{entry_str}"
+
+    payload: dict[str, Any] = {
+        "name": synth_name,
+        "entry_point": entry_str,
+        "function_name": synth_name,
+        "address": str(target_addr),
+        "c": pseudo[:max_chars],
+        "code": pseudo[:max_chars],
+        "pseudocode": pseudo[:max_chars],
+        "truncated": truncated,
+        "objc_messages_resolved": False,
+        "decompile_status": "synthesized_readonly",
+        "synthesized_bounds": {
+            "start": f"0x{actual_start:x}",
+            "end": f"0x{actual_end:x}",
+        },
+        "bounds_source": bounds_source,
+        "degraded": False,
+        "shielded": False,
+        "decompile_timed_out": False,
+        "empty_c_fallback": False,
+        "instruction_count": len(collected),
+        "calls": slice_result.get("calls", []),
+        "strings": slice_result.get("strings", []),
+        "constants": slice_result.get("constants", []),
+        "next_step_hint": (
+            f"地址 {requested_address} 未包含在已建 Ghidra 函数内，已零写入只读合成伪代码；"
+            f"如需持久化完整 Ghidra 反编译，请调用 edit(action='function_create', args={{'address': '0x{actual_start:x}'}})。"
+        ),
+    }
+    if trampoline_hops:
+        payload["trampoline_hops"] = list(trampoline_hops)
+    return payload
+
 
 def _insn_addr(insn: Any) -> tuple[Any, int | None]:
     addr_obj = _safe_call(insn, "getAddress")
@@ -1245,6 +1698,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         force: bool = False,
         slice_addresses: list[str | int] | None = None,
         hot_path_pcs: list[str | int] | None = None,
+        auto_synthesize: bool | None = None,
     ) -> dict[str, Any]:
         if not 1 <= timeout_seconds <= 300:
             raise ToolInputError("timeout_seconds 必须在 1 到 300 之间")
@@ -1255,11 +1709,26 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         want_micro_slice = slice_addresses is not None or hot_path_pcs is not None
         if want_micro_slice and not slice_addresses and not hot_path_pcs:
             raise ToolInputError("slice_addresses 或 hot_path_pcs 至少需要提供一个目标地址")
+        should_synthesize = bool(force) if auto_synthesize is None else bool(auto_synthesize)
         deadline = time.monotonic() + float(timeout_seconds)
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         target_addr = _address(api, address)
         function = api.getFunctionContaining(target_addr)
+        trampoline_hops: list[dict[str, str]] = []
+        trampoline_tail_addr = target_addr
+        trampoline_tail_hops: list[dict[str, str]] = []
+        if function is None and not want_micro_slice:
+            tramp_fn, tramp_addr, tramp_hops = _follow_readonly_trampoline(
+                api, program, target_addr
+            )
+            if tramp_fn is not None:
+                function = tramp_fn
+                target_addr = tramp_addr
+                trampoline_hops = tramp_hops
+            elif tramp_hops:
+                trampoline_tail_addr = tramp_addr
+                trampoline_tail_hops = tramp_hops
         if want_micro_slice:
             # 严格只读：在任何种子函数物化或 ProgramDB 写路径之前直接执行局部微反编译。
             if function is not None:
@@ -1342,14 +1811,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     except Exception:
                         addr_int = None
             materialize_fn = getattr(workspace, "materialize_seed_function", None)
-            if addr_int is not None and callable(materialize_fn):
+            if addr_int is not None and callable(materialize_fn) and auto_synthesize is not True:
                 seed_checker = getattr(workspace, "needs_seed_materialization", None)
                 if callable(seed_checker):
                     # 仅当 _decompile_requires_write_lock 已为该请求申请独占写锁时才允许就地物化，
                     # 绝不在共享读锁下修改 ProgramDB。
                     if bool(seed_checker(program_id, address)):
                         function = materialize_fn(program_id, addr_int)
-                    else:
+                    elif not should_synthesize and not force:
                         load_seeds = getattr(workspace, "load_seed_catalog", None)
                         catalog = load_seeds(program_id) if callable(load_seeds) else None
                         seed = (
@@ -1361,15 +1830,41 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                             reason = _uncreated_function_preview(program, target_addr)
                             raise ToolInputError(
                                 f"地址未包含在函数中：{address}{reason}"
-                                "（检测到种子函数，但当前为只读并发锁，禁止就地物化；请先使用 function_create 或重新分析）"
+                                "（检测到种子函数，但当前为只读并发锁，禁止就地物化；"
+                                "请先使用 edit(action='function_create', args={'address': ...}) 或重新分析）"
                             )
                 else:
                     function = materialize_fn(program_id, addr_int)
             if function is None:
-                if force:
+                if should_synthesize:
+                    synthesized: dict[str, Any] | None = None
+                    if trampoline_tail_hops:
+                        synthesized = _synthesize_readonly_function(
+                            workspace,
+                            api,
+                            program,
+                            program_id,
+                            trampoline_tail_addr,
+                            requested_address=address,
+                            max_chars=max_chars,
+                            trampoline_hops=trampoline_tail_hops,
+                        )
+                    if synthesized is None:
+                        synthesized = _synthesize_readonly_function(
+                            workspace,
+                            api,
+                            program,
+                            program_id,
+                            target_addr,
+                            requested_address=address,
+                            max_chars=max_chars,
+                        )
+                    if synthesized is not None:
+                        return synthesized
+                if force or should_synthesize:
                     insns = _collect_pseudo_fallback_disassembly(program, target_addr)
                     target_str = str(target_addr)
-                    return {
+                    fallback_out: dict[str, Any] = {
                         "name": f"unassigned_{target_str}",
                         "entry_point": target_str,
                         "function_name": None,
@@ -1388,16 +1883,19 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                         "instruction_count": len(insns),
                         "next_step_hint": (
                             f"地址 {address} 未包含在任何 Ghidra 函数内，已只读反汇编降级返回；"
-                            "如需反编译，请先使用 edit(action='create_function', target=...) 创建函数或检查入口地址。"
+                            "如需反编译，请先使用 edit(action='function_create', args={'address': ...}) 创建函数或检查入口地址。"
                         ),
                     }
+                    if trampoline_tail_hops:
+                        fallback_out["trampoline_hops"] = list(trampoline_tail_hops)
+                    return fallback_out
                 reason = _uncreated_function_preview(program, target_addr)
                 raise ToolInputError(f"地址未包含在函数中：{address}{reason}")
         identity = _identity(function)
         if not force:
             shield_guard = _check_decompile_shield(workspace, program_id, function, identity)
             if shield_guard is not None:
-                return {
+                shielded_out: dict[str, Any] = {
                     **identity,
                     "c": "",
                     "truncated": False,
@@ -1417,6 +1915,9 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                         "Run inspect(kind='deobfuscate', target=...) first, or re-call with force=True to bypass."
                     ),
                 }
+                if trampoline_hops:
+                    shielded_out["trampoline_hops"] = list(trampoline_hops)
+                return shielded_out
         # 严禁在 decompile 共享读锁下触发按需 ObjC 写库解析（避免 97.9% 写锁护航）：
         # 若程序处于 objc_messages=="pending" 且该函数尚未解析，跳过按需解析直接反编译；
         # 调用方可用 analyzer_run 或 Arm64ObjcParallelResolver 显式解析。
@@ -1454,6 +1955,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             )
             if neg_hit is not None:
                 neg_hit["negative_cache_hit"] = True
+                if trampoline_hops:
+                    neg_hit["trampoline_hops"] = list(trampoline_hops)
                 return neg_hit
 
         def _run_decompile() -> str:
@@ -1598,17 +2101,24 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                     degraded_payload,
                     max_instructions=max_instructions,
                 )
+            if trampoline_hops:
+                degraded_payload["trampoline_hops"] = list(trampoline_hops)
             return degraded_payload
         _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)
-        return {
+        ok_out: dict[str, Any] = {
             **identity,
             "c": text[:max_chars],
             "truncated": len(text) > max_chars,
             "objc_messages_resolved": messages_resolved,
         }
+        if trampoline_hops:
+            ok_out["trampoline_hops"] = list(trampoline_hops)
+        return ok_out
 
     def _decompile_requires_write_lock(bound_args: dict[str, Any]) -> bool:
         if bound_args.get("slice_addresses") is not None or bound_args.get("hot_path_pcs") is not None:
+            return False
+        if bound_args.get("auto_synthesize") is True:
             return False
         program_id = bound_args.get("program_id")
         if not isinstance(program_id, str):

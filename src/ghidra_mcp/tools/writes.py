@@ -779,6 +779,13 @@ def _revert_body_expansion(api: Any, rec: dict[str, Any]) -> bool:
     return True
 
 
+_MAX_BATCH_FUNCTION_CREATE = 4096
+
+
+class _EmptyBatchRollback(Exception):
+    """Internal sentinel used to roll back a batch transaction that created 0 functions."""
+
+
 def _validate_function_create_target(
     program: Any, resolved: Any, address: str, *, thumb_mode: bool = False
 ) -> None:
@@ -919,11 +926,12 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         _bump_program_generation(program_id)
         return {"address": str(resolved), "kind": normalized_kind, "text": text}
 
-    def function_create(
-        program_id: str, address: str, name: str | None = None
-    ) -> dict[str, str]:
-        api = workspace.get(program_id)
-        program = api.getCurrentProgram()
+    def _prepare_function_create_item(
+        api: Any,
+        program: Any,
+        address: str,
+        name: str | None = None,
+    ) -> tuple[Any, str, bool, int | None]:
         resolved = _address(api, address)
         raw_offset = _address_offset(resolved)
         is_thumb_interworking = (
@@ -931,7 +939,11 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             and raw_offset is not None
             and (raw_offset & 1) == 1
         )
-        aligned_offset = (raw_offset & ~1) if (is_thumb_interworking and raw_offset is not None) else raw_offset
+        aligned_offset = (
+            (raw_offset & ~1)
+            if (is_thumb_interworking and raw_offset is not None)
+            else raw_offset
+        )
         if is_thumb_interworking and aligned_offset is not None:
             resolved = _align_thumb_address(api, program, resolved, aligned_offset)
         if api.getFunctionAt(resolved) is not None:
@@ -955,85 +967,341 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 new_name = f"FUN_{raw_addr}"
         else:
             new_name = _name(name)
-        created_meta: dict[str, Any] = {}
+        return resolved, new_name, is_thumb_interworking, aligned_offset
 
-        def _persist_fn_create() -> None:
-            index_synced = True
-            path_fn = getattr(workspace, "search_index_path", None)
-            lock_fn = getattr(workspace, "search_index_lock", None)
-            db_path = path_fn(program_id) if callable(path_fn) else None
-            if db_path is not None and db_path.is_file() and created_meta:
-                if callable(lock_fn):
-                    with lock_fn(program_id):
-                        index_synced = search_index.insert_function(
-                            db_path,
-                            created_meta["entry_point"],
-                            created_meta["name"],
-                            signature=created_meta["signature"],
-                            external=created_meta["external"],
-                            thunk=created_meta["thunk"],
-                        )
-                else:
-                    index_synced = search_index.insert_function(
-                        db_path,
-                        created_meta["entry_point"],
-                        created_meta["name"],
-                        signature=created_meta["signature"],
-                        external=created_meta["external"],
-                        thunk=created_meta["thunk"],
-                    )
+    def _execute_function_create_in_tx(
+        api: Any,
+        program: Any,
+        resolved: Any,
+        new_name: str,
+        address_label: str,
+        *,
+        is_thumb_interworking: bool,
+        aligned_offset: int | None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        if is_thumb_interworking:
+            _set_thumb_tmode(program, resolved)
+        function = api.createFunction(resolved, new_name)
+        if function is None:
+            get_insn = getattr(api, "getInstructionAt", None)
+            disassemble = getattr(api, "disassemble", None)
+            if callable(disassemble) and (
+                not callable(get_insn) or get_insn(resolved) is None
+            ):
+                disassemble(resolved)
+                function = api.createFunction(resolved, new_name)
+        if function is None:
+            raise RuntimeError(f"Ghidra 未能在 {address_label} 创建函数")
+        proto_fn = getattr(function, "getPrototypeString", None)
+        if callable(proto_fn):
             try:
-                workspace.save(
-                    program_id,
-                    preserve_search_index=index_synced,
-                    preserve_memory_mirror=True,
-                )
-            except TypeError:
-                workspace.save(program_id)
-
-        with program_transaction(program, "Create function", persist=_persist_fn_create):
-            if is_thumb_interworking:
-                _set_thumb_tmode(program, resolved)
-            function = api.createFunction(resolved, new_name)
-            if function is None:
-                get_insn = getattr(api, "getInstructionAt", None)
-                disassemble = getattr(api, "disassemble", None)
-                if callable(disassemble) and (
-                    not callable(get_insn) or get_insn(resolved) is None
-                ):
-                    disassemble(resolved)
-                    function = api.createFunction(resolved, new_name)
-            if function is None:
-                raise RuntimeError(f"Ghidra 未能在 {address} 创建函数")
-            proto_fn = getattr(function, "getPrototypeString", None)
-            if callable(proto_fn):
-                try:
-                    sig = str(proto_fn(False, False) or "")
-                except Exception:
-                    sig = ""
-            else:
-                get_sig = getattr(function, "getSignature", None)
-                sig = str(get_sig()) if callable(get_sig) else ""
-            is_ext = getattr(function, "isExternal", None)
-            is_thunk = getattr(function, "isThunk", None)
-            created_meta.update(
-                {
-                    "entry_point": str(function.getEntryPoint()),
-                    "name": str(function.getName()),
-                    "signature": sig,
-                    "external": bool(is_ext()) if callable(is_ext) else False,
-                    "thunk": bool(is_thunk()) if callable(is_thunk) else False,
-                }
-            )
-        _bump_program_generation(program_id)
-        result: dict[str, str] = {
+                sig = str(proto_fn(False, False) or "")
+            except Exception:
+                sig = ""
+        else:
+            get_sig = getattr(function, "getSignature", None)
+            sig = str(get_sig()) if callable(get_sig) else ""
+        is_ext = getattr(function, "isExternal", None)
+        is_thunk = getattr(function, "isThunk", None)
+        meta: dict[str, Any] = {
+            "entry_point": str(function.getEntryPoint()),
+            "name": str(function.getName()),
+            "signature": sig,
+            "external": bool(is_ext()) if callable(is_ext) else False,
+            "thunk": bool(is_thunk()) if callable(is_thunk) else False,
+        }
+        item_result: dict[str, str] = {
             "name": str(function.getName()),
             "entry_point": str(function.getEntryPoint()),
         }
         if is_thumb_interworking and aligned_offset is not None:
-            result["isa_mode"] = "thumb"
-            result["interworking_address"] = hex(aligned_offset | 1)
-        return result
+            item_result["isa_mode"] = "thumb"
+            item_result["interworking_address"] = hex(aligned_offset | 1)
+        return meta, item_result
+
+    def _persist_created_functions(
+        program_id: str, created_metas: list[dict[str, Any]]
+    ) -> None:
+        index_synced = True
+        path_fn = getattr(workspace, "search_index_path", None)
+        lock_fn = getattr(workspace, "search_index_lock", None)
+        db_path = path_fn(program_id) if callable(path_fn) else None
+        if db_path is not None and db_path.is_file() and created_metas:
+            def _sync_all() -> bool:
+                all_ok = True
+                for meta in created_metas:
+                    ok_one = search_index.insert_function(
+                        db_path,
+                        meta["entry_point"],
+                        meta["name"],
+                        signature=meta["signature"],
+                        external=meta["external"],
+                        thunk=meta["thunk"],
+                    )
+                    all_ok = all_ok and bool(ok_one)
+                return all_ok
+
+            if callable(lock_fn):
+                with lock_fn(program_id):
+                    index_synced = _sync_all()
+            else:
+                index_synced = _sync_all()
+        try:
+            workspace.save(
+                program_id,
+                preserve_search_index=index_synced,
+                preserve_memory_mirror=True,
+            )
+        except TypeError:
+            workspace.save(program_id)
+
+    def function_create(
+        program_id: str,
+        address: str | list[Any] | None = None,
+        name: str | None = None,
+        addresses: list[Any] | None = None,
+        names: list[str | None] | dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        if address is not None and addresses is not None:
+            raise ToolInputError("address 与 addresses 不能同时提供，请只传其一")
+
+        raw_batch: list[Any] | None = None
+        if addresses is not None:
+            if isinstance(addresses, (str, bytes)) or not isinstance(
+                addresses, (list, tuple)
+            ):
+                raise ToolInputError("addresses 必须是地址列表")
+            raw_batch = list(addresses)
+        elif isinstance(address, (list, tuple)):
+            raw_batch = list(address)
+        elif address is None:
+            raise ToolInputError("必须提供 address 或 addresses")
+
+        if raw_batch is None:
+            if isinstance(address, bool) or not isinstance(address, (str, int)):
+                raise ToolInputError("address 必须是有效的地址字符串")
+            single_addr = f"0x{address:x}" if isinstance(address, int) else address
+            api = workspace.get(program_id)
+            program = api.getCurrentProgram()
+            resolved, new_name, is_thumb_interworking, aligned_offset = (
+                _prepare_function_create_item(api, program, single_addr, name)
+            )
+            created_metas: list[dict[str, Any]] = []
+            created_out: dict[str, str] = {}
+
+            def _persist_single() -> None:
+                _persist_created_functions(program_id, created_metas)
+
+            with program_transaction(
+                program, "Create function", persist=_persist_single
+            ):
+                meta, item_res = _execute_function_create_in_tx(
+                    api,
+                    program,
+                    resolved,
+                    new_name,
+                    single_addr,
+                    is_thumb_interworking=is_thumb_interworking,
+                    aligned_offset=aligned_offset,
+                )
+                created_metas.append(meta)
+                created_out = item_res
+            _bump_program_generation(program_id)
+            return created_out
+
+        if not raw_batch:
+            raise ToolInputError("批量创建函数的地址列表不能为空")
+        if len(raw_batch) > _MAX_BATCH_FUNCTION_CREATE:
+            raise ToolInputError("单次批量创建函数最多支持 4096 个地址")
+        if names is not None:
+            if isinstance(names, (list, tuple)):
+                if len(names) != len(raw_batch):
+                    raise ToolInputError("names 列表长度必须与批量地址数量一致")
+            elif not isinstance(names, dict):
+                raise ToolInputError("names 必须是名称列表或地址到名称的字典")
+
+        base_prefix_name: str | None = None
+        if name is not None and str(name).strip():
+            base_prefix_name = _name(str(name))
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+
+        def _extract_batch_item(
+            idx: int, raw_item: Any
+        ) -> tuple[str | None, str | None, str | None]:
+            """Return ``(addr_str, item_name, err_msg)``."""
+            item_addr_raw: Any = raw_item
+            item_name: str | None = None
+            if isinstance(raw_item, dict):
+                item_addr_raw = (
+                    raw_item.get("address")
+                    if raw_item.get("address") is not None
+                    else (
+                        raw_item.get("entry_point")
+                        if raw_item.get("entry_point") is not None
+                        else raw_item.get("target")
+                    )
+                )
+                raw_n = raw_item.get("name")
+                if raw_n is not None:
+                    item_name = str(raw_n)
+            elif isinstance(raw_item, (list, tuple)) and len(raw_item) == 2:
+                item_addr_raw = raw_item[0]
+                if raw_item[1] is not None:
+                    item_name = str(raw_item[1])
+
+            if isinstance(item_addr_raw, bool) or item_addr_raw is None:
+                return None, None, "批量函数项缺少有效地址"
+            if isinstance(item_addr_raw, int):
+                if item_addr_raw < 0:
+                    return hex(item_addr_raw), None, "地址不能为负数"
+                addr_str = f"0x{item_addr_raw:x}"
+            elif isinstance(item_addr_raw, str):
+                addr_str = item_addr_raw.strip()
+                if not addr_str:
+                    return "", None, "地址不得为空"
+            else:
+                return None, None, "批量函数项地址类型无效"
+
+            if item_name is None and names is not None:
+                if isinstance(names, (list, tuple)):
+                    cand_n = names[idx]
+                    if cand_n is not None:
+                        item_name = str(cand_n)
+                elif isinstance(names, dict):
+                    if addr_str in names and names[addr_str] is not None:
+                        item_name = str(names[addr_str])
+                    else:
+                        parsed_int = _parse_int_address(addr_str)
+                        if parsed_int is not None:
+                            for key_cand in (
+                                f"0x{parsed_int:x}",
+                                f"0x{parsed_int:08x}",
+                                f"{parsed_int:x}",
+                                f"{parsed_int:08x}",
+                            ):
+                                if key_cand in names and names[key_cand] is not None:
+                                    item_name = str(names[key_cand])
+                                    break
+
+            if item_name is None and base_prefix_name is not None:
+                item_name = (
+                    base_prefix_name
+                    if len(raw_batch) == 1
+                    else f"{base_prefix_name}_{idx}"
+                )
+            return addr_str, item_name, None
+
+        results: list[dict[str, Any]] = [{} for _ in range(len(raw_batch))]
+        pending_indices: list[tuple[int, str, str | None]] = []
+        first_prepared_idx: int | None = None
+        first_prepared_tuple: tuple[Any, str, bool, int | None] | None = None
+
+        for idx, raw_item in enumerate(raw_batch):
+            addr_str, item_name, parse_err = _extract_batch_item(idx, raw_item)
+            if parse_err is not None or addr_str is None:
+                results[idx] = {
+                    "address": addr_str if addr_str is not None else raw_item,
+                    "ok": False,
+                    "error": parse_err or "无效地址",
+                }
+                continue
+            if first_prepared_idx is None:
+                try:
+                    first_prepared_tuple = _prepare_function_create_item(
+                        api, program, addr_str, item_name
+                    )
+                    first_prepared_idx = idx
+                    pending_indices.append((idx, addr_str, item_name))
+                except ToolInputError as exc:
+                    results[idx] = {
+                        "address": addr_str,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+            else:
+                pending_indices.append((idx, addr_str, item_name))
+
+        batch_created_metas: list[dict[str, Any]] = []
+
+        if first_prepared_idx is not None and pending_indices:
+            def _persist_batch() -> None:
+                _persist_created_functions(program_id, batch_created_metas)
+
+            try:
+                with program_transaction(
+                    program, "Batch create functions", persist=_persist_batch
+                ):
+                    with _suppress_program_events(program):
+                        for idx, addr_str, item_name in pending_indices:
+                            try:
+                                if (
+                                    idx == first_prepared_idx
+                                    and first_prepared_tuple is not None
+                                ):
+                                    prep = first_prepared_tuple
+                                else:
+                                    prep = _prepare_function_create_item(
+                                        api, program, addr_str, item_name
+                                    )
+                                (
+                                    resolved,
+                                    new_name,
+                                    is_thumb_interworking,
+                                    aligned_offset,
+                                ) = prep
+                                meta, item_res = _execute_function_create_in_tx(
+                                    api,
+                                    program,
+                                    resolved,
+                                    new_name,
+                                    addr_str,
+                                    is_thumb_interworking=is_thumb_interworking,
+                                    aligned_offset=aligned_offset,
+                                )
+                                batch_created_metas.append(meta)
+                                results[idx] = {
+                                    "address": addr_str,
+                                    "ok": True,
+                                    **item_res,
+                                }
+                            except ToolInputError as exc:
+                                results[idx] = {
+                                    "address": addr_str,
+                                    "ok": False,
+                                    "error": str(exc),
+                                }
+                            except RuntimeError:
+                                results[idx] = {
+                                    "address": addr_str,
+                                    "ok": False,
+                                    "error": f"Ghidra 未能在 {addr_str} 创建函数",
+                                }
+                        if not batch_created_metas:
+                            raise _EmptyBatchRollback()
+            except _EmptyBatchRollback:
+                pass
+
+        if batch_created_metas:
+            _bump_program_generation(program_id)
+
+        created_count = len(batch_created_metas)
+        failed_count = len(results) - created_count
+        payload: dict[str, Any] = {
+            "ok": created_count > 0,
+            "created_count": created_count,
+            "failed_count": failed_count,
+            "results": results,
+        }
+        if created_count == 0 and failed_count > 0:
+            first_err = next(
+                (str(r.get("error")) for r in results if r.get("error")),
+                "批量创建函数全部失败",
+            )
+            payload["status"] = "batch_failed"
+            payload["error"] = first_err
+        return payload
 
     def function_delete(program_id: str, address: str) -> dict[str, str]:
         api = workspace.get(program_id)
@@ -2141,11 +2409,11 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         ),
         ToolDefinition(
             "function_create",
-            """在尚无函数的入口地址创建函数（name 可选，留空时自动生成 FUN_<addr>）。
+            """在尚无函数的入口地址创建单个或批量函数（name 可选，留空时自动生成 FUN_<addr>）。
 
-输入输出与副作用：输入程序会话、入口地址和可选名称；返回新函数名称与入口；事务失败自动回滚。
+输入输出与副作用：输入程序会话、单个入口 address（及可选 name）或批量 addresses 列表（支持地址字符串或 {address, name} 项，也可将列表直接传给 address，可选 names 列表/字典）；单个模式返回新函数名称与入口，批量模式在单次写锁、单个事务与单次 save() 内完成并返回 {ok, created_count, failed_count, results}；持久化失败自动原子回滚。
 
-何时使用：分析遗漏但已确认代码入口时调用；入口已有函数时改用 function_rename。
+何时使用：分析遗漏但已确认代码入口（或需一次性批量恢复多个未建函数）时调用；入口已有函数时改用 function_rename。
 """,
             function_create,
         ),

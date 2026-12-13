@@ -160,6 +160,8 @@ _MAX_LSHIFT_BITS = 1_024
 _TIMEOUT_CHECK_STRIDE = 256
 _MAX_HASH_INPUT_BYTES = 1_048_576
 _MAX_MEMORY_READ_BYTES = 1_048_576
+_MAX_MEMORY_BATCH_ITEMS = 2_000
+_MAX_MEMORY_BATCH_TOTAL_BYTES = 4 * 1_048_576
 _MAX_COPY_DEPTH = 64
 
 _SANDBOX_POOL_LOCK = threading.Lock()
@@ -308,8 +310,11 @@ _GHIDRA_KWARG_ALIASES: dict[str, tuple[str, ...]] = {
 # kind -> (candidate_tool_names, query_param_name, default_extra_kwargs)
 _GHIDRA_SEARCH_ROUTES: dict[str, tuple[tuple[str, ...], str | None, dict[str, Any]]] = {
     "functions": (("functions_list", "list_functions"), "contains", {}),
+    "funcs": (("functions_list", "list_functions"), "contains", {}),
     "strings": (("strings_list",), "contains", {}),
+    "string": (("strings_list",), "contains", {}),
     "symbols": (("symbols_list",), "contains", {}),
+    "symbol": (("symbols_list",), "contains", {}),
     "objc_classes": (("objc_classes",), "contains", {}),
     "swift_types": (("swift_types",), "contains", {}),
     "imports": (("imports_exports_list", "imports_list"), "contains", {"kind": "imports"}),
@@ -317,6 +322,9 @@ _GHIDRA_SEARCH_ROUTES: dict[str, tuple[tuple[str, ...], str | None, dict[str, An
     "imports_exports": (("imports_exports_list",), "contains", {}),
     "memory": (("memory_search",), "hex_pattern", {}),
     "bytes": (("memory_search",), "hex_pattern", {}),
+    "immediate": (("memory_search_immediate",), "value", {}),
+    "constant": (("memory_search_constant", "memory_search_immediate"), "value", {}),
+    "constants": (("memory_search_constant", "memory_search_immediate"), "value", {}),
     "rtti": (("rtti_classes",), "contains", {}),
     "syscalls": (("linux_syscalls_list",), "contains", {}),
     "jni_natives": (("jni_natives",), None, {}),
@@ -651,6 +659,7 @@ class _ApiCallable:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self._evaluator.check_timeout()
         effective_kwargs = self._translate_kwargs(args, kwargs)
+        self._evaluator.mark_sub_tool_start(self.name)
         t0 = time.monotonic()
         wall_start = time.time()
         step_idx = int(getattr(self._evaluator, "steps", 0))
@@ -931,7 +940,12 @@ def _validate_ast(tree: ast.AST) -> None:
 
     def _check_target(target: ast.AST) -> None:
         if isinstance(target, ast.Attribute):
-            raise SandboxSecurityError("Attribute assignment is forbidden in sandbox")
+            lineno = getattr(target, "lineno", None)
+            loc = f" (line {lineno})" if isinstance(lineno, int) else ""
+            raise SandboxSecurityError(
+                f"Attribute assignment is forbidden in sandbox{loc}. "
+                "Hint: for dict keys in Python, use d['key'] = val"
+            )
         if isinstance(target, ast.Name):
             if target.id.startswith("__"):
                 raise SandboxSecurityError(f"Access to dunder name '{target.id}' is forbidden")
@@ -1232,6 +1246,7 @@ class _SandboxEvaluator:
         self._truncated = False
         self._sub_tool_counts: dict[str, int] = {}
         self._sub_tool_ms: dict[str, float] = {}
+        self._last_sub_tool: str | None = None
         self._sub_error_count = 0
         self._sub_errors: list[dict[str, Any]] = []
 
@@ -1285,41 +1300,38 @@ class _SandboxEvaluator:
             aliases["search_memory"] = ghidra_entries["memory_search"]
         if "decompile_function" in ghidra_entries and "decompile" not in ghidra_entries:
             aliases["decompile"] = ghidra_entries["decompile_function"]
-        if "memory_read" in ghidra_entries and "memory_read_bytes" not in ghidra_entries:
+        if "memory_read" in ghidra_entries and (
+            "memory_read_bytes" not in ghidra_entries
+            or "memory_read_batch" not in ghidra_entries
+        ):
             memory_read_callable = ghidra_entries["memory_read"]
+            mr_accepted = memory_read_callable._accepted_params
+            mr_has_var_kw = False
+            if memory_read_callable._doc is None:
+                try:
+                    mr_has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in inspect.signature(memory_read_callable.fn).parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    mr_has_var_kw = False
 
-            def _ghidra_memory_read_bytes(
-                program_id: str,
-                address: str | int | None = None,
-                length: int = 64,
-                **extra: Any,
+            def _build_memory_read_kwargs(
+                *, resolve_fixups: bool, file_fallback: bool
+            ) -> dict[str, Any]:
+                kw: dict[str, Any] = {}
+                if not mr_accepted or mr_has_var_kw or "resolve_fixups" in mr_accepted:
+                    kw["resolve_fixups"] = bool(resolve_fixups)
+                if not mr_accepted or mr_has_var_kw or "file_fallback" in mr_accepted:
+                    kw["file_fallback"] = bool(file_fallback)
+                return kw
+
+            def _decode_memory_read_payload(
+                res: Any,
+                *,
+                resolve_fixups: bool,
+                caller: str,
             ) -> bytes:
-                if address is None:
-                    for key in ("start_address", "target", "addr"):
-                        if key in extra:
-                            address = extra.pop(key)
-                            break
-                if address is None:
-                    raise TypeError("memory_read_bytes() missing required argument: 'address'")
-                for key in ("size", "count", "num_bytes"):
-                    if key in extra:
-                        length = extra.pop(key)
-                        break
-                if extra:
-                    unexpected = next(iter(extra))
-                    raise TypeError(
-                        f"memory_read_bytes() got an unexpected keyword argument '{unexpected}'"
-                    )
-                if isinstance(address, int) and not isinstance(address, bool):
-                    address = hex(address)
-                if not isinstance(length, int) or isinstance(length, bool):
-                    raise TypeError("memory_read_bytes() length must be an int")
-                if not 1 <= length <= _MAX_MEMORY_READ_BYTES:
-                    raise SandboxError(
-                        f"memory_read_bytes() length {length} outside allowed range "
-                        f"(1..{_MAX_MEMORY_READ_BYTES})"
-                    )
-                res = memory_read_callable(program_id, address, length)
                 if isinstance(res, (bytes, bytearray)):
                     raw = bytes(res)
                 elif isinstance(res, Mapping):
@@ -1327,7 +1339,7 @@ class _SandboxEvaluator:
                         hex_str = res["hex"]
                         if len(hex_str) > _MAX_MEMORY_READ_BYTES * 2:
                             raise SandboxError(
-                                f"memory_read_bytes() returned data exceeding "
+                                f"{caller} returned data exceeding "
                                 f"{_MAX_MEMORY_READ_BYTES} bytes"
                             )
                         raw = bytes.fromhex(hex_str)
@@ -1338,14 +1350,14 @@ class _SandboxEvaluator:
                         elif isinstance(bval, str):
                             if len(bval) > _MAX_MEMORY_READ_BYTES * 2:
                                 raise SandboxError(
-                                    f"memory_read_bytes() returned data exceeding "
+                                    f"{caller} returned data exceeding "
                                     f"{_MAX_MEMORY_READ_BYTES} bytes"
                                 )
                             raw = bytes.fromhex(bval)
                         elif isinstance(bval, (list, tuple)):
                             if len(bval) > _MAX_MEMORY_READ_BYTES:
                                 raise SandboxError(
-                                    f"memory_read_bytes() returned data exceeding "
+                                    f"{caller} returned data exceeding "
                                     f"{_MAX_MEMORY_READ_BYTES} bytes"
                                 )
                             raw = bytes(bval)
@@ -1353,20 +1365,255 @@ class _SandboxEvaluator:
                             raise SandboxError("memory_read() returned unsupported 'bytes' payload")
                     else:
                         raise SandboxError("memory_read() did not return 'hex' or 'bytes' data")
+                    if (
+                        resolve_fixups
+                        and isinstance(res.get("resolved_fixups"), list)
+                        and res["resolved_fixups"]
+                    ):
+                        byte_order = (
+                            "big"
+                            if res.get("big_endian") is True or res.get("byte_order") == "big"
+                            else "little"
+                        )
+                        buf = bytearray(raw)
+                        mutated = False
+                        for fx in res["resolved_fixups"]:
+                            if not isinstance(fx, Mapping):
+                                continue
+                            off = fx.get("offset")
+                            target_str = fx.get("target")
+                            if (
+                                isinstance(off, int)
+                                and not isinstance(off, bool)
+                                and isinstance(target_str, str)
+                                and 0 <= off
+                                and off + 8 <= len(buf)
+                            ):
+                                try:
+                                    target_va = int(target_str, 16)
+                                except ValueError:
+                                    continue
+                                if 0 <= target_va < (1 << 64):
+                                    buf[off : off + 8] = target_va.to_bytes(8, byte_order)
+                                    mutated = True
+                        if mutated:
+                            raw = bytes(buf)
                 else:
                     raise SandboxError(
                         f"memory_read() returned unsupported type '{type(res).__name__}'"
                     )
                 if len(raw) > _MAX_MEMORY_READ_BYTES:
                     raise SandboxError(
-                        f"memory_read_bytes() returned {len(raw)} bytes, exceeding maximum allowed "
+                        f"{caller} returned {len(raw)} bytes, exceeding maximum allowed "
                         f"({_MAX_MEMORY_READ_BYTES})"
                     )
                 return raw
 
-            aliases["memory_read_bytes"] = _SafeBuiltin(
-                "ghidra.memory_read_bytes", _ghidra_memory_read_bytes
-            )
+            if "memory_read_bytes" not in ghidra_entries:
+
+                def _ghidra_memory_read_bytes(
+                    program_id: str,
+                    address: str | int | None = None,
+                    length: int = 64,
+                    resolve_fixups: bool = False,
+                    file_fallback: bool = True,
+                    **extra: Any,
+                ) -> bytes:
+                    if address is None:
+                        for key in ("start_address", "target", "addr"):
+                            if key in extra:
+                                address = extra.pop(key)
+                                break
+                    if address is None:
+                        raise TypeError("memory_read_bytes() missing required argument: 'address'")
+                    for key in ("size", "count", "num_bytes"):
+                        if key in extra:
+                            length = extra.pop(key)
+                            break
+                    if extra:
+                        unexpected = next(iter(extra))
+                        raise TypeError(
+                            f"memory_read_bytes() got an unexpected keyword argument '{unexpected}'"
+                        )
+                    if isinstance(address, int) and not isinstance(address, bool):
+                        address = hex(address)
+                    if not isinstance(length, int) or isinstance(length, bool):
+                        raise TypeError("memory_read_bytes() length must be an int")
+                    if not 1 <= length <= _MAX_MEMORY_READ_BYTES:
+                        raise SandboxError(
+                            f"memory_read_bytes() length {length} outside allowed range "
+                            f"(1..{_MAX_MEMORY_READ_BYTES})"
+                        )
+                    mr_kw = _build_memory_read_kwargs(
+                        resolve_fixups=bool(resolve_fixups),
+                        file_fallback=bool(file_fallback),
+                    )
+                    res = memory_read_callable(program_id, address, length, **mr_kw)
+                    return _decode_memory_read_payload(
+                        res,
+                        resolve_fixups=bool(resolve_fixups),
+                        caller="memory_read_bytes()",
+                    )
+
+                aliases["memory_read_bytes"] = _SafeBuiltin(
+                    "ghidra.memory_read_bytes", _ghidra_memory_read_bytes
+                )
+
+            if "memory_read_batch" not in ghidra_entries:
+
+                def _ghidra_memory_read_batch(
+                    program_id: str,
+                    items: Iterable[Any],
+                    *,
+                    resolve_fixups: bool = False,
+                    file_fallback: bool = True,
+                    ignore_errors: bool = False,
+                ) -> list[bytes | None]:
+                    if isinstance(items, (str, bytes, bytearray, Mapping)) or not isinstance(
+                        items, Iterable
+                    ):
+                        raise TypeError(
+                            "memory_read_batch() items must be an iterable of (address, length) pairs"
+                        )
+                    parsed_slots: list[tuple[str, int]] = []
+                    total_requested = 0
+                    for idx, item in enumerate(items):
+                        if idx >= _MAX_MEMORY_BATCH_ITEMS:
+                            raise SandboxError(
+                                f"memory_read_batch() item count exceeds maximum allowed "
+                                f"({_MAX_MEMORY_BATCH_ITEMS})"
+                            )
+                        if isinstance(item, (tuple, list)) and len(item) == 2:
+                            addr, length = item[0], item[1]
+                        elif isinstance(item, Mapping):
+                            addr = (
+                                item["address"]
+                                if "address" in item
+                                else (item["addr"] if "addr" in item else item.get("target"))
+                            )
+                            length = (
+                                item["length"]
+                                if "length" in item
+                                else (item["size"] if "size" in item else item.get("count"))
+                            )
+                            if addr is None or length is None:
+                                raise ValueError(
+                                    f"memory_read_batch() item {idx} mapping must contain 'address' and 'length'"
+                                )
+                        else:
+                            raise TypeError(
+                                f"memory_read_batch() item {idx} must be an (address, length) pair or dict"
+                            )
+                        if isinstance(addr, bool) or not isinstance(addr, (int, str)):
+                            raise TypeError(
+                                f"memory_read_batch() item {idx} address must be str or int"
+                            )
+                        addr_str = hex(addr) if isinstance(addr, int) else addr
+                        if isinstance(length, bool) or not isinstance(length, int):
+                            raise TypeError(
+                                f"memory_read_batch() item {idx} length must be an int"
+                            )
+                        if not 1 <= length <= _MAX_MEMORY_READ_BYTES:
+                            raise SandboxError(
+                                f"memory_read_batch() item {idx} length {length} outside allowed range "
+                                f"(1..{_MAX_MEMORY_READ_BYTES})"
+                            )
+                        total_requested += length
+                        if total_requested > _MAX_MEMORY_BATCH_TOTAL_BYTES:
+                            raise SandboxError(
+                                f"memory_read_batch() total requested bytes ({total_requested}) "
+                                f"exceeds maximum allowed ({_MAX_MEMORY_BATCH_TOTAL_BYTES})"
+                            )
+                        parsed_slots.append((addr_str, length))
+
+                    if not parsed_slots:
+                        return []
+
+                    self.check_timeout()
+                    self.mark_sub_tool_start("ghidra.memory_read_batch")
+                    mr_kw = _build_memory_read_kwargs(
+                        resolve_fixups=bool(resolve_fixups),
+                        file_fallback=bool(file_fallback),
+                    )
+                    raw_fn = memory_read_callable.fn
+                    t0 = time.monotonic()
+                    wall_start = time.time()
+                    step_idx = self.steps
+                    out: list[bytes | None] = []
+                    total_read = 0
+                    try:
+                        for addr_str, length in parsed_slots:
+                            self.check_timeout()
+                            try:
+                                res = raw_fn(program_id, addr_str, length, **mr_kw)
+                                chunk = _decode_memory_read_payload(
+                                    res,
+                                    resolve_fixups=bool(resolve_fixups),
+                                    caller="memory_read_batch()",
+                                )
+                            except SandboxError:
+                                raise
+                            except Exception:
+                                if ignore_errors:
+                                    out.append(None)
+                                    continue
+                                raise
+                            total_read += len(chunk)
+                            if total_read > _MAX_MEMORY_BATCH_TOTAL_BYTES:
+                                raise SandboxError(
+                                    f"memory_read_batch() total returned bytes ({total_read}) "
+                                    f"exceeds maximum allowed ({_MAX_MEMORY_BATCH_TOTAL_BYTES})"
+                                )
+                            out.append(chunk)
+                    except BaseException as exc:
+                        wall_end = time.time()
+                        self.record_api_call(
+                            "ghidra.memory_read_batch", (time.monotonic() - t0) * 1000.0
+                        )
+                        self.record_sub_error(
+                            "ghidra.memory_read_batch", type(exc).__name__, str(exc)
+                        )
+                        record_sandbox_step_audit(
+                            step_index=step_idx,
+                            tool="ghidra.memory_read_batch",
+                            started_at=wall_start,
+                            ended_at=wall_end,
+                            args=(program_id,),
+                            kwargs={
+                                "count": len(parsed_slots),
+                                "total_bytes": total_requested,
+                                "resolve_fixups": bool(resolve_fixups),
+                                "file_fallback": bool(file_fallback),
+                            },
+                            status="error",
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                        )
+                        raise
+                    wall_end = time.time()
+                    self.record_api_call(
+                        "ghidra.memory_read_batch", (time.monotonic() - t0) * 1000.0
+                    )
+                    record_sandbox_step_audit(
+                        step_index=step_idx,
+                        tool="ghidra.memory_read_batch",
+                        started_at=wall_start,
+                        ended_at=wall_end,
+                        args=(program_id,),
+                        kwargs={
+                            "count": len(parsed_slots),
+                            "total_bytes": total_requested,
+                            "resolve_fixups": bool(resolve_fixups),
+                            "file_fallback": bool(file_fallback),
+                        },
+                        output={"count": len(out), "total_bytes": total_read},
+                        status="ok",
+                    )
+                    return out
+
+                aliases["memory_read_batch"] = _SafeBuiltin(
+                    "ghidra.memory_read_batch", _ghidra_memory_read_batch
+                )
 
         has_searchable = any(
             candidate in ghidra_entries
@@ -1433,6 +1680,13 @@ class _SandboxEvaluator:
                 if offset is not None and (not accepted or "offset" in accepted):
                     call_kwargs.setdefault("offset", offset)
 
+                if (
+                    kind in {"constant", "constants"}
+                    and target_name == "memory_search_immediate"
+                    and "include_literal_loads" in accepted
+                ):
+                    call_kwargs.setdefault("include_literal_loads", True)
+
                 return target_callable(**call_kwargs)
 
             aliases["search"] = _SafeBuiltin("ghidra.search", _ghidra_search)
@@ -1466,15 +1720,44 @@ class _SandboxEvaluator:
             tool_name in ghidra_entries for tool_name, _, _, _ in _xrefs_routes.values()
         ):
 
+            def _looks_like_xrefs_address(val: Any) -> bool:
+                if isinstance(val, int) and not isinstance(val, bool):
+                    return True
+                if not isinstance(val, str):
+                    return False
+                s = val.strip()
+                if not s or s in _xrefs_routes:
+                    return False
+                if s.lower().startswith("0x") and len(s) > 2:
+                    return all(c in "0123456789abcdefABCDEF_" for c in s[2:])
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*:(?:0[xX])?[0-9a-fA-F]+", s):
+                    return True
+                if re.fullmatch(r"[0-9a-fA-F]{4,16}", s) and any(c.isdigit() for c in s):
+                    return True
+                return False
+
             def _ghidra_xrefs(
                 program_id: str,
-                kind: str = "references",
+                kind: Any = "references",
                 target: Any = None,
                 limit: int | None = None,
                 depth: int | None = None,
                 **extra: Any,
             ) -> Any:
-                route = _xrefs_routes.get(kind)
+                if not (isinstance(kind, str) and kind in _xrefs_routes) and _looks_like_xrefs_address(
+                    kind
+                ):
+                    addr_val = hex(kind) if isinstance(kind, int) else kind
+                    if target is None:
+                        target = addr_val
+                        kind = "references"
+                    elif isinstance(target, str) and target in _xrefs_routes:
+                        kind, target = target, addr_val
+                    elif isinstance(target, int) and not isinstance(target, bool) and limit is None:
+                        limit = target
+                        target = addr_val
+                        kind = "references"
+                route = _xrefs_routes.get(kind) if isinstance(kind, str) else None
                 if route is None:
                     supported = ", ".join(sorted(_xrefs_routes))
                     raise SandboxError(
@@ -1516,6 +1799,8 @@ class _SandboxEvaluator:
 
         _inspect_routes: dict[str, tuple[tuple[str, ...], str | None, bool]] = {
             "function": (("function_get",), "address", True),
+            "function_at": (("function_get",), "address", True),
+            "function_containing": (("function_get",), "address", True),
             "instructions": (("instructions_list",), "address", True),
             "disassemble": (("disassemble_range", "disassemble"), "address", True),
             "pcode": (("pcode_list",), "address", True),
@@ -1598,6 +1883,7 @@ class _SandboxEvaluator:
             "variable_update": "variable_update",
             "comment_set": "comment_set",
             "function_create": "function_create",
+            "create_function": "function_create",
             "function_delete": "function_delete",
             "function_body_add": "function_body_add",
             "data_type_define": "data_type_define",
@@ -1641,6 +1927,13 @@ class _SandboxEvaluator:
                 ):
                     for k, v in dict(call_kwargs.pop("args")).items():
                         call_kwargs.setdefault(k, v)
+                if "target" in call_kwargs and "target" not in accepted:
+                    t_val = call_kwargs.pop("target")
+                    if t_val is not None:
+                        if "function_address" in accepted and "address" not in accepted:
+                            call_kwargs.setdefault("function_address", t_val)
+                        else:
+                            call_kwargs.setdefault("address", t_val)
                 if action == "comment_set":
                     if "text" not in call_kwargs and "comment" in call_kwargs:
                         call_kwargs["text"] = call_kwargs.pop("comment")
@@ -1669,8 +1962,18 @@ class _SandboxEvaluator:
         with self._lock:
             return self._truncated
 
+    @property
+    def last_sub_tool(self) -> str | None:
+        with self._lock:
+            return self._last_sub_tool
+
+    def mark_sub_tool_start(self, name: str) -> None:
+        with self._lock:
+            self._last_sub_tool = name
+
     def record_api_call(self, name: str, elapsed_ms: float) -> None:
         with self._lock:
+            self._last_sub_tool = name
             self._sub_tool_counts[name] = self._sub_tool_counts.get(name, 0) + 1
             self._sub_tool_ms[name] = self._sub_tool_ms.get(name, 0.0) + max(0.0, float(elapsed_ms))
 
@@ -1730,9 +2033,20 @@ class _SandboxEvaluator:
             self.check_timeout()
 
     def _timeout_message(self) -> str:
+        steps = self.steps
+        last_tool = self.last_sub_tool
+        last_clause = f" (last sub-tool: {last_tool})" if last_tool else ""
+        if steps <= 20:
+            tool_desc = f"'{last_tool}'" if last_tool else "a blocking sub-tool call"
+            return (
+                f"Execution exceeded timeout_seconds limit ({self.limits.timeout_seconds}s) "
+                f"after {steps} steps{last_clause}. "
+                f"Hint: {tool_desc} exceeded the time budget; increase timeout_seconds "
+                "(up to 120s) or narrow query/filter parameters."
+            )
         return (
             f"Execution exceeded timeout_seconds limit ({self.limits.timeout_seconds}s) "
-            f"after {self.steps} steps. "
+            f"after {steps} steps{last_clause}. "
             "Hint: prefer native search(kind='memory') or chunked parallel() "
             "instead of large single-script loops."
         )
@@ -1752,6 +2066,12 @@ class _SandboxEvaluator:
         if length > self._max_str_chars:
             raise SandboxError(
                 f"String length {length} exceeds maximum allowed ({self._max_str_chars})"
+            )
+
+    def _check_bytes_size(self, length: int) -> None:
+        if length > _MAX_MEMORY_READ_BYTES:
+            raise SandboxError(
+                f"Bytes length {length} exceeds maximum allowed ({_MAX_MEMORY_READ_BYTES})"
             )
 
     def _check_nested_collection_size(self, obj: Any) -> None:
@@ -1853,6 +2173,17 @@ class _SandboxEvaluator:
             self._check_str_size(est)
             return s.join(parts)
 
+        def _str_expandtabs(s: str, tabsize: int = 8) -> str:
+            if isinstance(tabsize, bool) or not isinstance(tabsize, int):
+                raise TypeError("expandtabs() tabsize must be an integer")
+            if tabsize > 0:
+                tab_count = s.count("\t")
+                if tab_count:
+                    self._check_str_size(len(s) - tab_count + tab_count * tabsize)
+            res = s.expandtabs(tabsize)
+            self._check_str_size(len(res))
+            return res
+
         def _str_pad(method_name: str) -> Callable[..., str]:
             def _fn(s: str, width: int, *args: Any) -> str:
                 self._check_str_size(max(len(s), int(width)))
@@ -1948,20 +2279,20 @@ class _SandboxEvaluator:
             return res
 
         def _bytearray_append(ba: bytearray, item: int) -> None:
-            self._check_str_size(len(ba) + 1)
+            self._check_bytes_size(len(ba) + 1)
             ba.append(item)
 
         def _bytearray_extend(ba: bytearray, iterable: Iterable[int]) -> None:
             if isinstance(iterable, (bytes, bytearray)):
-                self._check_str_size(len(ba) + len(iterable))
+                self._check_bytes_size(len(ba) + len(iterable))
                 ba.extend(iterable)
             else:
                 extra = self._bounded_materialize(iterable)
-                self._check_str_size(len(ba) + len(extra))
+                self._check_bytes_size(len(ba) + len(extra))
                 ba.extend(extra)
 
         def _bytearray_insert(ba: bytearray, index: int, item: int) -> None:
-            self._check_str_size(len(ba) + 1)
+            self._check_bytes_size(len(ba) + 1)
             ba.insert(index, item)
 
         def _bytearray_replace(
@@ -1971,7 +2302,7 @@ class _SandboxEvaluator:
             count: int = -1,
         ) -> bytearray:
             res = ba.replace(old, new, count)
-            self._check_str_size(len(res))
+            self._check_bytes_size(len(res))
             return res
 
         def _bytearray_join(ba: bytearray, iterable: Iterable[bytes | bytearray]) -> bytearray:
@@ -1979,12 +2310,12 @@ class _SandboxEvaluator:
             est = sum(len(p) for p in parts if isinstance(p, (bytes, bytearray))) + len(ba) * max(
                 len(parts) - 1, 0
             )
-            self._check_str_size(est)
+            self._check_bytes_size(est)
             return ba.join(parts)
 
         def _bytes_replace(b: bytes, old: bytes, new: bytes, count: int = -1) -> bytes:
             res = b.replace(old, new, count)
-            self._check_str_size(len(res))
+            self._check_bytes_size(len(res))
             return res
 
         def _bytes_join(b: bytes, iterable: Iterable[bytes]) -> bytes:
@@ -1992,7 +2323,7 @@ class _SandboxEvaluator:
             est = sum(len(p) for p in parts if isinstance(p, (bytes, bytearray))) + len(b) * max(
                 len(parts) - 1, 0
             )
-            self._check_str_size(est)
+            self._check_bytes_size(est)
             return b.join(parts)
 
         def _hash_update(h: _SafeHash, data: Any) -> None:
@@ -2281,6 +2612,9 @@ class _SandboxEvaluator:
                 "isupper": str.isupper,
                 "istitle": str.istitle,
                 "isascii": str.isascii,
+                "isprintable": str.isprintable,
+                "isidentifier": str.isidentifier,
+                "expandtabs": _str_expandtabs,
                 "zfill": _str_pad("zfill"),
                 "center": _str_pad("center"),
                 "ljust": _str_pad("ljust"),
@@ -2493,8 +2827,14 @@ class _SandboxEvaluator:
                 return "\n".join(_SANDBOX_COOKBOOK_LINES)
             builtin_alias_docs = {
                 "ghidra.memory_read_bytes": (
-                    "ghidra.memory_read_bytes(program_id, address, length=64) -> bytes — "
-                    "read raw memory and decode hex into bytes."
+                    "ghidra.memory_read_bytes(program_id, address, length=64, "
+                    "resolve_fixups=False, file_fallback=True) -> bytes — "
+                    "read raw memory (up to 1 MiB) and decode hex into bytes."
+                ),
+                "ghidra.memory_read_batch": (
+                    "ghidra.memory_read_batch(program_id, items, *, "
+                    "resolve_fixups=False, file_fallback=True, ignore_errors=False) -> list[bytes] — "
+                    "read up to 2000 (address, length) slots (max 4 MiB total) in one sandbox step."
                 ),
                 "ghidra.read_memory": (
                     "ghidra.read_memory(program_id, address, length=64) — alias for ghidra.memory_read."
@@ -2763,7 +3103,7 @@ class _SandboxEvaluator:
                 self._check_str_size(source)
                 return bytes(source)
             if isinstance(source, (bytes, bytearray)):
-                self._check_str_size(len(source))
+                self._check_bytes_size(len(source))
                 return bytes(source)
             if isinstance(source, Mapping):
                 if "hex" in source and isinstance(source["hex"], str):
@@ -4893,6 +5233,10 @@ class _SandboxEvaluator:
         if isinstance(op, ast.Add):
             if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
                 self._check_collection_size(len(left) + len(right))
+            elif isinstance(left, (bytes, bytearray)) and isinstance(
+                right, (bytes, bytearray)
+            ):
+                self._check_bytes_size(len(left) + len(right))
             elif isinstance(left, (str, bytes, bytearray)) and isinstance(
                 right, (str, bytes, bytearray)
             ):

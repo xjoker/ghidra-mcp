@@ -1,631 +1,326 @@
-"""JNI 约定里不依赖 JVM 的部分：导出名解码、方法描述符、JNINativeMethod 表扫描与 JNI 类型声明。
-
-函数表布局按 JNI 规范的函数表顺序（索引 4 为 GetVersion，最后一个为 GetStringUTFLengthAsLong）
-自行书写，没有复制任何第三方头文件。
-"""
-
+"""JNI 约定：导出名解码、方法描述符、JNINativeMethod 表扫描与 JNI 类型声明。"""
 from __future__ import annotations
-
 from array import array
 from bisect import bisect_right
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, make_dataclass
 import re
 import sys
 
-# ---- 描述符 -------------------------------------------------------------------------------------
-
-_PRIMITIVES = {
-    "Z": "boolean",
-    "B": "byte",
-    "C": "char",
-    "S": "short",
-    "I": "int",
-    "J": "long",
-    "F": "float",
-    "D": "double",
-}
-_C_PRIMITIVES = {key: f"j{value}" for key, value in _PRIMITIVES.items()}
-_C_ARRAYS = {f"[{key}": f"j{value}Array" for key, value in _PRIMITIVES.items()}
-_C_OBJECTS = {
-    "Ljava/lang/String;": "jstring",
-    "Ljava/lang/Class;": "jclass",
-    "Ljava/lang/Throwable;": "jthrowable",
-}
-_MAX_DESCRIPTOR_CHARS = 1024
-_MAX_ARGUMENTS = 255
+_PRIMITIVES = {"Z": "boolean", "B": "byte", "C": "char", "S": "short", "I": "int", "J": "long", "F": "float", "D": "double"}
+_C_PRIMITIVES = {k: f"j{v}" for k, v in _PRIMITIVES.items()}
+_C_ARRAYS = {f"[{k}": f"j{v}Array" for k, v in _PRIMITIVES.items()}
+_C_OBJECTS = {"Ljava/lang/String;": "jstring", "Ljava/lang/Class;": "jclass", "Ljava/lang/Throwable;": "jthrowable"}
+_MAX_DESCRIPTOR_CHARS, _MAX_ARGUMENTS = 1024, 255
 _CLASS_BODY = re.compile(r"[^;\[./()<>]+(?:/[^;\[./()<>]+)*")
-
+_HEX4, _ESCAPES, _SEPARATOR = re.compile(r"[0-9a-fA-F]{4}"), {"1": "_", "2": ";", "3": "["}, object()
+_IDENTIFIER = re.compile(r"(?:[^\W\d]|\$)[\w$]*")
+_MAX_NAME_BYTES, _MAX_SIGNATURE_BYTES, _MAX_TABLES, _MAX_TABLE_ENTRIES = 256, _MAX_DESCRIPTOR_CHARS, 256, 5000
 
 def split_arguments(text: str) -> list[str] | None:
-    """参数描述符串（如 `Ljava/lang/String;I[B`）拆成每个参数的描述符；不合法返回 None。"""
-
     if len(text) > _MAX_DESCRIPTOR_CHARS:
         return None
     found: list[str] = []
-    index = 0
-    while index < len(text):
-        start = index
-        while index < len(text) and text[index] == "[":
-            index += 1
-        if index >= len(text):
+    i = 0
+    while i < len(text):
+        start = i
+        while i < len(text) and text[i] == "[":
+            i += 1
+        if i >= len(text):
             return None
-        kind = text[index]
-        if kind == "L":
-            end = text.find(";", index)
-            if end <= index + 1 or not _CLASS_BODY.fullmatch(text, index + 1, end):
+        if text[i] == "L":
+            end = text.find(";", i)
+            if end <= i + 1 or not _CLASS_BODY.fullmatch(text, i + 1, end):
                 return None
-            index = end + 1
-        elif kind in _PRIMITIVES:
-            index += 1
+            i = end + 1
+        elif text[i] in _PRIMITIVES:
+            i += 1
         else:
             return None
-        found.append(text[start:index])
+        found.append(text[start:i])
         if len(found) > _MAX_ARGUMENTS:
             return None
     return found
 
-
 @dataclass(frozen=True, slots=True)
 class MethodDescriptor:
     arguments: tuple[str, ...]
-    result: str  # 返回值描述符，`V` 表示 void
-
+    result: str
     @property
     def text(self) -> str:
         return f"({''.join(self.arguments)}){self.result}"
 
-
 def parse_method_descriptor(text: str) -> MethodDescriptor | None:
-    """`(Ljava/lang/String;I)V` 形式的方法描述符；不合法返回 None。"""
-
-    if not text.startswith("(") or len(text) > _MAX_DESCRIPTOR_CHARS:
+    if not text.startswith("(") or len(text) > _MAX_DESCRIPTOR_CHARS or (close := text.find(")")) < 0:
         return None
-    close = text.find(")")
-    if close < 0:
+    args, res = split_arguments(text[1:close]), text[close + 1 :]
+    if args is None or (res != "V" and split_arguments(res) != [res]):
         return None
-    arguments = split_arguments(text[1:close])
-    result = text[close + 1 :]
-    if arguments is None:
-        return None
-    if result != "V" and split_arguments(result) != [result]:
-        return None
-    return MethodDescriptor(tuple(arguments), result)
-
+    return MethodDescriptor(tuple(args), res)
 
 def java_type(descriptor: str) -> str:
-    """描述符转 Java 源码里的类型名：`[Ljava/lang/String;` -> `java.lang.String[]`。"""
-
-    dimensions = len(descriptor) - len(descriptor.lstrip("["))
-    base = descriptor[dimensions:]
-    if base == "V":
-        name = "void"
-    elif base in _PRIMITIVES:
-        name = _PRIMITIVES[base]
-    else:
-        name = base[1:-1].replace("/", ".")
-    return name + "[]" * dimensions
-
+    dims = len(descriptor) - len(descriptor.lstrip("["))
+    base = descriptor[dims:]
+    name = "void" if base == "V" else _PRIMITIVES.get(base, base[1:-1].replace("/", "."))
+    return name + "[]" * dims
 
 def c_type(descriptor: str) -> str:
-    """描述符对应的 JNI C 类型名；`V` 为 void。"""
-
     if descriptor == "V":
         return "void"
     if descriptor in _C_PRIMITIVES:
         return _C_PRIMITIVES[descriptor]
     if descriptor in _C_ARRAYS:
         return _C_ARRAYS[descriptor]
-    if descriptor.startswith("["):
-        return "jobjectArray"
-    return _C_OBJECTS.get(descriptor, "jobject")
+    return "jobjectArray" if descriptor.startswith("[") else _C_OBJECTS.get(descriptor, "jobject")
 
-
-def prototype(
-    name: str, descriptor: MethodDescriptor | list[str], result: str, *, static: bool = False
-) -> str:
-    """native 方法的 C 原型文本；`result` 是返回类型的 C 写法。static 方法的第二个参数是 jclass。"""
-
-    arguments = descriptor.arguments if isinstance(descriptor, MethodDescriptor) else descriptor
-    parameters = ["JNIEnv *env", "jclass clazz" if static else "jobject thiz"]
-    parameters += [f"{c_type(item)} arg{index}" for index, item in enumerate(arguments)]
-    return f"{result} {name}({', '.join(parameters)})"
-
-
-# ---- 导出名解码 ---------------------------------------------------------------------------------
-
-_HEX4 = re.compile(r"[0-9a-fA-F]{4}")
-_ESCAPES = {"1": "_", "2": ";", "3": "["}
-_SEPARATOR = object()
-
+def prototype(name: str, descriptor: MethodDescriptor | list[str], result: str, *, static: bool = False) -> str:
+    args = descriptor.arguments if isinstance(descriptor, MethodDescriptor) else descriptor
+    params = ["JNIEnv *env", "jclass clazz" if static else "jobject thiz", *(f"{c_type(x)} arg{i}" for i, x in enumerate(args))]
+    return f"{result} {name}({', '.join(params)})"
 
 @dataclass(frozen=True, slots=True)
 class DecodedExport:
     java_class: str
     method: str
-    argument_descriptors: str | None  # 长名（带 __）才有；短名为 None
-    arguments: tuple[str, ...] | None  # 每个参数的描述符
-    valid_arguments: bool = True  # 长名的参数部分是否是合法描述符串
-
+    argument_descriptors: str | None
+    arguments: tuple[str, ...] | None
+    valid_arguments: bool = True
     @property
     def overloaded(self) -> bool:
         return self.argument_descriptors is not None
-
     @property
     def java_arguments(self) -> list[str] | None:
-        return None if self.arguments is None else [java_type(item) for item in self.arguments]
-
+        return None if self.arguments is None else [java_type(x) for x in self.arguments]
 
 def _tokens(text: str) -> list[object] | None:
-    """按 JNI 的名称转义切分：普通字符、转义还原的字符和 `_` 分隔符；非法转义返回 None。"""
-
     tokens: list[object] = []
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if char != "_":
-            tokens.append(char)
-            index += 1
-            continue
-        following = text[index + 1 : index + 2]
-        if following in _ESCAPES:
-            tokens.append(_ESCAPES[following])
-            index += 2
-        elif following == "0":
-            digits = text[index + 2 : index + 6]
+    i = 0
+    while i < len(text):
+        if text[i] != "_":
+            tokens.append(text[i])
+            i += 1
+        elif (nxt := text[i + 1 : i + 2]) in _ESCAPES:
+            tokens.append(_ESCAPES[nxt])
+            i += 2
+        elif nxt == "0":
+            digits = text[i + 2 : i + 6]
             if not _HEX4.fullmatch(digits):
                 return None
             tokens.append(chr(int(digits, 16)))
-            index += 6
+            i += 6
         else:
             tokens.append(_SEPARATOR)
-            index += 1
+            i += 1
     return tokens
 
-
-def _join(tokens: Sequence[object], separator: str) -> str:
-    return "".join(separator if item is _SEPARATOR else str(item) for item in tokens)
-
+def _join(tokens: Sequence[object], sep: str) -> str:
+    return "".join(sep if x is _SEPARATOR else str(x) for x in tokens)
 
 def decode_export(symbol: str) -> DecodedExport | None:
-    """`Java_<类>_<方法>[__<参数>]` 解码为 Java 类、方法与参数；不是合法的 JNI 导出名返回 None。
-
-    类路径中的 `_` 分隔符还原为 `.`，`_1` 为 `_`，`_2` 为 `;`，`_3` 为 `[`，`_0xxxx` 为 Unicode 字符。
-    导出名只含参数、不含返回类型，所以返回类型无法从名称得知。
-    """
-
-    if not symbol.startswith("Java_"):
+    if not symbol.startswith("Java_") or (tokens := _tokens(symbol[5:])) is None:
         return None
-    tokens = _tokens(symbol[5:])
-    if tokens is None:
-        return None
-    boundary = next(
-        (
-            index
-            for index in range(len(tokens) - 1)
-            if tokens[index] is _SEPARATOR and tokens[index + 1] is _SEPARATOR
-        ),
-        None,
-    )
+    boundary = next((i for i in range(len(tokens) - 1) if tokens[i] is _SEPARATOR and tokens[i + 1] is _SEPARATOR), None)
     short = tokens if boundary is None else tokens[:boundary]
-    last = max((index for index, item in enumerate(short) if item is _SEPARATOR), default=None)
+    last = max((i for i, x in enumerate(short) if x is _SEPARATOR), default=None)
     if last is None or last == 0 or last == len(short) - 1:
         return None
-    java_class = _join(short[:last], ".")
-    method = _join(short[last + 1 :], "")
+    java_class, method = _join(short[:last], "."), _join(short[last + 1 :], "")
     if boundary is None:
         return DecodedExport(java_class, method, None, None)
-    descriptors = _join(tokens[boundary + 2 :], "/")
-    arguments = split_arguments(descriptors)
-    return DecodedExport(
-        java_class,
-        method,
-        descriptors,
-        None if arguments is None else tuple(arguments),
-        arguments is not None,
-    )
-
-
-# ---- JNINativeMethod 表 -------------------------------------------------------------------------
-
-_IDENTIFIER = re.compile(r"(?:[^\W\d]|\$)[\w$]*")  # javac 生成的名字可以以 $ 开头
-_MAX_NAME_BYTES = 256
-_MAX_SIGNATURE_BYTES = _MAX_DESCRIPTOR_CHARS
-_MAX_TABLES = 256
-_MAX_TABLE_ENTRIES = 5000
-
+    desc = _join(tokens[boundary + 2 :], "/")
+    args = split_arguments(desc)
+    return DecodedExport(java_class, method, desc, None if args is None else tuple(args), args is not None)
 
 @dataclass(frozen=True, slots=True)
 class Block:
-    """镜像里的一段已初始化内存。"""
-
     name: str
     start: int
     data: bytes
     executable: bool
-
     @property
     def end(self) -> int:
         return self.start + len(self.data)
 
-
 @dataclass(frozen=True, slots=True)
 class MemoryImage:
-    """扫描用的内存快照：每个已初始化块的字节，指针宽度与字节序。"""
-
     blocks: tuple[Block, ...]
-    pointer_size: int  # 4 或 8
+    pointer_size: int
     big_endian: bool = False
-    clear_low_bit: bool = False  # ARM32：函数指针最低位是 Thumb 标记，不属于地址
+    clear_low_bit: bool = False
     skipped_blocks: int = 0
     skipped_bytes: int = 0
-
     def __post_init__(self) -> None:
         if self.pointer_size not in (4, 8):
             raise ValueError("pointer_size 必须是 4 或 8")
-
     @property
     def truncated(self) -> bool:
         return self.skipped_blocks > 0
 
-
-@dataclass(frozen=True, slots=True)
-class NativeTableScan:
-    """JNINativeMethod 表扫描结果，含是否达到表数量上限。"""
-
-    tables: tuple[NativeTable, ...]
-    truncated: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class NativeMethod:
-    entry_address: int  # 这一项在表里的地址
-    name: str
-    signature: str
-    descriptor: MethodDescriptor
-    implementation: int  # 已清除 Thumb 标记
-    isa_mode: str | None = None  # ARM32: "thumb" | "arm"；其他架构为 None
-    interworking_address: int | None = None  # ARM32: 保留 bit0 的原始函数指针；其他架构为 None
-
-
-@dataclass(frozen=True, slots=True)
-class NativeTable:
-    address: int
-    methods: tuple[NativeMethod, ...]
-
+NativeTableScan = make_dataclass("NativeTableScan", [("tables", tuple), ("truncated", bool, False)], frozen=True, slots=True)
+NativeMethod = make_dataclass(
+    "NativeMethod",
+    [("entry_address", int), ("name", str), ("signature", str), ("descriptor", MethodDescriptor),
+     ("implementation", int), ("isa_mode", str | None, None), ("interworking_address", int | None, None)],
+    frozen=True, slots=True,
+)
+NativeTable = make_dataclass("NativeTable", [("address", int), ("methods", tuple[NativeMethod, ...])], frozen=True, slots=True)
 
 class _Lookup:
     def __init__(self, image: MemoryImage) -> None:
-        ordered = sorted(image.blocks, key=lambda block: block.start)
-        self._blocks = ordered
-        self._starts = [block.start for block in ordered]
-        executable = [block for block in ordered if block.executable]
-        self._exec_low = min((block.start for block in executable), default=0)
-        self._exec_high = max((block.end for block in executable), default=0)
+        self._blocks = sorted(image.blocks, key=lambda b: b.start)
+        self._starts = [b.start for b in self._blocks]
+        ex = [b for b in self._blocks if b.executable]
+        self._exec_low, self._exec_high = min((b.start for b in ex), default=0), max((b.end for b in ex), default=0)
         self._mask = ~1 if image.clear_low_bit else ~0
-
-    def block_at(self, address: int) -> Block | None:
-        index = bisect_right(self._starts, address) - 1
-        if index < 0:
+    def block_at(self, addr: int) -> Block | None:
+        idx = bisect_right(self._starts, addr) - 1
+        return self._blocks[idx] if idx >= 0 and addr < self._blocks[idx].end else None
+    def is_code(self, addr: int) -> bool:
+        addr &= self._mask
+        return self._exec_low <= addr < self._exec_high and (b := self.block_at(addr)) is not None and b.executable
+    def c_string(self, addr: int, limit: int) -> bytes | None:
+        if (b := self.block_at(addr)) is None:
             return None
-        block = self._blocks[index]
-        return block if address < block.end else None
-
-    def is_code(self, address: int) -> bool:
-        address &= self._mask
-        if not self._exec_low <= address < self._exec_high:
-            return False
-        block = self.block_at(address)
-        return block is not None and block.executable
-
-    def is_mapped(self, address: int) -> bool:
-        return self.block_at(address) is not None
-
-    def c_string(self, address: int, limit: int) -> bytes | None:
-        block = self.block_at(address)
-        if block is None:
-            return None
-        offset = address - block.start
-        end = block.data.find(b"\0", offset, offset + limit + 1)
-        return None if end < 0 else block.data[offset:end]
-
-    def code_address(self, value: int) -> int:
-        return value & self._mask
-
-
-def _words(block: Block, pointer_size: int, big_endian: bool) -> tuple[array[int], int]:
-    """块按指针宽度切成整数数组，返回数组与首个对齐字的块内偏移。"""
-
-    skip = -block.start % pointer_size
-    usable = (len(block.data) - skip) // pointer_size * pointer_size
-    words = array("I" if pointer_size == 4 else "Q")
-    words.frombytes(block.data[skip : skip + usable])
-    if big_endian != (sys.byteorder == "big"):
-        words.byteswap()
-    return words, skip
-
-
-def _entry(lookup: _Lookup, name_pointer: int, signature_pointer: int, code_pointer: int):
-    # 字符串可以在任何已初始化的块里：没有节头的库，Ghidra 按程序头建块，.rodata 与代码同在一个块。
-    if not (
-        lookup.is_code(code_pointer)
-        and lookup.is_mapped(name_pointer)
-        and lookup.is_mapped(signature_pointer)
-    ):
-        return None
-    raw_signature = lookup.c_string(signature_pointer, _MAX_SIGNATURE_BYTES)
-    if not raw_signature or raw_signature[:1] != b"(":
-        return None
-    raw_name = lookup.c_string(name_pointer, _MAX_NAME_BYTES)
-    if not raw_name:
-        return None
-    name, signature = _modified_utf8(raw_name), _modified_utf8(raw_signature)
-    if name is None or signature is None:
-        return None
-    descriptor = parse_method_descriptor(signature)
-    if descriptor is None or not _IDENTIFIER.fullmatch(name):
-        return None
-    return name, signature, descriptor
-
+        off = addr - b.start
+        end = b.data.find(b"\0", off, off + limit + 1)
+        return None if end < 0 else b.data[off:end]
+    def code_address(self, val: int) -> int:
+        return val & self._mask
 
 def _modified_utf8(raw: bytes) -> str | None:
-    """JNI 的字符串是 modified UTF-8：补充平面字符写成两个各 3 字节的代理项，这里合成一个字符。"""
-
     try:
-        text = raw.decode("utf-8", "surrogatepass")
-        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        return raw.decode("utf-8", "surrogatepass").encode("utf-16-le", "surrogatepass").decode("utf-16-le")
     except UnicodeError:
         return None
 
+def _entry(lookup: _Lookup, name_ptr: int, sig_ptr: int, code_ptr: int):
+    if not (lookup.is_code(code_ptr) and lookup.block_at(name_ptr) and lookup.block_at(sig_ptr)):
+        return None
+    raw_sig = lookup.c_string(sig_ptr, _MAX_SIGNATURE_BYTES)
+    if not raw_sig or raw_sig[:1] != b"(" or not (raw_name := lookup.c_string(name_ptr, _MAX_NAME_BYTES)):
+        return None
+    name, sig = _modified_utf8(raw_name), _modified_utf8(raw_sig)
+    if name is None or sig is None or (desc := parse_method_descriptor(sig)) is None or not _IDENTIFIER.fullmatch(name):
+        return None
+    return name, sig, desc
 
 def scan_native_tables(image: MemoryImage) -> NativeTableScan:
-    """在非可执行的已初始化内存里找 `{name, signature, fnPtr}` 三元组连成的 JNINativeMethod 表。
-
-    三元组要求：前两个指针指向 C 字符串，名称是 Java 标识符，签名是合法方法描述符，
-    第三个指针指向可执行内存。连续的合法三元组合并为一张表。运行时才在栈或堆上拼出来的表找不到。
-    """
-
-    lookup = _Lookup(image)
-    stride = image.pointer_size
-    tables: list[NativeTable] = []
-    for block in sorted(image.blocks, key=lambda item: item.start):
+    lookup, stride, tables = _Lookup(image), image.pointer_size, []
+    for block in sorted(image.blocks, key=lambda b: b.start):
         if block.executable or len(block.data) < 3 * stride:
             continue
-        words, skip = _words(block, stride, image.big_endian)
-        index = 0
-        while index + 3 <= len(words):
-            methods: list[NativeMethod] = []
-            cursor = index
-            while cursor + 3 <= len(words) and len(methods) < _MAX_TABLE_ENTRIES:
-                found = _entry(lookup, words[cursor], words[cursor + 1], words[cursor + 2])
-                if found is None:
+        skip = -block.start % stride
+        words = array("I" if stride == 4 else "Q")
+        words.frombytes(block.data[skip : skip + (len(block.data) - skip) // stride * stride])
+        if image.big_endian != (sys.byteorder == "big"):
+            words.byteswap()
+        idx = 0
+        while idx + 3 <= len(words):
+            methods, cur = [], idx
+            while cur + 3 <= len(words) and len(methods) < _MAX_TABLE_ENTRIES:
+                if (found := _entry(lookup, words[cur], words[cur + 1], words[cur + 2])) is None:
                     break
                 if len(tables) >= _MAX_TABLES:
                     return NativeTableScan(tuple(tables), True)
-                name, signature, descriptor = found
-                raw_fn_ptr = words[cursor + 2]
-                impl_addr = lookup.code_address(raw_fn_ptr)
-                if image.clear_low_bit:
-                    is_thumb = bool(raw_fn_ptr & 1)
-                    isa_mode: str | None = "thumb" if is_thumb else "arm"
-                    interworking_addr: int | None = impl_addr | 1 if is_thumb else impl_addr
-                else:
-                    isa_mode = None
-                    interworking_addr = None
-                methods.append(
-                    NativeMethod(
-                        block.start + skip + cursor * stride,
-                        name,
-                        signature,
-                        descriptor,
-                        impl_addr,
-                        isa_mode=isa_mode,
-                        interworking_address=interworking_addr,
-                    )
-                )
-                cursor += 3
+                name, sig, desc = found
+                raw_fn, impl = words[cur + 2], lookup.code_address(words[cur + 2])
+                isa = ("thumb" if raw_fn & 1 else "arm") if image.clear_low_bit else None
+                iw = (impl | 1 if raw_fn & 1 else impl) if image.clear_low_bit else None
+                methods.append(NativeMethod(block.start + skip + cur * stride, name, sig, desc, impl, isa_mode=isa, interworking_address=iw))
+                cur += 3
             if methods:
                 tables.append(NativeTable(methods[0].entry_address, tuple(methods)))
-                index = cursor
+                idx = cur
             else:
-                index += 1
+                idx += 1
     return NativeTableScan(tuple(tables), False)
 
-
 def find_native_tables(image: MemoryImage) -> list[NativeTable]:
-    """返回扫描到的 JNINativeMethod 表列表；需要截断标记时改用 scan_native_tables。"""
-
     return list(scan_native_tables(image).tables)
 
-
-# ---- JNI 类型声明 -------------------------------------------------------------------------------
-
 _TYPES = ("Object", "Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double")
-_PRIM_TYPES = _TYPES[1:]
-_JNI_ARRAY_TYPEDEFS = "\n".join(f"typedef jarray j{t.lower()}Array;" for t in _TYPES)
-_JNI_TYPES = f"""
-typedef unsigned char jboolean;
-typedef signed char jbyte;
-typedef unsigned short jchar;
-typedef short jshort;
-typedef int jint;
-typedef long long jlong;
-typedef float jfloat;
-typedef double jdouble;
-typedef jint jsize;
-typedef void *jobject;
-typedef jobject jclass;
-typedef jobject jstring;
-typedef jobject jarray;
-{_JNI_ARRAY_TYPEDEFS}
-typedef jobject jthrowable;
-typedef jobject jweak;
-typedef void *jfieldID;
-typedef void *jmethodID;
-typedef union jvalue {{
-    jboolean z;
-    jbyte b;
-    jchar c;
-    jshort s;
-    jint i;
-    jlong j;
-    jfloat f;
-    jdouble d;
-    jobject l;
-}} jvalue;
-typedef enum jobjectRefType {{
-    JNIInvalidRefType = 0,
-    JNILocalRefType = 1,
-    JNIGlobalRefType = 2,
-    JNIWeakGlobalRefType = 3
-}} jobjectRefType;
-typedef struct JNINativeMethod {{
-    char *name;
-    char *signature;
-    void *fnPtr;
-}} JNINativeMethod;
-struct JNINativeInterface;
-struct JNIInvokeInterface;
-typedef struct JNINativeInterface *JNIEnv;
-typedef struct JNIInvokeInterface *JavaVM;
-struct JNIInvokeInterface {{
-    void *reserved0;
-    void *reserved1;
-    void *reserved2;
-    jint (*DestroyJavaVM)(JavaVM *vm);
-    jint (*AttachCurrentThread)(JavaVM *vm, JNIEnv **penv, void *args);
-    jint (*DetachCurrentThread)(JavaVM *vm);
-    jint (*GetEnv)(JavaVM *vm, JNIEnv **penv, jint version);
-    jint (*AttachCurrentThreadAsDaemon)(JavaVM *vm, JNIEnv **penv, void *args);
-}};
-"""
+_JNI_TYPES = "\n".join([
+    "typedef unsigned char jboolean;", "typedef signed char jbyte;", "typedef unsigned short jchar;",
+    "typedef short jshort;", "typedef int jint;", "typedef long long jlong;", "typedef float jfloat;",
+    "typedef double jdouble;", "typedef jint jsize;", "typedef void *jobject;", "typedef jobject jclass;",
+    "typedef jobject jstring;", "typedef jobject jarray;",
+    *(f"typedef jarray j{t.lower()}Array;" for t in _TYPES),
+    "typedef jobject jthrowable;", "typedef jobject jweak;", "typedef void *jfieldID;", "typedef void *jmethodID;",
+    "typedef union jvalue { jboolean z; jbyte b; jchar c; jshort s; jint i; jlong j; jfloat f; jdouble d; jobject l; } jvalue;",
+    "typedef enum jobjectRefType { JNIInvalidRefType = 0, JNILocalRefType = 1, JNIGlobalRefType = 2, JNIWeakGlobalRefType = 3 } jobjectRefType;",
+    "typedef struct JNINativeMethod { char *name; char *signature; void *fnPtr; } JNINativeMethod;",
+    "struct JNINativeInterface;", "struct JNIInvokeInterface;",
+    "typedef struct JNINativeInterface *JNIEnv;", "typedef struct JNIInvokeInterface *JavaVM;",
+    "struct JNIInvokeInterface { void *reserved0; void *reserved1; void *reserved2; "
+    "jint (*DestroyJavaVM)(JavaVM *vm); jint (*AttachCurrentThread)(JavaVM *vm, JNIEnv **penv, void *args); "
+    "jint (*DetachCurrentThread)(JavaVM *vm); jint (*GetEnv)(JavaVM *vm, JNIEnv **penv, jint version); "
+    "jint (*AttachCurrentThreadAsDaemon)(JavaVM *vm, JNIEnv **penv, void *args); };", "",
+])
+_JNI_TABLE_SPEC = (
+    "jint|GetVersion|;jclass|DefineClass|char *name, jobject loader, jbyte *buf, jsize len;jclass|FindClass|char *name;"
+    "jmethodID|FromReflectedMethod|jobject method;jfieldID|FromReflectedField|jobject field;"
+    "jobject|ToReflectedMethod|jclass cls, jmethodID methodID, jboolean isStatic;jclass|GetSuperclass|jclass sub;"
+    "jboolean|IsAssignableFrom|jclass sub, jclass sup;jobject|ToReflectedField|jclass cls, jfieldID fieldID, jboolean isStatic;"
+    "jint|Throw|jthrowable obj;jint|ThrowNew|jclass clazz, char *msg;jthrowable|ExceptionOccurred|;void|ExceptionDescribe|;"
+    "void|ExceptionClear|;void|FatalError|char *msg;jint|PushLocalFrame|jint capacity;jobject|PopLocalFrame|jobject result;"
+    "jobject|NewGlobalRef|jobject obj;void|DeleteGlobalRef|jobject globalRef;void|DeleteLocalRef|jobject localRef;"
+    "jboolean|IsSameObject|jobject ref1, jobject ref2;jobject|NewLocalRef|jobject ref;jint|EnsureLocalCapacity|jint capacity;"
+    "jobject|AllocObject|jclass clazz;jobject|NewObject|jclass clazz, jmethodID methodID, ...;"
+    "jobject|NewObjectV|jclass clazz, jmethodID methodID, void *args;jobject|NewObjectA|jclass clazz, jmethodID methodID, jvalue *args;"
+    "jclass|GetObjectClass|jobject obj;jboolean|IsInstanceOf|jobject obj, jclass clazz;"
+    "jmethodID|GetMethodID|jclass clazz, char *name, char *sig;@call|Call|jobject obj;@call|CallNonvirtual|jobject obj, jclass clazz;"
+    "jfieldID|GetFieldID|jclass clazz, char *name, char *sig;@fields||jobject obj;"
+    "jmethodID|GetStaticMethodID|jclass clazz, char *name, char *sig;@call|CallStatic|jclass clazz;"
+    "jfieldID|GetStaticFieldID|jclass clazz, char *name, char *sig;@fields|Static|jclass clazz;"
+    "jstring|NewString|jchar *unicodeChars, jsize len;jsize|GetStringLength|jstring string;"
+    "jchar *|GetStringChars|jstring string, jboolean *isCopy;void|ReleaseStringChars|jstring string, jchar *chars;"
+    "jstring|NewStringUTF|char *bytes;jsize|GetStringUTFLength|jstring string;"
+    "char *|GetStringUTFChars|jstring string, jboolean *isCopy;void|ReleaseStringUTFChars|jstring string, char *utf;"
+    "jsize|GetArrayLength|jarray array;jobjectArray|NewObjectArray|jsize length, jclass elementClass, jobject initialElement;"
+    "jobject|GetObjectArrayElement|jobjectArray array, jsize index;void|SetObjectArrayElement|jobjectArray array, jsize index, jobject value;"
+    "@arrays||;jint|RegisterNatives|jclass clazz, JNINativeMethod *methods, jint nMethods;jint|UnregisterNatives|jclass clazz;"
+    "jint|MonitorEnter|jobject obj;jint|MonitorExit|jobject obj;jint|GetJavaVM|JavaVM **vm;"
+    "void|GetStringRegion|jstring str, jsize start, jsize len, jchar *buf;void|GetStringUTFRegion|jstring str, jsize start, jsize len, char *buf;"
+    "void *|GetPrimitiveArrayCritical|jarray array, jboolean *isCopy;void|ReleasePrimitiveArrayCritical|jarray array, void *carray, jint mode;"
+    "jchar *|GetStringCritical|jstring string, jboolean *isCopy;void|ReleaseStringCritical|jstring string, jchar *carray;"
+    "jweak|NewWeakGlobalRef|jobject obj;void|DeleteWeakGlobalRef|jweak obj;jboolean|ExceptionCheck|;"
+    "jobject|NewDirectByteBuffer|void *address, jlong capacity;void *|GetDirectBufferAddress|jobject buf;"
+    "jlong|GetDirectBufferCapacity|jobject buf;jobjectRefType|GetObjectRefType|jobject obj;jobject|GetModule|jclass clazz;"
+    "jboolean|IsVirtualThread|jobject obj;jlong|GetStringUTFLengthAsLong|jstring string"
+)
 
-# 236 槽 JNI 函数表规格（4 保留槽 + 普通槽 + 宏展开 @call/@fields/@arrays）
-_JNI_TABLE_SPEC = """
-jint|GetVersion|
-jclass|DefineClass|char *name, jobject loader, jbyte *buf, jsize len
-jclass|FindClass|char *name
-jmethodID|FromReflectedMethod|jobject method
-jfieldID|FromReflectedField|jobject field
-jobject|ToReflectedMethod|jclass cls, jmethodID methodID, jboolean isStatic
-jclass|GetSuperclass|jclass sub
-jboolean|IsAssignableFrom|jclass sub, jclass sup
-jobject|ToReflectedField|jclass cls, jfieldID fieldID, jboolean isStatic
-jint|Throw|jthrowable obj
-jint|ThrowNew|jclass clazz, char *msg
-jthrowable|ExceptionOccurred|
-void|ExceptionDescribe|
-void|ExceptionClear|
-void|FatalError|char *msg
-jint|PushLocalFrame|jint capacity
-jobject|PopLocalFrame|jobject result
-jobject|NewGlobalRef|jobject obj
-void|DeleteGlobalRef|jobject globalRef
-void|DeleteLocalRef|jobject localRef
-jboolean|IsSameObject|jobject ref1, jobject ref2
-jobject|NewLocalRef|jobject ref
-jint|EnsureLocalCapacity|jint capacity
-jobject|AllocObject|jclass clazz
-jobject|NewObject|jclass clazz, jmethodID methodID, ...
-jobject|NewObjectV|jclass clazz, jmethodID methodID, void *args
-jobject|NewObjectA|jclass clazz, jmethodID methodID, jvalue *args
-jclass|GetObjectClass|jobject obj
-jboolean|IsInstanceOf|jobject obj, jclass clazz
-jmethodID|GetMethodID|jclass clazz, char *name, char *sig
-@call|Call|jobject obj
-@call|CallNonvirtual|jobject obj, jclass clazz
-jfieldID|GetFieldID|jclass clazz, char *name, char *sig
-@fields||jobject obj
-jmethodID|GetStaticMethodID|jclass clazz, char *name, char *sig
-@call|CallStatic|jclass clazz
-jfieldID|GetStaticFieldID|jclass clazz, char *name, char *sig
-@fields|Static|jclass clazz
-jstring|NewString|jchar *unicodeChars, jsize len
-jsize|GetStringLength|jstring string
-jchar *|GetStringChars|jstring string, jboolean *isCopy
-void|ReleaseStringChars|jstring string, jchar *chars
-jstring|NewStringUTF|char *bytes
-jsize|GetStringUTFLength|jstring string
-char *|GetStringUTFChars|jstring string, jboolean *isCopy
-void|ReleaseStringUTFChars|jstring string, char *utf
-jsize|GetArrayLength|jarray array
-jobjectArray|NewObjectArray|jsize length, jclass elementClass, jobject initialElement
-jobject|GetObjectArrayElement|jobjectArray array, jsize index
-void|SetObjectArrayElement|jobjectArray array, jsize index, jobject value
-@arrays||
-jint|RegisterNatives|jclass clazz, JNINativeMethod *methods, jint nMethods
-jint|UnregisterNatives|jclass clazz
-jint|MonitorEnter|jobject obj
-jint|MonitorExit|jobject obj
-jint|GetJavaVM|JavaVM **vm
-void|GetStringRegion|jstring str, jsize start, jsize len, jchar *buf
-void|GetStringUTFRegion|jstring str, jsize start, jsize len, char *buf
-void *|GetPrimitiveArrayCritical|jarray array, jboolean *isCopy
-void|ReleasePrimitiveArrayCritical|jarray array, void *carray, jint mode
-jchar *|GetStringCritical|jstring string, jboolean *isCopy
-void|ReleaseStringCritical|jstring string, jchar *carray
-jweak|NewWeakGlobalRef|jobject obj
-void|DeleteWeakGlobalRef|jweak obj
-jboolean|ExceptionCheck|
-jobject|NewDirectByteBuffer|void *address, jlong capacity
-void *|GetDirectBufferAddress|jobject buf
-jlong|GetDirectBufferCapacity|jobject buf
-jobjectRefType|GetObjectRefType|jobject obj
-jobject|GetModule|jclass clazz
-jboolean|IsVirtualThread|jobject obj
-jlong|GetStringUTFLengthAsLong|jstring string
-"""
-
-
-def _slot(result: str, name: str, parameters: str) -> str:
-    return f"    {result} (*{name})(JNIEnv *env{', ' + parameters if parameters else ''});"
-
+def _slot(res: str, name: str, params: str) -> str:
+    return f"    {res} (*{name})(JNIEnv *env{', ' + params if params else ''});"
 
 def _function_table() -> list[str]:
     lines = [f"    void *reserved{i};" for i in range(4)]
-    for raw in _JNI_TABLE_SPEC.strip().splitlines():
+    for raw in _JNI_TABLE_SPEC.split(";"):
         head, mid, tail = raw.split("|")
         if head == "@call":
-            for kind in (*_TYPES, "Void"):
-                res = "void" if kind == "Void" else f"j{kind.lower()}"
-                base = f"{mid}{kind}Method"
-                for suf, extra in (("", "..."), ("V", "void *args"), ("A", "jvalue *args")):
-                    lines.append(_slot(res, f"{base}{suf}", f"{tail}, jmethodID methodID, {extra}"))
+            for k in (*_TYPES, "Void"):
+                res = "void" if k == "Void" else f"j{k.lower()}"
+                lines += [_slot(res, f"{mid}{k}Method{s}", f"{tail}, jmethodID methodID, {ex}") for s, ex in (("", "..."), ("V", "void *args"), ("A", "jvalue *args"))]
         elif head == "@fields":
-            for kind in _TYPES:
-                lines.append(_slot(f"j{kind.lower()}", f"Get{mid}{kind}Field", f"{tail}, jfieldID fieldID"))
-            for kind in _TYPES:
-                lines.append(_slot("void", f"Set{mid}{kind}Field", f"{tail}, jfieldID fieldID, j{kind.lower()} value"))
+            lines += [_slot(f"j{k.lower()}", f"Get{mid}{k}Field", f"{tail}, jfieldID fieldID") for k in _TYPES]
+            lines += [_slot("void", f"Set{mid}{k}Field", f"{tail}, jfieldID fieldID, j{k.lower()} value") for k in _TYPES]
         elif head == "@arrays":
-            for ret_fmt, name_fmt, param_fmt in (
-                ("j{lo}Array", "New{k}Array", "jsize length"),
-                ("{el} *", "Get{k}ArrayElements", "j{lo}Array array, jboolean *isCopy"),
+            for rf, nf, pf in (
+                ("j{lo}Array", "New{k}Array", "jsize length"), ("{el} *", "Get{k}ArrayElements", "j{lo}Array array, jboolean *isCopy"),
                 ("void", "Release{k}ArrayElements", "j{lo}Array array, {el} *elems, jint mode"),
                 ("void", "Get{k}ArrayRegion", "j{lo}Array array, jsize start, jsize len, {el} *buf"),
                 ("void", "Set{k}ArrayRegion", "j{lo}Array array, jsize start, jsize len, {el} *buf"),
             ):
-                for k in _PRIM_TYPES:
-                    lo = k.lower()
-                    el = f"j{lo}"
-                    lines.append(_slot(ret_fmt.format(lo=lo, el=el), name_fmt.format(k=k), param_fmt.format(lo=lo, el=el)))
+                lines += [_slot(rf.format(lo=k.lower(), el=f"j{k.lower()}"), nf.format(k=k), pf.format(lo=k.lower(), el=f"j{k.lower()}")) for k in _TYPES[1:]]
         else:
             lines.append(_slot(head, mid, tail))
     return lines
 
-
 JNI_NATIVE_INTERFACE = "struct JNINativeInterface {\n" + "\n".join(_function_table()) + "\n};\n"
-JNI_C_SOURCE = _JNI_TYPES + JNI_NATIVE_INTERFACE
-JNI_CATEGORY = "/JNI"
-
+JNI_C_SOURCE, JNI_CATEGORY = _JNI_TYPES + JNI_NATIVE_INTERFACE, "/JNI"
 _FIELD = re.compile(r"^    [^;(]*\(\*(\w+)\)|^    void \*(reserved\d+);", re.MULTILINE)
 
-
 def function_table_order() -> tuple[str, ...]:
-    """JNINativeInterface 各槽的名称，下标即槽号；前 4 个是保留槽。"""
+    return tuple(a or b for a, b in _FIELD.findall(JNI_NATIVE_INTERFACE))
 
-    return tuple(left or right for left, right in _FIELD.findall(JNI_NATIVE_INTERFACE))
-
-
-# JNI_OnLoad 与 JNI_OnUnload 的原型，参数名取自规范。
 ON_LOAD_PROTOTYPE = "jint JNI_OnLoad(JavaVM *vm, void *reserved)"
 ON_UNLOAD_PROTOTYPE = "void JNI_OnUnload(JavaVM *vm, void *reserved)"

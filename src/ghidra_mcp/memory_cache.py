@@ -1,10 +1,9 @@
 """零堆内存 mmap 内存块镜像缓存引擎。"""
-
 from __future__ import annotations
 
 from array import array
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import json
 import logging
@@ -19,10 +18,17 @@ from time import monotonic
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
-_SCHEMA_VERSION = 1
-_READ_CHUNK_BYTES = 4 * 1024 * 1024
+_SCHEMA_VERSION, _READ_CHUNK_BYTES, _X86_CHUNK_SIZE = 1, 4 * 1024 * 1024, 65_536
 _PRINTABLE_ASCII_RE = re.compile(rb"[\x20-\x7e]{4,4096}")
-
+_X86_LEGACY_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3})
+_X86_1BYTE_IMM0_OPS = frozenset({
+    0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13, 0x18, 0x19, 0x1A, 0x1B,
+    0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2A, 0x2B, 0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3A, 0x3B,
+    0x63, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0xD0, 0xD1, 0xD2, 0xD3,
+})
+_X86_2BYTE_IMM1_OPS = frozenset({0x70, 0xA4, 0xAC, 0xC2, 0xC4, 0xC5, 0xC6})
+_X86_VEX_0F_IMM0_OPS = frozenset({*range(0x10, 0x18), *range(0x28, 0x30), *range(0x51, 0x70), 0x74, 0x75, 0x76, 0x7E, 0x7F, *range(0xD0, 0x100)})
+_X86_2BYTE_IMM0_OPS = _X86_VEX_0F_IMM0_OPS | frozenset({*range(0x40, 0x50), *range(0x90, 0xA0), 0xA3, 0xA5, 0xAB, 0xAD, 0xAF, 0xB0, 0xB1, 0xB3, 0xB6, 0xB7, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xC1, 0xC7})
 
 @dataclass(frozen=True, slots=True)
 class MappedBlockMeta:
@@ -31,30 +37,22 @@ class MappedBlockMeta:
     file_offset: int
     space_name: str = ""
 
-
 @dataclass(frozen=True, slots=True)
 class BytePattern:
-    """编译后的字节搜索模式，支持精确字节与 ``??`` 通配符。"""
-
     length: int
     exact: bytes | None
     anchor: bytes
     anchor_offset: int
     checks: tuple[tuple[int, int], ...]
 
-
 def compile_hex_pattern(hex_pattern: str) -> BytePattern:
-    """将十六进制模式串编译为 ``BytePattern``（支持 ``??`` 字节通配符）。"""
-
     if "?" not in hex_pattern:
-        exact = bytes.fromhex(hex_pattern)
-        if not exact or len(exact) > 4096:
+        if not (exact := bytes.fromhex(hex_pattern)) or len(exact) > 4096:
             raise ValueError("pattern_length")
         return BytePattern(len(exact), exact, exact, 0, ())
-
     tokens: list[int | None] = []
     for chunk in hex_pattern.split():
-        if len(chunk) % 2 != 0:
+        if len(chunk) % 2:
             raise ValueError("odd_hex")
         for i in range(0, len(chunk), 2):
             pair = chunk[i : i + 2]
@@ -64,102 +62,57 @@ def compile_hex_pattern(hex_pattern: str) -> BytePattern:
                 raise ValueError("partial_wildcard")
             else:
                 tokens.append(bytes.fromhex(pair)[0])
-
     if not tokens or len(tokens) > 4096:
         raise ValueError("pattern_length")
-
-    best_start = best_len = 0
-    run_start = -1
+    best_start, best_len, run_start = 0, 0, -1
     for idx, val in enumerate(tokens):
         if val is not None:
-            if run_start < 0:
-                run_start = idx
+            run_start = idx if run_start < 0 else run_start
             if idx - run_start + 1 > best_len:
                 best_start, best_len = run_start, idx - run_start + 1
         else:
             run_start = -1
     if best_len == 0:
         raise ValueError("all_wildcards")
-
     anchor = bytes(tokens[best_start : best_start + best_len])  # type: ignore[arg-type]
-    checks = tuple(
-        (idx, val)
-        for idx, val in enumerate(tokens)
-        if val is not None and not (best_start <= idx < best_start + best_len)
-    )
-    return BytePattern(len(tokens), None, anchor, best_start, checks)
+    return BytePattern(len(tokens), None, anchor, best_start, tuple((i, v) for i, v in enumerate(tokens) if v is not None and not (best_start <= i < best_start + best_len)))
 
-
-def find_byte_pattern(
-    buf: bytes | mmap.mmap,
-    compiled: BytePattern,
-    start: int,
-    end: int,
-) -> int:
-    """在 ``buf[start:end]`` 内查找 ``compiled`` 的首次出现位置，未找到返回 -1。"""
-
+def find_byte_pattern(buf: bytes | mmap.mmap, compiled: BytePattern, start: int, end: int) -> int:
     if compiled.exact is not None:
         return buf.find(compiled.exact, start, end)
     if end - start < compiled.length:
         return -1
-    anchor, anchor_off, checks = compiled.anchor, compiled.anchor_offset, compiled.checks
-    search_start = start + anchor_off
-    search_end = end - compiled.length + anchor_off + len(anchor)
-    while (anchor_pos := buf.find(anchor, search_start, search_end)) >= 0:
-        pos = anchor_pos - anchor_off
-        if all(buf[pos + off] == expected for off, expected in checks):
-            return pos
-        search_start = anchor_pos + 1
+    anchor, aoff, checks = compiled.anchor, compiled.anchor_offset, compiled.checks
+    s, e = start + aoff, end - compiled.length + aoff + len(anchor)
+    while (apos := buf.find(anchor, s, e)) >= 0:
+        if all(buf[apos - aoff + off] == exp for off, exp in checks):
+            return apos - aoff
+        s = apos + 1
     return -1
 
-
 class MemoryMirror:
-    """单个程序的只读 mmap 内存镜像句柄（带读者租约引用计数，防止并发 close 导致 SIGSEGV/ValueError）。"""
-
-    def __init__(
-        self,
-        bin_path: Path,
-        meta_path: Path,
-        blocks: tuple[MappedBlockMeta, ...],
-        total_bytes: int,
-    ) -> None:
-        self.bin_path = bin_path
-        self.meta_path = meta_path
-        self.blocks = blocks
-        self.total_bytes = total_bytes
-        self._lock = threading.Lock()
-        self._file = bin_path.open("rb")
-        self._mmap: mmap.mmap | None = (
-            mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) if total_bytes > 0 else None
-        )
-        self._closed = False
-        self._closing = False
-        self._active_readers = 0
-
+    """单个程序的只读 mmap 内存镜像句柄（带读者租约引用计数）。"""
+    def __init__(self, bin_path: Path, meta_path: Path, blocks: tuple[MappedBlockMeta, ...], total_bytes: int) -> None:
+        self.bin_path, self.meta_path, self.blocks, self.total_bytes = bin_path, meta_path, blocks, total_bytes
+        self._lock, self._file = threading.Lock(), bin_path.open("rb")
+        self._mmap: mmap.mmap | None = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ) if total_bytes > 0 else None
+        self._closed, self._closing, self._active_readers = False, False, 0
     @property
     def mapping(self) -> mmap.mmap | None:
         with self._lock:
             return None if (self._closing or self._closed) else self._mmap
-
     def _finalize_close_locked(self) -> None:
         if self._closed:
             return
         self._closed = True
         if self._mmap is not None:
-            try:
+            with suppress(Exception):
                 self._mmap.close()
-            except Exception:
-                pass
             self._mmap = None
-        try:
+        with suppress(Exception):
             self._file.close()
-        except Exception:
-            pass
-
     @contextmanager
     def lease(self) -> Iterator[mmap.mmap | None]:
-        """获取只读 mmap 租约；租约活跃期间 ``close()`` 将延迟释放底层 mmap 与文件句柄。"""
-
         with self._lock:
             if self._closing or self._closed or self._mmap is None:
                 mm, acquired = None, False
@@ -174,106 +127,56 @@ class MemoryMirror:
                     self._active_readers -= 1
                     if self._closing and self._active_readers == 0:
                         self._finalize_close_locked()
-
     def read_bytes(self, address_text: str, length: int) -> tuple[str, bytes] | None:
-        """从当前只读 mmap 镜像按地址读取字节（支持显式地址空间前缀与非 overlay 优先匹配）。"""
-
         return read_bytes_from_mirror(self, address_text, length)
-
     def close(self) -> None:
         with self._lock:
-            if self._closed or self._closing:
-                return
-            self._closing = True
-            if self._active_readers == 0:
-                self._finalize_close_locked()
-
+            if not (self._closed or self._closing):
+                self._closing = True
+                if self._active_readers == 0:
+                    self._finalize_close_locked()
 
 def _meta_path_for(bin_path: Path) -> Path:
     return Path(str(bin_path).removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")
 
-
 def _parse_address_with_space(text: str) -> tuple[str, int] | None:
-    cleaned = text.strip()
-    if not cleaned:
+    if not (cleaned := text.strip()):
         return None
     space = ""
-    if "::" in cleaned:
-        space, _, cleaned = cleaned.rpartition("::")
-    elif ":" in cleaned:
-        space, _, cleaned = cleaned.rpartition(":")
+    for sep in ("::", ":"):
+        if sep in cleaned:
+            space, _, cleaned = cleaned.rpartition(sep)
+            break
     try:
         value = int(cleaned.strip(), 16)
     except ValueError:
         return None
     return (space.strip(), value) if value >= 0 else None
 
-
-def _extract_space_from_text(text: str) -> str:
-    parsed = _parse_address_with_space(text)
-    return parsed[0] if parsed is not None else ""
-
-
 def _extract_space_name(blk_start: Any, start_text: str) -> str:
-    get_space = getattr(blk_start, "getAddressSpace", None)
-    if callable(get_space):
-        try:
-            space = get_space()
-            get_name = getattr(space, "getName", None) if space is not None else None
-            if callable(get_name):
-                name = str(get_name()).strip()
-                if name:
-                    return name
-        except Exception:
-            pass
-    return _extract_space_from_text(start_text)
+    if callable(get_space := getattr(blk_start, "getAddressSpace", None)):
+        with suppress(Exception):
+            if (space := get_space()) is not None and callable(gn := getattr(space, "getName", None)) and (name := str(gn()).strip()):
+                return name
+    return p[0] if (p := _parse_address_with_space(start_text)) is not None else ""
 
-
-def _effective_block_space(blk: MappedBlockMeta) -> str:
-    return blk.space_name or _extract_space_from_text(blk.start_text)
-
-
+def _effective_space(blk: MappedBlockMeta) -> str:
+    return blk.space_name or (p[0] if (p := _parse_address_with_space(blk.start_text)) is not None else "")
 def _is_overlay_block(blk: MappedBlockMeta) -> bool:
-    if "::" in blk.start_text:
-        return True
-    eff_space = _effective_block_space(blk)
-    return bool(eff_space) and "overlay" in eff_space.lower()
-
-
-def _block_priority_for_unqualified(blk: MappedBlockMeta) -> int:
-    if _is_overlay_block(blk):
-        return 2
-    eff_space = _effective_block_space(blk)
-    if (
-        not eff_space
-        or eff_space.lower() in {"ram", "default", "mem", "flat"}
-        or ":" not in blk.start_text
-    ):
-        return 0
-    return 1
-
-
+    return "::" in blk.start_text or ("overlay" in _effective_space(blk).lower())
 def _parse_hex_address(text: str) -> int | None:
-    parsed = _parse_address_with_space(text)
-    return None if parsed is None else parsed[1]
-
+    return None if (p := _parse_address_with_space(text)) is None else p[1]
 
 def _format_hex_address(value: int, template: str) -> str:
-    prefix, offset_template = "", template
+    prefix, off_t = "", template
     for sep in ("::", ":"):
         if sep in template:
-            space, _, offset_template = template.rpartition(sep)
+            space, _, off_t = template.rpartition(sep)
             prefix = f"{space}{sep}"
             break
-    width = len(offset_template.removeprefix("0x").removeprefix("0X"))
-    return f"{prefix}{value:0{max(width, 1)}x}"
+    return f"{prefix}{value:0{max(len(off_t.removeprefix('0x').removeprefix('0X')), 1)}x}"
 
-
-def _load_meta_blocks(
-    bin_path: Path,
-    expected_blocks: list[tuple[str, int]] | None = None,
-    expected_spaces: list[str] | None = None,
-) -> tuple[tuple[MappedBlockMeta, ...], int] | None:
+def _load_meta_blocks(bin_path: Path, expected_blocks: list[tuple[str, int]] | None = None, expected_spaces: list[str] | None = None) -> tuple[tuple[MappedBlockMeta, ...], int] | None:
     meta_path = _meta_path_for(bin_path)
     if not bin_path.is_file() or not meta_path.is_file():
         return None
@@ -282,439 +185,198 @@ def _load_meta_blocks(
         if payload.get("schema_version") != _SCHEMA_VERSION:
             return None
         raw_blocks = payload.get("blocks", [])
-        parsed: list[MappedBlockMeta] = []
-        if expected_blocks is not None:
-            if len(raw_blocks) != len(expected_blocks):
-                return None
-            spaces = (
-                expected_spaces
-                if expected_spaces is not None and len(expected_spaces) == len(expected_blocks)
-                else [""] * len(expected_blocks)
-            )
-            for item, (exp_start, exp_size), exp_space in zip(
-                raw_blocks, expected_blocks, spaces, strict=True
-            ):
-                if item.get("start") != exp_start or int(item.get("size", -1)) != exp_size:
-                    return None
-                raw_space = str(item.get("space_name", "") or "")
-                if raw_space and exp_space and raw_space != exp_space:
-                    return None
-                resolved_space = raw_space or exp_space or _extract_space_from_text(exp_start)
-                parsed.append(
-                    MappedBlockMeta(exp_start, exp_size, int(item["file_offset"]), resolved_space)
-                )
-        else:
-            for item in raw_blocks:
-                raw_start = str(item["start"])
-                raw_space = str(item.get("space_name", "") or "") or _extract_space_from_text(
-                    raw_start
-                )
-                parsed.append(
-                    MappedBlockMeta(
-                        raw_start, int(item["size"]), int(item["file_offset"]), raw_space
-                    )
-                )
-        total_bytes = int(payload["total_bytes"])
-        if bin_path.stat().st_size != total_bytes:
+        if expected_blocks is not None and len(raw_blocks) != len(expected_blocks):
             return None
-        return tuple(parsed), total_bytes
+        spaces = expected_spaces if (expected_blocks is not None and expected_spaces is not None and len(expected_spaces) == len(expected_blocks)) else [""] * len(raw_blocks)
+        parsed: list[MappedBlockMeta] = []
+        for idx, item in enumerate(raw_blocks):
+            raw_start, raw_size, raw_space, exp_space = str(item["start"]), int(item["size"]), str(item.get("space_name", "") or ""), spaces[idx]
+            if expected_blocks is not None and ((raw_start, raw_size) != expected_blocks[idx] or (raw_space and exp_space and raw_space != exp_space)):
+                return None
+            p = _parse_address_with_space(raw_start)
+            parsed.append(MappedBlockMeta(raw_start, raw_size, int(item["file_offset"]), raw_space or exp_space or (p[0] if p else "")))
+        total_bytes = int(payload["total_bytes"])
+        return (tuple(parsed), total_bytes) if bin_path.stat().st_size == total_bytes else None
     except Exception:
         return None
 
-
-def build_or_open_memory_mirror(
-    bin_path: Path,
-    api: Any,
-    blocks: list[Any],
-    unsigned_bytes_fn: Any,
-    *,
-    disk_budget: Any | None = None,
-) -> MemoryMirror:
-    """打开已有持久化 mmap 镜像，或流式构建后原子落盘并打开。"""
-
-    expected: list[tuple[str, int]] = []
-    expected_spaces: list[str] = []
-    for blk in blocks:
-        blk_start = blk.getStart()
-        start_text = str(blk_start)
-        expected.append((start_text, int(blk.getSize())))
-        expected_spaces.append(_extract_space_name(blk_start, start_text))
+def build_or_open_memory_mirror(bin_path: Path, api: Any, blocks: list[Any], unsigned_bytes_fn: Any, *, disk_budget: Any | None = None) -> MemoryMirror:
+    expected = [(str(b.getStart()), int(b.getSize())) for b in blocks]
+    expected_spaces = [_extract_space_name(b.getStart(), st) for b, (st, _) in zip(blocks, expected, strict=True)]
     meta_path = _meta_path_for(bin_path)
-
-    existing = _load_meta_blocks(bin_path, expected, expected_spaces)
-    if existing is not None:
+    if (existing := _load_meta_blocks(bin_path, expected, expected_spaces)) is not None:
         if disk_budget is not None:
             disk_budget.touch(bin_path)
         return MemoryMirror(bin_path, meta_path, existing[0], existing[1])
-
-    t0 = monotonic()
+    t0, suffix = monotonic(), f".tmp.{os.getpid()}.{threading.get_ident()}"
     bin_path.parent.mkdir(parents=True, exist_ok=True)
-    suffix = f".tmp.{os.getpid()}.{threading.get_ident()}"
-    tmp_bin = bin_path.with_name(bin_path.name + suffix)
-    tmp_meta = meta_path.with_name(meta_path.name + suffix)
-    meta_records: list[dict[str, object]] = []
-    parsed_blocks: list[MappedBlockMeta] = []
-    file_offset = 0
+    tmp_bin, tmp_meta = bin_path.with_name(bin_path.name + suffix), meta_path.with_name(meta_path.name + suffix)
+    meta_records, parsed_blocks, file_offset = [], [], 0
     try:
         with tmp_bin.open("wb") as handle:
-            for blk, space_name in zip(blocks, expected_spaces, strict=True):
+            for blk, (start_text, blk_size), space_name in zip(blocks, expected, expected_spaces, strict=True):
                 blk_start = blk.getStart()
-                blk_size = int(blk.getSize())
-                start_text = str(blk_start)
-                record: dict[str, object] = {
-                    "start": start_text,
-                    "size": blk_size,
-                    "file_offset": file_offset,
-                }
-                if space_name:
-                    record["space_name"] = space_name
-                meta_records.append(record)
+                meta_records.append({"start": start_text, "size": blk_size, "file_offset": file_offset, **({"space_name": space_name} if space_name else {})})
                 parsed_blocks.append(MappedBlockMeta(start_text, blk_size, file_offset, space_name))
-                pos = 0
-                while pos < blk_size:
+                for pos in range(0, blk_size, _READ_CHUNK_BYTES):
                     step = min(_READ_CHUNK_BYTES, blk_size - pos)
-                    chunk = unsigned_bytes_fn(api.getBytes(blk_start.add(pos), step))
-                    if len(chunk) != step:
-                        raise OSError(
-                            f"Short read while materializing memory mirror block {start_text} "
-                            f"at +{pos}: expected {step} bytes, got {len(chunk)}"
-                        )
+                    if len(chunk := unsigned_bytes_fn(api.getBytes(blk_start.add(pos), step))) != step:
+                        raise OSError(f"Short read while materializing memory mirror block {start_text} at +{pos}: expected {step} bytes, got {len(chunk)}")
                     handle.write(chunk)
-                    pos += step
                 file_offset += blk_size
             handle.flush()
         if tmp_bin.stat().st_size != file_offset:
-            raise OSError(
-                f"Materialized memory mirror size mismatch: expected {file_offset}, "
-                f"got {tmp_bin.stat().st_size}"
-            )
-        meta_json = json.dumps(
-            {
-                "schema_version": _SCHEMA_VERSION,
-                "total_bytes": file_offset,
-                "blocks": meta_records,
-            },
-            separators=(",", ":"),
-        )
-        with tmp_meta.open("w", encoding="utf-8") as meta_handle:
-            meta_handle.write(meta_json)
-            meta_handle.flush()
+            raise OSError(f"Materialized memory mirror size mismatch: expected {file_offset}, got {tmp_bin.stat().st_size}")
+        with tmp_meta.open("w", encoding="utf-8") as mf:
+            mf.write(json.dumps({"schema_version": _SCHEMA_VERSION, "total_bytes": file_offset, "blocks": meta_records}, separators=(",", ":")))
+            mf.flush()
         os.replace(tmp_bin, bin_path)
         try:
             os.replace(tmp_meta, meta_path)
         except BaseException:
-            try:
+            with suppress(OSError):
                 meta_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise
         if disk_budget is not None:
             disk_budget.touch(bin_path)
             disk_budget.enforce(protected=(bin_path,))
-        _LOGGER.info(
-            "构建持久化 mmap 内存镜像完成：%s (%.1f MB, %.2fs)",
-            bin_path.name,
-            file_offset / (1024 * 1024),
-            monotonic() - t0,
-        )
+        _LOGGER.info("构建持久化 mmap 内存镜像完成：%s (%.1f MB, %.2fs)", bin_path.name, file_offset / (1024 * 1024), monotonic() - t0)
         return MemoryMirror(bin_path, meta_path, tuple(parsed_blocks), file_offset)
     finally:
         for leftover in (tmp_bin, tmp_meta):
             if leftover.exists():
-                try:
+                with suppress(OSError):
                     leftover.unlink()
-                except OSError:
-                    pass
 
-
-def patch_memory_mirror(
-    bin_path: Path,
-    block_start_text: str,
-    offset_in_block: int,
-    data: bytes,
-) -> bool:
-    """在持久化 mmap 镜像上原地 pwrite 补丁字节，避免因单次补丁重建整份数 GB 镜像。"""
-
+def patch_memory_mirror(bin_path: Path, block_start_text: str, offset_in_block: int, data: bytes) -> bool:
     meta_path = _meta_path_for(bin_path)
     if not bin_path.is_file() or not meta_path.is_file():
         return False
     try:
-        payload = json.loads(meta_path.read_text(encoding="utf-8"))
-        for item in payload.get("blocks", []):
+        for item in json.loads(meta_path.read_text(encoding="utf-8")).get("blocks", []):
             if item.get("start") == block_start_text:
                 if offset_in_block < 0 or offset_in_block + len(data) > int(item["size"]):
                     return False
                 fd = os.open(bin_path, os.O_RDWR)
                 try:
-                    written = os.pwrite(fd, data, int(item["file_offset"]) + offset_in_block)
+                    return os.pwrite(fd, data, int(item["file_offset"]) + offset_in_block) == len(data)
                 finally:
                     os.close(fd)
-                return written == len(data)
     except Exception:
         _LOGGER.warning("原地更新 mmap 内存镜像失败，将退回重建", exc_info=True)
     return False
 
-
 def remove_memory_mirror_files(bin_path: Path) -> None:
     for candidate in (bin_path, _meta_path_for(bin_path)):
-        try:
+        with suppress(OSError):
             candidate.unlink(missing_ok=True)
-        except OSError:
-            pass
 
-
-def open_existing_memory_mirror(
-    bin_path: Path, *, disk_budget: Any | None = None
-) -> MemoryMirror | None:
-    """不触碰 Ghidra API，直接打开磁盘上已存在的只读 mmap 镜像（供后台分析期豁免使用）。"""
-
-    loaded = _load_meta_blocks(bin_path)
-    if loaded is None:
+def open_existing_memory_mirror(bin_path: Path, *, disk_budget: Any | None = None) -> MemoryMirror | None:
+    if (loaded := _load_meta_blocks(bin_path)) is None:
         return None
     if disk_budget is not None:
         disk_budget.touch(bin_path)
     return MemoryMirror(bin_path, _meta_path_for(bin_path), loaded[0], loaded[1])
 
-
 def _lease_mapping(mirror: Any) -> AbstractContextManager[mmap.mmap | None]:
-    lease_fn = getattr(mirror, "lease", None)
-    return lease_fn() if callable(lease_fn) else nullcontext(getattr(mirror, "mapping", None))
+    return lease_fn() if callable(lease_fn := getattr(mirror, "lease", None)) else nullcontext(getattr(mirror, "mapping", None))
 
-
-def read_bytes_from_mirror(
-    mirror: MemoryMirror, address_text: str, length: int
-) -> tuple[str, bytes] | None:
-    """从只读 mmap 镜像按地址读取字节（零 Ghidra API 调用）；跨块或越界返回 None。"""
-
+def read_bytes_from_mirror(mirror: MemoryMirror, address_text: str, length: int) -> tuple[str, bytes] | None:
     if length < 0:
         return None
     with _lease_mapping(mirror) as mm:
-        if mm is None:
+        if mm is None or (parsed := _parse_address_with_space(address_text)) is None:
             return None
-        parsed_query = _parse_address_with_space(address_text)
-        if parsed_query is None:
-            return None
-        query_space, target = parsed_query
-        candidates: list[tuple[int, MappedBlockMeta, int]] = []
+        query_space, target = parsed
+        candidates = []
         for blk in mirror.blocks:
-            start_val = _parse_hex_address(blk.start_text)
-            if start_val is None or not (start_val <= target < start_val + blk.size):
+            if (s_val := _parse_hex_address(blk.start_text)) is None or not (s_val <= target < s_val + blk.size):
                 continue
+            eff = _effective_space(blk)
             if query_space:
-                if _effective_block_space(blk) != query_space:
-                    continue
-                candidates.append((0, blk, start_val))
+                if eff == query_space:
+                    candidates.append((0, blk, s_val))
             else:
-                candidates.append((_block_priority_for_unqualified(blk), blk, start_val))
+                prio = 2 if _is_overlay_block(blk) else (0 if (not eff or eff.lower() in {"ram", "default", "mem", "flat"} or ":" not in blk.start_text) else 1)
+                candidates.append((prio, blk, s_val))
         if not candidates:
             return None
-        _, blk, start_val = min(candidates, key=lambda item: item[0])
-        offset = target - start_val
-        if offset + length > blk.size:
+        _, blk, start_val = min(candidates, key=lambda it: it[0])
+        if (offset := target - start_val) + length > blk.size:
             return None
-        file_pos = blk.file_offset + offset
-        return _format_hex_address(target, blk.start_text), mm[file_pos : file_pos + length]
-
-
-def _byte_search_result(
-    matches: list[str],
-    scanned: int,
-    truncated: bool,
-    reason: str | None,
-    scan_limit: int,
-    total_bytes: int,
-    next_address: str | None,
-) -> dict[str, object]:
-    return {
-        "matches": matches,
-        "bytes_scanned": scanned,
-        "truncated": truncated,
-        "truncated_reason": reason,
-        "scan_limit_bytes": scan_limit,
-        "total_bytes": total_bytes,
-        "next_address": next_address,
-    }
-
+        fp = blk.file_offset + offset
+        return _format_hex_address(target, blk.start_text), mm[fp : fp + length]
 
 def search_bytes_in_mirror(
-    mirror: MemoryMirror,
-    pattern: bytes | BytePattern,
-    *,
-    start_address: str | None,
-    max_results: int,
-    scan_limit: int,
+    mirror: MemoryMirror, pattern: bytes | BytePattern, *, start_address: str | None, max_results: int, scan_limit: int,
 ) -> dict[str, object] | None:
-    """在只读 mmap 镜像上执行字节模式搜索（零 Ghidra API 调用，兼容分析期只读豁免）。"""
-
     with _lease_mapping(mirror) as mm:
         if mm is None:
             return None
-        if isinstance(pattern, bytes):
-            exact_pattern: bytes | None = pattern
-            compiled_pattern: BytePattern | None = None
-            pat_len = len(pattern)
-        else:
-            exact_pattern, compiled_pattern, pat_len = pattern.exact, pattern, pattern.length
-
-        start_val: int | None = None
-        start_space = ""
+        exact_pat, compiled_pat, pat_len = (pattern, None, len(pattern)) if isinstance(pattern, bytes) else (pattern.exact, pattern, pattern.length)
+        start_space, start_val = "", None
         if start_address is not None:
-            parsed_start = _parse_address_with_space(start_address)
-            if parsed_start is None:
+            if (parsed_start := _parse_address_with_space(start_address)) is None:
                 return None
             start_space, start_val = parsed_start
-
         parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
         for blk in mirror.blocks:
-            if start_space and _effective_block_space(blk) != start_space:
+            if start_space and _effective_space(blk) != start_space:
                 continue
-            s_val = _parse_hex_address(blk.start_text)
-            if s_val is None:
+            if (s_val := _parse_hex_address(blk.start_text)) is None:
                 return None
             parsed_blocks.append((s_val, s_val + blk.size - 1, blk))
-
-        results: list[str] = []
-        scanned = 0
-        total_bytes = mirror.total_bytes
-        for index, (blk_start, blk_end, meta) in enumerate(parsed_blocks):
+        results, scanned, total_bytes = [], 0, mirror.total_bytes
+        def _res(sc: int, trunc: bool, reason: str | None, nxt: str | None) -> dict[str, object]:
+            return {"matches": results, "bytes_scanned": sc, "truncated": trunc, "truncated_reason": reason, "scan_limit_bytes": scan_limit, "total_bytes": total_bytes, "next_address": nxt}
+        for idx, (blk_start, blk_end, meta) in enumerate(parsed_blocks):
             size = meta.size
             if start_val is not None:
                 if start_val > blk_end:
                     continue
-                offset = start_val - blk_start if start_val > blk_start else 0
+                offset = max(0, start_val - blk_start)
             else:
                 offset = 0
-            remaining_budget = scan_limit - scanned
-            if remaining_budget <= 0:
-                return _byte_search_result(
-                    results,
-                    scanned,
-                    True,
-                    "scan_limit",
-                    scan_limit,
-                    total_bytes,
-                    _format_hex_address(blk_start + offset, meta.start_text),
-                )
-            window_len = min(size - offset, remaining_budget)
-            window_end = offset + window_len
-            base_off = meta.file_offset
-            cursor = offset
-            while (
-                found_file := (
-                    mm.find(exact_pattern, base_off + cursor, base_off + window_end)
-                    if exact_pattern is not None
-                    else find_byte_pattern(
-                        mm,
-                        compiled_pattern,  # type: ignore[arg-type]
-                        base_off + cursor,
-                        base_off + window_end,
-                    )
-                )
-            ) >= 0:
+            if (rem := scan_limit - scanned) <= 0:
+                return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + offset, meta.start_text))
+            win_len, base_off, cursor = min(size - offset, rem), meta.file_offset, offset
+            win_end = offset + win_len
+            while (found_file := (mm.find(exact_pat, base_off + cursor, base_off + win_end) if exact_pat is not None else find_byte_pattern(mm, compiled_pat, base_off + cursor, base_off + win_end))) >= 0:  # type: ignore[arg-type]
                 found = found_file - base_off
                 results.append(_format_hex_address(blk_start + found, meta.start_text))
                 if len(results) >= max_results:
-                    if found + 1 < size:
-                        next_addr: str | None = _format_hex_address(
-                            blk_start + found + 1, meta.start_text
-                        )
-                    elif index + 1 < len(parsed_blocks):
-                        next_addr = parsed_blocks[index + 1][2].start_text
-                    else:
-                        next_addr = None
-                    scanned_so_far = scanned + min(window_len, max(0, found + 1 - offset))
-                    truncated = next_addr is not None
-                    return _byte_search_result(
-                        results,
-                        scanned_so_far,
-                        truncated,
-                        "max_results" if truncated else None,
-                        scan_limit,
-                        total_bytes,
-                        next_addr,
-                    )
+                    nxt = _format_hex_address(blk_start + found + 1, meta.start_text) if found + 1 < size else (parsed_blocks[idx + 1][2].start_text if idx + 1 < len(parsed_blocks) else None)
+                    return _res(scanned + min(win_len, max(0, found + 1 - offset)), nxt is not None, "max_results" if nxt is not None else None, nxt)
                 cursor = found + 1
-            scanned += window_len
-            if window_end < size:
-                resume = (
-                    max(offset + 1, window_end - (pat_len - 1))
-                    if window_end > offset
-                    else window_end
-                )
-                return _byte_search_result(
-                    results,
-                    scanned,
-                    True,
-                    "scan_limit",
-                    scan_limit,
-                    total_bytes,
-                    _format_hex_address(blk_start + resume, meta.start_text),
-                )
-            if scanned >= scan_limit and index + 1 < len(parsed_blocks):
-                return _byte_search_result(
-                    results,
-                    scanned,
-                    True,
-                    "scan_limit",
-                    scan_limit,
-                    total_bytes,
-                    parsed_blocks[index + 1][2].start_text,
-                )
-        return _byte_search_result(results, scanned, False, None, scan_limit, total_bytes, None)
-
+            scanned += win_len
+            if win_end < size:
+                return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + (max(offset + 1, win_end - (pat_len - 1)) if win_end > offset else win_end), meta.start_text))
+            if scanned >= scan_limit and idx + 1 < len(parsed_blocks):
+                return _res(scanned, True, "scan_limit", parsed_blocks[idx + 1][2].start_text)
+        return _res(scanned, False, None, None)
 
 def search_strings_in_mirror(
-    mirror: MemoryMirror,
-    *,
-    contains: str | None = None,
-    match_mode: str = "contains",
-    case_sensitive: bool = True,
-    matcher: Any | None = None,
-    offset: int = 0,
-    limit: int = 100,
+    mirror: MemoryMirror, *, contains: str | None = None, match_mode: str = "contains",
+    case_sensitive: bool = True, matcher: Any | None = None, offset: int = 0, limit: int = 100,
 ) -> list[dict[str, object]]:
-    """在只读 mmap 镜像的非代码段中免锁搜索可打印 ASCII 字符串（分析期只读兜底）。"""
-
     if limit <= 0:
         return []
     with _lease_mapping(mirror) as mm:
         if mm is None:
             return []
-        blocks = [b for b in mirror.blocks if b.size > 0]
-        results: list[dict[str, object]] = []
-        seen_matches = 0
-        target_count = offset + limit
-
+        blocks, results, seen, target = [b for b in mirror.blocks if b.size > 0], [], 0, offset + limit
         def _record(addr_val: int, tmpl: str, length: int, text: str) -> bool:
-            nonlocal seen_matches
-            if seen_matches >= offset:
-                results.append(
-                    {
-                        "address": _format_hex_address(addr_val, tmpl),
-                        "length": length,
-                        "data_type": "string",
-                        "value": text,
-                        "source": "mmap_during_analysis",
-                    }
-                )
+            nonlocal seen
+            if seen >= offset:
+                results.append({"address": _format_hex_address(addr_val, tmpl), "length": length, "data_type": "string", "value": text, "source": "mmap_during_analysis"})
                 if len(results) >= limit:
                     return True
-            seen_matches += 1
+            seen += 1
             return False
-
-        use_fast_anchor = (
-            isinstance(contains, str)
-            and len(contains) > 0
-            and case_sensitive
-            and match_mode in {"contains", "exact", "prefix", "suffix"}
-            and contains.isascii()
-        )
-        if use_fast_anchor:
-            needle = contains.encode("ascii")  # type: ignore[union-attr]
-            nlen = len(needle)
+        if isinstance(contains, str) and contains and case_sensitive and match_mode in {"contains", "exact", "prefix", "suffix"} and contains.isascii():
+            needle, nlen = contains.encode("ascii"), len(contains)
             for meta in blocks:
-                blk_start = _parse_hex_address(meta.start_text)
-                if blk_start is None:
+                if (blk_start := _parse_hex_address(meta.start_text)) is None:
                     continue
                 base, end = meta.file_offset, meta.file_offset + meta.size
                 pos = mm.find(needle, base, end)
@@ -727,228 +389,100 @@ def search_strings_in_mirror(
                         e += 1
                     if e - s >= 4:
                         text = mm[s:e].decode("ascii")
-                        if (matcher is None or matcher(text)) and _record(
-                            blk_start + (s - base), meta.start_text, e - s, text
-                        ):
+                        if (matcher is None or matcher(text)) and _record(blk_start + (s - base), meta.start_text, e - s, text):
                             return results
                     pos = mm.find(needle, e, end)
             return results
-
-        chunk_bytes = 16 * 1024 * 1024
+        chunk = 16 * 1024 * 1024
         for meta in blocks:
-            blk_start = _parse_hex_address(meta.start_text)
-            if blk_start is None:
+            if (blk_start := _parse_hex_address(meta.start_text)) is None:
                 continue
             base, end = meta.file_offset, meta.file_offset + meta.size
-            cursor = base
-            while cursor < end:
-                c_end = min(end, cursor + chunk_bytes)
-                for m in _PRINTABLE_ASCII_RE.finditer(mm[cursor:c_end]):
+            for cur in range(base, end, chunk):
+                for m in _PRINTABLE_ASCII_RE.finditer(mm[cur : min(end, cur + chunk)]):
                     text = m.group().decode("ascii")
-                    if matcher is not None and not matcher(text):
-                        continue
-                    if _record(
-                        blk_start + (cursor - base) + m.start(),
-                        meta.start_text,
-                        m.end() - m.start(),
-                        text,
-                    ) or seen_matches >= target_count:
+                    if (matcher is None or matcher(text)) and (_record(blk_start + (cur - base) + m.start(), meta.start_text, m.end() - m.start(), text) or seen >= target):
                         return results
-                cursor = c_end
         return results
 
-
-def _resolve_contiguous_segments(
-    mirror: MemoryMirror,
-    scan_start: int,
-    end_exclusive: int,
-    *,
-    extra_tail: int = 0,
-) -> list[tuple[int, int, int, int, str]] | None:
-    """解析覆盖 ``[scan_start, end_exclusive)`` 的镜像分段，存在空洞返回 None。"""
-
-    parsed_blocks: list[tuple[int, int, MappedBlockMeta]] = []
-    has_non_overlay = any(not _is_overlay_block(blk) and blk.size > 0 for blk in mirror.blocks)
-    for blk in mirror.blocks:
-        if has_non_overlay and _is_overlay_block(blk):
-            continue
-        s_val = _parse_hex_address(blk.start_text)
-        if s_val is not None and blk.size > 0:
-            parsed_blocks.append((s_val, s_val + blk.size, blk))
-    if not parsed_blocks:
+def _resolve_contiguous_segments(mirror: MemoryMirror, scan_start: int, end_exclusive: int, *, extra_tail: int = 0) -> list[tuple[int, int, int, int, str]] | None:
+    has_non_ov = any(not _is_overlay_block(b) and b.size > 0 for b in mirror.blocks)
+    parsed = sorted(((s, s + b.size, b) for b in mirror.blocks if b.size > 0 and not (has_non_ov and _is_overlay_block(b)) and (s := _parse_hex_address(b.start_text)) is not None), key=lambda it: it[0])
+    if not parsed:
         return None
-    parsed_blocks.sort(key=lambda item: item[0])
-
-    cur = scan_start
-    segments: list[tuple[int, int, int, int, str]] = []
-    for b_start, b_end, blk in parsed_blocks:
+    cur, segments = scan_start, []
+    for b_start, b_end, blk in parsed:
         if b_end <= cur:
             continue
         if b_start > cur:
             return None
         seg_end = min(b_end, end_exclusive)
-        file_start = blk.file_offset + (cur - b_start)
-        file_end = blk.file_offset + (seg_end - b_start)
-        read_end = min(blk.file_offset + blk.size, file_end + extra_tail)
-        segments.append((cur, file_start, file_end, read_end, blk.start_text))
-        cur = seg_end
-        if cur >= end_exclusive:
+        fs, fe = blk.file_offset + (cur - b_start), blk.file_offset + (seg_end - b_start)
+        segments.append((cur, fs, fe, min(blk.file_offset + blk.size, fe + extra_tail), blk.start_text))
+        if (cur := seg_end) >= end_exclusive:
             break
     return segments if (cur >= end_exclusive and segments) else None
 
+def _inferred_ref(from_addr: str, to_addr: str, ref_type: str, source: str) -> dict[str, object]:
+    return {"from": from_addr, "to": to_addr, "type": ref_type, "operand_index": -1, "primary": False, "direction": "to", "provenance": source, "source": source, "confidence": "inferred"}
 
-def _inferred_ref(
-    from_addr: str, to_addr: str, ref_type: str, source: str
-) -> dict[str, object]:
-    return {
-        "from": from_addr,
-        "to": to_addr,
-        "type": ref_type,
-        "operand_index": -1,
-        "primary": False,
-        "direction": "to",
-        "provenance": source,
-        "source": source,
-        "confidence": "inferred",
-    }
-
-
-def scan_arm64_adrp_refs(
-    mirror: MemoryMirror,
-    target_addr: int,
-    scan_start: int,
-    scan_end: int,
-    *,
-    limit: int = 100,
-) -> list[dict[str, object]] | None:
-    """在只读 mmap 镜像上零拷贝解码 ARM64 ADRP+ADD/LDR 与 ADR 引用。"""
-
+def scan_arm64_adrp_refs(mirror: MemoryMirror, target_addr: int, scan_start: int, scan_end: int, *, limit: int = 100) -> list[dict[str, object]] | None:
     with _lease_mapping(mirror) as mm:
-        if (
-            mm is None
-            or scan_start < 0
-            or scan_end < scan_start
-            or (scan_start & 3) != 0
-            or (scan_end & 3) != 0
-        ):
+        if mm is None or scan_start < 0 or scan_end < scan_start or (scan_start & 3) or (scan_end & 3):
             return None
-        segments = _resolve_contiguous_segments(mirror, scan_start, scan_end + 4)
-        if segments is None:
+        if (segments := _resolve_contiguous_segments(mirror, scan_start, scan_end + 4)) is None:
             return None
         if limit <= 0:
             return []
-
-        addr_template = segments[0][4]
-        target_text = _format_hex_address(target_addr, addr_template)
-        matches: list[dict[str, object]] = []
-        adrp_regs: dict[int, tuple[int, int]] = {}
-        idx = 0
-        is_little = sys.byteorder == "little"
-
+        addr_tmpl, matches, adrp_regs, idx, is_le = segments[0][4], [], {}, 0, sys.byteorder == "little"
+        target_text = _format_hex_address(target_addr, addr_tmpl)
         for seg_pc_start, file_start, file_end, _, _ in segments:
-            pad = (-seg_pc_start) & 3
-            if pad:
-                seg_pc_start += pad
-                file_start += pad
-            seg_len = file_end - file_start
-            if seg_len < 4:
+            if pad := (-seg_pc_start) & 3:
+                seg_pc_start, file_start = seg_pc_start + pad, file_start + pad
+            if (seg_len := file_end - file_start) < 4:
                 continue
-            aligned_file_end = file_start + (seg_len - (seg_len % 4))
-            mv = words_mv = None
+            aligned_end, mv, words_mv = file_start + (seg_len - (seg_len % 4)), None, None
             try:
-                if is_little:
-                    mv = memoryview(mm)[file_start:aligned_file_end]
+                if is_le:
+                    mv = memoryview(mm)[file_start:aligned_end]
                     words_mv = mv.cast("I")
                     words_seq: Any = words_mv
                 else:
                     buf = array("I")
-                    buf.frombytes(mm[file_start:aligned_file_end])
+                    buf.frombytes(mm[file_start:aligned_end])
                     buf.byteswap()
                     words_seq = buf
-
                 pc = seg_pc_start
                 for word in words_seq:
-                    op_adr = word & 0x9F000000
+                    hit, op_adr = False, word & 0x9F000000
                     if op_adr in (0x90000000, 0x10000000):
-                        rd = word & 0x1F
-                        imm21 = (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 0x3)
-                        if imm21 & 0x100000:
-                            imm21 -= 0x200000
-                        if op_adr == 0x90000000:  # ADRP
+                        rd, imm21 = word & 0x1F, (((word >> 5) & 0x7FFFF) << 2) | ((word >> 29) & 0x3)
+                        imm21 -= 0x200000 if (imm21 & 0x100000) else 0
+                        if op_adr == 0x90000000:
                             if rd != 31:
                                 adrp_regs[rd] = ((pc & ~0xFFF) + (imm21 << 12), idx)
-                        else:  # ADR
+                        else:
                             adrp_regs.pop(rd, None)
-                            if pc + imm21 == target_addr:
-                                matches.append(
-                                    _inferred_ref(
-                                        _format_hex_address(pc, addr_template),
-                                        target_text,
-                                        "DATA",
-                                        "mmap_arm64_scan",
-                                    )
-                                )
-                                if len(matches) >= limit:
-                                    return matches
+                            hit = pc + imm21 == target_addr
                     elif adrp_regs:
-                        if (word & 0xFF800000) == 0x91000000:  # ADD Xd, Xn, #imm12{, LSL #12}
+                        is_add = (word & 0xFF800000) == 0x91000000
+                        if is_add or (word & 0x3B000000) == 0x39000000:
                             rn = (word >> 5) & 0x1F
-                            entry = adrp_regs.get(rn)
-                            if entry is not None:
-                                page, adrp_i = entry
-                                if idx - adrp_i <= 16:
-                                    imm = ((word >> 10) & 0xFFF) << (
-                                        12 if (word & 0x00400000) else 0
-                                    )
-                                    if page + imm == target_addr:
-                                        matches.append(
-                                            _inferred_ref(
-                                                _format_hex_address(pc, addr_template),
-                                                target_text,
-                                                "DATA",
-                                                "mmap_arm64_scan",
-                                            )
-                                        )
-                                        if len(matches) >= limit:
-                                            return matches
+                            if (entry := adrp_regs.get(rn)) is not None:
+                                if idx - entry[1] <= 16:
+                                    scale = (12 if (word & 0x00400000) else 0) if is_add else (4 if (((word >> 26) & 1) and ((word >> 22) & 3) >= 2) else ((word >> 30) & 3))
+                                    hit = entry[0] + (((word >> 10) & 0xFFF) << scale) == target_addr
                                 else:
                                     del adrp_regs[rn]
-                            adrp_regs.pop(word & 0x1F, None)
-                        elif (word & 0x3B000000) == 0x39000000:  # LDR/STR unsigned offset
-                            rn = (word >> 5) & 0x1F
-                            entry = adrp_regs.get(rn)
-                            if entry is not None:
-                                page, adrp_i = entry
-                                if idx - adrp_i <= 16:
-                                    size, v_bit, opc = (
-                                        (word >> 30) & 3,
-                                        (word >> 26) & 1,
-                                        (word >> 22) & 3,
-                                    )
-                                    scale = 4 if (v_bit and opc >= 2) else size
-                                    if page + (((word >> 10) & 0xFFF) << scale) == target_addr:
-                                        matches.append(
-                                            _inferred_ref(
-                                                _format_hex_address(pc, addr_template),
-                                                target_text,
-                                                "DATA",
-                                                "mmap_arm64_scan",
-                                            )
-                                        )
-                                        if len(matches) >= limit:
-                                            return matches
-                                else:
-                                    del adrp_regs[rn]
-                            if ((word >> 26) & 1) == 0 and ((word >> 22) & 3) != 0:
+                            if is_add or (((word >> 26) & 1) == 0 and ((word >> 22) & 3) != 0):
                                 adrp_regs.pop(word & 0x1F, None)
-                        elif (
-                            (word & 0xFC000000) == 0x14000000
-                            or (word & 0xFFFFFC1F) in (0xD61F0000, 0xD65F0000)
-                            or (word & 0xFFFFFBFF) == 0xD65F0BFF
-                        ):
+                        elif (word & 0xFC000000) == 0x14000000 or (word & 0xFFFFFC1F) in (0xD61F0000, 0xD65F0000) or (word & 0xFFFFFBFF) == 0xD65F0BFF:
                             adrp_regs.clear()
-                    pc += 4
-                    idx += 1
+                    if hit:
+                        matches.append(_inferred_ref(_format_hex_address(pc, addr_tmpl), target_text, "DATA", "mmap_arm64_scan"))
+                        if len(matches) >= limit:
+                            return matches
+                    pc, idx = pc + 4, idx + 1
             finally:
                 if words_mv is not None:
                     words_mv.release()
@@ -956,259 +490,100 @@ def scan_arm64_adrp_refs(
                     mv.release()
         return matches
 
-
-_X86_LEGACY_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3})
-_X86_1BYTE_IMM0_OPS = frozenset(
-    {
-        0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x0A, 0x0B, 0x10, 0x11, 0x12, 0x13,
-        0x18, 0x19, 0x1A, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2A, 0x2B,
-        0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3A, 0x3B, 0x63, 0x84, 0x85, 0x86,
-        0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0xD0, 0xD1, 0xD2, 0xD3,
-    }
-)
-_X86_2BYTE_IMM1_OPS = frozenset({0x70, 0xA4, 0xAC, 0xC2, 0xC4, 0xC5, 0xC6})
-_X86_2BYTE_IMM0_OPS = frozenset(
-    {
-        *range(0x10, 0x18), *range(0x28, 0x30), *range(0x40, 0x50), *range(0x51, 0x60),
-        *range(0x60, 0x70), 0x74, 0x75, 0x76, 0x7E, 0x7F, *range(0x90, 0xA0),
-        0xA3, 0xA5, 0xAB, 0xAD, 0xAF, 0xB0, 0xB1, 0xB3, 0xB6, 0xB7, 0xBB, 0xBC,
-        0xBD, 0xBE, 0xBF, 0xC0, 0xC1, 0xC7, *range(0xD0, 0x100),
-    }
-)
-_X86_VEX_0F_IMM0_OPS = frozenset(
-    {
-        *range(0x10, 0x18), *range(0x28, 0x30), *range(0x51, 0x60),
-        *range(0x60, 0x70), 0x74, 0x75, 0x76, 0x7E, 0x7F, *range(0xD0, 0x100),
-    }
-)
-_X86_CHUNK_SIZE = 65_536
-
-
 def _walk_x86_prefixes(buf: bytes | memoryview, op_start: int) -> tuple[int, bool, bool]:
-    pos = op_start
-    rex_w = False
+    pos, rex_w, has_66, legacy = op_start, False, False, 0
     if pos > 0 and 0x40 <= buf[pos - 1] <= 0x4F:
-        rex_w = bool(buf[pos - 1] & 0x08)
-        pos -= 1
-    has_66 = False
-    legacy_count = 0
-    while pos > 0 and legacy_count < 4 and buf[pos - 1] in _X86_LEGACY_PREFIXES:
-        if buf[pos - 1] == 0x66:
-            has_66 = True
-        pos -= 1
-        legacy_count += 1
+        rex_w, pos = bool(buf[pos - 1] & 0x08), pos - 1
+    while pos > 0 and legacy < 4 and buf[pos - 1] in _X86_LEGACY_PREFIXES:
+        has_66, pos, legacy = has_66 | (buf[pos - 1] == 0x66), pos - 1, legacy + 1
     return pos, has_66, rex_w
 
-
-def _decode_x86_64_ref_start(
-    buf: bytes | memoryview, disp_pos: int, needed_imm: int
-) -> tuple[int, str] | None:
+def _decode_x86_64_ref_start(buf: bytes | memoryview, disp_pos: int, needed_imm: int) -> tuple[int, str] | None:
     if disp_pos < 1:
         return None
-    prev = buf[disp_pos - 1]
+    prev, m_pos = buf[disp_pos - 1], disp_pos - 1
     if needed_imm == 0:
-        if prev == 0xE8:
-            return disp_pos - 1, "UNCONDITIONAL_CALL"
-        if prev == 0xE9:
-            return disp_pos - 1, "UNCONDITIONAL_JUMP"
+        if prev in (0xE8, 0xE9):
+            return m_pos, "UNCONDITIONAL_CALL" if prev == 0xE8 else "UNCONDITIONAL_JUMP"
         if disp_pos >= 2 and buf[disp_pos - 2] == 0x0F and 0x80 <= prev <= 0x8F:
             return disp_pos - 2, "CONDITIONAL_JUMP"
-
-    m_pos = disp_pos - 1
     if (prev & 0xC7) != 0x05:
         return None
     reg = (prev >> 3) & 0x07
-
-    # 3-byte 0F 3A / 0F 38
-    if m_pos >= 3 and buf[m_pos - 3] == 0x0F:
-        esc = buf[m_pos - 2]
-        if (esc == 0x3A and needed_imm == 1) or (esc == 0x38 and needed_imm == 0):
-            return _walk_x86_prefixes(buf, m_pos - 3)[0], "DATA"
-
-    # 3-byte VEX: C4 <b1> <b2> <op> <ModRM>
+    if m_pos >= 3 and buf[m_pos - 3] == 0x0F and ((buf[m_pos - 2] == 0x3A and needed_imm == 1) or (buf[m_pos - 2] == 0x38 and needed_imm == 0)):
+        return _walk_x86_prefixes(buf, m_pos - 3)[0], "DATA"
     if m_pos >= 4 and buf[m_pos - 4] == 0xC4:
         mmmmm, op = buf[m_pos - 3] & 0x1F, buf[m_pos - 1]
-        if (
-            (mmmmm == 3 and needed_imm == 1)
-            or (mmmmm == 2 and needed_imm == 0)
-            or (
-                mmmmm == 1
-                and (
-                    (op in _X86_2BYTE_IMM1_OPS and needed_imm == 1)
-                    or (op in _X86_VEX_0F_IMM0_OPS and needed_imm == 0)
-                )
-            )
-        ):
+        if (mmmmm == 3 and needed_imm == 1) or (mmmmm == 2 and needed_imm == 0) or (mmmmm == 1 and ((op in _X86_2BYTE_IMM1_OPS and needed_imm == 1) or (op in _X86_VEX_0F_IMM0_OPS and needed_imm == 0))):
             return m_pos - 4, "DATA"
-
-    # 2-byte VEX: C5 <b1> <op> <ModRM>
-    if m_pos >= 3 and buf[m_pos - 3] == 0xC5:
-        op = buf[m_pos - 1]
-        if (op in _X86_2BYTE_IMM1_OPS and needed_imm == 1) or (
-            op in _X86_VEX_0F_IMM0_OPS and needed_imm == 0
-        ):
-            return m_pos - 3, "DATA"
-
-    # 2-byte 0F <op2>
+    if m_pos >= 3 and buf[m_pos - 3] == 0xC5 and ((buf[m_pos - 1] in _X86_2BYTE_IMM1_OPS and needed_imm == 1) or (buf[m_pos - 1] in _X86_VEX_0F_IMM0_OPS and needed_imm == 0)):
+        return m_pos - 3, "DATA"
     if m_pos >= 2 and buf[m_pos - 2] == 0x0F:
         op2 = buf[m_pos - 1]
-        if (
-            (op2 == 0xBA and reg >= 4 and needed_imm == 1)
-            or (op2 in _X86_2BYTE_IMM1_OPS and needed_imm == 1)
-            or (op2 in _X86_2BYTE_IMM0_OPS and needed_imm == 0)
-        ):
+        if (op2 == 0xBA and reg >= 4 and needed_imm == 1) or (op2 in _X86_2BYTE_IMM1_OPS and needed_imm == 1) or (op2 in _X86_2BYTE_IMM0_OPS and needed_imm == 0):
             return _walk_x86_prefixes(buf, m_pos - 2)[0], "DATA"
-
-    # 1-byte <op>
     if m_pos >= 1:
         op = buf[m_pos - 1]
         ins_start, has_66, rex_w = _walk_x86_prefixes(buf, m_pos - 1)
         if needed_imm == 0:
             if op == 0xFF:
-                if reg in (2, 3):
-                    return ins_start, "COMPUTED_CALL"
-                if reg in (4, 5):
-                    return ins_start, "COMPUTED_JUMP"
-                if reg in (0, 1, 6):
-                    return ins_start, "DATA"
-            elif (
-                op in _X86_1BYTE_IMM0_OPS
-                or (op in (0xF6, 0xF7) and reg >= 2)
-                or (op == 0xFE and reg in (0, 1))
-                or (op == 0x8F and reg == 0)
-            ):
+                return (ins_start, "COMPUTED_CALL") if reg in (2, 3) else ((ins_start, "COMPUTED_JUMP") if reg in (4, 5) else ((ins_start, "DATA") if reg in (0, 1, 6) else None))
+            if op in _X86_1BYTE_IMM0_OPS or (op in (0xF6, 0xF7) and reg >= 2) or (op == 0xFE and reg in (0, 1)) or (op == 0x8F and reg == 0):
                 return ins_start, "DATA"
-        elif needed_imm == 1:
-            if (
-                op in (0x80, 0x83, 0xC0, 0xC1, 0x6B)
-                or (op == 0xC6 and reg == 0)
-                or (op == 0xF6 and reg in (0, 1))
-            ):
-                return ins_start, "DATA"
-        elif needed_imm in (2, 4) and needed_imm == (2 if (has_66 and not rex_w) else 4):
-            if (
-                op in (0x81, 0x69)
-                or (op == 0xC7 and reg == 0)
-                or (op == 0xF7 and reg in (0, 1))
-            ):
-                return ins_start, "DATA"
+        elif needed_imm == 1 and (op in (0x80, 0x83, 0xC0, 0xC1, 0x6B) or (op == 0xC6 and reg == 0) or (op == 0xF6 and reg in (0, 1))):
+            return ins_start, "DATA"
+        elif needed_imm in (2, 4) and needed_imm == (2 if (has_66 and not rex_w) else 4) and (op in (0x81, 0x69) or (op == 0xC7 and reg == 0) or (op == 0xF7 and reg in (0, 1))):
+            return ins_start, "DATA"
     return None
 
-
-def scan_x86_64_rip_refs(
-    mirror: MemoryMirror,
-    target_addr: int,
-    scan_start: int,
-    scan_end: int,
-    *,
-    limit: int = 100,
-) -> list[dict[str, object]] | None:
-    """在只读 mmap 镜像上扫描 x86_64 direct rel32 与 RIP-relative ModRM 引用。"""
-
+def scan_x86_64_rip_refs(mirror: MemoryMirror, target_addr: int, scan_start: int, scan_end: int, *, limit: int = 100) -> list[dict[str, object]] | None:
     with _lease_mapping(mirror) as mm:
         if mm is None or scan_start < 0 or scan_end < scan_start:
             return None
-        if limit <= 0:
+        if limit <= 0 or target_addr < scan_start - 0x80000000 or target_addr > scan_end + 0x80000000 + 16:
             return []
-        if target_addr < scan_start - 0x80000000 or target_addr > scan_end + 0x80000000 + 16:
-            return []
-
-        segments = _resolve_contiguous_segments(mirror, scan_start, scan_end + 1, extra_tail=15)
-        if segments is None:
+        if (segments := _resolve_contiguous_segments(mirror, scan_start, scan_end + 1, extra_tail=15)) is None:
             return None
-
-        addr_template = segments[0][4]
-        target_text = _format_hex_address(target_addr, addr_template)
-        matches: list[dict[str, object]] = []
-        seen_starts: set[int] = set()
-
+        addr_tmpl, matches, seen = segments[0][4], [], set()
+        target_text = _format_hex_address(target_addr, addr_tmpl)
         for seg_pc_start, file_start, file_end, read_end, _ in segments:
-            buf = mm[file_start:read_end]
-            buf_len = len(buf)
-            if buf_len < 5:
+            if (buf_len := len(buf := mm[file_start:read_end])) < 5:
                 continue
-            max_disp_pos = min(buf_len - 4, (file_end - file_start) + 11)
-            for chunk_lo in range(1, max_disp_pos + 1, _X86_CHUNK_SIZE):
-                chunk_hi = min(chunk_lo + _X86_CHUNK_SIZE, max_disp_pos + 1)
-                disp_min = max(target_addr - (seg_pc_start + chunk_hi + 7), -0x80000000)
-                disp_max = min(target_addr - (seg_pc_start + chunk_lo + 4), 0x7FFFFFFF)
-                if disp_min > disp_max:
+            max_disp = min(buf_len - 4, (file_end - file_start) + 11)
+            for chunk_lo in range(1, max_disp + 1, _X86_CHUNK_SIZE):
+                chunk_hi = min(chunk_lo + _X86_CHUNK_SIZE, max_disp + 1)
+                d_min, d_max = max(target_addr - (seg_pc_start + chunk_hi + 7), -0x80000000), min(target_addr - (seg_pc_start + chunk_lo + 4), 0x7FFFFFFF)
+                if d_min > d_max:
                     continue
-                candidate_offsets: list[int] = []
-                search_start, search_end = chunk_lo + 2, chunk_hi + 3
-                for hi16 in range(disp_min >> 16, (disp_max >> 16) + 1):
-                    needle = struct.pack("<H", hi16 & 0xFFFF)
-                    pos = search_start
-                    while (found := buf.find(needle, pos, search_end)) >= 0:
-                        candidate_offsets.append(found - 2)
+                cands: list[int] = []
+                for hi16 in range(d_min >> 16, (d_max >> 16) + 1):
+                    needle, pos = struct.pack("<H", hi16 & 0xFFFF), chunk_lo + 2
+                    while (found := buf.find(needle, pos, chunk_hi + 3)) >= 0:
+                        cands.append(found - 2)
                         pos = found + 1
-                if not candidate_offsets:
-                    continue
-                candidate_offsets.sort()
-                for d in candidate_offsets:
-                    disp32 = struct.unpack_from("<i", buf, d)[0]
-                    needed_imm = target_addr - disp32 - (seg_pc_start + d + 4)
-                    if needed_imm not in (0, 1, 2, 4) or d + 4 + needed_imm > buf_len:
-                        continue
-                    decoded = _decode_x86_64_ref_start(buf, d, needed_imm)
-                    if decoded is None:
-                        continue
-                    ins_off, ref_type = decoded
-                    ins_pc = seg_pc_start + ins_off
-                    if ins_pc < scan_start or ins_pc > scan_end or ins_pc in seen_starts:
-                        continue
-                    seen_starts.add(ins_pc)
-                    matches.append(
-                        _inferred_ref(
-                            _format_hex_address(ins_pc, addr_template),
-                            target_text,
-                            ref_type,
-                            "mmap_x86_64_scan",
-                        )
-                    )
-                    if len(matches) >= limit:
-                        return matches
+                for d in sorted(cands):
+                    needed = target_addr - struct.unpack_from("<i", buf, d)[0] - (seg_pc_start + d + 4)
+                    if needed in (0, 1, 2, 4) and d + 4 + needed <= buf_len and (dec := _decode_x86_64_ref_start(buf, d, needed)) is not None and scan_start <= (ins_pc := seg_pc_start + dec[0]) <= scan_end and ins_pc not in seen:
+                        seen.add(ins_pc)
+                        matches.append(_inferred_ref(_format_hex_address(ins_pc, addr_tmpl), target_text, dec[1], "mmap_x86_64_scan"))
+                        if len(matches) >= limit:
+                            return matches
         return matches
 
-
-def scan_x86_32_abs_refs(
-    mirror: MemoryMirror,
-    target_addr: int,
-    scan_start: int,
-    scan_end: int,
-    *,
-    limit: int = 100,
-) -> list[dict[str, object]] | None:
-    """在只读 mmap 镜像上用 bytes.find 扫描 x86-32 4 字节小端绝对地址引用。"""
-
+def scan_x86_32_abs_refs(mirror: MemoryMirror, target_addr: int, scan_start: int, scan_end: int, *, limit: int = 100) -> list[dict[str, object]] | None:
     with _lease_mapping(mirror) as mm:
         if mm is None or scan_start < 0 or scan_end < scan_start:
             return None
         if limit <= 0 or target_addr < 0 or target_addr > 0xFFFFFFFF:
             return []
-
-        segments = _resolve_contiguous_segments(mirror, scan_start, scan_end + 1, extra_tail=3)
-        if segments is None:
+        if (segments := _resolve_contiguous_segments(mirror, scan_start, scan_end + 1, extra_tail=3)) is None:
             return None
-
-        addr_template = segments[0][4]
-        target_text = _format_hex_address(target_addr, addr_template)
-        needle = struct.pack("<I", target_addr)
-        matches: list[dict[str, object]] = []
-
+        addr_tmpl, needle, matches = segments[0][4], struct.pack("<I", target_addr), []
+        target_text = _format_hex_address(target_addr, addr_tmpl)
         for seg_pc_start, file_start, file_end, read_end, _ in segments:
             cursor = file_start
-            while (found := mm.find(needle, cursor, read_end)) >= 0:
-                if found >= file_end:
-                    break
-                matches.append(
-                    _inferred_ref(
-                        _format_hex_address(seg_pc_start + (found - file_start), addr_template),
-                        target_text,
-                        "DATA",
-                        "mmap_x86_32_scan",
-                    )
-                )
+            while (found := mm.find(needle, cursor, read_end)) >= 0 and found < file_end:
+                matches.append(_inferred_ref(_format_hex_address(seg_pc_start + (found - file_start), addr_tmpl), target_text, "DATA", "mmap_x86_32_scan"))
                 if len(matches) >= limit:
                     return matches
                 cursor = found + 1

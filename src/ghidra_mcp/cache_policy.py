@@ -1,9 +1,9 @@
 """面向超大型目标的全局缓存过期与超量治理策略。"""
-
 from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 import logging
 import os
@@ -18,23 +18,18 @@ from .hardware import detect_hardware_profile
 
 _LOGGER = logging.getLogger(__name__)
 
-
 def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
+    if (raw := os.environ.get(name)) is None or not raw.strip():
         return default
     try:
         value = int(raw.strip())
     except ValueError:
         _LOGGER.warning("环境变量 %s=%r 不是合法整数，使用默认值 %d", name, raw, default)
         return default
-    if value < minimum or value > maximum:
-        _LOGGER.warning(
-            "环境变量 %s=%d 超出范围 [%d, %d]，已钳制", name, value, minimum, maximum
-        )
+    if not minimum <= value <= maximum:
+        _LOGGER.warning("环境变量 %s=%d 超出范围 [%d, %d]，已钳制", name, value, minimum, maximum)
         return max(minimum, min(maximum, value))
     return value
-
 
 @dataclass(frozen=True, slots=True)
 class CacheLimits:
@@ -47,45 +42,23 @@ class CacheLimits:
     disk_min_free_gb: int = 10
     max_open_programs: int = 8
     program_idle_seconds: int = 1800
-
     @classmethod
-    def from_env(cls) -> "CacheLimits":
+    def from_env(cls) -> CacheLimits:
         p = detect_hardware_profile()
-        default_max_programs = max(4, min(16, int(p.memory_gib // 4)))
-        return cls(
-            decompiler_pool_max=_env_int(
-                "GHIDRA_MCP_DECOMPILER_POOL_MAX", p.decompiler_live_limit, minimum=1, maximum=64
-            ),
-            decompiler_idle_seconds=_env_int(
-                "GHIDRA_MCP_DECOMPILER_IDLE_SECONDS", 120, minimum=10, maximum=86400
-            ),
-            decompiler_max_uses=_env_int(
-                "GHIDRA_MCP_DECOMPILER_MAX_USES", 200, minimum=0, maximum=100000
-            ),
-            artifact_cache_max_mb=_env_int(
-                "GHIDRA_MCP_CACHE_MAX_MB", p.artifact_cache_max_mb, minimum=64, maximum=65536
-            ),
-            artifact_idle_seconds=_env_int(
-                "GHIDRA_MCP_CACHE_IDLE_SECONDS", 1800, minimum=30, maximum=86400
-            ),
-            disk_index_max_gb=_env_int(
-                "GHIDRA_MCP_INDEX_MAX_GB", p.disk_index_max_gb, minimum=1, maximum=10000
-            ),
-            disk_min_free_gb=_env_int(
-                "GHIDRA_MCP_DISK_MIN_FREE_GB", p.disk_min_free_gb, minimum=1, maximum=1000
-            ),
-            max_open_programs=_env_int(
-                "GHIDRA_MCP_MAX_OPEN_PROGRAMS", default_max_programs, minimum=0, maximum=256
-            ),
-            program_idle_seconds=_env_int(
-                "GHIDRA_MCP_PROGRAM_IDLE_SECONDS", 1800, minimum=0, maximum=86400
-            ),
+        specs = (
+            ("decompiler_pool_max", "GHIDRA_MCP_DECOMPILER_POOL_MAX", p.decompiler_live_limit, 1, 64),
+            ("decompiler_idle_seconds", "GHIDRA_MCP_DECOMPILER_IDLE_SECONDS", 120, 10, 86400),
+            ("decompiler_max_uses", "GHIDRA_MCP_DECOMPILER_MAX_USES", 200, 0, 100000),
+            ("artifact_cache_max_mb", "GHIDRA_MCP_CACHE_MAX_MB", p.artifact_cache_max_mb, 64, 65536),
+            ("artifact_idle_seconds", "GHIDRA_MCP_CACHE_IDLE_SECONDS", 1800, 30, 86400),
+            ("disk_index_max_gb", "GHIDRA_MCP_INDEX_MAX_GB", p.disk_index_max_gb, 1, 10000),
+            ("disk_min_free_gb", "GHIDRA_MCP_DISK_MIN_FREE_GB", p.disk_min_free_gb, 1, 1000),
+            ("max_open_programs", "GHIDRA_MCP_MAX_OPEN_PROGRAMS", max(4, min(16, int(p.memory_gib // 4))), 0, 256),
+            ("program_idle_seconds", "GHIDRA_MCP_PROGRAM_IDLE_SECONDS", 1800, 0, 86400),
         )
-
+        return cls(**{f: _env_int(env, d, minimum=lo, maximum=hi) for f, env, d, lo, hi in specs})
 
 def estimate_bytes(obj: Any, *, _depth: int = 0) -> int:
-    """快速估算只读缓存对象的内存占用（采样估算大容器，避免遍历百万对象耗时）。"""
-
     if obj is None:
         return 16
     if isinstance(obj, (bytes, bytearray, memoryview)):
@@ -97,26 +70,18 @@ def estimate_bytes(obj: Any, *, _depth: int = 0) -> int:
     if _depth >= 3:
         return sys.getsizeof(obj)
     if isinstance(obj, (list, tuple)):
-        n, base = len(obj), sys.getsizeof(obj)
-        if n == 0:
-            return base
-        sample_count = min(n, 16)
-        step = max(1, n // sample_count)
-        sampled = [estimate_bytes(obj[i], _depth=_depth + 1) for i in range(0, n, step)][:sample_count]
-        return int(base + (sum(sampled) / len(sampled)) * n)
+        if not (n := len(obj)):
+            return sys.getsizeof(obj)
+        sc = min(n, 16)
+        sampled = [estimate_bytes(obj[i], _depth=_depth + 1) for i in range(0, n, max(1, n // sc))][:sc]
+        return int(sys.getsizeof(obj) + (sum(sampled) / len(sampled)) * n)
     if isinstance(obj, dict):
-        n, base = len(obj), sys.getsizeof(obj)
-        if n == 0:
-            return base
-        sample_count = min(n, 16)
-        total = 0
-        for idx, (k, v) in enumerate(obj.items()):
-            if idx >= sample_count:
-                break
-            total += estimate_bytes(k, _depth=_depth + 1) + estimate_bytes(v, _depth=_depth + 1)
-        return int(base + (total / sample_count) * n)
+        if not (n := len(obj)):
+            return sys.getsizeof(obj)
+        sc = min(n, 16)
+        total = sum(estimate_bytes(k, _depth=_depth + 1) + estimate_bytes(v, _depth=_depth + 1) for _, (k, v) in zip(range(sc), obj.items(), strict=False))
+        return int(sys.getsizeof(obj) + (total / sc) * n)
     return max(256, sys.getsizeof(obj))
-
 
 @dataclass(slots=True)
 class _PooledDecompiler:
@@ -124,80 +89,48 @@ class _PooledDecompiler:
     decompiler: Any
     last_used: float
 
-
 class GlobalDecompilerPool:
     """跨程序全局有界 DecompInterface 池：总存活上限 + LRU 驱逐 + 空闲 TTL 回收。"""
-
-    def __init__(
-        self,
-        *,
-        max_total: int | None = None,
-        idle_seconds: float = 120.0,
-        max_uses: int = 200,
-    ) -> None:
-        resolved_max = (
-            detect_hardware_profile().decompiler_live_limit
-            if max_total is None
-            else int(max_total)
-        )
-        self._max_total = max(1, resolved_max)
-        self._idle_seconds = max(1.0, float(idle_seconds))
-        self._max_uses = max(0, int(max_uses))
+    def __init__(self, *, max_total: int | None = None, idle_seconds: float = 120.0, max_uses: int = 200) -> None:
+        self._max_total = max(1, detect_hardware_profile().decompiler_live_limit if max_total is None else int(max_total))
+        self._idle_seconds, self._max_uses = max(1.0, float(idle_seconds)), max(0, int(max_uses))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._in_use = 0
+        self._in_use, self._next_id = 0, 1
         self._idle: OrderedDict[int, _PooledDecompiler] = OrderedDict()
         self._by_key: dict[tuple[str, int | None], list[int]] = {}
         self._use_counts: dict[int, int] = {}
-        self._next_id = 1
-        self._hits = 0
-        self._misses = 0
-        self._evictions = 0
-        self._recycled = 0
-        self._stop_event = threading.Event()
-        self._reaper: threading.Thread | None = None
-
+        self._hits = self._misses = self._evictions = self._recycled = 0
+        self._stop_event, self._reaper = threading.Event(), None
     def start_reaper(self, *, interval_seconds: float = 30.0) -> None:
         with self._lock:
             if self._reaper is not None and self._reaper.is_alive():
                 return
             self._stop_event.clear()
-
             def _loop() -> None:
                 while not self._stop_event.wait(interval_seconds):
                     self.reap_expired()
-
-            self._reaper = threading.Thread(
-                target=_loop, name="ghidra-mcp-decompiler-reaper", daemon=True
-            )
+            self._reaper = threading.Thread(target=_loop, name="ghidra-mcp-decompiler-reaper", daemon=True)
             self._reaper.start()
-
     def stop_reaper(self) -> None:
         self._stop_event.set()
-
     def _safe_dispose(self, instances: Iterable[Any]) -> None:
         for decompiler in instances:
             try:
                 decompiler.dispose()
             except Exception:
                 _LOGGER.warning("释放池化 DecompInterface 失败", exc_info=True)
-
     def _unlink_idle_locked(self, entry_id: int, entry: _PooledDecompiler) -> Any:
-        bucket = self._by_key.get(entry.key)
-        if bucket is not None:
-            try:
+        if (bucket := self._by_key.get(entry.key)) is not None:
+            with suppress(ValueError):
                 bucket.remove(entry_id)
-            except ValueError:
-                pass
             if not bucket:
                 self._by_key.pop(entry.key, None)
         self._use_counts.pop(id(entry.decompiler), None)
         self._evictions += 1
         return entry.decompiler
-
     def _pop_expired_locked(self, now: float) -> list[Any]:
-        expired: list[Any] = []
-        cutoff = now - self._idle_seconds
+        expired, cutoff = [], now - self._idle_seconds
         while self._idle:
             entry_id, entry = next(iter(self._idle.items()))
             if entry.last_used > cutoff:
@@ -205,112 +138,62 @@ class GlobalDecompilerPool:
             self._idle.pop(entry_id)
             expired.append(self._unlink_idle_locked(entry_id, entry))
         return expired
-
-    def _evict_oldest_idle_locked(self) -> Any | None:
-        if not self._idle:
-            return None
-        oldest_id, oldest = self._idle.popitem(last=False)
-        return self._unlink_idle_locked(oldest_id, oldest)
-
+    def _evict_for_capacity_locked(self, to_dispose: list[Any]) -> None:
+        while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
+            to_dispose.append(self._unlink_idle_locked(*self._idle.popitem(last=False)))
     def reap_expired(self, *, now: float | None = None) -> int:
-        ts = monotonic() if now is None else now
         with self._cond:
-            expired = self._pop_expired_locked(ts)
-            if expired:
+            if expired := self._pop_expired_locked(monotonic() if now is None else now):
                 self._cond.notify_all()
         if expired:
             self._safe_dispose(expired)
             _LOGGER.info("空闲 TTL 回收 %d 个 DecompInterface 子进程", len(expired))
         return len(expired)
-
-    def checkout(
-        self,
-        program_id: str,
-        max_instructions: int | None = None,
-        *,
-        now: float | None = None,
-        timeout: float | None = None,
-    ) -> Any | None:
-        key = (program_id, max_instructions)
-        deadline = None if timeout is None else (monotonic() + max(0.0, float(timeout)))
-        to_dispose: list[Any] = []
-        chosen: Any | None = None
+    def checkout(self, program_id: str, max_instructions: int | None = None, *, now: float | None = None, timeout: float | None = None) -> Any | None:
+        key, deadline, to_dispose, chosen = (program_id, max_instructions), (None if timeout is None else monotonic() + max(0.0, float(timeout))), [], None
         with self._cond:
             while True:
                 to_dispose.extend(self._pop_expired_locked(monotonic() if now is None else now))
                 bucket = self._by_key.get(key)
                 while bucket:
-                    entry = self._idle.pop(bucket.pop(), None)
-                    if entry is not None:
+                    if (entry := self._idle.pop(bucket.pop(), None)) is not None:
                         chosen = entry.decompiler
                         break
                 if bucket is not None and not bucket:
                     self._by_key.pop(key, None)
                 if chosen is not None:
-                    self._in_use += 1
-                    self._hits += 1
+                    self._in_use, self._hits = self._in_use + 1, self._hits + 1
                     break
-
-                while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
-                    evicted = self._evict_oldest_idle_locked()
-                    if evicted is not None:
-                        to_dispose.append(evicted)
-
+                self._evict_for_capacity_locked(to_dispose)
                 if (self._in_use + len(self._idle)) < self._max_total:
-                    self._in_use += 1
-                    self._misses += 1
+                    self._in_use, self._misses = self._in_use + 1, self._misses + 1
                     break
-
                 if deadline is not None:
-                    remaining = deadline - monotonic()
-                    if remaining <= 0:
+                    if (rem := deadline - monotonic()) <= 0:
                         if to_dispose:
                             self._cond.notify_all()
-                        raise TimeoutError(
-                            f"Decompiler pool exhausted (max_total={self._max_total}, in_use={self._in_use})"
-                        )
-                    self._cond.wait(timeout=remaining)
+                        raise TimeoutError(f"Decompiler pool exhausted (max_total={self._max_total}, in_use={self._in_use})")
+                    self._cond.wait(timeout=rem)
                 else:
                     self._cond.wait()
         if to_dispose:
             self._safe_dispose(to_dispose)
         return chosen
-
-    def _put_idle(
-        self,
-        program_id: str,
-        max_instructions: int | None,
-        decompiler: Any,
-        *,
-        decrement_in_use: bool,
-        now: float | None = None,
-    ) -> bool:
-        ts = monotonic() if now is None else now
-        key = (program_id, max_instructions)
-        to_dispose: list[Any] = []
-        accepted = False
+    def _put_idle(self, program_id: str, max_instructions: int | None, decompiler: Any, *, decrement_in_use: bool, now: float | None = None) -> bool:
+        ts, key, to_dispose, accepted = (monotonic() if now is None else now), (program_id, max_instructions), [], False
         with self._cond:
             to_dispose.extend(self._pop_expired_locked(ts))
             if decrement_in_use and self._in_use > 0:
                 self._in_use -= 1
-            recycle = False
-            uses = 0
-            if decrement_in_use:
-                uses = self._use_counts.get(id(decompiler), 0) + 1
-                if self._max_uses > 0 and uses >= self._max_uses:
-                    recycle = True
-            if recycle:
+            uses = (self._use_counts.get(id(decompiler), 0) + 1) if decrement_in_use else 0
+            if decrement_in_use and self._max_uses > 0 and uses >= self._max_uses:
                 self._use_counts.pop(id(decompiler), None)
                 self._recycled += 1
                 to_dispose.append(decompiler)
             else:
-                while self._idle and (self._in_use + len(self._idle)) >= self._max_total:
-                    evicted = self._evict_oldest_idle_locked()
-                    if evicted is not None:
-                        to_dispose.append(evicted)
+                self._evict_for_capacity_locked(to_dispose)
                 if (self._in_use + len(self._idle)) < self._max_total:
-                    entry_id = self._next_id
-                    self._next_id += 1
+                    entry_id, self._next_id = self._next_id, self._next_id + 1
                     self._idle[entry_id] = _PooledDecompiler(key, decompiler, ts)
                     self._by_key.setdefault(key, []).append(entry_id)
                     if decrement_in_use:
@@ -324,33 +207,10 @@ class GlobalDecompilerPool:
         if to_dispose:
             self._safe_dispose(to_dispose)
         return accepted
-
-    def checkin(
-        self,
-        program_id: str,
-        max_instructions: int | None,
-        decompiler: Any,
-        *,
-        now: float | None = None,
-    ) -> bool:
-        return self._put_idle(
-            program_id, max_instructions, decompiler, decrement_in_use=True, now=now
-        )
-
-    def return_idle(
-        self,
-        program_id: str,
-        max_instructions: int | None,
-        decompiler: Any,
-        *,
-        now: float | None = None,
-    ) -> bool:
-        """将未借出的空闲实例（如 flushCache 后）放回空闲池，不扣减 _in_use 计数。"""
-
-        return self._put_idle(
-            program_id, max_instructions, decompiler, decrement_in_use=False, now=now
-        )
-
+    def checkin(self, program_id: str, max_instructions: int | None, decompiler: Any, *, now: float | None = None) -> bool:
+        return self._put_idle(program_id, max_instructions, decompiler, decrement_in_use=True, now=now)
+    def return_idle(self, program_id: str, max_instructions: int | None, decompiler: Any, *, now: float | None = None) -> bool:
+        return self._put_idle(program_id, max_instructions, decompiler, decrement_in_use=False, now=now)
     def release_slot(self, decompiler: Any | None = None) -> None:
         with self._cond:
             if decompiler is not None:
@@ -360,14 +220,12 @@ class GlobalDecompilerPool:
             self._cond.notify_all()
         if decompiler is not None:
             self._safe_dispose((decompiler,))
-
     def dispose_program(self, program_id: str) -> int:
         to_dispose: list[Any] = []
         with self._cond:
             for key in [k for k in self._by_key if k[0] == program_id]:
-                for entry_id in self._by_key.pop(key, []):
-                    entry = self._idle.pop(entry_id, None)
-                    if entry is not None:
+                for eid in self._by_key.pop(key, []):
+                    if (entry := self._idle.pop(eid, None)) is not None:
                         self._use_counts.pop(id(entry.decompiler), None)
                         to_dispose.append(entry.decompiler)
             if to_dispose:
@@ -375,11 +233,10 @@ class GlobalDecompilerPool:
         if to_dispose:
             self._safe_dispose(to_dispose)
         return len(to_dispose)
-
     def dispose_all(self) -> int:
         self.stop_reaper()
         with self._cond:
-            to_dispose = [entry.decompiler for entry in self._idle.values()]
+            to_dispose = [e.decompiler for e in self._idle.values()]
             self._idle.clear()
             self._by_key.clear()
             self._use_counts.clear()
@@ -387,23 +244,10 @@ class GlobalDecompilerPool:
         if to_dispose:
             self._safe_dispose(to_dispose)
         return len(to_dispose)
-
     def stats(self) -> dict[str, int]:
         with self._lock:
-            idle_count = len(self._idle)
-            return {
-                "idle": idle_count,
-                "in_use": self._in_use,
-                "live": self._in_use + idle_count,
-                "max_total": self._max_total,
-                "idle_seconds": int(self._idle_seconds),
-                "max_uses": self._max_uses,
-                "hits": self._hits,
-                "misses": self._misses,
-                "evictions": self._evictions,
-                "recycled": self._recycled,
-            }
-
+            idle = len(self._idle)
+            return {"idle": idle, "in_use": self._in_use, "live": self._in_use + idle, "max_total": self._max_total, "idle_seconds": int(self._idle_seconds), "max_uses": self._max_uses, "hits": self._hits, "misses": self._misses, "evictions": self._evictions, "recycled": self._recycled}
 
 @dataclass(slots=True)
 class _ArtifactEntry:
@@ -411,20 +255,12 @@ class _ArtifactEntry:
     size_bytes: int
     last_used: float
 
-
 class BoundedArtifactCache:
     """带全局字节预算 LRU + 空闲 TTL 的只读对象缓存。"""
-
     def __init__(self, *, max_bytes: int, idle_seconds: float = 1800.0) -> None:
-        self._max_bytes = max(1024 * 1024, int(max_bytes))
-        self._idle_seconds = max(1.0, float(idle_seconds))
-        self._lock = threading.Lock()
+        self._max_bytes, self._idle_seconds, self._lock = max(1024 * 1024, int(max_bytes)), max(1.0, float(idle_seconds)), threading.Lock()
         self._entries: OrderedDict[tuple[str, str], _ArtifactEntry] = OrderedDict()
-        self._used_bytes = 0
-        self._hits = 0
-        self._misses = 0
-        self._evictions = 0
-
+        self._used_bytes = self._hits = self._misses = self._evictions = 0
     def _evict_expired_locked(self, now: float) -> None:
         cutoff = now - self._idle_seconds
         while self._entries:
@@ -434,157 +270,95 @@ class BoundedArtifactCache:
             self._entries.pop(key)
             self._used_bytes -= entry.size_bytes
             self._evictions += 1
-
     def _drop_keys_locked(self, keys: Iterable[tuple[str, str]]) -> None:
         for key in keys:
-            existing = self._entries.pop(key, None)
-            if existing is not None:
-                self._used_bytes -= existing.size_bytes
-
+            if (ex := self._entries.pop(key, None)) is not None:
+                self._used_bytes -= ex.size_bytes
     def get(self, key: tuple[str, str], *, now: float | None = None) -> tuple[bool, Any]:
         ts = monotonic() if now is None else now
         with self._lock:
             self._evict_expired_locked(ts)
-            entry = self._entries.get(key)
-            if entry is None:
+            if (entry := self._entries.get(key)) is None:
                 self._misses += 1
                 return False, None
             entry.last_used = ts
             self._entries.move_to_end(key)
             self._hits += 1
             return True, entry.value
-
-    def put(
-        self,
-        key: tuple[str, str],
-        value: Any,
-        *,
-        size_bytes: int | None = None,
-        now: float | None = None,
-    ) -> bool:
-        ts = monotonic() if now is None else now
-        size = estimate_bytes(value) if size_bytes is None else max(0, int(size_bytes))
+    def put(self, key: tuple[str, str], value: Any, *, size_bytes: int | None = None, now: float | None = None) -> bool:
+        ts, size = (monotonic() if now is None else now), (estimate_bytes(value) if size_bytes is None else max(0, int(size_bytes)))
         if size > self._max_bytes:
             return False
         with self._lock:
             self._evict_expired_locked(ts)
             self._drop_keys_locked((key,))
             while self._entries and self._used_bytes + size > self._max_bytes:
-                _, evicted = self._entries.popitem(last=False)
-                self._used_bytes -= evicted.size_bytes
+                self._used_bytes -= self._entries.popitem(last=False)[1].size_bytes
                 self._evictions += 1
             self._entries[key] = _ArtifactEntry(value, size, ts)
             self._used_bytes += size
         return True
-
     def __contains__(self, key: object) -> bool:
         with self._lock:
             return key in self._entries
-
     def pop_key(self, key: tuple[str, str]) -> None:
         with self._lock:
             self._drop_keys_locked((key,))
-
     def clear_prefix(self, program_id: str, prefix: str) -> None:
         with self._lock:
-            self._drop_keys_locked(
-                [k for k in self._entries if k[0] == program_id and k[1].startswith(prefix)]
-            )
-
+            self._drop_keys_locked([k for k in self._entries if k[0] == program_id and k[1].startswith(prefix)])
     def clear_program(self, program_id: str) -> None:
         with self._lock:
             self._drop_keys_locked([k for k in self._entries if k[0] == program_id])
-
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "entries": len(self._entries),
-                "used_mb": round(self._used_bytes / (1024 * 1024), 2),
-                "max_mb": round(self._max_bytes / (1024 * 1024), 2),
-                "hits": self._hits,
-                "misses": self._misses,
-                "evictions": self._evictions,
-            }
-
+            return {"entries": len(self._entries), "used_mb": round(self._used_bytes / (1024 * 1024), 2), "max_mb": round(self._max_bytes / (1024 * 1024), 2), "hits": self._hits, "misses": self._misses, "evictions": self._evictions}
 
 class DiskCacheBudget:
     """管理持久化 SQLite 索引与 mmap 内存镜像的磁盘总量上限 + 最小剩余空间双阈值 LRU。"""
-
     _TOUCH_THROTTLE_SECONDS = 60.0
-    _PATTERNS = (
-        "*.mcp_index.sqlite3",
-        "*.mcp_decomp.sqlite3",
-        "*.mcp_mem.bin",
-        "*.mcp_xrefs.bin",
-        "*.mcp_seeds.json",
-    )
-
-    def __init__(
-        self,
-        root_dir: Path | None,
-        *,
-        max_bytes: int = 50 * 1024 * 1024 * 1024,
-        min_free_bytes: int = 10 * 1024 * 1024 * 1024,
-    ) -> None:
-        self._root_dir = root_dir
-        self._max_bytes = max(64 * 1024 * 1024, int(max_bytes))
-        self._min_free_bytes = max(0, int(min_free_bytes))
-        self._lock = threading.Lock()
-        self._last_touch: dict[str, float] = {}
-        self._evictions = 0
-
+    _PATTERNS = ("*.mcp_index.sqlite3", "*.mcp_decomp.sqlite3", "*.mcp_mem.bin", "*.mcp_xrefs.bin", "*.mcp_seeds.json")
+    def __init__(self, root_dir: Path | None, *, max_bytes: int = 50 * 1024 * 1024 * 1024, min_free_bytes: int = 10 * 1024 * 1024 * 1024) -> None:
+        self._root_dir, self._max_bytes, self._min_free_bytes = root_dir, max(64 * 1024 * 1024, int(max_bytes)), max(0, int(min_free_bytes))
+        self._lock, self._last_touch, self._evictions = threading.Lock(), {}, 0
     def touch(self, path: Path) -> None:
-        now = monotonic()
-        key = str(path)
+        now, key = monotonic(), str(path)
         with self._lock:
             if now - self._last_touch.get(key, 0.0) < self._TOUCH_THROTTLE_SECONDS:
                 return
             self._last_touch[key] = now
-        try:
+        with suppress(OSError):
             os.utime(path, None)
-        except OSError:
-            pass
-
     @staticmethod
     def _group_files(primary: Path) -> list[Path]:
         text = str(primary)
-        if text.endswith(".mcp_index.sqlite3") or text.endswith(".mcp_decomp.sqlite3"):
+        if text.endswith((".mcp_index.sqlite3", ".mcp_decomp.sqlite3")):
             return [primary, Path(f"{text}-wal"), Path(f"{text}-shm")]
-        if text.endswith(".mcp_mem.bin"):
-            return [primary, Path(text.removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")]
-        return [primary]
-
+        return [primary, Path(text.removesuffix(".mcp_mem.bin") + ".mcp_mem.meta.json")] if text.endswith(".mcp_mem.bin") else [primary]
+    def _free_bytes(self, fallback: int) -> int:
+        try:
+            assert self._root_dir is not None
+            return shutil.disk_usage(self._root_dir).free
+        except OSError:
+            return fallback
     def _scan_groups(self) -> list[tuple[float, int, Path, list[Path]]]:
         if self._root_dir is None or not self._root_dir.is_dir():
             return []
         groups: list[tuple[float, int, Path, list[Path]]] = []
         for pattern in self._PATTERNS:
             for primary in self._root_dir.glob(pattern):
-                if not primary.is_file():
-                    continue
-                files = [p for p in self._group_files(primary) if p.is_file()]
-                try:
-                    groups.append(
-                        (primary.stat().st_mtime, sum(p.stat().st_size for p in files), primary, files)
-                    )
-                except OSError:
-                    continue
-        groups.sort(key=lambda item: item[0])
-        return groups
-
+                if primary.is_file():
+                    files = [p for p in self._group_files(primary) if p.is_file()]
+                    with suppress(OSError):
+                        groups.append((primary.stat().st_mtime, sum(p.stat().st_size for p in files), primary, files))
+        return sorted(groups, key=lambda item: item[0])
     def enforce(self, *, protected: Iterable[Path] = ()) -> int:
         if self._root_dir is None or not self._root_dir.is_dir():
             return 0
-        protected_resolved = {p.resolve() for p in protected}
-        evicted_groups = 0
+        protected_resolved, evicted_groups = {p.resolve() for p in protected}, 0
         with self._lock:
             groups = self._scan_groups()
-            total_used = sum(size for _, size, _, _ in groups)
-            try:
-                free_bytes = shutil.disk_usage(self._root_dir).free
-            except OSError:
-                free_bytes = self._min_free_bytes + 1
-
+            total_used, free_bytes = sum(s for _, s, _, _ in groups), self._free_bytes(self._min_free_bytes + 1)
             for _, size, primary, files in groups:
                 if total_used <= self._max_bytes and free_bytes >= self._min_free_bytes:
                     break
@@ -592,41 +366,16 @@ class DiskCacheBudget:
                     continue
                 removed_any = False
                 for candidate in files:
-                    try:
+                    with suppress(OSError):
                         candidate.unlink(missing_ok=True)
                         removed_any = True
-                    except OSError:
-                        pass
                 if removed_any:
-                    total_used = max(0, total_used - size)
-                    free_bytes += size
-                    evicted_groups += 1
-                    self._evictions += 1
-                    _LOGGER.info(
-                        "磁盘缓存配额 LRU 淘汰 %s（释放 %.1f MB）",
-                        primary.name,
-                        size / (1024 * 1024),
-                    )
+                    total_used, free_bytes, evicted_groups, self._evictions = max(0, total_used - size), free_bytes + size, evicted_groups + 1, self._evictions + 1
+                    _LOGGER.info("磁盘缓存配额 LRU 淘汰 %s（释放 %.1f MB）", primary.name, size / (1024 * 1024))
         return evicted_groups
-
     def stats(self) -> dict[str, Any]:
-        base = {
-            "max_gb": round(self._max_bytes / (1024**3), 2),
-            "min_free_gb": round(self._min_free_bytes / (1024**3), 2),
-            "evictions": self._evictions,
-        }
+        base = {"max_gb": round(self._max_bytes / (1024**3), 2), "min_free_gb": round(self._min_free_bytes / (1024**3), 2), "evictions": self._evictions}
         if self._root_dir is None or not self._root_dir.is_dir():
             return {"enabled": False, "used_gb": 0.0, "free_gb": 0.0, **base}
         groups = self._scan_groups()
-        total_used = sum(size for _, size, _, _ in groups)
-        try:
-            free_bytes = shutil.disk_usage(self._root_dir).free
-        except OSError:
-            free_bytes = 0
-        return {
-            "enabled": True,
-            "files": len(groups),
-            "used_gb": round(total_used / (1024**3), 3),
-            "free_gb": round(free_bytes / (1024**3), 2),
-            **base,
-        }
+        return {"enabled": True, "files": len(groups), "used_gb": round(sum(s for _, s, _, _ in groups) / (1024**3), 3), "free_gb": round(self._free_bytes(0) / (1024**3), 2), **base}

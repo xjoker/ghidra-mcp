@@ -1,15 +1,9 @@
-"""跨程序二进制差异引擎（Java 单次 JNI 快照 + 零双锁四阶段匹配与排序）。
-
-严格锁纪律：
-- ``extract_snapshot`` 仅在单程序 ``program_locks.hold_read(program_id)`` 内提取特征并立即释放锁；
-- ``diff_programs`` 顺序提取 ``old`` 与 ``new`` 快照，绝不同时持有两把程序锁（零双锁死锁风险）。
-"""
-
+"""跨程序二进制差异引擎（Java 单次 JNI 快照 + 零双锁四阶段匹配与排序）。"""
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -23,34 +17,16 @@ from typing import Any
 from . import search_index
 from .tools.navigation import ToolInputError
 
-MAX_SNAPSHOT_FUNCTIONS = 200_000
-MAX_HUB_DEGREE = 64
-MAX_FUZZY_BUCKET = 200
-MAX_PROPAGATION_WAVES = 6
-FUZZY_SIZE_TOLERANCE = 0.25
-FUZZY_JACCARD_THRESHOLD = 0.5
-CALL_GRAPH_SIZE_TOLERANCE = 0.35
-
-_AUTO_NAME_RE = re.compile(
-    r"^(?:thunk_|j_)?(?:FUN|sub|LAB|DAT|EXT_FUN)_[0-9a-fA-F]+$",
-    re.IGNORECASE,
-)
-
+MAX_SNAPSHOT_FUNCTIONS, MAX_HUB_DEGREE, MAX_FUZZY_BUCKET, MAX_PROPAGATION_WAVES = 200_000, 64, 200, 6
+FUZZY_SIZE_TOLERANCE, FUZZY_JACCARD_THRESHOLD, CALL_GRAPH_SIZE_TOLERANCE = 0.25, 0.5, 0.35
+_AUTO_NAME_RE = re.compile(r"^(?:thunk_|j_)?(?:FUN|sub|LAB|DAT|EXT_FUN)_[0-9a-fA-F]+$", re.IGNORECASE)
 _SECURITY_KEYWORD_RE = re.compile(
-    r"(?:auth|verify|check|sign|crypt|aes|rsa|ecdsa|hmac|sha\d*|ssl|tls|cert|pin|"
-    r"ptrace|frida|jailbreak|root|debug|token|key|secret|passwd|password|"
-    r"memcpy|strcpy|sprintf|dlopen|dlsym|eval|exec|sandbox|entitlement|receipt|"
-    r"parse|decode|bounds|overflow|sanitize|validate|guard|anti|tamper|hook)",
+    r"(?:auth|verify|check|sign|crypt|aes|rsa|ecdsa|hmac|sha\d*|ssl|tls|cert|pin|ptrace|frida|jailbreak|root|debug|token|key|secret|passwd|password|"
+    r"memcpy|strcpy|sprintf|dlopen|dlsym|eval|exec|sandbox|entitlement|receipt|parse|decode|bounds|overflow|sanitize|validate|guard|anti|tamper|hook)",
     re.IGNORECASE,
 )
-
-_DIFF_KIND_ORDER = {
-    "modified": 0,
-    "added": 1,
-    "removed": 2,
-    "unchanged": 3,
-}
-
+_DIFF_KIND_ORDER = {"modified": 0, "added": 1, "removed": 2, "unchanged": 3}
+_UNESC_RE, _UNESC_MAP = re.compile(r"\\(.)"), {"t": "\t", "n": "\n", "r": "\r", "\\": "\\"}
 
 @dataclass(frozen=True, slots=True)
 class FunctionFeature:
@@ -65,905 +41,326 @@ class FunctionFeature:
     imports: tuple[str, ...] = ()
     signature: str = ""
 
-
 @dataclass(frozen=True, slots=True)
 class ProgramDiffSnapshot:
     program_id: str
     functions: tuple[FunctionFeature, ...]
 
-
 def is_auto_generated_name(name: str) -> bool:
-    stripped = (name or "").strip()
-    if not stripped:
-        return True
-    if _AUTO_NAME_RE.match(stripped):
-        return True
-    return search_index.is_auto_hex_name(stripped)
-
-
+    return not (s := (name or "").strip()) or bool(_AUTO_NAME_RE.match(s)) or search_index.is_auto_hex_name(s)
 def canonicalize_name(name: str) -> str:
-    stripped = (name or "").strip()
-    if is_auto_generated_name(stripped):
-        return ""
-    return stripped
-
-
-def _canonical_match_key(fn: FunctionFeature) -> str:
-    if fn.canonical_name and not is_auto_generated_name(fn.canonical_name):
-        return fn.canonical_name.strip()
-    return ""
-
-
-def _unescape_tsv_field(raw: str) -> str:
-    if "\\" not in raw:
-        return raw
-    out: list[str] = []
-    i = 0
-    length = len(raw)
-    while i < length:
-        ch = raw[i]
-        if ch == "\\" and i + 1 < length:
-            nxt = raw[i + 1]
-            if nxt == "t":
-                out.append("\t")
-            elif nxt == "n":
-                out.append("\n")
-            elif nxt == "r":
-                out.append("\r")
-            elif nxt == "\\":
-                out.append("\\")
-            else:
-                out.append(nxt)
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _split_csv_field(raw: str) -> tuple[str, ...]:
-    if not raw:
-        return ()
-    return tuple(tok for tok in (_unescape_tsv_field(part).strip() for part in raw.split(",")) if tok)
-
+    return "" if is_auto_generated_name(s := (name or "").strip()) else s
+def _unescape(raw: str) -> str:
+    return _UNESC_RE.sub(lambda m: _UNESC_MAP.get(m.group(1), m.group(1)), raw) if "\\" in raw else raw
+def _split_csv(raw: str) -> tuple[str, ...]:
+    return tuple(tok for part in raw.split(",") if (tok := _unescape(part).strip())) if raw else ()
 
 def _parse_snapshot_tsv(program_id: str, tsv_path: Path) -> ProgramDiffSnapshot:
     features: list[FunctionFeature] = []
     with tsv_path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            row = line.rstrip("\r\n")
-            if not row:
+            if not (row := line.rstrip("\r\n")):
                 continue
             parts = row.split("\t")
             if len(parts) < 8:
                 parts.extend([""] * (8 - len(parts)))
-            entry_hex = _unescape_tsv_field(parts[0]).strip()
-            name = _unescape_tsv_field(parts[1]).strip()
+            name = _unescape(parts[1]).strip()
             try:
-                size = int(parts[2])
+                size = max(0, int(parts[2]))
             except ValueError:
                 size = 0
-            mnem_hash = _unescape_tsv_field(parts[3]).strip()
-            callees = _split_csv_field(parts[4])
-            callers = _split_csv_field(parts[5])
-            strings = _split_csv_field(parts[6])
-            imports = _split_csv_field(parts[7])
-            features.append(
-                FunctionFeature(
-                    address=entry_hex,
-                    name=name,
-                    canonical_name=canonicalize_name(name),
-                    size=max(0, size),
-                    norm_hash=mnem_hash,
-                    callees=callees,
-                    callers=callers,
-                    strings=strings,
-                    imports=imports,
-                )
-            )
-    return ProgramDiffSnapshot(program_id=program_id, functions=tuple(features))
+            features.append(FunctionFeature(_unescape(parts[0]).strip(), name, canonicalize_name(name), size, _unescape(parts[3]).strip(), _split_csv(parts[4]), _split_csv(parts[5]), _split_csv(parts[6]), _split_csv(parts[7])))
+    return ProgramDiffSnapshot(program_id, tuple(features))
 
-
-def _load_java_diff_exporter() -> Any | None:
+def _safe_call(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
+    if not callable(fn := getattr(obj, attr, None)):
+        return default
     try:
-        import jpype
-
-        if not jpype.isJVMStarted():
-            return None
-        return jpype.JClass("ghidra.mcp.FastDiffSnapshotExporter")
+        return fn(*args)
     except Exception:
-        return None
-
+        return default
 
 def _flow_tag(flow: Any) -> str:
     if flow is None:
         return "F"
-    is_terminal = getattr(flow, "isTerminal", None)
-    if callable(is_terminal) and is_terminal():
+    if _safe_call(flow, "isTerminal"):
         return "T"
-    is_call = getattr(flow, "isCall", None)
-    is_computed = getattr(flow, "isComputed", None)
-    if callable(is_call) and is_call():
-        return "IC" if (callable(is_computed) and is_computed()) else "C"
-    is_jump = getattr(flow, "isJump", None)
-    is_cond = getattr(flow, "isConditional", None)
-    if callable(is_jump) and is_jump():
-        if callable(is_cond) and is_cond():
-            return "CJ"
-        return "IJ" if (callable(is_computed) and is_computed()) else "J"
+    if _safe_call(flow, "isCall"):
+        return "IC" if _safe_call(flow, "isComputed") else "C"
+    if _safe_call(flow, "isJump"):
+        return "CJ" if _safe_call(flow, "isConditional") else ("IJ" if _safe_call(flow, "isComputed") else "J")
     return "F"
 
-
-def _compute_python_instruction_hash(listing: Any, body: Any) -> str:
-    if listing is None or body is None:
-        return ""
-    get_insns = getattr(listing, "getInstructions", None)
-    if not callable(get_insns):
-        return ""
-    try:
-        insns = get_insns(body, True)
-    except Exception:
-        return ""
-    digest = hashlib.sha256()
-    count = 0
-    for insn in insns:
-        if count >= 8192:
-            break
-        get_mnem = getattr(insn, "getMnemonicString", None)
-        mnem = str(get_mnem() if callable(get_mnem) else getattr(insn, "mnemonic", ""))
-        get_flow = getattr(insn, "getFlowType", None)
-        flow = get_flow() if callable(get_flow) else getattr(insn, "flow_type", None)
-        digest.update(mnem.encode("utf-8", errors="ignore"))
-        digest.update(b"|")
-        digest.update(_flow_tag(flow).encode("ascii"))
-        digest.update(b"\n")
-        count += 1
-    if count == 0:
-        return ""
-    return digest.hexdigest()[:16]
-
-
-def _fallback_feature_hash(
-    *,
-    signature: str,
-    size: int,
-    callees_count: int,
-    callers_count: int,
-    strings: Sequence[str],
-    imports: Sequence[str],
-) -> str:
-    payload = {
-        "signature": signature,
-        "size": size,
-        "callees": callees_count,
-        "callers": callers_count,
-        "strings": sorted(set(strings)),
-        "imports": sorted(set(imports)),
-    }
-    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
-
-
 def _extract_str_tuple(raw: Any) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, (str, bytes)):
-        return ()
-    items: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        val = str(item).strip()
-        if val and val not in seen:
-            seen.add(val)
-            items.append(val)
-    return tuple(items)
+    return () if (raw is None or isinstance(raw, (str, bytes))) else tuple(dict.fromkeys(v for item in raw if (v := str(item).strip())))
 
-
-def _extract_snapshot_python(
-    program_id: str,
-    program: Any,
-    *,
-    max_functions: int = MAX_SNAPSHOT_FUNCTIONS,
-) -> ProgramDiffSnapshot:
-    get_fm = getattr(program, "getFunctionManager", None)
-    if not callable(get_fm):
-        return ProgramDiffSnapshot(program_id=program_id, functions=())
-    func_mgr = get_fm()
-    get_fns = getattr(func_mgr, "getFunctions", None)
-    if not callable(get_fns):
-        return ProgramDiffSnapshot(program_id=program_id, functions=())
-
-    get_listing = getattr(program, "getListing", None)
-    listing = get_listing() if callable(get_listing) else None
-
-    features: list[FunctionFeature] = []
+def _extract_snapshot_python(program_id: str, program: Any, *, max_functions: int = MAX_SNAPSHOT_FUNCTIONS) -> ProgramDiffSnapshot:
+    func_mgr = _safe_call(program, "getFunctionManager")
+    if not callable(get_fns := getattr(func_mgr, "getFunctions", None) if func_mgr is not None else None):
+        return ProgramDiffSnapshot(program_id, ())
+    listing, features = _safe_call(program, "getListing"), []
     for fn in get_fns(True):
         if len(features) >= max_functions:
             break
-        is_ext = getattr(fn, "isExternal", None)
-        if callable(is_ext) and is_ext():
+        if _safe_call(fn, "isExternal"):
             continue
-
-        get_ep = getattr(fn, "getEntryPoint", None)
-        address = str(get_ep()) if callable(get_ep) else str(getattr(fn, "address", ""))
-        get_name = getattr(fn, "getName", None)
-        name = str(get_name() or "") if callable(get_name) else str(getattr(fn, "name", "") or "")
-
-        body = None
-        get_body = getattr(fn, "getBody", None)
-        if callable(get_body):
-            try:
-                body = get_body()
-            except Exception:
-                body = None
-
-        size = 0
-        if body is not None:
-            get_num = getattr(body, "getNumAddresses", None)
-            if callable(get_num):
-                try:
-                    size = int(get_num())
-                except Exception:
-                    size = 0
+        address = str(gp()) if callable(gp := getattr(fn, "getEntryPoint", None)) else str(getattr(fn, "address", ""))
+        name = str(gn() or "") if callable(gn := getattr(fn, "getName", None)) else str(getattr(fn, "name", "") or "")
+        body = _safe_call(fn, "getBody")
+        size = int(_safe_call(body, "getNumAddresses", default=0) or 0) if body is not None else 0
         if size == 0 and hasattr(fn, "size"):
-            try:
+            with suppress(TypeError, ValueError):
                 size = int(getattr(fn, "size") or 0)
-            except (TypeError, ValueError):
-                size = 0
-
-        signature = ""
-        get_sig = getattr(fn, "getSignature", None)
-        if callable(get_sig):
-            try:
-                signature = str(get_sig() or "")
-            except Exception:
-                signature = ""
-
-        callees = _extract_str_tuple(getattr(fn, "callees", None))
-        callers = _extract_str_tuple(getattr(fn, "callers", None))
-        strings = _extract_str_tuple(getattr(fn, "strings", None))
-        imports = _extract_str_tuple(getattr(fn, "imports", None))
-
-        if not callees:
-            get_called = getattr(fn, "getCalledFunctions", None)
-            if callable(get_called):
-                try:
-                    called_list = get_called(None)
-                    c_addrs: list[str] = []
-                    imp_list: list[str] = list(imports)
-                    for target in called_list:
-                        t_ext = getattr(target, "isExternal", None)
-                        if callable(t_ext) and t_ext():
-                            t_name = str(target.getName() or "")
-                            if t_name and t_name not in imp_list:
-                                imp_list.append(t_name)
-                        else:
-                            c_addrs.append(str(target.getEntryPoint()))
-                    callees = tuple(dict.fromkeys(c_addrs))
-                    imports = tuple(dict.fromkeys(imp_list))
-                except Exception:
-                    pass
-
-        if not callers:
-            get_calling = getattr(fn, "getCallingFunctions", None)
-            if callable(get_calling):
-                try:
-                    calling_list = get_calling(None)
-                    callers = tuple(
-                        dict.fromkeys(
-                            str(c.getEntryPoint())
-                            for c in calling_list
-                            if not (callable(getattr(c, "isExternal", None)) and c.isExternal())
-                        )
-                    )
-                except Exception:
-                    pass
-
-        raw_hash = getattr(fn, "norm_hash", None)
-        if isinstance(raw_hash, str) and raw_hash.strip():
+        signature = str(_safe_call(fn, "getSignature", default="") or "")
+        callees, callers, strings, imports = (_extract_str_tuple(getattr(fn, k, None)) for k in ("callees", "callers", "strings", "imports"))
+        if not callees and (called := _safe_call(fn, "getCalledFunctions", None)) is not None:
+            with suppress(Exception):
+                c_addrs, imp_list = [], list(imports)
+                for tgt in called:
+                    if _safe_call(tgt, "isExternal"):
+                        if (t_name := str(tgt.getName() or "")) and t_name not in imp_list:
+                            imp_list.append(t_name)
+                    else:
+                        c_addrs.append(str(tgt.getEntryPoint()))
+                callees, imports = tuple(dict.fromkeys(c_addrs)), tuple(dict.fromkeys(imp_list))
+        if not callers and (calling := _safe_call(fn, "getCallingFunctions", None)) is not None:
+            with suppress(Exception):
+                callers = tuple(dict.fromkeys(str(c.getEntryPoint()) for c in calling if not _safe_call(c, "isExternal")))
+        if isinstance(raw_hash := getattr(fn, "norm_hash", None), str) and raw_hash.strip():
             norm_hash = raw_hash.strip()
         else:
-            norm_hash = _compute_python_instruction_hash(listing, body)
+            norm_hash = ""
+            if listing is not None and body is not None and (insns := _safe_call(listing, "getInstructions", body, True)) is not None:
+                digest, count = hashlib.sha256(), 0
+                for insn in insns:
+                    if count >= 8192:
+                        break
+                    mnem = str(gm() if callable(gm := getattr(insn, "getMnemonicString", None)) else getattr(insn, "mnemonic", ""))
+                    flow = gf() if callable(gf := getattr(insn, "getFlowType", None)) else getattr(insn, "flow_type", None)
+                    digest.update(mnem.encode("utf-8", errors="ignore") + b"|" + _flow_tag(flow).encode("ascii") + b"\n")
+                    count += 1
+                if count:
+                    norm_hash = digest.hexdigest()[:16]
             if not norm_hash:
-                norm_hash = _fallback_feature_hash(
-                    signature=signature,
-                    size=max(0, size),
-                    callees_count=len(callees),
-                    callers_count=len(callers),
-                    strings=strings,
-                    imports=imports,
-                )
+                payload = {"signature": signature, "size": max(0, size), "callees": len(callees), "callers": len(callers), "strings": sorted(set(strings)), "imports": sorted(set(imports))}
+                norm_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        features.append(FunctionFeature(address, name, canonicalize_name(name), max(0, size), norm_hash, callees, callers, strings, imports, signature))
+    return ProgramDiffSnapshot(program_id, tuple(features))
 
-        features.append(
-            FunctionFeature(
-                address=address,
-                name=name,
-                canonical_name=canonicalize_name(name),
-                size=max(0, size),
-                norm_hash=norm_hash,
-                callees=callees,
-                callers=callers,
-                strings=strings,
-                imports=imports,
-                signature=signature,
-            )
-        )
-
-    return ProgramDiffSnapshot(program_id=program_id, functions=tuple(features))
-
-
-def _hold_single_read_lock(program_locks: Any | None, program_id: str) -> Any:
-    if program_locks is None:
-        return nullcontext()
-    hold_read = getattr(program_locks, "hold_read", None)
-    if callable(hold_read):
-        return hold_read(program_id)
-    return nullcontext()
-
-
-def extract_snapshot(
-    workspace: Any,
-    program_id: str,
-    *,
-    program_locks: Any | None = None,
-    max_functions: int = MAX_SNAPSHOT_FUNCTIONS,
-) -> ProgramDiffSnapshot:
-    """在单程序读锁内提取结构特征快照并立即释放锁（绝不同时持有两把程序锁）。"""
-
+def extract_snapshot(workspace: Any, program_id: str, *, program_locks: Any | None = None, max_functions: int = MAX_SNAPSHOT_FUNCTIONS) -> ProgramDiffSnapshot:
     if not program_id or not str(program_id).strip():
         raise ToolInputError("program_id 不能为空")
-
-    exporter = _load_java_diff_exporter()
-    tmp_tsv_path: Path | None = None
-    snapshot: ProgramDiffSnapshot | None = None
-
+    exporter, tmp_tsv_path, snapshot = None, None, None
+    with suppress(Exception):
+        import jpype
+        if jpype.isJVMStarted():
+            exporter = jpype.JClass("ghidra.mcp.FastDiffSnapshotExporter")
+    lock_ctx = hold_read(program_id) if callable(hold_read := getattr(program_locks, "hold_read", None)) else nullcontext()
     try:
-        with _hold_single_read_lock(program_locks, program_id):
+        with lock_ctx:
             api = workspace.get(program_id)
-            get_prog = getattr(api, "getCurrentProgram", None)
-            program = get_prog() if callable(get_prog) else api
-
+            program = gp() if callable(gp := getattr(api, "getCurrentProgram", None)) else api
             if exporter is not None:
                 try:
                     import jpype
-
                     fd, tmp_name = tempfile.mkstemp(prefix="ghidra-diff-", suffix=".tsv")
                     os.close(fd)
                     tmp_tsv_path = Path(tmp_name)
-                    java_file = jpype.JClass("java.io.File")(str(tmp_tsv_path))
-                    exported = int(exporter.exportSnapshot(program, java_file, None))
-                    if exported < 0:
+                    if int(exporter.exportSnapshot(program, jpype.JClass("java.io.File")(str(tmp_tsv_path)), None)) < 0:
                         tmp_tsv_path.unlink(missing_ok=True)
                         tmp_tsv_path = None
                 except Exception:
                     if tmp_tsv_path is not None:
                         tmp_tsv_path.unlink(missing_ok=True)
                         tmp_tsv_path = None
-
             if tmp_tsv_path is None:
-                snapshot = _extract_snapshot_python(
-                    program_id, program, max_functions=max_functions
-                )
-
-        # 读锁已释放：在锁外解析 TSV 快照
+                snapshot = _extract_snapshot_python(program_id, program, max_functions=max_functions)
         if snapshot is None and tmp_tsv_path is not None:
             snapshot = _parse_snapshot_tsv(program_id, tmp_tsv_path)
     finally:
         if tmp_tsv_path is not None:
             tmp_tsv_path.unlink(missing_ok=True)
-
-    return snapshot if snapshot is not None else ProgramDiffSnapshot(program_id=program_id, functions=())
-
-
-def _degree(fn: FunctionFeature) -> int:
-    return len(fn.callees) + len(fn.callers)
-
-
-def _size_similarity(size_a: int, size_b: int) -> float:
-    max_sz = max(size_a, size_b)
-    if max_sz <= 0:
-        return 1.0
-    return max(0.0, 1.0 - abs(size_a - size_b) / float(max_sz))
-
+    return snapshot if snapshot is not None else ProgramDiffSnapshot(program_id, ())
 
 def _jaccard(a: set[str], b: set[str]) -> float:
-    if not a or not b:
-        return 0.0
-    inter = len(a & b)
-    if inter == 0:
-        return 0.0
-    return inter / float(len(a | b))
+    return (inter / float(len(a | b))) if (a and b and (inter := len(a & b))) else 0.0
 
-
-def _fuzzy_feature_set(
-    fn: FunctionFeature,
-    *,
-    matched_callee_map: dict[str, str],
-    is_old: bool,
-) -> set[str]:
-    feats: set[str] = set()
-    for s in fn.strings:
-        feats.add(f"s:{s}")
-    for imp in fn.imports:
-        feats.add(f"i:{imp}")
-    for callee in fn.callees:
-        partner = matched_callee_map.get(callee)
-        if partner is not None:
-            token = f"m:{callee}->{partner}" if is_old else f"m:{partner}->{callee}"
-            feats.add(token)
+def _fuzzy_feature_set(fn: FunctionFeature, *, matched_callee_map: dict[str, str], is_old: bool) -> set[str]:
+    feats = {f"s:{s}" for s in fn.strings} | {f"i:{imp}" for imp in fn.imports}
+    for c in fn.callees:
+        if (p := matched_callee_map.get(c)) is not None:
+            feats.add(f"m:{c}->{p}" if is_old else f"m:{p}->{c}")
     return feats
 
-
-def _size_bucket(size: int) -> int:
-    if size <= 0:
-        return 0
-    return int(math.log2(size) * 4.0)
-
-
-def _security_keyword_boost(
-    name: str,
-    strings: Iterable[str],
-    imports: Iterable[str],
-) -> float:
+def _security_keyword_boost(name: str, strings: Iterable[str], imports: Iterable[str]) -> float:
     hits: set[str] = set()
     for text in (name, *strings, *imports):
-        if not text:
-            continue
-        for match in _SECURITY_KEYWORD_RE.finditer(text):
-            hits.add(match.group(0).lower())
-            if len(hits) >= 3:
-                return 4.5
+        if text:
+            for match in _SECURITY_KEYWORD_RE.finditer(text):
+                hits.add(match.group(0).lower())
+                if len(hits) >= 3:
+                    return 4.5
     return len(hits) * 1.5
 
-
 def _score_modified(old_fn: FunctionFeature, new_fn: FunctionFeature) -> tuple[float, dict[str, Any]]:
-    old_str = set(old_fn.strings)
-    new_str = set(new_fn.strings)
-    old_imp = set(old_fn.imports)
-    new_imp = set(new_fn.imports)
-
-    added_strings = sorted(new_str - old_str)
-    removed_strings = sorted(old_str - new_str)
-    added_imports = sorted(new_imp - old_imp)
-    removed_imports = sorted(old_imp - new_imp)
-
-    size_delta = new_fn.size - old_fn.size
-    callee_delta = len(new_fn.callees) - len(old_fn.callees)
-
-    score = 0.0
-    if old_fn.norm_hash != new_fn.norm_hash:
-        score += 3.0
-    if size_delta != 0:
-        score += min(5.0, abs(size_delta) / 32.0)
-    if added_strings or removed_strings:
-        score += min(6.0, (len(added_strings) + len(removed_strings)) * 1.5)
-    if added_imports or removed_imports:
-        score += min(6.0, (len(added_imports) + len(removed_imports)) * 2.0)
-    if callee_delta != 0:
-        score += min(4.0, abs(callee_delta) * 1.0)
-    if old_fn.signature != new_fn.signature:
-        score += 2.0
-
-    score += _security_keyword_boost(
-        new_fn.name or old_fn.name,
-        (*added_strings, *new_fn.strings),
-        (*added_imports, *new_fn.imports),
+    o_s, n_s, o_i, n_i = set(old_fn.strings), set(new_fn.strings), set(old_fn.imports), set(new_fn.imports)
+    add_s, rem_s, add_i, rem_i = sorted(n_s - o_s), sorted(o_s - n_s), sorted(n_i - o_i), sorted(o_i - n_i)
+    sz_d, cal_d = new_fn.size - old_fn.size, len(new_fn.callees) - len(old_fn.callees)
+    score = (
+        (3.0 if old_fn.norm_hash != new_fn.norm_hash else 0.0) + (min(5.0, abs(sz_d) / 32.0) if sz_d else 0.0)
+        + (min(6.0, (len(add_s) + len(rem_s)) * 1.5) if (add_s or rem_s) else 0.0)
+        + (min(6.0, (len(add_i) + len(rem_i)) * 2.0) if (add_i or rem_i) else 0.0)
+        + (min(4.0, abs(cal_d) * 1.0) if cal_d else 0.0) + (2.0 if old_fn.signature != new_fn.signature else 0.0)
+        + _security_keyword_boost(new_fn.name or old_fn.name, (*add_s, *new_fn.strings), (*add_i, *new_fn.imports))
     )
-    return round(max(0.1, score), 4), {
-        "size_delta": size_delta,
-        "callee_delta": callee_delta,
-        "added_strings": added_strings[:8],
-        "removed_strings": removed_strings[:8],
-        "added_imports": added_imports[:8],
-        "removed_imports": removed_imports[:8],
-    }
+    return round(max(0.1, score), 4), {"size_delta": sz_d, "callee_delta": cal_d, "added_strings": add_s[:8], "removed_strings": rem_s[:8], "added_imports": add_i[:8], "removed_imports": rem_i[:8]}
 
+def _group_by(items: Iterable[FunctionFeature], key_fn: Callable[[FunctionFeature], Any]) -> dict[Any, list[FunctionFeature]]:
+    groups: dict[Any, list[FunctionFeature]] = defaultdict(list)
+    for fn in items:
+        if (k := key_fn(fn)) not in (None, ""):
+            groups[k].append(fn)
+    return groups
 
-def _score_unmatched(fn: FunctionFeature, *, is_added: bool) -> float:
-    score = 2.5 if is_added else 1.5
-    score += min(3.0, fn.size / 64.0)
-    score += min(4.5, len(fn.strings) * 1.5)
-    score += min(4.0, len(fn.imports) * 2.0)
-    score += _security_keyword_boost(fn.name, fn.strings, fn.imports)
-    return round(score, 4)
-
-
-def _is_modified(old_fn: FunctionFeature, new_fn: FunctionFeature) -> bool:
-    if old_fn.norm_hash != new_fn.norm_hash:
-        return True
-    if old_fn.size != new_fn.size:
-        return True
-    if old_fn.signature != new_fn.signature:
-        return True
-    if set(old_fn.strings) != set(new_fn.strings):
-        return True
-    if set(old_fn.imports) != set(new_fn.imports):
-        return True
-    if len(old_fn.callees) != len(new_fn.callees):
-        return True
-    return False
-
-
-def diff_snapshots(
-    old: ProgramDiffSnapshot,
-    new: ProgramDiffSnapshot,
-    *,
-    include_unchanged: bool = False,
-    limit: int = 100,
-    offset: int = 0,
-) -> dict[str, Any]:
-    """四阶段确定性跨程序函数匹配与差异排序。
-
-    - Pass 1: 精确规范名（非 ``FUN_`` / ``sub_``）匹配
-    - Pass 2: 全局唯一 ``norm_hash`` 锚点（仅当两侧未匹配集合中该 hash 均恰出现 1 次）
-    - Pass 3: 从已匹配锚点沿调用图（callees/callers）传播（跳过 ``degree > 64`` 的高扇出枢纽节点）
-    - Pass 4: 有界模糊匹配（±25% 大小分桶，跳过 > 200 桶，``{strings, imports, matched_callees}`` Jaccard >= 0.5）
-    """
-
-    eff_offset = max(0, int(offset))
-    eff_limit = max(1, min(int(limit), 1000))
-
-    old_by_addr: dict[str, FunctionFeature] = {fn.address: fn for fn in old.functions}
-    new_by_addr: dict[str, FunctionFeature] = {fn.address: fn for fn in new.functions}
-
-    unmatched_old: set[str] = set(old_by_addr)
-    unmatched_new: set[str] = set(new_by_addr)
+def diff_snapshots(old: ProgramDiffSnapshot, new: ProgramDiffSnapshot, *, include_unchanged: bool = False, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+    eff_offset, eff_limit = max(0, int(offset)), max(1, min(int(limit), 1000))
+    old_by_addr, new_by_addr = {fn.address: fn for fn in old.functions}, {fn.address: fn for fn in new.functions}
+    unmatched_old, unmatched_new = set(old_by_addr), set(new_by_addr)
     old_to_new: dict[str, str] = {}
     new_to_old: dict[str, str] = {}
     matched: list[tuple[FunctionFeature, FunctionFeature, str, float]] = []
-    by_match_method: Counter[str] = Counter()
+    by_method: Counter[str] = Counter()
 
-    def _record_match(
-        old_fn: FunctionFeature,
-        new_fn: FunctionFeature,
-        method: str,
-        confidence: float,
-    ) -> None:
-        if old_fn.address not in unmatched_old or new_fn.address not in unmatched_new:
+    def _record(ofn: FunctionFeature, nfn: FunctionFeature, method: str, conf: float) -> None:
+        if ofn.address not in unmatched_old or nfn.address not in unmatched_new:
             return
-        unmatched_old.remove(old_fn.address)
-        unmatched_new.remove(new_fn.address)
-        old_to_new[old_fn.address] = new_fn.address
-        new_to_old[new_fn.address] = old_fn.address
-        matched.append((old_fn, new_fn, method, round(confidence, 4)))
-        by_match_method[method] += 1
+        unmatched_old.remove(ofn.address)
+        unmatched_new.remove(nfn.address)
+        old_to_new[ofn.address], new_to_old[nfn.address] = nfn.address, ofn.address
+        matched.append((ofn, nfn, method, round(conf, 4)))
+        by_method[method] += 1
 
-    # ------------------------------------------------------------------
-    # Pass 1: Exact canonical non-FUN_/sub_ name match
-    # ------------------------------------------------------------------
-    old_by_name: dict[str, list[FunctionFeature]] = defaultdict(list)
-    new_by_name: dict[str, list[FunctionFeature]] = defaultdict(list)
-    for addr in sorted(unmatched_old):
-        fn = old_by_addr[addr]
-        key = _canonical_match_key(fn)
-        if key:
-            old_by_name[key].append(fn)
-    for addr in sorted(unmatched_new):
-        fn = new_by_addr[addr]
-        key = _canonical_match_key(fn)
-        if key:
-            new_by_name[key].append(fn)
+    def _match_unique_hashes(o_fns: Iterable[FunctionFeature], n_fns: Iterable[FunctionFeature], method: str, conf: float) -> None:
+        oh, nh = _group_by(o_fns, lambda f: f.norm_hash), _group_by(n_fns, lambda f: f.norm_hash)
+        for h in sorted(set(oh) & set(nh)):
+            if len(oh[h]) == 1 and len(nh[h]) == 1:
+                _record(oh[h][0], nh[h][0], method, conf)
 
-    for key in sorted(set(old_by_name) & set(new_by_name)):
-        old_list = old_by_name[key]
-        new_list = new_by_name[key]
-        if len(old_list) == 1 and len(new_list) == 1:
-            _record_match(old_list[0], new_list[0], "exact_name", 1.0)
+    ckey = lambda f: f.canonical_name.strip() if (f.canonical_name and not is_auto_generated_name(f.canonical_name)) else ""  # noqa: E731
+    o_names, n_names = _group_by((old_by_addr[a] for a in sorted(unmatched_old)), ckey), _group_by((new_by_addr[a] for a in sorted(unmatched_new)), ckey)
+    for key in sorted(set(o_names) & set(n_names)):
+        ol, nl = o_names[key], n_names[key]
+        if len(ol) == 1 and len(nl) == 1:
+            _record(ol[0], nl[0], "exact_name", 1.0)
         else:
-            # 存在同名重载/静态函数时，仅对同 hash 且唯一的配对做确定性匹配
-            o_hash_map: dict[str, list[FunctionFeature]] = defaultdict(list)
-            n_hash_map: dict[str, list[FunctionFeature]] = defaultdict(list)
-            for fn in old_list:
-                if fn.norm_hash:
-                    o_hash_map[fn.norm_hash].append(fn)
-            for fn in new_list:
-                if fn.norm_hash:
-                    n_hash_map[fn.norm_hash].append(fn)
-            for h in sorted(set(o_hash_map) & set(n_hash_map)):
-                if len(o_hash_map[h]) == 1 and len(n_hash_map[h]) == 1:
-                    _record_match(o_hash_map[h][0], n_hash_map[h][0], "exact_name", 1.0)
+            _match_unique_hashes(ol, nl, "exact_name", 1.0)
 
-    # ------------------------------------------------------------------
-    # Pass 2: Globally unique norm_hash anchors (strict 1-to-1 uniqueness)
-    # ------------------------------------------------------------------
-    old_hash_groups: dict[str, list[FunctionFeature]] = defaultdict(list)
-    new_hash_groups: dict[str, list[FunctionFeature]] = defaultdict(list)
-    for addr in sorted(unmatched_old):
-        fn = old_by_addr[addr]
-        if fn.norm_hash:
-            old_hash_groups[fn.norm_hash].append(fn)
-    for addr in sorted(unmatched_new):
-        fn = new_by_addr[addr]
-        if fn.norm_hash:
-            new_hash_groups[fn.norm_hash].append(fn)
+    _match_unique_hashes((old_by_addr[a] for a in sorted(unmatched_old)), (new_by_addr[a] for a in sorted(unmatched_new)), "unique_hash", 0.95)
 
-    for h in sorted(set(old_hash_groups) & set(new_hash_groups)):
-        if len(old_hash_groups[h]) == 1 and len(new_hash_groups[h]) == 1:
-            _record_match(old_hash_groups[h][0], new_hash_groups[h][0], "unique_hash", 0.95)
-
-    # ------------------------------------------------------------------
-    # Pass 3: Call-graph propagation from matched anchors (skip degree > 64 hubs)
-    # ------------------------------------------------------------------
-    queue: deque[tuple[str, str, int]] = deque(
-        (ofn.address, nfn.address, 0) for ofn, nfn, _, _ in matched
-    )
-
-    def _propagate_neighbors(
-        old_neighbor_addrs: Iterable[str],
-        new_neighbor_addrs: Iterable[str],
-        wave: int,
-    ) -> None:
-        old_cands = [
-            old_by_addr[a]
-            for a in old_neighbor_addrs
-            if a in unmatched_old and _degree(old_by_addr[a]) <= MAX_HUB_DEGREE
-        ]
-        new_cands = [
-            new_by_addr[a]
-            for a in new_neighbor_addrs
-            if a in unmatched_new and _degree(new_by_addr[a]) <= MAX_HUB_DEGREE
-        ]
-        if not old_cands or not new_cands:
+    queue: deque[tuple[str, str, int]] = deque((o.address, n.address, 0) for o, n, _, _ in matched)
+    def _propagate(old_nbrs: Iterable[str], new_nbrs: Iterable[str], wave: int) -> None:
+        o_cands = [old_by_addr[a] for a in old_nbrs if a in unmatched_old and len(old_by_addr[a].callees) + len(old_by_addr[a].callers) <= MAX_HUB_DEGREE]
+        n_cands = [new_by_addr[a] for a in new_nbrs if a in unmatched_new and len(new_by_addr[a].callees) + len(new_by_addr[a].callers) <= MAX_HUB_DEGREE]
+        if not o_cands or not n_cands:
             return
-
-        sole_pair = len(old_cands) == 1 and len(new_cands) == 1
-        scored: list[tuple[float, str, str]] = []
-        for oc in old_cands:
+        sole, scored = len(o_cands) == 1 and len(n_cands) == 1, []
+        for oc in o_cands:
             oc_feats = set(oc.strings) | set(oc.imports)
-            for nc in new_cands:
+            for nc in n_cands:
                 if oc.norm_hash and oc.norm_hash == nc.norm_hash:
                     score = 0.92
                 else:
-                    sz_sim = _size_similarity(oc.size, nc.size)
                     max_sz = max(oc.size, nc.size)
-                    size_ok = (
-                        max_sz == 0
-                        or (1.0 - sz_sim) <= CALL_GRAPH_SIZE_TOLERANCE
-                        or (max_sz <= 64 and abs(oc.size - nc.size) <= 32)
-                    )
-                    if not size_ok:
+                    sz_sim = 1.0 if max_sz <= 0 else max(0.0, 1.0 - abs(oc.size - nc.size) / float(max_sz))
+                    if not (max_sz == 0 or (1.0 - sz_sim) <= CALL_GRAPH_SIZE_TOLERANCE or (max_sz <= 64 and abs(oc.size - nc.size) <= 32)):
                         continue
-                    nc_feats = set(nc.strings) | set(nc.imports)
-                    feat_jac = _jaccard(oc_feats, nc_feats)
-                    if sole_pair:
-                        score = max(0.65, 0.5 * sz_sim + 0.3 * feat_jac + 0.2)
-                    else:
-                        score = 0.55 * sz_sim + 0.45 * feat_jac
+                    jac = _jaccard(oc_feats, set(nc.strings) | set(nc.imports))
+                    score = max(0.65, 0.5 * sz_sim + 0.3 * jac + 0.2) if sole else (0.55 * sz_sim + 0.45 * jac)
                 if score >= 0.5:
                     scored.append((score, oc.address, nc.address))
-
-        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-        for score, oa, na in scored:
+        for score, oa, na in sorted(scored, key=lambda it: (-it[0], it[1], it[2])):
             if oa in unmatched_old and na in unmatched_new:
-                _record_match(old_by_addr[oa], new_by_addr[na], "call_graph", min(0.92, score))
+                _record(old_by_addr[oa], new_by_addr[na], "call_graph", min(0.92, score))
                 if wave + 1 < MAX_PROPAGATION_WAVES:
                     queue.append((oa, na, wave + 1))
 
     while queue:
         oa, na, wave = queue.popleft()
-        ofn = old_by_addr[oa]
-        nfn = new_by_addr[na]
-        if _degree(ofn) > MAX_HUB_DEGREE or _degree(nfn) > MAX_HUB_DEGREE:
+        ofn, nfn = old_by_addr[oa], new_by_addr[na]
+        if len(ofn.callees) + len(ofn.callers) <= MAX_HUB_DEGREE and len(nfn.callees) + len(nfn.callers) <= MAX_HUB_DEGREE:
+            _propagate(ofn.callees, nfn.callees, wave)
+            _propagate(ofn.callers, nfn.callers, wave)
+
+    bkt_fn = lambda f: 0 if f.size <= 0 else int(math.log2(f.size) * 4.0)  # noqa: E731
+    o_bkt, n_bkt = _group_by((old_by_addr[a] for a in sorted(unmatched_old)), bkt_fn), _group_by((new_by_addr[a] for a in sorted(unmatched_new)), bkt_fn)
+    o_fc: dict[str, set[str]] = {}
+    n_fc: dict[str, set[str]] = {}
+    fuzzy: list[tuple[float, int, str, str]] = []
+    for bid in sorted(o_bkt):
+        if len(o_list := o_bkt[bid]) > MAX_FUZZY_BUCKET:
             continue
-        _propagate_neighbors(ofn.callees, nfn.callees, wave)
-        _propagate_neighbors(ofn.callers, nfn.callers, wave)
-
-    # ------------------------------------------------------------------
-    # Pass 4: Bounded fuzzy match (size ±25% bucket, skip buckets > 200, Jaccard >= 0.5)
-    # ------------------------------------------------------------------
-    old_buckets: dict[int, list[FunctionFeature]] = defaultdict(list)
-    new_buckets: dict[int, list[FunctionFeature]] = defaultdict(list)
-    for addr in sorted(unmatched_old):
-        fn = old_by_addr[addr]
-        old_buckets[_size_bucket(fn.size)].append(fn)
-    for addr in sorted(unmatched_new):
-        fn = new_by_addr[addr]
-        new_buckets[_size_bucket(fn.size)].append(fn)
-
-    old_feat_cache: dict[str, set[str]] = {}
-    new_feat_cache: dict[str, set[str]] = {}
-
-    fuzzy_candidates: list[tuple[float, int, str, str]] = []
-    for bucket_id in sorted(old_buckets):
-        o_list = old_buckets[bucket_id]
-        if len(o_list) > MAX_FUZZY_BUCKET:
-            continue
-        # 检查相邻分桶以完整覆盖 ±25% 尺寸容差
         n_pool: list[FunctionFeature] = []
-        skip_bucket = False
-        for adj in (bucket_id - 1, bucket_id, bucket_id + 1):
-            nb = new_buckets.get(adj)
-            if not nb:
-                continue
-            if len(nb) > MAX_FUZZY_BUCKET:
-                skip_bucket = True
-                break
-            n_pool.extend(nb)
-        if skip_bucket or not n_pool or len(n_pool) > MAX_FUZZY_BUCKET:
+        skip = False
+        for adj in (bid - 1, bid, bid + 1):
+            if nb := n_bkt.get(adj):
+                if len(nb) > MAX_FUZZY_BUCKET:
+                    skip = True
+                    break
+                n_pool.extend(nb)
+        if skip or not n_pool or len(n_pool) > MAX_FUZZY_BUCKET:
             continue
-
         for ofn in o_list:
-            ofeats = old_feat_cache.get(ofn.address)
-            if ofeats is None:
-                ofeats = _fuzzy_feature_set(ofn, matched_callee_map=old_to_new, is_old=True)
-                old_feat_cache[ofn.address] = ofeats
-            if not ofeats:
+            if not (of := o_fc.setdefault(ofn.address, _fuzzy_feature_set(ofn, matched_callee_map=old_to_new, is_old=True))):
                 continue
             for nfn in n_pool:
-                max_sz = max(ofn.size, nfn.size)
-                if max_sz > 0 and abs(ofn.size - nfn.size) > FUZZY_SIZE_TOLERANCE * max_sz:
+                if (max_sz := max(ofn.size, nfn.size)) > 0 and abs(ofn.size - nfn.size) > FUZZY_SIZE_TOLERANCE * max_sz:
                     continue
-                nfeats = new_feat_cache.get(nfn.address)
-                if nfeats is None:
-                    nfeats = _fuzzy_feature_set(nfn, matched_callee_map=new_to_old, is_old=False)
-                    new_feat_cache[nfn.address] = nfeats
-                if not nfeats:
-                    continue
-                jac = _jaccard(ofeats, nfeats)
-                if jac >= FUZZY_JACCARD_THRESHOLD:
-                    fuzzy_candidates.append(
-                        (jac, -abs(ofn.size - nfn.size), ofn.address, nfn.address)
-                    )
-
-    fuzzy_candidates.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
-    for jac, _, oa, na in fuzzy_candidates:
+                if (nf := n_fc.setdefault(nfn.address, _fuzzy_feature_set(nfn, matched_callee_map=new_to_old, is_old=False))) and (jac := _jaccard(of, nf)) >= FUZZY_JACCARD_THRESHOLD:
+                    fuzzy.append((jac, -abs(ofn.size - nfn.size), ofn.address, nfn.address))
+    for jac, _, oa, na in sorted(fuzzy, key=lambda it: (-it[0], -it[1], it[2], it[3])):
         if oa in unmatched_old and na in unmatched_new:
-            _record_match(old_by_addr[oa], new_by_addr[na], "fuzzy", jac)
+            _record(old_by_addr[oa], new_by_addr[na], "fuzzy", jac)
 
-    # ------------------------------------------------------------------
-    # Classification & Deterministic Ranking
-    # ------------------------------------------------------------------
-    changes: list[dict[str, Any]] = []
-    unchanged_items: list[dict[str, Any]] = []
-    modified_count = 0
-    unchanged_count = 0
-
-    for old_fn, new_fn, method, confidence in matched:
-        if _is_modified(old_fn, new_fn):
-            modified_count += 1
-            score, details = _score_modified(old_fn, new_fn)
-            changes.append(
-                {
-                    "diff_kind": "modified",
-                    "name": new_fn.name or old_fn.name,
-                    "old_name": old_fn.name,
-                    "new_name": new_fn.name,
-                    "old_address": old_fn.address,
-                    "new_address": new_fn.address,
-                    "old_size": old_fn.size,
-                    "new_size": new_fn.size,
-                    "old_hash": old_fn.norm_hash,
-                    "new_hash": new_fn.norm_hash,
-                    "match_method": method,
-                    "match_confidence": confidence,
-                    "change_score": score,
-                    **details,
-                }
-            )
+    changes, unchanged_items, mod_cnt, unch_cnt = [], [], 0, 0
+    for o, n, method, conf in matched:
+        base = {"name": n.name or o.name, "old_address": o.address, "new_address": n.address, "old_size": o.size, "new_size": n.size, "match_method": method, "match_confidence": conf}
+        if o.norm_hash != n.norm_hash or o.size != n.size or o.signature != n.signature or set(o.strings) != set(n.strings) or set(o.imports) != set(n.imports) or len(o.callees) != len(n.callees):
+            mod_cnt += 1
+            score, details = _score_modified(o, n)
+            changes.append({"diff_kind": "modified", **base, "old_name": o.name, "new_name": n.name, "old_hash": o.norm_hash, "new_hash": n.norm_hash, "change_score": score, **details})
         else:
-            unchanged_count += 1
+            unch_cnt += 1
             if include_unchanged:
-                unchanged_items.append(
-                    {
-                        "diff_kind": "unchanged",
-                        "name": new_fn.name or old_fn.name,
-                        "old_address": old_fn.address,
-                        "new_address": new_fn.address,
-                        "old_size": old_fn.size,
-                        "new_size": new_fn.size,
-                        "match_method": method,
-                        "match_confidence": confidence,
-                        "change_score": 0.0,
-                    }
-                )
+                unchanged_items.append({"diff_kind": "unchanged", **base, "change_score": 0.0})
 
-    added_count = 0
-    for addr in sorted(unmatched_new):
-        added_count += 1
-        nfn = new_by_addr[addr]
-        changes.append(
-            {
-                "diff_kind": "added",
-                "name": nfn.name,
-                "new_address": nfn.address,
-                "new_size": nfn.size,
-                "new_hash": nfn.norm_hash,
-                "new_strings": list(nfn.strings[:8]),
-                "new_imports": list(nfn.imports[:8]),
-                "match_method": "unmatched",
-                "match_confidence": 0.0,
-                "change_score": _score_unmatched(nfn, is_added=True),
-            }
-        )
+    for kind, pfx, base_s, addrs, lookup in (("added", "new", 2.5, unmatched_new, new_by_addr), ("removed", "old", 1.5, unmatched_old, old_by_addr)):
+        for addr in sorted(addrs):
+            fn = lookup[addr]
+            sc = round(base_s + min(3.0, fn.size / 64.0) + min(4.5, len(fn.strings) * 1.5) + min(4.0, len(fn.imports) * 2.0) + _security_keyword_boost(fn.name, fn.strings, fn.imports), 4)
+            changes.append({"diff_kind": kind, "name": fn.name, f"{pfx}_address": fn.address, f"{pfx}_size": fn.size, f"{pfx}_hash": fn.norm_hash, f"{pfx}_strings": list(fn.strings[:8]), f"{pfx}_imports": list(fn.imports[:8]), "match_method": "unmatched", "match_confidence": 0.0, "change_score": sc})
 
-    removed_count = 0
-    for addr in sorted(unmatched_old):
-        removed_count += 1
-        ofn = old_by_addr[addr]
-        changes.append(
-            {
-                "diff_kind": "removed",
-                "name": ofn.name,
-                "old_address": ofn.address,
-                "old_size": ofn.size,
-                "old_hash": ofn.norm_hash,
-                "old_strings": list(ofn.strings[:8]),
-                "old_imports": list(ofn.imports[:8]),
-                "match_method": "unmatched",
-                "match_confidence": 0.0,
-                "change_score": _score_unmatched(ofn, is_added=False),
-            }
-        )
-
-    all_items = changes + unchanged_items if include_unchanged else changes
-    all_items.sort(
-        key=lambda item: (
-            -float(item.get("change_score", 0.0)),
-            _DIFF_KIND_ORDER.get(str(item.get("diff_kind", "")), 9),
-            str(item.get("name", "")),
-            str(item.get("new_address") or item.get("old_address") or ""),
-        )
-    )
-
+    all_items = sorted(changes + unchanged_items if include_unchanged else changes, key=lambda it: (-float(it.get("change_score", 0.0)), _DIFF_KIND_ORDER.get(str(it.get("diff_kind", "")), 9), str(it.get("name", "")), str(it.get("new_address") or it.get("old_address") or "")))
     page = all_items[eff_offset : eff_offset + eff_limit]
     return {
-        "old_program_id": old.program_id,
-        "new_program_id": new.program_id,
+        "old_program_id": old.program_id, "new_program_id": new.program_id,
         "summary": {
-            "old_function_count": len(old.functions),
-            "new_function_count": len(new.functions),
-            "matched_count": len(matched),
-            "unchanged_count": unchanged_count,
-            "modified_count": modified_count,
-            "added_count": added_count,
-            "removed_count": removed_count,
-            "by_match_method": dict(sorted(by_match_method.items())),
-            "total_changes": len(all_items),
-            "total_returned": len(page),
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "has_more": eff_offset + len(page) < len(all_items),
+            "old_function_count": len(old.functions), "new_function_count": len(new.functions), "matched_count": len(matched),
+            "unchanged_count": unch_cnt, "modified_count": mod_cnt, "added_count": len(unmatched_new), "removed_count": len(unmatched_old),
+            "by_match_method": dict(sorted(by_method.items())), "total_changes": len(all_items), "total_returned": len(page),
+            "offset": eff_offset, "limit": eff_limit, "has_more": eff_offset + len(page) < len(all_items),
         },
         "changes": page,
     }
 
-
-def diff_programs(
-    workspace: Any,
-    old_program_id: str,
-    new_program_id: str,
-    *,
-    program_locks: Any | None = None,
-    include_unchanged: bool = False,
-    limit: int = 100,
-    offset: int = 0,
-    max_functions: int = MAX_SNAPSHOT_FUNCTIONS,
-) -> dict[str, Any]:
-    """顺序提取两个程序快照（零双锁）并执行四阶段二进制差异分析。"""
-
+def diff_programs(workspace: Any, old_program_id: str, new_program_id: str, *, program_locks: Any | None = None, include_unchanged: bool = False, limit: int = 100, offset: int = 0, max_functions: int = MAX_SNAPSHOT_FUNCTIONS) -> dict[str, Any]:
     if not old_program_id or not str(old_program_id).strip():
         raise ToolInputError("program_id 不能为空")
     if not new_program_id or not str(new_program_id).strip():
         raise ToolInputError("compare_program_id 不能为空")
     if str(old_program_id).strip() == str(new_program_id).strip():
         raise ToolInputError("program_id 与 compare_program_id 不能相同")
-
-    old_snapshot = extract_snapshot(
-        workspace,
-        old_program_id,
-        program_locks=program_locks,
-        max_functions=max_functions,
-    )
-    new_snapshot = extract_snapshot(
-        workspace,
-        new_program_id,
-        program_locks=program_locks,
-        max_functions=max_functions,
-    )
     return diff_snapshots(
-        old_snapshot,
-        new_snapshot,
-        include_unchanged=include_unchanged,
-        limit=limit,
-        offset=offset,
+        extract_snapshot(workspace, old_program_id, program_locks=program_locks, max_functions=max_functions),
+        extract_snapshot(workspace, new_program_id, program_locks=program_locks, max_functions=max_functions),
+        include_unchanged=include_unchanged, limit=limit, offset=offset,
     )

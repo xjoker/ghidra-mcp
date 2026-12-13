@@ -252,13 +252,14 @@ def test_js_enabled_exposure_facade_sandbox_and_instructions(transfer: Any) -> N
         handlers["js_analyze"](
             action="env_probe",
             code="window.navigator.userAgent",
-            args={"max_steps": 10000},
+            args={"deterministic_env": True, "call_expr": "probe()"},
         )
     )
     assert probe_payload["ok"] is True
     assert probe_payload["action"] == "env_probe"
     assert probe_payload["echo"]["code"] == "window.navigator.userAgent"
-    assert probe_payload["echo"]["max_steps"] == 10000
+    assert probe_payload["echo"]["deterministic_env"] is True
+    assert probe_payload["echo"]["call_expr"] == "probe()"
 
     trace_payload = asyncio.run(
         handlers["js_analyze"](

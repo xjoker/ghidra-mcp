@@ -1,0 +1,22 @@
+{
+  "name": "ghidra-mcp-js-sidecar",
+  "version": "1.0.0",
+  "description": "Hardened, network-isolated Node.js JavaScript deobfuscation and JSVMP analysis sidecar",
+  "private": true,
+  "type": "module",
+  "main": "worker.mjs",
+  "scripts": {
+    "start": "node worker.mjs",
+    "test": "node --test test_engine.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@babel/generator": "^7.26.0",
+    "@babel/parser": "^7.26.0",
+    "@babel/traverse": "^7.26.0",
+    "@babel/types": "^7.26.0",
+    "webcrack": "^2.15.1"
+  }
+}

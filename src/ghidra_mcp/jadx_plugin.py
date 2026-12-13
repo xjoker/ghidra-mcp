@@ -38,6 +38,11 @@ from urllib.parse import urlparse
 
 import httpx
 from .audit_log import record_sidecar_audit
+from .plugin_activity import (
+    compact_basename,
+    current_activity_client_name,
+    get_plugin_activity_tracker,
+)
 
 from .tools.navigation import ToolInputError
 from .unidbg_plugin import (
@@ -867,6 +872,7 @@ class JadxPlugin:
     ) -> dict[str, Any]:
         """确保目标 APK 已在某个健康槽位加载就绪（已加载则快路径返回，否则等待加载完成）。"""
 
+        client_name = current_activity_client_name()
         return await _hop_to_owner_loop(
             self._ensure_loaded_impl(
                 path,
@@ -874,6 +880,7 @@ class JadxPlugin:
                 mode=mode,
                 timeout_seconds=timeout_seconds,
                 wait_seconds=wait_seconds,
+                _client_name=client_name,
             )
         )
 
@@ -885,6 +892,7 @@ class JadxPlugin:
         mode: str = "replace",
         timeout_seconds: float | None = None,
         wait_seconds: float | None = None,
+        _client_name: str = "",
     ) -> dict[str, Any]:
         if not self.config.enabled:
             raise ToolInputError(
@@ -916,6 +924,7 @@ class JadxPlugin:
             timeout_seconds=timeout_seconds,
             wait_ready=True,
             wait_seconds=wait_seconds,
+            _client_name=_client_name,
         )
 
     async def load_file(
@@ -930,6 +939,7 @@ class JadxPlugin:
     ) -> dict[str, Any]:
         """加载 APK/DEX/JAR 到粘性实例；同 `sha256` 并发请求自动 singleflight 去重。"""
 
+        client_name = current_activity_client_name()
         return await _hop_to_owner_loop(
             self._load_file_impl(
                 path,
@@ -938,6 +948,7 @@ class JadxPlugin:
                 timeout_seconds=timeout_seconds,
                 wait_ready=wait_ready,
                 wait_seconds=wait_seconds,
+                _client_name=client_name,
             )
         )
 
@@ -1039,6 +1050,7 @@ class JadxPlugin:
         timeout_seconds: float | None = None,
         wait_ready: bool = True,
         wait_seconds: float | None = None,
+        _client_name: str = "",
     ) -> dict[str, Any]:
 
         if not self.config.enabled:
@@ -1137,6 +1149,7 @@ class JadxPlugin:
                 norm_sha=norm_sha,
                 mode=norm_mode,
                 timeout_seconds=timeout_seconds,
+                _client_name=_client_name,
             )
 
         # 4. 启动与当前客户端请求取消解耦的后台加载任务
@@ -1151,6 +1164,7 @@ class JadxPlugin:
                     mode=norm_mode,
                     timeout_seconds=timeout_seconds,
                     record=record,
+                    _client_name=_client_name,
                 )
             finally:
                 with self._lock:
@@ -1366,6 +1380,7 @@ class JadxPlugin:
         norm_sha: str | None,
         mode: str,
         timeout_seconds: float | None,
+        _client_name: str = "",
     ) -> dict[str, Any]:
         slot = self._select_instance_for_load(norm_sha)
         if slot is None:
@@ -1420,6 +1435,7 @@ class JadxPlugin:
                     "/load-file",
                     json_body={"path": path, "mode": mode},
                     timeout_seconds=timeout_seconds,
+                    _client_name=_client_name,
                 )
                 if not res.get("ok"):
                     with self._lock:
@@ -1491,6 +1507,7 @@ class JadxPlugin:
         mode: str,
         timeout_seconds: float | None,
         record: _InflightLoad,
+        _client_name: str = "",
     ) -> dict[str, Any]:
         slot = self._select_instance_for_load(norm_sha)
         if slot is None:
@@ -1555,6 +1572,7 @@ class JadxPlugin:
                     "/load-file",
                     json_body={"path": path, "mode": mode},
                     timeout_seconds=timeout_seconds,
+                    _client_name=_client_name,
                 )
                 if not res.get("ok"):
                     with self._lock:
@@ -1683,6 +1701,7 @@ class JadxPlugin:
     ) -> dict[str, Any]:
         """向严格匹配目标 APK 的 Delamain 实例发起一次 REST 请求。"""
 
+        client_name = current_activity_client_name()
         return await _hop_to_owner_loop(
             self._request_impl(
                 method,
@@ -1693,6 +1712,7 @@ class JadxPlugin:
                 instance_id=instance_id,
                 auto_load_path=auto_load_path,
                 timeout_seconds=timeout_seconds,
+                _client_name=client_name,
             )
         )
 
@@ -1707,6 +1727,7 @@ class JadxPlugin:
         instance_id: str | None = None,
         auto_load_path: str | None = None,
         timeout_seconds: float | None = None,
+        _client_name: str = "",
     ) -> dict[str, Any]:
         if not self.config.enabled:
             raise ToolInputError(
@@ -1728,6 +1749,7 @@ class JadxPlugin:
                     auto_load_path,
                     sha256=norm_sha,
                     wait_seconds=auto_wait,
+                    _client_name=_client_name,
                 )
                 if not load_res.get("ok"):
                     return load_res
@@ -1748,6 +1770,7 @@ class JadxPlugin:
             params=params,
             json_body=json_body,
             timeout_seconds=timeout_seconds,
+            _client_name=_client_name,
         )
 
     async def _probe_and_clear_if_unloaded(self, slot: JadxInstanceSlot) -> None:
@@ -1780,6 +1803,57 @@ class JadxPlugin:
                     slot.warmup_status = load_state or "idle"
 
     async def _send_to_slot(
+        self,
+        slot: JadxInstanceSlot,
+        method: str,
+        endpoint: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+        _client_name: str = "",
+    ) -> dict[str, Any]:
+        tracker = get_plugin_activity_tracker()
+        action = _normalize_jadx_action(endpoint)
+        target = _format_jadx_target(slot, endpoint, params, json_body)
+        task_id = tracker.start(
+            "jadx",
+            action,
+            target=target,
+            worker=slot.instance_id,
+            client_name=_client_name,
+        )
+        status = "error"
+        summary = ""
+        error = ""
+        try:
+            res = await self._send_to_slot_body(
+                slot,
+                method,
+                endpoint,
+                params=params,
+                json_body=json_body,
+                timeout_seconds=timeout_seconds,
+            )
+            if res.get("ok"):
+                status = "ok"
+            else:
+                status = str(res.get("status") or "error")
+                error = str(res.get("error") or res.get("message") or res.get("reason") or "")
+            summary = _summarize_jadx_result(action, res)
+            return res
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error = "cancelled"
+            raise
+        except BaseException as exc:
+            status = "error"
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            tracker.finish(task_id, status=status, summary=summary, error=error)
+
+    async def _send_to_slot_body(
         self,
         slot: JadxInstanceSlot,
         method: str,
@@ -2231,6 +2305,123 @@ class JadxPlugin:
 
     def status_summary(self) -> dict[str, Any]:
         return self.stats()
+
+
+def _normalize_jadx_action(endpoint: str) -> str:
+    cleaned = str(endpoint or "").strip().split("?", 1)[0].lstrip("/")
+    return cleaned or "request"
+
+
+def _format_jadx_target(
+    slot: JadxInstanceSlot,
+    endpoint: str,
+    params: Mapping[str, Any] | None,
+    json_body: Mapping[str, Any] | None,
+) -> str:
+    del endpoint
+    combined: dict[str, Any] = {}
+    if isinstance(params, Mapping):
+        combined.update(params)
+    if isinstance(json_body, Mapping):
+        combined.update(json_body)
+
+    cls = (
+        combined.get("class_name")
+        or combined.get("class")
+        or combined.get("full_class_name")
+    )
+    mth = combined.get("method_name") or combined.get("method")
+    cls_str = str(cls).strip() if cls is not None else ""
+    mth_str = str(mth).strip() if mth is not None else ""
+    if cls_str and mth_str:
+        return f"{cls_str}.{mth_str}"
+    if cls_str:
+        return cls_str
+    if mth_str:
+        return mth_str
+
+    for key in (
+        "query",
+        "pattern",
+        "keyword",
+        "search",
+        "package",
+        "package_name",
+        "resource_name",
+        "resource_id",
+        "res_id",
+        "file_name",
+    ):
+        val = combined.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+
+    if combined.get("path"):
+        base = compact_basename(combined["path"])
+        if base:
+            return base
+
+    for key in ("classes", "class_names", "methods", "targets"):
+        val = combined.get(key)
+        if isinstance(val, list) and val:
+            first = str(val[0]).strip()
+            if len(val) > 1 and first:
+                return f"{first} (+{len(val) - 1})"
+            return first or f"{len(val)} {key}"
+
+    return slot.package_name or compact_basename(slot.loaded_path) or ""
+
+
+def _summarize_jadx_result(action: str, res: Mapping[str, Any]) -> str:
+    if not res.get("ok"):
+        return ""
+    parts: list[str] = []
+    if action == "load-file":
+        if res.get("http_status") == 202 or res.get("ready") is False:
+            return "warming"
+        identity = res.get("apk_identity")
+        pkg = res.get("package_name") or (
+            identity.get("apk_package") if isinstance(identity, Mapping) else None
+        )
+        return str(pkg).strip() if isinstance(pkg, str) and pkg.strip() else "loaded"
+
+    for key in (
+        "matches",
+        "results",
+        "items",
+        "classes",
+        "methods",
+        "native_methods",
+        "xrefs",
+        "callers",
+        "callees",
+        "strings",
+        "findings",
+        "entries",
+        "nodes",
+    ):
+        val = res.get(key)
+        if isinstance(val, list):
+            parts.append(f"{len(val)} {key}")
+            break
+    if not parts:
+        for key in ("total", "count"):
+            val = res.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                parts.append(f"{val} items")
+                break
+    for key in ("code", "source", "smali", "content", "xml"):
+        val = res.get(key)
+        if isinstance(val, str) and val:
+            parts.append(f"{len(val)} chars")
+            break
+    if not parts:
+        wu = res.get("warmup_status") or res.get("phase")
+        if isinstance(wu, str) and wu.strip():
+            parts.append(wu.strip())
+    if not parts and isinstance(res.get("http_status"), int):
+        parts.append(f"HTTP {res['http_status']}")
+    return " · ".join(parts[:2])
 
 
 def _safe_json_dict(response: httpx.Response) -> dict[str, Any]:

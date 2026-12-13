@@ -28,6 +28,7 @@ from typing import Any, TypeVar
 
 import httpx
 from .audit_log import record_sidecar_audit
+from .plugin_activity import current_activity_client_name, get_plugin_activity_tracker
 
 from .tools.navigation import ToolInputError
 from .unidbg_plugin import (
@@ -257,6 +258,86 @@ def _safe_json_dict(response: httpx.Response) -> dict[str, Any]:
     return dict(parsed) if isinstance(parsed, Mapping) else {}
 
 
+def _format_symexec_target(action: str, payload: Mapping[str, Any]) -> str:
+    del action
+    arch = str(payload.get("arch") or "").strip()
+    for key in (
+        "address",
+        "target_address",
+        "branch_address",
+        "jump_address",
+        "base_address",
+        "start_address",
+    ):
+        raw = payload.get(key)
+        if raw is not None and str(raw).strip():
+            addr = str(raw).strip()
+            return f"{arch}@{addr}" if arch else addr
+    for key in ("expression", "expr"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return " ".join(raw.split())[:80]
+    for key in ("instructions", "trace"):
+        raw = payload.get(key)
+        if isinstance(raw, list) and raw:
+            return f"{arch} · {len(raw)} insns" if arch else f"{len(raw)} insns"
+    constraints = payload.get("constraints")
+    if isinstance(constraints, list) and constraints:
+        return f"{len(constraints)} constraints"
+    code_hex = payload.get("code_hex") or payload.get("code")
+    if isinstance(code_hex, str) and code_hex.strip():
+        nbytes = len(code_hex.strip()) // 2
+        return f"{arch} · {nbytes}B" if arch else f"{nbytes}B"
+    return arch
+
+
+def _summarize_symexec_result(action: str, res: Mapping[str, Any]) -> str:
+    del action
+    parts: list[str] = []
+    verdict = res.get("verdict") or res.get("sat_status") or res.get("solver_status")
+    sat_flag = res.get("sat") if "sat" in res else res.get("satisfiable")
+    if isinstance(verdict, str) and verdict.strip():
+        v = verdict.strip()
+        parts.append(v.upper() if v.lower() in {"sat", "unsat", "unknown"} else v)
+    elif isinstance(sat_flag, bool):
+        parts.append("SAT" if sat_flag else "UNSAT")
+    else:
+        raw_status = str(res.get("status") or "").strip().lower()
+        if raw_status in {"sat", "unsat", "unknown"}:
+            parts.append(raw_status.upper())
+
+    simplified = res.get("simplified") if "simplified" in res else res.get("simplified_expr")
+    if isinstance(simplified, str) and simplified.strip():
+        clean_s = " ".join(simplified.split())
+        parts.append(f"simplified: {clean_s[:48]}" if len(clean_s) <= 48 else "simplified")
+    elif simplified is True:
+        parts.append("simplified")
+
+    for key in ("resolved_targets", "targets"):
+        val = res.get(key)
+        if isinstance(val, list):
+            parts.append(f"{len(val)} targets")
+            break
+
+    for key in ("solutions", "models", "witnesses"):
+        val = res.get(key)
+        if isinstance(val, list):
+            parts.append(f"{len(val)} solutions")
+            break
+
+    opaque_val = res.get("is_opaque") if "is_opaque" in res else res.get("opaque")
+    if isinstance(opaque_val, bool):
+        parts.append("opaque" if opaque_val else "not_opaque")
+
+    for key in ("sliced_insns", "slice"):
+        val = res.get(key)
+        if isinstance(val, list):
+            parts.append(f"{len(val)} insns")
+            break
+
+    return " · ".join(parts)
+
+
 class SymExecPlugin:
     """SymExec (Z3+Capstone+SymPy) UDS 隔离 worker 池路由器。"""
 
@@ -432,8 +513,14 @@ class SymExecPlugin:
     ) -> dict[str, Any]:
         """向空闲且健康的 SymExec UDS worker 派发单次有界符号执行作业（统一在专属事件循环执行）。"""
 
+        client_name = current_activity_client_name()
         return await _hop_to_owner_loop(
-            self._run_job_impl(action, payload, timeout_seconds=timeout_seconds)
+            self._run_job_impl(
+                action,
+                payload,
+                timeout_seconds=timeout_seconds,
+                _client_name=client_name,
+            )
         )
 
     async def _run_job_impl(
@@ -442,6 +529,7 @@ class SymExecPlugin:
         payload: Mapping[str, Any] | None = None,
         *,
         timeout_seconds: float | None = None,
+        _client_name: str = "",
     ) -> dict[str, Any]:
         if not self.config.enabled:
             raise ToolInputError(
@@ -462,6 +550,56 @@ class SymExecPlugin:
         request_body.setdefault("timeout_ms", int(min(eff_timeout, 30.0) * 1000))
         req_timeout = _build_httpx_timeout(eff_timeout, request_body["timeout_ms"])
 
+        tracker = get_plugin_activity_tracker()
+        task_id = tracker.start(
+            "symexec",
+            clean_action,
+            target=_format_symexec_target(clean_action, request_body),
+            client_name=_client_name,
+        )
+        status = "error"
+        summary = ""
+        error = ""
+        try:
+            res = await self._run_job_body(
+                clean_action=clean_action,
+                request_body=request_body,
+                eff_timeout=eff_timeout,
+                req_timeout=req_timeout,
+                tracker=tracker,
+                task_id=task_id,
+            )
+            worker_id = res.get("worker_id")
+            if isinstance(worker_id, str) and worker_id:
+                tracker.update_worker(task_id, worker_id)
+            if res.get("ok"):
+                status = "ok"
+            else:
+                status = str(res.get("status") or "error")
+                error = str(res.get("error") or res.get("reason") or "")
+            summary = _summarize_symexec_result(clean_action, res)
+            return res
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error = "cancelled"
+            raise
+        except BaseException as exc:
+            status = "error"
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            tracker.finish(task_id, status=status, summary=summary, error=error)
+
+    async def _run_job_body(
+        self,
+        *,
+        clean_action: str,
+        request_body: dict[str, Any],
+        eff_timeout: float,
+        req_timeout: httpx.Timeout,
+        tracker: Any,
+        task_id: str,
+    ) -> dict[str, Any]:
         started = self._clock()
         exclude: set[str] = set()
         last_error: Exception | None = None
@@ -479,6 +617,7 @@ class SymExecPlugin:
                     break
                 raise
             attempt_idx += 1
+            tracker.update_worker(task_id, slot.worker_id)
 
             try:
                 client = self._get_client(slot)

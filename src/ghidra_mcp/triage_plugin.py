@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import json
 import logging
@@ -26,6 +27,7 @@ import time
 from typing import Any
 
 from .audit_log import record_sidecar_audit
+from .plugin_activity import PluginTaskHandle, get_plugin_activity_tracker
 import httpx
 
 from . import search_index
@@ -38,6 +40,10 @@ from .triage_presets import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_TRIAGE_ACTIVITY_SCOPED: ContextVar[bool] = ContextVar(
+    "ghidra_mcp_triage_activity_scoped",
+    default=False,
+)
 
 DEFAULT_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DEFAULT_DECISION_MODEL = "gemini-decision-1"
@@ -435,34 +441,62 @@ class DecisionClient:
     ) -> DecisionResult:
         if not questions:
             return DecisionResult(answers={}, input_tokens=0, output_tokens=0, requests_made=0)
-        items = list(questions.items())
-        chunks = [
-            dict(items[i : i + MAX_QUESTIONS_PER_REQUEST])
-            for i in range(0, len(items), MAX_QUESTIONS_PER_REQUEST)
-        ]
-        merged_answers: dict[str, dict[str, Any]] = {}
-        total_in = 0
-        total_out = 0
-        for chunk in chunks:
-            payload = self._post_chunk(
-                shared_input,
-                chunk,
-                timeout_seconds=timeout_seconds,
-                max_retries=max_retries,
+        already_scoped = _TRIAGE_ACTIVITY_SCOPED.get()
+        tracker = None if already_scoped else get_plugin_activity_tracker()
+        task_id = (
+            tracker.start(
+                "triage",
+                "decisions_evaluate",
+                target=f"{len(questions)} questions",
+                worker=self.model,
             )
-            answers = payload.get("answers")
-            if not isinstance(answers, dict):
-                raise DecisionAPIError("Decisions API 响应缺少 answers 对象")
-            merged_answers.update(answers)
-            usage = payload.get("usage")
-            total_in += _sum_input_tokens(usage)
-            total_out += _sum_output_tokens(usage)
-        return DecisionResult(
-            answers=merged_answers,
-            input_tokens=total_in,
-            output_tokens=total_out,
-            requests_made=len(chunks),
+            if tracker is not None
+            else ""
         )
+        status = "error"
+        summary = ""
+        error = ""
+        try:
+            items = list(questions.items())
+            chunks = [
+                dict(items[i : i + MAX_QUESTIONS_PER_REQUEST])
+                for i in range(0, len(items), MAX_QUESTIONS_PER_REQUEST)
+            ]
+            merged_answers: dict[str, dict[str, Any]] = {}
+            total_in = 0
+            total_out = 0
+            for chunk in chunks:
+                payload = self._post_chunk(
+                    shared_input,
+                    chunk,
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
+                )
+                answers = payload.get("answers")
+                if not isinstance(answers, dict):
+                    raise DecisionAPIError("Decisions API 响应缺少 answers 对象")
+                merged_answers.update(answers)
+                usage = payload.get("usage")
+                total_in += _sum_input_tokens(usage)
+                total_out += _sum_output_tokens(usage)
+            result = DecisionResult(
+                answers=merged_answers,
+                input_tokens=total_in,
+                output_tokens=total_out,
+                requests_made=len(chunks),
+            )
+            status = "ok"
+            summary = f"{len(merged_answers)} answers" + (
+                f" · {total_in} in_tok" if total_in > 0 else ""
+            )
+            return result
+        except BaseException as exc:
+            status = "error"
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if tracker is not None and task_id:
+                tracker.finish(task_id, status=status, summary=summary, error=error)
 
     def _post_chunk(
         self,
@@ -1112,6 +1146,29 @@ class TriagePlugin:
         for key in stale_keys:
             self._matrix_cache.pop(key, None)
 
+    @contextmanager
+    def _track_activity(
+        self,
+        action: str,
+        *,
+        target: str = "",
+    ) -> Iterator[PluginTaskHandle | None]:
+        if _TRIAGE_ACTIVITY_SCOPED.get():
+            yield None
+            return
+        token = _TRIAGE_ACTIVITY_SCOPED.set(True)
+        try:
+            tracker = get_plugin_activity_tracker()
+            with tracker.track(
+                "triage",
+                action,
+                target=target,
+                worker=self.config.model,
+            ) as handle:
+                yield handle
+        finally:
+            _TRIAGE_ACTIVITY_SCOPED.reset(token)
+
     def evaluate_fast(
         self,
         shared_input: str | list[dict[str, Any]],
@@ -1130,19 +1187,28 @@ class TriagePlugin:
             if timeout_seconds is None
             else max(0.2, float(timeout_seconds))
         )
-        try:
-            res = self._client.evaluate(
-                shared_input,
-                questions,
-                timeout_seconds=eff_timeout,
-                max_retries=1,
-            )
-        except Exception as exc:
-            self.circuit_breaker.record_failure()
-            _LOGGER.debug("fast triage enricher 调用失败已计入断路器：%s", exc)
-            return None
-        self.circuit_breaker.record_success()
-        return res
+        with self._track_activity("evaluate_fast", target=f"{len(questions)} questions") as handle:
+            try:
+                res = self._client.evaluate(
+                    shared_input,
+                    questions,
+                    timeout_seconds=eff_timeout,
+                    max_retries=1,
+                )
+            except Exception as exc:
+                self.circuit_breaker.record_failure()
+                _LOGGER.debug("fast triage enricher 调用失败已计入断路器：%s", exc)
+                if handle is not None:
+                    handle.set_outcome(status="error", error=f"{type(exc).__name__}: {exc}")
+                return None
+            self.circuit_breaker.record_success()
+            if handle is not None:
+                handle.set_outcome(
+                    status="ok",
+                    summary=f"{len(res.answers)} answers"
+                    + (f" · {res.input_tokens} in_tok" if res.input_tokens > 0 else ""),
+                )
+            return res
 
     def status_summary(self) -> dict[str, object]:
         env_proxy = any(
@@ -1336,136 +1402,144 @@ class TriagePlugin:
                 _LOGGER.debug("CSR 微指纹构建降级跳过：%s", exc)
 
         effective_goal = f"{goal} (focus: {focus.strip()})" if focus and focus.strip() else goal
+        target_label = f"{program_id} · {goal[:48]}" if program_id else goal[:64]
         scored: list[dict[str, Any]] = []
         total_in = 0
         total_out = 0
         total_reqs = 0
-        for start in range(0, len(resolved), _RANK_BATCH_SIZE):
-            batch = resolved[start : start + _RANK_BATCH_SIZE]
-            lines = [f"Reverse-engineering goal: {effective_goal}", "", "Candidate functions:"]
-            questions: dict[str, dict[str, Any]] = {}
-            for idx_offset, fn in enumerate(batch):
-                idx = start + idx_offset
-                addr = str(fn.get("entry_point") or fn.get("address") or "")
-                name = str(fn.get("name") or "")
-                sig = str(fn.get("signature") or "")
-                fp_parts: list[str] = []
-                if fn.get("size"):
-                    fp_parts.append(f"size={fn['size']}B")
-                if "callers" in fn or "callees" in fn:
-                    fp_parts.append(f"callers={fn.get('callers', 0)},callees={fn.get('callees', 0)}")
-                if fn.get("imports"):
-                    fp_parts.append(f"imports={fn['imports'][:4]}")
-                if fn.get("strings"):
-                    fp_parts.append(f"strings={fn['strings'][:4]}")
-                fp_suffix = f" | {' ; '.join(fp_parts)}" if fp_parts else ""
-                lines.append(f"[{idx}] {addr} | {name} | {sig}{fp_suffix}")
-                questions[f"fn_{idx}"] = make_score_question(
-                    f"Rate how relevant candidate [{idx}] ({name}) is to the goal: {effective_goal}",
-                    _RANK_RUBRIC,
-                )
-            result = client.evaluate("\n".join(lines), questions)
-            total_in += result.input_tokens
-            total_out += result.output_tokens
-            total_reqs += result.requests_made
-            for idx_offset, fn in enumerate(batch):
-                idx = start + idx_offset
-                ans = result.answers.get(f"fn_{idx}", {})
-                raw_score = ans.get("score")
-                score = float(raw_score) + 1.0 if isinstance(raw_score, (int, float)) else 0.0
-                confidence = float(ans.get("confidence", 0.0))
-                entry_row: dict[str, Any] = {
-                    "entry_point": str(fn.get("entry_point") or fn.get("address") or ""),
-                    "name": str(fn.get("name") or ""),
-                    "signature": str(fn.get("signature") or ""),
-                    "score": round(score, 4),
-                    "confidence": round(confidence, 4),
-                }
-                if fn.get("size"):
-                    entry_row["size"] = int(fn["size"])
-                if fn.get("strings"):
-                    entry_row["strings"] = list(fn["strings"][:4])
-                if fn.get("imports"):
-                    entry_row["imports"] = list(fn["imports"][:4])
-                scored.append(entry_row)
-
-        # 2-stage 低置信并行反编译漏斗：最多挑 12 个低置信(<0.55)或中高分模糊候选做精排
         stage2_refined_count = 0
-        if callable(decompile_fn) and scored:
-            ambiguous: list[tuple[int, dict[str, Any]]] = []
-            for pos, row in enumerate(scored):
-                addr = row.get("entry_point", "")
-                if not addr:
-                    continue
-                size_val = int(row.get("size", 0) or 0)
-                if size_val and size_val < 64:
-                    continue
-                conf_val = float(row.get("confidence", 0.0))
-                score_val = float(row.get("score", 0.0))
-                if conf_val < 0.55 or (score_val >= 2.5 and conf_val < 0.78):
-                    ambiguous.append((pos, row))
-            ambiguous.sort(
-                key=lambda pair: (float(pair[1]["score"]), -float(pair[1]["confidence"])),
-                reverse=True,
-            )
-            stage2_picks = ambiguous[:12]
-            if stage2_picks:
-                seed_items = [
-                    {"address": pair[1]["entry_point"], "name": pair[1]["name"]}
-                    for pair in stage2_picks
-                ]
-                snippets = run_parallel_snippets(
-                    decompile_fn,
-                    program_id,
-                    seed_items,
-                    max_targets=12,
-                )
-                s2_lines = [
-                    f"Reverse-engineering goal: {effective_goal}",
-                    "",
-                    "Stage-2 decompiled candidates (boilerplate stripped):",
-                ]
-                s2_questions: dict[str, dict[str, Any]] = {}
-                s2_map: list[tuple[int, int]] = []
-                for local_idx, (orig_pos, row) in enumerate(stage2_picks):
-                    snippet = snippets.get(local_idx)
-                    if not snippet:
-                        continue
-                    s2_lines.append(
-                        f"[{local_idx}] {row['entry_point']} | {row['name']}\n{snippet}"
-                    )
-                    s2_questions[f"s2_{local_idx}"] = make_score_question(
-                        f"Using the decompiled C code, rate how relevant candidate [{local_idx}] "
-                        f"({row['name']}) is to the goal: {effective_goal}",
+        with self._track_activity("rank_functions", target=target_label) as handle:
+            for start in range(0, len(resolved), _RANK_BATCH_SIZE):
+                batch = resolved[start : start + _RANK_BATCH_SIZE]
+                lines = [f"Reverse-engineering goal: {effective_goal}", "", "Candidate functions:"]
+                questions: dict[str, dict[str, Any]] = {}
+                for idx_offset, fn in enumerate(batch):
+                    idx = start + idx_offset
+                    addr = str(fn.get("entry_point") or fn.get("address") or "")
+                    name = str(fn.get("name") or "")
+                    sig = str(fn.get("signature") or "")
+                    fp_parts: list[str] = []
+                    if fn.get("size"):
+                        fp_parts.append(f"size={fn['size']}B")
+                    if "callers" in fn or "callees" in fn:
+                        fp_parts.append(f"callers={fn.get('callers', 0)},callees={fn.get('callees', 0)}")
+                    if fn.get("imports"):
+                        fp_parts.append(f"imports={fn['imports'][:4]}")
+                    if fn.get("strings"):
+                        fp_parts.append(f"strings={fn['strings'][:4]}")
+                    fp_suffix = f" | {' ; '.join(fp_parts)}" if fp_parts else ""
+                    lines.append(f"[{idx}] {addr} | {name} | {sig}{fp_suffix}")
+                    questions[f"fn_{idx}"] = make_score_question(
+                        f"Rate how relevant candidate [{idx}] ({name}) is to the goal: {effective_goal}",
                         _RANK_RUBRIC,
                     )
-                    s2_map.append((local_idx, orig_pos))
-                if s2_questions:
-                    s2_res = client.evaluate("\n".join(s2_lines), s2_questions)
-                    total_in += s2_res.input_tokens
-                    total_out += s2_res.output_tokens
-                    total_reqs += s2_res.requests_made
-                    for local_idx, orig_pos in s2_map:
-                        ans = s2_res.answers.get(f"s2_{local_idx}", {})
-                        raw_score = ans.get("score")
-                        if isinstance(raw_score, (int, float)):
-                            scored[orig_pos]["stage1_score"] = scored[orig_pos]["score"]
-                            scored[orig_pos]["score"] = round(float(raw_score) + 1.0, 4)
-                            scored[orig_pos]["confidence"] = round(
-                                float(ans.get("confidence", scored[orig_pos]["confidence"])), 4
-                            )
-                            scored[orig_pos]["stage2_refined"] = True
-                            stage2_refined_count += 1
+                result = client.evaluate("\n".join(lines), questions)
+                total_in += result.input_tokens
+                total_out += result.output_tokens
+                total_reqs += result.requests_made
+                for idx_offset, fn in enumerate(batch):
+                    idx = start + idx_offset
+                    ans = result.answers.get(f"fn_{idx}", {})
+                    raw_score = ans.get("score")
+                    score = float(raw_score) + 1.0 if isinstance(raw_score, (int, float)) else 0.0
+                    confidence = float(ans.get("confidence", 0.0))
+                    entry_row: dict[str, Any] = {
+                        "entry_point": str(fn.get("entry_point") or fn.get("address") or ""),
+                        "name": str(fn.get("name") or ""),
+                        "signature": str(fn.get("signature") or ""),
+                        "score": round(score, 4),
+                        "confidence": round(confidence, 4),
+                    }
+                    if fn.get("size"):
+                        entry_row["size"] = int(fn["size"])
+                    if fn.get("strings"):
+                        entry_row["strings"] = list(fn["strings"][:4])
+                    if fn.get("imports"):
+                        entry_row["imports"] = list(fn["imports"][:4])
+                    scored.append(entry_row)
 
-        filtered_scored = [row for row in scored if float(row["score"]) >= min_score]
-        filtered_scored.sort(key=lambda item: (item["score"], item["confidence"]), reverse=True)
+            # 2-stage 低置信并行反编译漏斗：最多挑 12 个低置信(<0.55)或中高分模糊候选做精排
+            if callable(decompile_fn) and scored:
+                ambiguous: list[tuple[int, dict[str, Any]]] = []
+                for pos, row in enumerate(scored):
+                    addr = row.get("entry_point", "")
+                    if not addr:
+                        continue
+                    size_val = int(row.get("size", 0) or 0)
+                    if size_val and size_val < 64:
+                        continue
+                    conf_val = float(row.get("confidence", 0.0))
+                    score_val = float(row.get("score", 0.0))
+                    if conf_val < 0.55 or (score_val >= 2.5 and conf_val < 0.78):
+                        ambiguous.append((pos, row))
+                ambiguous.sort(
+                    key=lambda pair: (float(pair[1]["score"]), -float(pair[1]["confidence"])),
+                    reverse=True,
+                )
+                stage2_picks = ambiguous[:12]
+                if stage2_picks:
+                    seed_items = [
+                        {"address": pair[1]["entry_point"], "name": pair[1]["name"]}
+                        for pair in stage2_picks
+                    ]
+                    snippets = run_parallel_snippets(
+                        decompile_fn,
+                        program_id,
+                        seed_items,
+                        max_targets=12,
+                    )
+                    s2_lines = [
+                        f"Reverse-engineering goal: {effective_goal}",
+                        "",
+                        "Stage-2 decompiled candidates (boilerplate stripped):",
+                    ]
+                    s2_questions: dict[str, dict[str, Any]] = {}
+                    s2_map: list[tuple[int, int]] = []
+                    for local_idx, (orig_pos, row) in enumerate(stage2_picks):
+                        snippet = snippets.get(local_idx)
+                        if not snippet:
+                            continue
+                        s2_lines.append(
+                            f"[{local_idx}] {row['entry_point']} | {row['name']}\n{snippet}"
+                        )
+                        s2_questions[f"s2_{local_idx}"] = make_score_question(
+                            f"Using the decompiled C code, rate how relevant candidate [{local_idx}] "
+                            f"({row['name']}) is to the goal: {effective_goal}",
+                            _RANK_RUBRIC,
+                        )
+                        s2_map.append((local_idx, orig_pos))
+                    if s2_questions:
+                        s2_res = client.evaluate("\n".join(s2_lines), s2_questions)
+                        total_in += s2_res.input_tokens
+                        total_out += s2_res.output_tokens
+                        total_reqs += s2_res.requests_made
+                        for local_idx, orig_pos in s2_map:
+                            ans = s2_res.answers.get(f"s2_{local_idx}", {})
+                            raw_score = ans.get("score")
+                            if isinstance(raw_score, (int, float)):
+                                scored[orig_pos]["stage1_score"] = scored[orig_pos]["score"]
+                                scored[orig_pos]["score"] = round(float(raw_score) + 1.0, 4)
+                                scored[orig_pos]["confidence"] = round(
+                                    float(ans.get("confidence", scored[orig_pos]["confidence"])), 4
+                                )
+                                scored[orig_pos]["stage2_refined"] = True
+                                stage2_refined_count += 1
+
+            filtered_scored = [row for row in scored if float(row["score"]) >= min_score]
+            filtered_scored.sort(key=lambda item: (item["score"], item["confidence"]), reverse=True)
+            top_ranked = filtered_scored[:top_k]
+            if handle is not None:
+                handle.set_outcome(
+                    status="ok",
+                    summary=f"{len(top_ranked)}/{len(resolved)} ranked",
+                )
         response: dict[str, Any] = {
             "program_id": program_id,
             "goal": goal,
             "candidates_evaluated": len(resolved),
             "fingerprints_used": fingerprints_used,
             "stage2_refined_count": stage2_refined_count,
-            "ranked": filtered_scored[:top_k],
+            "ranked": top_ranked,
             "usage": _usage(total_in, total_out, total_reqs),
         }
         if (
@@ -1518,40 +1592,50 @@ class TriagePlugin:
         total_out = 0
         total_reqs = 0
 
-        for start in range(0, len(items), _FILTER_BATCH_SIZE):
-            batch = items[start : start + _FILTER_BATCH_SIZE]
-            lines = ["Security scan findings to triage for true positive vs false positive:"]
-            questions: dict[str, dict[str, Any]] = {}
-            for idx_offset, finding in enumerate(batch):
-                idx = start + idx_offset
-                compact = json.dumps(finding, ensure_ascii=False)[:1200]
-                lines.append(f"[{idx}] {compact}")
-                if idx in snippets_map:
-                    lines.append(f"    decompiled_context: {snippets_map[idx]}")
-                questions[f"tp_{idx}"] = make_noul_question(
-                    f"Is finding [{idx}] a genuine security risk or meaningful RE lead "
-                    "(not benign logging, test code, boilerplate, or a false positive)?"
+        with self._track_activity(
+            "filter_findings",
+            target=program_id or f"{len(items)} findings",
+        ) as handle:
+            for start in range(0, len(items), _FILTER_BATCH_SIZE):
+                batch = items[start : start + _FILTER_BATCH_SIZE]
+                lines = ["Security scan findings to triage for true positive vs false positive:"]
+                questions: dict[str, dict[str, Any]] = {}
+                for idx_offset, finding in enumerate(batch):
+                    idx = start + idx_offset
+                    compact = json.dumps(finding, ensure_ascii=False)[:1200]
+                    lines.append(f"[{idx}] {compact}")
+                    if idx in snippets_map:
+                        lines.append(f"    decompiled_context: {snippets_map[idx]}")
+                    questions[f"tp_{idx}"] = make_noul_question(
+                        f"Is finding [{idx}] a genuine security risk or meaningful RE lead "
+                        "(not benign logging, test code, boilerplate, or a false positive)?"
+                    )
+                result = client.evaluate("\n".join(lines), questions)
+                total_in += result.input_tokens
+                total_out += result.output_tokens
+                total_reqs += result.requests_made
+                for idx_offset, finding in enumerate(batch):
+                    idx = start + idx_offset
+                    ans = result.answers.get(f"tp_{idx}", {})
+                    prob = float(ans.get("noul", 0.0))
+                    conf = float(ans.get("confidence", 0.0))
+                    annotated = {
+                        "finding": finding,
+                        "true_positive_prob": round(prob, 4),
+                        "confidence": round(conf, 4),
+                    }
+                    if conf < min_confidence:
+                        needs_review.append(annotated)
+                    elif prob >= min_true_positive_prob:
+                        kept.append(annotated)
+                    else:
+                        filtered_out.append(annotated)
+
+            if handle is not None:
+                handle.set_outcome(
+                    status="ok",
+                    summary=f"{len(kept)} kept · {len(needs_review)} review · {len(filtered_out)} filtered",
                 )
-            result = client.evaluate("\n".join(lines), questions)
-            total_in += result.input_tokens
-            total_out += result.output_tokens
-            total_reqs += result.requests_made
-            for idx_offset, finding in enumerate(batch):
-                idx = start + idx_offset
-                ans = result.answers.get(f"tp_{idx}", {})
-                prob = float(ans.get("noul", 0.0))
-                conf = float(ans.get("confidence", 0.0))
-                annotated = {
-                    "finding": finding,
-                    "true_positive_prob": round(prob, 4),
-                    "confidence": round(conf, 4),
-                }
-                if conf < min_confidence:
-                    needs_review.append(annotated)
-                elif prob >= min_true_positive_prob:
-                    kept.append(annotated)
-                else:
-                    filtered_out.append(annotated)
 
         kept.sort(key=lambda item: (item["true_positive_prob"], item["confidence"]), reverse=True)
         needs_review.sort(key=lambda item: item["true_positive_prob"], reverse=True)
@@ -1630,28 +1714,35 @@ class TriagePlugin:
                 rules.append(custom)
                 existing_ids.add(custom.id)
         questions = {rule.id: make_noul_question(rule.instructions) for rule in rules}
-        result = client.evaluate(evidence, questions)
-        scan_counts, non_scan_text = _parse_evidence_sections(evidence)
+        bm_target = f"{program_id} ({loaded.name})" if program_id else loaded.name
+        with self._track_activity("behavior_matrix", target=bm_target) as handle:
+            result = client.evaluate(evidence, questions)
+            scan_counts, non_scan_text = _parse_evidence_sections(evidence)
 
-        raw_rows: list[dict[str, Any]] = []
-        for rule in rules:
-            ans = result.answers.get(rule.id, {})
-            raw_prob = float(ans.get("noul", 0.0))
-            conf = float(ans.get("confidence", 0.0))
-            backed = _rule_has_raw_evidence(rule.id, scan_counts, non_scan_text)
-            effective_prob = raw_prob if backed else min(raw_prob, _UNGATED_PROBABILITY_CAP)
-            row: dict[str, Any] = {
-                "id": rule.id,
-                "category": rule.category,
-                "probability": round(effective_prob, 4),
-                "confidence": round(conf, 4),
-                "evidence_backed": backed,
-            }
-            if not backed and raw_prob > effective_prob:
-                row["raw_probability"] = round(raw_prob, 4)
-            raw_rows.append(row)
+            raw_rows: list[dict[str, Any]] = []
+            for rule in rules:
+                ans = result.answers.get(rule.id, {})
+                raw_prob = float(ans.get("noul", 0.0))
+                conf = float(ans.get("confidence", 0.0))
+                backed = _rule_has_raw_evidence(rule.id, scan_counts, non_scan_text)
+                effective_prob = raw_prob if backed else min(raw_prob, _UNGATED_PROBABILITY_CAP)
+                row: dict[str, Any] = {
+                    "id": rule.id,
+                    "category": rule.category,
+                    "probability": round(effective_prob, 4),
+                    "confidence": round(conf, 4),
+                    "evidence_backed": backed,
+                }
+                if not backed and raw_prob > effective_prob:
+                    row["raw_probability"] = round(raw_prob, 4)
+                raw_rows.append(row)
 
-        all_rows, triggered, by_category = self._tally_matrix_rows(raw_rows, min_probability)
+            all_rows, triggered, by_category = self._tally_matrix_rows(raw_rows, min_probability)
+            if handle is not None:
+                handle.set_outcome(
+                    status="ok",
+                    summary=f"{len(triggered)}/{len(rules)} triggered",
+                )
         payload = {
             "program_id": program_id,
             "ruleset": loaded.name,
@@ -1753,7 +1844,8 @@ class TriagePlugin:
                 max_workers=min(_BATCH_CONCURRENT_CHUNKS, len(chunks)),
                 thread_name_prefix="triage-batch",
             ) as pool:
-                results_iter = list(pool.map(worker, chunks))
+                futures = [pool.submit(copy_context().run, worker, chunk) for chunk in chunks]
+                results_iter = [future.result() for future in futures]
         for rows_c, i_tok, o_tok, reqs in results_iter:
             rows.extend(rows_c)
             tin += i_tok
@@ -1819,8 +1911,18 @@ class TriagePlugin:
                 res = client.evaluate("\n".join(lines), preset_qs)
                 return postprocessor(res.answers), res.input_tokens, res.output_tokens, res.requests_made
 
-            all_rows, usage = self._run_chunks(chunks, _run_preset_chunk)
-            self._cache_preset_results(program_id, preset_name, all_rows)
+            preset_target = (
+                program_id
+                or (focus.strip() if focus and focus.strip() else f"{len(capped_items)} items")
+            )
+            with self._track_activity(preset_name, target=preset_target) as handle:
+                all_rows, usage = self._run_chunks(chunks, _run_preset_chunk)
+                self._cache_preset_results(program_id, preset_name, all_rows)
+                if handle is not None:
+                    handle.set_outcome(
+                        status="ok",
+                        summary=f"{len(capped_items)} items · {len(chunks)} chunks",
+                    )
             return {
                 "mode": "preset",
                 "preset": preset_name,
@@ -1844,10 +1946,17 @@ class TriagePlugin:
             if not ctx:
                 raise ToolInputError("必须提供 shared_context、items 或 decompile_addresses")
             normalized_qs, key_map = _normalize_questions(questions)
-            res = client.evaluate(ctx, normalized_qs)
-            remapped_answers = {
-                key_map.get(api_key, api_key): ans for api_key, ans in res.answers.items()
-            }
+            q_target = program_id or f"{len(normalized_qs)} questions"
+            with self._track_activity("decisions_evaluate", target=q_target) as handle:
+                res = client.evaluate(ctx, normalized_qs)
+                remapped_answers = {
+                    key_map.get(api_key, api_key): ans for api_key, ans in res.answers.items()
+                }
+                if handle is not None:
+                    handle.set_outcome(
+                        status="ok",
+                        summary=f"{len(remapped_answers)} answers",
+                    )
             return {
                 "mode": "questions",
                 "evaluated": len(normalized_qs),
@@ -1910,7 +2019,14 @@ class TriagePlugin:
                 chunk_rows.append(row)
             return chunk_rows, res.input_tokens, res.output_tokens, res.requests_made
 
-        results, usage = self._run_chunks(chunks, _run_items_chunk)
+        batch_target = program_id or f"{len(capped_items)} items"
+        with self._track_activity(f"evaluate_{mode}", target=batch_target) as handle:
+            results, usage = self._run_chunks(chunks, _run_items_chunk)
+            if handle is not None:
+                handle.set_outcome(
+                    status="ok",
+                    summary=f"{len(capped_items)} items",
+                )
 
         if program_id:
             for row in results:

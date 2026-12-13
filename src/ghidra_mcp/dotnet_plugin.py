@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .files import FileStoreError, parse_sha256
+from .plugin_activity import compact_basename, get_plugin_activity_tracker
 
 _ASSEMBLIES = "/api/v1/assemblies"
 _BREAKER_SECONDS = 15.0
@@ -106,6 +107,127 @@ class _Instance:
     busy_retries: int = 0
     total_ms: float = 0.0
     health: dict[str, Any] = field(default_factory=dict)
+    loaded_names: dict[str, str] = field(default_factory=dict)
+
+
+def _extract_health_assembly_names(data: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for key in ("loaded_assembly_names", "assembly_names", "assemblies"):
+        raw = data.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            name = ""
+            if isinstance(item, str):
+                cleaned = item.strip()
+                name = compact_basename(cleaned) if ("/" in cleaned or "\\" in cleaned) else cleaned
+            elif isinstance(item, dict):
+                raw_name = item.get("name") or item.get("assembly_name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    name = raw_name.strip()
+                else:
+                    raw_path = item.get("file_name") or item.get("path")
+                    if isinstance(raw_path, str) and raw_path.strip():
+                        name = compact_basename(raw_path)
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        if names:
+            break
+    return names
+
+
+def _format_dotnet_target(
+    action: str,
+    sha256: str,
+    payload: dict[str, Any],
+    load_path: str | None,
+    cached_name: str | None,
+) -> str:
+    del action
+    asm_label = cached_name or compact_basename(load_path) or (sha256[:12] if sha256 else "")
+    member = payload.get("member_id")
+    type_name = payload.get("type_name")
+    method_name = payload.get("method_name")
+    query = payload.get("query")
+    ns_prefix = payload.get("namespace_prefix")
+
+    detail = ""
+    if isinstance(member, str) and member.strip():
+        detail = member.strip()
+    elif isinstance(type_name, str) and type_name.strip() and isinstance(method_name, str) and method_name.strip():
+        detail = f"{type_name.strip()}.{method_name.strip()}"
+    elif isinstance(type_name, str) and type_name.strip():
+        detail = type_name.strip()
+    elif isinstance(method_name, str) and method_name.strip():
+        detail = method_name.strip()
+    elif isinstance(query, str) and query.strip():
+        detail = query.strip()
+    elif isinstance(ns_prefix, str) and ns_prefix.strip():
+        detail = ns_prefix.strip()
+
+    if asm_label and detail:
+        return f"{asm_label} · {detail}"
+    return detail or asm_label
+
+
+def _summarize_dotnet_result(action: str, res: dict[str, Any]) -> str:
+    if action == "load":
+        parts: list[str] = []
+        name = res.get("name")
+        if isinstance(name, str) and name.strip():
+            parts.append(name.strip())
+        tc = res.get("type_count")
+        mc = res.get("method_count")
+        if isinstance(tc, int) and not isinstance(tc, bool):
+            parts.append(f"{tc} types")
+        if isinstance(mc, int) and not isinstance(mc, bool):
+            parts.append(f"{mc} methods")
+        if res.get("cache_hit") is True:
+            parts.append("cache hit")
+        return " · ".join(parts) if parts else "loaded"
+    if action == "decompile":
+        parts = []
+        lang = res.get("language")
+        if isinstance(lang, str) and lang.strip():
+            parts.append(lang.strip())
+        code = res.get("code")
+        if isinstance(code, str):
+            parts.append(f"{len(code)} chars")
+        return " · ".join(parts) if parts else "ok"
+    if action in {"search", "xrefs"}:
+        items = res.get("items")
+        if isinstance(items, list):
+            return f"{len(items)} items"
+    if action == "outline":
+        for key in ("namespaces", "types", "items"):
+            val = res.get(key)
+            if isinstance(val, list):
+                return f"{len(val)} {key}"
+    if action == "call_graph":
+        nodes = res.get("nodes")
+        edges = res.get("edges")
+        if isinstance(nodes, list) and isinstance(edges, list):
+            return f"{len(nodes)} nodes · {len(edges)} edges"
+    if action in {"pinvoke", "pinvoke_bridge"}:
+        imports = res.get("imports")
+        exports = res.get("exports")
+        parts = []
+        if isinstance(imports, list):
+            parts.append(f"{len(imports)} imports")
+        if isinstance(exports, list):
+            parts.append(f"{len(exports)} exports")
+        if parts:
+            return " · ".join(parts)
+    if action == "obfuscation":
+        if isinstance(res.get("detected"), bool):
+            return "obfuscated" if res["detected"] else "clean"
+    if action == "triage":
+        fmt = res.get("format")
+        if isinstance(fmt, str) and fmt.strip():
+            return fmt.strip()
+    return "ok"
 
 
 class DotNetPlugin:
@@ -129,6 +251,7 @@ class DotNetPlugin:
         )
         self._lock = Lock()
         self._paths: dict[str, str] = {}
+        self._assembly_names: dict[str, str] = {}
         self._pinned: dict[str, str] = {}
         self._failovers = 0
 
@@ -159,10 +282,13 @@ class DotNetPlugin:
                 slot.open_until = monotonic() + _BREAKER_SECONDS
                 slot.generation += 1
                 slot.health.clear()
+                slot.loaded_names.clear()
             else:
                 slot.open_until = 0.0
                 if health is not None:
                     slot.health = health
+                    if health.get("loaded_assemblies") == 0:
+                        slot.loaded_names.clear()
 
     def _request(
         self, slot: _Instance, endpoint: str, body: dict[str, Any] | None = None
@@ -222,7 +348,13 @@ class DotNetPlugin:
                 slot.errors += int(failed)
                 slot.total_ms += (monotonic() - started) * 1000
 
-    def _run(self, key: str, operation: Callable[[_Instance], dict[str, Any]]) -> dict[str, Any]:
+    def _run(
+        self,
+        key: str,
+        operation: Callable[[_Instance], dict[str, Any]],
+        *,
+        _on_slot: Callable[[_Instance], None] | None = None,
+    ) -> dict[str, Any]:
         if not self.enabled:
             raise DotNetError("DotNetMCP 侧车未启用或未配置实例")
         with self._lock:
@@ -241,6 +373,8 @@ class DotNetPlugin:
             generation = self._claim(slot)
             if generation is None:
                 continue
+            if _on_slot is not None:
+                _on_slot(slot)
             if index:
                 with self._lock:
                     self._failovers += 1
@@ -272,14 +406,50 @@ class DotNetPlugin:
             raise _Unavailable("DotNetMCP 返回了无效的程序集标识") from error
         if result.get("id") != identity or (sha256 is not None and sha256 != identity):
             raise _Unavailable("DotNetMCP 返回了不匹配的程序集标识")
+        raw_name = result.get("name")
+        display_name = (
+            raw_name.strip()
+            if isinstance(raw_name, str) and raw_name.strip()
+            else (compact_basename(path) or identity[:12])
+        )
         with self._lock:
             self._paths[identity] = path
+            self._assembly_names[identity] = display_name
+            slot.loaded_names[identity] = display_name
             if sha256 is None:
                 self._pinned[identity] = slot.url
         return result
 
     def load(self, path: str, sha256: str | None = None) -> dict[str, Any]:
-        return self._run(sha256 or path, lambda slot: self._load(slot, path, sha256))
+        tracker = get_plugin_activity_tracker()
+        target = compact_basename(path) or (sha256[:12] if sha256 else "")
+        task_id = tracker.start("dotnet", "load", target=target)
+        status = "error"
+        summary = ""
+        error = ""
+        try:
+            result = self._run(
+                sha256 or path,
+                lambda slot: self._load(slot, path, sha256),
+                _on_slot=lambda slot: tracker.update_worker(task_id, slot.instance_id),
+            )
+            status = "ok"
+            summary = _summarize_dotnet_result("load", result)
+            return result
+        except DotNetBusyError as exc:
+            status = "busy"
+            error = str(exc)
+            raise
+        except DotNetNotFoundError as exc:
+            status = "not_found"
+            error = str(exc)
+            raise
+        except BaseException as exc:
+            status = "error"
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            tracker.finish(task_id, status=status, summary=summary, error=error)
 
     def analyze(
         self, action: str, sha256: str, payload: dict[str, Any], *, path: str | None = None
@@ -287,6 +457,7 @@ class DotNetPlugin:
         endpoint = f"{_ASSEMBLIES}/{sha256}/{action}"
         with self._lock:
             load_path = path or self._paths.get(sha256)
+            cached_name = self._assembly_names.get(sha256)
 
         def analyze_on(slot: _Instance) -> dict[str, Any]:
             try:
@@ -300,7 +471,35 @@ class DotNetPlugin:
             except DotNetNotFoundError as error:
                 raise _TerminalNotFound(str(error)) from None
 
-        return self._run(sha256, analyze_on)
+        tracker = get_plugin_activity_tracker()
+        target = _format_dotnet_target(action, sha256, payload, load_path, cached_name)
+        task_id = tracker.start("dotnet", action, target=target)
+        status = "error"
+        summary = ""
+        error = ""
+        try:
+            result = self._run(
+                sha256,
+                analyze_on,
+                _on_slot=lambda slot: tracker.update_worker(task_id, slot.instance_id),
+            )
+            status = "ok"
+            summary = _summarize_dotnet_result(action, result)
+            return result
+        except DotNetBusyError as exc:
+            status = "busy"
+            error = str(exc)
+            raise
+        except DotNetNotFoundError as exc:
+            status = "not_found"
+            error = str(exc)
+            raise
+        except BaseException as exc:
+            status = "error"
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            tracker.finish(task_id, status=status, summary=summary, error=error)
 
     def health_check(self) -> dict[str, Any]:
         for slot in self._instances:
@@ -316,6 +515,9 @@ class DotNetPlugin:
                     for key in ("loaded_assemblies", "heap_mb", "max_heap_mb")
                     if type(result.get(key)) in (int, float) and isfinite(result[key])
                 }
+                names = _extract_health_assembly_names(result)
+                if names:
+                    health["loaded_assembly_names"] = names
                 outcome = "ONLINE"
             except DotNetBusyError:
                 outcome = "BUSY"
@@ -338,6 +540,21 @@ class DotNetPlugin:
                 }
                 for slot in self._instances
             ]
+            loaded_assembly_names: list[str] = []
+            seen_names: set[str] = set()
+            for slot in self._instances:
+                if slot.status == "DISCONNECTED":
+                    continue
+                health_names = slot.health.get("loaded_assembly_names")
+                source_names = (
+                    health_names
+                    if isinstance(health_names, list) and health_names
+                    else list(slot.loaded_names.values())
+                )
+                for name in source_names:
+                    if isinstance(name, str) and name and name not in seen_names:
+                        seen_names.add(name)
+                        loaded_assembly_names.append(name)
             elapsed = sum(slot.total_ms for slot in self._instances)
             failovers = self._failovers
         calls = sum(slot["calls"] for slot in slots)
@@ -364,5 +581,6 @@ class DotNetPlugin:
             "failovers": failovers,
             "avg_latency_ms": round(elapsed / calls, 2) if calls else 0.0,
             "loaded_assemblies": sum(slot.get("loaded_assemblies", 0) for slot in slots),
+            "loaded_assembly_names": loaded_assembly_names,
             "instance_slots": slots,
         }

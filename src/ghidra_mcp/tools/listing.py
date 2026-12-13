@@ -5,7 +5,10 @@ from itertools import chain, islice
 import json
 from pathlib import Path
 import re
+from time import monotonic
 from typing import Any, Iterable, Literal
+
+from mcp.types import ToolAnnotations
 
 from .. import analyzers, arm64_imm, memory_cache
 from ..registry import ToolDefinition, ToolRegistry
@@ -22,7 +25,35 @@ from .navigation import ToolInputError, unsigned_bytes
 _PSEUDO_SCAN_MAX_CANDIDATES = 65_536
 _MMAP_ARM64_SCAN_MAX_CANDIDATES = 4_194_304
 _MMAP_X86_SCAN_MAX_BYTES = 16 * 1024 * 1024
+_AUTO_MIRROR_SCAN_BUDGET_SECONDS = 3.0
+_AUTO_X86_CHUNK_BYTES = 1024 * 1024
+_STRINGS_COLD_SCAN_DEFAULT_SECONDS = 15.0
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
+_FALLBACK_SCAN_MODES = frozenset({"auto", "always", "never"})
+_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+
+
+class _ColdStringsBudgetExceeded(Exception):
+    """Internal control-flow signal: abort cold Listing string scan without poisoning artifact cache."""
+
+    def __init__(
+        self,
+        *,
+        page_items: list[dict[str, object]],
+        matched_count: int,
+        scanned_count: int,
+        elapsed: float,
+    ) -> None:
+        super().__init__("cold strings scan budget exceeded")
+        self.page_items = page_items
+        self.matched_count = matched_count
+        self.scanned_count = scanned_count
+        self.elapsed = elapsed
 _FAST_PROFILE_XREF_HINT = (
     "当前程序按 fast 档位分析，跳过了 Basic Constant Reference Analyzer，"
     "部分数据/常量交叉引用可能缺失；可调用 "
@@ -196,6 +227,202 @@ def _is_x86_64_program(program: Any) -> bool:
 
 def _is_x86_32_program(program: Any) -> bool:
     return _language_id(program).startswith("x86:le:32")
+
+
+def _is_big_endian_program(program: Any) -> bool:
+    lang = _language_id(program)
+    if ":be:" in lang:
+        return True
+    get_lang = getattr(program, "getLanguage", None)
+    if callable(get_lang):
+        try:
+            lang_obj = get_lang()
+            is_big = getattr(lang_obj, "isBigEndian", None)
+            if callable(is_big):
+                return bool(is_big())
+        except Exception:
+            pass
+    return False
+
+
+def _is_target_unassigned(api: Any, program: Any, listing: Any, resolved: Any) -> bool:
+    checked_any = False
+    get_fn_api = getattr(api, "getFunctionContaining", None)
+    if callable(get_fn_api):
+        checked_any = True
+        try:
+            if get_fn_api(resolved) is not None:
+                return False
+        except Exception:
+            pass
+    else:
+        get_fm = getattr(program, "getFunctionManager", None)
+        if callable(get_fm):
+            try:
+                fm = get_fm()
+                get_fn_fm = getattr(fm, "getFunctionContaining", None) if fm is not None else None
+                if callable(get_fn_fm):
+                    checked_any = True
+                    if get_fn_fm(resolved) is not None:
+                        return False
+            except Exception:
+                pass
+
+    if listing is not None:
+        for method_name in ("getInstructionContaining", "getDefinedDataContaining"):
+            getter = getattr(listing, method_name, None)
+            if callable(getter):
+                checked_any = True
+                try:
+                    if getter(resolved) is not None:
+                        return False
+                except Exception:
+                    pass
+    return checked_any
+
+
+def _extract_exec_ranges_from_program(program: Any) -> set[tuple[int, int]] | None:
+    get_memory = getattr(program, "getMemory", None)
+    if not callable(get_memory):
+        return None
+    try:
+        memory = get_memory()
+        get_blocks = getattr(memory, "getBlocks", None) if memory is not None else None
+        if not callable(get_blocks):
+            return None
+        raw_blocks = list(get_blocks())
+    except Exception:
+        return None
+    exec_ranges: set[tuple[int, int]] = set()
+    for block in raw_blocks:
+        try:
+            is_init = getattr(block, "isInitialized", None)
+            is_exec = getattr(block, "isExecute", None)
+            size = int(block.getSize())
+            if size < 1:
+                continue
+            if callable(is_init) and not bool(is_init()):
+                continue
+            if callable(is_exec) and not bool(is_exec()):
+                continue
+            start_obj = block.getStart()
+            get_off = getattr(start_obj, "getOffset", None)
+            start_val = (
+                int(get_off())
+                if callable(get_off)
+                else memory_cache._parse_hex_address(str(start_obj))
+            )
+            if start_val is not None:
+                exec_ranges.add((start_val, size))
+        except Exception:
+            continue
+    return exec_ranges
+
+
+def _run_auto_mirror_exec_scan(
+    mirror: Any,
+    *,
+    api: Any,
+    program: Any,
+    listing: Any,
+    resolved: Any,
+    limit: int,
+    budget_seconds: float = _AUTO_MIRROR_SCAN_BUDGET_SECONDS,
+) -> tuple[list[dict[str, object]], dict[str, object]] | None:
+    target_offset = int(resolved.getOffset())
+    exec_ranges = _extract_exec_ranges_from_program(program)
+
+    if _is_aarch64_program(program):
+        return arm64_imm.scan_mirror_arm64_exec_refs_bounded(
+            mirror,
+            target_offset,
+            exec_ranges=exec_ranges,
+            limit=limit + 1,
+            budget_seconds=budget_seconds,
+        )
+
+    is_x86_64 = _is_x86_64_program(program)
+    is_x86_32 = _is_x86_32_program(program) if not is_x86_64 else False
+    if not (is_x86_64 or is_x86_32):
+        return None
+
+    scan_fn = memory_cache.scan_x86_64_rip_refs if is_x86_64 else memory_cache.scan_x86_32_abs_refs
+    src_name = "mmap_x86_64_scan" if is_x86_64 else "mmap_x86_32_scan"
+    t0 = monotonic()
+    deadline = t0 + max(0.001, float(budget_seconds))
+    has_non_overlay = any(
+        not memory_cache._is_overlay_block(blk) and blk.size > 0 for blk in mirror.blocks
+    )
+    target_blocks: list[tuple[int, memory_cache.MappedBlockMeta]] = []
+    for blk in mirror.blocks:
+        if blk.size < 4:
+            continue
+        if has_non_overlay and memory_cache._is_overlay_block(blk):
+            continue
+        b_start = memory_cache._parse_hex_address(blk.start_text)
+        if b_start is None:
+            continue
+        if exec_ranges is not None and (b_start, blk.size) not in exec_ranges:
+            continue
+        target_blocks.append((b_start, blk))
+
+    if not target_blocks:
+        return None
+    target_blocks.sort(key=lambda item: item[0])
+
+    collected: list[dict[str, object]] = []
+    seen_from: set[str] = set()
+    scanned_bytes = 0
+    blocks_scanned = 0
+    timed_out = False
+    limit_reached = False
+    per_chunk_limit = max((limit + 1) * 4, 256)
+
+    for b_start, blk in target_blocks:
+        if timed_out or limit_reached:
+            break
+        blocks_scanned += 1
+        for rel in range(0, blk.size, _AUTO_X86_CHUNK_BYTES):
+            if scanned_bytes > 0 and monotonic() >= deadline:
+                timed_out = True
+                break
+            c_len = min(_AUTO_X86_CHUNK_BYTES, blk.size - rel)
+            c_start = b_start + rel
+            c_end = c_start + c_len - 1
+            scanned_bytes += c_len
+            raw_matches = scan_fn(
+                mirror,
+                target_offset,
+                c_start,
+                c_end,
+                limit=per_chunk_limit,
+            )
+            if not raw_matches:
+                continue
+            validated = _validate_x86_mmap_matches(
+                raw_matches, api=api, listing=listing, is_64bit=is_x86_64
+            )
+            for item in validated:
+                from_text = str(item["from"])
+                if from_text in seen_from:
+                    continue
+                seen_from.add(from_text)
+                collected.append(item)
+                if len(collected) >= limit + 1:
+                    limit_reached = True
+                    break
+            if limit_reached:
+                break
+
+    scan_meta: dict[str, object] = {
+        "source": src_name,
+        "blocks_scanned": blocks_scanned,
+        "scanned_bytes": scanned_bytes,
+        "elapsed_seconds": round(monotonic() - t0, 4),
+        "timed_out": timed_out,
+        "complete": not (timed_out or limit_reached),
+    }
+    return collected, scan_meta
 
 
 def _validate_x86_mmap_matches(
@@ -578,9 +805,12 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         limit: int = 100,
         scan_start: str | None = None,
         scan_end: str | None = None,
+        fallback_scan: Literal["auto", "always", "never"] = "auto",
     ) -> dict[str, object]:
         if direction not in {"from", "to", "both"}:
             raise ToolInputError("direction 必须是 from、to 或 both")
+        if fallback_scan not in _FALLBACK_SCAN_MODES:
+            raise ToolInputError("fallback_scan 必须是 auto、always 或 never")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
         api = workspace.get(program_id)
@@ -834,11 +1064,57 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "decode_failures": failures,
                     "complete": failures == 0 and scanned == candidate_count,
                 }
-        coverage_mode = (
-            "listing_and_pseudo_disassembly"
-            if scan is not None
-            else ("listing_and_xref_cache" if xref_cache_used else "listing_only")
-        )
+        auto_mirror_scan_used = False
+        if (
+            scan_start is None
+            and scan_end is None
+            and direction in {"to", "both"}
+            and fallback_scan != "never"
+        ):
+            incoming_count = sum(1 for item in found if item.get("direction") == "to")
+            should_auto_scan = (
+                fallback_scan == "always"
+                or incoming_count == 0
+                or _is_target_unassigned(api, program, listing, resolved)
+            )
+            if should_auto_scan:
+                mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+                if mirror is not None:
+                    auto_out = _run_auto_mirror_exec_scan(
+                        mirror,
+                        api=api,
+                        program=program,
+                        listing=listing,
+                        resolved=resolved,
+                        limit=limit,
+                        budget_seconds=_AUTO_MIRROR_SCAN_BUDGET_SECONDS,
+                    )
+                    if auto_out is not None:
+                        auto_matches, auto_scan_meta = auto_out
+                        auto_mirror_scan_used = True
+                        resolved_str = str(resolved)
+                        for item in auto_matches:
+                            pair = (str(item["from"]), resolved_str)
+                            if pair in existing_pairs:
+                                continue
+                            if len(found) >= limit:
+                                truncated = True
+                                auto_scan_meta["complete"] = False
+                                break
+                            existing_pairs.add(pair)
+                            found.append({**item, "to": resolved_str})
+                        if auto_scan_meta.get("timed_out"):
+                            truncated = True
+                        scan = auto_scan_meta
+
+        if auto_mirror_scan_used:
+            coverage_mode = "auto_mirror_scan"
+        elif scan is not None:
+            coverage_mode = "listing_and_pseudo_disassembly"
+        elif xref_cache_used:
+            coverage_mode = "listing_and_xref_cache"
+        else:
+            coverage_mode = "listing_only"
         result: dict[str, object] = {
             "requested_address": str(resolved),
             "references": found,
@@ -849,7 +1125,16 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "incomplete": True,
             "incomplete_reasons": [
                 "ghidra_reference_manager_depends_on_defined_listing",
-                *(["pseudo_scan_is_explicit_range_only"] if scan is not None else []),
+                *(
+                    ["pseudo_scan_is_explicit_range_only"]
+                    if (scan is not None and not auto_mirror_scan_used)
+                    else []
+                ),
+                *(
+                    ["auto_mirror_scan_timed_out"]
+                    if (auto_mirror_scan_used and isinstance(scan, dict) and scan.get("timed_out"))
+                    else []
+                ),
             ],
             "truncated": truncated,
         }
@@ -867,6 +1152,76 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         result["hint"] = _FAST_PROFILE_XREF_HINT
         return result
 
+    def _strings_building_response() -> dict[str, object]:
+        return {
+            "strings": [],
+            "items": [],
+            "index_status": "building",
+            "partial": True,
+            "retry_after_seconds": 3,
+            "note": (
+                "字符串索引正在后台构建中且只读内存镜像尚未就绪；请约 3 秒后重试 "
+                "(string index is still building and memory mirror is not ready yet)."
+            ),
+        }
+
+    def _strings_partial_scan_response(
+        page_items: list[dict[str, object]],
+        *,
+        offset: int,
+        limit: int,
+        scanned_count: int,
+        matched_count: int,
+        elapsed: float,
+    ) -> dict[str, object]:
+        return {
+            "strings": page_items,
+            "items": page_items,
+            "count": len(page_items),
+            "offset": offset,
+            "limit": limit,
+            "next_offset": offset + len(page_items),
+            "truncated": True,
+            "partial": True,
+            "index_status": "partial_scan",
+            "scanned_items": scanned_count,
+            "matched_so_far": matched_count,
+            "elapsed_seconds": round(elapsed, 3),
+            "hint": (
+                "冷启动 Listing 字符串全表扫描达到时间预算上限，已返回当前收集的部分结果；"
+                "可使用 next_offset 继续分页、收窄 contains 过滤条件，或等待后台 SQLite 字符串索引构建完成。"
+            ),
+        }
+
+    def _is_strings_index_building_contended(program_id: str) -> bool:
+        lock_fn = getattr(workspace, "search_index_lock", None)
+        if not callable(lock_fn):
+            return False
+        try:
+            idx_lock = lock_fn(program_id)
+        except Exception:
+            return False
+        acquire = getattr(idx_lock, "acquire", None)
+        release = getattr(idx_lock, "release", None)
+        if not (callable(acquire) and callable(release)):
+            return False
+        try:
+            got = bool(acquire(blocking=False))
+        except TypeError:
+            try:
+                got = bool(acquire(False))
+            except Exception:
+                return False
+        except Exception:
+            return False
+        if got:
+            try:
+                release()
+            except Exception:
+                pass
+            return False
+        return True
+
     def strings_list(
         program_id: str,
         contains: str | None = None,
@@ -874,9 +1229,16 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         limit: int = 100,
         match_mode: Literal["contains", "exact", "prefix", "suffix", "regex"] = "contains",
         case_sensitive: bool = True,
-    ) -> list[dict[str, object]]:
+        max_scan_seconds: float = _STRINGS_COLD_SCAN_DEFAULT_SECONDS,
+    ) -> list[dict[str, object]] | dict[str, object]:
         if match_mode not in _STRING_MATCH_MODES:
             raise ToolInputError("match_mode 必须是 contains、exact、prefix、suffix 或 regex")
+        if (
+            isinstance(max_scan_seconds, bool)
+            or not isinstance(max_scan_seconds, (int, float))
+            or not (0.0 < float(max_scan_seconds) <= 300.0)
+        ):
+            raise ToolInputError("max_scan_seconds 必须是 (0, 300] 之间的数值")
         _validate_page(offset=offset, limit=limit)
         matcher = (
             None
@@ -886,8 +1248,36 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             )
         )
 
-        db_path, busy = _resolve_ready_index(workspace, program_id, "strings")
-        if busy:
+        ready_db = existing_ready_index(workspace, program_id, domain="strings")
+        if ready_db is not None:
+            return query_strings(
+                ready_db,
+                offset=offset,
+                limit=limit,
+                contains=contains,
+                match_mode=match_mode,
+                case_sensitive=case_sensitive,
+                matcher=matcher,
+            )
+
+        from ..server import in_busy_bypass
+
+        program_busy = in_busy_bypass() or any(
+            callable(getattr(workspace, attr, None)) and bool(getattr(workspace, attr)(program_id))
+            for attr in ("is_analyzing", "is_program_busy")
+        )
+        if program_busy or _is_strings_index_building_contended(program_id):
+            rechecked = existing_ready_index(workspace, program_id, domain="strings")
+            if rechecked is not None:
+                return query_strings(
+                    rechecked,
+                    offset=offset,
+                    limit=limit,
+                    contains=contains,
+                    match_mode=match_mode,
+                    case_sensitive=case_sensitive,
+                    matcher=matcher,
+                )
             mirror_getter = getattr(workspace, "get_existing_memory_mirror", None)
             mirror = mirror_getter(program_id) if callable(mirror_getter) else None
             if mirror is not None:
@@ -900,7 +1290,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     offset=offset,
                     limit=limit,
                 )
-            return []
+            return _strings_building_response()
+
+        db_path = ensure_search_index(workspace, program_id, domain="strings")
         if db_path is not None:
             return query_strings(
                 db_path,
@@ -912,26 +1304,91 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 matcher=matcher,
             )
 
-        def _iter_defined_strings(filter_fn: Callable[[str], bool] | None = None) -> Iterable[dict[str, object]]:
-            listing = workspace.get(program_id).getCurrentProgram().getListing()
-            for data in listing.getDefinedData(True):
+        scan_t0 = monotonic()
+        deadline = scan_t0 + float(max_scan_seconds)
+
+        def _scan_all_bounded() -> tuple[dict[str, object], ...]:
+            listing_obj = workspace.get(program_id).getCurrentProgram().getListing()
+            collected_all: list[dict[str, object]] = []
+            scanned = 0
+            for data in listing_obj.getDefinedData(True):
+                if scanned > 0 and monotonic() >= deadline:
+                    matched_rows = [
+                        row
+                        for row in collected_all
+                        if matcher is None or matcher(str(row["value"]))
+                    ]
+                    raise _ColdStringsBudgetExceeded(
+                        page_items=matched_rows[offset : offset + limit],
+                        matched_count=len(matched_rows),
+                        scanned_count=scanned,
+                        elapsed=monotonic() - scan_t0,
+                    )
+                scanned += 1
                 value = _extract_string_value(data)
-                if value is None or (filter_fn is not None and not filter_fn(value)):
+                if value is None:
                     continue
-                yield {
-                    "address": str(data.getAddress()),
-                    "length": int(data.getLength()),
-                    "data_type": str(data.getDataType()),
-                    "value": value,
-                }
+                collected_all.append(
+                    {
+                        "address": str(data.getAddress()),
+                        "length": int(data.getLength()),
+                        "data_type": str(data.getDataType()),
+                        "value": value,
+                    }
+                )
+            return tuple(collected_all)
 
         cached_loader = getattr(workspace, "cached_strings", None)
         if callable(cached_loader):
-            rows = cached_loader(program_id, lambda: tuple(_iter_defined_strings()))
+            try:
+                rows = cached_loader(program_id, _scan_all_bounded)
+            except _ColdStringsBudgetExceeded as exceeded:
+                return _strings_partial_scan_response(
+                    exceeded.page_items,
+                    offset=offset,
+                    limit=limit,
+                    scanned_count=exceeded.scanned_count,
+                    matched_count=exceeded.matched_count,
+                    elapsed=exceeded.elapsed,
+                )
             matched = (row for row in rows if matcher is None or matcher(str(row["value"])))
             return _page(matched, offset=offset, limit=limit)
 
-        return _page(_iter_defined_strings(matcher), offset=offset, limit=limit)
+        listing_obj = workspace.get(program_id).getCurrentProgram().getListing()
+        page_items: list[dict[str, object]] = []
+        scanned_count = 0
+        matched_count = 0
+        target_end = offset + limit
+        for data in listing_obj.getDefinedData(True):
+            if scanned_count > 0 and monotonic() >= deadline:
+                return _strings_partial_scan_response(
+                    page_items,
+                    offset=offset,
+                    limit=limit,
+                    scanned_count=scanned_count,
+                    matched_count=matched_count,
+                    elapsed=monotonic() - scan_t0,
+                )
+            scanned_count += 1
+            value = _extract_string_value(data)
+            if value is None or (matcher is not None and not matcher(value)):
+                continue
+            if matched_count >= offset:
+                page_items.append(
+                    {
+                        "address": str(data.getAddress()),
+                        "length": int(data.getLength()),
+                        "data_type": str(data.getDataType()),
+                        "value": value,
+                    }
+                )
+                if len(page_items) >= limit:
+                    matched_count += 1
+                    break
+            matched_count += 1
+            if matched_count >= target_end:
+                break
+        return page_items
 
     def _symbols_list_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
         pid = bound_args.get("program_id")
@@ -1131,13 +1588,266 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         return names
 
+    def _serialize_constant_match(
+        hit: arm64_imm.Arm64ConstantMatch,
+        fn_name: str | None,
+        *,
+        include_encoding_kind: bool = True,
+    ) -> dict[str, Any]:
+        if not include_encoding_kind:
+            return {
+                "address": hit.address,
+                "end_address": hit.end_address,
+                "register": hit.register,
+                "instructions": list(hit.instructions),
+                "function": fn_name,
+            }
+        entry: dict[str, Any] = {
+            "address": hit.address,
+            "end_address": hit.end_address,
+            "encoding_kind": hit.encoding_kind,
+            "function": fn_name,
+        }
+        if hit.register is not None:
+            entry["register"] = hit.register
+        if hit.instructions:
+            entry["instructions"] = list(hit.instructions)
+        if hit.pool_address is not None:
+            entry["pool_address"] = hit.pool_address
+        if hit.width_bytes is not None:
+            entry["width_bytes"] = hit.width_bytes
+        return entry
+
+    def _run_constant_search(
+        program_id: str,
+        value: str | int,
+        *,
+        limit: int,
+        offset: int,
+        window: int,
+        include_immediates: bool,
+        include_literal_loads: bool,
+        include_raw_data: bool,
+        align: int | None,
+        include_counts: bool,
+    ) -> dict[str, Any]:
+        _validate_page(offset=offset, limit=limit)
+        if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= 64:
+            raise ToolInputError("window 必须在 1 到 64 之间")
+        if align is not None and (isinstance(align, bool) or align not in {1, 2, 4, 8}):
+            raise ToolInputError("align 必须是 1、2、4 或 8")
+        if not (include_immediates or include_literal_loads or include_raw_data):
+            raise ToolInputError(
+                "include_immediates、include_literal_loads 与 include_raw_data 至少需启用一项"
+            )
+        try:
+            target = arm64_imm.parse_immediate_value(value)
+        except ValueError as error:
+            raise ToolInputError(
+                f"无效立即数：{value!r}（仅支持无符号或有符号 32/64 位十六进制或十进制整数）"
+            ) from error
+
+        from ..server import in_busy_bypass
+
+        if in_busy_bypass():
+            mirror_getter = getattr(workspace, "get_existing_memory_mirror", None)
+            mirror = mirror_getter(program_id) if callable(mirror_getter) else None
+            hits = (
+                arm64_imm.scan_mirror_arm64_constants(
+                    mirror,
+                    target,
+                    window=window,
+                    include_immediates=include_immediates,
+                    include_literal_loads=include_literal_loads,
+                    include_raw_data=include_raw_data,
+                    align=align,
+                )
+                or []
+                if mirror is not None
+                else []
+            )
+            page_hits = hits[offset : offset + limit]
+            page_functions = _resolve_page_functions_bypass(program_id, page_hits)  # type: ignore[arg-type]
+            out_bypass: dict[str, Any] = {
+                "value": hex(target),
+                "matches": [
+                    _serialize_constant_match(hit, fn_name, include_encoding_kind=True)
+                    for hit, fn_name in zip(page_hits, page_functions, strict=True)
+                ],
+                "total": len(hits),
+                "limit": limit,
+                "offset": offset,
+            }
+            if include_counts:
+                counts = {"insn_imm": 0, "literal_pool": 0, "raw_data": 0}
+                for h in hits:
+                    counts[h.encoding_kind] = counts.get(h.encoding_kind, 0) + 1
+                out_bypass["counts_by_kind"] = counts
+            return out_bypass
+
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        big_endian = _is_big_endian_program(program)
+        mirror = _try_get_memory_mirror(workspace, program_id, api, program)
+
+        get_memory = getattr(program, "getMemory", None)
+        memory = get_memory() if callable(get_memory) else None
+        get_blocks = getattr(memory, "getBlocks", None) if memory is not None else None
+        raw_blocks = list(get_blocks()) if callable(get_blocks) else None
+
+        all_hits: list[arm64_imm.Arm64ConstantMatch] = []
+        if raw_blocks is not None:
+            init_blocks: list[tuple[Any, Any, int, int, str, bool]] = []
+            for block in raw_blocks:
+                is_init = getattr(block, "isInitialized", None)
+                if callable(is_init) and not bool(is_init()):
+                    continue
+                size = int(block.getSize())
+                if size < 4:
+                    continue
+                is_exec_fn = getattr(block, "isExecute", None)
+                is_exec = not callable(is_exec_fn) or bool(is_exec_fn())
+                start_obj = block.getStart()
+                start_text = str(start_obj)
+                get_off = getattr(start_obj, "getOffset", None)
+                start_val = (
+                    int(get_off())
+                    if callable(get_off)
+                    else memory_cache._parse_hex_address(start_text)
+                )
+                if start_val is None:
+                    continue
+                init_blocks.append((block, start_obj, start_val, size, start_text, is_exec))
+
+            if mirror is not None and init_blocks:
+                with memory_cache._lease_mapping(mirror) as mm:
+                    slices: list[arm64_imm.ConstantScanSlice] = []
+                    for block, start_obj, start_val, size, start_text, is_exec in init_blocks:
+                        space_name = memory_cache._extract_space_name(start_obj, start_text)
+                        meta = (
+                            arm64_imm.find_mirror_block_for(
+                                mirror, start_val=start_val, size=size, space_name=space_name
+                            )
+                            if mm is not None
+                            else None
+                        )
+                        if mm is not None and meta is not None:
+                            slices.append(
+                                arm64_imm.ConstantScanSlice(
+                                    base_address=start_val,
+                                    address_template=meta.start_text,
+                                    buf=mm,
+                                    buf_start=meta.file_offset,
+                                    size=meta.size,
+                                    is_exec=is_exec,
+                                )
+                            )
+                        else:
+                            raw = _read_block_chunk(api, block, start_obj, 0, size)
+                            if raw:
+                                slices.append(
+                                    arm64_imm.ConstantScanSlice(
+                                        base_address=start_val,
+                                        address_template=start_text,
+                                        buf=raw,
+                                        buf_start=0,
+                                        size=len(raw),
+                                        is_exec=is_exec,
+                                    )
+                                )
+                    all_hits = arm64_imm.scan_slices_arm64_constants(
+                        slices,
+                        target,
+                        window=window,
+                        include_immediates=include_immediates,
+                        include_literal_loads=include_literal_loads,
+                        include_raw_data=include_raw_data,
+                        align=align,
+                        big_endian=big_endian,
+                    )
+            else:
+                slices_fallback: list[arm64_imm.ConstantScanSlice] = []
+                for block, start_obj, start_val, size, start_text, is_exec in init_blocks:
+                    raw = _read_block_chunk(api, block, start_obj, 0, size)
+                    if raw:
+                        slices_fallback.append(
+                            arm64_imm.ConstantScanSlice(
+                                base_address=start_val,
+                                address_template=start_text,
+                                buf=raw,
+                                buf_start=0,
+                                size=len(raw),
+                                is_exec=is_exec,
+                            )
+                        )
+                all_hits = arm64_imm.scan_slices_arm64_constants(
+                    slices_fallback,
+                    target,
+                    window=window,
+                    include_immediates=include_immediates,
+                    include_literal_loads=include_literal_loads,
+                    include_raw_data=include_raw_data,
+                    align=align,
+                    big_endian=big_endian,
+                )
+        elif mirror is not None:
+            all_hits = (
+                arm64_imm.scan_mirror_arm64_constants(
+                    mirror,
+                    target,
+                    window=window,
+                    include_immediates=include_immediates,
+                    include_literal_loads=include_literal_loads,
+                    include_raw_data=include_raw_data,
+                    align=align,
+                    big_endian=big_endian,
+                )
+                or []
+            )
+
+        total = len(all_hits)
+        page_hits = all_hits[offset : offset + limit]
+        page_functions = _resolve_page_functions_normal(
+            program_id, api, program, page_hits  # type: ignore[arg-type]
+        )
+        out: dict[str, Any] = {
+            "value": hex(target),
+            "matches": [
+                _serialize_constant_match(hit, fn_name, include_encoding_kind=True)
+                for hit, fn_name in zip(page_hits, page_functions, strict=True)
+            ],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+        if include_counts:
+            counts = {"insn_imm": 0, "literal_pool": 0, "raw_data": 0}
+            for h in all_hits:
+                counts[h.encoding_kind] = counts.get(h.encoding_kind, 0) + 1
+            out["counts_by_kind"] = counts
+        return out
+
     def memory_search_immediate(
         program_id: str,
         value: str | int,
         limit: int = 50,
         offset: int = 0,
         window: int = 8,
+        include_literal_loads: bool = False,
     ) -> dict[str, Any]:
+        if include_literal_loads:
+            return _run_constant_search(
+                program_id,
+                value,
+                limit=limit,
+                offset=offset,
+                window=window,
+                include_immediates=True,
+                include_literal_loads=True,
+                include_raw_data=False,
+                align=None,
+                include_counts=False,
+            )
         _validate_page(offset=offset, limit=limit)
         if isinstance(window, bool) or not isinstance(window, int) or not 1 <= window <= 64:
             raise ToolInputError("window 必须在 1 到 64 之间")
@@ -1300,9 +2010,34 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "offset": offset,
         }
 
+    def memory_search_constant(
+        program_id: str,
+        value: str | int,
+        limit: int = 50,
+        offset: int = 0,
+        window: int = 8,
+        include_immediates: bool = True,
+        include_literal_loads: bool = True,
+        include_raw_data: bool = True,
+        align: int | None = None,
+    ) -> dict[str, Any]:
+        return _run_constant_search(
+            program_id,
+            value,
+            limit=limit,
+            offset=offset,
+            window=window,
+            include_immediates=include_immediates,
+            include_literal_loads=include_literal_loads,
+            include_raw_data=include_raw_data,
+            align=align,
+            include_counts=True,
+        )
+
     symbols_list._can_bypass_program_busy = _symbols_list_can_bypass_busy  # type: ignore[attr-defined]
     strings_list._can_bypass_program_busy = _strings_list_can_bypass_busy  # type: ignore[attr-defined]
     memory_search_immediate._can_bypass_program_busy = _memory_search_immediate_can_bypass_busy  # type: ignore[attr-defined]
+    memory_search_constant._can_bypass_program_busy = _memory_search_immediate_can_bypass_busy  # type: ignore[attr-defined]
 
     definitions = (
         ToolDefinition(
@@ -1349,14 +2084,27 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         ),
         ToolDefinition(
             "memory_search_immediate",
-            """在可执行内存块中零拷贝搜索 ARM64 拆分立即数（MOVZ/MOVN + MOVK）构造的 32/64 位常量。
+            """在可执行内存块中零拷贝搜索 ARM64 拆分立即数（MOVZ/MOVN + MOVK）及可选文字池加载构造的 32/64 位常量。
 
-输入输出与副作用：输入程序会话、无符号 32/64 位常量（支持 int、0x 十六进制或纯十六进制串）、分页参数（limit/offset）及前向指令追踪窗口（window，默认 8）；优先复用只读 mmap 镜像并回退到 Ghidra 内存块读取，返回命中地址范围、寄存器、解码指令序列、所属函数与总数；只读。
+输入输出与副作用：输入程序会话、无符号或有符号 32/64 位常量（支持 int、0x 十六进制或纯十六进制串）、分页参数（limit/offset）、前向指令追踪窗口（window，默认 8）与可选 include_literal_loads；优先复用只读 mmap 镜像并回退到 Ghidra 内存块读取，返回命中地址范围、寄存器、解码指令序列、所属函数与总数；只读。
 
-何时使用：在 ARM64 二进制中定位被编译器拆分到多条 MOVZ/MOVN+MOVK 指令中的魔数、哈希种子或常量时调用；搜索连续原始字节串时改用 memory_search。
+何时使用：在 ARM64 二进制中定位被编译器拆分到多条 MOVZ/MOVN+MOVK 指令中的魔数、哈希种子或常量时调用；同时搜索文字池与原始数据常量时改用 memory_search_constant，搜索连续原始字节串时改用 memory_search。
 """,
             memory_search_immediate,
             group="internal",
+            annotations=_READ_ONLY_ANNOTATIONS,
+        ),
+        ToolDefinition(
+            "memory_search_constant",
+            """在只读内存镜像中跨指令立即数、ARM64 文字池加载与对齐已初始化数据统一搜索 32/64 位常量。
+
+输入输出与副作用：输入程序会话、32/64 位整数或十六进制常量串、分页参数（limit/offset）、窗口大小（window）与三类形态开关（include_immediates / include_literal_loads / include_raw_data）；在 MemoryMirror 上零拷贝搜索指令立即数（insn_imm）、PC 相对文字池加载（LDR Wt/Xt/LDRSW/St/Dt/Qt, label -> literal_pool）及对齐已初始化数据（raw_data），每条命中标注 encoding_kind 并附带所属函数与按形态计数；只读。
+
+何时使用：定位加密魔数、协议常量、哈希初值或错误码时调用（无需关心编译器将其编译为拆分立即数、文字池加载还是全局只读表项）；搜索任意字节通配模式时改用 memory_search。
+""",
+            memory_search_constant,
+            group="internal",
+            annotations=_READ_ONLY_ANNOTATIONS,
         ),
     )
     for definition in definitions:

@@ -47,6 +47,11 @@ DEFAULT_POLL_INITIAL_SECONDS = 0.2
 DEFAULT_POLL_MAX_SECONDS = 0.5
 DEFAULT_TRANSIENT_503_DELAYS: tuple[float, ...] = (0.4, 0.8)
 _LATENCY_RING_SIZE = 256
+_EXTERNAL_PATH_KEYS = frozenset({"loaded_path", "path", "input_paths"})
+_PROGRESS_SCALAR_KEYS = (
+    "load_state", "phase", "percent", "classes_loaded", "classes_total",
+    "decompiled", "total_classes", "elapsed_ms", "warmup_status",
+)
 _INPUT_PATH_FILE_ID_RE = re.compile(r"/([^/]+)/data/[^/]+$")
 _BY_SHA_PATH_RE = re.compile(r"/by-sha/([0-9a-fA-F]{64})(?:\.[^/]+)?$")
 _HEAVY_ENDPOINT_PREFIXES: tuple[str, ...] = (
@@ -229,6 +234,7 @@ class JadxInstanceSlot:
     loaded_path: str | None = None
     package_name: str | None = None
     warmup_status: str = "idle"
+    warmup_progress: dict[str, Any] = field(default_factory=dict)
     last_used_ts: float = 0.0
     inflight: int = 0
     reloading: bool = False
@@ -278,6 +284,45 @@ def _extract_identity_fields(payload: Mapping[str, Any]) -> tuple[str | None, st
     return d_hash, pkg, (wu_raw.strip().lower() if isinstance(wu_raw, str) and wu_raw.strip() else None)
 
 
+def _sanitize_external_detail(detail: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(detail, Mapping) or not detail:
+        return None
+    out: dict[str, Any] = {}
+    for k, v in detail.items():
+        if k in _EXTERNAL_PATH_KEYS:
+            continue
+        if k == "apk_identity" and isinstance(v, Mapping):
+            out[k] = {ik: iv for ik, iv in v.items() if ik not in _EXTERNAL_PATH_KEYS}
+        else:
+            out[k] = v
+    return out or None
+
+
+def _extract_warmup_progress(
+    payload: Mapping[str, Any] | None, slot: JadxInstanceSlot | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = dict(slot.warmup_progress) if (slot is not None and slot.warmup_progress) else {}
+    if isinstance(payload, Mapping):
+        if isinstance(raw_prog := payload.get("progress"), Mapping):
+            for k, v in raw_prog.items():
+                if k not in _EXTERNAL_PATH_KEYS and v is not None:
+                    out[k] = v
+        elif raw_prog is not None:
+            out["progress"] = raw_prog
+        for k in _PROGRESS_SCALAR_KEYS:
+            if (val := payload.get(k)) is not None:
+                out[k] = val
+        if isinstance(wu := payload.get("warmup"), Mapping):
+            clean_wu = {k: v for k, v in wu.items() if k not in _EXTERNAL_PATH_KEYS}
+            if clean_wu:
+                out["warmup"] = clean_wu
+                if "phase" not in out and clean_wu.get("phase") is not None:
+                    out["phase"] = clean_wu["phase"]
+    if slot is not None and slot.warmup_status and "warmup_status" not in out:
+        out["warmup_status"] = slot.warmup_status
+    return out
+
+
 @dataclass(slots=True)
 class _InflightLoad:
     sf_key: str
@@ -289,6 +334,7 @@ class _InflightLoad:
     load_token: str | None = None
     initial_wait_elapsed: bool = False
     last_health: dict[str, Any] = field(default_factory=dict)
+    dispatched: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class JadxPlugin:
@@ -445,6 +491,7 @@ class JadxPlugin:
     ) -> None:
         slot.loaded_sha256 = slot.delamain_input_hash = slot.loaded_path = slot.package_name = None
         slot.warmup_status = warmup_status
+        slot.warmup_progress = {}
         if clear_pending:
             slot.pending_sha256 = slot.pending_load_token = None
 
@@ -466,7 +513,7 @@ class JadxPlugin:
     def _already_loaded_resp(slot: JadxInstanceSlot, path: str) -> dict[str, Any]:
         return {
             "ok": True, "already_loaded": True, "instance_id": slot.instance_id, "url": slot.url,
-            "sha256": slot.loaded_sha256, "loaded_path": slot.loaded_path or path,
+            "sha256": slot.loaded_sha256, "loaded_name": compact_basename(slot.loaded_path or path) or None,
             "package_name": slot.package_name, "warmup_status": slot.warmup_status, "generation": slot.generation,
         }
 
@@ -482,9 +529,10 @@ class JadxPlugin:
 
     @staticmethod
     def _finalize_load_res(slot: JadxInstanceSlot, res: dict[str, Any], path: str) -> dict[str, Any]:
+        cleaned = {k: v for k, v in res.items() if k not in _EXTERNAL_PATH_KEYS}
         return {
-            "sha256": slot.loaded_sha256, "loaded_path": path, "already_loaded": False,
-            **res, "generation": slot.generation,
+            "sha256": slot.loaded_sha256, "loaded_name": compact_basename(path) or None, "already_loaded": False,
+            **cleaned, "generation": slot.generation,
         }
 
     def _find_sticky_slot(self, sha256: str | None) -> JadxInstanceSlot | None:
@@ -561,6 +609,7 @@ class JadxPlugin:
 
     def _update_slot_from_payload(self, slot: JadxInstanceSlot, payload: Mapping[str, Any]) -> None:
         d_hash, pkg, warmup = _extract_identity_fields(payload)
+        progress = _extract_warmup_progress(payload)
         with self._lock:
             if d_hash:
                 slot.delamain_input_hash = d_hash
@@ -568,6 +617,8 @@ class JadxPlugin:
                 slot.package_name = pkg
             if warmup:
                 slot.warmup_status = warmup
+            if progress:
+                slot.warmup_progress.update(progress)
 
     def _reconcile_input_paths(
         self, slot: JadxInstanceSlot, payload: Mapping[str, Any], file_store: Any | None = None
@@ -635,16 +686,19 @@ class JadxPlugin:
         ok: bool = False, extra: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         iid = slot.instance_id if slot is not None else None
+        cleaned_extra = {k: v for k, v in extra.items() if k not in _EXTERNAL_PATH_KEYS} if extra else {}
         out: dict[str, Any] = {
-            **(dict(extra) if extra else {}),
+            **cleaned_extra,
             "ok": ok, "status": "warming",
             "load_token": load_token or (slot.pending_load_token if slot is not None else None),
             "apk_sha256": norm_sha, "sha256": norm_sha, "instance": iid, "instance_id": iid,
             "retry_after_seconds": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
-            "retry_after": DEFAULT_WARMING_RETRY_AFTER_SECONDS, "loaded_path": path,
+            "retry_after": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
+            "loaded_name": compact_basename(path or (slot.loaded_path if slot is not None else None)) or None,
+            "progress": _extract_warmup_progress(detail, slot),
         }
-        if detail:
-            out["detail"] = dict(detail)
+        if clean_detail := _sanitize_external_detail(detail):
+            out["detail"] = clean_detail
         return out
 
     def get_load_status(self, *, load_token: str | None = None, sha256: str | None = None) -> dict[str, Any]:
@@ -652,25 +706,114 @@ class JadxPlugin:
         norm_sha = _normalize_sha256(sha256)
         tok = load_token.strip() if isinstance(load_token, str) and load_token.strip() else None
 
-        def _warm(s: JadxInstanceSlot) -> dict[str, Any]:
+        def _warm(s: JadxInstanceSlot, rec: _InflightLoad | None = None) -> dict[str, Any]:
+            detail = rec.last_health if (rec is not None and rec.last_health) else None
             return {
-                "state": "warming", "load_token": s.pending_load_token or tok, "apk_sha256": s.pending_sha256,
+                "state": "warming", "load_token": s.pending_load_token or (rec.load_token if rec else None) or tok,
+                "apk_sha256": s.pending_sha256 or norm_sha,
                 "instance": s.instance_id, "retry_after_seconds": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
                 "warmup_status": s.warmup_status, "generation": s.generation,
+                "progress": _extract_warmup_progress(detail, s),
             }
 
         with self._lock:
             if tok and (s := next((s for s in self._instances if s.pending_load_token == tok), None)):
-                return _warm(s)
+                rec = next((r for r in self._inflight_loads.values() if not r.task.done() and r.load_token == tok), None)
+                return _warm(s, rec)
             if norm_sha:
                 if s := next((s for s in self._instances if s.loaded_sha256 == norm_sha and not s.reloading and self._is_slot_healthy_locked(s)), None):
                     return {
                         "state": "loaded", "load_token": tok, "apk_sha256": s.loaded_sha256,
                         "instance": s.instance_id, "warmup_status": s.warmup_status, "generation": s.generation,
                     }
+                rec = next((r for r in self._inflight_loads.values() if not r.task.done() and r.norm_sha == norm_sha), None)
                 if s := next((s for s in self._instances if s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)), None):
-                    return _warm(s)
+                    return _warm(s, rec)
+                if rec is not None:
+                    return {
+                        "state": "warming", "load_token": rec.load_token or tok, "apk_sha256": norm_sha,
+                        "instance": rec.slot.instance_id if rec.slot is not None else None,
+                        "retry_after_seconds": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
+                        "warmup_status": rec.slot.warmup_status if rec.slot is not None else "loading",
+                        "generation": rec.slot.generation if rec.slot is not None else 0,
+                        "progress": _extract_warmup_progress(rec.last_health, rec.slot),
+                    }
         return {"state": "not_found", "load_token": tok, "apk_sha256": norm_sha, "instance": None}
+
+    async def start_background_load(
+        self, path: str, *, sha256: str | None = None, mode: str = "replace",
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """非阻塞触发后台加载（若已加载或已在预热中则零阻塞立即返回）。"""
+        cn = current_activity_client_name()
+        return await _hop_to_owner_loop(self._start_background_load_impl(
+            path, sha256=sha256, mode=mode, timeout_seconds=timeout_seconds, _client_name=cn,
+        ))
+
+    async def _start_background_load_impl(
+        self, path: str, *, sha256: str | None = None, mode: str = "replace",
+        timeout_seconds: float | None = None, _client_name: str = "",
+    ) -> dict[str, Any]:
+        self._require_enabled()
+        norm_sha = _normalize_sha256(sha256) or _extract_sha_from_path(path)
+        norm_mode = (mode or "replace").strip().lower()
+        if norm_mode not in {"replace", "append"}:
+            raise ToolInputError("mode 必须为 replace 或 append")
+        if norm_mode == "replace" and norm_sha and (sticky := self._find_sticky_slot(norm_sha)):
+            with self._lock:
+                sticky.last_used_ts = self._clock()
+                return self._already_loaded_resp(sticky, path)
+
+        sf_key, loop = f"{norm_mode}:{norm_sha or path}", asyncio.get_running_loop()
+        with self._lock:
+            existing = self._inflight_loads.get(sf_key)
+        if existing is not None and not existing.task.done() and existing.task.get_loop() is loop:
+            return self._build_warming_response(
+                slot=existing.slot, norm_sha=norm_sha, path=path,
+                load_token=existing.load_token, detail=existing.last_health, ok=True,
+            )
+        if norm_mode == "replace" and norm_sha:
+            with self._lock:
+                pending = next((
+                    s for s in self._instances
+                    if s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)
+                ), None)
+            if pending is not None:
+                return self._build_warming_response(
+                    slot=pending, norm_sha=norm_sha, path=path,
+                    load_token=pending.pending_load_token, ok=True,
+                )
+
+        record: _InflightLoad | None = None
+
+        async def _runner() -> dict[str, Any]:
+            assert record is not None
+            try:
+                return await self._execute_load_file(
+                    path=path, norm_sha=norm_sha, mode=norm_mode, timeout_seconds=timeout_seconds,
+                    wait_ready=True, record=record, _client_name=_client_name,
+                )
+            finally:
+                record.dispatched.set()
+                with self._lock:
+                    if self._inflight_loads.get(sf_key) is record:
+                        self._inflight_loads.pop(sf_key, None)
+
+        task = loop.create_task(_runner(), name=f"jadx-bgload-{sf_key[:24]}")
+        record = _InflightLoad(
+            sf_key=sf_key, norm_sha=norm_sha, path=path, mode=norm_mode,
+            task=task, initial_wait_elapsed=True,
+        )
+        task.add_done_callback(
+            lambda d: None if d.cancelled() or d.exception() is None else _LOGGER.debug(
+                "后台 Delamain 加载任务结束并出现异常 (%s): %s", sf_key, type(d.exception()).__name__
+            )
+        )
+        with self._lock:
+            self._inflight_loads[sf_key] = record
+        return self._build_warming_response(
+            slot=None, norm_sha=norm_sha, path=path, load_token=None, ok=True,
+        )
 
     async def _load_file_impl(
         self, path: str, *, sha256: str | None = None, mode: str = "replace",
@@ -777,9 +920,13 @@ class JadxPlugin:
             if resp is not None:
                 body = _safe_json_dict(resp)
                 last_body = body
-                if last_health_sink is not None and body:
-                    last_health_sink.clear()
-                    last_health_sink.update(body)
+                if body:
+                    if last_health_sink is not None:
+                        last_health_sink.clear()
+                        last_health_sink.update(body)
+                    if prog := _extract_warmup_progress(body):
+                        with self._lock:
+                            slot.warmup_progress.update(prog)
                 if _is_oom_payload(body):
                     self._mark_slot_oom(slot)
                     return "oom", body
@@ -816,6 +963,7 @@ class JadxPlugin:
                 if reset_package and mode == "replace":
                     slot.package_name = None
                 slot.last_used_ts, slot.warmup_status = self._clock(), "loaded"
+                slot.warmup_progress = {}
         if payload:
             self._update_slot_from_payload(slot, payload)
 
@@ -869,83 +1017,153 @@ class JadxPlugin:
         timeout_seconds: float | None, wait_ready: bool = True,
         record: _InflightLoad | None = None, _client_name: str = "",
     ) -> dict[str, Any]:
-        if (slot := self._select_instance_for_load(norm_sha)) is None:
-            return self._pool_saturated_resp()
-        prev_loaded = prev_pkg = load_token = None
-        res: dict[str, Any] = {}
-        async with slot.lock:
-            with self._lock:
-                if mode == "replace" and norm_sha:
-                    if (other_sticky := next(
-                        (s for s in self._instances if s.loaded_sha256 == norm_sha and not s.reloading and self._is_slot_healthy_locked(s)),
-                        None,
-                    )) is not None:
-                        other_sticky.last_used_ts = self._clock()
-                        return self._already_loaded_resp(other_sticky, path)
-                    if (other_pending := next(
-                        (s for s in self._instances if s is not slot and s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)),
-                        None,
-                    )) is not None:
-                        return self._build_warming_response(
-                            slot=other_pending, norm_sha=norm_sha, path=path,
-                            load_token=other_pending.pending_load_token, ok=not wait_ready,
+        wall_started = time.time()
+        audit_target = "pool"
+        send_dispatched = False
+        poll_started = False
+        cache_hit = False
+        audit_resp: Any = None
+        audit_status = "error"
+        audit_error_type: str | None = None
+        audit_error_message: str | None = None
+        try:
+            if (slot := self._select_instance_for_load(norm_sha)) is None:
+                out_sat = self._pool_saturated_resp()
+                audit_resp, audit_status = out_sat, "error"
+                audit_error_type = audit_error_message = "pool_saturated"
+                return out_sat
+            audit_target = slot.instance_id
+            prev_loaded = prev_pkg = load_token = None
+            res: dict[str, Any] = {}
+            async with slot.lock:
+                with self._lock:
+                    if mode == "replace" and norm_sha:
+                        if (other_sticky := next(
+                            (s for s in self._instances if s.loaded_sha256 == norm_sha and not s.reloading and self._is_slot_healthy_locked(s)),
+                            None,
+                        )) is not None:
+                            other_sticky.last_used_ts = self._clock()
+                            cache_hit = True
+                            return self._already_loaded_resp(other_sticky, path)
+                        if (other_pending := next(
+                            (s for s in self._instances if s is not slot and s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)),
+                            None,
+                        )) is not None:
+                            cache_hit = True
+                            return self._build_warming_response(
+                                slot=other_pending, norm_sha=norm_sha, path=path,
+                                load_token=other_pending.pending_load_token, ok=not wait_ready,
+                            )
+                    if (slot.inflight > 0 and slot.loaded_sha256 != norm_sha) or (
+                        slot.pending_sha256 is not None and slot.pending_sha256 != norm_sha
+                    ):
+                        out_sat = self._pool_saturated_resp(self._resident_summary_locked())
+                        audit_resp, audit_status = out_sat, "error"
+                        audit_error_type = audit_error_message = "pool_saturated"
+                        return out_sat
+                    prev_psha, prev_ptok = slot.pending_sha256, slot.pending_load_token
+                    prev_loaded, prev_pkg = slot.loaded_sha256, slot.package_name
+                    load_token = self._make_load_token(slot, norm_sha=norm_sha, path=path)
+                    slot.reloading, slot.pending_sha256 = True, norm_sha
+                    slot.pending_load_token, slot.warmup_status = load_token, "loading"
+                    slot.warmup_progress = {"load_state": "loading", "warmup_status": "loading"}
+                    if record is not None:
+                        record.slot, record.load_token = slot, load_token
+                try:
+                    send_dispatched = True
+                    res = await self._send_to_slot(
+                        slot, "POST", "/load-file", json_body={"path": path, "mode": mode},
+                        timeout_seconds=timeout_seconds, _client_name=_client_name,
+                    )
+                    if not res.get("ok"):
+                        with self._lock:
+                            slot.pending_sha256, slot.pending_load_token = prev_psha, prev_ptok
+                        return res
+                    is_async_202 = (
+                        res.get("http_status") == 202 or res.get("ready") is False
+                        or (res.get("dispatched") is True and res.get("ready") is not True)
+                    )
+                    if not is_async_202:
+                        self._commit_loaded_slot(
+                            slot, norm_sha=norm_sha, path=path, mode=mode, payload=res, is_async_202=False
                         )
-                if (slot.inflight > 0 and slot.loaded_sha256 != norm_sha) or (
-                    slot.pending_sha256 is not None and slot.pending_sha256 != norm_sha
-                ):
-                    return self._pool_saturated_resp(self._resident_summary_locked())
-                prev_psha, prev_ptok = slot.pending_sha256, slot.pending_load_token
-                prev_loaded, prev_pkg = slot.loaded_sha256, slot.package_name
-                load_token = self._make_load_token(slot, norm_sha=norm_sha, path=path)
-                slot.reloading, slot.pending_sha256 = True, norm_sha
-                slot.pending_load_token, slot.warmup_status = load_token, "loading"
-                if record is not None:
-                    record.slot, record.load_token = slot, load_token
-            try:
-                res = await self._send_to_slot(
-                    slot, "POST", "/load-file", json_body={"path": path, "mode": mode},
-                    timeout_seconds=timeout_seconds, _client_name=_client_name,
-                )
-                if not res.get("ok"):
+                        return self._finalize_load_res(slot, res, path)
                     with self._lock:
-                        slot.pending_sha256, slot.pending_load_token = prev_psha, prev_ptok
-                    return res
-                is_async_202 = (
-                    res.get("http_status") == 202 or res.get("ready") is False
-                    or (res.get("dispatched") is True and res.get("ready") is not True)
-                )
-                if not is_async_202:
-                    self._commit_loaded_slot(
-                        slot, norm_sha=norm_sha, path=path, mode=mode, payload=res, is_async_202=False
-                    )
-                    return self._finalize_load_res(slot, res, path)
-                with self._lock:
-                    if mode == "replace":
-                        slot.loaded_sha256 = slot.package_name = None
-                    slot.warmup_status, slot.last_used_ts = "warming", self._clock()
-                if not wait_ready:
-                    out = self._build_warming_response(
-                        slot=slot, norm_sha=norm_sha, path=path, load_token=load_token, ok=True, extra=res
-                    )
-                    out.setdefault("already_loaded", False)
-                    return out
-            except BaseException:
-                with self._lock:
-                    if slot.pending_sha256 == norm_sha:
-                        slot.pending_sha256, slot.pending_load_token = prev_psha, prev_ptok
-                raise
-            finally:
-                with self._lock:
-                    slot.reloading = False
+                        if mode == "replace":
+                            slot.loaded_sha256 = slot.package_name = None
+                        slot.warmup_status, slot.last_used_ts = "warming", self._clock()
+                        slot.warmup_progress["warmup_status"] = "warming"
+                    if not wait_ready:
+                        out = self._build_warming_response(
+                            slot=slot, norm_sha=norm_sha, path=path, load_token=load_token, ok=True, extra=res
+                        )
+                        out.setdefault("already_loaded", False)
+                        return out
+                except BaseException:
+                    with self._lock:
+                        if slot.pending_sha256 == norm_sha:
+                            slot.pending_sha256, slot.pending_load_token = prev_psha, prev_ptok
+                    raise
+                finally:
+                    with self._lock:
+                        slot.reloading = False
+                    if record is not None:
+                        record.dispatched.set()
 
-        outcome, health = await self._poll_load_ready(
-            slot, wait_seconds=self._background_load_max_wait_seconds, expected_path=path,
-            expected_sha256=norm_sha, last_health_sink=record.last_health if record is not None else None,
-        )
-        return self._handle_poll_outcome(
-            slot, outcome, health, norm_sha=norm_sha, path=path, mode=mode,
-            load_token=load_token, prev_loaded=prev_loaded, prev_pkg=prev_pkg, res=res,
-        )
+            poll_started = True
+            outcome, health = await self._poll_load_ready(
+                slot, wait_seconds=self._background_load_max_wait_seconds, expected_path=path,
+                expected_sha256=norm_sha, last_health_sink=record.last_health if record is not None else None,
+            )
+            final_res = self._handle_poll_outcome(
+                slot, outcome, health, norm_sha=norm_sha, path=path, mode=mode,
+                load_token=load_token, prev_loaded=prev_loaded, prev_pkg=prev_pkg, res=res,
+            )
+            audit_resp = final_res
+            if final_res.get("ok"):
+                audit_status = "ok"
+            else:
+                st = str(final_res.get("status") or "error")
+                audit_status = "timeout" if st in {"timeout", "warming"} else "error"
+                audit_error_type = st
+                audit_error_message = str(final_res.get("error") or st)
+            return final_res
+        except asyncio.CancelledError:
+            audit_status = "cancelled"
+            audit_error_type = "CancelledError"
+            audit_error_message = "cancelled"
+            raise
+        except BaseException as exc:
+            audit_status = "error"
+            audit_error_type = type(exc).__name__
+            audit_error_message = str(exc)
+            raise
+        finally:
+            if record is not None:
+                record.dispatched.set()
+            if not cache_hit and (not send_dispatched or poll_started):
+                wall_ended = time.time()
+                record_sidecar_audit(
+                    engine="jadx",
+                    target=audit_target,
+                    operation="WAIT /load-file" if poll_started else "POST /load-file",
+                    started_at=wall_started,
+                    ended_at=max(wall_started, wall_ended),
+                    request_payload={"body": {"loaded_name": compact_basename(path) or None, "mode": mode, "sha256": norm_sha}},
+                    response_payload=audit_resp,
+                    status=audit_status,
+                    error_type=audit_error_type,
+                    error_message=audit_error_message,
+                )
+
+    def _find_inflight_for_sha(self, norm_sha: str) -> tuple[JadxInstanceSlot | None, _InflightLoad | None]:
+        with self._lock:
+            rec = next((r for r in self._inflight_loads.values() if not r.task.done() and r.norm_sha == norm_sha), None)
+            pending = next(
+                (s for s in self._instances if s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)),
+                None,
+            )
+            return (rec.slot if (rec is not None and rec.slot is not None) else pending), rec
 
     async def request(
         self, method: str, endpoint: str, *, params: Mapping[str, Any] | None = None,
@@ -979,9 +1197,13 @@ class JadxPlugin:
         backoff = self._warming_retry_initial_seconds
         auto_reload_attempted = False
 
-        def _structured_warming(base: Mapping[str, Any]) -> dict[str, Any]:
+        def _structured_warming(base: Mapping[str, Any], cur_slot: JadxInstanceSlot | None = None) -> dict[str, Any]:
             ra = base.get("retry_after") or base.get("retry_after_seconds") or DEFAULT_WARMING_RETRY_AFTER_SECONDS
-            return {**dict(base), "ok": False, "status": "warming", "retry_after": ra, "retry_after_seconds": ra}
+            cleaned = {k: v for k, v in base.items() if k not in _EXTERNAL_PATH_KEYS}
+            out = {**cleaned, "ok": False, "status": "warming", "retry_after": ra, "retry_after_seconds": ra}
+            if "progress" not in out:
+                out["progress"] = _extract_warmup_progress(base, cur_slot)
+            return out
 
         while True:
             slot = self._select_instance_for_read(norm_sha, instance_id=instance_id)
@@ -990,34 +1212,48 @@ class JadxPlugin:
                 if (sticky := self._find_sticky_slot(norm_sha)) is not None:
                     slot = sticky
                 else:
-                    if not auto_load_path:
-                        with self._lock:
-                            pending = next(
-                                (s for s in self._instances if s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)),
-                                None,
+                    pending_slot, inflight_rec = self._find_inflight_for_sha(norm_sha)
+                    if inflight_rec is not None or pending_slot is not None:
+                        if inflight_rec is not None and not inflight_rec.dispatched.is_set():
+                            try:
+                                await asyncio.wait_for(inflight_rec.dispatched.wait(), timeout=0.05)
+                            except asyncio.TimeoutError:
+                                pass
+                            if (sticky := self._find_sticky_slot(norm_sha)) is not None:
+                                slot = sticky
+                            else:
+                                pending_slot, inflight_rec = self._find_inflight_for_sha(norm_sha)
+                        if slot is None:
+                            detail = dict(inflight_rec.last_health) if (inflight_rec is not None and inflight_rec.last_health) else None
+                            tok = (
+                                (inflight_rec.load_token if inflight_rec is not None else None)
+                                or (pending_slot.pending_load_token if pending_slot is not None else None)
                             )
-                        if pending is None:
+                            p_hint = (
+                                (inflight_rec.path if inflight_rec is not None else "")
+                                or (pending_slot.loaded_path if pending_slot is not None and pending_slot.loaded_path else "")
+                                or (auto_load_path or "")
+                            )
+                            return self._build_warming_response(
+                                slot=pending_slot, norm_sha=norm_sha, path=p_hint,
+                                load_token=tok, detail=detail, ok=False,
+                            )
+                    if slot is None:
+                        if not auto_load_path:
                             raise JadxInstanceError(
                                 f"APK ({norm_sha[:12]}) 未在任何健康 Delamain 实例加载，请先调用 load 或提供 auto_load_path"
                             )
-                        load_res = await self._probe_pending_slot_once(pending, path=pending.loaded_path or "", norm_sha=norm_sha)
-                    else:
                         rem_load = max(0.05, min(DEFAULT_LOAD_WAIT_SECONDS, req_deadline - time.monotonic()))
                         load_res = await self._load_file_impl(
                             auto_load_path, sha256=norm_sha, wait_ready=True,
                             wait_seconds=rem_load, _client_name=_client_name,
                         )
-                    if not load_res.get("ok"):
-                        if load_res.get("status") == "warming":
-                            rem_warm = warming_deadline - time.monotonic()
-                            if rem_warm > 0.01:
-                                await asyncio.sleep(min(backoff, rem_warm))
-                                backoff = min(2.0, backoff * 1.8)
-                                continue
-                            return _structured_warming(load_res)
-                        return load_res
-                    if (slot := self._select_instance_for_read(norm_sha)) is None:
-                        raise JadxInstanceError(f"自动加载 APK ({norm_sha[:12]}) 后未命中健康 Delamain 实例")
+                        if not load_res.get("ok"):
+                            if load_res.get("status") == "warming":
+                                return _structured_warming(load_res)
+                            return load_res
+                        if (slot := self._select_instance_for_read(norm_sha)) is None:
+                            raise JadxInstanceError(f"自动加载 APK ({norm_sha[:12]}) 后未命中健康 Delamain 实例")
 
             rem_to = max(0.5, req_deadline - time.monotonic()) if timeout_seconds is not None else None
             res = await self._send_to_slot(
@@ -1047,7 +1283,7 @@ class JadxPlugin:
                 return res
             rem_warm = warming_deadline - time.monotonic()
             if rem_warm <= 0.01:
-                return _structured_warming(res)
+                return _structured_warming(res, slot)
             await asyncio.sleep(min(backoff, rem_warm))
             backoff = min(2.0, backoff * 1.8)
 
@@ -1081,6 +1317,8 @@ class JadxPlugin:
             with self._lock:
                 slot.stale = False
                 slot.warmup_status = ls or "warming"
+                if prog := _extract_warmup_progress(body):
+                    slot.warmup_progress.update(prog)
             return "warming"
         return "unknown"
 

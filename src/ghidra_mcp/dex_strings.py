@@ -1,4 +1,4 @@
-"""Pure-Python stdlib DEX `string_ids` + `const-string`/`const-string-jumbo` fast scanner."""
+"""Pure-Python stdlib DEX `string_ids`, `class_defs`, `method_ids`, and `const-string` fast scanner."""
 
 from __future__ import annotations
 
@@ -243,4 +243,205 @@ def search_apk_dex_strings(
     }
 
 
-__all__ = ["scan_dex_bytes", "search_apk_dex_strings"]
+def _build_symbol_matcher(query: str, *, match_mode: str = "substring", case_sensitive: bool = False) -> Any:
+    mode = (match_mode or "substring").strip().lower()
+    if mode == "regex":
+        compiled = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+        return lambda text, simple=None: compiled.search(text) is not None
+    needle = query if case_sensitive else query.lower()
+    if mode == "exact":
+        if case_sensitive:
+            return lambda text, simple=None: text == needle or (simple is not None and simple == needle)
+        return lambda text, simple=None: text.lower() == needle or (simple is not None and simple.lower() == needle)
+    if mode == "prefix":
+        if case_sensitive:
+            return lambda text, simple=None: text.startswith(needle) or (simple is not None and simple.startswith(needle))
+        return lambda text, simple=None: text.lower().startswith(needle) or (simple is not None and simple.lower().startswith(needle))
+    if case_sensitive:
+        return lambda text, simple=None: needle in text
+    return lambda text, simple=None: needle in text.lower()
+
+
+def _parse_excludes(exclude: str | None) -> tuple[str, ...]:
+    if not exclude or not exclude.strip():
+        return ()
+    return tuple(tok.strip().rstrip(".") for tok in exclude.split(",") if tok.strip())
+
+
+def scan_dex_symbols(
+    data: bytes, dex_name: str, *, query: str, kind: str = "classes",
+    match_mode: str = "substring", case_sensitive: bool = False,
+    package_filter: str | None = None, exclude: str | None = None,
+    max_collect: int = 100, seen_classes: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Scan a single DEX buffer's `class_defs` / `method_ids` for matching classes, methods, or symbols."""
+    n = len(data)
+    if n < 112 or data[:4] != b"dex\n" or data[7:8] != b"\x00":
+        return [], 0
+    str_sz, str_off, type_sz, type_off, proto_sz, proto_off, _, _, meth_sz, meth_off, cls_sz, cls_off = struct.unpack_from("<12I", data, 56)
+    if str_off + str_sz * 4 > n or type_off + type_sz * 4 > n or meth_off + meth_sz * 8 > n or cls_off + cls_sz * 32 > n:
+        return [], 0
+
+    eff_kind = (kind or "classes").strip().lower()
+    want_classes = eff_kind in {"classes", "symbols"}
+    want_methods = eff_kind in {"methods", "symbols"}
+    if not (want_classes or want_methods):
+        return [], 0
+
+    str_ids = struct.unpack_from(f"<{str_sz}I", data, str_off)
+    type_ids = struct.unpack_from(f"<{type_sz}I", data, type_off)
+    matcher = _build_symbol_matcher(query, match_mode=match_mode, case_sensitive=case_sensitive)
+    pkg_prefix = package_filter.strip().rstrip(".") if package_filter and package_filter.strip() else None
+    excludes = _parse_excludes(exclude)
+    dot_in_query = "." in query
+
+    def _read_str(sid: int) -> str:
+        if sid < 0 or sid >= str_sz:
+            return ""
+        s_off = str_ids[sid]
+        if s_off <= 0 or s_off >= n:
+            return ""
+        _, pos = _read_uleb128(data, s_off)
+        nul = data.find(b"\x00", pos)
+        return _decode_mutf8(data[pos:] if nul == -1 else data[pos:nul])
+
+    type_cache: dict[int, str] = {}
+    proto_cache: dict[int, str] = {}
+
+    def _type_desc(tidx: int) -> str:
+        if (c := type_cache.get(tidx)) is not None:
+            return c
+        desc = "" if (tidx < 0 or tidx >= type_sz) else _read_str(type_ids[tidx])
+        type_cache[tidx] = desc
+        return desc
+
+    def _proto_desc(pidx: int) -> str:
+        if (c := proto_cache.get(pidx)) is not None:
+            return c
+        if pidx < 0 or pidx >= proto_sz or proto_off + (pidx + 1) * 12 > n:
+            return ""
+        _, ret_tidx, p_off = struct.unpack_from("<III", data, proto_off + pidx * 12)
+        params = ""
+        if p_off and p_off + 4 <= n and p_off + 4 + (psz := struct.unpack_from("<I", data, p_off)[0]) * 2 <= n:
+            params = "".join(_type_desc(t) for t in struct.unpack_from(f"<{psz}H", data, p_off + 4))
+        desc = f"({params}){_type_desc(ret_tidx)}"
+        proto_cache[pidx] = desc
+        return desc
+
+    hits: list[dict[str, Any]] = []
+    total = 0
+    defined_classes: dict[int, str] = {}
+    seen_cls = seen_classes if seen_classes is not None else set()
+
+    for ci in range(cls_sz):
+        (c_idx,) = struct.unpack_from("<I", data, cls_off + ci * 32)
+        if c_idx >= type_sz:
+            continue
+        cls_name = _descriptor_to_class(_type_desc(c_idx))
+        if not cls_name or cls_name in seen_cls:
+            continue
+        if pkg_prefix and cls_name != pkg_prefix and not cls_name.startswith(pkg_prefix + "."):
+            continue
+        if excludes and any(ex in cls_name for ex in excludes):
+            continue
+        seen_cls.add(cls_name)
+        defined_classes[c_idx] = cls_name
+        if want_classes:
+            simple = cls_name.rsplit(".", 1)[-1]
+            if matcher(cls_name, simple):
+                total += 1
+                if len(hits) < max_collect:
+                    hits.append({"kind": "class", "class_name": cls_name, "name": cls_name, "dex": dex_name})
+
+    if want_methods and defined_classes:
+        mname_matched: dict[int, str | None] = {}
+        mname_cache: dict[int, str] = {}
+        for midx in range(meth_sz):
+            m_cidx, m_pidx, m_nidx = struct.unpack_from("<HHI", data, meth_off + midx * 8)
+            cls_name = defined_classes.get(m_cidx)
+            if cls_name is None:
+                continue
+            if dot_in_query:
+                if (m_name := mname_cache.get(m_nidx)) is None:
+                    m_name = _read_str(m_nidx)
+                    mname_cache[m_nidx] = m_name
+                if not m_name or not matcher(f"{cls_name}.{m_name}", m_name):
+                    continue
+            else:
+                if m_nidx in mname_matched:
+                    m_name = mname_matched[m_nidx]
+                else:
+                    raw_name = _read_str(m_nidx)
+                    m_name = raw_name if (raw_name and matcher(raw_name, raw_name)) else None
+                    mname_matched[m_nidx] = m_name
+                if m_name is None:
+                    continue
+            total += 1
+            if len(hits) < max_collect:
+                m_sig = _proto_desc(m_pidx)
+                hits.append({
+                    "kind": "method", "class_name": cls_name, "method_name": m_name,
+                    "method": f"{cls_name}.{m_name}", "method_signature": m_sig, "dex": dex_name,
+                })
+
+    return hits, total
+
+
+def search_apk_dex_symbols(
+    apk_path: str | Path, query: str, *, kind: str = "classes", limit: int = 100,
+    offset: int = 0, match_mode: str = "substring", case_sensitive: bool = False,
+    package_filter: str | None = None, exclude: str | None = None,
+) -> dict[str, Any]:
+    """Scan all `classes*.dex` in an APK (or raw `.dex`) for matching classes, methods, or symbols."""
+    p = Path(apk_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"file_not_found: {p.name}", "classes": [], "methods": [], "matches": [], "complete": False, "coverage_pct": 0.0}
+    eff_kind = (kind or "classes").strip().lower()
+    if eff_kind not in {"classes", "methods", "symbols"}:
+        return {"ok": False, "error": f"unsupported_kind: {eff_kind}", "classes": [], "methods": [], "matches": [], "complete": False, "coverage_pct": 0.0}
+    eff_limit = max(1, int(limit))
+    eff_offset = max(0, int(offset))
+    max_collect = eff_offset + eff_limit
+
+    collected: list[dict[str, Any]] = []
+    seen_classes: set[str] = set()
+    total = dex_scanned = 0
+
+    def _consume(dex_bytes: bytes, name: str) -> None:
+        nonlocal total, dex_scanned
+        dex_scanned += 1
+        hits, cnt = scan_dex_symbols(
+            dex_bytes, name, query=query, kind=eff_kind, match_mode=match_mode,
+            case_sensitive=case_sensitive, package_filter=package_filter, exclude=exclude,
+            max_collect=max(0, max_collect - len(collected)), seen_classes=seen_classes,
+        )
+        collected.extend(hits)
+        total += cnt
+
+    with p.open("rb") as fh:
+        head = fh.read(8)
+    if head[:4] == b"dex\n":
+        _consume(p.read_bytes(), p.name)
+    else:
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                for name in sorted(n for n in zf.namelist() if _DEX_ENTRY_RE.match(n)):
+                    _consume(zf.read(name), name)
+        except (zipfile.BadZipFile, OSError) as exc:
+            return {"ok": False, "error": f"invalid_apk_archive: {type(exc).__name__}", "classes": [], "methods": [], "matches": [], "complete": False, "coverage_pct": 0.0}
+
+    page = collected[eff_offset : eff_offset + eff_limit]
+    classes = [h["class_name"] for h in page if h.get("kind") == "class"]
+    methods = [
+        {k: v for k, v in h.items() if k != "kind"}
+        for h in page if h.get("kind") == "method"
+    ]
+    return {
+        "ok": True, "kind": eff_kind, "classes": classes, "methods": methods, "matches": page,
+        "total": total, "dex_files_scanned": dex_scanned,
+        "coverage_pct": 100.0 if dex_scanned > 0 else 0.0, "complete": dex_scanned > 0,
+        "truncated": total > eff_offset + len(page), "source_channel": "dex_fast_path",
+    }
+
+
+__all__ = ["scan_dex_bytes", "scan_dex_symbols", "search_apk_dex_strings", "search_apk_dex_symbols"]

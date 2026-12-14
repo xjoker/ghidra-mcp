@@ -16,7 +16,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from ..dex_strings import search_apk_dex_strings
+from ..dex_strings import search_apk_dex_strings, search_apk_dex_symbols
 from ..files import FileStoreError
 from ..jadx_plugin import JadxInstanceError, JadxPlugin
 from ..registry import ToolDefinition, ToolRegistry
@@ -69,7 +69,7 @@ _JADX_HELP_ACTIONS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str]] = {
     "manifest": ((), ("chunk", "program_id", "file_id", "sha256"), "获取 AndroidManifest.xml（支持分块 chunk）。"),
     "attack_surface": ((), ("program_id", "file_id", "sha256"), "提取导出组件、危险权限与 DeepLink 攻击面摘要。"),
     "route": (("args.route",), ("args.params", "program_id", "file_id", "sha256", "timeout_seconds"), "只读白名单 GET 逃生舱，透传其余只读 Delamain 路由。"),
-    "help": ((), (), "返回 jadx_analyze 参数说明、允许的只读路由白名单与 Delamain 实例池统计。"),
+    "help": ((), (), "返回 analyze(engine='jadx', ...) 参数说明、允许的只读路由白名单与 Delamain 实例池统计。"),
 }
 _JADX_ACTIONS = frozenset(_JADX_HELP_ACTIONS)
 _DISPATCH_PARAM_NAMES = frozenset({
@@ -510,17 +510,24 @@ async def _dispatch_jni_bridge(req: Callable[..., Any], m: Mapping[str, Any], re
     return out
 
 
+def _is_warming_or_not_ready(payload: Any) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    status_l = str(payload.get("status") or "").strip().lower()
+    err_l = str(payload.get("error") or "").strip().lower()
+    return status_l in {"warming", "apk_not_ready"} or err_l in {"warming", "apk_not_ready"}
+
+
 def _needs_dex_fallback(lit_res: Any) -> tuple[bool, bool]:
     if not isinstance(lit_res, Mapping):
         return False, False
     cov = lit_res.get("coverage_pct")
     low_cov = isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 100.0
     is_partial = lit_res.get("partial") is True
-    is_timed_out = (
-        lit_res.get("timed_out") is True
-        or str(lit_res.get("status") or "").strip().lower() in {"timeout", "timed_out"}
-    )
-    return (low_cov or is_partial or is_timed_out), low_cov
+    status_l = str(lit_res.get("status") or "").strip().lower()
+    is_timed_out = lit_res.get("timed_out") is True or status_l in {"timeout", "timed_out"}
+    is_warming = _is_warming_or_not_ready(lit_res)
+    return (low_cov or is_partial or is_timed_out or is_warming), low_cov
 
 
 def _merge_dex_matches(primary: Any, fallback: Sequence[Mapping[str, Any]], *, limit: int | None) -> list[dict[str, Any]]:
@@ -589,7 +596,40 @@ async def _dispatch_search(
             latest = {**dict(polled), "ticket": polled.get("ticket") or str(ticket)}
             if "classes" in polled or polled.get("type") == "class-list" or str(polled.get("status") or "").strip().lower() in _CODE_SEARCH_TERMINAL_STATES or polled.get("done") is True or polled.get("ok") is False:
                 return latest
-        return {**latest, "ticket": latest.get("ticket") or str(ticket), "status": latest.get("status") or "running", "hint": latest.get("hint") or "代码检索仍在后台运行；可稍后调用 jadx_analyze(action='route', args={'route': '/code-search-status', 'params': {'ticket': ...}}) 继续查询。"}
+        return {**latest, "ticket": latest.get("ticket") or str(ticket), "status": latest.get("status") or "running", "hint": latest.get("hint") or "代码检索仍在后台运行；可稍后调用 analyze(engine='jadx', action='route', args={'route': '/code-search-status', 'params': {'ticket': ...}}) 继续查询。"}
+
+    async def _maybe_trigger_bg_load() -> None:
+        if plugin is None or resolved is None or not resolved.mount_path:
+            return
+        with suppress(Exception):
+            if callable(bg_fn := getattr(plugin, "start_background_load", None)):
+                await bg_fn(resolved.mount_path, sha256=resolved.sha256)
+            elif callable(load_fn := getattr(plugin, "load_file", None)):
+                await load_fn(resolved.mount_path, sha256=resolved.sha256, wait_ready=False)
+
+    def _resolve_pre_dex_apk() -> Path | None:
+        if plugin is None or resolved is None:
+            return None
+        if resolved.sha256:
+            if callable(status_fn := getattr(plugin, "get_load_status", None)):
+                st = status_fn(sha256=resolved.sha256)
+                state = str(st.get("state") or "").strip().lower() if isinstance(st, Mapping) else ""
+                if state == "loaded":
+                    return None
+                if state in {"warming", "loading", "not_found"}:
+                    return _resolve_local_apk_path(plugin, file_store, resolved)
+            return None
+        instances = getattr(plugin, "instances", ())
+        any_loaded = any(
+            (getattr(s, "loaded_sha256", None) or getattr(s, "loaded_path", None)) and not getattr(s, "reloading", False)
+            for s in instances
+        )
+        if any_loaded:
+            return None
+        any_pending = any(getattr(s, "pending_sha256", None) for s in instances)
+        if any_pending or resolved.local_path is not None:
+            return _resolve_local_apk_path(plugin, file_store, resolved)
+        return None
 
     if eff_kind == "strings":
         lit_params: dict[str, Any] = {"pattern": eff_query}
@@ -599,6 +639,32 @@ async def _dispatch_search(
         _fill_params(lit_params, m, (("min_length", "pos"), ("limit", "pos", ("limit", "count")), ("class", "str", ("class_name", "class"))))
         res_params: dict[str, Any] = {"mode": "search", "query": eff_query, **({"limit": lit_params["limit"]} if "limit" in lit_params else {})}
         run_lit, run_xml = eff_scope in {"source", "both"}, eff_scope in {"resources", "both"}
+
+        if run_lit and (pre_apk := _resolve_pre_dex_apk()) is not None:
+            await _maybe_trigger_bg_load()
+            dex_pre = await asyncio.to_thread(
+                search_apk_dex_strings,
+                pre_apk,
+                eff_query,
+                regex=is_regex,
+                min_length=int(lit_params.get("min_length") or 0),
+                limit=int(lit_params.get("limit") or 200),
+                class_filter=lit_params.get("class"),
+                package_filter=_str_opt(_first(m, "package")),
+            )
+            if dex_pre.get("ok") is True and int(dex_pre.get("dex_files_scanned") or 0) > 0:
+                out_fast: dict[str, Any] = {
+                    **dex_pre,
+                    "ok": True,
+                    "source_channel": "dex_fast_path",
+                    "jadx_status": "warming",
+                    "complete": True,
+                    "coverage_pct": 100.0,
+                    "resource_strings": [],
+                }
+                if eff_scope != "both":
+                    out_fast["scope"] = eff_scope
+                return out_fast
 
         lit_res: Any = None
         xml_res: Any = None
@@ -630,13 +696,14 @@ async def _dispatch_search(
                     class_filter=lit_params.get("class"),
                     package_filter=_str_opt(_first(m, "package")),
                 )
-                if dex_res.get("ok") is True:
+                if dex_res.get("ok") is True and int(dex_res.get("dex_files_scanned") or 0) > 0:
                     dex_used = True
+                    was_warming = _is_warming_or_not_ready(lit_res)
                     base_lit = dict(lit_res) if isinstance(lit_res, Mapping) else {}
                     merged = _merge_dex_matches(base_lit.get("matches"), dex_res.get("matches") or (), limit=eff_lim)
-                    base_lit.pop("partial", None)
-                    base_lit.pop("timed_out", None)
-                    if base_lit.get("status") in {"timeout", "timed_out"}:
+                    for drop_k in ("partial", "timed_out", "error", "reason"):
+                        base_lit.pop(drop_k, None)
+                    if str(base_lit.get("status") or "").strip().lower() in {"timeout", "timed_out", "warming", "apk_not_ready", "busy"}:
                         base_lit.pop("status", None)
                     lit_res = {
                         **base_lit,
@@ -644,6 +711,7 @@ async def _dispatch_search(
                         "matches": merged,
                         "total": max(len(merged), int(dex_res.get("total") or 0)),
                         "source_channel": "dex_fast_path",
+                        **({"jadx_status": "warming"} if was_warming else {}),
                         "complete": True,
                         "coverage_pct": 100.0,
                         "dex_files_scanned": dex_res.get("dex_files_scanned", 0),
@@ -697,7 +765,44 @@ async def _dispatch_search(
     params: dict[str, Any] = {"search_term": eff_query, "search_in": _SEARCH_IN_MAP[eff_kind]}
     _add_filters(params)
     _fill_params(params, m, (("offset", "nonneg"), ("count", "pos", ("count", "limit"))))
-    return await req("GET", "/search-classes-by-keyword", params)
+
+    async def _run_dex_symbols(apk_path: Path) -> dict[str, Any] | None:
+        dex_sym = await asyncio.to_thread(
+            search_apk_dex_symbols,
+            apk_path,
+            eff_query,
+            kind=eff_kind,
+            limit=int(params.get("count") or 100),
+            offset=int(params.get("offset") or 0),
+            match_mode=str(params.get("match_mode") or "substring"),
+            package_filter=params.get("package"),
+            exclude=params.get("exclude"),
+        )
+        if dex_sym.get("ok") is True and int(dex_sym.get("dex_files_scanned") or 0) > 0:
+            return {
+                **dex_sym,
+                "ok": True,
+                "source_channel": "dex_fast_path",
+                "jadx_status": "warming",
+                "complete": True,
+                "coverage_pct": 100.0,
+            }
+        return None
+
+    if eff_kind in {"classes", "methods", "symbols"} and (pre_apk := _resolve_pre_dex_apk()) is not None:
+        await _maybe_trigger_bg_load()
+        if (fast_sym := await _run_dex_symbols(pre_apk)) is not None:
+            return fast_sym
+
+    res = await req("GET", "/search-classes-by-keyword", params)
+    if eff_kind in {"classes", "methods", "symbols"} and _is_warming_or_not_ready(res):
+        local_apk = (
+            _resolve_local_apk_path(plugin, file_store, resolved)
+            if plugin is not None and resolved is not None else None
+        )
+        if local_apk is not None and (fb_sym := await _run_dex_symbols(local_apk)) is not None:
+            return fb_sym
+    return res
 
 
 async def _dispatch_source(req: Callable[..., Any], m: Mapping[str, Any]) -> dict[str, Any]:
@@ -826,7 +931,7 @@ def _build_simple_get(act: str, m: Mapping[str, Any]) -> tuple[str, dict[str, An
             raise ToolInputError("route 动作必须在 args 中提供只读路由路径（例如 args={'route': '/package-tree'}）")
         cleaned = raw_route if raw_route.startswith("/") else f"/{raw_route}"
         if cleaned not in _ALLOWED_READONLY_ROUTES:
-            raise ToolInputError("route 不在只读白名单内；请先调用 jadx_analyze(action='help') 查看允许的只读路由")
+            raise ToolInputError("route 不在只读白名单内；请先调用 analyze(engine='jadx', action='help') 查看允许的只读路由")
         if (raw_params := _first(m, "params")) is not None and not isinstance(raw_params, Mapping):
             raise ToolInputError("route 的 params 必须是对象（dict）")
         return cleaned, {k.strip(): v for k, v in (raw_params or {}).items() if isinstance(k, str) and k.strip() and isinstance(v, (str, int, float, bool))}
@@ -847,7 +952,7 @@ async def _dispatch_jadx_action(
     if not isinstance(action, str) or not action.strip():
         raise ToolInputError("action 不能为空")
     if (act := action.strip().lower()) not in _JADX_ACTIONS:
-        raise ToolInputError("不支持的 jadx_analyze action，可选值为：load、status、info、native_surface、jni_bridge、search、source、xrefs、call_graph、batch、resources、manifest、attack_surface、route、help")
+        raise ToolInputError("不支持的 analyze(engine='jadx') action，可选值为：load、status、info、native_surface、jni_bridge、search、source、xrefs、call_graph、batch、resources、manifest、attack_surface、route、help")
     if act == "help":
         return {"tool": "jadx_analyze", "status": plugin_stats_snapshot(plugin), "actions": {n: {"required": list(r), "optional": list(o), "summary": s} for n, (r, o, s) in _JADX_HELP_ACTIONS.items()}, "allowed_routes": sorted(_ALLOWED_READONLY_ROUTES)}
     if not plugin.config.enabled:
@@ -898,7 +1003,7 @@ async def _dispatch_jadx_action(
         return await _dispatch_search(_req, m, eff_instance_id, eff_timeout, plugin=plugin, file_store=file_store, resolved=resolved)
     if act == "source":
         return await _dispatch_source(_req, m)
-    raise ToolInputError("不支持的 jadx_analyze action")
+    raise ToolInputError("不支持的 analyze(engine='jadx') action")
 
 
 _SANDBOX_SPECS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, Any]]] = {

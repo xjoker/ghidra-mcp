@@ -115,6 +115,9 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
 _INSPECT_BATCH_KINDS = frozenset({
     "function", "function_at", "function_containing", "memory", "instructions", "disassemble", "data",
 })
+_SIBLING_TOOLS_HINT: dict[str, str] = {
+    "decompile": "原生函数 C 伪代码反编译请直接调用顶层工具 decompile(program_id, address)",
+}
 
 _EDIT_ACTIONS: dict[str, str] = {
     "function_rename": "function_rename", "symbol_rename": "symbol_rename",
@@ -196,6 +199,31 @@ def _did_you_mean(value: str, candidates: Iterable[str]) -> str:
         return ""
     matches = difflib.get_close_matches(value.strip().lower(), sorted(set(candidates)), n=3, cutoff=0.5)
     return f"；did you mean: {', '.join(matches)}?" if matches else ""
+
+
+def _coerce_categories(raw: Any) -> Any:
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    return raw
+
+
+def _parse_addr_offset(raw: Any) -> tuple[str | None, int | None]:
+    if isinstance(raw, bool) or raw is None:
+        return None, None
+    if isinstance(raw, int):
+        return None, raw
+    text = str(raw).strip()
+    if not text:
+        return None, None
+    space: str | None = None
+    if ":" in text:
+        space, text = text.rsplit(":", 1)
+        space = space.strip().lower() or None
+        text = text.strip()
+    try:
+        return space, int(text, 16)
+    except ValueError:
+        return None, None
 
 
 def _copy_args(args: dict[str, Any] | None) -> dict[str, Any]:
@@ -763,7 +791,7 @@ def build_facade_registry(
             except ToolInputError as err:
                 if "地址未包含在函数中" in str(err) and "function_create" not in str(err):
                     raise ToolInputError(
-                        f"地址未包含在函数中：{address}（如确认为函数入口，请先调用 edit(action='function_create') 创建函数，或用 ghidra.disassemble 查看汇编）"
+                        f"地址未包含在函数中：{address}（如确认为函数入口，可传 force=True 尝试只读合成反编译，或先调用 edit(action='function_create') 创建函数，或用 ghidra.disassemble 查看汇编）"
                     ) from err
                 raise
 
@@ -782,9 +810,15 @@ def build_facade_registry(
         limit: int | None = None, offset: int | None = None,
         filter_pattern: str | None = None, context_lines: int | None = None,
         length_bytes: int | None = None, max_sites: int | None = None,
-        extract: dict[str, Any] | None = None, categories: list[str] | None = None,
+        extract: dict[str, Any] | None = None, categories: list[str] | str | None = None,
         triage: bool | None = None, args: dict[str, Any] | None = None,
     ) -> Any:
+        if program_id is None and isinstance(args, dict):
+            raw_pid = args.get("program_id")
+            if raw_pid is not None and str(raw_pid).strip():
+                program_id = str(raw_pid).strip()
+                args = {k: v for k, v in args.items() if k != "program_id"}
+
         if kind == "help":
             help_map = {
                 **{k: v[0] for k, v in _INSPECT_KINDS.items()},
@@ -800,7 +834,13 @@ def build_facade_registry(
                     "actions": ["filter", "classify", "evaluate", "help", "status", "presets"],
                     "summary": "内置 AI 批量语义筛选、分类与研判协处理器（通过 args={'action': ...} 分发）",
                 }
+            hp["sibling_tools_hint"] = dict(_SIBLING_TOOLS_HINT)
             return hp
+
+        if kind == "decompile":
+            raise ToolInputError("反编译伪代码请直接调用顶层工具 decompile(program_id, address)，而非 inspect(kind='decompile')")
+        if isinstance(args, dict) and "decompile" in args:
+            raise ToolInputError("inspect 不接受 decompile 参数；如需函数 C 伪代码请直接调用顶层工具 decompile(program_id, address)")
 
         eff_target = next((v for v in (target, address, start) if v is not None), None)
 
@@ -837,8 +877,10 @@ def build_facade_registry(
                     raise ToolInputError("YARA 规则编译或扫描失败") from exc
             if engine != "builtin":
                 raise ToolInputError("engine 必须是 builtin 或 yara")
+            if "categories" in kw and isinstance(kw["categories"], str):
+                kw["categories"] = _coerce_categories(kw["categories"])
             if categories is not None:
-                _merge_no_conflict(kw, "categories", categories, "inspect")
+                _merge_no_conflict(kw, "categories", _coerce_categories(categories), "inspect")
             del triage
             sec_kw: dict[str, Any] = {
                 "program_id": resolved_pid,
@@ -1167,37 +1209,77 @@ def build_facade_registry(
         ghidra_api = {t.name: _make_proxy(t.name, t.handler) for t in internal_registry.all_tools()}
         if "disassemble" not in ghidra_api:
             def _disassemble_proxy(
-                program_id: str, address: str, length: int | None = None, max_instructions: int | None = None,
-                length_bytes: int | None = None, filter_pattern: str | None = None,
-                context_lines: int = 2, extract: dict[str, Any] | None = None,
+                program_id: str,
+                address: str | None = None,
+                length: int | None = None,
+                max_instructions: int | None = None,
+                start: str | None = None,
+                end: str | None = None,
+                length_bytes: int | None = None,
+                filter_pattern: str | None = None,
+                context_lines: int = 2,
+                extract: dict[str, Any] | None = None,
             ) -> Any:
+                raw_addr = address if address is not None else start
+                if raw_addr is None or not str(raw_addr).strip():
+                    raise ToolInputError("必须提供 address 或 start")
+                eff_addr = hex(raw_addr) if isinstance(raw_addr, int) and not isinstance(raw_addr, bool) else str(raw_addr)
+                eff_end = hex(end) if isinstance(end, int) and not isinstance(end, bool) else end
                 if length is not None and length_bytes is not None and length != length_bytes:
                     raise ToolInputError("length 与 length_bytes 不能同时提供且值不同")
-                eff_len = length if length is not None else (length_bytes if length_bytes is not None else 64)
                 selective = (filter_pattern is not None and bool(str(filter_pattern).strip())) or extract is not None
-                if isinstance(eff_len, bool) or not isinstance(eff_len, int) or not 1 <= eff_len <= (131072 if selective else 65536):
+                eff_len: int | None
+                if length is not None or length_bytes is not None:
+                    eff_len = length if length is not None else length_bytes
+                elif eff_end is not None:
+                    s_space, s_off = _parse_addr_offset(eff_addr)
+                    e_space, e_off = _parse_addr_offset(eff_end)
+                    if s_off is not None and e_off is not None and (s_space is None or e_space is None or s_space == e_space):
+                        span = e_off - s_off
+                        if span <= 0:
+                            raise ToolInputError("end 必须大于 start")
+                        eff_len = span
+                    else:
+                        eff_len = None
+                else:
+                    eff_len = 64
+                if eff_len is not None and (isinstance(eff_len, bool) or not isinstance(eff_len, int) or not 1 <= eff_len <= (131072 if selective else 65536)):
                     if selective:
                         raise ToolInputError("length 必须在 1 到 131072 之间（已提供 filter_pattern/extract）")
                     raise ToolInputError("length 必须在 1 到 65536 之间（未过滤）；提供 filter_pattern 或 extract 时最大 131072")
                 if max_instructions is not None and (isinstance(max_instructions, bool) or not isinstance(max_instructions, int) or not 1 <= max_instructions <= 4096):
                     raise ToolInputError("max_instructions 必须在 1 到 4096 之间")
-                eff_max = min(4096, max(64, eff_len // 2)) if max_instructions is None else max_instructions
                 resolved_pid = _maybe_resolve_program_id(program_id) or program_id
                 if internal_registry.get("disassemble_range") is None:
-                    return runner.run_sync("instructions_list", {"program_id": resolved_pid, "address": address, "limit": eff_max})
+                    if eff_len is None:
+                        raise ToolInputError("end 必须大于 start")
+                    eff_max = min(4096, max(64, eff_len // 2)) if max_instructions is None else max_instructions
+                    return runner.run_sync("instructions_list", {"program_id": resolved_pid, "address": eff_addr, "limit": eff_max})
                 dr_params = _tool_params(internal_registry, "disassemble_range")
                 if "extract" in dr_params or "filter_pattern" in dr_params:
-                    dr_kw: dict[str, Any] = {"program_id": resolved_pid, "address": address}
-                    if "length" in dr_params:
-                        dr_kw["length"] = eff_len
-                    elif "length_bytes" in dr_params:
-                        dr_kw["length_bytes"] = eff_len
+                    dr_kw: dict[str, Any] = {"program_id": resolved_pid}
+                    if address is None and start is not None and "start" in dr_params:
+                        dr_kw["start"] = eff_addr
+                    else:
+                        dr_kw["address"] = eff_addr
+                    if eff_end is not None and length is None and length_bytes is None and "end" in dr_params:
+                        dr_kw["end"] = eff_end
+                    else:
+                        if eff_len is None:
+                            raise ToolInputError("end 必须大于 start")
+                        if "length" in dr_params:
+                            dr_kw["length"] = eff_len
+                        elif "length_bytes" in dr_params:
+                            dr_kw["length_bytes"] = eff_len
                     for k, v in (("max_instructions", max_instructions), ("filter_pattern", filter_pattern), ("extract", extract)):
                         if v is not None and k in dr_params:
                             dr_kw[k] = v
                     if filter_pattern is not None and "filter_pattern" in dr_params and "context_lines" in dr_params:
                         dr_kw["context_lines"] = context_lines
                     return runner.run_sync("disassemble_range", dr_kw)
+                if eff_len is None:
+                    raise ToolInputError("end 必须大于 start")
+                eff_max = min(4096, max(64, eff_len // 2)) if max_instructions is None else max_instructions
                 def _call_dr(addr: str, clen: int, cmax: int) -> Any:
                     kw: dict[str, Any] = {"program_id": resolved_pid, "address": addr}
                     if "length" in dr_params:
@@ -1206,13 +1288,13 @@ def build_facade_registry(
                         kw["max_instructions"] = cmax
                     return runner.run_sync("disassemble_range", kw)
                 if eff_len <= 512 and eff_max <= 256:
-                    return _call_dr(address, eff_len, eff_max)
-                cursor, bytes_done, all_ins, stopped, first_req = address, 0, [], None, None
+                    return _call_dr(eff_addr, eff_len, eff_max)
+                cursor, bytes_done, all_ins, stopped, first_req = eff_addr, 0, [], None, None
                 while bytes_done < eff_len and len(all_ins) < eff_max:
                     chunk = _call_dr(cursor, min(512, eff_len - bytes_done), min(256, eff_max - len(all_ins)))
                     if not isinstance(chunk, dict) or not isinstance(chunk.get("instructions"), list):
                         return chunk
-                    first_req = first_req or str(chunk.get("requested_address") or address)
+                    first_req = first_req or str(chunk.get("requested_address") or eff_addr)
                     ins = chunk["instructions"]
                     all_ins.extend(ins)
                     cbytes = int(chunk.get("bytes_disassembled") or sum(int(i.get("length") or 0) for i in ins if isinstance(i, dict)))
@@ -1227,7 +1309,7 @@ def build_facade_registry(
                     except ValueError:
                         break
                 return {
-                    "requested_address": first_req or str(address), "length": eff_len,
+                    "requested_address": first_req or str(eff_addr), "length": eff_len,
                     "bytes_disassembled": bytes_done, "count": len(all_ins),
                     "truncated": bytes_done < eff_len and len(all_ins) >= eff_max,
                     "stopped_reason": stopped, "instructions": all_ins,
@@ -1271,9 +1353,9 @@ def build_facade_registry(
                 api_docs.update(docs)
         api_docs.setdefault(
             "disassemble",
-            "ghidra.disassemble(program_id: str, address: str, length: int | None = None, max_instructions: int | None = None, "
-            "length_bytes: int | None = None, filter_pattern: str | None = None, context_lines: int = 2, extract: dict[str, Any] | None = None) "
-            "— 反汇编指定地址起最多 65536 字节区间（提供 filter_pattern 或 extract 时最多 131072 字节；支持未归属函数的平坦块）",
+            "ghidra.disassemble(program_id: str, address: str | None = None, length: int | None = None, max_instructions: int | None = None, "
+            "start: str | None = None, end: str | None = None, length_bytes: int | None = None, filter_pattern: str | None = None, context_lines: int = 2, extract: dict[str, Any] | None = None) "
+            "— 反汇编指定地址起最多 65536 字节区间（支持 address/start+end 或 length/length_bytes；提供 filter_pattern 或 extract 时最多 131072 字节；支持未归属函数的平坦块）",
         )
         exec_kw: dict[str, Any] = {
             "ghidra_api": ghidra_api,
@@ -1364,6 +1446,7 @@ def build_facade_registry(
                     "enabled_engines": list(enabled_engines),
                     "aliases": dict(engine_aliases),
                     "usage": f"analyze(engine=<{'|'.join(enabled_engines)}>, action='help'|..., ...)",
+                    "sibling_tools_hint": dict(_SIBLING_TOOLS_HINT),
                 }
             canonical_eng = engine_aliases.get(raw_eng, raw_eng)
             if canonical_eng not in enabled_engines:

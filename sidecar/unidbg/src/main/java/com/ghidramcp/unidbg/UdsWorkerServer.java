@@ -49,6 +49,7 @@ public class UdsWorkerServer {
     private static final int HALT_EXIT_CODE = 70;
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private static final Gson HEALTH_GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
 
     private final Path socketPath;
     private final int maxJobsPerJvm;
@@ -174,14 +175,8 @@ public class UdsWorkerServer {
             }
 
             if ("GET".equals(head.method) && "/health".equals(head.path)) {
-                JsonObject health = new JsonObject();
-                health.addProperty("status", "ok");
-                health.addProperty("busy", busy.get());
-                health.addProperty("jobs_completed", jobsCompleted.get());
-                health.addProperty("max_jobs_per_jvm", maxJobsPerJvm);
-                health.addProperty("uptime_seconds", Instant.now().getEpochSecond() - startedAtEpochSec);
-                health.addProperty("socket", socketPath.toString());
-                writeJsonResponse(ch, 200, "OK", health);
+                JsonObject health = buildHealthResponse();
+                writeJsonResponse(ch, 200, "OK", health, HEALTH_GSON);
                 return;
             }
 
@@ -547,9 +542,26 @@ public class UdsWorkerServer {
         return -1;
     }
 
+    JsonObject buildHealthResponse() {
+        JsonObject health = new JsonObject();
+        health.addProperty("status", "ok");
+        health.addProperty("busy", busy.get());
+        health.addProperty("jobs_completed", jobsCompleted.get());
+        health.addProperty("max_jobs_per_jvm", maxJobsPerJvm);
+        health.addProperty("uptime_seconds", Instant.now().getEpochSecond() - startedAtEpochSec);
+        health.addProperty("socket", socketPath.toString());
+        UniversalHarness.attachFilesMountHealth(health);
+        return health;
+    }
+
     private static void writeJsonResponse(SocketChannel ch, int statusCode, String reason, JsonObject body)
             throws IOException {
-        byte[] payload = GSON.toJson(body).getBytes(StandardCharsets.UTF_8);
+        writeJsonResponse(ch, statusCode, reason, body, GSON);
+    }
+
+    private static void writeJsonResponse(SocketChannel ch, int statusCode, String reason, JsonObject body, Gson gson)
+            throws IOException {
+        byte[] payload = gson.toJson(body).getBytes(StandardCharsets.UTF_8);
         String headers = "HTTP/1.1 " + statusCode + " " + reason + "\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
                 + "Content-Length: " + payload.length + "\r\n"

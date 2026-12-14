@@ -1093,8 +1093,8 @@ def test_zero_copy_file_id_mapping_and_curated_dispatch(tmp_path: Path) -> None:
         assert loaded["ok"] is True
         assert loaded["file_id"] == stored.file_id
         assert loaded["sha256"] == stored.sha256
-        expected_path = f"/files/by-sha/{stored.sha256}.apk"
-        assert loaded["loaded_path"] in {expected_path, f"/files/{stored.file_id}/data/sample.apk"}
+        assert "loaded_path" not in loaded
+        assert loaded["loaded_name"] in {f"{stored.sha256}.apk", "sample.apk"}
 
         # 2. native_surface
         ns = await _dispatch_jadx_action(plugin=plugin, file_store=store, action="native_surface", file_id=stored.file_id)

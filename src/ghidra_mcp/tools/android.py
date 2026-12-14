@@ -410,7 +410,7 @@ def register_android_tools(
         _require_elf(program, "jni_natives")
         report = _natives_report(program, _run_scan_jni(program, workspace=workspace, program_id=program_id), limit, java_side(program_id))
         if jadx_enabled:
-            report["jadx_hint"] = "已启用 JADX/Delamain 引擎：可调用 jadx_analyze(action='jni_bridge', program_id=...) 或在 ghidra_exec 中使用 jadx.* 关联 Java 调用链与 System.loadLibrary 映射。"
+            report["jadx_hint"] = "已启用 JADX/Delamain 引擎：可调用 analyze(engine='jadx', action='jni_bridge', program_id=...) 或在 ghidra_exec 中使用 jadx.* 关联 Java 调用链与 System.loadLibrary 映射。"
         return report
 
     def jni_apply_types(program_id: str) -> dict[str, Any]:

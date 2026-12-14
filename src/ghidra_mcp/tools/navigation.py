@@ -768,7 +768,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         return {"requested_address": str(resolved), "resolution": "contained", "function": _function_json(fn), "reason": None}
 
     def disassemble_range(
-        program_id: str, address: str | None = None, length: int | None = None,
+        program_id: str, address: str | None = None, length: int | str | None = None,
         max_instructions: int | None = None, start: str | None = None, end: str | None = None,
         length_bytes: int | None = None, filter_pattern: str | None = None,
         context_lines: int = 2, extract: dict | None = None,
@@ -781,13 +781,28 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("必须提供 address 或 start")
         if not _in_int_range(context_lines, 0, 10):
             raise ToolInputError("context_lines 必须在 0 到 10 之间")
-        if length is not None and length_bytes is not None and length != length_bytes:
+        if isinstance(length, int) and not isinstance(length, bool) and length_bytes is not None and length != length_bytes:
             raise ToolInputError("length 与 length_bytes 不能同时提供且值不同")
 
         api = workspace.get(program_id)
         resolved = _address(api, target)
-        if length is not None or length_bytes is not None:
-            eff_len = length if length is not None else length_bytes
+        resolved_length: Any = length
+        if isinstance(length, str):
+            raw_len = length.strip()
+            if raw_len.lower().startswith("0x"):
+                try:
+                    parsed_hex = int(raw_len, 16)
+                except ValueError as exc:
+                    raise ToolInputError("length 必须为正整数或有效的十六进制结束地址") from exc
+                start_off = _parse_addr_offset(resolved)
+                if end is None and start_off is not None and parsed_hex > start_off:
+                    resolved_length = parsed_hex - start_off
+                else:
+                    resolved_length = parsed_hex
+        if resolved_length is not None and length_bytes is not None and resolved_length != length_bytes:
+            raise ToolInputError("length 与 length_bytes 不能同时提供且值不同")
+        if resolved_length is not None or length_bytes is not None:
+            eff_len = resolved_length if resolved_length is not None else length_bytes
         elif end is not None:
             if (span := _addr_span(_address(api, end), resolved)) is None or span <= 0:
                 raise ToolInputError("end 必须大于 start")

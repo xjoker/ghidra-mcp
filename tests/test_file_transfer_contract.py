@@ -653,7 +653,7 @@ def test_delete_removes_the_slot_atomically_so_a_later_upload_sees_it_gone(
 
     with pytest.raises(FileNotFoundInStoreError):
         anyio.run(upload)
-    assert list((tmp_path / "files").iterdir()) == []
+    assert [p for p in (tmp_path / "files").iterdir() if p.name != ".store_id"] == []
 
 
 def test_file_store_extract_lock_parallelizes_unrelated_keys_and_serializes_same_key(

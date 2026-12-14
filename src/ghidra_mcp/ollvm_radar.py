@@ -125,6 +125,8 @@ class OllvmFunctionFinding:
     call_count: int
     mba_density: float
     indirect_branch_count: int = 0
+    span_bytes: int | None = None
+    range_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         metrics = {k: getattr(self, k) for k in _FINDING_METRIC_FIELDS}
@@ -132,9 +134,11 @@ class OllvmFunctionFinding:
         metrics["dispatcher_candidates"] = [f"0x{a:x}" for a in self.dispatcher_candidates]
         metrics["bss_guard_addrs"] = [f"0x{a:x}" for a in self.bss_guard_addrs]
         metrics["mba_density"] = round(self.mba_density, 4)
+        span = self.span_bytes if self.span_bytes is not None else self.size
         return {
             "address": f"0x{self.address:x}", "end_address": f"0x{self.end_address:x}",
             "address_int": self.address, **{k: getattr(self, k) for k in _FINDING_TOP_FIELDS},
+            "span_bytes": span, "range_count": self.range_count,
             "tags": list(self.tags), "metrics": metrics,
         }
 
@@ -153,9 +157,30 @@ class OllvmDecompileGuard:
     cff_score: int
     bcf_score: int
     mba_score: int
+    span_bytes: int | None = None
+    range_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
-        return {"function_address": f"0x{self.function_address:x}", **{k: getattr(self, k) for k in _GUARD_FIELDS}}
+        return {
+            "function_address": f"0x{self.function_address:x}",
+            **{k: getattr(self, k) for k in _GUARD_FIELDS},
+            "span_bytes": self.span_bytes if self.span_bytes is not None else self.function_size,
+            "range_count": self.range_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionScanSpec:
+    """Normalized function geometry supporting contiguous and sparse/disjoint Ghidra bodies."""
+
+    entry: int
+    end: int
+    name: str
+    ranges: tuple[tuple[int, int], ...]
+    body_bytes: int
+    span_bytes: int
+    range_count: int
+    from_body: bool = False
 
 
 @dataclass(slots=True)
@@ -331,6 +356,111 @@ def extract_bss_ranges(
     return tuple(deduped)
 
 
+def _merge_ranges(ranges: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    valid = sorted((int(s), int(e)) for s, e in ranges if int(e) > int(s))
+    if not valid:
+        return ()
+    merged: list[tuple[int, int]] = [valid[0]]
+    for s, e in valid[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return tuple(merged)
+
+
+def _safe_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = int(value)
+        return num if num > 0 else None
+    except Exception:
+        return None
+
+
+def _extract_body_ranges(body: Any) -> tuple[tuple[int, int], ...]:
+    if body is None:
+        return ()
+    getter = getattr(body, "getAddressRanges", None)
+    if not callable(getter):
+        return ()
+    try:
+        raw_iter = getter()
+    except TypeError:
+        try:
+            raw_iter = getter(True)
+        except Exception:
+            return ()
+    except Exception:
+        return ()
+    if raw_iter is None:
+        return ()
+    ranges: list[tuple[int, int]] = []
+    try:
+        for rng in raw_iter:
+            r_min = _coerce_addr(_call_opt(rng, "getMinAddress"))
+            r_max = _coerce_addr(_call_opt(rng, "getMaxAddress"))
+            if r_min is not None and r_max is not None and r_max >= r_min:
+                ranges.append((r_min, r_max + 1))
+    except Exception:
+        return ()
+    return _merge_ranges(ranges)
+
+
+def extract_ghidra_body_spec(
+    fn: Any, *, name: str | None = None, horizon_end: int | None = None
+) -> FunctionScanSpec | None:
+    """Extract actual body_bytes, span_bytes, range_count, and disjoint ranges from a Ghidra Function."""
+    if _call_opt(fn, "isExternal") or (entry := _coerce_addr(_call_opt(fn, "getEntryPoint"))) is None:
+        return None
+    body = _call_opt(fn, "getBody")
+    raw_name = name if name is not None else _call_opt(fn, "getName")
+    fn_name = str(raw_name) if raw_name is not None else f"FUN_{entry:x}"
+    merged = _extract_body_ranges(body)
+    min_addr = _coerce_addr(_call_opt(body, "getMinAddress")) if body is not None else None
+    max_addr = _coerce_addr(_call_opt(body, "getMaxAddress")) if body is not None else None
+    num_addrs = _safe_positive_int(_call_opt(body, "getNumAddresses")) if body is not None else None
+    num_ranges = _safe_positive_int(_call_opt(body, "getNumAddressRanges")) if body is not None else None
+
+    min_int = min_addr if min_addr is not None else (merged[0][0] if merged else entry)
+    max_int = max_addr if max_addr is not None else (merged[-1][1] - 1 if merged else None)
+    if horizon_end is not None:
+        if max_int is None or horizon_end > max_int:
+            max_int = horizon_end
+        if horizon_end >= entry:
+            merged = _merge_ranges((*merged, (entry, horizon_end + 1))) if merged else ((min(min_int, entry), max_int + 1),)
+    if max_int is None or max_int < min_int or (body is None and max_int < entry):
+        return None
+
+    span_bytes = max_int - min_int + 1
+    if merged:
+        ranges_sum = sum(e - s for s, e in merged)
+        body_bytes = max(num_addrs or 0, ranges_sum) if horizon_end is not None else (num_addrs if num_addrs is not None else ranges_sum)
+        range_count = max(len(merged), num_ranges or 0)
+        final_ranges = merged
+    else:
+        body_bytes = num_addrs if num_addrs is not None else span_bytes
+        range_count = num_ranges if num_ranges is not None else 1
+        final_ranges = (
+            ((entry, min(max_int + 1, entry + body_bytes)),)
+            if num_addrs is not None and num_addrs < span_bytes
+            else ((min_int, max_int + 1),)
+        )
+
+    return FunctionScanSpec(
+        entry=entry,
+        end=max_int + 1,
+        name=fn_name,
+        ranges=final_ranges,
+        body_bytes=body_bytes,
+        span_bytes=span_bytes,
+        range_count=range_count,
+        from_body=body is not None,
+    )
+
+
 def _extract_ghidra_func(fn: Any) -> tuple[int, int | None, str] | None:
     if _call_opt(fn, "isExternal") or (entry := _coerce_addr(_call_opt(fn, "getEntryPoint"))) is None:
         return None
@@ -340,40 +470,61 @@ def _extract_ghidra_func(fn: Any) -> tuple[int, int | None, str] | None:
     return entry, end, str(raw_name) if raw_name is not None else f"FUN_{entry:x}"
 
 
-def extract_function_intervals(
+def _extract_function_specs(
     functions: Any, *, max_unbounded_span: int = _DEFAULT_MAX_UNBOUNDED_SPAN
-) -> list[tuple[int, int, str]]:
-    """Extract sorted ``(entry, end, name)`` intervals from SeedCatalog, FunctionManager, or tuples."""
+) -> list[FunctionScanSpec]:
+    """Extract sorted FunctionScanSpec records preserving disjoint Ghidra body ranges."""
     if functions is None:
         return []
-    raw: list[tuple[int, int | None, str]] = []
+    raw: list[tuple[int, int | None, str, FunctionScanSpec | None]] = []
     if isinstance(functions, SeedCatalog):
-        raw = [(int(f.entry), int(f.end) if f.end is not None else None, f.name) for f in functions.functions]
+        raw = [(int(f.entry), int(f.end) if f.end is not None else None, f.name, None) for f in functions.functions]
     elif callable(getattr(functions, "getFunctions", None)):
-        raw = [p for fn in functions.getFunctions(True) if (p := _extract_ghidra_func(fn)) is not None]
+        for fn in functions.getFunctions(True):
+            if (spec := extract_ghidra_body_spec(fn)) is not None:
+                raw.append((spec.entry, spec.end, spec.name, spec))
+            elif (p := _extract_ghidra_func(fn)) is not None:
+                raw.append((p[0], p[1], p[2], None))
     else:
         for item in functions:
-            if isinstance(item, (tuple, list)):
+            if isinstance(item, FunctionScanSpec):
+                raw.append((item.entry, item.end, item.name, item))
+            elif isinstance(item, (tuple, list)):
                 e = int(item[0])
-                raw.append((e, int(item[1]) if len(item) >= 2 and item[1] is not None else None, str(item[2]) if len(item) >= 3 and item[2] else f"FUN_{e:x}"))
+                end_v = int(item[1]) if len(item) >= 2 and item[1] is not None else None
+                nm = str(item[2]) if len(item) >= 3 and item[2] else f"FUN_{e:x}"
+                raw.append((e, end_v, nm, None))
             elif callable(getattr(item, "getEntryPoint", None)):
-                if (p := _extract_ghidra_func(item)) is not None:
-                    raw.append(p)
+                if (spec := extract_ghidra_body_spec(item)) is not None:
+                    raw.append((spec.entry, spec.end, spec.name, spec))
+                elif (p := _extract_ghidra_func(item)) is not None:
+                    raw.append((p[0], p[1], p[2], None))
             elif hasattr(item, "entry"):
                 e, re_ = int(item.entry), getattr(item, "end", None)
-                raw.append((e, int(re_) if re_ is not None else None, str(getattr(item, "name", "") or f"FUN_{e:x}")))
+                raw.append((e, int(re_) if re_ is not None else None, str(getattr(item, "name", "") or f"FUN_{e:x}"), None))
 
     raw.sort(key=lambda t: t[0])
-    resolved: list[tuple[int, int, str]] = []
-    for i, (entry, end, name) in enumerate(raw):
+    resolved: list[FunctionScanSpec] = []
+    for i, (entry, end, name, spec) in enumerate(raw):
+        if spec is not None:
+            resolved.append(spec)
+            continue
         if end is None or end <= entry:
             if i + 1 < len(raw) and raw[i + 1][0] > entry:
                 end = min(raw[i + 1][0], entry + max_unbounded_span)
             else:
                 continue
         if end > entry:
-            resolved.append((entry, end, name or f"FUN_{entry:x}"))
+            size = end - entry
+            resolved.append(FunctionScanSpec(entry, end, name or f"FUN_{entry:x}", ((entry, end),), size, size, 1))
     return resolved
+
+
+def extract_function_intervals(
+    functions: Any, *, max_unbounded_span: int = _DEFAULT_MAX_UNBOUNDED_SPAN
+) -> list[tuple[int, int, str]]:
+    """Extract sorted ``(entry, end, name)`` intervals from SeedCatalog, FunctionManager, or tuples."""
+    return [(s.entry, s.end, s.name) for s in _extract_function_specs(functions, max_unbounded_span=max_unbounded_span)]
 
 
 def _resolve_enclosing_function(addr: int, func_starts: list[int], intervals: list[tuple[int, int, str]]) -> int | None:
@@ -529,8 +680,22 @@ def _record_heavy_hitter(heavy_hitters: dict[int, int], target: int) -> None:
             heavy_hitters[k] -= 1
 
 
-def _record_backedge(st: _ScanCounters, entry: int, pc: int, target: int) -> None:
-    if entry <= target < pc:
+def _is_in_ranges(addr: int, ranges: tuple[tuple[int, int], ...], range_starts: tuple[int, ...]) -> bool:
+    if len(ranges) == 1:
+        return ranges[0][0] <= addr < ranges[0][1]
+    idx = bisect.bisect_right(range_starts, addr) - 1
+    return idx >= 0 and ranges[idx][0] <= addr < ranges[idx][1]
+
+
+def _record_backedge(
+    st: _ScanCounters, entry: int, pc: int, target: int,
+    *, ranges: tuple[tuple[int, int], ...] | None = None, range_starts: tuple[int, ...] | None = None,
+) -> None:
+    if ranges is not None and range_starts is not None:
+        if target < pc and _is_in_ranges(target, ranges, range_starts):
+            st.backedge_count += 1
+            _record_heavy_hitter(st.heavy_hitters, target)
+    elif entry <= target < pc:
         st.backedge_count += 1
         _record_heavy_hitter(st.heavy_hitters, target)
 
@@ -556,7 +721,8 @@ def _track_mov_pair(
 
 
 def _finalize_finding(
-    st: _ScanCounters, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
+    st: _ScanCounters, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...],
+    size: int | None = None, span_bytes: int | None = None, range_count: int = 1,
 ) -> OllvmFunctionFinding:
     top1_count, disp_cands = 0, ()
     if st.heavy_hitters and st.backedge_count > 0:
@@ -575,20 +741,24 @@ def _finalize_finding(
     scores = sorted((cff, bcf, mba), reverse=True)
     overall = min(100, scores[0] + round(scores[1] * 0.15)) if scores[1] >= 40 else scores[0]
     tags = tuple(t for t, sc in (("CFF", cff), ("BCF", bcf), ("MBA", mba)) if sc >= _TAG_THRESHOLD)
+    eff_size = size if size is not None else max(0, end - entry)
+    eff_span = span_bytes if span_bytes is not None else max(eff_size, end - entry)
     return OllvmFunctionFinding(
-        entry, end, end - entry, name, st.insn_count, cff, bcf, mba, overall, tags,
+        entry, end, eff_size, name, st.insn_count, cff, bcf, mba, overall, tags,
         st.backedge_count, top1_count, top1_ratio, disp_cands, st.csel_count, st.state_const_count,
         st.cmp_bcond_count, bss_guard_addrs, st.opaque_predicate_count, st.bitwise_count,
         st.arith_count, st.mem_op_count, st.call_count, (st.bitwise_count + st.arith_count) / max(st.insn_count, 1),
-        st.indirect_branch_count,
+        st.indirect_branch_count, eff_span, range_count,
     )
 
 
-def _scan_arm64_function_words(
-    words: Sequence[int] | memoryview, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
-) -> OllvmFunctionFinding:
-    """Single-pass O(1)-memory ARM64 obfuscation scanner."""
-    st = _ScanCounters(insn_count=len(words))
+def _accumulate_arm64_words(
+    st: _ScanCounters, words: Sequence[int] | memoryview, *,
+    chunk_start: int, entry: int,
+    ranges: tuple[tuple[int, int], ...] | None = None,
+    range_starts: tuple[int, ...] | None = None,
+) -> None:
+    st.insn_count += len(words)
     mov_idx, mov_hw, mov_val = [-100] * 31, [-1] * 31, [0] * 31
     cmp_i = cmp_rn = sub1_i = sub1_rd = mul_i = mul_rd = and1_i = and1_rd = -100
     and1_flags = False
@@ -596,7 +766,7 @@ def _scan_arm64_function_words(
     def _and1_ok(i: int) -> bool:
         return and1_i > mul_i > sub1_i >= 0 and 0 < i - and1_i <= 4 and and1_i - mul_i <= _OPAQUE_WINDOW and mul_i - sub1_i <= _OPAQUE_WINDOW
 
-    pc = entry
+    pc = chunk_start
     for idx, word in enumerate(words):
         op0 = (word >> 25) & 0xF
         if (op0 & 0x5) == 0x4:
@@ -604,11 +774,11 @@ def _scan_arm64_function_words(
         elif op0 in (10, 11):
             b_op = word & _B_IMM_MASK
             if b_op == _B_IMM_BASE:
-                _record_backedge(st, entry, pc, pc + (_sign_ext(word & 0x03FFFFFF, 26) << 2))
+                _record_backedge(st, entry, pc, pc + (_sign_ext(word & 0x03FFFFFF, 26) << 2), ranges=ranges, range_starts=range_starts)
             elif b_op == _BL_IMM_BASE:
                 st.call_count += 1
             elif op0 == 10 and (word & _BCOND_MASK) == _BCOND_BASE:
-                _record_backedge(st, entry, pc, pc + (_sign_ext((word >> 5) & 0x7FFFF, 19) << 2))
+                _record_backedge(st, entry, pc, pc + (_sign_ext((word >> 5) & 0x7FFFF, 19) << 2), ranges=ranges, range_starts=range_starts)
                 st.cmp_bcond_count += idx - cmp_i <= 2
                 if _and1_ok(idx) and (and1_flags or (cmp_i > and1_i and idx - cmp_i <= 2 and cmp_rn == and1_rd)):
                     st.opaque_predicate_count += 1
@@ -616,14 +786,14 @@ def _scan_arm64_function_words(
                     and1_rd = mul_rd = sub1_rd = -1
                     and1_flags = False
             elif op0 == 10 and (word & _CBZ_MASK) == _CBZ_BASE:
-                _record_backedge(st, entry, pc, pc + (_sign_ext((word >> 5) & 0x7FFFF, 19) << 2))
+                _record_backedge(st, entry, pc, pc + (_sign_ext((word >> 5) & 0x7FFFF, 19) << 2), ranges=ranges, range_starts=range_starts)
                 if _and1_ok(idx) and (word & 0x1F) == and1_rd:
                     st.opaque_predicate_count += 1
                     and1_i = mul_i = sub1_i = -100
                     and1_rd = mul_rd = sub1_rd = -1
                     and1_flags = False
             elif op0 == 11 and (word & _TBZ_MASK) == _TBZ_BASE:
-                _record_backedge(st, entry, pc, pc + (_sign_ext((word >> 5) & 0x3FFF, 14) << 2))
+                _record_backedge(st, entry, pc, pc + (_sign_ext((word >> 5) & 0x3FFF, 14) << 2), ranges=ranges, range_starts=range_starts)
                 if (word & _TBZ_BIT0_MASK) == _TBZ_BASE and mul_i > sub1_i >= 0 and 0 < idx - mul_i <= _OPAQUE_WINDOW and mul_i - sub1_i <= _OPAQUE_WINDOW and (word & 0x1F) == mul_rd:
                     st.opaque_predicate_count += 1
                     mul_i = sub1_i = -100
@@ -667,17 +837,27 @@ def _scan_arm64_function_words(
             elif (word & _MUL_MASK) == _MUL_BASE and sub1_i >= 0 and 0 < idx - sub1_i <= _OPAQUE_WINDOW and sub1_rd in ((word >> 5) & 0x1F, (word >> 16) & 0x1F):
                 mul_i, mul_rd = idx, word & 0x1F
         pc += 4
+
+
+def _scan_arm64_function_words(
+    words: Sequence[int] | memoryview, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
+) -> OllvmFunctionFinding:
+    """Single-pass O(1)-memory ARM64 obfuscation scanner."""
+    st = _ScanCounters()
+    _accumulate_arm64_words(st, words, chunk_start=entry, entry=entry)
     return _finalize_finding(st, entry=entry, end=end, name=name, bss_guard_addrs=bss_guard_addrs)
 
 
-def _scan_arm32_function_words(
-    words: Sequence[int] | memoryview, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
-) -> OllvmFunctionFinding:
-    """Single-pass O(1)-memory ARM32 obfuscation scanner."""
-    st = _ScanCounters(insn_count=len(words))
+def _accumulate_arm32_words(
+    st: _ScanCounters, words: Sequence[int] | memoryview, *,
+    chunk_start: int, entry: int,
+    ranges: tuple[tuple[int, int], ...] | None = None,
+    range_starts: tuple[int, ...] | None = None,
+) -> None:
+    st.insn_count += len(words)
     mov_idx, mov_hw, mov_val = [-100] * 16, [-1] * 16, [0] * 16
     cmp_i = sub1_i = sub1_rd = mul_i = mul_rd = tst1_i = -100
-    pc = entry & ~3
+    pc = chunk_start & ~3
     for idx, word in enumerate(words):
         cond, op_group = (word >> 28) & 0xF, (word >> 25) & 0x7
         if cond == 0xF:
@@ -689,7 +869,7 @@ def _scan_arm32_function_words(
             if (word >> 24) & 1:
                 st.call_count += 1
             else:
-                _record_backedge(st, entry, pc, pc + 8 + (_sign_ext(word & 0x00FFFFFF, 24) << 2))
+                _record_backedge(st, entry, pc, pc + 8 + (_sign_ext(word & 0x00FFFFFF, 24) << 2), ranges=ranges, range_starts=range_starts)
                 if cond != 0xE:
                     st.cmp_bcond_count += idx - cmp_i <= 2
                     if tst1_i > mul_i > sub1_i >= 0 and 0 < idx - tst1_i <= 4 and tst1_i - mul_i <= _OPAQUE_WINDOW and mul_i - sub1_i <= _OPAQUE_WINDOW:
@@ -727,17 +907,27 @@ def _scan_arm32_function_words(
                     if opcode == 2 and op_group == 1 and (word & 0xFFF) == 1:
                         sub1_i, sub1_rd = idx, rd
         pc += 4
+
+
+def _scan_arm32_function_words(
+    words: Sequence[int] | memoryview, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
+) -> OllvmFunctionFinding:
+    """Single-pass O(1)-memory ARM32 obfuscation scanner."""
+    st = _ScanCounters()
+    _accumulate_arm32_words(st, words, chunk_start=entry, entry=entry)
     return _finalize_finding(st, entry=entry, end=end, name=name, bss_guard_addrs=bss_guard_addrs)
 
 
-def _scan_thumb_function_halfwords(
-    halfwords: Sequence[int] | memoryview, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
-) -> OllvmFunctionFinding:
-    """Single-pass O(1)-memory Thumb / Thumb-2 obfuscation scanner."""
-    n_hw, st = len(halfwords), _ScanCounters()
+def _accumulate_thumb_halfwords(
+    st: _ScanCounters, halfwords: Sequence[int] | memoryview, *,
+    chunk_start: int, entry: int,
+    ranges: tuple[tuple[int, int], ...] | None = None,
+    range_starts: tuple[int, ...] | None = None,
+) -> None:
+    n_hw = len(halfwords)
     mov_idx, mov_hw, mov_val = [-100] * 16, [-1] * 16, [0] * 16
     cmp_i, entry_aligned, pos = -100, entry & ~1, 0
-    pc = entry_aligned
+    pc = chunk_start & ~1
     while pos < n_hw:
         hw1, idx = halfwords[pos], st.insn_count
         st.insn_count += 1
@@ -752,11 +942,11 @@ def _scan_thumb_function_halfwords(
                 s = (hw1 >> 10) & 1
                 i1, i2 = (~(((hw2 >> 13) & 1) ^ s)) & 1, (~(((hw2 >> 11) & 1) ^ s)) & 1
                 imm25 = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1)
-                _record_backedge(st, entry_aligned, pc, pc + 4 + (imm25 - (1 << 25) if s else imm25))
+                _record_backedge(st, entry_aligned, pc, pc + 4 + (imm25 - (1 << 25) if s else imm25), ranges=ranges, range_starts=range_starts)
             elif (hw1 & 0xF800) == 0xF000 and (hw2 & 0xD000) == 0x8000 and ((hw1 >> 6) & 0xF) < 0xE:
                 s = (hw1 >> 10) & 1
                 imm21 = (s << 20) | (((hw2 >> 11) & 1) << 19) | (((hw2 >> 13) & 1) << 18) | ((hw1 & 0x3F) << 12) | ((hw2 & 0x7FF) << 1)
-                _record_backedge(st, entry_aligned, pc, pc + 4 + (imm21 - (1 << 21) if s else imm21))
+                _record_backedge(st, entry_aligned, pc, pc + 4 + (imm21 - (1 << 21) if s else imm21), ranges=ranges, range_starts=range_starts)
                 st.cmp_bcond_count += idx - cmp_i <= 2
             elif (hw1 & 0xFB70) == 0xF240 and (hw2 & 0x8000) == 0:
                 rd = (hw2 >> 8) & 0xF
@@ -779,9 +969,9 @@ def _scan_thumb_function_halfwords(
         pos += 1
         top4 = (hw1 >> 12) & 0xF
         if top4 == 0xE and (hw1 & 0xF800) == 0xE000:
-            _record_backedge(st, entry_aligned, pc, pc + 4 + (_sign_ext(hw1 & 0x7FF, 11) << 1))
+            _record_backedge(st, entry_aligned, pc, pc + 4 + (_sign_ext(hw1 & 0x7FF, 11) << 1), ranges=ranges, range_starts=range_starts)
         elif top4 == 0xD and ((hw1 >> 8) & 0xF) < 0xE:
-            _record_backedge(st, entry_aligned, pc, pc + 4 + (_sign_ext(hw1 & 0xFF, 8) << 1))
+            _record_backedge(st, entry_aligned, pc, pc + 4 + (_sign_ext(hw1 & 0xFF, 8) << 1), ranges=ranges, range_starts=range_starts)
             st.cmp_bcond_count += idx - cmp_i <= 2
         elif top4 == 0x4:
             if (hw1 & 0xFF00) == 0x4700:
@@ -805,6 +995,14 @@ def _scan_thumb_function_halfwords(
             st.csel_count += 1
             st.csel_mux_count += 1
         pc += 2
+
+
+def _scan_thumb_function_halfwords(
+    halfwords: Sequence[int] | memoryview, *, entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...]
+) -> OllvmFunctionFinding:
+    """Single-pass O(1)-memory Thumb / Thumb-2 obfuscation scanner."""
+    st = _ScanCounters()
+    _accumulate_thumb_halfwords(st, halfwords, chunk_start=entry, entry=entry)
     return _finalize_finding(st, entry=entry, end=end, name=name, bss_guard_addrs=bss_guard_addrs)
 
 
@@ -832,27 +1030,84 @@ def _is_thumb_slice(root_mv: memoryview, buf_off: int, byte_len: int, entry: int
     return sample >= 2 and sum((struct.unpack_from("<I", root_mv, buf_off + i * 4)[0] >> 28) == 0xE for i in range(sample)) * 10 < sample * 4
 
 
-def _scan_slice_from_mv(
-    root_mv: memoryview, buf_off: int, byte_len: int, *,
-    entry: int, end: int, name: str, bss_guard_addrs: tuple[int, ...], arch: str = "arm64",
-) -> OllvmFunctionFinding:
+def _scan_spec_from_mv(
+    root_mv: memoryview,
+    block_index: list[tuple[int, int, int]],
+    block_starts: list[int],
+    spec: FunctionScanSpec,
+    *,
+    bss_guard_addrs: tuple[int, ...],
+    arch: str = "arm64",
+    max_func_bytes: int = _DEFAULT_MAX_FUNC_BYTES,
+    min_bytes: int = 4,
+) -> OllvmFunctionFinding | None:
     eff = _normalize_radar_arch(arch)
-    is_thumb = eff == "thumb" or (eff == "arm32" and _is_thumb_slice(root_mv, buf_off, byte_len, entry))
-    fmt, shift, amask, scanner = (
-        ("H", 1, 1, _scan_thumb_function_halfwords)
+    chunks: list[tuple[int, int, int, int]] = []
+    total_scanned, remaining = 0, max_func_bytes
+    for r_start, r_end in spec.ranges:
+        if remaining <= 0:
+            break
+        cur = r_start
+        while cur < r_end and remaining > 0:
+            lookup = cur & ~1 if eff in {"arm32", "thumb"} else cur
+            idx = bisect.bisect_right(block_starts, lookup) - 1
+            if idx < 0:
+                break
+            b_start, b_end, file_off = block_index[idx]
+            if not (b_start <= lookup < b_end):
+                break
+            clamped_end = min(r_end, b_end, lookup + remaining)
+            byte_len = clamped_end - lookup
+            if byte_len <= 0:
+                break
+            chunks.append((file_off + (lookup - b_start), byte_len, lookup, clamped_end))
+            total_scanned += byte_len
+            remaining -= byte_len
+            cur = clamped_end
+    if not chunks or total_scanned < min_bytes:
+        return None
+
+    is_thumb = eff == "thumb" or (eff == "arm32" and _is_thumb_slice(root_mv, chunks[0][0], chunks[0][1], spec.entry))
+    fmt, shift, amask, accumulator = (
+        ("H", 1, 1, _accumulate_thumb_halfwords)
         if is_thumb
-        else ("I", 2, 3, _scan_arm32_function_words if eff == "arm32" else _scan_arm64_function_words)
+        else ("I", 2, 3, _accumulate_arm32_words if eff == "arm32" else _accumulate_arm64_words)
     )
-    aligned = byte_len & ~amask
-    if sys.byteorder == "little" and (buf_off & amask) == 0:
-        sub_mv = root_mv[buf_off : buf_off + aligned]
-        cast_mv = sub_mv.cast(fmt)
-        try:
-            return scanner(cast_mv, entry=entry, end=end, name=name, bss_guard_addrs=bss_guard_addrs)
-        finally:
-            cast_mv.release()
-            sub_mv.release()
-    return scanner(struct.unpack_from(f"<{aligned >> shift}{fmt}", root_mv, buf_off), entry=entry, end=end, name=name, bss_guard_addrs=bss_guard_addrs)
+    st = _ScanCounters()
+    norm_ranges = tuple((s & ~1 if is_thumb else s, e) for s, e in spec.ranges)
+    range_starts = tuple(s for s, _ in norm_ranges)
+    for buf_off, byte_len, chunk_start, _ in chunks:
+        aligned = byte_len & ~amask
+        if aligned <= 0:
+            continue
+        if sys.byteorder == "little" and (buf_off & amask) == 0:
+            sub_mv = root_mv[buf_off : buf_off + aligned]
+            cast_mv = sub_mv.cast(fmt)
+            try:
+                accumulator(st, cast_mv, chunk_start=chunk_start, entry=spec.entry, ranges=norm_ranges, range_starts=range_starts)
+            finally:
+                cast_mv.release()
+                sub_mv.release()
+        else:
+            accumulator(
+                st,
+                struct.unpack_from(f"<{aligned >> shift}{fmt}", root_mv, buf_off),
+                chunk_start=chunk_start,
+                entry=spec.entry,
+                ranges=norm_ranges,
+                range_starts=range_starts,
+            )
+
+    if spec.range_count > 1 or spec.body_bytes != spec.span_bytes:
+        final_end, final_size, final_span = spec.end, spec.body_bytes, spec.span_bytes
+    else:
+        final_end = chunks[-1][3]
+        final_size = max(0, final_end - spec.entry)
+        final_span = max(final_size, spec.span_bytes if spec.from_body and final_end == spec.end else final_size)
+    return _finalize_finding(
+        st, entry=spec.entry, end=final_end, name=spec.name, bss_guard_addrs=bss_guard_addrs,
+        size=final_size, span_bytes=final_span, range_count=spec.range_count,
+    )
 
 
 def scan_arm64_ollvm_functions(
@@ -870,8 +1125,8 @@ def scan_arm64_ollvm_functions(
     eff_arch = _normalize_radar_arch(arch)
     if eff_arch == "auto":
         eff_arch = _detect_arch_from_functions(functions)
-    intervals = extract_function_intervals(functions)
-    if not intervals:
+    specs = _extract_function_specs(functions)
+    if not specs:
         return []
 
     guard_map, findings = bss_guard_map or {}, []
@@ -889,22 +1144,13 @@ def scan_arm64_ollvm_functions(
         try:
             if not is_mirror:
                 block_index, block_starts = [(base_address, base_address + len(root_mv), 0)], [base_address]
-            for entry, end, name in intervals:
-                lookup = entry & ~1 if eff_arch in {"arm32", "thumb"} else entry
-                idx = bisect.bisect_right(block_starts, lookup) - 1
-                if idx < 0:
-                    continue
-                b_start, b_end, file_off = block_index[idx]
-                if not (b_start <= lookup < b_end):
-                    continue
-                clamped_end = min(end, b_end, lookup + max_func_bytes)
-                if (byte_len := clamped_end - lookup) < min_bytes:
-                    continue
-                finding = _scan_slice_from_mv(
-                    root_mv, file_off + (lookup - b_start), byte_len,
-                    entry=entry, end=clamped_end, name=name, bss_guard_addrs=guard_map.get(entry, ()), arch=eff_arch,
+            for spec in specs:
+                finding = _scan_spec_from_mv(
+                    root_mv, block_index, block_starts, spec,
+                    bss_guard_addrs=guard_map.get(spec.entry, ()),
+                    arch=eff_arch, max_func_bytes=max_func_bytes, min_bytes=min_bytes,
                 )
-                if finding.overall_score >= min_score:
+                if finding is not None and finding.overall_score >= min_score:
                     findings.append(finding)
         finally:
             root_mv.release()
@@ -942,7 +1188,10 @@ def should_shield_decompile(
     else:
         shield, sev, act, reason = False, "none", "decompile_ok", ""
     return OllvmDecompileGuard(
-        shield, sev, act, reason, finding.address, finding.name, finding.size, finding.cff_score, finding.bcf_score, finding.mba_score
+        shield, sev, act, reason, finding.address, finding.name, finding.size,
+        finding.cff_score, finding.bcf_score, finding.mba_score,
+        span_bytes=finding.span_bytes if finding.span_bytes is not None else finding.size,
+        range_count=finding.range_count,
     )
 
 
@@ -966,13 +1215,14 @@ def scan_program_ollvm(
     eff_arch = _normalize_radar_arch(arch)
     if eff_arch == "auto":
         eff_arch = _detect_arch_from_functions(functions)
-    intervals = extract_function_intervals(functions)
+    specs = _extract_function_specs(functions)
+    intervals = [(s.entry, s.end, s.name) for s in specs]
     bss_report = find_zero_write_bss_guards(
         xref_cache, bss_ranges=bss_ranges, memory_blocks=memory_blocks,
         functions=intervals, mirror=source if isinstance(source, MemoryMirror) else None, min_reads=min_bss_reads,
     )
     all_findings = scan_arm64_ollvm_functions(
-        source, intervals, base_address=base_address, bss_guard_map=bss_report.func_to_guards,
+        source, specs, base_address=base_address, bss_guard_map=bss_report.func_to_guards,
         min_score=0, min_insns=min_insns, max_func_bytes=max_func_bytes, arch=eff_arch,
     )
     all_findings.sort(key=_SORT_KEYS.get(sort_by.strip().lower(), lambda f: (-f.overall_score, -f.size, f.address)))

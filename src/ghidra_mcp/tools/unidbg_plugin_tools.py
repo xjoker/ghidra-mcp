@@ -32,7 +32,12 @@ _SUPPORTED_ARCHES, _SUPPORTED_PLATFORMS, _SUPPORTED_BACKENDS = frozenset({"arm64
 _ARCH_ALIASES = {"arm": "arm32", "armv7": "arm32", "armv7a": "arm32", "armeabi": "arm32", "armeabi-v7a": "arm32", "thumb": "arm32", "thumb2": "arm32", "aarch64": "arm64", "arm64-v8a": "arm64", "arm64e": "arm64"}
 _SUPPORTED_ADDRESS_SPACES = frozenset({"auto", "ghidra_va", "runtime_va", "offset"})
 _RULES_OPS = frozenset({"get", "load", "save", "set", "delete", "list", "help"})
-_FAILED_JOB_STATUSES = frozenset({"timeout", "quarantined", "crash", "segfault", "sigsegv", "worker_crash", "oom", "client_error"})
+_FAILED_JOB_STATUSES = frozenset({"timeout", "quarantined", "crash", "segfault", "sigsegv", "worker_crash", "oom", "client_error", "files_mount_mismatch", "infra_fault"})
+_MOUNT_MISMATCH_HINT = (
+    "检测到基础设施挂载不一致（files_mount_mismatch）：目标文件在服务端 FileStore 中存在，"
+    "但 unidbg worker 返回无法找到或不可读。请确认 worker 的 /files 挂载目录与 FileStore 根目录一致"
+    "并具备跨 UID 只读权限，再调用 emulate(action='status') 核对 files_root_exists 与 files_store_id。"
+)
 _SETUP_CALL_ACTIONS = frozenset({"call", "batch_oracle", "trace", "resolve_indirect"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES, _MAX_SIBLING_LIBS, _MAX_SIBLING_LIB_BYTES = 512 * 1024 * 1024, 8, 32 * 1024 * 1024
 _MAX_BR_OFFSETS, _MAX_HITS_PER_SITE, _MAX_SETUP_CALLS = 256, 4096, 64
@@ -462,6 +467,122 @@ def _resolve_local_target_path(*, resolved_target: str, mount: str, file_store: 
         return None
 
 
+def _is_bare_target_name(raw: str, mount: str) -> bool:
+    if not raw or "/" in raw or "\\" in raw:
+        return False
+    return not (mount and raw.startswith(mount))
+
+
+def _match_workspace_program_by_name(workspace: Any, name: str) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    if workspace is None or not name:
+        return None, None
+    matches: list[tuple[Mapping[str, Any] | None, Mapping[str, Any]]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for attr in ("list_open", "list_programs"):
+        if not callable(lfn := getattr(workspace, attr, None)):
+            continue
+        try:
+            entries = _call_restorable(lfn)
+        except Exception:
+            continue
+        if not _is_seq(entries):
+            continue
+        for it in entries:
+            if not isinstance(it, Mapping) or str(it.get("name") or "").strip() != name:
+                continue
+            src = it["source"] if isinstance(it.get("source"), Mapping) else None
+            pid = str(it.get("program_id") or "").strip()
+            if src is None and pid and callable(sof := getattr(workspace, "source_of", None)):
+                try:
+                    if isinstance(cand_src := sof(pid), Mapping):
+                        src = cand_src
+                except Exception:
+                    pass
+            sfid = str((src.get("file_id") if isinstance(src, Mapping) else None) or it.get("file_id") or "").strip()
+            smem = str((src.get("member") if isinstance(src, Mapping) else None) or it.get("member") or "").strip()
+            bp = str((src.get("binary_path") if isinstance(src, Mapping) else None) or it.get("binary_path") or "").strip()
+            dedup = (sfid or pid, smem, bp)
+            if dedup in seen_keys:
+                continue
+            seen_keys.add(dedup)
+            matches.append((src, it))
+    if not matches:
+        return None, None
+    if len(matches) == 1:
+        return matches[0]
+    active = [m for m in matches if str(m[1].get("state") or "").strip().lower() == "active"]
+    if len(active) == 1:
+        return active[0]
+    raise ToolInputError(f"target 名称 '{name}' 匹配到多个程序，请改传 file_id 或 program_id")
+
+
+def _match_file_store_by_name(file_store: Any, name: str) -> tuple[str | None, Any | None]:
+    if file_store is None or not name:
+        return None, None
+    entries: Any = None
+    for attr in ("list_files", "list"):
+        if callable(lfn := getattr(file_store, attr, None)):
+            try:
+                entries = lfn()
+            except Exception:
+                entries = None
+            if _is_seq(entries):
+                break
+    if not _is_seq(entries):
+        return None, None
+    matches: list[tuple[str, str, Any]] = []
+    seen_fids: set[str] = set()
+    for item in entries:
+        if isinstance(item, Mapping):
+            iname = str(item.get("name") or "").strip()
+            ifid = str(item.get("file_id") or "").strip()
+            isha = str(item.get("sha256") or "").strip().lower()
+        else:
+            iname = str(getattr(item, "name", "") or "").strip()
+            ifid = str(getattr(item, "file_id", "") or "").strip()
+            isha = str(getattr(item, "sha256", "") or "").strip().lower()
+        if iname != name or not ifid or ifid in seen_fids:
+            continue
+        seen_fids.add(ifid)
+        matches.append((ifid, isha, item))
+    if not matches:
+        return None, None
+    if len(matches) == 1:
+        return matches[0][0], matches[0][2]
+    distinct_shas = {sha for _, sha, _ in matches if sha}
+    if len(distinct_shas) == 1:
+        return matches[0][0], matches[0][2]
+    raise ToolInputError(f"target 名称 '{name}' 在文件存储中匹配到多个不同文件，请改传 file_id 或 program_id")
+
+
+def _is_existing_local_file(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _reclassify_mount_mismatch(res: dict[str, Any], *, local_file_exists: bool) -> dict[str, Any]:
+    if not local_file_exists or res.get("ok") is True:
+        return res
+    if str(res.get("status") or "").strip().lower() == "files_mount_mismatch" and res.get("infra_fault") is True:
+        res.setdefault("next_step_hint", _MOUNT_MISMATCH_HINT)
+        return res
+    msg = " ".join(str(res[k]) for k in ("error", "message") if isinstance(res.get(k), str))
+    if "target binary not found or unreadable" not in msg.lower():
+        return res
+    orig_status = res.get("status")
+    if isinstance(orig_status, str) and orig_status and orig_status != "files_mount_mismatch":
+        res.setdefault("original_status", orig_status)
+    res["ok"] = False
+    res["status"] = "files_mount_mismatch"
+    res["infra_fault"] = True
+    res["next_step_hint"] = _MOUNT_MISMATCH_HINT
+    return res
+
+
 def _resolve_target_and_sha(
     *, plugin: UnidbgPlugin, workspace: Any, file_store: Any | None, target: str | None, file_id: str | None,
     program_id: str | None, sha256: str | None, apk_path: str | None = None, member: str | None = None,
@@ -516,6 +637,55 @@ def _resolve_target_and_sha(
         sibs = sibs or fsb
 
     nmem = member.strip() if isinstance(member, str) and member.strip() else None
+    if _is_bare_target_name(rt, mount):
+        bare_name = rt
+        ws_src, ws_meta = _match_workspace_program_by_name(workspace, bare_name)
+        resolved_bare = False
+        if ws_src is not None or ws_meta is not None:
+            if isinstance(ws_meta, Mapping) and not rsha and isinstance(ws_meta.get("sha256"), str):
+                rsha = ws_meta["sha256"].strip().lower() or None
+            ws_fid = (ws_src.get("file_id") if isinstance(ws_src, Mapping) and isinstance(ws_src.get("file_id"), str) else None) or (ws_meta.get("file_id") if isinstance(ws_meta, Mapping) and isinstance(ws_meta.get("file_id"), str) else None)
+            ws_mem_raw = (ws_src.get("member") if isinstance(ws_src, Mapping) and isinstance(ws_src.get("member"), str) else None) or (ws_meta.get("member") if isinstance(ws_meta, Mapping) and isinstance(ws_meta.get("member"), str) else None)
+            ws_mem = ws_mem_raw.strip() if isinstance(ws_mem_raw, str) and ws_mem_raw.strip() else nmem
+            if ws_fid and file_store is not None:
+                try:
+                    info = _from_fid(ws_fid, ws_mem)
+                    rt = info[0]
+                    _merge(info)
+                    resolved_bare = True
+                except FileStoreError:
+                    pass
+            elif isinstance(ws_src, Mapping) and isinstance(ws_src.get("binary_path"), str) and ws_src["binary_path"].strip():
+                bp = ws_src["binary_path"].strip()
+                rt = bp
+                if lpath is None and (c := Path(bp)).is_file():
+                    lpath = c
+                resolved_bare = True
+            elif isinstance(ws_meta, Mapping) and isinstance(ws_meta.get("binary_path"), str) and ws_meta["binary_path"].strip():
+                bp = ws_meta["binary_path"].strip()
+                rt = bp
+                if lpath is None and (c := Path(bp)).is_file():
+                    lpath = c
+                resolved_bare = True
+        if not resolved_bare and file_store is not None:
+            fs_fid, fs_item = _match_file_store_by_name(file_store, bare_name)
+            if fs_fid:
+                if callable(getattr(file_store, "get", None)):
+                    try:
+                        info = _from_fid(fs_fid, nmem)
+                        rt = info[0]
+                        _merge(info)
+                        resolved_bare = True
+                    except FileStoreError:
+                        pass
+                if not resolved_bare:
+                    item_name = str((fs_item.get("name") if isinstance(fs_item, Mapping) else getattr(fs_item, "name", bare_name)) or bare_name).strip()
+                    item_sha = fs_item.get("sha256") if isinstance(fs_item, Mapping) else getattr(fs_item, "sha256", None)
+                    rt = f"{mount}/{fs_fid}/data/{item_name}"
+                    if not rsha and isinstance(item_sha, str) and item_sha.strip():
+                        rsha = item_sha.strip().lower()
+                    lpath = lpath or _bpath(fs_fid)
+
     if file_id and file_store is not None:
         info = _from_fid(str(file_id), nmem)
         if rt:
@@ -1138,7 +1308,7 @@ async def _dispatch_unidbg_action(
     if act == "help":
         return _append_warnings(_build_help_payload(plugin, topic=str(extra["topic"]) if extra.get("topic") is not None else None), warnings)
     if act == "status":
-        return _append_warnings(dict(await plugin.health_check()), warnings)
+        return _append_warnings(dict(await plugin.health_check(file_store=file_store)), warnings)
     if act == "unquarantine":
         eff_sha = kw.get("sha256") or (str(extra["sha256"]) if extra.get("sha256") else None)
         if eff_sha and str(eff_sha).strip():
@@ -1317,12 +1487,16 @@ async def _dispatch_unidbg_action(
     ingest_on_err = bool(extra.get("ingest_on_error", False))
     should_ingest = lambda r: (not r.get("quarantined")) and ((bool(r.get("ok")) and str(r.get("status") or "").strip().lower() not in _FAILED_JOB_STATUSES) or ingest_on_err)  # noqa: E731
 
-    async def _ingest_before_share(res: dict[str, Any]) -> dict[str, Any]:
-        if should_ingest(res) and not res.get("ingested_files") and (stored := await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, res)):
+    local_file_exists = _is_existing_local_file(resolved.local_path)
+
+    async def _transform_result(res: dict[str, Any]) -> dict[str, Any]:
+        _reclassify_mount_mismatch(res, local_file_exists=local_file_exists)
+        if act == "unpack" and should_ingest(res) and not res.get("ingested_files") and (stored := await asyncio.to_thread(_ingest_outbox_files, plugin, file_store, res)):
             res["ingested_files"], res["file_id"] = stored, stored[0]["file_id"]
         return res
 
-    result = await plugin.execute_job(spec, sha256=resolved.sha256, package_name=eff_pkg, timeout_seconds=timeout_seconds, result_transform=_ingest_before_share if act == "unpack" else None)
+    result = await plugin.execute_job(spec, sha256=resolved.sha256, package_name=eff_pkg, timeout_seconds=timeout_seconds, result_transform=_transform_result)
+    _reclassify_mount_mismatch(result, local_file_exists=local_file_exists)
     annotate_backend_fallback_degraded(spec, result)
     for rk in ("materialized_args", "hook_events"):
         if rk in result and not isinstance(result[rk], list):
@@ -1332,7 +1506,7 @@ async def _dispatch_unidbg_action(
     if plat_corr is not None:
         result["platform_auto_corrected"] = plat_corr
     if _is_seq(result.get("missing_jni")) and result["missing_jni"]:
-        result.setdefault("next_step_hint", "检测到缺失的 Java/JNI 回调（missing_jni）：可先调用 jadx_analyze(action='source', ...) 查看 Java 层实现，再用 emulate(action='rules', op='save', key=..., rules=...) 持久化声明式 stub 规则。")
+        result.setdefault("next_step_hint", "检测到缺失的 Java/JNI 回调（missing_jni）：可先调用 analyze(engine='jadx', action='source', ...) 查看 Java 层实现，再用 emulate(action='rules', op='save', key=..., rules=...) 持久化声明式 stub 规则。")
 
     if act == "batch_oracle":
         result = _normalize_batch_oracle_result(result, row_tags=batch_tags)

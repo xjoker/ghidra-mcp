@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
+import concurrent.futures
+import contextvars
 from dataclasses import dataclass, field
 import logging
 import os
@@ -270,14 +272,64 @@ class OwnerEventLoop:
             self._loop, self._thread = holder[0], thread
             return self._loop
 
+    def _submit_with_context(
+        self, coro: Coroutine[Any, Any, _T], owner: asyncio.AbstractEventLoop
+    ) -> concurrent.futures.Future[_T]:
+        ctx = contextvars.copy_context()
+        future: concurrent.futures.Future[_T] = concurrent.futures.Future()
+
+        def _schedule() -> None:
+            if future.cancelled():
+                coro.close()
+                return
+            try:
+                task: asyncio.Task[_T] = owner.create_task(coro, context=ctx)
+            except BaseException as exc:
+                coro.close()
+                if not future.done():
+                    try:
+                        future.set_exception(exc)
+                    except concurrent.futures.InvalidStateError:
+                        pass
+                return
+
+            def _on_task_done(done_task: asyncio.Task[_T]) -> None:
+                if future.done():
+                    return
+                if done_task.cancelled():
+                    future.cancel()
+                    return
+                exc = done_task.exception()
+                try:
+                    if exc is not None:
+                        future.set_exception(exc)
+                    else:
+                        future.set_result(done_task.result())
+                except concurrent.futures.InvalidStateError:
+                    pass
+
+            def _on_future_done(done_fut: concurrent.futures.Future[_T]) -> None:
+                if done_fut.cancelled() and not task.done():
+                    owner.call_soon_threadsafe(task.cancel)
+
+            task.add_done_callback(_on_task_done)
+            future.add_done_callback(_on_future_done)
+
+        try:
+            owner.call_soon_threadsafe(_schedule)
+        except BaseException:
+            coro.close()
+            raise
+        return future
+
     async def hop(self, coro: Coroutine[Any, Any, _T]) -> _T:
         owner = self.get_loop()
         if _running_loop() is owner:
             return await coro
-        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, owner))
+        return await asyncio.wrap_future(self._submit_with_context(coro, owner))
 
     def run_sync(self, coro: Coroutine[Any, Any, _T], *, timeout: float | None = None) -> _T:
-        return asyncio.run_coroutine_threadsafe(coro, self.get_loop()).result(timeout=timeout)
+        return self._submit_with_context(coro, self.get_loop()).result(timeout=timeout)
 
 
 @dataclass(slots=True)

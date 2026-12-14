@@ -92,6 +92,31 @@ _ENRICHER_TIMEOUT_SECONDS, _ENRICHER_FAILURE_THRESHOLD, _ENRICHER_RECOVERY_SECON
 _STREAK_NUDGE_THRESHOLD, _STREAK_FALLBACK_WINDOW_SECONDS = 4, 60.0
 _STREAK_NUDGE_TOOLS = frozenset({"decompile", "inspect"})
 _EXPLICIT_CLIENT_NAME_HEADERS = ("x-mcp-client-name", "x-client-name", "mcp-client-name")
+_HEALTH_200_ACCESS_RE = re.compile(r'"GET /health(?:\?[^\s"]*)? HTTP/[0-9.]+" 200(?:\b|$)')
+
+
+class _HealthAccessLogFilter(logging.Filter):
+    """Suppress noisy `GET /health` 200 lines from uvicorn.access so container logs stay readable."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            method, path, status_code = args[1], args[2], args[4]
+            if (
+                method == "GET"
+                and isinstance(path, str)
+                and (path == "/health" or path.startswith("/health?"))
+                and status_code == 200
+            ):
+                return False
+            return True
+        return _HEALTH_200_ACCESS_RE.search(record.getMessage()) is None
+
+
+def _install_health_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthAccessLogFilter())
 
 
 def _host_path_forms(paths: Iterable[Path | str | None]) -> tuple[str, ...]:
@@ -154,6 +179,48 @@ def _client_safe_error(tool_name: str, error: Exception, host_paths: tuple[str, 
         f"{orig_type}：{reason}错误详情包含服务端路径，已对客户端隐去，完整信息见服务端日志",
         original_error_type=orig_type,
     )
+
+
+def _redact_error_value(val: Any, host_paths: tuple[str, ...], *, _depth: int = 0) -> tuple[Any, bool]:
+    if _depth >= 6:
+        return val, False
+    if isinstance(val, str):
+        if not val or not _shows_host_path(val, host_paths):
+            return val, False
+        redacted = _redact_host_paths(val, host_paths)
+        return redacted, redacted != val
+    if isinstance(val, dict):
+        changed = False
+        out: dict[Any, Any] | None = None
+        for k, v in val.items():
+            rv, c = _redact_error_value(v, host_paths, _depth=_depth + 1)
+            if c:
+                if out is None:
+                    out = dict(val)
+                out[k] = rv
+                changed = True
+        return (out if out is not None else val), changed
+    if isinstance(val, list):
+        changed = False
+        out_list: list[Any] | None = None
+        for i, item in enumerate(val):
+            ri, c = _redact_error_value(item, host_paths, _depth=_depth + 1)
+            if c:
+                if out_list is None:
+                    out_list = list(val)
+                out_list[i] = ri
+                changed = True
+        return (out_list if out_list is not None else val), changed
+    return val, False
+
+
+def _redact_error_result(tool_name: str, result: Any, host_paths: tuple[str, ...] = ()) -> Any:
+    if not isinstance(result, dict) or result.get("ok") is not False:
+        return result
+    redacted, changed = _redact_error_value(result, host_paths)
+    if changed:
+        _LOGGER.warning("工具 %s 返回 ok=False 结果包含服务端路径，已对客户端脱敏", tool_name)
+    return redacted
 
 
 def _on_worker(call: Callable[[], Any]) -> Callable[[], Any]:
@@ -417,6 +484,21 @@ class PostUnlockCircuitBreaker:
         self._executor.shutdown(wait=False)
 
 
+def _validate_handler_kwargs(tool: ToolDefinition, call_kwargs: Mapping[str, Any]) -> None:
+    if not call_kwargs:
+        return
+    try:
+        sig = inspect.signature(tool.handler)
+    except (TypeError, ValueError):
+        return
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return
+    try:
+        sig.bind_partial(**call_kwargs)
+    except TypeError as exc:
+        raise ToolInputError("调用包含工具不支持的参数，请检查参数名或先调用 help 查看可用参数") from exc
+
+
 class InternalToolRunner:
     """锁安全的内部能力执行器，供门面工具与 ghidra_exec 沙箱复用。"""
 
@@ -477,6 +559,7 @@ class InternalToolRunner:
 
     def run_sync(self, name: str, kwargs: dict[str, Any] | None = None, *, post_unlock_enricher: Callable[[Any], Any] | None = None) -> Any:
         tool, call_kwargs = self._resolve_tool(name), dict(kwargs or {})
+        _validate_handler_kwargs(tool, call_kwargs)
         enricher = post_unlock_enricher or tool.post_unlock_enricher
         record_sub_tool(name)
         try:
@@ -524,6 +607,7 @@ class InternalToolRunner:
 
     async def run_async(self, name: str, kwargs: dict[str, Any] | None = None, *, post_unlock_enricher: Callable[[Any], Any] | None = None) -> Any:
         tool, call_kwargs = self._resolve_tool(name), dict(kwargs or {})
+        _validate_handler_kwargs(tool, call_kwargs)
         enricher, delegated_to_sync = post_unlock_enricher or tool.post_unlock_enricher, False
 
         def _thread_run(runner_exec: Any, *, fast: bool = False) -> Any:
@@ -792,6 +876,7 @@ def _async_handler(
                                 result = await breaker.run_async(tool.post_unlock_enricher, result)
                             finally:
                                 record_enrich_ms((monotonic() - t_e) * 1000.0)
+                    result = _redact_error_result(tool_name, result, host_paths)
                     eff_wait = scope.lock_wait_ms if scope.lock_wait_ms is not None else wait_ms
                     eff_core = scope.core_ms if scope.core_ms is not None else run_ms
                     timings = scope.to_timings_dict()
@@ -1110,10 +1195,12 @@ def create_mcp_app(
 
     register_transfer_routes(app, transfer)
 
+    _install_health_access_log_filter()
     _orig_streamable_http_app = app.streamable_http_app
     _explicit_hdr_bytes = {h.encode("latin-1") for h in _EXPLICIT_CLIENT_NAME_HEADERS}
 
     def _wrapped_streamable_http_app(*args: Any, **kwargs: Any) -> Any:
+        _install_health_access_log_filter()
         starlette_app = _orig_streamable_http_app(*args, **kwargs)
 
         async def _audit_session_middleware(scope: Any, receive: Any, send: Any) -> Any:

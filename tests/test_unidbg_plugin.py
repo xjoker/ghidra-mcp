@@ -2302,7 +2302,7 @@ def test_wave2_unidbg_auto_package_name_and_missing_jni_hint(
             assert len(captured_specs) == 1
             assert captured_specs[0].get("package_name") == "com.demo.autodetect"
             assert "next_step_hint" in res
-            assert "jadx_analyze" in res["next_step_hint"]
+            assert "analyze(engine='jadx'" in res["next_step_hint"]
             assert "rules" in res["next_step_hint"]
         finally:
             await worker.stop()

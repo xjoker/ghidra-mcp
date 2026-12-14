@@ -22,6 +22,9 @@ import uuid
 _LOGGER = logging.getLogger("ghidra_mcp.audit")
 _DEFAULT_MAX_PAYLOAD_BYTES, _DEFAULT_ROTATE_BYTES = 1024 * 1024, 50 * 1024 * 1024
 _DEFAULT_MAX_TOTAL_GB, _DEFAULT_QUEUE_MAXSIZE, _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC = 10.0, 8192, 50
+_DEFAULT_MAX_SANDBOX_STEP_PAYLOAD_BYTES = 8192
+_DEFAULT_MAX_SANDBOX_EXEC_TOTAL_BYTES = 512 * 1024
+_DEFAULT_SANDBOX_ERROR_STEP_RESERVE = 10
 _WRITER_BATCH_SIZE, _STOP_SENTINEL = 64, object()
 _ERROR_PAYLOAD_STATUSES = frozenset({"invalid_request", "sample_fault", "error", "timeout"})
 _TIMEOUT_ERROR_TYPES = frozenset({"TimeoutError", "SandboxTimeoutError", "FutureTimeoutError"})
@@ -74,7 +77,7 @@ def _bound_payload(value: Any, max_bytes: int) -> tuple[Any, int, bool]:
     raw_b = ser.encode("utf-8", errors="replace")
     if (size := len(raw_b)) <= max_bytes:
         return red, size, False
-    keep = max(1024, max_bytes // 4)
+    keep = max(64, max_bytes // 4)
     return {"__truncated__": True, "original_bytes": size, "sha256": hashlib.sha256(raw_b).hexdigest(), "head": ser[:keep], "tail": ser[-keep:] if len(ser) > keep * 2 else ""}, size, True
 def _resolve_tool_name(tool: str | None, ctx: Mapping[str, Any] | None = None, fallback: str = "unknown_tool") -> str:
     for cand in (tool, ctx.get("tool") if ctx is not None else None):
@@ -155,6 +158,8 @@ def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_ty
         (b is not None and b[0] > 0 and b[1] > 0)
         or p.get("partial") is True
         or p.get("incomplete") is True
+        or p.get("truncated") is True
+        or p.get("complete") is False
         or p_st == "partial"
         or sub_err_count > 0
     ):
@@ -164,25 +169,75 @@ def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_ty
     return transport, execution, analysis
 
 class SandboxStepAuditScope:
-    def __init__(self, max_steps: int = _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC) -> None:
-        self.max_steps, self._lock, self._tool_counts, self._summary_emitted = max(0, int(max_steps)), Lock(), {}, False
+    def __init__(
+        self,
+        max_steps: int = _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC,
+        *,
+        max_total_bytes: int = _DEFAULT_MAX_SANDBOX_EXEC_TOTAL_BYTES,
+        error_step_reserve: int = _DEFAULT_SANDBOX_ERROR_STEP_RESERVE,
+    ) -> None:
+        self.max_steps = max(0, int(max_steps))
+        self.max_total_bytes = max(0, int(max_total_bytes))
+        self.error_step_reserve = max(0, int(error_step_reserve))
+        self._lock, self._tool_counts, self._summary_emitted = Lock(), {}, False
         self.total_steps = self.logged_steps = self.suppressed_steps = self.error_steps = 0
-    def allow_step(self, *, tool: str, status: str) -> bool:
+        self.error_reserve_used = self.logged_bytes = self.byte_suppressed_steps = 0
+    def _allow_step_internal(self, *, tool: str, status: str) -> tuple[bool, bool]:
+        is_error = status != "ok"
         with self._lock:
-            self.total_steps, self.error_steps = self.total_steps + 1, self.error_steps + int(status != "ok")
+            self.total_steps += 1
+            if is_error:
+                self.error_steps += 1
             self._tool_counts[tool] = self._tool_counts.get(tool, 0) + 1
+            if self.max_total_bytes > 0 and self.logged_bytes >= self.max_total_bytes:
+                self.suppressed_steps += 1
+                self.byte_suppressed_steps += 1
+                return False, False
             if self.logged_steps < self.max_steps:
                 self.logged_steps += 1
-                return True
+                return True, False
+            if is_error and self.error_reserve_used < self.error_step_reserve:
+                self.logged_steps += 1
+                self.error_reserve_used += 1
+                return True, True
             self.suppressed_steps += 1
+            return False, False
+    def allow_step(self, *, tool: str, status: str) -> bool:
+        return self._allow_step_internal(tool=tool, status=status)[0]
+    def try_consume_bytes(self, nbytes: int, *, used_reserve: bool = False) -> bool:
+        if self.max_total_bytes <= 0:
+            with self._lock:
+                self.logged_bytes += max(0, int(nbytes))
+            return True
+        size = max(0, int(nbytes))
+        with self._lock:
+            if self.logged_bytes + size <= self.max_total_bytes:
+                self.logged_bytes += size
+                return True
+            self.logged_steps = max(0, self.logged_steps - 1)
+            if used_reserve and self.error_reserve_used > 0:
+                self.error_reserve_used -= 1
+            self.suppressed_steps += 1
+            self.byte_suppressed_steps += 1
             return False
+    def release_failed_step(self, *, used_reserve: bool = False) -> None:
+        with self._lock:
+            self.logged_steps = max(0, self.logged_steps - 1)
+            if used_reserve and self.error_reserve_used > 0:
+                self.error_reserve_used -= 1
+            self.suppressed_steps += 1
     def snapshot_for_summary(self) -> dict[str, Any] | None:
         with self._lock:
             if self._summary_emitted or self.suppressed_steps <= 0:
                 return None
             self._summary_emitted = True
             top = [{"tool": k, "count": v} for k, v in sorted(self._tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]]
-            return {"total_steps": self.total_steps, "logged_steps": self.logged_steps, "suppressed_steps": self.suppressed_steps, "error_steps": self.error_steps, "cap": self.max_steps, "top_tools": top}
+            return {
+                "total_steps": self.total_steps, "logged_steps": self.logged_steps,
+                "suppressed_steps": self.suppressed_steps, "error_steps": self.error_steps,
+                "cap": self.max_steps, "logged_bytes": self.logged_bytes, "byte_cap": self.max_total_bytes,
+                "top_tools": top,
+            }
 
 @dataclass(frozen=True)
 class AuditLogConfig:
@@ -193,6 +248,8 @@ class AuditLogConfig:
     max_total_gb: float = _DEFAULT_MAX_TOTAL_GB
     queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE
     max_sandbox_steps_per_exec: int = _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC
+    max_sandbox_step_payload_bytes: int = _DEFAULT_MAX_SANDBOX_STEP_PAYLOAD_BYTES
+    max_sandbox_exec_total_bytes: int = _DEFAULT_MAX_SANDBOX_EXEC_TOTAL_BYTES
     @classmethod
     def from_env(cls, *, storage_root: Path | None = None) -> AuditLogConfig:
         raw_dir = os.environ.get("GHIDRA_MCP_AUDIT_DIR", "").strip()
@@ -203,6 +260,8 @@ class AuditLogConfig:
             rotate_bytes=_env_num("GHIDRA_MCP_AUDIT_ROTATE_BYTES", _DEFAULT_ROTATE_BYTES, int, 65536),
             max_total_gb=_env_num("GHIDRA_MCP_AUDIT_MAX_TOTAL_GB", _DEFAULT_MAX_TOTAL_GB, float, 0.05),
             max_sandbox_steps_per_exec=_env_num("GHIDRA_MCP_AUDIT_MAX_SANDBOX_STEPS", _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC, int, 1),
+            max_sandbox_step_payload_bytes=_env_num("GHIDRA_MCP_AUDIT_MAX_STEP_PAYLOAD_BYTES", _DEFAULT_MAX_SANDBOX_STEP_PAYLOAD_BYTES, int, 256),
+            max_sandbox_exec_total_bytes=_env_num("GHIDRA_MCP_AUDIT_MAX_EXEC_TOTAL_BYTES", _DEFAULT_MAX_SANDBOX_EXEC_TOTAL_BYTES, int, 4096),
         )
 def _resolve_client_name(client_name: str | None, fallback: str | None) -> str | None:
     return client_name if client_name else (fallback or ("" if client_name == "" else None))
@@ -247,10 +306,11 @@ def audit_call_context(*, call_id: str | None = None, trace_id: str | None = Non
             logger.flush_call_sandbox_summary(cid)
         _AUDIT_CALL_CTX.reset(token)
 @contextmanager
-def audit_sandbox_execution(max_steps: int | None = None) -> Iterator[SandboxStepAuditScope]:
+def audit_sandbox_execution(max_steps: int | None = None, max_total_bytes: int | None = None) -> Iterator[SandboxStepAuditScope]:
     logger = _ACTIVE_AUDIT_LOGGER
     cap = max_steps if max_steps is not None else (logger.config.max_sandbox_steps_per_exec if logger is not None else _DEFAULT_MAX_SANDBOX_STEPS_PER_EXEC)
-    scope, started_at = SandboxStepAuditScope(max_steps=cap), time.time()
+    byte_cap = max_total_bytes if max_total_bytes is not None else (logger.config.max_sandbox_exec_total_bytes if logger is not None else _DEFAULT_MAX_SANDBOX_EXEC_TOTAL_BYTES)
+    scope, started_at = SandboxStepAuditScope(max_steps=cap, max_total_bytes=byte_cap), time.time()
     token = _AUDIT_SANDBOX_SCOPE.set(scope)
     try:
         yield scope
@@ -370,6 +430,14 @@ class FullAuditLogger:
                 self._rotate_active_file()
         except Exception:
             _LOGGER.debug("审计日志写入失败", exc_info=True)
+    def _enqueue_line(self, line: str) -> None:
+        if not self.enabled or self._queue is None:
+            return
+        try:
+            self._queue.put_nowait(line)
+        except queue.Full:
+            with self._lock:
+                self._events_dropped += 1
     def _enqueue(self, record: Mapping[str, Any]) -> None:
         if not self.enabled or self._queue is None:
             return
@@ -377,14 +445,11 @@ class FullAuditLogger:
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str)
         except Exception:
             return
-        try:
-            self._queue.put_nowait(line)
-        except queue.Full:
-            with self._lock:
-                self._events_dropped += 1
-    def _io_fields(self, inputs: Any, outputs: Any) -> dict[str, Any]:
-        bi, ib, it = _bound_payload(inputs, self.config.max_payload_bytes)
-        bo, ob, ot = _bound_payload(outputs, self.config.max_payload_bytes)
+        self._enqueue_line(line)
+    def _io_fields(self, inputs: Any, outputs: Any, *, max_bytes: int | None = None) -> dict[str, Any]:
+        limit = self.config.max_payload_bytes if max_bytes is None else max_bytes
+        bi, ib, it = _bound_payload(inputs, limit)
+        bo, ob, ot = _bound_payload(outputs, limit)
         return {"inputs": bi, "input_bytes": ib, "input_truncated": it, "outputs": bo, "output_bytes": ob, "output_truncated": ot}
     @staticmethod
     def _base_record(event_type: str, ctx: Mapping[str, Any], started_at: float, ended_at: float, *, include_parent: bool = True) -> dict[str, Any]:
@@ -427,7 +492,10 @@ class FullAuditLogger:
                 return e[0]
             if len(self._call_sandbox_scopes) > 256:
                 self._call_sandbox_scopes.pop(next(iter(self._call_sandbox_scopes)), None)
-            scope = SandboxStepAuditScope(max_steps=self.config.max_sandbox_steps_per_exec)
+            scope = SandboxStepAuditScope(
+                max_steps=self.config.max_sandbox_steps_per_exec,
+                max_total_bytes=self.config.max_sandbox_exec_total_bytes,
+            )
             self._call_sandbox_scopes[call_id] = (scope, time.time())
             return scope
     def flush_call_sandbox_summary(self, call_id: str | None) -> None:
@@ -439,7 +507,8 @@ class FullAuditLogger:
             self.record_sandbox_step_summary(started_at=entry[1], ended_at=time.time(), **summary)
     def record_sandbox_step_summary(
         self, *, total_steps: int, logged_steps: int, suppressed_steps: int, error_steps: int = 0,
-        cap: int | None = None, top_tools: list[dict[str, Any]] | None = None, started_at: float | None = None, ended_at: float | None = None,
+        cap: int | None = None, logged_bytes: int | None = None, byte_cap: int | None = None,
+        top_tools: list[dict[str, Any]] | None = None, started_at: float | None = None, ended_at: float | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -449,6 +518,8 @@ class FullAuditLogger:
             "tool": _resolve_tool_name(None, ctx, fallback="ghidra_exec"), "status": "error" if error_steps else "ok",
             "total_steps": int(total_steps), "logged_steps": int(logged_steps), "suppressed_steps": int(suppressed_steps),
             "error_steps": int(error_steps), "cap": int(self.config.max_sandbox_steps_per_exec if cap is None else cap),
+            **({"logged_bytes": int(logged_bytes)} if logged_bytes is not None else {}),
+            **({"byte_cap": int(byte_cap)} if byte_cap is not None else {}),
             **({"top_tools": top_tools} if top_tools else {}),
         })
     def record_sandbox_step(
@@ -461,14 +532,27 @@ class FullAuditLogger:
         ctx = current_audit_context()
         rtool = _resolve_tool_name(tool, ctx)
         scope = _AUDIT_SANDBOX_SCOPE.get() or self._fallback_sandbox_scope(ctx.get("call_id"))
-        if scope is not None and not scope.allow_step(tool=rtool, status=status):
-            return
+        used_reserve = False
+        if scope is not None:
+            allowed, used_reserve = scope._allow_step_internal(tool=rtool, status=status)
+            if not allowed:
+                return
         raw_in = {**({"args": list(args)} if args else {}), **({"kwargs": dict(kwargs)} if kwargs else {})}
-        self._enqueue({
+        record = {
             **self._base_record("sandbox_step", ctx, started_at, ended_at),
             "step_index": int(step_index), "tool": rtool, "status": status,
-            **self._io_fields(raw_in, output), **self._error_fields(error_type, error_message),
-        })
+            **self._io_fields(raw_in, output, max_bytes=self.config.max_sandbox_step_payload_bytes),
+            **self._error_fields(error_type, error_message),
+        }
+        try:
+            line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str)
+        except Exception:
+            if scope is not None:
+                scope.release_failed_step(used_reserve=used_reserve)
+            return
+        if scope is not None and not scope.try_consume_bytes(len(line.encode("utf-8", errors="replace")), used_reserve=used_reserve):
+            return
+        self._enqueue_line(line)
     def record_sidecar_call(
         self, *, engine: str, target: str, operation: str, started_at: float, ended_at: float,
         request_payload: Any = None, response_payload: Any = None, status: str = "ok", http_status: int | None = None,
@@ -515,7 +599,7 @@ class FullAuditLogger:
                 pass
         with self._lock:
             w, d, r = self._events_written, self._events_dropped, self._rotations
-        return {"enabled": self._enabled, "audit_dir": str(self.config.audit_dir) if self._enabled else None, "events_written": w, "events_dropped": d, "rotations": r, "archive_files": arch, "disk_mb": round(disk_b / (1024.0 * 1024.0), 2), "max_total_gb": self.config.max_total_gb, "max_payload_bytes": self.config.max_payload_bytes}
+        return {"enabled": self._enabled, "audit_dir": str(self.config.audit_dir) if self._enabled else None, "events_written": w, "events_dropped": d, "rotations": r, "archive_files": arch, "disk_mb": round(disk_b / (1024.0 * 1024.0), 2), "max_total_gb": self.config.max_total_gb, "max_payload_bytes": self.config.max_payload_bytes, "max_sandbox_step_payload_bytes": self.config.max_sandbox_step_payload_bytes, "max_sandbox_exec_total_bytes": self.config.max_sandbox_exec_total_bytes}
 def get_active_audit_logger() -> FullAuditLogger | None: return _ACTIVE_AUDIT_LOGGER
 def set_active_audit_logger(logger: FullAuditLogger | None) -> None:
     global _ACTIVE_AUDIT_LOGGER

@@ -968,6 +968,41 @@ public class UniversalHarness {
         return out;
     }
 
+    private static final String STORE_ID_FILENAME = ".store_id";
+    private static final long MAX_STORE_ID_BYTES = 1024L;
+
+    static void attachFilesMountHealth(JsonObject health) {
+        attachFilesMountHealth(health, resolveCanonicalRoot());
+    }
+
+    static void attachFilesMountHealth(JsonObject health, Path filesRoot) {
+        boolean rootExists = false;
+        String storeId = null;
+        try {
+            if (filesRoot != null && Files.isDirectory(filesRoot)) {
+                rootExists = true;
+                Path sentinel = filesRoot.resolve(STORE_ID_FILENAME);
+                if (Files.isRegularFile(sentinel) && Files.isReadable(sentinel)) {
+                    long sz = Files.size(sentinel);
+                    if (sz > 0L && sz <= MAX_STORE_ID_BYTES) {
+                        String raw = Files.readString(sentinel, StandardCharsets.UTF_8).trim();
+                        if (!raw.isEmpty()) {
+                            storeId = raw;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Health probes must stay fast and exception-safe.
+        }
+        health.addProperty("files_root_exists", rootExists);
+        if (storeId != null) {
+            health.addProperty("files_store_id", storeId);
+        } else {
+            health.add("files_store_id", JsonNull.INSTANCE);
+        }
+    }
+
     private static Path resolveCanonicalRoot() {
         String rootEnv = System.getenv().getOrDefault("UNIDBG_FILES_ROOT", DEFAULT_FILES_ROOT);
         Path root = Paths.get((rootEnv == null || rootEnv.isBlank()) ? DEFAULT_FILES_ROOT : rootEnv).toAbsolutePath().normalize();

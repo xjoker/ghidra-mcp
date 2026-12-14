@@ -1,0 +1,649 @@
+"""AI-reported platform feedback loop (structured JSONL store + session call ring buffer + friction hints)."""
+
+from __future__ import annotations
+
+from collections import Counter, OrderedDict, deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import json
+import logging
+import os
+from pathlib import Path
+import re
+from threading import Lock
+import time
+from typing import Any
+import uuid
+
+from .audit_log import _redact_string, current_audit_context
+
+_LOGGER = logging.getLogger("ghidra_mcp.feedback")
+
+_HOST_PATH_RE = re.compile(
+    r"(?:file://[^\s'\",;)\]}]+|"
+    r"(?<![A-Za-z0-9_.:\-])/(?:Users|home|tmp|var|opt|srv|data|workspace|root|mnt|private|etc|usr|Volumes|media|proc|sys|run|app|files|outbox)(?:/[^\s'\",;)\]}]*)?|"
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\",;)\]}]*)",
+    re.IGNORECASE,
+)
+
+FEEDBACK_CATEGORIES: tuple[str, ...] = (
+    "bug",
+    "missing_capability",
+    "bad_result",
+    "ux_friction",
+    "doc_misleading",
+)
+FEEDBACK_SEVERITIES: tuple[str, ...] = ("blocker", "high", "medium", "low")
+
+_FEEDBACK_CATEGORY_SET = frozenset(FEEDBACK_CATEGORIES)
+_FEEDBACK_SEVERITY_SET = frozenset(FEEDBACK_SEVERITIES)
+
+_DEFAULT_MAX_SUMMARY_CHARS = 500
+_DEFAULT_MAX_DETAIL_CHARS = 4000
+_DEFAULT_RATE_LIMIT_PER_MIN = 5
+_DEFAULT_DEDUP_WINDOW_SECONDS = 300.0
+_DEFAULT_RECENT_CALLS_CAP = 10
+_DEFAULT_ATTACH_CALLS_COUNT = 5
+_DEFAULT_MAX_SESSIONS = 512
+_DEFAULT_IN_MEMORY_ITEMS = 200
+_DEFAULT_HINT_COOLDOWN_SECONDS = 60.0
+_DEFAULT_MAX_TOTAL_MB = 512.0
+
+_INFRA_ERROR_MARKERS = (
+    "infra",
+    "timeout",
+    "unavailable",
+    "connection",
+    "brokenpipe",
+    "runtimeerror",
+    "internal",
+    "files_mount_mismatch",
+)
+
+_ACTIVE_FEEDBACK_STORE: FeedbackStore | None = None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    return default if not raw or not raw.strip() else raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(name)
+    if not raw or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, minimum: float) -> float:
+    raw = os.environ.get(name)
+    if not raw or not raw.strip():
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _now_iso(ts: float | None = None) -> str:
+    return (datetime.now(UTC) if ts is None else datetime.fromtimestamp(ts, tz=UTC)).isoformat().replace("+00:00", "Z")
+
+
+def _clean_text(text: str | None, max_chars: int) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = _HOST_PATH_RE.sub("<path>", _redact_string(text.strip()))
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _parse_since_ts(since: str | float | int | None) -> float | None:
+    if since is None:
+        return None
+    if isinstance(since, (int, float)) and not isinstance(since, bool):
+        return float(since)
+    raw = str(since).strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class FeedbackConfig:
+    enabled: bool
+    feedback_dir: Path
+    max_summary_chars: int = _DEFAULT_MAX_SUMMARY_CHARS
+    max_detail_chars: int = _DEFAULT_MAX_DETAIL_CHARS
+    rate_limit_per_min: int = _DEFAULT_RATE_LIMIT_PER_MIN
+    dedup_window_seconds: float = _DEFAULT_DEDUP_WINDOW_SECONDS
+    max_recent_calls_per_session: int = _DEFAULT_RECENT_CALLS_CAP
+    attach_calls_count: int = _DEFAULT_ATTACH_CALLS_COUNT
+    max_in_memory_items: int = _DEFAULT_IN_MEMORY_ITEMS
+    hint_cooldown_seconds: float = _DEFAULT_HINT_COOLDOWN_SECONDS
+    max_total_mb: float = _DEFAULT_MAX_TOTAL_MB
+
+    @classmethod
+    def from_env(cls, *, storage_root: Path) -> FeedbackConfig:
+        enabled = _env_bool("GHIDRA_MCP_FEEDBACK_ENABLED", True)
+        dir_env = os.environ.get("GHIDRA_MCP_FEEDBACK_DIR", "").strip()
+        feedback_dir = Path(dir_env).expanduser().resolve() if dir_env else (Path(storage_root).resolve() / "telemetry" / "feedback")
+        return cls(
+            enabled=enabled,
+            feedback_dir=feedback_dir,
+            rate_limit_per_min=_env_int("GHIDRA_MCP_FEEDBACK_RATE_LIMIT_PER_MIN", _DEFAULT_RATE_LIMIT_PER_MIN, 1),
+            dedup_window_seconds=_env_float("GHIDRA_MCP_FEEDBACK_DEDUP_WINDOW_SECONDS", _DEFAULT_DEDUP_WINDOW_SECONDS, 0.0),
+            hint_cooldown_seconds=_env_float("GHIDRA_MCP_FEEDBACK_HINT_COOLDOWN_SECONDS", _DEFAULT_HINT_COOLDOWN_SECONDS, 0.0),
+            max_total_mb=_env_float("GHIDRA_MCP_FEEDBACK_MAX_TOTAL_MB", _DEFAULT_MAX_TOTAL_MB, 10.0),
+        )
+
+
+def _extract_program_meta(workspace: Any | None, program_id: str | None) -> dict[str, str] | None:
+    if workspace is None or not program_id:
+        return None
+    try:
+        if callable(contains := getattr(workspace, "contains", None)) and not contains(program_id):
+            return None
+        if not callable(get_api := getattr(workspace, "get", None)):
+            return None
+        api = get_api(program_id)
+        prog = api.getCurrentProgram() if callable(getattr(api, "getCurrentProgram", None)) else None
+        if prog is None:
+            return None
+        meta: dict[str, str] = {}
+        if callable(get_fmt := getattr(prog, "getExecutableFormat", None)):
+            if fmt := str(get_fmt() or "").strip():
+                meta["format"] = fmt[:64]
+        if callable(get_lang := getattr(prog, "getLanguageID", None)):
+            if lang := str(get_lang() or "").strip():
+                meta["language_id"] = lang[:64]
+        return meta or None
+    except Exception:
+        return None
+
+
+class FeedbackStore:
+    """Thread-safe persistent JSONL feedback store with session call context and friction hinting."""
+
+    def __init__(
+        self,
+        config: FeedbackConfig,
+        *,
+        git_commit: str = "unknown",
+        git_sha: str = "unknown",
+        version: str = "unknown",
+    ) -> None:
+        self.config = config
+        self._enabled = bool(config.enabled)
+        self._git_commit = git_commit
+        self._git_sha = git_sha
+        self._version = version
+        self._lock = Lock()
+        self._items: deque[dict[str, Any]] = deque(maxlen=max(10, config.max_in_memory_items))
+        self._total_stored = 0
+        self._category_counts: Counter[str] = Counter()
+        self._severity_counts: Counter[str] = Counter()
+
+        # Per-session bounded state (LRU-capped by _DEFAULT_MAX_SESSIONS)
+        self._session_calls: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self._rate_windows: OrderedDict[str, deque[float]] = OrderedDict()
+        self._dedup_index: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._error_streaks: dict[tuple[str, str], int] = {}
+        self._last_hint_at: dict[tuple[str, str], float] = {}
+
+        if self._enabled:
+            self._ensure_dir()
+            self._hydrate_from_disk()
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def _ensure_dir(self) -> None:
+        try:
+            self.config.feedback_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _LOGGER.warning("feedback store failed to create directory %s: %s", self.config.feedback_dir, exc)
+
+    def _hydrate_from_disk(self) -> None:
+        if not self.config.feedback_dir.exists():
+            return
+        files = sorted(self.config.feedback_dir.glob("feedback-*.jsonl"))
+        loaded: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        for path in files[-7:]:
+            try:
+                with path.open("r", encoding="utf-8") as fh:
+                    for raw in fh:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            obj = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict) or not obj.get("feedback_id"):
+                            continue
+                        fid = str(obj["feedback_id"])
+                        if fid in by_id:
+                            by_id[fid].update(obj)
+                        else:
+                            by_id[fid] = obj
+                            loaded.append(obj)
+            except OSError:
+                continue
+        for item in loaded:
+            self._total_stored += 1
+            if cat := item.get("category"):
+                self._category_counts[str(cat)] += 1
+            if sev := item.get("severity"):
+                self._severity_counts[str(sev)] += 1
+        for item in loaded[-self._items.maxlen :]:
+            self._items.append(item)
+
+    def _session_key(self, session_id: str | None, client_name: str | None) -> str:
+        if isinstance(session_id, str) and session_id.strip():
+            return f"sid:{session_id.strip()}"
+        if isinstance(client_name, str) and client_name.strip():
+            return f"cli:{client_name.strip()}"
+        return "anonymous"
+
+    def _touch_session_ring(self, skey: str) -> deque[dict[str, Any]]:
+        ring = self._session_calls.get(skey)
+        if ring is None:
+            ring = deque(maxlen=self.config.max_recent_calls_per_session)
+            self._session_calls[skey] = ring
+            while len(self._session_calls) > _DEFAULT_MAX_SESSIONS:
+                evicted, _ = self._session_calls.popitem(last=False)
+                self._rate_windows.pop(evicted, None)
+        else:
+            self._session_calls.move_to_end(skey)
+        return ring
+
+    def observe_tool_call(
+        self,
+        *,
+        tool: str,
+        status: str,
+        call_id: str | None = None,
+        trace_id: str | None = None,
+        session_id: str | None = None,
+        client_name: str | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+        analysis_status: str | None = None,
+        latency_ms: float | None = None,
+        program_id: str | None = None,
+        empty_decompile: bool = False,
+    ) -> str | None:
+        """Record a tool call into the session ring buffer and return a friction hint if warranted."""
+        if not self._enabled or not tool or tool == "feedback":
+            return None
+
+        now = time.time()
+        skey = self._session_key(session_id, client_name)
+        entry: dict[str, Any] = {
+            "ts": _now_iso(now),
+            "tool": tool,
+            "status": status,
+        }
+        if call_id:
+            entry["call_id"] = str(call_id)
+        if trace_id:
+            entry["trace_id"] = str(trace_id)
+        if analysis_status and analysis_status != "ok":
+            entry["analysis_status"] = str(analysis_status)
+        if error_type:
+            entry["error_type"] = str(error_type)
+        if error_message:
+            entry["error_message"] = _clean_text(error_message, 160)
+        if latency_ms is not None:
+            entry["latency_ms"] = round(float(latency_ms), 2)
+        if program_id:
+            entry["program_id"] = str(program_id)[:64]
+
+        is_error = status != "ok"
+        is_partial = analysis_status == "partial"
+        err_low = (error_type or "").strip().lower()
+        is_infra = is_error and any(m in err_low for m in _INFRA_ERROR_MARKERS)
+
+        with self._lock:
+            self._touch_session_ring(skey).append(entry)
+            streak_key = (skey, tool)
+            if is_error:
+                streak = self._error_streaks.get(streak_key, 0) + 1
+                self._error_streaks[streak_key] = streak
+            else:
+                self._error_streaks.pop(streak_key, None)
+                streak = 0
+
+            # Trim streak/hint maps if they grow large
+            if len(self._error_streaks) > _DEFAULT_MAX_SESSIONS * 2:
+                self._error_streaks.clear()
+            if len(self._last_hint_at) > _DEFAULT_MAX_SESSIONS * 2:
+                cutoff = now - max(60.0, self.config.hint_cooldown_seconds * 2.0)
+                self._last_hint_at = {k: v for k, v in self._last_hint_at.items() if v >= cutoff}
+
+            should_hint = (streak >= 2) or is_partial or is_infra or empty_decompile
+            if not should_hint:
+                return None
+
+            last_at = self._last_hint_at.get(streak_key, 0.0)
+            if self.config.hint_cooldown_seconds > 0 and (now - last_at) < self.config.hint_cooldown_seconds:
+                return None
+            self._last_hint_at[streak_key] = now
+
+        if call_id:
+            return f"Platform issue or gap? Report via feedback(category, summary, related_request_ids=['{call_id}'])."
+        return "Platform issue or gap? Report via feedback(category, summary)."
+
+    def _append_jsonl(self, record: Mapping[str, Any], ts: float) -> None:
+        day = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
+        path = self.config.feedback_dir / f"feedback-{day}.jsonl"
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        try:
+            self.config.feedback_dir.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+            self._enforce_retention()
+        except OSError as exc:
+            _LOGGER.warning("feedback store failed to write %s: %s", path, exc)
+
+    def _enforce_retention(self) -> None:
+        max_bytes = int(self.config.max_total_mb * 1024 * 1024)
+        try:
+            files = sorted(self.config.feedback_dir.glob("feedback-*.jsonl"))
+            if len(files) <= 1:
+                return
+            sizes = [(p, p.stat().st_size) for p in files]
+            total = sum(s for _, s in sizes)
+            for p, s in sizes[:-1]:
+                if total <= max_bytes:
+                    break
+                p.unlink(missing_ok=True)
+                total -= s
+        except OSError:
+            pass
+
+    def submit(
+        self,
+        *,
+        category: str,
+        summary: str,
+        detail: str | None = None,
+        severity: str = "medium",
+        related_tool: str | None = None,
+        program_id: str | None = None,
+        related_request_ids: Sequence[str] | None = None,
+        workspace: Any | None = None,
+    ) -> dict[str, Any]:
+        """Validate, enrich with session call context, deduplicate, and persist a feedback item."""
+        if not self._enabled:
+            return {"ok": False, "status": "disabled", "error": "Feedback collection is disabled on this server."}
+
+        cat = str(category or "").strip().lower()
+        if cat not in _FEEDBACK_CATEGORY_SET:
+            raise ValueError(f"invalid_category:{cat}")
+
+        sev = str(severity or "medium").strip().lower()
+        if sev not in _FEEDBACK_SEVERITY_SET:
+            raise ValueError(f"invalid_severity:{sev}")
+
+        clean_summary = _clean_text(summary, self.config.max_summary_chars)
+        if not clean_summary:
+            raise ValueError("empty_summary")
+
+        clean_detail = _clean_text(detail, self.config.max_detail_chars) if detail else None
+        clean_tool = _clean_text(related_tool, 64) if related_tool else None
+        clean_pid = _clean_text(program_id, 64) if program_id else None
+
+        ctx = current_audit_context()
+        sid = ctx.get("mcp_session_id") if isinstance(ctx.get("mcp_session_id"), str) else None
+        cname = ctx.get("client_name") if isinstance(ctx.get("client_name"), str) else None
+        trace_id = ctx.get("trace_id") if isinstance(ctx.get("trace_id"), str) else None
+        skey = self._session_key(sid, cname)
+
+        explicit_ids = [
+            str(x).strip()[:96]
+            for x in (related_request_ids or ())
+            if isinstance(x, str) and x.strip()
+        ][:10]
+
+        now = time.time()
+        dedup_key = (skey, cat, clean_summary.lower())
+        prog_meta = _extract_program_meta(workspace, clean_pid)
+
+        with self._lock:
+            # 1. Check deduplication window first (does not consume rate limit)
+            if self.config.dedup_window_seconds > 0 and (prev := self._dedup_index.get(dedup_key)) is not None:
+                prev_ts, prev_rec = prev
+                if (now - prev_ts) <= self.config.dedup_window_seconds:
+                    prev_rec["occurrences"] = int(prev_rec.get("occurrences", 1)) + 1
+                    prev_rec["last_seen_at"] = _now_iso(now)
+                    self._dedup_index.move_to_end(dedup_key)
+                    self._dedup_index[dedup_key] = (now, prev_rec)
+                    self._append_jsonl(
+                        {
+                            "feedback_id": prev_rec["feedback_id"],
+                            "occurrences": prev_rec["occurrences"],
+                            "last_seen_at": prev_rec["last_seen_at"],
+                            "dedup_update": True,
+                        },
+                        now,
+                    )
+                    return {
+                        "ok": True,
+                        "feedback_id": prev_rec["feedback_id"],
+                        "category": cat,
+                        "severity": prev_rec["severity"],
+                        "deduplicated": True,
+                        "occurrences": prev_rec["occurrences"],
+                        "attached_calls": len(prev_rec.get("recent_calls") or ()),
+                    }
+                self._dedup_index.pop(dedup_key, None)
+
+            # 2. Enforce per-session sliding-window rate limit
+            window = self._rate_windows.get(skey)
+            if window is None:
+                window = deque()
+                self._rate_windows[skey] = window
+            else:
+                self._rate_windows.move_to_end(skey)
+            while window and (now - window[0]) >= 60.0:
+                window.popleft()
+            if len(window) >= self.config.rate_limit_per_min:
+                return {
+                    "ok": False,
+                    "status": "rate_limited",
+                    "error": "Feedback rate limit exceeded for this session; please consolidate issues and retry later.",
+                    "retry_after_seconds": max(1, int(60.0 - (now - window[0]))),
+                }
+            window.append(now)
+
+            # 3. Snapshot recent calls for this session
+            ring = self._session_calls.get(skey)
+            recent_calls = list(ring)[-self.config.attach_calls_count :] if ring else []
+            auto_ids = [str(c["call_id"]) for c in recent_calls if c.get("call_id")]
+            merged_ids = list(dict.fromkeys([*explicit_ids, *auto_ids]))
+
+            inferred_tool = clean_tool or (str(recent_calls[-1]["tool"]) if recent_calls else None)
+            day_tag = datetime.fromtimestamp(now, tz=UTC).strftime("%Y%m%d")
+            feedback_id = f"fb_{day_tag}_{uuid.uuid4().hex[:8]}"
+
+            record: dict[str, Any] = {
+                "feedback_id": feedback_id,
+                "ts": _now_iso(now),
+                "ts_epoch": round(now, 3),
+                "category": cat,
+                "severity": sev,
+                "summary": clean_summary,
+                **({"detail": clean_detail} if clean_detail else {}),
+                **({"related_tool": inferred_tool} if inferred_tool else {}),
+                **({"program_id": clean_pid} if clean_pid else {}),
+                **({"program_meta": prog_meta} if prog_meta else {}),
+                "related_request_ids": merged_ids,
+                "recent_calls": recent_calls,
+                "occurrences": 1,
+                "client_name": cname or "unknown",
+                **({"mcp_session_id": sid} if sid else {}),
+                **({"trace_id": trace_id} if trace_id else {}),
+                "server": {
+                    "version": self._version,
+                    "git_commit": self._git_commit,
+                    "git_sha": self._git_sha,
+                },
+            }
+
+            self._items.append(record)
+            self._total_stored += 1
+            self._category_counts[cat] += 1
+            self._severity_counts[sev] += 1
+            self._dedup_index[dedup_key] = (now, record)
+            while len(self._dedup_index) > _DEFAULT_MAX_SESSIONS * 2:
+                self._dedup_index.popitem(last=False)
+
+            self._append_jsonl(record, now)
+
+        return {
+            "ok": True,
+            "feedback_id": feedback_id,
+            "category": cat,
+            "severity": sev,
+            "deduplicated": False,
+            "occurrences": 1,
+            "attached_calls": len(recent_calls),
+            "related_request_ids": merged_ids,
+        }
+
+    def list_feedback(
+        self,
+        *,
+        since: str | float | int | None = None,
+        category: str | None = None,
+        severity: str | None = None,
+        tool: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Return newest-first feedback items with optional filters (reads disk if since is given)."""
+        if not self._enabled:
+            return {"enabled": False, "total": 0, "count": 0, "by_category": {}, "by_severity": {}, "items": []}
+
+        eff_limit = max(1, min(500, int(limit)))
+        since_ts = _parse_since_ts(since)
+        cat_f = category.strip().lower() if isinstance(category, str) and category.strip() else None
+        sev_f = severity.strip().lower() if isinstance(severity, str) and severity.strip() else None
+        tool_f = tool.strip().lower() if isinstance(tool, str) and tool.strip() else None
+
+        if since_ts is not None:
+            items = self._read_all_from_disk()
+        else:
+            with self._lock:
+                items = list(self._items)
+
+        filtered: list[dict[str, Any]] = []
+        for item in reversed(items):
+            if since_ts is not None:
+                ep = item.get("ts_epoch")
+                if not isinstance(ep, (int, float)):
+                    ep = _parse_since_ts(item.get("ts"))
+                if ep is not None and float(ep) < since_ts:
+                    continue
+            if cat_f and str(item.get("category") or "").lower() != cat_f:
+                continue
+            if sev_f and str(item.get("severity") or "").lower() != sev_f:
+                continue
+            if tool_f and str(item.get("related_tool") or "").lower() != tool_f:
+                continue
+            filtered.append(dict(item))
+            if len(filtered) >= eff_limit:
+                break
+
+        with self._lock:
+            total = self._total_stored
+            by_cat = dict(self._category_counts)
+            by_sev = dict(self._severity_counts)
+
+        return {
+            "enabled": True,
+            "total": total,
+            "count": len(filtered),
+            "by_category": by_cat,
+            "by_severity": by_sev,
+            "items": filtered,
+        }
+
+    def _read_all_from_disk(self) -> list[dict[str, Any]]:
+        if not self.config.feedback_dir.exists():
+            return []
+        by_id: dict[str, dict[str, Any]] = {}
+        ordered: list[dict[str, Any]] = []
+        for path in sorted(self.config.feedback_dir.glob("feedback-*.jsonl")):
+            try:
+                with path.open("r", encoding="utf-8") as fh:
+                    for raw in fh:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            obj = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict) or not obj.get("feedback_id"):
+                            continue
+                        fid = str(obj["feedback_id"])
+                        if fid in by_id:
+                            by_id[fid].update(obj)
+                        else:
+                            by_id[fid] = obj
+                            ordered.append(obj)
+            except OSError:
+                continue
+        return ordered
+
+    def dashboard_snapshot(self, *, max_items: int = 50) -> dict[str, Any]:
+        if not self._enabled:
+            return {"enabled": False, "total": 0, "by_category": {}, "by_severity": {}, "items": []}
+        with self._lock:
+            items = [dict(x) for x in list(self._items)[-max_items:]][::-1]
+            return {
+                "enabled": True,
+                "total": self._total_stored,
+                "by_category": dict(self._category_counts),
+                "by_severity": dict(self._severity_counts),
+                "items": items,
+            }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self._enabled,
+                "total": self._total_stored,
+                "in_memory": len(self._items),
+                "by_category": dict(self._category_counts),
+                "by_severity": dict(self._severity_counts),
+            }
+
+
+def get_active_feedback_store() -> FeedbackStore | None:
+    return _ACTIVE_FEEDBACK_STORE
+
+
+def set_active_feedback_store(store: FeedbackStore | None) -> None:
+    global _ACTIVE_FEEDBACK_STORE
+    _ACTIVE_FEEDBACK_STORE = store

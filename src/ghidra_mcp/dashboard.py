@@ -1463,6 +1463,15 @@ def collect_dashboard_snapshot(
         engine_status = "healthy"
 
     audit_logger = getattr(service, "audit_logger", None) if service is not None else None
+    fb_store = getattr(service, "feedback_store", None) if service is not None else None
+    if fb_store is None:
+        from .feedback import get_active_feedback_store
+        fb_store = get_active_feedback_store()
+    fb_snap = (
+        fb_store.dashboard_snapshot(max_items=50)
+        if fb_store is not None and callable(getattr(fb_store, "dashboard_snapshot", None))
+        else {"enabled": False, "total": 0, "by_category": {}, "by_severity": {}, "items": []}
+    )
     return {
         "generated_at": _now_iso(),
         "engine": {
@@ -1501,6 +1510,7 @@ def collect_dashboard_snapshot(
         "plugin_tasks": plugin_tasks,
         "audit_io": audit_logger.stats() if audit_logger is not None else {"enabled": False},
         "recent_errors": telemetry["recent_errors"],
+        "feedback": fb_snap,
     }
 
 
@@ -1928,6 +1938,7 @@ tbody tr:last-child td { border-bottom: none; }
           <div class="feed-tabs" id="feed-tabs" role="tablist" aria-label="Live feed tabs">
             <button type="button" class="feed-tab active" role="tab" aria-selected="true" data-feed-tab="tasks" id="tab-feed-tasks">Plugin Tasks <span id="feed-tasks-badge" class="tab-badge">0</span></button>
             <button type="button" class="feed-tab" role="tab" aria-selected="false" data-feed-tab="errors" id="tab-feed-errors">Error Feed <span id="feed-errors-badge" class="tab-badge">0</span></button>
+            <button type="button" class="feed-tab" role="tab" aria-selected="false" data-feed-tab="feedback" id="tab-feed-feedback">AI Feedback <span id="feed-feedback-badge" class="tab-badge">0</span></button>
           </div>
           <span id="feed-meta" class="section-meta"></span>
         </div>
@@ -1947,9 +1958,18 @@ tbody tr:last-child td { border-bottom: none; }
             <button type="button" class="seg-btn" data-err-filter="server" id="err-pill-server">Server (0)</button>
             <button type="button" class="seg-btn" data-err-filter="client" id="err-pill-client">Client (0)</button>
           </div>
+          <div class="seg-group feed-pane-hidden" id="feedback-filters" role="group" aria-label="Filter AI feedback by category">
+            <button type="button" class="seg-btn active" data-fb-filter="all" id="fb-pill-all">All</button>
+            <button type="button" class="seg-btn" data-fb-filter="bug" id="fb-pill-bug">Bug</button>
+            <button type="button" class="seg-btn" data-fb-filter="missing_capability" id="fb-pill-missing">Missing</button>
+            <button type="button" class="seg-btn" data-fb-filter="bad_result" id="fb-pill-bad">Bad Result</button>
+            <button type="button" class="seg-btn" data-fb-filter="ux_friction" id="fb-pill-ux">UX</button>
+            <button type="button" class="seg-btn" data-fb-filter="doc_misleading" id="fb-pill-doc">Doc</button>
+          </div>
         </div>
         <div id="tasks-container" class="task-list"><div class="empty-row">No plugin tasks recorded yet.</div></div>
         <div id="errors-container" class="error-list feed-pane-hidden"><div class="empty-row">No recent errors.</div></div>
+        <div id="feedback-container" class="error-list feed-pane-hidden"><div class="empty-row">No AI feedback recorded yet.</div></div>
       </section>
     </aside>
   </main>
@@ -1993,6 +2013,7 @@ tbody tr:last-child td { border-bottom: none; }
     qpsHistory: [],
     programTab: "active",
     programSearch: "",
+    feedbackFilter: "all",
     feedTab: "tasks",
     taskPluginFilter: "all",
     errorFilter: "all",
@@ -2101,18 +2122,23 @@ tbody tr:last-child td { border-bottom: none; }
   }
 
   function applyFeedTab(tab) {
-    state.feedTab = tab === "errors" ? "errors" : "tasks";
+    state.feedTab = (tab === "errors" || tab === "feedback") ? tab : "tasks";
     document.querySelectorAll("[data-feed-tab]").forEach((b) => {
       const active = b.getAttribute("data-feed-tab") === state.feedTab;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", active ? "true" : "false");
     });
     const showTasks = state.feedTab === "tasks";
-    [["task-filters", !showTasks], ["error-filters", showTasks], ["tasks-container", !showTasks], ["errors-container", showTasks]]
-      .forEach(([id, hidden]) => { const el = $(id); if (el) el.classList.toggle("feed-pane-hidden", hidden); });
+    const showErrors = state.feedTab === "errors";
+    const showFeedback = state.feedTab === "feedback";
+    [
+      ["task-filters", !showTasks], ["error-filters", !showErrors], ["feedback-filters", !showFeedback],
+      ["tasks-container", !showTasks], ["errors-container", !showErrors], ["feedback-container", !showFeedback]
+    ].forEach(([id, hidden]) => { const el = $(id); if (el) el.classList.toggle("feed-pane-hidden", hidden); });
     if (state.lastSnapshot) {
       renderPluginTasksSection(state.lastSnapshot);
       renderErrorsSection(state.lastSnapshot);
+      renderFeedbackSection(state.lastSnapshot);
     }
   }
 
@@ -2374,6 +2400,51 @@ tbody tr:last-child td { border-bottom: none; }
     }).join("");
   }
 
+  function renderFeedbackSection(data) {
+    const fb = data.feedback && typeof data.feedback === "object" ? data.feedback : { enabled: false, total: 0, items: [] };
+    const items = Array.isArray(fb.items) ? fb.items : [];
+    const total = Number(fb.total || items.length || 0);
+    const highCount = items.filter((f) => f.severity === "blocker" || f.severity === "high").length;
+
+    const fbBadge = $("feed-feedback-badge");
+    if (fbBadge) {
+      fbBadge.textContent = String(total);
+      fbBadge.classList.toggle("err", highCount > 0);
+    }
+    const feedMeta = $("feed-meta");
+    if (feedMeta && state.feedTab === "feedback") {
+      feedMeta.textContent = fb.enabled === false ? "disabled" : (total + " total (" + highCount + " high/blocker)");
+    }
+
+    const filtered = state.feedbackFilter === "all" ? items : items.filter((f) => f.category === state.feedbackFilter);
+    const fbEl = $("feedback-container");
+    if (!fbEl) return;
+    if (!filtered.length) {
+      fbEl.innerHTML = '<div class="empty-row">' + esc(!items.length ? "No AI feedback recorded yet." : "No " + state.feedbackFilter + " feedback.") + "</div>";
+      return;
+    }
+    fbEl.innerHTML = filtered.map((f) => {
+      const sev = String(f.severity || "medium").toLowerCase();
+      const sevBadge = (sev === "blocker" || sev === "high") ? "badge-err" : (sev === "medium" ? "badge-busy" : "badge-muted");
+      const itemSev = (sev === "blocker" || sev === "high") ? "server" : "client";
+      const occ = Number(f.occurrences || 1);
+      const reqIds = Array.isArray(f.related_request_ids) ? f.related_request_ids.slice(0, 3) : [];
+      const metaParts = [];
+      if (f.client_name && f.client_name !== "unknown") metaParts.push(f.client_name);
+      if (f.program_id) metaParts.push("prog:" + f.program_id);
+      if (reqIds.length) metaParts.push("req:" + reqIds.join(", "));
+      const detailHtml = f.detail ? '<div class="error-msg" style="opacity:0.85;margin-top:3px">' + esc(f.detail) + "</div>" : "";
+      const metaHtml = metaParts.length ? '<div class="error-msg mono" style="opacity:0.65;font-size:10px;margin-top:3px">' + esc(metaParts.join(" · ")) + "</div>" : "";
+      return '<div class="error-item severity-' + itemSev + '"><div class="error-head"><span class="error-tool">' +
+        esc(f.related_tool || "platform") +
+        ' <span class="badge ' + sevBadge + '">' + esc(sev.toUpperCase()) + "</span>" +
+        ' <span class="badge badge-muted">' + esc(f.category || "bug") + "</span>" +
+        (occ > 1 ? ' <span class="badge badge-busy">×' + esc(occ) + "</span>" : "") +
+        '</span><span class="error-ts">' + esc(fmtTimeShort(f.ts)) + "</span></div>" +
+        '<div class="error-msg">' + esc(f.summary || "") + "</div>" + detailHtml + metaHtml + "</div>";
+    }).join("");
+  }
+
   function renderKvs(items) {
     return items.map(([label, value, title]) =>
       '<div class="plugin-kv"><span class="plugin-kv-label">' + esc(label) + "</span>" +
@@ -2547,6 +2618,7 @@ tbody tr:last-child td { border-bottom: none; }
     renderPluginsSection(data);
     renderPluginTasksSection(data);
     renderErrorsSection(data);
+    renderFeedbackSection(data);
 
     const tools = Array.isArray(data.tools) ? data.tools : [];
     $("tools-meta").textContent = tools.length + " tools";
@@ -2629,6 +2701,7 @@ tbody tr:last-child td { border-bottom: none; }
   wireGroup("[data-prog-tab]", "data-prog-tab", (v) => { state.programTab = v || "active"; if (state.lastSnapshot) renderProgramsSection(state.lastSnapshot); }, true);
   wireGroup("[data-task-plugin]", "data-task-plugin", (v) => { state.taskPluginFilter = v || "all"; if (state.lastSnapshot) renderPluginTasksSection(state.lastSnapshot); });
   wireGroup("[data-err-filter]", "data-err-filter", (v) => { state.errorFilter = v || "all"; if (state.lastSnapshot) renderErrorsSection(state.lastSnapshot); });
+  wireGroup("[data-fb-filter]", "data-fb-filter", (v) => { state.feedbackFilter = v || "all"; if (state.lastSnapshot) renderFeedbackSection(state.lastSnapshot); });
   on("btn-theme", "click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
   on("programs-search", "input", (ev) => { state.programSearch = ev.target.value || ""; if (state.lastSnapshot) renderProgramsSection(state.lastSnapshot); });
   on("plugins-container", "click", (ev) => {

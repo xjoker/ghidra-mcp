@@ -38,6 +38,7 @@ from .audit_log import (
 )
 from .concurrency import ProgramLocks
 from .dashboard import collect_dashboard_snapshot, render_dashboard_html
+from .feedback import FeedbackStore, get_active_feedback_store
 from .files import FileTransfer
 from .hardware import current_hardware_profile
 from .observability import (
@@ -804,6 +805,7 @@ def _async_handler(
     locks: ProgramLocks, program_guard: Callable[[str], None] | None, host_paths: tuple[str, ...] = (),
     telemetry: ToolTelemetry | None = None, circuit_breaker: PostUnlockCircuitBreaker | None = None,
     observability: ObservabilityManager | None = None, streak_tracker: _SessionStreakTracker | None = None,
+    feedback_store: FeedbackStore | None = None,
 ) -> Any:
     recorder, breaker = telemetry or ToolTelemetry(None), circuit_breaker or PostUnlockCircuitBreaker()
 
@@ -844,6 +846,7 @@ def _async_handler(
         t_start, wall_start = monotonic(), wall_time()
         mode = "control" if tool.execution_lane == "control" else ("workspace" if tool.scope == "workspace" else ("read" if _uses_read_lock(tool) else "write"))
         obs, audit = (observability if observability is not None else get_active_observability()), get_active_audit_logger()
+        fb_store = feedback_store if feedback_store is not None else get_active_feedback_store()
         with start_timing_scope() as scope:
             with (obs.span(f"mcp.tool.{tool_name}", {"tool": tool_name, "mode": mode}) if obs is not None else nullcontext(None)) as root_span:
                 trace_id, client_name = _trace_id_of(root_span), _resolve_request_client_name()
@@ -866,6 +869,17 @@ def _async_handler(
                             run_ms=elapsed_ms, total_ms=elapsed_ms, core_ms=scope.core_ms, enrich_ms=scope.enrich_ms,
                             timings=scope.to_timings_dict(), trace_id=trace_id, audit_call_id=audit_call_id, client_name=client_name, error=reported,
                         )
+                        if fb_store is not None and fb_store.enabled:
+                            ctx_sid = current_audit_context().get("mcp_session_id")
+                            pid = bound_args.get("program_id") if isinstance(bound_args, Mapping) else None
+                            fb_store.observe_tool_call(
+                                tool=tool_name, status="error", call_id=audit_call_id or None, trace_id=trace_id,
+                                session_id=ctx_sid if isinstance(ctx_sid, str) and ctx_sid else None,
+                                client_name=client_name,
+                                error_type=getattr(reported, "original_error_type", None) or type(reported).__name__,
+                                error_message=str(reported),
+                                latency_ms=elapsed_ms, program_id=pid if isinstance(pid, str) else None,
+                            )
                         if replacement is None:
                             raise
                         raise replacement from error
@@ -888,6 +902,28 @@ def _async_handler(
                         core_ms=eff_core, enrich_ms=scope.enrich_ms, timings=timings, trace_id=trace_id,
                         audit_call_id=audit_call_id, client_name=client_name, result=result,
                     )
+                    if fb_store is not None and fb_store.enabled:
+                        ctx_sid = current_audit_context().get("mcp_session_id")
+                        _, ce, ca = classify_audit_statuses(outputs=result, status="ok")
+                        eff_status = "error" if ce != "ok" else "ok"
+                        err_type = str(result.get("status") or "tool_error") if (eff_status != "ok" and isinstance(result, Mapping)) else None
+                        err_msg = str(result.get("error") or result.get("message") or "") if (eff_status != "ok" and isinstance(result, Mapping)) else None
+                        empty_decomp = (
+                            tool_name == "decompile"
+                            and isinstance(result, Mapping)
+                            and result.get("ok") is not False
+                            and not (result.get("c_code") or result.get("decompiled") or result.get("code") or result.get("results") or result.get("items"))
+                        )
+                        pid = bound_args.get("program_id") if isinstance(bound_args, Mapping) else None
+                        fb_hint = fb_store.observe_tool_call(
+                            tool=tool_name, status=eff_status, call_id=audit_call_id or None, trace_id=trace_id,
+                            session_id=ctx_sid if isinstance(ctx_sid, str) and ctx_sid else None,
+                            client_name=client_name, error_type=err_type, error_message=err_msg,
+                            analysis_status=ca, latency_ms=(monotonic() - t_start) * 1000.0,
+                            program_id=pid if isinstance(pid, str) else None, empty_decompile=empty_decomp,
+                        )
+                        if fb_hint and isinstance(result, dict) and "feedback_hint" not in result:
+                            result = {**result, "feedback_hint": fb_hint}
                     if streak_tracker is not None:
                         sid = current_audit_context().get("mcp_session_id")
                         hint = streak_tracker.observe(tool_name=tool_name, bound_args=bound_args, session_id=sid if isinstance(sid, str) and sid else None)
@@ -1093,7 +1129,8 @@ def create_mcp_app(
     tool_executor: GhidraToolExecutor | None = None, control_executor: ControlToolExecutor | None = None,
     program_locks: ProgramLocks | None = None, program_guard: Callable[[str], None] | None = None,
     transfer: FileTransfer, host_paths: Iterable[Path | str | None] = (), telemetry: ToolTelemetry | None = None,
-    observability: ObservabilityManager | None = None, cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
+    observability: ObservabilityManager | None = None, feedback_store: FeedbackStore | None = None,
+    cache_stats_provider: Callable[[], dict[str, Any]] | None = None,
     dashboard_snapshot_provider: Callable[[], dict[str, Any]] | None = None, instructions: str | None = None,
     triage_enabled: bool = False, unidbg_enabled: bool = False, jadx_enabled: bool = False,
     symexec_enabled: bool = False, dotnet_enabled: bool = False, wasm_enabled: bool = False,
@@ -1132,6 +1169,7 @@ def create_mcp_app(
             _async_handler(
                 tool, executor, controls, locks, program_guard, known_paths, telemetry=telemetry,
                 circuit_breaker=breaker, observability=observability, streak_tracker=streak_tracker,
+                feedback_store=feedback_store,
             )
         )
 
@@ -1192,6 +1230,36 @@ def create_mcp_app(
                 _dash_state[2] = asyncio.create_task(_refresh())
             return JSONResponse(cached, headers={"Cache-Control": "no-store"})
         return JSONResponse(await _refresh(), headers={"Cache-Control": "no-store"})
+
+    @app.custom_route("/api/feedback", methods=["GET"], include_in_schema=False)
+    async def api_feedback(request: Request) -> Response:
+        if verifier is not None:
+            scheme, _, token = (request.headers.get("authorization") or "").strip().partition(" ")
+            if scheme.lower() != "bearer" or not token.strip() or await verifier.verify_token(token.strip()) is None:
+                return JSONResponse(
+                    {"error": "unauthorized", "detail": "Bearer token required"}, status_code=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="ghidra-mcp"', "Cache-Control": "no-store"},
+                )
+        fb = feedback_store if feedback_store is not None else get_active_feedback_store()
+        if fb is None or not fb.enabled:
+            return JSONResponse(
+                {"enabled": False, "total": 0, "count": 0, "by_category": {}, "by_severity": {}, "items": []},
+                headers={"Cache-Control": "no-store"},
+            )
+        qp = request.query_params
+        try:
+            limit_val = int(qp.get("limit", "100"))
+        except ValueError:
+            limit_val = 100
+        payload = await asyncio.to_thread(
+            fb.list_feedback,
+            since=qp.get("since"),
+            category=qp.get("category"),
+            severity=qp.get("severity"),
+            tool=qp.get("tool"),
+            limit=limit_val,
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     register_transfer_routes(app, transfer)
 

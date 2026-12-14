@@ -16,6 +16,7 @@ from mcp.server.fastmcp import FastMCP
 from . import search_index
 from .analysis_jobs import AnalysisJobJournal, AnalysisJobManager
 from .audit_log import AuditLogConfig, FullAuditLogger, set_active_audit_logger
+from .feedback import FeedbackConfig, FeedbackStore, set_active_feedback_store
 from .catalog import build_default_registry
 from .concurrency import ProgramLocks, WeightedAnalysisSemaphore
 from .config import ConfigurationError, Settings, normalize_http_public_url, resolve_jvm_max_heap, validate_http_auth_token
@@ -98,6 +99,7 @@ def _close_aux_resources(
     if audit_logger is not None:
         audit_logger.close()
         set_active_audit_logger(None)
+    set_active_feedback_store(None)
     if observability is not None:
         observability.close()
         set_active_observability(None)
@@ -119,6 +121,7 @@ class MCPService:
     telemetry: ToolTelemetry | None = None
     observability: ObservabilityManager | None = None
     audit_logger: FullAuditLogger | None = None
+    feedback_store: FeedbackStore | None = None
     triage_plugin: TriagePlugin | None = None
     unidbg_plugin: UnidbgPlugin | None = None
     jadx_plugin: JadxPlugin | None = None
@@ -245,6 +248,12 @@ def create_service(
         set_active_observability(observability)
         audit_logger = FullAuditLogger(AuditLogConfig.from_env(storage_root=workspace.project_location))
         set_active_audit_logger(audit_logger)
+        ver, commit, sha = _runtime_version(), _git_commit(), _git_sha()
+        feedback_store = FeedbackStore(
+            FeedbackConfig.from_env(storage_root=workspace.project_location),
+            git_commit=commit, git_sha=sha, version=ver,
+        )
+        set_active_feedback_store(feedback_store)
         analysis_jobs = AnalysisJobManager(
             AnalysisJobJournal(workspace.project_location / "analysis_jobs.sqlite3"),
             workspace, program_locks, weight_semaphore=WeightedAnalysisSemaphore(hw.analysis_weight_budget), observability=observability,
@@ -267,6 +276,7 @@ def create_service(
             workspace, analysis_jobs, lambda job_id: analysis_exec.submit(analysis_jobs.run, job_id), transfer,
             triage_plugin=triage_p, unidbg_plugin=unidbg_p, jadx_plugin=jadx_p, symexec_plugin=symexec_p,
             dotnet_plugin=dotnet_p, wasm_plugin=resolved_wasm, js_plugin=resolved_js, program_locks=program_locks,
+            feedback_store=feedback_store,
         )
         telemetry = ToolTelemetry(workspace.project_location / "telemetry" / "tool_calls.jsonl", enabled=settings.observability_enabled)
         def _cache_and_plugin_stats() -> dict[str, object]:
@@ -277,12 +287,11 @@ def create_service(
             stats["hardware"], stats["prewarm"] = hw.summary(), prewarm.stats()
             return stats
         service_ref: list[MCPService | None] = [None]
-        ver, commit, sha = _runtime_version(), _git_commit(), _git_sha()
         app = create_mcp_app(
             registry, host=settings.host, port=settings.port, auth_token=settings.auth_token, public_url=public_url,
             version=ver, git_commit=commit, git_sha=sha, tool_executor=tool_exec, control_executor=control_exec,
             program_locks=program_locks, program_guard=analysis_jobs.ensure_idle, transfer=transfer, telemetry=telemetry,
-            observability=observability, cache_stats_provider=_cache_and_plugin_stats,
+            observability=observability, feedback_store=feedback_store, cache_stats_provider=_cache_and_plugin_stats,
             dashboard_snapshot_provider=lambda: collect_dashboard_snapshot(service=service_ref[0], telemetry_snapshot=telemetry.snapshot() if telemetry is not None else None, hardware_profile=hw, started_at=started_at, git_commit=commit, version=ver),
             instructions=triage_p.server_instructions(), triage_enabled=triage_p.enabled, unidbg_enabled=_plugin_enabled(unidbg_p),
             jadx_enabled=_plugin_enabled(jadx_p), symexec_enabled=_plugin_enabled(symexec_p), dotnet_enabled=dotnet_p.enabled,
@@ -291,8 +300,8 @@ def create_service(
         )
         service = MCPService(
             settings, app, workspace, analysis_jobs, tool_exec, analysis_exec, control_exec, storage_lock,
-            telemetry=telemetry, observability=observability, audit_logger=audit_logger, triage_plugin=triage_p,
-            unidbg_plugin=unidbg_p, jadx_plugin=jadx_p, symexec_plugin=symexec_p, dotnet_plugin=dotnet_p,
+            telemetry=telemetry, observability=observability, audit_logger=audit_logger, feedback_store=feedback_store,
+            triage_plugin=triage_p, unidbg_plugin=unidbg_p, jadx_plugin=jadx_p, symexec_plugin=symexec_p, dotnet_plugin=dotnet_p,
             wasm_plugin=resolved_wasm, js_plugin=resolved_js, prewarm=prewarm,
         )
         service_ref[0] = service

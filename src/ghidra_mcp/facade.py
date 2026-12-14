@@ -453,14 +453,17 @@ def build_facade_registry(
     dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None,
     js_plugin: Any | None = None,
+    feedback_store: Any | None = None,
     enabled_groups: tuple[str, ...] = (),
     file_store: Any | None = None,
 ) -> ToolRegistry:
-    """构建公开的 AI-Native MCP 门面注册表（6 核心 + 最多 2 可选插件工具 = 8 上限）。"""
+    """构建公开的 AI-Native MCP 门面注册表（6 核心 + 可选 feedback + 最多 2 插件工具）。"""
 
+    feedback_on = bool(feedback_store is not None and getattr(feedback_store, "enabled", False))
     eff_groups = tuple(dict.fromkeys((
         *enabled_groups,
         *(("analyze",) if any(g in _ANALYZE_GROUPS for g in enabled_groups) else ()),
+        *(("feedback",) if feedback_on else ()),
     )))
     public = ToolRegistry(enabled_groups=eff_groups, max_default_tools=MAX_PUBLIC_CORE_TOOLS)
 
@@ -1604,6 +1607,52 @@ def build_facade_registry(
                 "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
                 "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、snippet（免完整装载直接仿真指令片段 code_hex 或 address+size）、batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令追踪，支持 fold_trace=True 折叠循环与平坦化分发器）、resolve_indirect（定向单指令间接跳转边采集，自动换算 Ghidra VA/模块偏移）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
                 "何时使用：遇到加壳二进制、加密字符串、孤立算术片段或复杂原生签名算法需动态仿真验证时调用；亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"
+            ),
+        ))
+
+    # 9. feedback (optional top-level AI feedback loop; hidden when disabled)
+    if feedback_on:
+        def feedback(
+            category: str,
+            summary: str,
+            detail: str | None = None,
+            severity: str = "medium",
+            related_tool: str | None = None,
+            program_id: str | None = None,
+            related_request_ids: list[str] | None = None,
+        ) -> dict[str, Any]:
+            try:
+                return feedback_store.submit(
+                    category=category,
+                    summary=summary,
+                    detail=detail,
+                    severity=severity,
+                    related_tool=related_tool,
+                    program_id=program_id,
+                    related_request_ids=related_request_ids,
+                    workspace=workspace,
+                )
+            except ValueError as exc:
+                code = str(exc)
+                if code.startswith("invalid_category:"):
+                    raise ToolInputError(
+                        "category 必须为以下之一：bug, missing_capability, bad_result, ux_friction, doc_misleading"
+                    ) from exc
+                if code.startswith("invalid_severity:"):
+                    raise ToolInputError("severity 必须为以下之一：blocker, high, medium, low") from exc
+                if code == "empty_summary":
+                    raise ToolInputError("summary 不能为空，请用一句话简述遇到的平台问题或能力缺口") from exc
+                raise ToolInputError("feedback 参数格式无效，请检查 category/severity/summary") from exc
+
+        public.register(ToolDefinition(
+            name="feedback", group="feedback", scope="workspace", execution_lane="control",
+            handler=feedback, annotations=_MUTABLE_LIFECYCLE,
+            description=(
+                "向平台维护者上报工具缺陷、能力缺口或结果异常（轻量只写日志，服务端自动附带本会话最近调用记录与 request_id，无需手动贴日志）。\n\n"
+                "输入输出与副作用：输入 category（必填：bug / missing_capability / bad_result / ux_friction / doc_misleading）、"
+                "summary（必填，一句话说清问题）、可选 detail（期望 vs 实际/建议）、severity（blocker/high/medium/low，默认 medium）、"
+                "related_tool、program_id、related_request_ids；返回 feedback_id 与自动关联的 request_id 列表；仅追加一条脱敏反馈记录，不修改任何程序。\n\n"
+                "何时使用：仅在遇到平台 bug、返回空/误导结果、缺失关键能力或被迫多次绕路时调用；正常成功调用切勿上报。"
             ),
         ))
 

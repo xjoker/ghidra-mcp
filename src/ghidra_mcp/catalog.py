@@ -103,6 +103,7 @@ def build_internal_registry(
     triage_plugin: Any | None = None, unidbg_plugin: Any | None = None, jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None, dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None, js_plugin: Any | None = None, program_locks: Any | None = None,
+    feedback_store: Any | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry(enabled_groups=(), max_default_tools=None)
     register_program_tools(registry, workspace, analysis_jobs, submit_analysis, transfer, triage_plugin=triage_plugin)
@@ -132,6 +133,7 @@ def build_default_registry(
     triage_plugin: Any | None = None, unidbg_plugin: Any | None = None, jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None, dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None, js_plugin: Any | None = None, program_locks: Any | None = None,
+    feedback_store: Any | None = None,
 ) -> ToolRegistry:
     internal_registry = build_internal_registry(
         workspace, analysis_jobs, submit_analysis, transfer,
@@ -150,10 +152,11 @@ def build_default_registry(
             ("triage", triage_enabled), ("unidbg", _plugin_active(unidbg_plugin)), ("jadx", _plugin_active(jadx_plugin)),
             ("symexec", _plugin_active(symexec_plugin)), ("dotnet", bool(dotnet_plugin is not None and dotnet_plugin.enabled)),
             ("wasm", _plugin_active(wasm_plugin)), ("js", _plugin_active(js_plugin)), ("analyze", analyze_active),
+            ("feedback", bool(feedback_store is not None and getattr(feedback_store, "enabled", False))),
         ) if active
     )
     facade_params = inspect.signature(build_facade_registry).parameters
-    cand = {"unidbg_plugin": unidbg_plugin, "jadx_plugin": jadx_plugin, "symexec_plugin": symexec_plugin, "dotnet_plugin": dotnet_plugin, "wasm_plugin": wasm_plugin, "js_plugin": js_plugin, "file_store": transfer.store}
+    cand = {"unidbg_plugin": unidbg_plugin, "jadx_plugin": jadx_plugin, "symexec_plugin": symexec_plugin, "dotnet_plugin": dotnet_plugin, "wasm_plugin": wasm_plugin, "js_plugin": js_plugin, "feedback_store": feedback_store, "file_store": transfer.store}
     public_registry = build_facade_registry(
         internal_registry, runner, workspace=workspace, triage_plugin=triage_plugin, enabled_groups=enabled_groups,
         **{k: v for k, v in cand.items() if k in facade_params},

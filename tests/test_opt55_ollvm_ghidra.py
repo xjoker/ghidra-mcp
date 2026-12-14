@@ -340,7 +340,7 @@ def test_decompile_skeleton_mentions_optional_tools_only_when_registered(
     analysis.register_analysis_tools(reg, _WS(10))  # type: ignore[arg-type]
     res = _decompile_handler(reg)("p1", "0x100004000")
     assert "emulate(action='call'" in res["next_step"]
-    assert "sym_analyze(" in res["next_step"]
+    assert "analyze(engine='symexec'" in res["next_step"]
     assert res["truncated"] is False
 
 

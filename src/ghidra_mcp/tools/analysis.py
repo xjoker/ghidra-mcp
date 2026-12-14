@@ -391,17 +391,20 @@ def _radar_finding_for(
         body = _safe_call(function, "getBody")
         if min_size_bytes and body is None:
             return None
-        entry_int = ollvm_radar._coerce_addr(_safe_call(function, "getEntryPoint"))
-        max_int = ollvm_radar._coerce_addr(_safe_call(body, "getMaxAddress")) if body is not None else None
-        if horizon_end is not None and (max_int is None or horizon_end > max_int):
-            max_int = horizon_end
-        if entry_int is None or max_int is None or max_int < entry_int or max_int + 1 - entry_int < min_size_bytes:
+        spec = ollvm_radar.extract_ghidra_body_spec(function, name=name, horizon_end=horizon_end)
+        if spec is None or spec.body_bytes < min_size_bytes:
             return None
         if (mirror := ollvm_radar.resolve_workspace_mirror(workspace, program_id)) is None:
             return None
         prog = program if program is not None else _safe_call(function, "getProgram")
+        is_simple_contiguous = (
+            spec.range_count == 1
+            and spec.body_bytes == spec.span_bytes
+            and spec.ranges == ((spec.entry, spec.end),)
+        )
+        targets: Any = [(spec.entry, spec.end, spec.name)] if is_simple_contiguous else [spec]
         findings = ollvm_radar.scan_arm64_ollvm_functions(
-            mirror, [(entry_int, max_int + 1, name)], min_score=0, arch=ollvm_radar.radar_arch_for_program(prog),
+            mirror, targets, min_score=0, arch=ollvm_radar.radar_arch_for_program(prog),
         )
         return findings[0] if findings else None
     except Exception:
@@ -597,12 +600,17 @@ def _synthesize_readonly_function(
     seed = catalog.lookup_enclosing(target_va) if catalog is not None else None
     if not _block_exec_ok(program, target_addr, allow_no_memory=(not require_function_like or seed is not None))[0]:
         return None
-    synth_start_va, synth_start_addr, seed_end_incl, has_seed = target_va, target_addr, None, False
+    synth_start_va, synth_start_addr, seed_end_incl, has_seed, seed_windowed = target_va, target_addr, None, False, False
     if seed is not None:
+        has_seed = True
         s_entry = int(seed.entry)
         if s_entry <= target_va < s_entry + _SYNTH_MAX_BYTES:
             if (cand := _resolve_va_to_addr(api, target_addr, target_va, s_entry)) is not None and _block_exec_ok(program, cand, allow_no_memory=True)[0]:
-                synth_start_va, synth_start_addr, has_seed = s_entry, cand, True
+                synth_start_va, synth_start_addr = s_entry, cand
+            else:
+                seed_windowed = True
+        else:
+            seed_windowed = True
         if seed.end is not None and int(seed.end) > synth_start_va:
             seed_end_incl = int(seed.end) - 1
         elif catalog is not None and getattr(catalog, "functions", None):
@@ -670,7 +678,11 @@ def _synthesize_readonly_function(
         return None
 
     actual_start, actual_end = collected[0][0], collected[-1][0] + collected[-1][1] - 1
-    bounds_source = "seed_catalog" if has_seed else "pseudo_disassembly"
+    bounds_source = (
+        "seed_catalog_window" if (has_seed and seed_windowed)
+        else "seed_catalog" if has_seed
+        else "pseudo_disassembly"
+    )
     header = (
         f"// synthesized_readonly function @ 0x{actual_start:x}..0x{actual_end:x} "
         f"({len(collected)} insns, {slice_result.get('blocks_included', 1)} blocks, bounds={bounds_source}; zero-write read-only view)"
@@ -959,7 +971,7 @@ def _build_degraded_skeleton(
     consts_sorted = sorted(constants.items(), key=lambda kv: (-kv[1], kv[0]))
     cff: dict[str, Any] = {"csel_count": csel_count, "cmp_count": cmp_count, "indirect_branch_count": indirect_branch_count}
     if radar_finding is not None:
-        cff.update({f: v for f in ("cff_score", "bcf_score", "mba_score", "overall_score") if isinstance(v := getattr(radar_finding, f, None), int)})
+        cff.update({f: v for f in ("cff_score", "bcf_score", "mba_score", "overall_score", "span_bytes", "range_count") if isinstance(v := getattr(radar_finding, f, None), int)})
         if tags := getattr(radar_finding, "tags", None):
             cff["tags"] = list(tags)[:8]
         cff["detected"] = bool(getattr(radar_finding, "cff_score", 0) >= 50 or tags)
@@ -1054,7 +1066,7 @@ def _skeleton_next_step(entry_point: str, registry: Any) -> str:
         "edit(action='apply_deobfuscation') 写回后用更大 timeout_seconds/max_instructions 重试 decompile",
         *(hint for tool_name, hint in (
             ("unidbg_emulate", f"emulate(action='call', entry='{entry_point}') 动态求值"),
-            ("sym_analyze", "sym_analyze(action='simplify_mba') 化简 MBA 表达式"),
+            ("sym_analyze", "analyze(engine='symexec', action='simplify_mba') 化简 MBA 表达式"),
         ) if _safe_call(registry, "get", tool_name) is not None),
     ]
     return "；".join(steps)

@@ -49,15 +49,18 @@ _SYSTEM_SO = frozenset("libc.so libm.so libdl.so liblog.so libz.so libandroid.so
 _SYSTEM_DLL_PREFIXES = ("api-ms-win-", "ext-ms-win-")
 _SYSTEM_DLL = frozenset("kernel32.dll kernelbase.dll ntdll.dll user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll oleaut32.dll ws2_32.dll winhttp.dll wininet.dll crypt32.dll bcrypt.dll msvcrt.dll ucrtbase.dll vcruntime140.dll vcruntime140_1.dll msvcp140.dll comctl32.dll comdlg32.dll shlwapi.dll rpcrt4.dll secur32.dll psapi.dll dbghelp.dll version.dll iphlpapi.dll netapi32.dll userenv.dll wtsapi32.dll imm32.dll setupapi.dll winmm.dll mpr.dll dnsapi.dll cfgmgr32.dll powrprof.dll uxtheme.dll dwmapi.dll dxgi.dll d3d11.dll opengl32.dll".split())
 
-def normalize_security_categories(categories: list[str] | None) -> list[str] | None:
+def normalize_security_categories(categories: list[str] | str | None) -> list[str] | None:
     if categories is None:
         return None
-    if not categories:
+    if isinstance(categories, str):
+        items = [part.strip() for part in categories.split(",") if part.strip()]
+    else:
+        items = [part.strip() for raw in categories for part in str(raw).split(",") if part.strip()]
+    if not items:
         available = ", ".join(CATEGORIES)
         raise ToolInputError(f"categories 不能为空；有效分类：{available}")
     normalized, seen, unknown = [], set(), []
-    for raw in categories:
-        text = str(raw).strip()
+    for text in items:
         key = text.lower().replace("-", "_").replace(" ", "_")
         if (targets := (key,) if key in _VALID_CATEGORIES else SECURITY_CATEGORY_ALIASES.get(key)) is None:
             if text not in unknown:
@@ -351,7 +354,7 @@ def register_triage_tools(registry: ToolRegistry, workspace: ProgramWorkspace, a
         sev, conf, detail = denoise_finding(hit.rule_id, hit.severity, hit.evidence, hit.detail, enclosing_symbols=_enclosing_for_hit(program, hit, target), referenced_functions=[s["function"] for s in ref_from if s.get("function")])
         return {"rule": hit.rule_id, "category": hit.category, "severity": sev, "confidence": conf, "title": hit.title, "kind": hit.kind, "evidence": hit.evidence, "address": addr, "detail": detail, "referenced_from": ref_from}
 
-    def security_scan(program_id: str, categories: list[str] | None = None, limit: int = 100, offset: int = 0, triage: bool | None = None) -> dict[str, Any]:
+    def security_scan(program_id: str, categories: list[str] | str | None = None, limit: int = 100, offset: int = 0, triage: bool | None = None) -> dict[str, Any]:
         if not 1 <= limit <= 500:
             raise ToolInputError("limit 必须在 1 到 500 之间")
         if offset < 0:

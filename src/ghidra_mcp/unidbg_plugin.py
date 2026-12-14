@@ -32,6 +32,7 @@ DEFAULT_CACHE_TTL_SECONDS, DEFAULT_CACHE_MAX_ENTRIES, CLIENT_TIMEOUT_MARGIN_SECO
 DEGRADED_REASON_BACKEND_FALLBACK = "backend_fallback_dynarmic_to_unicorn2"
 _SAFE_RULE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CRASH_STATUSES = frozenset({"crash", "segfault", "sigsegv", "worker_crash", "oom"})
+_INFRA_FAULT_STATUSES = frozenset({"infra_fault", "files_mount_mismatch"})
 _SAMPLE_FAULT_STATUSES = frozenset({"fault", "sample_fault", "jni_fault", "init_insn_limit", "insn_limit", "missing_jni", "timeout", "unimplemented_jni", "jni_error", "error"})
 _IDEMPOTENT_CACHE_ACTIONS = frozenset({"unpack", "resolve_indirect"})
 _CACHE_KEY_EXCLUDED = frozenset({"action", "target", "arch", "platform", "profile", "entry", "rules", "limits"})
@@ -234,7 +235,11 @@ class _CacheEntry:
     expires_at: float
 def _is_crash_response(p: Mapping[str, Any]) -> bool:
     return bool(p.get("worker_crashed")) or any(isinstance(v := p.get(k), str) and v.strip().lower() in _CRASH_STATUSES for k in ("status", "error_type", "error_code", "fault_kind"))
+def _is_infra_fault_response(p: Mapping[str, Any]) -> bool:
+    return bool(p.get("infra_fault")) or str(p.get("status") or "").strip().lower() in _INFRA_FAULT_STATUSES
 def _is_sample_fault_response(p: Mapping[str, Any]) -> bool:
+    if _is_infra_fault_response(p):
+        return False
     return p.get("ok") is False or str(p.get("status") or "").strip().lower() in _SAMPLE_FAULT_STATUSES
 def _stable_json_hash(obj: Any) -> str:
     try:
@@ -573,15 +578,19 @@ class UnidbgPlugin:
                 result.setdefault("ok", False)
                 return result
             annotate_backend_fallback_degraded(payload, result, used_unicorn2_fallback=used_fb)
-            self.quarantine.record_success(norm_sha)
+            is_infra = _is_infra_fault_response(result)
+            if not is_infra:
+                self.quarantine.record_success(norm_sha)
             is_fault = _is_sample_fault_response(result)
-            self._record_job_metrics(elapsed_ms=ms, failed=is_fault)
-            result.setdefault("ok", not is_fault)
+            self._record_job_metrics(elapsed_ms=ms, failed=(is_fault or is_infra))
+            result.setdefault("ok", not (is_fault or is_infra))
             return result
         self._record_job_metrics(elapsed_ms=_ms(), failed=True)
         raise last_error if last_error is not None else UnidbgUnavailableError("当前无可用 unidbg worker")
-    async def health_check(self, *, timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS) -> dict[str, Any]:
+    async def health_check(self, *, timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS, file_store: Any = None) -> dict[str, Any]:
         slots, probe_timeout = self.discover_workers(), max(0.05, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
+        raw_sid = getattr(file_store, "store_id", None) if file_store is not None else None
+        expected_store_id = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
         def _fail(s: _WorkerSlot, r: str) -> dict[str, Any]:
             s.last_probe_healthy = False
             return {"worker_id": s.worker_id, "busy": s.busy, "breaker": s.breaker.status(), "healthy": False, "status": "unhealthy", "reason": r}
@@ -603,6 +612,19 @@ class UnidbgPlugin:
                     try:
                         if isinstance(body := resp.json(), dict):
                             info["detail"] = body
+                            if expected_store_id is not None:
+                                root_missing = body.get("files_root_exists") is False
+                                has_sid = "files_store_id" in body
+                                w_sid_raw = body.get("files_store_id")
+                                w_sid = w_sid_raw.strip() if isinstance(w_sid_raw, str) else w_sid_raw
+                                if root_missing or (has_sid and w_sid != expected_store_id):
+                                    s.last_probe_healthy = False
+                                    info["healthy"] = False
+                                    info["status"] = "files_mount_mismatch"
+                                    info["error"] = "files_mount_mismatch"
+                                    info["reason"] = "files_mount_mismatch"
+                                    info["expected_store_id"] = expected_store_id
+                                    info["worker_store_id"] = w_sid
                     except ValueError:
                         pass
                 return info

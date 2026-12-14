@@ -25,7 +25,7 @@ TicketScope = Literal["upload", "download"]
 _FILE_ID = re.compile(r"[0-9a-f]{32}")
 _FILE_ID_PREFIX = re.compile(r"[0-9a-f]{8,31}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_MAX_NAME_BYTES, _FLUSH_BYTES, _DATA_DIRECTORY = 255, 1024 * 1024, "data"
+_MAX_NAME_BYTES, _FLUSH_BYTES, _DATA_DIRECTORY, _STORE_ID_FILE = 255, 1024 * 1024, "data", ".store_id"
 
 class FileStoreError(ValueError):
     """文件存储操作违反公开契约。"""
@@ -90,6 +90,11 @@ class Ticket:
     expected_sha256: str | None = None
     expected_size: int | None = None
 def _now_iso() -> str: return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+def _chmod_best_effort(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
 def _fsync_directory(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -151,10 +156,57 @@ class FileStore:
     """`<root>/<file_id>/{data/<name>,meta.json}`；meta.json 存在才表示文件存在。"""
     def __init__(self, root: Path, *, pending_ttl_seconds: int = 900, max_pending: int = 256) -> None:
         self.root = root.resolve()
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o755)
+        _chmod_best_effort(self.root, 0o755)
+        self.store_id: str = self._ensure_store_id()
         self._inflight, self._lock, self.extract_lock = set(), Lock(), KeyedLock()
         self._pending_ttl_seconds, self._max_pending, self._detected = pending_ttl_seconds, max_pending, {}
         self._sweep_stale_pending()
+    def _ensure_store_id(self) -> str:
+        sentinel = self.root / _STORE_ID_FILE
+        if sentinel.is_file():
+            try:
+                existing = sentinel.read_text(encoding="utf-8").strip()
+            except OSError:
+                existing = ""
+            if existing:
+                _chmod_best_effort(sentinel, 0o644)
+                return existing
+        sid = uuid4().hex
+        try:
+            fd = os.open(sentinel, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                existing = sentinel.read_text(encoding="utf-8").strip()
+            except OSError:
+                existing = ""
+            if existing:
+                _chmod_best_effort(sentinel, 0o644)
+                return existing
+            tmp = self.root / f"{_STORE_ID_FILE}.{uuid4().hex}.tmp"
+            try:
+                with tmp.open("wb") as stream:
+                    stream.write(f"{sid}\n".encode("utf-8"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                _chmod_best_effort(tmp, 0o644)
+                os.replace(tmp, sentinel)
+                _chmod_best_effort(sentinel, 0o644)
+                _fsync_directory(self.root)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return sid
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(f"{sid}\n".encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            sentinel.unlink(missing_ok=True)
+            raise
+        _chmod_best_effort(sentinel, 0o644)
+        _fsync_directory(self.root)
+        return sid
     def extract_lock_for(self, file_id: str, member: str | None = None) -> AbstractContextManager[None]:
         return self.extract_lock.for_key((file_id, member) if member is not None else file_id)
     def _sweep_stale_pending(self) -> int:
@@ -162,6 +214,8 @@ class FileStore:
         for d in self.root.iterdir():
             if d.name.startswith(".deleting-"):
                 shutil.rmtree(d, ignore_errors=True)
+                continue
+            if not d.is_dir():
                 continue
             pending = d / "pending.json"
             if (d / "meta.json").exists() or not pending.exists():
@@ -211,7 +265,8 @@ class FileStore:
             raise FileStoreError(f"待上传槽位已达上限 {self._max_pending}；请先完成或删除未完成的上传")
         file_id = FileId(uuid4().hex)
         directory = self.root / file_id
-        directory.mkdir(mode=0o700)
+        directory.mkdir(mode=0o755)
+        _chmod_best_effort(directory, 0o755)
         _write_json_atomically(directory / "pending.json", {"name": sanitize_name(name)})
         return file_id
     def get(self, file_id: str) -> StoredFile:
@@ -233,6 +288,8 @@ class FileStore:
     def list(self) -> list[StoredFile]:
         found: list[StoredFile] = []
         for entry in self.root.iterdir():
+            if entry.name.startswith("."):
+                continue
             try:
                 found.append(self.get(entry.name))
             except FileStoreError:
@@ -295,10 +352,15 @@ class FileStore:
     @staticmethod
     def _publish(directory: Path, stored: StoredFile) -> None:
         data = directory / _DATA_DIRECTORY
-        data.mkdir(mode=0o700, exist_ok=True)
-        os.replace(directory / "blob.partial", data / stored.name)
+        data.mkdir(mode=0o755, exist_ok=True)
+        _chmod_best_effort(data, 0o755)
+        blob = data / stored.name
+        os.replace(directory / "blob.partial", blob)
+        _chmod_best_effort(blob, 0o644)
         _fsync_directory(data)
-        _write_json_atomically(directory / "meta.json", stored.to_json())
+        meta = directory / "meta.json"
+        _write_json_atomically(meta, stored.to_json())
+        _chmod_best_effort(meta, 0o644)
         (directory / "pending.json").unlink(missing_ok=True)
     def add_export(
         self, name: str, writer: Callable[[BinaryIO], None], *,
@@ -306,7 +368,8 @@ class FileStore:
     ) -> StoredFile:
         file_id = FileId(uuid4().hex)
         directory = self.root / file_id
-        directory.mkdir(mode=0o700)
+        directory.mkdir(mode=0o755)
+        _chmod_best_effort(directory, 0o755)
         try:
             digest, partial = sha256(), directory / "blob.partial"
             with partial.open("wb") as stream:

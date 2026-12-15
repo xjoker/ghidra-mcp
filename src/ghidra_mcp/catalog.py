@@ -119,7 +119,13 @@ def build_internal_registry(
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
     if _plugin_active(unidbg_plugin):
         po = registry.get("program_open")
-        register_unidbg_plugin_tools(registry, workspace, unidbg_plugin, file_store=transfer.store, program_open=po.handler if po is not None else None, program_locks=program_locks)
+        register_unidbg_plugin_tools(
+            registry, workspace, unidbg_plugin,
+            file_store=transfer.store,
+            program_open=po.handler if po is not None else None,
+            program_locks=program_locks,
+            symexec_plugin=symexec_plugin if _plugin_active(symexec_plugin) else None,
+        )
     if _plugin_active(jadx_plugin):
         register_jadx_plugin_tools(registry, plugin=jadx_plugin, file_store=transfer.store, workspace=workspace)
     if _plugin_active(symexec_plugin):

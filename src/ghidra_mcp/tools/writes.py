@@ -574,15 +574,61 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             if callable(save_rename) else (lambda: workspace.save(program_id))
         )
 
-    def function_rename(program_id: str, address: str, name: str) -> dict[str, str]:
+    def function_rename(
+        program_id: str,
+        address: str,
+        name: str,
+        create_if_missing: bool = True,
+    ) -> dict[str, Any]:
         api = workspace.get(program_id)
-        if (function := api.getFunctionContaining(_address(api, address))) is None:
-            raise ToolInputError(f"地址未包含在函数中：{address}")
-        old_name, new_name, entry_point = str(function.getName()), _name(name), str(function.getEntryPoint())
-        with program_transaction(api.getCurrentProgram(), "Rename function", persist=_persist_rename(program_id, entry_point, old_name, new_name, True)):
-            function.setName(new_name, _user_defined_source())
+        program = api.getCurrentProgram()
+        resolved = _address(api, address)
+        new_name = _name(name)
+        function = api.getFunctionContaining(resolved)
+        is_thumb, aligned_off = False, _address_offset(resolved)
+        if function is None:
+            if not create_if_missing:
+                raise ToolInputError(
+                    f"地址未包含在函数中：{address}（如需在此处自动创建函数并命名，请传 create_if_missing=True）"
+                )
+            raw_off = aligned_off
+            is_thumb = _is_arm32_thumb_target(program) and raw_off is not None and (raw_off & 1) == 1
+            aligned_off = (raw_off & ~1) if (is_thumb and raw_off is not None) else raw_off
+            if is_thumb and aligned_off is not None:
+                resolved = _align_thumb_address(api, program, resolved, aligned_off)
+                function = api.getFunctionContaining(resolved)
+        if function is not None:
+            old_name, entry_point = str(function.getName()), str(function.getEntryPoint())
+            with program_transaction(
+                program,
+                "Rename function",
+                persist=_persist_rename(program_id, entry_point, old_name, new_name, True),
+            ):
+                function.setName(new_name, _user_defined_source())
+            _gen_bump(program_id)
+            return {"entry_point": entry_point, "old_name": old_name, "name": new_name}
+
+        _validate_function_create_target(program, resolved, address, thumb_mode=is_thumb)
+        created_metas: list[dict[str, Any]] = []
+        created_out: dict[str, Any] = {}
+        with program_transaction(
+            program,
+            "Create and rename function",
+            persist=lambda: _persist_created_fns(program_id, created_metas, defer_save=False),
+        ):
+            meta, created_out = _create_fn_in_tx(api, program, resolved, new_name, address, is_thumb, aligned_off)
+            created_metas.append(meta)
         _gen_bump(program_id)
-        return {"entry_point": entry_point, "old_name": old_name, "name": new_name}
+        out: dict[str, Any] = {
+            "entry_point": created_out["entry_point"],
+            "old_name": None,
+            "name": created_out["name"],
+            "created_function": True,
+        }
+        if "isa_mode" in created_out:
+            out["isa_mode"] = created_out["isa_mode"]
+            out["interworking_address"] = created_out["interworking_address"]
+        return out
 
     def symbol_rename(program_id: str, address: str, name: str) -> dict[str, str]:
         api = workspace.get(program_id)
@@ -595,14 +641,30 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         _gen_bump(program_id)
         return {"address": sym_addr, "old_name": old_name, "name": new_name}
 
-    def comment_set(program_id: str, address: str, kind: str, text: str | None) -> dict[str, str | None]:
+    _valid_comment_kinds = frozenset({"eol", "pre", "post", "plate", "repeatable"})
+
+    def comment_set(
+        program_id: str,
+        address: str,
+        kind: str = "plate",
+        text: str | None = None,
+        *,
+        comment: str | None = None,
+    ) -> dict[str, str | None]:
+        eff_text = text if text is not None else comment
+        raw_kind = str(kind)
+        if eff_text is None and raw_kind.strip().lower() not in _valid_comment_kinds:
+            eff_text = raw_kind
+            normalized_kind = "plate"
+        else:
+            normalized_kind = raw_kind.strip().lower()
         api = workspace.get(program_id)
-        resolved, program, normalized_kind = _address(api, address), api.getCurrentProgram(), kind.lower()
+        resolved, program = _address(api, address), api.getCurrentProgram()
         comment_type = _comment_type(normalized_kind)
         with program_transaction(program, "Set comment", persist=lambda: _save_program(workspace, program_id, preserve_search_index=True, preserve_memory_mirror=True, preserve_decompilers=True)):
-            program.getListing().setComment(resolved, comment_type, text)
+            program.getListing().setComment(resolved, comment_type, eff_text)
         _gen_bump(program_id)
-        return {"address": str(resolved), "kind": normalized_kind, "text": text}
+        return {"address": str(resolved), "kind": normalized_kind, "text": eff_text}
 
     def _existing_fn_response(
         existing: Any, address: str, name: str | None, *, is_thumb: bool, aligned_off: int | None
@@ -1395,9 +1457,9 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         }
 
     for definition in (
-        ToolDefinition("function_rename", "重命名包含指定地址的函数。\n\n输入输出与副作用：输入程序会话、函数内地址和新名称；返回入口与新旧名称；在单个 Ghidra 事务中修改并在失败时回滚。\n\n何时使用：已确认函数语义后赋予稳定名称；只需改非函数标签时改用 symbol_rename。\n", function_rename),
+        ToolDefinition("function_rename", "重命名包含指定地址的函数（若地址位于可执行代码区但尚未建函数，默认 create_if_missing=True 自动建函数并命名）。\n\n输入输出与副作用：输入程序会话、函数内或入口地址、新名称与可选 create_if_missing（默认 True）；返回入口与新旧名称（自动建函数时额外返回 created_function=True）；在单个 Ghidra 事务中修改并在失败时回滚。\n\n何时使用：已确认函数语义后赋予稳定名称；只需改非函数标签时改用 symbol_rename。\n", function_rename),
         ToolDefinition("symbol_rename", "重命名指定地址的主符号。\n\n输入输出与副作用：输入程序会话、符号地址和新名称；返回地址与新旧名称；在单个事务中修改并在失败时回滚。\n\n何时使用：修改标签、数据或外部符号名称；目标是函数语义名称时优先使用 function_rename。\n", symbol_rename),
-        ToolDefinition("comment_set", "设置或删除指定地址的一类注释。\n\n输入输出与副作用：输入程序会话、地址、注释类型和文本；返回写入内容，text 为 null 时删除；事务失败自动回滚。\n\n何时使用：保存可验证分析结论；重命名实体时改用 function_rename 或 symbol_rename。\n", comment_set),
+        ToolDefinition("comment_set", "设置或删除指定地址的一类注释。\n\n输入输出与副作用：输入程序会话、地址、可选注释类型 kind（默认 plate，可选 eol/pre/post/plate/repeatable）和文本 text（或别名 comment）；返回写入内容，text 为 null 时删除；事务失败自动回滚。\n\n何时使用：保存可验证分析结论；重命名实体时改用 function_rename 或 symbol_rename。\n", comment_set),
         ToolDefinition("function_create", "在尚无函数的入口地址创建单个或批量函数（name 可选，留空时自动生成 FUN_<addr>）。\n\n输入输出与副作用：输入程序会话、单个入口 address（及可选 name）或批量 addresses 列表（支持地址字符串或 {address, name} 项，也可将列表直接传给 address，可选 names 列表/字典）；单个模式返回新函数名称与入口，批量模式在单次写锁、单个事务与单次 save() 内完成并返回 {ok, created_count, failed_count, results}；持久化失败自动原子回滚。\n\n何时使用：分析遗漏但已确认代码入口（或需一次性批量恢复多个未建函数）时调用；入口已有函数时改用 function_rename。\n", function_create),
         ToolDefinition("function_delete", "删除入口地址精确匹配的函数定义。\n\n输入输出与副作用：输入程序会话和函数入口；返回删除的入口；事务失败自动回滚，不删除底层字节。\n\n何时使用：确认函数定义错误或误识别时调用；仅需改名时不要删除，改用 function_rename。\n", function_delete),
         ToolDefinition("function_body_add", "向入口地址精确匹配的函数体添加一个已确认的地址范围。\n\n输入输出与副作用：输入程序会话、函数入口和闭区间起止地址；返回新增范围及修改前后的完整函数体范围；在单个事务中修改并保存，范围与其他函数重叠时由 Ghidra 拒绝并回滚。\n\n何时使用：已用控制流证据确认 detached continuation 属于目标函数时调用；归属尚不确定时先用 function_get，不得凭邻近地址猜测。\n", function_body_add),

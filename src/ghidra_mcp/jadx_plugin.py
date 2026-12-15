@@ -830,7 +830,13 @@ class JadxPlugin:
                 sticky.last_used_ts = self._clock()
                 return self._already_loaded_resp(sticky, path)
 
-        eff_wait = DEFAULT_LOAD_WAIT_SECONDS if wait_seconds is None else max(0.05, float(wait_seconds))
+        explicit_wait = wait_seconds is not None or timeout_seconds is not None
+        if wait_seconds is not None:
+            eff_wait = max(0.05, min(float(wait_seconds), MAX_TIMEOUT_SECONDS))
+        elif timeout_seconds is not None:
+            eff_wait = max(0.05, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
+        else:
+            eff_wait = DEFAULT_LOAD_WAIT_SECONDS
         sf_key, loop = f"{norm_mode}:{norm_sha or path}", asyncio.get_running_loop()
 
         def _warm_resp(
@@ -851,7 +857,7 @@ class JadxPlugin:
         with self._lock:
             existing = self._inflight_loads.get(sf_key)
         if existing is not None and not existing.task.done() and existing.task.get_loop() is loop:
-            if not wait_ready or existing.initial_wait_elapsed:
+            if not wait_ready or (existing.initial_wait_elapsed and not explicit_wait):
                 return _warm_resp(
                     existing.slot, existing.load_token, detail=existing.last_health, ok=not wait_ready
                 )
@@ -866,6 +872,15 @@ class JadxPlugin:
             if pending is not None:
                 if not wait_ready:
                     return _warm_resp(pending, pending.pending_load_token, ok=True)
+                if explicit_wait:
+                    outcome, health = await self._poll_load_ready(
+                        pending, wait_seconds=eff_wait,
+                        expected_path=path, expected_sha256=norm_sha,
+                    )
+                    return self._handle_poll_outcome(
+                        pending, outcome, health, norm_sha=norm_sha, path=path,
+                        mode="replace", load_token=pending.pending_load_token,
+                    )
                 return await self._probe_pending_slot_once(pending, path=path, norm_sha=norm_sha)
 
         if not wait_ready:
@@ -1243,7 +1258,8 @@ class JadxPlugin:
                             raise JadxInstanceError(
                                 f"APK ({norm_sha[:12]}) 未在任何健康 Delamain 实例加载，请先调用 load 或提供 auto_load_path"
                             )
-                        rem_load = max(0.05, min(DEFAULT_LOAD_WAIT_SECONDS, req_deadline - time.monotonic()))
+                        load_cap = eff_to if timeout_seconds is not None else DEFAULT_LOAD_WAIT_SECONDS
+                        rem_load = max(0.05, min(load_cap, req_deadline - time.monotonic()))
                         load_res = await self._load_file_impl(
                             auto_load_path, sha256=norm_sha, wait_ready=True,
                             wait_seconds=rem_load, _client_name=_client_name,

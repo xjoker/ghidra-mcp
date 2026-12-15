@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 import contextvars
 from functools import partial, wraps
 from hashlib import sha256
@@ -14,6 +14,7 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -38,7 +39,7 @@ from .audit_log import (
 )
 from .concurrency import ProgramLocks
 from .dashboard import collect_dashboard_snapshot, render_dashboard_html
-from .feedback import FeedbackStore, get_active_feedback_store
+from .feedback import FeedbackStore, get_active_feedback_store, is_empty_decompile_result
 from .files import FileTransfer
 from .hardware import current_hardware_profile
 from .observability import (
@@ -94,6 +95,40 @@ _STREAK_NUDGE_THRESHOLD, _STREAK_FALLBACK_WINDOW_SECONDS = 4, 60.0
 _STREAK_NUDGE_TOOLS = frozenset({"decompile", "inspect"})
 _EXPLICIT_CLIENT_NAME_HEADERS = ("x-mcp-client-name", "x-client-name", "mcp-client-name")
 _HEALTH_200_ACCESS_RE = re.compile(r'"GET /health(?:\?[^\s"]*)? HTTP/[0-9.]+" 200(?:\b|$)')
+_SAFE_PARAM_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
+DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 3600.0
+DEFAULT_KEEPALIVE_INTERVAL_SECONDS = 15.0
+_UNSET = object()
+
+
+def _resolve_session_idle_timeout() -> float | None:
+    raw = (
+        os.environ.get("GHIDRA_MCP_SESSION_IDLE_TIMEOUT")
+        or os.environ.get("GHIDRA_MCP_SESSION_IDLE_TIMEOUT_SECONDS")
+        or ""
+    ).strip()
+    if not raw:
+        return DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
+    if raw.lower() in {"none", "off", "false", "0"}:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
+    return val if (math.isfinite(val) and val > 0.0) else DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
+
+
+def _keepalive_interval_seconds() -> float:
+    raw = os.environ.get("GHIDRA_MCP_KEEPALIVE_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_KEEPALIVE_INTERVAL_SECONDS
+    if raw.lower() in {"none", "off", "false", "0"}:
+        return 0.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_KEEPALIVE_INTERVAL_SECONDS
+    return val if (math.isfinite(val) and val > 0.0) else 0.0
 
 
 class _HealthAccessLogFilter(logging.Filter):
@@ -387,7 +422,7 @@ async def _run_holding_turn(
     wait_ms, t_run = (monotonic() - t_enter) * 1000.0, monotonic()
     try:
         if program_guard is not None:
-            program_guard(program_id)
+            await asyncio.to_thread(program_guard, program_id)
         future = executor.submit(tool.handler, *args, **kwargs)
     except BaseException:
         release(program_id)
@@ -497,7 +532,23 @@ def _validate_handler_kwargs(tool: ToolDefinition, call_kwargs: Mapping[str, Any
     try:
         sig.bind_partial(**call_kwargs)
     except TypeError as exc:
-        raise ToolInputError("调用包含工具不支持的参数，请检查参数名或先调用 help 查看可用参数") from exc
+        allowed = sorted(
+            p.name for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        unknown = sorted(
+            str(k) for k in call_kwargs
+            if k not in sig.parameters and _SAFE_PARAM_NAME_RE.fullmatch(str(k))
+        )
+        available = ", ".join(allowed) if allowed else "无"
+        if unknown:
+            value = ", ".join(unknown)
+            raise ToolInputError(
+                f"调用包含工具不支持的参数（{value}）；允许的参数：{available}，请检查参数名或先调用 help 查看可用参数"
+            ) from exc
+        raise ToolInputError(
+            f"调用包含工具不支持的参数；允许的参数：{available}，请检查参数名或先调用 help 查看可用参数"
+        ) from exc
 
 
 class InternalToolRunner:
@@ -628,7 +679,7 @@ class InternalToolRunner:
             program_id, guard, busy_bypass = _program_id_argument(tool, (), call_kwargs), self._program_guard, False
             if guard is not None:
                 try:
-                    guard(program_id)
+                    await asyncio.to_thread(guard, program_id)
                 except ProgramBusyError:
                     if not _can_bypass_program_busy(tool, (), call_kwargs):
                         raise
@@ -671,6 +722,7 @@ def build_server_instructions(
     *, triage_enabled: bool = False, unidbg_enabled: bool = False, jadx_enabled: bool = False,
     symexec_enabled: bool = False, dotnet_enabled: bool = False, wasm_enabled: bool = False,
     wasm_plugin: Any | None = None, js_enabled: bool = False, js_plugin: Any | None = None,
+    feedback_enabled: bool = True,
 ) -> str:
     """面向所有 MCP 客户端的 AI-Native 逆向工作流指南。"""
     triage_block = (
@@ -689,6 +741,10 @@ def build_server_instructions(
             (_plugin_flag(js_enabled, js_plugin), "- **JS/JSVMP 反混淆与动态分析（analyze[engine='js'] / js.*）**：分析混淆 JS 或 JSVMP 脚本时，用 `file_id`、`code` 或 `args.js_base64` 指定脚本，可调用 `analyze(engine='js', action='inspect'|'simplify'|'deobfuscate'|'detect_vmp'|'env_probe'|'trace'|'batch_oracle'|'status'|'help')` 或在 `ghidra_exec` 中使用 `js.*`（`js.inspect` / `js.simplify` / `js.deobfuscate` / `js.detect_vmp` / `js.env_probe` / `js.trace` / `js.batch_oracle`）进行锁外 AST 化简、环境探测与有界轨迹分析。\n"),
         ) if active
     )
+    feedback_line = (
+        "\n- **平台缺陷反馈（feedback）**：遇到平台 bug、超时、空结果或工具摩擦时，调用 `feedback(category, summary)` 上报（服务端自动附带最近调用与 request_id）。"
+        if feedback_enabled else ""
+    )
     return (
         "ghidra-mcp AI-Native 逆向工作流：\n"
         "- **标准链路**：`workspace`（上传/查看文件包、打开并分析程序；重启后可 `workspace(action='list', args={'include_restorable': True})` 恢复）→ 找加密/反调试/硬编码先用 `inspect(kind='security_scan')`（零拷贝毫秒级扫描），查导入 API 调用方先用 `inspect(kind='call_graph')`，再按需 `search` / `inspect` / `decompile`。\n"
@@ -696,6 +752,7 @@ def build_server_instructions(
         "- **代码模式并发（ghidra_exec + parallel）**：多地址反编译/内存读/扫描优先在 `ghidra_exec` 内用 `parallel(fn, items, max_workers=8)` 释放服务端 32 路并发能力，避免串行 for 循环。\n"
         "- **团队复利写回（edit）**：一旦确认关键 `FUN_` 函数职责或结构体偏移，及时用 `edit`（`function_rename` / `data_type_define` / `function_signature`）写回 Ghidra，后续全员 `decompile` 自动获得清晰符号与字段名。\n"
         "- **自描述帮助**：不确定子动作参数时，对任意门面工具传 `action='help'` / `kind='help'` / `engine='help'`，或调用 `ghidra_exec(code='help()')` 查看精确签名。"
+        f"{feedback_line}"
     )
 
 
@@ -831,7 +888,7 @@ def _async_handler(
         program_id = _program_id_argument(tool, args, kwargs)
         if program_guard is not None:
             try:
-                program_guard(program_id)
+                await asyncio.to_thread(program_guard, program_id)
             except ProgramBusyError:
                 if _can_bypass_program_busy(tool, args, kwargs):
                     return await _run_bypass(control_executor, args, kwargs)
@@ -863,23 +920,34 @@ def _async_handler(
                                 root_span.set_attribute("error.type", getattr(reported, "original_error_type", None) or type(reported).__name__)
                             except Exception:
                                 pass
-                        _record_tool_outcome(
+                        await asyncio.to_thread(
+                            _record_tool_outcome,
                             recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
                             bound_args=bound_args, status="error", eff_wait=scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0,
                             run_ms=elapsed_ms, total_ms=elapsed_ms, core_ms=scope.core_ms, enrich_ms=scope.enrich_ms,
                             timings=scope.to_timings_dict(), trace_id=trace_id, audit_call_id=audit_call_id, client_name=client_name, error=reported,
                         )
+                        fb_hint: str | None = None
                         if fb_store is not None and fb_store.enabled:
                             ctx_sid = current_audit_context().get("mcp_session_id")
                             pid = bound_args.get("program_id") if isinstance(bound_args, Mapping) else None
-                            fb_store.observe_tool_call(
-                                tool=tool_name, status="error", call_id=audit_call_id or None, trace_id=trace_id,
+                            raw_hint = fb_store.observe_tool_call(
+                                tool=tool_name, status="error", is_error=True, call_id=audit_call_id or None, trace_id=trace_id,
                                 session_id=ctx_sid if isinstance(ctx_sid, str) and ctx_sid else None,
                                 client_name=client_name,
                                 error_type=getattr(reported, "original_error_type", None) or type(reported).__name__,
                                 error_message=str(reported),
                                 latency_ms=elapsed_ms, program_id=pid if isinstance(pid, str) else None,
+                                can_deliver_hint=True,
                             )
+                            if raw_hint and not _shows_host_path(raw_hint, host_paths):
+                                fb_hint = raw_hint
+                        if fb_hint:
+                            orig_type = getattr(reported, "original_error_type", None) or type(reported).__name__
+                            raise _ClientSafeToolError(
+                                f"{reported}\n[feedback_hint] {fb_hint}",
+                                original_error_type=orig_type,
+                            ) from error
                         if replacement is None:
                             raise
                         raise replacement from error
@@ -896,7 +964,8 @@ def _async_handler(
                     timings = scope.to_timings_dict()
                     timings.setdefault("lock_wait_ms", round(eff_wait, 2))
                     timings.setdefault("core_ms", round(eff_core, 2))
-                    _record_tool_outcome(
+                    await asyncio.to_thread(
+                        _record_tool_outcome,
                         recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
                         bound_args=bound_args, status="ok", eff_wait=eff_wait, run_ms=run_ms, total_ms=(monotonic() - t_start) * 1000.0,
                         core_ms=eff_core, enrich_ms=scope.enrich_ms, timings=timings, trace_id=trace_id,
@@ -908,21 +977,19 @@ def _async_handler(
                         eff_status = "error" if ce != "ok" else "ok"
                         err_type = str(result.get("status") or "tool_error") if (eff_status != "ok" and isinstance(result, Mapping)) else None
                         err_msg = str(result.get("error") or result.get("message") or "") if (eff_status != "ok" and isinstance(result, Mapping)) else None
-                        empty_decomp = (
-                            tool_name == "decompile"
-                            and isinstance(result, Mapping)
-                            and result.get("ok") is not False
-                            and not (result.get("c_code") or result.get("decompiled") or result.get("code") or result.get("results") or result.get("items"))
-                        )
+                        empty_decomp = tool_name == "decompile" and is_empty_decompile_result(result)
+                        can_deliver = isinstance(result, dict) and "feedback_hint" not in result
                         pid = bound_args.get("program_id") if isinstance(bound_args, Mapping) else None
                         fb_hint = fb_store.observe_tool_call(
-                            tool=tool_name, status=eff_status, call_id=audit_call_id or None, trace_id=trace_id,
+                            tool=tool_name, status=eff_status, is_error=(eff_status != "ok"),
+                            call_id=audit_call_id or None, trace_id=trace_id,
                             session_id=ctx_sid if isinstance(ctx_sid, str) and ctx_sid else None,
                             client_name=client_name, error_type=err_type, error_message=err_msg,
                             analysis_status=ca, latency_ms=(monotonic() - t_start) * 1000.0,
                             program_id=pid if isinstance(pid, str) else None, empty_decompile=empty_decomp,
+                            can_deliver_hint=can_deliver,
                         )
-                        if fb_hint and isinstance(result, dict) and "feedback_hint" not in result:
+                        if fb_hint and can_deliver and not _shows_host_path(fb_hint, host_paths):
                             result = {**result, "feedback_hint": fb_hint}
                     if streak_tracker is not None:
                         sid = current_audit_context().get("mcp_session_id")
@@ -1107,20 +1174,162 @@ def _normalize_tool_arguments(name: str, tool: Any, arguments: Mapping[str, Any]
     raise ToolInputError(f"工具 {name} 收到未知顶层参数：{value}；允许的参数：{available}")
 
 
+class _SessionActivityTracker:
+    """Tracks active in-flight tool calls per MCP session and prevents mid-call idle eviction."""
+
+    def __init__(self, app_ref: FastMCP) -> None:
+        self._app = app_ref
+        self._lock = Lock()
+        self._active_counts: dict[str, int] = {}
+
+    def _transport_for(self, session_id: str) -> Any | None:
+        mgr = getattr(self._app, "_session_manager", None)
+        instances = getattr(mgr, "_server_instances", None)
+        return instances.get(session_id) if isinstance(instances, Mapping) else None
+
+    def active_count(self, session_id: str | None) -> int:
+        if not session_id:
+            return 0
+        with self._lock:
+            return self._active_counts.get(session_id, 0)
+
+    def touch_active(self, session_id: str | None) -> bool:
+        """Pin transport idle_scope.deadline to inf while the session has active work."""
+        if not session_id:
+            return False
+        transport = self._transport_for(session_id)
+        if transport is None:
+            return False
+        idle_scope = getattr(transport, "idle_scope", None)
+        if idle_scope is None or getattr(idle_scope, "cancel_called", False):
+            return False
+        try:
+            idle_scope.deadline = math.inf
+            return True
+        except Exception:
+            return False
+
+    def enter(self, session_id: str | None) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._active_counts[session_id] = self._active_counts.get(session_id, 0) + 1
+        self.touch_active(session_id)
+
+    def exit(self, session_id: str | None) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            remaining = self._active_counts.get(session_id, 0) - 1
+            if remaining > 0:
+                self._active_counts[session_id] = remaining
+            else:
+                self._active_counts.pop(session_id, None)
+                remaining = 0
+        transport = self._transport_for(session_id)
+        if transport is None:
+            return
+        idle_scope = getattr(transport, "idle_scope", None)
+        if idle_scope is None or getattr(idle_scope, "cancel_called", False):
+            return
+        try:
+            if remaining > 0 or getattr(transport, "_requests_in_flight", 0) > 0:
+                idle_scope.deadline = math.inf
+            else:
+                idle_timeout = getattr(transport, "_idle_timeout", None)
+                if isinstance(idle_timeout, (int, float)) and math.isfinite(idle_timeout) and idle_timeout > 0:
+                    import anyio
+
+                    idle_scope.deadline = anyio.current_time() + float(idle_timeout)
+        except Exception:
+            pass
+
+
+async def _keepalive_loop(
+    context: Any,
+    tool_name: str,
+    session_id: str | None,
+    activity_tracker: _SessionActivityTracker | None,
+    interval: float,
+) -> None:
+    if interval <= 0.0:
+        return
+    started = monotonic()
+    rc = _safe_getattr(context, "request_context")
+    session = getattr(rc, "session", None) if rc is not None else None
+    raw_req_id = getattr(rc, "request_id", None) if rc is not None else None
+    req_id = str(raw_req_id) if raw_req_id is not None else None
+    meta = getattr(rc, "meta", None) if rc is not None else None
+    progress_token = getattr(meta, "progressToken", None) if meta is not None else None
+    tick = 0
+    while True:
+        await asyncio.sleep(interval)
+        tick += 1
+        elapsed = monotonic() - started
+        if activity_tracker is not None and session_id:
+            activity_tracker.touch_active(session_id)
+        if session is None:
+            continue
+        try:
+            if progress_token is not None and callable(getattr(session, "send_progress_notification", None)):
+                await session.send_progress_notification(
+                    progress_token=progress_token,
+                    progress=float(tick),
+                    total=None,
+                    message=f"{tool_name} running ({elapsed:.0f}s)",
+                    related_request_id=req_id,
+                )
+            elif req_id is not None and callable(getattr(session, "send_log_message", None)):
+                await session.send_log_message(
+                    level="debug",
+                    data=f"{tool_name} running ({elapsed:.0f}s)",
+                    logger="ghidra-mcp.keepalive",
+                    related_request_id=req_id,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.debug("keepalive notification skipped for tool %s", tool_name, exc_info=True)
+
+
 class _GhidraFastMCP(FastMCP):
-    """FastMCP subclass preserving JSON arrays for lists and structuredContent for dicts."""
+    """FastMCP subclass preserving JSON arrays for lists, structuredContent for dicts, and long-call keepalive."""
+
+    def __init__(self, *args: Any, keepalive_interval_seconds: float | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._activity_tracker = _SessionActivityTracker(self)
+        self._keepalive_interval_seconds = keepalive_interval_seconds
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         context, tool, audit_ctx = self.get_context(), self._tool_manager.get_tool(name), current_audit_context()
         ctx_sid = None if audit_ctx.get("mcp_session_id") else _extract_context_session_id(context)
+        eff_sid = (audit_ctx.get("mcp_session_id") if isinstance(audit_ctx.get("mcp_session_id"), str) else None) or ctx_sid
         ctx_client = None if audit_ctx.get("client_name") else _extract_context_client_name(context)
         req_tool = name.strip() if isinstance(name, str) and name.strip() and name.strip() != "?" else None
         http_ctx = audit_http_context(mcp_session_id=ctx_sid, client_name=ctx_client, tool=req_tool) if (ctx_sid or ctx_client or req_tool) else nullcontext()
-        with http_ctx:
-            if tool is None:
-                return await self._tool_manager.call_tool(name, arguments, context=context, convert_result=True)
-            normalized = _normalize_tool_arguments(name, tool, arguments)
-            return _convert_mcp_tool_result(tool, await tool.run(normalized, context=context, convert_result=False))
+        interval = (
+            float(self._keepalive_interval_seconds)
+            if self._keepalive_interval_seconds is not None
+            else _keepalive_interval_seconds()
+        )
+        self._activity_tracker.enter(eff_sid)
+        keepalive_task = (
+            asyncio.create_task(_keepalive_loop(context, req_tool or str(name), eff_sid, self._activity_tracker, interval))
+            if interval > 0.0
+            else None
+        )
+        try:
+            with http_ctx:
+                if tool is None:
+                    return await self._tool_manager.call_tool(name, arguments, context=context, convert_result=True)
+                normalized = _normalize_tool_arguments(name, tool, arguments)
+                return _convert_mcp_tool_result(tool, await tool.run(normalized, context=context, convert_result=False))
+        finally:
+            if keepalive_task is not None:
+                keepalive_task.cancel()
+                with suppress(BaseException):
+                    await keepalive_task
+            self._activity_tracker.exit(eff_sid)
 
 
 def create_mcp_app(
@@ -1135,6 +1344,7 @@ def create_mcp_app(
     triage_enabled: bool = False, unidbg_enabled: bool = False, jadx_enabled: bool = False,
     symexec_enabled: bool = False, dotnet_enabled: bool = False, wasm_enabled: bool = False,
     wasm_plugin: Any | None = None, js_enabled: bool = False, js_plugin: Any | None = None,
+    session_idle_timeout: Any = _UNSET, keepalive_interval_seconds: float | None = None,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。"""
     auth, verifier = None, None
@@ -1144,14 +1354,19 @@ def create_mcp_app(
         base_url = public_url.rstrip("/")
         auth = AuthSettings(issuer_url=base_url, resource_server_url=f"{base_url}/mcp", required_scopes=["mcp"], validate_token_resource=False)
         verifier = StaticTokenVerifier(auth_token)
+    eff_idle_timeout = _resolve_session_idle_timeout() if session_idle_timeout is _UNSET else session_idle_timeout
+    feedback_on = True if feedback_store is None else bool(feedback_store.enabled)
     app = _GhidraFastMCP(
         "ghidra-mcp",
         instructions=_select_server_instructions(
             instructions, triage_enabled=triage_enabled, unidbg_enabled=unidbg_enabled, jadx_enabled=jadx_enabled,
             symexec_enabled=symexec_enabled, dotnet_enabled=dotnet_enabled,
             wasm_enabled=_plugin_flag(wasm_enabled, wasm_plugin), js_enabled=_plugin_flag(js_enabled, js_plugin),
+            feedback_enabled=feedback_on,
         ),
         host=host, port=port, auth=auth, token_verifier=verifier,
+        session_idle_timeout=eff_idle_timeout,
+        keepalive_interval_seconds=keepalive_interval_seconds,
     )
     register_prompts(app, triage_enabled=triage_enabled, unidbg_enabled=unidbg_enabled, jadx_enabled=jadx_enabled, symexec_enabled=symexec_enabled)
     if program_guard is not None and program_locks is None:
@@ -1183,7 +1398,8 @@ def create_mcp_app(
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
         if request.query_params.get("verbose") == "1" and cache_stats_provider is not None:
-            return JSONResponse({**health_payload, "caches": cache_stats_provider()})
+            caches = await asyncio.to_thread(cache_stats_provider)
+            return JSONResponse({**health_payload, "caches": caches})
         return JSONResponse(health_payload)
 
     @app.custom_route("/metrics", methods=["GET"], include_in_schema=False)
@@ -1191,7 +1407,7 @@ def create_mcp_app(
         obs = observability if observability is not None else get_active_observability()
         if obs is None or not obs.enabled:
             return Response(status_code=404)
-        payload, content_type = obs.render_metrics()
+        payload, content_type = await asyncio.to_thread(obs.render_metrics)
         return Response(content=payload, media_type=content_type)
 
     async def _dashboard_ui(_request: Request) -> Response:
@@ -1282,8 +1498,14 @@ def create_mcp_app(
                     elif lk in _explicit_hdr_bytes and cname is None:
                         cname = (hv.decode("latin-1", errors="ignore").strip() or "")[:128] or None
                 if sid or cname:
-                    with audit_http_context(mcp_session_id=sid, client_name=cname):
-                        return await starlette_app(scope, receive, send)
+                    if sid:
+                        app._activity_tracker.touch_active(sid)
+                    try:
+                        with audit_http_context(mcp_session_id=sid, client_name=cname):
+                            return await starlette_app(scope, receive, send)
+                    finally:
+                        if sid and app._activity_tracker.active_count(sid) > 0:
+                            app._activity_tracker.touch_active(sid)
             return await starlette_app(scope, receive, send)
 
         return _audit_session_middleware

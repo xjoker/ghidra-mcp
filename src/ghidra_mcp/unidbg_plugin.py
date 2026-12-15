@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_FILES_MOUNT, MAX_TIMEOUT_SECONDS = "/files", 120.0
 DEFAULT_QUARANTINE_CRASH_THRESHOLD, DEFAULT_QUARANTINE_SECONDS = 2, 3600.0
 DEFAULT_CACHE_TTL_SECONDS, DEFAULT_CACHE_MAX_ENTRIES, CLIENT_TIMEOUT_MARGIN_SECONDS = 60.0, 128, 5.0
+DEFAULT_TIMEOUT_COOLDOWN_SECONDS, DEFAULT_ZOMBIE_PROBE_TIMEOUT_SECONDS = 5.0, 1.0
 DEGRADED_REASON_BACKEND_FALLBACK = "backend_fallback_dynarmic_to_unicorn2"
 _SAFE_RULE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _CRASH_STATUSES = frozenset({"crash", "segfault", "sigsegv", "worker_crash", "oom"})
@@ -41,6 +43,9 @@ _CONN_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, OSE
 
 class UnidbgError(RuntimeError):
     """unidbg sidecar 调用错误基类。"""
+    def __init__(self, message: str = "", *, worker_id: str | None = None) -> None:
+        super().__init__(message)
+        self.worker_id = worker_id
 class UnidbgUnavailableError(UnidbgError):
     """所有 worker 均忙碌、熔断或未发现可用 worker。"""
 class UnidbgWorkerError(UnidbgError):
@@ -49,7 +54,7 @@ def requested_or_auto_dynarmic(payload: Mapping[str, Any]) -> bool:
     backend = str(payload.get("backend") or "").strip().lower()
     if backend == "dynarmic":
         return True
-    if backend not in {"", "auto"} or str(payload.get("action") or "").strip().lower() in {"trace", "resolve_indirect"}:
+    if backend not in {"", "auto"} or str(payload.get("action") or "").strip().lower() in {"trace", "resolve_indirect", "coverage_probe"}:
         return False
     if isinstance(limits := payload.get("limits"), Mapping):
         for k in ("max_insns", "init_max_insns"):
@@ -228,6 +233,8 @@ class _WorkerSlot:
     breaker: WorkerCircuitBreaker
     busy: bool = False
     last_probe_healthy: bool | None = None
+    needs_health_probe: bool = False
+    cooldown_until: float = 0.0
 
 @dataclass(slots=True)
 class _CacheEntry:
@@ -289,6 +296,11 @@ def _summarize_unidbg_result(action: str, res: Mapping[str, Any]) -> str:
         parts.append(item)
     elif isinstance(ds := res.get("dump_size"), int) and not isinstance(ds, bool):
         parts.append(f"{ds}B dump")
+    hit_blocks = res.get("hit_block_count") if isinstance(res.get("hit_block_count"), int) and not isinstance(res.get("hit_block_count"), bool) else (len(res["hit_block_offsets"]) if isinstance(res.get("hit_block_offsets"), list) else None)
+    if hit_blocks is not None:
+        parts.append(f"{hit_blocks} blocks")
+    if isinstance(rnds := res.get("rounds_executed"), int) and not isinstance(rnds, bool):
+        parts.append(f"{rnds} rounds")
     if res.get("degraded"):
         parts.append("unicorn2 fallback")
     return " · ".join(parts)
@@ -297,10 +309,33 @@ async def _apply_result_transform(result: dict[str, Any], transform: Callable[[d
         return result
     out = await raw if inspect.isawaitable(raw := transform(result)) else raw
     return out if isinstance(out, dict) else result
-def _audit_unidbg_job(payload: Mapping[str, Any], wall_start: float, *, result: Mapping[str, Any] | None = None, exc: BaseException | None = None) -> None:
+def _parse_optional_timeout_ms(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0.0 else None
+    if isinstance(raw, str) and (text := raw.strip()):
+        try:
+            val = float(int(text, 0)) if text.lower().startswith("0x") else float(text)
+            return val if math.isfinite(val) and val > 0.0 else None
+        except ValueError:
+            return None
+    return None
+def _audit_unidbg_job(
+    payload: Mapping[str, Any], wall_start: float, *,
+    result: Mapping[str, Any] | None = None, exc: BaseException | None = None,
+    worker_id: str | None = None,
+) -> None:
     op = str(payload.get("action") or "execute_job")
     if exc is not None:
-        record_sidecar_audit(engine="unidbg", target=str(payload.get("action") or "job"), operation=op, started_at=wall_start, ended_at=time.time(), request_payload=payload, status="error", error_type=type(exc).__name__, error_message=str(exc))
+        exc_wid = getattr(exc, "worker_id", None)
+        target_wid = (
+            (worker_id.strip() if isinstance(worker_id, str) and worker_id.strip() else None)
+            or (exc_wid.strip() if isinstance(exc_wid, str) and exc_wid.strip() else None)
+            or "pool"
+        )
+        record_sidecar_audit(engine="unidbg", target=target_wid, operation=op, started_at=wall_start, ended_at=time.time(), request_payload=payload, status="error", error_type=type(exc).__name__, error_message=str(exc))
         return
     assert result is not None
     ok = bool(result.get("ok"))
@@ -319,11 +354,13 @@ class UnidbgPlugin:
         breaker_threshold: int = DEFAULT_BREAKER_THRESHOLD, breaker_cooldown_seconds: float = DEFAULT_BREAKER_COOLDOWN_SECONDS,
         quarantine_crash_threshold: int = DEFAULT_QUARANTINE_CRASH_THRESHOLD, quarantine_seconds: float = DEFAULT_QUARANTINE_SECONDS,
         cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS, cache_max_entries: int = DEFAULT_CACHE_MAX_ENTRIES,
+        timeout_cooldown_seconds: float = DEFAULT_TIMEOUT_COOLDOWN_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config, self._clock = config, clock
         self._breaker_threshold, self._breaker_cooldown_seconds = max(1, int(breaker_threshold)), max(0.05, float(breaker_cooldown_seconds))
         self._cache_ttl_seconds, self._cache_max_entries = max(0.0, float(cache_ttl_seconds)), max(0, int(cache_max_entries))
+        self._timeout_cooldown_seconds = max(0.0, float(timeout_cooldown_seconds))
         self.quarantine = PoisonSampleQuarantine(crash_threshold=quarantine_crash_threshold, quarantine_seconds=quarantine_seconds, clock=clock)
         self.rule_store, self._lock, self._workers = DeclarativeRuleStore(config.rules_dir), threading.Lock(), {}
         self._rr_index = self._total_jobs = self._failed_jobs = self._completed_latency_samples = 0
@@ -349,17 +386,64 @@ class UnidbgPlugin:
             return list(self._workers.values())
     def _build_client(self, slot: _WorkerSlot, timeout_seconds: float, *, read_margin: float = 0.0) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(slot.sock_path)) if slot.sock_path is not None else None, base_url=slot.base_url, timeout=_build_httpx_timeout(timeout_seconds, read_margin=read_margin))
+    async def _probe_slot_idle(self, slot: _WorkerSlot, timeout_seconds: float) -> bool:
+        probe_timeout = min(DEFAULT_ZOMBIE_PROBE_TIMEOUT_SECONDS, max(0.1, float(timeout_seconds)))
+        try:
+            async def _get() -> httpx.Response:
+                async with self._build_client(slot, probe_timeout) as client:
+                    return await client.get("/health")
+            resp = await asyncio.wait_for(_get(), timeout=probe_timeout)
+            if resp.status_code != 200:
+                return False
+            try:
+                body = resp.json()
+            except ValueError:
+                return True
+            if isinstance(body, dict) and body.get("busy") is True:
+                return False
+            return True
+        except Exception:
+            return False
+    def _mark_slot_faulted(self, slot: _WorkerSlot, *, cooldown_seconds: float = 0.0, record_breaker: bool = True) -> None:
+        if record_breaker:
+            slot.breaker.record_failure()
+        with self._lock:
+            slot.last_probe_healthy = False
+            slot.needs_health_probe = True
+            if cooldown_seconds > 0.0:
+                slot.cooldown_until = max(slot.cooldown_until, self._clock() + cooldown_seconds)
     async def _acquire_worker(self, *, exclude: set[str], wait_seconds: float) -> _WorkerSlot:
         deadline = time.monotonic() + max(0.05, float(wait_seconds))
         while True:
             self.discover_workers()
+            suspect: _WorkerSlot | None = None
+            now = self._clock()
             with self._lock:
                 if slots := list(self._workers.values()):
                     start = self._rr_index % len(slots)
-                    for idx, slot in enumerate(slots[start:] + slots[:start]):
-                        if slot.worker_id not in exclude and not slot.busy and slot.breaker.allow_request():
+                    ordered = slots[start:] + slots[:start]
+                    for idx, slot in enumerate(ordered):
+                        if slot.worker_id not in exclude and not slot.busy and slot.breaker.allow_request() and not slot.needs_health_probe and now >= slot.cooldown_until:
                             slot.busy, self._rr_index = True, (start + idx + 1) % len(slots)
                             return slot
+                    for idx, slot in enumerate(ordered):
+                        if slot.worker_id not in exclude and not slot.busy and slot.breaker.allow_request() and slot.needs_health_probe and now >= slot.cooldown_until:
+                            slot.busy, self._rr_index = True, (start + idx + 1) % len(slots)
+                            suspect = slot
+                            break
+            if suspect is not None:
+                rem = max(0.1, deadline - time.monotonic())
+                if await self._probe_slot_idle(suspect, rem):
+                    with self._lock:
+                        suspect.needs_health_probe = False
+                        suspect.last_probe_healthy = True
+                        suspect.cooldown_until = 0.0
+                    return suspect
+                with self._lock:
+                    suspect.busy = False
+                    suspect.last_probe_healthy = False
+                    suspect.needs_health_probe = True
+                    suspect.cooldown_until = self._clock() + min(0.5, max(0.05, self._timeout_cooldown_seconds))
             if time.monotonic() >= deadline:
                 raise UnidbgUnavailableError("当前无可用 unidbg worker（全部忙碌、断路器熔断或未发现 *.sock）")
             await asyncio.sleep(0.02)
@@ -413,10 +497,11 @@ class UnidbgPlugin:
         return {**spec, **({"rules": merged} if merged else {})}
     async def _run_audited(self, payload: dict[str, Any], norm_sha: str | None, eff_timeout: float, result_transform: Callable[[dict[str, Any]], Any] | None) -> dict[str, Any]:
         wall_start = time.time()
+        last_worker_ref: list[str] = []
         try:
-            res = await _apply_result_transform(await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout), result_transform)
+            res = await _apply_result_transform(await self._execute_job_uncached(payload, norm_sha=norm_sha, eff_timeout=eff_timeout, last_worker_ref=last_worker_ref), result_transform)
         except BaseException as exc:
-            _audit_unidbg_job(payload, wall_start, exc=exc)
+            _audit_unidbg_job(payload, wall_start, exc=exc, worker_id=last_worker_ref[-1] if last_worker_ref else None)
             raise
         _audit_unidbg_job(payload, wall_start, result=res)
         return res
@@ -429,10 +514,15 @@ class UnidbgPlugin:
         norm_sha = _normalize_sha256(sha256)
         if (quarantined := self.quarantine.check(norm_sha)) is not None:
             return quarantined
-        eff_timeout = self.config.timeout_seconds if timeout_seconds is None else max(0.5, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
         payload = self._merge_rules_into_spec(spec, sha256=norm_sha, package_name=package_name)
         limits = dict(payload["limits"]) if isinstance(payload.get("limits"), Mapping) else {}
-        limits.setdefault("timeout_ms", int(eff_timeout * 1000))
+        raw_tms = _parse_optional_timeout_ms(limits.get("timeout_ms"))
+        if timeout_seconds is None:
+            eff_timeout = max(0.5, min(raw_tms / 1000.0, MAX_TIMEOUT_SECONDS)) if raw_tms is not None else self.config.timeout_seconds
+        else:
+            eff_timeout = max(0.5, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
+        max_worker_ms = max(500, int(round(eff_timeout * 1000)))
+        limits["timeout_ms"] = max(500, min(int(round(raw_tms)), max_worker_ms)) if raw_tms is not None else max_worker_ms
         payload["limits"] = limits
         if (cache_key := _build_idempotent_cache_key(payload, sha256=norm_sha)) is None:
             return await self._run_audited(payload, norm_sha, eff_timeout, result_transform)
@@ -468,12 +558,12 @@ class UnidbgPlugin:
             with self._lock:
                 if self._inflight.get(cache_key) is wait_future:
                     self._inflight.pop(cache_key, None)
-    async def _execute_job_uncached(self, payload: dict[str, Any], *, norm_sha: str | None, eff_timeout: float) -> dict[str, Any]:
+    async def _execute_job_uncached(self, payload: dict[str, Any], *, norm_sha: str | None, eff_timeout: float, last_worker_ref: list[str] | None = None) -> dict[str, Any]:
         tracker = get_plugin_activity_tracker()
         action = str(payload.get("action") or "job").strip() or "job"
         task_id, status, summary, error = tracker.start("unidbg", action, target=_format_unidbg_target(payload)), "error", "", ""
         try:
-            res = await self._execute_job_uncached_body(payload, norm_sha=norm_sha, eff_timeout=eff_timeout, tracker=tracker, task_id=task_id)
+            res = await self._execute_job_uncached_body(payload, norm_sha=norm_sha, eff_timeout=eff_timeout, tracker=tracker, task_id=task_id, last_worker_ref=last_worker_ref)
             if isinstance(wid := res.get("worker_id"), str) and wid:
                 tracker.update_worker(task_id, wid)
             status = "ok" if res.get("ok") else str(res.get("status") or "error")
@@ -488,7 +578,7 @@ class UnidbgPlugin:
             raise
         finally:
             tracker.finish(task_id, status=status, summary=summary, error=error)
-    async def _execute_job_uncached_body(self, payload: dict[str, Any], *, norm_sha: str | None, eff_timeout: float, tracker: Any, task_id: str) -> dict[str, Any]:
+    async def _execute_job_uncached_body(self, payload: dict[str, Any], *, norm_sha: str | None, eff_timeout: float, tracker: Any, task_id: str, last_worker_ref: list[str] | None = None) -> dict[str, Any]:
         started, exclude, last_error, retries_left = self._clock(), set(), None, 1
         can_fb, used_fb, cur_payload, attempt = requested_or_auto_dynarmic(payload), False, dict(payload), 0
         def _ms() -> float: return (self._clock() - started) * 1000.0
@@ -511,30 +601,37 @@ class UnidbgPlugin:
                     break
                 raise
             attempt += 1
+            if last_worker_ref is not None:
+                last_worker_ref[:] = [slot.worker_id]
             tracker.update_worker(task_id, slot.worker_id)
             try:
                 async with self._build_client(slot, eff_timeout, read_margin=CLIENT_TIMEOUT_MARGIN_SECONDS) as client:
                     response = await client.post("/v1/jobs", json=cur_payload)
+            except asyncio.CancelledError:
+                self._mark_slot_faulted(slot, cooldown_seconds=self._timeout_cooldown_seconds, record_breaker=False)
+                raise
             except httpx.ReadTimeout:
+                self._mark_slot_faulted(slot, cooldown_seconds=self._timeout_cooldown_seconds, record_breaker=True)
+                _LOGGER.warning("unidbg worker %s 发生 HTTP ReadTimeout（后台作业可能仍在执行），已进入冷却并要求 /health 探活后复用", slot.worker_id)
                 self._record_job_metrics(elapsed_ms=(ms := _ms()), failed=True)
                 return {"ok": False, "status": "timeout", "worker_id": slot.worker_id, "reason": "emulation_timeout", "timeout_seconds": eff_timeout, "latency_ms": round(ms, 2)}
             except _CRASH_ERRORS as exc:
                 if can_fb and not used_fb:
                     _fallback(slot.worker_id, exc)
                     continue
-                slot.breaker.record_failure()
+                self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 执行中途断连/崩溃: %s", slot.worker_id, exc)
                 crash = self.quarantine.record_crash(norm_sha, reason=type(exc).__name__)
                 self._record_job_metrics(elapsed_ms=_ms(), failed=True)
                 if crash and crash.get("quarantined") and (verdict := self.quarantine.check(norm_sha)) is not None:
                     return verdict
-                raise UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}") from exc
+                raise UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}", worker_id=slot.worker_id) from exc
             except _CONN_ERRORS as exc:
-                slot.breaker.record_failure()
+                self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 连接失败: %s", slot.worker_id, exc)
-                last_error = UnidbgWorkerError(f"unidbg worker 连接失败：{type(exc).__name__}")
+                last_error = UnidbgWorkerError(f"unidbg worker 连接失败：{type(exc).__name__}", worker_id=slot.worker_id)
                 if retries_left > 0:
                     retries_left -= 1
                     continue
@@ -544,17 +641,20 @@ class UnidbgPlugin:
             if response.status_code == 429 or response.status_code >= 500:
                 exclude.add(slot.worker_id)
                 if response.status_code == 429:
-                    last_error = UnidbgUnavailableError("unidbg worker 当前繁忙（HTTP 429）")
+                    last_error = UnidbgUnavailableError("unidbg worker 当前繁忙（HTTP 429）", worker_id=slot.worker_id)
                 else:
                     slot.breaker.record_failure()
+                    slot.last_probe_healthy = False
                     _LOGGER.warning("unidbg worker %s 返回 HTTP %d", slot.worker_id, response.status_code)
-                    last_error = UnidbgWorkerError(f"unidbg worker 返回服务端错误 HTTP {response.status_code}")
+                    last_error = UnidbgWorkerError(f"unidbg worker 返回服务端错误 HTTP {response.status_code}", worker_id=slot.worker_id)
                 if retries_left > 0:
                     retries_left -= 1
                     continue
                 break
             slot.breaker.record_success()
-            slot.last_probe_healthy, ms = True, _ms()
+            with self._lock:
+                slot.last_probe_healthy, slot.needs_health_probe, slot.cooldown_until = True, False, 0.0
+            ms = _ms()
             if response.status_code >= 400:
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
                 return {"ok": False, "status": "client_error", "http_status": response.status_code, "worker_id": slot.worker_id, "error": response.text[:300], "latency_ms": round(ms, 2)}
@@ -562,10 +662,10 @@ class UnidbgPlugin:
                 data = response.json()
             except ValueError as exc:
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
-                raise UnidbgWorkerError("unidbg worker 返回非 JSON 响应") from exc
+                raise UnidbgWorkerError("unidbg worker 返回非 JSON 响应", worker_id=slot.worker_id) from exc
             if not isinstance(data, dict):
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
-                raise UnidbgWorkerError("unidbg worker 响应顶层必须是 JSON 对象")
+                raise UnidbgWorkerError("unidbg worker 响应顶层必须是 JSON 对象", worker_id=slot.worker_id)
             result = {"worker_id": slot.worker_id, "latency_ms": round(ms, 2), **data}
             if _is_crash_response(result):
                 if can_fb and not used_fb:
@@ -606,19 +706,25 @@ class UnidbgPlugin:
                         return await c.get("/health")
                 resp = await asyncio.wait_for(_get(), timeout=probe_timeout)
                 ok = resp.status_code == 200
-                s.last_probe_healthy = ok
                 info: dict[str, Any] = {"worker_id": s.worker_id, "busy": False, "breaker": s.breaker.status(), "http_status": resp.status_code, "healthy": ok, "status": "healthy" if ok else "unhealthy"}
+                remote_busy = False
                 if ok:
                     try:
                         if isinstance(body := resp.json(), dict):
                             info["detail"] = body
-                            if expected_store_id is not None:
+                            if body.get("busy") is True:
+                                remote_busy = True
+                                info["busy"] = True
+                                info["healthy"] = False
+                                info["status"] = "busy"
+                                info["reason"] = "worker_busy_remote_job"
+                            elif expected_store_id is not None:
                                 root_missing = body.get("files_root_exists") is False
                                 has_sid = "files_store_id" in body
                                 w_sid_raw = body.get("files_store_id")
                                 w_sid = w_sid_raw.strip() if isinstance(w_sid_raw, str) else w_sid_raw
                                 if root_missing or (has_sid and w_sid != expected_store_id):
-                                    s.last_probe_healthy = False
+                                    ok = False
                                     info["healthy"] = False
                                     info["status"] = "files_mount_mismatch"
                                     info["error"] = "files_mount_mismatch"
@@ -627,6 +733,15 @@ class UnidbgPlugin:
                                     info["worker_store_id"] = w_sid
                     except ValueError:
                         pass
+                with self._lock:
+                    if ok and not remote_busy:
+                        s.last_probe_healthy = True
+                        s.needs_health_probe = False
+                        s.cooldown_until = 0.0
+                    else:
+                        s.last_probe_healthy = False
+                        if remote_busy:
+                            s.needs_health_probe = True
                 return info
             except Exception as exc:
                 return _fail(s, type(exc).__name__)
@@ -640,7 +755,7 @@ class UnidbgPlugin:
         with self._lock:
             slots, tj, fj, smp = list(self._workers.values()), self._total_jobs, self._failed_jobs, self._completed_latency_samples
             avg_ms = round(self._total_latency_ms / smp, 2) if smp > 0 else 0.0
-        tot, ok = len(slots), sum(1 for s in slots if s.breaker.state != "open" and (s.busy or s.last_probe_healthy is not False))
+        tot, ok = len(slots), sum(1 for s in slots if s.breaker.state != "open" and not s.needs_health_probe and (s.busy or s.last_probe_healthy is not False))
         return {
             "enabled": self.config.enabled, "mode": self.config.mode if self.config.enabled else "disabled",
             "workers_total": tot, "workers_healthy": ok, "workers_unhealthy": max(0, tot - ok),

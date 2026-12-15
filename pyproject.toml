@@ -12,6 +12,10 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "dnfile>=0.18.0",
+  # Exclude JPype 1.8.0/1.8.1: upstream jpype#1637 / ghidra#10466 leaves null Java slots on
+  # java.lang.Object subclasses during PyGhidra __jclass_init__, flooding startup logs with
+  # "AttributeError: Java slot is null" and breaking JavaBean property customizations.
+  "jpype1>=1.5.2,!=1.6.0,!=1.7.0,!=1.8.0,!=1.8.1",
   "mcp>=1.30,<2",
   "opentelemetry-api>=1.25.0",
   "opentelemetry-sdk>=1.25.0",

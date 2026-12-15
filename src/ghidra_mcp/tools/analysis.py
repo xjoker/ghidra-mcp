@@ -1340,17 +1340,95 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
 
     decompile_function._requires_write_lock = _decompile_requires_write_lock  # type: ignore[attr-defined]
 
-    def call_graph(program_id: str, address: str, limit: int = 100) -> dict[str, object]:
-        if not 1 <= limit <= 1000:
+    _call_graph_dir_aliases = {
+        "both": "both", "all": "both",
+        "callers": "callers", "caller": "callers", "to": "callers", "in": "callers", "incoming": "callers", "up": "callers",
+        "callees": "callees", "callee": "callees", "from": "callees", "out": "callees", "outgoing": "callees", "down": "callees",
+    }
+
+    def _collect_call_neighbors(
+        root: Any, getter_name: str, *, max_depth: int, limit: int
+    ) -> tuple[list[dict[str, object]], bool]:
+        if max_depth == 1:
+            items = list(islice(getattr(root, getter_name)(None), limit + 1))
+            return [_identity(i) for i in sorted(items[:limit], key=lambda i: str(i.getEntryPoint()))], len(items) > limit
+        seen: set[str] = {str(root.getEntryPoint())}
+        collected: list[dict[str, object]] = []
+        truncated = False
+        frontier: list[Any] = [root]
+        for hop in range(1, max_depth + 1):
+            next_frontier: list[Any] = []
+            for cur in frontier:
+                for neighbor in getattr(cur, getter_name)(None):
+                    ep = str(neighbor.getEntryPoint())
+                    if ep in seen:
+                        continue
+                    if len(collected) >= limit:
+                        truncated = True
+                        break
+                    seen.add(ep)
+                    ident: dict[str, object] = {**_identity(neighbor), "depth": hop}
+                    collected.append(ident)
+                    next_frontier.append(neighbor)
+                if truncated:
+                    break
+            if truncated or not next_frontier:
+                break
+            frontier = next_frontier
+        collected.sort(key=lambda item: (int(item.get("depth", 1)), str(item.get("entry_point", ""))))
+        return collected, truncated
+
+    def call_graph(
+        program_id: str,
+        address: str,
+        limit: int = 100,
+        direction: str = "both",
+        depth: int = 1,
+        max_depth: int | None = None,
+    ) -> dict[str, object]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+        raw_dir = "both" if direction is None else str(direction).strip().lower()
+        eff_dir = _call_graph_dir_aliases.get(raw_dir)
+        if eff_dir is None:
+            raise ToolInputError("direction 必须是 both、callers 或 callees")
+        if max_depth is not None:
+            if isinstance(max_depth, bool) or not isinstance(max_depth, int):
+                raise ToolInputError("depth 必须在 1 到 5 之间")
+            if depth != 1 and depth != max_depth:
+                raise ToolInputError("depth 与 max_depth 不能同时提供且值不同")
+            eff_depth = max_depth
+        else:
+            eff_depth = depth
+        if isinstance(eff_depth, bool) or not isinstance(eff_depth, int) or not 1 <= eff_depth <= 5:
+            raise ToolInputError("depth 必须在 1 到 5 之间")
+
         function = _function(workspace.get(program_id), address)
-        callers, callees = list(islice(function.getCallingFunctions(None), limit + 1)), list(islice(function.getCalledFunctions(None), limit + 1))
-        return {
+        if eff_dir in {"both", "callers"}:
+            callers, callers_truncated = _collect_call_neighbors(
+                function, "getCallingFunctions", max_depth=eff_depth, limit=limit
+            )
+        else:
+            callers, callers_truncated = [], False
+        if eff_dir in {"both", "callees"}:
+            callees, callees_truncated = _collect_call_neighbors(
+                function, "getCalledFunctions", max_depth=eff_depth, limit=limit
+            )
+        else:
+            callees, callees_truncated = [], False
+
+        result: dict[str, object] = {
             "function": _identity(function),
-            "callers": [_identity(i) for i in sorted(callers[:limit], key=lambda i: str(i.getEntryPoint()))],
-            "callees": [_identity(i) for i in sorted(callees[:limit], key=lambda i: str(i.getEntryPoint()))],
-            "callers_truncated": len(callers) > limit, "callees_truncated": len(callees) > limit,
+            "callers": callers,
+            "callees": callees,
+            "callers_truncated": callers_truncated,
+            "callees_truncated": callees_truncated,
         }
+        if eff_dir != "both":
+            result["direction"] = eff_dir
+        if eff_depth > 1:
+            result["depth"] = eff_depth
+        return result
 
     def control_flow_graph(program_id: str, address: str) -> dict[str, object]:
         api = workspace.get(program_id)
@@ -1418,7 +1496,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         ),
         (
             "call_graph",
-            "读取函数的一跳调用者与被调用者。\n\n输入输出与副作用：输入程序会话、函数内地址和每个方向的结果上限；"
+            "读取函数的调用者与被调用者（支持 direction=both/callers/callees 与 depth/max_depth 1..5 跳）。\n\n输入输出与副作用：输入程序会话、函数内地址、结果上限、可选方向 direction 与深度 depth/max_depth；"
             "返回目标函数、受限调用者/被调用者及截断标记；只读。\n\n何时使用：定位调用关系和影响范围时调用；分析函数内部跳转结构时改用 control_flow_graph。\n",
             call_graph, 1,
         ),

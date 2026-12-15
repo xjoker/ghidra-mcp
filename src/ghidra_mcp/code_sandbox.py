@@ -51,6 +51,53 @@ class SandboxLimits:
     timeout_seconds: float = 30.0
     max_output_chars: int = 32_000
     max_collection_items: int = 50_000
+    max_result_bytes: int = 128_000
+
+
+_STRUCTURED_ERROR_STATUSES: frozenset[str] = frozenset({
+    "timeout", "error", "fault", "infra_fault", "sample_fault", "warming",
+})
+
+
+def _extract_structured_sub_error(result: Any) -> tuple[str, str, str] | None:
+    """Detect structured sidecar/helper failures returned as mappings without raising."""
+    if not isinstance(result, Mapping):
+        return None
+    raw_status = result.get("status")
+    norm_status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+    if result.get("ok") is not False and norm_status not in _STRUCTURED_ERROR_STATUSES:
+        return None
+    reason_raw = result.get("reason")
+    reason_s = reason_raw.strip() if isinstance(reason_raw, str) and reason_raw.strip() else ""
+    step_status = (
+        "timeout"
+        if norm_status == "timeout" or result.get("timed_out") is True or "timeout" in reason_s.lower()
+        else "error"
+    )
+    err_type_raw = result.get("error_type")
+    if isinstance(err_type_raw, str) and err_type_raw.strip():
+        err_type = err_type_raw.strip()
+    elif norm_status in _STRUCTURED_ERROR_STATUSES:
+        err_type = norm_status
+    elif reason_s:
+        err_type = reason_s
+    else:
+        err_type = "StructuredError"
+    err_msg = ""
+    for cand in (
+        result.get("error"),
+        result.get("error_message"),
+        result.get("message"),
+        reason_s,
+        result.get("detail"),
+        norm_status,
+    ):
+        if isinstance(cand, str) and cand.strip():
+            err_msg = cand.strip()
+            break
+    if not err_msg:
+        err_msg = "returned ok=False"
+    return step_status, err_type, err_msg
 
 
 class SandboxError(RuntimeError):
@@ -542,10 +589,16 @@ class _ApiCallable:
         t0, wall_start, step_idx = time.monotonic(), time.time(), int(getattr(self._evaluator, "steps", 0))
         result: Any = None
         out_exc: BaseException | None = None
+        step_status = "ok"
+        step_error_type: str | None = None
+        step_error_message: str | None = None
         try:
             if bad_first_err is not None:
                 raise bad_first_err
             result = self.fn(*args, **effective_kwargs)
+            if (struct_err := _extract_structured_sub_error(result)) is not None:
+                step_status, step_error_type, step_error_message = struct_err
+                self._evaluator.record_sub_error(self.name, step_error_type, step_error_message)
         except BaseException as exc:
             out_exc = exc
             if isinstance(exc, TypeError):
@@ -556,7 +609,10 @@ class _ApiCallable:
                 ):
                     hints.append("Hint: first argument is program_id")
                 out_exc = TypeError(f"{exc} | {'; '.join(hints)}")
-            self._evaluator.record_sub_error(self.name, type(out_exc).__name__, str(out_exc))
+            step_status = "error"
+            step_error_type = type(out_exc).__name__
+            step_error_message = str(out_exc)
+            self._evaluator.record_sub_error(self.name, step_error_type, step_error_message)
             if out_exc is not exc:
                 raise out_exc from exc
             raise
@@ -566,9 +622,9 @@ class _ApiCallable:
                 step_index=step_idx, tool=self.name, started_at=wall_start, ended_at=time.time(),
                 args=args, kwargs=effective_kwargs,
                 output=None if out_exc is not None else result,
-                status="error" if out_exc is not None else "ok",
-                error_type=type(out_exc).__name__ if out_exc is not None else None,
-                error_message=str(out_exc) if out_exc is not None else None,
+                status=step_status,
+                error_type=step_error_type,
+                error_message=step_error_message,
             )
         if short_name in _WRITE_SUB_TOOLS and effective_kwargs.get("dry_run") is not True:
             if not (isinstance(result, Mapping) and result.get("ok") is False):
@@ -795,33 +851,145 @@ def _validate_ast(tree: ast.AST) -> None:
     _visit(tree, 0)
 
 
+def _bytes_to_json_safe(raw: bytes) -> str:
+    if not raw:
+        return ""
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "0x" + raw.hex()
+    if all(ch.isprintable() or ch in "\t\n\r" for ch in decoded):
+        return decoded
+    return "0x" + raw.hex()
+
+
 def _to_json_safe(value: Any, *, _seen: set[int] | None = None, _depth: int = 0) -> Any:
     if _depth > 64:
         return "<max depth exceeded>"
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, (bytes, bytearray)):
-        return value.decode("utf-8", errors="replace")
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _bytes_to_json_safe(bytes(value))
     if isinstance(value, _SafeMatch):
         return value._to_dict()
-    if isinstance(value, (list, tuple, set, dict, collections.deque)):
+    if isinstance(value, (list, tuple, set, frozenset, Mapping, collections.deque)):
         seen, obj_id = (set() if _seen is None else _seen), id(value)
         if obj_id in seen:
             return "<circular reference>"
         seen.add(obj_id)
         try:
-            if isinstance(value, dict):
-                return {str(k): _to_json_safe(v, _seen=seen, _depth=_depth + 1) for k, v in value.items()}
+            if isinstance(value, Mapping):
+                out: dict[str, Any] = {}
+                for k, v in value.items():
+                    key_str = _bytes_to_json_safe(bytes(k)) if isinstance(k, (bytes, bytearray, memoryview)) else str(k)
+                    out[key_str] = _to_json_safe(v, _seen=seen, _depth=_depth + 1)
+                return out
             items = [_to_json_safe(item, _seen=seen, _depth=_depth + 1) for item in value]
-            if isinstance(value, set):
+            if isinstance(value, (set, frozenset)):
                 try:
                     return sorted(items)
                 except TypeError:
-                    return items
+                    return sorted(items, key=lambda item: (type(item).__name__, str(item)))
             return items
         finally:
             seen.discard(obj_id)
     return str(value)
+
+
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _json_byte_len(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _truncate_result_payload(safe_result: Any, max_bytes: int) -> tuple[Any, bool, int]:
+    """Structurally truncate oversized JSON-safe results so execution never fails on payload caps."""
+    serialized = json.dumps(safe_result, ensure_ascii=False, separators=(",", ":"))
+    total_bytes = len(serialized.encode("utf-8"))
+    cap = max(512, int(max_bytes))
+    if total_bytes <= cap:
+        return safe_result, False, total_bytes
+
+    preview_budget = max(256, cap - 1024)
+    truncated_obj: dict[str, Any]
+    if isinstance(safe_result, str):
+        truncated_obj = {
+            "truncated": True,
+            "total_bytes": total_bytes,
+            "total_chars": len(safe_result),
+            "preview": _utf8_prefix(safe_result, preview_budget),
+        }
+    elif isinstance(safe_result, list):
+        kept: list[Any] = []
+        used = 2
+        for item in safe_result:
+            item_size = _json_byte_len(item) + (1 if kept else 0)
+            if used + item_size > preview_budget:
+                break
+            kept.append(item)
+            used += item_size
+        truncated_obj = {
+            "truncated": True,
+            "total_bytes": total_bytes,
+            "total_items": len(safe_result),
+            "kept_items": len(kept),
+            "preview": kept if kept else _utf8_prefix(serialized, preview_budget),
+        }
+    elif isinstance(safe_result, dict):
+        all_keys = list(safe_result.keys())
+        keys_sample = all_keys[:200]
+        dict_budget = max(128, preview_budget - _json_byte_len(keys_sample) - 128)
+        preview_dict: dict[str, Any] = {}
+        used = 2
+        for k, v in safe_result.items():
+            key_overhead = _json_byte_len(k) + 2 + (1 if preview_dict else 0)
+            rem = dict_budget - used - key_overhead
+            if rem <= 64:
+                break
+            val_size = _json_byte_len(v)
+            if val_size <= rem:
+                preview_dict[k] = v
+                used += key_overhead + val_size
+            elif isinstance(v, str):
+                clipped = _utf8_prefix(v, max(32, rem - 16))
+                preview_dict[k] = clipped
+                used += key_overhead + _json_byte_len(clipped)
+                break
+            else:
+                v_ser = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+                clipped = _utf8_prefix(v_ser, max(32, rem - 16))
+                preview_dict[k] = clipped
+                used += key_overhead + _json_byte_len(clipped)
+                break
+        truncated_obj = {
+            "truncated": True,
+            "total_bytes": total_bytes,
+            "total_keys": len(all_keys),
+            "keys": keys_sample,
+            "preview": preview_dict if preview_dict else _utf8_prefix(serialized, dict_budget),
+        }
+    else:
+        truncated_obj = {
+            "truncated": True,
+            "total_bytes": total_bytes,
+            "preview": _utf8_prefix(serialized, preview_budget),
+        }
+
+    if _json_byte_len(truncated_obj) > cap:
+        fallback_budget = max(128, cap - 256)
+        truncated_obj = {
+            "truncated": True,
+            "total_bytes": total_bytes,
+            "preview": _utf8_prefix(serialized, fallback_budget),
+        }
+    return truncated_obj, True, total_bytes
 
 
 def _validate_format_spec(spec: str) -> None:
@@ -1867,7 +2035,8 @@ class _SandboxEvaluator:
 
         def _safe_json_dumps(
             obj: Any, *, indent: int | str | None = None, sort_keys: bool = False,
-            ensure_ascii: bool = True, separators: tuple[str, str] | list[str] | None = None, default: Any = None,
+            ensure_ascii: bool = True, separators: tuple[str, str] | list[str] | None = None,
+            default: Any = None, max_chars: int | None = None,
         ) -> str:
             if indent is not None:
                 if isinstance(indent, bool) or not isinstance(indent, (int, str)):
@@ -1881,9 +2050,17 @@ class _SandboxEvaluator:
                 if any(len(s) > 16 for s in separators):
                     raise SandboxError("json.dumps() separator exceeds maximum allowed length (16)")
                 sep_tuple = (separators[0], separators[1])
+            if max_chars is not None:
+                if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+                    raise TypeError("json.dumps() max_chars must be a positive int or None")
             _require_callable(default, "json.dumps() default", allow_none=True)
             dumped = json.dumps(_to_json_safe(obj), indent=indent, sort_keys=bool(sort_keys), ensure_ascii=bool(ensure_ascii), separators=sep_tuple)
-            self._check_str_size(len(dumped))
+            cap = min(max_chars, self._max_str_chars) if max_chars is not None else self._max_str_chars
+            if len(dumped) > cap:
+                if max_chars is None:
+                    with self._lock:
+                        self._truncated = True
+                return dumped[:cap]
             return dumped
 
         def _safe_getattr(obj: Any, name: Any, *default: Any) -> Any:
@@ -2897,11 +3074,26 @@ def execute_sandbox_script(
                 except Exception:
                     pass
 
+    safe_result, result_truncated, result_total_bytes = _truncate_result_payload(
+        _to_json_safe(raw_result), effective_limits.max_result_bytes
+    )
+    is_truncated = evaluator.truncated or result_truncated
     payload: dict[str, Any] = {
-        "ok": True, "result": _to_json_safe(raw_result), "logs": evaluator.logs,
-        "steps": evaluator.steps, "elapsed_ms": round((time.monotonic() - start) * 1000.0, 3),
-        "truncated": evaluator.truncated,
+        "ok": True,
+        "result": safe_result,
+        "logs": evaluator.logs,
+        "steps": evaluator.steps,
+        "elapsed_ms": round((time.monotonic() - start) * 1000.0, 3),
+        "truncated": is_truncated,
     }
+    if result_truncated:
+        payload["total_bytes"] = result_total_bytes
     if (sub_errors := evaluator.sub_errors_summary()) is not None:
         payload["sub_errors"] = sub_errors
+        payload["has_sub_errors"] = True
+        payload["analysis_status"] = "partial"
+    elif is_truncated:
+        payload["analysis_status"] = "partial"
+    else:
+        payload["analysis_status"] = "complete"
     return payload

@@ -131,7 +131,10 @@ RUN pip install --no-cache-dir --retries 5 --timeout 60 --require-hashes -r tool
 
 FROM ubuntu:24.04@sha256:4fbb8e6a8395de5a7550b33509421a2bafbc0aab6c06ba2cef9ebffbc7092d90 AS runtime
 
+# Ghidra 12.2 requires JDK 25 (LTS); do not downgrade to JDK 21.
 # Ubuntu names the JVM directory java-25-openjdk-<amd64|arm64>, the same as TARGETARCH.
+# JPype 1.8.0/1.8.1 triggers "AttributeError: Java slot is null" under PyGhidra (jpype#1637 /
+# ghidra#10466) and is excluded in pyproject.toml / uv.lock in favor of jpype1==1.7.1.
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=UTC \

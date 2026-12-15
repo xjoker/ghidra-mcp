@@ -13,9 +13,9 @@ from starlette.testclient import TestClient
 from ghidra_mcp.audit_log import audit_http_context
 from ghidra_mcp.catalog import build_default_registry
 from ghidra_mcp.dashboard import collect_dashboard_snapshot, render_dashboard_html
-from ghidra_mcp.feedback import FeedbackConfig, FeedbackStore
+from ghidra_mcp.feedback import FeedbackConfig, FeedbackStore, is_empty_decompile_result
 from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets
-from ghidra_mcp.server import create_mcp_app
+from ghidra_mcp.server import build_server_instructions, create_mcp_app
 from ghidra_mcp.tools.navigation import ToolInputError
 
 
@@ -210,3 +210,47 @@ def test_api_feedback_auth_filtering_and_dashboard_integration(tmp_path: Path) -
     assert 'data-feed-tab="feedback"' in html
     assert 'id="feedback-container"' in html
     assert "renderFeedbackSection" in html
+
+
+def test_feedback_undeliverable_hint_does_not_consume_cooldown_and_empty_decomp_accuracy(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, hint_cooldown_seconds=60.0)
+
+    # First error builds streak=1 (no hint yet)
+    assert store.observe_tool_call(tool="inspect", is_error=True, call_id="c1", session_id="s-cd", error_type="ToolInputError") is None
+    # Second error would trigger hint, but can_deliver_hint=False must NOT consume cooldown
+    assert store.observe_tool_call(
+        tool="inspect", is_error=True, call_id="c2", session_id="s-cd", error_type="ToolInputError", can_deliver_hint=False,
+    ) is None
+    # Next deliverable error on same tool+session receives hint immediately
+    hint = store.observe_tool_call(
+        tool="inspect", is_error=True, call_id="/Users/secret/c3", session_id="s-cd", error_type="ToolInputError", can_deliver_hint=True,
+    )
+    assert hint is not None and "feedback(" in hint
+    assert "/" not in hint and "\\" not in hint
+
+    # Accurate empty_decomp detection
+    assert is_empty_decompile_result({"c": "int main(void) { return 0; }"}) is False
+    assert is_empty_decompile_result({"decompiled": "void foo(void) {}"}) is False
+    assert is_empty_decompile_result({"code": "void bar(void) {}"}) is False
+    assert is_empty_decompile_result({"c": ""}) is True
+    assert is_empty_decompile_result({"c": "   \n"}) is True
+    assert is_empty_decompile_result({"c": "int f() {}", "decompile_failed": True}) is True
+    assert is_empty_decompile_result({"results": [{"ok": True, "result": {"c": "int a() {}"}}]}) is False
+    assert is_empty_decompile_result({"results": [{"ok": True, "result": {"c": ""}}]}) is True
+
+    # Discoverability keywords in description & instructions
+    transfer = _make_transfer(tmp_path)
+    ws = SimpleNamespace(resolve_program_id=lambda p: p)
+    reg = build_default_registry(ws, object(), lambda _j: None, transfer, feedback_store=store)  # type: ignore[arg-type]
+    fb_tool = reg.get("feedback")
+    assert fb_tool is not None
+    desc = fb_tool.description
+    desc_low = desc.lower()
+    for kw in ("ghidra", "bug", "report", "feedback"):
+        assert kw in desc_low
+    assert "输入输出与副作用：" in desc
+    assert "何时使用：" in desc
+
+    instr = build_server_instructions()
+    assert "feedback(" in instr
+    assert "feedback(" not in build_server_instructions(feedback_enabled=False)

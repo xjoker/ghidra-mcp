@@ -7,6 +7,7 @@ import base64
 import binascii
 import copy
 import inspect
+import math
 import re
 import struct
 from collections.abc import Callable, Mapping, Sequence
@@ -19,15 +20,32 @@ from mcp.types import ToolAnnotations
 
 from .. import apk, archives
 from ..archives import ArchiveError
+from ..coverage_frontier import (
+    CoverageProbeConfig,
+    DEFAULT_MAX_BLOCKS,
+    DEFAULT_MAX_EDGES,
+    DEFAULT_MAX_ENV_BLOCKS,
+    DEFAULT_MAX_FRONTIER_SOLVES,
+    DEFAULT_MAX_ROUNDS,
+    DEFAULT_SNAPSHOT_MB,
+    DEFAULT_SOLVE_TIMEOUT_MS,
+    DEFAULT_STALL_ROUNDS,
+    DEFAULT_TOTAL_BUDGET_MS,
+    StaticProgramMap,
+    make_symexec_plugin_runner,
+    normalize_probe_input_item,
+    parse_offset as _parse_frontier_offset,
+    run_coverage_frontier_probe,
+)
 from ..evidence_store import record_evidence_run
 from ..files import FileStoreError
 from ..registry import ToolDefinition, ToolRegistry
 from ..trace_folder import fold_trace_to_pseudocode
-from ..unidbg_plugin import UnidbgPlugin, annotate_backend_fallback_degraded
+from ..unidbg_plugin import MAX_TIMEOUT_SECONDS, UnidbgPlugin, annotate_backend_fallback_degraded
 from .navigation import ToolInputError
 
 _EMULATE_ANNOTATIONS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
-_UNIDBG_ACTIONS = frozenset({"unpack", "call", "batch_oracle", "dump", "trace", "resolve_indirect", "snippet", "rules", "unquarantine", "status", "help"})
+_UNIDBG_ACTIONS = frozenset({"unpack", "call", "batch_oracle", "dump", "trace", "resolve_indirect", "coverage_probe", "snippet", "rules", "unquarantine", "status", "help"})
 _SUPPORTED_ARCHES, _SUPPORTED_PLATFORMS, _SUPPORTED_BACKENDS = frozenset({"arm64", "arm32"}), frozenset({"android", "ios"}), frozenset({"dynarmic", "unicorn2"})
 _ARCH_ALIASES = {"arm": "arm32", "armv7": "arm32", "armv7a": "arm32", "armeabi": "arm32", "armeabi-v7a": "arm32", "thumb": "arm32", "thumb2": "arm32", "aarch64": "arm64", "arm64-v8a": "arm64", "arm64e": "arm64"}
 _SUPPORTED_ADDRESS_SPACES = frozenset({"auto", "ghidra_va", "runtime_va", "offset"})
@@ -38,7 +56,7 @@ _MOUNT_MISMATCH_HINT = (
     "但 unidbg worker 返回无法找到或不可读。请确认 worker 的 /files 挂载目录与 FileStore 根目录一致"
     "并具备跨 UID 只读权限，再调用 emulate(action='status') 核对 files_root_exists 与 files_store_id。"
 )
-_SETUP_CALL_ACTIONS = frozenset({"call", "batch_oracle", "trace", "resolve_indirect"})
+_SETUP_CALL_ACTIONS = frozenset({"call", "batch_oracle", "trace", "resolve_indirect", "coverage_probe"})
 _MAX_ARCHIVE_MEMBER_EXTRACT_BYTES, _MAX_SIBLING_LIBS, _MAX_SIBLING_LIB_BYTES = 512 * 1024 * 1024, 8, 32 * 1024 * 1024
 _MAX_BR_OFFSETS, _MAX_HITS_PER_SITE, _MAX_SETUP_CALLS = 256, 4096, 64
 _MAX_READ_MEMORY_ENTRIES, _MAX_READ_MEMORY_SIZE, _MAX_TRACE_ENTRIES = 16, 65536, 16384
@@ -62,12 +80,15 @@ _ALLOWED_EXTRA_KEYS = frozenset({
     "dump_address", "dump_size", "read_memory", "capture_dirty", "trace_mode", "trace_include_init",
     "max_trace_entries", "address_space", "ghidra_image_base", "arch", "platform", "target", "file_id",
     "apk_path", "member", "package_name", "profile", "limits", "backend", "ingest_on_error",
-    "address", "size", "module", "jni_class", "jni_method", "memory_writes", "pre_state", "native_hooks",
+    "address", "size", "module", "jni_class", "jni_method", "memory_writes", "auto_map", "pre_state", "native_hooks",
     "thumb", "deterministic_env", "batch_isolation", "fold_trace", "fold_max_lines", "dump_relocated_data",
-    "inline_overlay", "code_hex", "base_address",
+    "inline_overlay", "code_hex", "base_address", "inputs", "env_overrides", "coverage_include_init",
+    "snapshot_mode", "snapshot_mb", "max_rounds", "stall_rounds", "max_blocks", "max_edges", "max_env_blocks",
+    "max_frontier_solves", "solve_timeout_ms", "total_budget_ms", "enable_seed_mutations", "symexec_mode",
+    "static_map", "frontier_traces", "dynamic_call_edges", "is_static",
 })
 _INT32_ARG_TYPES, _INT64_ARG_TYPES = frozenset({"int", "int32"}), frozenset({"long", "int64", "ptr"})
-_SNIPPET_ARCHES, _PRE_STATE_KEYS, _NATIVE_HOOK_KINDS = frozenset({"arm64", "arm32", "thumb"}), frozenset({"memory_writes", "registers"}), ("replace", "tap", "set", "skip")
+_SNIPPET_ARCHES, _PRE_STATE_KEYS, _NATIVE_HOOK_KINDS = frozenset({"arm64", "arm32", "thumb"}), frozenset({"memory_writes", "registers", "auto_map"}), ("replace", "tap", "set", "skip")
 _ORACLE_HEX_KEYS = ("value_hex", "bytes_hex", "data_hex", "result_hex", "hex", "hex_value")
 _ORACLE_NON_HEX_TYPES = frozenset({"string", "bool", "float", "double", "void"})
 _BARE_EVEN_HEX_MIN8_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
@@ -118,6 +139,7 @@ _HELP_ACTION_SPECS: dict[str, tuple[list[str], list[str], str]] = {
     "dump": (["target OR file_id OR program_id"], ["entry", "call_args", "address", "size", "dump_address", "dump_size", "capture_dirty", "read_memory", "open", "arch", "platform", "profile", "rules", "limits"], "执行后将内存转储写入共享 outbox 并自动入库返回 file_id。"),
     "trace": (["(target OR file_id OR program_id)", "entry"], ["call_args", "args.setup_calls", "args.stop_on_setup_error", "trace_mode", "trace_include_init", "max_trace_entries", "br_offsets", "br_regs", "max_hits_per_site", "capture_dirty", "read_memory", "arch", "platform", "profile", "rules", "auto_stub", "limits(max_insns,max_trace_entries,timeout_ms)"], "启用 Unicorn2 后端执行带指令上限的轻量追踪。"),
     "resolve_indirect": (["(target OR file_id OR program_id)", "br_offsets(1..256)"], ["br_regs", "entry", "call_args", "args.setup_calls", "args.stop_on_setup_error", "max_hits_per_site", "arch", "platform", "profile", "apk_path", "rules", "auto_stub", "limits"], "在 Unicorn2 后端针对 br_offsets 注册单指令钩子，采集 observed_edges。"),
+    "coverage_probe": (["target OR file_id OR program_id"], ["entry", "call_args", "args.inputs", "args.env_overrides", "args.static_map", "args.max_rounds(1..128)", "args.stall_rounds(0..128)", "args.max_blocks", "args.max_edges", "args.max_env_blocks", "args.snapshot_mode(auto|full_mem_snapshot|register_stack_reset|none)", "args.coverage_include_init", "args.max_frontier_solves(0..32)", "args.solve_timeout_ms(50..15000)", "args.total_budget_ms(500..120000)", "args.enable_seed_mutations", "args.symexec_mode(auto|flip_branch|solve_path|off)", "args.frontier_traces", "args.dynamic_call_edges", "args.setup_calls", "rules", "auto_stub", "limits"], "采集 Unicorn2 基本块覆盖率、环境阻塞归因（env_blocks）与有界混合前沿探索，输出 6 类详尽函数分类。"),
     "snippet": (["args.code_hex(2..16384 bytes)"], ["arch(arm64|arm32|thumb)", "args.base_address", "args.pre_state", "call_args", "read_memory", "limits(max_instructions)"], "零镜像加载微执行：直接执行原始 ARM64/ARM32/Thumb 机器码片段。"),
     "rules": ([], ["op(list|get|save|delete|help)", "key(sha256|package_name)", "rules", "merge"], "读写声明式 JSON JNI/syscall stub 规则库。"),
     "unquarantine": ([], ["sha256", "args.all(bool)"], "手动解除指定 sha256 或全部样本的毒样本隔离状态。"),
@@ -147,7 +169,7 @@ def _build_help_payload(plugin: UnidbgPlugin, *, topic: str | None = None) -> di
                 "call_args_types": sorted(_ALLOWED_ARG_TYPES), "args_keys": sorted(_ALLOWED_EXTRA_KEYS),
                 "pre_state_keys": sorted(_PRE_STATE_KEYS), "native_hooks_kinds": list(_NATIVE_HOOK_KINDS),
                 "bytes_prefill_keys": list(_BYTES_VALUE_KEYS),
-                "note": "未知 args 键/call_args type 显式拒绝；memory_writes/pre_state/native_hooks/thumb/deterministic_env/dump_relocated_data 透传；trace 加 fold_trace=true 返回 folded_trace；dump 支持 address/size 或 dump_address/dump_size；响应含 materialized_args/hook_events。",
+                "note": "未知 args 键/call_args type 显式拒绝；memory_writes/auto_map/pre_state/native_hooks/thumb/deterministic_env/dump_relocated_data 透传（顶层 auto_map 自动作为 memory_writes 默认值）；trace 加 fold_trace=true 返回 folded_trace；dump 支持 address/size 或 dump_address/dump_size；响应含 materialized_args/hook_events。",
             },
             "top_level_secondary_args": "br_offsets/br_regs/max_hits_per_site/setup_calls/stop_on_setup_error/dump_address/dump_size/read_memory/capture_dirty 均支持顶层或 args 字典内。",
             "setup_calls": "可选 setup_calls（最多 64 项 {entry, call_args?, is_static?}）与 stop_on_setup_error（默认 True）。",
@@ -1018,7 +1040,7 @@ def _normalize_batch_args(raw: Any, *, warnings: list[str] | None = None) -> tup
     return rows, tags
 
 
-def _normalize_memory_writes(raw: Any) -> list[dict[str, Any]] | None:
+def _normalize_memory_writes(raw: Any, *, default_auto_map: bool | None = None) -> list[dict[str, Any]] | None:
     if raw is None:
         return None
     if not _is_seq(raw) or len(raw) > 256:
@@ -1038,6 +1060,8 @@ def _normalize_memory_writes(raw: Any) -> list[dict[str, Any]] | None:
             if not isinstance(it["auto_map"], bool):
                 raise ToolInputError("memory_writes.auto_map 必须为布尔值")
             entry["auto_map"] = it["auto_map"]
+        elif default_auto_map is not None:
+            entry["auto_map"] = default_auto_map
         out.append(entry)
     return out
 
@@ -1100,17 +1124,29 @@ def _normalize_native_hooks(raw: Any) -> list[dict[str, Any]] | None:
 
 def _normalize_emulation_options(extra: Mapping[str, Any]) -> dict[str, Any]:
     opts: dict[str, Any] = {}
-    if (mw := _normalize_memory_writes(extra.get("memory_writes"))) is not None:
+    top_auto_map: bool | None = None
+    if extra.get("auto_map") is not None:
+        if not isinstance(extra["auto_map"], bool):
+            raise ToolInputError("auto_map 必须为布尔值")
+        top_auto_map = extra["auto_map"]
+        opts["auto_map"] = top_auto_map
+    if (mw := _normalize_memory_writes(extra.get("memory_writes"), default_auto_map=top_auto_map)) is not None:
         opts["memory_writes"] = mw
     if (ps := extra.get("pre_state")) is not None:
         if not isinstance(ps, Mapping):
-            raise ToolInputError("pre_state 必须为 JSON 对象（memory_writes / registers）")
+            raise ToolInputError("pre_state 必须为 JSON 对象（memory_writes / registers / auto_map）")
         if unk := sorted(str(k) for k in ps if k not in _PRE_STATE_KEYS):
             value = ", ".join(unk)
-            raise ToolInputError(f"pre_state 含未知键 {value}，可选：memory_writes, registers")
+            raise ToolInputError(f"pre_state 含未知键 {value}，可选：auto_map, memory_writes, registers")
         ps_out: dict[str, Any] = {}
+        ps_auto_map = top_auto_map
+        if ps.get("auto_map") is not None:
+            if not isinstance(ps["auto_map"], bool):
+                raise ToolInputError("pre_state.auto_map 必须为布尔值")
+            ps_auto_map = ps["auto_map"]
+            ps_out["auto_map"] = ps_auto_map
         if ps.get("memory_writes") is not None:
-            ps_out["memory_writes"] = _normalize_memory_writes(ps["memory_writes"])
+            ps_out["memory_writes"] = _normalize_memory_writes(ps["memory_writes"], default_auto_map=ps_auto_map)
         if ps.get("registers") is not None:
             ps_out["registers"] = _normalize_registers(ps["registers"])
         opts["pre_state"] = ps_out
@@ -1291,16 +1327,154 @@ def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
     return 0
 
 
+def _normalize_coverage_probe_options(
+    extra: Mapping[str, Any],
+    base_lim: Mapping[str, Any],
+    *,
+    warnings: list[str] | None = None,
+) -> tuple[
+    CoverageProbeConfig,
+    list[dict[str, Any]] | None,
+    dict[str, Any] | None,
+    bool | None,
+    StaticProgramMap | None,
+    dict[int, list[dict[str, Any]]] | None,
+    tuple[tuple[int, int], ...],
+]:
+    def _pick(key: str, default: Any) -> Any:
+        if extra.get(key) is not None:
+            return extra[key]
+        if base_lim.get(key) is not None:
+            return base_lim[key]
+        return default
+
+    raw_snap = _pick("snapshot_mode", "auto")
+    snap_mode = raw_snap.strip().lower() if isinstance(raw_snap, str) else raw_snap
+    raw_sym = _pick("symexec_mode", "auto")
+    sym_mode = raw_sym.strip().lower() if isinstance(raw_sym, str) else raw_sym
+    cfg = CoverageProbeConfig(
+        max_rounds=_pick("max_rounds", DEFAULT_MAX_ROUNDS),
+        stall_rounds=_pick("stall_rounds", DEFAULT_STALL_ROUNDS),
+        max_blocks=_pick("max_blocks", DEFAULT_MAX_BLOCKS),
+        max_edges=_pick("max_edges", DEFAULT_MAX_EDGES),
+        max_env_blocks=_pick("max_env_blocks", DEFAULT_MAX_ENV_BLOCKS),
+        snapshot_mode=snap_mode,
+        snapshot_mb=_pick("snapshot_mb", DEFAULT_SNAPSHOT_MB),
+        coverage_include_init=_pick("coverage_include_init", True),
+        max_frontier_solves=_pick("max_frontier_solves", DEFAULT_MAX_FRONTIER_SOLVES),
+        solve_timeout_ms=_pick("solve_timeout_ms", DEFAULT_SOLVE_TIMEOUT_MS),
+        total_budget_ms=_pick("total_budget_ms", DEFAULT_TOTAL_BUDGET_MS),
+        enable_seed_mutations=_pick("enable_seed_mutations", True),
+        symexec_mode=sym_mode,
+    )
+
+    norm_inputs: list[dict[str, Any]] | None = None
+    if (raw_inputs := extra.get("inputs")) is not None:
+        if not _is_seq(raw_inputs):
+            raise ToolInputError("inputs 必须为输入配置列表")
+        norm_inputs = []
+        for idx, item in enumerate(raw_inputs):
+            entry = normalize_probe_input_item(item, idx)
+            if "args" in entry:
+                entry["args"] = [
+                    _validate_call_arg(a, f"inputs[{idx}].args[{j}]", warnings=warnings)
+                    for j, a in enumerate(entry["args"])
+                ]
+            if "pre_state" in entry:
+                ps_extra: dict[str, Any] = {"pre_state": entry["pre_state"]}
+                if extra.get("auto_map") is not None:
+                    ps_extra["auto_map"] = extra["auto_map"]
+                entry["pre_state"] = _normalize_emulation_options(ps_extra)["pre_state"]
+            norm_inputs.append(entry)
+
+    env_overrides: dict[str, Any] | None = None
+    if (raw_env := extra.get("env_overrides")) is not None:
+        if not isinstance(raw_env, Mapping):
+            raise ToolInputError("env_overrides 必须为 JSON 对象")
+        env_overrides = copy.deepcopy(dict(raw_env))
+
+    is_static: bool | None = None
+    if (raw_static := extra.get("is_static")) is not None:
+        if not isinstance(raw_static, bool):
+            raise ToolInputError("is_static 必须为布尔值")
+        is_static = raw_static
+
+    parsed_map: StaticProgramMap | None = None
+    if (raw_map := extra.get("static_map")) is not None:
+        if isinstance(raw_map, StaticProgramMap):
+            parsed_map = raw_map
+        elif isinstance(raw_map, Mapping):
+            parsed_map = StaticProgramMap.from_dict(raw_map)
+        else:
+            raise ToolInputError("static_map 必须为 JSON 对象")
+
+    norm_traces: dict[int, list[dict[str, Any]]] | None = None
+    if (raw_traces := extra.get("frontier_traces")) is not None:
+        if not isinstance(raw_traces, Mapping):
+            raise ToolInputError("frontier_traces 必须为偏移到指令追踪列表的映射对象")
+        norm_traces = {}
+        for k, v in raw_traces.items():
+            if not _is_seq(v) or not all(isinstance(it, Mapping) for it in v):
+                raise ToolInputError("frontier_traces 的每项值必须为指令对象列表")
+            norm_traces[_parse_frontier_offset(k)] = [dict(it) for it in v]
+
+    norm_dyn_edges: list[tuple[int, int]] = []
+    if (raw_dyn := extra.get("dynamic_call_edges")) is not None:
+        if not _is_seq(raw_dyn):
+            raise ToolInputError("dynamic_call_edges 必须为调用边列表")
+        for edge in raw_dyn:
+            if isinstance(edge, Mapping):
+                s_raw, d_raw = edge.get("from", edge.get("caller")), edge.get("to", edge.get("callee"))
+            elif _is_seq(edge) and len(edge) == 2:
+                s_raw, d_raw = edge[0], edge[1]
+            else:
+                raise ToolInputError("dynamic_call_edges 元素必须为二元组或包含 from/to 的对象")
+            norm_dyn_edges.append((_parse_frontier_offset(s_raw), _parse_frontier_offset(d_raw)))
+
+    return cfg, norm_inputs, env_overrides, is_static, parsed_map, norm_traces, tuple(norm_dyn_edges)
+
+
+def _sync_timeout_limits(timeout_seconds: Any, base_lim: dict[str, Any]) -> float | None:
+    eff_outer: float | None = None
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ToolInputError("timeout_seconds 必须为正数（秒）")
+        eff_outer = max(0.5, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
+    raw_tms = base_lim.get("timeout_ms")
+    if raw_tms is not None:
+        if isinstance(raw_tms, bool):
+            raise ToolInputError("limits.timeout_ms 必须为正数（毫秒）")
+        if isinstance(raw_tms, (int, float)):
+            if not math.isfinite(raw_tms) or raw_tms <= 0:
+                raise ToolInputError("limits.timeout_ms 必须为正数（毫秒）")
+            tms_ms = float(raw_tms)
+        elif isinstance(raw_tms, str) and (text := raw_tms.strip()):
+            try:
+                tms_ms = float(int(text, 0)) if text.lower().startswith("0x") else float(text)
+            except ValueError:
+                raise ToolInputError("limits.timeout_ms 必须为正数（毫秒）") from None
+            if not math.isfinite(tms_ms) or tms_ms <= 0:
+                raise ToolInputError("limits.timeout_ms 必须为正数（毫秒）")
+        else:
+            raise ToolInputError("limits.timeout_ms 必须为正数（毫秒）")
+        if eff_outer is None:
+            eff_outer = max(0.5, min(tms_ms / 1000.0, MAX_TIMEOUT_SECONDS))
+        outer_ms = max(500, int(round(eff_outer * 1000)))
+        base_lim["timeout_ms"] = max(500, min(int(round(tms_ms)), outer_ms))
+    return eff_outer
+
+
 async def _dispatch_unidbg_action(
     *, plugin: UnidbgPlugin, workspace: Any, file_store: Any | None, program_open: Callable[..., Any] | None,
-    action: str, args: dict[str, Any] | None = None, **kw: Any,
+    action: str, args: dict[str, Any] | None = None, symexec_plugin: Any | None = None,
+    symexec_runner: Callable[..., Any] | None = None, **kw: Any,
 ) -> dict[str, Any]:
     act = str(action or "").strip().lower()
     if act not in _UNIDBG_ACTIONS:
         value, available = action, ", ".join(sorted(_UNIDBG_ACTIONS))
         raise ToolInputError(f"未知 unidbg_emulate action '{value}'，可选：{available}")
     extra: dict[str, Any] = dict(args) if isinstance(args, Mapping) else {}
-    for k in ("br_offsets", "br_regs", "max_hits_per_site", "setup_calls", "stop_on_setup_error", "dump_address", "dump_size", "read_memory", "capture_dirty", "trace_mode", "trace_include_init", "max_trace_entries", "address_space"):
+    for k in ("br_offsets", "br_regs", "max_hits_per_site", "setup_calls", "stop_on_setup_error", "dump_address", "dump_size", "read_memory", "capture_dirty", "trace_mode", "trace_include_init", "max_trace_entries", "address_space", "auto_map"):
         if kw.get(k) is not None and k not in extra:
             extra[k] = kw[k]
     warnings: list[str] = [_FOLD_TRACE_NON_TRACE_WARNING] if (extra.get("fold_trace") is True and act != "trace") else []
@@ -1380,7 +1554,8 @@ async def _dispatch_unidbg_action(
     if raw_ds is not None:
         extra["size"] = raw_ds
 
-    arch_kw, plat_kw, timeout_seconds = kw.get("arch", "auto"), kw.get("platform", "auto"), kw.get("timeout_seconds")
+    arch_kw, plat_kw = kw.get("arch", "auto"), kw.get("platform", "auto")
+    timeout_seconds = _sync_timeout_limits(kw.get("timeout_seconds"), base_lim)
     if act == "snippet":
         raw_ch = extra.get("code_hex")
         if not isinstance(raw_ch, str) or not raw_ch.strip():
@@ -1457,6 +1632,14 @@ async def _dispatch_unidbg_action(
         spec.update({"setup_calls": [dict(x) for x in norm_setup], "stop_on_setup_error": True if norm_stop_setup is None else bool(norm_stop_setup)})
     if act == "resolve_indirect":
         spec["backend"] = "unicorn2"
+    elif act == "coverage_probe":
+        if (rb := extra.get("backend")) is not None and str(rb).strip():
+            nb = str(rb).strip().lower()
+            if nb == "dynarmic":
+                raise ToolInputError("coverage_probe 需要 BlockHook 支持，不支持 dynarmic 后端，请使用 unicorn2 或 auto")
+            if nb not in {"auto", "unicorn2"}:
+                raise ToolInputError("coverage_probe 不支持的 backend，可选：auto, unicorn2")
+        spec["backend"] = "unicorn2"
     elif (rb := extra.get("backend")) is not None and str(rb).strip():
         if (nb := str(rb).strip().lower()) not in _SUPPORTED_BACKENDS:
             available = ", ".join(sorted(_SUPPORTED_BACKENDS))
@@ -1488,6 +1671,50 @@ async def _dispatch_unidbg_action(
     should_ingest = lambda r: (not r.get("quarantined")) and ((bool(r.get("ok")) and str(r.get("status") or "").strip().lower() not in _FAILED_JOB_STATUSES) or ingest_on_err)  # noqa: E731
 
     local_file_exists = _is_existing_local_file(resolved.local_path)
+
+    if act == "coverage_probe":
+        (
+            probe_cfg,
+            norm_inputs,
+            env_overrides,
+            is_static_flag,
+            parsed_map,
+            norm_traces,
+            norm_dyn_edges,
+        ) = _normalize_coverage_probe_options(extra, base_lim, warnings=warnings)
+        if env_overrides is not None:
+            spec["env_overrides"] = env_overrides
+        if is_static_flag is not None:
+            spec["is_static"] = is_static_flag
+
+        async def _unidbg_cov_runner(job_spec: dict[str, Any]) -> dict[str, Any]:
+            res = await plugin.execute_job(
+                job_spec, sha256=resolved.sha256, package_name=eff_pkg, timeout_seconds=timeout_seconds
+            )
+            _reclassify_mount_mismatch(res, local_file_exists=local_file_exists)
+            annotate_backend_fallback_degraded(job_spec, res)
+            return res
+
+        eff_sym_runner = symexec_runner if symexec_runner is not None else make_symexec_plugin_runner(symexec_plugin)
+        report = await run_coverage_frontier_probe(
+            unidbg_runner=_unidbg_cov_runner,
+            base_spec=spec,
+            static_map=parsed_map,
+            symexec_runner=eff_sym_runner,
+            config=probe_cfg,
+            explicit_inputs=norm_inputs,
+            base_call_args=eff_ca,
+            frontier_traces=norm_traces,
+            dynamic_call_edges=norm_dyn_edges,
+        )
+        cov_result = report.to_dict()
+        if arch_corr is not None:
+            cov_result["arch_auto_corrected"] = arch_corr
+        if plat_corr is not None:
+            cov_result["platform_auto_corrected"] = plat_corr
+        if _is_seq(cov_result.get("missing_jni")) and cov_result["missing_jni"]:
+            cov_result.setdefault("next_step_hint", "检测到缺失的 Java/JNI 回调（missing_jni）：可先调用 analyze(engine='jadx', action='source', ...) 查看 Java 层实现，再用 emulate(action='rules', op='save', key=..., rules=...) 持久化声明式 stub 规则。")
+        return _append_warnings(cov_result, warnings)
 
     async def _transform_result(res: dict[str, Any]) -> dict[str, Any]:
         _reclassify_mount_mismatch(res, local_file_exists=local_file_exists)
@@ -1539,9 +1766,17 @@ async def _dispatch_unidbg_action(
     return _append_warnings(result, warnings)
 
 
-def build_emu_sandbox_api(plugin: UnidbgPlugin, workspace: Any, *, file_store: Any | None = None, program_open: Callable[..., Any] | None = None) -> dict[str, Callable[..., Any]]:
+def build_emu_sandbox_api(
+    plugin: UnidbgPlugin, workspace: Any, *, file_store: Any | None = None,
+    program_open: Callable[..., Any] | None = None, symexec_plugin: Any | None = None,
+) -> dict[str, Callable[..., Any]]:
     def _call(action: str, **kwargs: Any) -> dict[str, Any]:
-        return _run_coro_sync(_dispatch_unidbg_action(plugin=plugin, workspace=workspace, file_store=file_store, program_open=program_open, action=action, **kwargs))
+        return _run_coro_sync(
+            _dispatch_unidbg_action(
+                plugin=plugin, workspace=workspace, file_store=file_store,
+                program_open=program_open, symexec_plugin=symexec_plugin, action=action, **kwargs,
+            )
+        )
 
     def _help(topic: str | None = None, **kwargs: Any) -> dict[str, Any]:
         if topic is not None:
@@ -1551,7 +1786,7 @@ def build_emu_sandbox_api(plugin: UnidbgPlugin, workspace: Any, *, file_store: A
         return _call("help", **kwargs)
 
     return {
-        **{a: (lambda _a=a, **kw: _call(_a, **kw)) for a in ("unpack", "call", "batch_oracle", "dump", "trace", "resolve_indirect", "snippet", "rules")},
+        **{a: (lambda _a=a, **kw: _call(_a, **kw)) for a in ("unpack", "call", "batch_oracle", "dump", "trace", "resolve_indirect", "coverage_probe", "snippet", "rules")},
         "status": lambda: _call("status"),
         "help": _help,
     }
@@ -1561,6 +1796,7 @@ def register_unidbg_plugin_tools(
     registry: ToolRegistry, workspace: Any, unidbg_plugin: UnidbgPlugin, *, file_store: Any | None = None,
     program_open: Callable[..., Any] | None = None, program_locks: Any | None = None,
     internal_registry: ToolRegistry | None = None, runner: Any | None = None,
+    symexec_plugin: Any | None = None,
 ) -> None:
     _ = (program_locks, internal_registry, runner)
 
@@ -1576,15 +1812,17 @@ def register_unidbg_plugin_tools(
         stop_on_setup_error: bool | None = None, capture_dirty: bool | None = None,
         read_memory: list[dict[str, Any]] | None = None, trace_include_init: bool | None = None,
         max_trace_entries: int | None = None, dump_address: str | int | None = None,
-        dump_size: int | None = None, address_space: str | None = None, args: dict[str, Any] | None = None,
+        dump_size: int | None = None, address_space: str | None = None,
+        auto_map: bool | None = None, args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _dispatch_unidbg_action(
             plugin=unidbg_plugin, workspace=workspace, file_store=file_store, program_open=program_open,
-            **{k: v for k, v in locals().items() if k not in {"unidbg_plugin", "workspace", "file_store", "program_open"}},
+            symexec_plugin=symexec_plugin,
+            **{k: v for k, v in locals().items() if k not in {"unidbg_plugin", "workspace", "file_store", "program_open", "symexec_plugin"}},
         )
 
     registry.register(ToolDefinition(
         name="unidbg_emulate", group="unidbg", scope="workspace", execution_lane="control",
-        description="输入输出与副作用：可选隔离 unidbg 仿真侧车工具（通过 UDS/HTTP 调用无网容器池，严格锁外执行）；按 action 分发：unpack、call、batch_oracle、dump、trace、resolve_indirect、snippet、rules、unquarantine、status、help。\n何时使用：静态反编译遇到加壳/加密字符串/复杂原生签名算法或需要动态验证函数输入输出时调用，亦可在 ghidra_exec 中直接调用 emu.* 沙箱接口。",
+        description="输入输出与副作用：可选隔离 unidbg 仿真侧车工具（通过 UDS/HTTP 调用无网容器池，严格锁外执行）；按 action 分发：unpack、call、batch_oracle、dump、trace、resolve_indirect、coverage_probe、snippet、rules、unquarantine、status、help。\n何时使用：静态反编译遇到加壳/加密字符串/复杂原生签名算法或需要动态验证函数输入输出与基本块覆盖率前沿时调用，亦可在 ghidra_exec 中直接调用 emu.* 沙箱接口。",
         handler=unidbg_emulate, annotations=_EMULATE_ANNOTATIONS,
     ))

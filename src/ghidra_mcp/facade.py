@@ -759,13 +759,34 @@ def build_facade_registry(
 
     # 2. decompile
     async def decompile(
-        program_id: str, address: str | list[str] | None = None, max_chars: int = 24000,
+        program_id: str | None = None, address: str | list[str] | None = None, max_chars: int = 24000,
         focus: str | None = None, triage: bool | None = None, force: bool = False,
         entry_point: str | None = None, target: str | list[str] | None = None,
         targets: list[str] | None = None, max_instructions: int | None = None,
         timeout_seconds: int | None = None, slice_addresses: list[Any] | None = None,
         hot_path_pcs: list[Any] | None = None, auto_synthesize: bool | None = None,
+        action: str | None = None,
     ) -> Any:
+        if action == "help" or (program_id is None and address == "help"):
+            return {
+                "tool": "decompile",
+                "summary": "反编译指定函数地址为 C 伪代码（支持单地址或最多 16 个地址批量并发反编译）。",
+                "parameters": {
+                    "program_id": "已打开程序的 program_id（必填，仅 action='help' 可省略）",
+                    "address": "函数地址/名称字符串，或最多 16 个地址的列表（别名：target / targets / entry_point）",
+                    "max_chars": "最大返回字符数（默认 24000）",
+                    "focus": "可选分析关注点（超长函数自动分块导航）",
+                    "force": "是否强制反编译高混淆函数或尝试只读合成（默认 False）",
+                    "max_instructions": "可选最大指令数限制",
+                    "timeout_seconds": "可选反编译超时秒数",
+                    "slice_addresses": "可选微切片目标地址列表",
+                    "hot_path_pcs": "可选热点 PC 列表",
+                    "auto_synthesize": "可选是否自动只读合成未定义函数",
+                },
+                "usage": "decompile(program_id='<pid>', address='0x1000') 或 decompile(program_id='<pid>', address=['0x1000', '0x2000'])",
+            }
+        if program_id is None or not str(program_id).strip():
+            raise ToolInputError("decompile 必须提供 program_id（仅 action='help' 可省略）")
         eff_address = next((x for x in (address, target, targets, entry_point) if x is not None), None)
         resolved_pid = _maybe_resolve_program_id(program_id) or program_id
         tparams = _tool_params(internal_registry, "decompile_function")
@@ -1060,7 +1081,7 @@ def build_facade_registry(
 
     # 4. search
     async def search(
-        program_id: str, kind: str, query: str | None = None, hex_pattern: str | None = None,
+        program_id: str | None = None, kind: str = "help", query: str | None = None, hex_pattern: str | None = None,
         focus: str | None = None, limit: int = 50, offset: int = 0, args: dict[str, Any] | None = None,
     ) -> Any:
         if kind == "help":
@@ -1075,6 +1096,8 @@ def build_facade_registry(
                 if (qp := _SEARCH_KINDS[sk][1]) is not None:
                     detail["query_param"] = qp
             return hp
+        if program_id is None or not str(program_id).strip():
+            raise ToolInputError("search 必须提供 program_id（仅 kind='help' 可省略）")
         kind, default_objc_kind = _SEARCH_ALIASES.get(kind, (kind, None))
         spec = _SEARCH_KINDS.get(kind)
         if spec is None:
@@ -1145,7 +1168,7 @@ def build_facade_registry(
 
     # 5. edit
     async def edit(
-        program_id: str, action: str, target: str | None = None, address: str | None = None,
+        program_id: str | None = None, action: str = "help", target: str | None = None, address: str | None = None,
         name: str | None = None, args: dict[str, Any] | None = None,
     ) -> Any:
         """Per-program serialized write entry point backed by Phase-Fair ProgramLocks RWLock (FIFO/phase-fair)."""
@@ -1154,6 +1177,8 @@ def build_facade_registry(
             if isinstance(cs := hp.get("details", {}).get("comment_set"), dict):
                 cs["args_hint"] = "args={'address': '0x...', 'text': '...'（或别名 'comment'）, 'kind': 'plate'|'eol'|'pre'|'post'|'repeatable'（默认 'plate'）}"
             return hp
+        if program_id is None or not str(program_id).strip():
+            raise ToolInputError("edit 必须提供 program_id（仅 action='help' 可省略）")
         internal_name = _EDIT_ACTIONS.get(action)
         if internal_name is None:
             value, available = action, ", ".join(sorted(_EDIT_ACTIONS))
@@ -1329,7 +1354,11 @@ def build_facade_registry(
             triage_api = {"evaluate": m}
         emu_api = _load_sandbox_api(
             unidbg_plugin, "ghidra_mcp.tools.unidbg_plugin_tools", "build_emu_sandbox_api", workspace,
-            optional_kw={"file_store": resolved_store, "program_open": lambda **kw: runner.run_sync("program_open", kw)},
+            optional_kw={
+                "file_store": resolved_store,
+                "program_open": lambda **kw: runner.run_sync("program_open", kw),
+                "symexec_plugin": symexec_plugin if symexec_on else None,
+            },
         )
         jadx_api = _load_sandbox_api(jadx_plugin, "ghidra_mcp.tools.jadx_plugin_tools", "build_jadx_sandbox_api", optional_kw={"file_store": resolved_store, "workspace": workspace})
         sym_api = _load_sandbox_api(symexec_plugin, "ghidra_mcp.tools.symexec_plugin_tools", "build_sym_sandbox_api", optional_kw={"workspace": workspace})
@@ -1386,7 +1415,7 @@ def build_facade_registry(
     ghidra_exec_plugins = "".join(
         text for active, text in (
             (triage_on, "triage（filter/classify/evaluate）、"),
-            (unidbg_on, "emu（unidbg：unpack/call/snippet/batch_oracle/dump/trace[fold_trace]/resolve_indirect/rules/status）、"),
+            (unidbg_on, "emu（unidbg：unpack/call/snippet/batch_oracle/dump/trace[fold_trace]/resolve_indirect/coverage_probe/rules/status）、"),
             (jadx_on, "jadx（Delamain：ensure/info/search/source/call_graph/batch_source/batch_methods/resources/jni_bridge/route）、"),
             (symexec_on, "sym（Z3+Capstone：simplify_mba/prove_opaque/solve_path/flip_branch/slice_trace/solve_indirect/solve_constraints/status）、"),
             (dotnet_on, "dotnet（DotNetMCP：triage/decompile/pinvoke_bridge/help 等）、"),
@@ -1598,14 +1627,19 @@ def build_facade_registry(
                 internal_name="unidbg_emulate", plugin=unidbg_plugin, plugin_param_names=("plugin",),
                 module_name="ghidra_mcp.tools.unidbg_plugin_tools", dispatcher_name="_dispatch_unidbg_action",
                 call_kwargs={**{k: loc[k] for k in _EMULATE_TOP_KEYS}, "args": merged or None},
-                extra_ctx={"workspace": workspace, "file_store": _resolve_file_store(), "program_open": lambda **kw: runner.run_async("program_open", kw)},
+                extra_ctx={
+                    "workspace": workspace,
+                    "file_store": _resolve_file_store(),
+                    "program_open": lambda **kw: runner.run_async("program_open", kw),
+                    "symexec_plugin": symexec_plugin if symexec_on else None,
+                },
             )
 
         public.register(ToolDefinition(
             name="emulate", group="unidbg", scope="workspace", execution_lane="control", handler=emulate, annotations=_MUTABLE_LIFECYCLE,
             description=(
                 "隔离 unidbg 动态仿真侧车统一入口（仅显式启用 unidbg 插件后暴露，严格锁外执行）。\n\n"
-                "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、snippet（免完整装载直接仿真指令片段 code_hex 或 address+size）、batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令追踪，支持 fold_trace=True 折叠循环与平坦化分发器）、resolve_indirect（定向单指令间接跳转边采集，自动换算 Ghidra VA/模块偏移）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
+                "输入输出与副作用：按 action 分发到 unpack（.init_array/JNI_OnLoad 脱壳）、call（调用导出/JNI/偏移）、snippet（免完整装载直接仿真指令片段 code_hex 或 address+size）、batch_oracle（批量明文预言机）、dump（内存转储到共享 outbox 并入库）、trace（Unicorn2 指令追踪，支持 fold_trace=True 折叠循环与平坦化分发器）、resolve_indirect（定向单指令间接跳转边采集，自动换算 Ghidra VA/模块偏移）、coverage_probe（基础块覆盖率采样、环境阻塞归因与有界前沿探索）、rules（按 sha256/package_name 读写声明式 JSON JNI stub 规则）、unquarantine（解除毒样本隔离）、status（探测 worker 池状态）与 help；dump/unpack 在 open=True 时可自动入库并打开新程序，rules save/delete 会更新规则库。\n\n"
                 "何时使用：遇到加壳二进制、加密字符串、孤立算术片段或复杂原生签名算法需动态仿真验证时调用；亦可在 ghidra_exec 沙箱中直接调用 emu.* 方法；不确定参数时传 action='help'。"
             ),
         ))
@@ -1648,11 +1682,12 @@ def build_facade_registry(
             name="feedback", group="feedback", scope="workspace", execution_lane="control",
             handler=feedback, annotations=_MUTABLE_LIFECYCLE,
             description=(
-                "向平台维护者上报工具缺陷、能力缺口或结果异常（轻量只写日志，服务端自动附带本会话最近调用记录与 request_id，无需手动贴日志）。\n\n"
+                "ghidra-mcp 平台反馈与缺陷上报通道（report ghidra bug / feedback）：向维护者上报工具 bug、超时、能力缺口或结果异常"
+                "（轻量只写日志，服务端自动附带本会话最近调用记录与 request_id，无需手动贴日志）。\n\n"
                 "输入输出与副作用：输入 category（必填：bug / missing_capability / bad_result / ux_friction / doc_misleading）、"
                 "summary（必填，一句话说清问题）、可选 detail（期望 vs 实际/建议）、severity（blocker/high/medium/low，默认 medium）、"
                 "related_tool、program_id、related_request_ids；返回 feedback_id 与自动关联的 request_id 列表；仅追加一条脱敏反馈记录，不修改任何程序。\n\n"
-                "何时使用：仅在遇到平台 bug、返回空/误导结果、缺失关键能力或被迫多次绕路时调用；正常成功调用切勿上报。"
+                "何时使用：在遇到 ghidra-mcp 平台 bug、超时、返回空/误导结果、缺失关键能力或被迫多次绕路时调用本工具提交 feedback report；正常成功调用无需上报。"
             ),
         ))
 

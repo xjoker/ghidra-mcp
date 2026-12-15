@@ -38,7 +38,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class UdsWorkerServer {
 
-    private static final int DEFAULT_MAX_JOBS = 32;
+    private static final int DEFAULT_MAX_JOBS = 16;
+    private static final long DEFAULT_MAX_RSS_MB = 2560L;
     private static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
     private static final long DEFAULT_TIMEOUT_MS = 25_000L;
@@ -53,6 +54,7 @@ public class UdsWorkerServer {
 
     private final Path socketPath;
     private final int maxJobsPerJvm;
+    private final long maxRssMb;
     private final UniversalHarness harness;
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
@@ -62,8 +64,13 @@ public class UdsWorkerServer {
     private volatile ServerSocketChannel serverChannel;
 
     public UdsWorkerServer(Path socketPath, int maxJobsPerJvm) {
+        this(socketPath, maxJobsPerJvm, parseEnvLong("UNIDBG_MAX_RSS_MB", DEFAULT_MAX_RSS_MB));
+    }
+
+    public UdsWorkerServer(Path socketPath, int maxJobsPerJvm, long maxRssMb) {
         this.socketPath = socketPath;
         this.maxJobsPerJvm = Math.max(1, maxJobsPerJvm);
+        this.maxRssMb = Math.max(0L, maxRssMb);
         this.harness = new UniversalHarness();
     }
 
@@ -112,6 +119,38 @@ public class UdsWorkerServer {
         } catch (NumberFormatException ignored) {
             return defaultValue;
         }
+    }
+
+    private static long parseEnvLong(String key, long defaultValue) {
+        String raw = System.getenv(key);
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return defaultValue;
+        }
+    }
+
+    /** Returns current Linux process VmRSS in MiB from /proc/self/status, or -1 if unavailable. */
+    static long readProcessRssMb() {
+        Path procStatus = Paths.get("/proc/self/status");
+        if (!Files.isReadable(procStatus)) {
+            return -1L;
+        }
+        try {
+            for (String line : Files.readAllLines(procStatus, StandardCharsets.UTF_8)) {
+                if (line.startsWith("VmRSS:")) {
+                    String[] parts = line.substring(6).trim().split("\\s+");
+                    if (parts.length >= 1) {
+                        return Long.parseLong(parts[0]) / 1024L;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return -1L;
     }
 
     public void start() throws IOException {
@@ -246,7 +285,12 @@ public class UdsWorkerServer {
                         Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
                         result = new JsonObject();
                         result.addProperty("ok", false);
-                        result.addProperty("status", "sample_fault");
+                        if (cause instanceof IllegalStateException) {
+                            result.addProperty("status", "infra_fault");
+                            result.addProperty("infra_fault", true);
+                        } else {
+                            result.addProperty("status", "sample_fault");
+                        }
                         result.addProperty("error", cause.getClass().getSimpleName()
                                 + (cause.getMessage() != null ? ": " + cause.getMessage() : ""));
                     } catch (InterruptedException ie) {
@@ -260,8 +304,16 @@ public class UdsWorkerServer {
                     writeJsonResponse(ch, 200, "OK", result);
 
                     int completed = jobsCompleted.incrementAndGet();
-                    if (completed >= maxJobsPerJvm) {
+                    long rssMb = readProcessRssMb();
+                    if (completed >= maxJobsPerJvm || (maxRssMb > 0L && rssMb >= maxRssMb)) {
                         shouldRecycle = true;
+                        if (maxRssMb > 0L && rssMb >= maxRssMb) {
+                            System.out.printf(
+                                    "[unidbg-worker] VmRSS=%d MiB >= UNIDBG_MAX_RSS_MB=%d; scheduling clean native heap recycle%n",
+                                    rssMb, maxRssMb
+                            );
+                            System.out.flush();
+                        }
                     }
                 } finally {
                     if (!stuckTimeout) {
@@ -548,6 +600,11 @@ public class UdsWorkerServer {
         health.addProperty("busy", busy.get());
         health.addProperty("jobs_completed", jobsCompleted.get());
         health.addProperty("max_jobs_per_jvm", maxJobsPerJvm);
+        long rssMb = readProcessRssMb();
+        if (rssMb >= 0L) {
+            health.addProperty("rss_mb", rssMb);
+        }
+        health.addProperty("max_rss_mb", maxRssMb);
         health.addProperty("uptime_seconds", Instant.now().getEpochSecond() - startedAtEpochSec);
         health.addProperty("socket", socketPath.toString());
         UniversalHarness.attachFilesMountHealth(health);

@@ -22,6 +22,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Declarative, rule-driven JNI bridge for zero-code unidbg emulation.
@@ -46,6 +47,8 @@ public class RuleJni extends AbstractJni {
     private final Set<String> missingJni = new LinkedHashSet<>();
     private final List<Map<String, Object>> autoStubbedCalls = new ArrayList<>();
     private int ruleHits = 0;
+    private volatile Map<String, JsonElement> roundRuleOverrides = Collections.emptyMap();
+    private volatile Consumer<String> missingJniListener;
 
     public RuleJni(
             Map<String, JsonElement> rules,
@@ -71,12 +74,37 @@ public class RuleJni extends AbstractJni {
         return ruleHits;
     }
 
+    public void setRoundRuleOverrides(Map<String, JsonElement> overrides) {
+        this.roundRuleOverrides = (overrides != null && !overrides.isEmpty()) ? overrides : Collections.emptyMap();
+    }
+
+    public void clearRoundRuleOverrides() {
+        this.roundRuleOverrides = Collections.emptyMap();
+    }
+
+    public void setMissingJniListener(Consumer<String> listener) {
+        this.missingJniListener = listener;
+    }
+
+    private void recordMissingJni(String signature) {
+        missingJni.add(signature);
+        Consumer<String> listener = this.missingJniListener;
+        if (listener != null) {
+            listener.accept(signature);
+        }
+    }
+
     private boolean hasRule(String signature) {
-        return signature != null && rules.containsKey(signature);
+        if (signature == null) {
+            return false;
+        }
+        Map<String, JsonElement> ov = this.roundRuleOverrides;
+        return (ov != null && ov.containsKey(signature)) || rules.containsKey(signature);
     }
 
     private Object resolveRuleRaw(String signature) {
-        JsonElement el = rules.get(signature);
+        Map<String, JsonElement> ov = this.roundRuleOverrides;
+        JsonElement el = (ov != null && ov.containsKey(signature)) ? ov.get(signature) : rules.get(signature);
         if (el == null || el.isJsonNull()) {
             return null;
         }
@@ -391,7 +419,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callObjectMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 return autoStubObject(vm, "callObjectMethod", signature);
             }
@@ -408,7 +436,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callObjectMethodV(vm, dvmObject, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 return autoStubObject(vm, "callObjectMethodV", signature);
             }
@@ -425,7 +453,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticObjectMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 return autoStubObject(vm, "callStaticObjectMethod", signature);
             }
@@ -442,7 +470,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticObjectMethodV(vm, dvmClass, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 return autoStubObject(vm, "callStaticObjectMethodV", signature);
             }
@@ -461,7 +489,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callIntMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callIntMethod", signature, 0);
                 return 0;
@@ -479,7 +507,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callIntMethodV(vm, dvmObject, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callIntMethodV", signature, 0);
                 return 0;
@@ -497,7 +525,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticIntMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticIntMethod", signature, 0);
                 return 0;
@@ -515,7 +543,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticIntMethodV(vm, dvmClass, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticIntMethodV", signature, 0);
                 return 0;
@@ -535,7 +563,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callLongMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callLongMethod", signature, 0L);
                 return 0L;
@@ -553,7 +581,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callLongMethodV(vm, dvmObject, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callLongMethodV", signature, 0L);
                 return 0L;
@@ -571,7 +599,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticLongMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticLongMethod", signature, 0L);
                 return 0L;
@@ -589,7 +617,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticLongMethodV(vm, dvmClass, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticLongMethodV", signature, 0L);
                 return 0L;
@@ -609,7 +637,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callBooleanMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callBooleanMethod", signature, false);
                 return false;
@@ -627,7 +655,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callBooleanMethodV(vm, dvmObject, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callBooleanMethodV", signature, false);
                 return false;
@@ -645,7 +673,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticBooleanMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticBooleanMethod", signature, false);
                 return false;
@@ -663,7 +691,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticBooleanMethodV(vm, dvmClass, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticBooleanMethodV", signature, false);
                 return false;
@@ -683,7 +711,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.callVoidMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callVoidMethod", signature, "void");
                 return;
@@ -701,7 +729,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.callVoidMethodV(vm, dvmObject, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callVoidMethodV", signature, "void");
                 return;
@@ -719,7 +747,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.callStaticVoidMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticVoidMethod", signature, "void");
                 return;
@@ -737,7 +765,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.callStaticVoidMethodV(vm, dvmClass, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticVoidMethodV", signature, "void");
                 return;
@@ -757,7 +785,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getObjectField(vm, dvmObject, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 return autoStubObject(vm, "getObjectField", signature);
             }
@@ -774,7 +802,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getStaticObjectField(vm, dvmClass, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 return autoStubObject(vm, "getStaticObjectField", signature);
             }
@@ -791,7 +819,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getIntField(vm, dvmObject, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getIntField", signature, 0);
                 return 0;
@@ -809,7 +837,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getStaticIntField(vm, dvmClass, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getStaticIntField", signature, 0);
                 return 0;
@@ -827,7 +855,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getLongField(vm, dvmObject, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getLongField", signature, 0L);
                 return 0L;
@@ -845,7 +873,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getStaticLongField(vm, dvmClass, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getStaticLongField", signature, 0L);
                 return 0L;
@@ -863,7 +891,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getBooleanField(vm, dvmObject, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getBooleanField", signature, false);
                 return false;
@@ -881,7 +909,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getStaticBooleanField(vm, dvmClass, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getStaticBooleanField", signature, false);
                 return false;
@@ -901,7 +929,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callFloatMethodV(vm, dvmObject, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callFloatMethodV", signature, 0.0f);
                 return 0.0f;
@@ -919,7 +947,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticFloatMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticFloatMethod", signature, 0.0f);
                 return 0.0f;
@@ -937,7 +965,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callDoubleMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callDoubleMethod", signature, 0.0d);
                 return 0.0d;
@@ -955,7 +983,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.callStaticDoubleMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("callStaticDoubleMethod", signature, 0.0d);
                 return 0.0d;
@@ -973,7 +1001,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getFloatField(vm, dvmObject, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getFloatField", signature, 0.0f);
                 return 0.0f;
@@ -991,7 +1019,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getByteField(vm, dvmObject, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getByteField", signature, (byte) 0);
                 return 0;
@@ -1009,7 +1037,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.getStaticByteField(vm, dvmClass, signature);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("getStaticByteField", signature, (byte) 0);
                 return 0;
@@ -1029,7 +1057,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setObjectField(vm, dvmObject, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setObjectField", signature, "void");
                 return;
@@ -1047,7 +1075,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setIntField(vm, dvmObject, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setIntField", signature, "void");
                 return;
@@ -1065,7 +1093,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setLongField(vm, dvmObject, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setLongField", signature, "void");
                 return;
@@ -1083,7 +1111,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setBooleanField(vm, dvmObject, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setBooleanField", signature, "void");
                 return;
@@ -1101,7 +1129,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setFloatField(vm, dvmObject, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setFloatField", signature, "void");
                 return;
@@ -1119,7 +1147,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setDoubleField(vm, dvmObject, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setDoubleField", signature, "void");
                 return;
@@ -1137,7 +1165,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setStaticObjectField(vm, dvmClass, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setStaticObjectField", signature, "void");
                 return;
@@ -1155,7 +1183,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setStaticIntField(vm, dvmClass, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setStaticIntField", signature, "void");
                 return;
@@ -1173,7 +1201,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setStaticLongField(vm, dvmClass, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setStaticLongField", signature, "void");
                 return;
@@ -1191,7 +1219,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setStaticBooleanField(vm, dvmClass, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setStaticBooleanField", signature, "void");
                 return;
@@ -1209,7 +1237,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setStaticFloatField(vm, dvmClass, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setStaticFloatField", signature, "void");
                 return;
@@ -1227,7 +1255,7 @@ public class RuleJni extends AbstractJni {
         try {
             super.setStaticDoubleField(vm, dvmClass, signature, value);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("setStaticDoubleField", signature, "void");
                 return;
@@ -1247,7 +1275,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.newObject(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("newObject", signature, "new " + dvmClass.getClassName() + "(null)");
                 return dvmClass.newObject(null);
@@ -1265,7 +1293,7 @@ public class RuleJni extends AbstractJni {
         try {
             return super.newObjectV(vm, dvmClass, signature, vaList);
         } catch (UnsupportedOperationException e) {
-            missingJni.add(signature);
+            recordMissingJni(signature);
             if (autoStub) {
                 recordAutoStub("newObjectV", signature, "new " + dvmClass.getClassName() + "(null)");
                 return dvmClass.newObject(null);

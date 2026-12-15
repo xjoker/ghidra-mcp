@@ -12,8 +12,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 2g
-    memswap_limit: 2g
+    mem_limit: ${UNIDBG_MEM_LIMIT:-4g}
+    memswap_limit: ${UNIDBG_MEMSWAP_LIMIT:-4g}
     cpus: 1.5
     pids_limit: 64
     tmpfs:
@@ -21,7 +21,8 @@ services:
     environment:
       UNIDBG_SOCKET_DIR: /run/unidbg
       UNIDBG_OUTBOX_DIR: /outbox
-      MAX_JOBS_PER_JVM: ${UNIDBG_MAX_JOBS_PER_JVM:-32}
+      MAX_JOBS_PER_JVM: ${UNIDBG_MAX_JOBS_PER_JVM:-16}
+      UNIDBG_MAX_RSS_MB: ${UNIDBG_MAX_RSS_MB:-2560}
     volumes:
       - unidbg_ipc:/run/unidbg
       - ${UNIDBG_FILES_DIR:-./data/files}:/files:ro

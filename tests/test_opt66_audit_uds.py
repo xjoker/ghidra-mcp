@@ -410,7 +410,6 @@ def test_internal_tool_runner_prevalidates_kwargs_and_raises_saf48_tool_input_er
     reg.register(ToolDefinition("flex_kwargs", _DESC, flex_kwargs, execution_lane="control"))
 
     runner = InternalToolRunner(reg)
-    expected_msg = "调用包含工具不支持的参数，请检查参数名或先调用 help 查看可用参数"
 
     # Valid calls succeed
     assert runner.run_sync("strict_ctrl", {"action": "list", "limit": 5}) == {"action": "list", "limit": 5}
@@ -427,22 +426,29 @@ def test_internal_tool_runner_prevalidates_kwargs_and_raises_saf48_tool_input_er
         "action": "go", "extra": {"anything": 456},
     }
 
-    # Unknown kwargs raise ToolInputError (NOT raw TypeError) on both run_sync & run_async
-    for name, bad_kw in (
-        ("strict_ctrl", {"action": "list", "bogus_flag": True}),
-        ("strict_prog", {"program_id": "p1", "address": "0x1000", "bad_param": 1}),
+    # Unknown kwargs raise ToolInputError (NOT raw TypeError) on both run_sync & run_async,
+    # listing the allowed parameter names clearly while staying SAF-48 compliant.
+    for name, bad_kw, expected_allowed in (
+        ("strict_ctrl", {"action": "list", "bogus_flag": True}, ("action", "limit")),
+        ("strict_prog", {"program_id": "p1", "address": "0x1000", "bad_param": 1}, ("address", "program_id")),
     ):
         with pytest.raises(ToolInputError) as exc_sync:
             runner.run_sync(name, bad_kw)
-        assert str(exc_sync.value) == expected_msg
+        msg_sync = str(exc_sync.value)
+        assert "调用包含工具不支持的参数" in msg_sync
+        assert "允许的参数：" in msg_sync
+        for param in expected_allowed:
+            assert param in msg_sync
 
         with pytest.raises(ToolInputError) as exc_async:
             asyncio.run(runner.run_async(name, bad_kw))
-        assert str(exc_async.value) == expected_msg
+        assert str(exc_async.value) == msg_sync
 
     with pytest.raises(ToolInputError) as exc_coro:
         asyncio.run(runner.run_async("strict_async", {"action": "go", "nope": 1}))
-    assert str(exc_coro.value) == expected_msg
+    msg_coro = str(exc_coro.value)
+    assert "调用包含工具不支持的参数" in msg_coro
+    assert "允许的参数：action" in msg_coro
 
 
 # ---------------------------------------------------------------------------

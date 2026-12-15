@@ -59,7 +59,51 @@ _INFRA_ERROR_MARKERS = (
     "runtimeerror",
     "internal",
     "files_mount_mismatch",
+    "unidbgworker",
+    "remoteprotocol",
+    "harness_error",
 )
+_SAFE_HINT_CALL_ID_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+_DECOMPILE_CODE_KEYS = ("c", "c_code", "decompiled", "code", "pseudocode", "decompiled_c")
+
+
+def _has_non_empty_code(mapping: Mapping[str, Any]) -> bool:
+    for key in _DECOMPILE_CODE_KEYS:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def is_empty_decompile_result(result: Any) -> bool:
+    """Return True when a decompile tool output represents empty or failed pseudocode."""
+    if not isinstance(result, Mapping):
+        return False
+    if result.get("ok") is False:
+        return False
+    if result.get("tool") == "decompile" and any(k in result for k in ("supported", "parameters", "usage")):
+        return False
+    if result.get("decompile_failed") is True or result.get("empty_c_fallback") is True:
+        return True
+    status = str(result.get("decompile_status") or "").strip().lower()
+    if status in {"decompile_failed", "decompile_timed_out"}:
+        return True
+    if _has_non_empty_code(result):
+        return False
+    for list_key in ("results", "items"):
+        items = result.get(list_key)
+        if isinstance(items, list):
+            if not items:
+                return True
+            dict_items = [item for item in items if isinstance(item, Mapping)]
+            if not dict_items:
+                return False
+            for item in dict_items:
+                inner = item.get("result") if isinstance(item.get("result"), Mapping) else item
+                if _has_non_empty_code(inner):
+                    return False
+            return True
+    return True
 
 _ACTIVE_FEEDBACK_STORE: FeedbackStore | None = None
 
@@ -279,7 +323,8 @@ class FeedbackStore:
         self,
         *,
         tool: str,
-        status: str,
+        status: str = "ok",
+        is_error: bool | None = None,
         call_id: str | None = None,
         trace_id: str | None = None,
         session_id: str | None = None,
@@ -290,17 +335,21 @@ class FeedbackStore:
         latency_ms: float | None = None,
         program_id: str | None = None,
         empty_decompile: bool = False,
+        can_deliver_hint: bool = True,
     ) -> str | None:
         """Record a tool call into the session ring buffer and return a friction hint if warranted."""
         if not self._enabled or not tool or tool == "feedback":
             return None
+
+        eff_is_error = bool(is_error) if is_error is not None else (status != "ok")
+        eff_status = "error" if (eff_is_error and status == "ok") else status
 
         now = time.time()
         skey = self._session_key(session_id, client_name)
         entry: dict[str, Any] = {
             "ts": _now_iso(now),
             "tool": tool,
-            "status": status,
+            "status": eff_status,
         }
         if call_id:
             entry["call_id"] = str(call_id)
@@ -317,15 +366,14 @@ class FeedbackStore:
         if program_id:
             entry["program_id"] = str(program_id)[:64]
 
-        is_error = status != "ok"
         is_partial = analysis_status == "partial"
         err_low = (error_type or "").strip().lower()
-        is_infra = is_error and any(m in err_low for m in _INFRA_ERROR_MARKERS)
+        is_infra = eff_is_error and any(m in err_low for m in _INFRA_ERROR_MARKERS)
 
         with self._lock:
             self._touch_session_ring(skey).append(entry)
             streak_key = (skey, tool)
-            if is_error:
+            if eff_is_error:
                 streak = self._error_streaks.get(streak_key, 0) + 1
                 self._error_streaks[streak_key] = streak
             else:
@@ -340,7 +388,7 @@ class FeedbackStore:
                 self._last_hint_at = {k: v for k, v in self._last_hint_at.items() if v >= cutoff}
 
             should_hint = (streak >= 2) or is_partial or is_infra or empty_decompile
-            if not should_hint:
+            if not should_hint or not can_deliver_hint:
                 return None
 
             last_at = self._last_hint_at.get(streak_key, 0.0)
@@ -348,8 +396,9 @@ class FeedbackStore:
                 return None
             self._last_hint_at[streak_key] = now
 
-        if call_id:
-            return f"Platform issue or gap? Report via feedback(category, summary, related_request_ids=['{call_id}'])."
+        safe_call_id = _SAFE_HINT_CALL_ID_RE.sub("", str(call_id))[:64] if call_id else ""
+        if safe_call_id:
+            return f"Platform issue or gap? Report via feedback(category, summary, related_request_ids=['{safe_call_id}'])."
         return "Platform issue or gap? Report via feedback(category, summary)."
 
     def _append_jsonl(self, record: Mapping[str, Any], ts: float) -> None:

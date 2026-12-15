@@ -6,6 +6,7 @@ import com.github.unidbg.arm.*;
 import com.github.unidbg.arm.backend.*;
 import com.github.unidbg.arm.context.RegisterContext;
 import com.github.unidbg.debugger.*;
+import com.github.unidbg.file.FileResult;
 import com.github.unidbg.file.ios.DarwinFileIO;
 import com.github.unidbg.file.linux.AndroidFileIO;
 import com.github.unidbg.ios.*;
@@ -147,6 +148,12 @@ public class UniversalHarness {
                         ? "ios_default" : reqProfile)
                 : defaultProfile;
         Map<String, String> profileVars = DEVICE_PROFILES.get(profileName);
+        String pkgName = getString(spec, "package_name", null);
+        if (pkgName != null && !pkgName.isBlank()) {
+            Map<String, String> mergedProfile = new LinkedHashMap<>(profileVars);
+            mergedProfile.put("process_name", pkgName.trim());
+            profileVars = mergedProfile;
+        }
 
         String entry = getString(spec, "entry", null);
         boolean autoStub = !spec.has("auto_stub") || spec.get("auto_stub").getAsBoolean();
@@ -158,9 +165,27 @@ public class UniversalHarness {
         long initMaxInsns = explicitInitMaxInsns ? Math.max(0L, getLong(limits, "init_max_insns", DEFAULT_INIT_MAX_INSNS)) : DEFAULT_INIT_MAX_INSNS;
         int maxDumpMb = (int) clamp(getLong(limits, "max_dump_mb", DEFAULT_MAX_DUMP_MB), 1L, MAX_DUMP_MB_CAP);
 
+        boolean isCoverageProbe = "coverage_probe".equals(action);
+        if (isCoverageProbe) {
+            if (hasNonNull(spec, "inputs") && !spec.get("inputs").isJsonArray()) {
+                return errorResponse("invalid_request", "inputs must be a JSON array", startNs);
+            }
+            if (hasNonNull(spec, "env_overrides") && !spec.get("env_overrides").isJsonObject()) {
+                return errorResponse("invalid_request", "env_overrides must be a JSON object", startNs);
+            }
+            String reqSnap = getString(spec, "snapshot_mode", "auto").trim().toLowerCase(Locale.ROOT);
+            if (!"auto".equals(reqSnap) && !"full_mem_snapshot".equals(reqSnap)
+                    && !"register_stack_reset".equals(reqSnap) && !"none".equals(reqSnap)) {
+                return errorResponse("invalid_request", "Unsupported snapshot_mode (expected auto, full_mem_snapshot, register_stack_reset, or none): " + reqSnap, startNs);
+            }
+        }
+
         String reqBackend = getString(spec, "backend", "auto").toLowerCase(Locale.ROOT);
         if (!"auto".equals(reqBackend) && !"dynarmic".equals(reqBackend) && !"unicorn2".equals(reqBackend)) {
             return errorResponse("invalid_request", "Unsupported backend (expected auto, dynarmic, or unicorn2): " + reqBackend, startNs);
+        }
+        if (isCoverageProbe && "dynarmic".equals(reqBackend)) {
+            return errorResponse("invalid_request", "action 'coverage_probe' requires block hooks; use backend=auto or unicorn2", startNs);
         }
         boolean needsCodeHooks = hasNativeHooks(spec);
         try { needsCodeHooks = needsCodeHooks || getPreStateRegisters(spec) != null; }
@@ -169,7 +194,7 @@ public class UniversalHarness {
             return errorResponse("invalid_request", "native_hooks / pre_state.registers require code hooks; use backend=auto or unicorn2", startNs);
         }
         boolean needsUnicorn = "unicorn2".equals(reqBackend) || "trace".equals(action) || "resolve_indirect".equals(action)
-                || maxInsns > 0 || (explicitInitMaxInsns && initMaxInsns > 0) || needsCodeHooks;
+                || isCoverageProbe || maxInsns > 0 || (explicitInitMaxInsns && initMaxInsns > 0) || needsCodeHooks;
         String backendChoice = needsUnicorn ? "unicorn2" : "dynarmic";
         boolean allowAutoFallback = "auto".equals(reqBackend) && !needsUnicorn;
 
@@ -188,6 +213,10 @@ public class UniversalHarness {
                 return fallbackResp;
             }
             return errorResponse("sample_fault", "Backend execution failed: " + safeMsg(e), startNs);
+        } catch (IllegalStateException ise) {
+            JsonObject err = errorResponse("infra_fault", "Internal platform error: " + safeMsg(ise), startNs);
+            err.addProperty("infra_fault", true);
+            return err;
         } catch (Throwable t) {
             return errorResponse("sample_fault", "Unhandled emulation error: " + safeMsg(t), startNs);
         }
@@ -234,15 +263,40 @@ public class UniversalHarness {
         String traceMode = getString(spec, "trace_mode", "instructions").toLowerCase(Locale.ROOT);
         boolean isIndirectBranchMode = "resolve_indirect".equals(action) || ("trace".equals(action) && "indirect_branches".equals(traceMode));
         boolean isStandardTrace = "trace".equals(action) && !isIndirectBranchMode;
+        boolean isCoverageProbe = "coverage_probe".equals(action);
         JsonObject limitsObj = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : null;
         int maxTraceEntries = (int) clamp(getLongWithFallback(limitsObj, spec, "max_trace_entries", DEFAULT_MAX_TRACE_ENTRIES), 1L, MAX_TRACE_ENTRIES_CAP);
         boolean traceIncludeInit = hasNonNull(spec, "trace_include_init") && spec.get("trace_include_init").getAsBoolean();
-        boolean hasTargetEntry = "call".equals(action) || "batch_oracle".equals(action) || isStandardTrace || (entry != null && !entry.isBlank());
+        boolean hasTargetEntry = "call".equals(action) || "batch_oracle".equals(action) || isStandardTrace
+                || (isCoverageProbe && ((entry != null && !entry.isBlank()) || (hasNonNull(spec, "inputs") && !spec.getAsJsonArray("inputs").isEmpty())))
+                || (entry != null && !entry.isBlank());
         boolean resetCounterAtEntry = hasTargetEntry && !(isStandardTrace && traceIncludeInit);
         InsnBudgetTracker budgetTracker = new InsnBudgetTracker(
                 j.initMaxInsns(), j.maxInsns(), j.explicitInitMaxInsns(), hasTargetEntry, isStandardTrace && traceIncludeInit, insnLimitHit);
         boolean captureDirtyForAction = hasNonNull(spec, "capture_dirty") && spec.get("capture_dirty").getAsBoolean()
                 && ("call".equals(action) || "batch_oracle".equals(action) || "trace".equals(action));
+
+        int covMaxRounds = (int) clamp(getLongWithFallback(spec, limitsObj, "max_rounds", CoverageProbeSupport.DEFAULT_MAX_ROUNDS), 1L, CoverageProbeSupport.MAX_ROUNDS_CAP);
+        int covStallRounds = (int) clamp(getLongWithFallback(spec, limitsObj, "stall_rounds", CoverageProbeSupport.DEFAULT_STALL_ROUNDS), 0L, CoverageProbeSupport.MAX_ROUNDS_CAP);
+        int covMaxBlocks = (int) clamp(getLongWithFallback(spec, limitsObj, "max_blocks", CoverageProbeSupport.DEFAULT_MAX_BLOCKS), 1L, CoverageProbeSupport.MAX_BLOCKS_CAP);
+        int covMaxEdges = (int) clamp(getLongWithFallback(spec, limitsObj, "max_edges", CoverageProbeSupport.DEFAULT_MAX_EDGES), 1L, CoverageProbeSupport.MAX_EDGES_CAP);
+        int covMaxEnvBlocks = (int) clamp(getLongWithFallback(spec, limitsObj, "max_env_blocks", CoverageProbeSupport.DEFAULT_MAX_ENV_BLOCKS), 1L, CoverageProbeSupport.MAX_ENV_BLOCKS_CAP);
+        long covSnapshotCapBytes = clamp(getLongWithFallback(spec, limitsObj, "snapshot_mb", CoverageProbeSupport.DEFAULT_SNAPSHOT_MB), 1L, CoverageProbeSupport.MAX_SNAPSHOT_MB) * 1024L * 1024L;
+        long covRoundMaxInsns = Math.max(0L, getLongWithFallback(limitsObj, spec, "round_max_insns", 0L));
+        boolean covIncludeInit = !hasNonNull(spec, "coverage_include_init") || spec.get("coverage_include_init").getAsBoolean();
+        String covRequestedSnapshotMode = getString(spec, "snapshot_mode", "auto").trim().toLowerCase(Locale.ROOT);
+        JsonObject covBaseEnvOverrides = (isCoverageProbe && hasNonNull(spec, "env_overrides") && spec.get("env_overrides").isJsonObject())
+                ? spec.getAsJsonObject("env_overrides") : null;
+        CoverageProbeSupport.EnvBlockTracker envTracker = isCoverageProbe
+                ? new CoverageProbeSupport.EnvBlockTracker(covMaxEnvBlocks, j.profileVars(), covBaseEnvOverrides) : null;
+        CoverageProbeSupport.CoverageCollector coverageCollector = null;
+        CoverageProbeSupport.RoundSnapshot covSnapshot = null;
+        long covInitMs = 0L, covExecMs = 0L;
+        int covRoundsExecuted = 0;
+        double covExecsPerSec = 0.0;
+        String covStopReason = "init_aborted";
+        JsonArray covNewCoverageInputs = new JsonArray();
+        JsonArray covRoundResults = new JsonArray();
 
         IndirectBranchCollector indirectCollector = null;
         RuleJni ruleJni = null;
@@ -260,8 +314,9 @@ public class UniversalHarness {
 
         try {
             BackendFactory factory = "unicorn2".equals(backendChoice) ? new Unicorn2Factory(true) : new DynarmicFactory(true);
-            emulator = buildEmulator(platform, arch, j.profileVars(), factory, faultCapture);
+            emulator = buildEmulator(platform, arch, j.profileVars(), factory, faultCapture, envTracker);
             final Emulator<?> emuRef = emulator;
+            if (envTracker != null) envTracker.emulator = emulator;
             String actualBackend = detectActualBackend(emulator.getBackend());
             response.addProperty("actual_backend", actualBackend);
             installFaultHook(emulator, faultCapture);
@@ -283,6 +338,9 @@ public class UniversalHarness {
 
             detEnv = parseDeterministicEnv(spec);
             if (detEnv != null) detEnv.installImportListener(emulator, memory);
+            if (isCoverageProbe && "android".equals(platform) && envTracker != null) {
+                installAndroidSystemPropertyHook(emulator, memory, envTracker);
+            }
 
             List<Module> siblingModules = new ArrayList<>();
             JsonArray siblingStatus;
@@ -292,6 +350,9 @@ public class UniversalHarness {
                 vm = (j.apkFile() != null && j.apkFile().isFile()) ? androidEmu.createDalvikVM(j.apkFile()) : androidEmu.createDalvikVM();
                 vm.setVerbose(false);
                 ruleJni = new RuleJni(j.rules(), j.profileVars(), extractApkFields(vm, j.apkFile()), j.autoStub());
+                if (envTracker != null) {
+                    ruleJni.setMissingJniListener(sig -> envTracker.record("missing_jni", sig, emuRef));
+                }
                 faultCapture.ruleJni = ruleJni;
                 vm.setJni(ruleJni);
                 siblingStatus = loadSiblingLibs(spec, emulator, siblingModules);
@@ -303,9 +364,13 @@ public class UniversalHarness {
                 module = emulator.loadLibrary(j.targetFile(), false);
             }
             faultCapture.module = module;
+            if (envTracker != null) envTracker.module = module;
             if (siblingStatus != null) response.add("sibling_libs", siblingStatus);
 
             boolean isUnicorn = "unicorn2".equals(actualBackend) || "unicorn".equals(actualBackend);
+            if (isCoverageProbe && "android".equals(platform) && envTracker != null && isUnicorn) {
+                installDirectSystemPropertyGetHook(emulator, memory.getLoadedModules(), envTracker);
+            }
             if (detEnv != null) {
                 detEnv.patchExports(emulator, memory.getLoadedModules(), isUnicorn);
                 response.add("deterministic_env_applied", detEnv.toJson());
@@ -313,6 +378,7 @@ public class UniversalHarness {
 
             executionPhase = "pre_init";
             response.addProperty("module_base", hex(module.base));
+            if (isCoverageProbe) response.addProperty("module_size", module.size);
             response.add("segments", extractSegments(module));
 
             boolean needsModuleSnapshot = "unpack".equals(action) || "dump".equals(action);
@@ -323,7 +389,14 @@ public class UniversalHarness {
             String jobAddressSpace = getAddressSpace(spec);
             long jobGhidraImageBase = getGhidraImageBase(spec);
             AtomicReference<UnHook> preInitInsnHookRef = new AtomicReference<>(null);
-            if (isIndirectBranchMode) {
+            if (isCoverageProbe) {
+                coverageCollector = new CoverageProbeSupport.CoverageCollector(
+                        module.base, module.base + module.size, "arm32".equals(arch), covMaxBlocks, covMaxEdges, covRoundMaxInsns);
+                if (envTracker != null) envTracker.collector = coverageCollector;
+                coverageCollector.beginInit(covIncludeInit);
+                coverageCollector.installHook(emulator.getBackend(), budgetTracker::onInstructions, null);
+                hasInsnCounting = true;
+            } else if (isIndirectBranchMode) {
                 indirectCollector = installIndirectBranchHooks(spec, limitsObj, emulator.getBackend(), module, arch, platform);
                 if ("resolve_indirect".equals(action) && indirectCollector.sitesHooked == 0) {
                     response.addProperty("execution_phase", "pre_init_aborted");
@@ -349,6 +422,7 @@ public class UniversalHarness {
                 runAndroidInitFunctions(emulator, module, siblingModules, timedOut, insnLimitHit, faultCapture);
                 if (faultCapture.missingJniException != null) throw faultCapture.missingJniException;
                 if (faultCapture.hasJniFault()) {
+                    if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, "init_jni_fault", covNewCoverageInputs, covRoundResults, j.startNs());
                     return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
                             faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during .init_array: " + faultCapture.jniFaultReason, j.startNs());
                 }
@@ -372,6 +446,7 @@ public class UniversalHarness {
                             if (!faultCapture.hasJniFault()) faultCapture.recordJniFault(emulator, onLoadErr, 2, 0);
                             response.addProperty("jni_onload_status", "jni_fault");
                             response.addProperty("jni_onload_error", faultCapture.jniFaultReason);
+                            if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, "init_jni_fault", covNewCoverageInputs, covRoundResults, j.startNs());
                             return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
                                     faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during JNI_OnLoad: " + faultCapture.jniFaultReason, j.startNs());
                         } else if (onLoadErr != null) {
@@ -446,6 +521,7 @@ public class UniversalHarness {
                                     stepOut.addProperty("ok", false); stepOut.add("return_value", JsonNull.INSTANCE);
                                     stepOut.addProperty("error", errMsg); stepOut.addProperty("status", "jni_fault");
                                     setupResults.add(stepOut); response.add("setup_results", setupResults); response.addProperty("failed_setup_index", i);
+                                    if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, "setup_jni_fault", covNewCoverageInputs, covRoundResults, j.startNs());
                                     return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
                                             faultCapture, budgetTracker, hasInsnCounting, "setup_calls[" + i + "]", errMsg, j.startNs());
                                 }
@@ -460,6 +536,7 @@ public class UniversalHarness {
                 if (setupFailed) {
                     response.add("dirty_regions", new JsonArray()); response.addProperty("dirty_regions_truncated", false);
                     response.add("extracted_strings", new JsonArray()); response.addProperty("failed_setup_index", failedSetupIndex);
+                    if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, "setup_fault", covNewCoverageInputs, covRoundResults, j.startNs());
                     return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
                             budgetTracker, hasInsnCounting, "setup_fault", "setup_fault", failedSetupError,
                             true, faultCapture.captured || "unicorn2".equals(backendChoice), failedSetupThrowable, j.startNs());
@@ -480,8 +557,9 @@ public class UniversalHarness {
 
             JsonObject preRegisters = getPreStateRegisters(spec);
             JsonArray memoryWrites = collectMemoryWrites(spec);
+            boolean defaultAutoMap = resolveDefaultAutoMap(spec);
             if (!memoryWrites.isEmpty() && !timedOut.get() && !insnLimitHit.get()) {
-                response.add("memory_writes_applied", applyMemoryWrites(memoryWrites, emulator, module, platform, jobAddressSpace, jobGhidraImageBase));
+                response.add("memory_writes_applied", applyMemoryWrites(memoryWrites, emulator, module, platform, jobAddressSpace, jobGhidraImageBase, defaultAutoMap));
             }
             hookRuntime = installNativeHooks(spec, emulator, module, platform, jobAddressSpace, jobGhidraImageBase);
             CallOptions mainCallOpts = new CallOptions(faultCapture, thumbEntry, deferredBlocks, preRegisters);
@@ -568,6 +646,225 @@ public class UniversalHarness {
                         response.add("batch_isolation", iso);
                         executionPhase = "post_call";
                     }
+                    case "coverage_probe" -> {
+                        if (coverageCollector != null) coverageCollector.finishInit();
+                        covSnapshot = CoverageProbeSupport.RoundSnapshot.capture(emulator, module, covRequestedSnapshotMode, covSnapshotCapBytes);
+                        covInitMs = elapsedMs(j.startNs());
+                        long execStartNs = System.nanoTime();
+
+                        JsonArray rawInputs = hasNonNull(spec, "inputs") ? spec.getAsJsonArray("inputs") : null;
+                        List<JsonElement> planned = new ArrayList<>();
+                        if (rawInputs != null && !rawInputs.isEmpty()) {
+                            int limit = Math.min(rawInputs.size(), covMaxRounds);
+                            for (int idx = 0; idx < limit; idx++) planned.add(rawInputs.get(idx));
+                        } else if (entry != null && !entry.isBlank()) {
+                            JsonObject implicit = new JsonObject();
+                            implicit.add("args", spec.has("args") && spec.get("args").isJsonArray() ? spec.getAsJsonArray("args") : new JsonArray());
+                            planned.add(implicit);
+                        }
+
+                        if (planned.isEmpty()) {
+                            covStopReason = "no_entry";
+                        } else {
+                            covStopReason = "running";
+                            int consecutiveStall = 0;
+                            for (int roundIdx = 0; roundIdx < planned.size(); roundIdx++) {
+                                if (timedOut.get()) { covStopReason = "timeout"; break; }
+                                if (budgetTracker.entryLimitHit.get()) { covStopReason = "insn_limit"; break; }
+                                if (roundIdx > 0 && elapsedMs(j.startNs()) >= Math.max(250L, j.timeoutMs() - 150L)) {
+                                    covStopReason = "timeout_budget";
+                                    break;
+                                }
+                                if (covStallRounds > 0 && consecutiveStall >= covStallRounds) {
+                                    covStopReason = "stalled";
+                                    break;
+                                }
+                                if (roundIdx > 0) {
+                                    covSnapshot.restore(emulator);
+                                }
+                                faultCapture.resetForNextRound();
+                                if (hookRuntime != null) hookRuntime.currentRow = roundIdx;
+
+                                JsonElement inputEl = planned.get(roundIdx);
+                                String roundId = null;
+                                String roundTag = null;
+                                String roundEntry = entry;
+                                JsonArray roundArgs = new JsonArray();
+                                boolean roundIsStatic = isStatic;
+                                boolean roundThumb = thumbEntry;
+                                JsonObject roundEnvOverrides = null;
+                                Map<String, JsonElement> roundRules = null;
+                                JsonObject roundPreRegs = preRegisters;
+                                JsonArray roundMemWrites = null;
+                                String inputParseErr = null;
+
+                                if (inputEl == null || inputEl.isJsonNull()) {
+                                    // empty args round
+                                } else if (inputEl.isJsonArray()) {
+                                    roundArgs = inputEl.getAsJsonArray();
+                                } else if (inputEl.isJsonObject()) {
+                                    JsonObject inObj = inputEl.getAsJsonObject();
+                                    roundTag = getString(inObj, "tag", null);
+                                    roundId = getString(inObj, "id", roundTag);
+                                    if (roundTag == null) roundTag = roundId;
+                                    String eOverride = getString(inObj, "entry", null);
+                                    if (eOverride != null && !eOverride.isBlank()) roundEntry = eOverride;
+                                    if (hasNonNull(inObj, "args")) {
+                                        if (inObj.get("args").isJsonArray()) roundArgs = inObj.getAsJsonArray("args");
+                                        else inputParseErr = "inputs[" + roundIdx + "].args must be a JSON array";
+                                    }
+                                    if (hasNonNull(inObj, "is_static")) roundIsStatic = inObj.get("is_static").getAsBoolean();
+                                    if (hasNonNull(inObj, "thumb")) roundThumb = inObj.get("thumb").getAsBoolean();
+                                    if (hasNonNull(inObj, "env_overrides")) {
+                                        if (inObj.get("env_overrides").isJsonObject()) roundEnvOverrides = inObj.getAsJsonObject("env_overrides");
+                                        else inputParseErr = "inputs[" + roundIdx + "].env_overrides must be a JSON object";
+                                    }
+                                    if (hasNonNull(inObj, "rules")) {
+                                        if (inObj.get("rules").isJsonObject()) roundRules = extractRules(inObj);
+                                        else inputParseErr = "inputs[" + roundIdx + "].rules must be a JSON object";
+                                    }
+                                    if (hasNonNull(inObj, "pre_state")) {
+                                        if (inObj.get("pre_state").isJsonObject()) {
+                                            JsonObject rPre = inObj.getAsJsonObject("pre_state");
+                                            if (hasNonNull(rPre, "registers") && rPre.get("registers").isJsonObject()) {
+                                                JsonObject merged = new JsonObject();
+                                                if (preRegisters != null) preRegisters.entrySet().forEach(e -> merged.add(e.getKey(), e.getValue()));
+                                                rPre.getAsJsonObject("registers").entrySet().forEach(e -> merged.add(e.getKey(), e.getValue()));
+                                                roundPreRegs = merged;
+                                            }
+                                            if (hasNonNull(rPre, "memory_writes") && rPre.get("memory_writes").isJsonArray()) {
+                                                roundMemWrites = rPre.getAsJsonArray("memory_writes");
+                                            }
+                                        } else {
+                                            inputParseErr = "inputs[" + roundIdx + "].pre_state must be a JSON object";
+                                        }
+                                    }
+                                } else {
+                                    inputParseErr = "inputs[" + roundIdx + "] must be a JSON object or args array";
+                                }
+
+                                if (envTracker != null) envTracker.beginRound(roundIdx, roundEnvOverrides);
+                                if (ruleJni != null) ruleJni.setRoundRuleOverrides(roundRules);
+                                if (coverageCollector != null) coverageCollector.beginRound();
+
+                                long rStartNs = System.nanoTime();
+                                boolean rOk = false;
+                                String rStop = "ok";
+                                String rErr = null;
+                                JsonElement rResult = JsonNull.INSTANCE;
+
+                                try {
+                                    if (inputParseErr != null) {
+                                        throw new IllegalArgumentException(inputParseErr);
+                                    }
+                                    if (roundEntry == null || roundEntry.isBlank()) {
+                                        throw new IllegalArgumentException("Missing entry for coverage_probe round " + roundIdx);
+                                    }
+                                    if (roundMemWrites != null && !roundMemWrites.isEmpty()) {
+                                        applyMemoryWrites(roundMemWrites, emulator, module, platform, jobAddressSpace, jobGhidraImageBase, defaultAutoMap);
+                                    }
+                                    InvokeOutcome outcome = invokeEntry(emulator, vm, module, platform, roundEntry, roundArgs, roundIsStatic,
+                                            registeredNatives, jobAddressSpace, jobGhidraImageBase, new CallOptions(faultCapture, roundThumb, null, roundPreRegs));
+                                    if (timedOut.get()) {
+                                        rStop = "timeout";
+                                        rErr = "Emulation timed out";
+                                    } else if ((coverageCollector != null && coverageCollector.roundInsnLimitHit) || budgetTracker.entryLimitHit.get()) {
+                                        rStop = "insn_limit";
+                                        rErr = "Round instruction limit reached";
+                                    } else if (envTracker != null && envTracker.currentRoundUnimplementedSyscall) {
+                                        rStop = "unimplemented_syscall";
+                                        rErr = "Unimplemented syscall encountered";
+                                    } else {
+                                        rOk = true;
+                                        rStop = "ok";
+                                        rResult = outcome != null && outcome.result != null ? outcome.result : JsonNull.INSTANCE;
+                                    }
+                                } catch (Throwable roundErr) {
+                                    rErr = safeMsg(roundErr);
+                                    if (timedOut.get()) {
+                                        rStop = "timeout";
+                                    } else if ((coverageCollector != null && coverageCollector.roundInsnLimitHit) || budgetTracker.entryLimitHit.get()) {
+                                        rStop = "insn_limit";
+                                    } else if (envTracker != null && envTracker.currentRoundUnimplementedSyscall) {
+                                        rStop = "unimplemented_syscall";
+                                    } else if (roundErr instanceof UnsupportedOperationException && (faultCapture.missingJniException != null || isJniThrowable(roundErr))) {
+                                        rStop = "missing_jni";
+                                    } else if (roundErr instanceof JniFaultException || faultCapture.hasJniFault()) {
+                                        rStop = "jni_fault";
+                                    } else if (roundErr instanceof NativeFaultException) {
+                                        rStop = "fault";
+                                    } else if (roundErr instanceof IllegalArgumentException) {
+                                        rStop = "invalid_input";
+                                    } else if (roundErr instanceof IllegalStateException) {
+                                        rStop = "infra_fault";
+                                    } else {
+                                        rStop = "error";
+                                    }
+                                } finally {
+                                    if (coverageCollector != null) coverageCollector.endRound();
+                                    if (envTracker != null) envTracker.clearRoundOverrides();
+                                    if (ruleJni != null) ruleJni.clearRoundRuleOverrides();
+                                }
+
+                                long rDurationMs = elapsedMs(rStartNs);
+                                int newBlocks = coverageCollector != null ? coverageCollector.roundNewBlocks : 0;
+                                int newEdges = coverageCollector != null ? coverageCollector.roundNewEdges : 0;
+                                int totalBlocks = coverageCollector != null ? coverageCollector.hitBlocks.size() : 0;
+                                int roundEnvCount = envTracker != null ? envTracker.currentRoundEnvBlockCount : 0;
+
+                                JsonObject rSummary = new JsonObject();
+                                rSummary.addProperty("round_index", roundIdx);
+                                if (roundId != null) rSummary.addProperty("input_id", roundId); else rSummary.add("input_id", JsonNull.INSTANCE);
+                                if (roundTag != null) rSummary.addProperty("tag", roundTag); else rSummary.add("tag", JsonNull.INSTANCE);
+                                rSummary.addProperty("ok", rOk);
+                                rSummary.addProperty("stop_reason", rStop);
+                                if (rErr != null) rSummary.addProperty("error", rErr); else rSummary.add("error", JsonNull.INSTANCE);
+                                rSummary.addProperty("new_blocks", newBlocks);
+                                rSummary.addProperty("new_edges", newEdges);
+                                rSummary.addProperty("total_blocks", totalBlocks);
+                                rSummary.addProperty("env_block_count", roundEnvCount);
+                                rSummary.addProperty("duration_ms", rDurationMs);
+                                rSummary.add("result", rResult);
+                                covRoundResults.add(rSummary);
+
+                                if (newBlocks > 0) {
+                                    consecutiveStall = 0;
+                                    JsonObject nc = new JsonObject();
+                                    nc.addProperty("round_index", roundIdx);
+                                    if (roundId != null) nc.addProperty("input_id", roundId); else nc.add("input_id", JsonNull.INSTANCE);
+                                    if (roundTag != null) nc.addProperty("tag", roundTag); else nc.add("tag", JsonNull.INSTANCE);
+                                    nc.addProperty("new_blocks", newBlocks);
+                                    nc.addProperty("new_edges", newEdges);
+                                    nc.addProperty("total_blocks", totalBlocks);
+                                    nc.add("new_block_offsets", coverageCollector != null ? coverageCollector.roundNewBlockOffsetsJson() : new JsonArray());
+                                    covNewCoverageInputs.add(nc);
+                                } else {
+                                    consecutiveStall++;
+                                }
+
+                                covRoundsExecuted++;
+                                if (timedOut.get()) { covStopReason = "timeout"; break; }
+                                if (budgetTracker.entryLimitHit.get()) { covStopReason = "insn_limit"; break; }
+                                if (covStallRounds > 0 && consecutiveStall >= covStallRounds && roundIdx + 1 < planned.size()) {
+                                    covStopReason = "stalled";
+                                    break;
+                                }
+                            }
+                            if ("running".equals(covStopReason)) {
+                                covStopReason = (rawInputs != null && rawInputs.size() > covMaxRounds && covRoundsExecuted >= covMaxRounds)
+                                        ? "max_rounds" : "completed";
+                            }
+                        }
+                        if (hookRuntime != null) hookRuntime.currentRow = -1;
+                        long covExecNs = Math.max(0L, System.nanoTime() - execStartNs);
+                        covExecMs = TimeUnit.NANOSECONDS.toMillis(covExecNs);
+                        covExecsPerSec = covRoundsExecuted > 0
+                                ? Math.round((covRoundsExecuted / (Math.max(1L, covExecNs) / 1_000_000_000.0)) * 100.0) / 100.0
+                                : 0.0;
+                        // Per-round faults/missing_jni were captured into round_results & env_blocks
+                        faultCapture.resetForNextRound();
+                        executionPhase = "post_call";
+                    }
                     default -> throw new IllegalArgumentException("Unknown action: " + action);
                 }
             }
@@ -630,7 +927,11 @@ public class UniversalHarness {
             if (hasNonNull(spec, "read_memory")) response.add("memory_reads", executeReadMemory(spec, emulator.getBackend(), module, platform));
             freeBlocks(deferredBlocks);
 
-            if (isIndirectBranchMode) attachIndirectBranchTelemetry(response, indirectCollector);
+            if (isCoverageProbe) {
+                attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot,
+                        covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason,
+                        covNewCoverageInputs, covRoundResults, j.startNs());
+            } else if (isIndirectBranchMode) attachIndirectBranchTelemetry(response, indirectCollector);
             else if ("trace".equals(action)) {
                 response.add("trace", toJsonArray(traceEntries));
                 response.addProperty("trace_truncated", standardTraceTruncated.get() || traceEntries.size() >= maxTraceEntries);
@@ -665,15 +966,18 @@ public class UniversalHarness {
             }
             return response;
         } catch (JniFaultException jfe) {
+            if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason, covNewCoverageInputs, covRoundResults, j.startNs());
             return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
                     faultCapture, budgetTracker, hasInsnCounting, executionPhase, jfe.getMessage(), j.startNs());
         } catch (UnsupportedOperationException e) {
+            if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason, covNewCoverageInputs, covRoundResults, j.startNs());
             return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
                     budgetTracker, hasInsnCounting, executionPhase, "missing_jni", safeMsg(e), true, false, null, j.startNs());
         } catch (IllegalArgumentException e) {
             return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
                     budgetTracker, hasInsnCounting, executionPhase, "invalid_request", safeMsg(e), false, false, null, j.startNs());
         } catch (BackendException be) {
+            if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason, covNewCoverageInputs, covRoundResults, j.startNs());
             if (faultCapture.hasJniFault()) {
                 return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
                         faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, j.startNs());
@@ -682,7 +986,29 @@ public class UniversalHarness {
             return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
                     budgetTracker, hasInsnCounting, executionPhase, timedOut.get() ? "timeout" : "sample_fault", safeMsg(be),
                     true, true, be, j.startNs());
+        } catch (IllegalStateException ise) {
+            if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason, covNewCoverageInputs, covRoundResults, j.startNs());
+            if (faultCapture.hasJniFault() || (module != null && isJniThrowable(ise))) {
+                if (!faultCapture.hasJniFault()) faultCapture.recordJniFault(emulator, ise, 2, 0);
+                return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                        faultCapture, budgetTracker, hasInsnCounting, executionPhase, "JNI fault during " + executionPhase + ": " + faultCapture.jniFaultReason, j.startNs());
+            }
+            if (timedOut.get()) {
+                return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                        budgetTracker, hasInsnCounting, executionPhase, "timeout", safeMsg(ise),
+                        true, faultCapture.captured || "unicorn2".equals(backendChoice), ise, j.startNs());
+            }
+            if (faultCapture.captured) {
+                return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                        budgetTracker, hasInsnCounting, executionPhase, "sample_fault", safeMsg(ise),
+                        true, true, ise, j.startNs());
+            }
+            response.addProperty("infra_fault", true);
+            return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
+                    budgetTracker, hasInsnCounting, executionPhase, "infra_fault", "Internal platform error: " + safeMsg(ise),
+                    false, false, null, j.startNs());
         } catch (Throwable t) {
+            if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason, covNewCoverageInputs, covRoundResults, j.startNs());
             if (faultCapture.hasJniFault() || (module != null && isJniThrowable(t))) {
                 if (!faultCapture.hasJniFault()) faultCapture.recordJniFault(emulator, t, 2, 0);
                 return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
@@ -696,7 +1022,19 @@ public class UniversalHarness {
             if (watchdogFuture != null) watchdogFuture.cancel(false);
             ScheduledFuture<?> haltFuture = haltFutureRef.getAndSet(null);
             if (haltFuture != null) haltFuture.cancel(false);
-            if (emulator != null) { try { emulator.close(); } catch (IOException ignored) {} }
+            try { freeBlocks(deferredBlocks); } catch (Throwable ignored) {}
+            if (covSnapshot != null && emulator != null) { try { covSnapshot.close(emulator.getBackend()); } catch (Throwable ignored) {} }
+            if (emulator != null) {
+                boolean closedOk = false;
+                try {
+                    emulator.close();
+                    closedOk = true;
+                } catch (Throwable ignored) {
+                }
+                if (!closedOk) {
+                    try { emulator.getBackend().destroy(); } catch (Throwable ignored) {}
+                }
+            }
         }
     }
 
@@ -1375,17 +1713,125 @@ public class UniversalHarness {
         return d;
     }
 
-    private static void invokeSyscallWithCapture(Emulator<?> self, Backend backend, FaultCapture fc, boolean is64, int intno, int swi, Runnable superHook) {
+    private static void attachCoverageTelemetry(
+            JsonObject response, Module module, CoverageProbeSupport.CoverageCollector collector,
+            CoverageProbeSupport.EnvBlockTracker envTracker, CoverageProbeSupport.RoundSnapshot snapshot,
+            long initMs, long execMs, int roundsExecuted, double execsPerSec, String stopReason,
+            JsonArray newCoverageInputs, JsonArray roundResults, long startNs) {
+        if (module != null && !response.has("module_size")) response.addProperty("module_size", module.size);
+        response.addProperty("snapshot_mode", snapshot != null ? snapshot.mode : "none");
+        if (snapshot != null) response.add("snapshot_details", snapshot.toDetailsJson());
+        long effInitMs = initMs > 0L || roundsExecuted > 0 ? initMs : elapsedMs(startNs);
+        response.addProperty("init_ms", effInitMs);
+        response.addProperty("exec_ms", execMs);
+        response.addProperty("rounds_executed", roundsExecuted);
+        response.addProperty("execs_per_sec", execsPerSec);
+        response.addProperty("stop_reason", stopReason != null ? stopReason : "completed");
+        if (collector != null) {
+            response.add("hit_block_offsets", collector.sortedHitBlockOffsetsJson());
+            response.addProperty("hit_block_count", collector.hitBlocks.size());
+            response.addProperty("init_block_count", collector.initBlockCount);
+            response.addProperty("hit_edge_count", collector.hitEdges.size());
+        } else {
+            response.add("hit_block_offsets", new JsonArray());
+            response.addProperty("hit_block_count", 0);
+            response.addProperty("init_block_count", 0);
+            response.addProperty("hit_edge_count", 0);
+        }
+        response.add("new_coverage_inputs", newCoverageInputs != null ? newCoverageInputs : new JsonArray());
+        response.add("env_blocks", envTracker != null ? envTracker.toJsonArray() : new JsonArray());
+        response.add("round_results", roundResults != null ? roundResults : new JsonArray());
+        boolean truncBlocks = collector != null && collector.hitBlocks.isTruncated();
+        boolean truncEdges = collector != null && collector.hitEdges.isTruncated();
+        boolean truncEnv = envTracker != null && envTracker.isTruncated();
+        response.addProperty("truncated", truncBlocks || truncEdges || truncEnv);
+        JsonObject td = new JsonObject();
+        td.addProperty("blocks", truncBlocks);
+        td.addProperty("edges", truncEdges);
+        td.addProperty("env_blocks", truncEnv);
+        response.add("truncated_details", td);
+    }
+
+    private static void installAndroidSystemPropertyHook(Emulator<?> emulator, Memory memory, CoverageProbeSupport.EnvBlockTracker envTracker) {
+        try {
+            SystemPropertyHook hook = new SystemPropertyHook(emulator);
+            hook.setPropertyProvider(new SystemPropertyProvider() {
+                @Override
+                public String getProperty(String key) {
+                    return envTracker.resolveProperty(key, emulator);
+                }
+
+                @Override
+                public com.sun.jna.Pointer __system_property_find(String key) {
+                    envTracker.resolveProperty(key, emulator);
+                    return null;
+                }
+            });
+            memory.addHookListener(hook);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void installDirectSystemPropertyGetHook(Emulator<?> emulator, Collection<Module> loadedModules, CoverageProbeSupport.EnvBlockTracker envTracker) {
+        if (loadedModules == null || envTracker == null) return;
+        boolean isArm32 = !emulator.is64Bit();
+        Set<Long> hooked = new HashSet<>();
+        for (Module m : new ArrayList<>(loadedModules)) {
+            if (m == null) continue;
+            try {
+                Symbol sym = m.findSymbolByName("__system_property_get", false);
+                if (sym == null || sym.isUndef()) continue;
+                long addr = sym.getAddress();
+                long clean = isArm32 ? (addr & ~1L) : addr;
+                if (clean == 0L || clean < m.base || clean >= m.base + m.size || !hooked.add(clean)) continue;
+                addCodeHook(emulator.getBackend(), clean, clean, (b, pc, sz) -> {
+                    long keyPtr = readArgValue(b, 0, isArm32);
+                    long valPtr = readArgValue(b, 1, isArm32);
+                    String key = null;
+                    if (keyPtr != 0L) {
+                        try {
+                            UnidbgPointer kp = UnidbgPointer.pointer(emulator, keyPtr);
+                            if (kp != null) key = kp.getString(0);
+                        } catch (Throwable ignored) {}
+                    }
+                    String resolved = (key != null && !key.isEmpty()) ? envTracker.resolveProperty(key, emulator) : null;
+                    long retLen = 0L;
+                    if (valPtr != 0L) {
+                        try {
+                            if (resolved != null) {
+                                byte[] utf8 = resolved.getBytes(StandardCharsets.UTF_8);
+                                int len = Math.min(utf8.length, CoverageProbeSupport.MAX_PROP_VALUE_UTF8_BYTES);
+                                byte[] out = Arrays.copyOf(utf8, len + 1);
+                                out[len] = 0;
+                                b.mem_write(valPtr, out);
+                                retLen = len;
+                            } else {
+                                b.mem_write(valPtr, new byte[]{0});
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (isArm32) {
+                        b.reg_write(ArmConst.UC_ARM_REG_R0, retLen & 0xFFFFFFFFL);
+                        writePc(b, b.reg_read(ArmConst.UC_ARM_REG_LR).longValue() & 0xFFFFFFFFL, true);
+                    } else {
+                        b.reg_write(Arm64Const.UC_ARM64_REG_X0, retLen);
+                        writePc(b, b.reg_read(Arm64Const.UC_ARM64_REG_X30).longValue(), false);
+                    }
+                }, null);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void invokeSyscallWithCapture(Emulator<?> self, Backend backend, FaultCapture fc, CoverageProbeSupport.EnvBlockTracker envTracker, boolean is64, int intno, int swi, Runnable superHook) {
         boolean[] hasPc = new boolean[1], hasLr = new boolean[1];
         long mask = is64 ? -1L : 0xFFFFFFFFL;
         long prePc = readRegSafe(backend, is64 ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC, mask, hasPc);
         long preLr = readRegSafe(backend, is64 ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR, mask, hasLr);
         try { superHook.run(); }
         catch (LongJumpException | StopEmulatorException e) { throw e; }
-        catch (Throwable t) { handleInterceptedSyscallThrowable(self, backend, fc, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t); }
+        catch (Throwable t) { handleInterceptedSyscallThrowable(self, backend, fc, envTracker, intno, swi, prePc, hasPc[0], preLr, hasLr[0], t); }
     }
 
-    private Emulator<?> buildEmulator(String platform, String arch, Map<String, String> profileVars, BackendFactory factory, FaultCapture fc) {
+    private Emulator<?> buildEmulator(String platform, String arch, Map<String, String> profileVars, BackendFactory factory, FaultCapture fc, CoverageProbeSupport.EnvBlockTracker envTracker) {
         String processName = profileVars.getOrDefault("process_name", "com.ghidramcp.target");
         boolean is64 = "arm64".equals(arch);
         AtomicReference<Debugger> dbgRef = new AtomicReference<>();
@@ -1398,7 +1844,24 @@ public class UniversalHarness {
                         @Override protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svc) {
                             var h = new com.github.unidbg.ios.ARM64SyscallHandler(svc) {
                                 @Override public void hook(Backend b, int intno, int swi, Object user) {
-                                    invokeSyscallWithCapture(self(), b, fc, true, intno, swi, () -> super.hook(b, intno, swi, user));
+                                    invokeSyscallWithCapture(self(), b, fc, envTracker, true, intno, swi, () -> super.hook(b, intno, swi, user));
+                                }
+                                @Override protected boolean handleUnknownSyscall(Emulator<?> emu, int nr) {
+                                    if (envTracker != null) envTracker.markUnimplementedSyscall(nr, emu);
+                                    return super.handleUnknownSyscall(emu, nr);
+                                }
+                                @Override protected DarwinFileIO createDriverFileIO(Emulator<?> emu, int oflags, String pathname) {
+                                    DarwinFileIO io = super.createDriverFileIO(emu, oflags, pathname);
+                                    if (io == null && envTracker != null) envTracker.record("failed_file_open", pathname, emu);
+                                    return io;
+                                }
+                                {
+                                    if (envTracker != null) {
+                                        addIOResolver((emu, pathname, oflags) -> {
+                                            byte[] data = envTracker.resolveFile(pathname);
+                                            return data != null ? FileResult.success(createByteArrayFileIO(pathname, oflags, data)) : null;
+                                        });
+                                    }
                                 }
                             };
                             h.setBreaker(createConsoleDebugger()); return h;
@@ -1409,7 +1872,24 @@ public class UniversalHarness {
                         @Override protected UnixSyscallHandler<DarwinFileIO> createSyscallHandler(SvcMemory svc) {
                             var h = new com.github.unidbg.ios.ARM32SyscallHandler(svc) {
                                 @Override public void hook(Backend b, int intno, int swi, Object user) {
-                                    invokeSyscallWithCapture(self(), b, fc, false, intno, swi, () -> super.hook(b, intno, swi, user));
+                                    invokeSyscallWithCapture(self(), b, fc, envTracker, false, intno, swi, () -> super.hook(b, intno, swi, user));
+                                }
+                                @Override protected boolean handleUnknownSyscall(Emulator<?> emu, int nr) {
+                                    if (envTracker != null) envTracker.markUnimplementedSyscall(nr, emu);
+                                    return super.handleUnknownSyscall(emu, nr);
+                                }
+                                @Override protected DarwinFileIO createDriverFileIO(Emulator<?> emu, int oflags, String pathname) {
+                                    DarwinFileIO io = super.createDriverFileIO(emu, oflags, pathname);
+                                    if (io == null && envTracker != null) envTracker.record("failed_file_open", pathname, emu);
+                                    return io;
+                                }
+                                {
+                                    if (envTracker != null) {
+                                        addIOResolver((emu, pathname, oflags) -> {
+                                            byte[] data = envTracker.resolveFile(pathname);
+                                            return data != null ? FileResult.success(createByteArrayFileIO(pathname, oflags, data)) : null;
+                                        });
+                                    }
                                 }
                             };
                             h.setBreaker(createConsoleDebugger()); return h;
@@ -1427,7 +1907,24 @@ public class UniversalHarness {
                     @Override protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svc) {
                         var h = new ARM64SyscallHandler(svc) {
                             @Override public void hook(Backend b, int intno, int swi, Object user) {
-                                invokeSyscallWithCapture(self(), b, fc, true, intno, swi, () -> super.hook(b, intno, swi, user));
+                                invokeSyscallWithCapture(self(), b, fc, envTracker, true, intno, swi, () -> super.hook(b, intno, swi, user));
+                            }
+                            @Override protected boolean handleUnknownSyscall(Emulator<?> emu, int nr) {
+                                if (envTracker != null) envTracker.markUnimplementedSyscall(nr, emu);
+                                return super.handleUnknownSyscall(emu, nr);
+                            }
+                            @Override protected AndroidFileIO createDriverFileIO(Emulator<?> emu, int oflags, String pathname) {
+                                AndroidFileIO io = super.createDriverFileIO(emu, oflags, pathname);
+                                if (io == null && envTracker != null) envTracker.record("failed_file_open", pathname, emu);
+                                return io;
+                            }
+                            {
+                                if (envTracker != null) {
+                                    addIOResolver((emu, pathname, oflags) -> {
+                                        byte[] data = envTracker.resolveFile(pathname);
+                                        return data != null ? FileResult.success(createByteArrayFileIO(pathname, oflags, data)) : null;
+                                    });
+                                }
                             }
                         };
                         h.setBreaker(createConsoleDebugger()); return h;
@@ -1438,7 +1935,24 @@ public class UniversalHarness {
                     @Override protected UnixSyscallHandler<AndroidFileIO> createSyscallHandler(SvcMemory svc) {
                         var h = new ARM32SyscallHandler(svc) {
                             @Override public void hook(Backend b, int intno, int swi, Object user) {
-                                invokeSyscallWithCapture(self(), b, fc, false, intno, swi, () -> super.hook(b, intno, swi, user));
+                                invokeSyscallWithCapture(self(), b, fc, envTracker, false, intno, swi, () -> super.hook(b, intno, swi, user));
+                            }
+                            @Override protected boolean handleUnknownSyscall(Emulator<?> emu, int nr) {
+                                if (envTracker != null) envTracker.markUnimplementedSyscall(nr, emu);
+                                return super.handleUnknownSyscall(emu, nr);
+                            }
+                            @Override protected AndroidFileIO createDriverFileIO(Emulator<?> emu, int oflags, String pathname) {
+                                AndroidFileIO io = super.createDriverFileIO(emu, oflags, pathname);
+                                if (io == null && envTracker != null) envTracker.record("failed_file_open", pathname, emu);
+                                return io;
+                            }
+                            {
+                                if (envTracker != null) {
+                                    addIOResolver((emu, pathname, oflags) -> {
+                                        byte[] data = envTracker.resolveFile(pathname);
+                                        return data != null ? FileResult.success(createByteArrayFileIO(pathname, oflags, data)) : null;
+                                    });
+                                }
                             }
                         };
                         h.setBreaker(createConsoleDebugger()); return h;
@@ -1489,14 +2003,18 @@ public class UniversalHarness {
     }
 
     private static void handleInterceptedSyscallThrowable(
-            Emulator<?> emulator, Backend backend, FaultCapture fc, int intno, int swi,
+            Emulator<?> emulator, Backend backend, FaultCapture fc, CoverageProbeSupport.EnvBlockTracker envTracker, int intno, int swi,
             long prePc, boolean hasPrePc, long preLr, boolean hasPreLr, Throwable t) {
         if (fc != null) {
-            if (t instanceof UnsupportedOperationException uoe && fc.ruleJni != null && !fc.ruleJni.getMissingJni().isEmpty()) {
+            if (t instanceof UnsupportedOperationException uoe && fc.ruleJni != null && !fc.ruleJni.getMissingJni().isEmpty() && isJniThrowable(t)) {
                 fc.missingJniException = uoe;
             } else if (isJniThrowable(t)) {
                 fc.recordJniFaultWithRegs(t, prePc, hasPrePc, preLr, hasPreLr, intno, swi);
             } else {
+                if (envTracker != null && t instanceof UnsupportedOperationException) {
+                    envTracker.currentRoundUnimplementedSyscall = true;
+                    envTracker.record("unimplemented_syscall", safeMsg(t), emulator);
+                }
                 fc.recordSyscallFaultWithRegs(t, prePc, hasPrePc, preLr, hasPreLr, intno, swi);
             }
         }
@@ -1691,19 +2209,53 @@ public class UniversalHarness {
     private static final int MAX_HOOK_DEREF_BYTES = 64, MAX_HOOK_WRITE_BYTES = 64 * 1024;
     private static final long DEFAULT_BATCH_SNAPSHOT_MB = 64L, MAX_BATCH_SNAPSHOT_MB = 256L;
 
+    private static boolean resolveDefaultAutoMap(JsonObject spec) {
+        if (spec == null) return false;
+        if (hasNonNull(spec, "auto_map")) {
+            JsonElement el = spec.get("auto_map");
+            if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {
+                throw new IllegalArgumentException("auto_map must be a boolean");
+            }
+            return el.getAsBoolean();
+        }
+        return false;
+    }
+
     private static JsonArray collectMemoryWrites(JsonObject spec) {
         JsonArray all = new JsonArray();
+        boolean topAutoMap = resolveDefaultAutoMap(spec);
         if (hasNonNull(spec, "memory_writes")) {
             if (!spec.get("memory_writes").isJsonArray()) throw new IllegalArgumentException("memory_writes must be a JSON array");
-            all.addAll(spec.getAsJsonArray("memory_writes"));
+            for (JsonElement el : spec.getAsJsonArray("memory_writes")) {
+                all.add(withDefaultAutoMap(el, topAutoMap));
+            }
         }
         JsonObject pre = getPreState(spec);
         if (pre != null && hasNonNull(pre, "memory_writes")) {
             if (!pre.get("memory_writes").isJsonArray()) throw new IllegalArgumentException("pre_state.memory_writes must be a JSON array");
-            all.addAll(pre.getAsJsonArray("memory_writes"));
+            boolean preAutoMap = topAutoMap;
+            if (hasNonNull(pre, "auto_map")) {
+                JsonElement el = pre.get("auto_map");
+                if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {
+                    throw new IllegalArgumentException("pre_state.auto_map must be a boolean");
+                }
+                preAutoMap = el.getAsBoolean();
+            }
+            for (JsonElement el : pre.getAsJsonArray("memory_writes")) {
+                all.add(withDefaultAutoMap(el, preAutoMap));
+            }
         }
         if (all.size() > MAX_MEMORY_WRITES) throw new IllegalArgumentException("memory_writes exceeds maximum entries (" + MAX_MEMORY_WRITES + "): " + all.size());
         return all;
+    }
+
+    private static JsonElement withDefaultAutoMap(JsonElement el, boolean defaultAutoMap) {
+        if (!defaultAutoMap || el == null || !el.isJsonObject()) return el;
+        JsonObject obj = el.getAsJsonObject();
+        if (hasNonNull(obj, "auto_map")) return obj;
+        JsonObject copy = obj.deepCopy();
+        copy.addProperty("auto_map", true);
+        return copy;
     }
 
     private static JsonObject getPreState(JsonObject spec) {
@@ -1725,6 +2277,10 @@ public class UniversalHarness {
     }
 
     private static JsonArray applyMemoryWrites(JsonArray writes, Emulator<?> emulator, Module module, String platform, String defaultAddressSpace, long ghidraImageBase) {
+        return applyMemoryWrites(writes, emulator, module, platform, defaultAddressSpace, ghidraImageBase, false);
+    }
+
+    private static JsonArray applyMemoryWrites(JsonArray writes, Emulator<?> emulator, Module module, String platform, String defaultAddressSpace, long ghidraImageBase, boolean defaultAutoMap) {
         JsonArray results = new JsonArray();
         if (writes == null || writes.isEmpty()) return results;
         Backend backend = emulator.getBackend();
@@ -1741,7 +2297,7 @@ public class UniversalHarness {
             byte[] data = extractByteArg(obj);
             if (data.length == 0) throw new IllegalArgumentException("memory_writes[" + i + "] has no data (value_hex/value_b64/value)");
             totalBytes = checkNativeAllocCap(totalBytes, data.length);
-            boolean autoMap = hasNonNull(obj, "auto_map") && obj.get("auto_map").getAsBoolean();
+            boolean autoMap = hasNonNull(obj, "auto_map") ? obj.get("auto_map").getAsBoolean() : defaultAutoMap;
             long va = res.va, start = va & -pageSize, end = (va + data.length + pageSize - 1) & -pageSize, mappedHere = 0L, runStart = -1L;
             for (long page = start; Long.compareUnsigned(page, end) < 0; page += pageSize) {
                 boolean mapped = isPageMapped(backend, page);
@@ -1749,11 +2305,13 @@ public class UniversalHarness {
                 boolean last = Long.compareUnsigned(page + pageSize, end) >= 0;
                 if (runStart != -1L && (mapped || last)) {
                     long runEnd = mapped ? page : page + pageSize, runLen = runEnd - runStart;
-                    if (!autoMap) throw new IllegalArgumentException(String.format("memory_writes[%d]: target range 0x%x..0x%x is unmapped (set auto_map=true to map RW)", i, runStart, runEnd));
+                    if (!autoMap) {
+                        throw new IllegalArgumentException(String.format(
+                                "memory_writes[%d]: target range 0x%x..0x%x is unmapped (set memory_writes[%d].auto_map=true or top-level auto_map=true to map RW)",
+                                i, runStart, runEnd, i));
+                    }
                     totalMapped = checkNativeAllocCap(totalMapped, runLen);
-                    int flags = "ios".equals(platform) ? (0x1000 | 0x10 | 0x02) : (0x20 | 0x10 | 0x02);
-                    long got = memory.mmap2(runStart, (int) runLen, UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE, flags, -1, 0);
-                    if (got != runStart) throw new IllegalArgumentException(String.format("memory_writes[%d]: auto_map at 0x%x failed (mmap returned 0x%x)", i, runStart, got));
+                    mapUnmappedRwRegion(backend, memory, platform, runStart, runLen, i);
                     mappedHere += runLen; runStart = -1L;
                 }
             }
@@ -1770,6 +2328,71 @@ public class UniversalHarness {
             results.add(r);
         }
         return results;
+    }
+
+    private static void mapUnmappedRwRegion(Backend backend, Memory memory, String platform, long runStart, long runLen, int writeIndex) {
+        int prot = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE;
+        if ("ios".equals(platform)) {
+            // MachOLoader.mmap2(..., MAP_FIXED) throws IllegalStateException when target pages are unmapped.
+            // Map directly via backend.mem_map on unmapped runs and register in AbstractLoader.memoryMap.
+            long subPage = 0x1000L;
+            long runEnd = runStart + runLen;
+            boolean hasSubOverlap = false;
+            for (long p = runStart; Long.compareUnsigned(p, runEnd) < 0; p += subPage) {
+                if (isPageMapped(backend, p)) {
+                    hasSubOverlap = true;
+                    break;
+                }
+            }
+            if (!hasSubOverlap) {
+                backend.mem_map(runStart, runLen, prot);
+                registerMemoryMapEntry(memory, runStart, runLen, prot);
+            } else {
+                long subStart = -1L;
+                for (long p = runStart; Long.compareUnsigned(p, runEnd) < 0; p += subPage) {
+                    boolean subMapped = isPageMapped(backend, p);
+                    if (!subMapped && subStart == -1L) subStart = p;
+                    boolean subLast = Long.compareUnsigned(p + subPage, runEnd) >= 0;
+                    if (subStart != -1L && (subMapped || subLast)) {
+                        long subEnd = subMapped ? p : p + subPage;
+                        long subLen = subEnd - subStart;
+                        backend.mem_map(subStart, subLen, prot);
+                        registerMemoryMapEntry(memory, subStart, subLen, prot);
+                        subStart = -1L;
+                    }
+                }
+            }
+            return;
+        }
+        int flags = 0x20 | 0x10 | 0x02;
+        long got = memory.mmap2(runStart, (int) runLen, prot, flags, -1, 0);
+        if (got != runStart) {
+            throw new IllegalArgumentException(String.format("memory_writes[%d]: auto_map at 0x%x failed (mmap returned 0x%x)", writeIndex, runStart, got));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void registerMemoryMapEntry(Memory memory, long base, long size, int prot) {
+        if (memory == null) return;
+        try {
+            Class<?> cls = memory.getClass();
+            while (cls != null) {
+                try {
+                    Field f = cls.getDeclaredField("memoryMap");
+                    f.setAccessible(true);
+                    Object raw = f.get(memory);
+                    if (raw instanceof Map<?, ?> map) {
+                        ((Map<Long, com.github.unidbg.memory.MemoryMap>) map).put(
+                                base, new com.github.unidbg.memory.MemoryMap(base, size, prot));
+                    }
+                    return;
+                } catch (NoSuchFieldException ignored) {
+                    cls = cls.getSuperclass();
+                }
+            }
+        } catch (Throwable ignored) {
+            // Best-effort bookkeeping; backend.mem_map already succeeded.
+        }
     }
 
     // Declarative native_hooks
@@ -1985,19 +2608,43 @@ public class UniversalHarness {
         response.add("hooks_installed", installed);
     }
 
-    // batch_oracle isolation
+    // batch_oracle isolation (chunk Unicorn JNI mem_read/mem_write to <=256KB to avoid native stack VLA overflow)
+    private static final int SAFE_MEM_IO_CHUNK_BYTES = 256 * 1024;
     private record MemSnapshot(long base, byte[] data) {}
+
+    private static byte[] readMemoryChunked(Backend backend, long base, int totalLen) {
+        if (totalLen <= SAFE_MEM_IO_CHUNK_BYTES) return backend.mem_read(base, totalLen);
+        byte[] out = new byte[totalLen];
+        int off = 0;
+        while (off < totalLen) {
+            int n = Math.min(SAFE_MEM_IO_CHUNK_BYTES, totalLen - off);
+            byte[] chunk = backend.mem_read(base + off, n);
+            System.arraycopy(chunk, 0, out, off, Math.min(chunk.length, n));
+            off += n;
+        }
+        return out;
+    }
+
+    private static void writeMemoryChunked(Backend backend, long base, byte[] data) {
+        if (data.length <= SAFE_MEM_IO_CHUNK_BYTES) { backend.mem_write(base, data); return; }
+        int off = 0;
+        while (off < data.length) {
+            int n = Math.min(SAFE_MEM_IO_CHUNK_BYTES, data.length - off);
+            backend.mem_write(base + off, Arrays.copyOfRange(data, off, off + n));
+            off += n;
+        }
+    }
 
     private static List<MemSnapshot> snapshotWritableMemory(Emulator<?> emulator, Module module, long capBytes, boolean[] truncated) {
         Backend backend = emulator.getBackend();
         List<long[]> ranges = new ArrayList<>();
         try {
             Collection<com.github.unidbg.memory.MemoryMap> maps = emulator.getMemory().getMemoryMap();
-            if (maps != null) for (var m : maps) if (m != null && (m.prot & UnicornConst.UC_PROT_WRITE) != 0 && m.size > 0) ranges.add(new long[]{m.base, m.size});
+            if (maps != null) for (var m : maps) if (m != null && (m.prot & UnicornConst.UC_PROT_WRITE) != 0 && (m.prot & UnicornConst.UC_PROT_READ) != 0 && m.size > 0) ranges.add(new long[]{m.base, m.size});
         } catch (Throwable ignored) {}
         if (module != null && module.getRegions() != null) {
             for (MemRegion reg : module.getRegions()) {
-                if (reg != null && (reg.perms & UnicornConst.UC_PROT_WRITE) != 0 && reg.end > reg.begin) {
+                if (reg != null && (reg.perms & UnicornConst.UC_PROT_WRITE) != 0 && (reg.perms & UnicornConst.UC_PROT_READ) != 0 && reg.end > reg.begin) {
                     boolean covered = ranges.stream().anyMatch(r -> reg.begin >= r[0] && reg.end <= r[0] + r[1]);
                     if (!covered) ranges.add(new long[]{reg.begin, reg.end - reg.begin});
                 }
@@ -2012,7 +2659,7 @@ public class UniversalHarness {
         long total = 0L;
         for (long[] r : ranges) {
             if (total + r[1] > capBytes || r[1] > Integer.MAX_VALUE) { truncated[0] = true; continue; }
-            try { snaps.add(new MemSnapshot(r[0], backend.mem_read(r[0], r[1]))); total += r[1]; }
+            try { snaps.add(new MemSnapshot(r[0], readMemoryChunked(backend, r[0], (int) r[1]))); total += r[1]; }
             catch (Throwable t) { truncated[0] = true; }
         }
         return snaps;
@@ -2020,7 +2667,7 @@ public class UniversalHarness {
 
     private static int restoreWritableMemory(Backend backend, List<MemSnapshot> snaps) {
         int failures = 0;
-        for (MemSnapshot s : snaps) { try { backend.mem_write(s.base(), s.data()); } catch (Throwable t) { failures++; } }
+        for (MemSnapshot s : snaps) { try { writeMemoryChunked(backend, s.base(), s.data()); } catch (Throwable t) { failures++; } }
         return failures;
     }
 
@@ -2760,7 +3407,7 @@ public class UniversalHarness {
 
     private static byte[] safeReadMemoryPages(Backend backend, Module module, long base, int length) {
         if (length <= 0) return new byte[0];
-        try { return backend.mem_read(base, length); } catch (Throwable ignored) {}
+        try { return readMemoryChunked(backend, base, length); } catch (Throwable ignored) {}
         byte[] out = new byte[length];
         long rangeEnd = base + length;
         boolean anyRead = false;
@@ -2771,7 +3418,7 @@ public class UniversalHarness {
                 if (segEnd <= segStart) continue;
                 int segLen = (int) (segEnd - segStart), dstOff = (int) (segStart - base);
                 try {
-                    byte[] chunk = backend.mem_read(segStart, segLen);
+                    byte[] chunk = readMemoryChunked(backend, segStart, segLen);
                     System.arraycopy(chunk, 0, out, dstOff, Math.min(chunk.length, segLen));
                     anyRead = true;
                 } catch (Throwable ignored) {
@@ -3407,6 +4054,19 @@ public class UniversalHarness {
         boolean hasJniFault() { return jniFaultCount.get() > 0L; }
         boolean shouldAbort() { return hasJniFault() || missingJniException != null; }
 
+        void resetForNextRound() {
+            captured = false; hasPc = false; hasLr = false; lastHasPc = false;
+            faultType = null; lastFaultType = null; lastFaultReason = null;
+            faultVaddr = 0L; pc = 0L; lr = 0L; lastFaultVaddr = 0L; lastPc = 0L;
+            faultSize = 0;
+            missingJniException = null;
+            jniFaultReason = null; jniFaultExceptionClass = null; jniFaultPhase = null;
+            jniFaultPc = 0L; jniFaultLr = 0L; jniFaultHasPc = false; jniFaultHasLr = false;
+            jniFaultIntno = -1; jniFaultSwi = -1;
+            eventCount.set(0L);
+            jniFaultCount.set(0L);
+        }
+
         void recordJniFault(Emulator<?> emulator, Throwable t, int intno, int swi) {
             PcLr r = readCtxPcLr(emulator, 0L, false, 0L, false);
             recordJniFaultWithRegs(t, r.pc, r.hasPc, r.lr, r.hasLr, intno, swi);
@@ -3721,6 +4381,10 @@ public class UniversalHarness {
             return resp;
         } catch (IllegalArgumentException iae) {
             return errorResponse("invalid_request", safeMsg(iae), startNs);
+        } catch (IllegalStateException ise) {
+            JsonObject err = errorResponse("infra_fault", "Internal platform error: " + safeMsg(ise), startNs);
+            err.addProperty("infra_fault", true);
+            return err;
         } catch (Throwable t) {
             return errorResponse("sample_fault", "Snippet execution failed: " + safeMsg(t), startNs);
         } finally {

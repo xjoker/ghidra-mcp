@@ -768,17 +768,42 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         return {"requested_address": str(resolved), "resolution": "contained", "function": _function_json(fn), "reason": None}
 
     def disassemble_range(
-        program_id: str, address: str | None = None, length: int | str | None = None,
-        max_instructions: int | None = None, start: str | None = None, end: str | None = None,
-        length_bytes: int | None = None, filter_pattern: str | None = None,
-        context_lines: int = 2, extract: dict | None = None,
+        program_id: str,
+        address: str | int | None = None,
+        length: int | str | None = None,
+        max_instructions: int | None = None,
+        start: str | int | None = None,
+        end: str | int | None = None,
+        length_bytes: int | None = None,
+        filter_pattern: str | None = None,
+        context_lines: int = 2,
+        extract: dict | None = None,
+        start_address: str | int | None = None,
+        end_address: str | int | None = None,
+        count: int | None = None,
     ) -> dict[str, object]:
         extract_spec = _normalize_extract(extract)
         has_filter = filter_pattern is not None and bool(str(filter_pattern).strip())
         selective = has_filter or extract_spec is not None
-        target = address if address is not None else start
-        if target is None or not str(target).strip():
-            raise ToolInputError("必须提供 address 或 start")
+        max_len = _DISASM_FILTERED_MAX_LENGTH if selective else _DISASM_UNFILTERED_MAX_LENGTH
+
+        start_vals = [v for v in (address, start, start_address) if v is not None]
+        if not start_vals:
+            raise ToolInputError("必须提供 address、start 或 start_address")
+        target = start_vals[0]
+        if isinstance(target, str) and not target.strip():
+            raise ToolInputError("必须提供 address、start 或 start_address")
+
+        if end is not None and end_address is not None and str(end).strip() != str(end_address).strip():
+            raise ToolInputError("end 与 end_address 不能同时提供且值不同")
+        eff_end = end if end is not None else end_address
+
+        if max_instructions is not None and count is not None and max_instructions != count:
+            raise ToolInputError("max_instructions 与 count 不能同时提供且值不同")
+        eff_req_max = max_instructions if max_instructions is not None else count
+        if eff_req_max is not None and not _in_int_range(eff_req_max, 1, 4096):
+            raise ToolInputError("max_instructions 必须在 1 到 4096 之间")
+
         if not _in_int_range(context_lines, 0, 10):
             raise ToolInputError("context_lines 必须在 0 到 10 之间")
         if isinstance(length, int) and not isinstance(length, bool) and length_bytes is not None and length != length_bytes:
@@ -786,7 +811,12 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
         api = workspace.get(program_id)
         resolved = _address(api, target)
+        start_off = _parse_addr_offset(resolved)
         resolved_length: Any = length
+
+        def _count_budget(n: int) -> int:
+            return min(max_len, max(64, n * 16))
+
         if isinstance(length, str):
             raw_len = length.strip()
             if raw_len.lower().startswith("0x"):
@@ -794,32 +824,75 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     parsed_hex = int(raw_len, 16)
                 except ValueError as exc:
                     raise ToolInputError("length 必须为正整数或有效的十六进制结束地址") from exc
-                start_off = _parse_addr_offset(resolved)
-                if end is None and start_off is not None and parsed_hex > start_off:
-                    resolved_length = parsed_hex - start_off
+                if eff_end is None and start_off is not None:
+                    if parsed_hex > start_off:
+                        resolved_length = parsed_hex - start_off
+                    elif parsed_hex == start_off:
+                        if eff_req_max is not None:
+                            resolved_length = _count_budget(eff_req_max)
+                        else:
+                            raise ToolInputError("end 必须大于 start")
+                    else:
+                        resolved_length = parsed_hex
                 else:
                     resolved_length = parsed_hex
+            elif raw_len.isdigit():
+                resolved_length = int(raw_len)
+            elif eff_end is None and raw_len:
+                try:
+                    end_obj = _address(api, raw_len)
+                except ToolInputError:
+                    end_obj = None
+                if end_obj is not None and (span := _addr_span(end_obj, resolved)) is not None:
+                    if span > 0:
+                        resolved_length = span
+                    elif span == 0 and eff_req_max is not None:
+                        resolved_length = _count_budget(eff_req_max)
+                    elif span == 0:
+                        raise ToolInputError("end 必须大于 start")
+
+        if isinstance(resolved_length, int) and not isinstance(resolved_length, bool):
+            if eff_end is None and length_bytes is None and start_off is not None:
+                if resolved_length == start_off and resolved_length > max_len:
+                    if eff_req_max is not None:
+                        resolved_length = _count_budget(eff_req_max)
+                    else:
+                        raise ToolInputError("end 必须大于 start")
+                elif (
+                    resolved_length > start_off
+                    and 0 < (resolved_length - start_off) <= max_len
+                    and (
+                        resolved_length > max_len
+                        or (isinstance(target, int) and not isinstance(target, bool) and start_off >= 0x1000)
+                    )
+                ):
+                    resolved_length = resolved_length - start_off
+
         if resolved_length is not None and length_bytes is not None and resolved_length != length_bytes:
             raise ToolInputError("length 与 length_bytes 不能同时提供且值不同")
         if resolved_length is not None or length_bytes is not None:
             eff_len = resolved_length if resolved_length is not None else length_bytes
-        elif end is not None:
-            if (span := _addr_span(_address(api, end), resolved)) is None or span <= 0:
+        elif eff_end is not None:
+            span = _addr_span(_address(api, eff_end), resolved)
+            if span == 0 and eff_req_max is not None:
+                eff_len = _count_budget(eff_req_max)
+            elif span is None or span <= 0:
                 raise ToolInputError("end 必须大于 start")
-            eff_len = span
+            else:
+                eff_len = span
+        elif eff_req_max is not None:
+            eff_len = _count_budget(eff_req_max)
         else:
             eff_len = 64
 
-        if not _in_int_range(eff_len, 1, _DISASM_FILTERED_MAX_LENGTH if selective else _DISASM_UNFILTERED_MAX_LENGTH):
+        if not _in_int_range(eff_len, 1, max_len):
             if selective:
                 raise ToolInputError("length 必须在 1 到 131072 之间（已提供 filter_pattern/extract）")
             raise ToolInputError("length 必须在 1 到 65536 之间（未过滤）；提供 filter_pattern 或 extract 时最大 131072")
-        if max_instructions is None:
+        if eff_req_max is None:
             eff_max = max(64, min(4096, eff_len)) if eff_len <= _DISASM_LEGACY_MAX_LENGTH else _DISASM_LARGE_DEFAULT_MAX_INSTRUCTIONS
-        elif not _in_int_range(max_instructions, 1, 4096):
-            raise ToolInputError("max_instructions 必须在 1 到 4096 之间")
         else:
-            eff_max = max_instructions
+            eff_max = eff_req_max
 
         program = api.getCurrentProgram()
         get_ins_at = getattr(_call(program, "getListing"), "getInstructionAt", None)

@@ -59,7 +59,9 @@ COPY supervisor.py /opt/unidbg/supervisor.py
 RUN chmod 0755 /opt/unidbg/supervisor.py \
     && chown -R unidbg:unidbg /opt/unidbg
 
-# Pre-generate AppCDS shared archive for fast JVM warm restarts
+# Pre-generate AppCDS shared archive for fast JVM warm restarts.
+# Keep JVM heap (-Xmx768m) + direct memory (256m) strictly bounded to match supervisor.py
+# so Unicorn2 native mappings + JIT TB cache retain >=2.5 GiB headroom inside the 4g container.
 RUN java \
     -Xms256m \
     -Xmx768m \
@@ -74,6 +76,7 @@ WORKDIR /opt/unidbg
 ENV UNIDBG_WORKER_JAR=/opt/unidbg/unidbg-worker.jar \
     UNIDBG_APP_JSA=/opt/unidbg/app.jsa \
     UNIDBG_OUTBOX_DIR=/outbox \
-    MAX_JOBS_PER_JVM=32
+    MAX_JOBS_PER_JVM=16 \
+    UNIDBG_MAX_RSS_MB=2560
 
 ENTRYPOINT ["python3", "/opt/unidbg/supervisor.py"]

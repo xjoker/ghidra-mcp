@@ -504,7 +504,6 @@ def test_resolve_objc_messages_preserves_caches_and_pops_only_target_decompile(
     tmp_path: Path,
 ) -> None:
     from contextlib import nullcontext
-    from types import SimpleNamespace
 
     from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
 

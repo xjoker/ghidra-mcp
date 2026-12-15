@@ -445,7 +445,7 @@ def test_facade_inspect_batch_isolation_and_cap() -> None:
 def test_facade_search_bytes_aliases_and_memory_offset() -> None:
     handlers, _, calls = _build_facade_for_opt53()
     # kind="bytes", args.pattern -> hex_pattern, args.limit -> max_results
-    res = _call(
+    _call(
         handlers["search"],
         program_id="p1",
         kind="bytes",

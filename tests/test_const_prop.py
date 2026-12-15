@@ -9,7 +9,6 @@ import pytest
 
 from ghidra_mcp.apihash_floss import crc32_hash, fnv1a_32, java_string_hashcode, murmur3_32
 from ghidra_mcp.const_prop import (
-    ComputedConstHit,
     ComputedConstIndex,
     scan_arm64_computed_constants,
 )

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from ghidra_mcp import security
 from ghidra_mcp.jni import Block
 from ghidra_mcp.registry import ToolRegistry
 from ghidra_mcp.security_rules import (

@@ -9,9 +9,9 @@ package is installed.
 
 The runtime pins must resolve on every platform the image is published for, so
 each platform is checked in turn (``--platform linux/arm64`` checks one). Docker
-runs a foreign platform through emulation; the scheduled workflow therefore runs
-each platform on a runner of its own architecture. Some local Docker stores cannot
-hold two platforms of one image digest; there, check one platform per run.
+runs a foreign platform through emulation when checked from a single host. Some
+local Docker stores cannot hold two platforms of one image digest; there, check
+one platform per run.
 """
 
 import argparse

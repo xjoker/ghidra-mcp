@@ -18,7 +18,7 @@ from ghidra_mcp.tools.navigation import ToolInputError
 from ghidra_mcp.tools.unidbg_plugin_tools import register_unidbg_plugin_tools
 from ghidra_mcp.unidbg_plugin import UnidbgPlugin, UnidbgPluginConfig
 
-from test_unidbg_plugin import MockUdsWorkerServer, uds_dir  # noqa: F401
+from test_unidbg_plugin import MockUdsWorkerServer
 
 
 def _tool(plugin: UnidbgPlugin) -> Any:

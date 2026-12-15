@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 import re
 import time
-from typing import Any
 
 import httpx
 import pytest
@@ -87,9 +85,10 @@ def test_warming_retry_returns_immediately_with_pollable_token_and_background_co
         assert r1["retry_after"] == DEFAULT_WARMING_RETRY_AFTER_SECONDS
         assert load_posts == 1
 
-        # 2. Retry while pending_sha256 is still warming MUST return immediately (not block 5.0s!)
+        # 2. Default retry (no explicit timeout_seconds/wait_seconds) while pending_sha256 is
+        # still warming MUST return immediately instead of blocking DEFAULT_LOAD_WAIT_SECONDS (8.0s).
         t0 = time.monotonic()
-        r2 = await plugin.load_file(path, sha256=sha, wait_ready=True, wait_seconds=5.0)
+        r2 = await plugin.load_file(path, sha256=sha, wait_ready=True)
         elapsed = time.monotonic() - t0
         assert elapsed < 0.5, f"Retry blocked for {elapsed:.3f}s instead of immediate warming return"
         assert r2["ok"] is False

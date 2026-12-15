@@ -95,6 +95,7 @@ jobs:
         shell: bash
         run: |
           TOKEN="$(openssl rand -hex 32)"
+          docker rm -f ghidra-mcp-release-test >/dev/null 2>&1 || true
           docker run -d --name ghidra-mcp-release-test --network host \
             -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
             -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \
@@ -122,7 +123,10 @@ jobs:
 
       - name: Remove test container
         if: always()
-        run: docker rm -f ghidra-mcp-release-test 2>/dev/null || true
+        shell: bash
+        run: |
+          docker rm -f ghidra-mcp-release-test >/dev/null 2>&1 || true
+          docker image rm -f ghidra-mcp-release-test:local >/dev/null 2>&1 || true
 
   # Each architecture is built on a native runner and pushed by digest only: no tag
   # points at it yet, so nothing can pull it by name. The publish job merges the two
@@ -178,6 +182,7 @@ jobs:
         run: |
           docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"
           TOKEN="$(openssl rand -hex 32)"
+          docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true
           docker run -d --name ghidra-mcp-build --network host \
             -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
             -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \
@@ -200,7 +205,14 @@ jobs:
 
       - name: Remove build verification container
         if: always()
-        run: docker rm -f ghidra-mcp-build 2>/dev/null || true
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true
+          if [ -n "$IMAGE_DIGEST" ]; then
+            docker image rm -f "${IMAGE_NAME}@${IMAGE_DIGEST}" >/dev/null 2>&1 || true
+          fi
 
   build-arm64:
     name: Build image (linux/arm64)
@@ -252,6 +264,7 @@ jobs:
         run: |
           docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"
           TOKEN="$(openssl rand -hex 32)"
+          docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true
           docker run -d --name ghidra-mcp-build --network host \
             -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \
             -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \
@@ -274,7 +287,14 @@ jobs:
 
       - name: Remove build verification container
         if: always()
-        run: docker rm -f ghidra-mcp-build 2>/dev/null || true
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true
+          if [ -n "$IMAGE_DIGEST" ]; then
+            docker image rm -f "${IMAGE_NAME}@${IMAGE_DIGEST}" >/dev/null 2>&1 || true
+          fi
 
   # Only the build and publish jobs can write packages. They run no project or
   # third-party Python code: only the pinned Docker actions, docker/curl and stdlib python3.
@@ -309,9 +329,10 @@ jobs:
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
           echo "schema=$TESTED_SCHEMA" >> "$GITHUB_OUTPUT"
 
-      # Runs before registry login and before anything is built or pushed, so an
-      # outdated VERSION never produces a sha- candidate tag. It stays in this job
-      # (not in `test`) so that "Re-run failed jobs" repeats it.
+      # Runs before registry login and before any manifest tag is created, so an
+      # outdated VERSION never produces a sha- candidate, version, or latest tag
+      # (build-amd64 and build-arm64 only push untagged per-arch digests). It stays
+      # in this job (not in `test`) so that "Re-run failed jobs" repeats it.
       - name: Require a version newer than every published version
         timeout-minutes: 5
         shell: python3 {0}

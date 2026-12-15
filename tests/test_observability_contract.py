@@ -367,8 +367,17 @@ def test_ghidra_exec_records_sandbox_telemetry_without_altering_payload(
         _content, payload = asyncio.run(app.call_tool("ghidra_exec", {"script": script}))
 
         # Return payload schema must remain untouched.
-        assert set(payload.keys()) == {"ok", "result", "logs", "elapsed_ms", "steps", "truncated"}
+        assert set(payload.keys()) == {
+            "ok",
+            "result",
+            "logs",
+            "elapsed_ms",
+            "steps",
+            "truncated",
+            "analysis_status",
+        }
         assert payload["ok"] is True
+        assert payload["analysis_status"] == "complete"
         assert payload["result"]["total"] == 12
         assert len(payload["result"]["items"]) == 2
         assert payload["steps"] > 0

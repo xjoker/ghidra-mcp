@@ -862,7 +862,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     resolved_length > start_off
                     and 0 < (resolved_length - start_off) <= max_len
                     and (
-                        resolved_length > max_len
+                        start_off > max_len
                         or (isinstance(target, int) and not isinstance(target, bool) and start_off >= 0x1000)
                     )
                 ):

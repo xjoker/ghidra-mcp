@@ -746,7 +746,7 @@ def test_scan_program_ollvm_end_to_end_mirror_pagination_and_threads(tmp_path: P
 
     giant_cff_va = _add("giant_cff", _build_cff_function(text_base + len(blob), num_cases=14, pad_to_bytes=9216))
     bcf_va = _add("bcf_guarded", _build_bcf_function(text_base + len(blob)))
-    mba_va = _add("mba_heavy", _build_mba_function())
+    _add("mba_heavy", _build_mba_function())
     _add("plain_normal", _build_normal_loop_function(text_base + len(blob)))
 
     mirror = _make_memory_mirror(tmp_path, [(text_base, bytes(blob), "ram")])

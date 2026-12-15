@@ -2012,6 +2012,7 @@ BUILD_STEP_NAMES = (
 BUILD_VERIFY_LINES = (
     'docker pull "${IMAGE_NAME}@${{ steps.image.outputs.digest }}"',
     'TOKEN="$(openssl rand -hex 32)"',
+    "docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true",
     "docker run -d --name ghidra-mcp-build --network host \\",
     "  -e GHIDRA_MCP_PUBLIC_URL=http://127.0.0.1:8765 \\",
     '  -e GHIDRA_MCP_AUTH_TOKEN="$TOKEN" \\',
@@ -2030,6 +2031,13 @@ BUILD_VERIFY_LINES = (
     'if [ -z "$HEALTH" ]; then',
     "  docker logs ghidra-mcp-build",
     "  exit 1",
+    "fi",
+    "",
+)
+BUILD_REMOVE_LINES = (
+    "docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true",
+    'if [ -n "$IMAGE_DIGEST" ]; then',
+    '  docker image rm -f "${IMAGE_NAME}@${IMAGE_DIGEST}" >/dev/null 2>&1 || true',
     "fi",
     "",
 )
@@ -2071,11 +2079,56 @@ def test_build_jobs_are_frozen_to_pinned_actions_and_one_verify_script(job_name:
     assert set(verify) == {"name", "shell", "run"} and verify["shell"] == "bash"
     assert _physical_lines(verify["run"]) == BUILD_VERIFY_LINES
     assert not _forbidden_characters(verify["run"])
-    assert steps[5] == {
-        "name": "Remove build verification container",
-        "if": "always()",
-        "run": "docker rm -f ghidra-mcp-build 2>/dev/null || true",
-    }
+    remove = steps[5]
+    assert set(remove) == {"name", "if", "shell", "env", "run"}
+    assert remove["name"] == "Remove build verification container"
+    assert remove["if"] == "always()"
+    assert remove["shell"] == "bash"
+    assert remove["env"] == {"IMAGE_DIGEST": "${{ steps.image.outputs.digest }}"}
+    assert _physical_lines(remove["run"]) == BUILD_REMOVE_LINES
+    assert not _forbidden_characters(remove["run"])
+
+
+def test_self_hosted_jobs_pre_clean_containers_and_remove_temporary_images() -> None:
+    e2e = _step("test", "Run container MCP end-to-end test")
+    assert e2e.run is not None
+    e2e_commands = _commands(e2e.run)
+    pre_clean_test = e2e_commands.index(
+        "docker rm -f ghidra-mcp-release-test >/dev/null 2>&1 || true"
+    )
+    run_test = e2e_commands.index("docker run -d --name ghidra-mcp-release-test --network host \\")
+    assert pre_clean_test < run_test
+
+    remove_test = _step("test", "Remove test container")
+    assert remove_test.raw.get("if") == "always()"
+    assert remove_test.shell == "bash" and remove_test.run is not None
+    remove_test_commands = _commands(remove_test.run)
+    assert remove_test_commands == [
+        "docker rm -f ghidra-mcp-release-test >/dev/null 2>&1 || true",
+        "docker image rm -f ghidra-mcp-release-test:local >/dev/null 2>&1 || true",
+    ]
+
+    for job_name in sorted(BUILD_JOBS):
+        verify = _step(job_name, "Verify the pushed digest")
+        assert verify.run is not None
+        verify_commands = _commands(verify.run)
+        pre_clean_build = verify_commands.index(
+            "docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true"
+        )
+        run_build = verify_commands.index("docker run -d --name ghidra-mcp-build --network host \\")
+        assert pre_clean_build < run_build
+
+        remove_build = _step(job_name, "Remove build verification container")
+        assert remove_build.raw.get("if") == "always()"
+        assert remove_build.run is not None
+        remove_build_commands = _commands(remove_build.run)
+        rm_container = remove_build_commands.index(
+            "docker rm -f ghidra-mcp-build >/dev/null 2>&1 || true"
+        )
+        rm_image = remove_build_commands.index(
+            'docker image rm -f "${IMAGE_NAME}@${IMAGE_DIGEST}" >/dev/null 2>&1 || true'
+        )
+        assert rm_container < rm_image
 
 
 def test_build_jobs_differ_only_in_runner_and_platform() -> None:

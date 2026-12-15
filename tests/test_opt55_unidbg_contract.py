@@ -20,7 +20,7 @@ from ghidra_mcp.unidbg_plugin import (
     _build_idempotent_cache_key,
 )
 
-from test_unidbg_plugin import MockUdsWorkerServer, uds_dir  # noqa: F401
+from test_unidbg_plugin import MockUdsWorkerServer
 
 
 def _tool(plugin: UnidbgPlugin, store: FileStore | None = None) -> Any:

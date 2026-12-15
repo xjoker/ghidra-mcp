@@ -9,6 +9,7 @@ import com.github.unidbg.linux.android.dvm.VaList;
 import com.github.unidbg.linux.android.dvm.VarArg;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
 import com.github.unidbg.linux.android.dvm.array.IntArray;
+import com.github.unidbg.linux.android.dvm.jni.ProxyDvmObject;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
@@ -210,6 +211,9 @@ public class RuleJni extends AbstractJni {
         if (raw instanceof DvmObject<?> dvmObj) {
             return dvmObj;
         }
+        if (dvmClass == null) {
+            return vm.resolveClass("java/lang/Object").newObject(raw);
+        }
         if ("java/lang/String".equals(dvmClass.getClassName())) {
             return new StringObject(vm, String.valueOf(raw));
         }
@@ -315,6 +319,80 @@ public class RuleJni extends AbstractJni {
         return (byte) toInt(raw, signature);
     }
 
+    private short toShort(Object raw, String signature) {
+        return (short) toInt(raw, signature);
+    }
+
+    private char toChar(Object raw, String signature) {
+        if (raw == null) {
+            return 0;
+        }
+        if (raw instanceof Character c) {
+            return c;
+        }
+        if (raw instanceof Number n) {
+            return (char) n.intValue();
+        }
+        String s = String.valueOf(raw);
+        if (s.length() == 1) {
+            return s.charAt(0);
+        }
+        return (char) toInt(raw, signature);
+    }
+
+    private static Number tryUnboxNumber(DvmObject<?> dvmObject, String signature, String methodSuffix) {
+        if (dvmObject == null || signature == null || !signature.endsWith(methodSuffix)) {
+            return null;
+        }
+        Object val = dvmObject.getValue();
+        return (val instanceof Number n) ? n : null;
+    }
+
+    private static Boolean tryUnboxBoolean(DvmObject<?> dvmObject, String signature) {
+        if (dvmObject == null || signature == null || !signature.endsWith("->booleanValue()Z")) {
+            return null;
+        }
+        Object val = dvmObject.getValue();
+        return (val instanceof Boolean b) ? b : null;
+    }
+
+    private static Character tryUnboxChar(DvmObject<?> dvmObject, String signature) {
+        if (dvmObject == null || signature == null || !signature.endsWith("->charValue()C")) {
+            return null;
+        }
+        Object val = dvmObject.getValue();
+        return (val instanceof Character c) ? c : null;
+    }
+
+    private static DvmObject<?> tryWrapperObjectMethod(BaseVM vm, DvmObject<?> dvmObject, String signature) {
+        if (dvmObject == null || signature == null) {
+            return null;
+        }
+        Object val = dvmObject.getValue();
+        if (signature.endsWith("->toString()Ljava/lang/String;")
+                && (val instanceof Number || val instanceof Boolean || val instanceof Character)) {
+            return new StringObject(vm, String.valueOf(val));
+        }
+        return null;
+    }
+
+    private static DvmObject<?> tryBoxStaticValueOf(BaseVM vm, String signature, VarArg args) {
+        if (vm == null || signature == null || args == null) {
+            return null;
+        }
+        return switch (signature) {
+            case "java/lang/Integer->valueOf(I)Ljava/lang/Integer;" -> ProxyDvmObject.createObject(vm, args.getIntArg(0));
+            case "java/lang/Long->valueOf(J)Ljava/lang/Long;" -> ProxyDvmObject.createObject(vm, args.getLongArg(0));
+            case "java/lang/Boolean->valueOf(Z)Ljava/lang/Boolean;" -> ProxyDvmObject.createObject(vm, args.getIntArg(0) != 0);
+            case "java/lang/Double->valueOf(D)Ljava/lang/Double;" -> ProxyDvmObject.createObject(vm, args.getDoubleArg(0));
+            case "java/lang/Float->valueOf(F)Ljava/lang/Float;" -> ProxyDvmObject.createObject(vm, args.getFloatArg(0));
+            case "java/lang/Short->valueOf(S)Ljava/lang/Short;" -> ProxyDvmObject.createObject(vm, (short) args.getIntArg(0));
+            case "java/lang/Byte->valueOf(B)Ljava/lang/Byte;" -> ProxyDvmObject.createObject(vm, (byte) args.getIntArg(0));
+            case "java/lang/Character->valueOf(C)Ljava/lang/Character;" -> ProxyDvmObject.createObject(vm, (char) args.getIntArg(0));
+            default -> null;
+        };
+    }
+
     private boolean toBoolean(Object raw, String signature) {
         if (raw == null) {
             return false;
@@ -416,6 +494,17 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toDvmObject(vm, signature, resolveRuleRaw(signature));
         }
+        DvmObject<?> wrapped = tryWrapperObjectMethod(vm, dvmObject, signature);
+        if (wrapped != null) {
+            return wrapped;
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                return autoStubObject(vm, "callObjectMethod", signature);
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
         try {
             return super.callObjectMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -432,6 +521,17 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toDvmObject(vm, signature, resolveRuleRaw(signature));
+        }
+        DvmObject<?> wrapped = tryWrapperObjectMethod(vm, dvmObject, signature);
+        if (wrapped != null) {
+            return wrapped;
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                return autoStubObject(vm, "callObjectMethodV", signature);
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
         }
         try {
             return super.callObjectMethodV(vm, dvmObject, signature, vaList);
@@ -450,6 +550,17 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toDvmObject(vm, signature, resolveRuleRaw(signature));
         }
+        DvmObject<?> boxed = tryBoxStaticValueOf(vm, signature, varArg);
+        if (boxed != null) {
+            return boxed;
+        }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                return autoStubObject(vm, "callStaticObjectMethod", signature);
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.callStaticObjectMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -466,6 +577,17 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toDvmObject(vm, signature, resolveRuleRaw(signature));
+        }
+        DvmObject<?> boxed = tryBoxStaticValueOf(vm, signature, vaList);
+        if (boxed != null) {
+            return boxed;
+        }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                return autoStubObject(vm, "callStaticObjectMethodV", signature);
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
         }
         try {
             return super.callStaticObjectMethodV(vm, dvmClass, signature, vaList);
@@ -486,6 +608,18 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toInt(resolveRuleRaw(signature), signature);
         }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->intValue()I");
+        if (unboxed != null) {
+            return unboxed.intValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callIntMethod", signature, 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
         try {
             return super.callIntMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -503,6 +637,18 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toInt(resolveRuleRaw(signature), signature);
+        }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->intValue()I");
+        if (unboxed != null) {
+            return unboxed.intValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callIntMethodV", signature, 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
         }
         try {
             return super.callIntMethodV(vm, dvmObject, signature, vaList);
@@ -522,6 +668,14 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toInt(resolveRuleRaw(signature), signature);
         }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticIntMethod", signature, 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.callStaticIntMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -539,6 +693,14 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toInt(resolveRuleRaw(signature), signature);
+        }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticIntMethodV", signature, 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
         }
         try {
             return super.callStaticIntMethodV(vm, dvmClass, signature, vaList);
@@ -560,6 +722,18 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toLong(resolveRuleRaw(signature), signature);
         }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->longValue()J");
+        if (unboxed != null) {
+            return unboxed.longValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callLongMethod", signature, 0L);
+                return 0L;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
         try {
             return super.callLongMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -577,6 +751,18 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toLong(resolveRuleRaw(signature), signature);
+        }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->longValue()J");
+        if (unboxed != null) {
+            return unboxed.longValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callLongMethodV", signature, 0L);
+                return 0L;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
         }
         try {
             return super.callLongMethodV(vm, dvmObject, signature, vaList);
@@ -596,6 +782,14 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toLong(resolveRuleRaw(signature), signature);
         }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticLongMethod", signature, 0L);
+                return 0L;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.callStaticLongMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -613,6 +807,14 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toLong(resolveRuleRaw(signature), signature);
+        }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticLongMethodV", signature, 0L);
+                return 0L;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
         }
         try {
             return super.callStaticLongMethodV(vm, dvmClass, signature, vaList);
@@ -634,6 +836,18 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toBoolean(resolveRuleRaw(signature), signature);
         }
+        Boolean unboxed = tryUnboxBoolean(dvmObject, signature);
+        if (unboxed != null) {
+            return unboxed;
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callBooleanMethod", signature, false);
+                return false;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
         try {
             return super.callBooleanMethod(vm, dvmObject, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -651,6 +865,18 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toBoolean(resolveRuleRaw(signature), signature);
+        }
+        Boolean unboxed = tryUnboxBoolean(dvmObject, signature);
+        if (unboxed != null) {
+            return unboxed;
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callBooleanMethodV", signature, false);
+                return false;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
         }
         try {
             return super.callBooleanMethodV(vm, dvmObject, signature, vaList);
@@ -670,6 +896,14 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toBoolean(resolveRuleRaw(signature), signature);
         }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticBooleanMethod", signature, false);
+                return false;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.callStaticBooleanMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -687,6 +921,14 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toBoolean(resolveRuleRaw(signature), signature);
+        }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticBooleanMethodV", signature, false);
+                return false;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
         }
         try {
             return super.callStaticBooleanMethodV(vm, dvmClass, signature, vaList);
@@ -918,13 +1160,25 @@ public class RuleJni extends AbstractJni {
         }
     }
 
-    // --- Float / Double / Byte methods & fields ---
+    // --- Float / Double / Short / Byte / Char methods & fields ---
 
     @Override
     public float callFloatMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
         if (hasRule(signature)) {
             ruleHits++;
             return toFloat(resolveRuleRaw(signature), signature);
+        }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->floatValue()F");
+        if (unboxed != null) {
+            return unboxed.floatValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callFloatMethodV", signature, 0.0f);
+                return 0.0f;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
         }
         try {
             return super.callFloatMethodV(vm, dvmObject, signature, vaList);
@@ -944,6 +1198,14 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toFloat(resolveRuleRaw(signature), signature);
         }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticFloatMethod", signature, 0.0f);
+                return 0.0f;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.callStaticFloatMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -961,6 +1223,18 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return toDouble(resolveRuleRaw(signature), signature);
+        }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->doubleValue()D");
+        if (unboxed != null) {
+            return unboxed.doubleValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callDoubleMethod", signature, 0.0d);
+                return 0.0d;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
         }
         try {
             return super.callDoubleMethod(vm, dvmObject, signature, varArg);
@@ -980,6 +1254,14 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return toDouble(resolveRuleRaw(signature), signature);
         }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callStaticDoubleMethod", signature, 0.0d);
+                return 0.0d;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.callStaticDoubleMethod(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -987,6 +1269,96 @@ public class RuleJni extends AbstractJni {
             if (autoStub) {
                 recordAutoStub("callStaticDoubleMethod", signature, 0.0d);
                 return 0.0d;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public short callShortMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toShort(resolveRuleRaw(signature), signature);
+        }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->shortValue()S");
+        if (unboxed != null) {
+            return unboxed.shortValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callShortMethodV", signature, (short) 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
+        try {
+            return super.callShortMethodV(vm, dvmObject, signature, vaList);
+        } catch (UnsupportedOperationException e) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callShortMethodV", signature, (short) 0);
+                return 0;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public byte callByteMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toByte(resolveRuleRaw(signature), signature);
+        }
+        Number unboxed = tryUnboxNumber(dvmObject, signature, "->byteValue()B");
+        if (unboxed != null) {
+            return unboxed.byteValue();
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callByteMethodV", signature, (byte) 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
+        try {
+            return super.callByteMethodV(vm, dvmObject, signature, vaList);
+        } catch (UnsupportedOperationException e) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callByteMethodV", signature, (byte) 0);
+                return 0;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public char callCharMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
+        if (hasRule(signature)) {
+            ruleHits++;
+            return toChar(resolveRuleRaw(signature), signature);
+        }
+        Character unboxed = tryUnboxChar(dvmObject, signature);
+        if (unboxed != null) {
+            return unboxed;
+        }
+        if (dvmObject == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callCharMethodV", signature, (char) 0);
+                return 0;
+            }
+            throw new UnsupportedOperationException("Null JNI target object for " + signature);
+        }
+        try {
+            return super.callCharMethodV(vm, dvmObject, signature, vaList);
+        } catch (UnsupportedOperationException e) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("callCharMethodV", signature, (char) 0);
+                return 0;
             }
             throw e;
         }
@@ -1272,6 +1644,14 @@ public class RuleJni extends AbstractJni {
             ruleHits++;
             return constructRuleObject(vm, dvmClass, signature, resolveRuleRaw(signature));
         }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("newObject", signature, "null");
+                return null;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
+        }
         try {
             return super.newObject(vm, dvmClass, signature, varArg);
         } catch (UnsupportedOperationException e) {
@@ -1289,6 +1669,14 @@ public class RuleJni extends AbstractJni {
         if (hasRule(signature)) {
             ruleHits++;
             return constructRuleObject(vm, dvmClass, signature, resolveRuleRaw(signature));
+        }
+        if (dvmClass == null) {
+            recordMissingJni(signature);
+            if (autoStub) {
+                recordAutoStub("newObjectV", signature, "null");
+                return null;
+            }
+            throw new UnsupportedOperationException("Null JNI target class for " + signature);
         }
         try {
             return super.newObjectV(vm, dvmClass, signature, vaList);

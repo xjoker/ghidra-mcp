@@ -984,11 +984,14 @@ def test_p0_decompile_never_escalates_write_lock_for_pending_objc_and_skips_on_p
 
 def test_p1_flush_decompilers_uses_return_idle_without_stealing_in_use_slot(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from contextlib import nullcontext
     from types import SimpleNamespace
 
     from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, _ProgramRecord
+
+    monkeypatch.setenv("GHIDRA_MCP_DECOMPILER_POOL_MAX", "4")
 
     class DummyDecompiler:
         def __init__(self) -> None:

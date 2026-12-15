@@ -125,8 +125,12 @@ def test_feedback_friction_hint_only_on_real_friction_with_cooldown(tmp_path: Pa
     assert hint is not None and "c3" in hint and "feedback(" in hint
     # Immediate 3rd error suppressed by cooldown
     assert store.observe_tool_call(tool="search", status="error", call_id="c4", session_id="s1", error_type="ToolInputError") is None
-    # Partial analysis on another tool -> emits hint
-    hint_partial = store.observe_tool_call(tool="decompile", status="ok", call_id="c5", session_id="s1", analysis_status="partial")
+    # Routine ok + partial (e.g. paginated/bounded query with no error/timeout) -> zero noisy hint
+    assert store.observe_tool_call(tool="decompile", status="ok", call_id="c5a", session_id="s1", analysis_status="partial") is None
+    # Partial analysis with actual friction (e.g. timeout/sub_errors) -> emits hint
+    hint_partial = store.observe_tool_call(
+        tool="decompile", status="ok", call_id="c5", session_id="s1", analysis_status="partial", partial_friction=True,
+    )
     assert hint_partial is not None and "c5" in hint_partial
     # Empty decompile on a fresh session -> emits hint
     hint_empty = store.observe_tool_call(tool="decompile", status="ok", call_id="c6", session_id="s2", empty_decompile=True)

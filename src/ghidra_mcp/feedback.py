@@ -75,6 +75,47 @@ def _has_non_empty_code(mapping: Mapping[str, Any]) -> bool:
     return False
 
 
+_PARTIAL_FRICTION_STOP_REASONS = frozenset({"decode_failed", "timeout", "timed_out", "error", "cancelled"})
+
+
+def has_partial_friction(result: Any) -> bool:
+    """Return True when an ok/partial result carries actual friction (timeout, sub_errors, degraded, skipped scan)."""
+    if not isinstance(result, Mapping):
+        return False
+    if (
+        result.get("degraded") is True
+        or result.get("timed_out") is True
+        or result.get("decompile_timed_out") is True
+        or result.get("has_sub_errors") is True
+        or result.get("content_scan_skipped") is True
+    ):
+        return True
+    for count_key in ("sub_error_count", "error_count"):
+        raw = result.get(count_key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return True
+    sub = result.get("sub_errors")
+    if isinstance(sub, Mapping):
+        raw_c = sub.get("count")
+        if isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c > 0:
+            return True
+        for k in ("samples", "errors", "items"):
+            seq = sub.get(k)
+            if isinstance(seq, (list, tuple)) and seq:
+                return True
+    elif isinstance(sub, (list, tuple)) and sub:
+        return True
+    stopped = str(result.get("stopped_reason") or "").strip().lower()
+    if stopped in _PARTIAL_FRICTION_STOP_REASONS:
+        return True
+    search_info = result.get("search_info")
+    if isinstance(search_info, Mapping) and (
+        search_info.get("content_scan_skipped") is True or search_info.get("timed_out") is True
+    ):
+        return True
+    return False
+
+
 def is_empty_decompile_result(result: Any) -> bool:
     """Return True when a decompile tool output represents empty or failed pseudocode."""
     if not isinstance(result, Mapping):
@@ -248,6 +289,7 @@ class FeedbackStore:
         self._rate_windows: OrderedDict[str, deque[float]] = OrderedDict()
         self._dedup_index: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
         self._error_streaks: dict[tuple[str, str], int] = {}
+        self._session_error_streaks: dict[str, int] = {}
         self._last_hint_at: dict[tuple[str, str], float] = {}
 
         if self._enabled:
@@ -335,6 +377,7 @@ class FeedbackStore:
         latency_ms: float | None = None,
         program_id: str | None = None,
         empty_decompile: bool = False,
+        partial_friction: bool = False,
         can_deliver_hint: bool = True,
     ) -> str | None:
         """Record a tool call into the session ring buffer and return a friction hint if warranted."""
@@ -366,7 +409,7 @@ class FeedbackStore:
         if program_id:
             entry["program_id"] = str(program_id)[:64]
 
-        is_partial = analysis_status == "partial"
+        is_degraded = analysis_status == "degraded"
         err_low = (error_type or "").strip().lower()
         is_infra = eff_is_error and any(m in err_low for m in _INFRA_ERROR_MARKERS)
 
@@ -376,18 +419,31 @@ class FeedbackStore:
             if eff_is_error:
                 streak = self._error_streaks.get(streak_key, 0) + 1
                 self._error_streaks[streak_key] = streak
+                session_streak = self._session_error_streaks.get(skey, 0) + 1
+                self._session_error_streaks[skey] = session_streak
             else:
                 self._error_streaks.pop(streak_key, None)
+                self._session_error_streaks.pop(skey, None)
                 streak = 0
+                session_streak = 0
 
             # Trim streak/hint maps if they grow large
             if len(self._error_streaks) > _DEFAULT_MAX_SESSIONS * 2:
                 self._error_streaks.clear()
+            if len(self._session_error_streaks) > _DEFAULT_MAX_SESSIONS * 2:
+                self._session_error_streaks.clear()
             if len(self._last_hint_at) > _DEFAULT_MAX_SESSIONS * 2:
                 cutoff = now - max(60.0, self.config.hint_cooldown_seconds * 2.0)
                 self._last_hint_at = {k: v for k, v in self._last_hint_at.items() if v >= cutoff}
 
-            should_hint = (streak >= 2) or is_partial or is_infra or empty_decompile
+            should_hint = (
+                (streak >= 2)
+                or (session_streak >= 3)
+                or is_infra
+                or empty_decompile
+                or bool(partial_friction)
+                or is_degraded
+            )
             if not should_hint or not can_deliver_hint:
                 return None
 

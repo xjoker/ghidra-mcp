@@ -1,10 +1,12 @@
 """内存与函数的只读导航工具。"""
 
+from collections import deque
 from itertools import islice
 from pathlib import Path, PurePosixPath
 import re
 import struct
 import sys
+from time import monotonic
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -95,6 +97,27 @@ def _assert_not_busy_for_fallback(workspace: Any, program_id: str) -> None:
         ensure_idle(program_id)
     if _is_program_busy(workspace, program_id):
         raise ProgramBusyError("program_busy：程序正在分析中，所请求内存范围不在 mmap 镜像内，禁止无锁回退到 Ghidra")
+
+def _sandbox_budget_state() -> tuple[float | None, bool]:
+    mod = sys.modules.get("ghidra_mcp.code_sandbox")
+    if mod is None:
+        return None, False
+    dl: float | None = None
+    if callable(get_dl := getattr(mod, "current_sandbox_deadline", None)):
+        try:
+            raw = get_dl()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                dl = float(raw)
+        except Exception:
+            pass
+    cancelled = False
+    if callable(is_cancel := getattr(mod, "is_sandbox_cancelled", None)):
+        try:
+            cancelled = bool(is_cancel())
+        except Exception:
+            pass
+    return dl, cancelled
+
 
 def _new_pseudo_disassembler(program: Any) -> Any:
     from ghidra.app.util import PseudoDisassembler
@@ -781,7 +804,14 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         start_address: str | int | None = None,
         end_address: str | int | None = None,
         count: int | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, object]:
+        if timeout_seconds is not None and (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not (0.0 < float(timeout_seconds) <= 300.0)
+        ):
+            raise ToolInputError("timeout_seconds 必须是 (0, 300] 之间的数值")
         extract_spec = _normalize_extract(extract)
         has_filter = filter_pattern is not None and bool(str(filter_pattern).strip())
         selective = has_filter or extract_spec is not None
@@ -895,18 +925,142 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             eff_max = eff_req_max
 
         program = api.getCurrentProgram()
-        get_ins_at = getattr(_call(program, "getListing"), "getInstructionAt", None)
+        listing = _call(program, "getListing")
+        get_ins_at = getattr(listing, "getInstructionAt", None)
         start_block = _call(_call(program, "getMemory"), "getBlock", resolved)
-        pseudo, cursor, consumed, stop_reason = None, resolved, 0, None
-        instructions: list[dict[str, object]] = []
-        next_strs: list[str | None] = []
-        scan_limit = eff_len if selective else eff_max
+        block_start_off = _parse_addr_offset(_call(start_block, "getStart")) if start_block is not None else None
+        block_end_off = _parse_addr_offset(_call(start_block, "getEnd")) if start_block is not None else None
+        fast_block_bounds = (
+            start_block is not None
+            and start_off is not None
+            and block_start_off is not None
+            and block_end_off is not None
+        )
+        has_cursor_add = callable(getattr(resolved, "add", None))
+        cursor_cache: list[Any] = [resolved, 0]  # [last_addr_obj, last_consumed]
 
-        while consumed < eff_len and len(instructions) < scan_limit:
-            if start_block is not None and not _call(start_block, "contains", cursor, default=True):
-                stop_reason = "end_of_block"
-                break
-            ins, source = (get_ins_at(cursor) if callable(get_ins_at) else None), "listing"
+        def _cursor_at_consumed(byte_off: int) -> Any | None:
+            if byte_off == 0:
+                return resolved
+            if byte_off == cursor_cache[1]:
+                return cursor_cache[0]
+            if not has_cursor_add:
+                return None
+            base_obj, base_off = cursor_cache[0], cursor_cache[1]
+            delta = byte_off - base_off
+            if delta >= 0 and callable(step_add := getattr(base_obj, "add", None)):
+                try:
+                    nxt = step_add(delta)
+                    cursor_cache[0], cursor_cache[1] = nxt, byte_off
+                    return nxt
+                except Exception:
+                    return None
+            try:
+                return resolved.add(byte_off)
+            except Exception:
+                return None
+
+        local_dl = (monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
+        sb_dl, sb_cancelled = _sandbox_budget_state()
+        deadlines = [d for d in (local_dl, sb_dl) if d is not None]
+        deadline = min(deadlines) if deadlines else None
+
+        regex: re.Pattern[str] | None = None
+        if has_filter:
+            pat = str(filter_pattern)
+            try:
+                regex = re.compile(pat, re.IGNORECASE)
+            except re.error:
+                regex = re.compile(re.escape(pat), re.IGNORECASE)
+
+        ins_iter: Any = None
+        used_listing_iter = False
+        peek_ins: Any = None
+        peek_off: int | None = None
+        if listing is not None and start_off is not None and callable(get_ins_iter := getattr(listing, "getInstructions", None)):
+            try:
+                raw_iter = get_ins_iter(resolved, True)
+                if raw_iter is not None:
+                    ins_iter = iter(raw_iter)
+                    used_listing_iter = True
+            except Exception:
+                ins_iter = None
+                used_listing_iter = False
+
+        pseudo: Any = None
+        consumed, total_scanned, stop_reason = 0, 0, None
+        timed_out = False
+        scan_limit = eff_len if selective else eff_max
+        instructions: list[dict[str, object]] = []
+
+        ext_wanted, ext_window, ext_max = extract_spec if extract_spec is not None else (frozenset(), 0, 0)
+        ctx_radius = max(ext_window if extract_spec is not None else 0, context_lines if has_filter else 0)
+        recent: deque[tuple[int, tuple[Any, str, int, int, str | None, str | None]]] = deque(maxlen=ctx_radius + 1)
+        kept_raw: dict[int, tuple[Any, str, int, int, str | None, str | None]] = {}
+        ext_match_idx: list[int] = []
+        ext_capped = False
+        ext_keep: set[int] = set()
+        filter_matched_count = 0
+        filter_keep: set[int] = set()
+        filter_overflowed = False
+        pending_ext_until = -1
+        pending_flt_until = -1
+
+        def _serialize_raw(entry: tuple[Any, str, int, int, str | None, str | None]) -> dict[str, object]:
+            ins_obj, src, ins_len_v, end_c, mn_v, txt_v = entry
+            ra = _call(ins_obj, "getAddress")
+            addr_s = str(ra) if ra is not None else str(_cursor_at_consumed(end_c - ins_len_v) or resolved)
+            rb = _call(ins_obj, "getBytes")
+            return {
+                "address": addr_s,
+                "length": ins_len_v,
+                "bytes": unsigned_bytes(rb).hex() if rb is not None else "",
+                "mnemonic": mn_v if mn_v is not None else str(_call(ins_obj, "getMnemonicString", default="") or ""),
+                "text": txt_v if txt_v is not None else str(ins_obj),
+                "flow_type": str(_call(ins_obj, "getFlowType", default="") or ""),
+                "source": src,
+            }
+
+        if sb_cancelled:
+            stop_reason = "timeout" if (deadline is not None and monotonic() >= deadline) else "cancelled"
+            timed_out = True
+
+        while not timed_out and consumed < eff_len and total_scanned < scan_limit:
+            if (total_scanned & 63) == 0 and total_scanned > 0:
+                _, cur_cancelled = _sandbox_budget_state()
+                if cur_cancelled or (deadline is not None and monotonic() >= deadline):
+                    stop_reason = "timeout" if (deadline is not None and monotonic() >= deadline) else "cancelled"
+                    timed_out = True
+                    break
+            cur_off = (start_off + consumed) if start_off is not None else None
+            if fast_block_bounds and cur_off is not None:
+                if cur_off < block_start_off or cur_off > block_end_off:
+                    stop_reason = "end_of_block"
+                    break
+            elif start_block is not None:
+                cur_obj = _cursor_at_consumed(consumed)
+                if cur_obj is None or not _call(start_block, "contains", cur_obj, default=True):
+                    stop_reason = "end_of_block"
+                    break
+
+            ins: Any = None
+            source = "listing"
+            if used_listing_iter and cur_off is not None:
+                while peek_ins is None and ins_iter is not None:
+                    nxt_ins = next(ins_iter, None)
+                    if nxt_ins is None:
+                        ins_iter = None
+                        break
+                    nxt_off = _parse_addr_offset(_call(nxt_ins, "getAddress"))
+                    if nxt_off is None or nxt_off < cur_off:
+                        continue
+                    peek_ins, peek_off = nxt_ins, nxt_off
+                if peek_ins is not None and peek_off == cur_off:
+                    ins, peek_ins, peek_off = peek_ins, None, None
+            elif callable(get_ins_at):
+                cur_obj = _cursor_at_consumed(consumed)
+                ins = get_ins_at(cur_obj) if cur_obj is not None else None
+
             if ins is None:
                 if pseudo is None:
                     try:
@@ -914,93 +1068,150 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                     except Exception:
                         stop_reason = "decode_failed"
                         break
-                ins, source = _call(pseudo, "disassemble", cursor), "pseudo_disassembly"
+                cur_obj = _cursor_at_consumed(consumed)
+                ins, source = (_call(pseudo, "disassemble", cur_obj) if cur_obj is not None else None), "pseudo_disassembly"
             if ins is None:
                 stop_reason = "decode_failed"
                 break
+
             ins_len = max(1, int(rl)) if (rl := _call(ins, "getLength")) is not None else 1
-            rb, ra = _call(ins, "getBytes"), _call(ins, "getAddress")
-            instructions.append({
-                "address": str(ra) if ra is not None else str(cursor), "length": ins_len,
-                "bytes": unsigned_bytes(rb).hex() if rb is not None else "",
-                "mnemonic": str(_call(ins, "getMnemonicString", default="") or ""), "text": str(ins),
-                "flow_type": str(_call(ins, "getFlowType", default="") or ""), "source": source,
-            })
-            consumed += ins_len
-            if not callable(add_fn := getattr(cursor, "add", None)):
-                next_strs.append(None)
+            end_consumed = consumed + ins_len
+
+            if not selective:
+                instructions.append(_serialize_raw((ins, source, ins_len, end_consumed, None, None)))
+            else:
+                idx = total_scanned
+                mn_val: str | None = None
+                txt_val: str | None = None
+                matched_ext = False
+                if extract_spec is not None:
+                    mn_val = str(_call(ins, "getMnemonicString", default="") or "")
+                    if mn_val.strip().lower() in ext_wanted:
+                        if len(ext_match_idx) >= ext_max:
+                            ext_capped = True
+                        else:
+                            ext_match_idx.append(idx)
+                            matched_ext = True
+                matched_flt = False
+                if has_filter and regex is not None:
+                    txt_val = str(ins)
+                    haystack = f"{txt_val} {mn_val}" if mn_val is not None else txt_val
+                    if regex.search(haystack):
+                        matched_flt = True
+                        filter_matched_count += 1
+                    elif mn_val is None and not txt_val:
+                        mn_val = str(_call(ins, "getMnemonicString", default="") or "")
+                        if regex.search(mn_val):
+                            matched_flt = True
+                            filter_matched_count += 1
+                raw_entry = (ins, source, ins_len, end_consumed, mn_val, txt_val)
+                recent.append((idx, raw_entry))
+                if idx <= pending_ext_until:
+                    kept_raw[idx] = raw_entry
+                    ext_keep.add(idx)
+                if idx <= pending_flt_until:
+                    if len(filter_keep) <= eff_max:
+                        kept_raw[idx] = raw_entry
+                        filter_keep.add(idx)
+                    else:
+                        filter_overflowed = True
+                if matched_ext:
+                    lo = idx - ext_window
+                    for j, ent in recent:
+                        if j >= lo:
+                            kept_raw[j] = ent
+                            ext_keep.add(j)
+                    pending_ext_until = max(pending_ext_until, idx + ext_window)
+                if matched_flt:
+                    if len(filter_keep) <= eff_max:
+                        lo = idx - context_lines
+                        for j, ent in recent:
+                            if j >= lo:
+                                kept_raw[j] = ent
+                                filter_keep.add(j)
+                        pending_flt_until = max(pending_flt_until, idx + context_lines)
+                    else:
+                        filter_overflowed = True
+
+            consumed = end_consumed
+            total_scanned += 1
+            if not has_cursor_add:
                 if consumed < eff_len:
                     stop_reason = "end_of_block"
                 break
-            try:
-                cursor = add_fn(ins_len)
-            except Exception:
-                next_strs.append(None)
-                stop_reason = "end_of_block"
-                break
-            next_strs.append(str(cursor))
+            if not used_listing_iter or not fast_block_bounds:
+                if _cursor_at_consumed(consumed) is None:
+                    stop_reason = "end_of_block"
+                    break
 
-        stop_reason = stop_reason or ("length_reached" if consumed >= eff_len else ("max_instructions" if len(instructions) >= scan_limit else "end_of_block"))
+        stop_reason = stop_reason or ("length_reached" if consumed >= eff_len else ("max_instructions" if total_scanned >= scan_limit else "end_of_block"))
         complete = stop_reason == "length_reached"
-        truncated = stop_reason == "max_instructions" or (consumed < eff_len and len(instructions) >= scan_limit)
-        next_address = str(cursor) if (truncated or not complete) else None
-        scanned_rows, total_scanned = instructions, len(instructions)
+        truncated = timed_out or stop_reason == "max_instructions" or (consumed < eff_len and total_scanned >= scan_limit)
+        end_cursor = _cursor_at_consumed(consumed) if (truncated or not complete) else None
+        next_address = str(end_cursor) if end_cursor is not None else None
         filter_meta: dict[str, object] = {}
         extract_meta: dict[str, object] = {}
 
-        if extract_spec is not None:
-            wanted, window, max_matches = extract_spec
-            match_idx, capped = [], False
-            for idx, item in enumerate(scanned_rows):
-                if str(item.get("mnemonic", "")).strip().lower() in wanted:
-                    if len(match_idx) >= max_matches:
-                        capped = True
-                        break
-                    match_idx.append(idx)
-            matches, keep = [], set()
-            for idx in match_idx:
-                win = range(max(0, idx - window), min(total_scanned - 1, idx + window) + 1)
-                keep.update(win)
-                it = scanned_rows[idx]
-                matches.append({
-                    "address": it.get("address"), "mnemonic": it.get("mnemonic"), "text": it.get("text"),
-                    "context": [f"{scanned_rows[i].get('address')}: {scanned_rows[i].get('text')}" for i in win],
-                })
-            extract_meta = {
-                "extract": {"mnemonics": sorted(wanted), "window": window, "max_matches": max_matches},
-                "matches": matches, "match_count": len(matches), "matches_truncated": capped,
-                "total_instructions_scanned": total_scanned,
-            }
-            if not has_filter:
-                instructions = [scanned_rows[i] for i in sorted(keep)]
+        if selective:
+            materialized: dict[int, dict[str, object]] = {}
 
-        if has_filter:
-            pat = str(filter_pattern)
-            try:
-                regex = re.compile(pat, re.IGNORECASE)
-            except re.error:
-                regex = re.compile(re.escape(pat), re.IGNORECASE)
-            matched_idx = {i for i, it in enumerate(instructions) if regex.search(f"{it.get('text', '')} {it.get('mnemonic', '')}")}
-            keep_f = {j for idx in matched_idx for j in range(max(0, idx - context_lines), min(total_scanned - 1, idx + context_lines) + 1)}
-            instructions = [instructions[i] for i in sorted(keep_f)]
-            filter_meta = {
-                "filtered": True, "filter_pattern": pat, "context_lines": context_lines,
-                "matched_count": len(matched_idx), "total_instructions_scanned": total_scanned,
-            }
+            def _mat(i: int) -> dict[str, object]:
+                if (row := materialized.get(i)) is None:
+                    row = _serialize_raw(kept_raw[i])
+                    materialized[i] = row
+                return row
 
-        rows_truncated = False
-        if selective and len(instructions) > eff_max:
-            rows_truncated = truncated = True
-            last_kept = instructions[eff_max - 1]
-            instructions = instructions[:eff_max]
-            last_idx = next((i for i, row in enumerate(scanned_rows) if row is last_kept), None)
-            if last_idx is not None and next_strs[last_idx] is not None:
-                next_address = next_strs[last_idx]
+            if extract_spec is not None:
+                matches = []
+                for idx in ext_match_idx:
+                    win = range(max(0, idx - ext_window), min(total_scanned - 1, idx + ext_window) + 1)
+                    it = _mat(idx)
+                    matches.append({
+                        "address": it.get("address"),
+                        "mnemonic": it.get("mnemonic"),
+                        "text": it.get("text"),
+                        "context": [f"{_mat(i).get('address')}: {_mat(i).get('text')}" for i in win if i in kept_raw],
+                    })
+                extract_meta = {
+                    "extract": {"mnemonics": sorted(ext_wanted), "window": ext_window, "max_matches": ext_max},
+                    "matches": matches,
+                    "match_count": len(matches),
+                    "matches_truncated": ext_capped,
+                    "total_instructions_scanned": total_scanned,
+                }
+
+            if has_filter:
+                filter_meta = {
+                    "filtered": True,
+                    "filter_pattern": str(filter_pattern),
+                    "context_lines": context_lines,
+                    "matched_count": filter_matched_count,
+                    "total_instructions_scanned": total_scanned,
+                }
+                sorted_idx = sorted(filter_keep)
+                rows_truncated = filter_overflowed or len(sorted_idx) > eff_max
+            else:
+                sorted_idx = sorted(ext_keep)
+                rows_truncated = len(sorted_idx) > eff_max
+
+            if rows_truncated:
+                truncated = True
+                selected_idx = sorted_idx[:eff_max]
+                if selected_idx:
+                    last_end_c = kept_raw[selected_idx[-1]][3]
+                    if (nxt_obj := _cursor_at_consumed(last_end_c)) is not None:
+                        next_address = str(nxt_obj)
+            else:
+                selected_idx = sorted_idx
+            instructions = [_mat(i) for i in selected_idx]
+        else:
+            rows_truncated = False
 
         hint = (
-            "返回行数已达 max_instructions 上限；收窄 filter_pattern/extract.mnemonics，或从 next_address 继续。" if rows_truncated
+            "扫描达到时间预算或已被取消；已返回部分结果，可从 next_address 继续或缩小扫描范围。" if timed_out
+            else ("返回行数已达 max_instructions 上限；收窄 filter_pattern/extract.mnemonics，或从 next_address 继续。" if rows_truncated
             else ('大范围反汇编建议使用 filter_pattern 或 extract={"mnemonics": ["bl", "blr"]}（最大 131072 字节），或使用 inspect(kind=\'call_sites\') 获取调用点。'
-                  if not selective and (len(instructions) > _DISASM_HINT_THRESHOLD or truncated) else None)
+                  if not selective and (len(instructions) > _DISASM_HINT_THRESHOLD or truncated) else None))
         )
         return {
             "requested_address": str(resolved), "length": eff_len, "length_bytes": eff_len,
@@ -1009,6 +1220,7 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             "complete": complete, "truncated": truncated, "stop_reason": stop_reason,
             "stopped_reason": None if complete else stop_reason, "next_address": next_address,
             "chunks": max(1, -(-consumed // _DISASM_CHUNK_BYTES)) if consumed else 0,
+            **({"timed_out": True} if timed_out else {}),
             **({"hint": hint} if hint else {}), **extract_meta, **filter_meta, "instructions": instructions,
         }
 

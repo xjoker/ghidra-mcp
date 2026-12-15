@@ -69,9 +69,19 @@ _ANDROID_SYSTEM_LIBS = frozenset({
 _ELF_MAGIC, _MH_MAGIC_64, _MH_CIGAM_64 = b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf"
 _FAT_MAGICS = (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
 _ALLOWED_ARG_TYPES = frozenset({
-    "int", "int32", "int64", "long", "ptr", "str", "cstr", "cstring", "buffer", "bytes", "hex",
+    "int", "int32", "int64", "long", "ptr", "bool", "boolean", "str", "cstr", "cstring", "buffer", "bytes", "hex",
     "base64", "out_buf", "null", "jni_env", "jstring", "jbytearray", "jintarray", "jobjectarray", "jstringarray",
 })
+_ALLOWED_LIMITS_KEYS = frozenset({
+    "timeout_ms", "max_insns", "max_instructions", "init_max_insns", "init_max_instructions",
+    "max_dump_mb", "max_trace_entries", "batch_snapshot_mb",
+    "snapshot_mode", "symexec_mode", "max_rounds", "stall_rounds", "max_blocks", "max_edges",
+    "max_env_blocks", "snapshot_mb", "coverage_include_init", "max_frontier_solves",
+    "solve_timeout_ms", "total_budget_ms", "enable_seed_mutations",
+})
+_HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
+_HAS_HEX_LETTER_RE = re.compile(r"[a-fA-F]")
+_HEX_FILE_ID_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 _BYTES_ARG_TYPES = frozenset({"buffer", "bytes", "hex", "base64", "out_buf", "jbytearray"})
 _BYTES_VALUE_KEYS = ("value_hex", "hex", "value_b64", "base64", "value")
 _ALLOWED_EXTRA_KEYS = frozenset({
@@ -147,7 +157,7 @@ _HELP_ACTION_SPECS: dict[str, tuple[list[str], list[str], str]] = {
     "help": ([], ["args.topic(rules|batch_oracle|<action>)"], "返回 unidbg_emulate 参数说明、规则/输出 schema 与插件统计；支持 iOS Mach-O（platform='ios'）。"),
 }
 _CALL_ARGS_DESC: dict[str, tuple[Any, str]] = {
-    "jni_env": ({"type": "jni_env"}, "自动传入 JNIEnv* 指针。"),
+    "jni_env": ({"type": "jni_env"}, "自动传入 JNIEnv* 指针（仅适用于原生地址/符号入口；含 '->' 的 JNI 方法入口会自动注入 JNIEnv*）。"),
     "jstring": ({"type": "jstring", "value": "hello"}, "显式构造 JNI jstring。"),
     "jbytearray": ({"type": "jbytearray", "value_b64": "AQID"}, "构造 JNI jbyteArray（value_b64/value_hex/value）。"),
     "jintarray": ({"type": "jintarray", "values": [1, 2, 3]}, "构造 JNI jintArray。"),
@@ -605,6 +615,108 @@ def _reclassify_mount_mismatch(res: dict[str, Any], *, local_file_exists: bool) 
     return res
 
 
+def _resolve_apk_path_to_mount(
+    *, raw_apk: str, mount: str, file_store: Any | None
+) -> tuple[str, Path | None]:
+    text = raw_apk.strip()
+    if not text:
+        return "", None
+    if text == mount or text.startswith(f"{mount}/"):
+        return text, _resolve_local_target_path(resolved_target=text, mount=mount, file_store=file_store)
+
+    def _bpath(fid: str) -> Path | None:
+        if file_store is None or not callable(bfn := getattr(file_store, "blob_path", None)):
+            return None
+        try:
+            return c if (c := Path(bfn(fid))).is_file() else None
+        except Exception:
+            return None
+
+    def _by_fid(fid: str) -> tuple[str, Path | None] | None:
+        if file_store is None or not fid:
+            return None
+        if callable(gfn := getattr(file_store, "get", None)):
+            try:
+                st = gfn(fid)
+                if st is not None:
+                    return f"{mount}/{st.file_id}/data/{st.name}", _bpath(st.file_id)
+            except Exception:
+                pass
+        if _HEX_FILE_ID_PREFIX_RE.fullmatch(fid):
+            low = fid.lower()
+            entries: Any = None
+            for attr in ("list_files", "list"):
+                if callable(lfn := getattr(file_store, attr, None)):
+                    try:
+                        entries = lfn()
+                    except Exception:
+                        entries = None
+                    if _is_seq(entries):
+                        break
+            if _is_seq(entries):
+                matched: list[tuple[str, str]] = []
+                seen: set[str] = set()
+                for item in entries:
+                    ifid = str((item.get("file_id") if isinstance(item, Mapping) else getattr(item, "file_id", "")) or "").strip()
+                    iname = str((item.get("name") if isinstance(item, Mapping) else getattr(item, "name", "")) or "").strip()
+                    if ifid and ifid.lower().startswith(low) and ifid not in seen:
+                        seen.add(ifid)
+                        matched.append((ifid, iname))
+                if len(matched) == 1:
+                    mfid, mname = matched[0]
+                    return f"{mount}/{mfid}/data/{mname}", _bpath(mfid)
+                if len(matched) > 1:
+                    raise ToolInputError("apk_path 前缀匹配到多个文件，请提供完整的 file_id")
+        return None
+
+    if text.lower().startswith("file:"):
+        cand_id = text[5:].strip()
+        if (hit := _by_fid(cand_id)) is not None:
+            return hit
+        raise ToolInputError("apk_path 指定的 file:<file_id> 在文件存储中不存在，请检查 file_id")
+
+    if file_store is not None:
+        # 1. Exact file_id or 8+ hex prefix
+        if "/" not in text and "\\" not in text:
+            if (hit := _by_fid(text)) is not None:
+                return hit
+            # 2. Bare filename in FileStore (e.g., "app.apk")
+            fs_fid, fs_item = _match_file_store_by_name(file_store, text)
+            if fs_fid:
+                if (hit := _by_fid(fs_fid)) is not None:
+                    return hit
+                item_name = str((fs_item.get("name") if isinstance(fs_item, Mapping) else getattr(fs_item, "name", text)) or text).strip()
+                return f"{mount}/{fs_fid}/data/{item_name}", _bpath(fs_fid)
+        else:
+            # 3. Host FileStore path (e.g. /data/projects/files/<id>/data/<name>) or relative files/<id>/data/... or <id>/data/...
+            norm_posix = text.replace("\\", "/")
+            if hasattr(file_store, "root"):
+                try:
+                    root = Path(file_store.root).resolve()
+                    cand = Path(text).resolve()
+                    if cand.is_relative_to(root):
+                        rel = cand.relative_to(root).as_posix()
+                        parts = [p for p in rel.split("/") if p]
+                        if parts and (hit := _by_fid(parts[0])) is not None:
+                            return hit
+                        return f"{mount}/{rel}", cand if cand.is_file() else None
+                except OSError:
+                    pass
+            trimmed = norm_posix.lstrip("/")
+            if trimmed.startswith("files/"):
+                trimmed = trimmed[len("files/"):]
+            parts = [p for p in trimmed.split("/") if p]
+            if parts and (hit := _by_fid(parts[0])) is not None:
+                return hit
+            if parts and len(parts) == 1:
+                fs_fid, fs_item = _match_file_store_by_name(file_store, parts[0])
+                if fs_fid and (hit := _by_fid(fs_fid)) is not None:
+                    return hit
+        raise ToolInputError("apk_path 无法在文件存储中解析，请传入已上传 APK 的 file_id、file:<file_id>、文件名或 /files/... 挂载路径")
+
+    return text, _resolve_local_target_path(resolved_target=text, mount=mount, file_store=file_store)
+
+
 def _resolve_target_and_sha(
     *, plugin: UnidbgPlugin, workspace: Any, file_store: Any | None, target: str | None, file_id: str | None,
     program_id: str | None, sha256: str | None, apk_path: str | None = None, member: str | None = None,
@@ -612,8 +724,11 @@ def _resolve_target_and_sha(
     mount = plugin.config.files_mount.rstrip("/")
     rt = str(target or "").strip()
     rsha = str(sha256 or "").strip().lower() or None
-    rapk = str(apk_path or "").strip() or None
+    rapk_raw = str(apk_path or "").strip() or None
     lpath = apk_lpath = None
+    rapk: str | None = None
+    if rapk_raw:
+        rapk, apk_lpath = _resolve_apk_path_to_mount(raw_apk=rapk_raw, mount=mount, file_store=file_store)
     sibs: tuple[str, ...] = ()
 
     def _bpath(fid: str) -> Path | None:
@@ -777,7 +892,7 @@ def _resolve_arch_platform(*, requested_arch: str | None, requested_platform: st
     return ea, ep, ac, pc
 
 
-def _parse_nonneg_int(raw: Any, *, label: str) -> int:
+def _parse_nonneg_int(raw: Any, *, label: str, is_address: bool = False) -> int:
     if isinstance(raw, bool):
         raise ToolInputError(f"{label} 必须为非负整数或十六进制字符串")
     if isinstance(raw, int):
@@ -785,8 +900,22 @@ def _parse_nonneg_int(raw: Any, *, label: str) -> int:
     elif isinstance(raw, str):
         if not (text := raw.strip()):
             raise ToolInputError(f"{label} 不得为空字符串")
+        if text.startswith("-"):
+            raise ToolInputError(f"{label} 不得为负数")
+        if is_address and ":" in text and "::" not in text:
+            text = text.rpartition(":")[2].strip()
+            if not text:
+                raise ToolInputError(f"{label} 不得为空字符串")
         try:
-            val = int(text, 0)
+            if text.startswith(("0x", "0X")):
+                val = int(text, 16)
+            elif _HEX_ONLY_RE.fullmatch(text):
+                if is_address or _HAS_HEX_LETTER_RE.search(text):
+                    val = int(text, 16)
+                else:
+                    val = int(text, 10)
+            else:
+                val = int(text, 0)
         except ValueError:
             raise ToolInputError(f"{label} 必须为非负整数或十六进制字符串") from None
     else:
@@ -800,9 +929,9 @@ def _extract_offset(item: Any) -> int:
     if isinstance(item, Mapping):
         for f in ("offset", "br_offset", "address", "addr"):
             if item.get(f) is not None:
-                return _parse_nonneg_int(item[f], label="br_offsets 元素")
+                return _parse_nonneg_int(item[f], label="br_offsets 元素", is_address=True)
         raise ToolInputError("br_offsets 对象元素必须包含 offset / br_offset / address / addr 字段")
-    return _parse_nonneg_int(item, label="br_offsets 元素")
+    return _parse_nonneg_int(item, label="br_offsets 元素", is_address=True)
 
 
 def _normalize_br_offsets(raw: Any, *, required: bool) -> list[str] | None:
@@ -836,7 +965,7 @@ def _normalize_br_regs(raw: Any, br_offsets: Sequence[str] | None = None, raw_of
             for k, v in raw.items():
                 if not isinstance(v, str) or not v.strip():
                     raise ToolInputError("br_regs 的寄存器名必须为非空字符串")
-                norm[f"0x{_parse_nonneg_int(k, label='br_regs 偏移'):x}"] = v.strip().lower()
+                norm[f"0x{_parse_nonneg_int(k, label='br_regs 偏移', is_address=True):x}"] = v.strip().lower()
         elif _is_seq(raw):
             if not raw:
                 norm = {}
@@ -886,7 +1015,8 @@ def _normalize_setup_calls(raw: Any, *, warnings: list[str] | None = None) -> li
         if (rca := item["call_args"] if "call_args" in item else item.get("args")) is not None:
             if not _is_seq(rca):
                 raise ToolInputError("setup_calls 元素的 call_args 必须为参数列表")
-            spec["call_args"] = [_validate_call_arg(a, f"setup_calls[{idx}].call_args[{j}]", warnings=warnings) for j, a in enumerate(rca)]
+            step_is_jni = "->" in spec["entry"]
+            spec["call_args"] = [_validate_call_arg(a, f"setup_calls[{idx}].call_args[{j}]", warnings=warnings, is_jni_entry=step_is_jni) for j, a in enumerate(rca)]
         if item.get("is_static") is not None:
             if not isinstance(item["is_static"], bool):
                 raise ToolInputError("setup_calls 元素的 is_static 必须为布尔值")
@@ -909,7 +1039,7 @@ def _normalize_read_memory(raw: Any) -> list[dict[str, Any]] | None:
         sz = it.get("size") if it.get("size") is not None else it.get("length")
         if isinstance(sz, bool) or not isinstance(sz, int) or not (1 <= sz <= _MAX_READ_MEMORY_SIZE):
             raise ToolInputError("read_memory 元素的 size（或 length）必须为 1 到 65536 之间的整数")
-        obj: dict[str, Any] = {"address": f"0x{_parse_nonneg_int(it['address'], label='read_memory.address'):x}", "size": sz}
+        obj: dict[str, Any] = {"address": f"0x{_parse_nonneg_int(it['address'], label='read_memory.address', is_address=True):x}", "size": sz}
         if it.get("address_space") is not None:
             obj["address_space"] = _normalize_address_space(it["address_space"])
         out.append(obj)
@@ -962,9 +1092,9 @@ def _decode_bytes_field(item: Mapping[str, Any]) -> bytes | None:
     return None
 
 
-def _validate_call_arg(arg: Any, path: str, *, warnings: list[str] | None = None) -> Any:
+def _validate_call_arg(arg: Any, path: str, *, warnings: list[str] | None = None, is_jni_entry: bool = False) -> Any:
     if isinstance(arg, list):
-        return [_validate_call_arg(e, f"{path}[{i}]", warnings=warnings) for i, e in enumerate(arg)]
+        return [_validate_call_arg(e, f"{path}[{i}]", warnings=warnings, is_jni_entry=is_jni_entry) for i, e in enumerate(arg)]
     if not isinstance(arg, Mapping):
         return arg
     out = dict(arg)
@@ -974,6 +1104,10 @@ def _validate_call_arg(arg: Any, path: str, *, warnings: list[str] | None = None
     if norm not in _ALLOWED_ARG_TYPES:
         available = ", ".join(sorted(_ALLOWED_ARG_TYPES))
         raise ToolInputError(f"call_args 描述符 type 不受支持，可选：{available}")
+    if norm == "jni_env" and is_jni_entry:
+        raise ToolInputError(
+            "call_args 中的 type='jni_env' 仅适用于原生地址/符号入口；JNI 方法入口（含 '->'）会自动注入 JNIEnv* 与 jclass/jobject，请仅传入 Java 层参数"
+        )
     out["type"] = norm
     if (norm in _INT32_ARG_TYPES or norm in _INT64_ARG_TYPES) and (rv := out.get("value")) is not None:
         if isinstance(rv, bool) or not isinstance(rv, (int, str)) or (isinstance(rv, str) and not rv.strip()):
@@ -1013,11 +1147,11 @@ def _validate_call_arg(arg: Any, path: str, *, warnings: list[str] | None = None
                 out.pop("encoding", None)
                 out["value_hex"] = data.hex()
     if isinstance(out.get("elements"), list):
-        out["elements"] = [_validate_call_arg(e, f"{path}.elements[{i}]", warnings=warnings) for i, e in enumerate(out["elements"])]
+        out["elements"] = [_validate_call_arg(e, f"{path}.elements[{i}]", warnings=warnings, is_jni_entry=is_jni_entry) for i, e in enumerate(out["elements"])]
     return out
 
 
-def _normalize_batch_args(raw: Any, *, warnings: list[str] | None = None) -> tuple[list[Any] | None, list[str | None]]:
+def _normalize_batch_args(raw: Any, *, warnings: list[str] | None = None, is_jni_entry: bool = False) -> tuple[list[Any] | None, list[str | None]]:
     if not _is_seq(raw):
         return None, []
     rows, tags = [], []
@@ -1029,13 +1163,13 @@ def _normalize_batch_args(raw: Any, *, warnings: list[str] | None = None) -> tup
             rt = row.get("tag")
             if rt is not None and (not isinstance(rt, str) or not rt.strip()):
                 raise ToolInputError("batch_args 对象行的 tag 必须为非空字符串")
-            rows.append([_validate_call_arg(a, f"batch_args[{i}][{j}]", warnings=warnings) for j, a in enumerate(rca)])
+            rows.append([_validate_call_arg(a, f"batch_args[{i}][{j}]", warnings=warnings, is_jni_entry=is_jni_entry) for j, a in enumerate(rca)])
             tags.append(rt.strip() if isinstance(rt, str) else None)
         elif _is_seq(row):
-            rows.append([_validate_call_arg(a, f"batch_args[{i}][{j}]", warnings=warnings) for j, a in enumerate(row)])
+            rows.append([_validate_call_arg(a, f"batch_args[{i}][{j}]", warnings=warnings, is_jni_entry=is_jni_entry) for j, a in enumerate(row)])
             tags.append(None)
         else:
-            rows.append(_validate_call_arg(row, f"batch_args[{i}]", warnings=warnings))
+            rows.append(_validate_call_arg(row, f"batch_args[{i}]", warnings=warnings, is_jni_entry=is_jni_entry))
             tags.append(None)
     return rows, tags
 
@@ -1055,7 +1189,7 @@ def _normalize_memory_writes(raw: Any, *, default_auto_map: bool | None = None) 
             raise ToolInputError(f"memory_writes 元素含未知键 {value}")
         if not (data := _decode_bytes_field(it)):
             raise ToolInputError("memory_writes 元素必须提供非空字节预填值")
-        entry: dict[str, Any] = {"address": f"0x{_parse_nonneg_int(it['address'], label='memory_writes.address'):x}", "value_hex": data.hex()}
+        entry: dict[str, Any] = {"address": f"0x{_parse_nonneg_int(it['address'], label='memory_writes.address', is_address=True):x}", "value_hex": data.hex()}
         if it.get("auto_map") is not None:
             if not isinstance(it["auto_map"], bool):
                 raise ToolInputError("memory_writes.auto_map 必须为布尔值")
@@ -1114,7 +1248,7 @@ def _normalize_native_hooks(raw: Any) -> list[dict[str, Any]] | None:
     for e in flat:
         if e.get("address") is None:
             raise ToolInputError("native_hooks 元素必须提供 address")
-        e["address"] = f"0x{_parse_nonneg_int(e['address'], label='native_hooks.address'):x}"
+        e["address"] = f"0x{_parse_nonneg_int(e['address'], label='native_hooks.address', is_address=True):x}"
         if "return_value" in e and "ret_value" not in e:
             e["ret_value"] = e.pop("return_value")
         if isinstance(e.get("registers"), Mapping):
@@ -1276,7 +1410,43 @@ def _normalize_batch_oracle_result(resp: Mapping[str, Any], *, row_tags: Sequenc
             rows.append(row)
         out["results"] = rows
     else:
-        out.setdefault("results", [])
+        rows = []
+        out.setdefault("results", rows)
+
+    total_rows = len(rows)
+    ok_rows = sum(1 for r in rows if isinstance(r, Mapping) and r.get("ok") is True)
+    failed_rows = sum(1 for r in rows if isinstance(r, Mapping) and r.get("ok") is False)
+    out["total_rows"] = total_rows
+    out["ok_rows"] = ok_rows
+    out["failed_rows"] = failed_rows
+    out["ok_count"] = ok_rows
+    out["error_count"] = failed_rows
+    if total_rows > 0:
+        if ok_rows == 0 and failed_rows > 0:
+            out["ok"] = False
+            if not out.get("status") or str(out.get("status")).strip().lower() in {"ok", "complete"}:
+                out["status"] = "batch_failed"
+            out["analysis_status"] = "failed"
+            out["partial"] = False
+            first_err = next(
+                (str(r["error"]) for r in rows if isinstance(r, Mapping) and r.get("ok") is False and r.get("error")),
+                None,
+            )
+            if not out.get("error"):
+                out["error"] = (
+                    f"All {failed_rows}/{total_rows} batch_oracle rows failed"
+                    + (f"; first error: {first_err}" if first_err else "")
+                )
+        elif failed_rows > 0:
+            out["partial"] = True
+            out["analysis_status"] = "partial"
+            if out.get("ok") is not False and str(out.get("status") or "").strip().lower() == "ok":
+                out["status"] = "partial"
+        else:
+            if out.get("ok") is False:
+                out.setdefault("analysis_status", "failed")
+            else:
+                out.setdefault("analysis_status", "complete")
     return out
 
 
@@ -1332,6 +1502,7 @@ def _normalize_coverage_probe_options(
     base_lim: Mapping[str, Any],
     *,
     warnings: list[str] | None = None,
+    base_entry: str | None = None,
 ) -> tuple[
     CoverageProbeConfig,
     list[dict[str, Any]] | None,
@@ -1376,8 +1547,10 @@ def _normalize_coverage_probe_options(
         for idx, item in enumerate(raw_inputs):
             entry = normalize_probe_input_item(item, idx)
             if "args" in entry:
+                inp_entry = entry.get("entry") or base_entry
+                inp_is_jni = isinstance(inp_entry, str) and "->" in inp_entry
                 entry["args"] = [
-                    _validate_call_arg(a, f"inputs[{idx}].args[{j}]", warnings=warnings)
+                    _validate_call_arg(a, f"inputs[{idx}].args[{j}]", warnings=warnings, is_jni_entry=inp_is_jni)
                     for j, a in enumerate(entry["args"])
                 ]
             if "pre_state" in entry:
@@ -1432,6 +1605,38 @@ def _normalize_coverage_probe_options(
             norm_dyn_edges.append((_parse_frontier_offset(s_raw), _parse_frontier_offset(d_raw)))
 
     return cfg, norm_inputs, env_overrides, is_static, parsed_map, norm_traces, tuple(norm_dyn_edges)
+
+
+def _normalize_limits(base_lim: dict[str, Any]) -> None:
+    if any(k not in _ALLOWED_LIMITS_KEYS for k in base_lim):
+        raise ToolInputError(
+            "limits 含未知键，仅支持 timeout_ms, max_insns, max_instructions, init_max_insns, init_max_instructions, max_dump_mb, max_trace_entries, batch_snapshot_mb"
+        )
+    for alias_k, canon_k, label in (
+        ("max_instructions", "max_insns", "limits.max_instructions / limits.max_insns"),
+        ("init_max_instructions", "init_max_insns", "limits.init_max_instructions / limits.init_max_insns"),
+    ):
+        has_alias = base_lim.get(alias_k) is not None
+        has_canon = base_lim.get(canon_k) is not None
+        if has_alias and has_canon:
+            va = _parse_nonneg_int(base_lim[alias_k], label=label)
+            vc = _parse_nonneg_int(base_lim[canon_k], label=label)
+            if va != vc:
+                raise ToolInputError(f"{label} 值冲突，请仅传入其中一个")
+            base_lim[canon_k] = vc
+            base_lim.pop(alias_k, None)
+        elif has_alias:
+            base_lim[canon_k] = _parse_nonneg_int(base_lim.pop(alias_k), label=label)
+        elif has_canon:
+            base_lim[canon_k] = _parse_nonneg_int(base_lim[canon_k], label=label)
+        elif alias_k in base_lim:
+            base_lim.pop(alias_k, None)
+    for pos_k, label in (("max_dump_mb", "limits.max_dump_mb"), ("batch_snapshot_mb", "limits.batch_snapshot_mb")):
+        if base_lim.get(pos_k) is not None:
+            v = _parse_nonneg_int(base_lim[pos_k], label=label)
+            if v <= 0:
+                raise ToolInputError(f"{label} 必须为正整数")
+            base_lim[pos_k] = v
 
 
 def _sync_timeout_limits(timeout_seconds: Any, base_lim: dict[str, Any]) -> float | None:
@@ -1500,9 +1705,10 @@ async def _dispatch_unidbg_action(
         raise ToolInputError(f"args 含未知键 {value}，可选：{available}")
 
     eff_entry = kw.get("entry") or (str(extra["entry"]) if extra.get("entry") else None)
+    eff_entry_is_jni = bool(eff_entry and "->" in str(eff_entry))
     raw_ca = kw["call_args"] if kw.get("call_args") is not None else extra.get("call_args")
-    eff_ca = [_validate_call_arg(a, f"call_args[{i}]", warnings=warnings) for i, a in enumerate(raw_ca)] if _is_seq(raw_ca) else None
-    eff_ba, batch_tags = _normalize_batch_args(kw["batch_args"] if kw.get("batch_args") is not None else extra.get("batch_args"), warnings=warnings)
+    eff_ca = [_validate_call_arg(a, f"call_args[{i}]", warnings=warnings, is_jni_entry=eff_entry_is_jni) for i, a in enumerate(raw_ca)] if _is_seq(raw_ca) else None
+    eff_ba, batch_tags = _normalize_batch_args(kw["batch_args"] if kw.get("batch_args") is not None else extra.get("batch_args"), warnings=warnings, is_jni_entry=eff_entry_is_jni)
     if act in {"call", "batch_oracle", "trace"} and not (eff_entry and str(eff_entry).strip()):
         raise ToolInputError("call / batch_oracle / trace 操作必须提供非空 entry（符号名、JNI 方法或偏移）")
     if act == "batch_oracle" and (not _is_seq(eff_ba) or not eff_ba):
@@ -1533,12 +1739,13 @@ async def _dispatch_unidbg_action(
 
     norm_as = _normalize_address_space(extra.get("address_space"))
     pid = kw.get("program_id")
-    img_base = _parse_nonneg_int(extra["ghidra_image_base"], label="ghidra_image_base") if extra.get("ghidra_image_base") is not None else ((b if (b := _lookup_program_image_base(workspace, pid)) > 0 else None) if pid else None)
+    img_base = _parse_nonneg_int(extra["ghidra_image_base"], label="ghidra_image_base", is_address=True) if extra.get("ghidra_image_base") is not None else ((b if (b := _lookup_program_image_base(workspace, pid)) > 0 else None) if pid else None)
     for label in ("capture_dirty", "trace_include_init"):
         if (bv := extra.get(label)) is not None and not isinstance(bv, bool):
             raise ToolInputError(f"{label} 必须为布尔值")
     norm_rm = _normalize_read_memory(extra.get("read_memory"))
     base_lim = dict(kw["limits"]) if isinstance(kw.get("limits"), Mapping) else (dict(extra["limits"]) if isinstance(extra.get("limits"), Mapping) else {})
+    _normalize_limits(base_lim)
     if (rmte := extra["max_trace_entries"] if extra.get("max_trace_entries") is not None else base_lim.get("max_trace_entries")) is not None:
         if isinstance(rmte, bool) or not isinstance(rmte, int) or not (1 <= rmte <= _MAX_TRACE_ENTRIES):
             raise ToolInputError("max_trace_entries 必须为 1 到 16384 之间的整数")
@@ -1546,7 +1753,7 @@ async def _dispatch_unidbg_action(
     emu_opts = _normalize_emulation_options(extra)
     raw_da = extra["address"] if extra.get("address") is not None else extra.get("dump_address")
     raw_ds = extra["size"] if extra.get("size") is not None else extra.get("dump_size")
-    eff_da = f"0x{_parse_nonneg_int(raw_da, label='dump address'):x}" if raw_da is not None else None
+    eff_da = f"0x{_parse_nonneg_int(raw_da, label='dump address', is_address=True):x}" if raw_da is not None else None
     if raw_ds is not None and (isinstance(raw_ds, bool) or not isinstance(raw_ds, int) or raw_ds <= 0):
         raise ToolInputError("dump size/dump_size 必须为正整数")
     if eff_da is not None:
@@ -1577,7 +1784,7 @@ async def _dispatch_unidbg_action(
             raise ToolInputError("snippet 不支持的 arch，可选：arm64, arm32, thumb")
         sspec: dict[str, Any] = {"action": "snippet", "code_hex": decoded.hex(), "arch": snip_arch}
         if extra.get("base_address") is not None:
-            addr = _parse_nonneg_int(extra["base_address"], label="snippet base_address")
+            addr = _parse_nonneg_int(extra["base_address"], label="snippet base_address", is_address=True)
             if addr == 0 or (addr & 0xFFF) != 0:
                 raise ToolInputError("snippet base_address 必须为非零且 4KB 页对齐的地址")
             sspec["base_address"] = f"0x{addr:x}"
@@ -1681,7 +1888,7 @@ async def _dispatch_unidbg_action(
             parsed_map,
             norm_traces,
             norm_dyn_edges,
-        ) = _normalize_coverage_probe_options(extra, base_lim, warnings=warnings)
+        ) = _normalize_coverage_probe_options(extra, base_lim, warnings=warnings, base_entry=eff_entry)
         if env_overrides is not None:
             spec["env_overrides"] = env_overrides
         if is_static_flag is not None:

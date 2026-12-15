@@ -57,7 +57,7 @@ def requested_or_auto_dynarmic(payload: Mapping[str, Any]) -> bool:
     if backend not in {"", "auto"} or str(payload.get("action") or "").strip().lower() in {"trace", "resolve_indirect", "coverage_probe"}:
         return False
     if isinstance(limits := payload.get("limits"), Mapping):
-        for k in ("max_insns", "init_max_insns"):
+        for k in ("max_insns", "max_instructions", "init_max_insns", "init_max_instructions"):
             try:
                 if limits.get(k) is not None and int(limits[k]) > 0:
                     return False
@@ -339,12 +339,18 @@ def _audit_unidbg_job(
         return
     assert result is not None
     ok = bool(result.get("ok"))
+    target_wid = (
+        (worker_id.strip() if isinstance(worker_id, str) and worker_id.strip() else None)
+        or (str(result["worker_id"]).strip() if result.get("worker_id") else None)
+        or "pool"
+    )
+    err_msg = result.get("error") if result.get("error") is not None else result.get("message")
     record_sidecar_audit(
-        engine="unidbg", target=str(result.get("worker_id") or "pool"), operation=op, started_at=wall_start, ended_at=time.time(),
+        engine="unidbg", target=target_wid, operation=op, started_at=wall_start, ended_at=time.time(),
         request_payload=payload, response_payload=result, status="ok" if ok else "error",
         http_status=result.get("http_status") if isinstance(result.get("http_status"), int) else None,
         error_type=None if ok or result.get("status") is None else str(result["status"]),
-        error_message=None if ok or result.get("error") is None else str(result["error"]),
+        error_message=None if ok or err_msg is None else str(err_msg),
     )
 
 class UnidbgPlugin:
@@ -516,6 +522,11 @@ class UnidbgPlugin:
             return quarantined
         payload = self._merge_rules_into_spec(spec, sha256=norm_sha, package_name=package_name)
         limits = dict(payload["limits"]) if isinstance(payload.get("limits"), Mapping) else {}
+        for alias_k, canon_k in (("max_instructions", "max_insns"), ("init_max_instructions", "init_max_insns")):
+            if limits.get(alias_k) is not None:
+                alias_val = limits.pop(alias_k)
+                if limits.get(canon_k) is None:
+                    limits[canon_k] = alias_val
         raw_tms = _parse_optional_timeout_ms(limits.get("timeout_ms"))
         if timeout_seconds is None:
             eff_timeout = max(0.5, min(raw_tms / 1000.0, MAX_TIMEOUT_SECONDS)) if raw_tms is not None else self.config.timeout_seconds
@@ -581,7 +592,15 @@ class UnidbgPlugin:
     async def _execute_job_uncached_body(self, payload: dict[str, Any], *, norm_sha: str | None, eff_timeout: float, tracker: Any, task_id: str, last_worker_ref: list[str] | None = None) -> dict[str, Any]:
         started, exclude, last_error, retries_left = self._clock(), set(), None, 1
         can_fb, used_fb, cur_payload, attempt = requested_or_auto_dynarmic(payload), False, dict(payload), 0
+        recorded_job_crash: dict[str, Any] | None = None
+        has_recorded_job_crash = False
         def _ms() -> float: return (self._clock() - started) * 1000.0
+        def _record_crash_once(reason: str) -> dict[str, Any] | None:
+            nonlocal recorded_job_crash, has_recorded_job_crash
+            if not has_recorded_job_crash:
+                recorded_job_crash = self.quarantine.record_crash(norm_sha, reason=reason)
+                has_recorded_job_crash = True
+            return recorded_job_crash
         def _fallback(wid: str, why: Any) -> None:
             nonlocal used_fb, cur_payload
             _LOGGER.warning("unidbg worker %s 在 dynarmic 后端崩溃 (%s)，自动降级至 unicorn2 重试", wid, why)
@@ -601,6 +620,7 @@ class UnidbgPlugin:
                     break
                 raise
             attempt += 1
+            attempt_wall_start = time.time()
             if last_worker_ref is not None:
                 last_worker_ref[:] = [slot.worker_id]
             tracker.update_worker(task_id, slot.worker_id)
@@ -617,12 +637,14 @@ class UnidbgPlugin:
                 return {"ok": False, "status": "timeout", "worker_id": slot.worker_id, "reason": "emulation_timeout", "timeout_seconds": eff_timeout, "latency_ms": round(ms, 2)}
             except _CRASH_ERRORS as exc:
                 if can_fb and not used_fb:
+                    _audit_unidbg_job(cur_payload, attempt_wall_start, exc=exc, worker_id=slot.worker_id)
+                    _record_crash_once(type(exc).__name__)
                     _fallback(slot.worker_id, exc)
                     continue
                 self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 执行中途断连/崩溃: %s", slot.worker_id, exc)
-                crash = self.quarantine.record_crash(norm_sha, reason=type(exc).__name__)
+                crash = _record_crash_once(type(exc).__name__)
                 self._record_job_metrics(elapsed_ms=_ms(), failed=True)
                 if crash and crash.get("quarantined") and (verdict := self.quarantine.check(norm_sha)) is not None:
                     return verdict
@@ -668,10 +690,13 @@ class UnidbgPlugin:
                 raise UnidbgWorkerError("unidbg worker 响应顶层必须是 JSON 对象", worker_id=slot.worker_id)
             result = {"worker_id": slot.worker_id, "latency_ms": round(ms, 2), **data}
             if _is_crash_response(result):
+                crash_reason = str(result.get("status") or result.get("error_type") or "worker_crash")
                 if can_fb and not used_fb:
+                    _audit_unidbg_job(cur_payload, attempt_wall_start, result={**result, "ok": False}, worker_id=slot.worker_id)
+                    _record_crash_once(crash_reason)
                     _fallback(slot.worker_id, result.get("status") or result.get("error_type"))
                     continue
-                crash = self.quarantine.record_crash(norm_sha, reason=str(result.get("status") or result.get("error_type") or "worker_crash"))
+                crash = _record_crash_once(crash_reason)
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
                 if crash is not None:
                     result["quarantine_status"] = crash
@@ -679,7 +704,7 @@ class UnidbgPlugin:
                 return result
             annotate_backend_fallback_degraded(payload, result, used_unicorn2_fallback=used_fb)
             is_infra = _is_infra_fault_response(result)
-            if not is_infra:
+            if not is_infra and not used_fb:
                 self.quarantine.record_success(norm_sha)
             is_fault = _is_sample_fault_response(result)
             self._record_job_metrics(elapsed_ms=ms, failed=(is_fault or is_infra))

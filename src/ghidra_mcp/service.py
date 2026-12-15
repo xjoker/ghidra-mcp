@@ -70,7 +70,7 @@ class StorageRootLock:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
-def _git_sha() -> str: return os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip() or "unknown"
+def _git_sha() -> str | None: return os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip() or None
 def keep_alive_seconds() -> int:
     raw = os.environ.get("GHIDRA_MCP_KEEP_ALIVE_SECONDS", "").strip()
     try:
@@ -251,7 +251,7 @@ def create_service(
         ver, commit, sha = _runtime_version(), _git_commit(), _git_sha()
         feedback_store = FeedbackStore(
             FeedbackConfig.from_env(storage_root=workspace.project_location),
-            git_commit=commit, git_sha=sha, version=ver,
+            git_commit=commit, git_sha=sha or commit, version=ver,
         )
         set_active_feedback_store(feedback_store)
         analysis_jobs = AnalysisJobManager(

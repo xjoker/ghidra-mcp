@@ -193,23 +193,37 @@ def scan_dex_bytes(
     return matches, total
 
 
+def _build_string_matcher(pattern: str, *, match_mode: str = "substring", regex: bool = False, case_sensitive: bool = False) -> tuple[str, Any]:
+    eff_mode = "regex" if regex else (match_mode or "substring").strip().lower()
+    if eff_mode not in {"substring", "exact", "prefix", "regex"}:
+        raise ValueError(f"unsupported match_mode: {eff_mode}")
+    if eff_mode == "regex":
+        compiled = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+        return eff_mode, lambda s: compiled.search(s) is not None
+    needle = pattern if case_sensitive else pattern.lower()
+    if eff_mode == "exact":
+        return eff_mode, (lambda s: s == needle) if case_sensitive else (lambda s: s.lower() == needle)
+    if eff_mode == "prefix":
+        return eff_mode, (lambda s: s.startswith(needle)) if case_sensitive else (lambda s: s.lower().startswith(needle))
+    return eff_mode, (lambda s: needle in s) if case_sensitive else (lambda s: needle in s.lower())
+
+
 def search_apk_dex_strings(
-    apk_path: str | Path, pattern: str, *, regex: bool = False, case_sensitive: bool = False,
-    min_length: int = 0, limit: int = 200, class_filter: str | None = None, package_filter: str | None = None,
+    apk_path: str | Path, pattern: str, *, regex: bool = False, match_mode: str = "substring",
+    case_sensitive: bool = False, min_length: int = 0, limit: int = 200,
+    class_filter: str | None = None, package_filter: str | None = None,
 ) -> dict[str, Any]:
     """Scan all `classes*.dex` in an APK (or raw `.dex`) for matching strings and referencing methods."""
     p = Path(apk_path)
     if not p.is_file():
-        return {"ok": False, "error": f"file_not_found: {p}", "matches": [], "complete": False, "coverage_pct": 0.0}
+        return {
+            "ok": False, "error": f"file_not_found: {p.name}", "matches": [],
+            "complete": False, "coverage_pct": 0.0, "analysis_status": "failed",
+        }
     eff_limit = max(1, int(limit))
-    if regex:
-        compiled = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
-        matcher = lambda s: compiled.search(s) is not None  # noqa: E731
-    elif case_sensitive:
-        matcher = lambda s: pattern in s  # noqa: E731
-    else:
-        needle = pattern.lower()
-        matcher = lambda s: needle in s.lower()  # noqa: E731
+    eff_mode, matcher = _build_string_matcher(
+        pattern, match_mode=match_mode, regex=regex, case_sensitive=case_sensitive,
+    )
 
     all_matches: list[dict[str, Any]] = []
     total = dex_scanned = 0
@@ -234,12 +248,24 @@ def search_apk_dex_strings(
                 for name in sorted(n for n in zf.namelist() if _DEX_ENTRY_RE.match(n)):
                     _consume(zf.read(name), name)
         except (zipfile.BadZipFile, OSError) as exc:
-            return {"ok": False, "error": f"invalid_apk_archive: {type(exc).__name__}", "matches": [], "complete": False, "coverage_pct": 0.0}
+            return {
+                "ok": False, "error": f"invalid_apk_archive: {type(exc).__name__}", "matches": [],
+                "complete": False, "coverage_pct": 0.0, "analysis_status": "failed",
+            }
 
+    truncated = total > len(all_matches)
+    is_complete = dex_scanned > 0 and not truncated
+    if dex_scanned <= 0:
+        coverage_pct = 0.0
+    elif truncated:
+        coverage_pct = round(min(99.9, 100.0 * len(all_matches) / max(1, total)), 2)
+    else:
+        coverage_pct = 100.0
     return {
         "ok": True, "matches": all_matches, "total": total, "dex_files_scanned": dex_scanned,
-        "coverage_pct": 100.0 if dex_scanned > 0 else 0.0, "complete": dex_scanned > 0,
-        "truncated": total > len(all_matches), "source_channel": "dex_fast_path",
+        "match_mode": eff_mode, "coverage_pct": coverage_pct, "complete": is_complete,
+        "truncated": truncated, "analysis_status": "complete" if is_complete else "partial",
+        "source_channel": "dex_fast_path",
     }
 
 
@@ -436,11 +462,20 @@ def search_apk_dex_symbols(
         {k: v for k, v in h.items() if k != "kind"}
         for h in page if h.get("kind") == "method"
     ]
+    truncated = total > eff_offset + len(page)
+    is_complete = dex_scanned > 0 and not truncated
+    if dex_scanned <= 0:
+        coverage_pct = 0.0
+    elif truncated:
+        coverage_pct = round(min(99.9, 100.0 * (eff_offset + len(page)) / max(1, total)), 2)
+    else:
+        coverage_pct = 100.0
     return {
         "ok": True, "kind": eff_kind, "classes": classes, "methods": methods, "matches": page,
         "total": total, "dex_files_scanned": dex_scanned,
-        "coverage_pct": 100.0 if dex_scanned > 0 else 0.0, "complete": dex_scanned > 0,
-        "truncated": total > eff_offset + len(page), "source_channel": "dex_fast_path",
+        "coverage_pct": coverage_pct, "complete": is_complete,
+        "truncated": truncated, "analysis_status": "complete" if is_complete else "partial",
+        "source_channel": "dex_fast_path",
     }
 
 

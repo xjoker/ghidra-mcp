@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from hashlib import sha256
 import logging
 from urllib.parse import quote
 
@@ -69,10 +71,21 @@ def register_transfer_routes(app: FastMCP, transfer: FileTransfer) -> None:
                 "too_large",
                 extra={"detail": "exceeds_ticket_max_bytes", "max_bytes": max_bytes},
             )
+        received_bytes = 0
+        digest = sha256() if ticket.expected_sha256 is not None else None
+
+        async def _tracked_stream() -> AsyncIterator[bytes]:
+            nonlocal received_bytes
+            async for chunk in request.stream():
+                received_bytes += len(chunk)
+                if digest is not None:
+                    digest.update(chunk)
+                yield chunk
+
         try:
             stored = await store.write_upload(
                 file_id,
-                request.stream(),
+                _tracked_stream(),
                 max_bytes=max_bytes,
                 expected_sha256=ticket.expected_sha256,
                 expected_size=ticket.expected_size,
@@ -85,8 +98,36 @@ def register_transfer_routes(app: FastMCP, transfer: FileTransfer) -> None:
                 "too_large",
                 extra={"detail": "exceeds_ticket_max_bytes", "max_bytes": max_bytes},
             )
-        except UploadIntegrityError:
-            return _error(400, "integrity_mismatch")
+        except UploadIntegrityError as exc:
+            detail_msg = str(exc).strip()
+            low = detail_msg.lower()
+            if ticket.expected_size is not None and received_bytes != ticket.expected_size:
+                reason = "size_mismatch"
+            elif "sha256" in low or ticket.expected_sha256 is not None:
+                reason = "sha256_mismatch"
+            elif "size" in low or "大小" in detail_msg:
+                reason = "size_mismatch"
+            else:
+                reason = "integrity_mismatch"
+            extra: dict[str, object] = {
+                "reason": reason,
+                **({"detail": detail_msg} if detail_msg else {}),
+                "received_size": received_bytes,
+                **({"expected_size": ticket.expected_size} if ticket.expected_size is not None else {}),
+            }
+            if reason == "sha256_mismatch":
+                if ticket.expected_sha256 is not None:
+                    extra["expected_sha256"] = ticket.expected_sha256
+                if digest is not None:
+                    extra["received_sha256"] = digest.hexdigest()
+            _LOGGER.warning(
+                "Upload integrity mismatch (file_id=%s, reason=%s, received_size=%s, expected_size=%s)",
+                file_id,
+                reason,
+                received_bytes,
+                ticket.expected_size,
+            )
+            return _error(400, "integrity_mismatch", extra=extra)
         except FileConflictError:
             return _error(409, "already_uploaded")
         except FileNotFoundInStoreError:

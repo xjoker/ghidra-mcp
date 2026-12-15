@@ -4,6 +4,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
 from itertools import islice
+import math
+import sys
 from time import monotonic
 from typing import Any, Literal
 import uuid
@@ -55,11 +57,63 @@ def _read_file_bytes(program: Any, offset: int, size: int) -> bytes:
     except TypeError:
         return bytes(v & 0xFF for v in buf[:read])
 
-def _load_objc_metadata(workspace: ProgramWorkspace, program: Any) -> Any:
+class _ObjcMetadataCancelled(Exception):
+    """内部哨兵：Objc2TypeMetadata 构造达到时间预算被取消，禁止写入持久缓存。"""
+
+
+def _is_cancelled_error(exc: BaseException) -> bool:
+    return any("CancelledException" in cls.__name__ for cls in type(exc).__mro__)
+
+
+def _sandbox_budget_state() -> tuple[float | None, bool]:
+    mod = sys.modules.get("ghidra_mcp.code_sandbox")
+    if mod is None:
+        return None, False
+    dl: float | None = None
+    if callable(get_dl := getattr(mod, "current_sandbox_deadline", None)):
+        try:
+            raw = get_dl()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                dl = float(raw)
+        except Exception:
+            pass
+    cancelled = False
+    if callable(is_cancel := getattr(mod, "is_sandbox_cancelled", None)):
+        try:
+            cancelled = bool(is_cancel())
+        except Exception:
+            pass
+    return dl, cancelled
+
+
+def _load_objc_metadata(workspace: ProgramWorkspace, program: Any, *, timeout_seconds: float | None = None) -> Any:
     def _build(target: Any) -> Any:
         from ghidra.app.util.bin.format.objc.objc2 import Objc2TypeMetadata
         from ghidra.app.util.importer import MessageLog
-        return Objc2TypeMetadata(target, workspace.runtime.pyghidra.task_monitor(), MessageLog())
+
+        tm_fn = workspace.runtime.pyghidra.task_monitor
+        if timeout_seconds is not None and timeout_seconds > 0:
+            timeout_int = max(1, int(math.ceil(timeout_seconds)))
+            try:
+                monitor = tm_fn(timeout_int)
+            except TypeError:
+                monitor = tm_fn()
+        else:
+            monitor = tm_fn()
+        try:
+            meta = Objc2TypeMetadata(target, monitor, MessageLog())
+        except Exception as exc:
+            if _is_cancelled_error(exc) or (callable(is_c := getattr(monitor, "isCancelled", None)) and is_c()):
+                raise _ObjcMetadataCancelled() from exc
+            raise
+        if callable(is_c := getattr(monitor, "isCancelled", None)) and is_c():
+            try:
+                if callable(close_fn := getattr(meta, "close", None)):
+                    close_fn()
+            except Exception:
+                pass
+            raise _ObjcMetadataCancelled()
+        return meta
     cached = getattr(workspace, "cached_objc_metadata", None)
     return cached(program, _build) if callable(cached) else _build(program)
 
@@ -136,13 +190,56 @@ def _import_items(manager: Any, library: str | None, contains: str | None) -> It
                 if contains is None or contains in str(loc.getLabel()):
                     yield _location_json(loc)
 
-def _objc_timeout_response(kind_key: str, items: list[dict[str, object]], *, offset: int, limit: int, scanned_entries: int, timeout_seconds: float, elapsed: float) -> dict[str, object]:
-    return {
-        "items": items, kind_key: items, "count": len(items), "offset": offset, "limit": limit, "next_offset": offset + len(items),
+def _objc_timeout_response(
+    kind_key: str,
+    items: list[dict[str, object]],
+    *,
+    offset: int,
+    limit: int,
+    scanned_entries: int,
+    timeout_seconds: float,
+    elapsed: float,
+    resume_cursor: int | None = None,
+    metadata_init_timed_out: bool = False,
+    has_filter: bool = False,
+    include_methods: bool = True,
+) -> dict[str, object]:
+    next_offset: int | None = (offset + len(items)) if items else None
+    if metadata_init_timed_out:
+        hint = (
+            "ObjC 元数据初始化（Objc2TypeMetadata）达到时间预算上限；"
+            "可增大 timeout_seconds（最高 300s）重试，或改用 symbols_list(contains='_OBJC_CLASS_$_') 快速枚举类名。"
+        )
+    elif not items:
+        extras: list[str] = []
+        if not has_filter:
+            extras.append("传入 contains/name/query 缩小过滤范围")
+        if include_methods:
+            extras.append("设 include_methods=False 快速枚举类名")
+        extra_str = ("；也可" + "或".join(extras)) if extras else ""
+        if resume_cursor is not None and resume_cursor > 0:
+            hint = (
+                f"ObjC 元数据冷启动扫描达到时间预算上限，已缓存前 {resume_cursor} 项扫描进度；"
+                f"重试相同查询或增大 timeout_seconds 将从游标 {resume_cursor} 续扫而不丢弃已完成进度{extra_str}。"
+            )
+        else:
+            hint = f"ObjC 元数据扫描达到时间预算上限，当前窗口暂无命中；请增大 timeout_seconds 重试{extra_str}。"
+    else:
+        hint = (
+            "ObjC 元数据/Chained-Fixups 扫描达到时间预算上限，已返回当前已解析的部分结果；"
+            "可使用 next_offset 继续分页，或增大 timeout_seconds 完成剩余扫描。"
+        )
+    payload: dict[str, object] = {
+        "items": items, kind_key: items, "count": len(items), "offset": offset, "limit": limit, "next_offset": next_offset,
         "truncated": True, "timed_out": True, "partial": True, "scanned_entries": scanned_entries,
         "timeout_seconds": float(timeout_seconds), "elapsed_seconds": round(elapsed, 3),
-        "hint": "ObjC 元数据/Chained-Fixups 冷启动扫描达到时间预算上限，已返回当前已解析的部分结果；可传入 contains/name/query 缩小过滤范围、设 include_methods=False 快速枚举类名，或使用 next_offset 继续分页。",
+        "hint": hint,
     }
+    if resume_cursor is not None:
+        payload["resume_cursor"] = resume_cursor
+    if metadata_init_timed_out:
+        payload["metadata_init_timed_out"] = True
+    return payload
 
 def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def macho_info(program_id: str, max_load_commands: int = 100, max_entitlement_chars: int = 20_000) -> dict[str, object]:
@@ -189,56 +286,114 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         if len(set(filters)) > 1:
             raise ToolInputError("contains、name 与 query 不能同时传入不同值")
         wanted, t0 = (filters[0].lower() if filters else None), monotonic()
-        deadline, api = t0 + float(timeout_seconds), workspace.get(program_id)
+        sb_dl, sb_cancelled = _sandbox_budget_state()
+        deadline = t0 + float(timeout_seconds)
+        effective_timeout = float(timeout_seconds)
+        if sb_dl is not None and sb_dl < deadline:
+            deadline = sb_dl
+            effective_timeout = max(0.001, deadline - t0)
+        api = workspace.get(program_id)
         program = api.getCurrentProgram()
         _require_macho(program, "objc_classes")
         own_only = not include_added_components and str(program.getExecutableFormat()) == _DYLD_COMPONENT_FORMAT
         superclass_fn, timed_out, scanned = partial(_superclass_name, api), False, 0
+        resume_cursor: int | None = None
+
+        if sb_cancelled:
+            return _objc_timeout_response(
+                kind, [], offset=offset, limit=limit, scanned_entries=0,
+                timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
+                has_filter=wanted is not None, include_methods=include_methods,
+            )
+
+        def _load_meta_budgeted() -> Any:
+            try:
+                return _load_objc_metadata(workspace, program, timeout_seconds=effective_timeout)
+            except TypeError:
+                return _load_objc_metadata(workspace, program)
 
         def _iter_entries(meta: Any) -> Iterator[Any]:
             raw = getattr(meta, _OBJC_GETTERS[kind])()
             return iter(_own_image_entries(raw, _own_image_ranges(program))) if own_only else iter(raw)
 
+        def _is_expired() -> bool:
+            return _sandbox_budget_state()[1] or monotonic() >= deadline
+
         def _extract_batch(pairs: list[tuple[int | None, Any]], *, check_first: bool) -> list[tuple[int | None, dict[str, object]]]:
             nonlocal timed_out
-            if not pairs or timed_out or (check_first and monotonic() >= deadline and not (timed_out := True)):
+            if not pairs or timed_out or (check_first and _is_expired() and not (timed_out := True)):
                 return []
             ctx = _build_chained_fixup_context(workspace, program_id, api, program) if kind == "classes" and include_methods else None
             out: list[tuple[int | None, dict[str, object]]] = []
             for pos, (idx, entry) in enumerate(pairs):
-                if (pos > 0 or check_first) and monotonic() >= deadline:
+                if (pos > 0 or check_first) and _is_expired():
                     timed_out = True
                     break
                 out.append((idx, _extract_objc_record(kind, entry, superclass_name=superclass_fn, chained_ctx=ctx, include_methods=include_methods)))
             return out
 
-        def _scan_meta(meta: Any, *, max_idx: int | None = None, count_scanned: bool = True) -> list[Any]:
+        def _scan_meta(meta: Any, *, start_idx: int = 0, max_idx: int | None = None, count_scanned: bool = True) -> list[tuple[int, Any]]:
             nonlocal timed_out, scanned
-            entries: list[Any] = []
-            for idx, entry in enumerate(_iter_entries(meta)):
-                if idx > 0 and monotonic() >= deadline:
+            entries: list[tuple[int, Any]] = []
+            raw_it = _iter_entries(meta)
+            if start_idx > 0:
+                raw_it = islice(raw_it, start_idx, None)
+            for rel_idx, entry in enumerate(raw_it):
+                abs_idx = start_idx + rel_idx
+                if rel_idx > 0 and _is_expired():
                     timed_out = True
                     break
                 if count_scanned:
                     scanned += 1
-                entries.append(entry)
-                if max_idx is not None and idx >= max_idx:
+                entries.append((abs_idx, entry))
+                if max_idx is not None and abs_idx >= max_idx:
                     break
             return entries
 
         if callable(ca := getattr(workspace, "cached_artifact", None)):
-            cache: dict[str, Any] = ca(program_id, f"objc_index:{kind}:{int(own_only)}", lambda: {"names": None, "records": {}})
+            cache: dict[str, Any] = ca(
+                program_id,
+                f"objc_index:{kind}:{int(own_only)}",
+                lambda: {"names": None, "partial_names": [], "scan_cursor": 0, "records": {}},
+            )
             records: dict[str, dict[str, object]] = cache["records"]
             if cache["names"] is None:
-                meta = _load_objc_metadata(workspace, program)
                 try:
-                    entries = _scan_meta(meta)
-                    names_acc = [(i, _entry_name(kind, e).lower()) for i, e in enumerate(entries)]
+                    meta = _load_meta_budgeted()
+                except _ObjcMetadataCancelled:
+                    prev_cursor = int(cache.get("scan_cursor") or 0)
+                    return _objc_timeout_response(
+                        kind, [], offset=offset, limit=limit, scanned_entries=prev_cursor,
+                        timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
+                        resume_cursor=prev_cursor, metadata_init_timed_out=True,
+                        has_filter=wanted is not None, include_methods=include_methods,
+                    )
+                try:
+                    prev_names: list[tuple[int, str]] = list(cache.get("partial_names") or ())
+                    start_cursor = int(cache.get("scan_cursor") or len(prev_names))
+                    scanned = len(prev_names)
+                    scanned_pairs = _scan_meta(meta, start_idx=start_cursor)
+                    new_names = [(i, _entry_name(kind, e).lower()) for i, e in scanned_pairs]
+                    names_acc = prev_names + new_names
+                    entry_map = {i: e for i, e in scanned_pairs}
                     if not timed_out:
                         cache["names"] = tuple(names_acc)
+                        cache["partial_names"] = []
+                        cache["scan_cursor"] = len(names_acc)
+                    else:
+                        cache["partial_names"] = names_acc
+                        cache["scan_cursor"] = len(names_acc)
+                        resume_cursor = len(names_acc)
                     page_idx = _page((i for i, ln in names_acc if wanted is None or wanted in ln), offset=offset, limit=limit)
-                    for idx, rec in _extract_batch([(i, entries[i]) for i in page_idx], check_first=scanned > 0):
+                    missing_in_map = [(i, entry_map[i]) for i in page_idx if i in entry_map and (str(i) not in records or (include_methods and not records[str(i)].get("_methods_loaded", True)))]
+                    for idx, rec in _extract_batch(missing_in_map, check_first=scanned > 0):
                         records[str(idx)] = rec
+                    missing_earlier = [i for i in page_idx if i not in entry_map and (str(i) not in records or (include_methods and not records[str(i)].get("_methods_loaded", True)))]
+                    if missing_earlier and not timed_out:
+                        earlier_pairs = _scan_meta(meta, max_idx=max(missing_earlier), count_scanned=False)
+                        earlier_map = {i: e for i, e in earlier_pairs}
+                        for idx, rec in _extract_batch([(i, earlier_map[i]) for i in missing_earlier if i in earlier_map], check_first=False):
+                            records[str(idx)] = rec
                 finally:
                     meta.close()
             else:
@@ -247,24 +402,40 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 page_idx = _page((i for i, ln in names if wanted is None or wanted in ln), offset=offset, limit=limit)
                 missing = [i for i in page_idx if str(i) not in records or (include_methods and not records[str(i)].get("_methods_loaded", True))]
                 if missing:
-                    meta = _load_objc_metadata(workspace, program)
+                    try:
+                        meta = _load_meta_budgeted()
+                    except _ObjcMetadataCancelled:
+                        rendered = [_render_objc_record(kind, records[str(i)], include_methods, max_methods) for i in page_idx if str(i) in records]
+                        return _objc_timeout_response(
+                            kind, rendered, offset=offset, limit=limit, scanned_entries=scanned,
+                            timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
+                            metadata_init_timed_out=True, has_filter=wanted is not None, include_methods=include_methods,
+                        )
                     try:
                         entries = _scan_meta(meta, max_idx=max(missing), count_scanned=False)
                         if entries and not timed_out:
-                            if monotonic() >= deadline:
+                            if _is_expired():
                                 timed_out = True
                             else:
-                                for idx, rec in _extract_batch([(i, entries[i]) for i in missing if 0 <= i < len(entries)], check_first=False):
+                                entry_map = {i: e for i, e in entries}
+                                for idx, rec in _extract_batch([(i, entry_map[i]) for i in missing if i in entry_map], check_first=False):
                                     records[str(idx)] = rec
                     finally:
                         meta.close()
             rendered = [_render_objc_record(kind, records[str(i)], include_methods, max_methods) for i in page_idx if str(i) in records]
         else:
-            meta = _load_objc_metadata(workspace, program)
+            try:
+                meta = _load_meta_budgeted()
+            except _ObjcMetadataCancelled:
+                return _objc_timeout_response(
+                    kind, [], offset=offset, limit=limit, scanned_entries=0,
+                    timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
+                    metadata_init_timed_out=True, has_filter=wanted is not None, include_methods=include_methods,
+                )
             try:
                 matched_seen, page_entries = 0, []
                 for idx, entry in enumerate(_iter_entries(meta)):
-                    if idx > 0 and monotonic() >= deadline:
+                    if idx > 0 and _is_expired():
                         timed_out = True
                         break
                     scanned += 1
@@ -279,7 +450,15 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             finally:
                 meta.close()
 
-        return _objc_timeout_response(kind, rendered, offset=offset, limit=limit, scanned_entries=scanned, timeout_seconds=timeout_seconds, elapsed=monotonic() - t0) if timed_out else rendered
+        return (
+            _objc_timeout_response(
+                kind, rendered, offset=offset, limit=limit, scanned_entries=scanned,
+                timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
+                resume_cursor=resume_cursor, has_filter=wanted is not None, include_methods=include_methods,
+            )
+            if timed_out
+            else rendered
+        )
 
     for name, summary, io, when, fn in (
         ("macho_info", "读取 Mach-O 程序的头部、依赖库、平台、加密状态与代码签名摘要。", "输入程序会话标识、max_load_commands（默认 100）与 max_entitlement_chars（默认 20000）；返回头信息、UUID、平台、依赖库、rpath、加密状态与警告、entitlements 及加载命令统计；只读；非 Mach-O 报错。", "分析 iOS/macOS 二进制的第一步；需要符号或导入表改用 symbols_list / imports_exports_list。", macho_info),

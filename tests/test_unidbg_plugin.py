@@ -925,9 +925,10 @@ def test_dynarmic_crash_fallback_to_unicorn2_without_quarantine_or_double_count(
                 "reason": "worker_crash",
             }
             assert seen_backends == [None, "unicorn2"]
-            # 零隔离、零熔断、且单次逻辑请求只计 1 个 job
+            # OPT-69 P0-1: dynarmic 崩溃不再隐藏，必须计入 quarantine（threshold=1 -> quarantined_samples==1），
+            # 同时仍完成 unicorn2 降级重试，且单次逻辑请求只计 1 个 job、不误触发断路器
             stats = plugin.stats()
-            assert stats["quarantined_samples"] == 0
+            assert stats["quarantined_samples"] == 1
             assert stats["workers_open_breaker"] == 0
             assert stats["workers_healthy"] == 2
             assert stats["total_jobs"] == 1

@@ -58,7 +58,19 @@ def test_container_mcp_analyzes_and_persists_real_elf() -> None:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     listed = await session.list_tools()
-                    assert len(listed.tools) == MAX_PUBLIC_CORE_TOOLS
+                    tool_names = {tool.name for tool in listed.tools}
+                    expected_core = {
+                        "workspace",
+                        "decompile",
+                        "inspect",
+                        "search",
+                        "edit",
+                        "ghidra_exec",
+                    }
+                    assert len(listed.tools) == len(tool_names)
+                    assert len(expected_core) == MAX_PUBLIC_CORE_TOOLS
+                    assert expected_core <= tool_names, tool_names
+                    assert tool_names - expected_core <= {"feedback"}, tool_names
 
                     opened = _payload(
                         await session.call_tool(

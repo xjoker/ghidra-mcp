@@ -252,16 +252,41 @@ def _block_exec_ok(program: Any, addr_obj: Any, *, allow_no_memory: bool = False
     return True, _addr_int(_safe_call(block, "getEnd"))
 
 
+def _rebased_exec_hint(program: Any, memory: Any, target_addr: Any) -> tuple[int, int] | None:
+    img_base = _addr_int(_safe_call(program, "getImageBase"))
+    raw_va = _addr_int(target_addr)
+    if img_base is None or img_base <= 0 or raw_va is None or raw_va < 0:
+        return None
+    shifted_va = raw_va + img_base
+    shifted_addr = _addr_at_offset(target_addr, raw_va, shifted_va)
+    if shifted_addr is None:
+        return None
+    shifted_blk = _safe_call(memory, "getBlock", shifted_addr)
+    if shifted_blk is not None and _safe_call(shifted_blk, "isInitialized") is not False and _safe_call(shifted_blk, "isExecute") is True:
+        return img_base, shifted_va
+    return None
+
+
 def _uncreated_function_preview(program: Any, target_addr: Any) -> str:
     try:
         memory = _safe_call(program, "getMemory")
-        if (block := _safe_call(memory, "getBlock", target_addr) if memory is not None else None) is None:
+        if memory is None:
             return ""
+        if (block := _safe_call(memory, "getBlock", target_addr)) is None:
+            if (hint := _rebased_exec_hint(program, memory, target_addr)) is not None:
+                img_base, shifted_va = hint
+                return f"（unmapped；程序 image_base=0x{img_base:x}，若为未重定位偏移请尝试 0x{shifted_va:x}）"
+            return "（unmapped；地址不在任何已映射内存段中）"
         blk = str(_safe_call(block, "getName") or "?").replace("/", "_")
         perm = "".join(c if _safe_call(block, fn) else "-" for c, fn in (("r", "isRead"), ("w", "isWrite"), ("x", "isExecute")))
         parts = [f"block={blk}", f"perm={perm}"]
         if _safe_call(block, "isInitialized") is False:
             parts.append("uninitialized")
+        elif _safe_call(block, "isExecute") is False:
+            parts.append("非可执行段")
+            if (hint := _rebased_exec_hint(program, memory, target_addr)) is not None:
+                _, shifted_va = hint
+                parts.append(f"若为未重定位偏移请尝试 0x{shifted_va:x}")
         elif _safe_call(block, "isExecute") and (insns := _collect_pseudo_fallback_disassembly(program, target_addr, length=64, limit=6)):
             parts.append("preview=[" + "; ".join(f"{i['address']}: {i['text']}" for i in insns[:6]) + "]")
         return f"（{', '.join(parts)}）"
@@ -1160,15 +1185,30 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             addr_int = _parse_addr_int(address)
             if addr_int is None:
                 addr_int = _addr_int(target_addr)
+            exec_ok, _ = _block_exec_ok(program, target_addr, allow_no_memory=True)
             seed_readonly_blocked = False
-            if addr_int is not None and callable(materialize_fn := getattr(workspace, "materialize_seed_function", None)) and auto_synthesize is not True:
+            if exec_ok and addr_int is not None and callable(materialize_fn := getattr(workspace, "materialize_seed_function", None)) and auto_synthesize is not True:
                 if callable(seed_checker := getattr(workspace, "needs_seed_materialization", None)):
                     if bool(seed_checker(program_id, address)):
                         function = materialize_fn(program_id, addr_int)
                     elif not force:
                         catalog = _safe_call(workspace, "load_seed_catalog", program_id)
-                        if catalog is not None and catalog.lookup_enclosing(addr_int) is not None:
-                            seed_readonly_blocked = True
+                        seed = catalog.lookup_enclosing(addr_int) if catalog is not None else None
+                        if seed is not None:
+                            seed_entry_va = int(seed.entry)
+                            seed_entry_addr = _resolve_va_to_addr(api, target_addr, addr_int, seed_entry_va)
+                            seed_exec_ok = (
+                                _block_exec_ok(program, seed_entry_addr, allow_no_memory=True)[0]
+                                if seed_entry_addr is not None
+                                else (_safe_call(program, "getMemory") is None)
+                            )
+                            materialized_map = getattr(workspace, "_materialized_seed_entries", None)
+                            already_materialized = (
+                                isinstance(materialized_map, dict)
+                                and seed_entry_va in (materialized_map.get(program_id) or ())
+                            )
+                            if seed_exec_ok and not already_materialized:
+                                seed_readonly_blocked = True
                 else:
                     function = materialize_fn(program_id, addr_int)
             if function is None:
@@ -1182,16 +1222,19 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                             return synthesized
                 if force or auto_synthesize is True:
                     insns, target_str = _collect_pseudo_fallback_disassembly(program, target_addr), str(target_addr)
+                    fallback_hint = (
+                        f"地址 {address} 未包含在任何 Ghidra 函数内，已只读反汇编降级返回；"
+                        "如需反编译，请先使用 edit(action='function_create', args={'address': ...}) 创建函数或检查入口地址。"
+                        if exec_ok
+                        else f"地址 {address} 位于未映射或非可执行内存段，无法创建函数或反编译；请检查程序 image_base 与有效代码段地址。"
+                    )
                     return _with_hops(
                         {
                             "name": f"unassigned_{target_str}", "entry_point": target_str, "function_name": None,
                             "address": target_str, "c": "", "code": "", "truncated": False,
                             **_status_fields("unassigned_disassembly_fallback", degraded=True),
                             "disassembly": insns, "disassembly_source": "disassemble_range", "instruction_count": len(insns),
-                            "next_step_hint": (
-                                f"地址 {address} 未包含在任何 Ghidra 函数内，已只读反汇编降级返回；"
-                                "如需反编译，请先使用 edit(action='function_create', args={'address': ...}) 创建函数或检查入口地址。"
-                            ),
+                            "next_step_hint": fallback_hint,
                         },
                         trampoline_tail_hops,
                     )

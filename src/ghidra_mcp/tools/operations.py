@@ -243,6 +243,12 @@ def register_operation_tools(
     def memory_search(
         program_id: str, hex_pattern: str, max_results: int = 100, start_address: str | None = None, align: int | None = None
     ) -> dict[str, object]:
+        if isinstance(hex_pattern, (bytes, bytearray)):
+            hex_pattern = bytes(hex_pattern).hex()
+        elif isinstance(hex_pattern, memoryview):
+            hex_pattern = hex_pattern.tobytes().hex()
+        elif not isinstance(hex_pattern, str):
+            raise ToolInputError("hex_pattern 必须是偶数位十六进制字节（支持 ?? 通配符）")
         try:
             compiled = memory_cache.compile_hex_pattern(hex_pattern)
         except ValueError as error:

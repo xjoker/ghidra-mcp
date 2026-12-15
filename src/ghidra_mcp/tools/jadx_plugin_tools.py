@@ -119,11 +119,15 @@ class _ResolvedJadxTarget:
     source_error: str | None = None
 
 
-def _walk_to_jadx_container(file_store: Any, stored: Any) -> Any:
-    def _is_container(obj: Any) -> bool:
-        return Path(str(getattr(obj, "name", "") or "").lower()).suffix in _JADX_CONTAINER_EXTS or str(getattr(getattr(obj, "format", None), "kind", "") or "").lower() in _JADX_CONTAINER_FORMATS
+def _is_jadx_container(obj: Any) -> bool:
+    return (
+        Path(str(getattr(obj, "name", "") or "").lower()).suffix in _JADX_CONTAINER_EXTS
+        or str(getattr(getattr(obj, "format", None), "kind", "") or "").lower() in _JADX_CONTAINER_FORMATS
+    )
 
-    if _is_container(stored):
+
+def _walk_to_jadx_container(file_store: Any, stored: Any) -> Any:
+    if _is_jadx_container(stored):
         return stored
     current, seen = stored, {str(getattr(stored, "file_id", ""))}
     for _ in range(8):
@@ -135,10 +139,14 @@ def _walk_to_jadx_container(file_store: Any, stored: Any) -> Any:
             parent = file_store.get(parent_str)
         except Exception:
             break
-        if _is_container(parent):
+        if _is_jadx_container(parent):
             return parent
         current = parent
-    return stored
+    raise ToolInputError(
+        "目标文件不是 JADX 支持的容器格式（仅支持 .apk、.xapk、.apks、.dex、.jar、.aar、.zip），"
+        "且未关联父级 APK 容器；若目标是独立上传的原生库（如 .so），请直接传入父 APK 的 file_id，"
+        "或通过 workspace(action='open', file_id=..., member=...) 打开 APK 成员，或改用 Ghidra 的 search(kind='jni_natives')。"
+    )
 
 
 def _try_content_addressed_mount_path(file_store: Any, stored: Any, eff_sha: str | None, mount: str) -> str:
@@ -282,6 +290,12 @@ def _resolve_file_target(
     if cleaned_path:
         if ".." in cleaned_path or "\\" in cleaned_path:
             raise ToolInputError("path 不能包含 '..' 或反斜杠")
+        path_ext = Path(cleaned_path).suffix.lower()
+        if path_ext and path_ext not in _JADX_CONTAINER_EXTS:
+            raise ToolInputError(
+                "path 指向的文件不是 JADX 支持的容器格式（仅支持 .apk、.xapk、.apks、.dex、.jar、.aar、.zip）；"
+                "独立原生库（如 .so）请改传父 APK 的 file_id 或改用 Ghidra 分析。"
+            )
         mount = (plugin.config.files_mount or "/files").rstrip("/") or "/files"
         local_path = _map_mount_to_local_path(cleaned_path, files_mount=mount, file_store=file_store)
         return _ResolvedJadxTarget(mount_path=cleaned_path, sha256=norm_sha, program_id=resolved_pid, local_path=local_path)
@@ -518,37 +532,192 @@ def _is_warming_or_not_ready(payload: Any) -> bool:
     return status_l in {"warming", "apk_not_ready"} or err_l in {"warming", "apk_not_ready"}
 
 
+def _is_int_num(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _extract_scanned_ratio(payload: Mapping[str, Any]) -> tuple[int, int] | None:
+    containers = (payload, payload.get("search_info"), payload.get("metadata"))
+    for c in containers:
+        if not isinstance(c, Mapping):
+            continue
+        sc, tot = c.get("scanned_classes"), c.get("total_classes")
+        if _is_int_num(sc) and _is_int_num(tot) and tot > 0 and 0 <= sc <= tot:
+            return sc, tot
+        ss, cc = c.get("sampled_scanned"), c.get("candidate_count")
+        if _is_int_num(ss) and _is_int_num(cc) and cc > 0 and 0 <= ss <= cc:
+            return ss, cc
+    return None
+
+
+def _has_incomplete_warmup_marker(payload: Mapping[str, Any]) -> bool:
+    containers = (payload, payload.get("search_info"), payload.get("metadata"))
+    for c in containers:
+        if not isinstance(c, Mapping):
+            continue
+        if (
+            c.get("partial_results") is True
+            or c.get("scan_limited") is True
+            or c.get("content_scan_skipped") is True
+            or c.get("content_scan_sampled") is True
+            or c.get("broad_term") is True
+        ):
+            return True
+        note = c.get("coverage_note")
+        if isinstance(note, str) and "partial scan" in note.lower():
+            return True
+        wp = str(c.get("warmup_phase") or "").strip().upper()
+        if wp in {"CANCELLED", "PARTIAL", "ERROR"}:
+            return True
+        unreadable = c.get("content_unreadable_classes")
+        if _is_int_num(unreadable) and unreadable > 0:
+            return True
+        sc, tot = c.get("scanned_classes"), c.get("total_classes")
+        if _is_int_num(sc) and _is_int_num(tot) and tot > 0 and sc < tot:
+            return True
+    return False
+
+
+def _compute_honest_coverage_pct(payload: Mapping[str, Any], *, default_when_partial: float = 0.0) -> float:
+    si = payload.get("search_info") if isinstance(payload.get("search_info"), Mapping) else {}
+    if payload.get("content_scan_skipped") is True or si.get("content_scan_skipped") is True:
+        return 0.0
+    if (ratio := _extract_scanned_ratio(payload)) is not None:
+        sc, tot = ratio
+        if sc < tot:
+            return round(min(99.9, 100.0 * sc / tot), 2)
+    cov = payload.get("coverage_pct")
+    if _is_num(cov) and 0.0 <= float(cov) < 100.0:
+        return round(float(cov), 2)
+    return round(min(99.9, max(0.0, float(default_when_partial))), 2)
+
+
+def _normalize_search_completeness(payload: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    si = out.get("search_info") if isinstance(out.get("search_info"), Mapping) else {}
+    skipped = out.get("content_scan_skipped") is True or si.get("content_scan_skipped") is True
+    if skipped:
+        out["content_scan_skipped"] = True
+    is_running = str(out.get("status") or "").strip().lower() == "running"
+    is_incomplete = (
+        skipped
+        or is_running
+        or out.get("partial") is True
+        or out.get("incomplete") is True
+        or out.get("truncated") is True
+        or out.get("complete") is False
+        or out.get("timed_out") is True
+        or si.get("timed_out") is True
+        or _has_incomplete_warmup_marker(out)
+        or _is_warming_or_not_ready(out)
+    )
+    if is_incomplete:
+        out["complete"] = False
+        out["partial"] = True
+        out["analysis_status"] = "partial"
+        out["coverage_pct"] = _compute_honest_coverage_pct(out, default_when_partial=0.0)
+    return out
+
+
 def _needs_dex_fallback(lit_res: Any) -> tuple[bool, bool]:
     if not isinstance(lit_res, Mapping):
         return False, False
     cov = lit_res.get("coverage_pct")
-    low_cov = isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 100.0
-    is_partial = lit_res.get("partial") is True
+    low_cov = _is_num(cov) and float(cov) < 100.0
+    if not low_cov and (ratio := _extract_scanned_ratio(lit_res)) is not None and ratio[0] < ratio[1]:
+        low_cov = True
+    is_partial = lit_res.get("partial") is True or _has_incomplete_warmup_marker(lit_res)
     status_l = str(lit_res.get("status") or "").strip().lower()
     is_timed_out = lit_res.get("timed_out") is True or status_l in {"timeout", "timed_out"}
     is_warming = _is_warming_or_not_ready(lit_res)
     return (low_cov or is_partial or is_timed_out or is_warming), low_cov
 
 
-def _merge_dex_matches(primary: Any, fallback: Sequence[Mapping[str, Any]], *, limit: int | None) -> list[dict[str, Any]]:
+def _compile_string_predicate(query: str, match_mode: str) -> Callable[[str], bool]:
+    mode = (match_mode or "substring").strip().lower()
+    if mode == "regex":
+        try:
+            compiled = re.compile(query, re.IGNORECASE)
+        except re.error as exc:
+            raise ToolInputError("无效的正则表达式 query") from exc
+        return lambda s: compiled.search(s) is not None
+    needle = query.lower()
+    if mode == "exact":
+        return lambda s: s.lower() == needle
+    if mode == "prefix":
+        return lambda s: s.lower().startswith(needle)
+    return lambda s: needle in s.lower()
+
+
+def _item_matches_string_predicate(item: Any, predicate: Callable[[str], bool], *, allow_key: bool = False) -> bool:
+    if isinstance(item, str):
+        return predicate(item)
+    if not isinstance(item, Mapping):
+        return False
+    val = item.get("value")
+    if isinstance(val, str) and predicate(val):
+        return True
+    if allow_key:
+        for k in ("name", "key"):
+            kv = item.get(k)
+            if isinstance(kv, str) and predicate(kv):
+                return True
+    return False
+
+
+def _extract_resource_strings(
+    xml_res: Any, *, predicate: Callable[[str], bool] | None = None,
+) -> list[Any]:
+    if not isinstance(xml_res, Mapping):
+        return []
+    raw_items: list[Any] = []
+    for key in ("strings", "matches", "results"):
+        val = xml_res.get(key)
+        if isinstance(val, list):
+            raw_items = list(val)
+            break
+    if predicate is None:
+        return raw_items
+    return [item for item in raw_items if _item_matches_string_predicate(item, predicate, allow_key=True)]
+
+
+def _merge_dex_matches(
+    primary: Any,
+    fallback: Sequence[Mapping[str, Any]],
+    *,
+    primary_results: Any = None,
+    limit: int | None,
+    predicate: Callable[[str], bool] | None = None,
+) -> tuple[list[dict[str, Any]], int, bool]:
     merged: list[dict[str, Any]] = []
     seen: set[tuple[str | None, str | None, str]] = set()
     prim_seq = primary if isinstance(primary, Sequence) and not isinstance(primary, (str, bytes)) else ()
-    for seq in (prim_seq, fallback):
+    res_seq = primary_results if isinstance(primary_results, Sequence) and not isinstance(primary_results, (str, bytes)) else ()
+    total_matched = 0
+    truncated = False
+    for seq in (prim_seq, res_seq, fallback):
         for item in seq:
             if not isinstance(item, Mapping):
                 continue
             val = str(item.get("value") or "")
+            if predicate is not None and not predicate(val):
+                continue
             cls_n = _str_opt(item.get("class_name") or item.get("class"))
             m_n = _str_opt(item.get("method_name") or item.get("method"))
             key = (cls_n, m_n, val)
             if key in seen:
                 continue
             seen.add(key)
-            merged.append(dict(item))
-            if limit is not None and len(merged) >= limit:
-                return merged
-    return merged
+            total_matched += 1
+            if limit is None or len(merged) < limit:
+                merged.append(dict(item))
+            else:
+                truncated = True
+    return merged, total_matched, truncated
 
 
 async def _dispatch_search(
@@ -583,7 +752,7 @@ async def _dispatch_search(
         submitted = await req("POST", "/submit-code-search", submit_params)
         ticket, status_val = submitted.get("ticket") or submitted.get("job_id"), str(submitted.get("status") or "").strip().lower()
         if not ticket or status_val in {"failed", "error", "cancelled", "timed_out"}:
-            return submitted
+            return _normalize_search_completeness(submitted)
         poll_params, pinned = {"ticket": str(ticket), **poll_extra}, submitted.get("instance_id") or eff_instance_id
         deadline = time.monotonic() + max(0.5, min(eff_timeout or _CODE_SEARCH_MAX_WAIT_SECONDS, _CODE_SEARCH_MAX_WAIT_SECONDS))
         poll_interval, latest, immediate = 0.15, dict(submitted), status_val in {"done", "completed", "finished"}
@@ -595,8 +764,13 @@ async def _dispatch_search(
             polled = await req("GET", "/code-search-status", poll_params, instance_id=pinned, timeout=min(10.0, max(1.0, deadline - time.monotonic() + 1.0)), auto_load=False)
             latest = {**dict(polled), "ticket": polled.get("ticket") or str(ticket)}
             if "classes" in polled or polled.get("type") == "class-list" or str(polled.get("status") or "").strip().lower() in _CODE_SEARCH_TERMINAL_STATES or polled.get("done") is True or polled.get("ok") is False:
-                return latest
-        return {**latest, "ticket": latest.get("ticket") or str(ticket), "status": latest.get("status") or "running", "hint": latest.get("hint") or "代码检索仍在后台运行；可稍后调用 analyze(engine='jadx', action='route', args={'route': '/code-search-status', 'params': {'ticket': ...}}) 继续查询。"}
+                return _normalize_search_completeness(latest)
+        return _normalize_search_completeness({
+            **latest,
+            "ticket": latest.get("ticket") or str(ticket),
+            "status": latest.get("status") or "running",
+            "hint": latest.get("hint") or "代码检索仍在后台运行；可稍后调用 analyze(engine='jadx', action='route', args={'route': '/code-search-status', 'params': {'ticket': ...}}) 继续查询。",
+        })
 
     async def _maybe_trigger_bg_load() -> None:
         if plugin is None or resolved is None or not resolved.mount_path:
@@ -632,10 +806,23 @@ async def _dispatch_search(
         return None
 
     if eff_kind == "strings":
+        raw_mm = _first(m, "match_mode")
+        if raw_mm is not None:
+            eff_mm = str(raw_mm).strip().lower()
+            if eff_mm not in _SEARCH_MATCH_MODES:
+                raise ToolInputError("match_mode 必须是 substring、exact、prefix 或 regex")
+        else:
+            eff_mm = "regex" if bool(m.get("regex", False)) else "substring"
+        is_regex = eff_mm == "regex" or bool(m.get("regex", False))
+        if is_regex:
+            eff_mm = "regex"
+        string_predicate = _compile_string_predicate(eff_query, eff_mm)
+
         lit_params: dict[str, Any] = {"pattern": eff_query}
-        is_regex = bool(m.get("regex", False)) or (isinstance(eff_mm := _first(m, "match_mode"), str) and eff_mm.strip().lower() == "regex")
         if is_regex:
             lit_params["regex"] = "true"
+        elif eff_mm in {"prefix", "exact"}:
+            lit_params["match_mode"] = eff_mm
         _fill_params(lit_params, m, (("min_length", "pos"), ("limit", "pos", ("limit", "count")), ("class", "str", ("class_name", "class"))))
         res_params: dict[str, Any] = {"mode": "search", "query": eff_query, **({"limit": lit_params["limit"]} if "limit" in lit_params else {})}
         run_lit, run_xml = eff_scope in {"source", "both"}, eff_scope in {"resources", "both"}
@@ -647,20 +834,43 @@ async def _dispatch_search(
                 pre_apk,
                 eff_query,
                 regex=is_regex,
+                match_mode=eff_mm,
                 min_length=int(lit_params.get("min_length") or 0),
                 limit=int(lit_params.get("limit") or 200),
                 class_filter=lit_params.get("class"),
                 package_filter=_str_opt(_first(m, "package")),
             )
             if dex_pre.get("ok") is True and int(dex_pre.get("dex_files_scanned") or 0) > 0:
+                dex_cov = float(dex_pre.get("coverage_pct") or 0.0)
+                dex_trunc = bool(dex_pre.get("truncated", False))
+                resources_skipped = eff_scope == "both"
+                is_fast_partial = resources_skipped or dex_trunc
+                honest_cov = (
+                    round(min(99.9, dex_cov * 0.5), 2)
+                    if resources_skipped
+                    else (round(min(99.9, dex_cov), 2) if dex_trunc else dex_cov)
+                )
                 out_fast: dict[str, Any] = {
                     **dex_pre,
                     "ok": True,
+                    "match_mode": eff_mm,
                     "source_channel": "dex_fast_path",
                     "jadx_status": "warming",
-                    "complete": True,
-                    "coverage_pct": 100.0,
+                    "complete": not is_fast_partial,
+                    **({"partial": True} if is_fast_partial else {}),
+                    "analysis_status": "partial" if is_fast_partial else "complete",
+                    "coverage_pct": honest_cov,
+                    "truncated": dex_trunc,
                     "resource_strings": [],
+                    "coverage_channels": {
+                        "dex_strings": {
+                            "complete": not dex_trunc,
+                            "coverage_pct": dex_cov,
+                            "dex_files_scanned": dex_pre.get("dex_files_scanned", 0),
+                        },
+                        "decompiled_source": {"complete": False, "status": "warming", "coverage_pct": 0.0},
+                        **({"resource_strings": {"complete": False, "status": "skipped_warming", "coverage_pct": 0.0}} if resources_skipped else {}),
+                    },
                 }
                 if eff_scope != "both":
                     out_fast["scope"] = eff_scope
@@ -679,6 +889,13 @@ async def _dispatch_search(
 
         dex_used = False
         needs_fb, low_cov = _needs_dex_fallback(lit_res) if run_lit else (False, False)
+        orig_lit_incomplete = isinstance(lit_res, Mapping) and (
+            _has_incomplete_warmup_marker(lit_res) or _is_warming_or_not_ready(lit_res)
+        )
+        orig_lit_cov = (
+            _compute_honest_coverage_pct(lit_res, default_when_partial=0.0)
+            if isinstance(lit_res, Mapping) else 0.0
+        )
         if needs_fb:
             local_apk = (
                 _resolve_local_apk_path(plugin, file_store, resolved)
@@ -691,6 +908,7 @@ async def _dispatch_search(
                     local_apk,
                     eff_query,
                     regex=is_regex,
+                    match_mode=eff_mm,
                     min_length=int(lit_params.get("min_length") or 0),
                     limit=int(eff_lim or 200),
                     class_filter=lit_params.get("class"),
@@ -700,22 +918,60 @@ async def _dispatch_search(
                     dex_used = True
                     was_warming = _is_warming_or_not_ready(lit_res)
                     base_lit = dict(lit_res) if isinstance(lit_res, Mapping) else {}
-                    merged = _merge_dex_matches(base_lit.get("matches"), dex_res.get("matches") or (), limit=eff_lim)
-                    for drop_k in ("partial", "timed_out", "error", "reason"):
+                    merged, merged_total, merged_trunc = _merge_dex_matches(
+                        base_lit.get("matches"),
+                        dex_res.get("matches") or (),
+                        primary_results=base_lit.get("results"),
+                        limit=eff_lim,
+                        predicate=string_predicate,
+                    )
+                    for drop_k in (
+                        "partial", "partial_results", "scan_limited", "coverage_note",
+                        "timed_out", "error", "reason", "results", "scanned_classes", "total_classes",
+                    ):
                         base_lit.pop(drop_k, None)
                     if str(base_lit.get("status") or "").strip().lower() in {"timeout", "timed_out", "warming", "apk_not_ready", "busy"}:
                         base_lit.pop("status", None)
+                    eff_total = max(len(merged), merged_total, int(dex_res.get("total") or 0))
+                    is_trunc = bool(dex_res.get("truncated", False)) or merged_trunc or eff_total > len(merged)
+                    dex_cov = float(dex_res.get("coverage_pct") or 0.0)
+                    # If upstream warmup was incomplete/cancelled/warming or results are truncated,
+                    # NEVER claim complete=True / coverage_pct=100.0.
+                    is_partial_fallback = is_trunc or was_warming or orig_lit_incomplete
+                    if is_partial_fallback:
+                        if is_trunc and eff_total > 0:
+                            honest_cov = round(min(99.9, 100.0 * len(merged) / eff_total), 2)
+                        elif orig_lit_incomplete and orig_lit_cov < 100.0:
+                            honest_cov = orig_lit_cov
+                        else:
+                            honest_cov = round(min(99.0, dex_cov), 2)
+                    else:
+                        honest_cov = 100.0
                     lit_res = {
                         **base_lit,
                         "ok": True,
+                        "match_mode": eff_mm,
                         "matches": merged,
-                        "total": max(len(merged), int(dex_res.get("total") or 0)),
+                        "total": eff_total,
                         "source_channel": "dex_fast_path",
                         **({"jadx_status": "warming"} if was_warming else {}),
-                        "complete": True,
-                        "coverage_pct": 100.0,
+                        "complete": not is_partial_fallback,
+                        "coverage_pct": honest_cov,
                         "dex_files_scanned": dex_res.get("dex_files_scanned", 0),
-                        "truncated": bool(dex_res.get("truncated", False)),
+                        "truncated": is_trunc,
+                        "analysis_status": "partial" if is_partial_fallback else "complete",
+                        **({"partial": True} if is_partial_fallback else {}),
+                        "coverage_channels": {
+                            "dex_strings": {
+                                "complete": not bool(dex_res.get("truncated", False)),
+                                "coverage_pct": dex_cov,
+                                "dex_files_scanned": dex_res.get("dex_files_scanned", 0),
+                            },
+                            "decompiled_source": {
+                                "complete": False,
+                                "coverage_pct": orig_lit_cov,
+                            },
+                        },
                     }
 
         lit_failed = run_lit and (isinstance(lit_res, Exception) or (isinstance(lit_res, Mapping) and lit_res.get("ok") is False))
@@ -749,8 +1005,24 @@ async def _dispatch_search(
             {"ok": True, **dict(lit_res)} if (run_lit and not lit_failed and isinstance(lit_res, Mapping))
             else {"ok": True, "matches": [], **({"instance_id": xml_res.get("instance_id")} if isinstance(xml_res, Mapping) and xml_res.get("instance_id") is not None else {})}
         )
+        if run_lit and not lit_failed and not dex_used:
+            # Normalize Delamain's `results` -> `matches` and enforce requested match_mode strictly.
+            raw_lit_items = combined.get("matches")
+            if not isinstance(raw_lit_items, list):
+                raw_lit_items = combined.pop("results", []) if isinstance(combined.get("results"), list) else []
+            else:
+                combined.pop("results", None)
+            if eff_mm != "substring":
+                filtered_lit = [item for item in raw_lit_items if _item_matches_string_predicate(item, string_predicate)]
+                combined["matches"] = filtered_lit
+                combined["total"] = len(filtered_lit)
+                combined["match_mode"] = eff_mm
+            else:
+                combined["matches"] = list(raw_lit_items)
+
+        res_pred = string_predicate if eff_mm != "substring" else None
         combined["resource_strings"] = (
-            xml_res.get("strings") or xml_res.get("matches") or xml_res.get("results") or xml_res
+            _extract_resource_strings(xml_res, predicate=res_pred)
             if (run_xml and not xml_failed and isinstance(xml_res, Mapping)) else []
         )
         if eff_scope != "both":
@@ -758,9 +1030,18 @@ async def _dispatch_search(
         if needs_fb and not dex_used:
             combined["complete"] = False
             combined["truncated"] = True
-            if low_cov:
+            combined["analysis_status"] = "partial"
+            combined["coverage_pct"] = _compute_honest_coverage_pct(combined, default_when_partial=0.0)
+            if low_cov or orig_lit_incomplete:
                 combined.setdefault("partial", True)
-        return {**combined, "partial": True, "errors": errors, "warnings": warnings} if errors else combined
+        if errors:
+            combined["partial"] = True
+            combined["complete"] = False
+            combined["analysis_status"] = "partial"
+            if combined.get("coverage_pct") == 100.0:
+                combined["coverage_pct"] = 50.0
+            return {**combined, "errors": errors, "warnings": warnings}
+        return combined
 
     params: dict[str, Any] = {"search_term": eff_query, "search_in": _SEARCH_IN_MAP[eff_kind]}
     _add_filters(params)
@@ -779,13 +1060,16 @@ async def _dispatch_search(
             exclude=params.get("exclude"),
         )
         if dex_sym.get("ok") is True and int(dex_sym.get("dex_files_scanned") or 0) > 0:
+            sym_cov = float(dex_sym.get("coverage_pct") or 0.0)
             return {
                 **dex_sym,
                 "ok": True,
                 "source_channel": "dex_fast_path",
                 "jadx_status": "warming",
-                "complete": True,
-                "coverage_pct": 100.0,
+                "complete": False,
+                "partial": True,
+                "analysis_status": "partial",
+                "coverage_pct": round(min(99.0, sym_cov), 2),
             }
         return None
 
@@ -802,7 +1086,7 @@ async def _dispatch_search(
         )
         if local_apk is not None and (fb_sym := await _run_dex_symbols(local_apk)) is not None:
             return fb_sym
-    return res
+    return _normalize_search_completeness(res) if isinstance(res, Mapping) else res
 
 
 async def _dispatch_source(req: Callable[..., Any], m: Mapping[str, Any]) -> dict[str, Any]:

@@ -376,3 +376,55 @@ def test_container_compiles_arm64_ghidra_natives_from_pinned_sources_only_on_arm
     for binary in ("decompile", "sleigh", "lzfse", "demangler_gnu_v2_41"):
         assert f"/os/linux_arm_64/{binary}" in body
     assert "Machine:.*AArch64" in body
+
+
+def test_release_workflow_expected_schema_matches_default_service_registry(tmp_path: Path) -> None:
+    import sys
+
+    from ghidra_mcp.catalog import build_default_registry
+    from ghidra_mcp.feedback import FeedbackConfig, FeedbackStore
+    from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets
+    from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
+    from ghidra_mcp.server import _schema_version
+
+    workflow = (ROOT / ".github/workflows/publish-container.yml").read_text(encoding="utf-8")
+    match = re.search(
+        r"""EXPECTED_SCHEMA="\$\(\.ci-venv/bin/uv run python -c '([^']+)'\)"$""",
+        workflow,
+        re.M,
+    )
+    assert match is not None, "EXPECTED_SCHEMA python command not found in publish-container.yml"
+
+    result = subprocess.run(
+        [sys.executable, "-c", match.group(1)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    workflow_schema = result.stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{16}", workflow_schema), workflow_schema
+
+    transfer = FileTransfer(
+        store=FileStore(tmp_path / "files"),
+        tickets=TransferTickets(ttl_seconds=900),
+        public_url="https://unused.example",
+        max_upload_bytes=1,
+    )
+    feedback_store = FeedbackStore(FeedbackConfig.from_env(storage_root=tmp_path))
+    ws = ProgramWorkspace(GhidraRuntime(Path("/tmp/unused-ghidra")))
+    try:
+        service_schema = _schema_version(
+            build_default_registry(
+                ws,
+                None,
+                lambda _job_id: None,
+                transfer,
+                feedback_store=feedback_store,
+            )
+        )
+    finally:
+        ws._decompiler_pool.dispose_all()
+    assert workflow_schema == service_schema
+

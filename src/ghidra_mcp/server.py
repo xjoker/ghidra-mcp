@@ -39,7 +39,7 @@ from .audit_log import (
 )
 from .concurrency import ProgramLocks
 from .dashboard import collect_dashboard_snapshot, render_dashboard_html
-from .feedback import FeedbackStore, get_active_feedback_store, is_empty_decompile_result
+from .feedback import FeedbackStore, get_active_feedback_store, has_partial_friction, is_empty_decompile_result
 from .files import FileTransfer
 from .hardware import current_hardware_profile
 from .observability import (
@@ -920,13 +920,7 @@ def _async_handler(
                                 root_span.set_attribute("error.type", getattr(reported, "original_error_type", None) or type(reported).__name__)
                             except Exception:
                                 pass
-                        await asyncio.to_thread(
-                            _record_tool_outcome,
-                            recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
-                            bound_args=bound_args, status="error", eff_wait=scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0,
-                            run_ms=elapsed_ms, total_ms=elapsed_ms, core_ms=scope.core_ms, enrich_ms=scope.enrich_ms,
-                            timings=scope.to_timings_dict(), trace_id=trace_id, audit_call_id=audit_call_id, client_name=client_name, error=reported,
-                        )
+                        err_timings = scope.to_timings_dict()
                         fb_hint: str | None = None
                         if fb_store is not None and fb_store.enabled:
                             ctx_sid = current_audit_context().get("mcp_session_id")
@@ -942,12 +936,28 @@ def _async_handler(
                             )
                             if raw_hint and not _shows_host_path(raw_hint, host_paths):
                                 fb_hint = raw_hint
+                        audited_error: Exception = reported
                         if fb_hint:
                             orig_type = getattr(reported, "original_error_type", None) or type(reported).__name__
-                            raise _ClientSafeToolError(
+                            audited_error = _ClientSafeToolError(
                                 f"{reported}\n[feedback_hint] {fb_hint}",
                                 original_error_type=orig_type,
-                            ) from error
+                            )
+                            err_timings["feedback_hint_emitted"] = True
+                            if root_span is not None:
+                                try:
+                                    root_span.set_attribute("feedback.hint_emitted", True)
+                                except Exception:
+                                    pass
+                        await asyncio.to_thread(
+                            _record_tool_outcome,
+                            recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
+                            bound_args=bound_args, status="error", eff_wait=scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0,
+                            run_ms=elapsed_ms, total_ms=elapsed_ms, core_ms=scope.core_ms, enrich_ms=scope.enrich_ms,
+                            timings=err_timings, trace_id=trace_id, audit_call_id=audit_call_id, client_name=client_name, error=audited_error,
+                        )
+                        if fb_hint:
+                            raise audited_error from error
                         if replacement is None:
                             raise
                         raise replacement from error
@@ -964,13 +974,7 @@ def _async_handler(
                     timings = scope.to_timings_dict()
                     timings.setdefault("lock_wait_ms", round(eff_wait, 2))
                     timings.setdefault("core_ms", round(eff_core, 2))
-                    await asyncio.to_thread(
-                        _record_tool_outcome,
-                        recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
-                        bound_args=bound_args, status="ok", eff_wait=eff_wait, run_ms=run_ms, total_ms=(monotonic() - t_start) * 1000.0,
-                        core_ms=eff_core, enrich_ms=scope.enrich_ms, timings=timings, trace_id=trace_id,
-                        audit_call_id=audit_call_id, client_name=client_name, result=result,
-                    )
+                    total_ms = (monotonic() - t_start) * 1000.0
                     if fb_store is not None and fb_store.enabled:
                         ctx_sid = current_audit_context().get("mcp_session_id")
                         _, ce, ca = classify_audit_statuses(outputs=result, status="ok")
@@ -978,6 +982,7 @@ def _async_handler(
                         err_type = str(result.get("status") or "tool_error") if (eff_status != "ok" and isinstance(result, Mapping)) else None
                         err_msg = str(result.get("error") or result.get("message") or "") if (eff_status != "ok" and isinstance(result, Mapping)) else None
                         empty_decomp = tool_name == "decompile" and is_empty_decompile_result(result)
+                        partial_friction = ca in {"partial", "degraded"} and has_partial_friction(result)
                         can_deliver = isinstance(result, dict) and "feedback_hint" not in result
                         pid = bound_args.get("program_id") if isinstance(bound_args, Mapping) else None
                         fb_hint = fb_store.observe_tool_call(
@@ -985,17 +990,30 @@ def _async_handler(
                             call_id=audit_call_id or None, trace_id=trace_id,
                             session_id=ctx_sid if isinstance(ctx_sid, str) and ctx_sid else None,
                             client_name=client_name, error_type=err_type, error_message=err_msg,
-                            analysis_status=ca, latency_ms=(monotonic() - t_start) * 1000.0,
+                            analysis_status=ca, latency_ms=total_ms,
                             program_id=pid if isinstance(pid, str) else None, empty_decompile=empty_decomp,
-                            can_deliver_hint=can_deliver,
+                            partial_friction=partial_friction, can_deliver_hint=can_deliver,
                         )
                         if fb_hint and can_deliver and not _shows_host_path(fb_hint, host_paths):
                             result = {**result, "feedback_hint": fb_hint}
+                            timings["feedback_hint_emitted"] = True
+                            if root_span is not None:
+                                try:
+                                    root_span.set_attribute("feedback.hint_emitted", True)
+                                except Exception:
+                                    pass
                     if streak_tracker is not None:
                         sid = current_audit_context().get("mcp_session_id")
                         hint = streak_tracker.observe(tool_name=tool_name, bound_args=bound_args, session_id=sid if isinstance(sid, str) and sid else None)
                         if hint and isinstance(result, dict) and "_hint" not in result:
                             result = {**result, "_hint": hint}
+                    await asyncio.to_thread(
+                        _record_tool_outcome,
+                        recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
+                        bound_args=bound_args, status="ok", eff_wait=eff_wait, run_ms=run_ms, total_ms=total_ms,
+                        core_ms=eff_core, enrich_ms=scope.enrich_ms, timings=timings, trace_id=trace_id,
+                        audit_call_id=audit_call_id, client_name=client_name, result=result,
+                    )
                     return result
 
     return wrapped
@@ -1033,7 +1051,7 @@ def _runtime_version() -> str:
 
 
 def _git_commit() -> str:
-    if configured := os.environ.get("GHIDRA_MCP_GIT_COMMIT", "").strip():
+    if configured := (os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip() or os.environ.get("GHIDRA_MCP_GIT_COMMIT", "").strip()):
         return configured
     try:
         res = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=Path(__file__).resolve().parent, check=True, capture_output=True, text=True)
@@ -1388,8 +1406,16 @@ def create_mcp_app(
             )
         )
 
-    resolved_version, resolved_git_commit, app_started_at = version or _runtime_version(), git_commit or _git_commit(), wall_time()
-    resolved_git_sha = git_sha if git_sha is not None else (os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip() or None)
+    env_git_sha = os.environ.get("GHIDRA_MCP_GIT_SHA", "").strip() or None
+    resolved_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else (None if git_sha is not None else env_git_sha)
+    )
+    if resolved_git_sha == "unknown" and env_git_sha is None:
+        resolved_git_sha = None
+    resolved_version, app_started_at = version or _runtime_version(), wall_time()
+    resolved_git_commit = git_commit if git_commit is not None else (resolved_git_sha or _git_commit())
     health_payload: dict[str, Any] = {
         "status": "ok", "version": resolved_version, "git_commit": resolved_git_commit, "schema_version": _schema_version(registry),
         **({"git_sha": resolved_git_sha} if resolved_git_sha is not None else {}),

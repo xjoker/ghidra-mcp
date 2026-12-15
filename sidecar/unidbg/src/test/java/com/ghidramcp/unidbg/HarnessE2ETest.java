@@ -5,6 +5,10 @@ import com.github.unidbg.Module;
 import com.github.unidbg.Symbol;
 import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
 import com.github.unidbg.linux.android.AndroidResolver;
+import com.github.unidbg.linux.android.dvm.BaseVM;
+import com.github.unidbg.linux.android.dvm.DvmObject;
+import com.github.unidbg.linux.android.dvm.VM;
+import com.github.unidbg.linux.android.dvm.jni.ProxyDvmObject;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -80,6 +84,7 @@ public final class HarnessE2ETest {
             opt60Checks(h, root);
             coverageProbeChecks(h, root, lib64, lib32, libc64);
             iosMemoryWritesAutoMapCheck(h, root);
+            opt69Checks(h, root, lib64);
         } finally {
             h.shutdown();
         }
@@ -1227,6 +1232,182 @@ public final class HarnessE2ETest {
                         && br.size() == 2
                         && (intValue(br.get(0).getAsJsonObject()) & 0xFFFFFFFFL) == expectCrc
                         && (intValue(br.get(1).getAsJsonObject()) & 0xFFFFFFFFL) == c5.getValue());
+    }
+
+    /**
+     * opt69 regression suite covering all Unidbg P0 & P1 root-cause fixes:
+     * 1. P0-1: limits.max_instructions normalized to max_insns -> enforces cap & chooses unicorn2 on backend=auto;
+     *          conflicting max_insns/max_instructions rejected as invalid_request.
+     * 2. P0-4: batch_oracle all-failed -> ok=false, status=batch_failed, analysis_status=failed;
+     *          partial -> ok=true, status=partial, analysis_status=partial, ok_rows/failed_rows populated.
+     * 3. P0-6: RuleJni unboxes Number/Boolean/Character wrappers without auto-stubbing to 0/false,
+     *          guards null JNI handles safely, and setup_calls respects stop_on_setup_error=false on JniFaultException.
+     * 4. P1:   SecurityException path traversal classified as invalid_request (not sample_fault);
+     *          jni_env on JNI-method entry rejected cleanly as invalid_request.
+     */
+    private static void opt69Checks(UniversalHarness h, Path root, Path lib64) throws Exception {
+        Path synthSo = root.resolve("libopt60_synth.so");
+        if (!Files.isRegularFile(synthSo)) {
+            synthSo = buildSyntheticOpt60Arm64So(synthSo);
+        }
+
+        // 1. P0-1: limits.max_instructions with backend=auto selects unicorn2 and enforces the instruction budget
+        JsonObject maxInstrSpec = base("arm64", synthSo, "call", "fast_add", "[35]");
+        maxInstrSpec.addProperty("backend", "auto");
+        maxInstrSpec.getAsJsonObject("limits").addProperty("max_instructions", 20);
+        JsonObject maxInstrResp = run(h, maxInstrSpec);
+        check("[opt69 P0-1] limits.max_instructions chooses unicorn2 under backend=auto",
+                maxInstrResp.get("ok").getAsBoolean()
+                        && "unicorn2".equals(maxInstrResp.get("actual_backend").getAsString())
+                        && intValue(maxInstrResp) == 42L
+                        && maxInstrResp.get("insns_executed").getAsLong() <= 5L);
+
+        // limits.max_instructions=1 actually hits insn_limit on entry (not silently dropped to 0!)
+        JsonObject tightLimitSpec = base("arm64", lib64, "call", "crc32",
+                "[0, {\"type\":\"buffer\",\"value\":\"hello world 1234567890\"}, 22]");
+        tightLimitSpec.addProperty("backend", "auto");
+        tightLimitSpec.getAsJsonObject("limits").addProperty("max_instructions", 2);
+        JsonObject tightResp = h.execute(tightLimitSpec);
+        check("[opt69 P0-1] limits.max_instructions=2 enforced (status=insn_limit, actual_backend=unicorn2)",
+                !tightResp.get("ok").getAsBoolean()
+                        && "insn_limit".equals(tightResp.get("status").getAsString())
+                        && "unicorn2".equals(tightResp.get("actual_backend").getAsString()));
+
+        // Conflicting limits.max_insns vs limits.max_instructions -> invalid_request
+        JsonObject conflictSpec = base("arm64", synthSo, "call", "fast_add", "[1]");
+        conflictSpec.getAsJsonObject("limits").addProperty("max_insns", 10);
+        conflictSpec.getAsJsonObject("limits").addProperty("max_instructions", 20);
+        JsonObject conflictResp = h.execute(conflictSpec);
+        check("[opt69 P0-1] conflicting max_insns/max_instructions -> invalid_request",
+                !conflictResp.get("ok").getAsBoolean()
+                        && "invalid_request".equals(conflictResp.get("status").getAsString()));
+
+        // Snippet conflicting max_insns/max_instructions -> invalid_request
+        JsonObject snipConflict = new JsonObject();
+        snipConflict.addProperty("action", "snippet");
+        snipConflict.addProperty("arch", "arm64");
+        snipConflict.addProperty("code_hex", "c0035fd6");
+        snipConflict.add("limits", JsonParser.parseString("{\"max_insns\":10,\"max_instructions\":20}"));
+        JsonObject snipConflictResp = h.execute(snipConflict);
+        check("[opt69 P0-1] snippet conflicting max_insns/max_instructions -> invalid_request",
+                !snipConflictResp.get("ok").getAsBoolean()
+                        && "invalid_request".equals(snipConflictResp.get("status").getAsString()));
+
+        // 2. P0-4: batch_oracle all-failed -> ok=false, status=batch_failed, analysis_status=failed
+        JsonObject allFailBatch = base("arm64", lib64, "batch_oracle", "crc32", null);
+        allFailBatch.add("batch_args", JsonParser.parseString(
+                "[[0, {\"type\":\"ptr\",\"value\":\"0x10\"}, 64], [0, {\"type\":\"ptr\",\"value\":\"0x20\"}, 64]]"));
+        JsonObject allFailResp = h.execute(allFailBatch);
+        check("[opt69 P0-4] batch_oracle all-failed -> ok=false, status=batch_failed, analysis_status=failed",
+                !allFailResp.get("ok").getAsBoolean()
+                        && "batch_failed".equals(allFailResp.get("status").getAsString())
+                        && "failed".equals(allFailResp.get("analysis_status").getAsString())
+                        && allFailResp.get("total_rows").getAsInt() == 2
+                        && allFailResp.get("ok_rows").getAsInt() == 0
+                        && allFailResp.get("failed_rows").getAsInt() == 2
+                        && allFailResp.get("ok_count").getAsInt() == 0
+                        && allFailResp.get("error_count").getAsInt() == 2);
+
+        // Partial batch_oracle (1 failed, 1 ok) -> ok=true, status=partial, analysis_status=partial
+        JsonObject partialBatch = base("arm64", lib64, "batch_oracle", "crc32", null);
+        partialBatch.add("batch_args", JsonParser.parseString(
+                "[[0, {\"type\":\"ptr\",\"value\":\"0x10\"}, 64], [0, {\"type\":\"buffer\",\"value\":\"abc\"}, 3]]"));
+        JsonObject partialResp = run(h, partialBatch);
+        check("[opt69 P0-4] batch_oracle partial -> ok=true, status=partial, analysis_status=partial",
+                partialResp.get("ok").getAsBoolean()
+                        && "partial".equals(partialResp.get("status").getAsString())
+                        && "partial".equals(partialResp.get("analysis_status").getAsString())
+                        && partialResp.get("partial").getAsBoolean()
+                        && partialResp.get("ok_rows").getAsInt() == 1
+                        && partialResp.get("failed_rows").getAsInt() == 1);
+
+        // 3. P0-6: RuleJni boxed-primitive unboxing & null handle guards
+        AndroidEmulator emu = AndroidEmulatorBuilder.for64Bit().build();
+        try {
+            VM vm = emu.createDalvikVM();
+            RuleJni rj = new RuleJni(java.util.Collections.emptyMap(), java.util.Collections.emptyMap(),
+                    java.util.Collections.emptyMap(), true);
+            BaseVM bvm = (BaseVM) vm;
+            DvmObject<?> boxedLong = ProxyDvmObject.createObject(vm, 12345678901234L);
+            DvmObject<?> boxedInt = ProxyDvmObject.createObject(vm, 424242);
+            DvmObject<?> boxedDouble = ProxyDvmObject.createObject(vm, 3.14159d);
+            DvmObject<?> boxedFloat = ProxyDvmObject.createObject(vm, 2.5f);
+            DvmObject<?> boxedShort = ProxyDvmObject.createObject(vm, (short) 1234);
+            DvmObject<?> boxedByte = ProxyDvmObject.createObject(vm, (byte) 77);
+            DvmObject<?> boxedBool = ProxyDvmObject.createObject(vm, Boolean.TRUE);
+            DvmObject<?> boxedChar = ProxyDvmObject.createObject(vm, Character.valueOf('Z'));
+
+            check("[opt69 P0-6] RuleJni unboxes Long.longValue()J",
+                    rj.callLongMethodV(bvm, boxedLong, "java/lang/Long->longValue()J", null) == 12345678901234L
+                            && rj.callLongMethod(bvm, boxedLong, "java/lang/Number->longValue()J", null) == 12345678901234L);
+            check("[opt69 P0-6] RuleJni unboxes Integer.intValue()I",
+                    rj.callIntMethodV(bvm, boxedInt, "java/lang/Integer->intValue()I", null) == 424242
+                            && rj.callIntMethod(bvm, boxedInt, "java/lang/Number->intValue()I", null) == 424242);
+            check("[opt69 P0-6] RuleJni unboxes Double/Float/Short/Byte/Boolean/Character",
+                    Math.abs(rj.callDoubleMethod(bvm, boxedDouble, "java/lang/Double->doubleValue()D", null) - 3.14159d) < 1e-9
+                            && Math.abs(rj.callFloatMethodV(bvm, boxedFloat, "java/lang/Float->floatValue()F", null) - 2.5f) < 1e-6
+                            && rj.callShortMethodV(bvm, boxedShort, "java/lang/Short->shortValue()S", null) == (short) 1234
+                            && rj.callByteMethodV(bvm, boxedByte, "java/lang/Byte->byteValue()B", null) == (byte) 77
+                            && rj.callBooleanMethodV(bvm, boxedBool, "java/lang/Boolean->booleanValue()Z", null)
+                            && rj.callBooleanMethod(bvm, boxedBool, "java/lang/Boolean->booleanValue()Z", null)
+                            && rj.callCharMethodV(bvm, boxedChar, "java/lang/Character->charValue()C", null) == 'Z');
+            DvmObject<?> strObj = rj.callObjectMethodV(bvm, boxedLong, "java/lang/Long->toString()Ljava/lang/String;", null);
+            check("[opt69 P0-6] RuleJni boxed toString() & zero missing_jni/auto_stub",
+                    strObj != null && "12345678901234".equals(String.valueOf(strObj.getValue()))
+                            && rj.getMissingJni().isEmpty()
+                            && rj.getAutoStubbedCalls().isEmpty());
+
+            // Null JNI handle guards never throw raw NullPointerException
+            long nullLong = rj.callLongMethodV(bvm, null, "java/lang/Long->longValue()J", null);
+            DvmObject<?> nullObj = rj.callObjectMethodV(bvm, null, "java/lang/Object->toString()Ljava/lang/String;", null);
+            DvmObject<?> nullCtor = rj.newObjectV(bvm, null, "com/example/Foo-><init>()V", null);
+            check("[opt69 P0-6] RuleJni guards null dvmObject/dvmClass without NPE",
+                    nullLong == 0L && nullObj != null && nullCtor == null);
+        } finally {
+            emu.close();
+        }
+
+        // 3b. P0-6: setup_calls JniFaultException respects stop_on_setup_error=false vs true
+        JsonObject setupStopFalse = base("arm64", synthSo, "call", "fast_add", "[35]");
+        setupStopFalse.addProperty("stop_on_setup_error", false);
+        setupStopFalse.add("setup_calls", JsonParser.parseString(
+                "[{\"entry\":\"com/example/Probe->nullMethodFault()Ljava/lang/Object;\",\"call_args\":[]}]"));
+        JsonObject setupContResp = run(h, setupStopFalse);
+        JsonArray setupResArr = setupContResp.has("setup_results") ? setupContResp.getAsJsonArray("setup_results") : new JsonArray();
+        check("[opt69 P0-6] stop_on_setup_error=false continues past setup JniFaultException to main entry",
+                setupContResp.get("ok").getAsBoolean()
+                        && intValue(setupContResp) == 42L
+                        && setupResArr.size() == 1
+                        && !setupResArr.get(0).getAsJsonObject().get("ok").getAsBoolean()
+                        && "jni_fault".equals(setupResArr.get(0).getAsJsonObject().get("status").getAsString())
+                        && setupResArr.get(0).getAsJsonObject().has("fault_detail"));
+
+        JsonObject setupStopTrue = base("arm64", synthSo, "call", "fast_add", "[35]");
+        setupStopTrue.addProperty("stop_on_setup_error", true);
+        setupStopTrue.add("setup_calls", JsonParser.parseString(
+                "[{\"entry\":\"com/example/Probe->nullMethodFault()Ljava/lang/Object;\",\"call_args\":[]}]"));
+        JsonObject setupAbortResp = h.execute(setupStopTrue);
+        check("[opt69 P0-6] stop_on_setup_error=true aborts on setup JniFaultException",
+                !setupAbortResp.get("ok").getAsBoolean()
+                        && "jni_fault".equals(setupAbortResp.get("status").getAsString())
+                        && setupAbortResp.get("failed_setup_index").getAsInt() == 0);
+
+        // 4. P1: SecurityException path traversal -> invalid_request (not sample_fault)
+        JsonObject apkEscSpec = base("arm64", synthSo, "call", "fast_add", "[1]");
+        apkEscSpec.addProperty("apk_path", "/etc/passwd");
+        JsonObject apkEscResp = h.execute(apkEscSpec);
+        check("[opt69 P1] apk_path SecurityException classified as invalid_request",
+                !apkEscResp.get("ok").getAsBoolean()
+                        && "invalid_request".equals(apkEscResp.get("status").getAsString()));
+
+        // P1: jni_env on JNI method entry rejected as invalid_request with clear explanation
+        JsonObject jniEnvSpec = base("arm64", synthSo, "call",
+                "com/example/Probe->nullMethodFault()Ljava/lang/Object;", "[{\"type\":\"jni_env\"}]");
+        JsonObject jniEnvResp = h.execute(jniEnvSpec);
+        check("[opt69 P1] jni_env on JNI method entry -> invalid_request with actionable error",
+                !jniEnvResp.get("ok").getAsBoolean()
+                        && "invalid_request".equals(jniEnvResp.get("status").getAsString())
+                        && jniEnvResp.get("error").getAsString().contains("jni_env"));
     }
 
     private static JsonObject base(String arch, Path lib, String action, String entry, String argsJson) {

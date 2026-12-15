@@ -898,11 +898,49 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             min_anchor_ratio=float(min_anchor_ratio),
         )
 
+    _const_prop_fallback_cache: dict[tuple[int, str, int], const_prop.ComputedConstIndex] = {}
+
+    def _validate_const_prop_value(value: Any) -> int:
+        if isinstance(value, bool):
+            raise ToolInputError(f"无效常量值：{value}")
+        try:
+            return arm64_imm.parse_immediate_value(value) if isinstance(value, str) else int(value)
+        except (ValueError, TypeError) as exc:
+            raise ToolInputError(f"无效常量值：{value}") from exc
+
+    def _get_const_prop_index(program_id: str, *, mirror: Any | None = None) -> const_prop.ComputedConstIndex:
+        eff_mirror = mirror if mirror is not None else _get_memory_mirror(workspace, program_id)
+        if eff_mirror is None:
+            return const_prop.ComputedConstIndex(())
+        cache_key = f"const_prop_index:{id(eff_mirror)}"
+        if callable(ca := getattr(workspace, "cached_artifact", None)):
+            return ca(
+                program_id,
+                cache_key,
+                lambda: const_prop.ComputedConstIndex(const_prop.scan_arm64_computed_constants(eff_mirror)),
+            )
+        fb_key = (id(workspace), program_id, id(eff_mirror))
+        if (cached_idx := _const_prop_fallback_cache.get(fb_key)) is not None:
+            return cached_idx
+        built = const_prop.ComputedConstIndex(const_prop.scan_arm64_computed_constants(eff_mirror))
+        if len(_const_prop_fallback_cache) >= 8:
+            _const_prop_fallback_cache.pop(next(iter(_const_prop_fallback_cache)))
+        _const_prop_fallback_cache[fb_key] = built
+        return built
+
     def const_prop_search(program_id: str, value: str | int | None = None, candidate_names: list[str] | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         _check_page(offset, limit)
+        if value is not None:
+            _validate_const_prop_value(value)
+        if candidate_names is not None and (
+            isinstance(candidate_names, (str, bytes))
+            or not isinstance(candidate_names, (list, tuple))
+            or any(not isinstance(item, str) for item in candidate_names)
+        ):
+            raise ToolInputError("candidate_names 必须是字符串列表")
         workspace.get(program_id).getCurrentProgram()
-        hits = const_prop.scan_arm64_computed_constants(_get_memory_mirror(workspace, program_id) or b"")
-        index, result = const_prop.ComputedConstIndex(hits), {"limit": limit, "offset": offset}
+        index = _get_const_prop_index(program_id)
+        result: dict[str, Any] = {"limit": limit, "offset": offset}
         if value is not None:
             try:
                 matched = index.query(value)
@@ -910,6 +948,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 raise ToolInputError(f"无效常量值：{value}") from exc
             result.update(value=value, matches=[h.to_dict() for h in matched[offset : offset + limit]], total=len(matched))
         elif not candidate_names:
+            hits = index.hits
             result.update(matches=[h.to_dict() for h in hits[offset : offset + limit]], total=len(hits))
         if candidate_names:
             hm = index.match_hashes(candidate_names)
@@ -967,7 +1006,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 except Exception:
                     pass
                 try:
-                    hash_hits = len(const_prop.ComputedConstIndex(const_prop.scan_arm64_computed_constants(mirror)).query(parsed))
+                    hash_hits = len(_get_const_prop_index(program_id, mirror=mirror).query(parsed))
                 except Exception:
                     pass
             return falsify.falsify_constant(const_val, raw_hits=raw_hits, split_imm_hits=split_imm_hits, hash_hits=hash_hits)

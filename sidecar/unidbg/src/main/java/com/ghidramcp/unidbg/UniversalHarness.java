@@ -123,10 +123,8 @@ public class UniversalHarness {
             targetFile = validatePathWithinRoot(target, filesRoot, "target").toFile();
             String apkPath = getString(spec, "apk_path", null);
             if (apkPath != null && !apkPath.isBlank()) apkFile = validatePathWithinRoot(apkPath, filesRoot, "apk_path").toFile();
-        } catch (SecurityException se) {
-            return errorResponse("sample_fault", se.getMessage(), startNs);
-        } catch (IllegalArgumentException iae) {
-            return errorResponse("invalid_request", iae.getMessage(), startNs);
+        } catch (SecurityException | IllegalArgumentException e) {
+            return errorResponse("invalid_request", e.getMessage(), startNs);
         }
         if (!targetFile.isFile() || !targetFile.canRead()) {
             return errorResponse("invalid_request", "Target binary not found or unreadable: " + target, startNs);
@@ -160,9 +158,39 @@ public class UniversalHarness {
         String outboxDir = getString(spec, "outbox_dir", System.getenv().getOrDefault("UNIDBG_OUTBOX_DIR", "/outbox"));
         JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : new JsonObject();
         long timeoutMs = clamp(getLong(limits, "timeout_ms", DEFAULT_TIMEOUT_MS), 500L, MAX_TIMEOUT_MS);
-        long maxInsns = Math.max(0L, getLong(limits, "max_insns", 0L));
-        boolean explicitInitMaxInsns = hasNonNull(limits, "init_max_insns");
-        long initMaxInsns = explicitInitMaxInsns ? Math.max(0L, getLong(limits, "init_max_insns", DEFAULT_INIT_MAX_INSNS)) : DEFAULT_INIT_MAX_INSNS;
+        boolean hasMaxInsns = hasNonNull(limits, "max_insns");
+        boolean hasMaxInstructions = hasNonNull(limits, "max_instructions");
+        long maxInsns;
+        if (hasMaxInsns && hasMaxInstructions) {
+            long v1 = Math.max(0L, getLong(limits, "max_insns", 0L));
+            long v2 = Math.max(0L, getLong(limits, "max_instructions", 0L));
+            if (v1 != v2) {
+                return errorResponse("invalid_request", "Conflicting limits.max_insns (" + v1 + ") and limits.max_instructions (" + v2 + ")", startNs);
+            }
+            maxInsns = v1;
+        } else {
+            maxInsns = Math.max(0L, hasMaxInsns
+                    ? getLong(limits, "max_insns", 0L)
+                    : getLong(limits, "max_instructions", 0L));
+        }
+        boolean hasInitMaxInsns = hasNonNull(limits, "init_max_insns");
+        boolean hasInitMaxInstructions = hasNonNull(limits, "init_max_instructions");
+        boolean explicitInitMaxInsns = hasInitMaxInsns || hasInitMaxInstructions;
+        long initMaxInsns;
+        if (hasInitMaxInsns && hasInitMaxInstructions) {
+            long v1 = Math.max(0L, getLong(limits, "init_max_insns", DEFAULT_INIT_MAX_INSNS));
+            long v2 = Math.max(0L, getLong(limits, "init_max_instructions", DEFAULT_INIT_MAX_INSNS));
+            if (v1 != v2) {
+                return errorResponse("invalid_request", "Conflicting limits.init_max_insns (" + v1 + ") and limits.init_max_instructions (" + v2 + ")", startNs);
+            }
+            initMaxInsns = v1;
+        } else {
+            initMaxInsns = explicitInitMaxInsns
+                    ? Math.max(0L, hasInitMaxInsns
+                            ? getLong(limits, "init_max_insns", DEFAULT_INIT_MAX_INSNS)
+                            : getLong(limits, "init_max_instructions", DEFAULT_INIT_MAX_INSNS))
+                    : DEFAULT_INIT_MAX_INSNS;
+        }
         int maxDumpMb = (int) clamp(getLong(limits, "max_dump_mb", DEFAULT_MAX_DUMP_MB), 1L, MAX_DUMP_MB_CAP);
 
         boolean isCoverageProbe = "coverage_probe".equals(action);
@@ -502,6 +530,7 @@ public class UniversalHarness {
                             boolean setupIsStatic = !hasNonNull(callObj, "is_static") || callObj.get("is_static").getAsBoolean();
                             boolean setupThumb = hasNonNull(callObj, "thumb") ? callObj.get("thumb").getAsBoolean() : thumbEntry;
                             try {
+                                faultCapture.currentPhase = "setup_calls[" + i + "]";
                                 InvokeOutcome so = invokeEntry(emulator, vm, module, platform, setupEntry, setupArgs, setupIsStatic,
                                         registeredNatives, jobAddressSpace, jobGhidraImageBase, new CallOptions(faultCapture, setupThumb, null, null));
                                 stepOut.addProperty("ok", true);
@@ -520,10 +549,16 @@ public class UniversalHarness {
                                 if (setupErr instanceof JniFaultException || faultCapture.hasJniFault()) {
                                     stepOut.addProperty("ok", false); stepOut.add("return_value", JsonNull.INSTANCE);
                                     stepOut.addProperty("error", errMsg); stepOut.addProperty("status", "jni_fault");
-                                    setupResults.add(stepOut); response.add("setup_results", setupResults); response.addProperty("failed_setup_index", i);
-                                    if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, "setup_jni_fault", covNewCoverageInputs, covRoundResults, j.startNs());
-                                    return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
-                                            faultCapture, budgetTracker, hasInsnCounting, "setup_calls[" + i + "]", errMsg, j.startNs());
+                                    stepOut.add("fault_detail", buildJniFaultDetail(emulator, module, faultCapture, "setup_calls[" + i + "]"));
+                                    setupResults.add(stepOut);
+                                    if (stopOnSetupError) {
+                                        response.add("setup_results", setupResults); response.addProperty("failed_setup_index", i);
+                                        if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, "setup_jni_fault", covNewCoverageInputs, covRoundResults, j.startNs());
+                                        return buildJniFaultResponse(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime,
+                                                faultCapture, budgetTracker, hasInsnCounting, "setup_calls[" + i + "]", errMsg, j.startNs());
+                                    }
+                                    faultCapture.clearJniFault();
+                                    continue;
                                 }
                             }
                         }
@@ -565,6 +600,8 @@ public class UniversalHarness {
             CallOptions mainCallOpts = new CallOptions(faultCapture, thumbEntry, deferredBlocks, preRegisters);
             List<RegionSnapshot> preEntryWritableSnapshots = (captureDirtyForAction && canContinue)
                     ? snapshotWritableModuleRegions(emulator.getBackend(), module, maxDumpBytes) : null;
+            int batchTotalRows = 0, batchOkRows = 0, batchFailedRows = 0, batchUnexecutedRows = 0;
+            String firstBatchRowError = null;
 
             if (canContinue) {
                 faultCapture.currentPhase = "entry";
@@ -595,6 +632,7 @@ public class UniversalHarness {
                                         clamp(getLongWithFallback(limitsObj, spec, "batch_snapshot_mb", DEFAULT_BATCH_SNAPSHOT_MB), 1L, MAX_BATCH_SNAPSHOT_MB) * 1024L * 1024L,
                                         snapTruncated) : null;
                         JsonArray batchResults = new JsonArray();
+                        batchTotalRows = batchArgs.size();
                         int restoreFailures = 0, rowIndex = 0;
                         JsonElement row0Result = null;
                         Map<Integer, byte[]> row0Bufs = new LinkedHashMap<>();
@@ -609,6 +647,7 @@ public class UniversalHarness {
                                 InvokeOutcome outcome = invokeEntry(emulator, vm, module, platform, entry, rowArgs, isStatic,
                                         registeredNatives, jobAddressSpace, jobGhidraImageBase, new CallOptions(faultCapture, thumbEntry, null, preRegisters));
                                 rowOut.addProperty("ok", true);
+                                batchOkRows++;
                                 attachInvokeResult(rowOut, outcome);
                                 Map<Integer, byte[]> rowBufs = outBufferBytes(outcome.outBuffers);
                                 if (rowIndex == 0) {
@@ -622,7 +661,10 @@ public class UniversalHarness {
                                 }
                             } catch (Throwable rowErr) {
                                 if (rowErr instanceof UnsupportedOperationException uoe && faultCapture.missingJniException != null) throw uoe;
-                                rowOut.addProperty("ok", false); rowOut.addProperty("error", safeMsg(rowErr));
+                                String rowErrMsg = safeMsg(rowErr);
+                                rowOut.addProperty("ok", false); rowOut.addProperty("error", rowErrMsg);
+                                batchFailedRows++;
+                                if (firstBatchRowError == null) firstBatchRowError = rowErrMsg;
                                 if (rowErr instanceof JniFaultException || faultCapture.hasJniFault()) {
                                     rowOut.addProperty("status", "jni_fault");
                                     batchResults.add(rowOut); response.add("batch_results", batchResults);
@@ -634,7 +676,14 @@ public class UniversalHarness {
                             batchResults.add(rowOut); rowIndex++;
                         }
                         if (hookRuntime != null) hookRuntime.currentRow = -1;
+                        batchUnexecutedRows = Math.max(0, batchTotalRows - batchResults.size());
                         response.add("batch_results", batchResults);
+                        response.addProperty("total_rows", batchTotalRows);
+                        response.addProperty("ok_rows", batchOkRows);
+                        response.addProperty("failed_rows", batchFailedRows);
+                        response.addProperty("ok_count", batchOkRows);
+                        response.addProperty("error_count", batchFailedRows);
+                        if (batchUnexecutedRows > 0) response.addProperty("unexecuted_rows", batchUnexecutedRows);
                         JsonObject iso = new JsonObject(); iso.addProperty("mode", isolation);
                         if (batchSnapshot != null) {
                             iso.addProperty("regions", batchSnapshot.size());
@@ -951,6 +1000,7 @@ public class UniversalHarness {
             if (timedOut.get()) {
                 response.addProperty("ok", false); response.addProperty("status", "timeout");
                 response.addProperty("error", "Emulation timed out after " + j.timeoutMs() + " ms");
+                if ("batch_oracle".equals(action)) response.addProperty("analysis_status", batchOkRows > 0 ? "partial" : "failed");
             } else if (budgetTracker.initLimitHit.get()) {
                 response.addProperty("ok", false); response.addProperty("status", "init_insn_limit");
                 response.addProperty("error", "Init instruction limit reached (" + j.initMaxInsns() + ") during " + executionPhase
@@ -958,11 +1008,22 @@ public class UniversalHarness {
             } else if (insnLimitHit.get()) {
                 response.addProperty("ok", false); response.addProperty("status", "insn_limit");
                 response.addProperty("error", "Instruction limit reached: " + j.maxInsns());
+                if ("batch_oracle".equals(action)) response.addProperty("analysis_status", batchOkRows > 0 ? "partial" : "failed");
             } else if (dumpFailed) {
                 response.addProperty("ok", false); response.addProperty("status", "sample_fault");
                 response.addProperty("error", "dump_read_empty_or_unmapped");
+            } else if ("batch_oracle".equals(action) && batchTotalRows > 0 && batchOkRows == 0 && batchFailedRows > 0) {
+                response.addProperty("ok", false); response.addProperty("status", "batch_failed");
+                response.addProperty("analysis_status", "failed");
+                response.addProperty("error", "All " + batchFailedRows + "/" + batchTotalRows + " batch_oracle rows failed"
+                        + (firstBatchRowError != null ? "; first error: " + firstBatchRowError : ""));
+            } else if ("batch_oracle".equals(action) && (batchFailedRows > 0 || batchUnexecutedRows > 0)) {
+                response.addProperty("ok", true); response.addProperty("status", "partial");
+                response.addProperty("analysis_status", "partial");
+                response.addProperty("partial", true);
             } else {
                 response.addProperty("ok", true); response.addProperty("status", "ok");
+                if ("batch_oracle".equals(action)) response.addProperty("analysis_status", "complete");
             }
             return response;
         } catch (JniFaultException jfe) {
@@ -973,7 +1034,7 @@ public class UniversalHarness {
             if (isCoverageProbe) attachCoverageTelemetry(response, module, coverageCollector, envTracker, covSnapshot, covInitMs, covExecMs, covRoundsExecuted, covExecsPerSec, covStopReason, covNewCoverageInputs, covRoundResults, j.startNs());
             return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
                     budgetTracker, hasInsnCounting, executionPhase, "missing_jni", safeMsg(e), true, false, null, j.startNs());
-        } catch (IllegalArgumentException e) {
+        } catch (SecurityException | IllegalArgumentException e) {
             return finalizeFailure(response, emulator, vm, module, indirectCollector, ruleJni, hookRuntime, faultCapture,
                     budgetTracker, hasInsnCounting, executionPhase, "invalid_request", safeMsg(e), false, false, null, j.startNs());
         } catch (BackendException be) {
@@ -2929,12 +2990,12 @@ public class UniversalHarness {
                 case "jstring", "str", "string" -> (obj.has("value") && obj.get("value").isJsonNull()) ? null : new StringObject(vm, val);
                 case "jobjectarray" -> buildDvmObjectArray(vm, extractArrayElements(obj), box ? depth + 1 : 0);
                 case "jstringarray" -> buildDvmStringArray(vm, extractArrayElements(obj));
-                case "int" -> {
+                case "int", "int32" -> {
                     long v = parseScalarValue(obj, index);
                     checkFits32(v, type, index);
                     yield box ? ProxyDvmObject.createObject(vm, (int) v) : (int) v;
                 }
-                case "long" -> {
+                case "long", "int64" -> {
                     long v = parseScalarValue(obj, index);
                     yield box ? ProxyDvmObject.createObject(vm, v) : v;
                 }
@@ -2943,6 +3004,8 @@ public class UniversalHarness {
                     yield box ? ProxyDvmObject.createObject(vm, b) : b;
                 }
                 case "null" -> null;
+                case "jni_env" -> throw new IllegalArgumentException(
+                        "Arg type 'jni_env' is only valid for native symbol/address entries; JNI method entries ('Class->method') inject JNIEnv* and jclass/jobject automatically");
                 default -> throw new IllegalArgumentException("Unsupported arg type: " + type + (box ? " (JNI array element)" : " (JNI arg index " + index + ")"));
             };
         }
@@ -4054,6 +4117,13 @@ public class UniversalHarness {
         boolean hasJniFault() { return jniFaultCount.get() > 0L; }
         boolean shouldAbort() { return hasJniFault() || missingJniException != null; }
 
+        void clearJniFault() {
+            jniFaultReason = null; jniFaultExceptionClass = null; jniFaultPhase = null;
+            jniFaultPc = 0L; jniFaultLr = 0L; jniFaultHasPc = false; jniFaultHasLr = false;
+            jniFaultIntno = -1; jniFaultSwi = -1;
+            jniFaultCount.set(0L);
+        }
+
         void resetForNextRound() {
             captured = false; hasPc = false; hasLr = false; lastHasPc = false;
             faultType = null; lastFaultType = null; lastFaultReason = null;
@@ -4237,9 +4307,22 @@ public class UniversalHarness {
             }
         }
         JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : new JsonObject();
-        long maxInstructions = clamp(hasNonNull(limits, "max_instructions")
-                ? getLong(limits, "max_instructions", SNIPPET_DEFAULT_MAX_INSNS)
-                : getLong(limits, "max_insns", SNIPPET_DEFAULT_MAX_INSNS), 1L, SNIPPET_MAX_INSNS_CAP);
+        boolean hasSnippetMaxInstructions = hasNonNull(limits, "max_instructions");
+        boolean hasSnippetMaxInsns = hasNonNull(limits, "max_insns");
+        long rawSnippetMaxInsns;
+        if (hasSnippetMaxInstructions && hasSnippetMaxInsns) {
+            long v1 = getLong(limits, "max_instructions", SNIPPET_DEFAULT_MAX_INSNS);
+            long v2 = getLong(limits, "max_insns", SNIPPET_DEFAULT_MAX_INSNS);
+            if (v1 != v2) {
+                return errorResponse("invalid_request", "Conflicting limits.max_instructions (" + v1 + ") and limits.max_insns (" + v2 + ")", startNs);
+            }
+            rawSnippetMaxInsns = v1;
+        } else {
+            rawSnippetMaxInsns = hasSnippetMaxInstructions
+                    ? getLong(limits, "max_instructions", SNIPPET_DEFAULT_MAX_INSNS)
+                    : getLong(limits, "max_insns", SNIPPET_DEFAULT_MAX_INSNS);
+        }
+        long maxInstructions = clamp(rawSnippetMaxInsns, 1L, SNIPPET_MAX_INSNS_CAP);
         long timeoutMs = clamp(getLong(limits, "timeout_ms", 5_000L), 500L, MAX_TIMEOUT_MS);
 
         com.github.unidbg.arm.backend.unicorn.Unicorn uc = null;

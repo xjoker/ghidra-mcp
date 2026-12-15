@@ -234,6 +234,118 @@ def _resolve_entry_address(api: Any, program: Any, entry_int: int) -> Any | None
     return None
 
 
+def _program_image_base_int(program: Any) -> int | None:
+    if program is None or not callable(getter := getattr(program, "getImageBase", None)):
+        return None
+    try:
+        base_obj = getter()
+    except Exception:
+        return None
+    if base_obj is None:
+        return None
+    if callable(get_off := getattr(base_obj, "getOffset", None)):
+        try:
+            val = int(get_off())
+            return val if val >= 0 else None
+        except Exception:
+            pass
+    return _parse_addr_int(str(base_obj))
+
+
+def _rebase_seed_catalog(catalog: Any, target_image_base: int | None) -> Any:
+    if catalog is None or target_image_base is None or target_image_base <= 0:
+        return catalog
+    cat_base = getattr(catalog, "image_base", None)
+    if isinstance(cat_base, bool) or not isinstance(cat_base, int) or cat_base == target_image_base:
+        return catalog
+    delta = target_image_base - cat_base
+    raw_funcs = getattr(catalog, "functions", ())
+    if cat_base > 0 and raw_funcs and any(int(fn.entry) < cat_base for fn in raw_funcs):
+        return catalog
+    if any(int(fn.entry) + delta < 0 for fn in raw_funcs):
+        return catalog
+    rebased_funcs = []
+    for fn in raw_funcs:
+        old_entry = int(fn.entry)
+        new_entry = old_entry + delta
+        new_end = None if fn.end is None else int(fn.end) + delta
+        name = str(fn.name)
+        if name == f"FUN_{old_entry:x}":
+            name = f"FUN_{new_entry:x}"
+        elif name == f"sub_{old_entry:x}":
+            name = f"sub_{new_entry:x}"
+        rebased_funcs.append(type(fn)(new_entry, new_end, name, fn.source))
+    raw_dic = getattr(catalog, "data_in_code", ())
+    rebased_dic = tuple(
+        (int(s) + delta, int(e) + delta)
+        for s, e in raw_dic
+        if int(s) + delta >= 0 and int(e) + delta > int(s) + delta
+    )
+    cat_cls = type(catalog)
+    try:
+        return cat_cls(
+            format=catalog.format,
+            arch=catalog.arch,
+            image_base=target_image_base,
+            functions=tuple(rebased_funcs),
+            data_in_code=rebased_dic,
+            file_size=catalog.file_size,
+            file_mtime_ns=catalog.file_mtime_ns,
+        )
+    except TypeError:
+        try:
+            return cat_cls(
+                rebased_funcs,
+                format=catalog.format,
+                arch=catalog.arch,
+                image_base=target_image_base,
+                data_in_code=rebased_dic,
+                file_size=catalog.file_size,
+                file_mtime_ns=catalog.file_mtime_ns,
+            )
+        except Exception:
+            return catalog
+
+
+def _is_seed_addr_executable(api: Any, addr_int: int) -> bool:
+    program = _program_of(api)
+    if program is None:
+        return True
+    get_mem = getattr(program, "getMemory", None)
+    if not callable(get_mem):
+        return True
+    try:
+        memory = get_mem()
+    except Exception:
+        return True
+    if memory is None:
+        return True
+    if (addr_obj := _resolve_entry_address(api, program, addr_int)) is None:
+        return False
+    get_block = getattr(memory, "getBlock", None)
+    if not callable(get_block):
+        return True
+    try:
+        block = get_block(addr_obj)
+    except Exception:
+        return False
+    if block is None:
+        return False
+    if callable(is_exec := getattr(block, "isExecute", None)):
+        try:
+            if is_exec() is False:
+                return False
+        except Exception:
+            pass
+    if callable(is_init := getattr(block, "isInitialized", None)):
+        try:
+            if is_init() is False:
+                return False
+        except Exception:
+            pass
+    return True
+
+
 def _run_materialize_commands(program: Any, entry_addr: Any) -> Any:
     from ghidra.app.cmd.disassemble import DisassembleCommand
     from ghidra.app.cmd.function import CreateFunctionCmd
@@ -1682,6 +1794,13 @@ class ProgramWorkspace:
             self.disk_cache_budget.touch(path)
         return catalog
 
+    def _program_image_base_for(self, program_id: str) -> int | None:
+        with self._lock:
+            rec = self._programs.get(program_id)
+        if rec is None:
+            return None
+        return _program_image_base_int(_program_of(rec.api))
+
     def _extract_or_load_seed_catalog(self, program_id: str, binary: Path) -> Any | None:
         if (seed_mod := _import_seed_catalog()) is None:
             return None
@@ -1689,6 +1808,7 @@ class ProgramWorkspace:
             st = binary.stat()
         except OSError:
             return None
+        ghidra_base = self._program_image_base_for(program_id)
         seed_path = self.seed_catalog_path(program_id)
         if seed_path is not None and seed_path.is_file():
             try:
@@ -1696,7 +1816,13 @@ class ProgramWorkspace:
             except Exception:
                 existing = None
             if existing is not None and getattr(existing, "file_size", None) == st.st_size and getattr(existing, "file_mtime_ns", None) == st.st_mtime_ns:
-                return self._cache_seed_catalog(program_id, existing, seed_path)
+                rebased = _rebase_seed_catalog(existing, ghidra_base)
+                if rebased is not existing:
+                    try:
+                        seed_mod.save_seed_catalog(rebased, seed_path)
+                    except Exception:
+                        _LOGGER.debug("持久化重定位后的 %s 失败（非致命）", seed_path, exc_info=True)
+                return self._cache_seed_catalog(program_id, rebased, seed_path)
         try:
             catalog = seed_mod.extract_seed_catalog(binary)
         except Exception:
@@ -1704,6 +1830,7 @@ class ProgramWorkspace:
             return None
         if catalog is None:
             return None
+        catalog = _rebase_seed_catalog(catalog, ghidra_base)
         if seed_path is not None:
             try:
                 seed_mod.save_seed_catalog(catalog, seed_path)
@@ -1716,8 +1843,18 @@ class ProgramWorkspace:
         program_id = self._resolve_open_id(program_id)
         with self._lock:
             cached, rec = self._seed_catalogs.get(program_id), self._programs.get(program_id)
+        ghidra_base = _program_image_base_int(_program_of(rec.api)) if rec is not None else None
         seed_path = self.seed_catalog_path(program_id)
         if cached is not None:
+            rebased = _rebase_seed_catalog(cached, ghidra_base)
+            if rebased is not cached:
+                self._cache_seed_catalog(program_id, rebased, seed_path if (seed_path is not None and seed_path.is_file()) else None)
+                if seed_path is not None and seed_path.is_file() and (seed_mod := _import_seed_catalog()) is not None:
+                    try:
+                        seed_mod.save_seed_catalog(rebased, seed_path)
+                    except Exception:
+                        _LOGGER.debug("更新重定位种子目录 %s 失败（非致命）", seed_path, exc_info=True)
+                return rebased
             if seed_path is not None and seed_path.is_file():
                 self.disk_cache_budget.touch(seed_path)
             return cached
@@ -1731,7 +1868,13 @@ class ProgramWorkspace:
             if path.is_file():
                 try:
                     if (catalog := seed_mod.load_seed_catalog(path)) is not None:
-                        return self._cache_seed_catalog(program_id, catalog, path)
+                        rebased = _rebase_seed_catalog(catalog, ghidra_base)
+                        if rebased is not catalog:
+                            try:
+                                seed_mod.save_seed_catalog(rebased, path)
+                            except Exception:
+                                _LOGGER.debug("更新重定位种子目录 %s 失败（非致命）", path, exc_info=True)
+                        return self._cache_seed_catalog(program_id, rebased, path)
                 except Exception:
                     pass
         return None
@@ -1739,7 +1882,8 @@ class ProgramWorkspace:
     def needs_seed_materialization(self, program_id: str, address: str | None = None) -> bool:
         program_id = self._resolve_open_id(program_id)
         with self._lock:
-            if program_id not in self._programs:
+            rec = self._programs.get(program_id)
+            if rec is None:
                 return False
             profile, materialized = self._program_analysis_profiles.get(program_id), self._materialized_seed_entries.get(program_id, ())
         if profile == "full" or (catalog := self.load_seed_catalog(program_id)) is None:
@@ -1747,7 +1891,9 @@ class ProgramWorkspace:
         if address is None:
             return True
         seed = catalog.lookup_enclosing(addr_int) if (addr_int := _parse_addr_int(address)) is not None else None
-        return seed is not None and seed.entry not in materialized
+        if seed is None or seed.entry in materialized:
+            return False
+        return _is_seed_addr_executable(rec.api, addr_int) and _is_seed_addr_executable(rec.api, int(seed.entry))
 
     def materialize_seed_function(self, program_id: str, addr_int: int) -> Any | None:
         program_id = self.resolve_program_id(program_id, include_restorable=True)
@@ -1756,6 +1902,9 @@ class ProgramWorkspace:
             return None
         api = self.get(program_id)
         program = api.getCurrentProgram()
+        if not _is_seed_addr_executable(api, int(seed.entry)):
+            _LOGGER.debug("拒绝物化种子函数 0x%x：入口不在已初始化可执行内存段中", seed.entry)
+            return None
         if (entry_addr := _resolve_entry_address(api, program, seed.entry)) is None:
             return None
         if (existing := program.getFunctionManager().getFunctionContaining(entry_addr)) is not None:
@@ -1948,6 +2097,7 @@ class ProgramWorkspace:
         if not preserve_search_index:
             self.invalidate_search_index(program_id)
         if not preserve_memory_mirror:
+            self._artifact_cache.clear_prefix(program_id, "const_prop_index:")
             self.invalidate_memory_mirror(program_id)
         self.runtime.save(self.get(program_id))
 

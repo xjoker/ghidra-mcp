@@ -140,6 +140,41 @@ def _extract_sub_error_count(p: Mapping[str, Any] | None) -> int:
     if isinstance(sub, (list, tuple)) and sub:
         return len(sub)
     return 0
+_PARTIAL_BOOL_KEYS = (
+    "partial", "partial_results", "incomplete", "truncated",
+    "content_scan_skipped", "content_scan_sampled", "scan_limited",
+    "broad_term", "timed_out",
+)
+_NESTED_PARTIAL_CONTAINER_KEYS = ("search_info", "metadata", "coverage", "coverage_channels")
+
+
+def _has_partial_marker(payload: Mapping[str, Any], *, _depth: int = 0) -> bool:
+    for key in _PARTIAL_BOOL_KEYS:
+        if payload.get(key) is True:
+            return True
+    if payload.get("complete") is False:
+        return True
+    if str(payload.get("analysis_status") or "").strip().lower() == "partial":
+        return True
+    if str(payload.get("status") or "").strip().lower() == "partial":
+        return True
+    note = payload.get("coverage_note")
+    if isinstance(note, str) and "partial scan" in note.lower():
+        return True
+    unreadable = payload.get("content_unreadable_classes")
+    if isinstance(unreadable, int) and not isinstance(unreadable, bool) and unreadable > 0:
+        return True
+    cov = payload.get("coverage_pct")
+    if isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 100.0:
+        return True
+    if _depth < 3:
+        for container_key in _NESTED_PARTIAL_CONTAINER_KEYS:
+            nested = payload.get(container_key)
+            if isinstance(nested, Mapping) and _has_partial_marker(nested, _depth=_depth + 1):
+                return True
+    return False
+
+
 def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_type: str | None = None, error_message: str | None = None) -> tuple[str, str, str]:
     del error_message
     is_exc = status != "ok" or bool(error_type)
@@ -156,12 +191,8 @@ def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_ty
         analysis = "degraded"
     elif execution == "ok" and p is not None and (
         (b is not None and b[0] > 0 and b[1] > 0)
-        or p.get("partial") is True
-        or p.get("incomplete") is True
-        or p.get("truncated") is True
-        or p.get("complete") is False
-        or p_st == "partial"
         or sub_err_count > 0
+        or _has_partial_marker(p)
     ):
         analysis = "partial"
     else:

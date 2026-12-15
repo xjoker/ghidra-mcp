@@ -504,16 +504,31 @@ def _parse_eh_frame(data: bytes, *, endian: str, ptr_size: int, sec_va: int, txt
         pos = nxt
     return out
 
-def extract_elf_seeds(read: Reader, size: int) -> ElfSeedData | None:
+def rebase_elf_seeds(data: ElfSeedData, target_image_base: int) -> ElfSeedData:
+    if target_image_base <= 0 or data.image_base == target_image_base:
+        return data
+    delta = target_image_base - data.image_base
+    if any(entry + delta < 0 for entry, _, _, _ in data.functions):
+        return data
+    rebased: list[tuple[int, int | None, str, str]] = []
+    for entry, end, name, src in data.functions:
+        new_entry = entry + delta
+        new_end = None if end is None else end + delta
+        new_name = f"FUN_{new_entry:x}" if name == f"FUN_{entry:x}" else name
+        rebased.append((new_entry, new_end, new_name, src))
+    return ElfSeedData(arch=data.arch, image_base=target_image_base, functions=tuple(rebased))
+
+
+def extract_elf_seeds(read: Reader, size: int, *, image_base: int | None = None) -> ElfSeedData | None:
     try:
         layout = _read_header(read, size)
     except ElfError:
         return None
     if layout.bits != 64:
         return None
-    image_base = min((s.vaddr for s in layout.segments if s.kind == PT_LOAD), default=0)
+    raw_image_base = min((s.vaddr for s in layout.segments if s.kind == PT_LOAD), default=0)
     tsec = next((s for s in layout.sections if s.name == ".text"), None)
-    txt_va = tsec.address if tsec else min((s.vaddr for s in layout.segments if s.kind == PT_LOAD and s.flags & PF_X), default=image_base)
+    txt_va = tsec.address if tsec else min((s.vaddr for s in layout.segments if s.kind == PT_LOAD and s.flags & PF_X), default=raw_image_base)
     gsec = next((s for s in layout.sections if s.name in (".got", ".got.plt")), None)
     merged: dict[int, list[Any]] = {}
     if (eh := next((s for s in layout.sections if s.name == ".eh_frame" and s.kind != SHT_NOBITS and s.size > 0), None)) and eh.offset < layout.size:
@@ -538,4 +553,11 @@ def extract_elf_seeds(read: Reader, size: int) -> ElfSeedData | None:
                         ex[1] = name
                     if ex[0] is None and end is not None:
                         ex[0] = end
-    return ElfSeedData(arch=_ELF_MACHINES.get(layout.machine, f"machine_{layout.machine:#x}"), image_base=image_base, functions=tuple((e, inf[0], inf[1] or f"FUN_{e:x}", inf[2]) for e, inf in sorted(merged.items())))
+    seed_data = ElfSeedData(
+        arch=_ELF_MACHINES.get(layout.machine, f"machine_{layout.machine:#x}"),
+        image_base=raw_image_base,
+        functions=tuple((e, inf[0], inf[1] or f"FUN_{e:x}", inf[2]) for e, inf in sorted(merged.items())),
+    )
+    if image_base is not None and image_base > 0 and raw_image_base != image_base and (layout.file_type == ET_DYN or raw_image_base == 0):
+        return rebase_elf_seeds(seed_data, image_base)
+    return seed_data

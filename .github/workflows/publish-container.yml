@@ -77,7 +77,7 @@ jobs:
           .ci-venv/bin/uv sync --locked --extra dev
           .ci-venv/bin/uv run pytest -m 'not integration'
           .ci-venv/bin/uv run ruff check .
-          EXPECTED_SCHEMA="$(.ci-venv/bin/uv run python -c 'import tempfile; from pathlib import Path; from ghidra_mcp.catalog import build_default_registry; from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets; from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace; from ghidra_mcp.server import _schema_version; transfer = FileTransfer(store=FileStore(Path(tempfile.mkdtemp())), tickets=TransferTickets(ttl_seconds=900), public_url="https://unused.example", max_upload_bytes=1); print(_schema_version(build_default_registry(ProgramWorkspace(GhidraRuntime(Path("/tmp/unused-ghidra"))), None, lambda job_id: None, transfer)))')"
+          EXPECTED_SCHEMA="$(.ci-venv/bin/uv run python -c 'import tempfile; from pathlib import Path; from ghidra_mcp.catalog import build_default_registry; from ghidra_mcp.feedback import FeedbackConfig, FeedbackStore; from ghidra_mcp.files import FileStore, FileTransfer, TransferTickets; from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace; from ghidra_mcp.server import _schema_version; tmp = Path(tempfile.mkdtemp()); transfer = FileTransfer(store=FileStore(tmp / "files"), tickets=TransferTickets(ttl_seconds=900), public_url="https://unused.example", max_upload_bytes=1); feedback_store = FeedbackStore(FeedbackConfig.from_env(storage_root=tmp)); print(_schema_version(build_default_registry(ProgramWorkspace(GhidraRuntime(Path("/tmp/unused-ghidra"))), None, lambda job_id: None, transfer, feedback_store=feedback_store)))')"
           [[ "$EXPECTED_SCHEMA" =~ ^[0-9a-f]{16}$ ]]
           echo "schema=$EXPECTED_SCHEMA" >> "$GITHUB_OUTPUT"
           mkdir .ci-fixtures
@@ -105,7 +105,7 @@ jobs:
           for _ in $(seq 1 30); do
             HEALTH="$(curl -fsS http://127.0.0.1:8765/health || true)"
             if [ -n "$HEALTH" ]; then
-              python3 -c 'import json,sys; data=json.loads(sys.argv[4]); assert data == {"status": "ok", "version": sys.argv[1], "git_commit": sys.argv[2], "schema_version": sys.argv[3]}' \
+              python3 -c 'import json,sys; data=json.loads(sys.argv[4]); expected={"status": "ok", "version": sys.argv[1], "git_commit": sys.argv[2], "schema_version": sys.argv[3]}; assert data == expected, f"health mismatch: actual={data!r} expected={expected!r}"' \
                 "${{ steps.version.outputs.value }}" "${{ github.sha }}" \
                 "${{ steps.source.outputs.schema }}" "$HEALTH"
               break

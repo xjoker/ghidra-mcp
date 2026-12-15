@@ -585,11 +585,14 @@ def test_dispatch_search_zero_wait_dex_fastpath_warming_fallback_and_clean_hints
         elapsed = time.monotonic() - t0
         assert elapsed < 0.5, f"4 fast-path searches took {elapsed:.3f}s"
 
+        # opt69 P0-3: DEX-only fast-path while JADX is warming omits
+        # resource_strings / deobfuscated JADX symbols and honestly reports partial.
         for res in (r_str, r_cls, r_mth, r_sym):
             assert res["ok"] is True
             assert res["source_channel"] == "dex_fast_path"
             assert res["jadx_status"] == "warming"
-            assert res["complete"] is True
+            assert res["complete"] is False
+            assert res["analysis_status"] == "partial"
 
         assert any(m["method"] == "com.demo.auth.LoginSigner.signPayload" for m in r_str["matches"])
         assert r_cls["classes"] == ["com.demo.auth.LoginSigner"]
@@ -627,7 +630,8 @@ def test_dispatch_search_zero_wait_dex_fastpath_warming_fallback_and_clean_hints
         assert r_fb_str["ok"] is True
         assert r_fb_str["source_channel"] == "dex_fast_path"
         assert r_fb_str["jadx_status"] == "warming"
-        assert r_fb_str["complete"] is True
+        assert r_fb_str["complete"] is False
+        assert r_fb_str["analysis_status"] == "partial"
 
         # 3. Clean stale old tool names (jadx_analyze -> analyze(engine='jadx', ...)) in hints & errors
         with pytest.raises(ToolInputError) as exc_route:

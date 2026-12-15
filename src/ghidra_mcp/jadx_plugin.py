@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 import copy
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import hashlib
 import logging
 import os
@@ -49,8 +50,10 @@ DEFAULT_TRANSIENT_503_DELAYS: tuple[float, ...] = (0.4, 0.8)
 _LATENCY_RING_SIZE = 256
 _EXTERNAL_PATH_KEYS = frozenset({"loaded_path", "path", "input_paths"})
 _PROGRESS_SCALAR_KEYS = (
-    "load_state", "phase", "percent", "classes_loaded", "classes_total",
-    "decompiled", "total_classes", "elapsed_ms", "warmup_status",
+    "load_state", "phase", "percent", "overall_progress_pct", "percentage",
+    "classes_loaded", "classes_total", "processed", "total",
+    "decompiled", "total_classes", "elapsed_ms", "elapsed_seconds",
+    "eta_seconds", "eta_basis", "warming_up", "warmup_status",
 )
 _INPUT_PATH_FILE_ID_RE = re.compile(r"/([^/]+)/data/[^/]+$")
 _BY_SHA_PATH_RE = re.compile(r"/by-sha/([0-9a-fA-F]{64})(?:\.[^/]+)?$")
@@ -240,6 +243,8 @@ class JadxInstanceSlot:
     reloading: bool = False
     pending_sha256: str | None = None
     pending_load_token: str | None = None
+    load_started_at: float | None = None
+    load_started_mono: float | None = None
     generation: int = 0
     cached_sha256s: set[str] = field(default_factory=set)
     oom_detected: bool = False
@@ -298,6 +303,12 @@ def _sanitize_external_detail(detail: Mapping[str, Any] | None) -> dict[str, Any
     return out or None
 
 
+def _format_utc_iso(ts: float | None) -> str | None:
+    if ts is None or ts <= 0:
+        return None
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
 def _extract_warmup_progress(
     payload: Mapping[str, Any] | None, slot: JadxInstanceSlot | None = None,
 ) -> dict[str, Any]:
@@ -316,11 +327,81 @@ def _extract_warmup_progress(
             clean_wu = {k: v for k, v in wu.items() if k not in _EXTERNAL_PATH_KEYS}
             if clean_wu:
                 out["warmup"] = clean_wu
-                if "phase" not in out and clean_wu.get("phase") is not None:
-                    out["phase"] = clean_wu["phase"]
+                for wk in ("phase", "eta_seconds", "eta_basis", "overall_progress_pct", "percentage", "processed", "total", "elapsed_seconds"):
+                    if wk not in out and clean_wu.get(wk) is not None:
+                        out[wk] = clean_wu[wk]
     if slot is not None and slot.warmup_status and "warmup_status" not in out:
         out["warmup_status"] = slot.warmup_status
     return out
+
+
+def _compute_warming_metadata(
+    progress: dict[str, Any],
+    *,
+    started_mono: float | None,
+    started_wall: float | None,
+    now_mono: float,
+    explicit_retry_after: float | None = None,
+) -> tuple[float, float | None, str, float | None, str | None]:
+    elapsed_sec: float | None = None
+    if started_mono is not None and now_mono >= started_mono:
+        elapsed_sec = round(now_mono - started_mono, 2)
+    elif isinstance(raw_el := progress.get("elapsed_seconds"), (int, float)) and not isinstance(raw_el, bool):
+        elapsed_sec = round(max(0.0, float(raw_el)), 2)
+    elif isinstance(raw_ms := progress.get("elapsed_ms"), (int, float)) and not isinstance(raw_ms, bool):
+        elapsed_sec = round(max(0.0, float(raw_ms)) / 1000.0, 2)
+
+    started_iso = _format_utc_iso(started_wall)
+    if elapsed_sec is not None:
+        progress["elapsed_seconds"] = elapsed_sec
+    if started_iso is not None:
+        progress["load_started_at"] = started_iso
+
+    eta_sec: float | None = None
+    eta_basis = str(progress.get("eta_basis") or "").strip() or "loading"
+    raw_eta = progress.get("eta_seconds")
+    if isinstance(raw_eta, (int, float)) and not isinstance(raw_eta, bool) and float(raw_eta) >= 0.0:
+        eta_sec = round(float(raw_eta), 1)
+        eta_basis = str(progress.get("eta_basis") or "delamain-reported")
+    else:
+        pct_val: float | None = None
+        for pk in ("overall_progress_pct", "percent", "percentage"):
+            pv = progress.get(pk)
+            if isinstance(pv, (int, float)) and not isinstance(pv, bool) and 0.0 < float(pv) < 100.0:
+                pct_val = float(pv)
+                break
+        if pct_val is not None and elapsed_sec is not None and elapsed_sec >= 1.0:
+            eta_sec = round(max(0.0, elapsed_sec * (100.0 - pct_val) / pct_val), 1)
+            eta_basis = "progress-rate"
+        else:
+            proc, tot = progress.get("processed"), progress.get("total")
+            if (
+                isinstance(proc, int) and not isinstance(proc, bool)
+                and isinstance(tot, int) and not isinstance(tot, bool)
+                and 0 < proc < tot and elapsed_sec is not None and elapsed_sec >= 1.0
+            ):
+                eta_sec = round(max(0.0, elapsed_sec * (tot - proc) / proc), 1)
+                eta_basis = "progress-rate"
+
+    if eta_sec is not None:
+        progress["eta_seconds"] = eta_sec
+    progress["eta_basis"] = eta_basis
+
+    if explicit_retry_after is not None and explicit_retry_after > 0:
+        retry_after = float(explicit_retry_after)
+    elif eta_sec is not None and eta_sec > 0:
+        retry_after = round(
+            min(DEFAULT_WARMING_RETRY_MAX_SECONDS, max(DEFAULT_WARMING_RETRY_AFTER_SECONDS, eta_sec / 4.0)),
+            1,
+        )
+    elif elapsed_sec is not None and elapsed_sec >= 10.0:
+        retry_after = round(
+            min(DEFAULT_WARMING_RETRY_MAX_SECONDS, max(DEFAULT_WARMING_RETRY_AFTER_SECONDS, elapsed_sec / 3.0)),
+            1,
+        )
+    else:
+        retry_after = DEFAULT_WARMING_RETRY_AFTER_SECONDS
+    return retry_after, eta_sec, eta_basis, elapsed_sec, started_iso
 
 
 @dataclass(slots=True)
@@ -333,6 +414,8 @@ class _InflightLoad:
     slot: JadxInstanceSlot | None = None
     load_token: str | None = None
     initial_wait_elapsed: bool = False
+    started_at: float = field(default_factory=time.time)
+    started_mono: float = field(default_factory=time.monotonic)
     last_health: dict[str, Any] = field(default_factory=dict)
     dispatched: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -684,18 +767,33 @@ class JadxPlugin:
         self, *, slot: JadxInstanceSlot | None, norm_sha: str | None, path: str,
         load_token: str | None, detail: Mapping[str, Any] | None = None,
         ok: bool = False, extra: Mapping[str, Any] | None = None,
+        started_mono: float | None = None, started_wall: float | None = None,
     ) -> dict[str, Any]:
         iid = slot.instance_id if slot is not None else None
         cleaned_extra = {k: v for k, v in extra.items() if k not in _EXTERNAL_PATH_KEYS} if extra else {}
+        progress = _extract_warmup_progress(detail, slot)
+        eff_started_mono = started_mono if started_mono is not None else (slot.load_started_mono if slot is not None else None)
+        eff_started_wall = started_wall if started_wall is not None else (slot.load_started_at if slot is not None else None)
+        retry_after, eta_sec, eta_basis, elapsed_sec, started_iso = _compute_warming_metadata(
+            progress,
+            started_mono=eff_started_mono,
+            started_wall=eff_started_wall,
+            now_mono=self._clock(),
+        )
         out: dict[str, Any] = {
             **cleaned_extra,
             "ok": ok, "status": "warming",
             "load_token": load_token or (slot.pending_load_token if slot is not None else None),
             "apk_sha256": norm_sha, "sha256": norm_sha, "instance": iid, "instance_id": iid,
-            "retry_after_seconds": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
-            "retry_after": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
+            "retry_after_seconds": retry_after,
+            "retry_after": retry_after,
+            "eta_seconds": eta_sec,
+            "eta_basis": eta_basis,
+            **({"elapsed_seconds": elapsed_sec} if elapsed_sec is not None else {}),
+            **({"load_started_at": started_iso} if started_iso is not None else {}),
             "loaded_name": compact_basename(path or (slot.loaded_path if slot is not None else None)) or None,
-            "progress": _extract_warmup_progress(detail, slot),
+            "progress": progress,
+            "warmup_progress": progress,
         }
         if clean_detail := _sanitize_external_detail(detail):
             out["detail"] = clean_detail
@@ -708,12 +806,22 @@ class JadxPlugin:
 
         def _warm(s: JadxInstanceSlot, rec: _InflightLoad | None = None) -> dict[str, Any]:
             detail = rec.last_health if (rec is not None and rec.last_health) else None
+            progress = _extract_warmup_progress(detail, s)
+            retry_after, eta_sec, eta_basis, elapsed_sec, started_iso = _compute_warming_metadata(
+                progress,
+                started_mono=rec.started_mono if rec is not None else s.load_started_mono,
+                started_wall=rec.started_at if rec is not None else s.load_started_at,
+                now_mono=self._clock(),
+            )
             return {
                 "state": "warming", "load_token": s.pending_load_token or (rec.load_token if rec else None) or tok,
                 "apk_sha256": s.pending_sha256 or norm_sha,
-                "instance": s.instance_id, "retry_after_seconds": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
+                "instance": s.instance_id, "retry_after_seconds": retry_after, "retry_after": retry_after,
+                "eta_seconds": eta_sec, "eta_basis": eta_basis,
+                **({"elapsed_seconds": elapsed_sec} if elapsed_sec is not None else {}),
+                **({"load_started_at": started_iso} if started_iso is not None else {}),
                 "warmup_status": s.warmup_status, "generation": s.generation,
-                "progress": _extract_warmup_progress(detail, s),
+                "progress": progress, "warmup_progress": progress,
             }
 
         with self._lock:
@@ -730,13 +838,23 @@ class JadxPlugin:
                 if s := next((s for s in self._instances if s.pending_sha256 == norm_sha and self._is_slot_healthy_locked(s)), None):
                     return _warm(s, rec)
                 if rec is not None:
+                    progress = _extract_warmup_progress(rec.last_health, rec.slot)
+                    retry_after, eta_sec, eta_basis, elapsed_sec, started_iso = _compute_warming_metadata(
+                        progress,
+                        started_mono=rec.started_mono,
+                        started_wall=rec.started_at,
+                        now_mono=self._clock(),
+                    )
                     return {
                         "state": "warming", "load_token": rec.load_token or tok, "apk_sha256": norm_sha,
                         "instance": rec.slot.instance_id if rec.slot is not None else None,
-                        "retry_after_seconds": DEFAULT_WARMING_RETRY_AFTER_SECONDS,
+                        "retry_after_seconds": retry_after, "retry_after": retry_after,
+                        "eta_seconds": eta_sec, "eta_basis": eta_basis,
+                        **({"elapsed_seconds": elapsed_sec} if elapsed_sec is not None else {}),
+                        **({"load_started_at": started_iso} if started_iso is not None else {}),
                         "warmup_status": rec.slot.warmup_status if rec.slot is not None else "loading",
                         "generation": rec.slot.generation if rec.slot is not None else 0,
-                        "progress": _extract_warmup_progress(rec.last_health, rec.slot),
+                        "progress": progress, "warmup_progress": progress,
                     }
         return {"state": "not_found", "load_token": tok, "apk_sha256": norm_sha, "instance": None}
 
@@ -771,6 +889,7 @@ class JadxPlugin:
             return self._build_warming_response(
                 slot=existing.slot, norm_sha=norm_sha, path=path,
                 load_token=existing.load_token, detail=existing.last_health, ok=True,
+                started_mono=existing.started_mono, started_wall=existing.started_at,
             )
         if norm_mode == "replace" and norm_sha:
             with self._lock:
@@ -803,6 +922,7 @@ class JadxPlugin:
         record = _InflightLoad(
             sf_key=sf_key, norm_sha=norm_sha, path=path, mode=norm_mode,
             task=task, initial_wait_elapsed=True,
+            started_at=time.time(), started_mono=self._clock(),
         )
         task.add_done_callback(
             lambda d: None if d.cancelled() or d.exception() is None else _LOGGER.debug(
@@ -813,6 +933,7 @@ class JadxPlugin:
             self._inflight_loads[sf_key] = record
         return self._build_warming_response(
             slot=None, norm_sha=norm_sha, path=path, load_token=None, ok=True,
+            started_mono=record.started_mono, started_wall=record.started_at,
         )
 
     async def _load_file_impl(
@@ -842,9 +963,11 @@ class JadxPlugin:
         def _warm_resp(
             slot: JadxInstanceSlot | None, token: str | None,
             *, detail: Mapping[str, Any] | None = None, ok: bool = False,
+            started_mono: float | None = None, started_wall: float | None = None,
         ) -> dict[str, Any]:
             return self._build_warming_response(
-                slot=slot, norm_sha=norm_sha, path=path, load_token=token, detail=detail, ok=ok
+                slot=slot, norm_sha=norm_sha, path=path, load_token=token, detail=detail, ok=ok,
+                started_mono=started_mono, started_wall=started_wall,
             )
 
         async def _await_or_warm(rec: _InflightLoad) -> dict[str, Any]:
@@ -852,14 +975,18 @@ class JadxPlugin:
                 return copy.deepcopy(await asyncio.wait_for(asyncio.shield(rec.task), timeout=eff_wait))
             except asyncio.TimeoutError:
                 rec.initial_wait_elapsed = True
-                return _warm_resp(rec.slot, rec.load_token, detail=rec.last_health, ok=False)
+                return _warm_resp(
+                    rec.slot, rec.load_token, detail=rec.last_health, ok=False,
+                    started_mono=rec.started_mono, started_wall=rec.started_at,
+                )
 
         with self._lock:
             existing = self._inflight_loads.get(sf_key)
         if existing is not None and not existing.task.done() and existing.task.get_loop() is loop:
             if not wait_ready or (existing.initial_wait_elapsed and not explicit_wait):
                 return _warm_resp(
-                    existing.slot, existing.load_token, detail=existing.last_health, ok=not wait_ready
+                    existing.slot, existing.load_token, detail=existing.last_health, ok=not wait_ready,
+                    started_mono=existing.started_mono, started_wall=existing.started_at,
                 )
             return await _await_or_warm(existing)
 
@@ -904,7 +1031,10 @@ class JadxPlugin:
                         self._inflight_loads.pop(sf_key, None)
 
         task = loop.create_task(_runner(), name=f"jadx-load-{sf_key[:24]}")
-        record = _InflightLoad(sf_key=sf_key, norm_sha=norm_sha, path=path, mode=norm_mode, task=task)
+        record = _InflightLoad(
+            sf_key=sf_key, norm_sha=norm_sha, path=path, mode=norm_mode, task=task,
+            started_at=time.time(), started_mono=self._clock(),
+        )
         task.add_done_callback(
             lambda d: None if d.cancelled() or d.exception() is None else _LOGGER.debug(
                 "后台 Delamain 加载任务结束并出现异常 (%s): %s", sf_key, type(d.exception()).__name__
@@ -974,6 +1104,7 @@ class JadxPlugin:
                     slot.loaded_sha256 = None
                 if slot.pending_sha256 == norm_sha:
                     slot.pending_sha256 = slot.pending_load_token = None
+                slot.load_started_at = slot.load_started_mono = None
                 slot.loaded_path, slot.generation = path, slot.generation + 1
                 if reset_package and mode == "replace":
                     slot.package_name = None
@@ -1081,6 +1212,8 @@ class JadxPlugin:
                     load_token = self._make_load_token(slot, norm_sha=norm_sha, path=path)
                     slot.reloading, slot.pending_sha256 = True, norm_sha
                     slot.pending_load_token, slot.warmup_status = load_token, "loading"
+                    slot.load_started_at = record.started_at if record is not None else time.time()
+                    slot.load_started_mono = record.started_mono if record is not None else self._clock()
                     slot.warmup_progress = {"load_state": "loading", "warmup_status": "loading"}
                     if record is not None:
                         record.slot, record.load_token = slot, load_token
@@ -1213,11 +1346,30 @@ class JadxPlugin:
         auto_reload_attempted = False
 
         def _structured_warming(base: Mapping[str, Any], cur_slot: JadxInstanceSlot | None = None) -> dict[str, Any]:
-            ra = base.get("retry_after") or base.get("retry_after_seconds") or DEFAULT_WARMING_RETRY_AFTER_SECONDS
+            raw_ra = base.get("retry_after") or base.get("retry_after_seconds")
+            explicit_ra = float(raw_ra) if isinstance(raw_ra, (int, float)) and not isinstance(raw_ra, bool) and float(raw_ra) > 0 else None
             cleaned = {k: v for k, v in base.items() if k not in _EXTERNAL_PATH_KEYS}
-            out = {**cleaned, "ok": False, "status": "warming", "retry_after": ra, "retry_after_seconds": ra}
-            if "progress" not in out:
-                out["progress"] = _extract_warmup_progress(base, cur_slot)
+            progress = _extract_warmup_progress(base, cur_slot)
+            retry_after, eta_sec, eta_basis, elapsed_sec, started_iso = _compute_warming_metadata(
+                progress,
+                started_mono=cur_slot.load_started_mono if cur_slot is not None else None,
+                started_wall=cur_slot.load_started_at if cur_slot is not None else None,
+                now_mono=self._clock(),
+                explicit_retry_after=explicit_ra,
+            )
+            out = {
+                **cleaned,
+                "ok": False,
+                "status": "warming",
+                "retry_after": retry_after,
+                "retry_after_seconds": retry_after,
+                "eta_seconds": eta_sec,
+                "eta_basis": eta_basis,
+                **({"elapsed_seconds": elapsed_sec} if elapsed_sec is not None else {}),
+                **({"load_started_at": started_iso} if started_iso is not None else {}),
+                "progress": progress,
+                "warmup_progress": progress,
+            }
             return out
 
         while True:
@@ -1252,6 +1404,8 @@ class JadxPlugin:
                             return self._build_warming_response(
                                 slot=pending_slot, norm_sha=norm_sha, path=p_hint,
                                 load_token=tok, detail=detail, ok=False,
+                                started_mono=inflight_rec.started_mono if inflight_rec is not None else None,
+                                started_wall=inflight_rec.started_at if inflight_rec is not None else None,
                             )
                     if slot is None:
                         if not auto_load_path:

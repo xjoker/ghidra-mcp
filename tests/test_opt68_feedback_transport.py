@@ -147,7 +147,7 @@ def test_undeliverable_non_dict_result_does_not_burn_hint_cooldown(tmp_path: Pat
             return [{"partial": True}]
         if mode["kind"] == "err":
             raise ToolInputError("fail once")
-        return {"ok": True, "partial": True, "items": []}
+        return {"ok": True, "partial": True, "timed_out": True, "items": []}
 
     reg.register(ToolDefinition("flappy", _DESC, flappy, execution_lane="control"))
     executor = GhidraToolExecutor(max_workers=2)

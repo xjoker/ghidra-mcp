@@ -585,7 +585,7 @@ def test_service_health_exposes_git_sha_from_env_and_default_unknown(
     install_dir = tmp_path / "ghidra"
     install_dir.mkdir()
 
-    # 1) Unset GHIDRA_MCP_GIT_SHA -> fallback "unknown"
+    # 1) Unset GHIDRA_MCP_GIT_SHA -> omitted from /health to preserve SAF-50 4-key contract
     monkeypatch.delenv("GHIDRA_MCP_GIT_SHA", raising=False)
     svc_default = create_service(
         Settings(
@@ -602,7 +602,7 @@ def test_service_health_exposes_git_sha_from_env_and_default_unknown(
             assert resp.status_code == 200
             body = resp.json()
             assert body["status"] == "ok"
-            assert body["git_sha"] == "unknown"
+            assert "git_sha" not in body
     finally:
         svc_default.shutdown()
 

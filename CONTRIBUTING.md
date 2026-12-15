@@ -40,7 +40,7 @@ GHIDRA_MCP_CONTAINER_URL=http://127.0.0.1:8765/mcp GHIDRA_MCP_CONTAINER_TOKEN="$
 docker rm -f ghidra-mcp-e2e
 ```
 
-Do not use `--platform linux/amd64` for routine runs on Apple Silicon: it works but is emulated and several times slower; use it only to check the amd64 image. Pull requests that touch the Dockerfile, `docker/`, or dependency pins build both architectures natively in `.github/workflows/container-build.yml`, and release tags do the same in `publish-container.yml`.
+Do not use `--platform linux/amd64` for routine runs on Apple Silicon: it works but is emulated and several times slower; use it only to check the amd64 image. Release tags (`v<VERSION>`) build and test both architectures natively in `.github/workflows/publish-container.yml`.
 
 ## Change requirements
 

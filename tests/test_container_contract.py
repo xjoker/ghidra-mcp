@@ -100,6 +100,11 @@ def test_container_context_excludes_repository_and_local_secrets() -> None:
     assert "tests/fixtures/generated" in ignored
 
 
+def test_only_release_workflow_exists() -> None:
+    workflows = sorted(path.name for path in (ROOT / ".github/workflows").iterdir())
+    assert workflows == ["publish-container.yml"]
+
+
 def test_release_tag_publishes_pinned_multi_arch_image_to_ghcr() -> None:
     workflow = (ROOT / ".github/workflows/publish-container.yml").read_text(encoding="utf-8")
 
@@ -147,25 +152,6 @@ def test_release_tag_publishes_pinned_multi_arch_image_to_ghcr() -> None:
     assert 'docker build --platform "${{ matrix.platform }}"' in workflow
 
 
-def test_pull_request_ci_runs_tests_and_lint_without_secrets() -> None:
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-
-    assert "pull_request:" in workflow
-    assert "pull_request_target" not in workflow
-    assert "branches: [main]" in workflow
-    assert "contents: read" in workflow
-    assert "write" not in workflow
-    assert "secrets." not in workflow
-    assert "persist-credentials: false" in workflow
-    assert '["3.11", "3.12", "3.13"]' in workflow
-    assert UV_HASHED_INSTALL in workflow
-    assert "uv==" not in workflow
-    assert "uv sync --locked --extra dev" in workflow
-    assert "pytest -m 'not integration'" in workflow
-    assert "ruff check ." in workflow
-    assert "@11d5960a326750d5838078e36cf38b85af677262" in workflow
-
-
 def test_uv_is_pinned_by_version_and_hash() -> None:
     lines = (ROOT / UV_REQUIREMENTS).read_text(encoding="utf-8").splitlines()
     entries = [line for line in lines if line and not line.startswith("#")]
@@ -208,7 +194,9 @@ def test_publish_workflow_is_serialized_and_gated_before_registry_login() -> Non
     assert "Log in to GHCR" in publish_job
     # The test job matrix runs on a native runner per architecture.
     assert "runs-on: ${{ matrix.runner }}" in test_job
-    assert "platform: linux/amd64\n            runner: ubuntu-latest" in test_job
+    assert (
+        "platform: linux/amd64\n            runner: [self-hosted, linux, x64, de-9950x]" in test_job
+    )
     assert "platform: linux/arm64\n            runner: ubuntu-24.04-arm" in test_job
     # Each build job: needs only the unprivileged test job, writes packages, no project code.
     for arch in ("amd64", "arm64"):
@@ -360,51 +348,6 @@ def test_apt_pin_check_only_simulates_the_install_in_the_pinned_base(
     installed["python3.12"] = "3.12.3-1ubuntu0.99"
     with pytest.raises(SystemExit, match="would not install these exact versions on linux/amd64"):
         script.main([])
-
-
-def test_apt_pin_check_workflow_is_scheduled_and_read_only() -> None:
-    workflow = (ROOT / ".github/workflows/apt-pin-check.yml").read_text(encoding="utf-8")
-
-    assert "  schedule:\n    - cron: " in workflow
-    assert "  workflow_dispatch:\n" in workflow
-    assert "\npermissions:\n  contents: read\n\n" in workflow
-    assert ": write" not in workflow and "write-all" not in workflow
-    assert "secrets." not in workflow
-    assert "pull_request" not in workflow
-    assert workflow.count("uses: ") == workflow.count("actions/checkout@") == 1
-    assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" in workflow
-    assert "persist-credentials: false" in workflow
-    assert re.search(r"^    timeout-minutes: (\d+)$", workflow, re.M)
-    assert (
-        'run: python3 scripts/check_apt_pins.py --platform "${{ matrix.platform }}"\n' in workflow
-    )
-    assert "platform: linux/amd64\n            runner: ubuntu-latest" in workflow
-    assert "platform: linux/arm64\n            runner: ubuntu-24.04-arm" in workflow
-
-
-def test_container_build_workflow_builds_both_architectures_natively_without_secrets() -> None:
-    workflow = (ROOT / ".github/workflows/container-build.yml").read_text(encoding="utf-8")
-
-    assert "  pull_request:\n    paths:\n      - Dockerfile\n" in workflow
-    assert "      - docker/**\n" in workflow
-    assert "  push:\n    branches: [main]\n" in workflow
-    assert "pull_request_target" not in workflow
-    assert "\npermissions:\n  contents: read\n" in workflow
-    assert ": write" not in workflow and "write-all" not in workflow
-    assert "secrets." not in workflow
-    assert "docker/login-action" not in workflow
-    assert "continue-on-error" not in workflow
-    assert workflow.count("uses: ") == workflow.count("actions/checkout@") == 1
-    assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" in workflow
-    assert "persist-credentials: false" in workflow
-    assert "platform: linux/amd64\n            runner: ubuntu-latest" in workflow
-    assert "platform: linux/arm64\n            runner: ubuntu-24.04-arm" in workflow
-    assert "runs-on: ${{ matrix.runner }}" in workflow
-    assert 'docker build --platform "${{ matrix.platform }}"' in workflow
-    assert UV_HASHED_INSTALL in workflow
-    assert "tests/integration/test_container_mcp.py" in workflow
-    assert "qemu" not in workflow.lower()
-    assert re.search(r"^    timeout-minutes: (\d+)$", workflow, re.M)
 
 
 def test_container_compiles_arm64_ghidra_natives_from_pinned_sources_only_on_arm64() -> None:

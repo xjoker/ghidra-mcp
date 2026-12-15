@@ -29,7 +29,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: [self-hosted, linux, x64, de-9950x]
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     permissions:
@@ -131,7 +131,7 @@ jobs:
   build-amd64:
     name: Build image (linux/amd64)
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, de-9950x]
     timeout-minutes: 60
     permissions:
       contents: read

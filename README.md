@@ -262,7 +262,7 @@ uv run --locked pytest -m 'not integration' -q
 uv run --locked ruff check src tests scripts
 ```
 
-Continuous integration: every pull request and every push to `main` runs the unit and contract tests and `ruff check` on Python 3.11, 3.12 and 3.13 (`.github/workflows/ci.yml`). A daily job (`apt-pin-check.yml`) checks that the Dockerfile's pinned runtime apt packages are still installable and turns red when Ubuntu publishes an update. CI installs `uv` from `tools/uv-requirements.txt`, which pins one version by hash. A release is a `v<VERSION>` tag on a commit of `main`: the release workflow tests the source, builds the image and runs the container end-to-end test with a read-only token, then refuses to publish unless `VERSION` is newer than every published version, and promotes the digest to `<VERSION>` and `latest` only after it passes `/health`.
+Release CI: GitHub Actions only runs on release tags (`v<VERSION>` on a commit of `main`) via `.github/workflows/publish-container.yml`. It installs `uv` from `tools/uv-requirements.txt` (pinned by hash), runs unit/contract tests and `ruff check`, builds the container image and runs the container end-to-end test natively on both architectures with a read-only token, then refuses to publish unless `VERSION` is newer than every published version, and promotes the digest to `<VERSION>` and `latest` only after it passes `/health`. To check whether Ubuntu has updated the pinned runtime apt packages, run `python3 scripts/check_apt_pins.py` locally.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for fixture generation and real Ghidra integration tests.
 

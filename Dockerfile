@@ -159,8 +159,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # inputs (Ghidra by sha256, the Swift toolchains by sha256, Python wheels by
 # the hashes in uv.lock; the ghidra-patch stage's JDK only compiles the patch jar
 # from docker/ghidra-patch and is not shipped). Ubuntu only indexes the newest
-# version per pocket, so a pin stops resolving when Ubuntu ships an update; the
-# scheduled .github/workflows/apt-pin-check.yml run turns red when that happens.
+# version per pocket, so a pin stops resolving when Ubuntu ships an update;
+# run scripts/check_apt_pins.py locally to verify runtime pins.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openjdk-25-jre-headless=25.0.5.1+2-1~24.04.1 python3 python3-venv python3.12=3.12.3-1ubuntu0.18 python3.12-venv=3.12.3-1ubuntu0.18 \
     && rm -rf /var/lib/apt/lists/* \

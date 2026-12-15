@@ -1998,7 +1998,7 @@ def test_raw_workflow_check_names_each_problem() -> None:
 # differ only in runner and platform.
 # ---------------------------------------------------------------------------
 BUILD_JOBS = {
-    "build-amd64": ("amd64", "ubuntu-latest"),
+    "build-amd64": ("amd64", ["self-hosted", "linux", "x64", "de-9950x"]),
     "build-arm64": ("arm64", "ubuntu-24.04-arm"),
 }
 BUILD_STEP_NAMES = (
@@ -2080,12 +2080,10 @@ def test_build_jobs_are_frozen_to_pinned_actions_and_one_verify_script(job_name:
 
 def test_build_jobs_differ_only_in_runner_and_platform() -> None:
     jobs = _workflow()["jobs"]
-    amd64 = json.dumps(jobs["build-amd64"], sort_keys=True)
-    arm64 = json.dumps(jobs["build-arm64"], sort_keys=True)
+    amd64 = json.dumps({**jobs["build-amd64"], "runs-on": "RUNNER"}, sort_keys=True)
+    arm64 = json.dumps({**jobs["build-arm64"], "runs-on": "RUNNER"}, sort_keys=True)
 
-    assert amd64.replace("amd64", "ARCH").replace("ubuntu-latest", "RUNNER") == arm64.replace(
-        "arm64", "ARCH"
-    ).replace("ubuntu-24.04-arm", "RUNNER")
+    assert amd64.replace("amd64", "ARCH") == arm64.replace("arm64", "ARCH")
 
 
 def test_candidate_manifest_merges_the_two_verified_build_digests() -> None:

@@ -263,7 +263,7 @@ uv run --locked pytest -m 'not integration' -q
 uv run --locked ruff check src tests scripts
 ```
 
-持续集成：每个 pull request 和每次推送到 `main` 都会在 Python 3.11、3.12、3.13 上运行单元与契约测试和 `ruff check`（`.github/workflows/ci.yml`）。每日任务（`apt-pin-check.yml`）检查 Dockerfile 中固定版本的运行时 apt 包是否仍可安装，Ubuntu 发布更新后它会变红。CI 从 `tools/uv-requirements.txt` 安装按哈希固定版本的 `uv`。发布即在 `main` 的提交上打 `v<VERSION>` 标签：发布工作流先用只读 token 测试源码、构建镜像并运行容器端到端测试，再确认 `VERSION` 比所有已发布版本都新，否则拒绝发布；候选镜像通过 `/health` 校验后才把 digest 提升为 `<VERSION>` 和 `latest`。
+发版 CI：GitHub Actions 仅在 `main` 分支提交上推送 `v<VERSION>` 发版标签时触发（`.github/workflows/publish-container.yml`），日常提交和推送不会触发。工作流从 `tools/uv-requirements.txt` 安装按哈希固定版本的 `uv`，先用只读 token 运行单元与契约测试、`ruff check`、双架构原生镜像构建与容器端到端测试，再确认 `VERSION` 比所有已发布版本都新，否则拒绝发布；候选镜像通过 `/health` 校验后才把 digest 提升为 `<VERSION>` 和 `latest`。如需检查 Dockerfile 固定的运行时 apt 包是否仍可安装，可在本地运行 `python3 scripts/check_apt_pins.py`。
 
 夹具生成与真实 Ghidra 集成测试见 [贡献指南](CONTRIBUTING.md)。
 

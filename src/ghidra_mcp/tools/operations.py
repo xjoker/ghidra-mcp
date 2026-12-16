@@ -664,12 +664,14 @@ def register_operation_tools(
         if not 1 <= len(addresses) <= 500:
             raise ToolInputError("addresses 必须包含 1 到 500 个函数内地址")
         api, functions = workspace.get(program_id), {}
-        program = api.getCurrentProgram()
+        get_prog = getattr(api, "getCurrentProgram", None)
+        program = get_prog() if callable(get_prog) else None
         for text in addresses:
             resolved_addr = _address(api, text)
             fn = api.getFunctionContaining(resolved_addr)
             if fn is None:
-                raise_uncontained_address_error(classify_memory_address(program, resolved_addr))
+                mem_info = classify_memory_address(program, resolved_addr) if program is not None else None
+                raise_uncontained_address_error(mem_info)
             functions[str(fn.getEntryPoint())] = fn
         try:
             outcome = workspace.run_analyzer(program_id, analyzer, list(functions.values()), timeout_seconds=timeout_seconds)

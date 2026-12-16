@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NoReturn
 
 class ToolInputError(ValueError):
     """客户端参数无效；作为结构化工具错误返回，而不是未预期异常。"""
@@ -366,3 +366,193 @@ def parse_address(api: Any, value: str | int) -> Any:
     if address is None:
         raise ToolInputError(f"无法解析地址：{value}")
     return address
+
+
+def _safe_addr_call(obj: Any, method: str, *args: Any, default: Any = None) -> Any:
+    fn = getattr(obj, method, None)
+    if not callable(fn):
+        return default
+    try:
+        return fn(*args)
+    except Exception:
+        return default
+
+
+def _extract_addr_offset(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    off = _safe_addr_call(value, "getOffset")
+    if off is not None and not isinstance(off, bool):
+        try:
+            off_int = int(off)
+            return off_int if off_int >= 0 else None
+        except Exception:
+            pass
+    text = str(value).strip()
+    if "::" in text:
+        text = text.rsplit("::", 1)[-1].strip()
+    elif ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    try:
+        off_int = int(text, 16) if text else -1
+        return off_int if off_int >= 0 else None
+    except ValueError:
+        return None
+
+
+def _block_permissions(block: Any) -> str | None:
+    if not any(callable(getattr(block, m, None)) for m in ("isRead", "isWrite", "isExecute")):
+        return None
+    return "".join(
+        ch if bool(_safe_addr_call(block, m, default=False)) else "-"
+        for ch, m in (("r", "isRead"), ("w", "isWrite"), ("x", "isExecute"))
+    )
+
+
+def _block_bounds(block: Any) -> tuple[int | None, int | None]:
+    start_off = _extract_addr_offset(_safe_addr_call(block, "getStart"))
+    end_off = _extract_addr_offset(_safe_addr_call(block, "getEnd"))
+    raw_size = _safe_addr_call(block, "getSize")
+    size: int | None = None
+    if raw_size is not None and not isinstance(raw_size, bool):
+        try:
+            size = int(raw_size)
+        except Exception:
+            size = None
+    if size is not None and size <= 0:
+        return None, None
+    if end_off is None and start_off is not None and size is not None and size > 0:
+        end_off = start_off + size - 1
+    return start_off, end_off
+
+
+def classify_memory_address(program: Any, addr: Any) -> dict[str, Any] | None:
+    """Classify a resolved address against the program's memory map.
+
+    Returns one of four classifications:
+    - ``unmapped_address``: address is not covered by any memory block
+    - ``uninitialized_block``: block is uninitialized (e.g., ``.bss``) or ``---`` (e.g., ``__PAGEZERO``)
+    - ``non_executable_block``: initialized non-executable block (e.g., ``.rodata``, ``__cstring``, ``__got``)
+    - ``executable_unassigned``: initialized executable block
+    Returns ``None`` if the program exposes no memory map.
+    """
+    if program is None or addr is None:
+        return None
+    memory = _safe_addr_call(program, "getMemory")
+    if memory is None:
+        return None
+    has_get_block = callable(getattr(memory, "getBlock", None))
+    has_get_blocks = callable(getattr(memory, "getBlocks", None))
+    if not has_get_block and not has_get_blocks:
+        return None
+
+    addr_off = _extract_addr_offset(addr)
+    blocks = list(_safe_addr_call(memory, "getBlocks", default=()) or ()) if has_get_blocks else []
+
+    min_init: int | None = None
+    max_init: int | None = None
+    for blk in blocks:
+        has_init = callable(getattr(blk, "isInitialized", None))
+        if has_init and not bool(_safe_addr_call(blk, "isInitialized", default=True)):
+            continue
+        if _block_permissions(blk) == "---":
+            continue
+        b_start, b_end = _block_bounds(blk)
+        if b_start is not None and b_end is not None:
+            min_init = b_start if min_init is None else min(min_init, b_start)
+            max_init = b_end if max_init is None else max(max_init, b_end)
+
+    valid_range = [f"0x{min_init:x}", f"0x{max_init:x}"] if (min_init is not None and max_init is not None) else None
+
+    block = _safe_addr_call(memory, "getBlock", addr) if has_get_block else None
+    if block is None and not has_get_block and blocks:
+        for blk in blocks:
+            if callable(getattr(blk, "contains", None)) and bool(_safe_addr_call(blk, "contains", addr, default=False)):
+                block = blk
+                break
+            b_start, b_end = _block_bounds(blk)
+            if addr_off is not None and b_start is not None and b_end is not None and b_start <= addr_off <= b_end:
+                block = blk
+                break
+
+    if block is None:
+        info: dict[str, Any] = {
+            "classification": "unmapped_address",
+            "mapped": False,
+            "initialized": False,
+            "executable": False,
+            "block_name": None,
+            "permissions": None,
+            "valid_address_range": valid_range,
+        }
+        if addr_off is not None and min_init is not None and max_init is not None and valid_range is not None:
+            shifted_right = addr_off >> 4
+            if min_init <= shifted_right <= max_init:
+                info["digit_typo_candidate"] = f"0x{shifted_right:x}"
+                info["hint"] = (
+                    f"Address 0x{addr_off:x} is outside mapped memory [{valid_range[0]}, {valid_range[1]}]; "
+                    f"0x{addr_off:x} >> 4 = 0x{shifted_right:x} falls inside the valid range (possible extra hex digit typo)."
+                )
+            else:
+                img_base = _extract_addr_offset(_safe_addr_call(program, "getImageBase"))
+                if img_base is not None and img_base > 0 and addr_off < min_init:
+                    rebased = addr_off + img_base
+                    if min_init <= rebased <= max_init:
+                        info["rebased_candidate"] = f"0x{rebased:x}"
+                        info["hint"] = (
+                            f"Address 0x{addr_off:x} is outside mapped memory [{valid_range[0]}, {valid_range[1]}]; "
+                            f"adding image_base 0x{img_base:x} gives 0x{rebased:x}."
+                        )
+        return info
+
+    raw_name = _safe_addr_call(block, "getName")
+    block_name = str(raw_name) if raw_name is not None and str(raw_name) else None
+    perms = _block_permissions(block)
+    has_init = callable(getattr(block, "isInitialized", None))
+    is_init = bool(_safe_addr_call(block, "isInitialized", default=True)) if has_init else True
+    has_exec = callable(getattr(block, "isExecute", None))
+    is_exec = bool(_safe_addr_call(block, "isExecute", default=True)) if has_exec else True
+
+    if not is_init or perms == "---":
+        return {
+            "classification": "uninitialized_block",
+            "mapped": True,
+            "initialized": is_init,
+            "executable": is_exec,
+            "block_name": block_name,
+            "permissions": perms,
+            "valid_address_range": valid_range,
+        }
+    if not is_exec:
+        return {
+            "classification": "non_executable_block",
+            "mapped": True,
+            "initialized": True,
+            "executable": False,
+            "block_name": block_name,
+            "permissions": perms,
+        }
+    return {
+        "classification": "executable_unassigned",
+        "mapped": True,
+        "initialized": True,
+        "executable": True,
+        "block_name": block_name,
+        "permissions": perms,
+    }
+
+
+def raise_uncontained_address_error(mem_info: dict[str, Any] | None) -> NoReturn:
+    """Raise a SAF-48 literal-only ToolInputError for an address not in any function."""
+    cls = mem_info.get("classification") if isinstance(mem_info, dict) else None
+    if cls == "unmapped_address":
+        raise ToolInputError("地址未包含在函数中：目标地址位于未映射内存区域，请核对程序有效地址范围")
+    if cls == "uninitialized_block":
+        raise ToolInputError("地址未包含在函数中：目标地址位于未初始化或不可访问内存段")
+    if cls == "non_executable_block":
+        raise ToolInputError("地址未包含在函数中：目标地址位于非可执行内存段")
+    raise ToolInputError("地址未包含在函数中")

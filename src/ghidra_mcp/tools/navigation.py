@@ -1,5 +1,6 @@
 """内存与函数的只读导航工具。"""
 
+from bisect import bisect_right
 from collections import deque
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -11,7 +12,11 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from ghidra_mcp.tools._address import ToolInputError, parse_address as _address
+from ghidra_mcp.tools._address import (
+    ToolInputError,
+    classify_memory_address,
+    parse_address as _address,
+)
 
 from .. import memory_cache
 from ..analysis_jobs import ProgramBusyError
@@ -520,6 +525,177 @@ def _normalize_extract(extract: Any) -> tuple[frozenset[str], int, int] | None:
         raise ToolInputError("extract.max_matches 必须在 1 到 1000 之间")
     return frozenset(mnemonics), window, max_matches
 
+_OBJC_METHOD_NAME_RE = re.compile(r"^[+-]\[[^\]]+\s+[^\]]+\]$")
+_AUTO_FUNC_PREFIXES = ("FUN_", "THUNK_FUN_", "sub_", "LAB_", "DAT_", "EXT_FUN_")
+_CALL_MNEMONICS = frozenset(
+    {
+        "call",
+        "callq",
+        "calll",
+        "bl",
+        "blr",
+        "blx",
+        "blraa",
+        "blrab",
+        "blraaz",
+        "blrabz",
+        "jal",
+        "jalr",
+        "bal",
+        "bctrl",
+        "blrl",
+    }
+)
+_EXPORT_INDEX_MAX_ENTRIES = 50_000
+
+
+def _detect_symbol_source(program: Any, fn: Any) -> str:
+    fn_name = str(_call(fn, "getName", default="") or "")
+    entry = _call(fn, "getEntryPoint")
+    sym_table = _call(program, "getSymbolTable")
+    is_exported = (
+        bool(_call(sym_table, "isExternalEntryPoint", entry, default=False))
+        if (sym_table is not None and entry is not None)
+        else False
+    )
+    sym = _call(fn, "getSymbol")
+    if sym is None and sym_table is not None and entry is not None:
+        sym = _call(sym_table, "getPrimarySymbol", entry)
+    src_str = ""
+    if sym is not None:
+        is_exported = is_exported or bool(_call(sym, "isExternalEntryPoint", default=False))
+        src_str = str(_call(sym, "getSource", default="") or "").upper()
+    if is_exported:
+        return "exported"
+    if _OBJC_METHOD_NAME_RE.match(fn_name):
+        return "objc_metadata"
+    if src_str == "DEFAULT" or (
+        src_str != "USER_DEFINED" and fn_name.startswith(_AUTO_FUNC_PREFIXES)
+    ):
+        return "auto_generated"
+    return "symbol_table"
+
+
+def _build_sorted_exports(program: Any) -> list[tuple[int, str, str, str]]:
+    sym_table = _call(program, "getSymbolTable")
+    if sym_table is None:
+        return []
+    exp_iter = _call(sym_table, "getExternalEntryPointIterator")
+    if exp_iter is None:
+        return []
+    fm = _call(program, "getFunctionManager")
+    entries: list[tuple[int, str, str, str]] = []
+    try:
+        iterator = iter(exp_iter)
+    except TypeError:
+        return []
+    for _ in range(_EXPORT_INDEX_MAX_ENTRIES):
+        exp_addr = next(iterator, None)
+        if exp_addr is None:
+            break
+        if callable(getattr(exp_addr, "isMemoryAddress", None)) and not _call(
+            exp_addr, "isMemoryAddress", default=True
+        ):
+            continue
+        addr_str = str(exp_addr)
+        if addr_str.upper().startswith("EXTERNAL:"):
+            continue
+        exp_off = _parse_addr_offset(exp_addr)
+        if exp_off is None:
+            continue
+        space_obj = _call(exp_addr, "getAddressSpace")
+        space_low = str(_call(space_obj, "getName", default="") or "").lower()
+        name = ""
+        if (sym := _call(sym_table, "getPrimarySymbol", exp_addr)) is not None:
+            name = str(_call(sym, "getName", default="") or "")
+        if not name and fm is not None and (fn_at := _call(fm, "getFunctionAt", exp_addr)) is not None:
+            name = str(_call(fn_at, "getName", default="") or "")
+        if not name or name.startswith(_AUTO_FUNC_PREFIXES):
+            continue
+        entries.append((exp_off, space_low, addr_str, name))
+    entries.sort(key=lambda item: (item[0], item[1], item[3]))
+    return entries
+
+
+def _nearest_preceding_export(
+    workspace: Any, program_id: str, program: Any, req_off: int | None, space_name: str | None
+) -> dict[str, object] | None:
+    if req_off is None:
+        return None
+    mod_num = _safe_int(_call(program, "getModificationNumber")) or 0
+    cached_loader = getattr(workspace, "cached_artifact", None)
+    if callable(cached_loader):
+        env = cached_loader(
+            program_id,
+            "exported_symbols_sorted",
+            lambda: {"mod": mod_num, "entries": _build_sorted_exports(program)},
+        )
+        if not isinstance(env, dict) or env.get("mod") != mod_num:
+            fresh = {"mod": mod_num, "entries": _build_sorted_exports(program)}
+            if isinstance(env, dict):
+                env.clear()
+                env.update(fresh)
+            entries = fresh["entries"]
+        else:
+            entries = env.get("entries") or []
+    else:
+        entries = _build_sorted_exports(program)
+    if not entries:
+        return None
+    offsets = [item[0] for item in entries]
+    idx = bisect_right(offsets, req_off) - 1
+    while idx >= 0:
+        exp_off, exp_space, exp_addr_str, exp_name = entries[idx]
+        if space_name is None or not exp_space or exp_space == space_name:
+            return {
+                "name": exp_name,
+                "address": exp_addr_str,
+                "distance": req_off - exp_off,
+            }
+        idx -= 1
+    return None
+
+
+def _prev_instruction_context(
+    program: Any, resolved: Any, req_off: int | None, offset_from_entry: int | None
+) -> tuple[dict[str, object] | None, bool]:
+    if offset_from_entry == 0:
+        return None, False
+    listing = _call(program, "getListing")
+    if listing is None:
+        return None, False
+    ins = _call(listing, "getInstructionAt", resolved)
+    prev = _call(ins, "getPrevious") if ins is not None else None
+    if prev is None:
+        prev = _call(listing, "getInstructionBefore", resolved)
+    if prev is None:
+        return None, False
+    prev_addr = _call(prev, "getAddress")
+    prev_off = _parse_addr_offset(prev_addr)
+    prev_len = _safe_int(_call(prev, "getLength"))
+    if req_off is not None and prev_off is not None:
+        if prev_off >= req_off:
+            return None, False
+        if prev_len is not None and prev_len > 0 and prev_off + prev_len != req_off:
+            return None, False
+    flow = _call(prev, "getFlowType")
+    is_call = bool(_call(flow, "isCall", default=False)) if flow is not None else False
+    mnem_raw = str(_call(prev, "getMnemonicString", default="") or "").strip()
+    text = str(prev)
+    mnem_low = (mnem_raw or (text.strip().split(None, 1)[0] if text.strip() else "")).lower()
+    if not is_call:
+        is_call = mnem_low in _CALL_MNEMONICS or mnem_low.startswith("call")
+    return (
+        {
+            "address": str(prev_addr or ""),
+            "mnemonic": mnem_raw or mnem_low,
+            "text": text,
+            "flow_type": str(flow or ""),
+        },
+        is_call,
+    )
+
+
 def _function_json(fn: Any) -> dict[str, object]:
     return {
         "name": str(fn.getName()), "entry_point": str(fn.getEntryPoint()),
@@ -784,11 +960,59 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
     def function_get(program_id: str, address: str) -> dict[str, object]:
         api = workspace.get(program_id)
+        program = _call(api, "getCurrentProgram")
         resolved = _address(api, address)
         fn = api.getFunctionContaining(resolved)
         if fn is None:
-            return {"requested_address": str(resolved), "resolution": "unassigned", "function": None, "reason": "address_not_in_ghidra_function_body"}
-        return {"requested_address": str(resolved), "resolution": "contained", "function": _function_json(fn), "reason": None}
+            mem_info = classify_memory_address(program, resolved)
+            cls = mem_info.get("classification") if isinstance(mem_info, dict) else None
+            if cls == "unmapped_address":
+                res_kind, reason = "unmapped", "unmapped_address"
+            elif cls == "uninitialized_block":
+                res_kind, reason = "uninitialized", "uninitialized_memory_block"
+            elif cls == "non_executable_block":
+                res_kind, reason = "non_executable", "non_executable_memory_block"
+            else:
+                res_kind, reason = "unassigned", "address_not_in_ghidra_function_body"
+            payload: dict[str, object] = {
+                "requested_address": str(resolved),
+                "resolution": res_kind,
+                "function": None,
+                "reason": reason,
+            }
+            if mem_info is not None:
+                payload["memory"] = mem_info
+            return payload
+
+        req_off = _parse_addr_offset(resolved)
+        entry_obj = _call(fn, "getEntryPoint")
+        entry_off = _parse_addr_offset(entry_obj)
+        if req_off is not None and entry_off is not None and req_off >= entry_off:
+            offset_from_entry: int | None = req_off - entry_off
+        else:
+            span = _addr_span(resolved, entry_obj) if entry_obj is not None else None
+            offset_from_entry = span if (span is not None and span >= 0) else None
+        symbol_source = _detect_symbol_source(program, fn)
+        prev_ins, is_call_ret = _prev_instruction_context(
+            program, resolved, req_off, offset_from_entry
+        )
+        result: dict[str, object] = {
+            "requested_address": str(resolved),
+            "resolution": "contained",
+            "function": _function_json(fn),
+            "reason": None,
+            "offset_from_entry": offset_from_entry,
+            "symbol_source": symbol_source,
+            "prev_instruction": prev_ins,
+            "is_call_return_site": is_call_ret,
+        }
+        if symbol_source == "auto_generated":
+            space_obj = _call(resolved, "getAddressSpace")
+            space_name = str(_call(space_obj, "getName", default="") or "").lower() or None
+            result["nearest_preceding_export"] = _nearest_preceding_export(
+                workspace, program_id, program, req_off, space_name
+            )
+        return result
 
     def disassemble_range(
         program_id: str,
@@ -927,6 +1151,38 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         program = api.getCurrentProgram()
         listing = _call(program, "getListing")
         get_ins_at = getattr(listing, "getInstructionAt", None)
+        mem_info = classify_memory_address(program, resolved)
+        mem_cls = mem_info.get("classification") if isinstance(mem_info, dict) else None
+        if mem_cls in {"unmapped_address", "uninitialized_block"} and (
+            not callable(get_ins_at) or _call(listing, "getInstructionAt", resolved) is None
+        ):
+            early_stop = "unmapped_address" if mem_cls == "unmapped_address" else "uninitialized_memory"
+            if mem_cls == "unmapped_address":
+                early_hint = str(
+                    mem_info.get("hint")
+                    or "起始地址位于未映射内存区域，无法反汇编；请核对程序有效内存段范围。"
+                )
+            else:
+                bname = mem_info.get("block_name") or "uninitialized"
+                early_hint = f"起始地址位于未初始化或不可访问内存段（{bname}），无法反汇编。"
+            return {
+                "requested_address": str(resolved),
+                "length": eff_len,
+                "length_bytes": eff_len,
+                "max_instructions": eff_max,
+                "bytes_disassembled": 0,
+                "count": 0,
+                "instruction_count": 0,
+                "complete": False,
+                "truncated": False,
+                "stop_reason": early_stop,
+                "stopped_reason": early_stop,
+                "next_address": None,
+                "chunks": 0,
+                "memory": mem_info,
+                "hint": early_hint,
+                "instructions": [],
+            }
         start_block = _call(_call(program, "getMemory"), "getBlock", resolved)
         block_start_off = _parse_addr_offset(_call(start_block, "getStart")) if start_block is not None else None
         block_end_off = _parse_addr_offset(_call(start_block, "getEnd")) if start_block is not None else None

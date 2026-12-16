@@ -166,12 +166,24 @@ def test_navigation_tools_return_stable_json_contracts() -> None:
             "thunk": False,
         },
         "reason": None,
+        "offset_from_entry": 1,
+        "symbol_source": "symbol_table",
+        "prev_instruction": None,
+        "is_call_return_site": False,
     }
     assert tools["function_get"]("program-1", "00400020") == {
         "requested_address": "00400020",
         "resolution": "unassigned",
         "function": None,
         "reason": "address_not_in_ghidra_function_body",
+        "memory": {
+            "classification": "executable_unassigned",
+            "mapped": True,
+            "initialized": True,
+            "executable": True,
+            "block_name": ".text",
+            "permissions": "r-x",
+        },
     }
 
 

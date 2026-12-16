@@ -8,10 +8,16 @@ from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
-from ._address import parse_address as _address
+from ._address import (
+    classify_memory_address,
+    parse_address as _address,
+    raise_uncontained_address_error,
+)
 from .navigation import ToolInputError, _parse_addr_offset, unsigned_bytes
 
-_MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
+_DEFAULT_MEMORY_SEARCH_SCAN_LIMIT = 64 * 1024 * 1024
+_MEMORY_SEARCH_SCAN_LIMIT = _DEFAULT_MEMORY_SEARCH_SCAN_LIMIT
+_MEMORY_SEARCH_MIRROR_SCAN_LIMIT = 512 * 1024 * 1024
 _MEMORY_SEARCH_CHUNK_SIZE = 1024 * 1024
 _MEMORY_CACHE_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 _MEMORY_CACHE_READ_CHUNK = 4 * 1024 * 1024
@@ -44,14 +50,31 @@ def _data_type(program: Any, path: str) -> Any:
 def _data_type_json(v: Any) -> dict[str, object]:
     return {"name": str(v.getName()), "path": str(v.getPathName()), "length": int(v.getLength()), "description": str(v.getDescription())}
 
+def _effective_mirror_scan_limit() -> int:
+    if _MEMORY_SEARCH_SCAN_LIMIT != _DEFAULT_MEMORY_SEARCH_SCAN_LIMIT:
+        return _MEMORY_SEARCH_SCAN_LIMIT
+    return max(_MEMORY_SEARCH_SCAN_LIMIT, _MEMORY_SEARCH_MIRROR_SCAN_LIMIT)
+
+
 def _search_result(
     matches: list[str], *, bytes_scanned: int, truncated: bool, truncated_reason: str | None,
     scan_limit: int, total_bytes: int, next_address: str | None,
 ) -> dict[str, object]:
-    return {
-        "matches": matches, "bytes_scanned": bytes_scanned, "truncated": truncated, "truncated_reason": truncated_reason,
-        "scan_limit_bytes": scan_limit, "total_bytes": total_bytes, "next_address": next_address, "next_start_address": next_address,
+    payload: dict[str, object] = {
+        "matches": matches,
+        "bytes_scanned": bytes_scanned,
+        "truncated": truncated,
+        "truncated_reason": truncated_reason,
+        "scan_limit_bytes": scan_limit,
+        "total_bytes": total_bytes,
+        "next_address": next_address,
+        "next_start_address": next_address,
     }
+    if truncated and truncated_reason == "scan_limit":
+        payload["scan_truncated"] = True
+        payload["incomplete"] = True
+        payload["resume_start_address"] = next_address
+    return payload
 
 def _resolve_hits_from_index(db_path: Any, matches: list[str]) -> list[tuple[str | None, str | None]]:
     try:
@@ -135,7 +158,12 @@ def _resolve_functions_for_addresses(
     return resolved
 
 def _enrich_memory_search_result(payload: dict[str, object], workspace: Any, program_id: str, api: Any | None = None) -> dict[str, object]:
-    res = {**payload, "next_start_address": payload.get("next_address")}
+    next_addr = payload.get("next_address")
+    res: dict[str, object] = {**payload, "next_start_address": next_addr}
+    if res.get("truncated") is True and res.get("truncated_reason") == "scan_limit":
+        res["scan_truncated"] = True
+        res["incomplete"] = True
+        res["resume_start_address"] = next_addr
     raw = res.get("matches")
     if not isinstance(raw, list) or not raw:
         res["hits"] = []
@@ -174,10 +202,147 @@ def _matches_alignment(addr: Any, align: int | None) -> bool:
     off = _parse_addr_offset(addr)
     return off is not None and (off % align) == 0
 
+def _search_mirror_bounded(
+    mirror: Any,
+    compiled: memory_cache.BytePattern,
+    *,
+    start_address: str | None,
+    end_address: str | None,
+    max_results: int,
+    scan_limit: int,
+    align: int | None,
+) -> dict[str, object] | None:
+    with memory_cache._lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        start_space, start_val = "", None
+        if start_address is not None:
+            if (parsed_start := memory_cache._parse_address_with_space(start_address)) is None:
+                return None
+            start_space, start_val = parsed_start
+        end_space, end_val = "", None
+        if end_address is not None:
+            if (parsed_end := memory_cache._parse_address_with_space(end_address)) is None:
+                return None
+            end_space, end_val = parsed_end
+        if start_space and end_space and start_space != end_space:
+            raise ToolInputError("start_address 与 end_address 必须位于同一地址空间")
+        if start_val is not None and end_val is not None and start_val > end_val:
+            raise ToolInputError("start_address 不得大于 end_address")
+        want_space = start_space or end_space
+
+        range_blocks: list[tuple[int, int, int, Any]] = []
+        for blk in mirror.blocks:
+            if want_space and memory_cache._effective_space(blk) != want_space:
+                continue
+            if (s_val := memory_cache._parse_hex_address(blk.start_text)) is None:
+                return None
+            b_end = s_val + blk.size - 1
+            if start_val is not None and start_val > b_end:
+                continue
+            if end_val is not None and end_val < s_val:
+                continue
+            off_start = max(0, start_val - s_val) if start_val is not None else 0
+            eff_size = min(blk.size, (end_val - s_val) + 1) if end_val is not None else blk.size
+            if off_start < eff_size:
+                range_blocks.append((s_val, off_start, eff_size, blk))
+
+        results: list[str] = []
+        scanned = 0
+        total_bytes = int(getattr(mirror, "total_bytes", 0))
+        pat_len = compiled.length
+        for idx, (blk_start, offset, eff_size, meta) in enumerate(range_blocks):
+            if (rem := scan_limit - scanned) <= 0:
+                return _search_result(
+                    results,
+                    bytes_scanned=scanned,
+                    truncated=True,
+                    truncated_reason="scan_limit",
+                    scan_limit=scan_limit,
+                    total_bytes=total_bytes,
+                    next_address=memory_cache._format_hex_address(blk_start + offset, meta.start_text),
+                )
+            win_len = min(eff_size - offset, rem)
+            win_end = offset + win_len
+            base_off = meta.file_offset
+            cursor = offset
+            while (
+                found_file := (
+                    mm.find(compiled.exact, base_off + cursor, base_off + win_end)
+                    if compiled.exact is not None
+                    else memory_cache.find_byte_pattern(mm, compiled, base_off + cursor, base_off + win_end)
+                )
+            ) >= 0:
+                found = found_file - base_off
+                hit_val = blk_start + found
+                if _matches_alignment(hit_val, align):
+                    results.append(memory_cache._format_hex_address(hit_val, meta.start_text))
+                    if len(results) >= max_results:
+                        if found + 1 < eff_size:
+                            nxt: str | None = memory_cache._format_hex_address(blk_start + found + 1, meta.start_text)
+                        elif idx + 1 < len(range_blocks):
+                            ns, noff, _, nmeta = range_blocks[idx + 1]
+                            nxt = memory_cache._format_hex_address(ns + noff, nmeta.start_text)
+                        else:
+                            nxt = None
+                        return _search_result(
+                            results,
+                            bytes_scanned=scanned + min(win_len, max(0, found + 1 - offset)),
+                            truncated=nxt is not None,
+                            truncated_reason="max_results" if nxt is not None else None,
+                            scan_limit=scan_limit,
+                            total_bytes=total_bytes,
+                            next_address=nxt,
+                        )
+                cursor = found + 1
+            scanned += win_len
+            if win_end < eff_size:
+                resume = max(offset + 1, win_end - (pat_len - 1)) if win_end > offset else win_end
+                return _search_result(
+                    results,
+                    bytes_scanned=scanned,
+                    truncated=True,
+                    truncated_reason="scan_limit",
+                    scan_limit=scan_limit,
+                    total_bytes=total_bytes,
+                    next_address=memory_cache._format_hex_address(blk_start + resume, meta.start_text),
+                )
+            if scanned >= scan_limit and idx + 1 < len(range_blocks):
+                ns, noff, _, nmeta = range_blocks[idx + 1]
+                return _search_result(
+                    results,
+                    bytes_scanned=scanned,
+                    truncated=True,
+                    truncated_reason="scan_limit",
+                    scan_limit=scan_limit,
+                    total_bytes=total_bytes,
+                    next_address=memory_cache._format_hex_address(ns + noff, nmeta.start_text),
+                )
+        return _search_result(
+            results,
+            bytes_scanned=scanned,
+            truncated=False,
+            truncated_reason=None,
+            scan_limit=scan_limit,
+            total_bytes=total_bytes,
+            next_address=None,
+        )
+
+
 def _search_mirror_aligned(
     mirror: Any, compiled: memory_cache.BytePattern, *,
-    start_address: str | None, max_results: int, scan_limit: int, align: int | None,
+    start_address: str | None, end_address: str | None = None, max_results: int, scan_limit: int, align: int | None,
 ) -> dict[str, object] | None:
+    if end_address is not None:
+        return _search_mirror_bounded(
+            mirror,
+            compiled,
+            start_address=start_address,
+            end_address=end_address,
+            max_results=max_results,
+            scan_limit=scan_limit,
+            align=align,
+        )
     if align is None or align <= 1:
         return memory_cache.search_bytes_in_mirror(mirror, compiled, start_address=start_address, max_results=max_results, scan_limit=scan_limit)
     aligned: list[str] = []
@@ -218,12 +383,14 @@ def _search_mirror_aligned(
 def _find_in_buf(buf: bytes, compiled: memory_cache.BytePattern, start: int, end: int) -> int:
     return buf.find(compiled.exact, start, end) if compiled.exact is not None else memory_cache.find_byte_pattern(buf, compiled, start, end)
 
-def _block_start_offset(start_addr: Any, block_start: Any, block_end: Any) -> int | None:
-    if start_addr is None:
-        return 0
-    if _compare_address(start_addr, block_end) > 0:
+def _block_scan_bounds(start_addr: Any, end_addr: Any, block_start: Any, block_end: Any, size: int) -> tuple[int, int] | None:
+    if start_addr is not None and _compare_address(start_addr, block_end) > 0:
         return None
-    return _address_offset(start_addr, block_start) if _compare_address(start_addr, block_start) > 0 else 0
+    if end_addr is not None and _compare_address(end_addr, block_start) < 0:
+        return None
+    off = _address_offset(start_addr, block_start) if (start_addr is not None and _compare_address(start_addr, block_start) > 0) else 0
+    eff_size = (_address_offset(end_addr, block_start) + 1) if (end_addr is not None and _compare_address(end_addr, block_end) < 0) else size
+    return (off, eff_size) if off < eff_size else None
 
 def register_operation_tools(
     registry: ToolRegistry, workspace: ProgramWorkspace, analysis_jobs: Any, submit_analysis: Callable[[str], object]
@@ -241,7 +408,12 @@ def register_operation_tools(
             workspace.save(program_id)
 
     def memory_search(
-        program_id: str, hex_pattern: str, max_results: int = 100, start_address: str | None = None, align: int | None = None
+        program_id: str,
+        hex_pattern: str,
+        max_results: int = 100,
+        start_address: str | None = None,
+        align: int | None = None,
+        end_address: str | None = None,
     ) -> dict[str, object]:
         if isinstance(hex_pattern, (bytes, bytearray)):
             hex_pattern = bytes(hex_pattern).hex()
@@ -265,22 +437,82 @@ def register_operation_tools(
         if align is not None and (isinstance(align, bool) or not isinstance(align, int) or not 1 <= align <= 4096):
             raise ToolInputError("align 必须是 1 到 4096 之间的整数")
 
-        pat_len, scan_limit = compiled.length, _MEMORY_SEARCH_SCAN_LIMIT
+        norm_start: str | None = None
+        if start_address is not None:
+            if isinstance(start_address, bool):
+                raise ToolInputError("start_address 必须是有效的十六进制地址或符号")
+            if isinstance(start_address, int):
+                if start_address < 0:
+                    raise ToolInputError("start_address 不能为负数")
+                norm_start = f"0x{start_address:x}"
+            elif isinstance(start_address, str) and start_address.strip():
+                norm_start = start_address.strip()
+            else:
+                raise ToolInputError("start_address 必须是有效的十六进制地址或符号")
+
+        norm_end: str | None = None
+        if end_address is not None:
+            if isinstance(end_address, bool):
+                raise ToolInputError("end_address 必须是有效的十六进制地址或符号")
+            if isinstance(end_address, int):
+                if end_address < 0:
+                    raise ToolInputError("end_address 不能为负数")
+                norm_end = f"0x{end_address:x}"
+            elif isinstance(end_address, str) and end_address.strip():
+                norm_end = end_address.strip()
+            else:
+                raise ToolInputError("end_address 必须是有效的十六进制地址或符号")
+
+        pat_len = compiled.length
+        scan_limit = _MEMORY_SEARCH_SCAN_LIMIT
+        mirror_scan_limit = _effective_mirror_scan_limit()
         em_fn = getattr(workspace, "get_existing_memory_mirror", None)
         if callable(em_fn) and (em := em_fn(program_id)) is not None:
-            if (fast := _search_mirror_aligned(em, compiled, start_address=start_address, max_results=max_results, scan_limit=scan_limit, align=align)) is not None:
+            if (
+                fast := _search_mirror_aligned(
+                    em,
+                    compiled,
+                    start_address=norm_start,
+                    end_address=norm_end,
+                    max_results=max_results,
+                    scan_limit=mirror_scan_limit,
+                    align=align,
+                )
+            ) is not None:
                 return _enrich_memory_search_result(fast, workspace, program_id)
         from ..server import in_busy_bypass
         if in_busy_bypass():
             raise ProgramBusyError(f"program_busy：程序 {program_id} 正在分析且内存镜像不可用或无法在镜像中完成检索；请等待分析完成后重试")
 
         api = workspace.get(program_id)
-        start_addr = _address(api, start_address) if start_address is not None else None
+        try:
+            start_addr = _address(api, norm_start) if norm_start is not None else None
+        except ToolInputError as err:
+            raise ToolInputError("start_address 无法解析为有效地址") from err
+        try:
+            end_addr = _address(api, norm_end) if norm_end is not None else None
+        except ToolInputError as err:
+            raise ToolInputError("end_address 无法解析为有效地址") from err
+        if start_addr is not None and end_addr is not None and _compare_address(start_addr, end_addr) > 0:
+            raise ToolInputError("start_address 不得大于 end_address")
+
+        resolved_start_str = str(start_addr) if start_addr is not None else None
+        resolved_end_str = str(end_addr) if end_addr is not None else None
         blocks = [b for b in api.getCurrentProgram().getMemory().getBlocks() if b.isInitialized() and int(b.getSize()) > 0]
         total_bytes = sum(int(b.getSize()) for b in blocks)
         mg = getattr(workspace, "get_memory_mirror", None)
         if callable(mg) and (mirror := mg(program_id, api, blocks, unsigned_bytes)) is not None:
-            if (mr := _search_mirror_aligned(mirror, compiled, start_address=start_address, max_results=max_results, scan_limit=scan_limit, align=align)) is not None:
+            if (
+                mr := _search_mirror_aligned(
+                    mirror,
+                    compiled,
+                    start_address=resolved_start_str,
+                    end_address=resolved_end_str,
+                    max_results=max_results,
+                    scan_limit=mirror_scan_limit,
+                    align=align,
+                )
+            ) is not None:
                 return _enrich_memory_search_result(mr, workspace, program_id, api=api)
 
         results: list[str] = []
@@ -292,8 +524,8 @@ def register_operation_tools(
                 workspace, program_id, api=api,
             )
 
-        def _max_reply(bstart: Any, next_blk: Any | None, size: int, found_abs: int, so_far: int) -> dict[str, object]:
-            na = str(bstart.add(found_abs + 1)) if found_abs + 1 < size else (str(next_blk) if next_blk is not None else None)
+        def _max_reply(bstart: Any, next_blk: Any | None, eff_size: int, found_abs: int, so_far: int) -> dict[str, object]:
+            na = str(bstart.add(found_abs + 1)) if found_abs + 1 < eff_size else (str(next_blk) if next_blk is not None else None)
             return _finish(so_far, na is not None, "max_results" if na is not None else None, na)
 
         cached_loader = getattr(workspace, "cached_artifact", None)
@@ -311,40 +543,45 @@ def register_operation_tools(
                 return tuple(loaded)
 
             cached_blocks = cached_loader(program_id, "memory_blocks_bytes", _load_blocks)
-            for idx, (bstart, bend, size, data) in enumerate(cached_blocks):
-                if (off := _block_start_offset(start_addr, bstart, bend)) is None:
-                    continue
+            active_cached = []
+            for bstart, bend, size, data in cached_blocks:
+                if (bounds := _block_scan_bounds(start_addr, end_addr, bstart, bend, size)) is not None:
+                    active_cached.append((bstart, bounds[0], bounds[1], data))
+            for idx, (bstart, off, eff_size, data) in enumerate(active_cached):
                 if (rem := scan_limit - scanned) <= 0:
                     return _finish(scanned, True, "scan_limit", str(bstart.add(off)))
-                wlen = min(size - off, rem)
+                wlen = min(eff_size - off, rem)
                 wend, cur = off + wlen, off
-                next_blk = cached_blocks[idx + 1][0] if idx + 1 < len(cached_blocks) else None
+                next_blk = active_cached[idx + 1][0].add(active_cached[idx + 1][1]) if idx + 1 < len(active_cached) else None
                 while (found := _find_in_buf(data, compiled, cur, wend)) >= 0:
                     ha = bstart.add(found)
                     if _matches_alignment(ha, align):
                         results.append(str(ha))
                         if len(results) >= max_results:
-                            return _max_reply(bstart, next_blk, size, found, scanned + min(wlen, max(0, found + 1 - off)))
+                            return _max_reply(bstart, next_blk, eff_size, found, scanned + min(wlen, max(0, found + 1 - off)))
                     cur = found + 1
                 scanned += wlen
-                if wend < size:
+                if wend < eff_size:
                     resume = max(off + 1, wend - (pat_len - 1)) if wend > off else wend
                     return _finish(scanned, True, "scan_limit", str(bstart.add(resume)))
                 if scanned >= scan_limit and next_blk is not None:
                     return _finish(scanned, True, "scan_limit", str(next_blk))
             return _finish(scanned, False, None, None)
 
-        for idx, block in enumerate(blocks):
+        active_blocks = []
+        for block in blocks:
             size, bstart = int(block.getSize()), block.getStart()
-            if (off := _block_start_offset(start_addr, bstart, bstart.add(size - 1))) is None:
-                continue
-            next_blk = blocks[idx + 1].getStart() if idx + 1 < len(blocks) else None
+            if (bounds := _block_scan_bounds(start_addr, end_addr, bstart, bstart.add(size - 1), size)) is not None:
+                active_blocks.append((bstart, bounds[0], bounds[1]))
+
+        for idx, (bstart, off, eff_size) in enumerate(active_blocks):
+            next_blk = active_blocks[idx + 1][0].add(active_blocks[idx + 1][1]) if idx + 1 < len(active_blocks) else None
             init_off, carry = off, b""
-            while off < size:
+            while off < eff_size:
                 if scanned >= scan_limit:
                     resume = max(init_off + 1, off - (pat_len - 1)) if off > init_off else off
                     return _finish(scanned, True, "scan_limit", str(bstart.add(resume)))
-                length = min(chunk_size, size - off, scan_limit - scanned)
+                length = min(chunk_size, eff_size - off, scan_limit - scanned)
                 data = carry + unsigned_bytes(api.getBytes(bstart.add(off), length))
                 cur = 0
                 while (found := _find_in_buf(data, compiled, cur, len(data))) >= 0:
@@ -353,7 +590,7 @@ def register_operation_tools(
                     if _matches_alignment(ha, align):
                         results.append(str(ha))
                         if len(results) >= max_results:
-                            return _max_reply(bstart, next_blk, size, abs_pos, scanned + min(length, max(0, abs_pos + 1 - off)))
+                            return _max_reply(bstart, next_blk, eff_size, abs_pos, scanned + min(length, max(0, abs_pos + 1 - off)))
                     cur = found + 1
                 carry = data[-(pat_len - 1) :] if pat_len > 1 else b""
                 off += length
@@ -427,10 +664,12 @@ def register_operation_tools(
         if not 1 <= len(addresses) <= 500:
             raise ToolInputError("addresses 必须包含 1 到 500 个函数内地址")
         api, functions = workspace.get(program_id), {}
+        program = api.getCurrentProgram()
         for text in addresses:
-            fn = api.getFunctionContaining(_address(api, text))
+            resolved_addr = _address(api, text)
+            fn = api.getFunctionContaining(resolved_addr)
             if fn is None:
-                raise ToolInputError(f"地址未包含在函数中：{text}")
+                raise_uncontained_address_error(classify_memory_address(program, resolved_addr))
             functions[str(fn.getEntryPoint())] = fn
         try:
             outcome = workspace.run_analyzer(program_id, analyzer, list(functions.values()), timeout_seconds=timeout_seconds)
@@ -464,9 +703,12 @@ def register_operation_tools(
         if not normalized:
             raise ToolInputError("name 不得为空")
         api = workspace.get(program_id)
-        fn = api.getFunctionContaining(_address(api, address))
+        resolved_addr = _address(api, address)
+        fn = api.getFunctionContaining(resolved_addr)
         if fn is None:
-            raise ToolInputError(f"地址未包含在函数中：{address}")
+            raise_uncontained_address_error(
+                classify_memory_address(api.getCurrentProgram(), resolved_addr)
+            )
         with program_transaction(
             api.getCurrentProgram(), "Update function tag",
             persist=lambda: _save_with_options(program_id, preserve_search_index=True, preserve_memory_mirror=True, preserve_decompilers=True, preserve_decompile_cache=True),
@@ -491,7 +733,7 @@ def register_operation_tools(
         return {"address": str(resolved), "type": kind, "category": category, "comment": comment}
 
     for name, summary, io, when, fn, kw in (
-        ("memory_search", "在已初始化内存中搜索字节模式（支持精确字节与 ?? 通配符）。", "输入程序会话、hex_pattern、max_results、可选 start_address 与 align；返回 matches/hits、bytes_scanned、truncated 及 next_address；只读。", "按机器码、常量或签名定位地址；大程序截断时用 next_address 续扫。", memory_search, {"contract_version": 2}),
+        ("memory_search", "在已初始化内存中搜索字节模式（支持精确字节与 ?? 通配符）。", "输入程序会话、hex_pattern、max_results、可选 start_address、end_address 与 align；优先使用 mmap MemoryMirror 快速扫描，返回 matches/hits、bytes_scanned、truncated、next_address（达到 scan_limit 时显式返回 scan_truncated=True、incomplete=True 与 resume_start_address）；只读。", "按机器码、常量或签名定位地址；支持 start_address/end_address 限定范围，大程序截断时用 resume_start_address 续扫。", memory_search, {"contract_version": 2}),
         ("analysis_start", "为已打开程序启动持久化异步自动分析。", "输入程序会话、profile（turbo/fast/full，默认 fast）与可选 analyzers；快速返回任务状态字段；异步运行。", "补分析、重分析或从 fast 升级到 full 时调用；随后用 analysis_status 轮询。", analysis_start, {"contract_version": 3, "execution_lane": "control"}),
         ("analysis_status", "读取持久化异步分析任务状态。", "输入可选 analysis_job_id 或 program_id；返回安全状态字段、progress 与 log_tail；只读且不进 Ghidra worker。", "program_open(analyze=true) 或 analysis_start 后轮询状态。", analysis_status, {"contract_version": 3, "execution_lane": "control"}),
         ("analysis_cancel", "协作式取消持久化异步分析任务。", "输入 analysis_job_id 与可选 force；返回取消后的任务状态字段。", "不再需要分析或准备关闭程序时调用。", analysis_cancel, {"contract_version": 2, "execution_lane": "control"}),

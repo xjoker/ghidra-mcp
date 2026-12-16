@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import sys
-from typing import Any
+from time import monotonic
+from typing import Any, Callable
 import zlib
 
 _MAX_BACKWARD_STEPS = 16
@@ -88,12 +90,182 @@ def _get_mnemonic(instr: Any) -> str:
     return (text.split(None, 1)[0].lower() if (text := str(instr).strip()) else "")
 
 
+_DIRECT_SYSCALL_PATTERNS: dict[str, tuple[tuple[tuple[bytes, int], ...], tuple[tuple[bytes, int], ...]]] = {
+    # (little_endian_patterns, big_endian_patterns), each item is (bytes_pattern, alignment)
+    "aarch64": (((b"\x01\x00\x00\xd4", 4),), ((b"\xd4\x00\x00\x01", 4),)),
+    "arm": (((b"\x00\x00\x00\xef", 4), (b"\x00\xdf", 2)), ((b"\xef\x00\x00\x00", 4), (b"\xdf\x00", 2))),
+    "x86_64": (((b"\x0f\x05", 1),), ((b"\x0f\x05", 1),)),
+    "x86": (((b"\xcd\x80", 1),), ((b"\xcd\x80", 1),)),
+}
+_CANCEL_CHECK_INTERVAL = 64
+
+
+def _is_big_endian(program: Any) -> bool:
+    if callable(lang_fn := getattr(program, "getLanguage", None)):
+        try:
+            lang = lang_fn()
+            if lang is not None and callable(be_fn := getattr(lang, "isBigEndian", None)):
+                return bool(be_fn())
+        except Exception:
+            pass
+    if callable(lid_fn := getattr(program, "getLanguageID", None)):
+        try:
+            return ":be:" in str(lid_fn()).lower()
+        except Exception:
+            pass
+    return False
+
+
+def _addr_to_int(addr: Any) -> int | None:
+    if addr is None or isinstance(addr, bool):
+        return None
+    if isinstance(addr, int):
+        return addr if addr >= 0 else None
+    if callable(off_fn := getattr(addr, "getOffset", None)):
+        try:
+            off = int(off_fn())
+            return off if off >= 0 else None
+        except Exception:
+            pass
+    text = str(addr).strip()
+    if "::" in text:
+        text = text.rsplit("::", 1)[-1].strip()
+    elif ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    try:
+        off = int(text, 16) if text else -1
+        return off if off >= 0 else None
+    except ValueError:
+        return None
+
+
+def _is_memory_addr(addr: Any) -> bool:
+    if addr is None:
+        return False
+    if callable(is_mem := getattr(addr, "isMemoryAddress", None)):
+        try:
+            return bool(is_mem())
+        except Exception:
+            pass
+    if callable(is_ext := getattr(addr, "isExternalAddress", None)):
+        try:
+            return not bool(is_ext())
+        except Exception:
+            pass
+    return not str(addr).strip().upper().startswith("EXTERNAL:")
+
+
+def _make_program_address(program: Any, offset: int) -> Any | None:
+    if callable(get_factory := getattr(program, "getAddressFactory", None)):
+        try:
+            factory = get_factory()
+            space = factory.getDefaultAddressSpace() if factory is not None else None
+            if space is not None and callable(get_addr := getattr(space, "getAddress", None)):
+                jpype = sys.modules.get("jpype")
+                arg: Any = offset
+                if jpype is not None:
+                    try:
+                        if jpype.isJVMStarted():
+                            arg = jpype.JLong(offset)
+                    except Exception:
+                        arg = offset
+                try:
+                    return get_addr(arg)
+                except Exception:
+                    return get_addr(offset)
+        except Exception:
+            pass
+    if callable(to_addr := getattr(program, "toAddr", None)):
+        for fmt in (f"0x{offset:x}", f"{offset:x}", offset):
+            try:
+                if (resolved := to_addr(fmt)) is not None:
+                    return resolved
+            except Exception:
+                continue
+    return None
+
+
+def _sandbox_deadline_and_cancelled() -> tuple[float | None, bool]:
+    mod = sys.modules.get("ghidra_mcp.code_sandbox")
+    if mod is None:
+        return None, False
+    dl: float | None = None
+    if callable(get_dl := getattr(mod, "current_sandbox_deadline", None)):
+        try:
+            raw = get_dl()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                dl = float(raw)
+        except Exception:
+            pass
+    cancelled = False
+    if callable(is_cancel := getattr(mod, "is_sandbox_cancelled", None)):
+        try:
+            cancelled = bool(is_cancel())
+        except Exception:
+            pass
+    return dl, cancelled
+
+
+def _make_cancel_checker(
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
+    monitor: Any | None = None,
+    deadline: float | None = None,
+) -> tuple[Callable[[], tuple[bool, bool]], float | None]:
+    """Return (check_fn -> (cancelled, timed_out), effective_deadline)."""
+    sb_dl, _ = _sandbox_deadline_and_cancelled()
+    deadlines = [d for d in (deadline, sb_dl) if d is not None]
+    eff_dl = min(deadlines) if deadlines else None
+
+    def _check() -> tuple[bool, bool]:
+        if is_cancelled is not None:
+            try:
+                if is_cancelled():
+                    return True, eff_dl is not None and monotonic() >= eff_dl
+            except Exception:
+                pass
+        if monitor is not None and callable(mon_c := getattr(monitor, "isCancelled", None)):
+            try:
+                if mon_c():
+                    return True, eff_dl is not None and monotonic() >= eff_dl
+            except Exception:
+                pass
+        cur_dl, sb_c = _sandbox_deadline_and_cancelled()
+        active_dl = min(eff_dl, cur_dl) if (eff_dl is not None and cur_dl is not None) else (eff_dl or cur_dl)
+        if active_dl is not None and monotonic() >= active_dl:
+            return True, True
+        if sb_c:
+            return True, False
+        return False, False
+
+    return _check, eff_dl
+
+
+def _build_symbolic_monitor(monitor: Any | None, deadline: float | None) -> Any:
+    if monitor is not None:
+        return monitor
+    if deadline is not None:
+        remaining = max(1, int(math.ceil(deadline - monotonic())))
+        try:
+            from java.util.concurrent import TimeUnit  # type: ignore[import-not-found]
+            from ghidra.util.task import TimeoutTaskMonitor  # type: ignore[import-not-found]
+
+            return TimeoutTaskMonitor.timeoutIn(remaining, TimeUnit.SECONDS)
+        except Exception:
+            pass
+    from ghidra.util.task import TaskMonitor  # type: ignore[import-not-found]
+
+    return TaskMonitor.DUMMY
+
+
 def _get_operands(instr: Any) -> list[str]:
     num_fn, rep_fn = getattr(instr, "getNumOperands", None), getattr(instr, "getDefaultOperandRepresentation", None)
     if callable(num_fn) and callable(rep_fn):
         try:
             return [str(rep_fn(i)).strip() for i in range(int(num_fn()))]
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     parts = str(instr).strip().split(None, 1)
     return [p.strip() for p in parts[1].split(",") if p.strip()] if len(parts) >= 2 else []
@@ -112,19 +284,30 @@ def _norm_sym(name: str) -> str:
     return name.strip().rsplit("::", 1)[-1].split("@", 1)[0].lower()
 
 
-def _is_wrapper_call_instruction(program: Any, arch: str, instr: Any) -> bool:
+def _is_wrapper_call_instruction(
+    program: Any, arch: str, instr: Any, *, wrapper_target_strs: frozenset[str] | None = None
+) -> bool:
     if (spec := _ARCH_SPECS.get(arch)) is None or _get_mnemonic(instr) not in spec["call_mnemonics"]:
         return False
-    fm = program.getFunctionManager() if callable(getattr(program, "getFunctionManager", None)) else None
-    st = program.getSymbolTable() if callable(getattr(program, "getSymbolTable", None)) else None
     if callable(flows_fn := getattr(instr, "getFlows", None)):
         try:
-            for target in flows_fn() or ():
-                for obj in (fm.getFunctionAt(target) if fm else None, st.getPrimarySymbol(target) if st else None):
-                    if obj is not None and _norm_sym(str(obj.getName())) in _SYSCALL_WRAPPER_NAMES:
+            flows = list(flows_fn() or ())
+        except Exception:
+            flows = []
+        if flows:
+            if wrapper_target_strs:
+                for target in flows:
+                    if str(target) in wrapper_target_strs:
                         return True
-        except Exception:  # noqa: BLE001
-            pass
+            fm = program.getFunctionManager() if callable(getattr(program, "getFunctionManager", None)) else None
+            st = program.getSymbolTable() if callable(getattr(program, "getSymbolTable", None)) else None
+            try:
+                for target in flows:
+                    for obj in (fm.getFunctionAt(target) if fm else None, st.getPrimarySymbol(target) if st else None):
+                        if obj is not None and _norm_sym(str(obj.getName())) in _SYSCALL_WRAPPER_NAMES:
+                            return True
+            except Exception:
+                pass
     return any(_norm_sym(op) in _SYSCALL_WRAPPER_NAMES for op in _get_operands(instr))
 
 
@@ -138,7 +321,7 @@ def _function_at_instruction(program: Any, instr: Any) -> Any | None:
             try:
                 if (fn := fn_getter(addr)) is not None:
                     return fn
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
     return None
 
@@ -149,32 +332,43 @@ def _is_jvm_active() -> bool:
         try:
             import jpype as _jpype  # type: ignore[import-not-found]
             jpype = _jpype
-        except Exception:  # noqa: BLE001
+        except Exception:
             return False
     try:
         return bool(jpype.isJVMStarted())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
-def _resolve_via_symbolic_propagator(program: Any, func: Any, instr: Any, reg_names: tuple[str, ...], cache: dict[str, Any]) -> int | None:
+def _resolve_via_symbolic_propagator(
+    program: Any,
+    func: Any,
+    instr: Any,
+    reg_names: tuple[str, ...],
+    cache: dict[str, Any],
+    *,
+    monitor: Any | None = None,
+    deadline: float | None = None,
+) -> int | None:
     if not reg_names or func is None or not _is_jvm_active():
         return None
     try:
         from ghidra.program.util import ContextEvaluatorAdapter, SymbolicPropogator  # type: ignore[import-not-found]
-        from ghidra.util.task import TaskMonitor  # type: ignore[import-not-found]
 
         entry = func.getEntryPoint()
         if (sym_eval := cache.get(str(entry))) is None:
+            active_monitor = _build_symbolic_monitor(monitor, deadline)
             sym_eval = SymbolicPropogator(program)
-            sym_eval.flowConstants(entry, func.getBody(), ContextEvaluatorAdapter(), True, TaskMonitor.DUMMY)
+            sym_eval.flowConstants(entry, func.getBody(), ContextEvaluatorAdapter(), True, active_monitor)
+            if callable(is_c := getattr(active_monitor, "isCancelled", None)) and is_c():
+                return None
             cache[str(entry)] = sym_eval
         addr = instr.getAddress()
         for reg_name in reg_names:
             reg = program.getRegister(reg_name)
             if reg is not None and (val := sym_eval.getRegisterValue(addr, reg)) is not None and not val.isRegisterRelativeValue():
                 return int(val.getValue())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     return None
 
@@ -184,7 +378,7 @@ def _is_control_flow_barrier(instr: Any) -> bool:
         try:
             if (flow := flow_fn()) is not None and any(callable(p := getattr(flow, n, None)) and p() for n in ("isCall", "isJump", "isTerminal", "isConditional")):
                 return True
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     mnem = _get_mnemonic(instr)
     return mnem in _BARRIER_MNEMONICS or mnem.startswith("b.")
@@ -195,7 +389,7 @@ def _same_function(program: Any, func: Any | None, instr: Any) -> bool:
         return True
     try:
         return str(other.getEntryPoint()) == str(func.getEntryPoint())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return str(other.getName()) == str(func.getName())
 
 
@@ -251,31 +445,496 @@ def _resolve_via_backward_scan(program: Any, func: Any | None, instr: Any, arch:
     return None
 
 
-def resolve_syscalls(program: Any, *, contains: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, object]:
-    """Scan decoded instructions for Linux syscalls and resolve syscall numbers."""
+def _executable_ranges(program: Any) -> set[tuple[int, int]] | None:
+    if not callable(get_mem := getattr(program, "getMemory", None)):
+        return None
+    try:
+        memory = get_mem()
+        if memory is None or not callable(get_blocks := getattr(memory, "getBlocks", None)):
+            return None
+        blocks = list(get_blocks() or ())
+    except Exception:
+        return None
+    if not blocks:
+        return None
+    ranges: set[tuple[int, int]] = set()
+    saw_exec_attr = False
+    for blk in blocks:
+        try:
+            if callable(is_init := getattr(blk, "isInitialized", None)) and not is_init():
+                continue
+            if callable(is_exec := getattr(blk, "isExecute", None)):
+                saw_exec_attr = True
+                if not is_exec():
+                    continue
+            start_off = _addr_to_int(blk.getStart()) if callable(getattr(blk, "getStart", None)) else None
+            size = int(blk.getSize()) if callable(getattr(blk, "getSize", None)) else 0
+            if start_off is not None and size > 0:
+                ranges.add((start_off, size))
+        except Exception:
+            continue
+    return ranges if (ranges or saw_exec_attr) else None
+
+
+def _find_wrapper_target_addresses(program: Any) -> list[Any]:
+    """Resolve _SYSCALL_WRAPPER_NAMES once upfront via SymbolTable / FunctionManager / ExternalManager."""
+    found: dict[str, Any] = {}
+    fm = program.getFunctionManager() if callable(getattr(program, "getFunctionManager", None)) else None
+    st = program.getSymbolTable() if callable(getattr(program, "getSymbolTable", None)) else None
+    ext_mgr = program.getExternalManager() if callable(getattr(program, "getExternalManager", None)) else None
+
+    def _add_addr(addr: Any) -> None:
+        if addr is not None:
+            found.setdefault(str(addr), addr)
+
+    def _add_function_and_thunks(fn: Any) -> None:
+        if fn is None:
+            return
+        if callable(get_ep := getattr(fn, "getEntryPoint", None)):
+            try:
+                _add_addr(get_ep())
+            except Exception:
+                pass
+        if callable(get_thunks := getattr(fn, "getFunctionThunkAddresses", None)):
+            try:
+                thunks = get_thunks(True)
+            except TypeError:
+                try:
+                    thunks = get_thunks()
+                except Exception:
+                    thunks = None
+            except Exception:
+                thunks = None
+            for thunk_addr in thunks or ():
+                _add_addr(thunk_addr)
+
+    if st is not None:
+        for name in _SYSCALL_WRAPPER_NAMES:
+            for method in ("getGlobalSymbols", "getSymbols"):
+                if callable(getter := getattr(st, method, None)):
+                    try:
+                        for sym in getter(name) or ():
+                            if callable(ga := getattr(sym, "getAddress", None)):
+                                _add_addr(ga())
+                    except Exception:
+                        pass
+        if callable(get_ext_syms := getattr(st, "getExternalSymbols", None)):
+            try:
+                for sym in get_ext_syms() or ():
+                    if callable(gn := getattr(sym, "getName", None)) and _norm_sym(str(gn())) in _SYSCALL_WRAPPER_NAMES:
+                        if callable(ga := getattr(sym, "getAddress", None)):
+                            _add_addr(ga())
+            except Exception:
+                pass
+
+    if fm is not None:
+        for addr in list(found.values()):
+            if callable(get_fn_at := getattr(fm, "getFunctionAt", None)):
+                try:
+                    _add_function_and_thunks(get_fn_at(addr))
+                except Exception:
+                    pass
+        if callable(get_ext_fns := getattr(fm, "getExternalFunctions", None)):
+            try:
+                for fn in get_ext_fns() or ():
+                    if callable(gn := getattr(fn, "getName", None)) and _norm_sym(str(gn())) in _SYSCALL_WRAPPER_NAMES:
+                        _add_function_and_thunks(fn)
+            except Exception:
+                pass
+
+    if ext_mgr is not None and callable(get_locs := getattr(ext_mgr, "getExternalLocations", None)):
+        for name in _SYSCALL_WRAPPER_NAMES:
+            try:
+                locs = list(get_locs(None, name) or ())
+            except Exception:
+                locs = []
+            for loc in locs:
+                if callable(gf := getattr(loc, "getFunction", None)):
+                    try:
+                        _add_function_and_thunks(gf())
+                    except Exception:
+                        pass
+                for method in ("getAddress", "getExternalSpaceAddress"):
+                    if callable(ga := getattr(loc, method, None)):
+                        try:
+                            _add_addr(ga())
+                        except Exception:
+                            pass
+
+    return list(found.values())
+
+
+def _scan_mirror_direct_syscall_pcs(
+    mirror: Any,
+    arch: str,
+    *,
+    big_endian: bool,
+    exec_ranges: set[tuple[int, int]] | None,
+    cancel_check: Callable[[], tuple[bool, bool]],
+) -> tuple[list[int], bool, bool] | None:
+    """Pre-filter direct syscall instruction PCs via fast mmap find()."""
+    from . import memory_cache
+
+    pattern_pair = _DIRECT_SYSCALL_PATTERNS.get(arch)
+    if pattern_pair is None:
+        return None
+    patterns = pattern_pair[1] if big_endian else pattern_pair[0]
+    with memory_cache._lease_mapping(mirror) as mm:
+        if mm is None:
+            return None
+        blocks = list(getattr(mirror, "blocks", ()) or ())
+        has_non_overlay = any(not memory_cache._is_overlay_block(b) and b.size > 0 for b in blocks)
+        sorted_ranges = sorted(exec_ranges) if exec_ranges is not None else None
+        pcs: set[int] = set()
+        cancelled = timed_out = False
+        hits_seen = 0
+
+        for blk in blocks:
+            if cancelled:
+                break
+            if blk.size <= 0 or (has_non_overlay and memory_cache._is_overlay_block(blk)):
+                continue
+            blk_start = memory_cache._parse_hex_address(blk.start_text)
+            if blk_start is None:
+                continue
+            blk_end_excl = blk_start + blk.size
+            if sorted_ranges is None:
+                segments = [(blk_start, blk_end_excl)]
+            else:
+                segments = []
+                for r_lo, r_size in sorted_ranges:
+                    r_hi_excl = r_lo + r_size
+                    if r_hi_excl <= blk_start:
+                        continue
+                    if r_lo >= blk_end_excl:
+                        break
+                    lo, hi = max(blk_start, r_lo), min(blk_end_excl, r_hi_excl)
+                    if lo < hi:
+                        segments.append((lo, hi))
+            for seg_lo, seg_hi_excl in segments:
+                if cancelled:
+                    break
+                fs = blk.file_offset + (seg_lo - blk_start)
+                fe = blk.file_offset + (seg_hi_excl - blk_start)
+                for pat, align in patterns:
+                    cursor = fs
+                    while (pos := mm.find(pat, cursor, fe)) >= 0:
+                        pc = seg_lo + (pos - fs)
+                        if align <= 1 or (pc % align) == 0:
+                            pcs.add(pc)
+                        cursor = pos + 1
+                        hits_seen += 1
+                        if (hits_seen & (_CANCEL_CHECK_INTERVAL - 1)) == 0:
+                            cancelled, timed_out = cancel_check()
+                            if cancelled:
+                                break
+                    if cancelled:
+                        break
+        return sorted(pcs), cancelled, timed_out
+
+
+def _collect_wrapper_callers(
+    program: Any,
+    arch: str,
+    wrapper_addrs: list[Any],
+    *,
+    mirror: Any | None,
+    exec_ranges: set[tuple[int, int]] | None,
+    xref_cache_handle: Any | None,
+    cancel_check: Callable[[], tuple[bool, bool]],
+    deadline: float | None,
+) -> tuple[list[Any], set[int], bool, bool]:
+    """Query ReferenceManager + xref_cache + ARM64 mirror scan for callers of syscall wrappers."""
+    from . import arm64_imm
+
+    caller_addrs: list[Any] = []
+    caller_pcs: set[int] = set()
+    ref_mgr = program.getReferenceManager() if callable(getattr(program, "getReferenceManager", None)) else None
+    cancelled = timed_out = False
+
+    for idx, target in enumerate(wrapper_addrs):
+        if idx > 0 and (idx & 7) == 0:
+            cancelled, timed_out = cancel_check()
+            if cancelled:
+                break
+        if ref_mgr is not None and callable(get_refs := getattr(ref_mgr, "getReferencesTo", None)):
+            try:
+                for ref in get_refs(target) or ():
+                    if callable(get_from := getattr(ref, "getFromAddress", None)):
+                        if (fa := get_from()) is not None:
+                            caller_addrs.append(fa)
+            except Exception:
+                pass
+        target_off = _addr_to_int(target)
+        if target_off is None:
+            continue
+        if xref_cache_handle is not None:
+            try:
+                for edge in xref_cache_handle.query_to(target_off, limit=2000) or ():
+                    from_off = int(edge.from_addr if hasattr(edge, "from_addr") else edge[0])
+                    caller_pcs.add(from_off)
+            except Exception:
+                pass
+        if mirror is not None and arch == "aarch64" and _is_memory_addr(target):
+            budget = 2.0
+            if deadline is not None:
+                rem = deadline - monotonic()
+                if rem <= 0:
+                    cancelled, timed_out = True, True
+                    break
+                budget = min(budget, max(0.05, rem))
+            try:
+                scan_res = arm64_imm.scan_mirror_arm64_exec_refs_bounded(
+                    mirror, target_off, exec_ranges=exec_ranges, limit=1000, budget_seconds=budget
+                )
+            except Exception:
+                scan_res = None
+            if scan_res is not None:
+                refs, meta = scan_res
+                for ref in refs:
+                    if (from_off := _addr_to_int(ref.get("from"))) is not None:
+                        caller_pcs.add(from_off)
+                if meta.get("timed_out"):
+                    cancelled, timed_out = cancel_check()
+                    if cancelled:
+                        break
+
+    return caller_addrs, caller_pcs, cancelled, timed_out
+
+
+def _build_syscall_item(
+    program: Any,
+    arch: str,
+    spec: dict[str, Any],
+    instr: Any,
+    is_wrapper: bool,
+    sym_cache: dict[str, Any],
+    *,
+    monitor: Any | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    func = _function_at_instruction(program, instr)
+    reg_names = spec["wrapper_regs" if is_wrapper else "direct_regs"]
+    aliases = spec["wrapper_aliases" if is_wrapper else "direct_aliases"]
+    number = _resolve_via_symbolic_propagator(
+        program, func, instr, reg_names, sym_cache, monitor=monitor, deadline=deadline
+    )
+    if number is None:
+        number = _resolve_via_backward_scan(program, func, instr, arch, aliases, via_wrapper=is_wrapper)
+    meta = lookup_syscall(arch, number) if number is not None else None
+    return {
+        "address": str(instr.getAddress()),
+        "function": str(func.getName()) if func is not None else None,
+        "instruction": str(instr),
+        "via_wrapper": is_wrapper,
+        "number": number,
+        "name": meta["name"] if meta else None,
+        "category": meta["category"] if meta else None,
+        "confidence": "exact" if number is not None else "unresolved",
+    }
+
+
+def collect_linux_syscalls(
+    program: Any,
+    *,
+    mirror: Any | None = None,
+    xref_cache_handle: Any | None = None,
+    monitor: Any | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Collect the full syscall catalog for a program, using mmap pre-filtering & cooperative cancellation."""
     arch = detect_arch(program)
     if (spec := _ARCH_SPECS.get(arch)) is None:
-        return {"arch": arch, "total": 0, "offset": offset, "next_offset": None, "items": []}
-    sym_cache, matched = {}, []
-    needle = contains.strip().lower() if isinstance(contains, str) and contains.strip() else None
-    for instr in program.getListing().getInstructions(True):
+        return {"arch": arch, "items": [], "cancelled": False, "timed_out": False, "incomplete": False}
+
+    cancel_check, eff_deadline = _make_cancel_checker(
+        is_cancelled=is_cancelled, monitor=monitor, deadline=deadline
+    )
+    cancelled, timed_out = cancel_check()
+    if cancelled:
+        return {"arch": arch, "items": [], "cancelled": True, "timed_out": timed_out, "incomplete": True}
+
+    listing = program.getListing() if callable(getattr(program, "getListing", None)) else None
+    get_ins_at = getattr(listing, "getInstructionAt", None) if listing is not None else None
+    sym_cache: dict[str, Any] = {}
+    items: list[dict[str, Any]] = []
+
+    wrapper_addrs = _find_wrapper_target_addresses(program)
+    wrapper_addr_strs = frozenset(str(a) for a in wrapper_addrs)
+    exec_ranges = _executable_ranges(program) if mirror is not None else None
+
+    if mirror is not None and callable(get_ins_at):
+        scan_out = _scan_mirror_direct_syscall_pcs(
+            mirror,
+            arch,
+            big_endian=_is_big_endian(program),
+            exec_ranges=exec_ranges,
+            cancel_check=cancel_check,
+        )
+        if scan_out is not None:
+            direct_pcs, cancelled, timed_out = scan_out
+            candidates_by_addr: dict[str, tuple[int, Any, bool]] = {}
+
+            def _register_candidate(addr_obj: Any, is_wrapper: bool) -> None:
+                if addr_obj is None:
+                    return
+                addr_str = str(addr_obj)
+                if addr_str in candidates_by_addr and not candidates_by_addr[addr_str][2]:
+                    return
+                try:
+                    instr = get_ins_at(addr_obj)
+                except Exception:
+                    instr = None
+                if instr is None:
+                    return
+                if is_wrapper:
+                    if _get_mnemonic(instr) not in spec["call_mnemonics"]:
+                        return
+                else:
+                    if not _is_direct_syscall_instruction(arch, instr):
+                        return
+                off = _addr_to_int(instr.getAddress())
+                candidates_by_addr[str(instr.getAddress())] = (off if off is not None else -1, instr, is_wrapper)
+
+            for idx, pc in enumerate(direct_pcs):
+                if idx > 0 and (idx & (_CANCEL_CHECK_INTERVAL - 1)) == 0:
+                    cancelled, timed_out = cancel_check()
+                    if cancelled:
+                        break
+                addr_obj = _make_program_address(program, pc)
+                _register_candidate(addr_obj, False)
+
+            if not cancelled and wrapper_addrs:
+                caller_addrs, caller_pcs, w_cancel, w_to = _collect_wrapper_callers(
+                    program,
+                    arch,
+                    wrapper_addrs,
+                    mirror=mirror,
+                    exec_ranges=exec_ranges,
+                    xref_cache_handle=xref_cache_handle,
+                    cancel_check=cancel_check,
+                    deadline=eff_deadline,
+                )
+                cancelled, timed_out = cancelled or w_cancel, timed_out or w_to
+                for idx, fa in enumerate(caller_addrs):
+                    if idx > 0 and (idx & (_CANCEL_CHECK_INTERVAL - 1)) == 0:
+                        cancelled, timed_out = cancel_check()
+                        if cancelled:
+                            break
+                    _register_candidate(fa, True)
+                if not cancelled:
+                    for idx, pc in enumerate(sorted(caller_pcs)):
+                        if idx > 0 and (idx & (_CANCEL_CHECK_INTERVAL - 1)) == 0:
+                            cancelled, timed_out = cancel_check()
+                            if cancelled:
+                                break
+                        _register_candidate(_make_program_address(program, pc), True)
+
+            ordered = sorted(candidates_by_addr.values(), key=lambda entry: (entry[0], str(entry[1].getAddress())))
+            for idx, (_, instr, is_wrapper) in enumerate(ordered):
+                if idx > 0 and (idx & (_CANCEL_CHECK_INTERVAL - 1)) == 0:
+                    cancelled, timed_out = cancel_check()
+                    if cancelled:
+                        break
+                items.append(
+                    _build_syscall_item(
+                        program, arch, spec, instr, is_wrapper, sym_cache, monitor=monitor, deadline=eff_deadline
+                    )
+                )
+            return {
+                "arch": arch,
+                "items": items,
+                "cancelled": cancelled,
+                "timed_out": timed_out,
+                "incomplete": cancelled or timed_out,
+            }
+
+    if listing is None or not callable(getattr(listing, "getInstructions", None)):
+        return {"arch": arch, "items": [], "cancelled": False, "timed_out": False, "incomplete": False}
+
+    for idx, instr in enumerate(listing.getInstructions(True)):
+        if idx > 0 and (idx & (_CANCEL_CHECK_INTERVAL - 1)) == 0:
+            cancelled, timed_out = cancel_check()
+            if cancelled:
+                break
         is_direct = _is_direct_syscall_instruction(arch, instr)
-        is_wrapper = False if is_direct else _is_wrapper_call_instruction(program, arch, instr)
+        is_wrapper = (
+            False
+            if is_direct
+            else _is_wrapper_call_instruction(program, arch, instr, wrapper_target_strs=wrapper_addr_strs or None)
+        )
         if not is_direct and not is_wrapper:
             continue
-        func = _function_at_instruction(program, instr)
-        reg_names, aliases = spec["wrapper_regs" if is_wrapper else "direct_regs"], spec["wrapper_aliases" if is_wrapper else "direct_aliases"]
-        number = _resolve_via_symbolic_propagator(program, func, instr, reg_names, sym_cache)
-        if number is None:
-            number = _resolve_via_backward_scan(program, func, instr, arch, aliases, via_wrapper=is_wrapper)
-        meta = lookup_syscall(arch, number) if number is not None else None
-        item: dict[str, Any] = {
-            "address": str(instr.getAddress()), "function": str(func.getName()) if func is not None else None,
-            "instruction": str(instr), "via_wrapper": is_wrapper, "number": number,
-            "name": meta["name"] if meta else None, "category": meta["category"] if meta else None,
-            "confidence": "exact" if number is not None else "unresolved",
-        }
-        if needle is None or any(item.get(k) is not None and needle in str(item[k]).lower() for k in ("name", "category", "function", "instruction", "address", "number")):
-            matched.append(item)
-    total, page = len(matched), matched[offset : offset + limit]
-    return {"arch": arch, "total": total, "offset": offset, "next_offset": offset + len(page) if offset + len(page) < total else None, "items": page}
+        items.append(
+            _build_syscall_item(
+                program, arch, spec, instr, is_wrapper, sym_cache, monitor=monitor, deadline=eff_deadline
+            )
+        )
+    return {
+        "arch": arch,
+        "items": items,
+        "cancelled": cancelled,
+        "timed_out": timed_out,
+        "incomplete": cancelled or timed_out,
+    }
+
+
+def filter_and_paginate_syscalls(
+    catalog: dict[str, Any], *, contains: str | None = None, limit: int = 50, offset: int = 0
+) -> dict[str, object]:
+    """Filter and paginate a pre-collected syscall catalog in O(N) without touching Ghidra/JPype."""
+    arch = str(catalog.get("arch", "unknown"))
+    raw_items = catalog.get("items") or []
+    needle = contains.strip().lower() if isinstance(contains, str) and contains.strip() else None
+    if needle is None:
+        matched = list(raw_items)
+    else:
+        matched = [
+            item
+            for item in raw_items
+            if any(
+                item.get(k) is not None and needle in str(item[k]).lower()
+                for k in ("name", "category", "function", "instruction", "address", "number")
+            )
+        ]
+    total = len(matched)
+    page = matched[offset : offset + limit]
+    result: dict[str, object] = {
+        "arch": arch,
+        "total": total,
+        "offset": offset,
+        "next_offset": offset + len(page) if offset + len(page) < total else None,
+        "items": page,
+    }
+    if catalog.get("incomplete") or catalog.get("cancelled") or catalog.get("timed_out"):
+        result["incomplete"] = True
+        if catalog.get("cancelled"):
+            result["cancelled"] = True
+        if catalog.get("timed_out"):
+            result["timed_out"] = True
+    return result
+
+
+def resolve_syscalls(
+    program: Any,
+    *,
+    contains: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    mirror: Any | None = None,
+    xref_cache_handle: Any | None = None,
+    monitor: Any | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    deadline: float | None = None,
+) -> dict[str, object]:
+    """Scan decoded instructions for Linux syscalls and resolve syscall numbers."""
+    catalog = collect_linux_syscalls(
+        program,
+        mirror=mirror,
+        xref_cache_handle=xref_cache_handle,
+        monitor=monitor,
+        is_cancelled=is_cancelled,
+        deadline=deadline,
+    )
+    return filter_and_paginate_syscalls(catalog, contains=contains, limit=limit, offset=offset)

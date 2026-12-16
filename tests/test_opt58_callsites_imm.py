@@ -308,10 +308,21 @@ def test_inspect_call_sites_arm64_arg_setup_and_stack_timeline(
     tool = registry.get("inspect_call_sites")
     assert tool is not None
 
-    res = tool.handler("prog-1", target="0x1000", context_insns=8)
+    # Default function scope strictly stays inside host_fn body (0x1000..0x102F)
+    strict = tool.handler("prog-1", target="0x1000", context_insns=8)
+    assert strict["scope"] == "function"
+    assert strict["call_sites_total"] == 1
+    assert strict["pseudo_disassembled_count"] == 0
+    assert strict["insns_scanned"] == 12
+    assert strict["scan_truncated"] is False
+
+    # Opt-in recovery scope additionally scans unassigned tail up to next_fn (0x1040)
+    res = tool.handler("prog-1", target="0x1000", context_insns=8, scope="recovery")
+    assert res["scope"] == "recovery"
     assert res["arch"] == "arm64"
     assert res["call_sites_total"] == 2
     assert res["truncated"] is False
+    assert res["scan_truncated"] is False
     assert res["pseudo_disassembled_count"] == 4
     assert res["insns_scanned"] == 16
 

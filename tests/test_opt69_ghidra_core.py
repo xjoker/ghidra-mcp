@@ -737,7 +737,8 @@ def test_p1_objc_classes_monitors_metadata_init_and_never_caches_cancelled(
     assert res["metadata_init_timed_out"] is True
     assert res["count"] == 0
     assert res["next_offset"] is None
-    assert seen_timeouts == [12]
+    # Opt70 P0-3: background single-flight uses generous build timeout instead of cancelling at 12s
+    assert seen_timeouts == [binary._OBJC_BACKGROUND_BUILD_TIMEOUT_SECONDS]
     # Cancelled metadata MUST NOT be stored in cache
     assert cached_store == {}
 

@@ -353,26 +353,35 @@ def _walk_disasm_range(
     skip_addrs: set[int] | frozenset[int] = frozenset(),
     stop_on_data: bool = False,
     eager_pseudo: bool = False,
-) -> tuple[list[tuple[Any, bool]], bool]:
+    stop_on_other_func_entry: int | None = None,
+    stop_on_any_func: bool = False,
+) -> tuple[list[tuple[Any, bool]], bool, bool]:
     alignment, listing, add_fn = _instruction_alignment(program), _call(program, "getListing"), getattr(base_addr, "add", None)
+    fm = _call(program, "getFunctionManager") if (stop_on_other_func_entry is not None or stop_on_any_func) else None
     pseudo, pseudo_tried = None, eager_pseudo
     if eager_pseudo:
         try:
             pseudo = _new_pseudo_disassembler(program)
         except Exception:
-            return [], False
+            return [], False, False
         if not callable(getattr(pseudo, "disassemble", None)) or not callable(add_fn):
-            return [], False
+            return [], False, False
     if (cursor := base_addr if start_int == base_int else _call(base_addr, "add", start_int - base_int)) is None:
-        return [], False
+        return [], False, False
 
     out: list[tuple[Any, bool]] = []
-    cur_int, fails, hit_fail_limit = start_int, 0, False
+    cur_int, fails, hit_fail_limit, stopped_early = start_int, 0, False, False
     while cur_int < end_int and len(out) < max_insns:
+        if fm is not None and (owner := _call(fm, "getFunctionContaining", cursor)) is not None:
+            owner_entry = _parse_int_address(_call(owner, "getEntryPoint"))
+            if stop_on_any_func or (stop_on_other_func_entry is not None and owner_entry != stop_on_other_func_entry):
+                stopped_early = True
+                break
         if cur_int in skip_addrs:
             step = alignment
         else:
             if stop_on_data and _call(listing, "getDefinedDataContaining", cursor) is not None:
+                stopped_early = True
                 break
             ins, from_pseudo = _call(listing, "getInstructionAt", cursor), False
             if ins is None:
@@ -391,6 +400,7 @@ def _walk_disasm_range(
                         fails += 1
                         if fails >= _MAX_CONSEC_FAILS:
                             hit_fail_limit = True
+                            stopped_early = True
                             break
                         step = alignment
             if ins is not None:
@@ -400,12 +410,15 @@ def _walk_disasm_range(
                 step = max(1, int(raw_len)) if raw_len is not None else alignment
         cur_int += step
         if not callable(add_fn):
+            stopped_early = True
             break
         try:
             cursor = add_fn(cur_int - base_int)
         except Exception:
+            stopped_early = True
             break
-    return out, hit_fail_limit
+    budget_exhausted = (not stopped_early) and len(out) >= max_insns and cur_int < end_int
+    return out, hit_fail_limit, budget_exhausted
 
 
 def _fill_undefined_tail_blocks(program: Any, function: Any, existing_nodes: list[ollvm_strip.BasicBlockNode]) -> list[ollvm_strip.BasicBlockNode]:
@@ -422,7 +435,7 @@ def _fill_undefined_tail_blocks(program: Any, function: Any, existing_nodes: lis
     tail_limit = min(entry_int + _MAX_SCAN_BYTES, blk_end + 1, next_fn if next_fn is not None else blk_end + 1)
     if tail_limit <= tail_start:
         return existing_nodes
-    walked, _ = _walk_disasm_range(program, entry_obj, entry_int, tail_start, tail_limit, max_insns=_MAX_SCAN_INSNS, skip_addrs=existing_addrs, stop_on_data=True, eager_pseudo=True)
+    walked, _, _ = _walk_disasm_range(program, entry_obj, entry_int, tail_start, tail_limit, max_insns=_MAX_SCAN_INSNS, skip_addrs=existing_addrs, stop_on_data=True, eager_pseudo=True)
     if not walked:
         return existing_nodes
     seen, merged = {b.address for b in existing_nodes}, list(existing_nodes)
@@ -575,32 +588,100 @@ def _insn_to_callsite_record(insn: Any) -> dict[str, Any]:
     }
 
 
+def _iter_ghidra_or_py(obj: Any) -> Iterable[Any]:
+    if obj is None:
+        return ()
+    if callable(getattr(obj, "hasNext", None)) and callable(getattr(obj, "next", None)):
+        def _gen() -> Iterable[Any]:
+            while obj.hasNext():
+                yield obj.next()
+        return _gen()
+    try:
+        return iter(obj)
+    except TypeError:
+        return ()
+
+
+def _function_body_ranges(func: Any) -> list[tuple[int, int]]:
+    body = _call(func, "getBody")
+    if body is None:
+        return []
+    raw_ranges: list[tuple[int, int]] = []
+    if (rng_it := _call(body, "getAddressRanges")) is not None:
+        for rng in _iter_ghidra_or_py(rng_it):
+            if isinstance(rng, tuple) and len(rng) == 2:
+                lo, hi = _parse_int_address(rng[0]), _parse_int_address(rng[1])
+            else:
+                lo = _parse_int_address(_call(rng, "getMinAddress"))
+                hi = _parse_int_address(_call(rng, "getMaxAddress"))
+            if lo is not None and hi is not None and hi >= lo:
+                raw_ranges.append((lo, hi + 1))
+    if not raw_ranges:
+        lo = _parse_int_address(_call(body, "getMinAddress"))
+        if lo is None:
+            lo = _parse_int_address(_call(func, "getEntryPoint"))
+        hi = _parse_int_address(_call(body, "getMaxAddress"))
+        if lo is not None and hi is not None and hi >= lo:
+            raw_ranges.append((lo, hi + 1))
+    if not raw_ranges:
+        return []
+    raw_ranges.sort()
+    merged: list[tuple[int, int]] = [raw_ranges[0]]
+    for lo, hi in raw_ranges[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
 def _collect_range_instructions(
-    api: Any, program: Any, start_addr: Any, end_int: int, *, function: Any | None = None, max_insns: int = _MAX_SCAN_INSNS
-) -> tuple[list[dict[str, Any]], int, int]:
-    start_int, listing = _parse_int_address(start_addr) or 0, _call(program, "getListing")
+    api: Any,
+    program: Any,
+    base_addr: Any,
+    start_int: int,
+    end_int: int,
+    *,
+    function: Any | None = None,
+    max_insns: int = _MAX_SCAN_INSNS,
+    stop_on_data: bool = False,
+    stop_on_other_func_entry: int | None = None,
+    stop_on_any_func: bool = False,
+) -> tuple[list[dict[str, Any]], int, int, bool]:
+    base_int, listing = _parse_int_address(base_addr) or start_int, _call(program, "getListing")
+    start_addr = base_addr if start_int == base_int else (_call(base_addr, "add", start_int - base_int) or _call(api, "toAddr", f"0x{start_int:x}") or base_addr)
     records, seen = [], set()
+    budget_exhausted = False
 
     def _scan_listing(*, break_past_end: bool) -> None:
+        nonlocal budget_exhausted
         if listing is None or not callable(getattr(listing, "getInstructions", None)):
             return
         src = listing.getInstructions(function.getBody(), True) if function is not None and callable(getattr(function, "getBody", None)) else listing.getInstructions(start_addr, True)
         for insn in src:
-            if len(records) >= max_insns:
-                break
             rec = _insn_to_callsite_record(insn)
-            if (ai := rec["address_int"]) >= end_int:
+            ai = rec["address_int"]
+            if ai >= end_int:
                 if break_past_end:
                     break
                 continue
-            if ai >= start_int and ai not in seen:
-                seen.add(ai)
-                records.append(rec)
+            if ai < start_int or ai in seen:
+                continue
+            if len(records) >= max_insns:
+                budget_exhausted = True
+                break
+            seen.add(ai)
+            records.append(rec)
 
     if not callable(getattr(listing, "getInstructionAt", None)) and listing is not None and callable(getattr(listing, "getInstructions", None)):
         _scan_listing(break_past_end=True)
-        return records, (records[-1]["address_int"] + records[-1]["length"] if records else start_int), 0
-    walked, hit_fail_limit = _walk_disasm_range(program, start_addr, start_int, start_int, end_int, max_insns=max_insns)
+        return records, (records[-1]["address_int"] + records[-1]["length"] if records else start_int), 0, budget_exhausted
+    walked, hit_fail_limit, budget_exhausted = _walk_disasm_range(
+        program, base_addr, base_int, start_int, end_int,
+        max_insns=max_insns, stop_on_data=stop_on_data,
+        stop_on_other_func_entry=stop_on_other_func_entry, stop_on_any_func=stop_on_any_func,
+    )
     pseudo_count = 0
     for ins, from_pseudo in walked:
         rec = _insn_to_callsite_record(ins)
@@ -610,7 +691,7 @@ def _collect_range_instructions(
             pseudo_count += int(from_pseudo)
     if hit_fail_limit and not records:
         _scan_listing(break_past_end=False)
-    return records, (records[-1]["address_int"] + records[-1]["length"] if records else start_int), pseudo_count
+    return records, (records[-1]["address_int"] + records[-1]["length"] if records else start_int), pseudo_count, budget_exhausted
 
 
 def _resolve_callee_info(program: Any, api: Any, rec: dict[str, Any]) -> tuple[str, str | None, bool]:
@@ -644,7 +725,10 @@ def _callee_matches_filter(callee_filter: str, callee_addr: str, callee_sym: str
 def _extract_call_arg_setup(records: list[dict[str, Any]], call_idx: int, context_insns: int, arch: str) -> dict[str, str]:
     win_start = max(0, call_idx - context_insns)
     for i in range(call_idx - 1, win_start - 1, -1):
-        if records[i]["mnemonic"] in (_CALL_MNEMS | _UNCOND_BRANCH_MNEMS | _RET_MNEMS):
+        if (
+            records[i]["mnemonic"] in (_CALL_MNEMS | _UNCOND_BRANCH_MNEMS | _RET_MNEMS)
+            or records[i]["address_int"] + records[i]["length"] < records[i + 1]["address_int"]
+        ):
             win_start = i + 1
             break
     reg_expr: dict[str, str] = {}
@@ -1105,6 +1189,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         context_insns: int = 6,
         max_sites: int = 100,
         address: str | None = None,
+        scope: str | None = None,
     ) -> dict[str, Any]:
         if (eff_target := next((v for v in (target, address) if v is not None and str(v).strip()), None)) is None:
             raise ToolInputError("必须提供 target 地址")
@@ -1112,6 +1197,11 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             raise ToolInputError("context_insns 必须在 1 到 32 之间")
         if not _in_int_range(max_sites, 1, 500):
             raise ToolInputError("max_sites 必须在 1 到 500 之间")
+        req_scope: str | None = None
+        if scope is not None and str(scope).strip():
+            req_scope = str(scope).strip().lower()
+            if req_scope not in {"function", "range", "recovery"}:
+                raise ToolInputError("scope 必须是 function、range 或 recovery")
         explicit_slots = list(dict.fromkeys(_parse_stack_slot_offset(i) for i in ([stack_slots] if isinstance(stack_slots, (str, int)) else list(stack_slots))))[:_MAX_TIMELINE_SLOTS] if stack_slots is not None else None
 
         api = workspace.get(program_id)
@@ -1120,34 +1210,126 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if (start_int := _parse_int_address(start_addr)) is None:
             raise ToolInputError("无法解析起始地址")
 
-        func: Any | None = None
-        if end_address is not None and str(end_address).strip():
+        has_end = end_address is not None and str(end_address).strip() != ""
+        if has_end and req_scope == "function":
+            raise ToolInputError("指定 end_address 时 scope 不能为 function")
+
+        target_func = _call(api, "getFunctionContaining", start_addr)
+        target_func_entry = _parse_int_address(_call(target_func, "getEntryPoint")) if target_func is not None else None
+        target_func_name = str(_call(target_func, "getName")) if target_func is not None else None
+
+        records: list[dict[str, Any]] = []
+        seen_addrs: set[int] = set()
+        covered_ranges: list[tuple[int, int]] = []
+        pseudo_count = 0
+        scan_truncated = False
+
+        def _append_chunk(chunk_records: list[dict[str, Any]], r_lo: int, r_actual_hi: int, r_pseudo: int, r_budget_hit: bool) -> None:
+            nonlocal pseudo_count, scan_truncated
+            for rec in chunk_records:
+                ai = rec["address_int"]
+                if ai not in seen_addrs:
+                    seen_addrs.add(ai)
+                    records.append(rec)
+            pseudo_count += r_pseudo
+            scan_truncated = scan_truncated or r_budget_hit
+            if r_actual_hi > r_lo:
+                covered_ranges.append((r_lo, r_actual_hi))
+
+        if has_end:
+            eff_scope = "range"
             if (end_int := _parse_int_address(_address(api, str(end_address)))) is None or end_int <= start_int:
                 raise ToolInputError("end_address 必须大于 target")
-            scan_start_addr, scan_start_int, scan_end_int = start_addr, start_int, min(end_int, start_int + _MAX_SCAN_BYTES)
-        else:
-            func = _call(api, "getFunctionContaining", start_addr)
-            if func is not None and callable(getattr(func, "getEntryPoint", None)):
-                scan_start_addr = func.getEntryPoint()
-                scan_start_int = _parse_int_address(scan_start_addr) or start_int
-                body_max = _parse_int_address(_call(_call(func, "getBody"), "getMaxAddress"))
-                cand_end = body_max + 1 if body_max is not None else scan_start_int + 4096
-                next_fn, blk_end = _next_function_entry(program, scan_start_addr, scan_start_int), _exec_block_bounds(program, scan_start_addr)[1]
-                if next_fn is not None and next_fn > cand_end:
-                    cand_end = next_fn
-                elif blk_end is not None and (blk_end + 1) > cand_end:
-                    cand_end = min(blk_end + 1, scan_start_int + _MAX_SCAN_BYTES)
-                if blk_end is not None:
-                    cand_end = min(cand_end, blk_end + 1)
-            else:
-                scan_start_addr, scan_start_int, cand_end = start_addr, start_int, start_int + 4096
-                if (next_fn := _next_function_entry(program, scan_start_addr, scan_start_int)) is not None:
-                    cand_end = min(cand_end, next_fn)
-                if (blk_end := _exec_block_bounds(program, scan_start_addr)[1]) is not None:
-                    cand_end = min(cand_end, blk_end + 1)
-            scan_end_int = min(cand_end, scan_start_int + _MAX_SCAN_BYTES)
+            scan_start_addr, scan_start_int = start_addr, start_int
+            capped_end = min(end_int, start_int + _MAX_SCAN_BYTES)
+            if capped_end < end_int:
+                scan_truncated = True
+            chunk_recs, actual_hi, r_pseudo, r_budget = _collect_range_instructions(
+                api, program, scan_start_addr, scan_start_int, capped_end, function=None, max_insns=_MAX_SCAN_INSNS,
+            )
+            _append_chunk(chunk_recs, scan_start_int, actual_hi if chunk_recs else capped_end, r_pseudo, r_budget)
+            actual_end_int = actual_hi
+        elif target_func is not None and callable(getattr(target_func, "getEntryPoint", None)) and req_scope != "range":
+            eff_scope = "recovery" if req_scope == "recovery" else "function"
+            scan_start_addr = target_func.getEntryPoint()
+            scan_start_int = _parse_int_address(scan_start_addr) or start_int
+            body_ranges = _function_body_ranges(target_func)
+            if not body_ranges:
+                body_ranges = [(scan_start_int, scan_start_int + _instruction_alignment(program))]
+            bytes_budget_rem = _MAX_SCAN_BYTES
+            for r_lo, r_hi in body_ranges:
+                rem_insns = _MAX_SCAN_INSNS - len(records)
+                if rem_insns <= 0 or bytes_budget_rem <= 0:
+                    scan_truncated = True
+                    break
+                eff_hi = min(r_hi, r_lo + bytes_budget_rem)
+                if eff_hi < r_hi:
+                    scan_truncated = True
+                bytes_budget_rem -= max(0, eff_hi - r_lo)
+                chunk_recs, chunk_hi, r_pseudo, r_budget = _collect_range_instructions(
+                    api, program, scan_start_addr, r_lo, eff_hi, function=target_func, max_insns=rem_insns,
+                )
+                _append_chunk(chunk_recs, r_lo, chunk_hi if chunk_recs else eff_hi, r_pseudo, r_budget)
 
-        records, actual_end_int, pseudo_count = _collect_range_instructions(api, program, scan_start_addr, scan_end_int, function=func, max_insns=_MAX_SCAN_INSNS)
+            if eff_scope == "recovery" and not scan_truncated:
+                body_max_excl = body_ranges[-1][1]
+                alignment = _instruction_alignment(program)
+                tail_start = body_max_excl + ((-body_max_excl) % alignment)
+                tail_anchor = _call(scan_start_addr, "add", max(0, body_max_excl - 1 - scan_start_int)) or scan_start_addr
+                next_fn = _next_function_entry(program, tail_anchor, body_max_excl - 1)
+                if next_fn is None:
+                    next_fn = _next_function_entry(program, scan_start_addr, body_max_excl - 1)
+                blk_end = _exec_block_bounds(program, scan_start_addr)[1]
+                cand_tail_end = (blk_end + 1) if blk_end is not None else (scan_start_int + _MAX_SCAN_BYTES)
+                if next_fn is not None:
+                    cand_tail_end = min(cand_tail_end, next_fn)
+                if blk_end is not None:
+                    cand_tail_end = min(cand_tail_end, blk_end + 1)
+                cand_tail_end = min(cand_tail_end, tail_start + bytes_budget_rem, scan_start_int + _MAX_SCAN_BYTES)
+                rem_insns = _MAX_SCAN_INSNS - len(records)
+                if cand_tail_end > tail_start and rem_insns > 0:
+                    chunk_recs, chunk_hi, r_pseudo, r_budget = _collect_range_instructions(
+                        api, program, scan_start_addr, tail_start, cand_tail_end,
+                        function=None, max_insns=rem_insns, stop_on_data=True,
+                        stop_on_other_func_entry=target_func_entry,
+                    )
+                    if chunk_recs:
+                        _append_chunk(chunk_recs, tail_start, chunk_hi, r_pseudo, r_budget)
+                    else:
+                        scan_truncated = scan_truncated or r_budget
+
+            records.sort(key=lambda r: r["address_int"])
+            actual_end_int = (records[-1]["address_int"] + records[-1]["length"]) if records else body_ranges[-1][1]
+        else:
+            eff_scope = "recovery" if req_scope == "recovery" else "range"
+            scan_start_addr, scan_start_int, cand_end = start_addr, start_int, start_int + 4096
+            if (next_fn := _next_function_entry(program, scan_start_addr, scan_start_int)) is not None:
+                cand_end = min(cand_end, next_fn)
+            if (blk_end := _exec_block_bounds(program, scan_start_addr)[1]) is not None:
+                cand_end = min(cand_end, blk_end + 1)
+            capped_end = min(cand_end, scan_start_int + _MAX_SCAN_BYTES)
+            chunk_recs, actual_hi, r_pseudo, r_budget = _collect_range_instructions(
+                api, program, scan_start_addr, scan_start_int, capped_end,
+                function=None, max_insns=_MAX_SCAN_INSNS,
+                stop_on_any_func=(target_func is None),
+            )
+            _append_chunk(chunk_recs, scan_start_int, actual_hi if chunk_recs else capped_end, r_pseudo, r_budget)
+            actual_end_int = actual_hi
+
+        fm = _call(program, "getFunctionManager")
+
+        def _site_owner_info(site_addr_int: int) -> tuple[str | None, bool]:
+            if eff_scope == "function":
+                return target_func_name, True
+            site_addr_obj = _call(scan_start_addr, "add", site_addr_int - scan_start_int) or _call(api, "toAddr", f"0x{site_addr_int:x}")
+            owner_fn = _call(fm, "getFunctionContaining", site_addr_obj) if (fm is not None and site_addr_obj is not None) else None
+            if owner_fn is None and site_addr_obj is not None:
+                owner_fn = _call(api, "getFunctionContaining", site_addr_obj)
+            if owner_fn is None:
+                return None, False
+            owner_entry = _parse_int_address(_call(owner_fn, "getEntryPoint"))
+            return str(_call(owner_fn, "getName")), (target_func_entry is not None and owner_entry == target_func_entry)
+
         arch, call_sites, auto_slots, total_matched = _detect_abi_arch(program, records), [], [], 0
         filter_str = str(callee_filter).strip() if callee_filter is not None else ""
         for idx, rec in enumerate(records):
@@ -1159,12 +1341,15 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             total_matched += 1
             if len(call_sites) < max_sites:
                 arg_setup = _extract_call_arg_setup(records, idx, context_insns, arch)
+                owner_name, in_target = _site_owner_info(rec["address_int"])
                 entry: dict[str, Any] = {
                     "address": rec["address"],
                     "insn": rec["text"],
                     "callee": callee_sym or callee_disp,
                     "callee_address": None if is_ind else callee_disp,
                     "indirect": is_ind,
+                    "function": owner_name,
+                    "in_target_function": in_target,
                     "arg_setup": arg_setup,
                     "post_use": _extract_post_use(records, idx, arch),
                 }
@@ -1179,10 +1364,14 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         return {
             "target": str(scan_start_addr),
             "end_address": f"0x{actual_end_int:x}",
+            "scope": eff_scope,
+            "function": target_func_name,
+            "covered_ranges": [[f"0x{lo:x}", f"0x{hi:x}"] for lo, hi in covered_ranges],
             "arch": arch,
             "call_sites": call_sites,
             "call_sites_total": total_matched,
             "truncated": total_matched > max_sites,
+            "scan_truncated": scan_truncated,
             "stack_slot_timeline": _build_stack_slot_timeline(records, explicit_slots if explicit_slots is not None else auto_slots, arch),
             "insns_scanned": len(records),
             "pseudo_disassembled_count": pseudo_count,

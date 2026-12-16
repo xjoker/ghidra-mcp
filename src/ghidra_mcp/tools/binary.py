@@ -1,11 +1,13 @@
 """二进制格式专用只读工具：Mach-O 概要、导入导出表与 Objective-C 元数据。"""
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from functools import partial
 from itertools import islice
 import math
 import sys
+import threading
 from time import monotonic
 from typing import Any, Literal
 import uuid
@@ -20,6 +22,10 @@ from .navigation import ToolInputError
 
 _MAX_LISTED_DYLIBS = _MAX_LISTED_RPATHS = 512
 _OBJC_DEFAULT_TIMEOUT_SECONDS = 20.0
+_OBJC_BACKGROUND_BUILD_TIMEOUT_SECONDS = 300
+_OBJC_WAIT_POLL_SECONDS = 0.05
+_OBJC_META_BUILD_LOCK = threading.Lock()
+_OBJC_META_INFLIGHT: dict[tuple[int, str], Future[Any]] = {}
 _ENCRYPTION_COMMANDS = (macho.LC_ENCRYPTION_INFO, macho.LC_ENCRYPTION_INFO_64)
 _LEGACY_PLATFORMS = {macho.LC_VERSION_MIN_MACOSX: "macOS", macho.LC_VERSION_MIN_IPHONEOS: "iOS", macho.LC_VERSION_MIN_TVOS: "tvOS", macho.LC_VERSION_MIN_WATCHOS: "watchOS"}
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -58,7 +64,11 @@ def _read_file_bytes(program: Any, offset: int, size: int) -> bytes:
         return bytes(v & 0xFF for v in buf[:read])
 
 class _ObjcMetadataCancelled(Exception):
-    """内部哨兵：Objc2TypeMetadata 构造达到时间预算被取消，禁止写入持久缓存。"""
+    """内部哨兵：Objc2TypeMetadata 构造达到时间预算或前景等待超时，禁止写入持久缓存。"""
+
+    def __init__(self, *, in_progress: bool = False) -> None:
+        super().__init__()
+        self.in_progress = in_progress
 
 
 def _is_cancelled_error(exc: BaseException) -> bool:
@@ -86,16 +96,45 @@ def _sandbox_budget_state() -> tuple[float | None, bool]:
     return dl, cancelled
 
 
-def _load_objc_metadata(workspace: ProgramWorkspace, program: Any, *, timeout_seconds: float | None = None) -> Any:
+def _peek_cached_objc_metadata(workspace: Any, program: Any, program_id: str | None) -> Any | None:
+    cache = getattr(workspace, "_objc_metadata_cache", None)
+    if not isinstance(cache, dict):
+        return None
+    lock = getattr(workspace, "_lock", None)
+    pid = program_id
+    if pid is None and callable(find_rec := getattr(workspace, "_find_program_record", None)):
+        try:
+            found = find_rec(program)
+            pid = found[0] if found is not None else None
+        except Exception:
+            pid = None
+    if pid is None:
+        return None
+    if lock is not None:
+        try:
+            with lock:
+                return cache.get(pid)
+        except Exception:
+            return None
+    return cache.get(pid)
+
+
+def _load_objc_metadata(
+    workspace: ProgramWorkspace,
+    program: Any,
+    *,
+    timeout_seconds: float | None = None,
+    program_id: str | None = None,
+) -> Any:
     def _build(target: Any) -> Any:
         from ghidra.app.util.bin.format.objc.objc2 import Objc2TypeMetadata
         from ghidra.app.util.importer import MessageLog
 
         tm_fn = workspace.runtime.pyghidra.task_monitor
         if timeout_seconds is not None and timeout_seconds > 0:
-            timeout_int = max(1, int(math.ceil(timeout_seconds)))
+            build_timeout = max(_OBJC_BACKGROUND_BUILD_TIMEOUT_SECONDS, int(math.ceil(timeout_seconds)))
             try:
-                monitor = tm_fn(timeout_int)
+                monitor = tm_fn(build_timeout)
             except TypeError:
                 monitor = tm_fn()
         else:
@@ -114,8 +153,179 @@ def _load_objc_metadata(workspace: ProgramWorkspace, program: Any, *, timeout_se
                 pass
             raise _ObjcMetadataCancelled()
         return meta
+
     cached = getattr(workspace, "cached_objc_metadata", None)
-    return cached(program, _build) if callable(cached) else _build(program)
+
+    def _run_cached() -> Any:
+        return cached(program, _build) if callable(cached) else _build(program)
+
+    if timeout_seconds is None or timeout_seconds <= 0:
+        return _run_cached()
+
+    if (warm := _peek_cached_objc_metadata(workspace, program, program_id)) is not None:
+        return warm
+
+    flight_key = (id(workspace), str(program_id) if program_id else f"prog:{id(program)}")
+    with _OBJC_META_BUILD_LOCK:
+        fut = _OBJC_META_INFLIGHT.get(flight_key)
+        if fut is None:
+            fut = Future()
+            _OBJC_META_INFLIGHT[flight_key] = fut
+
+            def _worker(target_fut: Future[Any]) -> None:
+                try:
+                    result = _run_cached()
+                except BaseException as exc:
+                    target_fut.set_exception(exc)
+                else:
+                    target_fut.set_result(result)
+                finally:
+                    with _OBJC_META_BUILD_LOCK:
+                        if _OBJC_META_INFLIGHT.get(flight_key) is target_fut:
+                            _OBJC_META_INFLIGHT.pop(flight_key, None)
+
+            threading.Thread(target=_worker, args=(fut,), name="objc-meta-build", daemon=True).start()
+
+    wait_deadline = monotonic() + float(timeout_seconds)
+    while True:
+        if _sandbox_budget_state()[1]:
+            raise _ObjcMetadataCancelled(in_progress=not fut.done())
+        rem = wait_deadline - monotonic()
+        if rem <= 0:
+            if fut.done():
+                return fut.result()
+            raise _ObjcMetadataCancelled(in_progress=True)
+        try:
+            return fut.result(timeout=min(_OBJC_WAIT_POLL_SECONDS, rem))
+        except FutureTimeoutError:
+            continue
+
+
+def _has_objc_section_blocks(program: Any) -> bool:
+    mem = _call_opt(program, "getMemory")
+    if mem is None:
+        return False
+    for blk in _call_opt(mem, "getBlocks") or ():
+        if _call_opt(blk, "isInitialized", True) is False or _call_opt(blk, "isOverlay", False) is True:
+            continue
+        bname = str(_call_opt(blk, "getName", "") or "").rsplit("::", 1)[-1]
+        if bname in {"__objc_classlist", "__objc_catlist", "__objc_protolist"}:
+            return True
+    return False
+
+
+def _make_symbol_resolver(api: Any, program: Any) -> Callable[[int], str | None]:
+    sym_table = _call_opt(program, "getSymbolTable")
+    ref_mgr = _call_opt(program, "getReferenceManager")
+    addr_space = _call_opt(_call_opt(program, "getAddressFactory"), "getDefaultAddressSpace")
+
+    def _to_addr(va: int) -> Any | None:
+        if addr_space is not None and callable(ga := getattr(addr_space, "getAddress", None)):
+            try:
+                return ga(va)
+            except Exception:
+                pass
+        if api is not None and callable(ta := getattr(api, "toAddr", None)):
+            try:
+                return ta(va)
+            except Exception:
+                pass
+        return None
+
+    def _resolve(va: int) -> str | None:
+        if sym_table is None:
+            return None
+        addr = _to_addr(va)
+        if addr is None:
+            return None
+        if callable(gps := getattr(sym_table, "getPrimarySymbol", None)):
+            try:
+                if (sym := gps(addr)) is not None and (sname := str(sym.getName())):
+                    return sname
+            except Exception:
+                pass
+        if ref_mgr is not None and callable(grf := getattr(ref_mgr, "getReferencesFrom", None)):
+            try:
+                for ref in grf(addr) or ():
+                    if (to_addr := _call_opt(ref, "getToAddress")) is not None and callable(gps := getattr(sym_table, "getPrimarySymbol", None)):
+                        if (sym := gps(to_addr)) is not None and (sname := str(sym.getName())):
+                            return sname
+            except Exception:
+                pass
+        return None
+
+    return _resolve
+
+
+def _try_load_mmap_objc_index(
+    workspace: ProgramWorkspace,
+    program_id: str,
+    api: Any,
+    program: Any,
+    *,
+    own_only: bool = False,
+    mirror: Any | None = None,
+) -> objc_chained.ParsedObjcIndex | None:
+    if (ps := _call_opt(program, "getDefaultPointerSize")) is not None and int(ps) != 8:
+        return None
+    if mirror is None and callable(fn := getattr(workspace, "get_existing_memory_mirror", None)):
+        mirror = fn(program_id)
+    has_blocks = _has_objc_section_blocks(program)
+    if mirror is None and not has_blocks:
+        return None
+    if mirror is None and has_blocks and callable(get_mm := getattr(workspace, "get_memory_mirror", None)):
+        try:
+            mirror = get_mm(program_id)
+        except Exception:
+            mirror = None
+
+    cache_key = f"objc_mmap_index:{int(own_only)}"
+    if callable(ca := getattr(workspace, "cached_artifact", None)):
+        existing = _peek_cached_artifact(workspace, program_id, cache_key)
+        if isinstance(existing, objc_chained.ParsedObjcIndex):
+            return existing
+
+    ctx = _build_chained_fixup_context(workspace, program_id, api, program, mirror=mirror)
+    if ctx is None:
+        return None
+    sections = objc_chained.discover_objc_section_ranges(ctx, program)
+    if not any(sections.values()):
+        return None
+
+    def _build_index() -> objc_chained.ParsedObjcIndex:
+        own_ranges = _own_image_ranges(program) if own_only else None
+        parsed = objc_chained.parse_objc_metadata(
+            ctx,
+            program=program,
+            mirror=mirror,
+            section_ranges=sections,
+            own_ranges=own_ranges,
+            resolve_symbol_at=_make_symbol_resolver(api, program),
+        )
+        assert parsed is not None
+        return parsed
+
+    if callable(ca := getattr(workspace, "cached_artifact", None)):
+        res = ca(program_id, cache_key, _build_index)
+        return res if isinstance(res, objc_chained.ParsedObjcIndex) else None
+    return _build_index()
+
+
+def _peek_cached_artifact(workspace: Any, program_id: str, key: str) -> Any | None:
+    cache = getattr(workspace, "_artifact_cache", None)
+    if cache is None or not callable(get_fn := getattr(cache, "get", None)):
+        return None
+    resolved_pid = program_id
+    if callable(res_fn := getattr(workspace, "_resolve_open_id", None)):
+        try:
+            resolved_pid = res_fn(program_id)
+        except Exception:
+            resolved_pid = program_id
+    try:
+        hit, val = get_fn((resolved_pid, key))
+        return val if hit else None
+    except Exception:
+        return None
 
 def _own_image_ranges(program: Any) -> list[tuple[int, int]] | None:
     from ghidra.app.util.bin.format.macho.commands import SegmentCommand
@@ -201,11 +411,18 @@ def _objc_timeout_response(
     elapsed: float,
     resume_cursor: int | None = None,
     metadata_init_timed_out: bool = False,
+    background_build_in_progress: bool = False,
+    effective_timeout_seconds: float | None = None,
     has_filter: bool = False,
     include_methods: bool = True,
 ) -> dict[str, object]:
     next_offset: int | None = (offset + len(items)) if items else None
-    if metadata_init_timed_out:
+    if metadata_init_timed_out and background_build_in_progress:
+        hint = (
+            "ObjC 元数据初始化（Objc2TypeMetadata）正在后台单飞构建中且未被中止；"
+            "稍后重试相同查询即可命中热缓存，或改用 symbols_list(contains='_OBJC_CLASS_$_') 快速枚举类名。"
+        )
+    elif metadata_init_timed_out:
         hint = (
             "ObjC 元数据初始化（Objc2TypeMetadata）达到时间预算上限；"
             "可增大 timeout_seconds（最高 300s）重试，或改用 symbols_list(contains='_OBJC_CLASS_$_') 快速枚举类名。"
@@ -235,10 +452,14 @@ def _objc_timeout_response(
         "timeout_seconds": float(timeout_seconds), "elapsed_seconds": round(elapsed, 3),
         "hint": hint,
     }
+    if effective_timeout_seconds is not None and abs(float(effective_timeout_seconds) - float(timeout_seconds)) > 1e-3:
+        payload["effective_timeout_seconds"] = round(float(effective_timeout_seconds), 3)
     if resume_cursor is not None:
         payload["resume_cursor"] = resume_cursor
     if metadata_init_timed_out:
         payload["metadata_init_timed_out"] = True
+    if background_build_in_progress:
+        payload["background_build_in_progress"] = True
     return payload
 
 def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
@@ -302,15 +523,26 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         if sb_cancelled:
             return _objc_timeout_response(
                 kind, [], offset=offset, limit=limit, scanned_entries=0,
-                timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
-                has_filter=wanted is not None, include_methods=include_methods,
+                timeout_seconds=timeout_seconds, effective_timeout_seconds=effective_timeout,
+                elapsed=monotonic() - t0, has_filter=wanted is not None, include_methods=include_methods,
             )
+
+        if (mmap_index := _try_load_mmap_objc_index(workspace, program_id, api, program, own_only=own_only)) is not None:
+            matched_recs = _page(
+                (rec for rec in mmap_index.records_for(kind) if wanted is None or wanted in str(rec.get("name", "")).lower()),
+                offset=offset,
+                limit=limit,
+            )
+            return [_render_objc_record(kind, rec, include_methods, max_methods) for rec in matched_recs]
 
         def _load_meta_budgeted() -> Any:
             try:
-                return _load_objc_metadata(workspace, program, timeout_seconds=effective_timeout)
+                return _load_objc_metadata(workspace, program, timeout_seconds=effective_timeout, program_id=program_id)
             except TypeError:
-                return _load_objc_metadata(workspace, program)
+                try:
+                    return _load_objc_metadata(workspace, program, timeout_seconds=effective_timeout)
+                except TypeError:
+                    return _load_objc_metadata(workspace, program)
 
         def _iter_entries(meta: Any) -> Iterator[Any]:
             raw = getattr(meta, _OBJC_GETTERS[kind])()
@@ -360,12 +592,13 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             if cache["names"] is None:
                 try:
                     meta = _load_meta_budgeted()
-                except _ObjcMetadataCancelled:
+                except _ObjcMetadataCancelled as exc:
                     prev_cursor = int(cache.get("scan_cursor") or 0)
                     return _objc_timeout_response(
                         kind, [], offset=offset, limit=limit, scanned_entries=prev_cursor,
-                        timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
-                        resume_cursor=prev_cursor, metadata_init_timed_out=True,
+                        timeout_seconds=timeout_seconds, effective_timeout_seconds=effective_timeout,
+                        elapsed=monotonic() - t0, resume_cursor=prev_cursor,
+                        metadata_init_timed_out=True, background_build_in_progress=exc.in_progress,
                         has_filter=wanted is not None, include_methods=include_methods,
                     )
                 try:
@@ -404,12 +637,14 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 if missing:
                     try:
                         meta = _load_meta_budgeted()
-                    except _ObjcMetadataCancelled:
+                    except _ObjcMetadataCancelled as exc:
                         rendered = [_render_objc_record(kind, records[str(i)], include_methods, max_methods) for i in page_idx if str(i) in records]
                         return _objc_timeout_response(
                             kind, rendered, offset=offset, limit=limit, scanned_entries=scanned,
-                            timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
-                            metadata_init_timed_out=True, has_filter=wanted is not None, include_methods=include_methods,
+                            timeout_seconds=timeout_seconds, effective_timeout_seconds=effective_timeout,
+                            elapsed=monotonic() - t0, metadata_init_timed_out=True,
+                            background_build_in_progress=exc.in_progress,
+                            has_filter=wanted is not None, include_methods=include_methods,
                         )
                     try:
                         entries = _scan_meta(meta, max_idx=max(missing), count_scanned=False)
@@ -426,11 +661,13 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         else:
             try:
                 meta = _load_meta_budgeted()
-            except _ObjcMetadataCancelled:
+            except _ObjcMetadataCancelled as exc:
                 return _objc_timeout_response(
                     kind, [], offset=offset, limit=limit, scanned_entries=0,
-                    timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
-                    metadata_init_timed_out=True, has_filter=wanted is not None, include_methods=include_methods,
+                    timeout_seconds=timeout_seconds, effective_timeout_seconds=effective_timeout,
+                    elapsed=monotonic() - t0, metadata_init_timed_out=True,
+                    background_build_in_progress=exc.in_progress,
+                    has_filter=wanted is not None, include_methods=include_methods,
                 )
             try:
                 matched_seen, page_entries = 0, []
@@ -453,8 +690,9 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
         return (
             _objc_timeout_response(
                 kind, rendered, offset=offset, limit=limit, scanned_entries=scanned,
-                timeout_seconds=timeout_seconds, elapsed=monotonic() - t0,
-                resume_cursor=resume_cursor, has_filter=wanted is not None, include_methods=include_methods,
+                timeout_seconds=timeout_seconds, effective_timeout_seconds=effective_timeout,
+                elapsed=monotonic() - t0, resume_cursor=resume_cursor,
+                has_filter=wanted is not None, include_methods=include_methods,
             )
             if timed_out
             else rendered

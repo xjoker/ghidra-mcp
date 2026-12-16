@@ -61,6 +61,9 @@ _INCOMPLETE_ANALYSIS_STATUSES: frozenset[str] = frozenset({"partial", "failed", 
 _FAILED_STOP_REASONS: frozenset[str] = frozenset({
     "decode_failed", "timeout", "timed_out", "error", "cancelled",
 })
+_ROUTINE_INCOMPLETE_REASONS: frozenset[str] = frozenset({
+    "ghidra_reference_manager_depends_on_defined_listing",
+})
 _NESTED_SUB_ERROR_MAX_DEPTH = 4
 _NESTED_SUB_ERROR_MAX_NODES = 64
 
@@ -110,6 +113,29 @@ def check_sandbox_cancelled() -> None:
             raise _ParallelCancelledError("Sandbox execution cancelled")
 
 
+def _is_routine_only_incomplete(result: Mapping[str, Any]) -> bool:
+    """Return True when incomplete=True reflects ONLY routine static caveats (no timeout/truncation/cancellation)."""
+    reasons = result.get("incomplete_reasons")
+    if not isinstance(reasons, (list, tuple)) or not reasons:
+        return False
+    norm_reasons = [str(r).strip().lower() for r in reasons if isinstance(r, str) and r.strip()]
+    if not norm_reasons or len(norm_reasons) != len(reasons):
+        return False
+    if not all(r in _ROUTINE_INCOMPLETE_REASONS for r in norm_reasons):
+        return False
+    return (
+        result.get("timed_out") is not True
+        and result.get("decompile_timed_out") is not True
+        and result.get("cancelled") is not True
+        and result.get("truncated") is not True
+        and result.get("scan_truncated") is not True
+        and result.get("complete") is not False
+        and result.get("partial") is not True
+        and result.get("partial_results") is not True
+        and result.get("content_scan_skipped") is not True
+    )
+
+
 def _extract_mapping_sub_error(result: Mapping[str, Any]) -> tuple[str, str, str] | None:
     """Inspect a single mapping for explicit failures, timeouts, or incomplete/partial outcomes."""
     raw_status = result.get("status")
@@ -123,9 +149,18 @@ def _extract_mapping_sub_error(result: Mapping[str, Any]) -> tuple[str, str, str
 
     is_explicit_err = result.get("ok") is False or norm_status in _STRUCTURED_ERROR_STATUSES
     is_timed_out = result.get("timed_out") is True or result.get("decompile_timed_out") is True
+    is_scan_truncated = (
+        result.get("scan_truncated") is True
+        or (
+            result.get("truncated") is True
+            and str(result.get("truncated_reason") or "").strip().lower() == "scan_limit"
+        )
+    )
+    effective_incomplete = result.get("incomplete") is True and not _is_routine_only_incomplete(result)
     is_incomplete = (
         result.get("complete") is False
-        or result.get("incomplete") is True
+        or effective_incomplete
+        or is_scan_truncated
         or result.get("partial") is True
         or result.get("partial_results") is True
         or result.get("content_scan_skipped") is True
@@ -160,6 +195,8 @@ def _extract_mapping_sub_error(result: Mapping[str, Any]) -> tuple[str, str, str
         err_type = "StructuredError"
     elif has_batch_errors:
         err_type = "partial_batch_error"
+    elif is_scan_truncated:
+        err_type = "scan_truncated"
     elif norm_analysis in _INCOMPLETE_ANALYSIS_STATUSES:
         err_type = norm_analysis
     else:
@@ -182,6 +219,9 @@ def _extract_mapping_sub_error(result: Mapping[str, Any]) -> tuple[str, str, str
         if is_timed_out:
             t_s = result.get("timeout_seconds")
             err_msg = f"timed_out=True (timeout_seconds={t_s})" if t_s is not None else "timed_out=True"
+        elif is_scan_truncated:
+            resume = result.get("resume_start_address") or result.get("next_address")
+            err_msg = f"scan_truncated=True (resume_start_address={resume})" if resume else "scan_truncated=True"
         elif result.get("content_scan_skipped") is True:
             err_msg = "content_scan_skipped=True"
         elif norm_stopped in _FAILED_STOP_REASONS:
@@ -190,7 +230,7 @@ def _extract_mapping_sub_error(result: Mapping[str, Any]) -> tuple[str, str, str
             err_msg = f"error_count={err_count}"
         elif result.get("complete") is False:
             err_msg = "complete=False"
-        elif result.get("incomplete") is True:
+        elif effective_incomplete:
             err_msg = "incomplete=True"
         elif result.get("partial_results") is True:
             err_msg = "partial_results=True"
@@ -274,10 +314,19 @@ class _ParallelCancelledError(SandboxError):
     """Internal signal raised in sibling ``parallel()`` workers after batch cancellation."""
 
 
+_STDLIB_EXC_QUALNAMES: tuple[tuple[type[BaseException], str], ...] = (
+    (struct.error, "struct.error"),
+    (zlib.error, "zlib.error"),
+    (binascii.Error, "binascii.Error"),
+    (re.error, "re.error"),
+    (json.JSONDecodeError, "json.JSONDecodeError"),
+)
 _LINENO_ANNOTATE_TYPES: frozenset[type[BaseException]] = frozenset({
     TypeError, ValueError, KeyError, IndexError, AttributeError, ZeroDivisionError,
     NameError, UnboundLocalError, OverflowError, LookupError, ArithmeticError, UnicodeError,
+    struct.error, zlib.error, binascii.Error, re.error, json.JSONDecodeError,
 })
+_LINENO_ANNOTATE_TUPLE: tuple[type[BaseException], ...] = tuple(_LINENO_ANNOTATE_TYPES)
 _LINENO_ATTR, _LINENO_DONE_ATTR, _SNIPPET_MAX_CHARS = "_sandbox_script_lineno", "_sandbox_script_lineno_done", 120
 _MAX_STEPS_HINT = (
     "Hint: avoid iterating thousands of instructions in Python; use "
@@ -327,11 +376,11 @@ _ALLOWED_IMPORT_MODULES = frozenset({
     "functools", "hashlib", "binascii", "string", "typing", "heapq", "bisect", "copy", "ghidra", "triage",
 })
 _GHIDRA_KWARG_ALIASES: dict[str, tuple[str, ...]] = {
-    "query": ("contains", "hex_pattern"), "pattern": ("hex_pattern", "contains"),
+    "query": ("contains", "hex_pattern", "selector"), "pattern": ("hex_pattern", "contains"),
     "pattern_hex": ("hex_pattern",), "hex": ("hex_pattern",), "bytes_hex": ("hex_pattern",),
     "filter": ("contains",), "search": ("contains",),
     "text": ("text", "contains"), "comment": ("text",),
-    "start": ("offset",),
+    "start": ("start_address", "offset"), "end": ("end_address",),
     "target": ("address", "start_address"), "addr": ("address", "start_address"),
     "start_address": ("address",), "address": ("start_address",),
     "count": ("limit", "max_results", "length"), "max_results": ("limit",),
@@ -370,7 +419,8 @@ _GHIDRA_SEARCH_ROUTES: dict[str, tuple[tuple[str, ...], str | None, dict[str, An
 _GHIDRA_XREFS_ROUTES: dict[str, tuple[str, str | None, bool, str | None]] = {
     **{k: ("references_list", "address", True, d) for k, d in (
         ("references", None), ("refs", None), ("xrefs", None), ("data_refs", None),
-        ("to", "to"), ("refs_to", "to"), ("from", "from"), ("refs_from", "from"),
+        ("to", "to"), ("refs_to", "to"), ("xrefs_to", "to"),
+        ("from", "from"), ("refs_from", "from"), ("xrefs_from", "from"),
     )},
     **{k: ("call_graph", "address", True, None) for k in ("call_graph", "callgraph", "callers", "callees")},
     "objc_xrefs": ("objc_xrefs", "selector", True, None), "cfg": ("control_flow_graph", "address", False, None),
@@ -428,7 +478,7 @@ _BUILTIN_ALIAS_DOCS: dict[str, str] = {
 }
 _ALLOWED_AST_NODES: tuple[type[ast.AST], ...] = (
     ast.Module, ast.Expr, ast.Import, ast.ImportFrom, ast.alias, ast.Assign, ast.AugAssign,
-    ast.AnnAssign, ast.If, ast.For, ast.While, ast.Break, ast.Continue, ast.Pass,
+    ast.AnnAssign, ast.NamedExpr, ast.If, ast.For, ast.While, ast.Break, ast.Continue, ast.Pass,
     ast.FunctionDef, ast.Return, ast.Try, ast.ExceptHandler, ast.Constant, ast.Name,
     ast.List, ast.Tuple, ast.Dict, ast.Set, ast.Subscript, ast.Slice, ast.BinOp, ast.UnaryOp,
     ast.BoolOp, ast.Compare, ast.IfExp, ast.Call, ast.JoinedStr, ast.FormattedValue,
@@ -457,8 +507,15 @@ _REGEX_ATOMIC_GROUP = getattr(_re_parser, "ATOMIC_GROUP", None)
 _MISSING_DEFAULT = object()
 
 
+def _exc_display_name(exc: BaseException) -> str:
+    for exc_cls, qname in _STDLIB_EXC_QUALNAMES:
+        if isinstance(exc, exc_cls):
+            return qname
+    return type(exc).__name__
+
+
 def _mark_exc_lineno(exc: BaseException, node: ast.AST) -> None:
-    if type(exc) in _LINENO_ANNOTATE_TYPES and getattr(exc, _LINENO_ATTR, None) is None:
+    if isinstance(exc, _LINENO_ANNOTATE_TUPLE) and getattr(exc, _LINENO_ATTR, None) is None:
         if isinstance(lineno := getattr(node, "lineno", None), int):
             try:
                 setattr(exc, _LINENO_ATTR, (lineno, node))
@@ -486,7 +543,7 @@ def _annotate_exc_lineno(exc: BaseException, source_lines: list[str] | None) -> 
     original = repr(exc.args[0]) if isinstance(exc, KeyError) and len(exc.args) == 1 else str(exc)
     where = f"line {lineno}" + (f" (`{snippet}`)" if snippet else "")
     try:
-        exc.args = (f"{type(exc).__name__} at {where}: {original}",)
+        exc.args = (f"{_exc_display_name(exc)} at {where}: {original}",)
         setattr(exc, _LINENO_DONE_ATTR, True)
     except (AttributeError, TypeError):  # pragma: no cover - defensive
         pass
@@ -572,6 +629,7 @@ class _ReturnSignal(BaseException):
 class _Scope:
     values: dict[str, Any]
     parent: _Scope | None = None
+    is_comprehension: bool = False
 
     def get(self, name: str) -> tuple[bool, Any]:
         scope: _Scope | None = self
@@ -1021,7 +1079,7 @@ def _validate_ast(tree: ast.AST) -> None:
         elif isinstance(node, ast.Assign):
             for t in node.targets:
                 _check_target(t)
-        elif isinstance(node, (ast.AugAssign, ast.For)):
+        elif isinstance(node, (ast.AugAssign, ast.For, ast.NamedExpr)):
             _check_target(node.target)
         elif isinstance(node, ast.comprehension):
             if node.is_async:
@@ -1542,10 +1600,114 @@ class _SandboxEvaluator:
             return kw
 
         if "search" not in ghidra_entries and any(c in ghidra_entries for cs, _, _ in _GHIDRA_SEARCH_ROUTES.values() for c in cs):
-            def _ghidra_search(
-                program_id: Any = None, kind: Any = None, query: str | None = None,
-                limit: int | None = None, offset: int | None = None, **extra: Any,
-            ) -> Any:
+            def _ghidra_search(*args: Any, **kwargs: Any) -> Any:
+                kw_in = dict(kwargs)
+                has_pid_kw = "program_id" in kw_in
+                has_kind_kw = "kind" in kw_in
+                has_query_kw = "query" in kw_in
+                program_id: Any = kw_in.pop("program_id", None)
+                kind: Any = kw_in.pop("kind", None)
+                query: Any = kw_in.pop("query", None)
+                limit: Any = kw_in.pop("limit", None)
+                offset: Any = kw_in.pop("offset", None)
+
+                pos = list(args)
+                if pos:
+                    if has_kind_kw and not has_pid_kw:
+                        if (
+                            len(pos) == 1
+                            and not has_query_kw
+                            and (default_pid := self.resolve_default_program_id()) is not None
+                            and pos[0] != default_pid
+                            and not (isinstance(pos[0], str) and _PROGRAM_ID_32HEX_RE.fullmatch(pos[0].strip()))
+                        ):
+                            program_id, query = default_pid, pos[0]
+                        else:
+                            program_id = pos[0]
+                            rem = pos[1:]
+                            if rem:
+                                if has_query_kw:
+                                    raise TypeError("search() got multiple values for argument 'query'")
+                                query = rem[0]
+                                if len(rem) >= 2:
+                                    if limit is not None:
+                                        raise TypeError("search() got multiple values for argument 'limit'")
+                                    limit = rem[1]
+                                if len(rem) >= 3:
+                                    if offset is not None:
+                                        raise TypeError("search() got multiple values for argument 'offset'")
+                                    offset = rem[2]
+                                if len(rem) > 3:
+                                    raise TypeError(f"search() takes at most 5 positional arguments ({len(pos)} given)")
+                    elif has_kind_kw and has_pid_kw:
+                        if has_query_kw:
+                            raise TypeError("search() got multiple values for argument 'query'")
+                        query = pos[0]
+                        if len(pos) >= 2:
+                            if limit is not None:
+                                raise TypeError("search() got multiple values for argument 'limit'")
+                            limit = pos[1]
+                        if len(pos) >= 3:
+                            if offset is not None:
+                                raise TypeError("search() got multiple values for argument 'offset'")
+                            offset = pos[2]
+                        if len(pos) > 3:
+                            raise TypeError("search() got too many positional arguments")
+                    elif has_pid_kw:
+                        if (
+                            len(pos) >= 2
+                            and isinstance(pos[1], str)
+                            and pos[1] in _GHIDRA_SEARCH_ROUTES
+                            and not (isinstance(pos[0], str) and pos[0] in _GHIDRA_SEARCH_ROUTES)
+                        ):
+                            if has_query_kw:
+                                raise TypeError("search() got multiple values for argument 'query'")
+                            kind, query, rem = pos[1], pos[0], pos[2:]
+                        else:
+                            kind = pos[0]
+                            rem = pos[1:]
+                            if rem:
+                                if has_query_kw:
+                                    raise TypeError("search() got multiple values for argument 'query'")
+                                query, rem = rem[0], rem[1:]
+                        if rem:
+                            if limit is not None:
+                                raise TypeError("search() got multiple values for argument 'limit'")
+                            limit = rem[0]
+                        if len(rem) >= 2:
+                            if offset is not None:
+                                raise TypeError("search() got multiple values for argument 'offset'")
+                            offset = rem[1]
+                        if len(rem) > 2:
+                            raise TypeError("search() got too many positional arguments")
+                    else:
+                        if len(pos) > 5:
+                            raise TypeError(f"search() takes at most 5 positional arguments ({len(pos)} given)")
+                        program_id = pos[0]
+                        if len(pos) >= 2:
+                            kind = pos[1]
+                        if len(pos) >= 3:
+                            if has_query_kw:
+                                raise TypeError("search() got multiple values for argument 'query'")
+                            query = pos[2]
+                        if len(pos) >= 4:
+                            if limit is not None:
+                                raise TypeError("search() got multiple values for argument 'limit'")
+                            limit = pos[3]
+                        if len(pos) >= 5:
+                            if offset is not None:
+                                raise TypeError("search() got multiple values for argument 'offset'")
+                            offset = pos[4]
+
+                if (
+                    not has_kind_kw
+                    and isinstance(query, str)
+                    and query in _GHIDRA_SEARCH_ROUTES
+                    and not (isinstance(kind, str) and kind in _GHIDRA_SEARCH_ROUTES)
+                    and not (isinstance(program_id, str) and program_id in _GHIDRA_SEARCH_ROUTES)
+                ):
+                    kind, query = query, kind
+
                 if (
                     isinstance(program_id, str)
                     and program_id in _GHIDRA_SEARCH_ROUTES
@@ -1565,7 +1727,7 @@ class _SandboxEvaluator:
                         raise TypeError("search() missing required argument: 'program_id'")
                 (_, q_param, def_extra), tname, tcall = _resolve_route(_GHIDRA_SEARCH_ROUTES, "search", "kind", kind, lambda r: r[0])
                 acc, var_kw = tcall._accepted_params, tcall._accepts_var_kw
-                kw = _prep_kw(extra, acc, program_id)
+                kw = _prep_kw(kw_in, acc, program_id)
                 for k, v in def_extra.items():
                     if not acc or var_kw or k in acc or tname in {"imports_exports_list", "objc_classes"}:
                         kw.setdefault(k, v)
@@ -2552,13 +2714,23 @@ class _SandboxEvaluator:
                 raise TypeError("map() must have at least two arguments")
             return _SandboxGenerator((self._step(), fn(*a))[1] for a in zip(*iterables))
 
+        def _safe_format(value: Any, format_spec: Any = "") -> str:
+            if not isinstance(format_spec, str):
+                raise TypeError("format() argument 2 must be str")
+            if format_spec:
+                _validate_format_spec(format_spec)
+                res = format(value if isinstance(value, (int, float, str, bool)) else str(value), format_spec)
+            else:
+                res = str(value)
+            return self._checked_str(res)
+
         def _safe_re_search(pattern: str, text: str, flags: int = 0) -> dict[str, Any] | None:
             m = self._run_re_match("search", self._compile_re_call("re_search", pattern, text, flags), text)
             return m._to_dict() if m is not None else None
         direct = (len, sum, enumerate, zip, range, chr, ord, divmod, hex, oct, bin, abs, round, any, all)
         extra_builtins: dict[str, Callable[..., Any]] = {
             "__import__": _safe_import, "parallel": _safe_parallel, "help": _safe_help, "dir": _safe_dir,
-            "print": _safe_print,
+            "print": _safe_print, "format": _safe_format,
             "emit": lambda v: self._append_log(v if isinstance(v, str) else json.dumps(_to_json_safe(v), ensure_ascii=False)),
             "min": lambda *a, **kw: (_require_callable(kw.get("key"), "min() key", allow_none=True), min(*a, **kw))[1],
             "max": lambda *a, **kw: (_require_callable(kw.get("key"), "max() key", allow_none=True), max(*a, **kw))[1],
@@ -3256,6 +3428,17 @@ class _SandboxEvaluator:
             return True
         if isinstance(expr, ast.IfExp):
             return self._eval_expr(expr.body if self._eval_expr(expr.test, scope) else expr.orelse, scope)
+        if isinstance(expr, ast.NamedExpr):
+            if not isinstance(expr.target, ast.Name):
+                raise SandboxSecurityError(f"Disallowed walrus target: {type(expr.target).__name__}")
+            if expr.target.id.startswith("__"):
+                raise SandboxSecurityError(f"Access to dunder name '{expr.target.id}' is forbidden")
+            val = self._eval_expr(expr.value, scope)
+            target_scope = scope
+            while target_scope.is_comprehension and target_scope.parent is not None:
+                target_scope = target_scope.parent
+            target_scope.set_local(expr.target.id, val)
+            return val
         if isinstance(expr, ast.Attribute):
             return self._eval_attribute(expr, scope)
         if isinstance(expr, ast.Call):
@@ -3373,7 +3556,7 @@ class _SandboxEvaluator:
         return res
 
     def _iter_comprehension(self, generators: list[ast.comprehension], outer_scope: _Scope, produce: Callable[[_Scope], Any]) -> Iterator[Any]:
-        first_iter, comp_scope = self._eval_expr(generators[0].iter, outer_scope), _Scope({}, parent=outer_scope)
+        first_iter, comp_scope = self._eval_expr(generators[0].iter, outer_scope), _Scope({}, parent=outer_scope, is_comprehension=True)
 
         def _recurse(gen_idx: int, current_iter: Any) -> Iterator[Any]:
             gen = generators[gen_idx]

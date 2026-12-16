@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import binascii
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import ExitStack, nullcontext, suppress
@@ -18,10 +19,13 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 from threading import Condition, Lock
 from time import monotonic, time as wall_time
 from typing import Any, Callable, Iterable
+import uuid
+import zlib
 
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
@@ -55,22 +59,41 @@ from .transfer_routes import register_transfer_routes
 
 _LOGGER = logging.getLogger(__name__)
 _CLIENT_SAFE_ERRORS = (WorkspaceError, ToolInputError)
-_INLINE_REDACT_ERRORS = (NameError, TypeError, ValueError, KeyError, IndexError, AttributeError, ZeroDivisionError)
+_STDLIB_DATA_ERRORS = (struct.error, zlib.error, binascii.Error, re.error, json.JSONDecodeError)
+_STDLIB_ERROR_NAMES: tuple[tuple[type[BaseException], str], ...] = (
+    (struct.error, "struct.error"),
+    (zlib.error, "zlib.error"),
+    (binascii.Error, "binascii.Error"),
+    (re.error, "re.error"),
+    (json.JSONDecodeError, "json.JSONDecodeError"),
+)
+_INLINE_REDACT_ERRORS = (
+    NameError, TypeError, ValueError, KeyError, IndexError, AttributeError, ZeroDivisionError,
+    *_STDLIB_DATA_ERRORS,
+)
 
-_WELL_KNOWN_ROOTS = "home|Users|tmp|var|opt|srv|data|workspace|root|mnt|private|etc|usr|Volumes|media"
+_WELL_KNOWN_ROOTS = "home|Users|tmp|var|opt|srv|data|workspace|root|mnt|private|etc|usr|Volumes|media|app|proc"
 _LONE_ESCAPE = (
     r"(?:[A-Za-z]|[0-7]{1,3}|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}"
     r"|(?=[!-~])[^A-Za-z0-9_.~$\\/-])(?![A-Za-z0-9_.~$\\/-]|[^\x00-\x7f])"
 )
+_POSIX_ABS_SEG = (
+    rf"(?<![A-Za-z0-9_./:])/(?!/)"
+    rf"(?:[^\s'\"`()\[\]{{}},;<>/]+/[^\s'\"`()\[\]{{}},;<>/]+"
+    rf"|(?:{_WELL_KNOWN_ROOTS})(?=$|[\s'\"`()\[\]{{}},;<>:/\\]))"
+)
 _ABSOLUTE_PATH = re.compile(
-    rf"(?<![A-Za-z0-9_.])/(?=[^\s/])|[/\\](?:{_WELL_KNOWN_ROOTS})(?=[/\\])"
+    rf"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"`()\[\]{{}},;<>]+"
+    rf"|{_POSIX_ABS_SEG}"
+    rf"|[/\\](?:{_WELL_KNOWN_ROOTS})(?=[/\\])"
     rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\|(?<![A-Za-z0-9_\\])\\(?=[^\s\\])(?!{_LONE_ESCAPE})"
     r"|(?<![A-Za-z0-9_.])~[A-Za-z0-9_.-]*[/\\]"
 )
 _PATH_TAIL = r"[^\s'\"`()\[\]{},;<>]*"
 _HOST_PATH_SPAN = re.compile(
     rf"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"`()\[\]{{}},;<>]+"
-    rf"|(?<![A-Za-z0-9_.])/+[^\s'\"`()\[\]{{}},;<>]+"
+    rf"|{_POSIX_ABS_SEG}{_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9_./:])/:(?=\s|$)"
     rf"|[/\\](?:{_WELL_KNOWN_ROOTS})(?=[/\\]){_PATH_TAIL}"
     rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]{_PATH_TAIL}"
     rf"|\\\\{_PATH_TAIL}"
@@ -82,14 +105,15 @@ _PARALLEL_READ_TOOLS = frozenset({
     "analyzers_list", "artifact_falsify", "bookmarks_list", "call_graph", "comments_list",
     "const_prop_search", "control_flow_graph", "data_get", "data_list", "data_type_get",
     "data_types_list", "decompile_function", "disassemble_range", "elf_info", "function_get",
-    "function_tags", "functions_list", "imports_exports_list", "instructions_list", "jni_natives",
-    "macho_info", "magic_tables_scan", "memory_blocks_list", "memory_read", "memory_search",
+    "function_tags", "functions_list", "imports_exports_list", "inspect_call_sites", "instructions_list",
+    "jni_natives", "macho_info", "magic_tables_scan", "memory_blocks_list", "memory_read", "memory_search",
     "memory_search_immediate", "objc_classes", "objc_xrefs", "ollvm_deobfuscate", "ollvm_scan",
     "pcode_list", "program_export", "program_info", "references_list", "security_scan",
     "strings_list", "swift_types", "symbols_list", "variables_list",
 })
 _EXCLUSIVE_PROGRAM_TOOLS = frozenset({"program_close", "program_delete"})
 _IN_BUSY_BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar("ghidra_mcp_in_busy_bypass", default=False)
+_CALL_AUDIT_RECORDED: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar("ghidra_mcp_call_audit_recorded", default=None)
 _ENRICHER_TIMEOUT_SECONDS, _ENRICHER_FAILURE_THRESHOLD, _ENRICHER_RECOVERY_SECONDS = 4.5, 2, 60.0
 _STREAK_NUDGE_THRESHOLD, _STREAK_FALLBACK_WINDOW_SECONDS = 4, 60.0
 _STREAK_NUDGE_TOOLS = frozenset({"decompile", "inspect"})
@@ -98,6 +122,7 @@ _HEALTH_200_ACCESS_RE = re.compile(r'"GET /health(?:\?[^\s"]*)? HTTP/[0-9.]+" 20
 _SAFE_PARAM_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 3600.0
 DEFAULT_KEEPALIVE_INTERVAL_SECONDS = 15.0
+DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _UNSET = object()
 
 
@@ -129,6 +154,28 @@ def _keepalive_interval_seconds() -> float:
     except ValueError:
         return DEFAULT_KEEPALIVE_INTERVAL_SECONDS
     return val if (math.isfinite(val) and val > 0.0) else 0.0
+
+
+def _sse_keepalive_interval_seconds() -> float:
+    raw = os.environ.get("GHIDRA_MCP_SSE_KEEPALIVE_INTERVAL_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS
+    if raw.lower() in {"none", "off", "false", "0"}:
+        return 0.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_SSE_KEEPALIVE_INTERVAL_SECONDS
+    return val if (math.isfinite(val) and val > 0.0) else 0.0
+
+
+def _format_error_type(error: BaseException) -> str:
+    if isinstance(orig := getattr(error, "original_error_type", None), str) and orig:
+        return orig
+    for exc_cls, qname in _STDLIB_ERROR_NAMES:
+        if isinstance(error, exc_cls):
+            return qname
+    return type(error).__name__
 
 
 class _HealthAccessLogFilter(logging.Filter):
@@ -202,7 +249,7 @@ def _client_safe_error(tool_name: str, error: Exception, host_paths: tuple[str, 
     if isinstance(error, _CLIENT_SAFE_ERRORS) or not _shows_host_path(text := str(error), host_paths):
         return None
     _LOGGER.error("工具 %s 失败，错误信息含服务端路径，已对客户端隐去：%s", tool_name, text, exc_info=error)
-    orig_type = type(error).__name__
+    orig_type = _format_error_type(error)
     if _is_inline_redact_error(error):
         redacted = _redact_host_paths(text, host_paths)
         if not _shows_host_path(redacted, host_paths):
@@ -837,12 +884,15 @@ def _record_tool_outcome(
     *, recorder: ToolTelemetry, audit: Any, obs: ObservabilityManager | None, tool_name: str, mode: str,
     wall_start: float, bound_args: dict[str, Any], status: str, eff_wait: float, run_ms: float, total_ms: float,
     core_ms: float | None, enrich_ms: float | None, timings: dict[str, Any], trace_id: str | None,
-    audit_call_id: str, client_name: str, result: Any = None, error: Exception | None = None,
+    audit_call_id: str, client_name: str, result: Any = None, error: BaseException | None = None,
 ) -> None:
     recorder.record(tool=tool_name, mode=mode, wait_ms=eff_wait, run_ms=run_ms, args=bound_args, result=result if error is None else None, error=error, timings=timings or None)
     if audit is not None and audit.enabled:
-        err_type = (getattr(error, "original_error_type", None) or type(error).__name__) if error is not None else None
-        err_msg = str(error) if error is not None else None
+        err_type = _format_error_type(error) if error is not None else None
+        if isinstance(error, asyncio.CancelledError):
+            err_msg: str | None = str(error) or "Request cancelled"
+        else:
+            err_msg = str(error) if error is not None else None
         t_st, e_st, a_st = classify_audit_statuses(outputs=result if error is None else None, status=status, error_type=err_type, error_message=err_msg)
         extra: dict[str, Any] = {"error_type": err_type, "error_message": err_msg} if error is not None else {"outputs": result}
         audit.record_mcp_tool(
@@ -909,15 +959,38 @@ def _async_handler(
                 trace_id, client_name = _trace_id_of(root_span), _resolve_request_client_name()
                 call_ctx = audit_call_context(trace_id=trace_id, tool=tool_name, client_name=client_name) if audit is not None and audit.enabled else nullcontext("")
                 with call_ctx as audit_call_id:
+                    def _record_cancelled(cancel_err: asyncio.CancelledError) -> None:
+                        elapsed_ms = (monotonic() - t_start) * 1000.0
+                        cancel_timings = scope.to_timings_dict()
+                        if root_span is not None:
+                            try:
+                                root_span.set_attribute("error.type", "CancelledError")
+                                root_span.set_attribute("mcp.cancelled", True)
+                            except Exception:
+                                pass
+                        if (rec_flag := _CALL_AUDIT_RECORDED.get()) is not None:
+                            rec_flag[0] = True
+                        _record_tool_outcome(
+                            recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode,
+                            wall_start=wall_start, bound_args=bound_args, status="cancelled",
+                            eff_wait=scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0,
+                            run_ms=elapsed_ms, total_ms=elapsed_ms, core_ms=scope.core_ms, enrich_ms=scope.enrich_ms,
+                            timings=cancel_timings, trace_id=trace_id, audit_call_id=audit_call_id,
+                            client_name=client_name, error=cancel_err,
+                        )
+
                     try:
                         result, mode, wait_ms, run_ms = await dispatch(args, kwargs)
+                    except asyncio.CancelledError as cancel_err:
+                        _record_cancelled(cancel_err)
+                        raise
                     except Exception as error:
                         elapsed_ms = (monotonic() - t_start) * 1000.0
                         replacement = _client_safe_error(tool_name, error, host_paths)
                         reported = replacement if replacement is not None else error
                         if root_span is not None:
                             try:
-                                root_span.set_attribute("error.type", getattr(reported, "original_error_type", None) or type(reported).__name__)
+                                root_span.set_attribute("error.type", _format_error_type(reported))
                             except Exception:
                                 pass
                         err_timings = scope.to_timings_dict()
@@ -929,7 +1002,7 @@ def _async_handler(
                                 tool=tool_name, status="error", is_error=True, call_id=audit_call_id or None, trace_id=trace_id,
                                 session_id=ctx_sid if isinstance(ctx_sid, str) and ctx_sid else None,
                                 client_name=client_name,
-                                error_type=getattr(reported, "original_error_type", None) or type(reported).__name__,
+                                error_type=_format_error_type(reported),
                                 error_message=str(reported),
                                 latency_ms=elapsed_ms, program_id=pid if isinstance(pid, str) else None,
                                 can_deliver_hint=True,
@@ -938,7 +1011,7 @@ def _async_handler(
                                 fb_hint = raw_hint
                         audited_error: Exception = reported
                         if fb_hint:
-                            orig_type = getattr(reported, "original_error_type", None) or type(reported).__name__
+                            orig_type = _format_error_type(reported)
                             audited_error = _ClientSafeToolError(
                                 f"{reported}\n[feedback_hint] {fb_hint}",
                                 original_error_type=orig_type,
@@ -949,6 +1022,8 @@ def _async_handler(
                                     root_span.set_attribute("feedback.hint_emitted", True)
                                 except Exception:
                                     pass
+                        if (rec_flag := _CALL_AUDIT_RECORDED.get()) is not None:
+                            rec_flag[0] = True
                         await asyncio.to_thread(
                             _record_tool_outcome,
                             recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
@@ -966,6 +1041,9 @@ def _async_handler(
                         with (obs.span("enrich.post_unlock", {"tool": tool_name}) if obs is not None else nullcontext(None)):
                             try:
                                 result = await breaker.run_async(tool.post_unlock_enricher, result)
+                            except asyncio.CancelledError as cancel_err:
+                                _record_cancelled(cancel_err)
+                                raise
                             finally:
                                 record_enrich_ms((monotonic() - t_e) * 1000.0)
                     result = _redact_error_result(tool_name, result, host_paths)
@@ -1007,6 +1085,8 @@ def _async_handler(
                         hint = streak_tracker.observe(tool_name=tool_name, bound_args=bound_args, session_id=sid if isinstance(sid, str) and sid else None)
                         if hint and isinstance(result, dict) and "_hint" not in result:
                             result = {**result, "_hint": hint}
+                    if (rec_flag := _CALL_AUDIT_RECORDED.get()) is not None:
+                        rec_flag[0] = True
                     await asyncio.to_thread(
                         _record_tool_outcome,
                         recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
@@ -1336,13 +1416,36 @@ class _GhidraFastMCP(FastMCP):
             if interval > 0.0
             else None
         )
+        call_wall_start = wall_time()
+        rec_flag = [False]
+        rec_tok = _CALL_AUDIT_RECORDED.set(rec_flag)
         try:
             with http_ctx:
                 if tool is None:
                     return await self._tool_manager.call_tool(name, arguments, context=context, convert_result=True)
                 normalized = _normalize_tool_arguments(name, tool, arguments)
                 return _convert_mcp_tool_result(tool, await tool.run(normalized, context=context, convert_result=False))
+        except asyncio.CancelledError as cancel_err:
+            if not rec_flag[0] and (audit := get_active_audit_logger()) is not None and audit.enabled:
+                audit.record_mcp_tool(
+                    call_id=uuid.uuid4().hex,
+                    tool=req_tool or str(name),
+                    mode="unknown",
+                    started_at=call_wall_start,
+                    ended_at=wall_time(),
+                    inputs=dict(arguments) if isinstance(arguments, Mapping) else {},
+                    status="cancelled",
+                    transport_status="ok",
+                    execution_status="cancelled",
+                    analysis_status="cancelled",
+                    error_type="CancelledError",
+                    error_message=str(cancel_err) or "Request cancelled",
+                    mcp_session_id=eff_sid,
+                    client_name=ctx_client or (audit_ctx.get("client_name") if isinstance(audit_ctx.get("client_name"), str) else ""),
+                )
+            raise
         finally:
+            _CALL_AUDIT_RECORDED.reset(rec_tok)
             if keepalive_task is not None:
                 keepalive_task.cancel()
                 with suppress(BaseException):
@@ -1363,6 +1466,7 @@ def create_mcp_app(
     symexec_enabled: bool = False, dotnet_enabled: bool = False, wasm_enabled: bool = False,
     wasm_plugin: Any | None = None, js_enabled: bool = False, js_plugin: Any | None = None,
     session_idle_timeout: Any = _UNSET, keepalive_interval_seconds: float | None = None,
+    sse_keepalive_interval_seconds: float | None = None,
 ) -> FastMCP:
     """绑定工具注册表到 FastMCP。"""
     auth, verifier = None, None
@@ -1473,15 +1577,60 @@ def create_mcp_app(
             return JSONResponse(cached, headers={"Cache-Control": "no-store"})
         return JSONResponse(await _refresh(), headers={"Cache-Control": "no-store"})
 
-    @app.custom_route("/api/feedback", methods=["GET"], include_in_schema=False)
-    async def api_feedback(request: Request) -> Response:
-        if verifier is not None:
-            scheme, _, token = (request.headers.get("authorization") or "").strip().partition(" ")
-            if scheme.lower() != "bearer" or not token.strip() or await verifier.verify_token(token.strip()) is None:
+    async def _check_bearer(request: Request) -> Response | None:
+        if verifier is None:
+            return None
+        scheme, _, token = (request.headers.get("authorization") or "").strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip() or await verifier.verify_token(token.strip()) is None:
+            return JSONResponse(
+                {"error": "unauthorized", "detail": "Bearer token required"}, status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="ghidra-mcp"', "Cache-Control": "no-store"},
+            )
+        return None
+
+    async def _handle_feedback_clear(request: Request) -> Response:
+        if (denied := await _check_bearer(request)) is not None:
+            return denied
+        fb = feedback_store if feedback_store is not None else get_active_feedback_store()
+        if fb is None or not fb.enabled:
+            return JSONResponse(
+                {"ok": False, "enabled": False, "cleared": 0, "archived_files": 0, "removed_files": 0, "remaining": 0},
+                headers={"Cache-Control": "no-store"},
+            )
+        qp = request.query_params
+        archive_raw = (qp.get("archive") or "").strip().lower()
+        archive = archive_raw not in {"0", "false", "no", "off"}
+        before: Any = qp.get("before")
+        if request.method == "POST":
+            try:
+                raw_body = await request.body()
+                if raw_body and raw_body.strip():
+                    body_obj = json.loads(raw_body.decode("utf-8", errors="replace"))
+                    if isinstance(body_obj, Mapping):
+                        if "archive" in body_obj and not archive_raw:
+                            archive = bool(body_obj["archive"])
+                        if before is None and body_obj.get("before") is not None:
+                            before = body_obj.get("before")
+            except Exception:
                 return JSONResponse(
-                    {"error": "unauthorized", "detail": "Bearer token required"}, status_code=401,
-                    headers={"WWW-Authenticate": 'Bearer realm="ghidra-mcp"', "Cache-Control": "no-store"},
+                    {"ok": False, "error": "invalid_json", "detail": "Request body must be valid JSON"},
+                    status_code=400, headers={"Cache-Control": "no-store"},
                 )
+        try:
+            payload = await asyncio.to_thread(fb.clear, archive=archive, before=before)
+        except ValueError:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_before", "detail": "before parameter must be an ISO-8601 timestamp or Unix epoch"},
+                status_code=400, headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.custom_route("/api/feedback", methods=["GET", "DELETE"], include_in_schema=False)
+    async def api_feedback(request: Request) -> Response:
+        if request.method == "DELETE":
+            return await _handle_feedback_clear(request)
+        if (denied := await _check_bearer(request)) is not None:
+            return denied
         fb = feedback_store if feedback_store is not None else get_active_feedback_store()
         if fb is None or not fb.enabled:
             return JSONResponse(
@@ -1503,6 +1652,10 @@ def create_mcp_app(
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
+    @app.custom_route("/api/feedback/clear", methods=["POST"], include_in_schema=False)
+    async def api_feedback_clear(request: Request) -> Response:
+        return await _handle_feedback_clear(request)
+
     register_transfer_routes(app, transfer)
 
     _install_health_access_log_filter()
@@ -1523,15 +1676,107 @@ def create_mcp_app(
                         sid = hv.decode("latin-1", errors="ignore").strip() or None
                     elif lk in _explicit_hdr_bytes and cname is None:
                         cname = (hv.decode("latin-1", errors="ignore").strip() or "")[:128] or None
-                if sid or cname:
-                    if sid:
-                        app._activity_tracker.touch_active(sid)
-                    try:
-                        with audit_http_context(mcp_session_id=sid, client_name=cname):
-                            return await starlette_app(scope, receive, send)
-                    finally:
-                        if sid and app._activity_tracker.active_count(sid) > 0:
+
+                eff_sse_interval = (
+                    float(sse_keepalive_interval_seconds)
+                    if sse_keepalive_interval_seconds is not None
+                    else _sse_keepalive_interval_seconds()
+                )
+                is_mcp_sse_get = (
+                    eff_sse_interval > 0.0
+                    and str(scope.get("method") or "").upper() == "GET"
+                    and str(scope.get("path") or "").rstrip("/") == "/mcp"
+                )
+
+                async def _dispatch_http(eff_receive: Any, eff_send: Any) -> Any:
+                    if sid or cname:
+                        if sid:
                             app._activity_tracker.touch_active(sid)
+                        try:
+                            with audit_http_context(mcp_session_id=sid, client_name=cname):
+                                return await starlette_app(scope, eff_receive, eff_send)
+                        finally:
+                            if sid and app._activity_tracker.active_count(sid) > 0:
+                                app._activity_tracker.touch_active(sid)
+                    return await starlette_app(scope, eff_receive, eff_send)
+
+                if not is_mcp_sse_get:
+                    return await _dispatch_http(receive, send)
+
+                send_lock = asyncio.Lock()
+                stream_open = False
+                stream_closed = False
+                last_send_at = monotonic()
+                sse_keepalive_task: asyncio.Task[None] | None = None
+
+                async def _sse_keepalive_loop() -> None:
+                    nonlocal stream_closed, last_send_at
+                    try:
+                        while not stream_closed:
+                            remaining = eff_sse_interval - (monotonic() - last_send_at)
+                            await asyncio.sleep(remaining if remaining > 0.0 else eff_sse_interval)
+                            async with send_lock:
+                                if stream_closed or not stream_open:
+                                    return
+                                if (monotonic() - last_send_at) < eff_sse_interval * 0.9:
+                                    continue
+                                try:
+                                    await send({
+                                        "type": "http.response.body",
+                                        "body": b": keepalive\n\n",
+                                        "more_body": True,
+                                    })
+                                except Exception:
+                                    stream_closed = True
+                                    return
+                                last_send_at = monotonic()
+                    except asyncio.CancelledError:
+                        raise
+
+                async def _wrapped_send(message: Any) -> Any:
+                    nonlocal stream_open, stream_closed, last_send_at, sse_keepalive_task
+                    async with send_lock:
+                        msg_type = message.get("type") if isinstance(message, Mapping) else None
+                        if msg_type == "http.response.start":
+                            status_code = int(message.get("status", 0) or 0)
+                            hdrs = message.get("headers") or ()
+                            is_sse = status_code == 200 and any(
+                                hk.lower() == b"content-type" and b"text/event-stream" in hv.lower()
+                                for hk, hv in hdrs
+                            )
+                            await send(message)
+                            last_send_at = monotonic()
+                            if is_sse and not stream_closed:
+                                stream_open = True
+                                sse_keepalive_task = asyncio.create_task(_sse_keepalive_loop())
+                            return
+                        if msg_type == "http.response.body":
+                            if stream_closed:
+                                return
+                            if not message.get("more_body", False):
+                                stream_closed = True
+                            last_send_at = monotonic()
+                            await send(message)
+                            return
+                        await send(message)
+
+                async def _wrapped_receive() -> Any:
+                    nonlocal stream_closed
+                    msg = await receive()
+                    if isinstance(msg, Mapping) and msg.get("type") == "http.disconnect":
+                        stream_closed = True
+                        if sse_keepalive_task is not None and not sse_keepalive_task.done():
+                            sse_keepalive_task.cancel()
+                    return msg
+
+                try:
+                    return await _dispatch_http(_wrapped_receive, _wrapped_send)
+                finally:
+                    stream_closed = True
+                    if sse_keepalive_task is not None:
+                        sse_keepalive_task.cancel()
+                        with suppress(BaseException):
+                            await sse_keepalive_task
             return await starlette_app(scope, receive, send)
 
         return _audit_session_middleware

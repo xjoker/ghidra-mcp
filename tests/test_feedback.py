@@ -64,8 +64,10 @@ def test_feedback_store_submit_redacts_persists_and_hydrates(tmp_path: Path) -> 
     assert res["ok"] is True
     assert res["feedback_id"].startswith("fb_")
     assert res["deduplicated"] is False
+    assert res["persisted"] is True
     assert res["attached_calls"] == 1
-    assert res["related_request_ids"] == ["call_manual", "call_001"]
+    assert res["related_request_ids"] == ["call_manual"]
+    assert res["request_ids_source"] == "explicit"
 
     listed = store.list_feedback()
     assert listed["enabled"] is True
@@ -154,8 +156,13 @@ def test_facade_registers_feedback_only_when_enabled_and_validates_inputs(tmp_pa
     assert len(names) == 7
 
     handler = reg_on.get("feedback").handler  # type: ignore[union-attr]
+    # Unknown non-empty category normalizes to 'other' preserving raw_category (opt70 P1-4)
+    norm_out = handler(category="invalid_cat", summary="x")
+    assert norm_out["ok"] is True
+    assert norm_out["category"] == "other"
+    assert norm_out["raw_category"] == "invalid_cat"
     with pytest.raises(ToolInputError):
-        handler(category="invalid_cat", summary="x")
+        handler(category="   ", summary="x")
     with pytest.raises(ToolInputError):
         handler(category="bug", summary="x", severity="extreme")
     with pytest.raises(ToolInputError):

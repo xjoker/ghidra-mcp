@@ -9,11 +9,13 @@ import importlib
 import inspect
 from pathlib import Path
 import re
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .dotnet_plugin import DotNetPlugin
+from .feedback import FEEDBACK_CATEGORIES, FEEDBACK_SEVERITIES
 from .files import FileStoreError
 from .registry import ToolDefinition, ToolRegistry
 from .server import InternalToolRunner
@@ -23,6 +25,9 @@ from .tools.operations import enrich_immediate_search_result
 from .tools.triage import normalize_security_categories
 
 MAX_PUBLIC_CORE_TOOLS = 6
+
+FeedbackCategory = Annotated[str, Field(json_schema_extra={"enum": list(FEEDBACK_CATEGORIES)})]
+FeedbackSeverity = Annotated[str, Field(json_schema_extra={"enum": list(FEEDBACK_SEVERITIES)})]
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _MUTABLE_LIFECYCLE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
@@ -91,8 +96,8 @@ _XREFS_KINDS: dict[str, tuple[str, str | None, bool]] = {
 }
 _XREFS_ALIASES: dict[str, tuple[str, str | None]] = {
     "refs": ("references", None), "xrefs": ("references", None), "data_refs": ("references", None),
-    "to": ("references", "to"), "refs_to": ("references", "to"),
-    "from": ("references", "from"), "refs_from": ("references", "from"),
+    "to": ("references", "to"), "refs_to": ("references", "to"), "xrefs_to": ("references", "to"),
+    "from": ("references", "from"), "refs_from": ("references", "from"), "xrefs_from": ("references", "from"),
     "callgraph": ("call_graph", None), "callers": ("call_graph", None), "callees": ("call_graph", None),
 }
 _INSPECT_ALIASES: dict[str, str] = {
@@ -113,7 +118,7 @@ _INSPECT_KINDS: dict[str, tuple[str, str | None, bool]] = {
     "data_type": ("data_type_get", "path", True), "falsify": ("artifact_falsify", "target", True),
 }
 _INSPECT_BATCH_KINDS = frozenset({
-    "function", "function_at", "function_containing", "memory", "instructions", "disassemble", "data",
+    "function", "function_at", "function_containing", "memory", "instructions", "disassemble", "data", "call_sites",
 })
 _SIBLING_TOOLS_HINT: dict[str, str] = {
     "decompile": "原生函数 C 伪代码反编译请直接调用顶层工具 decompile(program_id, address)",
@@ -946,9 +951,14 @@ def build_facade_registry(
                         base_result={"program_id": resolved_pid, "kind": xref_kind},
                     )
             elif target_param is not None:
+                fb_keys = (
+                    ("address", "start", "target", "symbol", "query")
+                    if xref_kind == "objc_xrefs"
+                    else ("address", "start", "target", "symbol")
+                )
                 resolved_t = _resolve_target_from_args(
                     call_kwargs, target=eff_target, target_param=target_param, internal_params=params,
-                    fallback_keys=("address", "start", "target", "symbol"),
+                    fallback_keys=fb_keys,
                 )
                 if call_kwargs.get(target_param) is None and resolved_t is not None:
                     if xref_kind == "imports_resolve" and isinstance(resolved_t, str):
@@ -1025,10 +1035,18 @@ def build_facade_registry(
 
         spec = _INSPECT_KINDS.get(kind)
         if spec is None:
+            if kind in {"objc_classes", "objc", "objc_protocols", "objc_categories"}:
+                raise ToolInputError(
+                    "ObjC 类/协议/分类检索请改用顶层工具 search(program_id, kind='objc_classes', query=...)，而非 inspect(kind='objc_classes')"
+                )
             all_canonical = sorted({*_INSPECT_KINDS, *_XREFS_KINDS, "binary", "symbols", "security_scan", *(("triage",) if triage_on else ())})
             available = ", ".join(all_canonical)
             candidates = (*all_canonical, *_INSPECT_ALIASES, *_XREFS_ALIASES, "help")
             text = _did_you_mean(kind, candidates)
+            if kind in _SEARCH_KINDS or kind in _SEARCH_ALIASES:
+                raise ToolInputError(
+                    f"未知 inspect kind={kind!r}{text}；该类型属于顶层 search 工具，请改用 search(program_id, kind={kind!r}, query=...)；inspect 支持：{available}、help"
+                )
             raise ToolInputError(f"未知 inspect kind={kind!r}{text}；支持：{available}、help")
 
         internal_name, target_param, needs_pid = spec
@@ -1101,8 +1119,16 @@ def build_facade_registry(
         kind, default_objc_kind = _SEARCH_ALIASES.get(kind, (kind, None))
         spec = _SEARCH_KINDS.get(kind)
         if spec is None:
+            if kind in {"instructions", "instruction", "mnemonic", "mnemonics"}:
+                raise ToolInputError(
+                    "指令/助记符检索请改用 inspect(program_id, kind='disassemble', target=..., extract={'mnemonics': [...]}) 或 inspect(program_id, kind='instructions', target=...)，而非 search(kind='instructions'|'mnemonic')"
+                )
             available = ", ".join(sorted(_SEARCH_KINDS))
             text = _did_you_mean(kind, (*_SEARCH_KINDS, *_SEARCH_ALIASES, "help"))
+            if kind in _INSPECT_KINDS or kind in _INSPECT_ALIASES or kind in _XREFS_KINDS or kind in _XREFS_ALIASES:
+                raise ToolInputError(
+                    f"未知 search kind={kind!r}{text}；该类型属于顶层 inspect 工具，请改用 inspect(program_id, kind={kind!r}, target=...)；search 支持：{available}、help"
+                )
             raise ToolInputError(f"未知 search kind={kind!r}{text}；支持：{available}、help")
         internal_name, query_param, limit_param, offset_param = spec
         call_kwargs = _copy_args(args)
@@ -1647,10 +1673,10 @@ def build_facade_registry(
     # 9. feedback (optional top-level AI feedback loop; hidden when disabled)
     if feedback_on:
         def feedback(
-            category: str,
+            category: FeedbackCategory,
             summary: str,
             detail: str | None = None,
-            severity: str = "medium",
+            severity: FeedbackSeverity = "medium",
             related_tool: str | None = None,
             program_id: str | None = None,
             related_request_ids: list[str] | None = None,
@@ -1670,7 +1696,7 @@ def build_facade_registry(
                 code = str(exc)
                 if code.startswith("invalid_category:"):
                     raise ToolInputError(
-                        "category 必须为以下之一：bug, missing_capability, bad_result, ux_friction, doc_misleading"
+                        "category 不能为空；推荐值：bug, missing_capability, bad_result, ux_friction, doc_misleading, timeout_perf, other"
                     ) from exc
                 if code.startswith("invalid_severity:"):
                     raise ToolInputError("severity 必须为以下之一：blocker, high, medium, low") from exc
@@ -1684,9 +1710,9 @@ def build_facade_registry(
             description=(
                 "ghidra-mcp 平台反馈与缺陷上报通道（report ghidra bug / feedback）：向维护者上报工具 bug、超时、能力缺口或结果异常"
                 "（轻量只写日志，服务端自动附带本会话最近调用记录与 request_id，无需手动贴日志）。\n\n"
-                "输入输出与副作用：输入 category（必填：bug / missing_capability / bad_result / ux_friction / doc_misleading）、"
+                "输入输出与副作用：输入 category（必填：bug / missing_capability / bad_result / ux_friction / doc_misleading / timeout_perf / other；未知分类自动归类为 other 并保留 raw_category）、"
                 "summary（必填，一句话说清问题）、可选 detail（期望 vs 实际/建议）、severity（blocker/high/medium/low，默认 medium）、"
-                "related_tool、program_id、related_request_ids；返回 feedback_id 与自动关联的 request_id 列表；仅追加一条脱敏反馈记录，不修改任何程序。\n\n"
+                "related_tool、program_id、related_request_ids；返回 feedback_id、persisted 与关联的 request_id 列表；仅追加一条脱敏反馈记录，不修改任何程序。\n\n"
                 "何时使用：在遇到 ghidra-mcp 平台 bug、超时、返回空/误导结果、缺失关键能力或被迫多次绕路时调用本工具提交 feedback report；正常成功调用无需上报。"
             ),
         ))

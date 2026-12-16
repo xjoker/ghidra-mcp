@@ -32,7 +32,12 @@ _APPLICATION_ERROR_TYPES = frozenset({
     "ToolInputError", "WorkspaceError", "JadxError", "JadxInstanceError", "JadxUnavailableError",
     "SandboxError", "SandboxSecurityError", "SandboxTimeoutError", "ProgramBusyError",
     "ValueError", "TypeError", "NameError", "KeyError", "IndexError", "AttributeError", "ZeroDivisionError",
+    "UnboundLocalError", "OverflowError", "LookupError", "ArithmeticError",
+    "UnicodeError", "UnicodeDecodeError", "UnicodeEncodeError",
+    "struct.error", "zlib.error", "binascii.Error", "re.error", "re.PatternError", "PatternError",
+    "json.JSONDecodeError", "JSONDecodeError", "CancelledError", "error", "Error",
 })
+_ROUTINE_INCOMPLETE_REASONS = frozenset({"ghidra_reference_manager_depends_on_defined_listing"})
 _SENSITIVE_KEY_PARTS = ("token", "secret", "password", "auth", "cookie", "api_key", "apikey")
 _BEARER_SECRET_RE = re.compile(r"\b(Bearer)\s+\S+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(r"\b([A-Za-z0-9_]*(?:token|secret|password|auth|cookie|api_key|apikey)[A-Za-z0-9_]*)(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)", re.IGNORECASE)
@@ -141,15 +146,28 @@ def _extract_sub_error_count(p: Mapping[str, Any] | None) -> int:
         return len(sub)
     return 0
 _PARTIAL_BOOL_KEYS = (
-    "partial", "partial_results", "incomplete", "truncated",
+    "partial", "partial_results", "incomplete", "truncated", "scan_truncated",
     "content_scan_skipped", "content_scan_sampled", "scan_limited",
     "broad_term", "timed_out",
 )
 _NESTED_PARTIAL_CONTAINER_KEYS = ("search_info", "metadata", "coverage", "coverage_channels")
 
 
+def _is_routine_only_incomplete(payload: Mapping[str, Any]) -> bool:
+    reasons = payload.get("incomplete_reasons")
+    if not isinstance(reasons, (list, tuple)) or not reasons:
+        return False
+    norm = [str(r).strip().lower() for r in reasons if isinstance(r, str) and r.strip()]
+    if not norm or len(norm) != len(reasons):
+        return False
+    return all(r in _ROUTINE_INCOMPLETE_REASONS for r in norm)
+
+
 def _has_partial_marker(payload: Mapping[str, Any], *, _depth: int = 0) -> bool:
+    routine_incomplete = _is_routine_only_incomplete(payload)
     for key in _PARTIAL_BOOL_KEYS:
+        if key == "incomplete" and routine_incomplete:
+            continue
         if payload.get(key) is True:
             return True
     if payload.get("complete") is False:
@@ -177,6 +195,8 @@ def _has_partial_marker(payload: Mapping[str, Any], *, _depth: int = 0) -> bool:
 
 def classify_audit_statuses(*, outputs: Any = None, status: str = "ok", error_type: str | None = None, error_message: str | None = None) -> tuple[str, str, str]:
     del error_message
+    if status == "cancelled" or error_type == "CancelledError":
+        return "ok", "cancelled", "cancelled"
     is_exc = status != "ok" or bool(error_type)
     transport = "error" if is_exc and not _is_application_error_type(error_type) else "ok"
     p = outputs if isinstance(outputs, Mapping) else None

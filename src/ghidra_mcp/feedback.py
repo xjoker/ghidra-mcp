@@ -33,11 +33,14 @@ FEEDBACK_CATEGORIES: tuple[str, ...] = (
     "bad_result",
     "ux_friction",
     "doc_misleading",
+    "timeout_perf",
+    "other",
 )
 FEEDBACK_SEVERITIES: tuple[str, ...] = ("blocker", "high", "medium", "low")
 
 _FEEDBACK_CATEGORY_SET = frozenset(FEEDBACK_CATEGORIES)
 _FEEDBACK_SEVERITY_SET = frozenset(FEEDBACK_SEVERITIES)
+_ROUTINE_INCOMPLETE_REASONS = frozenset({"ghidra_reference_manager_depends_on_defined_listing"})
 
 _DEFAULT_MAX_SUMMARY_CHARS = 500
 _DEFAULT_MAX_DETAIL_CHARS = 4000
@@ -78,6 +81,61 @@ def _has_non_empty_code(mapping: Mapping[str, Any]) -> bool:
 _PARTIAL_FRICTION_STOP_REASONS = frozenset({"decode_failed", "timeout", "timed_out", "error", "cancelled"})
 
 
+def _is_routine_caveat_sub_error(entry: Any) -> bool:
+    """Return True when a sub_errors entry reflects only routine static caveat metadata."""
+    if isinstance(entry, str):
+        return entry.strip().lower() in _ROUTINE_INCOMPLETE_REASONS
+    if not isinstance(entry, Mapping):
+        return False
+    for flag in ("timed_out", "decompile_timed_out", "cancelled", "truncated", "scan_truncated"):
+        if entry.get(flag) is True:
+            return False
+    reasons = entry.get("incomplete_reasons")
+    if isinstance(reasons, (list, tuple)) and reasons:
+        norm = [str(r).strip().lower() for r in reasons if isinstance(r, str) and r.strip()]
+        if norm and len(norm) == len(reasons) and all(r in _ROUTINE_INCOMPLETE_REASONS for r in norm):
+            return True
+    for key in ("error", "error_message", "message", "reason"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip().lower() in _ROUTINE_INCOMPLETE_REASONS:
+            return True
+    return False
+
+
+def _has_actionable_sub_errors(result: Mapping[str, Any]) -> bool:
+    sub = result.get("sub_errors")
+    entries: list[Any] = []
+    declared_count: int | None = None
+    if isinstance(sub, Mapping):
+        raw_c = sub.get("count")
+        if isinstance(raw_c, int) and not isinstance(raw_c, bool):
+            declared_count = raw_c
+        for k in ("samples", "errors", "items"):
+            seq = sub.get(k)
+            if isinstance(seq, (list, tuple)) and seq:
+                entries.extend(seq)
+                break
+    elif isinstance(sub, (list, tuple)) and sub:
+        entries = list(sub)
+        declared_count = len(entries)
+
+    if entries:
+        if any(not _is_routine_caveat_sub_error(item) for item in entries):
+            return True
+        if declared_count is not None and declared_count > len(entries):
+            return True
+        return False
+
+    if result.get("has_sub_errors") is True:
+        return True
+    raw_sub_count = result.get("sub_error_count")
+    if isinstance(raw_sub_count, int) and not isinstance(raw_sub_count, bool) and raw_sub_count > 0:
+        return True
+    if declared_count is not None and declared_count > 0:
+        return True
+    return False
+
+
 def has_partial_friction(result: Any) -> bool:
     """Return True when an ok/partial result carries actual friction (timeout, sub_errors, degraded, skipped scan)."""
     if not isinstance(result, Mapping):
@@ -86,24 +144,14 @@ def has_partial_friction(result: Any) -> bool:
         result.get("degraded") is True
         or result.get("timed_out") is True
         or result.get("decompile_timed_out") is True
-        or result.get("has_sub_errors") is True
         or result.get("content_scan_skipped") is True
+        or result.get("scan_truncated") is True
     ):
         return True
-    for count_key in ("sub_error_count", "error_count"):
-        raw = result.get(count_key)
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
-            return True
-    sub = result.get("sub_errors")
-    if isinstance(sub, Mapping):
-        raw_c = sub.get("count")
-        if isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c > 0:
-            return True
-        for k in ("samples", "errors", "items"):
-            seq = sub.get(k)
-            if isinstance(seq, (list, tuple)) and seq:
-                return True
-    elif isinstance(sub, (list, tuple)) and sub:
+    raw_err_count = result.get("error_count")
+    if isinstance(raw_err_count, int) and not isinstance(raw_err_count, bool) and raw_err_count > 0:
+        return True
+    if _has_actionable_sub_errors(result):
         return True
     stopped = str(result.get("stopped_reason") or "").strip().lower()
     if stopped in _PARTIAL_FRICTION_STOP_REASONS:
@@ -453,11 +501,16 @@ class FeedbackStore:
             self._last_hint_at[streak_key] = now
 
         safe_call_id = _SAFE_HINT_CALL_ID_RE.sub("", str(call_id))[:64] if call_id else ""
+        cats = "|".join(FEEDBACK_CATEGORIES)
+        sevs = "|".join(FEEDBACK_SEVERITIES)
         if safe_call_id:
-            return f"Platform issue or gap? Report via feedback(category, summary, related_request_ids=['{safe_call_id}'])."
-        return "Platform issue or gap? Report via feedback(category, summary)."
+            return (
+                f"Platform issue or gap? Report via feedback(category, summary, related_request_ids=['{safe_call_id}']) "
+                f"[category: {cats}; severity: {sevs}]."
+            )
+        return f"Platform issue or gap? Report via feedback(category, summary) [category: {cats}; severity: {sevs}]."
 
-    def _append_jsonl(self, record: Mapping[str, Any], ts: float) -> None:
+    def _append_jsonl(self, record: Mapping[str, Any], ts: float) -> bool:
         day = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
         path = self.config.feedback_dir / f"feedback-{day}.jsonl"
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
@@ -467,8 +520,10 @@ class FeedbackStore:
                 fh.write(line)
                 fh.flush()
             self._enforce_retention()
+            return True
         except OSError as exc:
             _LOGGER.warning("feedback store failed to write %s: %s", path, exc)
+            return False
 
     def _enforce_retention(self) -> None:
         max_bytes = int(self.config.max_total_mb * 1024 * 1024)
@@ -502,9 +557,16 @@ class FeedbackStore:
         if not self._enabled:
             return {"ok": False, "status": "disabled", "error": "Feedback collection is disabled on this server."}
 
-        cat = str(category or "").strip().lower()
-        if cat not in _FEEDBACK_CATEGORY_SET:
-            raise ValueError(f"invalid_category:{cat}")
+        raw_cat_text = str(category or "").strip()
+        if not raw_cat_text:
+            raise ValueError("invalid_category:")
+        cat_low = raw_cat_text.lower()
+        if cat_low in _FEEDBACK_CATEGORY_SET:
+            cat = cat_low
+            raw_category: str | None = None
+        else:
+            cat = "other"
+            raw_category = _clean_text(raw_cat_text, 64) or None
 
         sev = str(severity or "medium").strip().lower()
         if sev not in _FEEDBACK_SEVERITY_SET:
@@ -524,15 +586,33 @@ class FeedbackStore:
         trace_id = ctx.get("trace_id") if isinstance(ctx.get("trace_id"), str) else None
         skey = self._session_key(sid, cname)
 
-        explicit_ids = [
-            str(x).strip()[:96]
-            for x in (related_request_ids or ())
-            if isinstance(x, str) and x.strip()
-        ][:10]
+        explicit_ids = list(
+            dict.fromkeys(
+                str(x).strip()[:96]
+                for x in (related_request_ids or ())
+                if isinstance(x, str) and x.strip()
+            )
+        )[:10]
 
         now = time.time()
         dedup_key = (skey, cat, clean_summary.lower())
-        prog_meta = _extract_program_meta(workspace, clean_pid)
+
+        inferred_pid_preview = clean_pid
+        if inferred_pid_preview is None:
+            with self._lock:
+                ring_preview = list(self._session_calls.get(skey) or ())
+            if explicit_ids:
+                explicit_set = set(explicit_ids)
+                for call in reversed(ring_preview):
+                    if call.get("call_id") in explicit_set and call.get("program_id"):
+                        inferred_pid_preview = str(call["program_id"])[:64]
+                        break
+            if inferred_pid_preview is None:
+                for call in reversed(ring_preview):
+                    if call.get("program_id"):
+                        inferred_pid_preview = str(call["program_id"])[:64]
+                        break
+        prog_meta = _extract_program_meta(workspace, inferred_pid_preview)
 
         with self._lock:
             # 1. Check deduplication window first (does not consume rate limit)
@@ -543,7 +623,7 @@ class FeedbackStore:
                     prev_rec["last_seen_at"] = _now_iso(now)
                     self._dedup_index.move_to_end(dedup_key)
                     self._dedup_index[dedup_key] = (now, prev_rec)
-                    self._append_jsonl(
+                    persisted = self._append_jsonl(
                         {
                             "feedback_id": prev_rec["feedback_id"],
                             "occurrences": prev_rec["occurrences"],
@@ -556,10 +636,12 @@ class FeedbackStore:
                         "ok": True,
                         "feedback_id": prev_rec["feedback_id"],
                         "category": cat,
+                        **({"raw_category": raw_category} if raw_category else {}),
                         "severity": prev_rec["severity"],
                         "deduplicated": True,
                         "occurrences": prev_rec["occurrences"],
-                        "attached_calls": len(prev_rec.get("recent_calls") or ()),
+                        "persisted": persisted,
+                        "attached_calls": len(prev_rec.get("auto_recent_calls") or prev_rec.get("recent_calls") or ()),
                     }
                 self._dedup_index.pop(dedup_key, None)
 
@@ -581,13 +663,42 @@ class FeedbackStore:
                 }
             window.append(now)
 
-            # 3. Snapshot recent calls for this session
+            # 3. Snapshot recent calls for this session with clear explicit vs session_recent provenance
             ring = self._session_calls.get(skey)
-            recent_calls = list(ring)[-self.config.attach_calls_count :] if ring else []
-            auto_ids = [str(c["call_id"]) for c in recent_calls if c.get("call_id")]
-            merged_ids = list(dict.fromkeys([*explicit_ids, *auto_ids]))
+            ring_list = list(ring) if ring else []
+            auto_recent_calls = ring_list[-self.config.attach_calls_count :]
+            auto_ids = list(dict.fromkeys(str(c["call_id"]) for c in auto_recent_calls if c.get("call_id")))
 
-            inferred_tool = clean_tool or (str(recent_calls[-1]["tool"]) if recent_calls else None)
+            matched_calls: list[dict[str, Any]] = []
+            if explicit_ids:
+                explicit_set = set(explicit_ids)
+                matched_calls = [c for c in ring_list if c.get("call_id") in explicit_set]
+                effective_ids = list(explicit_ids)
+                request_ids_source = "explicit"
+            else:
+                effective_ids = auto_ids
+                request_ids_source = "session_recent"
+
+            eff_pid = clean_pid
+            if eff_pid is None:
+                for call in reversed(matched_calls):
+                    if call.get("program_id"):
+                        eff_pid = str(call["program_id"])[:64]
+                        break
+            if eff_pid is None:
+                for call in reversed(ring_list):
+                    if call.get("program_id"):
+                        eff_pid = str(call["program_id"])[:64]
+                        break
+            pid_source = ("explicit" if clean_pid else "inferred") if eff_pid else None
+
+            inferred_tool = clean_tool
+            if inferred_tool is None and matched_calls:
+                inferred_tool = str(matched_calls[-1]["tool"])
+            if inferred_tool is None and auto_recent_calls:
+                inferred_tool = str(auto_recent_calls[-1]["tool"])
+            tool_source = ("explicit" if clean_tool else "inferred") if inferred_tool else None
+
             day_tag = datetime.fromtimestamp(now, tz=UTC).strftime("%Y%m%d")
             feedback_id = f"fb_{day_tag}_{uuid.uuid4().hex[:8]}"
 
@@ -596,14 +707,19 @@ class FeedbackStore:
                 "ts": _now_iso(now),
                 "ts_epoch": round(now, 3),
                 "category": cat,
+                **({"raw_category": raw_category} if raw_category else {}),
                 "severity": sev,
                 "summary": clean_summary,
                 **({"detail": clean_detail} if clean_detail else {}),
                 **({"related_tool": inferred_tool} if inferred_tool else {}),
-                **({"program_id": clean_pid} if clean_pid else {}),
+                **({"related_tool_source": tool_source} if tool_source else {}),
+                **({"program_id": eff_pid} if eff_pid else {}),
+                **({"program_id_source": pid_source} if pid_source else {}),
                 **({"program_meta": prog_meta} if prog_meta else {}),
-                "related_request_ids": merged_ids,
-                "recent_calls": recent_calls,
+                "related_request_ids": effective_ids,
+                "request_ids_source": request_ids_source,
+                "auto_recent_calls": auto_recent_calls,
+                "recent_calls": auto_recent_calls,
                 "occurrences": 1,
                 "client_name": cname or "unknown",
                 **({"mcp_session_id": sid} if sid else {}),
@@ -623,18 +739,136 @@ class FeedbackStore:
             while len(self._dedup_index) > _DEFAULT_MAX_SESSIONS * 2:
                 self._dedup_index.popitem(last=False)
 
-            self._append_jsonl(record, now)
+            persisted = self._append_jsonl(record, now)
 
         return {
             "ok": True,
             "feedback_id": feedback_id,
             "category": cat,
+            **({"raw_category": raw_category} if raw_category else {}),
             "severity": sev,
             "deduplicated": False,
             "occurrences": 1,
-            "attached_calls": len(recent_calls),
-            "related_request_ids": merged_ids,
+            "persisted": persisted,
+            "attached_calls": len(auto_recent_calls),
+            "related_request_ids": effective_ids,
+            "request_ids_source": request_ids_source,
+            **({"program_id": eff_pid} if eff_pid else {}),
         }
+
+    def clear(self, *, archive: bool = True, before: str | float | int | None = None) -> dict[str, Any]:
+        """Atomically archive/remove feedback JSONL files and reset in-memory store state without restart."""
+        if not self._enabled:
+            return {"ok": False, "enabled": False, "cleared": 0, "archived_files": 0, "removed_files": 0, "remaining": 0}
+
+        before_ts: float | None = None
+        if before is not None and str(before).strip():
+            before_ts = _parse_since_ts(before)
+            if before_ts is None:
+                raise ValueError("invalid_before")
+
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        archived_files = 0
+        removed_files = 0
+
+        with self._lock:
+            files = sorted(self.config.feedback_dir.glob("feedback-*.jsonl")) if self.config.feedback_dir.exists() else []
+            if before_ts is None:
+                cleared_count = max(self._total_stored, len(self._items))
+                if archive and files:
+                    archive_dir = self.config.feedback_dir / "archived"
+                    archive_dir.mkdir(parents=True, exist_ok=True)
+                    for idx, path in enumerate(files):
+                        dest = archive_dir / f"{path.stem}-{stamp}-{idx:03d}.jsonl"
+                        os.replace(path, dest)
+                        archived_files += 1
+                else:
+                    for path in files:
+                        path.unlink(missing_ok=True)
+                        removed_files += 1
+                self._items.clear()
+                self._total_stored = 0
+                self._category_counts.clear()
+                self._severity_counts.clear()
+                self._dedup_index.clear()
+                return {
+                    "ok": True,
+                    "enabled": True,
+                    "cleared": cleared_count,
+                    "archived_files": archived_files,
+                    "removed_files": removed_files,
+                    "remaining": 0,
+                }
+
+            all_items = self._read_all_from_disk()
+            seen_ids = {str(x.get("feedback_id")) for x in all_items if x.get("feedback_id")}
+            for item in self._items:
+                fid = str(item.get("feedback_id") or "")
+                if fid and fid not in seen_ids:
+                    all_items.append(dict(item))
+                    seen_ids.add(fid)
+
+            kept: list[dict[str, Any]] = []
+            cleared_items: list[dict[str, Any]] = []
+            for item in all_items:
+                ep = item.get("ts_epoch")
+                if not isinstance(ep, (int, float)):
+                    ep = _parse_since_ts(item.get("ts"))
+                if ep is not None and float(ep) < before_ts:
+                    cleared_items.append(item)
+                else:
+                    kept.append(item)
+
+            if archive and files:
+                archive_dir = self.config.feedback_dir / "archived"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                for idx, path in enumerate(files):
+                    dest = archive_dir / f"{path.stem}-{stamp}-{idx:03d}.jsonl"
+                    os.replace(path, dest)
+                    archived_files += 1
+            else:
+                for path in files:
+                    path.unlink(missing_ok=True)
+                    removed_files += 1
+
+            if kept:
+                self.config.feedback_dir.mkdir(parents=True, exist_ok=True)
+                by_day: dict[str, list[dict[str, Any]]] = {}
+                for item in kept:
+                    ep = item.get("ts_epoch")
+                    ts_val = float(ep) if isinstance(ep, (int, float)) else (_parse_since_ts(item.get("ts")) or time.time())
+                    day = datetime.fromtimestamp(ts_val, tz=UTC).strftime("%Y-%m-%d")
+                    by_day.setdefault(day, []).append(item)
+                for day, rows in by_day.items():
+                    target_path = self.config.feedback_dir / f"feedback-{day}.jsonl"
+                    tmp_path = target_path.with_suffix(".jsonl.tmp")
+                    with tmp_path.open("w", encoding="utf-8") as fh:
+                        for row in rows:
+                            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+                        fh.flush()
+                    os.replace(tmp_path, target_path)
+
+            self._items.clear()
+            self._total_stored = 0
+            self._category_counts.clear()
+            self._severity_counts.clear()
+            self._dedup_index.clear()
+            for item in kept:
+                self._total_stored += 1
+                if cat_v := item.get("category"):
+                    self._category_counts[str(cat_v)] += 1
+                if sev_v := item.get("severity"):
+                    self._severity_counts[str(sev_v)] += 1
+            for item in kept[-self._items.maxlen :]:
+                self._items.append(item)
+            return {
+                "ok": True,
+                "enabled": True,
+                "cleared": len(cleared_items),
+                "archived_files": archived_files,
+                "removed_files": removed_files,
+                "remaining": self._total_stored,
+            }
 
     def list_feedback(
         self,

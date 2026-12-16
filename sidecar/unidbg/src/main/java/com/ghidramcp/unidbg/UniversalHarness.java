@@ -406,6 +406,7 @@ public class UniversalHarness {
 
             executionPhase = "pre_init";
             response.addProperty("module_base", hex(module.base));
+            response.addProperty("image_base", hex(effectiveImageBase(module)));
             if (isCoverageProbe) response.addProperty("module_size", module.size);
             response.add("segments", extractSegments(module));
 
@@ -1353,17 +1354,18 @@ public class UniversalHarness {
                     if (tm == null && !inSvc) continue;
                     if (count >= MAX_RELOC_SLOTS) { truncated = true; break outer; }
                     long va = chunk + off;
+                    long effBase = effectiveImageBase(module);
                     JsonObject s = new JsonObject();
-                    s.addProperty("va", hex(va)); s.addProperty("target_va", hex(v)); s.addProperty("offset", hex(va - module.base));
-                    if (ghidraImageBase != 0L) s.addProperty("ghidra_va", hex(va - module.base + ghidraImageBase));
-                    if (tm != null) { s.addProperty("target_module", tm.name); s.addProperty("target_offset", hex(v - tm.base)); }
+                    s.addProperty("va", hex(va)); s.addProperty("target_va", hex(v)); s.addProperty("offset", hex(va - effBase));
+                    if (ghidraImageBase != 0L) s.addProperty("ghidra_va", hex(va - effBase + ghidraImageBase));
+                    if (tm != null) { s.addProperty("target_module", tm.name); s.addProperty("target_offset", hex(v - effectiveImageBase(tm))); }
                     else s.addProperty("target_module", "[svc]");
                     slots.add(s); count++;
                 }
             }
         }
         out.add("slots", slots); out.addProperty("count", count); out.addProperty("truncated", truncated);
-        out.addProperty("pointer_size", ps); out.addProperty("module_base", hex(module.base)); out.add("regions_scanned", scanned);
+        out.addProperty("pointer_size", ps); out.addProperty("module_base", hex(module.base)); out.addProperty("image_base", hex(effectiveImageBase(module))); out.add("regions_scanned", scanned);
         return out;
     }
 
@@ -1550,20 +1552,31 @@ public class UniversalHarness {
         } catch (ReflectiveOperationException ignored) {}
     }
 
-    private static JsonArray extractSegments(Module module) {
+    static JsonArray extractSegments(Module module) {
         JsonArray arr = new JsonArray();
         if (module == null || module.getRegions() == null) return arr;
+        long imageBase = effectiveImageBase(module);
+        long baseDelta = imageBase - module.base;
         for (MemRegion reg : module.getRegions()) {
             if (reg == null) continue;
             JsonObject obj = new JsonObject();
             obj.addProperty("name", reg.getName() != null ? reg.getName() : "");
             obj.addProperty("vaddr", hex(reg.begin));
-            obj.addProperty("file_offset", hex(reg.offset));
+            obj.addProperty("file_offset", hex(effectiveSegmentFileOffset(reg, baseDelta)));
             obj.addProperty("size", Math.max(0L, reg.end - reg.begin));
             obj.addProperty("perms", formatPerms(reg.perms));
             arr.add(obj);
         }
         return arr;
+    }
+
+    static long effectiveSegmentFileOffset(MemRegion reg, long baseDelta) {
+        if (reg == null) return 0L;
+        if (baseDelta != 0L && reg.perms != 0 && !"__PAGEZERO".equals(reg.getName())
+                && Long.compareUnsigned(reg.offset, baseDelta) >= 0) {
+            return reg.offset - baseDelta;
+        }
+        return reg.offset;
     }
 
     private static String formatPerms(int perms) {
@@ -1632,7 +1645,7 @@ public class UniversalHarness {
                                                  List<JsonObject> traceEntries, int maxTraceEntries, AtomicBoolean standardTraceTruncated,
                                                  boolean recordTrace, AtomicReference<UnHook> hookRefOut) {
         boolean isArm32 = !emulator.is64Bit();
-        long modBase = module.base, modEnd = module.base + module.size;
+        long modBase = effectiveImageBase(module), modEnd = module.base + module.size;
         addCodeHook(emulator.getBackend(), modBase, modEnd, (b, address, size) -> {
             boolean exceeded = budgetTracker.onInstructions(1L);
             if (recordTrace) {
@@ -1647,7 +1660,7 @@ public class UniversalHarness {
         JsonObject step = new JsonObject();
         String addrHex = hex(address);
         step.addProperty("address", addrHex); step.addProperty("pc", addrHex);
-        if (address >= modBase && address < modEnd) step.addProperty("offset", hex(address - modBase));
+        if (Long.compareUnsigned(address, modBase) >= 0 && Long.compareUnsigned(address, modEnd) < 0) step.addProperty("offset", hex(address - modBase));
         step.addProperty("size", size);
         boolean thumb = isArm32 && isThumbState(b);
         if (isArm32) step.addProperty("thumb", thumb);
@@ -2121,7 +2134,8 @@ public class UniversalHarness {
             else sb.append(" at vaddr ").append(hex(fc.lastFaultVaddr));
             if (fc.lastHasPc) {
                 sb.append(", pc=").append(hex(fc.lastPc));
-                if (module != null && fc.lastPc >= module.base && fc.lastPc < module.base + module.size) sb.append(" (offset ").append(hex(fc.lastPc - module.base)).append(")");
+                long effBase = effectiveImageBase(module);
+                if (module != null && isInEffectiveModuleBounds(fc.lastPc, module, effBase)) sb.append(" (offset ").append(hex(fc.lastPc - effBase)).append(")");
             }
             sb.append(" (").append(fc.eventCount.get() - faultsBefore).append(" fault event(s))");
             throw new NativeFaultException(sb.toString());
@@ -2522,7 +2536,8 @@ public class UniversalHarness {
         JsonObject ev = new JsonObject();
         ev.addProperty("hook_index", def.index);
         ev.addProperty("address", hex(address));
-        if (module != null && address >= module.base && address < module.base + module.size) ev.addProperty("offset", hex(address - module.base));
+        long effBase = effectiveImageBase(module);
+        if (module != null && isInEffectiveModuleBounds(address, module, effBase)) ev.addProperty("offset", hex(address - effBase));
         ev.addProperty("action", def.action);
         ev.addProperty("call_index", callIndex);
         if (rt.currentRow >= 0) ev.addProperty("row", rt.currentRow);
@@ -2802,33 +2817,50 @@ public class UniversalHarness {
         catch (Exception ignored) { return 0L; }
     }
 
-    private static long effectiveModuleBase(Module module) {
+    static long effectiveImageBase(Module module) {
         if (module == null) return 0L;
         if (module.base != 0L) return module.base;
         long minBegin = -1L;
         List<MemRegion> regions = module.getRegions();
         if (regions != null) {
             for (MemRegion reg : regions) {
-                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0 || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
+                if (reg == null || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
+                if ((reg.perms & (UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC)) == 0) continue;
+                if ("__PAGEZERO".equals(reg.getName())) continue;
                 if (minBegin == -1L || Long.compareUnsigned(reg.begin, minBegin) < 0) minBegin = reg.begin;
             }
         }
         return minBegin != -1L ? minBegin : module.base;
     }
 
+    private static long effectiveModuleBase(Module module) {
+        return effectiveImageBase(module);
+    }
+
     private static boolean isMappedInModuleRegions(long va, Module module) {
         if (module == null) return false;
         List<MemRegion> regions = module.getRegions();
         if (regions != null && !regions.isEmpty()) {
-            boolean sawReadable = false;
+            boolean sawMapped = false;
             for (MemRegion reg : regions) {
-                if (reg == null || (reg.perms & UnicornConst.UC_PROT_READ) == 0 || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
-                sawReadable = true;
+                if (reg == null || Long.compareUnsigned(reg.end, reg.begin) <= 0) continue;
+                if ((reg.perms & (UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC)) == 0) continue;
+                if ("__PAGEZERO".equals(reg.getName())) continue;
+                sawMapped = true;
                 if (Long.compareUnsigned(va, reg.begin) >= 0 && Long.compareUnsigned(va, reg.end) < 0) return true;
             }
-            if (sawReadable) return false;
+            if (sawMapped) return false;
         }
         return Long.compareUnsigned(va, module.base) >= 0 && Long.compareUnsigned(va, module.base + module.size) < 0;
+    }
+
+    static boolean isInEffectiveModuleBounds(long addr, Module module, long imageBase) {
+        if (module == null) return false;
+        long modEnd = module.base + module.size;
+        if (Long.compareUnsigned(addr, imageBase) >= 0 && Long.compareUnsigned(addr, modEnd) < 0) {
+            return true;
+        }
+        return Long.compareUnsigned(addr, imageBase) >= 0 && isMappedInModuleRegions(addr, module);
     }
 
     private static final class AddressResolution {
@@ -3912,7 +3944,7 @@ public class UniversalHarness {
         return false;
     }
 
-    private record PcLr(long pc, boolean hasPc, long lr, boolean hasLr) {}
+    record PcLr(long pc, boolean hasPc, long lr, boolean hasLr) {}
 
     private static PcLr readCtxPcLr(Emulator<?> emulator, long pc, boolean hasPc, long lr, boolean hasLr) {
         if ((!hasPc || !hasLr) && emulator != null) {
@@ -3927,16 +3959,17 @@ public class UniversalHarness {
         return new PcLr(pc, hasPc, lr, hasLr);
     }
 
-    private static void addPcLrFields(JsonObject target, Module module, PcLr r, boolean nullWhenMissing) {
+    static void addPcLrFields(JsonObject target, Module module, PcLr r, boolean nullWhenMissing) {
+        long imageBase = effectiveImageBase(module);
         if (r.hasPc) {
             target.addProperty("pc", hex(r.pc));
-            if (module != null && r.pc >= module.base && r.pc < module.base + module.size) target.addProperty("pc_offset", hex(r.pc - module.base));
+            if (module != null && isInEffectiveModuleBounds(r.pc, module, imageBase)) target.addProperty("pc_offset", hex(r.pc - imageBase));
         } else if (nullWhenMissing) {
             target.add("pc", JsonNull.INSTANCE);
         }
         if (r.hasLr) {
             target.addProperty("lr", hex(r.lr));
-            if (module != null && r.lr >= module.base && r.lr < module.base + module.size) target.addProperty("lr_offset", hex(r.lr - module.base));
+            if (module != null && isInEffectiveModuleBounds(r.lr, module, imageBase)) target.addProperty("lr_offset", hex(r.lr - imageBase));
         } else if (nullWhenMissing) {
             target.add("lr", JsonNull.INSTANCE);
         }

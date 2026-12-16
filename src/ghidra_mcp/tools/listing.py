@@ -40,6 +40,7 @@ _IMMEDIATE_ZERO_HITS_HINT = (
 )
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
 _FALLBACK_SCAN_MODES = frozenset({"auto", "always", "never"})
+_STATIC_LISTING_CAVEAT = "ghidra_reference_manager_depends_on_defined_listing"
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
 )
@@ -162,12 +163,23 @@ def _build_string_matcher(needle: str, *, match_mode: str, case_sensitive: bool)
     return lambda v: norm(v).endswith(target)
 
 
+def _ref_type_str(ref_type: Any) -> str:
+    inst_dict = getattr(ref_type, "__dict__", None)
+    if isinstance(inst_dict, dict) and callable(custom_str := inst_dict.get("__str__")):
+        try:
+            return str(custom_str())
+        except Exception:
+            pass
+    return str(ref_type)
+
+
 def _reference_json(reference: Any, direction: str, listing: Any) -> dict[str, object]:
     ins = listing.getInstructionContaining(reference.getFromAddress())
-    inferred = bool(ins is not None and ins.getFlowType().isComputed() and reference.getReferenceType().isFlow())
+    ref_type = reference.getReferenceType()
+    inferred = bool(ins is not None and ins.getFlowType().isComputed() and ref_type.isFlow())
     return {
         "from": str(reference.getFromAddress()), "to": str(reference.getToAddress()),
-        "type": str(reference.getReferenceType()), "operand_index": int(reference.getOperandIndex()),
+        "type": _ref_type_str(ref_type), "operand_index": int(reference.getOperandIndex()),
         "primary": bool(reference.isPrimary()), "direction": direction,
         "provenance": "ghidra_reference_manager", "source": str(reference.getSource()),
         "confidence": "inferred" if inferred else "high",
@@ -208,6 +220,59 @@ def _is_target_unassigned(api: Any, program: Any, listing: Any, resolved: Any) -
         except Exception:
             pass
     return checked_any
+
+
+def _is_executable_target(api: Any, program: Any, resolved: Any) -> bool:
+    mem = _safe_call(program, "getMemory")
+    if mem is not None:
+        if (blk := _safe_call(mem, "getBlock", resolved)) is not None:
+            is_exec = getattr(blk, "isExecute", None)
+            if callable(is_exec):
+                return bool(is_exec())
+        elif callable(getattr(mem, "getBlocks", None)):
+            target_off = _block_start_offset(resolved)
+            if target_off is not None:
+                for b in _safe_call(mem, "getBlocks", default=()) or ():
+                    b_start = _block_start_offset(_safe_call(b, "getStart"))
+                    b_size = _safe_call(b, "getSize")
+                    if b_start is not None and isinstance(b_size, int) and b_start <= target_off < b_start + b_size:
+                        is_exec = getattr(b, "isExecute", None)
+                        return not callable(is_exec) or bool(is_exec())
+    if callable(getattr(api, "getFunctionContaining", None)) and _safe_call(api, "getFunctionContaining", resolved) is not None:
+        return True
+    fm = _safe_call(program, "getFunctionManager")
+    return fm is not None and _safe_call(fm, "getFunctionContaining", resolved) is not None
+
+
+def _is_xref_cache_building(workspace: Any, program_id: str) -> bool:
+    if any(bool(_safe_call(workspace, a, program_id, default=False)) for a in ("is_analyzing", "is_program_busy")):
+        return True
+    if (xpath := _resolve_xref_cache_path(workspace, program_id)) is not None:
+        try:
+            if not xpath.exists() and xpath.parent.is_dir() and any(xpath.parent.glob(f"{xpath.name}.tmp.*")):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _format_instruction_text(mnemonic: Any, operands: Any) -> str:
+    ops_str = ", ".join(str(o) for o in operands) if isinstance(operands, (list, tuple)) else ("" if operands is None else str(operands))
+    return f"{mnemonic or ''} {ops_str}".strip()
+
+
+def _addr_gt(addr: Any, bound: Any) -> bool:
+    s1 = _safe_call(addr, "getAddressSpace")
+    s2 = _safe_call(bound, "getAddressSpace")
+    if s1 is not None and s2 is not None and s1 != s2:
+        return True
+    if callable(getattr(bound, "subtract", None)):
+        try:
+            return int(bound.subtract(addr)) < 0
+        except Exception:
+            pass
+    o1, o2 = _block_start_offset(addr), _block_start_offset(bound)
+    return o1 is not None and o2 is not None and o1 > o2
 
 
 def _block_start_offset(start_obj: Any, start_text: str | None = None) -> int | None:
@@ -724,14 +789,31 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
     def instructions_list(
         program_id: str, address: str | int | None = None, offset: int = 0, limit: int = 100,
         require_exact_start: bool = False, filter_pattern: str | None = None, context_lines: int = 2,
+        start_address: str | int | None = None, end_address: str | int | None = None,
     ) -> dict[str, object]:
         _validate_page(offset=offset, limit=limit)
         if filter_pattern is not None:
             _validate_instruction_filter(filter_pattern, context_lines)
         api = workspace.get(program_id)
-        program, requested = api.getCurrentProgram(), None if address is None else _address(api, address)
+        program = api.getCurrentProgram()
+        requested: Any | None = None
+        if address is not None and start_address is not None:
+            addr_a, addr_b = _address(api, address), _address(api, start_address)
+            if addr_a != addr_b:
+                raise ToolInputError("address 与 start_address 不能同时提供不同值")
+            requested = addr_a
+        elif start_address is not None:
+            requested = _address(api, start_address)
+        elif address is not None:
+            requested = _address(api, address)
+        resolved_end: Any | None = None
+        if end_address is not None:
+            resolved_end = _address(api, end_address)
+            if requested is not None and _addr_gt(requested, resolved_end):
+                raise ToolInputError("end_address 必须与起始地址在同一地址空间且不小于起始地址")
+
         payload: dict[str, Any] | None = None
-        if (helper := _load_fast_listing_helper()) is not None:
+        if resolved_end is None and (helper := _load_fast_listing_helper()) is not None:
             if (raw := _safe_call(helper, "exportInstructionsPageJson", program, requested, int(offset), int(limit))) is not None:
                 try:
                     parsed = json.loads(str(raw))
@@ -743,10 +825,25 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             if require_exact_start and exact_start is not True:
                 next_address = "无" if effective_text is None else str(effective_text)
                 raise ToolInputError(f"请求地址不是已定义指令起点；下一条已定义指令：{next_address}")
-            instruction_json: list[dict[str, object]] = list(payload.get("instructions") or ())
+            instruction_json: list[dict[str, object]] = [
+                (
+                    item
+                    if isinstance(item.get("text"), str) and item.get("text")
+                    else {**item, "text": _format_instruction_text(item.get("mnemonic"), item.get("operands"))}
+                )
+                for item in (payload.get("instructions") or ())
+            ]
         else:
             listing = program.getListing()
-            iterator = iter(listing.getInstructions(True) if requested is None else listing.getInstructions(requested, True))
+            raw_iter = iter(listing.getInstructions(True) if requested is None else listing.getInstructions(requested, True))
+
+            def _bounded_insns() -> Iterable[Any]:
+                for ins in raw_iter:
+                    if resolved_end is not None and _addr_gt(ins.getAddress(), resolved_end):
+                        break
+                    yield ins
+
+            iterator = iter(_bounded_insns()) if resolved_end is not None else raw_iter
             first = next(iterator, None)
             effective = None if first is None else first.getAddress()
             effective_text, exact_start = (None if effective is None else str(effective)), (None if requested is None else effective == requested)
@@ -754,19 +851,25 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             if require_exact_start and exact_start is not True:
                 next_address = "无" if effective is None else str(effective)
                 raise ToolInputError(f"请求地址不是已定义指令起点；下一条已定义指令：{next_address}")
-            instruction_json = [
-                {
-                    "address": str(ins.getAddress()), "mnemonic": str(ins.getMnemonicString()),
-                    "operands": [str(ins.getDefaultOperandRepresentation(i)) for i in range(ins.getNumOperands())], "length": int(ins.getLength()),
-                }
-                for ins in _page(() if first is None else chain((first,), iterator), offset=offset, limit=limit)
-            ]
+            instruction_json = []
+            for ins in _page(() if first is None else chain((first,), iterator), offset=offset, limit=limit):
+                mnem = str(ins.getMnemonicString())
+                ops = [str(ins.getDefaultOperandRepresentation(i)) for i in range(ins.getNumOperands())]
+                instruction_json.append({
+                    "address": str(ins.getAddress()),
+                    "mnemonic": mnem,
+                    "operands": ops,
+                    "text": _format_instruction_text(mnem, ops),
+                    "length": int(ins.getLength()),
+                })
         out: dict[str, object] = {
             "requested_address": None if requested is None else str(requested),
             "effective_address": None if effective_text is None else str(effective_text),
             "returned_start_address": None if not instruction_json else str(instruction_json[0]["address"]),
             "exact_start": exact_start, "skipped_bytes": skipped_bytes, "instructions": instruction_json,
         }
+        if resolved_end is not None:
+            out["end_address"] = str(resolved_end)
         if filter_pattern is not None:
             filtered, matched_count = filter_instructions_with_context(instruction_json, filter_pattern=filter_pattern, context_lines=context_lines)
             out.update(instructions=filtered, instruction_count=len(filtered), matched_count=matched_count, total_before_filter=len(instruction_json))
@@ -790,7 +893,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
     def symbols_list(
         program_id: str, contains: str | None = None, offset: int = 0, limit: int = 100,
-        name: str | None = None,
+        name: str | None = None, address: str | int | None = None,
     ) -> list[dict[str, object]] | dict[str, object]:
         _validate_page(offset=offset, limit=limit)
         if contains is not None and name is not None and contains != name:
@@ -803,6 +906,36 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     "按地址查询函数或符号请用 function_get / disassemble_range，或传入十六进制字符串"
                 )
             raise ToolInputError("contains 必须是字符串类型")
+        if address is not None:
+            if isinstance(address, bool) or not isinstance(address, (str, int)):
+                raise ToolInputError("address 必须是有效的十六进制地址字符串或非负整数")
+            api = workspace.get(program_id)
+            resolved = _address(api, address)
+            resolved_str = str(resolved).lower()
+            resolved_off = _block_start_offset(resolved, resolved_str)
+            resolved_space = _safe_call(resolved, "getAddressSpace")
+            sym_table = api.getCurrentProgram().getSymbolTable()
+            matched_syms: list[Any] | None = None
+            if callable(get_syms := getattr(sym_table, "getSymbols", None)):
+                try:
+                    matched_syms = list(get_syms(resolved))
+                except Exception:
+                    matched_syms = None
+            if matched_syms is None:
+                matched_syms = []
+                for sym in sym_table.getAllSymbols(True):
+                    sym_addr = sym.getAddress()
+                    sym_str = str(sym_addr).lower()
+                    if sym_str == resolved_str:
+                        matched_syms.append(sym)
+                        continue
+                    if resolved_off is not None and _block_start_offset(sym_addr, sym_str) == resolved_off:
+                        sym_space = _safe_call(sym_addr, "getAddressSpace")
+                        if resolved_space is None or sym_space is None or sym_space == resolved_space:
+                            matched_syms.append(sym)
+            if eff_contains is not None:
+                matched_syms = [s for s in matched_syms if eff_contains in str(s.getName())]
+            return [_symbol_entry(s)[1] for s in _page(matched_syms, offset=offset, limit=limit)]
         db_path, busy = _resolve_ready_index(workspace, program_id, "symbols")
         if busy or (db_path is None and _is_index_building_contended(program_id)):
             if (rechecked := existing_ready_index(workspace, program_id, domain="symbols")) is not None:
@@ -881,11 +1014,22 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     refs = raw_refs[:limit]
                     total_refs += len(refs)
                     by_addr[req_str] = {"references": refs, "count": len(refs), "truncated": is_trunc}
+                busy_reasons = ["lock_free_memory_mirror_batch_scan"]
+                if scan_meta is None:
+                    busy_reasons.append("busy_no_mirror")
+                elif isinstance(scan_meta, dict):
+                    if scan_meta.get("timed_out"):
+                        busy_reasons.append("auto_mirror_scan_timed_out")
+                    elif scan_meta.get("complete") is False:
+                        busy_reasons.append("scan_incomplete")
+                if any(bool(v.get("truncated")) for v in by_addr.values()):
+                    busy_reasons.append("result_limit_reached")
                 return {
                     "addresses": [s for s, _ in parsed_items], "count": len(parsed_items),
                     "results": by_addr, "total_references": total_refs,
                     "coverage": {"mode": "mmap_arm64_multi_scan" if scan_meta is not None else "busy_no_mirror", "scan": scan_meta},
-                    "incomplete": True, "incomplete_reasons": ["lock_free_memory_mirror_batch_scan"],
+                    "coverage_model": _STATIC_LISTING_CAVEAT, "notes": [_STATIC_LISTING_CAVEAT],
+                    "incomplete": True, "incomplete_reasons": busy_reasons,
                 }
 
             api = workspace.get(program_id)
@@ -903,6 +1047,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     multi_map, scan_meta = multi_out
 
             xref_cache_obj = _open_xref_cache(workspace, program_id)
+            xref_cache_failed = False
             try:
                 by_addr = {}
                 total_refs = 0
@@ -939,7 +1084,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                                         "source": "XREF_CACHE", "confidence": "inferred",
                                     })
                         except Exception:
-                            pass
+                            xref_cache_failed = True
                     for entry in multi_map.get(off, ()):
                         f_t = str(entry["from"])
                         if (f_t, res_str) in seen_pairs:
@@ -960,11 +1105,24 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 else "listing_and_xref_cache" if xref_cache_obj is not None
                 else "listing_only"
             )
+            batch_reasons: list[str] = []
+            if isinstance(scan_meta, dict) and scan_meta.get("timed_out"):
+                batch_reasons.append("auto_mirror_scan_timed_out")
+            elif isinstance(scan_meta, dict) and scan_meta.get("complete") is False:
+                batch_reasons.append("scan_incomplete")
+            if any(bool(v.get("truncated")) for v in by_addr.values()):
+                batch_reasons.append("result_limit_reached")
+            if (
+                (xref_cache_failed or (xref_cache_obj is None and _is_xref_cache_building(workspace, program_id)))
+                and not (isinstance(scan_meta, dict) and scan_meta.get("complete") is True)
+            ):
+                batch_reasons.append("xref_cache_unavailable")
             return {
                 "addresses": [s for s, _ in parsed_items], "count": len(parsed_items),
                 "results": by_addr, "total_references": total_refs,
                 "coverage": {"mode": cov_mode, "scan": scan_meta},
-                "incomplete": True, "incomplete_reasons": ["ghidra_reference_manager_depends_on_defined_listing"],
+                "coverage_model": _STATIC_LISTING_CAVEAT, "notes": [_STATIC_LISTING_CAVEAT],
+                "incomplete": bool(batch_reasons), "incomplete_reasons": batch_reasons,
             }
 
         api = workspace.get(program_id)
@@ -979,21 +1137,34 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         ), limit + 1))
         truncated, found, scan = len(found) > limit, found[:limit], None
         existing_pairs = {(str(item["from"]), str(item["to"])) for item in found}
+        existing_triples = {(str(item["from"]), str(item["to"]), str(item.get("type", ""))) for item in found}
 
-        def _merge_refs(entries: Iterable[dict[str, object]]) -> bool:
+        def _merge_refs(entries: Iterable[dict[str, object]], *, by_type: bool = False) -> bool:
             nonlocal truncated
             for entry in entries:
                 pair = (str(entry["from"]), str(entry["to"]))
-                if pair in existing_pairs:
+                rtype = str(entry.get("type", ""))
+                triple = (pair[0], pair[1], rtype)
+                if by_type:
+                    if triple in existing_triples:
+                        continue
+                    if pair in existing_pairs and (
+                        (rtype.endswith("CALL") and any(t[0] == pair[0] and t[1] == pair[1] and t[2].endswith("CALL") for t in existing_triples))
+                        or (rtype.endswith("JUMP") and any(t[0] == pair[0] and t[1] == pair[1] and t[2].endswith("JUMP") for t in existing_triples))
+                    ):
+                        continue
+                elif pair in existing_pairs:
                     continue
                 if len(found) >= limit:
                     truncated = True
                     return True
                 existing_pairs.add(pair)
+                existing_triples.add(triple)
                 found.append(entry)
             return False
 
         xref_cache_used = False
+        xref_cache_failed = False
         if (cache := _open_xref_cache(workspace, program_id)) is not None:
             try:
                 xref_cache_used = True
@@ -1014,6 +1185,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 _merge_refs(csr_entries)
             except Exception:
                 xref_cache_used = False
+                xref_cache_failed = True
             finally:
                 _safe_call(cache, "close")
 
@@ -1104,9 +1276,12 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         auto_mirror_scan_used = False
         if scan_start is None and scan_end is None and direction in {"to", "both"} and fallback_scan != "never":
+            to_refs = [item for item in found if item.get("direction") == "to"]
+            has_call_to_ref = any(str(r.get("type", "")).endswith("CALL") for r in to_refs)
             should_auto = (
                 fallback_scan == "always"
-                or not any(item.get("direction") == "to" for item in found)
+                or not to_refs
+                or (not has_call_to_ref and _is_executable_target(api, program, resolved))
                 or _is_target_unassigned(api, program, listing, resolved)
             )
             if should_auto and (mirror := _try_get_memory_mirror(workspace, program_id, api, program)) is not None:
@@ -1117,7 +1292,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 if auto_out is not None:
                     auto_matches, auto_scan_meta = auto_out
                     auto_mirror_scan_used = True
-                    if _merge_refs({**item, "to": resolved_str} for item in auto_matches):
+                    if _merge_refs(({**item, "to": resolved_str} for item in auto_matches), by_type=True):
                         auto_scan_meta["complete"] = False
                     if auto_scan_meta.get("timed_out"):
                         truncated = True
@@ -1129,15 +1304,26 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             else "listing_and_xref_cache" if xref_cache_used
             else "listing_only"
         )
-        reasons = ["ghidra_reference_manager_depends_on_defined_listing"]
+        notes = [_STATIC_LISTING_CAVEAT]
         if scan is not None and not auto_mirror_scan_used:
-            reasons.append("pseudo_scan_is_explicit_range_only")
-        if auto_mirror_scan_used and isinstance(scan, dict) and scan.get("timed_out"):
-            reasons.append("auto_mirror_scan_timed_out")
+            notes.append("pseudo_scan_is_explicit_range_only")
+        incomplete_reasons: list[str] = []
+        if isinstance(scan, dict) and scan.get("timed_out"):
+            incomplete_reasons.append("auto_mirror_scan_timed_out")
+        elif isinstance(scan, dict) and scan.get("complete") is False:
+            incomplete_reasons.append("scan_incomplete")
+        if truncated:
+            incomplete_reasons.append("result_limit_reached")
+        if (
+            (xref_cache_failed or (not xref_cache_used and _is_xref_cache_building(workspace, program_id)))
+            and not (isinstance(scan, dict) and scan.get("complete") is True)
+        ):
+            incomplete_reasons.append("xref_cache_unavailable")
         result: dict[str, object] = {
             "requested_address": resolved_str, "references": found,
             "coverage": {"mode": coverage_mode, "scan": scan},
-            "incomplete": True, "incomplete_reasons": reasons, "truncated": truncated,
+            "coverage_model": _STATIC_LISTING_CAVEAT, "notes": notes,
+            "incomplete": bool(incomplete_reasons), "incomplete_reasons": incomplete_reasons, "truncated": truncated,
         }
         if direction in {"to", "both"} and not found:
             state = _safe_call(workspace, "analysis_state", program_id)

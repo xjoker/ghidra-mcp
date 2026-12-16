@@ -12,11 +12,17 @@ import threading
 import time
 from typing import Any
 
-from .. import micro_decompile, ollvm_radar, search_index
+from .. import arm64_imm, micro_decompile, ollvm_radar, search_index
 from ..decompile_cache import decompile_cache_path, get_cached_decompile, put_cached_decompile
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace, _parse_addr_int
 from ._address import parse_address as _address
+from .listing import (
+    _extract_exec_ranges_from_program,
+    _language_id,
+    _open_xref_cache,
+    _try_get_memory_mirror,
+)
 from .navigation import ToolInputError, _new_pseudo_disassembler, unsigned_bytes
 
 _DECOMPILER_CHECKOUT_TIMEOUT_CAP_SECONDS = 30.0
@@ -35,6 +41,14 @@ _SKELETON_MAX_SCAN_INSNS, _SKELETON_MAX_CALLS, _SKELETON_MAX_STRINGS = 20_000, 8
 _SKELETON_MAX_GLOBALS, _SKELETON_MAX_CONSTANTS, _SKELETON_STRING_MAX_CHARS = 40, 20, 120
 _HORIZON_MAX_SYMBOL_PROBES, _HORIZON_MAX_FUNCTION_PROBES, _HORIZON_MAX_PSEUDO_FAILURES = 512, 64, 16
 _SYNTH_MAX_BYTES, _SYNTH_MAX_INSNS, _TRAMPOLINE_MAX_HOPS = 4096, 512, 3
+_MAX_CALL_GRAPH_EQUIV_ROOTS = 64
+_MAX_CALL_GRAPH_THUNK_HOPS = 3
+_CALL_GRAPH_MIRROR_BUDGET_SECONDS = 2.0
+_CALL_GRAPH_STUB_BLOCK_RE = re.compile(
+    r"(?:^|\.)(?:__stubs|__auth_stubs|__stub_helper|__objc_stubs|plt(?:\.sec|\.got)?)$",
+    re.IGNORECASE,
+)
+_CALL_GRAPH_STUB_MNEMONICS = frozenset("b b.w ba bal b.al br braa brab braaz brabz jmp jmpq j bra adrp".split())
 
 _CALL_MNEMONIC_SET = frozenset("bl blr blx call callq blraa blrab blraaz blrabz jal jalr".split())
 _HORIZON_INDIRECT_MNEMONICS = frozenset("br braa brab braaz brabz blr blraa blrab blraaz blrabz bx blx jmp jalr jr".split())
@@ -1113,6 +1127,508 @@ def _cfg_payload(
     }
 
 
+def _is_island_or_thunk_fn(program: Any, fn: Any) -> bool:
+    if fn is None:
+        return False
+    if bool(_safe_call(fn, "isThunk")):
+        return True
+    if program is None:
+        return False
+    entry = _safe_call(fn, "getEntryPoint")
+    if entry is None:
+        return False
+    mem = _safe_call(program, "getMemory")
+    block = _safe_call(mem, "getBlock", entry) if mem is not None else None
+    if block is not None and _CALL_GRAPH_STUB_BLOCK_RE.search(str(_safe_call(block, "getName") or "")) is not None:
+        return True
+    listing = _safe_call(program, "getListing")
+    ins = _safe_call(listing, "getInstructionAt", entry) if listing is not None else None
+    if ins is None:
+        return False
+    mnem = str(_safe_call(ins, "getMnemonicString") or "").strip().lower()
+    flow = _safe_call(ins, "getFlowType")
+    is_uncond_jump = mnem in _TRAMPOLINE_BRANCH_MNEMONICS or (
+        flow is not None
+        and bool(_safe_call(flow, "isJump"))
+        and bool(_safe_call(flow, "isUnConditional"))
+        and not bool(_safe_call(flow, "isCall"))
+    )
+    body = _safe_call(fn, "getBody")
+    num_addrs = _safe_call(body, "getNumAddresses") if body is not None else None
+    has_num = isinstance(num_addrs, int) and not isinstance(num_addrs, bool) and num_addrs > 0
+    if is_uncond_jump:
+        return (not has_num) or num_addrs <= _insn_len(ins, 4)
+    return has_num and num_addrs < 16 and mnem in _CALL_GRAPH_STUB_MNEMONICS
+
+
+def _island_jump_target_fn(program: Any, fn: Any) -> Any | None:
+    if fn is None:
+        return None
+    if (thunked := _safe_call(fn, "getThunkedFunction", True)) is not None:
+        return thunked
+    if (thunked := _safe_call(fn, "getThunkedFunction")) is not None:
+        return thunked
+    if program is None or not _is_island_or_thunk_fn(program, fn):
+        return None
+    entry = _safe_call(fn, "getEntryPoint")
+    fm = _safe_call(program, "getFunctionManager")
+    if entry is None or fm is None:
+        return None
+    entry_str = str(entry)
+    listing = _safe_call(program, "getListing")
+    ins = _safe_call(listing, "getInstructionAt", entry) if listing is not None else None
+    if ins is not None:
+        for dst in (*(_safe_call(ins, "getFlows") or ()), *(_safe_call(ins, "getDefaultFlows") or ())):
+            target_fn = _safe_call(fm, "getFunctionAt", dst) or _safe_call(fm, "getFunctionContaining", dst)
+            if target_fn is not None and str(_safe_call(target_fn, "getEntryPoint")) != entry_str:
+                return target_fn
+    ref_mgr = _safe_call(program, "getReferenceManager")
+    if ref_mgr is not None:
+        for ref in _safe_list(_safe_call(ref_mgr, "getReferencesFrom", entry), 16):
+            rtype = str(_safe_call(ref, "getReferenceType") or "").upper()
+            if "JUMP" in rtype or "CALL" in rtype:
+                dst = _safe_call(ref, "getToAddress")
+                if dst is not None:
+                    target_fn = _safe_call(fm, "getFunctionAt", dst) or _safe_call(fm, "getFunctionContaining", dst)
+                    if target_fn is not None and str(_safe_call(target_fn, "getEntryPoint")) != entry_str:
+                        return target_fn
+    return None
+
+
+def _canonical_target_fn(program: Any, fn: Any) -> Any:
+    cur = fn
+    seen: set[str] = {str(_safe_call(cur, "getEntryPoint"))}
+    for _ in range(6):
+        nxt = _island_jump_target_fn(program, cur)
+        if nxt is None:
+            break
+        ep = str(_safe_call(nxt, "getEntryPoint"))
+        if ep in seen:
+            break
+        seen.add(ep)
+        cur = nxt
+    return cur
+
+
+def _resolve_fn_at_offset(program: Any, api: Any, offset: int, *, addr_template: Any | None = None) -> Any | None:
+    addr_obj: Any | None = None
+    if addr_template is not None:
+        addr_obj = _safe_call(addr_template, "getNewAddress", offset)
+    if addr_obj is None and program is not None:
+        factory = _safe_call(program, "getAddressFactory")
+        space = _safe_call(factory, "getDefaultAddressSpace") if factory is not None else None
+        addr_obj = _safe_call(space, "getAddress", offset) if space is not None else None
+    if addr_obj is None and api is not None:
+        addr_obj = _safe_call(api, "toAddr", f"0x{offset:x}")
+    if addr_obj is None:
+        return None
+    fm = _safe_call(program, "getFunctionManager") if program is not None else None
+    if fm is not None:
+        fn = _safe_call(fm, "getFunctionContaining", addr_obj) or _safe_call(fm, "getFunctionAt", addr_obj)
+        if fn is not None:
+            return fn
+    return _safe_call(api, "getFunctionContaining", addr_obj) if api is not None else None
+
+
+def _fn_is_executable(program: Any, fn: Any) -> bool:
+    if fn is None or bool(_safe_call(fn, "isExternal")):
+        return False
+    entry = _safe_call(fn, "getEntryPoint")
+    if entry is None:
+        return False
+    if program is None:
+        return False
+    mem = _safe_call(program, "getMemory")
+    if mem is None:
+        return True
+    if (blk := _safe_call(mem, "getBlock", entry)) is not None:
+        is_exec = _safe_call(blk, "isExecute")
+        is_init = _safe_call(blk, "isInitialized")
+        return (is_exec is not False) and (is_init is not False)
+    raw_blocks = _safe_call(mem, "getBlocks")
+    if raw_blocks is not None and (entry_off := _addr_int(entry)) is not None:
+        for blk in _safe_list(raw_blocks):
+            b_start = _addr_int(_safe_call(blk, "getStart"))
+            b_size = _safe_call(blk, "getSize")
+            if b_start is not None and isinstance(b_size, int) and b_start <= entry_off < b_start + b_size:
+                return (_safe_call(blk, "isExecute") is not False) and (_safe_call(blk, "isInitialized") is not False)
+    return False
+
+
+def _ref_is_jump(ref: Any) -> bool:
+    rtype_obj = _safe_call(ref, "getReferenceType")
+    if rtype_obj is not None and bool(_safe_call(rtype_obj, "isJump")):
+        return True
+    return "JUMP" in str(rtype_obj or "").upper()
+
+
+def _xref_query_to(xref_cache_obj: Any | None, target_offset: int, *, limit: int) -> list[Any]:
+    if xref_cache_obj is None:
+        return []
+    fn = getattr(xref_cache_obj, "query_to", None)
+    if not callable(fn):
+        return []
+    try:
+        return list(islice(fn(target_offset, limit=limit), limit))
+    except Exception:
+        return []
+
+
+def _expand_caller_equivalence_roots(
+    program: Any, root: Any, *, xref_cache_obj: Any | None = None, api: Any | None = None
+) -> dict[str, Any]:
+    root_ep = str(_safe_call(root, "getEntryPoint"))
+    equiv: dict[str, Any] = {root_ep: root}
+    if program is None:
+        return equiv
+    fm = _safe_call(program, "getFunctionManager")
+    ref_mgr = _safe_call(program, "getReferenceManager")
+    sym_table = _safe_call(program, "getSymbolTable")
+    queue: list[Any] = [root]
+
+    def _add(fn: Any) -> None:
+        if fn is None or len(equiv) >= _MAX_CALL_GRAPH_EQUIV_ROOTS:
+            return
+        ep = str(_safe_call(fn, "getEntryPoint"))
+        if ep not in equiv:
+            equiv[ep] = fn
+            queue.append(fn)
+
+    canon = _canonical_target_fn(program, root)
+    canon_ep = str(_safe_call(canon, "getEntryPoint"))
+    canon_is_ext = bool(_safe_call(canon, "isExternal"))
+    if canon_is_ext:
+        _add(canon)
+        canon_name = str(_safe_call(canon, "getName") or "")
+        if sym_table is not None and canon_name and fm is not None:
+            syms = _safe_list(_safe_call(sym_table, "getSymbols", canon_name), 32)
+            if not syms:
+                syms = _safe_list(_safe_call(sym_table, "getGlobalSymbols", canon_name), 32)
+            for sym in syms:
+                saddr = _safe_call(sym, "getAddress")
+                if saddr is None:
+                    continue
+                sfn = _safe_call(fm, "getFunctionAt", saddr) or _safe_call(fm, "getFunctionContaining", saddr)
+                if sfn is not None and _is_island_or_thunk_fn(program, sfn):
+                    s_canon = _canonical_target_fn(program, sfn)
+                    if str(_safe_call(s_canon, "getEntryPoint")) == canon_ep or str(_safe_call(s_canon, "getName") or "") == canon_name:
+                        _add(sfn)
+        ext_sym = _safe_call(canon, "getSymbol")
+        ext_refs = _safe_list(_safe_call(ext_sym, "getReferences"), 64) if ext_sym is not None else []
+        if ref_mgr is not None and (cep_obj := _safe_call(canon, "getEntryPoint")) is not None:
+            ext_refs.extend(_safe_list(_safe_call(ref_mgr, "getReferencesTo", cep_obj), 64))
+        for ref in ext_refs:
+            origin = _safe_call(ref, "getFromAddress")
+            if origin is None or fm is None:
+                continue
+            sfn = _safe_call(fm, "getFunctionContaining", origin) or _safe_call(fm, "getFunctionAt", origin)
+            if sfn is not None and _is_island_or_thunk_fn(program, sfn):
+                _add(sfn)
+            elif sfn is None:
+                slot_refs = _safe_list(_safe_call(ref_mgr, "getReferencesTo", origin), 32) if ref_mgr is not None else []
+                for sref in slot_refs:
+                    sorig = _safe_call(sref, "getFromAddress")
+                    if sorig is not None:
+                        stub_fn = _safe_call(fm, "getFunctionContaining", sorig)
+                        if stub_fn is not None and _is_island_or_thunk_fn(program, stub_fn):
+                            _add(stub_fn)
+                if xref_cache_obj is not None and (slot_off := _addr_int(origin)) is not None:
+                    for edge in _xref_query_to(xref_cache_obj, slot_off, limit=32):
+                        from_off = int(edge.from_addr if hasattr(edge, "from_addr") else edge[0])
+                        stub_fn = _resolve_fn_at_offset(program, api, from_off, addr_template=origin)
+                        if stub_fn is not None and _is_island_or_thunk_fn(program, stub_fn):
+                            _add(stub_fn)
+
+    idx = 0
+    while idx < len(queue) and len(equiv) < _MAX_CALL_GRAPH_EQUIV_ROOTS:
+        cur = queue[idx]
+        idx += 1
+        cur_ep = _safe_call(cur, "getEntryPoint")
+        thunk_addrs = _safe_call(cur, "getFunctionThunkAddresses", True)
+        if thunk_addrs is None:
+            thunk_addrs = _safe_call(cur, "getFunctionThunkAddresses")
+        if fm is not None and thunk_addrs is not None:
+            for taddr in _safe_list(thunk_addrs, 64):
+                tfn = _safe_call(fm, "getFunctionAt", taddr) or _safe_call(fm, "getFunctionContaining", taddr)
+                _add(tfn)
+        if cur_ep is not None and ref_mgr is not None and fm is not None:
+            for ref in _safe_list(_safe_call(ref_mgr, "getReferencesTo", cur_ep), 128):
+                if not _ref_is_jump(ref):
+                    continue
+                origin = _safe_call(ref, "getFromAddress")
+                if origin is None:
+                    continue
+                src_fn = _safe_call(fm, "getFunctionContaining", origin) or _safe_call(fm, "getFunctionAt", origin)
+                if src_fn is not None and _is_island_or_thunk_fn(program, src_fn):
+                    _add(src_fn)
+        if cur_ep is not None and xref_cache_obj is not None and not bool(_safe_call(cur, "isExternal")):
+            if (cur_off := _addr_int(cur_ep)) is not None:
+                for edge in _xref_query_to(xref_cache_obj, cur_off, limit=64):
+                    from_off = int(edge.from_addr if hasattr(edge, "from_addr") else edge[0])
+                    src_fn = _resolve_fn_at_offset(program, api, from_off, addr_template=cur_ep)
+                    if src_fn is not None and _is_island_or_thunk_fn(program, src_fn):
+                        _add(src_fn)
+
+    return equiv
+
+
+def _discover_node_callers(
+    program: Any,
+    api: Any,
+    workspace: Any,
+    program_id: str,
+    node: Any,
+    *,
+    via_thunk_base: bool,
+    excluded_eps: set[str],
+    xref_cache_obj: Any | None,
+    mirror_box: list[Any],
+    exec_ranges_box: list[Any],
+    limit: int,
+) -> list[tuple[Any, bool]]:
+    found_map: dict[str, tuple[Any, bool]] = {}
+
+    def _record(fn: Any, is_thunk_jump: bool) -> None:
+        if fn is None:
+            return
+        ep = str(_safe_call(fn, "getEntryPoint"))
+        if ep in excluded_eps:
+            return
+        if ep not in found_map:
+            found_map[ep] = (fn, is_thunk_jump)
+        elif not is_thunk_jump and found_map[ep][1]:
+            found_map[ep] = (fn, False)
+
+    direct_callers = _safe_list(_safe_call(node, "getCallingFunctions", None), limit + 1)
+    for caller in direct_callers:
+        _record(caller, via_thunk_base)
+
+    ref_mgr = _safe_call(program, "getReferenceManager") if program is not None else None
+    fm = _safe_call(program, "getFunctionManager") if program is not None else None
+    node_ep = _safe_call(node, "getEntryPoint")
+    if ref_mgr is not None and fm is not None and node_ep is not None:
+        for ref in _safe_list(_safe_call(ref_mgr, "getReferencesTo", node_ep), max(limit * 2, 128)):
+            if not _ref_is_jump(ref):
+                continue
+            origin = _safe_call(ref, "getFromAddress")
+            if origin is None:
+                continue
+            src_fn = _safe_call(fm, "getFunctionContaining", origin) or _safe_call(fm, "getFunctionAt", origin)
+            if src_fn is not None:
+                _record(src_fn, True)
+
+    if not direct_callers and program is not None and _fn_is_executable(program, node):
+        node_off = _addr_int(node_ep)
+        if node_off is not None and xref_cache_obj is not None:
+            listing = _safe_call(program, "getListing")
+            for edge in _xref_query_to(xref_cache_obj, node_off, limit=max(limit * 2, 64)):
+                from_off = int(edge.from_addr if hasattr(edge, "from_addr") else edge[0])
+                kind_str = str(getattr(edge, "kind_name", None) or (edge[1] if isinstance(edge, tuple) and len(edge) > 1 else "")).upper()
+                is_flow = ("CALL" in kind_str) or ("JUMP" in kind_str)
+                if not is_flow and listing is not None:
+                    cand_addr = _safe_call(node_ep, "getNewAddress", from_off) if node_ep is not None else None
+                    ins = _safe_call(listing, "getInstructionAt", cand_addr) if cand_addr is not None else None
+                    flow = _safe_call(ins, "getFlowType") if ins is not None else None
+                    is_flow = flow is not None and (bool(_safe_call(flow, "isCall")) or bool(_safe_call(flow, "isJump")))
+                if not is_flow:
+                    continue
+                src_fn = _resolve_fn_at_offset(program, api, from_off, addr_template=node_ep)
+                if src_fn is not None:
+                    _record(src_fn, via_thunk_base or ("JUMP" in kind_str))
+
+        if not found_map and node_off is not None and "aarch64" in _language_id(program):
+            if mirror_box[0] is None:
+                mirror_box[0] = _try_get_memory_mirror(workspace, program_id, api, program) or False
+            if mirror_box[0]:
+                if exec_ranges_box[0] is None:
+                    exec_ranges_box[0] = _extract_exec_ranges_from_program(program)
+                scan_out = arm64_imm.scan_mirror_arm64_exec_refs_bounded(
+                    mirror_box[0],
+                    node_off,
+                    exec_ranges=exec_ranges_box[0],
+                    limit=limit + 1,
+                    budget_seconds=_CALL_GRAPH_MIRROR_BUDGET_SECONDS,
+                )
+                if scan_out is not None:
+                    for item in scan_out[0]:
+                        mtype = str(item.get("type", "")).upper()
+                        if "CALL" not in mtype and "JUMP" not in mtype:
+                            continue
+                        from_off = _addr_int(item.get("from"))
+                        if from_off is None:
+                            continue
+                        src_fn = _resolve_fn_at_offset(program, api, from_off, addr_template=node_ep)
+                        if src_fn is not None:
+                            _record(src_fn, via_thunk_base or ("JUMP" in mtype))
+
+    return list(found_map.values())
+
+
+def _collect_call_neighbors(
+    root: Any, getter_name: str, *, max_depth: int, limit: int
+) -> tuple[list[dict[str, object]], bool]:
+    if max_depth == 1:
+        items = list(islice(getattr(root, getter_name)(None), limit + 1))
+        return [_identity(i) for i in sorted(items[:limit], key=lambda i: str(i.getEntryPoint()))], len(items) > limit
+    seen: set[str] = {str(root.getEntryPoint())}
+    collected: list[dict[str, object]] = []
+    truncated = False
+    frontier: list[Any] = [root]
+    for hop in range(1, max_depth + 1):
+        next_frontier: list[Any] = []
+        for cur in frontier:
+            for neighbor in getattr(cur, getter_name)(None):
+                ep = str(neighbor.getEntryPoint())
+                if ep in seen:
+                    continue
+                if len(collected) >= limit:
+                    truncated = True
+                    break
+                seen.add(ep)
+                ident: dict[str, object] = {**_identity(neighbor), "depth": hop}
+                collected.append(ident)
+                next_frontier.append(neighbor)
+            if truncated:
+                break
+        if truncated or not next_frontier:
+            break
+        frontier = next_frontier
+    collected.sort(key=lambda item: (int(item.get("depth", 1)), str(item.get("entry_point", ""))))
+    return collected, truncated
+
+
+def _collect_callers_enhanced(
+    api: Any,
+    program: Any,
+    workspace: Any,
+    program_id: str,
+    root: Any,
+    *,
+    max_depth: int,
+    limit: int,
+) -> tuple[list[dict[str, object]], bool]:
+    if program is None:
+        return _collect_call_neighbors(root, "getCallingFunctions", max_depth=max_depth, limit=limit)
+
+    xref_cache_obj = _open_xref_cache(workspace, program_id)
+    mirror_box: list[Any] = [None]
+    exec_ranges_box: list[Any] = [None]
+    try:
+        root_ep = str(_safe_call(root, "getEntryPoint"))
+        equiv_roots = _expand_caller_equivalence_roots(program, root, xref_cache_obj=xref_cache_obj, api=api)
+        seen: set[str] = set(equiv_roots.keys())
+        collected: list[dict[str, object]] = []
+        truncated = False
+        frontier: list[tuple[Any, bool]] = [(fn, ep != root_ep) for ep, fn in equiv_roots.items()]
+
+        def _expand_through_islands(
+            seed_items: list[tuple[Any, bool]],
+        ) -> list[tuple[Any, bool]]:
+            resolved: list[tuple[Any, bool]] = []
+            resolved_eps: set[str] = set()
+            island_queue: list[tuple[Any, int]] = []
+            island_seen: set[str] = set(seen)
+            for cand_fn, is_thunk_jump in seed_items:
+                ep = str(_safe_call(cand_fn, "getEntryPoint"))
+                if ep in seen:
+                    continue
+                if _is_island_or_thunk_fn(program, cand_fn):
+                    if ep not in island_seen:
+                        island_seen.add(ep)
+                        island_queue.append((cand_fn, 0))
+                elif ep not in resolved_eps:
+                    resolved_eps.add(ep)
+                    resolved.append((cand_fn, is_thunk_jump))
+            while island_queue:
+                isl_fn, isl_hop = island_queue.pop(0)
+                if isl_hop >= _MAX_CALL_GRAPH_THUNK_HOPS:
+                    ep = str(_safe_call(isl_fn, "getEntryPoint"))
+                    if ep not in resolved_eps:
+                        resolved_eps.add(ep)
+                        resolved.append((isl_fn, True))
+                    continue
+                upstream = _discover_node_callers(
+                    program,
+                    api,
+                    workspace,
+                    program_id,
+                    isl_fn,
+                    via_thunk_base=True,
+                    excluded_eps=island_seen,
+                    xref_cache_obj=xref_cache_obj,
+                    mirror_box=mirror_box,
+                    exec_ranges_box=exec_ranges_box,
+                    limit=limit,
+                )
+                if not upstream:
+                    ep = str(_safe_call(isl_fn, "getEntryPoint"))
+                    if ep not in resolved_eps:
+                        resolved_eps.add(ep)
+                        resolved.append((isl_fn, True))
+                    continue
+                for up_fn, _ in upstream:
+                    up_ep = str(_safe_call(up_fn, "getEntryPoint"))
+                    if up_ep in seen or up_ep in resolved_eps:
+                        continue
+                    if _is_island_or_thunk_fn(program, up_fn):
+                        if up_ep not in island_seen:
+                            island_seen.add(up_ep)
+                            island_queue.append((up_fn, isl_hop + 1))
+                    else:
+                        resolved_eps.add(up_ep)
+                        resolved.append((up_fn, True))
+            return resolved
+
+        for hop in range(1, max_depth + 1):
+            hop_raw: list[tuple[Any, bool]] = []
+            for cur_fn, via_base in frontier:
+                hop_raw.extend(
+                    _discover_node_callers(
+                        program,
+                        api,
+                        workspace,
+                        program_id,
+                        cur_fn,
+                        via_thunk_base=via_base,
+                        excluded_eps=seen,
+                        xref_cache_obj=xref_cache_obj,
+                        mirror_box=mirror_box,
+                        exec_ranges_box=exec_ranges_box,
+                        limit=limit,
+                    )
+                )
+            hop_callers = _expand_through_islands(hop_raw)
+            hop_callers.sort(key=lambda pair: str(_safe_call(pair[0], "getEntryPoint")))
+            next_frontier: list[tuple[Any, bool]] = []
+            for caller_fn, is_thunk_jump in hop_callers:
+                ep = str(_safe_call(caller_fn, "getEntryPoint"))
+                if ep in seen:
+                    continue
+                if len(collected) >= limit:
+                    truncated = True
+                    break
+                seen.add(ep)
+                ident: dict[str, object] = dict(_identity(caller_fn))
+                if max_depth > 1:
+                    ident["depth"] = hop
+                if is_thunk_jump:
+                    ident["edge_kind"] = "thunk_jump"
+                collected.append(ident)
+                next_frontier.append((caller_fn, False))
+            if truncated or not next_frontier:
+                break
+            frontier = next_frontier
+
+        if max_depth == 1:
+            collected.sort(key=lambda item: str(item.get("entry_point", "")))
+        else:
+            collected.sort(key=lambda item: (int(item.get("depth", 1)), str(item.get("entry_point", ""))))
+        return collected, truncated
+    finally:
+        if xref_cache_obj is not None:
+            _safe_call(xref_cache_obj, "close")
+
+
 def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def decompile_function(
         program_id: str,
@@ -1389,38 +1905,6 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         "callees": "callees", "callee": "callees", "from": "callees", "out": "callees", "outgoing": "callees", "down": "callees",
     }
 
-    def _collect_call_neighbors(
-        root: Any, getter_name: str, *, max_depth: int, limit: int
-    ) -> tuple[list[dict[str, object]], bool]:
-        if max_depth == 1:
-            items = list(islice(getattr(root, getter_name)(None), limit + 1))
-            return [_identity(i) for i in sorted(items[:limit], key=lambda i: str(i.getEntryPoint()))], len(items) > limit
-        seen: set[str] = {str(root.getEntryPoint())}
-        collected: list[dict[str, object]] = []
-        truncated = False
-        frontier: list[Any] = [root]
-        for hop in range(1, max_depth + 1):
-            next_frontier: list[Any] = []
-            for cur in frontier:
-                for neighbor in getattr(cur, getter_name)(None):
-                    ep = str(neighbor.getEntryPoint())
-                    if ep in seen:
-                        continue
-                    if len(collected) >= limit:
-                        truncated = True
-                        break
-                    seen.add(ep)
-                    ident: dict[str, object] = {**_identity(neighbor), "depth": hop}
-                    collected.append(ident)
-                    next_frontier.append(neighbor)
-                if truncated:
-                    break
-            if truncated or not next_frontier:
-                break
-            frontier = next_frontier
-        collected.sort(key=lambda item: (int(item.get("depth", 1)), str(item.get("entry_point", ""))))
-        return collected, truncated
-
     def call_graph(
         program_id: str,
         address: str,
@@ -1446,10 +1930,12 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if isinstance(eff_depth, bool) or not isinstance(eff_depth, int) or not 1 <= eff_depth <= 5:
             raise ToolInputError("depth 必须在 1 到 5 之间")
 
-        function = _function(workspace.get(program_id), address)
+        api = workspace.get(program_id)
+        function = _function(api, address)
+        program = _safe_call(api, "getCurrentProgram")
         if eff_dir in {"both", "callers"}:
-            callers, callers_truncated = _collect_call_neighbors(
-                function, "getCallingFunctions", max_depth=eff_depth, limit=limit
+            callers, callers_truncated = _collect_callers_enhanced(
+                api, program, workspace, program_id, function, max_depth=eff_depth, limit=limit
             )
         else:
             callers, callers_truncated = [], False

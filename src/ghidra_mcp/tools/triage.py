@@ -1,11 +1,12 @@
 """跨二进制与安全分诊工具：imports_resolve（导入对到兄弟程序的导出）与 security_scan（规则驱动的安全发现）。"""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from contextlib import nullcontext
 import inspect
 import re
+import threading
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -18,7 +19,7 @@ from ..security import ImportSite
 from ..security_rules import CATEGORIES, DENY_ATTACH_RULE, SEVERITIES, denoise_finding
 from .android import _memory_image, _read_elf
 from .binary import _DYLD_COMPONENT_FORMAT, _location_json, _open_macho_header
-from .listing import _open_xref_cache
+from .listing import _open_xref_cache, _resolve_xref_cache_path
 from .navigation import ToolInputError
 
 _VALID_CATEGORIES = frozenset(CATEGORIES)
@@ -42,8 +43,20 @@ SECURITY_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
 }
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 _MAX_IMPORTS, _MAX_NAMES, _UNRESOLVED_SAMPLE, _MAX_SITES, _MAX_DENY_ATTACH_SITES = 20_000, 1000, 50, 5, 256
-_SITE_DEPTH, _ARGUMENT_WINDOW, _ARRAY_SLOTS_BACK, _LITERAL_SLOTS_BACK = 8, 6, 256, 4
+_SITE_DEPTH, _ARGUMENT_WINDOW, _ARRAY_SLOTS_BACK, _LITERAL_SLOTS_BACK, _MAX_STUB_HOPS = 8, 6, 256, 4, 3
 _OBJC_LITERAL_BLOCK = re.compile(r"(^|\.)__objc_(arrayobj|dictobj|setobj|intobj|floatobj|doubleobj)$")
+_POINTER_TABLE_BLOCK_RE = re.compile(
+    r"(got|plt|symbol_ptr|auth_ptr|idata|selrefs|classrefs|superrefs|const_coal)",
+    re.IGNORECASE,
+)
+_STUB_BLOCK_RE = re.compile(
+    r"(?:^|\.)(?:__stubs|__auth_stubs|__stub_helper|__objc_stubs|plt(?:\.sec|\.got)?)$",
+    re.IGNORECASE,
+)
+_THUNK_BRANCH_MNEMONICS = frozenset("b b.w ba bal b.al br braa brab braaz brabz jmp jmpq j bra adrp".split())
+_SECURITY_SCAN_FALLBACK_CACHE_MAX = 16
+_SECURITY_SCAN_FALLBACK_LOCK = threading.Lock()
+_SECURITY_SCAN_FALLBACK_CACHE: OrderedDict[tuple[int, int, str, str], Any] = OrderedDict()
 _SYSTEM_LIBRARY_PREFIXES = ("/usr/lib/", "/System/", "/Library/")
 _SYSTEM_SO = frozenset("libc.so libm.so libdl.so liblog.so libz.so libandroid.so libstdc++.so libjnigraphics.so libvulkan.so libegl.so libopensles.so libmediandk.so libnativewindow.so libgles.so".split())
 _SYSTEM_DLL_PREFIXES = ("api-ms-win-", "ext-ms-win-")
@@ -108,42 +121,205 @@ def _is_system_library(library: str) -> bool:
     key = crossbinary.library_key(library)
     return library.startswith(_SYSTEM_LIBRARY_PREFIXES) or key in _SYSTEM_SO or (key is not None and (key in _SYSTEM_DLL or key.startswith(_SYSTEM_DLL_PREFIXES)))
 
-def _referencing_functions(program: Any, references: list[Any], *, max_sites: int = _MAX_SITES) -> list[dict[str, str]]:
-    functions, manager, listing, seen, found, frontier = program.getFunctionManager(), program.getReferenceManager(), program.getListing(), set(), [], [(references, _SITE_DEPTH)]
+def _safe_call(obj: Any, attr: str, *args: Any, default: Any = None) -> Any:
+    fn = getattr(obj, attr, None)
+    if not callable(fn):
+        return default
+    try:
+        return fn(*args)
+    except Exception:
+        return default
+
+
+def _has_primary_symbol(sym_table: Any, addr: Any) -> bool:
+    if sym_table is None:
+        return False
+    return _safe_call(sym_table, "getPrimarySymbol", addr) is not None
+
+
+def _addr_offset(addr: Any) -> int | None:
+    if addr is None:
+        return None
+    if callable(is_mem := getattr(addr, "isMemoryAddress", None)):
+        try:
+            if not bool(is_mem()):
+                return None
+        except Exception:
+            return None
+    if callable(get_off := getattr(addr, "getOffset", None)):
+        try:
+            off = int(get_off())
+            return off if off >= 0 else None
+        except Exception:
+            return None
+    if isinstance(addr, int) and not isinstance(addr, bool):
+        return addr if addr >= 0 else None
+    text = str(addr).strip()
+    if not text or ":" in text:
+        return None
+    try:
+        off = int(text, 16)
+        return off if off >= 0 else None
+    except ValueError:
+        return None
+
+
+def _is_stub_or_thunk(program: Any, listing: Any, fn: Any, origin: Any) -> bool:
+    if fn is not None and bool(_safe_call(fn, "isThunk", default=False)):
+        return True
+    mem = _safe_call(program, "getMemory")
+    block = _safe_call(mem, "getBlock", origin) if mem is not None else None
+    if block is not None and _STUB_BLOCK_RE.search(str(_safe_call(block, "getName", default=""))) is not None:
+        return True
+    if fn is not None:
+        body = _safe_call(fn, "getBody")
+        num_addrs = _safe_call(body, "getNumAddresses") if body is not None else None
+        if isinstance(num_addrs, int) and not isinstance(num_addrs, bool) and 0 < num_addrs < 16:
+            entry = _safe_call(fn, "getEntryPoint")
+            ins = _safe_call(listing, "getInstructionAt", entry) if entry is not None else None
+            if ins is not None:
+                mnem = str(_safe_call(ins, "getMnemonicString", default="")).strip().lower()
+                if mnem in _THUNK_BRANCH_MNEMONICS:
+                    return True
+                flow = _safe_call(ins, "getFlowType")
+                if flow is not None and bool(_safe_call(flow, "isJump", default=False)):
+                    return True
+    return False
+
+
+def _incoming_refs_for(
+    program: Any,
+    manager: Any,
+    target: Any,
+    *,
+    xref_cache_handle: Any | None = None,
+    max_refs: int = 32,
+) -> list[Any]:
+    refs = list(_safe_call(manager, "getReferencesTo", target, default=()) or ())
+    if xref_cache_handle is not None and (off := _addr_offset(target)) is not None:
+        seen_from = {str(_safe_call(r, "getFromAddress", default="")) for r in refs}
+        try:
+            csr_hits = xref_cache_handle.query_to(off, limit=max_refs)
+        except Exception:
+            csr_hits = ()
+        for edge in csr_hits or ():
+            from_off = int(edge.from_addr if hasattr(edge, "from_addr") else edge[0])
+            from_addr = _site_address(program, from_off)
+            if (from_key := str(from_addr)) not in seen_from:
+                seen_from.add(from_key)
+                refs.append(_StaticReference(from_addr))
+    return refs
+
+
+def _referencing_functions(
+    program: Any,
+    references: list[Any],
+    *,
+    max_sites: int = _MAX_SITES,
+    allow_array_walk: bool = True,
+    xref_cache_handle: Any | None = None,
+) -> list[dict[str, Any]]:
+    functions, manager, listing = program.getFunctionManager(), program.getReferenceManager(), program.getListing()
+    seen: set[str] = set()
+    expanded_targets: set[str] = set()
+    found: list[dict[str, Any]] = []
+    frontier: list[tuple[list[Any], int, bool, int]] = [(list(references), _SITE_DEPTH, False, 0)]
+    max_refs = max(max_sites * 4, 32)
     while frontier and len(found) < max_sites:
-        batch, depth = frontier.pop(0)
+        batch, depth, via_stub, stub_hops = frontier.pop(0)
         for ref in batch:
             origin = ref.getFromAddress()
             if (key := str(origin)) in seen:
                 continue
             seen.add(key)
-            if (fn := functions.getFunctionContaining(origin)) is not None and not fn.isThunk():
-                found.append({"address": key, "function": str(fn.getName()), "entry": str(fn.getEntryPoint())})
+            fn = functions.getFunctionContaining(origin)
+            is_stub = _is_stub_or_thunk(program, listing, fn, origin)
+            if fn is not None and not is_stub:
+                site: dict[str, Any] = {"address": key, "function": str(fn.getName()), "entry": str(fn.getEntryPoint())}
+                if via_stub:
+                    site["via_stub"] = True
+                found.append(site)
             elif depth > 1:
-                frontier.append((list(manager.getReferencesTo(fn.getEntryPoint() if fn is not None else _referenced_head(program, listing, manager, origin))), depth - 1))
+                if is_stub:
+                    if stub_hops >= _MAX_STUB_HOPS:
+                        continue
+                    target = fn.getEntryPoint() if fn is not None else origin
+                    tkey = str(target)
+                    if tkey not in expanded_targets:
+                        expanded_targets.add(tkey)
+                        next_refs = _incoming_refs_for(
+                            program, manager, target, xref_cache_handle=xref_cache_handle, max_refs=max_refs
+                        )
+                        if not next_refs and fn is None and callable(getattr(origin, "subtractNoWrap", None)):
+                            mem = _safe_call(program, "getMemory")
+                            blk = _safe_call(mem, "getBlock", origin) if mem is not None else None
+                            prev_addr = _safe_call(origin, "subtractNoWrap", 4)
+                            if (
+                                prev_addr is not None
+                                and blk is not None
+                                and bool(_safe_call(blk, "contains", prev_addr, default=False))
+                                and (pkey := str(prev_addr)) not in expanded_targets
+                            ):
+                                expanded_targets.add(pkey)
+                                next_refs = _incoming_refs_for(
+                                    program, manager, prev_addr, xref_cache_handle=xref_cache_handle, max_refs=max_refs
+                                )
+                        if next_refs:
+                            frontier.append((next_refs, depth - 1, True, stub_hops + 1))
+                else:
+                    target = _referenced_head(
+                        program, listing, manager, origin, allow_array_walk=allow_array_walk
+                    )
+                    tkey = str(target)
+                    if tkey not in expanded_targets:
+                        expanded_targets.add(tkey)
+                        next_refs = _incoming_refs_for(
+                            program, manager, target, xref_cache_handle=xref_cache_handle, max_refs=max_refs
+                        )
+                        if next_refs:
+                            frontier.append((next_refs, depth - 1, via_stub, stub_hops))
             if len(found) >= max_sites:
                 break
     return found
 
-def _referenced_head(program: Any, listing: Any, manager: Any, origin: Any) -> Any:
+
+def _referenced_head(
+    program: Any,
+    listing: Any,
+    manager: Any,
+    origin: Any,
+    *,
+    allow_array_walk: bool = True,
+    hit_kind: str | None = None,
+) -> Any:
     if (data := listing.getDataContaining(origin)) is None:
         return origin
     head = data.getMinAddress()
     if manager.hasReferencesTo(head) or (block := program.getMemory().getBlock(head)) is None:
         return head
-    literal = _OBJC_LITERAL_BLOCK.search(str(block.getName())) is not None
+    if not allow_array_walk or hit_kind == "import":
+        return head
+    block_name = str(block.getName())
+    if _POINTER_TABLE_BLOCK_RE.search(block_name) is not None:
+        return head
+    sym_table = _safe_call(program, "getSymbolTable")
+    if _has_primary_symbol(sym_table, head):
+        return head
+    literal = _OBJC_LITERAL_BLOCK.search(block_name) is not None
     if not literal and not data.isPointer():
         return head
     width, cand = program.getDefaultPointerSize(), head
     for _ in range(_LITERAL_SLOTS_BACK if literal else _ARRAY_SLOTS_BACK):
         try:
             cand = cand.subtractNoWrap(width)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return head
         if not block.contains(cand) or (not literal and ((slot := listing.getDataAt(cand)) is None or not slot.isPointer())):
             return head
         if manager.hasReferencesTo(cand):
             return cand
+        if _has_primary_symbol(sym_table, cand):
+            return head
     return head
 
 def _import_references(location: Any) -> list[Any]:
@@ -158,7 +334,56 @@ def _instruction_texts_before(program: Any, address: Any) -> list[str]:
     return texts
 
 def _is_deny_attach(program: Any, location: Any) -> bool:
-    return any(security.loads_pt_deny_attach(_instruction_texts_before(program, program.getAddressFactory().getAddress(s["address"]))) for s in _referencing_functions(program, _import_references(location), max_sites=_MAX_DENY_ATTACH_SITES))
+    return any(
+        security.loads_pt_deny_attach(_instruction_texts_before(program, program.getAddressFactory().getAddress(s["address"])))
+        for s in _call_referencing_functions(program, _import_references(location), max_sites=_MAX_DENY_ATTACH_SITES, allow_array_walk=False)
+    )
+
+
+def _call_referencing_functions(
+    program: Any,
+    references: list[Any],
+    *,
+    max_sites: int = _MAX_SITES,
+    allow_array_walk: bool = True,
+    xref_cache_handle: Any | None = None,
+) -> list[dict[str, Any]]:
+    params = inspect.signature(_referencing_functions).parameters
+    kwargs: dict[str, Any] = {}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or "max_sites" in params:
+        kwargs["max_sites"] = max_sites
+    if has_var_kw or "allow_array_walk" in params:
+        kwargs["allow_array_walk"] = allow_array_walk
+    if has_var_kw or "xref_cache_handle" in params:
+        kwargs["xref_cache_handle"] = xref_cache_handle
+    return _referencing_functions(program, references, **kwargs)
+
+
+def _security_scan_cache_token(program: Any, workspace: ProgramWorkspace, program_id: str) -> str:
+    mod_num = _safe_call(program, "getModificationNumber", default=0)
+    try:
+        mod_int = int(mod_num) if mod_num is not None else 0
+    except Exception:
+        mod_int = 0
+    gen = 0
+    try:
+        from .. import search_index
+
+        gen = int(search_index.get_program_generation(program_id))
+    except Exception:
+        gen = 0
+    state = _safe_call(workspace, "analysis_state", program_id, default={})
+    profile = state.get("analysis_profile") if isinstance(state, dict) else None
+    objc_msg = state.get("objc_messages") if isinstance(state, dict) else None
+    xref_sig = "none"
+    if (xpath := _resolve_xref_cache_path(workspace, program_id)) is not None:
+        try:
+            st = xpath.stat()
+            xref_sig = f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            xref_sig = "missing"
+    return f"m{mod_int}:g{gen}:p{profile}:o{objc_msg}:x{xref_sig}"
 
 class _StaticReference:
     __slots__ = ("_from_address",)
@@ -338,19 +563,33 @@ def register_triage_tools(registry: ToolRegistry, workspace: ProgramWorkspace, a
 
     def _finding_json(program: Any, hit: security.Hit, *, xref_cache_handle: Any | None = None) -> dict[str, Any]:
         target: Any = None
+        allow_walk = hit.kind != "import"
+        query_addr: int | None = None
         if hit.kind == "import":
-            refs, addr = _import_references(hit.handle), _address_string(hit.handle.getAddress()) or _address_string(hit.handle.getExternalSpaceAddress())
+            addr_obj = hit.handle.getAddress()
+            refs = _import_references(hit.handle)
+            addr = _address_string(addr_obj) or _address_string(hit.handle.getExternalSpaceAddress())
+            query_addr = int(hit.address) if hit.address is not None else _addr_offset(addr_obj)
         else:
             target = _site_address(program, hit.address or 0)
             refs, addr = list(program.getReferenceManager().getReferencesTo(target)), str(target)
-        ref_from = _referencing_functions(program, refs)
-        if not ref_from and hit.kind != "import" and hit.address is not None and xref_cache_handle is not None:
+            query_addr = int(hit.address) if hit.address is not None else None
+        ref_from = _call_referencing_functions(
+            program, refs, max_sites=_MAX_SITES, allow_array_walk=allow_walk, xref_cache_handle=xref_cache_handle
+        )
+        if not ref_from and query_addr is not None and xref_cache_handle is not None:
             try:
-                csr_hits = xref_cache_handle.query_to(int(hit.address), limit=_MAX_SITES)
+                csr_hits = xref_cache_handle.query_to(query_addr, limit=_MAX_SITES)
             except Exception:
                 csr_hits = []
             if csr_hits:
-                ref_from = _referencing_functions(program, [_StaticReference(_site_address(program, int(e.from_addr if hasattr(e, "from_addr") else e[0]))) for e in csr_hits], max_sites=_MAX_SITES)
+                ref_from = _call_referencing_functions(
+                    program,
+                    [_StaticReference(_site_address(program, int(e.from_addr if hasattr(e, "from_addr") else e[0]))) for e in csr_hits],
+                    max_sites=_MAX_SITES,
+                    allow_array_walk=allow_walk,
+                    xref_cache_handle=xref_cache_handle,
+                )
         sev, conf, detail = denoise_finding(hit.rule_id, hit.severity, hit.evidence, hit.detail, enclosing_symbols=_enclosing_for_hit(program, hit, target), referenced_functions=[s["function"] for s in ref_from if s.get("function")])
         return {"rule": hit.rule_id, "category": hit.category, "severity": sev, "confidence": conf, "title": hit.title, "kind": hit.kind, "evidence": hit.evidence, "address": addr, "detail": detail, "referenced_from": ref_from}
 
@@ -361,22 +600,70 @@ def register_triage_tools(registry: ToolRegistry, workspace: ProgramWorkspace, a
             raise ToolInputError("offset 不得小于 0")
         wanted = None if categories is None else (frozenset(nc) if (nc := normalize_security_categories(categories)) is not None else None)
         program = workspace.get(program_id).getCurrentProgram()
-        fmt, cat_key = _format_of(program), (",".join(sorted(wanted)) if wanted is not None else "*")
+        fmt = _format_of(program)
+        change_token = _security_scan_cache_token(program, workspace, program_id)
 
-        def _compute() -> tuple[security.ScanResult, bool, int, int, int]:
+        def _compute_enriched() -> tuple[list[dict[str, Any]], dict[str, int], dict[str, str], bool, int, int, int]:
             bits = int(fn()) * 8 if callable(fn := getattr(program, "getDefaultPointerSize", None)) else None
             sites = [ImportSite(str(loc.getLabel()), str(loc.getLibraryName()), handle=loc) for loc in _imports(program)]
             img = _load_memory_image(program, workspace=workspace, program_id=program_id)
-            imp_hits = [_promote_deny_attach(program, h) for h in security.match_imports(sites, categories=wanted, format_kind=fmt, bits=bits)]
+            imp_hits = [_promote_deny_attach(program, h) for h in security.match_imports(sites, categories=None, format_kind=fmt, bits=bits)]
             str_stats, extra_totals = security.ExtractStats(), Counter()
-            str_hits = list(security.scan_strings_in_blocks(img.blocks, categories=wanted, include_utf16le="pe" in fmt.lower() or "portable executable" in fmt.lower(), stats=str_stats))
-            const_hits = list(security.scan_constants(img.blocks, categories=wanted, per_pattern_cap=security.DEFAULT_PER_RULE_CAP, extra_totals=extra_totals))
-            return security.collect([_denoise_hit(program, h) for h in (*imp_hits, *str_hits, *const_hits)], extra_totals=extra_totals), str_stats.truncated, sum(len(b.data) for b in img.blocks), int(getattr(img, "skipped_blocks", 0)), int(getattr(img, "skipped_bytes", 0))
+            str_hits = list(security.scan_strings_in_blocks(img.blocks, categories=None, include_utf16le="pe" in fmt.lower() or "portable executable" in fmt.lower(), stats=str_stats))
+            const_hits = list(security.scan_constants(img.blocks, categories=None, per_pattern_cap=security.DEFAULT_PER_RULE_CAP, extra_totals=extra_totals))
+            collected = security.collect([_denoise_hit(program, h) for h in (*imp_hits, *str_hits, *const_hits)], extra_totals=extra_totals)
+            xref_handle = _open_xref_cache(workspace, program_id)
+            try:
+                all_findings = [_finding_json(program, h, xref_cache_handle=xref_handle) for h in collected.hits]
+            finally:
+                if callable(cf := getattr(xref_handle, "close", None)):
+                    cf()
+            rank = {n: i for i, n in enumerate(SEVERITIES)}
+            all_findings.sort(key=lambda f: (rank.get(f["severity"], len(SEVERITIES)), f["category"], f["rule"]))
+            rule_cats = {f["rule"]: f["category"] for f in all_findings}
+            return (
+                all_findings,
+                dict(collected.totals),
+                rule_cats,
+                str_stats.truncated,
+                sum(len(b.data) for b in img.blocks),
+                int(getattr(img, "skipped_blocks", 0)),
+                int(getattr(img, "skipped_bytes", 0)),
+            )
 
         ca = getattr(workspace, "cached_artifact", None)
-        result, strings_trunc, bytes_scanned, skipped_blocks, skipped_bytes = ca(program_id, f"security_scan:{cat_key}", _compute) if callable(ca) else _compute()
-        end, page = offset + limit, result.hits[offset : offset + limit]
-        by_sev, by_cat, state, warnings = dict(Counter(h.severity for h in result.hits)), dict(Counter(h.category for h in result.hits)), workspace.analysis_state(program_id), []
+        if callable(ca):
+            all_findings, all_totals, rule_cats, strings_trunc, bytes_scanned, skipped_blocks, skipped_bytes = ca(
+                program_id, f"security_scan_v2:{change_token}", _compute_enriched
+            )
+        else:
+            fb_key = (id(workspace), id(program), program_id, change_token)
+            with _SECURITY_SCAN_FALLBACK_LOCK:
+                cached = _SECURITY_SCAN_FALLBACK_CACHE.get(fb_key)
+                if cached is not None:
+                    _SECURITY_SCAN_FALLBACK_CACHE.move_to_end(fb_key)
+            if cached is None:
+                cached = _compute_enriched()
+                with _SECURITY_SCAN_FALLBACK_LOCK:
+                    _SECURITY_SCAN_FALLBACK_CACHE[fb_key] = cached
+                    _SECURITY_SCAN_FALLBACK_CACHE.move_to_end(fb_key)
+                    while len(_SECURITY_SCAN_FALLBACK_CACHE) > _SECURITY_SCAN_FALLBACK_CACHE_MAX:
+                        _SECURITY_SCAN_FALLBACK_CACHE.popitem(last=False)
+            all_findings, all_totals, rule_cats, strings_trunc, bytes_scanned, skipped_blocks, skipped_bytes = cached
+
+        filtered = all_findings if wanted is None else [f for f in all_findings if f["category"] in wanted]
+        rule_totals = dict(all_totals) if wanted is None else {k: v for k, v in all_totals.items() if rule_cats.get(k) in wanted}
+        end = offset + limit
+        page = [
+            {**f, "referenced_from": [dict(r) for r in f["referenced_from"]]}
+            for f in filtered[offset:end]
+        ]
+        by_sev, by_cat, state, warnings = (
+            dict(Counter(f["severity"] for f in filtered)),
+            dict(Counter(f["category"] for f in filtered)),
+            workspace.analysis_state(program_id),
+            [],
+        )
         if state.get("analysis_profile") is None:
             warnings.append("程序尚未分析：referenced_from 多为空；先 analysis_start 再重新扫描以得到引用它们的函数")
         elif state.get("objc_messages") == "pending":
@@ -385,32 +672,14 @@ def register_triage_tools(registry: ToolRegistry, workspace: ProgramWorkspace, a
             warnings.append(f"内存扫描预算已满：跳过了 {skipped_blocks} 个内存块（{skipped_bytes} 字节），部分字符串或加密常量可能未扫描")
         if strings_trunc:
             warnings.append(f"提取的可打印字符串达到上限（{security._MAX_STRINGS} 条），后续字符串未扫描")
-        xref_handle = _open_xref_cache(workspace, program_id)
-        try:
-            findings = [_finding_json(program, h, xref_cache_handle=xref_handle) for h in page]
-        finally:
-            if callable(cf := getattr(xref_handle, "close", None)):
-                cf()
-        sev_changed = False
-        for hit, finding in zip(page, findings):
-            if (ns := finding["severity"]) != hit.severity:
-                sev_changed = True
-                if (oc := by_sev.get(hit.severity, 0)) <= 1:
-                    by_sev.pop(hit.severity, None)
-                else:
-                    by_sev[hit.severity] = oc - 1
-                by_sev[ns] = by_sev.get(ns, 0) + 1
-        if sev_changed:
-            rank = {n: i for i, n in enumerate(SEVERITIES)}
-            findings.sort(key=lambda f: (rank.get(f["severity"], len(SEVERITIES)), f["category"], f["rule"]))
         _ = (triage, triage_plugin)
         return {
             "program_id": program_id, "format": fmt, "categories": sorted(wanted) if wanted is not None else list(CATEGORIES),
-            "total": len(result.hits), "offset": offset, "next_offset": end if end < len(result.hits) else None,
-            "summary": {"by_severity": by_sev, "by_category": by_cat}, "rule_totals": result.totals,
+            "total": len(filtered), "offset": offset, "next_offset": end if end < len(filtered) else None,
+            "summary": {"by_severity": by_sev, "by_category": by_cat}, "rule_totals": rule_totals,
             "per_rule_cap": security.DEFAULT_PER_RULE_CAP, "bytes_scanned": bytes_scanned,
             "memory_truncated": skipped_blocks > 0, "memory_skipped_blocks": skipped_blocks, "memory_skipped_bytes": skipped_bytes,
-            "strings_truncated": strings_trunc, "warning": "；".join(warnings) if warnings else None, "findings": findings,
+            "strings_truncated": strings_trunc, "warning": "；".join(warnings) if warnings else None, "findings": page,
         }
 
     for name, summary, io, when, fn, scope in (

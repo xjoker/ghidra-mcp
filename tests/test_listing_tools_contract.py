@@ -232,6 +232,7 @@ def test_listing_tools_return_stable_json_contracts() -> None:
                 "address": "00400010",
                 "mnemonic": "MOV",
                 "operands": ["EAX", "EBX"],
+                "text": "MOV EAX, EBX",
                 "length": 2,
             }
         ],
@@ -272,8 +273,10 @@ def test_listing_tools_return_stable_json_contracts() -> None:
             },
         ],
         "coverage": {"mode": "listing_only", "scan": None},
-        "incomplete": True,
-        "incomplete_reasons": ["ghidra_reference_manager_depends_on_defined_listing"],
+        "coverage_model": "ghidra_reference_manager_depends_on_defined_listing",
+        "notes": ["ghidra_reference_manager_depends_on_defined_listing"],
+        "incomplete": False,
+        "incomplete_reasons": [],
         "truncated": False,
     }
     assert tools["strings_list"]("program-1", contains="ell") == [
@@ -314,6 +317,7 @@ def test_instructions_list_reports_when_ghidra_advances_to_defined_instruction()
                 "address": "00400010",
                 "mnemonic": "MOV",
                 "operands": ["EAX", "EBX"],
+                "text": "MOV EAX, EBX",
                 "length": 2,
             }
         ],
@@ -448,8 +452,10 @@ def test_references_scan_undefined_instructions_for_direct_flows(
             "complete": True,
         },
     }
-    assert result["incomplete"] is True
-    assert result["incomplete_reasons"] == [
+    assert result["incomplete"] is False
+    assert result["incomplete_reasons"] == []
+    assert result["coverage_model"] == "ghidra_reference_manager_depends_on_defined_listing"
+    assert result["notes"] == [
         "ghidra_reference_manager_depends_on_defined_listing",
         "pseudo_scan_is_explicit_range_only",
     ]

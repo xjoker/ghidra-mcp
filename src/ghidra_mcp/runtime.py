@@ -58,6 +58,34 @@ _JVM_SIGTERM_FORWARDER: list[Any] = []
 SIGTERM_NOT_HANDLED: Any = object()
 
 
+def _auto_inline_outlined_enabled() -> bool:
+    return os.environ.get("GHIDRA_MCP_AUTO_INLINE_OUTLINED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _maybe_mark_outlined_leaf_functions(program: Any, *, max_instructions: int = 8) -> int | None:
+    if not _auto_inline_outlined_enabled():
+        return None
+    try:
+        import jpype
+
+        helper = jpype.JClass("ghidra.mcp.OutlinedFunctionHelper") if jpype.isJVMStarted() else None
+    except Exception:
+        return None
+    if helper is None:
+        return None
+    method = getattr(helper, "markOutlinedLeafFunctions", None)
+    if not callable(method):
+        return None
+    try:
+        with program_transaction(program, "Mark outlined leaf functions inline"):
+            marked = int(method(program, int(max_instructions)))
+        _LOGGER.info("OutlinedFunctionHelper 标记 %d 个 OUTLINED_FUNCTION_* 叶函数为 inline", marked)
+        return marked
+    except Exception:
+        _LOGGER.warning("OutlinedFunctionHelper markOutlinedLeafFunctions 失败，继续分析", exc_info=True)
+        return None
+
+
 def _format_version(version: tuple[int, int, int]) -> str:
     return ".".join(str(p) for p in version)
 
@@ -676,6 +704,8 @@ class GhidraRuntime:
                                     tail_calls(program, tm)
                             except Exception:
                                 _LOGGER.warning("FastFlowHelper applyFastTailCalls 失败，继续分析", exc_info=True)
+                    if _should_continue() and _auto_inline_outlined_enabled():
+                        _maybe_mark_outlined_leaf_functions(program)
                     if _should_continue() and _is_aarch64_program(program):
                         with self._phase_monitor(deadline=deadline, publish_monitor=publish_monitor, cancel_requested=cancel_requested) as xm:
                             self._maybe_build_parallel_const_refs(program, xm, threads=threads, mirror_bin_path=mirror_bin_path, xref_cache_path=xref_cache_path)

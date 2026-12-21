@@ -155,8 +155,8 @@ def test_corrupt_or_mismatched_generation_always_misses(
     assert _fetch(db_path, generation=1) is None
 
 
-def test_corrupt_blob_numeric_generation_current_behavior(tmp_path: Path) -> None:
-    """Documents existing `int(stored_gen) != int(generation)` guard on BLOB b'1'."""
+def test_corrupt_blob_numeric_generation_rejected_as_miss(tmp_path: Path) -> None:
+    """Rejects BLOB b'1' that previously matched generation=1 via int(b'1')."""
     db_path = tmp_path / "gen_blob.mcp_decomp.sqlite3"
     _seed_db(db_path)
     _overwrite_row(
@@ -165,9 +165,30 @@ def test_corrupt_blob_numeric_generation_current_behavior(tmp_path: Path) -> Non
         payload=zlib.compress(b"int stale(void) { return 99; }\n"),
         codec="zlib",
     )
-    # Note: int(b"1") == 1 in Python, so decompile_cache.py currently treats BLOB b"1" as a hit.
-    # Reported as a follow-up hardening item for decompile_cache.py (`type(stored_gen) is int`).
-    assert _fetch(db_path, generation=1) == "int stale(void) { return 99; }\n"
+    assert _fetch(db_path, generation=1) is None
+
+
+@pytest.mark.parametrize(
+    "bad_generation",
+    [b"1", "1", 1.0, True],
+    ids=["blob-1", "str-1", "float-1", "bool-true"],
+)
+def test_corrupt_non_int_generation_rejected_by_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_generation: object
+) -> None:
+    """Direct guard test ensuring non-int generation values (incl. bool/str/float/bytes) miss."""
+    payload = zlib.compress(b"int stale(void) { return 99; }\n")
+
+    class _FakeCursor:
+        def fetchone(self) -> tuple[object, bytes, str]:
+            return (bad_generation, payload, "zlib")
+
+    class _FakeConn:
+        def execute(self, _sql: str, _params: tuple[object, ...]) -> _FakeCursor:
+            return _FakeCursor()
+
+    monkeypatch.setattr(decompile_cache, "_get_connection", lambda *_args, **_kwargs: _FakeConn())
+    assert _fetch(tmp_path / "fake.mcp_decomp.sqlite3", generation=1) is None
 
 
 def test_corrupt_sqlite_files_and_missing_table_miss_cleanly(tmp_path: Path) -> None:

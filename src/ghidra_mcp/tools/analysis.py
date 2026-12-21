@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from .. import arm64_imm, micro_decompile, ollvm_radar, search_index
+from .. import arm64_imm, micro_decompile, observability, ollvm_radar, search_index
 from ..decompile_cache import decompile_cache_path, get_cached_decompile, put_cached_decompile
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace, _parse_addr_int
@@ -370,6 +370,56 @@ def _checkout_decompiler_bounded(
     return checkout(program_id, max_instructions)
 
 
+def _record_jvm_decompile(function: Any, elapsed_ns: int, failed: bool) -> None:
+    """Best-effort JVM PerfRegistry telemetry for interactive decompile calls."""
+    try:
+        reg = observability._load_jvm_perf_registry()
+        if reg is None:
+            return
+        entry = _safe_call(function, "getEntryPoint")
+        label = str(entry) if entry is not None else str(_safe_call(function, "getName") or "<unknown>")
+        reg.recordDecompile(label, int(max(0, elapsed_ns)), bool(failed))
+    except Exception:
+        return
+
+
+def _try_java_call_graph(
+    program: Any,
+    function: Any,
+    *,
+    direction: str = "both",
+    max_depth: int = 1,
+    limit: int = 100,
+) -> dict[str, object] | None:
+    """Best-effort FastCallGraphHelper lookup; returns None when helper is unavailable."""
+    if program is None or function is None:
+        return None
+    try:
+        import jpype
+
+        helper = jpype.JClass("ghidra.mcp.FastCallGraphHelper") if jpype.isJVMStarted() else None
+    except Exception:
+        return None
+    if helper is None:
+        return None
+    entry = _safe_call(function, "getEntryPoint")
+    if entry is None:
+        return None
+    method = getattr(helper, "collectCallGraphJson", None)
+    if not callable(method):
+        return None
+    try:
+        include_callers = direction in {"both", "callers"}
+        include_callees = direction in {"both", "callees"}
+        raw = method(program, entry, int(max_depth), int(limit), include_callers, include_callees)
+        if raw is None:
+            return None
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 @contextmanager
 def decompiled(
     program: Any, function: Any, timeout_seconds: int, *,
@@ -398,15 +448,20 @@ def decompiled(
 
     healthy = False
     try:
+        decompile_started_ns = time.monotonic_ns()
+        decompile_failed = True
         try:
             call_to = max(1, min(timeout_seconds, int(math.ceil(deadline - time.monotonic())))) if deadline is not None else timeout_seconds
             results = decompiler.decompileFunction(function, call_to, None)
+            decompile_failed = not bool(results.decompileCompleted())
         except Exception as exc:
             if isinstance(exc, _DecompileFailedError):
                 raise
             reason = "decompile_timed_out" if isinstance(exc, TimeoutError) or _is_timeout_message(str(exc)) else "decompile_failed"
             raise _DecompileFailedError(f"反编译失败：{exc}", reason=reason) from exc
-        if not results.decompileCompleted():
+        finally:
+            _record_jvm_decompile(function, time.monotonic_ns() - decompile_started_ns, decompile_failed)
+        if decompile_failed:
             last_msg = str(decompiler.getLastMessage() or "")
             timed_out = bool(_safe_call(results, "isTimedOut")) or _is_timeout_message(last_msg)
             raise _DecompileFailedError(f"反编译失败：{last_msg}", reason="decompile_timed_out" if timed_out else "decompile_failed")

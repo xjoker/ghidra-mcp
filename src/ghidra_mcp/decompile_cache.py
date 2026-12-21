@@ -211,7 +211,7 @@ def get_cached_decompile(
         if row is None:
             return None
         stored_gen, payload, codec = row
-        if int(stored_gen) != int(generation):
+        if not (isinstance(stored_gen, int) and not isinstance(stored_gen, bool) and stored_gen == int(generation)):
             return None
         if not isinstance(payload, (bytes, bytearray, memoryview)) or not isinstance(codec, str):
             return None

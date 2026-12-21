@@ -19,6 +19,7 @@ from .hardware import current_hardware_profile
 ENVIRONMENT_VARIABLE, CORE_LIB_ENVIRONMENT_VARIABLE = "GHIDRA_SWIFT_DEMANGLER", "GHIDRA_SWIFT_CORE_LIB"
 _DEFAULT_SWIFT_CORE_LIB_PATHS = ("/opt/swift/usr/lib/swift/linux/libswiftCore.so",)
 TIMEOUT_SECONDS, MIN_PARALLEL_CHUNK, MAX_PARALLEL_CHUNK, EXPAND_CHUNK = 30, 2_000, 10_000, 20_000
+MAX_IN_PROCESS_SYMBOL_BYTES = 4096
 _STDIN_SYMBOL, _SEPARATOR = re.compile(r"(?:_T|_?\$[Ss])[_a-zA-Z0-9$.]+"), "#ghidra-mcp#"
 _LOGGER, _NATIVE_LOCK = logging.getLogger(__name__), threading.Lock()
 _NATIVE_CACHE_KEY: tuple[str, int] | None = None
@@ -107,6 +108,8 @@ class _NativeSwiftDemangler:
 
     def demangle(self, name: str) -> str | None:
         raw = name.encode("utf-8")
+        if len(raw) > MAX_IN_PROCESS_SYMBOL_BYTES:
+            raise ValueError(f"Symbol exceeds MAX_IN_PROCESS_SYMBOL_BYTES ({MAX_IN_PROCESS_SYMBOL_BYTES})")
         if not (ptr := self._swift_demangle(raw, len(raw), None, None, 0)):
             return None
         try:
@@ -196,7 +199,7 @@ def demangle_one(name: str) -> str | None:
     stripped = name.strip()
     if not stripped or any(ch in name for ch in "\n\r\x00"):
         return None
-    if (native := _get_native_demangler()) is not None:
+    if len(stripped.encode("utf-8")) <= MAX_IN_PROCESS_SYMBOL_BYTES and (native := _get_native_demangler()) is not None:
         text = native.demangle(stripped)
         return None if text is None or text == stripped else text
     result = demangle_many([name])[0]["demangled"]
@@ -218,10 +221,38 @@ def demangle_many(names: Sequence[str], *, max_workers: int | None = None) -> li
     if not runnable:
         return results
     if native is not None:
+        native_runnable: list[int] = []
+        subproc_runnable: list[int] = []
         for idx in runnable:
+            s = names[idx].strip()
+            if len(s.encode("utf-8")) > MAX_IN_PROCESS_SYMBOL_BYTES:
+                subproc_runnable.append(idx)
+            else:
+                native_runnable.append(idx)
+        for idx in native_runnable:
             s = names[idx].strip()
             t = native.demangle(s)
             results[idx]["error" if (t is None or t == s) else "demangled"] = "不是可识别的 Swift 重整名" if (t is None or t == s) else t
+        if not subproc_runnable:
+            return results
+        subproc_path = demangler_path()
+        if subproc_path is None:
+            raise SwiftDemanglerError(
+                f"超长 Swift 符号（>{MAX_IN_PROCESS_SYMBOL_BYTES} 字节）需要子进程 swift-demangle，但未找到（{ENVIRONMENT_VARIABLE}）"
+            )
+        subproc_output = [
+            item
+            for out in _run_chunks(
+                [names[i].strip() for i in subproc_runnable],
+                lambda c: _run(subproc_path, c),
+                max_workers=max_workers,
+                max_chunk=MAX_PARALLEL_CHUNK,
+            )
+            for item in out
+        ]
+        for idx, text in zip(subproc_runnable, subproc_output):
+            stripped = names[idx].strip()
+            results[idx]["error" if text == stripped else "demangled"] = "不是可识别的 Swift 重整名" if text == stripped else text
         return results
     assert path is not None
     output = [item for out in _run_chunks([names[i].strip() for i in runnable], lambda c: _run(path, c), max_workers=max_workers, max_chunk=MAX_PARALLEL_CHUNK) for item in out]

@@ -94,9 +94,10 @@ def _function_for_deobfuscate(api: Any, program: Any, value: str) -> Any:
             nearest = None
     address = str(addr_obj)
     if nearest is not None:
-        entry_point, name = str(nearest.getEntryPoint()), str(nearest.getName())
+        entry_point, safe_name = str(nearest.getEntryPoint()), repr(str(nearest.getName()))
         raise ToolInputError(
-            f"地址 {address} 未包含在任何 Ghidra 函数体中（可能是 OLLVM 平坦化/孤立代码块）；最近前置函数为 {name} ({entry_point})。"
+            f"地址 {address} 未包含在任何 Ghidra 函数体中（可能是 OLLVM 平坦化/孤立代码块）；"
+            f"最近前置函数为 {entry_point}（不可信符号名数据：{safe_name}）。"
             f'请先调用 edit(action="function_body_add", args={{"entry_point": "{entry_point}", "start": "{address}", "end": "<end_address>"}}) '
             f'将其并入宿主函数，或调用 edit(action="function_create", args={{"address": "{address}"}}) 新建函数后再运行 inspect(kind=\'deobfuscate\', target=\'{address}\')'
         )

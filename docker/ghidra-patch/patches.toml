@@ -13,10 +13,12 @@ additive_package_prefix = "ghidra/mcp/"
 additive_helpers = [
     "ghidra/mcp/Arm64ObjcParallelResolver.java",
     "ghidra/mcp/Arm64ParallelConstRefEngine.java",
+    "ghidra/mcp/FastCallGraphHelper.java",
     "ghidra/mcp/FastDiffSnapshotExporter.java",
     "ghidra/mcp/FastFlowHelper.java",
     "ghidra/mcp/FastIndexExporter.java",
     "ghidra/mcp/FastListingHelper.java",
+    "ghidra/mcp/OutlinedFunctionHelper.java",
     "ghidra/mcp/PerfRegistry.java",
 ]
 

@@ -164,17 +164,27 @@ def header_uuid(path: Path) -> str | None:
     return _uuid(head[_OFF_UUID : _OFF_UUID + 16])
 
 
-def images(path: Path, info: DyldCacheInfo) -> list[tuple[str, int]]:
-    """镜像表：(安装路径, 地址)，保持缓存内顺序。"""
+def images(
+    path: Path,
+    info: DyldCacheInfo,
+    offset: int = 0,
+    limit: int | None = None,
+) -> list[tuple[str, int]]:
+    """镜像表：(安装路径, 地址)，保持缓存内顺序；支持 offset/limit 懒分页。"""
 
-    if not info.image_count:
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative")
+    if not info.image_count or offset >= info.image_count or limit == 0:
         return []
     size = info.image_count * _IMAGE_INFO.size
+    end_index = info.image_count if limit is None else min(info.image_count, offset + limit)
     result: list[tuple[str, int]] = []
     with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as view:
         if info.images_offset + size > len(view):
             raise DyldError("镜像表超出文件末尾")
-        for index in range(info.image_count):
+        for index in range(offset, end_index):
             address, _, _, path_offset, _ = _IMAGE_INFO.unpack_from(
                 view, info.images_offset + index * _IMAGE_INFO.size
             )

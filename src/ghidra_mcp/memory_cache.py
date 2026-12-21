@@ -37,6 +37,38 @@ class MappedBlockMeta:
     file_offset: int
     space_name: str = ""
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+# Higher score = rarer / better mmap.find anchor byte.
+_COMMON_BYTE_SCORES: dict[int, int] = {
+    0x00: 1,
+    0xFF: 2,
+    0x90: 3, 0xCC: 3,
+    0x20: 4,
+    0x48: 5, 0x8B: 5, 0x89: 5, 0x0F: 5, 0xE8: 5,
+    0x03: 8, 0x1F: 8, 0x24: 8, 0x41: 8, 0x49: 8, 0x53: 8, 0x54: 8, 0x55: 8, 0x56: 8, 0x57: 8,
+    0x74: 8, 0x75: 8, 0x7B: 8, 0x83: 8, 0x91: 8, 0x94: 8, 0xA8: 8, 0xA9: 8, 0xB0: 8, 0xB4: 8,
+    0xC3: 8, 0xD5: 8, 0xD6: 8, 0xE9: 8, 0xEB: 8, 0xEC: 8, 0xF8: 8, 0xF9: 8, 0xFD: 8,
+}
+
+def _byte_rarity_score(value: int) -> int:
+    return _COMMON_BYTE_SCORES.get(value, 20)
+
+def _parse_hex_pair(pair: str) -> tuple[int, int]:
+    hi, lo = pair[0], pair[1]
+    if hi == "?" and lo == "?":
+        return 0, 0x00
+    if hi == "?":
+        if lo not in _HEX_DIGITS:
+            raise ValueError("invalid_hex")
+        return int(lo, 16), 0x0F
+    if lo == "?":
+        if hi not in _HEX_DIGITS:
+            raise ValueError("invalid_hex")
+        return int(hi, 16) << 4, 0xF0
+    if hi not in _HEX_DIGITS or lo not in _HEX_DIGITS:
+        raise ValueError("invalid_hex")
+    return int(pair, 16), 0xFF
+
 @dataclass(frozen=True, slots=True)
 class BytePattern:
     length: int
@@ -44,49 +76,70 @@ class BytePattern:
     anchor: bytes
     anchor_offset: int
     checks: tuple[tuple[int, int], ...]
+    mask_checks: tuple[tuple[int, int, int], ...] = ()
 
 def compile_hex_pattern(hex_pattern: str) -> BytePattern:
     if "?" not in hex_pattern:
         if not (exact := bytes.fromhex(hex_pattern)) or len(exact) > 4096:
             raise ValueError("pattern_length")
         return BytePattern(len(exact), exact, exact, 0, ())
-    tokens: list[int | None] = []
+    tokens: list[tuple[int, int]] = []
     for chunk in hex_pattern.split():
         if len(chunk) % 2:
             raise ValueError("odd_hex")
         for i in range(0, len(chunk), 2):
-            pair = chunk[i : i + 2]
-            if pair == "??":
-                tokens.append(None)
-            elif "?" in pair:
-                raise ValueError("partial_wildcard")
-            else:
-                tokens.append(bytes.fromhex(pair)[0])
+            tokens.append(_parse_hex_pair(chunk[i : i + 2]))
     if not tokens or len(tokens) > 4096:
         raise ValueError("pattern_length")
-    best_start, best_len, run_start = 0, 0, -1
-    for idx, val in enumerate(tokens):
-        if val is not None:
-            run_start = idx if run_start < 0 else run_start
-            if idx - run_start + 1 > best_len:
-                best_start, best_len = run_start, idx - run_start + 1
-        else:
-            run_start = -1
-    if best_len == 0:
+    if all(mask == 0x00 for _, mask in tokens):
         raise ValueError("all_wildcards")
-    anchor = bytes(tokens[best_start : best_start + best_len])  # type: ignore[arg-type]
-    return BytePattern(len(tokens), None, anchor, best_start, tuple((i, v) for i, v in enumerate(tokens) if v is not None and not (best_start <= i < best_start + best_len)))
+    best_key: tuple[int, int, int] = (-1, 0, 0)
+    best_start, best_len = 0, 0
+    run_start, run_score = -1, 0
+    for idx, (val, mask) in enumerate(tokens):
+        if mask == 0xFF:
+            if run_start < 0:
+                run_start, run_score = idx, 0
+            run_score += _byte_rarity_score(val)
+            run_len = idx - run_start + 1
+            cand_key = (run_score, run_len, -run_start)
+            if cand_key > best_key:
+                best_key, best_start, best_len = cand_key, run_start, run_len
+        else:
+            run_start, run_score = -1, 0
+    anchor = bytes(tokens[i][0] for i in range(best_start, best_start + best_len)) if best_len else b""
+    checks = tuple(
+        (i, val)
+        for i, (val, mask) in enumerate(tokens)
+        if mask == 0xFF and not (best_start <= i < best_start + best_len)
+    )
+    mask_checks = tuple((i, mask, val) for i, (val, mask) in enumerate(tokens) if 0x00 < mask < 0xFF)
+    return BytePattern(len(tokens), None, anchor, best_start, checks, mask_checks)
 
 def find_byte_pattern(buf: bytes | mmap.mmap, compiled: BytePattern, start: int, end: int) -> int:
     if compiled.exact is not None:
         return buf.find(compiled.exact, start, end)
     if end - start < compiled.length:
         return -1
-    anchor, aoff, checks = compiled.anchor, compiled.anchor_offset, compiled.checks
+    anchor, aoff, checks, mask_checks = compiled.anchor, compiled.anchor_offset, compiled.checks, compiled.mask_checks
+    if not anchor:
+        limit = end - compiled.length + 1
+        for base in range(start, limit):
+            if all((buf[base + off] & msk) == val for off, msk, val in mask_checks):
+                return base
+        return -1
     s, e = start + aoff, end - compiled.length + aoff + len(anchor)
+    if not mask_checks:
+        while (apos := buf.find(anchor, s, e)) >= 0:
+            base = apos - aoff
+            if all(buf[base + off] == exp for off, exp in checks):
+                return base
+            s = apos + 1
+        return -1
     while (apos := buf.find(anchor, s, e)) >= 0:
-        if all(buf[apos - aoff + off] == exp for off, exp in checks):
-            return apos - aoff
+        base = apos - aoff
+        if all(buf[base + off] == exp for off, exp in checks) and all((buf[base + off] & msk) == val for off, msk, val in mask_checks):
+            return base
         s = apos + 1
     return -1
 

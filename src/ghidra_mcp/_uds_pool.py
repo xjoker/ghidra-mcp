@@ -9,6 +9,7 @@ import concurrent.futures
 import contextvars
 from dataclasses import dataclass, field
 import logging
+import math
 import os
 from pathlib import Path
 import threading
@@ -29,6 +30,10 @@ DEFAULT_HEALTH_TIMEOUT_SECONDS = 2.5
 DEFAULT_QUEUE_WAIT_SECONDS = 10.0
 DEFAULT_BREAKER_THRESHOLD = 2
 DEFAULT_BREAKER_COOLDOWN_SECONDS = 60.0
+DEFAULT_QUARANTINE_WINDOW_SECONDS = 600.0
+DEFAULT_QUARANTINE_EXACT_THRESHOLD = 2
+DEFAULT_QUARANTINE_TOOL_THRESHOLD = 3
+DEFAULT_QUARANTINE_INPUT_THRESHOLD = 5
 WORKER_HARD_TIMEOUT_GRACE_SECONDS = 1.5
 CLIENT_READ_TIMEOUT_MARGIN_SECONDS = 5.0
 WORKER_MAX_TIMEOUT_MS = 60_000
@@ -235,6 +240,213 @@ class WorkerCircuitBreaker:
             }
 
 
+class TieredCrashQuarantine:
+    """3-tier sliding-window crash quarantine (exact, tool, input) inspired by zword's pool.rs.
+
+    Tracks crash timestamps across three scopes inside ``window_seconds`` (default 600s):
+    - ``exact``: same ``(tool, input_key)`` reaching ``exact_threshold`` (default 2)
+    - ``tool``: same ``tool`` across any input reaching ``tool_threshold`` (default 3)
+    - ``input``: same ``input_key`` across any tool reaching ``input_threshold`` (default 5)
+    """
+
+    def __init__(
+        self,
+        *,
+        window_seconds: float = DEFAULT_QUARANTINE_WINDOW_SECONDS,
+        exact_threshold: int = DEFAULT_QUARANTINE_EXACT_THRESHOLD,
+        tool_threshold: int = DEFAULT_QUARANTINE_TOOL_THRESHOLD,
+        input_threshold: int = DEFAULT_QUARANTINE_INPUT_THRESHOLD,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.window_seconds = max(0.05, float(window_seconds))
+        self.exact_threshold = max(1, int(exact_threshold))
+        self.tool_threshold = max(1, int(tool_threshold))
+        self.input_threshold = max(1, int(input_threshold))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._exact: dict[tuple[str, str], deque[float]] = {}
+        self._tool: dict[str, deque[float]] = {}
+        self._input: dict[str, deque[float]] = {}
+
+    def _prune_deque(self, dq: deque[float], now: float) -> None:
+        cutoff = now - self.window_seconds
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+
+    def _prune_map(self, table: dict[Any, deque[float]], now: float) -> None:
+        empty_keys: list[Any] = []
+        for key, dq in table.items():
+            self._prune_deque(dq, now)
+            if not dq:
+                empty_keys.append(key)
+        for key in empty_keys:
+            table.pop(key, None)
+
+    def _build_refusal(
+        self,
+        *,
+        scope: str,
+        dq: deque[float],
+        threshold: int,
+        now: float,
+        tool: str,
+        input_key: str,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        oldest = dq[0]
+        retry_after_s = max(0.0, self.window_seconds - (now - oldest))
+        retry_after_ms = max(1, int(math.ceil(retry_after_s * 1000.0)))
+        return {
+            "retryable": False,
+            "retry_after_ms": retry_after_ms,
+            "scope": scope,
+            "reason": reason or f"quarantined_{scope}_crash_threshold",
+            "tool": tool,
+            "input_key": input_key or None,
+            "crash_count": len(dq),
+            "threshold": threshold,
+            "window_seconds": self.window_seconds,
+        }
+
+    def _check_locked(
+        self, tool: str, input_key: str, now: float, *, reason: str | None = None
+    ) -> dict[str, Any] | None:
+        if input_key:
+            exact_key = (tool, input_key)
+            dq = self._exact.get(exact_key)
+            if dq is not None:
+                self._prune_deque(dq, now)
+                if not dq:
+                    self._exact.pop(exact_key, None)
+                elif len(dq) >= self.exact_threshold:
+                    return self._build_refusal(
+                        scope="exact",
+                        dq=dq,
+                        threshold=self.exact_threshold,
+                        now=now,
+                        tool=tool,
+                        input_key=input_key,
+                        reason=reason,
+                    )
+
+        dq = self._tool.get(tool)
+        if dq is not None:
+            self._prune_deque(dq, now)
+            if not dq:
+                self._tool.pop(tool, None)
+            elif len(dq) >= self.tool_threshold:
+                return self._build_refusal(
+                    scope="tool",
+                    dq=dq,
+                    threshold=self.tool_threshold,
+                    now=now,
+                    tool=tool,
+                    input_key=input_key,
+                    reason=reason,
+                )
+
+        if input_key:
+            dq = self._input.get(input_key)
+            if dq is not None:
+                self._prune_deque(dq, now)
+                if not dq:
+                    self._input.pop(input_key, None)
+                elif len(dq) >= self.input_threshold:
+                    return self._build_refusal(
+                        scope="input",
+                        dq=dq,
+                        threshold=self.input_threshold,
+                        now=now,
+                        tool=tool,
+                        input_key=input_key,
+                        reason=reason,
+                    )
+
+        return None
+
+    def check(self, tool: str, input_key: str | None = None) -> dict[str, Any] | None:
+        """Return a structured non-retryable refusal dict if quarantined, else None."""
+        clean_tool = str(tool or "").strip()
+        clean_input = str(input_key or "").strip()
+        if not clean_tool and not clean_input:
+            return None
+        with self._lock:
+            return self._check_locked(clean_tool, clean_input, self._clock())
+
+    def record_crash(
+        self, tool: str, input_key: str | None = None, *, reason: str | None = None
+    ) -> dict[str, Any] | None:
+        """Record a crash timestamp across applicable tiers and return refusal if triggered."""
+        clean_tool = str(tool or "").strip()
+        clean_input = str(input_key or "").strip()
+        if not clean_tool and not clean_input:
+            return None
+        with self._lock:
+            now = self._clock()
+            if clean_tool:
+                dq = self._tool.setdefault(clean_tool, deque())
+                self._prune_deque(dq, now)
+                dq.append(now)
+            if clean_input:
+                dq = self._input.setdefault(clean_input, deque())
+                self._prune_deque(dq, now)
+                dq.append(now)
+            if clean_tool and clean_input:
+                dq = self._exact.setdefault((clean_tool, clean_input), deque())
+                self._prune_deque(dq, now)
+                dq.append(now)
+            return self._check_locked(clean_tool, clean_input, now, reason=reason)
+
+    def clear(self, tool: str | None = None, input_key: str | None = None) -> None:
+        """Clear quarantine state for all entries, a tool, an input, or an exact pair."""
+        clean_tool = str(tool).strip() if tool is not None else None
+        clean_input = str(input_key).strip() if input_key is not None else None
+        with self._lock:
+            if clean_tool is None and clean_input is None:
+                self._exact.clear()
+                self._tool.clear()
+                self._input.clear()
+                return
+            if clean_tool is not None and clean_input is not None:
+                self._exact.pop((clean_tool, clean_input), None)
+                return
+            if clean_tool is not None:
+                self._tool.pop(clean_tool, None)
+                for key in [k for k in self._exact if k[0] == clean_tool]:
+                    self._exact.pop(key, None)
+            if clean_input is not None:
+                self._input.pop(clean_input, None)
+                for key in [k for k in self._exact if k[1] == clean_input]:
+                    self._exact.pop(key, None)
+
+    def status(self) -> dict[str, Any]:
+        """Return active counts across all three quarantine tiers after pruning."""
+        with self._lock:
+            now = self._clock()
+            self._prune_map(self._exact, now)
+            self._prune_map(self._tool, now)
+            self._prune_map(self._input, now)
+            return {
+                "window_seconds": self.window_seconds,
+                "thresholds": {
+                    "exact": self.exact_threshold,
+                    "tool": self.tool_threshold,
+                    "input": self.input_threshold,
+                },
+                "quarantined_exact": sum(1 for dq in self._exact.values() if len(dq) >= self.exact_threshold),
+                "quarantined_tool": sum(1 for dq in self._tool.values() if len(dq) >= self.tool_threshold),
+                "quarantined_input": sum(1 for dq in self._input.values() if len(dq) >= self.input_threshold),
+            }
+
+
+def _quarantine_input_key(payload: Mapping[str, Any]) -> str:
+    for field_name in ("sha256", "file_id", "path"):
+        val = payload.get(field_name)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 class OwnerEventLoop:
     """Lazily-started dedicated background event-loop thread for a UDS sidecar plugin."""
 
@@ -367,12 +579,14 @@ class BaseUdsWorkerPool:
         breaker_cooldown_seconds: float = DEFAULT_BREAKER_COOLDOWN_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         transport_factory: Callable[[UdsWorkerSlot], httpx.AsyncBaseTransport] | None = None,
+        crash_quarantine: TieredCrashQuarantine | None = None,
     ) -> None:
         self.config = config
         self._breaker_threshold = max(1, int(breaker_threshold))
         self._breaker_cooldown_seconds = max(0.05, float(breaker_cooldown_seconds))
         self._clock = clock
         self._transport_factory = transport_factory
+        self.crash_quarantine = crash_quarantine
         self._lock = threading.Lock()
         self._workers: dict[str, UdsWorkerSlot] = {}
         self._rr_index = self._total_jobs = self._failed_jobs = self._completed_latency_samples = 0
@@ -515,6 +729,18 @@ class BaseUdsWorkerPool:
         request_body["action"] = clean_action
         request_body.setdefault("timeout_ms", int(min(eff_timeout, self.timeout_ms_cap_seconds) * 1000))
 
+        input_key = _quarantine_input_key(request_body) if self.crash_quarantine is not None else ""
+        if self.crash_quarantine is not None:
+            quarantined = self.crash_quarantine.check(clean_action, input_key)
+            if quarantined is not None:
+                return {
+                    "ok": False,
+                    "status": "quarantined",
+                    "error": quarantined["reason"],
+                    "action": clean_action,
+                    **quarantined,
+                }
+
         client_name, wall_start, audit_meta = current_activity_client_name(), time.time(), {}
         result: dict[str, Any] | None = None
         exc_caught: BaseException | None = None
@@ -525,6 +751,8 @@ class BaseUdsWorkerPool:
             return result
         except BaseException as exc:
             exc_caught = exc
+            if self.crash_quarantine is not None and isinstance(exc, self.worker_error_cls):
+                self.crash_quarantine.record_crash(clean_action, input_key)
             raise
         finally:
             fallback = f"{self.plugin_name}_error"
@@ -827,9 +1055,11 @@ class BaseUdsWorkerPool:
 
 __all__ = [
     "BaseUdsWorkerPool", "CLIENT_READ_TIMEOUT_MARGIN_SECONDS", "DEFAULT_BREAKER_COOLDOWN_SECONDS",
-    "DEFAULT_BREAKER_THRESHOLD", "DEFAULT_HEALTH_TIMEOUT_SECONDS", "DEFAULT_QUEUE_WAIT_SECONDS",
-    "DEFAULT_TIMEOUT_SECONDS", "MAX_TIMEOUT_SECONDS", "OwnerEventLoop", "UdsWorkerSlot",
-    "WORKER_HARD_TIMEOUT_GRACE_SECONDS", "WORKER_MAX_TIMEOUT_MS", "WorkerCircuitBreaker",
+    "DEFAULT_BREAKER_THRESHOLD", "DEFAULT_HEALTH_TIMEOUT_SECONDS", "DEFAULT_QUARANTINE_EXACT_THRESHOLD",
+    "DEFAULT_QUARANTINE_INPUT_THRESHOLD", "DEFAULT_QUARANTINE_TOOL_THRESHOLD",
+    "DEFAULT_QUARANTINE_WINDOW_SECONDS", "DEFAULT_QUEUE_WAIT_SECONDS",
+    "DEFAULT_TIMEOUT_SECONDS", "MAX_TIMEOUT_SECONDS", "OwnerEventLoop", "TieredCrashQuarantine",
+    "UdsWorkerSlot", "WORKER_HARD_TIMEOUT_GRACE_SECONDS", "WORKER_MAX_TIMEOUT_MS", "WorkerCircuitBreaker",
     "build_httpx_timeout", "env_bool", "env_float", "env_int", "first_list_count",
     "format_error_prefix", "load_uds_env_common", "load_uds_env_media",
     "parse_workers_env", "worker_hard_timeout_seconds",

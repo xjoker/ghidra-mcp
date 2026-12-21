@@ -240,3 +240,50 @@ def test_random_corruption_only_ever_raises_dex_error() -> None:
             dex.native_methods(bytes(data))
         except dex.DexError:
             pass
+
+
+def _make_reader_with_tail(tail: bytes) -> tuple[dex._Dex, int]:
+    base = build_dex(PROBE_CLASSES)
+    parsed = dex._Dex(base + tail)
+    return parsed, len(base)
+
+
+def test_uleb128_max_valid_32bit() -> None:
+    reader, offset = _make_reader_with_tail(b"\xff\xff\xff\xff\x0f")
+    value, next_offset = reader._uleb(offset)
+    assert value == 0xFFFFFFFF
+    assert next_offset == offset + 5
+
+
+@pytest.mark.parametrize(
+    ("encoded", "expected_masked"),
+    [
+        # Documents current `value & 0xFFFFFFFF` truncation policy for 5th-byte excess payload bits (>0x0F).
+        (b"\x80\x80\x80\x80\x10", 0x00000000),
+        (b"\x81\x80\x80\x80\x7f", 0xF0000001),
+        (b"\xff\xff\xff\xff\x7f", 0xFFFFFFFF),
+    ],
+    ids=["bit32-only", "high-bits-with-low1", "all-payload-bits-set"],
+)
+def test_uleb128_fifth_byte_excess_bits_masked_to_u32(encoded: bytes, expected_masked: int) -> None:
+    reader, offset = _make_reader_with_tail(encoded)
+    value, next_offset = reader._uleb(offset)
+    assert value == expected_masked
+    assert next_offset == offset + 5
+
+
+def test_uleb128_unterminated_five_bytes_raises_dex_error() -> None:
+    reader, offset = _make_reader_with_tail(b"\x80\x80\x80\x80\x80")
+    with pytest.raises(dex.DexError, match="5 字节"):
+        reader._uleb(offset)
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [b"", b"\x80", b"\x80\x80\x80\x80"],
+    ids=["eof", "single-continuation", "four-continuations"],
+)
+def test_uleb128_truncated_input_raises_dex_error(encoded: bytes) -> None:
+    reader, offset = _make_reader_with_tail(encoded)
+    with pytest.raises(dex.DexError, match="越界"):
+        reader._uleb(offset)

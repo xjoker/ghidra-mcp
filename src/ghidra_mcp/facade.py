@@ -407,13 +407,23 @@ def _merge_no_conflict(dst: dict[str, Any], label: str, val: Any, tool: str) -> 
 def _split_for_params(call_kwargs: dict[str, Any], params: set[str]) -> dict[str, Any]:
     forwarded: dict[str, Any] = {}
     extra = dict(call_kwargs.get("args") or {})
+    unknown: list[str] = []
     for key, val in call_kwargs.items():
         if key == "args":
             continue
         if key in params:
             forwarded[key] = val
-        elif val is not None and key not in extra:
-            extra[key] = val
+        elif "args" in params:
+            if val is not None and key not in extra:
+                extra[key] = val
+        elif val is not None:
+            unknown.append(key)
+    if unknown:
+        accepted = sorted(params)
+        hints = [f"{k}{_did_you_mean(k, accepted)}" for k in sorted(unknown)]
+        raise ToolInputError(
+            f"未知参数：{', '.join(hints)}；允许的参数：{', '.join(accepted) if accepted else '(无)'}"
+        )
     if "args" in params:
         forwarded["args"] = extra or None
     return forwarded

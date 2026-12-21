@@ -1629,6 +1629,32 @@ def _collect_callers_enhanced(
             _safe_call(xref_cache_obj, "close")
 
 
+def _clip_pseudocode_page(
+    text: str, *, offset: int | None, max_chars: int, program_id: str, address: str
+) -> dict[str, Any]:
+    total = len(text)
+    paged = offset is not None
+    start = 0 if offset is None else offset
+    chunk = text[start : start + max_chars]
+    end = start + len(chunk)
+    truncated = end < total
+    out: dict[str, Any] = {"c": chunk, "truncated": truncated}
+    if paged and start > 0:
+        out["offset"] = start
+    if paged and truncated:
+        out["next_offset"] = end
+        out["next_call"] = {
+            "tool": "decompile_function",
+            "args": {
+                "program_id": program_id,
+                "address": address,
+                "offset": end,
+                "max_chars": max_chars,
+            },
+        }
+    return out
+
+
 def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
     def decompile_function(
         program_id: str,
@@ -1641,11 +1667,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         slice_addresses: list[str | int] | None = None,
         hot_path_pcs: list[str | int] | None = None,
         auto_synthesize: bool | None = None,
+        offset: int | None = None,
     ) -> dict[str, Any]:
         if not 1 <= timeout_seconds <= 300:
             raise ToolInputError("timeout_seconds 必须在 1 到 300 之间")
         if not 1 <= max_chars <= 200_000:
             raise ToolInputError("max_chars 必须在 1 到 200000 之间")
+        if offset is not None and (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0):
+            raise ToolInputError("offset 必须是大于等于 0 的整数")
         if max_instructions is not None and not 1_000 <= max_instructions <= 10_000_000:
             raise ToolInputError("max_instructions 必须在 1000 到 10000000 之间")
         want_micro_slice = slice_addresses is not None or hot_path_pcs is not None
@@ -1686,10 +1715,13 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             except ValueError as exc:
                 raise ToolInputError("slice_addresses 或 hot_path_pcs 包含无法解析的地址或区间参数") from exc
             pseudo = str(slice_result.get("pseudocode") or "")
-            clipped = pseudo[:max_chars]
+            page = _clip_pseudocode_page(
+                pseudo, offset=offset, max_chars=max_chars,
+                program_id=program_id, address=address,
+            )
             return {
-                **identity, **slice_result, "pseudocode": clipped, "c": clipped,
-                "truncated": bool(slice_result.get("truncated")) or len(pseudo) > max_chars,
+                **identity, **slice_result, "pseudocode": page["c"], **page,
+                "truncated": bool(slice_result.get("truncated")) or page["truncated"],
                 "objc_messages_resolved": False, "decompile_status": "micro_slice",
                 "degraded": False, "shielded": False,
                 "horizon_expanded": bool(horizon.get("horizon_expanded")),
@@ -1884,8 +1916,12 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             return _with_hops(degraded_payload, trampoline_hops)
 
         _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)
+        page = _clip_pseudocode_page(
+            text, offset=offset, max_chars=max_chars,
+            program_id=program_id, address=address,
+        )
         return _with_hops(
-            {**identity, "c": text[:max_chars], "truncated": len(text) > max_chars, "objc_messages_resolved": messages_resolved},
+            {**identity, **page, "objc_messages_resolved": messages_resolved},
             trampoline_hops,
         )
 

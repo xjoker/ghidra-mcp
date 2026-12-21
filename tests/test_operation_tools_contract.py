@@ -627,13 +627,14 @@ def test_memory_search_wildcard_patterns_across_all_backends(
             # Exact bytes fast path unchanged
             assert search("p", "19 97 92")["matches"] == ["00400000", "00400004"]
 
+            # Nibble wildcard matches across all backends
+            assert search("p", "?a 19")["matches"] == ["00400003"]
+
             # All-wildcard & malformed patterns rejected with ToolInputError
             with pytest.raises(ToolInputError, match="通配符"):
                 search("p", "?? ??")
             with pytest.raises(ToolInputError, match="通配符"):
                 search("p", "??")
-            with pytest.raises(ToolInputError, match="通配符"):
-                search("p", "?a 19")
             with pytest.raises(ToolInputError, match="十六进制"):
                 search("p", "?? 1")
     finally:

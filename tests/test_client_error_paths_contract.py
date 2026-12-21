@@ -1158,6 +1158,11 @@ AUDITED_INTERPOLATIONS = {
     "', '.join(busy)": "file_ids of stored files",
     "', '.join(close) or '无'": "archive member paths close to the client's member argument",
     "active['analysis_job_id']": "analysis job identifier from the job journal",
+    # Added for strict facade arg rejection, Swift symbol cap, and escaped symbol hint.
+    "', '.join(hints)": "unknown client parameter names with _did_you_mean schema suggestions",
+    "', '.join(accepted) if accepted else '(无)'": "accepted parameter names from the tool signature",
+    "MAX_IN_PROCESS_SYMBOL_BYTES": "a constant",
+    "safe_name": "repr-escaped binary symbol name (untrusted data, not a host path)",
     "active['status']": "analysis job status enum from the job journal",
     "active_profile": "analysis profile label from the job journal",
     "analysis_profile": "the client's analysis_profile argument",

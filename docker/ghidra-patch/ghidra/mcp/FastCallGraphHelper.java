@@ -41,11 +41,13 @@ public final class FastCallGraphHelper {
         final Function func;
         final Address entry;
         final int depth;
+        final boolean viaThunk;
 
-        QueueItem(Function func, Address entry, int depth) {
+        QueueItem(Function func, Address entry, int depth, boolean viaThunk) {
             this.func = func;
             this.entry = entry;
             this.depth = depth;
+            this.viaThunk = viaThunk;
         }
     }
 
@@ -58,6 +60,7 @@ public final class FastCallGraphHelper {
         final boolean inline;
         final boolean thunk;
         final String thunkTarget;
+        final boolean viaThunk;
 
         NodeRecord(
                 String address,
@@ -67,7 +70,8 @@ public final class FastCallGraphHelper {
                 boolean noReturn,
                 boolean inline,
                 boolean thunk,
-                String thunkTarget) {
+                String thunkTarget,
+                boolean viaThunk) {
             this.address = address;
             this.name = name;
             this.depth = depth;
@@ -76,6 +80,7 @@ public final class FastCallGraphHelper {
             this.inline = inline;
             this.thunk = thunk;
             this.thunkTarget = thunkTarget;
+            this.viaThunk = viaThunk;
         }
     }
 
@@ -124,15 +129,8 @@ public final class FastCallGraphHelper {
         sb.append('"');
     }
 
-    private static String emptyResultJson(String rootAddrText) {
-        StringBuilder sb = new StringBuilder(96);
-        sb.append("{\"root\":");
-        appendJsonString(sb, rootAddrText);
-        sb.append(",\"nodes\":[],\"edges\":[],\"truncated\":false}");
-        return sb.toString();
-    }
-
-    private static NodeRecord buildNodeRecord(Function func, Address entry, int depth) {
+    private static NodeRecord buildNodeRecord(
+            Function func, Address entry, int depth, boolean viaThunk) {
         String thunkTarget = null;
         boolean isThunk = func.isThunk();
         if (isThunk) {
@@ -141,9 +139,9 @@ public final class FastCallGraphHelper {
                 thunkTarget = resolved.getEntryPoint().toString();
             }
         }
-        String name = func.getName(true);
+        String name = func.getName();
         if (name == null) {
-            name = func.getName();
+            name = func.getName(true);
         }
         return new NodeRecord(
                 entry.toString(),
@@ -153,7 +151,8 @@ public final class FastCallGraphHelper {
                 func.hasNoReturn(),
                 func.isInline(),
                 isThunk,
-                thunkTarget);
+                thunkTarget,
+                viaThunk);
     }
 
     private static void addEdgeIfNew(
@@ -169,31 +168,59 @@ public final class FastCallGraphHelper {
         }
     }
 
+    private static List<Function> sortByEntryAddress(Set<Function> funcs) {
+        if (funcs == null || funcs.isEmpty()) {
+            return List.of();
+        }
+        List<Function> sorted = new ArrayList<>(funcs.size());
+        for (Function fn : funcs) {
+            if (fn != null && fn.getEntryPoint() != null) {
+                sorted.add(fn);
+            }
+        }
+        sorted.sort((a, b) -> a.getEntryPoint().toString().compareTo(b.getEntryPoint().toString()));
+        return sorted;
+    }
+
+    private static void appendNeighborListJson(StringBuilder sb, List<NodeRecord> records) {
+        sb.append('[');
+        for (int i = 0; i < records.size(); i++) {
+            NodeRecord rec = records.get(i);
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append("{\"name\":");
+            appendJsonString(sb, rec.name);
+            sb.append(",\"entry_point\":");
+            appendJsonString(sb, rec.address);
+            sb.append(",\"depth\":");
+            sb.append(rec.depth);
+            if (rec.viaThunk) {
+                sb.append(",\"edge_kind\":\"thunk_jump\"");
+            }
+            sb.append('}');
+        }
+        sb.append(']');
+    }
+
     /**
      * Batch-collects callers, callees, and thunk-equivalents reachable from {@code rootAddr}
-     * within {@code maxDepth} hops and {@code maxNodes} total nodes.
+     * within {@code maxDepth} hops and {@code maxNodes} nodes per direction.
      *
      * @param program target program (read-only; never mutated)
      * @param rootAddr root function entry or containing address
      * @param maxDepth maximum BFS hop depth (must be {@code >= 0})
-     * @param maxNodes maximum number of nodes to return (must be {@code > 0})
-     * @return compact JSON object {@code {root, nodes, edges, truncated}}
+     * @param maxNodes maximum number of nodes per direction to return (must be {@code > 0})
+     * @return compact JSON object, or {@code null} if root function is not found or cancelled
      */
     public static String collectCallGraphJson(
             Program program, Address rootAddr, int maxDepth, int maxNodes) {
-        return collectCallGraphJson(program, rootAddr, maxDepth, maxNodes, true, true);
+        return collectCallGraphJson(
+                program, rootAddr, maxDepth, maxNodes, true, true, TaskMonitor.DUMMY);
     }
 
     /**
      * Configurable overload of {@link #collectCallGraphJson(Program, Address, int, int)}.
-     *
-     * @param program target program (read-only; never mutated)
-     * @param rootAddr root function entry or containing address
-     * @param maxDepth maximum BFS hop depth (must be {@code >= 0})
-     * @param maxNodes maximum number of nodes to return (must be {@code > 0})
-     * @param includeCallers whether to traverse incoming callers
-     * @param includeCallees whether to traverse outgoing callees
-     * @return compact JSON object {@code {root, nodes, edges, truncated}}
      */
     public static String collectCallGraphJson(
             Program program,
@@ -202,78 +229,107 @@ public final class FastCallGraphHelper {
             int maxNodes,
             boolean includeCallers,
             boolean includeCallees) {
+        return collectCallGraphJson(
+                program,
+                rootAddr,
+                maxDepth,
+                maxNodes,
+                includeCallers,
+                includeCallees,
+                TaskMonitor.DUMMY);
+    }
+
+    /**
+     * Cancellable directional BFS overload of {@link #collectCallGraphJson}.
+     * <p>
+     * Callers BFS only expands incoming callers and callees BFS only expands outgoing callees,
+     * preventing depth-2 sibling leakage when {@code maxDepth > 1}. Returns {@code null} when
+     * {@code rootAddr} does not resolve to a defined function or {@code monitor} is cancelled
+     * so Python trampoline/xref fallbacks can run.
+     */
+    public static String collectCallGraphJson(
+            Program program,
+            Address rootAddr,
+            int maxDepth,
+            int maxNodes,
+            boolean includeCallers,
+            boolean includeCallees,
+            TaskMonitor monitor) {
         if (program == null || rootAddr == null || maxDepth < 0 || maxNodes <= 0) {
-            return emptyResultJson(rootAddr == null ? null : rootAddr.toString());
+            return null;
+        }
+        TaskMonitor effMonitor = (monitor != null) ? monitor : TaskMonitor.DUMMY;
+        if (effMonitor.isCancelled()) {
+            return null;
         }
         FunctionManager funcMgr = program.getFunctionManager();
         if (funcMgr == null) {
-            return emptyResultJson(rootAddr.toString());
+            return null;
         }
         Function rootFunc = funcMgr.getFunctionAt(rootAddr);
         if (rootFunc == null) {
             rootFunc = funcMgr.getFunctionContaining(rootAddr);
         }
         if (rootFunc == null || rootFunc.getEntryPoint() == null) {
-            return emptyResultJson(rootAddr.toString());
+            return null;
         }
 
         Address rootEntry = rootFunc.getEntryPoint();
-        Set<Address> visited = new HashSet<>();
-        Set<String> seenEdges = new HashSet<>();
-        List<NodeRecord> nodes = new ArrayList<>(Math.min(maxNodes, 128));
+        List<NodeRecord> callerRecords = new ArrayList<>();
+        List<NodeRecord> calleeRecords = new ArrayList<>();
+        List<NodeRecord> nodes = new ArrayList<>(Math.min(maxNodes * 2 + 1, 128));
+        Set<Address> emittedNodeAddrs = new HashSet<>();
         List<EdgeRecord> edges = new ArrayList<>();
-        Deque<QueueItem> queue = new ArrayDeque<>();
-        boolean truncated = false;
+        Set<String> seenEdges = new HashSet<>();
+        boolean callersTruncated = false;
+        boolean calleesTruncated = false;
 
-        visited.add(rootEntry);
-        nodes.add(buildNodeRecord(rootFunc, rootEntry, 0));
-        queue.add(new QueueItem(rootFunc, rootEntry, 0));
+        NodeRecord rootRecord = buildNodeRecord(rootFunc, rootEntry, 0, false);
+        nodes.add(rootRecord);
+        emittedNodeAddrs.add(rootEntry);
 
-        while (!queue.isEmpty()) {
-            QueueItem curr = queue.poll();
-            String currAddr = curr.entry.toString();
+        // 1. Directional Callers BFS: only expands incoming getCallingFunctions(effMonitor).
+        if (includeCallers && maxDepth > 0) {
+            Set<Address> visitedCallers = new HashSet<>();
+            Deque<QueueItem> callerQueue = new ArrayDeque<>();
+            visitedCallers.add(rootEntry);
+            callerQueue.add(new QueueItem(rootFunc, rootEntry, 0, false));
 
-            if (curr.func.isThunk()) {
-                Function thunked = curr.func.getThunkedFunction(true);
-                if (thunked != null && thunked.getEntryPoint() != null) {
-                    Address targetEntry = thunked.getEntryPoint();
-                    if (!visited.contains(targetEntry)) {
-                        if (nodes.size() >= maxNodes) {
-                            truncated = true;
-                        } else {
-                            visited.add(targetEntry);
-                            nodes.add(buildNodeRecord(thunked, targetEntry, curr.depth));
-                            queue.add(new QueueItem(thunked, targetEntry, curr.depth));
-                        }
+            Address[] thunkAddrs = rootFunc.getFunctionThunkAddresses(true);
+            if (thunkAddrs != null) {
+                for (Address tAddr : thunkAddrs) {
+                    if (tAddr == null || !visitedCallers.add(tAddr)) {
+                        continue;
                     }
-                    if (visited.contains(targetEntry)) {
-                        addEdgeIfNew(
-                                edges, seenEdges, currAddr, targetEntry.toString(), "thunk", curr.depth);
+                    Function thunkFn = funcMgr.getFunctionAt(tAddr);
+                    if (thunkFn == null) {
+                        thunkFn = funcMgr.getFunctionContaining(tAddr);
+                    }
+                    if (thunkFn != null && thunkFn.getEntryPoint() != null) {
+                        Address tEntry = thunkFn.getEntryPoint();
+                        visitedCallers.add(tEntry);
+                        callerQueue.add(new QueueItem(thunkFn, tEntry, 0, true));
                     }
                 }
             }
 
-            if (curr.depth >= maxDepth) {
-                continue;
-            }
-
-            if (includeCallers) {
-                Set<Function> callers = curr.func.getCallingFunctions(TaskMonitor.DUMMY);
-                if (callers != null) {
-                    for (Function caller : callers) {
-                        if (caller == null || caller.getEntryPoint() == null) {
-                            continue;
-                        }
-                        Address callerEntry = caller.getEntryPoint();
-                        if (!visited.contains(callerEntry)) {
-                            if (nodes.size() >= maxNodes) {
-                                truncated = true;
-                                continue;
-                            }
-                            visited.add(callerEntry);
-                            nodes.add(buildNodeRecord(caller, callerEntry, curr.depth + 1));
-                            queue.add(new QueueItem(caller, callerEntry, curr.depth + 1));
-                        }
+            while (!callerQueue.isEmpty()) {
+                if (effMonitor.isCancelled()) {
+                    return null;
+                }
+                QueueItem curr = callerQueue.poll();
+                if (curr.depth >= maxDepth) {
+                    continue;
+                }
+                String currAddr = curr.entry.toString();
+                List<Function> callers =
+                        sortByEntryAddress(curr.func.getCallingFunctions(effMonitor));
+                if (effMonitor.isCancelled()) {
+                    return null;
+                }
+                for (Function caller : callers) {
+                    Address callerEntry = caller.getEntryPoint();
+                    if (visitedCallers.contains(callerEntry)) {
                         addEdgeIfNew(
                                 edges,
                                 seenEdges,
@@ -281,27 +337,68 @@ public final class FastCallGraphHelper {
                                 currAddr,
                                 "call",
                                 curr.depth + 1);
+                        continue;
                     }
+                    if (callerRecords.size() >= maxNodes) {
+                        callersTruncated = true;
+                        break;
+                    }
+                    visitedCallers.add(callerEntry);
+                    NodeRecord rec =
+                            buildNodeRecord(
+                                    caller, callerEntry, curr.depth + 1, curr.viaThunk);
+                    callerRecords.add(rec);
+                    if (emittedNodeAddrs.add(callerEntry)) {
+                        nodes.add(rec);
+                    }
+                    callerQueue.add(new QueueItem(caller, callerEntry, curr.depth + 1, false));
+                    addEdgeIfNew(
+                            edges,
+                            seenEdges,
+                            callerEntry.toString(),
+                            currAddr,
+                            "call",
+                            curr.depth + 1);
                 }
             }
+        }
 
-            if (includeCallees) {
-                Set<Function> callees = curr.func.getCalledFunctions(TaskMonitor.DUMMY);
-                if (callees != null) {
-                    for (Function callee : callees) {
-                        if (callee == null || callee.getEntryPoint() == null) {
-                            continue;
-                        }
-                        Address calleeEntry = callee.getEntryPoint();
-                        if (!visited.contains(calleeEntry)) {
-                            if (nodes.size() >= maxNodes) {
-                                truncated = true;
-                                continue;
-                            }
-                            visited.add(calleeEntry);
-                            nodes.add(buildNodeRecord(callee, calleeEntry, curr.depth + 1));
-                            queue.add(new QueueItem(callee, calleeEntry, curr.depth + 1));
-                        }
+        // 2. Directional Callees BFS: only expands outgoing getCalledFunctions(effMonitor).
+        if (includeCallees && maxDepth > 0) {
+            Set<Address> visitedCallees = new HashSet<>();
+            Deque<QueueItem> calleeQueue = new ArrayDeque<>();
+            visitedCallees.add(rootEntry);
+            calleeQueue.add(new QueueItem(rootFunc, rootEntry, 0, false));
+
+            while (!calleeQueue.isEmpty()) {
+                if (effMonitor.isCancelled()) {
+                    return null;
+                }
+                QueueItem curr = calleeQueue.poll();
+                String currAddr = curr.entry.toString();
+                if (curr.func.isThunk()) {
+                    Function thunked = curr.func.getThunkedFunction(true);
+                    if (thunked != null && thunked.getEntryPoint() != null) {
+                        addEdgeIfNew(
+                                edges,
+                                seenEdges,
+                                currAddr,
+                                thunked.getEntryPoint().toString(),
+                                "thunk",
+                                curr.depth);
+                    }
+                }
+                if (curr.depth >= maxDepth) {
+                    continue;
+                }
+                List<Function> callees =
+                        sortByEntryAddress(curr.func.getCalledFunctions(effMonitor));
+                if (effMonitor.isCancelled()) {
+                    return null;
+                }
+                for (Function callee : callees) {
+                    Address calleeEntry = callee.getEntryPoint();
+                    if (visitedCallees.contains(calleeEntry)) {
                         addEdgeIfNew(
                                 edges,
                                 seenEdges,
@@ -309,14 +406,50 @@ public final class FastCallGraphHelper {
                                 calleeEntry.toString(),
                                 "call",
                                 curr.depth + 1);
+                        continue;
                     }
+                    if (calleeRecords.size() >= maxNodes) {
+                        calleesTruncated = true;
+                        break;
+                    }
+                    visitedCallees.add(calleeEntry);
+                    NodeRecord rec =
+                            buildNodeRecord(callee, calleeEntry, curr.depth + 1, false);
+                    calleeRecords.add(rec);
+                    if (emittedNodeAddrs.add(calleeEntry)) {
+                        nodes.add(rec);
+                    }
+                    calleeQueue.add(new QueueItem(callee, calleeEntry, curr.depth + 1, false));
+                    addEdgeIfNew(
+                            edges,
+                            seenEdges,
+                            currAddr,
+                            calleeEntry.toString(),
+                            "call",
+                            curr.depth + 1);
                 }
             }
         }
 
-        StringBuilder sb = new StringBuilder(nodes.size() * 128 + edges.size() * 64 + 64);
+        callerRecords.sort(
+                (a, b) -> a.depth != b.depth ? Integer.compare(a.depth, b.depth) : a.address.compareTo(b.address));
+        calleeRecords.sort(
+                (a, b) -> a.depth != b.depth ? Integer.compare(a.depth, b.depth) : a.address.compareTo(b.address));
+        boolean truncated = callersTruncated || calleesTruncated;
+
+        StringBuilder sb =
+                new StringBuilder(
+                        nodes.size() * 160 + edges.size() * 64 + 128);
         sb.append("{\"root\":");
         appendJsonString(sb, rootEntry.toString());
+        sb.append(",\"callers\":");
+        appendNeighborListJson(sb, callerRecords);
+        sb.append(",\"callees\":");
+        appendNeighborListJson(sb, calleeRecords);
+        sb.append(",\"callers_truncated\":");
+        sb.append(callersTruncated ? "true" : "false");
+        sb.append(",\"callees_truncated\":");
+        sb.append(calleesTruncated ? "true" : "false");
         sb.append(",\"nodes\":[");
         for (int i = 0; i < nodes.size(); i++) {
             NodeRecord node = nodes.get(i);

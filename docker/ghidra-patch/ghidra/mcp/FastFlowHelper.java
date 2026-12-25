@@ -270,41 +270,74 @@ public final class FastFlowHelper {
 		InstructionIterator it = listing.getInstructions(body, true);
 		while (it.hasNext()) {
 			Instruction insn = it.next();
+			if (insn == null) {
+				continue;
+			}
 			FlowType ft = insn.getFlowType();
-			if (ft.isComputed()) {
+			if (ft == null || ft.isComputed()) {
 				return false;
 			}
-			if (ft.isTerminal() && !ft.isCall()) {
-				if (ft.isJump() && ft.isUnConditional()) {
-					Address[] flows = insn.getFlows();
-					if (flows == null || flows.length != 1 || flows[0] == null) {
+			// Check all jump instructions BEFORE ft.isTerminal(), because Ghidra's
+			// UNCONDITIONAL_JUMP and CONDITIONAL_JUMP have isTerminal() == false.
+			if (ft.isJump()) {
+				Address[] flows = insn.getFlows();
+				if (flows == null || flows.length == 0) {
+					return false;
+				}
+				for (Address target : flows) {
+					if (target == null) {
 						return false;
 					}
-					if (!body.contains(flows[0])) {
-						Function targetFn = funcMgr.getFunctionAt(flows[0]);
+					if (!body.contains(target)) {
+						Function targetFn = funcMgr.getFunctionAt(target);
 						if (targetFn == null || !targetFn.hasNoReturn()) {
 							return false;
 						}
-						noReturnCalls++;
+						if (ft.isUnConditional()) {
+							noReturnCalls++;
+						}
 					}
 				}
-				else {
-					// Return or non-trap terminal instruction -> function can return.
-					String mnem = insn.getMnemonicString();
-					if (mnem == null || (!mnem.startsWith("brk") && !mnem.startsWith("udf")
-						&& !mnem.startsWith("ud2") && !mnem.startsWith("hlt"))) {
-						return false;
-					}
+				Address fallThrough = insn.getFallThrough();
+				if (fallThrough != null && !body.contains(fallThrough)) {
+					return false;
 				}
+				continue;
 			}
-			else if (ft.isCall()) {
+			if (ft.isCall()) {
+				boolean targetIsNoReturn = false;
 				Address[] flows = insn.getFlows();
 				if (flows != null && flows.length == 1 && flows[0] != null) {
 					Function targetFn = funcMgr.getFunctionAt(flows[0]);
 					if (targetFn != null && targetFn.hasNoReturn()) {
+						targetIsNoReturn = true;
 						noReturnCalls++;
 					}
 				}
+				if (!targetIsNoReturn) {
+					if (ft.isTerminal() || insn.getFlowOverride() == FlowOverride.CALL_RETURN) {
+						return false;
+					}
+					Address fallThrough = insn.getFallThrough();
+					if (fallThrough != null && !body.contains(fallThrough)) {
+						return false;
+					}
+				}
+				continue;
+			}
+			if (ft.isTerminal()) {
+				// Return or non-trap terminal instruction -> function can return.
+				String mnem = insn.getMnemonicString();
+				String low = (mnem == null) ? "" : mnem.toLowerCase(java.util.Locale.ROOT);
+				if (!low.startsWith("brk") && !low.startsWith("udf")
+					&& !low.startsWith("ud2") && !low.startsWith("hlt")) {
+					return false;
+				}
+				continue;
+			}
+			Address fallThrough = insn.getFallThrough();
+			if (fallThrough != null && !body.contains(fallThrough)) {
+				return false;
 			}
 		}
 		return noReturnCalls > 0;

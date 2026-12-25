@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import struct
 import sys
+import threading
 from time import monotonic
 from typing import Any
 
@@ -276,6 +277,7 @@ def _is_structured_container_format(program: Any) -> bool:
     fmt = str(_call(program, "getExecutableFormat", default="") or "").strip().lower()
     return bool(fmt) and (fmt == "pe" or any(m in f" {fmt} " for m in _STRUCTURED_FORMAT_MARKERS))
 
+_FIXUP_CTX_CACHE_LOCK = threading.Lock()
 _FIXUP_CTX_CACHE: dict[tuple[int, str, int], Any] = {}
 _FIXUP_CTX_CACHE_MAX = 32
 _FIXUP_MAX_SLOTS = 512
@@ -288,15 +290,18 @@ def _chained_fixup_context(workspace: Any, program_id: str, api: Any, program: A
     except Exception:
         gen = 0
     key = (id(workspace), program_id, gen)
-    if key in _FIXUP_CTX_CACHE:
-        return _FIXUP_CTX_CACHE[key]
+    with _FIXUP_CTX_CACHE_LOCK:
+        if (cached := _FIXUP_CTX_CACHE.get(key)) is not None:
+            return cached
     try:
         ctx = objc_chained.build_context_from_program(program, api=api, mirror=mirror)
     except Exception:
-        ctx = None
-    if len(_FIXUP_CTX_CACHE) >= _FIXUP_CTX_CACHE_MAX:
-        _FIXUP_CTX_CACHE.pop(next(iter(_FIXUP_CTX_CACHE)), None)
-    _FIXUP_CTX_CACHE[key] = ctx
+        return None
+    if ctx is not None:
+        with _FIXUP_CTX_CACHE_LOCK:
+            if key not in _FIXUP_CTX_CACHE and len(_FIXUP_CTX_CACHE) >= _FIXUP_CTX_CACHE_MAX:
+                _FIXUP_CTX_CACHE.pop(next(iter(_FIXUP_CTX_CACHE)), None)
+            _FIXUP_CTX_CACHE[key] = ctx
     return ctx
 
 def _annotate_chained_fixups(ctx: Any, start_va: int, data: bytes) -> dict[str, object]:

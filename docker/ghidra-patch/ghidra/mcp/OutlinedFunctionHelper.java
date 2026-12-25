@@ -43,16 +43,19 @@ public final class OutlinedFunctionHelper {
     private static final class InspectionResult {
         final int instructions;
         final boolean hasCalls;
+        final boolean hasExternalJump;
         final boolean exceedsLimit;
 
-        InspectionResult(int instructions, boolean hasCalls, boolean exceedsLimit) {
+        InspectionResult(
+                int instructions, boolean hasCalls, boolean hasExternalJump, boolean exceedsLimit) {
             this.instructions = instructions;
             this.hasCalls = hasCalls;
+            this.hasExternalJump = hasExternalJump;
             this.exceedsLimit = exceedsLimit;
         }
 
         boolean isLeafStub() {
-            return instructions > 0 && !exceedsLimit && !hasCalls;
+            return instructions > 0 && !exceedsLimit && !hasCalls && !hasExternalJump;
         }
     }
 
@@ -95,10 +98,11 @@ public final class OutlinedFunctionHelper {
             Function func, Listing listing, int maxInstructions) {
         AddressSetView body = func.getBody();
         if (body == null || body.isEmpty()) {
-            return new InspectionResult(0, false, false);
+            return new InspectionResult(0, false, false, false);
         }
         int count = 0;
         boolean hasCalls = false;
+        boolean hasExternalJump = false;
         InstructionIterator iter = listing.getInstructions(body, true);
         while (iter.hasNext()) {
             Instruction insn = iter.next();
@@ -107,14 +111,33 @@ public final class OutlinedFunctionHelper {
             }
             count++;
             FlowType flow = insn.getFlowType();
-            if (flow != null && flow.isCall()) {
-                hasCalls = true;
+            if (flow != null) {
+                if (flow.isCall()) {
+                    hasCalls = true;
+                }
+                if (flow.isJump()) {
+                    if (flow.isComputed()) {
+                        hasExternalJump = true;
+                    } else {
+                        Address[] targets = insn.getFlows();
+                        if (targets == null || targets.length == 0) {
+                            hasExternalJump = true;
+                        } else {
+                            for (Address target : targets) {
+                                if (target == null || !body.contains(target)) {
+                                    hasExternalJump = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if (count > maxInstructions) {
-                return new InspectionResult(count, hasCalls, true);
+                return new InspectionResult(count, hasCalls, hasExternalJump, true);
             }
         }
-        return new InspectionResult(count, hasCalls, false);
+        return new InspectionResult(count, hasCalls, hasExternalJump, false);
     }
 
     /**

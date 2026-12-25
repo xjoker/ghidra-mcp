@@ -4,7 +4,6 @@ import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.AbstractFloatDataType;
 import ghidra.program.model.data.AbstractIntegerDataType;
 import ghidra.program.model.data.AbstractStringDataType;
-import ghidra.program.model.data.BuiltInDataType;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DefaultDataType;
 import ghidra.program.model.data.FunctionDefinition;
@@ -225,8 +224,7 @@ public final class FastIndexExporter {
                 || base instanceof ghidra.program.model.data.Enum
                 || base instanceof FunctionDefinition
                 || base instanceof Undefined
-                || base instanceof DefaultDataType
-                || base instanceof BuiltInDataType) {
+                || base instanceof DefaultDataType) {
             return DT_STRING_DEFINITELY_NO;
         }
         return DT_STRING_AMBIGUOUS;
@@ -305,20 +303,24 @@ public final class FastIndexExporter {
                         .onUnmappableCharacter(CodingErrorAction.REPORT);
 
         DataIterator iterator;
-        if (isDalvik) {
+        if (isDalvik || memory == null) {
             iterator = listing.getDefinedData(true);
         } else {
+            // Include executable initialized blocks as well: single-RX-segment ARM/ELF
+            // binaries and raw firmware blobs keep defined StringDataInstance entries in RX/RWX.
             AddressSet dataSet = new AddressSet();
             for (MemoryBlock block : memory.getBlocks()) {
                 if (block != null
                         && block.isInitialized()
-                        && !block.isExecute()
                         && block.getStart() != null
                         && block.getEnd() != null) {
                     dataSet.add(block.getStart(), block.getEnd());
                 }
             }
-            iterator = listing.getDefinedData(dataSet, true);
+            iterator =
+                    dataSet.isEmpty()
+                            ? listing.getDefinedData(true)
+                            : listing.getDefinedData(dataSet, true);
         }
         try (BufferedWriter writer =
                 new BufferedWriter(

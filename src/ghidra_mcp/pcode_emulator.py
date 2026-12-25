@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+import math
 from time import monotonic
 from typing import Any, Protocol, runtime_checkable
 import unicodedata
@@ -261,6 +263,73 @@ def _filtered_written_ranges(backend: EmulatorBackend, stack_base: int, stack_en
     return raw if include_stack else exclude_interval(raw, stack_base, stack_end)
 
 
+class _DirtyByteTracker:
+    """Incremental coalesced dirty-byte counter with O(1) amortized interval insertion."""
+
+    __slots__ = ("_starts", "_ends", "_stack_base", "_stack_end", "_include_stack", "total_bytes")
+
+    def __init__(self, stack_base: int, stack_end: int, include_stack: bool) -> None:
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+        self._stack_base = stack_base
+        self._stack_end = stack_end
+        self._include_stack = include_stack
+        self.total_bytes = 0
+
+    def _insert_span(self, s: int, e: int) -> None:
+        if e <= s:
+            return
+        starts, ends = self._starts, self._ends
+        if not starts or s > ends[-1]:
+            starts.append(s)
+            ends.append(e)
+            self.total_bytes += e - s
+            return
+        if s == ends[-1]:
+            if e > ends[-1]:
+                self.total_bytes += e - ends[-1]
+                ends[-1] = e
+            return
+        lo = bisect.bisect_left(ends, s)
+        hi = bisect.bisect_right(starts, e)
+        if lo == hi:
+            starts.insert(lo, s)
+            ends.insert(lo, e)
+            self.total_bytes += e - s
+            return
+        removed = 0
+        for idx in range(lo, hi):
+            removed += ends[idx] - starts[idx]
+        merged_s = s if s < starts[lo] else starts[lo]
+        merged_e = e if e > ends[hi - 1] else ends[hi - 1]
+        starts[lo:hi] = [merged_s]
+        ends[lo:hi] = [merged_e]
+        self.total_bytes += (merged_e - merged_s) - removed
+
+    def add_range(self, start: int, length: int) -> None:
+        if length <= 0:
+            return
+        end = start + length
+        if self._include_stack or self._stack_end <= self._stack_base:
+            self._insert_span(start, end)
+            return
+        sb, se = self._stack_base, self._stack_end
+        if end <= sb or start >= se:
+            self._insert_span(start, end)
+            return
+        if start < sb:
+            self._insert_span(start, sb)
+        if end > se:
+            self._insert_span(se, end)
+
+    def reset_from_ranges(self, ranges: Sequence[tuple[int, int]]) -> None:
+        self._starts.clear()
+        self._ends.clear()
+        self.total_bytes = 0
+        for s, ln in ranges:
+            self.add_range(s, ln)
+
+
 def _build_dirty_regions(
     backend: EmulatorBackend, *, stack_base: int, stack_end: int, include_stack: bool, min_string_length: int, max_dirty_bytes: int
 ) -> tuple[tuple[DirtyRegion, ...], tuple[str, ...], int]:
@@ -295,6 +364,12 @@ class GhidraEmulatorBackend:
         self._stack_end = self._stack_base + self._stack_size
         self._default_space = program.getAddressFactory().getDefaultAddressSpace()
         self._manual_writes: list[tuple[int, int]] = []
+        self._dirty_cache_key: tuple[int, int, bool, int, int] | None = None
+        self._dirty_cache_bytes = 0
+        self._seen_tracked_list_len = 0
+        self._seen_manual_len = 0
+        self._incremental_tracker: _DirtyByteTracker | None = None
+        self._incremental_cfg: tuple[int, int, bool] | None = None
         self._disposed = False
         if helper_factory is not None:
             self._helper = helper_factory(program)
@@ -404,6 +479,51 @@ class GhidraEmulatorBackend:
                     ranges.append((int(ma.getOffset()), int(rng.getLength())))
         return ranges
 
+    def get_dirty_byte_count(self, stack_base: int, stack_end: int, include_stack: bool) -> int:
+        addr_set = _opt_call(self._helper, "getTrackedMemoryWriteSet")
+        if addr_set is not None and callable(get_num := getattr(addr_set, "getNumAddresses", None)):
+            num_addrs = int(get_num())
+            cache_key = (stack_base, stack_end, include_stack, num_addrs, len(self._manual_writes))
+            if cache_key == self._dirty_cache_key:
+                return self._dirty_cache_bytes
+            if not self._manual_writes:
+                if include_stack or stack_end <= stack_base:
+                    self._dirty_cache_key, self._dirty_cache_bytes = cache_key, num_addrs
+                    return num_addrs
+                if callable(intersect_fn := getattr(addr_set, "intersectRange", None)):
+                    try:
+                        stack_set = intersect_fn(self._to_addr(stack_base), self._to_addr(stack_end - 1))
+                        if stack_set is not None and callable(s_num := getattr(stack_set, "getNumAddresses", None)):
+                            dirty = max(0, num_addrs - int(s_num()))
+                            self._dirty_cache_key, self._dirty_cache_bytes = cache_key, dirty
+                            return dirty
+                    except Exception:
+                        pass
+            dirty = sum(n for _, n in _filtered_written_ranges(self, stack_base, stack_end, include_stack) if n > 0)
+            self._dirty_cache_key, self._dirty_cache_bytes = cache_key, dirty
+            return dirty
+
+        cfg = (stack_base, stack_end, include_stack)
+        tracked_list = getattr(self._helper, "tracked", None)
+        if isinstance(tracked_list, list):
+            if self._incremental_tracker is None or self._incremental_cfg != cfg:
+                self._incremental_cfg = cfg
+                self._incremental_tracker = _DirtyByteTracker(stack_base, stack_end, include_stack)
+                self._seen_manual_len = 0
+                self._seen_tracked_list_len = 0
+            for s, ln in self._manual_writes[self._seen_manual_len :]:
+                self._incremental_tracker.add_range(s, ln)
+            self._seen_manual_len = len(self._manual_writes)
+            default_name = str(self._default_space.getName())
+            for rng in tracked_list[self._seen_tracked_list_len :]:
+                ma = rng.getMinAddress()
+                if (sp := ma.getAddressSpace()) is None or str(sp.getName()) == default_name:
+                    self._incremental_tracker.add_range(int(ma.getOffset()), int(rng.getLength()))
+            self._seen_tracked_list_len = len(tracked_list)
+            return self._incremental_tracker.total_bytes
+
+        return sum(n for _, n in _filtered_written_ranges(self, stack_base, stack_end, include_stack) if n > 0)
+
     def read_original_memory(self, address: int, length: int) -> bytes | None:
         if length <= 0:
             return b""
@@ -445,7 +565,7 @@ def emulate_function_bounded(
     if backend is None and program is None:
         raise ValueError("Either 'backend' or 'program' must be provided.")
     for label, val in (("max_steps", max_steps), ("max_dirty_bytes", max_dirty_bytes), ("timeout_seconds", timeout_seconds)):
-        if val <= 0:
+        if not math.isfinite(val) or val <= 0:
             raise ValueError(f"{label} must be > 0, got {val}")
 
     capped_steps, capped_dirty = min(int(max_steps), HARD_MAX_STEPS), min(int(max_dirty_bytes), HARD_MAX_DIRTY_BYTES)
@@ -492,6 +612,16 @@ def emulate_function_bounded(
             if mem_bytes:
                 backend.write_memory(int(mem_addr), bytes(mem_bytes))
         backend.set_pc(effective_entry)
+        dirty_count_fn = getattr(backend, "get_dirty_byte_count", None)
+        has_dirty_count_fn = callable(dirty_count_fn)
+        append_log = getattr(backend, "_written_ranges", None) if not has_dirty_count_fn else None
+        use_append_tracker = isinstance(append_log, list)
+        dirty_tracker = _DirtyByteTracker(eff_stack_base, eff_stack_end, include_stack)
+        seen_log_len = 0
+        if use_append_tracker and append_log:
+            for s, ln in append_log:
+                dirty_tracker.add_range(s, ln)
+            seen_log_len = len(append_log)
 
         while True:
             pc = backend.get_pc()
@@ -517,7 +647,20 @@ def emulate_function_bounded(
                     else:
                         stop_reason = StopReason.ERROR
                     break
-                if sum(n for _, n in _filtered_written_ranges(backend, eff_stack_base, eff_stack_end, include_stack) if n > 0) > capped_dirty:
+                if has_dirty_count_fn:
+                    cur_dirty = int(dirty_count_fn(eff_stack_base, eff_stack_end, include_stack))  # type: ignore[misc]
+                elif use_append_tracker and append_log is not None:
+                    cur_len = len(append_log)
+                    if cur_len < seen_log_len:
+                        dirty_tracker.reset_from_ranges(append_log)
+                    elif cur_len > seen_log_len:
+                        for s, ln in append_log[seen_log_len:cur_len]:
+                            dirty_tracker.add_range(s, ln)
+                    seen_log_len = cur_len
+                    cur_dirty = dirty_tracker.total_bytes
+                else:
+                    cur_dirty = sum(n for _, n in _filtered_written_ranges(backend, eff_stack_base, eff_stack_end, include_stack) if n > 0)
+                if cur_dirty > capped_dirty:
                     stop_reason = StopReason.DIRTY_LIMIT
                     break
                 continue

@@ -16,7 +16,16 @@ from time import monotonic
 from typing import Any, Literal
 
 _LOGGER = logging.getLogger(__name__)
-_SCHEMA_VERSION, _BATCH_SIZE, _SQLITE_PROGRESS_STEP = "2", 20_000, 2000
+_SCHEMA_VERSION, _BATCH_SIZE, _SQLITE_PROGRESS_STEP = "3", 20_000, 2000
+_ALL_DOMAIN_TABLES = (
+    "functions_fts",
+    "functions",
+    "symbols_fts",
+    "symbols",
+    "strings_fts",
+    "strings",
+    "objc_selector_impls",
+)
 _DEFAULT_MMAP_MB, _MAX_RO_MMAP_BYTES = 256, 512 * 1024 * 1024
 _DEFAULT_RO_CACHE_KIB, _MIN_RO_CACHE_KIB, _MAX_RO_CACHE_KIB = 8192, 1024, 16384
 _THREAD_LOCAL, _MAX_RO_CONNS_PER_THREAD = threading.local(), 4
@@ -198,7 +207,38 @@ def _is_domain_ready(db_path: Path, domain: IndexDomain, expected_fn_count: int 
 
 def _ensure_meta_table(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.execute("INSERT OR REPLACE INTO _meta(key, value) VALUES ('schema_version', ?)", (_SCHEMA_VERSION,))
+    ver_row = conn.execute("SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
+    if ver_row is not None and ver_row[0] == _SCHEMA_VERSION:
+        return
+    has_old_state = ver_row is not None
+    if not has_old_state:
+        has_old_state = conn.execute("SELECT 1 FROM _meta LIMIT 1").fetchone() is not None
+    if not has_old_state:
+        placeholders = ", ".join("?" for _ in _ALL_DOMAIN_TABLES)
+        has_old_state = (
+            conn.execute(
+                f"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders}) LIMIT 1",
+                _ALL_DOMAIN_TABLES,
+            ).fetchone()
+            is not None
+        )
+    if has_old_state:
+        for tbl in _ALL_DOMAIN_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+        conn.execute("DELETE FROM _meta")
+        conn.executemany(
+            "INSERT INTO _meta(key, value) VALUES (?, ?)",
+            (
+                ("built", "0"),
+                ("functions_built", "0"),
+                ("symbols_built", "0"),
+                ("strings_built", "0"),
+                ("objc_impls_built", "0"),
+                ("schema_version", _SCHEMA_VERSION),
+            ),
+        )
+    else:
+        conn.execute("INSERT OR REPLACE INTO _meta(key, value) VALUES ('schema_version', ?)", (_SCHEMA_VERSION,))
 
 @dataclass(frozen=True, slots=True)
 class _DomainSpec:
@@ -702,19 +742,29 @@ def has_objc_selector_impls(db_path: Path) -> bool:
 def save_objc_selector_impls(db_path: Path, grouped: dict[str, tuple[dict[str, object], ...]]) -> int:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     rows = [(sel, str(it.get("class", "")), str(it.get("kind", "")), str(it.get("address", "")), None if "category" not in it else str(it["category"])) for sel, items in grouped.items() for it in items]
-    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    conn = sqlite3.connect(str(db_path), timeout=60.0, isolation_level=None)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("BEGIN IMMEDIATE")
         _ensure_meta_table(conn)
-        conn.executescript("DROP TABLE IF EXISTS objc_selector_impls; CREATE TABLE objc_selector_impls (id INTEGER PRIMARY KEY, selector TEXT NOT NULL, class_name TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL, category TEXT);")
+        conn.execute("DROP TABLE IF EXISTS objc_selector_impls")
+        conn.execute(
+            "CREATE TABLE objc_selector_impls ("
+            "id INTEGER PRIMARY KEY, selector TEXT NOT NULL, class_name TEXT NOT NULL, "
+            "kind TEXT NOT NULL, address TEXT NOT NULL, category TEXT)"
+        )
         for i in range(0, len(rows), _BATCH_SIZE):
             conn.executemany("INSERT INTO objc_selector_impls(selector, class_name, kind, address, category) VALUES (?, ?, ?, ?, ?)", rows[i : i + _BATCH_SIZE])
         conn.execute("CREATE INDEX idx_objc_impls_sel ON objc_selector_impls(selector)")
         conn.executemany("INSERT OR REPLACE INTO _meta(key, value) VALUES (?, ?)", (("objc_impls_built", "1"), ("objc_impls_count", str(len(rows)))))
-        conn.commit()
+        conn.execute("COMMIT")
         invalidate_index(db_path)
         return len(rows)
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 

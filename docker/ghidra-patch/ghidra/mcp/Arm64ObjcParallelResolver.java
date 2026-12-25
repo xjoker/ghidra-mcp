@@ -523,11 +523,10 @@ public final class Arm64ObjcParallelResolver {
 				int size = (w >>> 30) & 0x3;
 				int v = (w >>> 26) & 0x1;
 				int opc = (w >>> 22) & 0x3;
-				boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
-				if (!isStore && v == 0) {
+				if (v == 0 && size == 3 && opc == 1) {
 					int rn = (w >>> 5) & 0x1F;
 					if (rn != 31 && regValid[rn]) {
-						long target = regVal[rn] + ((long) ((w >>> 10) & 0xFFF) << size);
+						long target = regVal[rn] + ((long) ((w >>> 10) & 0xFFF) << 3);
 						String sel = selrefMap.get(target);
 						if (sel != null) {
 							return sel;
@@ -621,15 +620,21 @@ public final class Arm64ObjcParallelResolver {
 				}
 
 				// Lightweight register-state extraction across the function range.
+				boolean[] isBranchTarget = collectLocalBranchTargets(bb, insnCount);
 				Arrays.fill(regState, STATE_NONE);
 				Arrays.fill(regSel, null);
 
 				for (int idx = 0; idx < insnCount; idx++) {
+					if (isBranchTarget[idx]) {
+						Arrays.fill(regState, STATE_NONE);
+						Arrays.fill(regSel, null);
+					}
 					long pc = basePc + ((long) idx << 2);
 					int w = bb.getInt(idx << 2);
 
 					// Direct BL imm26 or tail-call B imm26
-					if ((w & 0xFC000000) == 0x94000000 || (w & 0xFC000000) == 0x14000000) {
+					boolean isBl = (w & 0xFC000000) == 0x94000000;
+					if (isBl || (w & 0xFC000000) == 0x14000000) {
 						long target = decodeBranchTarget(pc, w);
 						String stubSel = stubSelectorMap.get(target);
 						if (stubSel != null) {
@@ -641,13 +646,14 @@ public final class Arm64ObjcParallelResolver {
 								results.add(new ResolvedCall(defaultSpace.getAddress(pc), sel));
 							}
 						}
-						// Clear caller-saved X0..X18, X30
-						for (int r = 0; r <= 18; r++) {
-							regState[r] = STATE_NONE;
-							regSel[r] = null;
+						if (isBl) {
+							clearCallerSaved(regState, regSel);
 						}
-						regState[30] = STATE_NONE;
-						regSel[30] = null;
+						else {
+							// Unconditional B does not fall through to pc + 4.
+							Arrays.fill(regState, STATE_NONE);
+							Arrays.fill(regSel, null);
+						}
 						continue;
 					}
 
@@ -677,7 +683,7 @@ public final class Arm64ObjcParallelResolver {
 						continue;
 					}
 
-					// ADD Xd, Xn, #imm12{, LSL #12}
+					// ADD Xd, Xn, #imm12{, LSL #12} (64-bit)
 					if ((w & 0xFF800000) == 0x91000000) {
 						int rd = w & 0x1F;
 						int rn = (w >>> 5) & 0x1F;
@@ -692,26 +698,26 @@ public final class Arm64ObjcParallelResolver {
 								regSel[rd] = null;
 							}
 							else {
-								regState[rd] = STATE_NONE;
-								regSel[rd] = null;
+								invalidateReg(regState, regSel, rd);
 							}
 						}
 						continue;
 					}
 
-					// LDR unsigned offset (load from __objc_selrefs)
+					// LDR unsigned offset (only 64-bit LDR can load a selector from __objc_selrefs)
 					if ((w & 0x3B000000) == 0x39000000) {
 						int size = (w >>> 30) & 0x3;
 						int v = (w >>> 26) & 0x1;
 						int opc = (w >>> 22) & 0x3;
+						boolean isPrefetch = (v == 0 && size == 3 && opc == 2);
 						boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
-						if (!isStore && v == 0) {
+						if (!isPrefetch && !isStore && v == 0) {
 							int rt = w & 0x1F;
 							int rn = (w >>> 5) & 0x1F;
 							if (rt != 31) {
 								String sel = null;
-								if (rn != 31 && regState[rn] == STATE_ADDR) {
-									long target = regVal[rn] + ((long) ((w >>> 10) & 0xFFF) << size);
+								if (size == 3 && opc == 1 && rn != 31 && regState[rn] == STATE_ADDR) {
+									long target = regVal[rn] + ((long) ((w >>> 10) & 0xFFF) << 3);
 									sel = selrefMap.get(target);
 								}
 								if (sel != null) {
@@ -719,8 +725,32 @@ public final class Arm64ObjcParallelResolver {
 									regSel[rt] = sel;
 								}
 								else {
-									regState[rt] = STATE_NONE;
-									regSel[rt] = null;
+									invalidateReg(regState, regSel, rt);
+								}
+							}
+						}
+						continue;
+					}
+
+					// LDR literal (PC-relative 64-bit selref or GPR load invalidation)
+					if ((w & 0x3B000000) == 0x18000000) {
+						int size = (w >>> 30) & 0x3;
+						int v = (w >>> 26) & 0x1;
+						if (v == 0 && size != 3) {
+							int rt = w & 0x1F;
+							if (rt != 31) {
+								String sel = null;
+								if (size == 1) {
+									int imm19 = (w >>> 5) & 0x7FFFF;
+									long simm = ((long) imm19 << 45) >> 45;
+									sel = selrefMap.get(pc + (simm << 2));
+								}
+								if (sel != null) {
+									regState[rt] = STATE_SEL;
+									regSel[rt] = sel;
+								}
+								else {
+									invalidateReg(regState, regSel, rt);
 								}
 							}
 						}
@@ -738,22 +768,27 @@ public final class Arm64ObjcParallelResolver {
 								regSel[rd] = regSel[rm];
 							}
 							else {
-								regState[rd] = STATE_NONE;
-								regSel[rd] = null;
+								invalidateReg(regState, regSel, rd);
 							}
 						}
 						continue;
 					}
 
-					// BLR / BLRAA / BLRAB -> clear caller-saved
-					if ((w & 0xFEFFF800) == 0xD63F0000) {
-						for (int r = 0; r <= 18; r++) {
-							regState[r] = STATE_NONE;
-							regSel[r] = null;
-						}
-						regState[30] = STATE_NONE;
-						regSel[30] = null;
+					// BLR / BLRAA / BLRAB / BLRAAZ / BLRABZ -> clear caller-saved
+					if (isIndirectCall(w)) {
+						clearCallerSaved(regState, regSel);
+						continue;
 					}
+
+					// RET / ERET / BR / BRAA / BRAB -> non-fallthrough barrier, clear all registers
+					if ((w & 0xFE000000) == 0xD6000000) {
+						Arrays.fill(regState, STATE_NONE);
+						Arrays.fill(regSel, null);
+						continue;
+					}
+
+					// Clobber tracked GPR destinations on all other GPR-writing instructions
+					invalidateUnhandledGprWrites(w, regState, regSel);
 				}
 			}
 			if (skippedLarge) {
@@ -764,6 +799,170 @@ public final class Arm64ObjcParallelResolver {
 			}
 		}
 		return new ScanRangeResult(results, scannedFunctions, skippedLargeFunctions);
+	}
+
+	private static void invalidateReg(byte[] regState, String[] regSel, int reg) {
+		if (reg >= 0 && reg < 31) {
+			regState[reg] = STATE_NONE;
+			regSel[reg] = null;
+		}
+	}
+
+	private static void clearCallerSaved(byte[] regState, String[] regSel) {
+		for (int r = 0; r <= 18; r++) {
+			regState[r] = STATE_NONE;
+			regSel[r] = null;
+		}
+		regState[30] = STATE_NONE;
+		regSel[30] = null;
+	}
+
+	private static boolean isIndirectCall(int w) {
+		return (w & 0xFFFFFC1F) == 0xD63F0000      // BLR Xn
+			|| (w & 0xFFFFF81F) == 0xD63F081F      // BLRAAZ Xn, BLRABZ Xn
+			|| (w & 0xFFFFF800) == 0xD73F0800;     // BLRAA Xn, Xm, BLRAB Xn, Xm
+	}
+
+	private static boolean[] collectLocalBranchTargets(ByteBuffer bb, int insnCount) {
+		boolean[] targets = new boolean[insnCount];
+		for (int idx = 0; idx < insnCount; idx++) {
+			int w = bb.getInt(idx << 2);
+			long wordOff;
+			if ((w & 0xFC000000) == 0x14000000) {
+				wordOff = (((long) (w & 0x03FFFFFF)) << 38) >> 38;
+			}
+			else if ((w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000) {
+				wordOff = (((long) ((w >>> 5) & 0x7FFFF)) << 45) >> 45;
+			}
+			else if ((w & 0x7E000000) == 0x36000000) {
+				wordOff = (((long) ((w >>> 5) & 0x3FFF)) << 50) >> 50;
+			}
+			else {
+				continue;
+			}
+			long dstIdx = (long) idx + wordOff;
+			if (dstIdx >= 0 && dstIdx < insnCount) {
+				targets[(int) dstIdx] = true;
+			}
+		}
+		return targets;
+	}
+
+	private static void invalidateUnhandledGprWrites(int w, byte[] regState, String[] regSel) {
+		// 1. Data Processing - Immediate (ADD/SUB/ADDG/SUBG, logical imm, MOVZ/MOVN/MOVK, bitfield, extract)
+		if ((w & 0x1C000000) == 0x10000000) {
+			invalidateReg(regState, regSel, w & 0x1F);
+			return;
+		}
+		// 2. Data Processing - Register (logical, add/sub, adc/sbc, CSEL, 1/2/3-source; exclude CCMP/CCMN)
+		if ((w & 0x0E000000) == 0x0A000000) {
+			if ((w & 0x1FE00000) != 0x1A400000) {
+				invalidateReg(regState, regSel, w & 0x1F);
+			}
+			return;
+		}
+		// 3. MRS / SYSL reading system register into Xt
+		if ((w & 0xFFD00000) == 0xD5300000) {
+			invalidateReg(regState, regSel, w & 0x1F);
+			return;
+		}
+		// 4. Scalar FP -> GPR conversions/FMOV & SIMD UMOV/SMOV -> GPR
+		if ((w & 0x5F20FC00) == 0x1E200000) {
+			int op = (w >>> 16) & 0x7;
+			if (op == 0 || op == 1 || op == 4 || op == 5 || (op == 6 && (((w >>> 19) & 0x3) <= 1))) {
+				invalidateReg(regState, regSel, w & 0x1F);
+			}
+			return;
+		}
+		if ((w & 0xBFE09C00) == 0x0E003C00 || (w & 0xBFE09C00) == 0x0E002C00) {
+			invalidateReg(regState, regSel, w & 0x1F);
+			return;
+		}
+		// 5. Loads, writeback stores, LSE atomics, and exclusives
+		if ((w & 0x0A000000) != 0x08000000) {
+			return;
+		}
+		int v = (w >>> 26) & 0x1;
+		// LDP / STP
+		if ((w & 0x3A000000) == 0x28000000) {
+			if (((w >>> 30) & 0x3) == 3) {
+				return;
+			}
+			if (v == 0 && ((w >>> 22) & 0x1) != 0) {
+				invalidateReg(regState, regSel, w & 0x1F);
+				invalidateReg(regState, regSel, (w >>> 10) & 0x1F);
+			}
+			int mode = (w >>> 23) & 0x3;
+			if (mode == 1 || mode == 3) {
+				invalidateReg(regState, regSel, (w >>> 5) & 0x1F);
+			}
+			return;
+		}
+		// STLUR / LDAPUR
+		if ((w & 0x3F200C00) == 0x19000000) {
+			if (((w >>> 22) & 0x3) != 0) {
+				invalidateReg(regState, regSel, w & 0x1F);
+			}
+			return;
+		}
+		// LSE Atomics & LDAPR
+		if ((w & 0x3F200C00) == 0x38200000) {
+			invalidateReg(regState, regSel, w & 0x1F);
+			return;
+		}
+		// Unscaled / pre / post / reg / PAC LDR/STR
+		if ((w & 0x3B000000) == 0x38000000) {
+			int size = (w >>> 30) & 0x3;
+			int opc = (w >>> 22) & 0x3;
+			if ((w & 0x00200000) == 0) {
+				int op2 = (w >>> 10) & 0x3;
+				boolean isPrefetch = (v == 0 && size == 3 && opc == 2 && op2 == 0);
+				if (!isPrefetch && v == 0 && opc != 0) {
+					invalidateReg(regState, regSel, w & 0x1F);
+				}
+				if (op2 == 1 || op2 == 3) {
+					invalidateReg(regState, regSel, (w >>> 5) & 0x1F);
+				}
+			}
+			else if ((w & 0x00000C00) == 0x00000800) {
+				boolean isPrefetch = (v == 0 && size == 3 && opc == 2);
+				if (!isPrefetch && v == 0 && opc != 0) {
+					invalidateReg(regState, regSel, w & 0x1F);
+				}
+			}
+			else if ((w & 0xFF200400) == 0xF8200400) {
+				invalidateReg(regState, regSel, w & 0x1F);
+				if (((w >>> 11) & 0x1) != 0) {
+					invalidateReg(regState, regSel, (w >>> 5) & 0x1F);
+				}
+			}
+			return;
+		}
+		// Exclusive / LDAR / STXR / CAS / CASP
+		if ((w & 0x3F000000) == 0x08000000) {
+			int o2 = (w >>> 23) & 0x1;
+			int lBit = (w >>> 22) & 0x1;
+			int o1 = (w >>> 21) & 0x1;
+			int rs = (w >>> 16) & 0x1F;
+			if (o2 == 1 && o1 == 1) {
+				invalidateReg(regState, regSel, rs);
+			}
+			else if (((w >>> 31) & 0x1) == 0 && o2 == 0 && o1 == 1) {
+				invalidateReg(regState, regSel, rs);
+				invalidateReg(regState, regSel, (rs + 1) & 0x1F);
+			}
+			else if (lBit == 0) {
+				if (o2 == 0) {
+					invalidateReg(regState, regSel, rs);
+				}
+			}
+			else {
+				invalidateReg(regState, regSel, w & 0x1F);
+				if (o1 == 1) {
+					invalidateReg(regState, regSel, (w >>> 10) & 0x1F);
+				}
+			}
+		}
 	}
 
 	private static boolean containsObjcBranch(

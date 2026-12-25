@@ -15,7 +15,7 @@ from typing import Any
 
 from .memory_cache import MappedBlockMeta, MemoryMirror, _is_overlay_block, _parse_hex_address
 from .seed_catalog import SeedCatalog
-from .xref_cache import ADDR_MASK, KIND_READ, KIND_WRITE, XrefCache
+from .xref_cache import ADDR_MASK, KIND_DATA, KIND_READ, KIND_WRITE, XrefCache
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -600,7 +600,7 @@ def find_zero_write_bss_guards(
                 for pos in range(e_start, e_end):
                     packed = int(to_edges[pos])
                     kind = (packed >> 56) & 0xFF
-                    if kind == KIND_WRITE:
+                    if kind in (KIND_WRITE, KIND_DATA):
                         has_write = True
                         break
                     if kind == KIND_READ:
@@ -798,7 +798,11 @@ def _accumulate_arm64_words(
                     st.opaque_predicate_count += 1
                     mul_i = sub1_i = -100
                     mul_rd = sub1_rd = -1
-            elif op0 == 11 and (word & _BLR_MASK) == _BLR_BASE:
+            elif op0 == 11 and (
+                (word & _BLR_MASK) == _BLR_BASE
+                or (word & 0xFFFFF81F) == 0xD63F081F
+                or (word & 0xFFFFF800) == 0xD73F0800
+            ):
                 st.call_count += 1
             elif op0 == 11 and ((word & _BR_MASK) == _BR_BASE or (word & _BRAA_MASK) == _BRAA_BASE):
                 st.indirect_branch_count += 1

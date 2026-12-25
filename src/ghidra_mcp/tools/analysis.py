@@ -390,8 +390,9 @@ def _try_java_call_graph(
     direction: str = "both",
     max_depth: int = 1,
     limit: int = 100,
+    monitor: Any = None,
 ) -> dict[str, object] | None:
-    """Best-effort FastCallGraphHelper lookup; returns None when helper is unavailable."""
+    """Best-effort FastCallGraphHelper lookup; returns None when helper is unavailable or root is not found."""
     if program is None or function is None:
         return None
     try:
@@ -411,13 +412,123 @@ def _try_java_call_graph(
     try:
         include_callers = direction in {"both", "callers"}
         include_callees = direction in {"both", "callees"}
-        raw = method(program, entry, int(max_depth), int(limit), include_callers, include_callees)
+        if monitor is not None:
+            try:
+                raw = method(program, entry, int(max_depth), int(limit), include_callers, include_callees, monitor)
+            except TypeError:
+                raw = method(program, entry, int(max_depth), int(limit), include_callers, include_callees)
+        else:
+            raw = method(program, entry, int(max_depth), int(limit), include_callers, include_callees)
         if raw is None:
             return None
         parsed = json.loads(str(raw))
-        return parsed if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict) or parsed.get("not_found") or parsed.get("root") is None:
+            return None
+        return parsed
     except Exception:
         return None
+
+
+def _extract_java_call_graph_lists(
+    java_cg: dict[str, object],
+    *,
+    eff_dir: str,
+    eff_depth: int,
+    limit: int,
+) -> tuple[list[dict[str, object]], bool, list[dict[str, object]], bool]:
+    """Normalize FastCallGraphHelper JSON output into call_graph's callers/callees contract."""
+
+    def _fmt_records(raw_items: Any, trunc_flag: bool) -> tuple[list[dict[str, object]], bool]:
+        if not isinstance(raw_items, list):
+            return [], trunc_flag
+        formatted: list[tuple[int, str, dict[str, object]]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            ep = str(item.get("entry_point") if item.get("entry_point") is not None else (item.get("address") or ""))
+            if not ep:
+                continue
+            hop = int(item.get("depth", 1) or 1)
+            if hop < 1 or hop > eff_depth:
+                continue
+            rec: dict[str, object] = {"name": str(item.get("name") or ""), "entry_point": ep}
+            if eff_depth > 1:
+                rec["depth"] = hop
+            if item.get("edge_kind"):
+                rec["edge_kind"] = str(item["edge_kind"])
+            formatted.append((hop, ep, rec))
+        if eff_depth == 1:
+            formatted.sort(key=lambda t: t[1])
+        else:
+            formatted.sort(key=lambda t: (t[0], t[1]))
+        is_trunc = trunc_flag or len(formatted) > limit
+        return [t[2] for t in formatted[:limit]], is_trunc
+
+    if "callers" in java_cg or "callees" in java_cg:
+        if eff_dir in {"both", "callers"}:
+            callers, callers_trunc = _fmt_records(
+                java_cg.get("callers"),
+                bool(java_cg.get("callers_truncated", java_cg.get("truncated", False))),
+            )
+        else:
+            callers, callers_trunc = [], False
+        if eff_dir in {"both", "callees"}:
+            callees, callees_trunc = _fmt_records(
+                java_cg.get("callees"),
+                bool(java_cg.get("callees_truncated", java_cg.get("truncated", False))),
+            )
+        else:
+            callees, callees_trunc = [], False
+        return callers, callers_trunc, callees, callees_trunc
+
+    # Legacy {root, nodes, edges, truncated} schema: reconstruct strictly directional BFS hops.
+    root_ep = str(java_cg.get("root") or "")
+    nodes_by_ep: dict[str, str] = {}
+    for node in (java_cg.get("nodes") if isinstance(java_cg.get("nodes"), list) else ()):  # type: ignore[union-attr]
+        if isinstance(node, dict) and (addr := str(node.get("address") or node.get("entry_point") or "")):
+            nodes_by_ep[addr] = str(node.get("name") or "")
+    in_adj: dict[str, list[str]] = {}
+    out_adj: dict[str, list[str]] = {}
+    for edge in (java_cg.get("edges") if isinstance(java_cg.get("edges"), list) else ()):  # type: ignore[union-attr]
+        if not isinstance(edge, dict) or str(edge.get("kind") or "call") != "call":
+            continue
+        src, dst = str(edge.get("from") or ""), str(edge.get("to") or "")
+        if src and dst:
+            in_adj.setdefault(dst, []).append(src)
+            out_adj.setdefault(src, []).append(dst)
+
+    def _bfs_dir(adj: dict[str, list[str]]) -> tuple[list[dict[str, object]], bool]:
+        if not root_ep:
+            return [], False
+        seen = {root_ep}
+        frontier = [root_ep]
+        out_items: list[dict[str, object]] = []
+        trunc = bool(java_cg.get("truncated", False))
+        for hop in range(1, eff_depth + 1):
+            nxt: list[str] = []
+            candidates = sorted({nb for cur in frontier for nb in adj.get(cur, ()) if nb not in seen})
+            for nb in candidates:
+                if len(out_items) >= limit:
+                    trunc = True
+                    break
+                seen.add(nb)
+                rec: dict[str, object] = {"name": nodes_by_ep.get(nb, ""), "entry_point": nb}
+                if eff_depth > 1:
+                    rec["depth"] = hop
+                out_items.append(rec)
+                nxt.append(nb)
+            if len(out_items) >= limit or not nxt:
+                break
+            frontier = nxt
+        if eff_depth == 1:
+            out_items.sort(key=lambda r: str(r["entry_point"]))
+        else:
+            out_items.sort(key=lambda r: (int(r.get("depth", 1)), str(r["entry_point"])))  # type: ignore[arg-type]
+        return out_items, trunc
+
+    callers, callers_trunc = _bfs_dir(in_adj) if eff_dir in {"both", "callers"} else ([], False)
+    callees, callees_trunc = _bfs_dir(out_adj) if eff_dir in {"both", "callees"} else ([], False)
+    return callers, callers_trunc, callees, callees_trunc
 
 
 @contextmanager
@@ -2024,18 +2135,49 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         api = workspace.get(program_id)
         function = _function(api, address)
         program = _safe_call(api, "getCurrentProgram")
-        if eff_dir in {"both", "callers"}:
-            callers, callers_truncated = _collect_callers_enhanced(
-                api, program, workspace, program_id, function, max_depth=eff_depth, limit=limit
+        pyghidra_mod = getattr(getattr(workspace, "runtime", None), "pyghidra", None)
+        cg_monitor = _safe_call(pyghidra_mod, "task_monitor", 30) if pyghidra_mod is not None else None
+        try:
+            java_cg = _try_java_call_graph(
+                program,
+                function,
+                direction=eff_dir,
+                max_depth=eff_depth,
+                limit=limit,
+                monitor=cg_monitor,
             )
-        else:
-            callers, callers_truncated = [], False
-        if eff_dir in {"both", "callees"}:
-            callees, callees_truncated = _collect_call_neighbors(
-                function, "getCalledFunctions", max_depth=eff_depth, limit=limit
+        finally:
+            if cg_monitor is not None:
+                _safe_call(cg_monitor, "cancel")
+
+        if java_cg is not None:
+            callers, callers_truncated, callees, callees_truncated = _extract_java_call_graph_lists(
+                java_cg, eff_dir=eff_dir, eff_depth=eff_depth, limit=limit
             )
+            if eff_dir in {"both", "callers"} and not callers:
+                has_sidecar_xrefs = False
+                if (xc := _open_xref_cache(workspace, program_id)) is not None:
+                    has_sidecar_xrefs = True
+                    _safe_call(xc, "close")
+                elif _safe_call(workspace, "get_existing_memory_mirror", program_id) is not None:
+                    has_sidecar_xrefs = True
+                if has_sidecar_xrefs:
+                    callers, callers_truncated = _collect_callers_enhanced(
+                        api, program, workspace, program_id, function, max_depth=eff_depth, limit=limit
+                    )
         else:
-            callees, callees_truncated = [], False
+            if eff_dir in {"both", "callers"}:
+                callers, callers_truncated = _collect_callers_enhanced(
+                    api, program, workspace, program_id, function, max_depth=eff_depth, limit=limit
+                )
+            else:
+                callers, callers_truncated = [], False
+            if eff_dir in {"both", "callees"}:
+                callees, callees_truncated = _collect_call_neighbors(
+                    function, "getCalledFunctions", max_depth=eff_depth, limit=limit
+                )
+            else:
+                callees, callees_truncated = [], False
 
         result: dict[str, object] = {
             "function": _identity(function),

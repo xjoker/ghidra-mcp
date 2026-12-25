@@ -19,6 +19,7 @@ from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION, _READ_CHUNK_BYTES, _X86_CHUNK_SIZE = 1, 4 * 1024 * 1024, 65_536
+_NIBBLE_SCAN_CHUNK_BYTES, _NIBBLE_DENSE_HIT_FALLBACK = 1024 * 1024, 64
 _PRINTABLE_ASCII_RE = re.compile(rb"[\x20-\x7e]{4,4096}")
 _X86_LEGACY_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3})
 _X86_1BYTE_IMM0_OPS = frozenset({
@@ -77,6 +78,49 @@ class BytePattern:
     anchor_offset: int
     checks: tuple[tuple[int, int], ...]
     mask_checks: tuple[tuple[int, int, int], ...] = ()
+    nibble_pivot_offset: int = 0
+    nibble_pivot_lut: bytes = b""
+    nibble_regex: re.Pattern[bytes] | None = None
+
+
+def _select_nibble_pivot(mask_checks: tuple[tuple[int, int, int], ...]) -> tuple[int, bytes]:
+    best_off, best_msk, best_val, best_score = 0, 0xFF, 0, (-1, 0)
+    for off, msk, val in mask_checks:
+        avoids_zero = int((0x00 & msk) != val)
+        avoids_ff = int((0xFF & msk) != val)
+        score = (avoids_zero * 4 + avoids_ff * 2 + int(msk == 0xF0), -off)
+        if score > best_score:
+            best_score, best_off, best_msk, best_val = score, off, msk, val
+    lut = bytes(1 if (b & best_msk) == best_val else 0 for b in range(256))
+    return best_off, lut
+
+
+def _regex_escape_byte(b: int) -> bytes:
+    return f"\\x{b:02x}".encode("ascii")
+
+
+def _compile_nibble_regex(mask_checks: tuple[tuple[int, int, int], ...]) -> re.Pattern[bytes]:
+    first_off = mask_checks[0][0]
+    last_off = mask_checks[-1][0]
+    by_off = {off: (msk, val) for off, msk, val in mask_checks}
+    parts: list[bytes] = []
+    wild_run = 0
+    for off in range(first_off, last_off + 1):
+        entry = by_off.get(off)
+        if entry is None:
+            wild_run += 1
+            continue
+        if wild_run:
+            parts.append(b"." if wild_run == 1 else f".{{{wild_run}}}".encode("ascii"))
+            wild_run = 0
+        msk, val = entry
+        if msk == 0xF0:
+            parts.append(b"[" + _regex_escape_byte(val) + b"-" + _regex_escape_byte(val | 0x0F) + b"]")
+        else:
+            matching = b"".join(_regex_escape_byte(b) for b in range(256) if (b & msk) == val)
+            parts.append(b"[" + matching + b"]")
+    return re.compile(b"".join(parts), re.DOTALL)
+
 
 def compile_hex_pattern(hex_pattern: str) -> BytePattern:
     if "?" not in hex_pattern:
@@ -114,19 +158,67 @@ def compile_hex_pattern(hex_pattern: str) -> BytePattern:
         if mask == 0xFF and not (best_start <= i < best_start + best_len)
     )
     mask_checks = tuple((i, mask, val) for i, (val, mask) in enumerate(tokens) if 0x00 < mask < 0xFF)
+    if not anchor and mask_checks:
+        piv_off, piv_lut = _select_nibble_pivot(mask_checks)
+        nib_rx = _compile_nibble_regex(mask_checks)
+        return BytePattern(len(tokens), None, anchor, best_start, checks, mask_checks, piv_off, piv_lut, nib_rx)
     return BytePattern(len(tokens), None, anchor, best_start, checks, mask_checks)
 
-def find_byte_pattern(buf: bytes | mmap.mmap, compiled: BytePattern, start: int, end: int) -> int:
+
+def find_byte_pattern(
+    buf: bytes | mmap.mmap,
+    compiled: BytePattern,
+    start: int,
+    end: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
+) -> int:
     if compiled.exact is not None:
         return buf.find(compiled.exact, start, end)
     if end - start < compiled.length:
         return -1
     anchor, aoff, checks, mask_checks = compiled.anchor, compiled.anchor_offset, compiled.checks, compiled.mask_checks
     if not anchor:
+        if not mask_checks:
+            return -1
         limit = end - compiled.length + 1
-        for base in range(start, limit):
-            if all((buf[base + off] & msk) == val for off, msk, val in mask_checks):
-                return base
+        piv_off, piv_lut = (
+            (compiled.nibble_pivot_offset, compiled.nibble_pivot_lut)
+            if compiled.nibble_pivot_lut
+            else _select_nibble_pivot(mask_checks)
+        )
+        other_checks = tuple((off, msk, val) for off, msk, val in mask_checks if off != piv_off)
+        rx = compiled.nibble_regex
+        first_off = mask_checks[0][0]
+        span_len = mask_checks[-1][0] - first_off + 1
+        for cur in range(start, limit, _NIBBLE_SCAN_CHUNK_BYTES):
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                deadline is not None and monotonic() >= deadline
+            ):
+                return -1
+            chunk_limit = min(limit, cur + _NIBBLE_SCAN_CHUNK_BYTES)
+            tr = buf[cur + piv_off : chunk_limit + piv_off].translate(piv_lut)
+            idx = tr.find(1)
+            false_hits = 0
+            while idx >= 0:
+                base = cur + idx
+                matched = True
+                for off, msk, val in other_checks:
+                    if (buf[base + off] & msk) != val:
+                        matched = False
+                        break
+                if matched:
+                    return base
+                false_hits += 1
+                if false_hits > _NIBBLE_DENSE_HIT_FALLBACK and base + 1 < chunk_limit:
+                    if rx is None:
+                        rx = _compile_nibble_regex(mask_checks)
+                    m = rx.search(buf, (base + 1) + first_off, chunk_limit - 1 + first_off + span_len)
+                    if m is not None:
+                        return m.start() - first_off
+                    break
+                idx = tr.find(1, idx + 1)
         return -1
     s, e = start + aoff, end - compiled.length + aoff + len(anchor)
     if not mask_checks:
@@ -361,7 +453,14 @@ def read_bytes_from_mirror(mirror: MemoryMirror, address_text: str, length: int)
         return _format_hex_address(target, blk.start_text), mm[fp : fp + length]
 
 def search_bytes_in_mirror(
-    mirror: MemoryMirror, pattern: bytes | BytePattern, *, start_address: str | None, max_results: int, scan_limit: int,
+    mirror: MemoryMirror,
+    pattern: bytes | BytePattern,
+    *,
+    start_address: str | None,
+    max_results: int,
+    scan_limit: int,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
 ) -> dict[str, object] | None:
     with _lease_mapping(mirror) as mm:
         if mm is None:
@@ -390,20 +489,44 @@ def search_bytes_in_mirror(
                 offset = max(0, start_val - blk_start)
             else:
                 offset = 0
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                deadline is not None and monotonic() >= deadline
+            ):
+                return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + offset, meta.start_text))
             if (rem := scan_limit - scanned) <= 0:
                 return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + offset, meta.start_text))
             win_len, base_off, cursor = min(size - offset, rem), meta.file_offset, offset
             win_end = offset + win_len
-            while (found_file := (mm.find(exact_pat, base_off + cursor, base_off + win_end) if exact_pat is not None else find_byte_pattern(mm, compiled_pat, base_off + cursor, base_off + win_end))) >= 0:  # type: ignore[arg-type]
+            while (
+                found_file := (
+                    mm.find(exact_pat, base_off + cursor, base_off + win_end)
+                    if exact_pat is not None
+                    else find_byte_pattern(
+                        mm,
+                        compiled_pat,  # type: ignore[arg-type]
+                        base_off + cursor,
+                        base_off + win_end,
+                        cancel_event=cancel_event,
+                        deadline=deadline,
+                    )
+                )
+            ) >= 0:
                 found = found_file - base_off
                 results.append(_format_hex_address(blk_start + found, meta.start_text))
                 if len(results) >= max_results:
                     nxt = _format_hex_address(blk_start + found + 1, meta.start_text) if found + 1 < size else (parsed_blocks[idx + 1][2].start_text if idx + 1 < len(parsed_blocks) else None)
                     return _res(scanned + min(win_len, max(0, found + 1 - offset)), nxt is not None, "max_results" if nxt is not None else None, nxt)
                 cursor = found + 1
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                deadline is not None and monotonic() >= deadline
+            ):
+                return _res(scanned + (cursor - offset), True, "scan_limit", _format_hex_address(blk_start + cursor, meta.start_text))
             scanned += win_len
             if win_end < size:
-                return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + (max(offset + 1, win_end - (pat_len - 1)) if win_end > offset else win_end), meta.start_text))
+                # When win_len < pat_len (e.g. leftover scan_limit budget entering a new block),
+                # offset itself could not hold a pat_len match and must NOT be skipped via offset + 1.
+                resume_off = max(offset, win_end - max(0, pat_len - 1)) if win_end > offset else win_end
+                return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + resume_off, meta.start_text))
             if scanned >= scan_limit and idx + 1 < len(parsed_blocks):
                 return _res(scanned, True, "scan_limit", parsed_blocks[idx + 1][2].start_text)
         return _res(scanned, False, None, None)

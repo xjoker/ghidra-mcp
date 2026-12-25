@@ -744,68 +744,292 @@ public final class Arm64ParallelConstRefEngine {
 					int size = (w >>> 30) & 0x3;
 					int v = (w >>> 26) & 0x1;
 					int opc = (w >>> 22) & 0x3;
-					int scale = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
-					long offset = (long) ((w >>> 10) & 0xFFF) * scale;
-					int rn = (w >>> 5) & 0x1F;
-					int rt = w & 0x1F;
-					boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+					boolean isPrefetch = (v == 0 && size == 3 && opc == 2);
+					if (!isPrefetch) {
+						int scale = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
+						long offset = (long) ((w >>> 10) & 0xFFF) * scale;
+						int rn = (w >>> 5) & 0x1F;
+						int rt = w & 0x1F;
+						boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
 
-					if (rn != 31 && regState[rn] != REG_INVALID) {
-						long target = regVal[rn] + offset;
-						if (emit) {
-							int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
-							if (blkIdx >= 0) {
-								out.add(pc, target, isStore ? KIND_WRITE : KIND_READ);
-								if (!isStore) {
-									maybeEmitPointerSlot(
-										ptrSlotReader,
-										fileSize,
-										pc,
-										target,
-										blkIdx,
-										blockStarts,
-										blockEnds,
-										blockFileOffsets,
-										blockIsPtrSlot,
-										out
+						if (rn != 31 && regState[rn] != REG_INVALID && emit) {
+							emitTargetEdge(
+								out,
+								pc,
+								regVal[rn] + offset,
+								isStore ? KIND_WRITE : KIND_READ,
+								!isStore,
+								ptrSlotReader,
+								fileSize,
+								blockStarts,
+								blockEnds,
+								blockFileOffsets,
+								blockIsPtrSlot
+							);
+						}
+						if (!isStore && v == 0 && rt != 31) {
+							regState[rt] = REG_INVALID;
+						}
+					}
+					continue;
+				}
+
+				// 4b. STP / LDP / STNP / LDNP / STGP (signed-offset, pre-index, post-index, non-temporal)
+				if ((w & 0x3A000000) == 0x28000000) {
+					int opc = (w >>> 30) & 0x3;
+					if (opc != 3) {
+						int v = (w >>> 26) & 0x1;
+						int mode = (w >>> 23) & 0x3;
+						boolean isLoad = ((w >>> 22) & 0x1) != 0;
+						int shift = (v == 1) ? (2 + opc) : (opc == 0 ? 2 : (opc == 1 ? (isLoad ? 2 : 4) : 3));
+						long simm7 = (((long) ((w >>> 15) & 0x7F)) << 57) >> 57;
+						long offset = simm7 << shift;
+						boolean isStgp = (v == 0 && opc == 1 && !isLoad);
+						long elemBytes = isStgp ? 8L : (1L << shift);
+						int rn = (w >>> 5) & 0x1F;
+						int rt = w & 0x1F;
+						int rt2 = (w >>> 10) & 0x1F;
+
+						if (rn != 31 && regState[rn] != REG_INVALID) {
+							long memAddr = (mode == 1) ? regVal[rn] : (regVal[rn] + offset);
+							if (emit) {
+								byte kind = isLoad ? KIND_READ : KIND_WRITE;
+								emitTargetEdge(
+									out, pc, memAddr, kind, isLoad, ptrSlotReader, fileSize,
+									blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+								);
+								if (!isStgp) {
+									emitTargetEdge(
+										out, pc, memAddr + elemBytes, kind, isLoad, ptrSlotReader,
+										fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
 									);
 								}
 							}
+							if (mode == 1 || mode == 3) {
+								regVal[rn] = regVal[rn] + offset;
+								regState[rn] = REG_ADDR;
+							}
+						}
+						if (isLoad && v == 0) {
+							if (rt != 31) {
+								regState[rt] = REG_INVALID;
+							}
+							if (rt2 != 31) {
+								regState[rt2] = REG_INVALID;
+							}
 						}
 					}
-					if (!isStore && v == 0 && rt != 31) {
+					continue;
+				}
+
+				// 4c. STLUR / LDAPUR (Armv8.4 unscaled store-release / load-acquire)
+				if ((w & 0x3F200C00) == 0x19000000) {
+					int opc = (w >>> 22) & 0x3;
+					int rn = (w >>> 5) & 0x1F;
+					int rt = w & 0x1F;
+					long simm9 = (((long) ((w >>> 12) & 0x1FF)) << 55) >> 55;
+					boolean isStore = (opc == 0);
+					if (rn != 31 && regState[rn] != REG_INVALID && emit) {
+						emitTargetEdge(
+							out, pc, regVal[rn] + simm9, isStore ? KIND_WRITE : KIND_READ,
+							!isStore, ptrSlotReader, fileSize,
+							blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+						);
+					}
+					if (!isStore && rt != 31) {
 						regState[rt] = REG_INVALID;
+					}
+					continue;
+				}
+
+				// 4d. STUR / LDUR / pre-indexed / post-indexed / STTR / LDTR
+				if ((w & 0x3B200000) == 0x38000000) {
+					int size = (w >>> 30) & 0x3;
+					int v = (w >>> 26) & 0x1;
+					int opc = (w >>> 22) & 0x3;
+					int op2 = (w >>> 10) & 0x3;
+					boolean isPrefetch = (v == 0 && size == 3 && opc == 2 && op2 == 0);
+					if (!isPrefetch) {
+						boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+						long simm9 = (((long) ((w >>> 12) & 0x1FF)) << 55) >> 55;
+						int rn = (w >>> 5) & 0x1F;
+						int rt = w & 0x1F;
+						if (rn != 31 && regState[rn] != REG_INVALID) {
+							long memAddr = (op2 == 1) ? regVal[rn] : (regVal[rn] + simm9);
+							if (emit) {
+								emitTargetEdge(
+									out, pc, memAddr, isStore ? KIND_WRITE : KIND_READ,
+									!isStore, ptrSlotReader, fileSize,
+									blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+								);
+							}
+							if (op2 == 1 || op2 == 3) {
+								regVal[rn] = regVal[rn] + simm9;
+								regState[rn] = REG_ADDR;
+							}
+						}
+						if (!isStore && v == 0 && rt != 31) {
+							regState[rt] = REG_INVALID;
+						}
+					}
+					continue;
+				}
+
+				// 4e. LSE Atomics (STADD/LDADD/STCLR/STEOR/STSET/SWP/etc.) & LDAPR
+				if ((w & 0x3F200C00) == 0x38200000) {
+					int rn = (w >>> 5) & 0x1F;
+					int rt = w & 0x1F;
+					boolean isLdapr = (w & 0x3FFFFC00) == 0x38BFC000;
+					if (rn != 31 && regState[rn] != REG_INVALID && emit) {
+						emitTargetEdge(
+							out, pc, regVal[rn], isLdapr ? KIND_READ : KIND_WRITE,
+							isLdapr, ptrSlotReader, fileSize,
+							blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+						);
+					}
+					if (rt != 31) {
+						regState[rt] = REG_INVALID;
+					}
+					continue;
+				}
+
+				// 4f. Register-offset STR / LDR & PAC LDRAA / LDRAB
+				if ((w & 0x3B200000) == 0x38200000) {
+					if ((w & 0x00000C00) == 0x00000800) {
+						int size = (w >>> 30) & 0x3;
+						int v = (w >>> 26) & 0x1;
+						int opc = (w >>> 22) & 0x3;
+						boolean isPrefetch = (v == 0 && size == 3 && opc == 2);
+						if (!isPrefetch) {
+							boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+							int rn = (w >>> 5) & 0x1F;
+							int rm = (w >>> 16) & 0x1F;
+							int rt = w & 0x1F;
+							int option = (w >>> 13) & 0x7;
+							if (emit) {
+								byte kind = isStore ? KIND_WRITE : KIND_READ;
+								if (rn != 31 && regState[rn] != REG_INVALID) {
+									emitTargetEdge(
+										out, pc, regVal[rn], kind, false, ptrSlotReader, fileSize,
+										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+								}
+								if (option == 3 && rm != 31 && regState[rm] != REG_INVALID) {
+									emitTargetEdge(
+										out, pc, regVal[rm], kind, false, ptrSlotReader, fileSize,
+										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+								}
+							}
+							if (!isStore && v == 0 && rt != 31) {
+								regState[rt] = REG_INVALID;
+							}
+						}
+					}
+					else if ((w & 0xFF200400) == 0xF8200400) {
+						int rn = (w >>> 5) & 0x1F;
+						int rt = w & 0x1F;
+						boolean wb = ((w >>> 11) & 0x1) != 0;
+						long raw10 = (((w >>> 22) & 0x1) << 9) | ((w >>> 12) & 0x1FF);
+						long offset = ((raw10 << 54) >> 54) << 3;
+						if (rn != 31 && regState[rn] != REG_INVALID) {
+							long target = regVal[rn] + offset;
+							if (emit) {
+								emitTargetEdge(
+									out, pc, target, KIND_READ, true, ptrSlotReader, fileSize,
+									blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+								);
+							}
+							if (wb) {
+								regVal[rn] = target;
+								regState[rn] = REG_ADDR;
+							}
+						}
+						if (rt != 31) {
+							regState[rt] = REG_INVALID;
+						}
+					}
+					continue;
+				}
+
+				// 4g. Load/Store Exclusive, Store-Release/Load-Acquire (STLR/LDAR/STXR/STLXR), CAS/CASP
+				if ((w & 0x3F000000) == 0x08000000) {
+					int size = (w >>> 30) & 0x3;
+					int o2 = (w >>> 23) & 0x1;
+					int lBit = (w >>> 22) & 0x1;
+					int o1 = (w >>> 21) & 0x1;
+					int rs = (w >>> 16) & 0x1F;
+					int rt2 = (w >>> 10) & 0x1F;
+					int rn = (w >>> 5) & 0x1F;
+					int rt = w & 0x1F;
+					boolean isCas = (o2 == 1 && o1 == 1);
+					boolean isCasp = (((w >>> 31) & 0x1) == 0 && o2 == 0 && o1 == 1);
+					boolean isWrite = isCas || isCasp || (lBit == 0);
+					boolean isPair = isCasp || (!isCas && o1 == 1);
+
+					if (rn != 31 && regState[rn] != REG_INVALID && emit) {
+						long baseAddr = regVal[rn];
+						byte kind = isWrite ? KIND_WRITE : KIND_READ;
+						emitTargetEdge(
+							out, pc, baseAddr, kind, !isWrite, ptrSlotReader, fileSize,
+							blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+						);
+						if (isPair) {
+							long elemBytes = isCasp ? (4L << (size & 1)) : (1L << size);
+							emitTargetEdge(
+								out, pc, baseAddr + elemBytes, kind, !isWrite, ptrSlotReader,
+								fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+							);
+						}
+					}
+					if (isCas) {
+						if (rs != 31) {
+							regState[rs] = REG_INVALID;
+						}
+					}
+					else if (isCasp) {
+						if (rs != 31) {
+							regState[rs] = REG_INVALID;
+						}
+						int rs2 = (rs + 1) & 0x1F;
+						if (rs2 != 31) {
+							regState[rs2] = REG_INVALID;
+						}
+					}
+					else if (lBit == 0) {
+						if (o2 == 0 && rs != 31) {
+							regState[rs] = REG_INVALID;
+						}
+					}
+					else {
+						if (rt != 31) {
+							regState[rt] = REG_INVALID;
+						}
+						if (o1 == 1 && rt2 != 31) {
+							regState[rt2] = REG_INVALID;
+						}
 					}
 					continue;
 				}
 
 				// 5. LDR literal (PC-relative)
 				if ((w & 0x3B000000) == 0x18000000) {
-					int imm19 = (w >>> 5) & 0x7FFFF;
-					long simm = ((long) imm19 << 45) >> 45;
-					long target = pc + (simm << 2);
-					int rt = w & 0x1F;
+					int size = (w >>> 30) & 0x3;
 					int v = (w >>> 26) & 0x1;
-					if (emit) {
-						int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
-						if (blkIdx >= 0) {
-							out.add(pc, target, KIND_READ);
-							maybeEmitPointerSlot(
-								ptrSlotReader,
-								fileSize,
-								pc,
-								target,
-								blkIdx,
-								blockStarts,
-								blockEnds,
-								blockFileOffsets,
-								blockIsPtrSlot,
-								out
+					if (!(v == 0 && size == 3)) {
+						int imm19 = (w >>> 5) & 0x7FFFF;
+						long simm = ((long) imm19 << 45) >> 45;
+						long target = pc + (simm << 2);
+						int rt = w & 0x1F;
+						if (emit) {
+							emitTargetEdge(
+								out, pc, target, KIND_READ, true, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
 							);
 						}
-					}
-					if (v == 0 && rt != 31) {
-						regState[rt] = REG_INVALID;
+						if (v == 0 && rt != 31) {
+							regState[rt] = REG_INVALID;
+						}
 					}
 					continue;
 				}
@@ -822,8 +1046,8 @@ public final class Arm64ParallelConstRefEngine {
 					continue;
 				}
 
-				// 6b. BLR / BLRAA / BLRAB -> clear caller-saved X0..X18, X30; keep X19..X28
-				if ((w & 0xFEFFF800) == 0xD63F0000) {
+				// 6b. BLR / BLRAA / BLRAB / BLRAAZ / BLRABZ -> clear caller-saved X0..X18, X30; keep X19..X28
+				if (isIndirectCall(w)) {
 					clearCallerSaved(regState);
 					continue;
 				}
@@ -845,7 +1069,7 @@ public final class Arm64ParallelConstRefEngine {
 					continue;
 				}
 
-				// 7b. RET / ERET / BR -> clear all registers
+				// 7b. RET / ERET / BR / BRAA / BRAB -> clear all registers
 				if ((w & 0xFE000000) == 0xD6000000) {
 					Arrays.fill(regState, REG_INVALID);
 					continue;
@@ -867,23 +1091,8 @@ public final class Arm64ParallelConstRefEngine {
 					continue;
 				}
 
-				// 9. LDP (GPR) invalidates Rt and Rt2
-				if ((w & 0x3E400000) == 0x28400000) {
-					int rt = w & 0x1F;
-					int rt2 = (w >>> 10) & 0x1F;
-					if (rt != 31) {
-						regState[rt] = REG_INVALID;
-					}
-					if (rt2 != 31) {
-						regState[rt2] = REG_INVALID;
-					}
-					continue;
-				}
-
-				// 10. Common GPR-writing instructions invalidate Rd to prevent stale register reuse
-				int top = w & 0x1F800000;
-				if (top == 0x12800000 || top == 0x11000000 || top == 0x51000000 || top == 0x12000000
-					|| (w & 0x0E000000) == 0x0A000000 || (w & 0x0E000000) == 0x0B000000) {
+				// 9. Unhandled GPR-writing instructions invalidate Rd to prevent stale register reuse
+				if (writesGeneralRegisterRd(w)) {
 					int rd = w & 0x1F;
 					if (rd != 31) {
 						regState[rd] = REG_INVALID;
@@ -897,6 +1106,68 @@ public final class Arm64ParallelConstRefEngine {
 		}
 
 		return out;
+	}
+
+	private static void emitTargetEdge(
+		EdgeChunk out,
+		long pc,
+		long target,
+		byte kind,
+		boolean followPtrSlot,
+		PointerSlotReader ptrSlotReader,
+		long fileSize,
+		long[] blockStarts,
+		long[] blockEnds,
+		long[] blockFileOffsets,
+		boolean[] blockIsPtrSlot
+	) {
+		int blkIdx = isAddressInBlocks(target, blockStarts, blockEnds);
+		if (blkIdx < 0) {
+			return;
+		}
+		out.add(pc, target, kind);
+		if (followPtrSlot) {
+			maybeEmitPointerSlot(
+				ptrSlotReader,
+				fileSize,
+				pc,
+				target,
+				blkIdx,
+				blockStarts,
+				blockEnds,
+				blockFileOffsets,
+				blockIsPtrSlot,
+				out
+			);
+		}
+	}
+
+	private static boolean isIndirectCall(int w) {
+		return (w & 0xFFFFFC1F) == 0xD63F0000      // BLR Xn
+			|| (w & 0xFFFFF81F) == 0xD63F081F      // BLRAAZ Xn, BLRABZ Xn
+			|| (w & 0xFFFFF800) == 0xD73F0800;     // BLRAA Xn, Xm, BLRAB Xn, Xm
+	}
+
+	private static boolean writesGeneralRegisterRd(int w) {
+		// Data Processing - Immediate (ADR/ADRP, ADD/SUB/ADDG/SUBG, logical imm, MOVZ/MOVN/MOVK, bitfield, extract)
+		if ((w & 0x1C000000) == 0x10000000) {
+			return true;
+		}
+		// Data Processing - Register (logical, add/sub, adc/sbc, CSEL, 1/2/3-source; exclude CCMP/CCMN)
+		if ((w & 0x0E000000) == 0x0A000000) {
+			return (w & 0x1FE00000) != 0x1A400000;
+		}
+		// MRS / SYSL reading system register into Xt
+		if ((w & 0xFFD00000) == 0xD5300000) {
+			return true;
+		}
+		// Scalar FP -> GPR conversions/FMOV
+		if ((w & 0x5F20FC00) == 0x1E200000) {
+			int op = (w >>> 16) & 0x7;
+			return op == 0 || op == 1 || op == 4 || op == 5 || (op == 6 && (((w >>> 19) & 0x3) <= 1));
+		}
+		// SIMD UMOV / SMOV element -> GPR
+		return (w & 0xBFE09C00) == 0x0E003C00 || (w & 0xBFE09C00) == 0x0E002C00;
 	}
 
 	private static void maybeEmitPointerSlot(

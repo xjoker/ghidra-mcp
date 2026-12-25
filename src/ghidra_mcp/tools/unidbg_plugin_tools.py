@@ -11,7 +11,6 @@ import math
 import re
 import struct
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -41,7 +40,11 @@ from ..evidence_store import record_evidence_run
 from ..files import FileStoreError
 from ..registry import ToolDefinition, ToolRegistry
 from ..trace_folder import fold_trace_to_pseudocode
-from ..unidbg_plugin import MAX_TIMEOUT_SECONDS, UnidbgPlugin, annotate_backend_fallback_degraded
+from ..unidbg_plugin import (
+    MAX_TIMEOUT_SECONDS,
+    UnidbgPlugin,
+    annotate_backend_fallback_degraded,
+)
 from .navigation import ToolInputError
 
 _EMULATE_ANNOTATIONS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
@@ -110,13 +113,15 @@ def _is_seq(val: Any) -> bool:
     return isinstance(val, Sequence) and not isinstance(val, (str, bytes))
 
 
-def _run_coro_sync(coro: Any) -> Any:
+def _run_coro_sync(coro: Any, *, plugin: UnidbgPlugin | None = None) -> Any:
+    owner = plugin.owner_loop if plugin is not None else UnidbgPlugin.owner_loop
     try:
-        asyncio.get_running_loop()
+        running = asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        running = None
+    if running is not None and running is owner.current_loop:
+        raise RuntimeError("不能在 Unidbg 专属事件循环线程内同步重入 _run_coro_sync")
+    return owner.run_sync(coro)
 
 
 def _build_rules_schema_doc() -> dict[str, Any]:
@@ -225,15 +230,23 @@ def _ingest_outbox_files(plugin: UnidbgPlugin, file_store: Any | None, result: M
     if outbox_dir is None or file_store is None or not (entries := _extract_dump_entries(result)):
         return []
     root, out = outbox_dir.resolve(), []
+    ingested_paths: set[Path] = set()
     for rel, disp in entries:
-        cand = (root / Path(rel).name) if Path(rel).is_absolute() else (root / rel)
+        if rel.startswith("/outbox/"):
+            sub_rel = rel.removeprefix("/outbox/").lstrip("/")
+            cand = (root / sub_rel) if sub_rel else (root / Path(rel).name)
+        elif Path(rel).is_absolute():
+            cand = root / Path(rel).name
+        else:
+            cand = root / rel
         try:
             res = cand.resolve(strict=True)
-            if not res.is_relative_to(root) or not res.is_file():
+            if not res.is_relative_to(root) or not res.is_file() or res in ingested_paths:
                 continue
             data = res.read_bytes()
         except OSError:
             continue
+        ingested_paths.add(res)
         stored = file_store.add_export(disp, lambda s, p=data: s.write(p), kind="export")
         try:
             res.unlink(missing_ok=True)
@@ -1831,7 +1844,6 @@ async def _dispatch_unidbg_action(
         ("trace_include_init", extra.get("trace_include_init")), ("address_space", norm_as),
         ("ghidra_image_base", f"0x{img_base:x}" if img_base and img_base > 0 else None),
         ("rules", dict(rules_m) if rules_m else None), ("limits", dict(base_lim) if base_lim else None),
-        ("outbox_dir", "/outbox" if plugin.config.outbox_dir is not None else None),
     ):
         if v is not None:
             spec[k] = v
@@ -1888,15 +1900,27 @@ async def _dispatch_unidbg_action(
             parsed_map,
             norm_traces,
             norm_dyn_edges,
-        ) = _normalize_coverage_probe_options(extra, base_lim, warnings=warnings, base_entry=eff_entry)
+        ) = await asyncio.to_thread(
+            _normalize_coverage_probe_options,
+            extra,
+            base_lim,
+            warnings=warnings,
+            base_entry=eff_entry,
+        )
         if env_overrides is not None:
             spec["env_overrides"] = env_overrides
         if is_static_flag is not None:
             spec["is_static"] = is_static_flag
 
         async def _unidbg_cov_runner(job_spec: dict[str, Any]) -> dict[str, Any]:
+            job_lim = job_spec.get("limits")
+            job_tms = job_lim.get("timeout_ms") if isinstance(job_lim, Mapping) else None
+            eff_job_timeout = timeout_seconds
+            if isinstance(job_tms, (int, float)) and not isinstance(job_tms, bool) and job_tms > 0:
+                tms_s = max(0.5, float(job_tms) / 1000.0)
+                eff_job_timeout = min(eff_job_timeout, tms_s) if eff_job_timeout is not None else tms_s
             res = await plugin.execute_job(
-                job_spec, sha256=resolved.sha256, package_name=eff_pkg, timeout_seconds=timeout_seconds
+                job_spec, sha256=resolved.sha256, package_name=eff_pkg, timeout_seconds=eff_job_timeout
             )
             _reclassify_mount_mismatch(res, local_file_exists=local_file_exists)
             annotate_backend_fallback_degraded(job_spec, res)
@@ -1914,7 +1938,7 @@ async def _dispatch_unidbg_action(
             frontier_traces=norm_traces,
             dynamic_call_edges=norm_dyn_edges,
         )
-        cov_result = report.to_dict()
+        cov_result = await asyncio.to_thread(report.to_dict)
         if arch_corr is not None:
             cov_result["arch_auto_corrected"] = arch_corr
         if plat_corr is not None:
@@ -1982,7 +2006,8 @@ def build_emu_sandbox_api(
             _dispatch_unidbg_action(
                 plugin=plugin, workspace=workspace, file_store=file_store,
                 program_open=program_open, symexec_plugin=symexec_plugin, action=action, **kwargs,
-            )
+            ),
+            plugin=plugin,
         )
 
     def _help(topic: str | None = None, **kwargs: Any) -> dict[str, Any]:

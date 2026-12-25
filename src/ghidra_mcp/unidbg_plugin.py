@@ -2,9 +2,9 @@
 from __future__ import annotations
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import inspect
 import json
@@ -15,12 +15,13 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, ClassVar
 import httpx
 from ._uds_pool import (
     DEFAULT_BREAKER_COOLDOWN_SECONDS, DEFAULT_BREAKER_THRESHOLD, DEFAULT_HEALTH_TIMEOUT_SECONDS,
-    DEFAULT_QUEUE_WAIT_SECONDS, DEFAULT_TIMEOUT_SECONDS, WorkerCircuitBreaker,
-    env_bool as _env_bool, env_float as _env_float, first_list_count,
+    DEFAULT_QUEUE_WAIT_SECONDS, DEFAULT_TIMEOUT_SECONDS, OwnerEventLoop, WorkerCircuitBreaker,
+    _running_loop, env_bool as _env_bool, env_float as _env_float, first_list_count,
+    is_trusted_uds_socket_path, schedule_close_async_client,
 )
 from .audit_log import record_sidecar_audit
 from .plugin_activity import compact_basename, get_plugin_activity_tracker
@@ -40,6 +41,9 @@ _IDEMPOTENT_CACHE_ACTIONS = frozenset({"unpack", "resolve_indirect"})
 _CACHE_KEY_EXCLUDED = frozenset({"action", "target", "arch", "platform", "profile", "entry", "rules", "limits"})
 _CRASH_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 _CONN_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, OSError)
+_OWNER = OwnerEventLoop(thread_name="unidbg-plugin-owner-loop", label="Unidbg")
+_hop_to_owner_loop = _OWNER.hop
+run_coro_on_unidbg_loop = _OWNER.run_sync
 
 class UnidbgError(RuntimeError):
     """unidbg sidecar 调用错误基类。"""
@@ -235,6 +239,8 @@ class _WorkerSlot:
     last_probe_healthy: bool | None = None
     needs_health_probe: bool = False
     cooldown_until: float = 0.0
+    _client: httpx.AsyncClient | None = field(default=None, repr=False)
+    _client_loop: asyncio.AbstractEventLoop | None = field(default=None, repr=False)
 
 @dataclass(slots=True)
 class _CacheEntry:
@@ -355,6 +361,8 @@ def _audit_unidbg_job(
 
 class UnidbgPlugin:
     """unidbg 隔离 worker 池路由器：UDS 自动发现 + HTTP 回退 + 单节点熔断 + 毒样本隔离 + singleflight/TTL 缓存。"""
+    owner_loop: ClassVar[OwnerEventLoop] = _OWNER
+
     def __init__(
         self, config: UnidbgPluginConfig, *,
         breaker_threshold: int = DEFAULT_BREAKER_THRESHOLD, breaker_cooldown_seconds: float = DEFAULT_BREAKER_COOLDOWN_SECONDS,
@@ -362,8 +370,14 @@ class UnidbgPlugin:
         cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS, cache_max_entries: int = DEFAULT_CACHE_MAX_ENTRIES,
         timeout_cooldown_seconds: float = DEFAULT_TIMEOUT_COOLDOWN_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        transport_factory: Callable[[_WorkerSlot], httpx.AsyncBaseTransport] | None = None,
+        allowed_socket_uids: Iterable[int] | None = None,
     ) -> None:
         self.config, self._clock = config, clock
+        self._transport_factory = transport_factory
+        self._allowed_socket_uids: set[int] | None = (
+            {int(u) for u in allowed_socket_uids} if allowed_socket_uids is not None else None
+        )
         self._breaker_threshold, self._breaker_cooldown_seconds = max(1, int(breaker_threshold)), max(0.05, float(breaker_cooldown_seconds))
         self._cache_ttl_seconds, self._cache_max_entries = max(0.0, float(cache_ttl_seconds)), max(0, int(cache_max_entries))
         self._timeout_cooldown_seconds = max(0.0, float(timeout_cooldown_seconds))
@@ -380,25 +394,114 @@ class UnidbgPlugin:
     def discover_workers(self) -> list[_WorkerSlot]:
         if not self.config.enabled:
             return []
+        stale_clients: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
         with self._lock:
             if self.config.socket_dir is not None:
-                found = {s.stem: s for s in sorted(self.config.socket_dir.glob("*.sock"))} if self.config.socket_dir.is_dir() else {}
+                if self.config.socket_dir.is_dir() and not os.path.islink(self.config.socket_dir):
+                    found = {
+                        s.stem: s
+                        for s in sorted(self.config.socket_dir.glob("*.sock"))
+                        if is_trusted_uds_socket_path(
+                            s,
+                            explicit=False,
+                            allow_regular_file=True,
+                            allowed_uids=self._allowed_socket_uids,
+                        )
+                    }
+                else:
+                    found = {}
                 for wid, sock in found.items():
-                    self._workers.setdefault(wid, _WorkerSlot(wid, "http://unidbg-worker", sock, self._make_breaker()))
+                    existing = self._workers.get(wid)
+                    if existing is None:
+                        self._workers[wid] = _WorkerSlot(wid, "http://unidbg-worker", sock, self._make_breaker())
+                    elif existing.sock_path != sock and not existing.busy:
+                        if existing._client is not None and not existing._client.is_closed:
+                            stale_clients.append((existing._client, existing._client_loop))
+                        existing.sock_path, existing._client, existing._client_loop = sock, None, None
                 for wid in [w for w, s in self._workers.items() if w not in found and not s.busy]:
-                    self._workers.pop(wid, None)
+                    removed = self._workers.pop(wid, None)
+                    if removed is not None and removed._client is not None and not removed._client.is_closed:
+                        stale_clients.append((removed._client, removed._client_loop))
             elif self.config.url:
-                self._workers.setdefault("http-router", _WorkerSlot("http-router", self.config.url, None, self._make_breaker()))
-            return list(self._workers.values())
+                existing = self._workers.get("http-router")
+                if existing is None:
+                    self._workers["http-router"] = _WorkerSlot("http-router", self.config.url, None, self._make_breaker())
+                elif existing.base_url != self.config.url and not existing.busy:
+                    if existing._client is not None and not existing._client.is_closed:
+                        stale_clients.append((existing._client, existing._client_loop))
+                    existing.base_url, existing._client, existing._client_loop = self.config.url, None, None
+            slots = list(self._workers.values())
+        for old_client, old_loop in stale_clients:
+            schedule_close_async_client(old_client, old_loop, fallback_owner=self.owner_loop)
+        return slots
     def _build_client(self, slot: _WorkerSlot, timeout_seconds: float, *, read_margin: float = 0.0) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(slot.sock_path)) if slot.sock_path is not None else None, base_url=slot.base_url, timeout=_build_httpx_timeout(timeout_seconds, read_margin=read_margin))
+        transport: httpx.AsyncBaseTransport | None = (
+            self._transport_factory(slot)
+            if self._transport_factory is not None
+            else (httpx.AsyncHTTPTransport(uds=str(slot.sock_path)) if slot.sock_path is not None else None)
+        )
+        return httpx.AsyncClient(
+            transport=transport,
+            base_url=slot.base_url,
+            timeout=_build_httpx_timeout(timeout_seconds, read_margin=read_margin),
+        )
+    def _has_custom_build_client(self) -> bool:
+        return "_build_client" in self.__dict__ or type(self)._build_client is not UnidbgPlugin._build_client
+    def _get_client(self, slot: _WorkerSlot) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if slot._client is not None and not slot._client.is_closed and slot._client_loop is loop:
+                return slot._client
+        client = self._build_client(slot, self.config.timeout_seconds, read_margin=CLIENT_TIMEOUT_MARGIN_SECONDS)
+        stale_clients: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
+        with self._lock:
+            if slot._client is not None and not slot._client.is_closed and slot._client_loop is loop:
+                winner = slot._client
+                stale_clients.append((client, loop))
+                client = winner
+            else:
+                if slot._client is not None and not slot._client.is_closed:
+                    stale_clients.append((slot._client, slot._client_loop))
+                slot._client, slot._client_loop = client, loop
+        for old_client, old_loop in stale_clients:
+            schedule_close_async_client(old_client, old_loop, current_loop=loop, fallback_owner=self.owner_loop)
+        return client
+    def _evict_slot_client(self, slot: _WorkerSlot) -> None:
+        old_client: httpx.AsyncClient | None = None
+        old_loop: asyncio.AbstractEventLoop | None = None
+        with self._lock:
+            if slot._client is not None:
+                old_client, old_loop = slot._client, slot._client_loop
+                slot._client = slot._client_loop = None
+        if old_client is not None:
+            schedule_close_async_client(old_client, old_loop, fallback_owner=self.owner_loop)
+    async def _request_slot(
+        self,
+        slot: _WorkerSlot,
+        method: str,
+        path: str,
+        *,
+        timeout_seconds: float,
+        read_margin: float = 0.0,
+        json_body: Mapping[str, Any] | None = None,
+    ) -> httpx.Response:
+        if self._has_custom_build_client():
+            async with self._build_client(slot, timeout_seconds, read_margin=read_margin) as client:
+                if method == "GET":
+                    return await client.get(path)
+                return await client.post(path, json=json_body)
+        client = self._get_client(slot)
+        req_timeout = _build_httpx_timeout(timeout_seconds, read_margin=read_margin)
+        if method == "GET":
+            return await client.get(path, timeout=req_timeout)
+        return await client.post(path, json=json_body, timeout=req_timeout)
     async def _probe_slot_idle(self, slot: _WorkerSlot, timeout_seconds: float) -> bool:
         probe_timeout = min(DEFAULT_ZOMBIE_PROBE_TIMEOUT_SECONDS, max(0.1, float(timeout_seconds)))
         try:
-            async def _get() -> httpx.Response:
-                async with self._build_client(slot, probe_timeout) as client:
-                    return await client.get("/health")
-            resp = await asyncio.wait_for(_get(), timeout=probe_timeout)
+            resp = await asyncio.wait_for(
+                self._request_slot(slot, "GET", "/health", timeout_seconds=probe_timeout),
+                timeout=probe_timeout,
+            )
             if resp.status_code != 200:
                 return False
             try:
@@ -409,6 +512,7 @@ class UnidbgPlugin:
                 return False
             return True
         except Exception:
+            self._evict_slot_client(slot)
             return False
     def _mark_slot_faulted(self, slot: _WorkerSlot, *, cooldown_seconds: float = 0.0, record_breaker: bool = True) -> None:
         if record_breaker:
@@ -517,6 +621,20 @@ class UnidbgPlugin:
     ) -> dict[str, Any]:
         if not self.config.enabled:
             raise ToolInputError("unidbg 插件未启用（需设置 GHIDRA_MCP_UNIDBG_ENABLED=true 并配置 SOCKET_DIR 或 URL）")
+        return await self.owner_loop.hop(
+            self._execute_job_on_owner(
+                spec,
+                sha256=sha256,
+                package_name=package_name,
+                timeout_seconds=timeout_seconds,
+                result_transform=result_transform,
+            )
+        )
+
+    async def _execute_job_on_owner(
+        self, spec: Mapping[str, Any], *, sha256: str | None = None, package_name: str | None = None,
+        timeout_seconds: float | None = None, result_transform: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> dict[str, Any]:
         norm_sha = _normalize_sha256(sha256)
         if (quarantined := self.quarantine.check(norm_sha)) is not None:
             return quarantined
@@ -625,17 +743,26 @@ class UnidbgPlugin:
                 last_worker_ref[:] = [slot.worker_id]
             tracker.update_worker(task_id, slot.worker_id)
             try:
-                async with self._build_client(slot, eff_timeout, read_margin=CLIENT_TIMEOUT_MARGIN_SECONDS) as client:
-                    response = await client.post("/v1/jobs", json=cur_payload)
+                response = await self._request_slot(
+                    slot,
+                    "POST",
+                    "/v1/jobs",
+                    timeout_seconds=eff_timeout,
+                    read_margin=CLIENT_TIMEOUT_MARGIN_SECONDS,
+                    json_body=cur_payload,
+                )
             except asyncio.CancelledError:
+                self._evict_slot_client(slot)
                 self._mark_slot_faulted(slot, cooldown_seconds=self._timeout_cooldown_seconds, record_breaker=False)
                 raise
             except httpx.ReadTimeout:
+                self._evict_slot_client(slot)
                 self._mark_slot_faulted(slot, cooldown_seconds=self._timeout_cooldown_seconds, record_breaker=True)
                 _LOGGER.warning("unidbg worker %s 发生 HTTP ReadTimeout（后台作业可能仍在执行），已进入冷却并要求 /health 探活后复用", slot.worker_id)
                 self._record_job_metrics(elapsed_ms=(ms := _ms()), failed=True)
                 return {"ok": False, "status": "timeout", "worker_id": slot.worker_id, "reason": "emulation_timeout", "timeout_seconds": eff_timeout, "latency_ms": round(ms, 2)}
             except _CRASH_ERRORS as exc:
+                self._evict_slot_client(slot)
                 if can_fb and not used_fb:
                     _audit_unidbg_job(cur_payload, attempt_wall_start, exc=exc, worker_id=slot.worker_id)
                     _record_crash_once(type(exc).__name__)
@@ -650,6 +777,7 @@ class UnidbgPlugin:
                     return verdict
                 raise UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}", worker_id=slot.worker_id) from exc
             except _CONN_ERRORS as exc:
+                self._evict_slot_client(slot)
                 self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 连接失败: %s", slot.worker_id, exc)
@@ -713,6 +841,9 @@ class UnidbgPlugin:
         self._record_job_metrics(elapsed_ms=_ms(), failed=True)
         raise last_error if last_error is not None else UnidbgUnavailableError("当前无可用 unidbg worker")
     async def health_check(self, *, timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS, file_store: Any = None) -> dict[str, Any]:
+        return await self.owner_loop.hop(self._health_check_impl(timeout_seconds=timeout_seconds, file_store=file_store))
+
+    async def _health_check_impl(self, *, timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS, file_store: Any = None) -> dict[str, Any]:
         slots, probe_timeout = self.discover_workers(), max(0.05, min(float(timeout_seconds), MAX_TIMEOUT_SECONDS))
         raw_sid = getattr(file_store, "store_id", None) if file_store is not None else None
         expected_store_id = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
@@ -726,10 +857,10 @@ class UnidbgPlugin:
                 s.last_probe_healthy = True
                 return {"worker_id": s.worker_id, "busy": True, "breaker": s.breaker.status(), "healthy": True, "status": "busy", "reason": "worker_busy_executing_job"}
             try:
-                async def _get() -> httpx.Response:
-                    async with self._build_client(s, probe_timeout) as c:
-                        return await c.get("/health")
-                resp = await asyncio.wait_for(_get(), timeout=probe_timeout)
+                resp = await asyncio.wait_for(
+                    self._request_slot(s, "GET", "/health", timeout_seconds=probe_timeout),
+                    timeout=probe_timeout,
+                )
                 ok = resp.status_code == 200
                 info: dict[str, Any] = {"worker_id": s.worker_id, "busy": False, "breaker": s.breaker.status(), "http_status": resp.status_code, "healthy": ok, "status": "healthy" if ok else "unhealthy"}
                 remote_busy = False
@@ -769,6 +900,7 @@ class UnidbgPlugin:
                             s.needs_health_probe = True
                 return info
             except Exception as exc:
+                self._evict_slot_client(s)
                 return _fail(s, type(exc).__name__)
         results = [it if isinstance(it, dict) else _fail(s, type(it).__name__) for s, it in zip(slots, await asyncio.gather(*(_probe(s) for s in slots), return_exceptions=True))] if slots else []
         snap, healthy = self.stats(), sum(1 for i in results if i.get("healthy") is True)
@@ -788,3 +920,58 @@ class UnidbgPlugin:
             "quarantined_samples": self.quarantine.active_count(), "total_jobs": tj, "failed_jobs": fj, "avg_latency_ms": avg_ms,
         }
     def status_summary(self) -> dict[str, Any]: return self.stats()
+    def reset(self) -> None:
+        stale: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
+        with self._lock:
+            self._result_cache.clear()
+            for slot in self._workers.values():
+                if slot._client is not None and not slot._client.is_closed:
+                    stale.append((slot._client, slot._client_loop))
+                slot._client = slot._client_loop = None
+            self._workers.clear()
+        for c, cl in stale:
+            schedule_close_async_client(c, cl, fallback_owner=self.owner_loop)
+        if self.config.enabled:
+            self.discover_workers()
+    async def aclose(self) -> None:
+        await self.owner_loop.hop(self._aclose_impl())
+    async def _aclose_impl(self) -> None:
+        cur = _running_loop()
+        to_close: list[httpx.AsyncClient] = []
+        cross_loop: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
+        with self._lock:
+            for slot in self._workers.values():
+                client, cloop = slot._client, slot._client_loop
+                slot._client = slot._client_loop = None
+                if client is not None and not client.is_closed:
+                    if cur is None or cloop is None or cloop is cur or cloop.is_closed():
+                        to_close.append(client)
+                    else:
+                        cross_loop.append((client, cloop))
+        for client, cloop in cross_loop:
+            schedule_close_async_client(client, cloop, current_loop=cur, fallback_owner=self.owner_loop)
+        for client in to_close:
+            try:
+                await client.aclose()
+            except Exception:
+                _LOGGER.debug("关闭 unidbg HTTP 客户端失败", exc_info=True)
+    def close(self) -> None:
+        owner, running = self.owner_loop.current_loop, _running_loop()
+        if owner is not None and not owner.is_closed() and owner.is_running():
+            if running is owner:
+                owner.create_task(self._aclose_impl())
+                return
+            try:
+                asyncio.run_coroutine_threadsafe(self._aclose_impl(), owner).result(timeout=5.0)
+                return
+            except Exception:
+                _LOGGER.debug("通过专属事件循环关闭 unidbg HTTP 客户端失败", exc_info=True)
+        if running is not None and running.is_running():
+            running.create_task(self._aclose_impl())
+            return
+        with self._lock:
+            clients = [(s._client, s._client_loop) for s in self._workers.values() if s._client and not s._client.is_closed]
+            for s in self._workers.values():
+                s._client = s._client_loop = None
+        for client, cloop in clients:
+            schedule_close_async_client(client, cloop, fallback_owner=self.owner_loop)

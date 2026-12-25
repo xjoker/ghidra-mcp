@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 import concurrent.futures
 import contextvars
 from dataclasses import dataclass, field
@@ -12,6 +12,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import stat
 import threading
 import time
 from typing import Any, ClassVar, NoReturn, TypeVar
@@ -39,10 +40,15 @@ CLIENT_READ_TIMEOUT_MARGIN_SECONDS = 5.0
 WORKER_MAX_TIMEOUT_MS = 60_000
 _LATENCY_RING_SIZE = 256
 _T = TypeVar("_T")
-_TRANSPORT_ERRORS = (
+_UNSET: Any = object()
+_CONN_ERRORS = (
     httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
-    httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, OSError,
 )
+_CRASH_TRANSPORT_ERRORS = (
+    httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError,
+)
+_TRANSPORT_ERRORS = (*_CONN_ERRORS, *_CRASH_TRANSPORT_ERRORS, OSError)
+_WORKER_CRASH_STATUSES = frozenset({"crash", "segfault", "sigsegv", "worker_crash", "oom"})
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -440,11 +446,150 @@ class TieredCrashQuarantine:
 
 
 def _quarantine_input_key(payload: Mapping[str, Any]) -> str:
-    for field_name in ("sha256", "file_id", "path"):
+    for field_name in ("sha256", "file_id"):
         val = payload.get(field_name)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return val.strip().lower()
+    for field_name in ("path", "wasm_path", "js_path", "target", "binary_path", "so_path"):
+        val = payload.get(field_name)
+        if isinstance(val, str) and val.strip():
+            return os.path.normpath(val.strip())
     return ""
+
+
+def _is_worker_crash_payload(payload: Mapping[str, Any]) -> bool:
+    if payload.get("worker_crashed") is True:
+        return True
+    for key in ("status", "error_type", "error_code", "fault_kind"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip().lower() in _WORKER_CRASH_STATUSES:
+            return True
+    return False
+
+
+def _default_allowed_socket_uids() -> set[int] | None:
+    if os.name != "posix" or not hasattr(os, "geteuid"):
+        return None
+    raw = (os.environ.get("GHIDRA_MCP_UDS_ALLOWED_UIDS") or "").strip()
+    if raw == "*":
+        return None
+    allowed = {int(os.geteuid()), 0}
+    if raw:
+        for token in raw.split(","):
+            tok = token.strip()
+            if tok:
+                try:
+                    allowed.add(int(tok))
+                except ValueError:
+                    continue
+    return allowed
+
+
+def is_trusted_uds_socket_path(
+    sock_path: Path,
+    *,
+    explicit: bool = False,
+    allow_regular_file: bool = True,
+    allowed_uids: set[int] | None = None,
+    check_uid: bool = True,
+) -> bool:
+    """Validate a UDS worker socket path against symlink, world-writable, type, and UID hijacking."""
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return bool(explicit and allow_regular_file)
+    except OSError:
+        return False
+
+    if stat.S_ISLNK(st.st_mode):
+        _LOGGER.warning("拒绝符号链接 UDS worker 套接字: %s", sock_path)
+        return False
+
+    try:
+        parent_st = os.lstat(sock_path.parent)
+    except OSError:
+        return False
+
+    if stat.S_ISLNK(parent_st.st_mode):
+        _LOGGER.warning("拒绝位于符号链接目录下的 UDS worker 套接字: %s", sock_path)
+        return False
+
+    if os.name == "posix":
+        if st.st_mode & stat.S_IWOTH:
+            _LOGGER.warning(
+                "拒绝全局可写 (world-writable) UDS worker 套接字: %s (mode=%04o)",
+                sock_path,
+                stat.S_IMODE(st.st_mode),
+            )
+            return False
+        if (parent_st.st_mode & stat.S_IWOTH) and not (parent_st.st_mode & stat.S_ISVTX):
+            _LOGGER.warning(
+                "拒绝位于非粘滞全局可写目录下的 UDS worker 套接字: %s (dir_mode=%04o)",
+                sock_path,
+                stat.S_IMODE(parent_st.st_mode),
+            )
+            return False
+        if check_uid:
+            eff_uids = allowed_uids if allowed_uids is not None else _default_allowed_socket_uids()
+            if eff_uids is not None and st.st_uid not in eff_uids:
+                _LOGGER.warning(
+                    "拒绝非受信属主 UID (%d) 的 UDS worker 套接字: %s",
+                    st.st_uid,
+                    sock_path,
+                )
+                return False
+
+    if stat.S_ISSOCK(st.st_mode):
+        return True
+    if allow_regular_file and stat.S_ISREG(st.st_mode):
+        return True
+    _LOGGER.warning("拒绝非套接字类型的 UDS worker 路径: %s", sock_path)
+    return False
+
+
+async def _safe_aclose_client(client: httpx.AsyncClient) -> None:
+    try:
+        if not client.is_closed:
+            await client.aclose()
+    except Exception:
+        _LOGGER.debug("异步关闭旧 HTTP 客户端失败", exc_info=True)
+
+
+def schedule_close_async_client(
+    client: httpx.AsyncClient | None,
+    client_loop: asyncio.AbstractEventLoop | None,
+    *,
+    current_loop: asyncio.AbstractEventLoop | None = None,
+    fallback_owner: OwnerEventLoop | None = None,
+) -> None:
+    """Safely close a replaced or evicted httpx.AsyncClient without leaking connection pools."""
+    if client is None or client.is_closed:
+        return
+    running = current_loop if current_loop is not None else _running_loop()
+    if client_loop is not None and not client_loop.is_closed() and client_loop.is_running():
+        if running is client_loop:
+            client_loop.create_task(_safe_aclose_client(client))
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(_safe_aclose_client(client), client_loop)
+            return
+        except Exception:
+            pass
+    if running is not None and not running.is_closed() and running.is_running():
+        running.create_task(_safe_aclose_client(client))
+        return
+    if fallback_owner is not None:
+        owner = fallback_owner.current_loop
+        if owner is not None and not owner.is_closed() and owner.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(_safe_aclose_client(client), owner)
+                return
+            except Exception:
+                pass
+    try:
+        asyncio.run(_safe_aclose_client(client))
+    except Exception:
+        _LOGGER.debug("同步兜底关闭旧 HTTP 客户端失败", exc_info=True)
 
 
 class OwnerEventLoop:
@@ -579,14 +724,30 @@ class BaseUdsWorkerPool:
         breaker_cooldown_seconds: float = DEFAULT_BREAKER_COOLDOWN_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         transport_factory: Callable[[UdsWorkerSlot], httpx.AsyncBaseTransport] | None = None,
-        crash_quarantine: TieredCrashQuarantine | None = None,
+        crash_quarantine: TieredCrashQuarantine | bool | None = _UNSET,
+        allowed_socket_uids: Iterable[int] | None = None,
     ) -> None:
         self.config = config
         self._breaker_threshold = max(1, int(breaker_threshold))
         self._breaker_cooldown_seconds = max(0.05, float(breaker_cooldown_seconds))
         self._clock = clock
         self._transport_factory = transport_factory
-        self.crash_quarantine = crash_quarantine
+        self._allowed_socket_uids: set[int] | None = (
+            {int(u) for u in allowed_socket_uids} if allowed_socket_uids is not None else None
+        )
+        if crash_quarantine is _UNSET or crash_quarantine is True:
+            plugin_env_key = f"GHIDRA_MCP_{getattr(self, 'plugin_name', 'SIDE').upper()}_QUARANTINE_ENABLED"
+            quarantine_enabled = (
+                env_bool("GHIDRA_MCP_CRASH_QUARANTINE_ENABLED", True)
+                and env_bool(plugin_env_key, True)
+            )
+            self.crash_quarantine: TieredCrashQuarantine | None = (
+                TieredCrashQuarantine(clock=self._clock) if quarantine_enabled else None
+            )
+        elif crash_quarantine is False or crash_quarantine is None:
+            self.crash_quarantine = None
+        else:
+            self.crash_quarantine = crash_quarantine
         self._lock = threading.Lock()
         self._workers: dict[str, UdsWorkerSlot] = {}
         self._rr_index = self._total_jobs = self._failed_jobs = self._completed_latency_samples = 0
@@ -624,15 +785,28 @@ class BaseUdsWorkerPool:
     def discover_workers(self) -> list[UdsWorkerSlot]:
         if not self.config.enabled:
             return []
-        if self.config.workers:
-            paths = [Path(p).expanduser() for p in self.config.workers]
-        elif self.config.socket_dir.is_dir():
-            paths = sorted(self.config.socket_dir.glob("worker-*.sock"))
+        explicit = bool(self.config.workers)
+        if explicit:
+            raw_paths = [Path(p).expanduser() for p in self.config.workers]
+        elif self.config.socket_dir.is_dir() and not os.path.islink(self.config.socket_dir):
+            raw_paths = sorted(self.config.socket_dir.glob("worker-*.sock"))
         else:
-            paths = []
+            raw_paths = []
+
+        paths = [
+            sock
+            for sock in raw_paths
+            if is_trusted_uds_socket_path(
+                sock,
+                explicit=explicit,
+                allow_regular_file=True,
+                allowed_uids=self._allowed_socket_uids,
+            )
+        ]
         used: set[str] = set()
         found = {_derive_worker_id(sock, used): sock for sock in paths}
 
+        stale_clients: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
         with self._lock:
             for wid, sock_path in found.items():
                 existing = self._workers.get(wid)
@@ -644,10 +818,28 @@ class BaseUdsWorkerPool:
                     )
                     self._workers[wid] = UdsWorkerSlot(sock_path, wid, breaker)
                 elif existing.socket_path != sock_path and not existing.busy:
+                    if existing._client is not None and not existing._client.is_closed:
+                        stale_clients.append((existing._client, existing._client_loop))
                     existing.socket_path, existing._client, existing._client_loop = sock_path, None, None
             for wid in [w for w, s in self._workers.items() if w not in found and not s.busy]:
-                self._workers.pop(wid, None)
-            return list(self._workers.values())
+                removed = self._workers.pop(wid, None)
+                if removed is not None and removed._client is not None and not removed._client.is_closed:
+                    stale_clients.append((removed._client, removed._client_loop))
+            slots = list(self._workers.values())
+
+        for old_client, old_loop in stale_clients:
+            schedule_close_async_client(old_client, old_loop, fallback_owner=getattr(self, "owner_loop", None))
+        return slots
+
+    def _evict_slot_client(self, slot: UdsWorkerSlot) -> None:
+        old_client: httpx.AsyncClient | None = None
+        old_loop: asyncio.AbstractEventLoop | None = None
+        with self._lock:
+            if slot._client is not None:
+                old_client, old_loop = slot._client, slot._client_loop
+                slot._client = slot._client_loop = None
+        if old_client is not None:
+            schedule_close_async_client(old_client, old_loop, fallback_owner=getattr(self, "owner_loop", None))
 
     def _get_client(self, slot: UdsWorkerSlot) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -663,8 +855,20 @@ class BaseUdsWorkerPool:
             transport=transport, base_url=f"http://{self.plugin_name}-worker",
             timeout=self._build_timeout(self.config.timeout_seconds),
         )
+        stale_clients: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
         with self._lock:
-            slot._client, slot._client_loop = client, loop
+            if slot._client is not None and not slot._client.is_closed and slot._client_loop is loop:
+                winner = slot._client
+                stale_clients.append((client, loop))
+                client = winner
+            else:
+                if slot._client is not None and not slot._client.is_closed:
+                    stale_clients.append((slot._client, slot._client_loop))
+                slot._client, slot._client_loop = client, loop
+        for old_client, old_loop in stale_clients:
+            schedule_close_async_client(
+                old_client, old_loop, current_loop=loop, fallback_owner=getattr(self, "owner_loop", None)
+            )
         return client
 
     async def _acquire_worker(self, *, exclude: set[str], wait_seconds: float) -> UdsWorkerSlot:
@@ -744,15 +948,24 @@ class BaseUdsWorkerPool:
         client_name, wall_start, audit_meta = current_activity_client_name(), time.time(), {}
         result: dict[str, Any] | None = None
         exc_caught: BaseException | None = None
+        crash_recorded_ref: list[bool] = [False]
         try:
             result = await self.owner_loop.hop(
-                self._run_job_on_owner(clean_action, request_body, eff_timeout, client_name, audit_meta)
+                self._run_job_on_owner(
+                    clean_action, request_body, eff_timeout, client_name, audit_meta,
+                    input_key=input_key, crash_recorded_ref=crash_recorded_ref,
+                )
             )
             return result
         except BaseException as exc:
             exc_caught = exc
-            if self.crash_quarantine is not None and isinstance(exc, self.worker_error_cls):
+            if (
+                self.crash_quarantine is not None
+                and isinstance(exc, self.worker_error_cls)
+                and not crash_recorded_ref[0]
+            ):
                 self.crash_quarantine.record_crash(clean_action, input_key)
+                crash_recorded_ref[0] = True
             raise
         finally:
             fallback = f"{self.plugin_name}_error"
@@ -783,7 +996,8 @@ class BaseUdsWorkerPool:
 
     async def _run_job_on_owner(
         self, clean_action: str, request_body: dict[str, Any], eff_timeout: float,
-        client_name: str, audit_meta: dict[str, Any],
+        client_name: str, audit_meta: dict[str, Any], *,
+        input_key: str = "", crash_recorded_ref: list[bool] | None = None,
     ) -> dict[str, Any]:
         req_timeout = self._build_timeout(eff_timeout, request_body["timeout_ms"])
         tracker = get_plugin_activity_tracker()
@@ -794,7 +1008,8 @@ class BaseUdsWorkerPool:
         status, summary, error = "error", "", ""
         try:
             res = await self._dispatch_once_or_failover(
-                clean_action, request_body, eff_timeout, req_timeout, tracker, task_id, audit_meta
+                clean_action, request_body, eff_timeout, req_timeout, tracker, task_id, audit_meta,
+                input_key=input_key, crash_recorded_ref=crash_recorded_ref,
             )
             if isinstance(wid := res.get("worker_id"), str) and wid:
                 tracker.update_worker(task_id, wid)
@@ -816,9 +1031,21 @@ class BaseUdsWorkerPool:
 
     async def _dispatch_once_or_failover(
         self, clean_action: str, request_body: dict[str, Any], eff_timeout: float,
-        req_timeout: httpx.Timeout, tracker: Any, task_id: str, audit_meta: dict[str, Any],
+        req_timeout: httpx.Timeout, tracker: Any, task_id: str, audit_meta: dict[str, Any], *,
+        input_key: str = "", crash_recorded_ref: list[bool] | None = None,
     ) -> dict[str, Any]:
         started, exclude, last_error, retries_left, attempt = self._clock(), set(), None, 1, 0
+
+        def _record_quarantine_crash_once(reason: str | None = None) -> dict[str, Any] | None:
+            if self.crash_quarantine is None:
+                return None
+            if crash_recorded_ref is not None and crash_recorded_ref[0]:
+                return None
+            refusal = self.crash_quarantine.record_crash(clean_action, input_key, reason=reason)
+            if crash_recorded_ref is not None:
+                crash_recorded_ref[0] = True
+            return refusal
+
         while True:
             try:
                 slot = await self._acquire_worker(
@@ -835,21 +1062,35 @@ class BaseUdsWorkerPool:
             try:
                 response = await self._get_client(slot).post("/run", json=request_body, timeout=req_timeout)
             except httpx.ReadTimeout:
+                self._evict_slot_client(slot)
                 elapsed_ms = (self._clock() - started) * 1000.0
                 self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=True)
                 reason = f"{self.plugin_name}_timeout"
+                if input_key:
+                    _record_quarantine_crash_once(reason=reason)
                 return {
                     "ok": False, "status": "timeout", "error": reason, "action": clean_action,
                     "worker_id": slot.worker_id, "reason": reason,
                     "timeout_seconds": eff_timeout, "latency_ms": round(elapsed_ms, 2),
                 }
-            except _TRANSPORT_ERRORS as exc:
+            except _CRASH_TRANSPORT_ERRORS as exc:
+                self._evict_slot_client(slot)
                 self._mark_slot_failure(slot, exclude)
-                _LOGGER.warning("%s worker %s 传输/执行失败: %s", self.display_name, slot.worker_id, exc)
+                _LOGGER.warning("%s worker %s 执行中途崩溃/断连: %s", self.display_name, slot.worker_id, exc)
+                _record_quarantine_crash_once(reason=type(exc).__name__)
                 last_error = self.worker_error_cls(f"{self.display_name} worker 传输失败：{type(exc).__name__}")
-                if retries_left > 0:
+                # Do NOT retry a confirmed mid-execution worker crash on a second worker!
+                break
+            except _TRANSPORT_ERRORS as exc:
+                self._evict_slot_client(slot)
+                self._mark_slot_failure(slot, exclude)
+                _LOGGER.warning("%s worker %s 连接/传输失败: %s", self.display_name, slot.worker_id, exc)
+                last_error = self.worker_error_cls(f"{self.display_name} worker 传输失败：{type(exc).__name__}")
+                if retries_left > 0 and not input_key:
                     retries_left -= 1
                     continue
+                if input_key:
+                    _record_quarantine_crash_once(reason=type(exc).__name__)
                 break
             finally:
                 with self._lock:
@@ -860,10 +1101,17 @@ class BaseUdsWorkerPool:
                 if response.status_code == 429:
                     exclude.add(slot.worker_id)
                     last_error = self.unavailable_error_cls(f"{self.display_name} worker 当前繁忙（HTTP 429）")
-                else:
-                    self._mark_slot_failure(slot, exclude)
-                    _LOGGER.warning("%s worker %s 返回 HTTP %d", self.display_name, slot.worker_id, response.status_code)
-                    last_error = self.worker_error_cls(f"{self.display_name} worker 返回服务端错误 HTTP {response.status_code}")
+                    if retries_left > 0:
+                        retries_left -= 1
+                        continue
+                    break
+                self._mark_slot_failure(slot, exclude)
+                _LOGGER.warning("%s worker %s 返回 HTTP %d", self.display_name, slot.worker_id, response.status_code)
+                last_error = self.worker_error_cls(f"{self.display_name} worker 返回服务端错误 HTTP {response.status_code}")
+                if input_key:
+                    # Record crash immediately and do not burn a second worker on a crashing sample
+                    _record_quarantine_crash_once(reason=f"http_{response.status_code}")
+                    break
                 if retries_left > 0:
                     retries_left -= 1
                     continue
@@ -894,6 +1142,10 @@ class BaseUdsWorkerPool:
             result = {"action": clean_action, "worker_id": slot.worker_id, "latency_ms": round(elapsed_ms, 2), **data}
             is_failed = result.get("ok") is False
             result.setdefault("ok", not is_failed)
+            if _is_worker_crash_payload(result):
+                _record_quarantine_crash_once(
+                    reason=str(result.get("status") or result.get("error_type") or "worker_crash")
+                )
             self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=is_failed)
             return result
 
@@ -1009,13 +1261,18 @@ class BaseUdsWorkerPool:
         await self.owner_loop.hop(self._aclose_impl())
 
     async def _aclose_impl(self) -> None:
-        cur, to_close = _running_loop(), []
+        cur, to_close, cross_loop = _running_loop(), [], []
         with self._lock:
             for slot in self._workers.values():
                 client, cloop = slot._client, slot._client_loop
                 slot._client = slot._client_loop = None
-                if client is not None and not client.is_closed and (cur is None or cloop is None or cloop is cur):
-                    to_close.append(client)
+                if client is not None and not client.is_closed:
+                    if cur is None or cloop is None or cloop is cur or cloop.is_closed():
+                        to_close.append(client)
+                    else:
+                        cross_loop.append((client, cloop))
+        for client, cloop in cross_loop:
+            schedule_close_async_client(client, cloop, current_loop=cur, fallback_owner=getattr(self, "owner_loop", None))
         for client in to_close:
             try:
                 await client.aclose()
@@ -1061,6 +1318,6 @@ __all__ = [
     "DEFAULT_TIMEOUT_SECONDS", "MAX_TIMEOUT_SECONDS", "OwnerEventLoop", "TieredCrashQuarantine",
     "UdsWorkerSlot", "WORKER_HARD_TIMEOUT_GRACE_SECONDS", "WORKER_MAX_TIMEOUT_MS", "WorkerCircuitBreaker",
     "build_httpx_timeout", "env_bool", "env_float", "env_int", "first_list_count",
-    "format_error_prefix", "load_uds_env_common", "load_uds_env_media",
-    "parse_workers_env", "worker_hard_timeout_seconds",
+    "format_error_prefix", "is_trusted_uds_socket_path", "load_uds_env_common", "load_uds_env_media",
+    "parse_workers_env", "schedule_close_async_client", "worker_hard_timeout_seconds",
 ]

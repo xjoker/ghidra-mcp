@@ -214,7 +214,14 @@ def test_pool_opt_in_quarantine_short_circuits_after_crashes(tmp_path: Path) -> 
         _StubConfig(enabled=False, socket_dir=tmp_path, workers=()),
         clock=clock,
     )
-    assert pool_default.crash_quarantine is None
+    assert isinstance(pool_default.crash_quarantine, TieredCrashQuarantine)
+
+    pool_opt_out = _StubPool(
+        _StubConfig(enabled=False, socket_dir=tmp_path, workers=()),
+        clock=clock,
+        crash_quarantine=None,
+    )
+    assert pool_opt_out.crash_quarantine is None
 
     pool = _StubPool(
         _StubConfig(enabled=True, socket_dir=tmp_path, workers=(str(sock),)),

@@ -22,6 +22,7 @@ import httpx
 
 from ._uds_pool import (
     _TRANSPORT_ERRORS, OwnerEventLoop, _compute_p95, _running_loop, _safe_json_dict,
+    schedule_close_async_client,
 )
 from .audit_log import record_sidecar_audit
 from .plugin_activity import (
@@ -488,8 +489,18 @@ class JadxPlugin:
         if self._transport_factory is not None:
             kwargs["transport"] = self._transport_factory(slot)
         client = httpx.AsyncClient(**kwargs)
+        stale_clients: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
         with self._lock:
-            slot._client, slot._client_loop = client, loop
+            if slot._client is not None and not slot._client.is_closed and slot._client_loop is loop:
+                winner = slot._client
+                stale_clients.append((client, loop))
+                client = winner
+            else:
+                if slot._client is not None and not slot._client.is_closed:
+                    stale_clients.append((slot._client, slot._client_loop))
+                slot._client, slot._client_loop = client, loop
+        for old_client, old_loop in stale_clients:
+            schedule_close_async_client(old_client, old_loop, current_loop=loop, fallback_owner=_OWNER)
         return client
 
     def _get_heavy_sem(self, slot: JadxInstanceSlot) -> asyncio.Semaphore:
@@ -508,18 +519,24 @@ class JadxPlugin:
     async def _aclose_impl(self) -> None:
         cur = _running_loop()
         clients: list[httpx.AsyncClient] = []
+        cross_loop: list[tuple[httpx.AsyncClient, asyncio.AbstractEventLoop | None]] = []
         with self._lock:
             tasks = [r.task for r in self._inflight_loads.values() if not r.task.done()]
             self._inflight_loads.clear()
             for s in self._instances:
                 c, cl = s._client, s._client_loop
                 s._client = s._client_loop = None
-                if c is not None and not c.is_closed and (cur is None or cl is None or cl is cur):
-                    clients.append(c)
+                if c is not None and not c.is_closed:
+                    if cur is None or cl is None or cl is cur or cl.is_closed():
+                        clients.append(c)
+                    else:
+                        cross_loop.append((c, cl))
         for t in tasks:
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for c, cl in cross_loop:
+            schedule_close_async_client(c, cl, current_loop=cur, fallback_owner=_OWNER)
         for c in clients:
             try:
                 await c.aclose()

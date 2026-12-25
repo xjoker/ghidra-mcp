@@ -1080,7 +1080,10 @@ public final class HarnessE2ETest {
                 && r.has("deterministic_env_applied"));
         spec = base(arch, lib, "unpack", null, null);
         spec.addProperty("dump_relocated_data", true);
-        spec.addProperty("outbox_dir", lib.getParent().toString());
+        String envOutbox = System.getenv("UNIDBG_OUTBOX_DIR");
+        if (envOutbox != null && !envOutbox.isBlank()) {
+            spec.addProperty("outbox_dir", envOutbox);
+        }
         r = run(h, spec);
         check(tag + "relocation_overlay on unpack", r.has("relocation_overlay")
                 && r.getAsJsonObject("relocation_overlay").get("count").getAsInt() > 0);

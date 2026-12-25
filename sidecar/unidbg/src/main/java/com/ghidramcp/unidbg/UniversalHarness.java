@@ -52,6 +52,7 @@ public class UniversalHarness {
     private static final int MAX_INLINE_DIRTY_BYTES_DEFAULT = 64 * 1024, MAX_INLINE_DIRTY_BYTES_HARD_CAP = 256 * 1024;
     private static final int MAX_DUMP_HEX_BYTES = 4096;
     private static final String DEFAULT_FILES_ROOT = "/files";
+    private static final String DEFAULT_OUTBOX_ROOT = "/outbox";
 
     private static final int[] ARM64_X_REGS = {
             Arm64Const.UC_ARM64_REG_X0, Arm64Const.UC_ARM64_REG_X1, Arm64Const.UC_ARM64_REG_X2, Arm64Const.UC_ARM64_REG_X3,
@@ -105,7 +106,7 @@ public class UniversalHarness {
     private record JobSpec(
             JsonObject spec, File targetFile, String arch, String platform, String profileName,
             Map<String, String> profileVars, File apkFile, String action, String entry,
-            Map<String, JsonElement> rules, boolean autoStub, String outboxDir,
+            Map<String, JsonElement> rules, boolean autoStub, Path outboxRoot, Path outboxDir,
             long timeoutMs, long maxInsns, long initMaxInsns, boolean explicitInitMaxInsns,
             int maxDumpMb, long startNs) {}
 
@@ -118,11 +119,19 @@ public class UniversalHarness {
         if (target == null || target.isBlank()) return errorResponse("invalid_request", "Missing required field: target", startNs);
 
         Path filesRoot = resolveCanonicalRoot();
+        Path outboxRoot = resolveCanonicalOutboxRoot();
         File targetFile, apkFile = null;
+        Path outboxDir;
         try {
             targetFile = validatePathWithinRoot(target, filesRoot, "target").toFile();
             String apkPath = getString(spec, "apk_path", null);
             if (apkPath != null && !apkPath.isBlank()) apkFile = validatePathWithinRoot(apkPath, filesRoot, "apk_path").toFile();
+            String rawOutboxDir = getString(spec, "outbox_dir", null);
+            if (rawOutboxDir == null || rawOutboxDir.isBlank() || DEFAULT_OUTBOX_ROOT.equals(rawOutboxDir.trim())) {
+                outboxDir = outboxRoot;
+            } else {
+                outboxDir = validatePathWithinRoot(rawOutboxDir, outboxRoot, "outbox_dir");
+            }
         } catch (SecurityException | IllegalArgumentException e) {
             return errorResponse("invalid_request", e.getMessage(), startNs);
         }
@@ -155,7 +164,6 @@ public class UniversalHarness {
 
         String entry = getString(spec, "entry", null);
         boolean autoStub = !spec.has("auto_stub") || spec.get("auto_stub").getAsBoolean();
-        String outboxDir = getString(spec, "outbox_dir", System.getenv().getOrDefault("UNIDBG_OUTBOX_DIR", "/outbox"));
         JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : new JsonObject();
         long timeoutMs = clamp(getLong(limits, "timeout_ms", DEFAULT_TIMEOUT_MS), 500L, MAX_TIMEOUT_MS);
         boolean hasMaxInsns = hasNonNull(limits, "max_insns");
@@ -227,7 +235,7 @@ public class UniversalHarness {
         boolean allowAutoFallback = "auto".equals(reqBackend) && !needsUnicorn;
 
         JobSpec job = new JobSpec(spec, targetFile, arch, platform, profileName, profileVars, apkFile, action,
-                entry, extractRules(spec), autoStub, outboxDir, timeoutMs, maxInsns, initMaxInsns, explicitInitMaxInsns, maxDumpMb, startNs);
+                entry, extractRules(spec), autoStub, outboxRoot, outboxDir, timeoutMs, maxInsns, initMaxInsns, explicitInitMaxInsns, maxDumpMb, startNs);
         try {
             return runWithBackend(job, backendChoice);
         } catch (UnsatisfiedLinkError | NoClassDefFoundError | BackendException e) {
@@ -936,11 +944,11 @@ public class UniversalHarness {
                     byte[] dumpBytes = safeReadMemoryPages(emulator.getBackend(), module, dumpAddr, resolveDumpSize(spec, module, dumpAddr, maxDumpBytes));
                     response.addProperty("dump_address", hex(dumpAddr));
                     if (dumpBytes.length == 0) dumpFailed = true;
-                    else writeOutboxDump(response, j.outboxDir(), j.targetFile().getName(), dumpBytes);
+                    else writeOutboxDump(response, j.outboxRoot(), j.outboxDir(), j.targetFile().getName(), dumpBytes);
                 } else {
                     response.addProperty("dump_address", hex(module.base));
                     if ("dump".equals(action) && afterSnapshot.length == 0) dumpFailed = true;
-                    else writeOutboxDump(response, j.outboxDir(), j.targetFile().getName(), afterSnapshot);
+                    else writeOutboxDump(response, j.outboxRoot(), j.outboxDir(), j.targetFile().getName(), afterSnapshot);
                 }
             } else if (captureDirtyForAction && preEntryWritableSnapshots != null && !preEntryWritableSnapshots.isEmpty()) {
                 boolean[] dirtyTruncated = new boolean[1];
@@ -962,7 +970,7 @@ public class UniversalHarness {
                     response.addProperty("dump_status", "empty_or_unmapped");
                     response.addProperty("dump_size", 0);
                 } else {
-                    writeOutboxDump(response, j.outboxDir(), j.targetFile().getName(), dumpBytes);
+                    writeOutboxDump(response, j.outboxRoot(), j.outboxDir(), j.targetFile().getName(), dumpBytes);
                     int hexLen = Math.min(dumpBytes.length, MAX_DUMP_HEX_BYTES);
                     byte[] hexSlice = hexLen == dumpBytes.length ? dumpBytes : Arrays.copyOf(dumpBytes, hexLen);
                     response.addProperty("dump_hex", bytesToHex(hexSlice));
@@ -1411,16 +1419,57 @@ public class UniversalHarness {
         return root;
     }
 
-    private static Path validatePathWithinRoot(String rawPath, Path canonicalRoot, String fieldName) {
-        Path normalized;
-        try { normalized = Paths.get(rawPath).toAbsolutePath().normalize(); }
-        catch (Exception e) { throw new IllegalArgumentException("Invalid path for " + fieldName + ": " + rawPath, e); }
-        Path resolved = normalized;
-        if (Files.exists(normalized)) {
-            try { resolved = normalized.toRealPath(); }
-            catch (IOException e) { throw new SecurityException("Cannot canonicalize " + fieldName + " path: " + e.getMessage()); }
+    static Path resolveCanonicalOutboxRoot() {
+        String rootEnv = System.getenv().getOrDefault("UNIDBG_OUTBOX_DIR", DEFAULT_OUTBOX_ROOT);
+        Path root = Paths.get((rootEnv == null || rootEnv.isBlank()) ? DEFAULT_OUTBOX_ROOT : rootEnv).toAbsolutePath().normalize();
+        if (Files.exists(root)) { try { return root.toRealPath(); } catch (IOException ignored) {} }
+        return root;
+    }
+
+    static Path validatePathWithinRoot(String rawPath, Path canonicalRoot, String fieldName) {
+        if (rawPath == null || rawPath.isBlank()) {
+            throw new IllegalArgumentException("Invalid path for " + fieldName);
         }
-        if (!resolved.startsWith(canonicalRoot)) throw new SecurityException("Path for '" + fieldName + "' escapes allowed files root (" + canonicalRoot + ")");
+        Path parsed;
+        try {
+            parsed = Paths.get(rawPath);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid path for " + fieldName, e);
+        }
+        if (!parsed.isAbsolute()) {
+            throw new SecurityException("Path for '" + fieldName + "' must be absolute within sandbox root");
+        }
+        for (Path part : parsed) {
+            String seg = part.toString();
+            if ("..".equals(seg)) {
+                throw new SecurityException("Path for '" + fieldName + "' escapes allowed sandbox root");
+            }
+        }
+        Path normalized = parsed.toAbsolutePath().normalize();
+        Path resolved = normalized;
+        if (Files.exists(normalized, LinkOption.NOFOLLOW_LINKS) || Files.exists(normalized)) {
+            try {
+                resolved = normalized.toRealPath();
+            } catch (IOException e) {
+                throw new SecurityException("Cannot canonicalize " + fieldName + " path");
+            }
+        } else {
+            Path ancestor = normalized.getParent();
+            while (ancestor != null && !Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS) && !Files.exists(ancestor)) {
+                ancestor = ancestor.getParent();
+            }
+            if (ancestor != null) {
+                try {
+                    Path realAncestor = ancestor.toRealPath();
+                    resolved = realAncestor.resolve(ancestor.relativize(normalized)).normalize();
+                } catch (IOException e) {
+                    throw new SecurityException("Cannot canonicalize " + fieldName + " ancestor path");
+                }
+            }
+        }
+        if (!resolved.startsWith(canonicalRoot)) {
+            throw new SecurityException("Path for '" + fieldName + "' escapes allowed sandbox root");
+        }
         return resolved;
     }
 
@@ -3876,14 +3925,25 @@ public class UniversalHarness {
         if (sb.length() >= 6 && sb.length() <= 256 && out.size() < MAX_EXTRACTED_STRINGS) out.add(sb.toString());
     }
 
-    private static void writeOutboxDump(JsonObject response, String outboxDir, String targetName, byte[] data) throws IOException {
+    static void writeOutboxDump(JsonObject response, Path outboxRoot, Path outboxDir, String targetName, byte[] data) throws IOException {
         if (data == null || data.length == 0) return;
-        Path outDir = Paths.get(outboxDir);
-        Files.createDirectories(outDir);
+        Path effectiveRoot = Files.exists(outboxRoot) ? outboxRoot.toRealPath() : outboxRoot.toAbsolutePath().normalize();
+        Files.createDirectories(effectiveRoot);
+        Path realRoot = effectiveRoot.toRealPath();
+        Files.createDirectories(outboxDir);
+        Path realOutDir = outboxDir.toRealPath();
+        if (!realOutDir.startsWith(realRoot)) {
+            throw new SecurityException("Path for 'outbox_dir' escapes allowed sandbox root");
+        }
         String fileName = UUID.randomUUID().toString().substring(0, 8) + "_" + targetName.replaceAll("[^A-Za-z0-9._-]", "_") + ".dump.bin";
-        Path dumpPath = outDir.resolve(fileName);
-        Files.write(dumpPath, data);
-        response.addProperty("dump_path", dumpPath.toAbsolutePath().toString());
+        Path dumpPath = realOutDir.resolve(fileName).normalize();
+        if (!dumpPath.startsWith(realRoot) || Files.exists(dumpPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw new SecurityException("Dump target path invalid or escapes allowed sandbox root");
+        }
+        Files.write(dumpPath, data, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        Path relPath = realRoot.relativize(dumpPath);
+        String relUnix = relPath.toString().replace('\\', '/');
+        response.addProperty("dump_path", DEFAULT_OUTBOX_ROOT + "/" + relUnix);
         response.addProperty("dump_file", fileName);
         response.addProperty("dump_size", data.length);
         response.addProperty("dump_sha256", sha256Hex(data));

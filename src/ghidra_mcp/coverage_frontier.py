@@ -14,14 +14,16 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import copy
 from dataclasses import dataclass, field
 from enum import StrEnum
+import heapq
 import inspect
 import time
-from typing import Any
+from typing import Any, TypeVar
 
 from .tools.navigation import ToolInputError
 
@@ -55,6 +57,78 @@ _DEFAULT_ARM32_SYM_REGS: tuple[str, ...] = ("r0", "r1", "r2", "r3")
 _SAT_VERDICTS = frozenset({"sat", "satisfiable"})
 _UNSAT_VERDICTS = frozenset({"unsat", "unsatisfiable", "never_taken", "always_taken"})
 _TIMEOUT_VERDICTS = frozenset({"timeout", "timed_out"})
+_BYTE_BITS: tuple[tuple[int, ...], ...] = tuple(
+    tuple(bit for bit in range(8) if byte_val & (1 << bit)) for byte_val in range(256)
+)
+_IntervalItemT = TypeVar("_IntervalItemT")
+
+
+def _build_disjoint_interval_index(
+    raw_intervals: list[tuple[int, int, int, _IntervalItemT]],
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[_IntervalItemT, ...]]:
+    """Build sorted disjoint half-open intervals [start, end) -> item for O(log N) lookup.
+
+    Fast O(N log N) sort + O(N) scan when intervals are already disjoint; falls back to an
+    O(N log N) min-heap sweep-line decomposition when intervals overlap or nest, preferring
+    tighter enclosing spans ``(span_len, -start, order_idx)`` while preserving outer spans
+    outside inner sub-ranges.
+    """
+    if not raw_intervals:
+        return (), (), ()
+    raw_intervals.sort(key=lambda it: (it[0], it[1] - it[0], it[2]))
+
+    has_overlap = False
+    prev_end = -1
+    for start, end, _, _ in raw_intervals:
+        if start < prev_end:
+            has_overlap = True
+            break
+        prev_end = end
+
+    if not has_overlap:
+        return (
+            tuple(it[0] for it in raw_intervals),
+            tuple(it[1] for it in raw_intervals),
+            tuple(it[3] for it in raw_intervals),
+        )
+
+    coords_set: set[int] = set()
+    for start, end, _, _ in raw_intervals:
+        coords_set.add(start)
+        coords_set.add(end)
+    coords = sorted(coords_set)
+
+    n = len(raw_intervals)
+    idx = 0
+    # Heap entries: (span_len, -start, order_idx, end, item)
+    active: list[tuple[int, int, int, int, _IntervalItemT]] = []
+    out_starts: list[int] = []
+    out_ends: list[int] = []
+    out_items: list[_IntervalItemT] = []
+
+    for pos in range(len(coords) - 1):
+        x0 = coords[pos]
+        x1 = coords[pos + 1]
+        if x0 >= x1:
+            continue
+        while idx < n and raw_intervals[idx][0] <= x0:
+            s, e, order, item = raw_intervals[idx]
+            if e > x0:
+                heapq.heappush(active, (e - s, -s, order, e, item))
+            idx += 1
+        while active and active[0][3] <= x0:
+            heapq.heappop(active)
+        if not active:
+            continue
+        winner = active[0][4]
+        if out_items and out_ends[-1] == x0 and out_items[-1] is winner:
+            out_ends[-1] = x1
+        else:
+            out_starts.append(x0)
+            out_ends.append(x1)
+            out_items.append(winner)
+
+    return tuple(out_starts), tuple(out_ends), tuple(out_items)
 
 
 class FunctionCoverageState(StrEnum):
@@ -252,14 +326,46 @@ class StaticProgramMap:
     entry_offsets: tuple[int, ...] = ()
     arch: str = "arm64"
     image_base: int = 0
+    _block_starts: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _block_ends: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _block_items: tuple[StaticBlock, ...] = field(default=(), init=False, repr=False, compare=False)
+    _func_starts: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _func_ends: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _func_items: tuple[StaticFunction, ...] = field(default=(), init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        blk_intervals: list[tuple[int, int, int, StaticBlock]] = []
+        for order, blk in enumerate(self.blocks.values()):
+            if blk.end_offset is not None and blk.end_offset > blk.offset:
+                blk_intervals.append((blk.offset, blk.end_offset, order, blk))
+        b_starts, b_ends, b_items = _build_disjoint_interval_index(blk_intervals)
+        object.__setattr__(self, "_block_starts", b_starts)
+        object.__setattr__(self, "_block_ends", b_ends)
+        object.__setattr__(self, "_block_items", b_items)
+
+        fn_intervals: list[tuple[int, int, int, StaticFunction]] = []
+        fn_order = 0
+        for fn in self.functions.values():
+            if fn.end_offset is not None and fn.end_offset > fn.offset:
+                fn_intervals.append((fn.offset, fn.end_offset, fn_order, fn))
+                fn_order += 1
+            else:
+                for blk in fn.blocks:
+                    end = blk.end_offset if (blk.end_offset is not None and blk.end_offset > blk.offset) else (blk.offset + 1)
+                    fn_intervals.append((blk.offset, end, fn_order, fn))
+                    fn_order += 1
+        f_starts, f_ends, f_items = _build_disjoint_interval_index(fn_intervals)
+        object.__setattr__(self, "_func_starts", f_starts)
+        object.__setattr__(self, "_func_ends", f_ends)
+        object.__setattr__(self, "_func_items", f_items)
 
     def find_block_containing(self, offset: int) -> StaticBlock | None:
         direct = self.blocks.get(offset)
         if direct is not None:
             return direct
-        for blk in self.blocks.values():
-            if blk.contains(offset):
-                return blk
+        idx = bisect_right(self._block_starts, offset) - 1
+        if idx >= 0 and offset < self._block_ends[idx]:
+            return self._block_items[idx]
         return None
 
     def find_function_containing(self, offset: int) -> StaticFunction | None:
@@ -271,9 +377,9 @@ class StaticProgramMap:
             owner = self.functions.get(blk.function_offset)
             if owner is not None:
                 return owner
-        for fn in self.functions.values():
-            if fn.contains(offset):
-                return fn
+        idx = bisect_right(self._func_starts, offset) - 1
+        if idx >= 0 and offset < self._func_ends[idx]:
+            return self._func_items[idx]
         return None
 
     def all_call_adjacency(
@@ -724,6 +830,213 @@ def compute_static_reachable_functions(
     return visited & set(static_map.functions)
 
 
+def _tarjan_scc_reverse_topo(
+    seed_nodes: Iterable[int],
+    adj_get: Callable[[int], Sequence[int]],
+) -> tuple[dict[int, int], list[tuple[int, ...]]]:
+    """Iterative Tarjan SCC returning ``(node_to_scc_id, sccs_in_reverse_topological_order)``."""
+    index_counter = 0
+    indices: dict[int, int] = {}
+    lowlink: dict[int, int] = {}
+    on_stack: set[int] = set()
+    tarjan_stack: list[int] = []
+    call_stack: list[tuple[int, Sequence[int], int]] = []
+    node_to_scc: dict[int, int] = {}
+    sccs: list[tuple[int, ...]] = []
+
+    for root in seed_nodes:
+        if root in indices:
+            continue
+        indices[root] = lowlink[root] = index_counter
+        index_counter += 1
+        tarjan_stack.append(root)
+        on_stack.add(root)
+        call_stack.append((root, adj_get(root), 0))
+
+        while call_stack:
+            v, nbrs, idx = call_stack[-1]
+            if idx < len(nbrs):
+                call_stack[-1] = (v, nbrs, idx + 1)
+                w = nbrs[idx]
+                w_idx = indices.get(w)
+                if w_idx is None:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, adj_get(w), 0))
+                elif w in on_stack and w_idx < lowlink[v]:
+                    lowlink[v] = w_idx
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    scc_id = len(sccs)
+                    comp: list[int] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.remove(w)
+                        node_to_scc[w] = scc_id
+                        comp.append(w)
+                        if w == v:
+                            break
+                    sccs.append(tuple(comp))
+
+    return node_to_scc, sccs
+
+
+class _UnhitReachabilityIndex:
+    """Single-pass SCC condensation + reverse-topological bitmask memoization for unhit reachability."""
+
+    __slots__ = (
+        "_block_nbrs",
+        "_block_node_to_scc",
+        "_block_scc_masks",
+        "_decoded_cache",
+        "_func_node_to_scc",
+        "_func_scc_masks",
+        "_hit_blocks",
+        "_hit_functions",
+        "_real_func_bit",
+        "_real_unhit_funcs",
+        "_static_map",
+    )
+
+    def __init__(
+        self,
+        static_map: StaticProgramMap,
+        hit_blocks: set[int],
+        hit_functions: set[int],
+        call_adj: Mapping[int, set[int]],
+        *,
+        branch_seed_blocks: Iterable[int] = (),
+    ) -> None:
+        self._static_map = static_map
+        self._hit_blocks = hit_blocks
+        self._hit_functions = hit_functions
+        self._real_unhit_funcs: list[int] = [
+            fn_off for fn_off in sorted(static_map.functions) if fn_off not in hit_functions
+        ]
+        self._real_func_bit: dict[int, int] = {
+            fn_off: (1 << idx) for idx, fn_off in enumerate(self._real_unhit_funcs)
+        }
+        self._decoded_cache: dict[int, tuple[int, ...]] = {0: ()}
+
+        func_nodes: set[int] = set(self._real_unhit_funcs)
+        func_nbrs: dict[int, tuple[int, ...]] = {}
+        for src, dsts in call_adj.items():
+            if src in hit_functions:
+                continue
+            func_nodes.add(src)
+            unhit_dsts = tuple(d for d in dsts if d not in hit_functions)
+            if unhit_dsts:
+                func_nbrs[src] = unhit_dsts
+                func_nodes.update(unhit_dsts)
+
+        self._func_node_to_scc, func_sccs = _tarjan_scc_reverse_topo(
+            func_nodes,
+            lambda u: func_nbrs.get(u, ()),
+        )
+        func_scc_masks = [0] * len(func_sccs)
+        for scc_id, comp in enumerate(func_sccs):
+            mask = 0
+            for u in comp:
+                mask |= self._real_func_bit.get(u, 0)
+                for w in func_nbrs.get(u, ()):
+                    child_scc = self._func_node_to_scc[w]
+                    if child_scc != scc_id:
+                        mask |= func_scc_masks[child_scc]
+            func_scc_masks[scc_id] = mask
+        self._func_scc_masks = func_scc_masks
+
+        block_nbrs: dict[int, tuple[int, ...]] = {}
+
+        def _get_block_nbrs(boff: int) -> Sequence[int]:
+            cached = block_nbrs.get(boff)
+            if cached is not None:
+                return cached
+            blk = static_map.blocks.get(boff)
+            if blk is None:
+                block_nbrs[boff] = ()
+                return ()
+            nbrs = tuple(s for s in blk.successors if s not in hit_blocks)
+            block_nbrs[boff] = nbrs
+            return nbrs
+
+        seeds = [b for b in branch_seed_blocks if b not in hit_blocks]
+        self._block_nbrs = block_nbrs
+        self._block_node_to_scc, block_sccs = _tarjan_scc_reverse_topo(seeds, _get_block_nbrs)
+        block_scc_masks = [0] * len(block_sccs)
+        for scc_id, comp in enumerate(block_sccs):
+            mask = 0
+            for boff in comp:
+                blk = static_map.blocks.get(boff)
+                if blk is None:
+                    fn = static_map.find_function_containing(boff)
+                    if fn is not None and fn.offset not in hit_functions:
+                        mask |= self.func_mask(fn.offset)
+                else:
+                    if blk.function_offset not in hit_functions:
+                        mask |= self.func_mask(blk.function_offset)
+                    for callee in blk.callees:
+                        if callee not in hit_functions:
+                            mask |= self.func_mask(callee)
+                    for w in block_nbrs.get(boff, ()):
+                        child_scc = self._block_node_to_scc[w]
+                        if child_scc != scc_id:
+                            mask |= block_scc_masks[child_scc]
+            block_scc_masks[scc_id] = mask
+        self._block_scc_masks = block_scc_masks
+
+    def func_mask(self, fn_off: int) -> int:
+        if fn_off in self._hit_functions:
+            return 0
+        scc_id = self._func_node_to_scc.get(fn_off)
+        if scc_id is not None:
+            return self._func_scc_masks[scc_id]
+        return self._real_func_bit.get(fn_off, 0)
+
+    def decode_mask(self, mask: int) -> tuple[int, ...]:
+        cached = self._decoded_cache.get(mask)
+        if cached is not None:
+            return cached
+        real_funcs = self._real_unhit_funcs
+        if mask.bit_count() <= 64:
+            out_small: list[int] = []
+            m = mask
+            while m:
+                lsb = m & -m
+                out_small.append(real_funcs[lsb.bit_length() - 1])
+                m ^= lsb
+            decoded = tuple(out_small)
+        else:
+            raw = mask.to_bytes((mask.bit_length() + 7) >> 3, "little")
+            decoded = tuple(
+                real_funcs[(byte_idx << 3) + bit]
+                for byte_idx, byte_val in enumerate(raw)
+                if byte_val
+                for bit in _BYTE_BITS[byte_val]
+            )
+        self._decoded_cache[mask] = decoded
+        return decoded
+
+    def downstream_from_func(self, fn_off: int) -> tuple[int, ...]:
+        return self.decode_mask(self.func_mask(fn_off))
+
+    def downstream_from_block(self, start_block: int) -> tuple[int, ...]:
+        if start_block in self._hit_blocks:
+            return ()
+        scc_id = self._block_node_to_scc.get(start_block)
+        if scc_id is not None:
+            return self.decode_mask(self._block_scc_masks[scc_id])
+        return _downstream_unhit_functions_from_block(
+            self._static_map, start_block, self._hit_blocks, self._hit_functions, {}
+        )
+
+
 def _downstream_unhit_functions_from_block(
     static_map: StaticProgramMap,
     start_block: int,
@@ -812,10 +1125,27 @@ def extract_frontiers(
     call_adj = static_map.all_call_adjacency(dynamic_call_edges)
     block_env, func_env = _index_env_blocks_by_site(static_map, env_blocks)
 
+    sorted_hit_blocks = sorted(hit_blocks)
+    branch_seeds: list[int] = []
+    for blk_off in sorted_hit_blocks:
+        blk = static_map.blocks.get(blk_off)
+        if blk is not None:
+            for succ_off in blk.successors:
+                if succ_off not in hit_blocks:
+                    branch_seeds.append(succ_off)
+
+    reach_index = _UnhitReachabilityIndex(
+        static_map,
+        hit_blocks,
+        hit_functions,
+        call_adj,
+        branch_seed_blocks=branch_seeds,
+    )
+
     frontiers_by_id: dict[str, FrontierEdge] = {}
 
     # 1. Block-level branch & callsite frontiers
-    for blk_off in sorted(hit_blocks):
+    for blk_off in sorted_hit_blocks:
         blk = static_map.blocks.get(blk_off)
         if blk is None:
             continue
@@ -827,9 +1157,7 @@ def extract_frontiers(
                 continue
             succ_blk = static_map.blocks.get(succ_off)
             target_fn = succ_blk.function_offset if succ_blk is not None else blk.function_offset
-            downstream = _downstream_unhit_functions_from_block(
-                static_map, succ_off, hit_blocks, hit_functions, call_adj
-            )
+            downstream = reach_index.downstream_from_block(succ_off)
             fid = f"branch:{format_offset(blk_off)}->{format_offset(succ_off)}"
             frontiers_by_id[fid] = FrontierEdge(
                 frontier_id=fid,
@@ -847,9 +1175,7 @@ def extract_frontiers(
         for callee_off in blk.callees:
             if callee_off in hit_functions:
                 continue
-            downstream = _downstream_unhit_functions_from_funcs(
-                static_map, (callee_off,), hit_functions, call_adj
-            )
+            downstream = reach_index.downstream_from_func(callee_off)
             fid = f"callsite:{format_offset(blk_off)}->{format_offset(callee_off)}"
             frontiers_by_id[fid] = FrontierEdge(
                 frontier_id=fid,
@@ -884,9 +1210,7 @@ def extract_frontiers(
         for callee_off in fn.callees:
             if callee_off in block_callees or callee_off in hit_functions:
                 continue
-            downstream = _downstream_unhit_functions_from_funcs(
-                static_map, (callee_off,), hit_functions, call_adj
-            )
+            downstream = reach_index.downstream_from_func(callee_off)
             fid = f"callsite:{format_offset(src_blk_off)}->{format_offset(callee_off)}"
             if fid in frontiers_by_id:
                 continue
@@ -939,16 +1263,19 @@ def propagate_env_blocks(
             blocked.setdefault(fn_off, []).extend(frontier.env_blocks)
 
     # Also handle env_blocks whose caller_offset maps directly into an unhit function
+    unhit_env_sites: list[tuple[int, EnvBlockEvent]] = []
     for ev in env_blocks:
         if ev.caller_offset is None:
             continue
         fn = static_map.find_function_containing(ev.caller_offset)
         if fn is None or fn.offset in hit_functions:
             continue
-        for fn_off in _downstream_unhit_functions_from_funcs(
-            static_map, (fn.offset,), hit_functions, call_adj
-        ):
-            blocked.setdefault(fn_off, []).append(ev)
+        unhit_env_sites.append((fn.offset, ev))
+    if unhit_env_sites:
+        reach_idx = _UnhitReachabilityIndex(static_map, set(), hit_functions, call_adj)
+        for fn_seed, ev in unhit_env_sites:
+            for fn_off in reach_idx.downstream_from_func(fn_seed):
+                blocked.setdefault(fn_off, []).append(ev)
 
     return {fn_off: _dedup_env_blocks(evs) for fn_off, evs in blocked.items() if evs}
 
@@ -1416,11 +1743,31 @@ async def run_coverage_frontier_probe(
     stage1_spec["coverage_include_init"] = cfg.coverage_include_init
     if seed_inputs:
         stage1_spec["inputs"] = seed_inputs
+    rem_stage1_ms = max(50.0, _remaining_ms())
     limits = dict(stage1_spec["limits"]) if isinstance(stage1_spec.get("limits"), Mapping) else {}
-    limits["timeout_ms"] = min(int(limits.get("timeout_ms", cfg.total_budget_ms)), cfg.total_budget_ms)
+    stage1_timeout_ms = max(
+        500,
+        int(min(limits.get("timeout_ms", cfg.total_budget_ms), cfg.total_budget_ms, rem_stage1_ms)),
+    )
+    limits["timeout_ms"] = stage1_timeout_ms
     stage1_spec["limits"] = limits
 
-    stage1_resp = await _invoke_maybe_async(unidbg_runner, stage1_spec)
+    stage1_timed_out = False
+    try:
+        stage1_resp = await asyncio.wait_for(
+            _invoke_maybe_async(unidbg_runner, stage1_spec),
+            timeout=max(0.05, rem_stage1_ms / 1000.0),
+        )
+    except TimeoutError:
+        stage1_timed_out = True
+        stage1_resp = {
+            "ok": False,
+            "status": "timeout",
+            "error": "stage1_coverage_probe_timeout",
+            "hit_block_offsets": [],
+            "env_blocks": [],
+        }
+
     if not isinstance(stage1_resp, Mapping):
         return CoverageFrontierReport(
             ok=False,
@@ -1445,7 +1792,7 @@ async def run_coverage_frontier_probe(
             replay_hit_block_offsets=(),
             env_blocks=_dedup_env_blocks(all_env_blocks),
             unidbg_telemetry=telemetry,
-            budget_exhausted=False,
+            budget_exhausted=stage1_timed_out,
             elapsed_ms=(clock() - start_ts) * 1000.0,
             error=stage1_err,
         )
@@ -1455,7 +1802,7 @@ async def run_coverage_frontier_probe(
     trigger_witnesses: dict[int, dict[str, Any]] = {}
     solve_attempts: list[SymExecSolveAttempt] = []
     attempted_frontier_ids: set[str] = set()
-    budget_exhausted = False
+    budget_exhausted = stage1_timed_out
 
     sym_arch = _symexec_arch(str(base_spec.get("arch") or static_map.arch or "arm64"))
     sym_regs = _default_symbolic_regs(sym_arch)
@@ -1471,10 +1818,12 @@ async def run_coverage_frontier_probe(
 
     while True:
         current_hits = initial_hits | confirmed_replay_hits
-        frontiers = extract_frontiers(
+        dedup_round_env = _dedup_env_blocks(all_env_blocks)
+        frontiers = await asyncio.to_thread(
+            extract_frontiers,
             static_map,
             current_hits,
-            env_blocks=_dedup_env_blocks(all_env_blocks),
+            env_blocks=dedup_round_env,
             dynamic_call_edges=dyn_edges,
         )
         candidate_frontiers = [
@@ -1618,7 +1967,16 @@ async def run_coverage_frontier_probe(
                 replay_spec["limits"] = rlim
 
                 try:
-                    replay_resp = await _invoke_maybe_async(unidbg_runner, replay_spec)
+                    replay_resp = await asyncio.wait_for(
+                        _invoke_maybe_async(unidbg_runner, replay_spec),
+                        timeout=max(0.05, rem_after_solve / 1000.0),
+                    )
+                except TimeoutError:
+                    attempt.replay_confirmed = False
+                    attempt.reason = "replay_timeout_exceeded"
+                    budget_exhausted = True
+                    solve_attempts.append(attempt)
+                    break
                 except Exception as exc:  # noqa: BLE001
                     attempt.replay_confirmed = False
                     attempt.reason = f"replay_error:{type(exc).__name__}"
@@ -1676,23 +2034,28 @@ async def run_coverage_frontier_probe(
 
     final_hits = initial_hits | confirmed_replay_hits
     dedup_env = _dedup_env_blocks(all_env_blocks)
-    final_frontiers = extract_frontiers(
-        static_map,
-        final_hits,
-        env_blocks=dedup_env,
-        dynamic_call_edges=dyn_edges,
-    )
-    classifications, counts = classify_functions(
-        static_map,
-        initial_hit_blocks=initial_hits,
-        replay_hit_blocks=confirmed_replay_hits,
-        frontiers=final_frontiers,
-        solve_attempts=solve_attempts,
-        env_blocks=dedup_env,
-        dynamic_call_edges=dyn_edges,
-        trigger_witnesses=trigger_witnesses,
-        budget_was_exhausted=budget_exhausted,
-    )
+
+    def _finalize_graph() -> tuple[list[FrontierEdge], dict[int, FunctionClassification], dict[str, int]]:
+        f_list = extract_frontiers(
+            static_map,
+            final_hits,
+            env_blocks=dedup_env,
+            dynamic_call_edges=dyn_edges,
+        )
+        cls_map, summary = classify_functions(
+            static_map,
+            initial_hit_blocks=initial_hits,
+            replay_hit_blocks=confirmed_replay_hits,
+            frontiers=f_list,
+            solve_attempts=solve_attempts,
+            env_blocks=dedup_env,
+            dynamic_call_edges=dyn_edges,
+            trigger_witnesses=trigger_witnesses,
+            budget_was_exhausted=budget_exhausted,
+        )
+        return f_list, cls_map, summary
+
+    final_frontiers, classifications, counts = await asyncio.to_thread(_finalize_graph)
     return CoverageFrontierReport(
         ok=stage1_ok,
         status=stage1_status,

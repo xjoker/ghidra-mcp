@@ -1,26 +1,35 @@
 """Persistent, thread-safe, reversible patch journal for concurrent-safe write-back.
 
 Stores per-program operation logs under ``<workspace_storage>/patch_journals/<program_id>.json``
-using atomic writes (temp file + fsync + ``os.replace``), with an automatic in-memory fallback
-when the workspace does not expose a storage directory (e.g., lightweight unit test mocks).
+using atomic writes (temp file + fsync + ``os.replace`` + parent dir fsync), with an automatic
+in-memory fallback when the workspace does not expose a storage directory (e.g., lightweight
+unit test mocks).
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 from typing import Any
 import uuid
+
+from .runtime import WorkspaceError
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _GLOBAL_LOCK = threading.RLock()
 _DISK_JOURNALS: dict[str, PatchJournal] = {}
 _MEMORY_JOURNALS: dict[int, PatchJournal] = {}
+
+
+class PatchJournalError(WorkspaceError):
+    """Raised when a persisted patch journal is unreadable, corrupt, or has an unresolved pending write."""
 
 
 def _sanitize_program_id(program_id: str) -> str:
@@ -44,6 +53,16 @@ def resolve_journal_dir(workspace: Any | None) -> Path | None:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _fsync_directory(directory: Path) -> None:
+    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    with suppress(OSError):
+        fd = os.open(str(directory), open_flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 class PatchJournal:
@@ -76,25 +95,62 @@ class PatchJournal:
             return None
         return self._dir / f"{_sanitize_program_id(program_id)}.json"
 
+    def _quarantine_copy(self, path: Path) -> None:
+        if self._dir is None:
+            return
+        existing = list(self._dir.glob(f"{path.name}.corrupt.*"))
+        if existing:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = self._dir / f"{path.name}.corrupt.{stamp}.{uuid.uuid4().hex[:8]}"
+        with suppress(OSError):
+            shutil.copy2(path, backup)
+
     def _load_locked(self, program_id: str) -> dict[str, dict[str, Any]]:
         path = self._file_path(program_id)
         if path is None:
             return self._memory.setdefault(program_id, {})
-        if not path.is_file():
-            return {}
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
+        except UnicodeDecodeError as exc:
+            self._quarantine_copy(path)
+            raise PatchJournalError(
+                f"补丁日志已损坏（UTF-8 解码失败），已保留副本并拒绝覆盖回滚历史：program_id={program_id}"
+            ) from exc
+        except OSError as exc:
+            raise PatchJournalError(
+                f"无法读取补丁日志（{type(exc).__name__}），拒绝在未读取历史记录时继续写入：program_id={program_id}"
+            ) from exc
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            self._quarantine_copy(path)
+            raise PatchJournalError(
+                f"补丁日志 JSON 格式损坏，已保留隔离副本并拒绝覆盖回滚历史：program_id={program_id}"
+            ) from exc
         if not isinstance(raw, dict):
-            return {}
-        records = raw.get("operations")
-        if isinstance(records, dict):
-            return {
-                str(k): dict(v)
-                for k, v in records.items()
-                if isinstance(v, dict)
-            }
+            self._quarantine_copy(path)
+            raise PatchJournalError(
+                f"补丁日志顶层结构无效（期望 JSON 对象），已保留隔离副本并拒绝覆盖：program_id={program_id}"
+            )
+        if "operations" in raw:
+            records = raw.get("operations")
+            if not isinstance(records, dict):
+                self._quarantine_copy(path)
+                raise PatchJournalError(
+                    f"补丁日志 operations 字段结构无效，已保留隔离副本并拒绝覆盖：program_id={program_id}"
+                )
+            parsed: dict[str, dict[str, Any]] = {}
+            for k, v in records.items():
+                if not isinstance(v, dict):
+                    self._quarantine_copy(path)
+                    raise PatchJournalError(
+                        f"补丁日志操作记录项无效，已保留隔离副本并拒绝覆盖：program_id={program_id}"
+                    )
+                parsed[str(k)] = dict(v)
+            return parsed
         # Support flat dict keyed directly by op_id if present.
         return {
             str(k): dict(v)
@@ -122,12 +178,11 @@ class PatchJournal:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, path)
+            _fsync_directory(path.parent)
         finally:
             if tmp_path.exists():
-                try:
+                with suppress(OSError):
                     tmp_path.unlink()
-                except OSError:
-                    pass
 
     def record_operation(
         self,
@@ -141,14 +196,18 @@ class PatchJournal:
         memory_patches: list[dict[str, Any]] | None = None,
         renamed_symbols: list[dict[str, Any]] | None = None,
         op_id: str | None = None,
+        status: str = "applied",
     ) -> dict[str, Any]:
-        """Persist a new applied patch operation and return the stored record."""
+        """Persist a patch operation (``pending`` or ``applied``) and return the stored record."""
 
+        if status not in {"pending", "applied"}:
+            raise ValueError(f"Unsupported patch operation status: {status!r}")
         resolved_op_id = op_id or uuid.uuid4().hex
         record: dict[str, Any] = {
             "op_id": resolved_op_id,
             "action": str(action),
             "plan_hash": str(plan_hash),
+            "status": status,
             "created_at": _utc_now_iso(),
             "generation_before": int(generation_before),
             "generation_after": int(generation_after),
@@ -162,6 +221,65 @@ class PatchJournal:
             records[resolved_op_id] = record
             self._save_locked(program_id, records)
         return dict(record)
+
+    def mark_applied(
+        self,
+        program_id: str,
+        op_id: str,
+        *,
+        generation_after: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Transition a ``pending`` operation to ``applied`` after database save succeeds."""
+
+        with self._lock:
+            records = self._load_locked(program_id)
+            rec = records.get(op_id)
+            if rec is None:
+                return None
+            rec = dict(rec)
+            rec["status"] = "applied"
+            rec["applied_at"] = _utc_now_iso()
+            if generation_after is not None:
+                rec["generation_after"] = int(generation_after)
+            records[op_id] = rec
+            self._save_locked(program_id, records)
+            return dict(rec)
+
+    def abort_pending(self, program_id: str, op_id: str) -> bool:
+        """Remove an uncommitted ``pending`` operation when the in-process transaction rolled back."""
+
+        with self._lock:
+            records = self._load_locked(program_id)
+            rec = records.get(op_id)
+            if rec is None or rec.get("status") != "pending":
+                return False
+            del records[op_id]
+            self._save_locked(program_id, records)
+            return True
+
+    def find_unresolved_pending(self, program_id: str) -> list[dict[str, Any]]:
+        """Return all non-reverted ``pending`` operations for ``program_id``."""
+
+        with self._lock:
+            records = self._load_locked(program_id)
+            items = [
+                dict(rec)
+                for rec in records.values()
+                if not rec.get("reverted", False) and rec.get("status") == "pending"
+            ]
+        items.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("op_id") or "")))
+        return items
+
+    def ensure_no_unresolved_pending(self, program_id: str) -> None:
+        """Refuse new mutations if an interrupted ``pending`` patch record has not been reverted."""
+
+        pending = self.find_unresolved_pending(program_id)
+        if pending:
+            ids = ", ".join(str(item.get("op_id") or "?") for item in pending[:5])
+            raise PatchJournalError(
+                f"程序 {program_id} 存在未完成的 pending 补丁日志（op_id={ids}），"
+                "为保护原始字节不被覆盖，请先调用 revert_patch 回滚该 op_id 后再提交新补丁"
+            )
 
     def get_operation(self, program_id: str, op_id: str) -> dict[str, Any] | None:
         """Fetch a single operation record by ``op_id``, or ``None`` if absent."""
@@ -189,14 +307,18 @@ class PatchJournal:
     def find_applied_by_plan_hash(
         self, program_id: str, plan_hash: str
     ) -> dict[str, Any] | None:
-        """Return an active (non-reverted) operation matching ``plan_hash``, if any."""
+        """Return an active (non-reverted, applied) operation matching ``plan_hash``, if any."""
 
         if not plan_hash:
             return None
         with self._lock:
             records = self._load_locked(program_id)
             for rec in records.values():
-                if rec.get("plan_hash") == plan_hash and not rec.get("reverted", False):
+                if (
+                    rec.get("plan_hash") == plan_hash
+                    and not rec.get("reverted", False)
+                    and rec.get("status", "applied") == "applied"
+                ):
                     return dict(rec)
         return None
 
@@ -210,20 +332,46 @@ class PatchJournal:
                 return None
             rec = dict(rec)
             rec["reverted"] = True
+            rec["status"] = "reverted"
             rec["reverted_at"] = _utc_now_iso()
             records[op_id] = rec
             self._save_locked(program_id, records)
             return dict(rec)
 
     def has_applied_deobfuscation(self, program_id: str) -> bool:
-        """Return True if at least one non-reverted deobfuscation patch is active."""
+        """Return True if at least one non-reverted applied deobfuscation patch is active."""
 
         with self._lock:
             records = self._load_locked(program_id)
             return any(
-                rec.get("action") == "apply_deobfuscation" and not rec.get("reverted", False)
+                rec.get("action") == "apply_deobfuscation"
+                and not rec.get("reverted", False)
+                and rec.get("status", "applied") == "applied"
                 for rec in records.values()
             )
+
+    def delete_program(self, program_id: str) -> tuple[list[str], int]:
+        """Remove all journal and quarantine files for ``program_id`` (called on program deletion)."""
+
+        removed: list[str] = []
+        freed = 0
+        with self._lock:
+            self._memory.pop(program_id, None)
+            path = self._file_path(program_id)
+            if path is None or self._dir is None or not self._dir.is_dir():
+                return removed, freed
+            targets = [path, *sorted(self._dir.glob(f"{path.name}.corrupt.*"), key=lambda p: p.name)]
+            for cand in targets:
+                try:
+                    if not cand.exists() and not cand.is_symlink():
+                        continue
+                    size = 0 if cand.is_symlink() else cand.stat().st_size
+                    cand.unlink(missing_ok=True)
+                except OSError:
+                    continue
+                removed.append(f"patch_journals/{cand.name}")
+                freed += size
+        return removed, freed
 
 
 def get_patch_journal(workspace: Any | None) -> PatchJournal:
@@ -255,3 +403,9 @@ def get_patch_journal(workspace: Any | None) -> PatchJournal:
                     pass
             _MEMORY_JOURNALS[ws_key] = existing_mem
         return existing_mem
+
+
+def delete_program_journal(workspace: Any | None, program_id: str) -> tuple[list[str], int]:
+    """Delete persisted and in-memory patch journal state for ``program_id``."""
+
+    return get_patch_journal(workspace).delete_program(program_id)

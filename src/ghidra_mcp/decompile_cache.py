@@ -13,6 +13,8 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from typing import Any
+import weakref
 import zlib
 
 try:
@@ -26,7 +28,7 @@ _MAX_THREAD_CONNS = 4
 _MAX_INITIALIZED_DBS = 4096
 _NONE_MAX_INSTRUCTIONS = -1
 
-_SCHEMA_SQL = """
+_ENTRIES_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS entries (
     entry_point TEXT NOT NULL,
     max_instructions INT NOT NULL,
@@ -39,11 +41,60 @@ CREATE TABLE IF NOT EXISTS entries (
 )
 """
 
+_META_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    int_value INT NOT NULL
+)
+"""
+
 _THREAD_LOCAL = threading.local()
 _WRITE_LOCKS_GUARD = threading.Lock()
 _WRITE_LOCKS: dict[str, threading.Lock] = {}
 _INITIALIZED_DBS_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[tuple[int, int]] = set()
+_DISK_BUDGETS_LOCK = threading.Lock()
+_DISK_BUDGETS: dict[str, weakref.ReferenceType[Any]] = {}
+
+
+def register_disk_cache_budget(root_dir: Path | None, budget: Any | None) -> None:
+    """将工作区目录关联到 DiskCacheBudget，使磁盘反编译缓存读写自动更新 LRU 访问时间。"""
+
+    if root_dir is None:
+        return
+    try:
+        key = str(root_dir.resolve())
+    except OSError:
+        key = str(root_dir)
+    with _DISK_BUDGETS_LOCK:
+        if budget is None:
+            _DISK_BUDGETS.pop(key, None)
+            return
+        try:
+            _DISK_BUDGETS[key] = weakref.ref(budget)
+        except TypeError:
+            pass
+        if len(_DISK_BUDGETS) > 256:
+            dead = [k for k, ref in _DISK_BUDGETS.items() if ref() is None]
+            for k in dead:
+                _DISK_BUDGETS.pop(k, None)
+
+
+def _touch_disk_budget(db_path: Path, disk_budget: Any | None = None) -> None:
+    budget = disk_budget
+    if budget is None:
+        try:
+            parent_key = str(db_path.parent.resolve())
+        except OSError:
+            parent_key = str(db_path.parent)
+        with _DISK_BUDGETS_LOCK:
+            ref = _DISK_BUDGETS.get(parent_key)
+            budget = ref() if ref is not None else None
+    if budget is not None and callable(touch := getattr(budget, "touch", None)):
+        try:
+            touch(db_path)
+        except Exception:
+            pass
 
 
 def decompile_cache_path(index_path: Path) -> Path:
@@ -59,6 +110,10 @@ def decompile_cache_path(index_path: Path) -> Path:
 
 def _normalize_max_instructions(max_instructions: int | None) -> int:
     return _NONE_MAX_INSTRUCTIONS if max_instructions is None else int(max_instructions)
+
+
+def _is_valid_generation(generation: object) -> bool:
+    return isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0
 
 
 def _write_lock_for(path_key: str) -> threading.Lock:
@@ -98,7 +153,8 @@ def _ensure_schema(conn: sqlite3.Connection, st: os.stat_result) -> None:
                 return
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
-    conn.execute(_SCHEMA_SQL)
+    conn.execute(_ENTRIES_SCHEMA_SQL)
+    conn.execute(_META_SCHEMA_SQL)
     conn.commit()
     with _INITIALIZED_DBS_LOCK:
         if len(_INITIALIZED_DBS) >= _MAX_INITIALIZED_DBS:
@@ -155,6 +211,22 @@ def _get_connection(db_path: Path, *, create: bool) -> sqlite3.Connection | None
     return conn
 
 
+def _read_meta_state(conn: sqlite3.Connection) -> tuple[int | None, int, int]:
+    """返回 `(last_generation, epoch, invalidated)`；旧版无 `meta` 表时安全返回默认值。"""
+
+    try:
+        rows = conn.execute(
+            "SELECT key, int_value FROM meta WHERE key IN ('last_generation', 'epoch', 'invalidated')"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return None, 0, 0
+    mapping: dict[str, int] = {}
+    for k, val in rows:
+        if isinstance(k, str) and isinstance(val, int) and not isinstance(val, bool):
+            mapping[k] = val
+    return mapping.get("last_generation"), mapping.get("epoch", 0), mapping.get("invalidated", 0)
+
+
 def _compress(c_text: str) -> tuple[bytes, str]:
     raw = c_text.encode("utf-8")
     if _zstd is not None:
@@ -182,6 +254,54 @@ def _decompress(payload: bytes, codec: str) -> str | None:
     return None
 
 
+def invalidate_decompile_cache(db_path: Path | None) -> bool:
+    """清空指定程序的磁盘反编译缓存并递进持久化 epoch（防止跨进程重启返回陈旧伪代码）。"""
+
+    if db_path is None:
+        return False
+    try:
+        if not db_path.is_file():
+            return False
+        path_key = str(db_path)
+        with _write_lock_for(path_key):
+            conn = _get_connection(db_path, create=True)
+            if conn is None:
+                return False
+            _, epoch, _ = _read_meta_state(conn)
+            conn.execute("DELETE FROM entries")
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
+                (("epoch", epoch + 1), ("invalidated", 1)),
+            )
+            conn.commit()
+        return True
+    except Exception:
+        _LOGGER.debug("失效磁盘反编译缓存失败 (%s)", db_path, exc_info=True)
+        return False
+
+
+def _purge_on_generation_regression(db_path: Path, incoming_gen: int) -> None:
+    """当进程重启导致内存中 `generation` 回退（小于磁盘记录代次）或存在未清理失效标记时清空陈旧缓存。"""
+
+    path_key = str(db_path)
+    with _write_lock_for(path_key):
+        conn = _get_connection(db_path, create=True)
+        if conn is None:
+            return
+        last_gen, epoch, invalidated = _read_meta_state(conn)
+        if invalidated or (last_gen is not None and incoming_gen < last_gen):
+            conn.execute("DELETE FROM entries")
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
+                (
+                    ("epoch", epoch + 1),
+                    ("last_generation", incoming_gen),
+                    ("invalidated", 0),
+                ),
+            )
+            conn.commit()
+
+
 def get_cached_decompile(
     db_path: Path,
     *,
@@ -189,12 +309,20 @@ def get_cached_decompile(
     max_instructions: int | None,
     objc_resolved: bool,
     generation: int,
+    disk_budget: Any | None = None,
 ) -> str | None:
     """从磁盘缓存读取反编译 C 文本；不存在、代次不匹配或发生任何错误时返回 None。"""
 
+    if not _is_valid_generation(generation):
+        return None
+    req_gen = int(generation)
     try:
         conn = _get_connection(db_path, create=False)
         if conn is None:
+            return None
+        last_gen, _, invalidated = _read_meta_state(conn)
+        if invalidated or (last_gen is not None and req_gen < last_gen):
+            _purge_on_generation_regression(db_path, req_gen)
             return None
         row = conn.execute(
             """
@@ -211,11 +339,19 @@ def get_cached_decompile(
         if row is None:
             return None
         stored_gen, payload, codec = row
-        if not (isinstance(stored_gen, int) and not isinstance(stored_gen, bool) and stored_gen == int(generation)):
+        if not (isinstance(stored_gen, int) and not isinstance(stored_gen, bool)):
+            return None
+        if stored_gen > req_gen:
+            _purge_on_generation_regression(db_path, req_gen)
+            return None
+        if stored_gen != req_gen:
             return None
         if not isinstance(payload, (bytes, bytearray, memoryview)) or not isinstance(codec, str):
             return None
-        return _decompress(bytes(payload), codec)
+        text = _decompress(bytes(payload), codec)
+        if text is not None:
+            _touch_disk_budget(db_path, disk_budget)
+        return text
     except Exception:
         _LOGGER.debug("读取磁盘反编译缓存失败 (%s)", db_path, exc_info=True)
         return None
@@ -229,9 +365,13 @@ def put_cached_decompile(
     objc_resolved: bool,
     generation: int,
     c_text: str,
+    disk_budget: Any | None = None,
 ) -> None:
     """将反编译 C 文本压缩写入磁盘缓存；任何 SQLite/IO 错误均静默忽略。"""
 
+    if not _is_valid_generation(generation):
+        return
+    req_gen = int(generation)
     try:
         payload, codec = _compress(c_text)
         path_key = str(db_path)
@@ -239,6 +379,12 @@ def put_cached_decompile(
             conn = _get_connection(db_path, create=True)
             if conn is None:
                 return
+            last_gen, epoch, invalidated = _read_meta_state(conn)
+            if invalidated or (last_gen is not None and req_gen < last_gen):
+                conn.execute("DELETE FROM entries")
+                epoch += 1
+            elif last_gen is None or req_gen > last_gen:
+                conn.execute("DELETE FROM entries WHERE generation < ?", (req_gen,))
             conn.execute(
                 """
                 INSERT OR REPLACE INTO entries (
@@ -255,12 +401,21 @@ def put_cached_decompile(
                     str(entry_point),
                     _normalize_max_instructions(max_instructions),
                     1 if objc_resolved else 0,
-                    int(generation),
+                    req_gen,
                     sqlite3.Binary(payload),
                     codec,
                     time.time(),
                 ),
             )
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
+                (
+                    ("epoch", epoch),
+                    ("last_generation", req_gen),
+                    ("invalidated", 0),
+                ),
+            )
             conn.commit()
+        _touch_disk_budget(db_path, disk_budget)
     except Exception:
         _LOGGER.debug("写入磁盘反编译缓存失败 (%s)", db_path, exc_info=True)

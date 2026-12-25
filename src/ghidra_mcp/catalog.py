@@ -1,5 +1,6 @@
 """内部能力目录与公开 <=8 工具 AI-Native 门面的唯一装配入口。"""
 from __future__ import annotations
+from functools import partial
 from collections.abc import Callable
 import importlib
 import inspect
@@ -9,7 +10,7 @@ from .facade import build_facade_registry
 from .files import FileTransfer
 from .registry import ToolRegistry
 from .runtime import ProgramWorkspace
-from .server import InternalToolRunner
+from .server import InternalToolRunner, _on_worker, current_ghidra_executor
 from .tools.analysis import register_analysis_tools
 from .tools.android import register_android_tools
 from .tools.binary import register_binary_tools
@@ -103,7 +104,7 @@ def build_internal_registry(
     triage_plugin: Any | None = None, unidbg_plugin: Any | None = None, jadx_plugin: Any | None = None,
     symexec_plugin: Any | None = None, dotnet_plugin: DotNetPlugin | None = None,
     wasm_plugin: Any | None = None, js_plugin: Any | None = None, program_locks: Any | None = None,
-    feedback_store: Any | None = None,
+    feedback_store: Any | None = None, runner_ref: list[InternalToolRunner | None] | None = None,
 ) -> ToolRegistry:
     registry = ToolRegistry(enabled_groups=(), max_default_tools=None)
     register_program_tools(registry, workspace, analysis_jobs, submit_analysis, transfer, triage_plugin=triage_plugin)
@@ -119,10 +120,23 @@ def build_internal_registry(
     register_triage_tools(registry, workspace, analysis_jobs, triage_plugin=triage_plugin)
     if _plugin_active(unidbg_plugin):
         po = registry.get("program_open")
+
+        async def _open_program_gated(**open_kwargs: Any) -> Any:
+            if po is None:
+                return None
+            bound_runner = runner_ref[0] if runner_ref else None
+            if bound_runner is not None:
+                return await bound_runner.run_async("program_open", open_kwargs)
+            if (active_exec := current_ghidra_executor()) is not None:
+                return await active_exec.run(po.handler, **open_kwargs)
+            import asyncio
+
+            return await asyncio.to_thread(_on_worker(partial(po.handler, **open_kwargs)))
+
         register_unidbg_plugin_tools(
             registry, workspace, unidbg_plugin,
             file_store=transfer.store,
-            program_open=po.handler if po is not None else None,
+            program_open=_open_program_gated if po is not None else None,
             program_locks=program_locks,
             symexec_plugin=symexec_plugin if _plugin_active(symexec_plugin) else None,
         )
@@ -141,12 +155,20 @@ def build_default_registry(
     wasm_plugin: Any | None = None, js_plugin: Any | None = None, program_locks: Any | None = None,
     feedback_store: Any | None = None,
 ) -> ToolRegistry:
+    runner_ref: list[InternalToolRunner | None] = [None]
     internal_registry = build_internal_registry(
         workspace, analysis_jobs, submit_analysis, transfer,
         triage_plugin=triage_plugin, unidbg_plugin=unidbg_plugin, jadx_plugin=jadx_plugin, symexec_plugin=symexec_plugin,
         dotnet_plugin=dotnet_plugin, wasm_plugin=wasm_plugin, js_plugin=js_plugin, program_locks=program_locks,
+        runner_ref=runner_ref,
     )
-    runner = InternalToolRunner(internal_registry, program_locks=program_locks, program_guard=getattr(analysis_jobs, "ensure_idle", None))
+    runner = InternalToolRunner(
+        internal_registry,
+        program_locks=program_locks,
+        program_guard=getattr(analysis_jobs, "ensure_idle", None),
+        workspace=workspace,
+    )
+    runner_ref[0] = runner
     triage_enabled = bool(triage_plugin is not None and getattr(triage_plugin, "enabled", False))
     analyze_active = any((
         _plugin_active(jadx_plugin), _plugin_active(symexec_plugin),

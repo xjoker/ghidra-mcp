@@ -623,7 +623,11 @@ def test_service_health_exposes_git_sha_from_env_and_default_unknown(
             assert resp.status_code == 200
             assert resp.json()["git_sha"] == "d9c8c21abcdef"
 
-            verbose_resp = client.get("/health?verbose=1")
+            assert client.get("/health?verbose=1").status_code == 401
+            verbose_resp = client.get(
+                "/health?verbose=1",
+                headers={"Authorization": "Bearer test-token-0123456789012345678901"},
+            )
             assert verbose_resp.status_code == 200
             assert verbose_resp.json()["git_sha"] == "d9c8c21abcdef"
             assert "caches" in verbose_resp.json()

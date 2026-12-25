@@ -23,7 +23,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterable, Iterator
 from uuid import uuid4
 
-from . import analyzers, dyld, memory_cache, observability, search_index, swift_demangler
+from . import analyzers, decompile_cache, dyld, memory_cache, observability, search_index, swift_demangler
 from .analyzers import AnalysisPlan
 from .cache_policy import BoundedArtifactCache, CacheLimits, DiskCacheBudget, GlobalDecompilerPool
 from .concurrency import ProgramLocks
@@ -53,7 +53,7 @@ _PROGRAM_ID_PREFIX = re.compile(r"[0-9a-f]{8,31}")
 _DYLD_COMPONENT_OPTIONS = ("-loader-libobjc", "-loader-constData", "-loader-textStubs", "-loader-readOnlyData")
 RAW_BINARY_LOADER, _RAW_BINARY_BASE_ARG = "BinaryLoader", "-loader-baseAddr"
 _PROGRAM_INFO_OPTIONS = ("Executable Format", "Executable MD5", "Executable SHA256", "Created With Ghidra Version", "Date Created")
-_SIDECAR_SUFFIXES = (".mcp_index.sqlite3", ".mcp_mem.bin", ".mcp_xrefs.bin", ".mcp_seeds.json")
+_SIDECAR_SUFFIXES = (".mcp_index.sqlite3", ".mcp_decomp.sqlite3", ".mcp_mem.bin", ".mcp_xrefs.bin", ".mcp_seeds.json")
 _JVM_SIGTERM_FORWARDER: list[Any] = []
 SIGTERM_NOT_HANDLED: Any = object()
 
@@ -1073,6 +1073,7 @@ class ProgramWorkspace:
             self._start_program_reaper()
         self._artifact_cache = BoundedArtifactCache(max_bytes=limits.artifact_cache_max_mb * 1024 * 1024, idle_seconds=limits.artifact_idle_seconds)
         self.disk_cache_budget = DiskCacheBudget(self.project_location, max_bytes=limits.disk_index_max_gb * 1024**3, min_free_bytes=limits.disk_min_free_gb * 1024**3)
+        decompile_cache.register_disk_cache_budget(self.project_location, self.disk_cache_budget)
         self._objc_metadata_cache: dict[str, _CachedObjcMetadata] = {}
         self._memory_mirrors: dict[str, memory_cache.MemoryMirror] = {}
         self._objc_resolve_skipped: set[str] = set()
@@ -1131,18 +1132,33 @@ class ProgramWorkspace:
             interval = min(60.0, max(5.0, self._program_idle_seconds / 4.0)) if interval_seconds is None else max(0.05, float(interval_seconds))
 
             def _loop() -> None:
-                while not self._program_reaper_stop.wait(interval):
+                try:
+                    ensure_context_class_loader()
+                except Exception:
+                    pass
+                try:
+                    while not self._program_reaper_stop.wait(interval):
+                        try:
+                            self.reap_idle_programs()
+                        except Exception:
+                            _LOGGER.warning("后台空闲程序回收扫描异常", exc_info=True)
+                finally:
                     try:
-                        self.reap_idle_programs()
+                        _detach_current_thread_from_jvm()
                     except Exception:
-                        _LOGGER.warning("后台空闲程序回收扫描异常", exc_info=True)
+                        pass
 
             self._program_reaper = threading.Thread(target=_loop, name="ghidra-mcp-program-reaper", daemon=True)
             self._program_reaper.start()
 
-    def _stop_program_reaper(self) -> None:
+    def _stop_program_reaper(self, *, timeout: float = 5.0) -> None:
         if (stop_event := getattr(self, "_program_reaper_stop", None)) is not None:
             stop_event.set()
+        with self._lock:
+            reaper = getattr(self, "_program_reaper", None)
+            self._program_reaper = None
+        if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
+            reaper.join(timeout=max(0.0, float(timeout)))
 
     def _is_analysis_running(self, program_id: str) -> bool:
         if (check := self._is_analysis_active) is None:
@@ -1173,9 +1189,19 @@ class ProgramWorkspace:
         _LOGGER.info("内存治理：已驱逐空闲/LRU 程序会话 %s（下次访问将自动恢复）", program_id)
         return True
 
-    def _evict_candidates(self, candidates: list[tuple[float, str]], *, limit: int | None = None, cutoff: float | None = None, label: str) -> int:
+    def _evict_candidates(
+        self,
+        candidates: list[tuple[float, str]],
+        *,
+        limit: int | None = None,
+        cutoff: float | None = None,
+        label: str,
+        respect_stop: bool = False,
+    ) -> int:
         evicted = 0
         for _, pid in candidates:
+            if respect_stop and self._program_reaper_stop.is_set():
+                break
             if limit is not None and evicted >= limit:
                 break
             if cutoff is not None:
@@ -1205,7 +1231,7 @@ class ProgramWorkspace:
         cutoff = (monotonic() if now is None else now) - self._program_idle_seconds
         with self._lock:
             cands = sorted(((r.last_used, pid) for pid, r in self._programs.items() if r.last_used <= cutoff), key=lambda x: x[0])
-        return self._evict_candidates(cands, cutoff=cutoff, label="空闲回收")
+        return self._evict_candidates(cands, cutoff=cutoff, label="空闲回收", respect_stop=True)
 
     def _enter_context_with_lock_retry(
         self, context_factory: Callable[[], Any], *, project_location: Path | None, project_name: str, project_key: tuple[str, str]
@@ -1711,6 +1737,11 @@ class ProgramWorkspace:
                         continue
                     removed_paths.append(entry.name)
                     freed_bytes += size
+            from .patch_journal import delete_program_journal
+
+            journal_paths, journal_bytes = delete_program_journal(self, resolved_id)
+            removed_paths.extend(journal_paths)
+            freed_bytes += journal_bytes
             with self._lock:
                 self._explicitly_closed.discard(resolved_id)
                 self._clear_program_state_locked(resolved_id)
@@ -1806,6 +1837,15 @@ class ProgramWorkspace:
 
     def search_index_path(self, program_id: str) -> Path | None:
         return self._sidecar_path(program_id, ".mcp_index.sqlite3")
+
+    def decompile_cache_path(self, program_id: str) -> Path | None:
+        return self._sidecar_path(program_id, ".mcp_decomp.sqlite3")
+
+    def invalidate_decompile_cache(self, program_id: str) -> None:
+        program_id = self._resolve_open_id(program_id)
+        self._artifact_cache.clear_prefix(program_id, "decompile:")
+        if (decomp_path := self.decompile_cache_path(program_id)) is not None:
+            decompile_cache.invalidate_decompile_cache(decomp_path)
 
     def memory_mirror_path(self, program_id: str) -> Path | None:
         return self._sidecar_path(program_id, ".mcp_mem.bin")
@@ -2116,12 +2156,13 @@ class ProgramWorkspace:
         preserve_decompilers: bool = False, preserve_decompile_cache: bool = False, dispose_decompilers: bool = False,
     ) -> None:
         program_id = self.resolve_program_id(program_id, include_restorable=True)
+        api = self.get(program_id)
         if dispose_decompilers:
             self._dispose_decompilers(program_id)
         elif not preserve_decompilers:
             self._flush_decompilers(program_id)
         if not preserve_decompile_cache:
-            self._artifact_cache.clear_prefix(program_id, "decompile:")
+            self.invalidate_decompile_cache(program_id)
         for key in ("strings_index", "symbols_index", "functions_index", "memory_blocks_bytes"):
             self._artifact_cache.pop_key((program_id, key))
         if not preserve_search_index:
@@ -2129,7 +2170,7 @@ class ProgramWorkspace:
         if not preserve_memory_mirror:
             self._artifact_cache.clear_prefix(program_id, "const_prop_index:")
             self.invalidate_memory_mirror(program_id)
-        self.runtime.save(self.get(program_id))
+        self.runtime.save(api)
 
     def save_after_rename(self, program_id: str, *, address: str, old_name: str, new_name: str, is_function: bool) -> None:
         program_id = self.resolve_program_id(program_id, include_restorable=True)
@@ -2141,10 +2182,11 @@ class ProgramWorkspace:
 
     def analyze(self, program_id: str, *, plan: AnalysisPlan | None = None) -> None:
         program_id = self.resolve_program_id(program_id, include_restorable=True)
+        program = self.get(program_id).getCurrentProgram()
         self._invalidate_objc_caches(program_id, refresh_objc_state=False)
+        self.invalidate_decompile_cache(program_id)
         self.invalidate_search_index(program_id)
         self.invalidate_xref_cache(program_id)
-        program = self.get(program_id).getCurrentProgram()
         if plan is not None:
             self.runtime.analyze(program, plan=plan, mirror_bin_path=self.memory_mirror_path(program_id), xref_cache_path=self.xref_cache_path(program_id))
         else:

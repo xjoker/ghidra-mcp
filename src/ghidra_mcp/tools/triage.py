@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import inspect
 import re
 import threading
@@ -17,6 +17,7 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace, WorkspaceError
 from ..security import ImportSite
 from ..security_rules import CATEGORIES, DENY_ATTACH_RULE, SEVERITIES, denoise_finding
+from ..server import run_in_ghidra_executor
 from .android import _memory_image, _read_elf
 from .binary import _DYLD_COMPONENT_FORMAT, _location_json, _open_macho_header
 from .listing import _open_xref_cache, _resolve_xref_cache_path
@@ -442,32 +443,61 @@ def _build_exports_map(program: Any) -> dict[str, tuple[str, str | None, str]] |
                 exports.setdefault(sn, (addr_txt, fn_name, sn))
     return exports
 
+@contextmanager
+def _try_hold_sibling_read(program_locks: Any | None, program_id: str) -> Iterator[bool]:
+    """尝试非阻塞获取兄弟会话读锁，避免在 GhidraToolExecutor 内阻塞饥饿写锁持有者。"""
+
+    if program_locks is None or not callable(hold_read := getattr(program_locks, "hold_read", None)):
+        yield True
+        return
+    is_write_held = getattr(program_locks, "is_write_held", None)
+    if callable(is_write_held) and bool(is_write_held(program_id)):
+        yield False
+        return
+    try:
+        params = inspect.signature(hold_read).parameters
+        accepts_timeout = "timeout" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_timeout = False
+    try:
+        ctx = hold_read(program_id, timeout=0.0) if accepts_timeout else hold_read(program_id)
+        with ctx:
+            yield True
+    except TimeoutError:
+        yield False
+
+
 def _export_lookup(workspace: ProgramWorkspace, exports_by_sibling: dict[str, dict[str, tuple[str, str | None, str]]] | None = None, *, program_locks: Any | None = None) -> Any:
-    hold_read = getattr(program_locks, "hold_read", None)
     def lookup(sibling: Sibling, variants: tuple[str, ...]) -> tuple[str, str | None, str] | None:
         if exports_by_sibling is not None and sibling.program_id in exports_by_sibling:
             exp = exports_by_sibling[sibling.program_id]
             return next((exp[v] for v in variants if v in exp), None)
-        with (hold_read(sibling.program_id) if callable(hold_read) else nullcontext()):
-            try:
-                program = workspace.get(sibling.program_id).getCurrentProgram()
-            except (WorkspaceError, KeyError):
+        with _try_hold_sibling_read(program_locks, sibling.program_id) as acquired:
+            if not acquired:
                 return None
-            table = program.getSymbolTable()
-            for v in variants:
-                for sym in table.getGlobalSymbols(v):
-                    addr = sym.getAddress()
-                    if not sym.isExternal() and sym.isExternalEntryPoint() and addr is not None and addr.isMemoryAddress():
-                        fn = program.getFunctionManager().getFunctionAt(addr)
-                        return str(addr), (None if fn is None else str(fn.getName())), str(sym.getName())
-        return None
+
+            def _scan_global_symbols() -> tuple[str, str | None, str] | None:
+                try:
+                    program = workspace.get(sibling.program_id).getCurrentProgram()
+                except (WorkspaceError, KeyError):
+                    return None
+                table = program.getSymbolTable()
+                for v in variants:
+                    for sym in table.getGlobalSymbols(v):
+                        addr = sym.getAddress()
+                        if not sym.isExternal() and sym.isExternalEntryPoint() and addr is not None and addr.isMemoryAddress():
+                            fn = program.getFunctionManager().getFunctionAt(addr)
+                            return str(addr), (None if fn is None else str(fn.getName())), str(sym.getName())
+                return None
+
+            return run_in_ghidra_executor(_scan_global_symbols)
     return lookup
 
 def _siblings(workspace: ProgramWorkspace, analysis_jobs: Any, program_id: str, *, arch: str | None = None) -> tuple[dict[str, Any], list[Sibling], list[dict[str, Any]], dict[str, dict[str, tuple[str, str | None, str]]]]:
     source = workspace.source_of(program_id) or {}
     if source.get("member") is None:
         raise ToolInputError("该程序不是从压缩包成员打开的；用 program_open(file_id=<IPA 或 APK>, member=...) 分别打开主程序与它的框架或 .so，它们才属于同一组")
-    hold_read = getattr(getattr(analysis_jobs, "program_locks", None), "hold_read", None)
+    program_locks = getattr(analysis_jobs, "program_locks", None)
     ca = getattr(workspace, "cached_artifact", None)
     ready, busy, exports_by_sib = [], [], {}
     for item in workspace.list_open(str(source["file_id"])):
@@ -477,19 +507,28 @@ def _siblings(workspace: ProgramWorkspace, analysis_jobs: Any, program_id: str, 
         if analysis_jobs.active_job_for(sid) is not None:
             busy.append({"program_id": sid, "member": member})
             continue
-        with (hold_read(sid) if callable(hold_read) else nullcontext()):
-            if analysis_jobs.active_job_for(sid) is not None:
+        with _try_hold_sibling_read(program_locks, sid) as acquired:
+            if not acquired or analysis_jobs.active_job_for(sid) is not None:
                 busy.append({"program_id": sid, "member": member})
                 continue
-            try:
-                program = workspace.get(sid).getCurrentProgram()
-            except (WorkspaceError, KeyError):
+
+            def _inspect_sibling(target_sid: str = sid, target_member: str = member) -> tuple[Sibling | None, dict[str, tuple[str, str | None, str]] | None]:
+                try:
+                    program = workspace.get(target_sid).getCurrentProgram()
+                except (WorkspaceError, KeyError):
+                    return None, None
+                sib_obj = Sibling(target_sid, target_member, crossbinary.sibling_identifiers(target_member, _soname(program)), _arch(program))
+                exp_map: dict[str, tuple[str, str | None, str]] | None = None
+                if crossbinary.same_arch(sib_obj, arch) and callable(getattr(program.getSymbolTable(), "getExternalEntryPointIterator", None)):
+                    exp_map = ca(target_sid, "exports_map", lambda p=program: _build_exports_map(p)) if callable(ca) else _build_exports_map(program)
+                return sib_obj, exp_map
+
+            sib, exp = run_in_ghidra_executor(_inspect_sibling)
+            if sib is None:
                 continue
-            sib = Sibling(sid, member, crossbinary.sibling_identifiers(member, _soname(program)), _arch(program))
             ready.append(sib)
-            if crossbinary.same_arch(sib, arch) and callable(getattr(program.getSymbolTable(), "getExternalEntryPointIterator", None)):
-                if (exp := ca(sid, "exports_map", lambda p=program: _build_exports_map(p)) if callable(ca) else _build_exports_map(program)) is not None:
-                    exports_by_sib[sid] = exp
+            if exp is not None:
+                exports_by_sib[sid] = exp
     return source, ready, busy, exports_by_sib
 
 def _load_memory_image(program: Any, *, workspace: ProgramWorkspace, program_id: str) -> Any:
@@ -526,17 +565,22 @@ def register_triage_tools(registry: ToolRegistry, workspace: ProgramWorkspace, a
         with (hold_read(program_id) if callable(hold_read) else nullcontext()):
             if callable(ei):
                 ei(program_id)
-            program = workspace.get(program_id).getCurrentProgram()
-            fmt, arch = _format_of(program), _arch(program)
-            for loc in _imports(program):
-                row = _location_json(loc)
-                if wanted is not None and not wanted & set(crossbinary.name_variants(str(row["name"]))):
-                    continue
-                if len(entries) >= scan_cap:
-                    truncated = True
-                    break
-                entries.append(ImportEntry(str(row["name"]), str(row["library"]), row["address"] or row["external_address"]))
-            linked = _linked_libraries(program, fmt)
+
+            def _scan_primary_imports() -> tuple[str, str, list[str]]:
+                nonlocal truncated
+                program = workspace.get(program_id).getCurrentProgram()
+                p_fmt, p_arch = _format_of(program), _arch(program)
+                for loc in _imports(program):
+                    row = _location_json(loc)
+                    if wanted is not None and not wanted & set(crossbinary.name_variants(str(row["name"]))):
+                        continue
+                    if len(entries) >= scan_cap:
+                        truncated = True
+                        break
+                    entries.append(ImportEntry(str(row["name"]), str(row["library"]), row["address"] or row["external_address"]))
+                return p_fmt, p_arch, _linked_libraries(program, p_fmt)
+
+            fmt, arch, linked = run_in_ghidra_executor(_scan_primary_imports)
         source, siblings, busy, exports_by_sib = _siblings(workspace, analysis_jobs, program_id, arch=arch)
         resolutions = crossbinary.resolve_imports(entries, siblings, _export_lookup(workspace, exports_by_sib, program_locks=program_locks), frozenset(filter(None, map(crossbinary.library_key, linked))), arch)
         resolved, unresolved = [r for r in resolutions if r.matches], [r.name for r in resolutions if not r.matches]
@@ -554,6 +598,8 @@ def register_triage_tools(registry: ToolRegistry, workspace: ProgramWorkspace, a
             "names_not_imported": sorted(n for n in (wanted or ()) if n not in known),
             "linked_libraries_not_open": [lib for lib in linked if not _is_system_library(lib) and crossbinary.library_key(lib) not in covered],
         }
+
+    imports_resolve._orchestrates_own_locks = True  # type: ignore[attr-defined]
 
     def _promote_deny_attach(program: Any, hit: security.Hit) -> security.Hit:
         if hit.rule_id != "anti_debug.ptrace" or hit.handle is None or not _is_deny_attach(program, hit.handle):

@@ -282,9 +282,15 @@ def register_program_tools(
         return info
 
     def program_close(program_id: str) -> dict[str, str]:
-        with analysis_jobs.reserve_close(program_id):
-            workspace.close(program_id)
-        return {"closed": program_id}
+        resolved_id = program_id
+        if isinstance(program_id, str) and program_id.strip() and callable(resolver := getattr(workspace, "resolve_program_id", None)):
+            try:
+                resolved_id = str(resolver(program_id.strip(), include_restorable=False))
+            except TypeError:
+                resolved_id = str(resolver(program_id.strip()))
+        with analysis_jobs.reserve_close(resolved_id):
+            workspace.close(resolved_id)
+        return {"closed": resolved_id}
 
     def program_delete(program_id: str, force: bool = False) -> dict[str, Any]:
         if not isinstance(program_id, str) or not program_id.strip():

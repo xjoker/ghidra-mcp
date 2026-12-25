@@ -343,25 +343,29 @@ def register_reverse_tools(registry: ToolRegistry, workspace: ProgramWorkspace, 
             name = _export_name(str(workspace.get(program_id).getCurrentProgram().getName()), format)
             stored = transfer.store.add_export(name, lambda s: s.write(text.encode()))
             return {**stored.to_json(), "objc": stats, "preview": preview(text)}
-        program, monitor = workspace.get(program_id).getCurrentProgram(), _timeout_monitor(timeout_seconds)
+        program = workspace.get(program_id).getCurrentProgram()
         if format == "gzf":
             _save(program_id, preserve_search_index=True, preserve_memory_mirror=True, preserve_decompilers=True, preserve_decompile_cache=True)
+        monitor = _timeout_monitor(timeout_seconds)
+        try:
+            def write(stream: BinaryIO) -> None:
+                with tempfile.TemporaryDirectory(prefix="ghidra-mcp-export-") as scratch:
+                    target = Path(scratch) / "export.c"
+                    if format == "gzf":
+                        produced = _export_gzf(program, target, monitor)
+                    elif format == "binary":
+                        produced = _export_original(program, target, monitor)
+                    else:
+                        produced = _export_c(program, target, monitor, header=format == "header")
+                    if monitor.isCancelled():
+                        raise RuntimeError(f"导出超过 {timeout_seconds} 秒被取消")
+                    with produced.open("rb") as src:
+                        shutil.copyfileobj(src, stream)
 
-        def write(stream: BinaryIO) -> None:
-            with tempfile.TemporaryDirectory(prefix="ghidra-mcp-export-") as scratch:
-                target = Path(scratch) / "export.c"
-                if format == "gzf":
-                    produced = _export_gzf(program, target, monitor)
-                elif format == "binary":
-                    produced = _export_original(program, target, monitor)
-                else:
-                    produced = _export_c(program, target, monitor, header=format == "header")
-                if monitor.isCancelled():
-                    raise RuntimeError(f"导出超过 {timeout_seconds} 秒被取消")
-                with produced.open("rb") as src:
-                    shutil.copyfileobj(src, stream)
-
-        return transfer.store.add_export(_export_name(str(program.getName()), format), write).to_json()
+            return transfer.store.add_export(_export_name(str(program.getName()), format), write).to_json()
+        finally:
+            if callable(cancel := getattr(monitor, "cancel", None)):
+                cancel()
 
     patch_ann = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
     export_ann = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)

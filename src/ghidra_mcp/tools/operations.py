@@ -1,9 +1,10 @@
 """搜索、分析和分类写入工具。"""
+from pathlib import Path
 from typing import Any, Callable, Literal
 
 from mcp.types import ToolAnnotations
 
-from .. import analyzers as profiles, memory_cache, search_index
+from .. import analyzers as profiles, decompile_cache, memory_cache, search_index
 from ..analysis_jobs import ProgramBusyError
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
@@ -694,8 +695,22 @@ def register_operation_tools(
     def data_type_apply(program_id: str, address: str, path: str) -> dict[str, object]:
         api = workspace.get(program_id)
         program, resolved, value = api.getCurrentProgram(), _address(api, address), _data_type(api.getCurrentProgram(), path)
-        with program_transaction(program, "Apply data type", persist=lambda: _save_with_options(program_id, preserve_search_index=True, preserve_memory_mirror=True)):
+
+        def _persist_data_type() -> None:
+            _save_with_options(
+                program_id,
+                preserve_search_index=True,
+                preserve_memory_mirror=True,
+                preserve_decompile_cache=False,
+            )
+            if callable(idx_fn := getattr(workspace, "search_index_path", None)):
+                idx_path = idx_fn(program_id)
+                if isinstance(idx_path, Path):
+                    decompile_cache.invalidate_decompile_cache(decompile_cache.decompile_cache_path(idx_path))
+
+        with program_transaction(program, "Apply data type", persist=_persist_data_type):
             data = program.getListing().createData(resolved, value)
+        search_index.bump_program_generation(program_id)
         return {"address": str(data.getAddress()), "length": int(data.getLength()), "data_type": str(data.getDataType())}
 
     def function_tag_update(program_id: str, address: str, action: str, name: str) -> dict[str, object]:

@@ -108,12 +108,27 @@ class GlobalDecompilerPool:
                 return
             self._stop_event.clear()
             def _loop() -> None:
-                while not self._stop_event.wait(interval_seconds):
-                    self.reap_expired()
+                try:
+                    from .runtime import ensure_context_class_loader
+                    ensure_context_class_loader()
+                except Exception:
+                    pass
+                try:
+                    while not self._stop_event.wait(interval_seconds):
+                        self.reap_expired()
+                finally:
+                    with suppress(Exception):
+                        from .runtime import _detach_current_thread_from_jvm
+                        _detach_current_thread_from_jvm()
             self._reaper = threading.Thread(target=_loop, name="ghidra-mcp-decompiler-reaper", daemon=True)
             self._reaper.start()
-    def stop_reaper(self) -> None:
+    def stop_reaper(self, *, timeout: float = 5.0) -> None:
         self._stop_event.set()
+        with self._lock:
+            reaper = self._reaper
+            self._reaper = None
+        if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
+            reaper.join(timeout=max(0.0, float(timeout)))
     def _safe_dispose(self, instances: Iterable[Any]) -> None:
         for decompiler in instances:
             try:

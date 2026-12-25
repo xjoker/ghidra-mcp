@@ -1,7 +1,7 @@
 """函数、符号和注释的事务写工具。"""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import re
 import threading
 from typing import Any
@@ -1131,6 +1131,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             return {"dry_run": True, "planned_refs": planned_refs, "planned_logical_edges": planned_logical, **classification, "plan_hash": plan_hash, "current_generation": current_generation, **provenance}
 
         journal = get_patch_journal(workspace)
+        journal.ensure_no_unresolved_pending(program_id)
         if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
             return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
 
@@ -1144,11 +1145,21 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         op_id, provisional_generation = uuid.uuid4().hex, current_generation + 1
 
         def _persist_deobf() -> None:
-            journal.record_operation(program_id, action="apply_deobfuscation", plan_hash=plan_hash, generation_before=current_generation, generation_after=provisional_generation, added_refs=records, op_id=op_id)
+            journal.record_operation(
+                program_id,
+                action="apply_deobfuscation",
+                plan_hash=plan_hash,
+                generation_before=current_generation,
+                generation_after=provisional_generation,
+                added_refs=records,
+                op_id=op_id,
+                status="pending",
+            )
             try:
                 _save_program(workspace, program_id, preserve_search_index=True, preserve_memory_mirror=True)
             except BaseException:
-                _call(journal, "mark_reverted", program_id, op_id)
+                with suppress(Exception):
+                    journal.mark_reverted(program_id, op_id)
                 raise
             _invalidate(program_id, mirror=False)
 
@@ -1256,8 +1267,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                         rec.update(provenance)
 
         generation_after = _gen_bump(program_id)
-        if generation_after != provisional_generation:
-            _call(journal, "record_operation", program_id, action="apply_deobfuscation", plan_hash=plan_hash, generation_before=current_generation, generation_after=generation_after, added_refs=records, op_id=op_id)
+        journal.mark_applied(program_id, op_id, generation_after=generation_after)
         return {
             "ok": True, "op_id": op_id, "applied_refs": sum(1 for r in records if r["ref_type"] == _REC_COMPUTED_JUMP),
             "skipped_refs": skipped_refs, **classification, "logical_notes_written": notes_written,
@@ -1335,6 +1345,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             }
 
         journal = get_patch_journal(workspace)
+        journal.ensure_no_unresolved_pending(program_id)
         if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
             return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
 
@@ -1342,9 +1353,26 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         renamed_symbols_recorded: list[dict[str, Any]] = []
         total_patched_bytes = 0
         user_source, plate_type = _user_defined_source(), _comment_type("plate")
+        op_id, provisional_generation = uuid.uuid4().hex, current_generation + 1
 
         def _persist_unpack() -> None:
-            _save_program(workspace, program_id)
+            journal.record_operation(
+                program_id,
+                action="apply_unpack",
+                plan_hash=plan_hash,
+                generation_before=current_generation,
+                generation_after=provisional_generation,
+                memory_patches=memory_patches_recorded,
+                renamed_symbols=renamed_symbols_recorded,
+                op_id=op_id,
+                status="pending",
+            )
+            try:
+                _save_program(workspace, program_id)
+            except BaseException:
+                with suppress(Exception):
+                    journal.mark_reverted(program_id, op_id)
+                raise
             _invalidate(program_id, mirror=True)
 
         with program_transaction(program, "Apply unpack", persist=_persist_unpack):
@@ -1385,7 +1413,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                     renamed_symbols_recorded.append({"address": str(fn_addr), "old_name": old_name, "new_name": clean_name, "created_function": created_fn})
 
         generation_after = _gen_bump(program_id)
-        op = journal.record_operation(program_id, action="apply_unpack", plan_hash=plan_hash, generation_before=current_generation, generation_after=generation_after, memory_patches=memory_patches_recorded, renamed_symbols=renamed_symbols_recorded)
+        op = journal.mark_applied(program_id, op_id, generation_after=generation_after) or {"op_id": op_id}
         return {"ok": True, "op_id": op["op_id"], "patched_bytes": total_patched_bytes, "patched_regions": len(memory_patches_recorded), "renamed_natives": len(renamed_symbols_recorded), "plan_hash": plan_hash, "generation": generation_after}
 
     def revert_patch(program_id: str, op_id: str) -> dict[str, Any]:

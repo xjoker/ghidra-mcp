@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
-from threading import Condition, Lock
+from threading import Condition, Lock, local as thread_local
 from time import monotonic, time as wall_time
 from typing import Any, Callable, Iterable
 import uuid
@@ -113,7 +113,11 @@ _PARALLEL_READ_TOOLS = frozenset({
 })
 _EXCLUSIVE_PROGRAM_TOOLS = frozenset({"program_close", "program_delete"})
 _IN_BUSY_BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar("ghidra_mcp_in_busy_bypass", default=False)
+_CURRENT_GHIDRA_EXECUTOR: contextvars.ContextVar[GhidraToolExecutor | None] = contextvars.ContextVar("ghidra_mcp_current_executor", default=None)
 _CALL_AUDIT_RECORDED: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar("ghidra_mcp_call_audit_recorded", default=None)
+_EXECUTOR_TLS = thread_local()
+_GUARD_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ghidra-mcp-guard")
+_MAX_FEEDBACK_CLEAR_BODY_BYTES = 16 * 1024
 _ENRICHER_TIMEOUT_SECONDS, _ENRICHER_FAILURE_THRESHOLD, _ENRICHER_RECOVERY_SECONDS = 4.5, 2, 60.0
 _STREAK_NUDGE_THRESHOLD, _STREAK_FALLBACK_WINDOW_SECONDS = 4, 60.0
 _STREAK_NUDGE_TOOLS = frozenset({"decompile", "inspect"})
@@ -333,6 +337,26 @@ class GhidraToolExecutor:
         self._in_flight = 0
         self._closing = False
 
+    def in_worker_thread(self) -> bool:
+        return getattr(_EXECUTOR_TLS, "executor", None) is self
+
+    def _wrap_worker_call(self, call: Callable[[], Any]) -> Callable[[], Any]:
+        def run() -> Any:
+            prev = getattr(_EXECUTOR_TLS, "executor", None)
+            _EXECUTOR_TLS.executor = self
+            tok = _CURRENT_GHIDRA_EXECUTOR.set(self)
+            try:
+                ensure_context_class_loader()
+            except Exception:
+                _LOGGER.warning("Could not set the worker's context class loader", exc_info=True)
+            try:
+                return call()
+            finally:
+                _CURRENT_GHIDRA_EXECUTOR.reset(tok)
+                _EXECUTOR_TLS.executor = prev
+
+        return run
+
     def submit(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
         return self._submit(partial(function, *args, **kwargs))
 
@@ -340,6 +364,8 @@ class GhidraToolExecutor:
         return await asyncio.wrap_future(self.submit(function, *args, **kwargs))
 
     def run_sync(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+        if self.in_worker_thread():
+            return _on_worker(partial(function, *args, **kwargs))()
         return self._submit(partial(function, *args, **kwargs)).result()
 
     def close(self, finalizer: Callable[[], Any] | None = None) -> Any:
@@ -347,7 +373,7 @@ class GhidraToolExecutor:
             self._closing = True
             self._state.wait_for(lambda: self._in_flight == 0)
         try:
-            return self._executor.submit(_on_worker(finalizer)).result() if finalizer is not None else None
+            return self._executor.submit(self._wrap_worker_call(finalizer)).result() if finalizer is not None else None
         finally:
             self._executor.shutdown(wait=True)
 
@@ -360,7 +386,7 @@ class GhidraToolExecutor:
                 raise ExecutorClosedError("服务正在关闭，不再接受新的工具调用")
             self._in_flight += 1
         try:
-            future = self._executor.submit(contextvars.copy_context().run, _on_worker(call))
+            future = self._executor.submit(contextvars.copy_context().run, self._wrap_worker_call(call))
         except BaseException:
             self._finish(None)
             raise
@@ -438,6 +464,24 @@ def _needs_read_lock(tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[s
     return not (callable(checker) and checker(_bind_arguments(tool, args, kwargs, apply_defaults=True)))
 
 
+def current_ghidra_executor() -> GhidraToolExecutor | None:
+    return getattr(_EXECUTOR_TLS, "executor", None) or _CURRENT_GHIDRA_EXECUTOR.get()
+
+
+def run_in_ghidra_executor(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    executor = current_ghidra_executor()
+    if executor is not None and callable(run_sync := getattr(executor, "run_sync", None)):
+        return run_sync(function, *args, **kwargs)
+    return _on_worker(partial(function, *args, **kwargs))()
+
+
+async def _run_off_default_pool(control_executor: ControlToolExecutor | None, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    if control_executor is not None and hasattr(control_executor, "run_fast"):
+        return await control_executor.run_fast(function, *args, **kwargs)
+    fut = _GUARD_EXECUTOR.submit(contextvars.copy_context().run, partial(function, *args, **kwargs))
+    return await asyncio.wrap_future(fut)
+
+
 def in_busy_bypass() -> bool:
     return bool(_IN_BUSY_BYPASS.get())
 
@@ -467,10 +511,16 @@ async def _run_holding_turn(
         await locks.acquire_async(program_id)
         release, mode = locks.release, "write"
     wait_ms, t_run = (monotonic() - t_enter) * 1000.0, monotonic()
+
+    def _guarded_call() -> Any:
+        delegated = locks.delegated_turn(program_id, is_read=(mode == "read")) if hasattr(locks, "delegated_turn") else nullcontext()
+        with delegated:
+            if program_guard is not None:
+                program_guard(program_id)
+            return tool.handler(*args, **kwargs)
+
     try:
-        if program_guard is not None:
-            await asyncio.to_thread(program_guard, program_id)
-        future = executor.submit(tool.handler, *args, **kwargs)
+        future = executor.submit(_guarded_call)
     except BaseException:
         release(program_id)
         raise
@@ -536,32 +586,50 @@ class PostUnlockCircuitBreaker:
         allowed, is_probe = self._allow_attempt()
         if not allowed:
             return raw_result
+        probe_settled = False
         try:
             enriched = self._executor.submit(contextvars.copy_context().run, enricher, raw_result).result(timeout=self.timeout_seconds)
         except (FutureTimeoutError, TimeoutError):
+            probe_settled = True
             self._record_failure(is_probe, is_timeout=True, async_mode=False)
             return raw_result
         except Exception:  # noqa: BLE001
+            probe_settled = True
             self._record_failure(is_probe, is_timeout=False, async_mode=False)
             return raw_result
-        self._record_success(is_probe)
-        return raw_result if enriched is None else enriched
+        else:
+            probe_settled = True
+            self._record_success(is_probe)
+            return raw_result if enriched is None else enriched
+        finally:
+            if is_probe and not probe_settled:
+                with self._lock:
+                    self._half_open_in_flight = False
 
     async def run_async(self, enricher: Callable[[Any], Any], raw_result: Any) -> Any:
         allowed, is_probe = self._allow_attempt()
         if not allowed:
             return raw_result
+        probe_settled = False
         try:
             fut = self._executor.submit(contextvars.copy_context().run, enricher, raw_result)
             enriched = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=self.timeout_seconds)
         except (asyncio.TimeoutError, FutureTimeoutError, TimeoutError):
+            probe_settled = True
             self._record_failure(is_probe, is_timeout=True, async_mode=True)
             return raw_result
         except Exception:  # noqa: BLE001
+            probe_settled = True
             self._record_failure(is_probe, is_timeout=False, async_mode=True)
             return raw_result
-        self._record_success(is_probe)
-        return raw_result if enriched is None else enriched
+        else:
+            probe_settled = True
+            self._record_success(is_probe)
+            return raw_result if enriched is None else enriched
+        finally:
+            if is_probe and not probe_settled:
+                with self._lock:
+                    self._half_open_in_flight = False
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False)
@@ -605,20 +673,29 @@ class InternalToolRunner:
         self, internal_registry: ToolRegistry, *, executor: GhidraToolExecutor | None = None,
         control_executor: ControlToolExecutor | None = None, program_locks: ProgramLocks | None = None,
         program_guard: Callable[[str], None] | None = None, circuit_breaker: PostUnlockCircuitBreaker | None = None,
-        observability: ObservabilityManager | None = None,
+        observability: ObservabilityManager | None = None, workspace: Any | None = None,
     ) -> None:
         self.internal_registry = internal_registry
         self._executor, self._control_executor, self._locks = executor, control_executor, program_locks
-        self._program_guard, self._observability = program_guard, observability
+        self._program_guard, self._observability, self._workspace = program_guard, observability, workspace
         self.circuit_breaker = circuit_breaker or PostUnlockCircuitBreaker()
 
     def bind_runtime(self, **kwargs: Any) -> None:
         for param, attr in (
             ("executor", "_executor"), ("control_executor", "_control_executor"),
-            ("program_locks", "_locks"), ("program_guard", "_program_guard"), ("observability", "_observability"),
+            ("program_locks", "_locks"), ("program_guard", "_program_guard"),
+            ("observability", "_observability"), ("workspace", "_workspace"),
         ):
             if (val := kwargs.get(param)) is not None:
                 setattr(self, attr, val)
+
+    def _normalize_call_program_id(self, call_kwargs: dict[str, Any]) -> None:
+        raw_pid = call_kwargs.get("program_id")
+        if not isinstance(raw_pid, str) or not (cleaned := raw_pid.strip()) or self._workspace is None:
+            return
+        resolver = getattr(self._workspace, "resolve_program_id", None)
+        if callable(resolver):
+            call_kwargs["program_id"] = str(resolver(cleaned))
 
     def _span(self, name: str, attributes: dict[str, Any] | None = None) -> Any:
         return self._observability.span(name, attributes=attributes) if self._observability is not None else obs_span(name, attributes=attributes)
@@ -659,16 +736,38 @@ class InternalToolRunner:
     def run_sync(self, name: str, kwargs: dict[str, Any] | None = None, *, post_unlock_enricher: Callable[[Any], Any] | None = None) -> Any:
         tool, call_kwargs = self._resolve_tool(name), dict(kwargs or {})
         _validate_handler_kwargs(tool, call_kwargs)
+        self._normalize_call_program_id(call_kwargs)
         enricher = post_unlock_enricher or tool.post_unlock_enricher
         record_sub_tool(name)
-        try:
-            ensure_context_class_loader()
-        except Exception:  # noqa: BLE001
-            pass
+        orchestrates_locks = bool(getattr(tool.handler, "_orchestrates_own_locks", False))
+
+        def _invoke_handler(*, use_executor: bool, held_program_id: str | None = None, held_is_read: bool = False) -> Any:
+            if use_executor and self._executor is not None and not self._executor.in_worker_thread():
+                def _worker_entry() -> Any:
+                    delegated = (
+                        self._locks.delegated_turn(held_program_id, is_read=held_is_read)
+                        if (held_program_id is not None and self._locks is not None and hasattr(self._locks, "delegated_turn"))
+                        else nullcontext()
+                    )
+                    with delegated:
+                        return tool.handler(**call_kwargs)
+
+                return self._executor.run_sync(_worker_entry)
+            tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+            try:
+                return _on_worker(partial(tool.handler, **call_kwargs))()
+            finally:
+                if tok is not None:
+                    _CURRENT_GHIDRA_EXECUTOR.reset(tok)
 
         if tool.execution_lane == "control" or tool.scope == "workspace":
             record_lock_wait_ms(0.0)
-            result = self._exec_sync_timed(name, {"tool": name, "scope": tool.scope, "lane": tool.execution_lane}, lambda: tool.handler(**call_kwargs))
+            use_exec = tool.execution_lane != "control" and not orchestrates_locks
+            result = self._exec_sync_timed(
+                name,
+                {"tool": name, "scope": tool.scope, "lane": tool.execution_lane},
+                lambda: _invoke_handler(use_executor=use_exec),
+            )
         else:
             program_id, guard, bypass = _program_id_argument(tool, (), call_kwargs), self._program_guard, False
             if guard is not None:
@@ -680,19 +779,42 @@ class InternalToolRunner:
                     bypass = True
             if bypass or _can_bypass_program_busy(tool, (), call_kwargs):
                 record_lock_wait_ms(0.0)
-                result = self._exec_sync_timed(name, {"tool": name, "program_id": program_id, "bypassed": True}, lambda: tool.handler(**call_kwargs), bypass=True)
+                write_busy = bypass or (self._locks is not None and self._locks.is_write_held(program_id))
+                result = self._exec_sync_timed(
+                    name,
+                    {"tool": name, "program_id": program_id, "bypassed": True},
+                    lambda: _invoke_handler(use_executor=not write_busy and tool.execution_lane != "control"),
+                    bypass=True,
+                )
             else:
                 is_read = _needs_read_lock(tool, (), call_kwargs)
                 lock_mode = "read" if is_read else "write"
-                lock_ctx: Any = nullcontext() if self._locks is None else (self._locks.hold_read(program_id) if is_read else self._locks.hold(program_id))
+                reuse_delegated = (
+                    self._locks is not None
+                    and callable(reuse_fn := getattr(self._locks, "can_reuse_delegated_turn", None))
+                    and bool(reuse_fn(program_id, is_read=is_read))
+                )
+                lock_ctx: Any = (
+                    nullcontext()
+                    if (self._locks is None or reuse_delegated)
+                    else (self._locks.hold_read(program_id) if is_read else self._locks.hold(program_id))
+                )
                 with ExitStack() as stack:
                     t_lock = monotonic()
                     with self._span("lock.wait", {"tool": name, "program_id": program_id, "mode": lock_mode}):
                         stack.enter_context(lock_ctx)
                     record_lock_wait_ms((monotonic() - t_lock) * 1000.0)
                     result = self._exec_sync_timed(
-                        name, {"tool": name, "program_id": program_id, "mode": lock_mode},
-                        lambda: (guard(program_id) if guard is not None else None, tool.handler(**call_kwargs))[1],
+                        name,
+                        {"tool": name, "program_id": program_id, "mode": lock_mode},
+                        lambda: (
+                            guard(program_id) if guard is not None else None,
+                            _invoke_handler(
+                                use_executor=tool.execution_lane != "control",
+                                held_program_id=program_id,
+                                held_is_read=is_read,
+                            ),
+                        )[1],
                     )
         if enricher is not None:
             t_e = monotonic()
@@ -707,13 +829,20 @@ class InternalToolRunner:
     async def run_async(self, name: str, kwargs: dict[str, Any] | None = None, *, post_unlock_enricher: Callable[[Any], Any] | None = None) -> Any:
         tool, call_kwargs = self._resolve_tool(name), dict(kwargs or {})
         _validate_handler_kwargs(tool, call_kwargs)
+        self._normalize_call_program_id(call_kwargs)
         enricher, delegated_to_sync = post_unlock_enricher or tool.post_unlock_enricher, False
+        orchestrates_locks = bool(getattr(tool.handler, "_orchestrates_own_locks", False))
 
-        def _thread_run(runner_exec: Any, *, fast: bool = False) -> Any:
-            if runner_exec is not None:
-                return (runner_exec.run_fast if (fast and hasattr(runner_exec, "run_fast")) else runner_exec.run)(tool.handler, **call_kwargs)
-            fn = partial(tool.handler, **call_kwargs)
-            return asyncio.to_thread(fn if fast else _on_worker(fn))
+        async def _thread_run(runner_exec: Any, *, fast: bool = False) -> Any:
+            tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+            try:
+                if runner_exec is not None:
+                    return await (runner_exec.run_fast if (fast and hasattr(runner_exec, "run_fast")) else runner_exec.run)(tool.handler, **call_kwargs)
+                fn = partial(tool.handler, **call_kwargs)
+                return await _run_off_default_pool(self._control_executor, fn if fast else _on_worker(fn))
+            finally:
+                if tok is not None:
+                    _CURRENT_GHIDRA_EXECUTOR.reset(tok)
 
         lane_attrs = {"tool": name, "scope": tool.scope, "lane": tool.execution_lane}
         if inspect.iscoroutinefunction(tool.handler):
@@ -721,12 +850,13 @@ class InternalToolRunner:
         elif tool.execution_lane == "control":
             result = await self._exec_async_timed(name, lane_attrs, lambda: _thread_run(self._control_executor, fast=name in _FAST_CONTROL_TOOLS))
         elif tool.scope == "workspace":
-            result = await self._exec_async_timed(name, lane_attrs, lambda: _thread_run(self._executor))
+            ws_exec = self._control_executor if orchestrates_locks else self._executor
+            result = await self._exec_async_timed(name, lane_attrs, lambda: _thread_run(ws_exec))
         else:
             program_id, guard, busy_bypass = _program_id_argument(tool, (), call_kwargs), self._program_guard, False
             if guard is not None:
                 try:
-                    await asyncio.to_thread(guard, program_id)
+                    await _run_off_default_pool(self._control_executor, guard, program_id)
                 except ProgramBusyError:
                     if not _can_bypass_program_busy(tool, (), call_kwargs):
                         raise
@@ -744,7 +874,7 @@ class InternalToolRunner:
                 record_sub_tool_ms(name, run_ms)
             else:
                 delegated_to_sync = True
-                result = await asyncio.to_thread(self.run_sync, name, call_kwargs, post_unlock_enricher=None)
+                result = await _run_off_default_pool(self._control_executor, partial(self.run_sync, name, call_kwargs, post_unlock_enricher=None))
 
         if enricher is not None:
             t_e = monotonic()
@@ -935,11 +1065,17 @@ def _async_handler(
             return await fn(tool.handler, *args, **kwargs), "control", 0.0, (monotonic() - t0) * 1000.0
         if tool.scope == "workspace":
             t0 = monotonic()
+            if getattr(tool.handler, "_orchestrates_own_locks", False):
+                tok = _CURRENT_GHIDRA_EXECUTOR.set(executor)
+                try:
+                    return await control_executor.run(tool.handler, *args, **kwargs), "workspace", 0.0, (monotonic() - t0) * 1000.0
+                finally:
+                    _CURRENT_GHIDRA_EXECUTOR.reset(tok)
             return await executor.run(tool.handler, *args, **kwargs), "workspace", 0.0, (monotonic() - t0) * 1000.0
         program_id = _program_id_argument(tool, args, kwargs)
         if program_guard is not None:
             try:
-                await asyncio.to_thread(program_guard, program_id)
+                await _run_off_default_pool(control_executor, program_guard, program_id)
             except ProgramBusyError:
                 if _can_bypass_program_busy(tool, args, kwargs):
                     return await _run_bypass(control_executor, args, kwargs)
@@ -1025,7 +1161,8 @@ def _async_handler(
                                     pass
                         if (rec_flag := _CALL_AUDIT_RECORDED.get()) is not None:
                             rec_flag[0] = True
-                        await asyncio.to_thread(
+                        await _run_off_default_pool(
+                            control_executor,
                             _record_tool_outcome,
                             recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
                             bound_args=bound_args, status="error", eff_wait=scope.lock_wait_ms if scope.lock_wait_ms is not None else 0.0,
@@ -1088,7 +1225,8 @@ def _async_handler(
                             result = {**result, "_hint": hint}
                     if (rec_flag := _CALL_AUDIT_RECORDED.get()) is not None:
                         rec_flag[0] = True
-                    await asyncio.to_thread(
+                    await _run_off_default_pool(
+                        control_executor,
                         _record_tool_outcome,
                         recorder=recorder, audit=audit, obs=obs, tool_name=tool_name, mode=mode, wall_start=wall_start,
                         bound_args=bound_args, status="ok", eff_wait=eff_wait, run_ms=run_ms, total_ms=total_ms,
@@ -1526,19 +1664,40 @@ def create_mcp_app(
         **({"git_sha": resolved_git_sha} if resolved_git_sha is not None else {}),
     }
 
+    async def _check_bearer(request: Request) -> Response | None:
+        if verifier is None:
+            return None
+        scheme, _, token = (request.headers.get("authorization") or "").strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip() or await verifier.verify_token(token.strip()) is None:
+            return JSONResponse(
+                {"error": "unauthorized", "detail": "Bearer token required"}, status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="ghidra-mcp"', "Cache-Control": "no-store"},
+            )
+        return None
+
+    def _is_truthy_query_flag(raw: str | None) -> bool:
+        if raw is None:
+            return False
+        return raw.strip().lower() not in {"", "0", "false", "no", "off"}
+
     @app.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
-        if request.query_params.get("verbose") == "1" and cache_stats_provider is not None:
-            caches = await asyncio.to_thread(cache_stats_provider)
-            return JSONResponse({**health_payload, "caches": caches})
+        if _is_truthy_query_flag(request.query_params.get("verbose")):
+            if (denied := await _check_bearer(request)) is not None:
+                return denied
+            if cache_stats_provider is not None:
+                caches = await _run_off_default_pool(controls, cache_stats_provider)
+                return JSONResponse({**health_payload, "caches": caches})
         return JSONResponse(health_payload)
 
     @app.custom_route("/metrics", methods=["GET"], include_in_schema=False)
-    async def metrics(_request: Request) -> Response:
+    async def metrics(request: Request) -> Response:
+        if (denied := await _check_bearer(request)) is not None:
+            return denied
         obs = observability if observability is not None else get_active_observability()
         if obs is None or not obs.enabled:
             return Response(status_code=404)
-        payload, content_type = await asyncio.to_thread(obs.render_metrics)
+        payload, content_type = await _run_off_default_pool(controls, obs.render_metrics)
         return Response(content=payload, media_type=content_type)
 
     async def _dashboard_ui(_request: Request) -> Response:
@@ -1551,13 +1710,8 @@ def create_mcp_app(
 
     @app.custom_route("/api/dashboard", methods=["GET"], include_in_schema=False)
     async def api_dashboard(request: Request) -> Response:
-        if verifier is not None:
-            scheme, _, token = (request.headers.get("authorization") or "").strip().partition(" ")
-            if scheme.lower() != "bearer" or not token.strip() or await verifier.verify_token(token.strip()) is None:
-                return JSONResponse(
-                    {"error": "unauthorized", "detail": "Bearer token required"}, status_code=401,
-                    headers={"WWW-Authenticate": 'Bearer realm="ghidra-mcp"', "Cache-Control": "no-store"},
-                )
+        if (denied := await _check_bearer(request)) is not None:
+            return denied
         provider = dashboard_snapshot_provider or (lambda: collect_dashboard_snapshot(
             service=None, telemetry_snapshot=telemetry.snapshot() if telemetry is not None else None,
             hardware_profile=current_hardware_profile(), started_at=app_started_at,
@@ -1568,7 +1722,7 @@ def create_mcp_app(
             return JSONResponse(cached, headers={"Cache-Control": "no-store"})
 
         async def _refresh() -> dict[str, Any]:
-            snap = await asyncio.to_thread(provider)
+            snap = await _run_off_default_pool(controls, provider)
             _dash_state[0], _dash_state[1] = snap, monotonic()
             return snap
 
@@ -1578,20 +1732,35 @@ def create_mcp_app(
             return JSONResponse(cached, headers={"Cache-Control": "no-store"})
         return JSONResponse(await _refresh(), headers={"Cache-Control": "no-store"})
 
-    async def _check_bearer(request: Request) -> Response | None:
-        if verifier is None:
-            return None
-        scheme, _, token = (request.headers.get("authorization") or "").strip().partition(" ")
-        if scheme.lower() != "bearer" or not token.strip() or await verifier.verify_token(token.strip()) is None:
-            return JSONResponse(
-                {"error": "unauthorized", "detail": "Bearer token required"}, status_code=401,
-                headers={"WWW-Authenticate": 'Bearer realm="ghidra-mcp"', "Cache-Control": "no-store"},
-            )
-        return None
+    async def _read_bounded_body(request: Request, *, max_bytes: int) -> tuple[bytes | None, Response | None]:
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None and raw_cl.strip():
+            with suppress(ValueError):
+                if int(raw_cl.strip()) > max_bytes:
+                    return None, JSONResponse(
+                        {"ok": False, "error": "payload_too_large", "detail": f"Request body exceeds {max_bytes} bytes"},
+                        status_code=413, headers={"Cache-Control": "no-store"},
+                    )
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > max_bytes:
+                return None, JSONResponse(
+                    {"ok": False, "error": "payload_too_large", "detail": f"Request body exceeds {max_bytes} bytes"},
+                    status_code=413, headers={"Cache-Control": "no-store"},
+                )
+            buf.extend(chunk)
+        return bytes(buf), None
 
     async def _handle_feedback_clear(request: Request) -> Response:
         if (denied := await _check_bearer(request)) is not None:
             return denied
+        raw_body: bytes | None = None
+        if request.method == "POST":
+            raw_body, too_large = await _read_bounded_body(request, max_bytes=_MAX_FEEDBACK_CLEAR_BODY_BYTES)
+            if too_large is not None:
+                return too_large
         fb = feedback_store if feedback_store is not None else get_active_feedback_store()
         if fb is None or not fb.enabled:
             return JSONResponse(
@@ -1602,23 +1771,21 @@ def create_mcp_app(
         archive_raw = (qp.get("archive") or "").strip().lower()
         archive = archive_raw not in {"0", "false", "no", "off"}
         before: Any = qp.get("before")
-        if request.method == "POST":
+        if request.method == "POST" and raw_body and raw_body.strip():
             try:
-                raw_body = await request.body()
-                if raw_body and raw_body.strip():
-                    body_obj = json.loads(raw_body.decode("utf-8", errors="replace"))
-                    if isinstance(body_obj, Mapping):
-                        if "archive" in body_obj and not archive_raw:
-                            archive = bool(body_obj["archive"])
-                        if before is None and body_obj.get("before") is not None:
-                            before = body_obj.get("before")
+                body_obj = json.loads(raw_body.decode("utf-8", errors="replace"))
+                if isinstance(body_obj, Mapping):
+                    if "archive" in body_obj and not archive_raw:
+                        archive = bool(body_obj["archive"])
+                    if before is None and body_obj.get("before") is not None:
+                        before = body_obj.get("before")
             except Exception:
                 return JSONResponse(
                     {"ok": False, "error": "invalid_json", "detail": "Request body must be valid JSON"},
                     status_code=400, headers={"Cache-Control": "no-store"},
                 )
         try:
-            payload = await asyncio.to_thread(fb.clear, archive=archive, before=before)
+            payload = await _run_off_default_pool(controls, partial(fb.clear, archive=archive, before=before))
         except ValueError:
             return JSONResponse(
                 {"ok": False, "error": "invalid_before", "detail": "before parameter must be an ISO-8601 timestamp or Unix epoch"},

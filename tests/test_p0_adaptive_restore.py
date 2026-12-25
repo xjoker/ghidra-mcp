@@ -153,7 +153,8 @@ def test_fast_disabled_analyzers_and_plan_adapt_for_small_pe_elf_large_and_macho
     assert dict(legacy_plan.analyzers) == {name: False for name in analyzers.PROFILES["fast"]}
     assert timeout_key not in dict(legacy_plan.sub_options)
 
-    # Small PE (< 50 MB): keeps switch, noreturn-discovered, stack, call-fixup, basic-const-ref.
+    # Small PE (< 50 MB): disables slow symbolic constant-ref & decompiler-switch passes,
+    # while keeping noreturn-discovered, stack, and call-fixup.
     small_pe = ProgramTraits("pe", 5 * 1024 * 1024, "x86:LE:64:default")
     pe_disabled = analyzers.fast_disabled_analyzers(small_pe)
     assert pe_disabled == frozenset(
@@ -161,21 +162,22 @@ def test_fast_disabled_analyzers_and_plan_adapt_for_small_pe_elf_large_and_macho
             OBJC_MESSAGE_ANALYZER,
             CREATE_ADDRESS_TABLES_ANALYZER,
             SHARED_RETURN_CALLS_ANALYZER,
+            BASIC_CONSTANT_REFERENCE_ANALYZER,
+            DECOMPILER_SWITCH_ANALYZER,
         }
     )
     for kept in (
-        DECOMPILER_SWITCH_ANALYZER,
         NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
         STACK_ANALYZER,
         CALL_FIXUP_ANALYZER,
-        BASIC_CONSTANT_REFERENCE_ANALYZER,
     ):
         assert kept not in pe_disabled
     pe_plan = analyzers.plan_for_profile("fast", None, (), traits=small_pe)
     assert dict(pe_plan.analyzers) == {name: False for name in pe_disabled}
-    assert dict(pe_plan.sub_options)[timeout_key] == 5
+    assert timeout_key not in dict(pe_plan.sub_options)
 
-    # Small ELF (< 50 MB): keeps switch (5s timeout), noreturn-discovered, stack, basic-const-ref.
+    # Small ELF (< 50 MB): disables slow Basic Constant Reference Analyzer & Decompiler Switch Analysis
+    # so OLLVM flattened <50 MiB ELFs never stall for hours in fast profile; keeps noreturn-discovered & stack.
     small_elf = ProgramTraits("elf", 8 * 1024 * 1024, "x86:LE:64:default")
     elf_disabled = analyzers.fast_disabled_analyzers(small_elf)
     assert elf_disabled == frozenset(
@@ -184,18 +186,25 @@ def test_fast_disabled_analyzers_and_plan_adapt_for_small_pe_elf_large_and_macho
             CALL_FIXUP_ANALYZER,
             CREATE_ADDRESS_TABLES_ANALYZER,
             SHARED_RETURN_CALLS_ANALYZER,
+            BASIC_CONSTANT_REFERENCE_ANALYZER,
+            DECOMPILER_SWITCH_ANALYZER,
         }
     )
     for kept in (
-        DECOMPILER_SWITCH_ANALYZER,
         NON_RETURNING_FUNCTIONS_DISCOVERED_ANALYZER,
         STACK_ANALYZER,
-        BASIC_CONSTANT_REFERENCE_ANALYZER,
     ):
         assert kept not in elf_disabled
     elf_plan = analyzers.plan_for_profile("fast", None, (), traits=small_elf)
     assert dict(elf_plan.analyzers) == {name: False for name in elf_disabled}
-    assert dict(elf_plan.sub_options)[timeout_key] == 5
+    assert timeout_key not in dict(elf_plan.sub_options)
+    elf_switch_override = analyzers.plan_for_profile(
+        "fast",
+        {DECOMPILER_SWITCH_ANALYZER: True},
+        (DECOMPILER_SWITCH_ANALYZER,),
+        traits=small_elf,
+    )
+    assert dict(elf_switch_override.sub_options)[timeout_key] == 5
 
     # Large PE (>= 50 MB) falls back to full 8-analyzer fast profile.
     large_pe = ProgramTraits("pe", analyzers.LARGE_BINARY_THRESHOLD_BYTES, "x86:LE:64:default")
@@ -428,10 +437,12 @@ def test_program_open_tool_restores_by_program_id_and_uses_adaptive_traits(tmp_p
         OBJC_MESSAGE_ANALYZER: False,
         CREATE_ADDRESS_TABLES_ANALYZER: False,
         SHARED_RETURN_CALLS_ANALYZER: False,
+        BASIC_CONSTANT_REFERENCE_ANALYZER: False,
+        DECOMPILER_SWITCH_ANALYZER: False,
     }
-    assert dict(plan.sub_options)[
-        f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)"
-    ] == 5
+    assert f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)" not in dict(
+        plan.sub_options
+    )
 
     workspace.close_all()
 

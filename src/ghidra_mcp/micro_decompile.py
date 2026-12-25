@@ -282,7 +282,7 @@ class _Lifter:
         ins16 = lambda base, imm, sh, m: ((base & ~(0xFFFF << sh)) | ((imm & 0xFFFF) << sh)) & m  # noqa: E731
         shift_of = lambda s: int(m.group(1), 0) if (m := _SHIFT_RE.search(s)) else 0  # noqa: E731
         wtype = lambda r, ex: ex or ("float" if (rl := r.strip().lower()).startswith("s") and rl != "sp" else _WIDTH_MAP.get(rl[:1], "uint64_t"))  # noqa: E731
-        lbl = lambda t: "?" if t is None else ((tag := f"block_{_hex(t)}") if t in self.selected else f"{tag} /* outside slice */")  # noqa: E731
+        lbl = lambda t: "?" if t is None else (f"block_{_hex(t)}" if t in self.selected else f"block_{_hex(t)} /* outside slice */")  # noqa: E731
 
         def kill(reg: str) -> None:
             for k in ((r := reg.strip().lower()), alias(r)):

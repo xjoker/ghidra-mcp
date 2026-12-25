@@ -191,6 +191,17 @@ class IndirectBranchSite:
     advisory: bool = False
     unresolved_reason: str | None = None
     chained_fixup_decoded: bool = False
+    status: str = ""
+
+    @property
+    def effective_status(self) -> str:
+        if self.status:
+            return self.status
+        if not self.resolved_targets:
+            return "unresolved"
+        if self.advisory or self.chained_fixup_decoded or self.table_base is None:
+            return "partial"
+        return "proved_complete"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -201,6 +212,7 @@ class IndirectBranchSite:
             "resolved_targets": [f"0x{t:x}" for t in self.resolved_targets],
             "offsets": [f"0x{o:x}" for o in self.offsets],
             "advisory": self.advisory, "chained_fixup_decoded": self.chained_fixup_decoded,
+            "status": self.effective_status,
         }
         if self.unresolved_reason is not None:
             out["unresolved_reason"] = self.unresolved_reason
@@ -1559,6 +1571,7 @@ def _try_decode_chained_fixup_target(
 def _resolve_table_load_targets(
     tload: _TableLoadExpr, memory_reader: Callable[[int, int], bytes | None] | None, is_valid_target: Callable[[int], bool], *,
     max_entries: int = 64, valid_ranges: Sequence[tuple[int, int]] = (), image_base: int | None = None,
+    chained_fixup_slots: set[int] | frozenset[int] | None = None,
 ) -> tuple[list[tuple[int, int, str | None]], bool]:
     if memory_reader is None:
         return [], False
@@ -1578,16 +1591,20 @@ def _resolve_table_load_targets(
 
     results, used_fixup, bad_streak = [], False, 0
     for off, cond in cand_offs[:limit]:
-        raw = memory_reader((tload.table_base + off) & _MASK64, tload.entry_size)
+        slot_addr = (tload.table_base + off) & _MASK64
+        raw = memory_reader(slot_addr, tload.entry_size)
         if raw is None or len(raw) != tload.entry_size:
             if not explicit and results:
                 break
             continue
+        slot_predecoded = bool(chained_fixup_slots and slot_addr in chained_fixup_slots)
         ev = int.from_bytes(raw, "little", signed=tload.signed)
         valid, target = False, 0
         if not (tload.op in ("tbb", "tbh") and ev == 0):
             target = _apply_table_arithmetic(ev, tload.magic, tload.op)
             valid = is_valid_target(target)
+            if valid and slot_predecoded:
+                used_fixup = True
             if not valid and tload.entry_size == 8:
                 raw_u64 = int.from_bytes(raw, "little", signed=False)
                 if tload.op == "direct" or tload.magic is None:
@@ -1616,13 +1633,14 @@ def _analyze_indirect_branches(
     preds: dict[int, list[int]], entry_addr: int, memory_reader: Callable[[int, int], bytes | None] | None,
     valid_target_ranges: Sequence[tuple[int, int]] | None, max_table_entries: int = 64, *,
     arch: str = "arm64", max_hops: int = 5, max_paths: int = 16, image_base: int | None = None,
+    chained_fixup_slots: set[int] | frozenset[int] | None = None,
 ) -> tuple[list[IndirectBranchSite], dict[int, list[Edge]]]:
     cand_blocks = [block_map[a] for a in ordered_addrs if _block_has_indirect_branch(block_map[a])]
     if not cand_blocks:
         return [], {}
     func_lo, func_hi = min(b.address for b in blocks), max(b.end_address for b in blocks)
-    nbr_pad = max(0x10000, (func_hi - func_lo) * 4)
-    ranges = [(func_lo, func_hi)] + [(int(lo), int(hi)) for lo, hi in (valid_target_ranges or ()) if hi > lo]
+    explicit_exec_ranges = [(int(lo), int(hi)) for lo, hi in (valid_target_ranges or ()) if hi > lo]
+    ranges = explicit_exec_ranges if explicit_exec_ranges else [(func_lo, func_hi)]
     is_arm32 = arch == "arm32"
 
     def _is_valid(t: int) -> bool:
@@ -1670,7 +1688,11 @@ def _analyze_indirect_branches(
                     if memory_reader is None:
                         reasons.append("no_memory_reader")
                         continue
-                    pairs, used_f = _resolve_table_load_targets(ev.tload, memory_reader, _is_valid, max_entries=max_table_entries, valid_ranges=ranges, image_base=image_base)
+                    pairs, used_f = _resolve_table_load_targets(
+                        ev.tload, memory_reader, _is_valid,
+                        max_entries=max_table_entries, valid_ranges=ranges,
+                        image_base=image_base, chained_fixup_slots=chained_fixup_slots,
+                    )
                     if pairs:
                         any_fixup = any_fixup or used_f
                         any_adv, any_conc = (any_adv or ev.tload.index_expr is None), (any_conc or ev.tload.index_expr is not None)
@@ -1692,21 +1714,30 @@ def _analyze_indirect_branches(
                     reasons.append(ev.unresolved_reason)
 
             targets, offsets = tuple(dict.fromkeys(t for t, _, _ in all_pairs)), tuple(dict.fromkeys(o for _, o, _ in all_pairs))
-            s_adv = bool(any_adv and not any_conc)
-            s_reason = None if targets else (reasons[0] if reasons else "unknown_target_register")
-            sites.append(IndirectBranchSite(
-                br_addr, blk.address, obs_list[0].target_reg,
-                chosen_tl.table_base if chosen_tl else None, chosen_tl.magic if chosen_tl else None,
-                chosen_tl.op if chosen_tl else ("direct" if targets else None),
-                targets, offsets, s_adv, s_reason, any_fixup,
-            ))
-            outside_neighborhood = any(
+            eff_table_base = chosen_tl.table_base if chosen_tl else None
+            unresolved_table = eff_table_base is None
+            outside_blocks = any(
                 (t not in block_map)
                 and not (is_arm32 and (t & ~1) in block_map)
-                and not (func_lo - nbr_pad <= t < func_hi + nbr_pad)
                 for t in targets
             )
-            ev_lbl = "inferred" if (s_adv or any_adv or any_fixup or outside_neighborhood) else "proved_complete"
+            outside_exec = bool(explicit_exec_ranges) and any(
+                not any(lo <= ((t & ~1) if is_arm32 else t) < hi for lo, hi in explicit_exec_ranges)
+                for t in targets
+            )
+            s_adv = bool((any_adv and not any_conc) or (bool(targets) and (unresolved_table or outside_exec)))
+            s_reason = None if targets else (reasons[0] if reasons else "unknown_target_register")
+            is_downgraded = bool(
+                s_adv or any_adv or any_fixup or unresolved_table or outside_blocks or outside_exec
+            )
+            site_status = "unresolved" if not targets else ("partial" if is_downgraded else "proved_complete")
+            sites.append(IndirectBranchSite(
+                br_addr, blk.address, obs_list[0].target_reg,
+                eff_table_base, chosen_tl.magic if chosen_tl else None,
+                chosen_tl.op if chosen_tl else ("direct" if targets else None),
+                targets, offsets, s_adv, s_reason, any_fixup, status=site_status,
+            ))
+            ev_lbl = "inferred" if is_downgraded else "proved_complete"
             if len(all_pairs) == 1:
                 t, _, c = all_pairs[0]
                 ibr_edges[blk.address].append(Edge(blk.address, t, "conditional" if c is not None else "resolved", c, None, "indirect_jump_table", "static_indirect_table", ev_lbl))
@@ -1869,6 +1900,7 @@ def strip_ollvm_cfg(
     blocks: Sequence[BasicBlockNode], *, zero_write_bss_guards: set[int] | Iterable[int] | None = None,
     memory: Any = None, valid_target_ranges: Sequence[tuple[int, int]] | None = None,
     max_table_entries: int = 64, image_base: int | None = None, max_dispatchers: int = 8,
+    chained_fixup_slots: set[int] | frozenset[int] | None = None,
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only)."""
     guards = set(zero_write_bss_guards) if zero_write_bss_guards is not None else set()
@@ -1888,6 +1920,7 @@ def strip_ollvm_cfg(
     indirect_sites, ibr_edges = _analyze_indirect_branches(
         blocks, block_map, ordered_addrs, preds, entry_addr, _make_memory_reader(memory),
         valid_target_ranges, max_table_entries=max_table_entries, arch=arch, image_base=image_base,
+        chained_fixup_slots=chained_fixup_slots,
     )
     for site in indirect_sites:
         if not site.advisory and site.resolved_targets:

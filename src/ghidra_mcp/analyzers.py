@@ -32,7 +32,10 @@ _FAST_DISABLED = frozenset({
 })
 PROFILES: Mapping[str, frozenset[str]] = {"turbo": _FAST_DISABLED | {REFERENCE_ANALYZER}, "fast": _FAST_DISABLED, "full": frozenset()}
 _PROFILE_RANK: Mapping[str, int] = {"turbo": 0, "fast": 1, "full": 2}
-_FAST_PE_DISABLED = frozenset({OBJC_MESSAGE_ANALYZER, CREATE_ADDRESS_TABLES_ANALYZER, SHARED_RETURN_CALLS_ANALYZER})
+_FAST_PE_DISABLED = frozenset({
+    OBJC_MESSAGE_ANALYZER, CREATE_ADDRESS_TABLES_ANALYZER, SHARED_RETURN_CALLS_ANALYZER,
+    BASIC_CONSTANT_REFERENCE_ANALYZER, DECOMPILER_SWITCH_ANALYZER,
+})
 _FAST_ELF_DISABLED = _FAST_PE_DISABLED | {CALL_FIXUP_ANALYZER}
 _GIANT_FAST_EXTRA_DISABLED = frozenset({EMBEDDED_MEDIA_ANALYZER, APPLY_DATA_ARCHIVES_ANALYZER, CONDENSE_FILLER_BYTES_ANALYZER})
 _FAST_SUB_OPTIONS: Mapping[str, object] = {f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Repair Flow Damage": False, f"{NON_RETURNING_FUNCTIONS_KNOWN_ANALYZER}.Create Analysis Bookmarks": False}
@@ -131,7 +134,7 @@ def plan_for_profile(profile: str, overrides: Mapping[str, bool] | None, known_a
     for name, enabled in (overrides or {}).items():
         effective[require_analyzer(name, known)] = bool(enabled)
     sub_opts = dict(PROFILE_SUB_OPTIONS.get(eff, {}))
-    if eff == "fast" and traits is not None and DECOMPILER_SWITCH_ANALYZER not in disabled:
+    if eff == "fast" and traits is not None and effective.get(DECOMPILER_SWITCH_ANALYZER, True):
         sub_opts[f"{DECOMPILER_SWITCH_ANALYZER}.Analysis Decompiler Timeout (sec)"] = 5
     return AnalysisPlan(eff if not overrides else f"{eff}+overrides", eff, tuple(sorted(effective.items())), sub_options=tuple(sorted(sub_opts.items())))
 

@@ -41,8 +41,8 @@ WASM_SANDBOX_DOCS: dict[str, str] = {
     "wasm.inspect": "wasm.inspect(file_id=None, *, program_id=None, wasm_base64=None, timeout_seconds=None, **kwargs) -> dict — Parse WASM binary structure: sections, types, imports, exports, functions, memories, tables, globals, data_segments, and call_graph.",
     "wasm.decompile": "wasm.decompile(file_id=None, *, program_id=None, wasm_base64=None, function=None, format='decompile', optimize=False, max_chars=60000, timeout_seconds=None, **kwargs) -> dict — Decompile WASM via wasm-decompile or wasm2wat (set optimize=True to pre-run wasm-opt -O3).",
     "wasm.disasm": "wasm.disasm(file_id=None, *, program_id=None, wasm_base64=None, function=None, max_lines=None, max_insns=None, timeout_seconds=None, **kwargs) -> dict — Disassemble WASM module or a single function via wasm-objdump -d (with wasm2wat fallback).",
-    "wasm.strings": "wasm.strings(file_id=None, *, program_id=None, wasm_base64=None, min_length=4, contains=None, limit=200, timeout_seconds=None, **kwargs) -> dict — Scan WASM data segments for printable ASCII/UTF-8 strings with linear-memory offsets.",
-    "wasm.search": "wasm.search(file_id=None, *, program_id=None, wasm_base64=None, hex_pattern=None, int_value=None, mnemonic=None, pattern=None, limit=200, timeout_seconds=None, **kwargs) -> dict — Search WASM data segments by hex bytes or little-endian integer, or search disassembly by mnemonic/pattern.",
+    "wasm.strings": "wasm.strings(file_id=None, *, program_id=None, wasm_base64=None, min_length=4, contains=None, query=None, limit=200, timeout_seconds=None, **kwargs) -> dict — Scan WASM data segments for printable ASCII/UTF-8 strings with linear-memory offsets.",
+    "wasm.search": "wasm.search(file_id=None, *, program_id=None, wasm_base64=None, query=None, contains=None, hex_pattern=None, int_value=None, mnemonic=None, pattern=None, limit=200, timeout_seconds=None, **kwargs) -> dict — Search WASM data segments by ASCII/UTF-8 query/contains, hex bytes, or little-endian integer, or search disassembly by mnemonic/pattern.",
     "wasm.call": "wasm.call(file_id=None, export=None, *, program_id=None, wasm_base64=None, args=None, memory_writes=None, read_memory=None, max_fuel=None, init_max_fuel=None, auto_stub=True, import_stubs=None, timeout_seconds=None, **kwargs) -> dict — Execute an exported WASM function in isolated Wasmtime with fuel limits, auto-stubbed imports, and memory I/O.",
     "wasm.batch_oracle": "wasm.batch_oracle(file_id=None, export=None, rows=None, *, program_id=None, wasm_base64=None, diff_from_row0=False, max_fuel=None, init_max_fuel=None, auto_stub=True, import_stubs=None, timeout_seconds=None, **kwargs) -> dict — Execute up to 64 independent input rows against an exported WASM function in fresh isolated Wasmtime stores.",
     "wasm.memory_dump": "wasm.memory_dump(file_id=None, *, program_id=None, wasm_base64=None, offset=None, size=None, init_max_fuel=None, auto_stub=True, import_stubs=None, timeout_seconds=None, **kwargs) -> dict — Instantiate the WASM module and dump linear memory (or active data segments) with hex, SHA-256, and page count.",
@@ -55,8 +55,8 @@ _WASM_HELP_ACTIONS: dict[str, tuple[Any, ...]] = {
     "inspect": ("解析 WASM 二进制结构元数据（sections / types / imports / exports / functions / memories / tables / globals / data_segments / call_graph）。", _SRC_REQ, ("args.include_call_graph", "args.validate", "args.max_output_bytes", "args.timeout_ms"), {"action": "inspect", "file_id": "<32-hex-file-id>"}),
     "decompile": ("反编译 WASM 为类 C 伪代码（wasm-decompile）或文本格式（format='wat'），支持 optimize=True 预跑 wasm-opt -O3。", _SRC_REQ, ("function", "args.format('decompile'|'wat')", "args.optimize(bool)", "args.max_chars(默认 60000)"), {"action": "decompile", "file_id": "<32-hex-file-id>", "function": "check_flag", "args": {"optimize": True, "max_chars": 60000}}),
     "disasm": ("通过 wasm-objdump -d（或 wasm2wat 回退）反汇编 WASM 模块或指定函数。", _SRC_REQ, ("function", "args.max_lines", "args.max_instructions / args.max_insns", "args.max_chars"), {"action": "disasm", "file_id": "<32-hex-file-id>", "function": "transform"}),
-    "strings": ("扫描 WASM data_segments 提取可打印 ASCII/UTF-8 字符串及线性内存偏移。", _SRC_REQ, ("args.min_length(默认 4)", "args.contains", "args.limit(默认 200)"), {"action": "strings", "file_id": "<32-hex-file-id>", "args": {"min_length": 4, "limit": 100}}),
-    "search": ("检索 data_segments 中的十六进制字节模式、ASCII 子串或 32/64 位小端整数，或检索反汇编指令/模式。", (*_SRC_REQ, "args.hex_pattern OR args.int_value OR args.ascii/args.contains OR args.mnemonic OR args.pattern"), ("function", "args.bitwidth(32|64)", "args.regex(bool)", "args.limit(默认 200)"), {"action": "search", "file_id": "<32-hex-file-id>", "args": {"hex_pattern": "deadbeef"}}),
+    "strings": ("扫描 WASM data_segments 提取可打印 ASCII/UTF-8 字符串及线性内存偏移。", _SRC_REQ, ("args.min_length(默认 4)", "args.contains / query", "args.limit(默认 200)"), {"action": "strings", "file_id": "<32-hex-file-id>", "args": {"min_length": 4, "limit": 100}}),
+    "search": ("检索 data_segments 中的十六进制字节模式、ASCII 子串或 32/64 位小端整数，或检索反汇编指令/模式。", (*_SRC_REQ, "query OR args.hex_pattern OR args.int_value OR args.ascii/args.contains/args.query OR args.mnemonic OR args.pattern"), ("function", "args.bitwidth(32|64)", "args.regex(bool)", "args.limit(默认 200)"), {"action": "search", "file_id": "<32-hex-file-id>", "args": {"hex_pattern": "deadbeef"}}),
     "call": ("在隔离 Wasmtime 中按 fuel 预算调用导出函数（支持 auto_stub、import_stubs、线性内存读写与类型化缓冲参数）。", (*_SRC_REQ, "export"), ("args.args / args.call_args", "args.memory_writes([{offset, hex}])", "args.read_memory([{offset, size}])", "args.max_fuel(默认 5000000)", "args.init_max_fuel(默认 15000000)", "args.auto_stub(默认 True)", "args.import_stubs({mod.name: val})"), {"action": "call", "file_id": "<32-hex-file-id>", "export": "add", "args": {"args": [19, 23], "max_fuel": 1000000, "auto_stub": True}}),
     "batch_oracle": ("对最多 64 组独立输入在全新隔离 Wasmtime Store 中批量求值，并可选与 row0 差分。", (*_SRC_REQ, "export", "args.rows(1..64)"), ("args.diff_from_row0(bool)", "args.max_fuel", "args.init_max_fuel", "args.auto_stub", "args.import_stubs"), {"action": "batch_oracle", "file_id": "<32-hex-file-id>", "export": "hash_u32", "args": {"rows": [{"tag": "a", "args": [1]}, {"tag": "b", "args": [2]}], "diff_from_row0": True}}),
     "memory_dump": ("实例化 WASM 模块并转储指定线性内存区间或活跃数据段（含 hex、SHA-256 与内存页数）。", _SRC_REQ, ("args.offset", "args.size", "args.init_max_fuel", "args.auto_stub", "args.import_stubs"), {"action": "memory_dump", "file_id": "<32-hex-file-id>", "args": {"offset": "0x1000", "size": 256}}),
@@ -173,8 +173,8 @@ _ACTION_FIELD_SPECS: dict[str, dict[str, Any]] = {
     "inspect": {"include_call_graph": ("bool",), "validate": ("bool",)},
     "decompile": {"format": ("enum", _DECOMPILE_FORMATS), "optimize": ("bool",), "max_chars": ("int", 1, 500_000)},
     "disasm": {"max_lines": ("int", 1, 20_000), "max_instructions": ("int", 1, 50_000), "max_insns": ("int", 1, 50_000), "max_chars": ("int", 1, 500_000)},
-    "strings": {"min_length": ("int", 1, 256), "contains": ("str", None), "limit": ("int", 1, 2_000)},
-    "search": {"hex_pattern": ("hex", 4_096), "int_value": _validate_int_value, "bitwidth": _validate_bitwidth_32_64, "ascii": ("non_empty_str", None), "contains": ("non_empty_str", None), "mnemonic": ("non_empty_str", None), "pattern": ("non_empty_str", None), "regex": ("bool",), "limit": ("int", 1, 2_000)},
+    "strings": {"min_length": ("int", 1, 256), "contains": ("str", None), "query": ("str", None), "limit": ("int", 1, 2_000)},
+    "search": {"hex_pattern": ("hex", 4_096), "int_value": _validate_int_value, "bitwidth": _validate_bitwidth_32_64, "ascii": ("non_empty_str", None), "contains": ("non_empty_str", None), "query": ("non_empty_str", None), "mnemonic": ("non_empty_str", None), "pattern": ("non_empty_str", None), "regex": ("bool",), "limit": ("int", 1, 2_000)},
     "call": {"memory_writes": _validate_memory_writes, "read_memory": _validate_read_memory},
     "batch_oracle": {"diff_from_row0": ("bool",)},
     "memory_dump": {"offset": _validate_offset, "size": ("int", 1, _MAX_MEM_BYTES)},
@@ -228,11 +228,16 @@ async def _dispatch_wasm_action(
     wasm_base64: str | None = None,
     export: str | None = None,
     function: str | int | None = None,
+    query: str | None = None,
     timeout_seconds: float | None = None,
     args: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """统一分发 `wasm_analyze` 与 `wasm.*` 沙箱动作。"""
     clean_action, merged = validate_action_and_args(action, args, allowed=_WASM_ACTIONS)
+    if clean_action in ("search", "strings"):
+        eff_query = query if query is not None else merged.get("query")
+        if eff_query is not None:
+            merged.setdefault("contains", eff_query)
     eff_timeout = validate_timeout_seconds(
         timeout_seconds if timeout_seconds is not None else merged.get("timeout_seconds"),
         max_timeout=MAX_TIMEOUT_SECONDS,
@@ -256,13 +261,17 @@ async def _dispatch_wasm_action(
         payload["function"] = _validate_function_selector(eff_function)
 
     apply_field_specs(merged, payload, _ACTION_FIELD_SPECS[clean_action])
+    if clean_action == "strings" and "query" in payload:
+        payload.setdefault("contains", payload.pop("query"))
     if clean_action == "disasm" and "max_insns" in payload:
         payload.setdefault("max_instructions", payload.pop("max_insns"))
     if clean_action == "search":
+        if "query" in payload:
+            payload.setdefault("contains", payload.pop("query"))
         if "contains" in payload:
             payload.setdefault("ascii", payload.pop("contains"))
         if not any(k in payload for k in ("hex_pattern", "int_value", "ascii", "mnemonic", "pattern")):
-            raise ToolInputError("search 必须至少提供 hex_pattern、int_value、ascii、contains、mnemonic 或 pattern 之一")
+            raise ToolInputError("search 必须至少提供 hex_pattern、int_value、ascii、contains、query、mnemonic 或 pattern 之一")
     if clean_action in ("call", "batch_oracle"):
         payload["export"] = validate_str(eff_export, non_empty=True)
     if clean_action == "call":
@@ -292,7 +301,7 @@ def build_wasm_sandbox_api(
         run_on_loop=run_coro_on_wasm_loop,
         dispatcher=_dispatch_wasm_action,
         fixed_kwargs={"plugin": wasm_plugin, "file_store": file_store, "workspace": workspace},
-        top_level_keys=frozenset({"file_id", "program_id", "wasm_base64", "export", "function", "timeout_seconds"}),
+        top_level_keys=frozenset({"file_id", "program_id", "wasm_base64", "export", "function", "query", "timeout_seconds"}),
         method_specs=_WASM_SANDBOX_METHODS,
         docs=WASM_SANDBOX_DOCS,
         doc_prefix="wasm",
@@ -319,13 +328,14 @@ def register_wasm_tools(
         wasm_base64: str | None = None,
         export: str | None = None,
         function: str | None = None,
+        query: str | None = None,
         timeout_seconds: float | None = None,
         args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _dispatch_wasm_action(
             plugin=eff_plugin, file_store=file_store, workspace=workspace,
             action=action, file_id=file_id, program_id=program_id, wasm_base64=wasm_base64,
-            export=export, function=function, timeout_seconds=timeout_seconds, args=args,
+            export=export, function=function, query=query, timeout_seconds=timeout_seconds, args=args,
         )
 
     register_plugin_tool(

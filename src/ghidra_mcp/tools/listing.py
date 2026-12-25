@@ -1,5 +1,6 @@
 """指令、符号、引用与字符串只读工具。"""
 
+from bisect import bisect_right
 from collections.abc import Callable
 from contextlib import nullcontext
 from itertools import chain, islice
@@ -40,6 +41,11 @@ _IMMEDIATE_ZERO_HITS_HINT = (
 )
 _STRING_MATCH_MODES = frozenset({"contains", "exact", "prefix", "suffix", "regex"})
 _FALLBACK_SCAN_MODES = frozenset({"auto", "always", "never"})
+_UNWIND_BLOCK_NAMES = frozenset({
+    ".eh_frame", ".eh_frame_hdr", "__eh_frame",
+    ".arm.exidx", ".arm.extab", "__unwind_info",
+    ".debug_frame", "__debug_frame",
+})
 _STATIC_LISTING_CAVEAT = "ghidra_reference_manager_depends_on_defined_listing"
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -171,6 +177,75 @@ def _ref_type_str(ref_type: Any) -> str:
         except Exception:
             pass
     return str(ref_type)
+
+
+def _is_unwind_block_name(name: str) -> bool:
+    low = name.strip().lower()
+    if "::" in low:
+        low = low.rsplit("::", 1)[-1].strip()
+    return low in _UNWIND_BLOCK_NAMES or low.startswith((".eh_frame.", "__eh_frame.", ".arm.exidx.", ".arm.extab."))
+
+
+def _make_from_block_enricher(program: Any, api: Any = None) -> Callable[[list[dict[str, object]]], list[dict[str, object]]]:
+    mem = _safe_call(program, "getMemory")
+    spans: list[tuple[int, int, str, bool]] = []
+    for blk in (_program_memory_blocks(program) or ()):
+        get_name = getattr(blk, "getName", None)
+        if not callable(get_name):
+            continue
+        raw_name = _safe_call(blk, "getName")
+        if raw_name is None or not (b_name := str(raw_name).strip()):
+            continue
+        b_start = _block_start_offset(_safe_call(blk, "getStart"))
+        b_size = _safe_call(blk, "getSize")
+        if b_start is None:
+            continue
+        if isinstance(b_size, int) and b_size > 0:
+            b_end = b_start + b_size
+        elif (end_off := _block_start_offset(_safe_call(blk, "getEnd"))) is not None and end_off >= b_start:
+            b_end = end_off + 1
+        else:
+            continue
+        spans.append((b_start, b_end, b_name, _is_unwind_block_name(b_name)))
+    spans.sort(key=lambda item: item[0])
+    starts = [s[0] for s in spans]
+    get_block_fn = getattr(mem, "getBlock", None) if (mem is not None and not spans) else None
+
+    def _lookup(from_val: Any) -> tuple[str | None, bool]:
+        from_text = str(from_val or "").strip()
+        if not from_text:
+            return None, False
+        if spans and (off := memory_cache._parse_hex_address(from_text)) is not None:
+            idx = bisect_right(starts, off) - 1
+            if idx >= 0:
+                s_lo, s_hi, s_name, s_unwind = spans[idx]
+                if s_lo <= off < s_hi:
+                    return s_name, s_unwind
+        if callable(get_block_fn) and api is not None and callable(getattr(api, "toAddr", None)):
+            if (addr_obj := _safe_call(api, "toAddr", from_text)) is not None:
+                if (blk := _safe_call(mem, "getBlock", addr_obj)) is not None and callable(getattr(blk, "getName", None)):
+                    if (raw_n := _safe_call(blk, "getName")) is not None and (b_name := str(raw_n).strip()):
+                        return b_name, _is_unwind_block_name(b_name)
+        return None, False
+
+    def _enrich(refs: list[dict[str, object]]) -> list[dict[str, object]]:
+        if not refs or (not spans and not callable(get_block_fn)):
+            return refs
+        has_unwind = False
+        for item in refs:
+            b_name, is_unwind = _lookup(item.get("from"))
+            if b_name is not None:
+                item.setdefault("from_block", b_name)
+                if is_unwind:
+                    item["is_unwind_metadata"] = True
+                    has_unwind = True
+            elif item.get("is_unwind_metadata") is True:
+                has_unwind = True
+        if has_unwind:
+            refs.sort(key=lambda r: 1 if r.get("is_unwind_metadata") is True else 0)
+        return refs
+
+    return _enrich
 
 
 def _reference_json(reference: Any, direction: str, listing: Any) -> dict[str, object]:
@@ -1035,6 +1110,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             api = workspace.get(program_id)
             program = api.getCurrentProgram()
             manager, listing = program.getReferenceManager(), program.getListing()
+            enrich_blocks = _make_from_block_enricher(program, api)
             lang = _language_id(program)
             mirror = _try_get_memory_mirror(workspace, program_id, api, program)
             multi_map: dict[int, list[dict[str, object]]] = {}
@@ -1094,6 +1170,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                             break
                         seen_pairs.add((f_t, res_str))
                         item_refs.append({**entry, "to": res_str})
+                    enrich_blocks(item_refs)
                     total_refs += len(item_refs)
                     by_addr[req_str] = {"references": item_refs, "count": len(item_refs), "truncated": item_trunc}
             finally:
@@ -1129,6 +1206,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         resolved = _address(api, address)
         resolved_str, program = str(resolved), api.getCurrentProgram()
         manager, listing = program.getReferenceManager(), program.getListing()
+        enrich_blocks = _make_from_block_enricher(program, api)
         found = list(islice((
             _reference_json(ref, d, listing)
             for d, m in (("from", "getReferencesFrom"), ("to", "getReferencesTo"))
@@ -1320,7 +1398,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         ):
             incomplete_reasons.append("xref_cache_unavailable")
         result: dict[str, object] = {
-            "requested_address": resolved_str, "references": found,
+            "requested_address": resolved_str, "references": enrich_blocks(found),
             "coverage": {"mode": coverage_mode, "scan": scan},
             "coverage_model": _STATIC_LISTING_CAVEAT, "notes": notes,
             "incomplete": bool(incomplete_reasons), "incomplete_reasons": incomplete_reasons, "truncated": truncated,

@@ -18,10 +18,15 @@ _MAX_DECOMPILE_BATCH = 50
 
 
 def _normalize_choices(choices: Any) -> dict[str, str]:
+    if choices is None:
+        raise ToolInputError(
+            "action='classify' 缺少必填参数 choices：请通过 args={'choices': {'标签': '说明', ...}}（或 choices=['标签1', '标签2']）"
+            "提供 2..255 个分类标签，例如 args={'action': 'classify', 'choices': {'crypto': '加解密逻辑', 'net': '网络通信'}}"
+        )
     if isinstance(choices, Mapping):
         normalized = {str(k).strip(): (str(v).strip() if v is not None else "") or str(k).strip() for k, v in choices.items() if str(k).strip()}
         if not 2 <= len(normalized) <= 255:
-            raise ToolInputError("classify 必须提供包含 2..255 个分类的 choices 字典，例如 {'crypto': '加解密逻辑', 'net': '网络通信'}")
+            raise ToolInputError("classify 必须提供包含 2..255 个分类的 choices 字典，例如 args={'choices': {'crypto': '加解密逻辑', 'net': '网络通信'}}")
         return normalized
     if isinstance(choices, (list, tuple)):
         labels: list[str] = []
@@ -33,9 +38,11 @@ def _normalize_choices(choices: Any) -> dict[str, str]:
                 seen.add(label)
                 labels.append(label)
         if not 2 <= len(labels) <= 255:
-            raise ToolInputError("classify 必须提供 2..255 个不重复的分类标签，例如 {'crypto': '加解密逻辑', 'net': '网络通信'}")
+            raise ToolInputError("classify 必须提供 2..255 个不重复的分类标签，例如 args={'choices': {'crypto': '加解密逻辑', 'net': '网络通信'}}")
         return {label: label for label in labels}
-    raise ToolInputError("classify 必须提供包含 2..255 个分类的 choices 字典（如 {'crypto': '加解密逻辑', 'net': '网络通信'}）或字符串列表")
+    raise ToolInputError(
+        "classify 必须提供包含 2..255 个分类的 choices 字典（如 args={'choices': {'crypto': '加解密逻辑', 'net': '网络通信'}}）或字符串列表"
+    )
 
 
 def _adapt_runner(runner: Any | None) -> tuple[Callable[..., Any] | None, bool]:
@@ -178,7 +185,8 @@ def register_triage_plugin_tools(
         action: str, program_id: str | None = None, goal: str | None = None, preset: str | None = None,
         items: list[dict[str, Any]] | None = None, questions: dict[str, dict[str, Any]] | None = None,
         shared_context: str | None = None, decompile_addresses: list[str] | None = None,
-        focus: str | None = None, limit: int = 20, args: dict[str, Any] | None = None,
+        focus: str | None = None, choices: dict[str, str] | list[str] | None = None,
+        limit: int = 20, args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         act = str(action or "").strip().lower()
         if act not in _TRIAGE_ACTIONS:
@@ -195,6 +203,7 @@ def register_triage_plugin_tools(
         eff_items = items or (extra.get("items") if isinstance(extra.get("items"), list) else items)
         eff_questions = questions or (extra.get("questions") if isinstance(extra.get("questions"), Mapping) else questions)
         eff_addrs = decompile_addresses or (extra.get("decompile_addresses") if isinstance(extra.get("decompile_addresses"), list) else None) or extra.get("addresses")
+        eff_choices = choices if choices is not None else extra.get("choices")
         raw_lim = extra.get("limit")
         eff_limit = int(raw_lim) if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) else limit
         top_k = int(extra.get("top_k", max(1, eff_limit)))
@@ -202,19 +211,19 @@ def register_triage_plugin_tools(
         if act == "filter":
             return await asyncio.to_thread(api["filter"], (eff_goal or eff_focus or extra.get("question") or "").strip(), items=eff_items, program_id=eff_pid, addresses=eff_addrs, min_prob=float(extra.get("min_prob", 0.5)), top_k=top_k, shared_context=eff_ctx)
         if act == "classify":
-            return await asyncio.to_thread(api["classify"], extra.get("choices"), items=eff_items, program_id=eff_pid, addresses=eff_addrs, focus=eff_focus or eff_goal or extra.get("question"), top_k=top_k, shared_context=eff_ctx)
-        return await asyncio.to_thread(api["evaluate"], shared_context=eff_ctx, items=eff_items, program_id=eff_pid, decompile_addresses=eff_addrs, question=extra.get("question") or eff_goal, mode=str(extra.get("mode", "noul")), choices=extra.get("choices"), rubric=extra.get("rubric"), questions=eff_questions, preset=eff_preset, focus=eff_focus, top_k=top_k)
+            return await asyncio.to_thread(api["classify"], eff_choices, items=eff_items, program_id=eff_pid, addresses=eff_addrs, focus=eff_focus or eff_goal or extra.get("question"), top_k=top_k, shared_context=eff_ctx)
+        return await asyncio.to_thread(api["evaluate"], shared_context=eff_ctx, items=eff_items, program_id=eff_pid, decompile_addresses=eff_addrs, question=extra.get("question") or eff_goal, mode=str(extra.get("mode", "noul")), choices=eff_choices, rubric=extra.get("rubric"), questions=eff_questions, preset=eff_preset, focus=eff_focus, top_k=top_k)
 
     registry.register(
         ToolDefinition(
             name="triage", group="triage", scope="workspace", handler=triage, annotations=READ_ONLY_ANNOTATIONS,
             description=(
                 "输入输出与副作用：内置 AI 批量逆向筛选/分类协处理器（gemini-decision-1 单次前向 0 output tokens）；"
-                "按 action 分发：filter（传 goal + items 或 program_id/decompile_addresses 最多 50 函数，并发反编译并只返回命中项）、"
-                "classify（传 args={'choices': {'标签': '说明', ...}} 字典，亦兼容 ['标签1', '标签2'] 字符串列表，对最多 50 个函数/条目一次多分类）、"
+                "按 action 分发：filter（必填 goal + items 或 program_id/decompile_addresses 最多 50 函数，并发反编译并只返回命中项）、"
+                "classify（必填 choices：传入包含 2..255 个分类的 choices={'标签': '说明', ...} 字典或 args={'choices': ...}，亦兼容 ['标签1', '标签2'] 字符串列表，配合 items 或 program_id+decompile_addresses 对最多 50 个函数/条目一次多分类）、"
                 "evaluate（支持 preset 如 algo_protocol_id/fun_semantic_naming/struct_field_roles 或自定义 questions 批量研判）、"
                 "help（查看状态、参数与预设）；只读无写副作用。\n"
-                "何时使用：手头有 10~50 个候选函数/条目需要快速语义过滤或归类时调用（或在 ghidra_exec 中直接调 triage.filter / triage.classify），"
+                "何时使用：手头有 10~50 个候选函数/条目需要快速语义过滤或归类时调用（或在 ghidra_exec 中直接调 triage.filter / triage.classify(choices, ...)），"
                 "避免把大量无关伪代码直接灌入主上下文。"
             ),
         )

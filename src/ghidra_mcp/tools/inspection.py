@@ -7,11 +7,11 @@ import threading
 import time
 from typing import Any, Iterable
 
-from .. import arm64_imm, const_prop, falsify, magic_tables, memory_cache, ollvm_radar, ollvm_strip, search_index, xref_cache
+from .. import arm64_imm, const_prop, falsify, magic_tables, memory_cache, objc_chained, ollvm_radar, ollvm_strip, search_index, xref_cache
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ._address import parse_address as _address
-from .navigation import ToolInputError
+from .navigation import ToolInputError, _chained_fixup_context
 
 _CACHE_LOCK = threading.Lock()
 _BSS_GUARD_CACHE: dict[tuple[int, str, int], frozenset[int]] = {}
@@ -993,27 +993,81 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         except (ValueError, TypeError) as exc:
             raise ToolInputError(f"无效常量值：{value}") from exc
 
+    def _parse_const_prop_bound(api: Any, raw: str | int | None, label: str) -> int | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ToolInputError(f"无效 {label} 地址：{raw}")
+        if isinstance(raw, int):
+            if raw < 0:
+                raise ToolInputError(f"无效 {label} 地址：{raw}")
+            return raw
+        text = str(raw).strip()
+        if not text:
+            return None
+        if callable(getattr(api, "toAddr", None)):
+            with_addr = None
+            try:
+                with_addr = _address(api, text)
+            except Exception:
+                with_addr = None
+            if with_addr is not None and (parsed_addr := _parse_int_address(with_addr)) is not None and parsed_addr >= 0:
+                return parsed_addr
+        try:
+            parsed = arm64_imm.parse_immediate_value(text)
+        except (ValueError, TypeError) as exc:
+            raise ToolInputError(f"无效 {label} 地址：{raw}") from exc
+        if parsed < 0:
+            raise ToolInputError(f"无效 {label} 地址：{raw}")
+        return parsed
+
     def _get_const_prop_index(program_id: str, *, mirror: Any | None = None) -> const_prop.ComputedConstIndex:
         eff_mirror = mirror if mirror is not None else _get_memory_mirror(workspace, program_id)
         if eff_mirror is None:
             return const_prop.ComputedConstIndex(())
         cache_key = f"const_prop_index:{id(eff_mirror)}"
-        if callable(ca := getattr(workspace, "cached_artifact", None)):
-            return ca(
-                program_id,
-                cache_key,
-                lambda: const_prop.ComputedConstIndex(const_prop.scan_arm64_computed_constants(eff_mirror)),
-            )
         fb_key = (id(workspace), program_id, id(eff_mirror))
         if (cached_idx := _const_prop_fallback_cache.get(fb_key)) is not None:
             return cached_idx
-        built = const_prop.ComputedConstIndex(const_prop.scan_arm64_computed_constants(eff_mirror))
-        if len(_const_prop_fallback_cache) >= 8:
-            _const_prop_fallback_cache.pop(next(iter(_const_prop_fallback_cache)))
-        _const_prop_fallback_cache[fb_key] = built
+
+        def _build() -> const_prop.ComputedConstIndex:
+            status: dict[str, object] = {}
+            hits = const_prop.scan_arm64_computed_constants(eff_mirror, scan_status=status)
+            return const_prop.ComputedConstIndex(hits, timed_out=bool(status.get("timed_out")))
+
+        if callable(ca := getattr(workspace, "cached_artifact", None)):
+            probe_status: dict[str, object] = {}
+
+            def _loader() -> const_prop.ComputedConstIndex:
+                hits = const_prop.scan_arm64_computed_constants(eff_mirror, scan_status=probe_status)
+                return const_prop.ComputedConstIndex(hits, timed_out=bool(probe_status.get("timed_out")))
+
+            # Avoid permanently caching a deadline-truncated index inside workspace.cached_artifact.
+            sb_dl, sb_cancelled = const_prop._sandbox_budget_state()
+            if sb_cancelled or sb_dl is not None:
+                built_sb = _build()
+                if built_sb.timed_out:
+                    return built_sb
+                return ca(program_id, cache_key, lambda: built_sb)
+            idx = ca(program_id, cache_key, _loader)
+            return idx
+
+        built = _build()
+        if not built.timed_out:
+            if len(_const_prop_fallback_cache) >= 8:
+                _const_prop_fallback_cache.pop(next(iter(_const_prop_fallback_cache)))
+            _const_prop_fallback_cache[fb_key] = built
         return built
 
-    def const_prop_search(program_id: str, value: str | int | None = None, candidate_names: list[str] | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    def const_prop_search(
+        program_id: str,
+        value: str | int | None = None,
+        candidate_names: list[str] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        start_address: str | None = None,
+        end_address: str | None = None,
+    ) -> dict[str, Any]:
         _check_page(offset, limit)
         if value is not None:
             _validate_const_prop_value(value)
@@ -1023,9 +1077,44 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             or any(not isinstance(item, str) for item in candidate_names)
         ):
             raise ToolInputError("candidate_names 必须是字符串列表")
-        workspace.get(program_id).getCurrentProgram()
-        index = _get_const_prop_index(program_id)
+        api = workspace.get(program_id)
+        program = api.getCurrentProgram()
+        start_int = _parse_const_prop_bound(api, start_address, "start_address")
+        end_int = _parse_const_prop_bound(api, end_address, "end_address")
+        if start_int is not None and end_int is not None and end_int < start_int:
+            raise ToolInputError("end_address 不得小于 start_address")
+
+        if start_int is not None or end_int is not None:
+            eff_mirror = _get_memory_mirror(workspace, program_id)
+            status: dict[str, object] = {}
+            if eff_mirror is not None:
+                scoped_hits = const_prop.scan_arm64_computed_constants(
+                    eff_mirror, start_address=start_int, end_address=end_int, scan_status=status
+                )
+                index = const_prop.ComputedConstIndex(scoped_hits, timed_out=bool(status.get("timed_out")))
+            elif start_int is not None and end_int is not None and (span := end_int - start_int + 4) <= 16 * 1024 * 1024:
+                raw_buf = _read_bytes_from_mem(_call(program, "getMemory"), _call(api, "toAddr", f"0x{start_int:x}"), span)
+                scoped_hits = (
+                    const_prop.scan_arm64_computed_constants(
+                        raw_buf, base_address=start_int, start_address=start_int, end_address=end_int, scan_status=status
+                    )
+                    if raw_buf
+                    else []
+                )
+                index = const_prop.ComputedConstIndex(scoped_hits, timed_out=bool(status.get("timed_out")))
+            else:
+                index = const_prop.ComputedConstIndex(())
+        else:
+            index = _get_const_prop_index(program_id)
+
         result: dict[str, Any] = {"limit": limit, "offset": offset}
+        if start_int is not None:
+            result["start_address"] = f"0x{start_int:x}"
+        if end_int is not None:
+            result["end_address"] = f"0x{end_int:x}"
+        if getattr(index, "timed_out", False):
+            result["partial"] = True
+            result["timed_out"] = True
         if value is not None:
             try:
                 matched = index.query(value)
@@ -1153,14 +1242,61 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 _cache_put(_BSS_GUARD_CACHE, guard_key, frozenset(bss_guards))
             t2 = time.perf_counter()
 
+            fx_ctx = _chained_fixup_context(workspace, program_id, api, program, mirror)
+            has_chained = fx_ctx is not None and (
+                getattr(fx_ctx, "pointer_format", None) is not None
+                or bool(getattr(fx_ctx, "segment_formats", ()))
+            )
+            chained_decoded_slots: set[int] = set()
+
+            def _decode_chained_ro(addr_int: int, raw: bytes) -> bytes:
+                if not has_chained or len(raw) < 8:
+                    return raw
+                assert fx_ctx is not None
+                endian = "big" if getattr(fx_ctx, "big_endian", False) else "little"
+                fx_base = int(getattr(fx_ctx, "image_base", 0) or 0)
+                fx_slide = int(getattr(fx_ctx, "slide", 0) or 0)
+                fx_ranges = getattr(fx_ctx, "mapped_ranges", ()) or ()
+                buf: bytearray | None = None
+                for off in range((-addr_int) % 8, len(raw) - 7, 8):
+                    slot_va = addr_int + off
+                    if (fmt := fx_ctx.pointer_format_for(slot_va)) is None:
+                        continue
+                    raw_u64 = int.from_bytes(raw[off : off + 8], endian)
+                    if raw_u64 == 0:
+                        continue
+                    is_arm64e = fmt in objc_chained._ARM64E_FORMATS
+                    is_bind = bool(((raw_u64 >> (62 if is_arm64e else 63)) & 1) and (raw_u64 >> 48) != 0)
+                    if is_bind:
+                        if buf is None:
+                            buf = bytearray(raw)
+                        buf[off : off + 8] = b"\x00" * 8
+                        continue
+                    if fx_ranges and fx_ctx.contains(raw_u64, 1):
+                        continue
+                    decoded = objc_chained.decode_chained_pointer(
+                        raw_u64,
+                        image_base=fx_base,
+                        slide=fx_slide,
+                        mapped_ranges=fx_ranges,
+                        pointer_format=fmt,
+                    )
+                    if decoded is not None and decoded != raw_u64:
+                        if buf is None:
+                            buf = bytearray(raw)
+                        buf[off : off + 8] = int(decoded).to_bytes(8, endian)
+                        chained_decoded_slots.add(slot_va)
+                return bytes(buf) if buf is not None else raw
+
             def _read_mem_ro(addr_int: int, size: int) -> bytes | None:
                 addr_hex = f"0x{addr_int:x}"
                 if (mir := _call(mirror, "read_bytes", addr_hex, size)) is not None and len(raw := bytes(mir[1])) == size:
-                    return raw
+                    return _decode_chained_ro(addr_int, raw)
                 try:
-                    return _read_bytes_from_mem(mem, _call(api, "toAddr", addr_hex), size, exact=True)
+                    raw_mem = _read_bytes_from_mem(mem, _call(api, "toAddr", addr_hex), size, exact=True)
                 except Exception:
                     return None
+                return _decode_chained_ro(addr_int, raw_mem) if raw_mem is not None else None
 
             exec_ranges = [
                 (lo, hi + 1)
@@ -1170,7 +1306,25 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 and (hi := _parse_int_address(_call(blk, "getEnd"))) is not None
                 and hi >= lo
             ]
-            stripped = ollvm_strip.strip_ollvm_cfg(blocks, zero_write_bss_guards=bss_guards, memory=_read_mem_ro, valid_target_ranges=exec_ranges or None, image_base=_program_image_base(program))
+            if not exec_ranges and fx_ctx is not None:
+                exec_ranges = [
+                    (int(lo), int(hi))
+                    for lo, hi in (getattr(fx_ctx, "exec_ranges", ()) or ())
+                    if int(hi) > int(lo)
+                ]
+            eff_img_base = _program_image_base(program)
+            if (eff_img_base is None or eff_img_base <= 0) and fx_ctx is not None:
+                fx_ib = int(getattr(fx_ctx, "image_base", 0) or 0)
+                if fx_ib > 0:
+                    eff_img_base = fx_ib
+            stripped = ollvm_strip.strip_ollvm_cfg(
+                blocks,
+                zero_write_bss_guards=bss_guards,
+                memory=_read_mem_ro,
+                valid_target_ranges=exec_ranges or None,
+                image_base=eff_img_base,
+                chained_fixup_slots=chained_decoded_slots,
+            )
             t3 = time.perf_counter()
             payload = stripped.to_dict(compact=not bool(include_details))
             payload.update(dispatchers_found=stripped.dispatchers_found, state_storage_kinds=list(stripped.state_storage_kinds), evidence_level="static_cfg_recovery")

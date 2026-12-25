@@ -126,7 +126,48 @@ def _is_jadx_container(obj: Any) -> bool:
     )
 
 
-def _walk_to_jadx_container(file_store: Any, stored: Any) -> Any:
+def _format_available_jadx_containers_hint(plugin: JadxPlugin | None, file_store: Any | None) -> str:
+    cands: list[str] = []
+    seen_fids: set[str] = set()
+    list_fn = getattr(file_store, "list", None) or getattr(file_store, "list_files", None) if file_store is not None else None
+    if callable(list_fn):
+        with suppress(Exception):
+            for item in list_fn():
+                if not _is_jadx_container(item):
+                    continue
+                fid = str(getattr(item, "file_id", "") or "").strip()
+                name = str(getattr(item, "name", "") or "").strip()
+                if fid and fid not in seen_fids:
+                    seen_fids.add(fid)
+                    cands.append(f"{fid} ({name})" if name else fid)
+                    if len(cands) >= 6:
+                        break
+    if plugin is not None:
+        files_mount = (getattr(getattr(plugin, "config", None), "files_mount", "/files") or "/files").rstrip("/") or "/files"
+        for slot in getattr(plugin, "instances", ()) or ():
+            lp = str(getattr(slot, "loaded_path", "") or "").strip()
+            lsha = str(getattr(slot, "loaded_sha256", "") or "").strip()
+            if not lp and not lsha:
+                continue
+            if lp.startswith(f"{files_mount}/"):
+                parts = lp[len(files_mount) + 1 :].split("/")
+                if len(parts) >= 3 and parts[0] != "by-sha" and parts[1] == "data":
+                    fid, fname = parts[0], parts[2]
+                    if fid and fid not in seen_fids:
+                        seen_fids.add(fid)
+                        cands.append(f"{fid} ({fname}, loaded)")
+                    continue
+            label = Path(lp).name if lp else ""
+            if lsha and len(cands) < 6:
+                tag = f"sha256={lsha[:16]}... ({label}, loaded)" if label else f"sha256={lsha[:16]}... (loaded)"
+                if tag not in cands:
+                    cands.append(tag)
+    if not cands:
+        return ""
+    return f"；当前已存储/已加载的可直接使用的 APK/DEX 容器：{', '.join(cands)}（请直接传入 file_id='<上述file_id>'）"
+
+
+def _walk_to_jadx_container(file_store: Any, stored: Any, *, plugin: JadxPlugin | None = None) -> Any:
     if _is_jadx_container(stored):
         return stored
     current, seen = stored, {str(getattr(stored, "file_id", ""))}
@@ -142,10 +183,11 @@ def _walk_to_jadx_container(file_store: Any, stored: Any) -> Any:
         if _is_jadx_container(parent):
             return parent
         current = parent
+    avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
     raise ToolInputError(
         "目标文件不是 JADX 支持的容器格式（仅支持 .apk、.xapk、.apks、.dex、.jar、.aar、.zip），"
         "且未关联父级 APK 容器；若目标是独立上传的原生库（如 .so），请直接传入父 APK 的 file_id，"
-        "或通过 workspace(action='open', file_id=..., member=...) 打开 APK 成员，或改用 Ghidra 的 search(kind='jni_natives')。"
+        f"或通过 workspace(action='open', file_id=..., member=...) 打开 APK 成员，或改用 Ghidra 的 search(kind='jni_natives'){avail_hint}。"
     )
 
 
@@ -249,15 +291,17 @@ def _resolve_file_target(
         try:
             source = source_of(resolved_pid)
         except Exception as exc:
-            err_msg = f"workspace.source_of({resolved_pid!r}) failed: {type(exc).__name__}: {exc}"
+            avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
+            err_msg = f"workspace.source_of({resolved_pid!r}) failed: {type(exc).__name__}: {exc}{avail_hint}"
             if not cleaned_path and not norm_sha:
-                raise ToolInputError("无法将 program_id 映射到源 APK（workspace.source_of 解析失败，请确认程序来源于 APK 或改传 file_id）") from exc
+                raise ToolInputError(f"无法将 program_id 映射到源 APK（workspace.source_of 解析失败，请确认程序来源于 APK 或改传 file_id{avail_hint}）") from exc
             source_error = err_msg
         else:
             if isinstance(source, Mapping) and source.get("file_id"):
                 eff_fid = str(source["file_id"]).strip()
             elif not cleaned_path and not norm_sha and source_error is None:
-                source_error = f"program_id '{resolved_pid}' 未关联到源 APK/文件（workspace.source_of 未返回 file_id）"
+                avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
+                source_error = f"program_id '{resolved_pid}' 未关联到源 APK/文件（workspace.source_of 未返回 file_id{avail_hint}）"
 
     if eff_fid:
         if file_store is None:
@@ -266,7 +310,7 @@ def _resolve_file_target(
             stored = file_store.get(eff_fid)
         except FileStoreError as error:
             raise ToolInputError(str(error)) from error
-        stored = _walk_to_jadx_container(file_store, stored)
+        stored = _walk_to_jadx_container(file_store, stored, plugin=plugin)
         mount = (plugin.config.files_mount or "/files").rstrip("/") or "/files"
         stored_sha = raw_sha.lower() if (raw_sha := _str_opt(getattr(stored, "sha256", None))) else None
         if stored_sha is not None and norm_sha is not None and norm_sha != stored_sha:
@@ -747,12 +791,48 @@ async def _dispatch_search(
     if eff_kind == "code":
         submit_params: dict[str, Any] = {"search_term": eff_query, "search_in": "code"}
         _add_filters(submit_params)
+
+        async def _finalize_code_search(raw_payload: Mapping[str, Any]) -> dict[str, Any]:
+            norm = _normalize_search_completeness(raw_payload)
+            if norm.get("content_scan_skipped") is True:
+                norm.setdefault(
+                    "hint",
+                    "JADX 预热部分完成，已跳过全量反编译正文扫描（content_scan_skipped=True）；"
+                    "建议传入 package='<包名前缀>' 限定包范围重试 search(kind='code')，"
+                    "或改用 search(kind='strings'|'methods'|'classes', query=...) 直接扫描 DEX 字符串/符号表（100% 覆盖且无需等待全量反编译）。",
+                )
+                local_apk = (
+                    _resolve_local_apk_path(plugin, file_store, resolved)
+                    if plugin is not None and resolved is not None
+                    else None
+                )
+                if local_apk is not None:
+                    with suppress(Exception):
+                        mm_code = str(submit_params.get("match_mode") or "substring")
+                        dex_fb = await asyncio.to_thread(
+                            search_apk_dex_strings,
+                            local_apk,
+                            eff_query,
+                            regex=(mm_code == "regex"),
+                            match_mode=mm_code,
+                            limit=20,
+                            package_filter=submit_params.get("package"),
+                        )
+                        if dex_fb.get("ok") is True and int(dex_fb.get("dex_files_scanned") or 0) > 0:
+                            norm["dex_strings_fallback"] = {
+                                "matches": dex_fb.get("matches", []),
+                                "total": dex_fb.get("total", 0),
+                                "truncated": bool(dex_fb.get("truncated", False)),
+                                "dex_files_scanned": dex_fb.get("dex_files_scanned", 0),
+                            }
+            return norm
+
         poll_extra: dict[str, Any] = {}
         _fill_params(poll_extra, m, (("offset", "nonneg"), ("count", "pos", ("count", "limit"))))
         submitted = await req("POST", "/submit-code-search", submit_params)
         ticket, status_val = submitted.get("ticket") or submitted.get("job_id"), str(submitted.get("status") or "").strip().lower()
         if not ticket or status_val in {"failed", "error", "cancelled", "timed_out"}:
-            return _normalize_search_completeness(submitted)
+            return await _finalize_code_search(submitted)
         poll_params, pinned = {"ticket": str(ticket), **poll_extra}, submitted.get("instance_id") or eff_instance_id
         deadline = time.monotonic() + max(0.5, min(eff_timeout or _CODE_SEARCH_MAX_WAIT_SECONDS, _CODE_SEARCH_MAX_WAIT_SECONDS))
         poll_interval, latest, immediate = 0.15, dict(submitted), status_val in {"done", "completed", "finished"}
@@ -764,8 +844,8 @@ async def _dispatch_search(
             polled = await req("GET", "/code-search-status", poll_params, instance_id=pinned, timeout=min(10.0, max(1.0, deadline - time.monotonic() + 1.0)), auto_load=False)
             latest = {**dict(polled), "ticket": polled.get("ticket") or str(ticket)}
             if "classes" in polled or polled.get("type") == "class-list" or str(polled.get("status") or "").strip().lower() in _CODE_SEARCH_TERMINAL_STATES or polled.get("done") is True or polled.get("ok") is False:
-                return _normalize_search_completeness(latest)
-        return _normalize_search_completeness({
+                return await _finalize_code_search(latest)
+        return await _finalize_code_search({
             **latest,
             "ticket": latest.get("ticket") or str(ticket),
             "status": latest.get("status") or "running",
@@ -1261,7 +1341,8 @@ async def _dispatch_jadx_action(
     if act == "load":
         if not resolved.mount_path:
             if resolved.source_error:
-                raise ToolInputError("无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path）")
+                avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
+                raise ToolInputError(f"无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path{avail_hint}）")
             raise ToolInputError("load 动作必须提供 program_id、file_id 或 path")
         if (eff_mode := str(_first(m, "mode", default="replace")).strip().lower()) not in _LOAD_MODES:
             raise ToolInputError("mode 必须是 replace 或 append")
@@ -1319,7 +1400,8 @@ def build_jadx_sandbox_api(plugin: JadxPlugin, file_store: Any | None = None, wo
             resolved = await asyncio.to_thread(_resolve_file_target, plugin=plugin, file_store=file_store, workspace=workspace, program_id=program_id, file_id=file_id, path=path, sha256=sha256)
             if not resolved.mount_path:
                 if resolved.source_error:
-                    raise ToolInputError("jadx.ensure 无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path）")
+                    avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
+                    raise ToolInputError(f"jadx.ensure 无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path{avail_hint}）")
                 raise ToolInputError("jadx.ensure 必须提供 program_id、file_id 或 path")
             ensure_fn = getattr(plugin, "ensure_loaded", None)
             res = await ensure_fn(resolved.mount_path, sha256=resolved.sha256, timeout_seconds=kwargs.get("timeout_seconds")) if callable(ensure_fn) else await plugin.load_file(resolved.mount_path, sha256=resolved.sha256, mode=str(kwargs.get("mode", "replace")), timeout_seconds=kwargs.get("timeout_seconds"))

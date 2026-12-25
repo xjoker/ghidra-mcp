@@ -17,6 +17,9 @@ from .arm64_imm import (
 from .memory_cache import MemoryMirror, _lease_mapping
 
 MAX_CHAIN_LEN = 64
+DEFAULT_SCAN_BUDGET_SECONDS = 15.0
+_CHECK_WORDS = 0x4000  # 16,384 ARM64 words = 64 KiB per deadline/cancel check
+_CHUNK_WORDS = 0x10000  # 65,536 ARM64 words = 256 KiB per branch-target window
 DEFAULT_HASH_ALGORITHMS: tuple[str, ...] = ("java_hashcode", "fnv1a_32", "murmur3_32", "crc32")
 _ALGO_ALIASES: dict[str, str] = {"java_hashcode": "java_string_hashcode"}
 _UNPACK_U32 = struct.Struct("<I").unpack_from
@@ -112,9 +115,75 @@ def _read_reg(regs: dict[int, _TrackedReg], idx: int, sf: int, *, sp: bool = Fal
     return None if tr is None else (tr.value if sf else (tr.value & MAX_UINT32), tr.origin_pcs)
 
 
-def _collect_branch_targets(words: Sequence[int], base_address: int) -> set[int]:
+def _sandbox_budget_state() -> tuple[float | None, bool]:
+    mod = sys.modules.get("ghidra_mcp.code_sandbox")
+    if mod is None:
+        return None, False
+    dl: float | None = None
+    if callable(get_dl := getattr(mod, "current_sandbox_deadline", None)):
+        try:
+            raw = get_dl()
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                dl = float(raw)
+        except Exception:
+            pass
+    cancelled = False
+    if callable(is_cancel := getattr(mod, "is_sandbox_cancelled", None)):
+        try:
+            cancelled = bool(is_cancel())
+        except Exception:
+            pass
+    return dl, cancelled
+
+
+def _compute_scan_deadline(
+    *, deadline: float | None = None, budget_seconds: float | None = None
+) -> tuple[float, bool]:
+    now = time.monotonic()
+    sb_dl, sb_cancelled = _sandbox_budget_state()
+    if sb_cancelled:
+        return now, True
+    eff = deadline if deadline is not None else (
+        now + (float(budget_seconds) if budget_seconds is not None else DEFAULT_SCAN_BUDGET_SECONDS)
+    )
+    if sb_dl is not None:
+        rem = sb_dl - now
+        safe_sb = (sb_dl - 0.25) if rem > 0.5 else sb_dl
+        eff = min(eff, safe_sb)
+    return eff, now >= eff
+
+
+def _should_abort_scan(eff_deadline: float) -> bool:
+    sb_dl, sb_cancelled = _sandbox_budget_state()
+    if sb_cancelled:
+        return True
+    now = time.monotonic()
+    return now >= eff_deadline or (sb_dl is not None and now >= sb_dl)
+
+
+def _parse_bound_address(value: int | str | None, label: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must not be a bool")
+    parsed = parse_immediate_value(value) if isinstance(value, str) else int(value)
+    if parsed < 0:
+        raise ValueError(f"{label} must be non-negative: {value!r}")
+    return parsed
+
+
+def _collect_branch_targets(
+    words: Sequence[int], base_address: int, *, eff_deadline: float | None = None,
+    scan_status: dict[str, object] | None = None,
+) -> set[int]:
     end_address, targets = base_address + len(words) * 4, set()
     for idx, word in enumerate(words):
+        if eff_deadline is not None and idx > 0 and (idx & (_CHECK_WORDS - 1)) == 0:
+            time.sleep(0)
+            if _should_abort_scan(eff_deadline):
+                if scan_status is not None:
+                    scan_status["timed_out"] = True
+                break
         if (word & 0x7C000000) == 0x14000000:
             off = _sext(word & 0x03FFFFFF, 26)
         elif (word & 0xFF000010) == 0x54000000 or (word & 0x7E000000) == 0x34000000:
@@ -157,9 +226,14 @@ def _clear_written_gprs_for_unhandled(regs: dict[int, _TrackedReg], word: int) -
 def _scan_arm64_buffer(
     buf: bytes | bytearray | memoryview | mmap.mmap, *, base_address: int = 0,
     detect_branch_targets: bool = True, block_boundaries: set[int] | None = None,
+    eff_deadline: float | None = None, scan_status: dict[str, object] | None = None,
 ) -> list[ComputedConstHit]:
     aligned_len = (len(buf) // 4) * 4
     if aligned_len == 0:
+        return []
+    if eff_deadline is not None and _should_abort_scan(eff_deadline):
+        if scan_status is not None:
+            scan_status["timed_out"] = True
         return []
     mv: memoryview | None = None
     if _IS_LITTLE_ENDIAN:
@@ -168,10 +242,32 @@ def _scan_arm64_buffer(
     else:
         words = [_UNPACK_U32(buf, off)[0] for off in range(0, aligned_len, 4)]
     try:
-        return _scan_arm64_words(
-            words, base_address=base_address,
-            detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
-        )
+        total_words = len(words)
+        if total_words <= _CHUNK_WORDS:
+            return _scan_arm64_words(
+                words, base_address=base_address,
+                detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
+                eff_deadline=eff_deadline, scan_status=scan_status,
+            )
+        results: list[ComputedConstHit] = []
+        for w_off in range(0, total_words, _CHUNK_WORDS):
+            if eff_deadline is not None and w_off > 0 and _should_abort_scan(eff_deadline):
+                if scan_status is not None:
+                    scan_status["timed_out"] = True
+                break
+            sub_words = words[w_off : min(total_words, w_off + _CHUNK_WORDS)]
+            try:
+                results.extend(_scan_arm64_words(
+                    sub_words, base_address=base_address + w_off * 4,
+                    detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
+                    eff_deadline=eff_deadline, scan_status=scan_status,
+                ))
+            finally:
+                if isinstance(sub_words, memoryview):
+                    sub_words.release()
+            if scan_status is not None and scan_status.get("timed_out"):
+                break
+        return results
     finally:
         if isinstance(words, memoryview):
             words.release()
@@ -182,10 +278,16 @@ def _scan_arm64_buffer(
 def _scan_arm64_words(
     words: Sequence[int], *, base_address: int = 0,
     detect_branch_targets: bool = True, block_boundaries: set[int] | None = None,
+    eff_deadline: float | None = None, scan_status: dict[str, object] | None = None,
 ) -> list[ComputedConstHit]:
+    deadline = eff_deadline if eff_deadline is not None else _compute_scan_deadline()[0]
     labels: set[int] = set(block_boundaries) if block_boundaries else set()
     if detect_branch_targets:
-        labels |= _collect_branch_targets(words, base_address)
+        labels |= _collect_branch_targets(
+            words, base_address, eff_deadline=deadline, scan_status=scan_status
+        )
+        if scan_status is not None and scan_status.get("timed_out"):
+            return []
     regs: dict[int, _TrackedReg] = {}
     hits: list[ComputedConstHit] = []
 
@@ -221,12 +323,15 @@ def _scan_arm64_words(
             else:
                 regs.pop(rd, None)
 
-    deadline = time.monotonic() + 30.0
     for idx, word in enumerate(words):
-        if (idx & 0x3FFF) == 0:
+        if (idx & (_CHECK_WORDS - 1)) == 0:
             time.sleep(0)
-            if idx > 0 and time.monotonic() >= deadline:
+            if _should_abort_scan(deadline):
+                if scan_status is not None:
+                    scan_status["timed_out"] = True
                 break
+        if scan_status is not None and (idx & (_CHECK_WORDS - 1)) == (_CHECK_WORDS - 1):
+            scan_status["scanned_bytes"] = int(scan_status.get("scanned_bytes", 0)) + _CHECK_WORDS * 4
         pc = base_address + idx * 4
         if labels and pc in labels:
             regs.clear()
@@ -410,37 +515,91 @@ def scan_arm64_computed_constants(
     source: bytes | bytearray | memoryview | mmap.mmap | MemoryMirror, *,
     base_address: int = 0, detect_branch_targets: bool = True,
     block_boundaries: set[int] | None = None, allowed_ranges: set[tuple[int, int]] | None = None,
+    start_address: int | str | None = None, end_address: int | str | None = None,
+    budget_seconds: float | None = None, deadline: float | None = None,
+    scan_status: dict[str, object] | None = None,
 ) -> list[ComputedConstHit]:
     """Scan ARM64 machine code for intra-basic-block computed constants at sinks."""
+    start_va = _parse_bound_address(start_address, "start_address")
+    end_va = _parse_bound_address(end_address, "end_address")
+    if start_va is not None and end_va is not None and end_va < start_va:
+        raise ValueError(f"end_address ({end_va:#x}) must be >= start_address ({start_va:#x})")
+    eff_deadline, expired_now = _compute_scan_deadline(deadline=deadline, budget_seconds=budget_seconds)
+    if scan_status is not None:
+        scan_status.setdefault("timed_out", False)
+        scan_status.setdefault("scanned_bytes", 0)
+    if expired_now:
+        if scan_status is not None:
+            scan_status["timed_out"] = True
+        return []
+
     if isinstance(source, MemoryMirror):
         with _lease_mapping(source) as mm:
             if mm is None:
                 return []
             results: list[ComputedConstHit] = []
             for blk_start, blk in _iter_mirror_blocks(source, min_size=4, allowed_ranges=allowed_ranges):
-                mv = memoryview(mm)[blk.file_offset : blk.file_offset + blk.size]
+                if _should_abort_scan(eff_deadline):
+                    if scan_status is not None:
+                        scan_status["timed_out"] = True
+                    break
+                blk_end = blk_start + blk.size
+                lo_va = blk_start if start_va is None else max(blk_start, start_va)
+                hi_va = blk_end if end_va is None else min(blk_end, end_va + 4)
+                if rem := (lo_va - blk_start) & 3:
+                    lo_va += 4 - rem
+                avail = (hi_va - lo_va) & ~3
+                if avail < 4:
+                    continue
+                fo_start = blk.file_offset + (lo_va - blk_start)
+                mv = memoryview(mm)[fo_start : fo_start + avail]
                 try:
                     results.extend(_scan_arm64_buffer(
-                        mv, base_address=blk_start,
+                        mv, base_address=lo_va,
                         detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
+                        eff_deadline=eff_deadline, scan_status=scan_status,
                     ))
                 finally:
                     mv.release()
+                if scan_status is not None and scan_status.get("timed_out"):
+                    break
             results.sort(key=lambda item: (item.address, item.register, item.value))
             return results
+
+    if start_va is not None or end_va is not None:
+        aligned_total = (len(source) // 4) * 4
+        buf_end = base_address + aligned_total
+        lo_va = base_address if start_va is None else max(base_address, start_va)
+        hi_va = buf_end if end_va is None else min(buf_end, end_va + 4)
+        if rem := (lo_va - base_address) & 3:
+            lo_va += 4 - rem
+        avail = (hi_va - lo_va) & ~3
+        if avail < 4:
+            return []
+        mv_slice = memoryview(source)[lo_va - base_address : lo_va - base_address + avail]
+        try:
+            return _scan_arm64_buffer(
+                mv_slice, base_address=lo_va,
+                detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
+                eff_deadline=eff_deadline, scan_status=scan_status,
+            )
+        finally:
+            mv_slice.release()
 
     return _scan_arm64_buffer(
         source, base_address=base_address,
         detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
+        eff_deadline=eff_deadline, scan_status=scan_status,
     )
 
 
 class ComputedConstIndex:
     """O(1) queryable index over :class:`ComputedConstHit` records with hash matching."""
 
-    def __init__(self, hits: Sequence[ComputedConstHit] = ()) -> None:
+    def __init__(self, hits: Sequence[ComputedConstHit] = (), *, timed_out: bool = False) -> None:
         self._hits: list[ComputedConstHit] = []
         self._by_value: dict[int, list[ComputedConstHit]] = {}
+        self.timed_out: bool = bool(timed_out)
         if hits:
             self.extend(hits)
 
@@ -449,11 +608,17 @@ class ComputedConstIndex:
         cls, source: bytes | bytearray | memoryview | mmap.mmap | MemoryMirror, *,
         base_address: int = 0, detect_branch_targets: bool = True,
         block_boundaries: set[int] | None = None, allowed_ranges: set[tuple[int, int]] | None = None,
+        start_address: int | str | None = None, end_address: int | str | None = None,
+        budget_seconds: float | None = None, deadline: float | None = None,
     ) -> ComputedConstIndex:
-        return cls(scan_arm64_computed_constants(
+        status: dict[str, object] = {}
+        hits = scan_arm64_computed_constants(
             source, base_address=base_address, detect_branch_targets=detect_branch_targets,
             block_boundaries=block_boundaries, allowed_ranges=allowed_ranges,
-        ))
+            start_address=start_address, end_address=end_address,
+            budget_seconds=budget_seconds, deadline=deadline, scan_status=status,
+        )
+        return cls(hits, timed_out=bool(status.get("timed_out")))
 
     @property
     def hits(self) -> tuple[ComputedConstHit, ...]:

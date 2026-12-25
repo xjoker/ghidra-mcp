@@ -1062,7 +1062,11 @@ def _instantiate_module(
 
                 linker.define(store, mod_name, field_name, wt.Func(store, imp_ty, _auto))
         elif isinstance(imp_ty, wt.MemoryType) and auto_stub:
-            mem_obj = wt.Memory(store, imp_ty)
+            shared_cls = getattr(wt, "SharedMemory", None)
+            if shared_cls is not None and getattr(imp_ty, "is_shared", False):
+                mem_obj = shared_cls(engine, imp_ty)
+            else:
+                mem_obj = wt.Memory(store, imp_ty)
             imported_memory = imported_memory or mem_obj
             linker.define(store, mod_name, field_name, mem_obj)
         elif isinstance(imp_ty, wt.GlobalType) and (has_exp or auto_stub):
@@ -1101,7 +1105,8 @@ def _instantiate_module(
         return {"ok": False, "status": "trap", "error": f"instantiation failed: {exc}", "init_fuel_consumed": max(0, init_max_fuel - store.get_fuel()), "missing_imports": _format_missing_imports(missing_counts)}
 
     exports = instance.exports(store)
-    memory = exports["memory"] if ("memory" in exports and isinstance(exports["memory"], wt.Memory)) else next((v for v in exports.values() if isinstance(v, wt.Memory)), imported_memory)
+    mem_types = (wt.Memory, *((sc,) if (sc := getattr(wt, "SharedMemory", None)) is not None else ()))
+    memory = exports["memory"] if ("memory" in exports and isinstance(exports["memory"], mem_types)) else next((v for v in exports.values() if isinstance(v, mem_types)), imported_memory)
     return {"ok": True, "store": store, "instance": instance, "exports": exports, "memory": memory, "init_fuel_consumed": max(0, init_max_fuel - store.get_fuel()), "missing_counts": missing_counts}
 
 
@@ -1354,7 +1359,12 @@ def _prepare_runtime(payload: dict[str, Any], *, require_export: bool = False) -
         raise WasmInputError("'import_stubs' must be an object mapping 'module.name' -> value")
     cfg = wasmtime.Config()
     cfg.consume_fuel = True
-    for attr in ("cranelift_nan_canonicalization", "wasm_relaxed_simd_deterministic"):
+    for attr in (
+        "cranelift_nan_canonicalization",
+        "wasm_relaxed_simd_deterministic",
+        "wasm_threads",
+        "shared_memory",
+    ):
         if hasattr(cfg, attr):
             try:
                 setattr(cfg, attr, True)

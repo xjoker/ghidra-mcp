@@ -91,7 +91,7 @@ _ALLOWED_EXTRA_KEYS = frozenset({
     "topic", "all", "sha256", "key", "op", "rules", "rule", "merge", "entry", "call_args", "batch_args",
     "open", "br_offsets", "br_regs", "max_hits_per_site", "setup_calls", "stop_on_setup_error",
     "dump_address", "dump_size", "read_memory", "capture_dirty", "trace_mode", "trace_include_init",
-    "max_trace_entries", "address_space", "ghidra_image_base", "arch", "platform", "target", "file_id",
+    "max_trace_entries", "address_space", "ghidra_image_base", "arch", "platform", "target", "file_id", "program_id",
     "apk_path", "member", "package_name", "profile", "limits", "backend", "ingest_on_error",
     "address", "size", "module", "jni_class", "jni_method", "memory_writes", "auto_map", "pre_state", "native_hooks",
     "thumb", "deterministic_env", "batch_isolation", "fold_trace", "fold_max_lines", "dump_relocated_data",
@@ -1692,7 +1692,7 @@ async def _dispatch_unidbg_action(
         value, available = action, ", ".join(sorted(_UNIDBG_ACTIONS))
         raise ToolInputError(f"未知 unidbg_emulate action '{value}'，可选：{available}")
     extra: dict[str, Any] = dict(args) if isinstance(args, Mapping) else {}
-    for k in ("br_offsets", "br_regs", "max_hits_per_site", "setup_calls", "stop_on_setup_error", "dump_address", "dump_size", "read_memory", "capture_dirty", "trace_mode", "trace_include_init", "max_trace_entries", "address_space", "auto_map"):
+    for k in _ALLOWED_EXTRA_KEYS:
         if kw.get(k) is not None and k not in extra:
             extra[k] = kw[k]
     warnings: list[str] = [_FOLD_TRACE_NON_TRACE_WARNING] if (extra.get("fold_trace") is True and act != "trace") else []
@@ -1751,7 +1751,7 @@ async def _dispatch_unidbg_action(
             norm_max_hits = raw_mh
 
     norm_as = _normalize_address_space(extra.get("address_space"))
-    pid = kw.get("program_id")
+    pid = kw.get("program_id") or (str(extra["program_id"]).strip() if extra.get("program_id") else None)
     img_base = _parse_nonneg_int(extra["ghidra_image_base"], label="ghidra_image_base", is_address=True) if extra.get("ghidra_image_base") is not None else ((b if (b := _lookup_program_image_base(workspace, pid)) > 0 else None) if pid else None)
     for label in ("capture_dirty", "trace_include_init"):
         if (bv := extra.get(label)) is not None and not isinstance(bv, bool):
@@ -1798,8 +1798,9 @@ async def _dispatch_unidbg_action(
         sspec: dict[str, Any] = {"action": "snippet", "code_hex": decoded.hex(), "arch": snip_arch}
         if extra.get("base_address") is not None:
             addr = _parse_nonneg_int(extra["base_address"], label="snippet base_address", is_address=True)
-            if addr == 0 or (addr & 0xFFF) != 0:
-                raise ToolInputError("snippet base_address 必须为非零且 4KB 页对齐的地址")
+            align_mask = 0x1 if snip_arch == "thumb" else 0x3
+            if addr == 0 or (addr & align_mask) != 0:
+                raise ToolInputError("snippet base_address 必须为非零且按指令对齐的地址（arm64/arm32 4 字节对齐，thumb 2 字节对齐）")
             sspec["base_address"] = f"0x{addr:x}"
         if eff_ca is not None:
             sspec["call_args"] = sspec["args"] = list(eff_ca)
@@ -2010,16 +2011,31 @@ def build_emu_sandbox_api(
             plugin=plugin,
         )
 
-    def _help(topic: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    def _bind_action(act: str) -> Callable[..., dict[str, Any]]:
+        def _fn(*, args: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+            return _call(act, args=args, **kw)
+
+        _fn.__name__ = act
+        return _fn
+
+    def _status(*, args: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+        return _call("status", args=args, **kw)
+
+    def _help(topic: str | None = None, *, args: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+        merged = dict(args) if isinstance(args, Mapping) else {}
         if topic is not None:
-            merged = dict(kwargs.get("args")) if isinstance(kwargs.get("args"), Mapping) else {}
             merged.setdefault("topic", topic)
-            kwargs["args"] = merged
-        return _call("help", **kwargs)
+        return _call("help", args=merged or args, **kw)
 
     return {
-        **{a: (lambda _a=a, **kw: _call(_a, **kw)) for a in ("unpack", "call", "batch_oracle", "dump", "trace", "resolve_indirect", "coverage_probe", "snippet", "rules")},
-        "status": lambda: _call("status"),
+        **{
+            a: _bind_action(a)
+            for a in (
+                "unpack", "call", "batch_oracle", "dump", "trace",
+                "resolve_indirect", "coverage_probe", "snippet", "rules", "unquarantine",
+            )
+        },
+        "status": _status,
         "help": _help,
     }
 

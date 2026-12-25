@@ -695,3 +695,158 @@ def test_w7p_h8_m12_uds_socket_security_removed_client_close_and_compose_mode(sh
     finally:
         for sock_obj in (s_good, s_world, s_out):
             sock_obj.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave-2 Live Feedback Regression Tests (C-2a & C-3a/b/c/d)
+# ---------------------------------------------------------------------------
+
+
+def test_wave2_c2a_c3b_sandbox_emu_snippet_args_unpack_and_non_4kb_base() -> None:
+    """emu.snippet / emu.call / emu.unquarantine must preserve args={...} AND direct kwargs in ghidra_exec."""
+    from ghidra_mcp.code_sandbox import execute_sandbox_script
+
+    seen_specs: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = req.read().decode("utf-8")
+        import json as _json
+
+        spec = _json.loads(body)
+        seen_specs.append(spec)
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "status": "ok",
+                "action": spec.get("action"),
+                "base_address": spec.get("base_address", "0x400000"),
+                "ret_hex": "0x42",
+                "instructions_executed": 3,
+                "registers_out": {"x0": "0x42"},
+                "out_buffers": [],
+                "read_memory": [],
+                "materialized_args": [],
+            },
+        )
+
+    plugin = UnidbgPlugin(
+        UnidbgPluginConfig(enabled=True, url="http://unidbg.local"),
+        transport_factory=lambda _s: httpx.MockTransport(_handler),
+    )
+    emu_ns = build_emu_sandbox_api(plugin, workspace=None)
+    assert "unquarantine" in emu_ns
+
+    script = """
+r_args = emu.snippet(args={
+    'code_hex': '40d03bd5c0035fd6',
+    'base_address': '0x25b0c0',
+    'pre_state': {'registers': {'tpidr_el0': '0x78000000'}},
+})
+r_kw = emu.snippet(
+    code_hex='000480d2c0035fd6',
+    base_address='0x25b0c4',
+    memory_writes=[{'address': '0x3000100', 'value_hex': 'c0035fd6'}],
+)
+r_call = emu.call(
+    target='/files/libtiny.so',
+    arch='arm64',
+    platform='android',
+    entry='0x26bef4',
+    args={
+        'ghidra_image_base': '0x100000',
+        'pre_state': {'registers': {'x19': '0x1000'}},
+        'native_hooks': {'skip': ['0x26bf00']},
+    },
+)
+r_thumb = emu.snippet(arch='thumb', code_hex='08447047', base_address='0x25b0c2')
+r_unq = emu.unquarantine(args={'all': True})
+result = {'r_args': r_args['ok'], 'r_kw': r_kw['ok'], 'r_call': r_call['ok'], 'r_thumb': r_thumb['ok'], 'r_unq': r_unq['ok']}
+"""
+    try:
+        out = execute_sandbox_script(script, ghidra_api={}, extra_namespaces={"emu": emu_ns})
+        assert out["ok"] is True, f"Sandbox execution failed: {out}"
+        assert out["result"] == {"r_args": True, "r_kw": True, "r_call": True, "r_thumb": True, "r_unq": True}
+        assert len(seen_specs) == 4
+        assert seen_specs[0]["code_hex"] == "40d03bd5c0035fd6"
+        assert seen_specs[0]["base_address"] == "0x25b0c0"
+        assert seen_specs[0]["pre_state"]["registers"]["tpidr_el0"] == "0x78000000"
+        assert seen_specs[1]["base_address"] == "0x25b0c4"
+        assert seen_specs[1]["memory_writes"][0]["address"] == "0x3000100"
+        assert seen_specs[2]["ghidra_image_base"] == "0x100000"
+        assert seen_specs[2]["pre_state"]["registers"]["x19"] == "0x1000"
+        assert seen_specs[2]["native_hooks"][0]["address"] == "0x26bf00"
+        assert seen_specs[3]["arch"] == "thumb"
+        assert seen_specs[3]["base_address"] == "0x25b0c2"
+
+        # Misaligned base_address (1-byte or 2-byte on arm64) must still raise ToolInputError
+        from ghidra_mcp.tools.navigation import ToolInputError
+
+        for bad_base in ("0x400001", "0x400002"):
+            with pytest.raises(ToolInputError):
+                emu_ns["snippet"](code_hex="c0035fd6", base_address=bad_base)
+    finally:
+        plugin.close()
+
+
+def test_wave2_c3c_clean_guest_sample_fault_never_quarantines_and_failed_always_has_error() -> None:
+    """Clean HTTP-200 guest sample_fault (even after dynarmic->unicorn2 fallback) must not quarantine sha256."""
+    mode = {"kind": "guest_fault"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        spec = _json.loads(req.read().decode("utf-8"))
+        if mode["kind"] == "guest_fault":
+            return httpx.Response(200, json={"ok": False, "status": "sample_fault"})
+        if mode["kind"] == "dynarmic_eof_then_guest_fault":
+            if spec.get("backend") != "unicorn2":
+                raise httpx.RemoteProtocolError("dynarmic aborted on guest unmapped_read")
+            return httpx.Response(200, json={"ok": False, "status": "sample_fault", "actual_backend": "unicorn2"})
+        return httpx.Response(200, json={"ok": False, "status": "segfault", "message": "SIGSEGV in worker"})
+
+    plugin = UnidbgPlugin(
+        UnidbgPluginConfig(enabled=True, url="http://unidbg.local"),
+        quarantine_crash_threshold=2,
+        transport_factory=lambda _s: httpx.MockTransport(_handler),
+    )
+    sample_sha = "cc" * 32
+    try:
+        # 1. Direct HTTP-200 guest sample_faults never quarantine and always populate non-empty error
+        for _ in range(4):
+            res = asyncio.run(
+                plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "0x1000", "backend": "unicorn2"}, sha256=sample_sha)
+            )
+            assert res["ok"] is False
+            assert res["status"] == "sample_fault"
+            assert isinstance(res.get("error"), str) and res["error"].strip()
+        assert plugin.quarantine.active_count() == 0
+
+        # 2. backend=auto where dynarmic aborts on unmapped_read and unicorn2 returns clean HTTP-200 sample_fault
+        #    must ALSO not quarantine the sample!
+        mode["kind"] = "dynarmic_eof_then_guest_fault"
+        for _ in range(4):
+            res_fb = asyncio.run(
+                plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "0x1000"}, sha256=sample_sha)
+            )
+            assert res_fb["ok"] is False
+            assert res_fb["status"] == "sample_fault"
+            assert res_fb["degraded"] is True
+            assert isinstance(res_fb.get("error"), str) and res_fb["error"].strip()
+        assert plugin.quarantine.active_count() == 0
+
+        # 3. Genuine worker segfaults DO quarantine after 2 strikes, and quarantined verdict populates error!
+        mode["kind"] = "real_crash"
+        for _ in range(2):
+            asyncio.run(
+                plugin.execute_job({"action": "unpack", "target": "/files/a.so", "backend": "unicorn2"}, sha256=sample_sha)
+            )
+        assert plugin.quarantine.active_count() == 1
+        q_verdict = asyncio.run(
+            plugin.execute_job({"action": "unpack", "target": "/files/a.so", "backend": "unicorn2"}, sha256=sample_sha)
+        )
+        assert q_verdict["ok"] is False
+        assert q_verdict["status"] == "quarantined"
+        assert isinstance(q_verdict.get("error"), str) and q_verdict["error"].strip()
+    finally:
+        plugin.close()

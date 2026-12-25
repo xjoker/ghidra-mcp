@@ -143,11 +143,13 @@ class PoisonSampleQuarantine:
             now = self._prune_locked()
             if (e := self._entries.get(norm)) is None or e.quarantined_until <= now:
                 return None
+            msg = "该样本已连续触发多次 worker 崩溃/段错误，已自动隔离 1 小时以保护仿真池"
             return {
                 "ok": False, "status": "quarantined", "quarantined": True, "sha256": norm,
-                "reason": "poison_sample_quarantined", "crash_count": e.crash_count, "last_crash_reason": e.last_reason,
+                "reason": "poison_sample_quarantined", "error": f"poison_sample_quarantined: {msg}",
+                "crash_count": e.crash_count, "last_crash_reason": e.last_reason,
                 "quarantine_remaining_seconds": round(e.quarantined_until - now, 2),
-                "message": "该样本已连续触发多次 worker 崩溃/段错误，已自动隔离 1 小时以保护仿真池",
+                "message": msg,
             }
     def record_success(self, sha256: str | None) -> None:
         if norm := _normalize_sha256(sha256):
@@ -246,6 +248,28 @@ class _WorkerSlot:
 class _CacheEntry:
     value: dict[str, Any]
     expires_at: float
+
+
+_CLEAN_GUEST_FAULT_STATUSES = frozenset({
+    "fault", "sample_fault", "jni_fault", "missing_jni",
+    "unimplemented_jni", "jni_error", "invalid_request", "init_insn_limit", "insn_limit",
+})
+
+
+def _ensure_nonempty_error_when_failed(res: dict[str, Any]) -> dict[str, Any]:
+    if res.get("ok") is False:
+        err = res.get("error")
+        if not (isinstance(err, str) and err.strip()):
+            fallback = (
+                res.get("message")
+                or res.get("reason")
+                or res.get("status")
+                or "unidbg_job_failed"
+            )
+            res["error"] = str(fallback).strip() or "unidbg_job_failed"
+    return res
+
+
 def _is_crash_response(p: Mapping[str, Any]) -> bool:
     return bool(p.get("worker_crashed")) or any(isinstance(v := p.get(k), str) and v.strip().lower() in _CRASH_STATUSES for k in ("status", "error_type", "error_code", "fault_kind"))
 def _is_infra_fault_response(p: Mapping[str, Any]) -> bool:
@@ -712,6 +736,7 @@ class UnidbgPlugin:
         can_fb, used_fb, cur_payload, attempt = requested_or_auto_dynarmic(payload), False, dict(payload), 0
         recorded_job_crash: dict[str, Any] | None = None
         has_recorded_job_crash = False
+        pending_dynarmic_crash_reason: str | None = None
         def _ms() -> float: return (self._clock() - started) * 1000.0
         def _record_crash_once(reason: str) -> dict[str, Any] | None:
             nonlocal recorded_job_crash, has_recorded_job_crash
@@ -759,22 +784,28 @@ class UnidbgPlugin:
                 self._evict_slot_client(slot)
                 self._mark_slot_faulted(slot, cooldown_seconds=self._timeout_cooldown_seconds, record_breaker=True)
                 _LOGGER.warning("unidbg worker %s 发生 HTTP ReadTimeout（后台作业可能仍在执行），已进入冷却并要求 /health 探活后复用", slot.worker_id)
+                _record_crash_once("emulation_timeout")
                 self._record_job_metrics(elapsed_ms=(ms := _ms()), failed=True)
-                return {"ok": False, "status": "timeout", "worker_id": slot.worker_id, "reason": "emulation_timeout", "timeout_seconds": eff_timeout, "latency_ms": round(ms, 2)}
+                return _ensure_nonempty_error_when_failed({
+                    "ok": False, "status": "timeout", "worker_id": slot.worker_id,
+                    "reason": "emulation_timeout",
+                    "error": f"unidbg worker ({slot.worker_id}) emulation timed out after {eff_timeout:.1f}s",
+                    "timeout_seconds": eff_timeout, "latency_ms": round(ms, 2),
+                })
             except _CRASH_ERRORS as exc:
                 self._evict_slot_client(slot)
                 if can_fb and not used_fb:
                     _audit_unidbg_job(cur_payload, attempt_wall_start, exc=exc, worker_id=slot.worker_id)
-                    _record_crash_once(type(exc).__name__)
+                    pending_dynarmic_crash_reason = type(exc).__name__
                     _fallback(slot.worker_id, exc)
                     continue
                 self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 执行中途断连/崩溃: %s", slot.worker_id, exc)
-                crash = _record_crash_once(type(exc).__name__)
+                crash = _record_crash_once(pending_dynarmic_crash_reason or type(exc).__name__)
                 self._record_job_metrics(elapsed_ms=_ms(), failed=True)
                 if crash and crash.get("quarantined") and (verdict := self.quarantine.check(norm_sha)) is not None:
-                    return verdict
+                    return _ensure_nonempty_error_when_failed(verdict)
                 raise UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}", worker_id=slot.worker_id) from exc
             except _CONN_ERRORS as exc:
                 self._evict_slot_client(slot)
@@ -807,7 +838,8 @@ class UnidbgPlugin:
             ms = _ms()
             if response.status_code >= 400:
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
-                return {"ok": False, "status": "client_error", "http_status": response.status_code, "worker_id": slot.worker_id, "error": response.text[:300], "latency_ms": round(ms, 2)}
+                err_text = response.text[:300].strip() or f"HTTP {response.status_code}"
+                return _ensure_nonempty_error_when_failed({"ok": False, "status": "client_error", "http_status": response.status_code, "worker_id": slot.worker_id, "error": err_text, "latency_ms": round(ms, 2)})
             try:
                 data = response.json()
             except ValueError as exc:
@@ -821,23 +853,29 @@ class UnidbgPlugin:
                 crash_reason = str(result.get("status") or result.get("error_type") or "worker_crash")
                 if can_fb and not used_fb:
                     _audit_unidbg_job(cur_payload, attempt_wall_start, result={**result, "ok": False}, worker_id=slot.worker_id)
-                    _record_crash_once(crash_reason)
+                    pending_dynarmic_crash_reason = crash_reason
                     _fallback(slot.worker_id, result.get("status") or result.get("error_type"))
                     continue
-                crash = _record_crash_once(crash_reason)
+                crash = _record_crash_once(pending_dynarmic_crash_reason or crash_reason)
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
                 if crash is not None:
                     result["quarantine_status"] = crash
                 result.setdefault("ok", False)
-                return result
+                return _ensure_nonempty_error_when_failed(result)
             annotate_backend_fallback_degraded(payload, result, used_unicorn2_fallback=used_fb)
             is_infra = _is_infra_fault_response(result)
-            if not is_infra and not used_fb:
+            res_status = str(result.get("status") or "").strip().lower()
+            is_clean_guest_fault = (result.get("ok") is False) and (res_status in _CLEAN_GUEST_FAULT_STATUSES) and not is_infra
+            if pending_dynarmic_crash_reason is not None and not is_clean_guest_fault:
+                _record_crash_once(pending_dynarmic_crash_reason)
+            if not is_infra and not used_fb and not is_clean_guest_fault and result.get("ok") is not False:
                 self.quarantine.record_success(norm_sha)
             is_fault = _is_sample_fault_response(result)
             self._record_job_metrics(elapsed_ms=ms, failed=(is_fault or is_infra))
             result.setdefault("ok", not (is_fault or is_infra))
-            return result
+            return _ensure_nonempty_error_when_failed(result)
+        if pending_dynarmic_crash_reason is not None:
+            _record_crash_once(pending_dynarmic_crash_reason)
         self._record_job_metrics(elapsed_ms=_ms(), failed=True)
         raise last_error if last_error is not None else UnidbgUnavailableError("当前无可用 unidbg worker")
     async def health_check(self, *, timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS, file_store: Any = None) -> dict[str, Any]:

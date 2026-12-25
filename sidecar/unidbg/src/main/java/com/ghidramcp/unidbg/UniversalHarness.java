@@ -2251,7 +2251,10 @@ public class UniversalHarness {
                 }
             }
         }
-        throw new IllegalArgumentException("Symbol not found in target module" + (vm != null ? " and no registered native matches" : "") + ": " + effectiveEntry);
+        String bareHexHint = effectiveEntry.matches("^[0-9a-fA-F]{5,16}$")
+                ? " (hint: prefix hex addresses/offsets with '0x', e.g. '0x" + effectiveEntry + "')"
+                : "";
+        throw new IllegalArgumentException("Symbol not found in target module" + (vm != null ? " and no registered native matches" : "") + ": " + effectiveEntry + bareHexHint);
     }
 
     @FunctionalInterface
@@ -2322,6 +2325,8 @@ public class UniversalHarness {
         if (!isArm32) {
             if ("pc".equals(name)) return new ResolvedReg(Arm64Const.UC_ARM64_REG_PC, "pc");
             if ("x30".equals(name) || "w30".equals(name)) return new ResolvedReg(Arm64Const.UC_ARM64_REG_X30, "x30");
+            if ("tpidr_el0".equals(name)) return new ResolvedReg(Arm64Const.UC_ARM64_REG_TPIDR_EL0, "tpidr_el0");
+            if ("tpidrro_el0".equals(name)) return new ResolvedReg(Arm64Const.UC_ARM64_REG_TPIDRRO_EL0, "tpidrro_el0");
         } else if ("cpsr".equals(name)) {
             return new ResolvedReg(ArmConst.UC_ARM_REG_CPSR, "cpsr");
         }
@@ -2925,7 +2930,8 @@ public class UniversalHarness {
     private static AddressResolution resolveTargetAddress(long addr, Module module, String platform, String addressSpace, long ghidraImageBase) {
         String space = (addressSpace == null || addressSpace.isBlank()) ? "auto" : addressSpace.trim().toLowerCase(Locale.ROOT);
         long effBase = effectiveModuleBase(module);
-        long effGhidraBase = ghidraImageBase > 0L ? ghidraImageBase : ("ios".equals(platform) ? 0x100000000L : 0L);
+        boolean explicitGhidraBase = ghidraImageBase > 0L;
+        long effGhidraBase = explicitGhidraBase ? ghidraImageBase : ("ios".equals(platform) ? 0x100000000L : 0L);
         if ("runtime_va".equals(space)) return new AddressResolution(addr, "runtime_va", isMappedInModuleRegions(addr, module), false, 0L, null);
         if ("offset".equals(space)) { long va = effBase + addr; return new AddressResolution(va, "offset", isMappedInModuleRegions(va, module), false, 0L, null); }
         if ("ghidra_va".equals(space)) {
@@ -2944,10 +2950,19 @@ public class UniversalHarness {
             ghidraVa = effBase + (addr - effGhidraBase);
             ghidraValid = isMappedInModuleRegions(ghidraVa, module);
         }
-        if (offsetValid && ghidraValid && offsetVa != ghidraVa) return new AddressResolution(offsetVa, "offset", true, true, ghidraVa, null);
-        if (offsetValid) return new AddressResolution(offsetVa, "offset", true, false, 0L, null);
+        if (offsetValid && ghidraValid && offsetVa != ghidraVa) {
+            if (explicitGhidraBase) {
+                return new AddressResolution(ghidraVa, "ghidra_va", true, true, offsetVa, null);
+            }
+            return new AddressResolution(offsetVa, "offset", true, true, ghidraVa, null);
+        }
         if (ghidraValid) return new AddressResolution(ghidraVa, "ghidra_va", true, false, 0L, null);
+        if (offsetValid) return new AddressResolution(offsetVa, "offset", true, false, 0L, null);
         return new AddressResolution(addr, "runtime_va_external", false, false, 0L, null);
+    }
+
+    static long resolveTargetAddressVaForTest(long addr, Module module, String platform, String addressSpace, long ghidraImageBase) {
+        return resolveTargetAddress(addr, module, platform, addressSpace, ghidraImageBase).va;
     }
 
     private static RegisteredNative resolveRegisteredNative(List<RegisteredNative> registeredNatives, String classQuery, String methodQuery, String rawEntry) {
@@ -4392,11 +4407,14 @@ public class UniversalHarness {
         }
         boolean isArm64 = "arm64".equals(arch), isThumb = "thumb".equals(arch);
         long baseAddress = SNIPPET_DEFAULT_BASE;
+        long alignMask = isThumb ? 1L : 3L;
         if (hasNonNull(spec, "base_address")) {
             try { baseAddress = parseAddressOrLong(spec.get("base_address")); }
             catch (IllegalArgumentException iae) { return errorResponse("invalid_request", "Invalid base_address: " + iae.getMessage(), startNs); }
-            if (baseAddress == 0L || (baseAddress & (SNIPPET_PAGE_SIZE - 1L)) != 0L) {
-                return errorResponse("invalid_request", "base_address must be non-zero and 4KB page-aligned", startNs);
+            if (baseAddress == 0L || (baseAddress & alignMask) != 0L) {
+                return errorResponse("invalid_request",
+                        "base_address must be non-zero and instruction-aligned (" + (isThumb ? "2" : "4") + "-byte aligned)",
+                        startNs);
             }
         }
         JsonObject limits = spec.has("limits") && spec.get("limits").isJsonObject() ? spec.getAsJsonObject("limits") : new JsonObject();
@@ -4427,19 +4445,30 @@ public class UniversalHarness {
             if (isArm64) { try { uc.reg_write(Arm64Const.UC_ARM64_REG_CPACR_EL1, 3L << 20); } catch (Throwable ignored) {} }
 
             Set<Long> mappedPages = new HashSet<>();
-            long codeMapSize = (codeBytes.length + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
-            if (codeBytes.length == codeMapSize) codeMapSize += SNIPPET_PAGE_SIZE;
+            long codePageBase = baseAddress & ~(SNIPPET_PAGE_SIZE - 1L);
+            long codeSpanEnd = baseAddress + codeBytes.length;
+            long codeMapEnd = (codeSpanEnd + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
+            if (codeMapEnd == codeSpanEnd) codeMapEnd += SNIPPET_PAGE_SIZE;
+            long codeMapSize = codeMapEnd - codePageBase;
             int rx = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_EXEC;
             int rw = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE;
-            snippetEnsureMapped(uc, mappedPages, baseAddress, codeMapSize, rx);
+            int rwx = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE | UnicornConst.UC_PROT_EXEC;
+            snippetEnsureMapped(uc, mappedPages, codePageBase, codeMapSize, rx);
             uc.mem_write(baseAddress, codeBytes);
             long sentinelLr = isArm64 ? SNIPPET_SENTINEL_LR_64 : SNIPPET_SENTINEL_LR_32;
             snippetEnsureMapped(uc, mappedPages, sentinelLr, SNIPPET_PAGE_SIZE, rx);
-            long stackBase = snippetChooseNonOverlapping(0x70000000L, 0x60000000L, baseAddress, codeMapSize, SNIPPET_STACK_SIZE);
+            long stackBase = snippetChooseNonOverlapping(0x70000000L, 0x60000000L, codePageBase, codeMapSize, SNIPPET_STACK_SIZE);
             snippetEnsureMapped(uc, mappedPages, stackBase, SNIPPET_STACK_SIZE, rw);
             long sp = stackBase + SNIPPET_STACK_SIZE - 0x100L;
-            long heapBase = snippetChooseNonOverlapping(0x50000000L, 0x58000000L, baseAddress, codeMapSize, SNIPPET_HEAP_SIZE);
+            long heapBase = snippetChooseNonOverlapping(0x50000000L, 0x58000000L, codePageBase, codeMapSize, SNIPPET_HEAP_SIZE);
             snippetEnsureMapped(uc, mappedPages, heapBase, SNIPPET_HEAP_SIZE, rw);
+            if (isArm64) {
+                long tlsBase = snippetChooseNonOverlapping(0x78000000L, 0x68000000L, codePageBase, codeMapSize, SNIPPET_PAGE_SIZE);
+                snippetEnsureMapped(uc, mappedPages, tlsBase, SNIPPET_PAGE_SIZE, rw);
+                byte[] canary = new byte[]{(byte) 0x00, (byte) 0xca, (byte) 0x9a, (byte) 0x3b, (byte) 0x55, (byte) 0xaa, (byte) 0x77, (byte) 0xde};
+                uc.mem_write(tlsBase + 0x28L, canary);
+                uc.reg_write(Arm64Const.UC_ARM64_REG_TPIDR_EL0, tlsBase);
+            }
 
             uc.reg_write(isArm64 ? Arm64Const.UC_ARM64_REG_SP : ArmConst.UC_ARM_REG_SP, sp);
             uc.reg_write(isArm64 ? Arm64Const.UC_ARM64_REG_X30 : ArmConst.UC_ARM_REG_LR, sentinelLr);
@@ -4453,7 +4482,7 @@ public class UniversalHarness {
                 long va = parseAddressOrLong(obj.get("address"));
                 byte[] data = extractByteArg(obj);
                 if (data.length == 0) throw new IllegalArgumentException("memory_writes[" + i + "] has no data");
-                snippetEnsureMapped(uc, mappedPages, va, data.length, rw);
+                snippetEnsureMapped(uc, mappedPages, va, data.length, rwx);
                 uc.mem_write(va, data);
             }
 
@@ -4480,7 +4509,14 @@ public class UniversalHarness {
 
             JsonObject preRegs = getPreStateRegisters(spec);
             if (preRegs != null) {
-                for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(preRegs, !isArm64)) uc.reg_write(w.getKey().ucRegConst(), w.getValue());
+                for (Map.Entry<ResolvedReg, Long> w : resolveRegisterWrites(preRegs, !isArm64)) {
+                    int rc = w.getKey().ucRegConst();
+                    long rv = w.getValue();
+                    if (isArm64 && (rc == Arm64Const.UC_ARM64_REG_TPIDR_EL0 || rc == Arm64Const.UC_ARM64_REG_TPIDRRO_EL0) && rv != 0L) {
+                        snippetEnsureMapped(uc, mappedPages, rv, 0x100L, rw);
+                    }
+                    uc.reg_write(rc, rv);
+                }
             }
 
             long codeEnd = baseAddress + codeBytes.length;
@@ -4578,7 +4614,11 @@ public class UniversalHarness {
         long startPage = startVa & -SNIPPET_PAGE_SIZE;
         long endPage = (startVa + length + SNIPPET_PAGE_SIZE - 1L) & -SNIPPET_PAGE_SIZE;
         for (long page = startPage; Long.compareUnsigned(page, endPage) < 0; page += SNIPPET_PAGE_SIZE) {
-            if (mappedPages.add(page)) uc.mem_map(page, SNIPPET_PAGE_SIZE, perms);
+            if (mappedPages.add(page)) {
+                uc.mem_map(page, SNIPPET_PAGE_SIZE, perms);
+            } else if ((perms & (UnicornConst.UC_PROT_WRITE | UnicornConst.UC_PROT_EXEC)) != 0) {
+                try { uc.mem_protect(page, SNIPPET_PAGE_SIZE, perms | UnicornConst.UC_PROT_READ); } catch (Throwable ignored) {}
+            }
         }
     }
 

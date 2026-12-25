@@ -356,6 +356,7 @@ def test_uds_discovery_and_roundtrips(tmp_path: Path, uds_dir: Path) -> None:
                 "coverage_probe",
                 "snippet",
                 "rules",
+                "unquarantine",
                 "status",
                 "help",
             }

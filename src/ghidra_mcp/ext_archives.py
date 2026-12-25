@@ -26,6 +26,7 @@ from .files import FileStore, StoredFile
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_MAX_BYTES, MAX_ARCHIVE_MEMBERS, MAX_HEADER_BYTES = 256 * 1024 * 1024, 50_000, 32 * 1024 * 1024
+MAX_IN_MEMORY_BYTES = DEFAULT_MAX_BYTES
 _CHUNK_SIZE, _SNIFF_BYTES, _LISTED = 64 * 1024, formats.MEMBER_HEAD_BYTES, formats.LOADABLE | formats.ARCHIVES
 _AR_MAGIC, _RPM_MAGIC, _RPM_HDR_MAGIC = b"!<arch>\n", b"\xed\xab\xee\xdb", b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
 _XAR_MAGIC, _PBZX_MAGIC, _PYINSTALLER_COOKIE, _PYINSTALLER_TAIL_BYTES = b"xar!", b"pbzx", b"MEI\x0c\x0b\x0a\x0b\x0e", 128 * 1024
@@ -95,42 +96,145 @@ def validate_requested_path(raw: str) -> str:
         raise ArchiveError("非法的归档成员路径（禁止路径穿越或绝对路径）")
     return safe
 
+def _cap_in_memory_limit(limit: int) -> int:
+    if limit < 0:
+        raise ArchiveError("解压大小上限不能为负数")
+    return min(int(limit), MAX_IN_MEMORY_BYTES)
+
 def _read_bounded(stream: BinaryIO, limit: int, *, label: str) -> bytes:
-    out = bytearray()
-    while chunk := stream.read(min(_CHUNK_SIZE, limit - len(out) + 1)):
-        out.extend(chunk)
-        if len(out) > limit:
-            raise ArchiveError("解压后超过大小上限  字节")
-    return bytes(out)
+    cap = _cap_in_memory_limit(limit)
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := stream.read(min(_CHUNK_SIZE, cap - total + 1)):
+        total += len(chunk)
+        if total > cap:
+            chunks.clear()
+            raise ArchiveError("解压后超过大小上限")
+        chunks.append(chunk)
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    data = b"".join(chunks)
+    chunks.clear()
+    return data
 
 def _decompress_zlib_bounded(data: bytes, limit: int, *, label: str) -> bytes:
-    dec, out = zlib.decompressobj(), bytearray()
+    cap = _cap_in_memory_limit(limit)
+    dec = zlib.decompressobj()
+    chunks: list[bytes] = []
+    total = 0
     for pos in range(0, len(data), _CHUNK_SIZE):
-        out.extend(dec.decompress(data[pos : pos + _CHUNK_SIZE], max_length=limit - len(out) + 1))
-        if len(out) > limit or dec.unconsumed_tail:
-            raise ArchiveError("解压后超过大小上限  字节")
+        piece = dec.decompress(data[pos : pos + _CHUNK_SIZE], max_length=cap - total + 1)
+        total += len(piece)
+        if total > cap or dec.unconsumed_tail:
+            chunks.clear()
+            raise ArchiveError("解压后超过大小上限")
+        if piece:
+            chunks.append(piece)
     tail = dec.flush()
-    if len(out) + len(tail) > limit:
-        raise ArchiveError("解压后超过大小上限  字节")
-    return bytes(out + tail)
+    if total + len(tail) > cap:
+        chunks.clear()
+        raise ArchiveError("解压后超过大小上限")
+    if tail:
+        chunks.append(tail)
+    return b"".join(chunks) if chunks else b""
 
 def _decompress_zstd_bounded(stream: BinaryIO, limit: int, *, label: str) -> bytes:
+    cap = _cap_in_memory_limit(limit)
     with zstandard.ZstdDecompressor().stream_reader(stream) as reader:
-        return _read_bounded(reader, limit, label=label)
+        return _read_bounded(reader, cap, label=label)
 
 def _sniff_bytes(data: bytes, total_size: int | None = None) -> formats.DetectedFormat:
     sz = len(data) if total_size is None else total_size
     return formats.UNKNOWN if sz < 4 or len(data) < 4 else formats.detect_bytes(data[:_SNIFF_BYTES], sz)
 
+
+class _BoundedDecompressStream:
+    """Bounds total decompressed bytes consumed by tarfile header/skip/member seeks."""
+
+    def __init__(self, inner: Any, limit: int) -> None:
+        self._inner = inner
+        self._limit = limit
+        self._pos = 0
+
+    def read(self, size: int = -1) -> bytes:
+        rem = self._limit - self._pos
+        req = (rem + 1) if size is None or size < 0 else min(size, rem + 1)
+        data = self._inner.read(req)
+        self._pos += len(data)
+        if self._pos > self._limit:
+            raise ArchiveError("归档总解压大小超过上限（疑似解压炸弹）")
+        return data
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_SET:
+            target = offset
+        else:
+            raise ArchiveError("压缩流不支持从末尾定位")
+        if target < 0:
+            raise ArchiveError("非法的 tar 流偏移")
+        if target < self._pos:
+            self._inner.seek(target, os.SEEK_SET)
+            self._pos = target
+            return self._pos
+        while self._pos < target:
+            step = min(_CHUNK_SIZE, target - self._pos)
+            chunk = self.read(step)
+            if not chunk:
+                break
+        return self._pos
+
+    def close(self) -> None:
+        if callable(close_fn := getattr(self._inner, "close", None)):
+            close_fn()
+
+    def __enter__(self) -> _BoundedDecompressStream:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def _open_bounded_tar_source(fileobj: BinaryIO, stream_budget: int) -> tuple[Any, str, Any | None]:
+    pos0 = fileobj.tell()
+    magic = fileobj.read(6)
+    fileobj.seek(pos0)
+    inner_decomp: Any | None = None
+    if magic.startswith(b"\x1f\x8b"):
+        inner_decomp = gzip.GzipFile(fileobj=fileobj, mode="rb")
+    elif magic.startswith(b"\xfd7zXZ\x00"):
+        inner_decomp = lzma.LZMAFile(fileobj, mode="rb")
+    elif magic.startswith(b"BZh"):
+        inner_decomp = bz2.BZ2File(fileobj, mode="rb")
+    if inner_decomp is not None:
+        bounded = _BoundedDecompressStream(inner_decomp, stream_budget)
+        return bounded, "r:", bounded
+    return _BoundedDecompressStream(fileobj, stream_budget), "r:*", None
+
+
 def _inspect_tar_stream(fileobj: BinaryIO, *, fmt_name: str, max_bytes: int, want_data: set[str] | None = None) -> tuple[ArchiveInspection, dict[str, bytes]]:
+    eff_max = _cap_in_memory_limit(max_bytes)
+    stream_budget = eff_max + MAX_HEADER_BYTES
     entries, warnings, extracted = [], [], {}
     symlinks = unsafe = cum_decl = cum_read = 0
+    tar_src, tar_mode, owned_stream = _open_bounded_tar_source(fileobj, stream_budget)
     try:
-        with tarfile.open(fileobj=fileobj, mode="r:*") as tf:
+        with tarfile.open(fileobj=tar_src, mode=tar_mode) as tf:
             for idx, m in enumerate(tf):
                 if idx >= MAX_ARCHIVE_MEMBERS:
                     warnings.append(f"成员数量超过上限 {MAX_ARCHIVE_MEMBERS}，已截断")
                     break
+                if m.size < 0 or m.size > eff_max:
+                    raise ArchiveError("成员声明大小超过上限")
+                cum_decl += m.size
+                if cum_decl > eff_max:
+                    raise ArchiveError("归档总解压大小超过上限（疑似解压炸弹）")
                 if m.issym() or m.islnk():
                     symlinks += 1
                     continue
@@ -139,28 +243,26 @@ def _inspect_tar_stream(fileobj: BinaryIO, *, fmt_name: str, max_bytes: int, wan
                 if (safe := sanitize_member_path(m.name)) is None:
                     unsafe += 1
                     continue
-                if m.size < 0 or m.size > max_bytes:
-                    raise ArchiveError("成员  声明大小  字节超过上限  字节")
-                cum_decl += m.size
-                if cum_decl > max_bytes:
-                    raise ArchiveError("归档总解压大小超过上限  字节（疑似解压炸弹）")
                 if (stream := tf.extractfile(m)) is None:
                     continue
                 with stream:
                     if want_data is not None and safe in want_data:
-                        data = _read_bounded(stream, max_bytes - cum_read, label=safe)
+                        data = _read_bounded(stream, eff_max - cum_read, label=safe)
                         cum_read += len(data)
                         extracted[safe], det, sz = data, _sniff_bytes(data, len(data)), len(data)
                     else:
-                        head = stream.read(min(_SNIFF_BYTES, max_bytes + 1))
-                        if len(head) > max_bytes:
-                            raise ArchiveError("成员  超过大小上限  字节")
+                        head = stream.read(min(_SNIFF_BYTES, eff_max + 1))
+                        if len(head) > eff_max:
+                            raise ArchiveError("成员超过大小上限")
                         det, sz = _sniff_bytes(head, m.size), m.size
                 entries.append(ExtEntry(safe, sz, det))
     except ArchiveError:
         raise
     except (tarfile.TarError, EOFError, OSError, lzma.LZMAError, zlib.error) as err:
         raise ArchiveError("无法解析 tar 归档") from err
+    finally:
+        if owned_stream is not None:
+            owned_stream.close()
     return _finish(fmt_name, entries, warnings, symlinks, unsafe, "符号链接/硬链接", "不安全路径成员（路径穿越或绝对路径）"), extracted
 
 @_io_guard("tar")
@@ -622,10 +724,11 @@ _HANDLERS = {"tar": _inspect_tar_path, "deb": _inspect_deb_path, "rpm": _inspect
 
 def _dispatch(path: Path, fmt: str | None, *, max_bytes: int, want_data: set[str] | None = None):
     rfmt = fmt or formats.detect_path(path).format
+    eff_max = _cap_in_memory_limit(max_bytes)
     if rfmt in _HANDLERS:
-        return _HANDLERS[rfmt](path, max_bytes=max_bytes, want_data=want_data)
+        return _HANDLERS[rfmt](path, max_bytes=eff_max, want_data=want_data)
     if rfmt in _7ZZ_FORMATS:
-        return _inspect_7zz_path(path, rfmt, max_bytes=max_bytes, want_data=want_data)
+        return _inspect_7zz_path(path, rfmt, max_bytes=eff_max, want_data=want_data)
     raise ArchiveError("不支持的扩展归档格式")
 
 def inspect_archive(path: Path, fmt: str | None = None, *, max_bytes: int = DEFAULT_MAX_BYTES) -> dict[str, object]:

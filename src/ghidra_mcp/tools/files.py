@@ -216,7 +216,7 @@ def register_file_tools(registry: ToolRegistry, workspace: Any, transfer: FileTr
             return {"bundle_type": "apk", **apk_inspect(stored.file_id)}
         if fmt in {"aab", "apk_set"}:
             try:
-                members = archives.loadable_members(blob)
+                members = archives.loadable_members(blob, None)
                 extra = {"native_libraries": archives.native_libraries(blob, bundle=True)} if fmt == "aab" else {"apk_set": archives.nested_apks(blob)}
             except archives.ArchiveError as error:
                 raise ToolInputError(str(error)) from error

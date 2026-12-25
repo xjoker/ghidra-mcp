@@ -334,9 +334,10 @@ _MAX_STEPS_HINT = (
     "ghidra.inspect(program_id, kind='call_sites', target=...) to filter natively."
 )
 _MAX_CALL_DEPTH, _MAX_AST_DEPTH, _MAX_COPY_DEPTH = 32, 128, 64
-_MAX_REGEX_PATTERN_LEN, _MAX_REGEX_INPUT_LEN = 2_000, 65_536
+_MAX_REGEX_PATTERN_LEN, _MAX_REGEX_INPUT_LEN, _MAX_REGEX_BOUNDED_REPEAT = 2_000, 65_536, 256
 _MAX_FORMAT_SPEC_LEN, _MAX_FORMAT_WIDTH = 32, 10_000
-_MAX_POW_EXPONENT, _MAX_LSHIFT_BITS, _TIMEOUT_CHECK_STRIDE = 1_000, 1_024, 256
+_MAX_POW_EXPONENT, _MAX_LSHIFT_BITS, _MAX_INT_BITS, _TIMEOUT_CHECK_STRIDE = 1_000, 1_024, 65_536, 256
+_MAX_JSON_SAFE_NODES, _MAX_JSON_SAFE_BYTES = 200_000, 4 * 1_048_576
 _MAX_HASH_INPUT_BYTES = _MAX_MEMORY_READ_BYTES = 1_048_576
 _MAX_MEMORY_BATCH_ITEMS, _MAX_MEMORY_BATCH_TOTAL_BYTES = 2_000, 4 * 1_048_576
 
@@ -492,14 +493,26 @@ _UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
     ast.UAdd: operator.pos, ast.USub: operator.neg, ast.Not: operator.not_, ast.Invert: operator.invert,
 }
 _SIMPLE_BINOPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
-    ast.Sub: operator.sub, ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
     ast.BitXor: operator.xor, ast.BitAnd: operator.and_, ast.RShift: operator.rshift,
 }
 _COMPARE_OPS: dict[type[ast.cmpop], Callable[[Any, Any], Any]] = {
     ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
     ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not,
-    ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
 }
+_PRINTF_STR_SPEC_RE = re.compile(
+    r"%%|%(\([^)]*\))?([#0\- +]*)(\*|\d+)?(?:\.(\*|\d+))?[hlL]?([diouxXeEfFgGcrsa])"
+)
+_PRINTF_BYTES_SPEC_RE = re.compile(
+    rb"%%|%(\([^)]*\))?([#0\- +]*)(\*|\d+)?(?:\.(\*|\d+))?[hlL]?([diouxXeEfFgGcrsab])"
+)
+
+
+def _range_len(r: range) -> int:
+    lo, hi, st = r.start, r.stop, r.step
+    if st > 0:
+        return 0 if lo >= hi else (hi - lo - 1) // st + 1
+    return 0 if lo <= hi else (lo - hi - 1) // (-st) + 1
 _REGEX_REPEAT_OPS = tuple(
     op for n in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") if (op := getattr(_re_parser, n, None)) is not None
 )
@@ -1118,16 +1131,67 @@ def _bytes_to_json_safe(raw: bytes) -> str:
     return "0x" + raw.hex()
 
 
-def _to_json_safe(value: Any, *, _seen: set[int] | None = None, _depth: int = 0) -> Any:
+@dataclass(slots=True)
+class _JsonSafeBudget:
+    max_nodes: int
+    max_bytes: int
+    deadline: float | None
+    on_timeout: Callable[[], SandboxTimeoutError] | None = None
+    nodes: int = 0
+    approx_bytes: int = 0
+
+    def charge(self, byte_cost: int = 4) -> None:
+        self.nodes += 1
+        if self.nodes > self.max_nodes:
+            raise SandboxError(
+                f"Serialized object graph exceeds maximum node budget ({self.max_nodes})"
+            )
+        self.approx_bytes += max(1, byte_cost)
+        if self.approx_bytes > self.max_bytes:
+            raise SandboxError(
+                f"Serialized object graph exceeds maximum byte budget ({self.max_bytes})"
+            )
+        if self.deadline is not None and (self.nodes & 0xFF) == 0 and time.monotonic() > self.deadline:
+            if self.on_timeout is not None:
+                raise self.on_timeout()
+            raise SandboxTimeoutError("Sandbox serialization exceeded timeout_seconds limit")
+
+
+def _to_json_safe(
+    value: Any,
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+    _budget: _JsonSafeBudget | None = None,
+    max_nodes: int = _MAX_JSON_SAFE_NODES,
+    max_bytes: int = _MAX_JSON_SAFE_BYTES,
+    deadline: float | None = None,
+    on_timeout: Callable[[], SandboxTimeoutError] | None = None,
+) -> Any:
+    budget = _budget
+    if budget is None:
+        eff_dl = deadline if deadline is not None else current_sandbox_deadline()
+        budget = _JsonSafeBudget(max_nodes=max_nodes, max_bytes=max_bytes, deadline=eff_dl, on_timeout=on_timeout)
     if _depth > 64:
+        budget.charge(24)
         return "<max depth exceeded>"
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, float)):
+        budget.charge(8)
+        return value
+    if isinstance(value, int):
+        budget.charge(max(8, (value.bit_length() // 3) + 4))
+        return value
+    if isinstance(value, str):
+        budget.charge(len(value) + 4)
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
+        budget.charge(len(value) * 2 + 4)
         return _bytes_to_json_safe(bytes(value))
     if isinstance(value, _SafeMatch):
+        budget.charge(32)
         return value._to_dict()
     if isinstance(value, (list, tuple, set, frozenset, Mapping, collections.deque)):
+        budget.charge(8)
         seen, obj_id = (set() if _seen is None else _seen), id(value)
         if obj_id in seen:
             return "<circular reference>"
@@ -1137,9 +1201,10 @@ def _to_json_safe(value: Any, *, _seen: set[int] | None = None, _depth: int = 0)
                 out: dict[str, Any] = {}
                 for k, v in value.items():
                     key_str = _bytes_to_json_safe(bytes(k)) if isinstance(k, (bytes, bytearray, memoryview)) else str(k)
-                    out[key_str] = _to_json_safe(v, _seen=seen, _depth=_depth + 1)
+                    budget.charge(len(key_str) + 4)
+                    out[key_str] = _to_json_safe(v, _seen=seen, _depth=_depth + 1, _budget=budget)
                 return out
-            items = [_to_json_safe(item, _seen=seen, _depth=_depth + 1) for item in value]
+            items = [_to_json_safe(item, _seen=seen, _depth=_depth + 1, _budget=budget) for item in value]
             if isinstance(value, (set, frozenset)):
                 try:
                     return sorted(items)
@@ -1148,7 +1213,9 @@ def _to_json_safe(value: Any, *, _seen: set[int] | None = None, _depth: int = 0)
             return items
         finally:
             seen.discard(obj_id)
-    return str(value)
+    rendered = str(value)
+    budget.charge(len(rendered) + 4)
+    return rendered
 
 
 def _utf8_prefix(text: str, max_bytes: int) -> str:
@@ -1255,44 +1322,309 @@ def _validate_format_spec(spec: str) -> None:
             raise SandboxError(f"Format specifier width {num_str} exceeds limit ({_MAX_FORMAT_WIDTH})")
 
 
+_REGEX_NON_ASCII_BIT = 1 << 256
+_REGEX_ALL_CHARS_MASK = (1 << 257) - 1
+_REGEX_DIGIT_MASK = sum(1 << c for c in range(ord("0"), ord("9") + 1))
+_REGEX_SPACE_MASK = sum(1 << ord(ch) for ch in " \t\n\r\f\v")
+_REGEX_WORD_ASCII_MASK = (
+    _REGEX_DIGIT_MASK
+    | sum(1 << c for c in range(ord("A"), ord("Z") + 1))
+    | sum(1 << c for c in range(ord("a"), ord("z") + 1))
+    | (1 << ord("_"))
+)
+
+
+def _regex_char_bit(code: int, *, ignorecase: bool) -> int:
+    if code >= 256:
+        return _REGEX_NON_ASCII_BIT
+    if not ignorecase:
+        return 1 << code
+    ch = chr(code)
+    mask = 1 << code
+    for alt in (ch.lower(), ch.upper()):
+        if len(alt) == 1 and ord(alt) < 256:
+            mask |= 1 << ord(alt)
+    return mask
+
+
+def _regex_category_mask(cat: Any, *, ascii_only: bool) -> int:
+    uni_bit = 0 if ascii_only else _REGEX_NON_ASCII_BIT
+    cat_digit = getattr(_re_parser, "CATEGORY_DIGIT", None)
+    cat_uni_digit = getattr(_re_parser, "CATEGORY_UNI_DIGIT", None)
+    cat_not_digit = getattr(_re_parser, "CATEGORY_NOT_DIGIT", None)
+    cat_uni_not_digit = getattr(_re_parser, "CATEGORY_UNI_NOT_DIGIT", None)
+    cat_space = getattr(_re_parser, "CATEGORY_SPACE", None)
+    cat_uni_space = getattr(_re_parser, "CATEGORY_UNI_SPACE", None)
+    cat_not_space = getattr(_re_parser, "CATEGORY_NOT_SPACE", None)
+    cat_uni_not_space = getattr(_re_parser, "CATEGORY_UNI_NOT_SPACE", None)
+    cat_word = getattr(_re_parser, "CATEGORY_WORD", None)
+    cat_uni_word = getattr(_re_parser, "CATEGORY_UNI_WORD", None)
+    cat_not_word = getattr(_re_parser, "CATEGORY_NOT_WORD", None)
+    cat_uni_not_word = getattr(_re_parser, "CATEGORY_UNI_NOT_WORD", None)
+    if cat == cat_digit:
+        return _REGEX_DIGIT_MASK
+    if cat == cat_uni_digit:
+        return _REGEX_DIGIT_MASK | uni_bit
+    if cat in (cat_not_digit, cat_uni_not_digit):
+        return _REGEX_ALL_CHARS_MASK & ~_REGEX_DIGIT_MASK
+    if cat == cat_space:
+        return _REGEX_SPACE_MASK
+    if cat == cat_uni_space:
+        return _REGEX_SPACE_MASK | uni_bit
+    if cat in (cat_not_space, cat_uni_not_space):
+        return _REGEX_ALL_CHARS_MASK & ~_REGEX_SPACE_MASK
+    if cat == cat_word:
+        return _REGEX_WORD_ASCII_MASK
+    if cat == cat_uni_word:
+        return _REGEX_WORD_ASCII_MASK | uni_bit
+    if cat in (cat_not_word, cat_uni_not_word):
+        return _REGEX_ALL_CHARS_MASK & ~_REGEX_WORD_ASCII_MASK
+    return _REGEX_ALL_CHARS_MASK
+
+
+def _regex_in_mask(items: Any, *, ignorecase: bool, ascii_only: bool) -> int:
+    items_list = list(items)
+    negate = bool(items_list and items_list[0][0] == _re_parser.NEGATE)
+    if negate:
+        items_list = items_list[1:]
+    mask = 0
+    for iop, iav in items_list:
+        if iop == _re_parser.LITERAL:
+            mask |= _regex_char_bit(int(iav), ignorecase=ignorecase)
+        elif iop == _re_parser.RANGE:
+            lo, hi = int(iav[0]), int(iav[1])
+            for code in range(max(0, lo), min(hi, 255) + 1):
+                mask |= _regex_char_bit(code, ignorecase=ignorecase)
+            if hi >= 256:
+                mask |= _REGEX_NON_ASCII_BIT
+        elif iop == _re_parser.CATEGORY:
+            mask |= _regex_category_mask(iav, ascii_only=ascii_only)
+        else:
+            mask |= _REGEX_ALL_CHARS_MASK
+    return (_REGEX_ALL_CHARS_MASK & ~mask) if negate else mask
+
+
 def _compile_safe_regex(pattern: str, flags: int = 0) -> re.Pattern[str]:
     if len(pattern) > _MAX_REGEX_PATTERN_LEN:
         raise SandboxError("Regex pattern exceeds maximum allowed length")
     parsed = _re_parser.parse(pattern, flags)
     overlap_msg = "Potentially catastrophic regex pattern: overlapping alternation inside repetition is forbidden"
+    seq_overlap_msg = "Potentially catastrophic regex pattern: overlapping sequential quantifiers are forbidden"
+    eff_flags = int(flags | parsed.state.flags)
 
-    def _walk(subpattern: Any, *, inside_repeat: bool, ignorecase: bool) -> None:
+    def _analyze_seq(
+        subpattern: Any,
+        *,
+        inside_repeat: bool,
+        ignorecase: bool,
+        dotall: bool,
+        ascii_only: bool,
+        incoming_quants: tuple[int, ...] = (),
+        incoming_opt_mask: int = 0,
+        incoming_opt_streak: int = 0,
+    ) -> tuple[bool, int, int, tuple[int, ...], int, int]:
+        """Return (nullable, first_mask, all_mask, outgoing_quants, opt_mask, opt_streak)."""
+        seq_nullable = True
+        first_mask = 0
+        all_mask = 0
+        active_quants: list[int] = list(incoming_quants)
+        opt_mask = incoming_opt_mask
+        opt_streak = incoming_opt_streak
+
+        def _consume_fixed_token(tmask: int) -> None:
+            nonlocal seq_nullable, first_mask, all_mask, active_quants, opt_mask, opt_streak
+            if seq_nullable:
+                first_mask |= tmask
+            seq_nullable = False
+            all_mask |= tmask
+            active_quants = [qm for qm in active_quants if (qm & tmask) != 0]
+            if (opt_mask & tmask) == 0:
+                opt_mask, opt_streak = 0, 0
+
         for op, av in subpattern:
-            if op in _REGEX_REPEAT_OPS:
+            if op == _re_parser.LITERAL:
+                _consume_fixed_token(_regex_char_bit(int(av), ignorecase=ignorecase))
+            elif op == _re_parser.NOT_LITERAL:
+                lit = _regex_char_bit(int(av), ignorecase=ignorecase)
+                tmask = (_REGEX_ALL_CHARS_MASK & ~lit) | (_REGEX_NON_ASCII_BIT if int(av) < 256 else _REGEX_ALL_CHARS_MASK)
+                _consume_fixed_token(tmask)
+            elif op == _re_parser.ANY:
+                _consume_fixed_token(_REGEX_ALL_CHARS_MASK if dotall else (_REGEX_ALL_CHARS_MASK & ~(1 << 10)))
+            elif op == _re_parser.IN:
+                _consume_fixed_token(_regex_in_mask(av, ignorecase=ignorecase, ascii_only=ascii_only))
+            elif op == _re_parser.CATEGORY:
+                _consume_fixed_token(_regex_category_mask(av, ascii_only=ascii_only))
+            elif op == _re_parser.AT:
+                continue
+            elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
+                _analyze_seq(
+                    av[1], inside_repeat=inside_repeat, ignorecase=ignorecase, dotall=dotall, ascii_only=ascii_only,
+                )
+            elif op in _REGEX_REPEAT_OPS:
                 min_c, max_c, inner = av
+                is_unbounded = max_c == _re_parser.MAXREPEAT
+                if not is_unbounded and int(max_c) > _MAX_REGEX_BOUNDED_REPEAT:
+                    raise SandboxSecurityError(
+                        f"Potentially catastrophic regex pattern: bounded repetition {max_c} exceeds safe limit ({_MAX_REGEX_BOUNDED_REPEAT})"
+                    )
                 if inside_repeat and (max_c > 1 or min_c != max_c):
                     raise SandboxSecurityError("Potentially catastrophic regex pattern: nested quantifiers are forbidden")
-                _walk(inner, inside_repeat=inside_repeat or max_c > 1, ignorecase=ignorecase)
+                in_null, in_first, in_all, in_quants, _, _ = _analyze_seq(
+                    inner,
+                    inside_repeat=inside_repeat or max_c > 1,
+                    ignorecase=ignorecase,
+                    dotall=dotall,
+                    ascii_only=ascii_only,
+                )
+                if max_c > 1 and in_null:
+                    raise SandboxSecurityError("Potentially catastrophic regex pattern: nullable subpattern inside repetition is forbidden")
+                rep_mask = in_all if in_all != 0 else _REGEX_ALL_CHARS_MASK
+                is_var_multi = max_c > 1 and min_c != max_c
+                if is_var_multi:
+                    if any((qm & rep_mask) != 0 for qm in active_quants):
+                        raise SandboxSecurityError(seq_overlap_msg)
+                if min_c != max_c:
+                    if (opt_mask & rep_mask) != 0:
+                        opt_streak += 1
+                        if opt_streak > 4:
+                            raise SandboxSecurityError(seq_overlap_msg)
+                        opt_mask |= rep_mask
+                    else:
+                        opt_mask = rep_mask
+                        opt_streak = 1
+                if min_c >= 1:
+                    if seq_nullable:
+                        first_mask |= in_first
+                    seq_nullable = False
+                    active_quants = [qm for qm in active_quants if (qm & rep_mask) != 0]
+                else:
+                    if seq_nullable:
+                        first_mask |= in_first
+                all_mask |= in_all
+                if is_var_multi:
+                    active_quants.append(rep_mask)
+                for qm in in_quants:
+                    if qm not in active_quants:
+                        active_quants.append(qm)
             elif op == _re_parser.SUBPATTERN:
                 _, add_f, del_f, inner = av
-                _walk(inner, inside_repeat=inside_repeat, ignorecase=(ignorecase or bool(add_f & re.IGNORECASE)) and not bool(del_f & re.IGNORECASE))
+                sub_ic = (ignorecase or bool(add_f & re.IGNORECASE)) and not bool(del_f & re.IGNORECASE)
+                sub_dot = (dotall or bool(add_f & re.DOTALL)) and not bool(del_f & re.DOTALL)
+                sub_asc = (ascii_only or bool(add_f & re.ASCII)) and not bool(del_f & re.ASCII)
+                sub_null, sub_first, sub_all, active_quants_t, opt_mask, opt_streak = _analyze_seq(
+                    inner,
+                    inside_repeat=inside_repeat,
+                    ignorecase=sub_ic,
+                    dotall=sub_dot,
+                    ascii_only=sub_asc,
+                    incoming_quants=tuple(active_quants),
+                    incoming_opt_mask=opt_mask,
+                    incoming_opt_streak=opt_streak,
+                )
+                active_quants = list(active_quants_t)
+                if seq_nullable:
+                    first_mask |= sub_first
+                if not sub_null:
+                    seq_nullable = False
+                all_mask |= sub_all
             elif _REGEX_ATOMIC_GROUP is not None and op == _REGEX_ATOMIC_GROUP:
-                _walk(av, inside_repeat=inside_repeat, ignorecase=ignorecase)
-            elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
-                _walk(av[1], inside_repeat=inside_repeat, ignorecase=ignorecase)
+                sub_null, sub_first, sub_all, _, _, _ = _analyze_seq(
+                    av,
+                    inside_repeat=inside_repeat,
+                    ignorecase=ignorecase,
+                    dotall=dotall,
+                    ascii_only=ascii_only,
+                )
+                if seq_nullable:
+                    first_mask |= sub_first
+                if not sub_null:
+                    seq_nullable = False
+                    active_quants = [qm for qm in active_quants if (qm & sub_all) != 0]
+                all_mask |= sub_all
             elif op == _re_parser.GROUPREF_EXISTS:
-                _walk(av[1], inside_repeat=inside_repeat, ignorecase=ignorecase)
-                if av[2] is not None:
-                    _walk(av[2], inside_repeat=inside_repeat, ignorecase=ignorecase)
+                branches = [av[1], *([av[2]] if av[2] is not None else [])]
+                br_null = av[2] is None
+                br_first = 0
+                br_all = 0
+                merged_q: list[int] = []
+                max_opt_s, merged_opt_m = 0, 0
+                for br in branches:
+                    bn, bf, ba, bq, bom, bos = _analyze_seq(
+                        br,
+                        inside_repeat=inside_repeat,
+                        ignorecase=ignorecase,
+                        dotall=dotall,
+                        ascii_only=ascii_only,
+                        incoming_quants=tuple(active_quants),
+                        incoming_opt_mask=opt_mask,
+                        incoming_opt_streak=opt_streak,
+                    )
+                    br_null = br_null or bn
+                    br_first |= bf
+                    br_all |= ba
+                    for qm in bq:
+                        if qm not in merged_q:
+                            merged_q.append(qm)
+                    merged_opt_m |= bom
+                    max_opt_s = max(max_opt_s, bos)
+                if seq_nullable:
+                    first_mask |= br_first
+                if not br_null:
+                    seq_nullable = False
+                all_mask |= br_all
+                active_quants = merged_q if not br_null else list(dict.fromkeys([*active_quants, *merged_q]))
+                opt_mask, opt_streak = merged_opt_m, max_opt_s
             elif op == _re_parser.BRANCH:
-                if inside_repeat:
-                    seen: set[int] = set()
-                    for br in av[1]:
-                        if not br or br[0][0] != _re_parser.LITERAL:
-                            raise SandboxSecurityError(overlap_msg)
-                        code = ord(chr(br[0][1]).lower()) if ignorecase else int(br[0][1])
-                        if code in seen:
-                            raise SandboxSecurityError(overlap_msg)
-                        seen.add(code)
+                seen_branch_first = 0
+                any_branch_null = False
+                br_first = 0
+                br_all = 0
+                merged_q = []
+                max_opt_s, merged_opt_m = 0, 0
                 for br in av[1]:
-                    _walk(br, inside_repeat=inside_repeat, ignorecase=ignorecase)
+                    bn, bf, ba, bq, bom, bos = _analyze_seq(
+                        br,
+                        inside_repeat=inside_repeat,
+                        ignorecase=ignorecase,
+                        dotall=dotall,
+                        ascii_only=ascii_only,
+                        incoming_quants=tuple(active_quants),
+                        incoming_opt_mask=opt_mask,
+                        incoming_opt_streak=opt_streak,
+                    )
+                    if inside_repeat:
+                        if bn or bf == 0 or (seen_branch_first & bf) != 0:
+                            raise SandboxSecurityError(overlap_msg)
+                        seen_branch_first |= bf
+                    any_branch_null = any_branch_null or bn
+                    br_first |= bf
+                    br_all |= ba
+                    for qm in bq:
+                        if qm not in merged_q:
+                            merged_q.append(qm)
+                    merged_opt_m |= bom
+                    max_opt_s = max(max_opt_s, bos)
+                if seq_nullable:
+                    first_mask |= br_first
+                if not any_branch_null:
+                    seq_nullable = False
+                all_mask |= br_all
+                active_quants = merged_q if not any_branch_null else list(dict.fromkeys([*active_quants, *merged_q]))
+                opt_mask, opt_streak = merged_opt_m, max_opt_s
+            else:
+                # GROUPREF or exotic op: treat conservatively as arbitrary non-empty/nullable token
+                _consume_fixed_token(_REGEX_ALL_CHARS_MASK)
+                seq_nullable = True
 
-    _walk(parsed, inside_repeat=False, ignorecase=bool((flags | parsed.state.flags) & re.IGNORECASE))
+        return seq_nullable, first_mask, all_mask, tuple(active_quants), opt_mask, opt_streak
+
+    _analyze_seq(
+        parsed,
+        inside_repeat=False,
+        ignorecase=bool(eff_flags & re.IGNORECASE),
+        dotall=bool(eff_flags & re.DOTALL),
+        ascii_only=bool(eff_flags & re.ASCII),
+    )
     return re.compile(pattern, flags)
 
 
@@ -2130,11 +2462,212 @@ class _SandboxEvaluator:
                 self._logs.append(text)
                 self._log_chars += len(text)
 
+    def _json_safe_for_eval(self, obj: Any) -> Any:
+        max_nodes = max(1_000, self.limits.max_collection_items * 4)
+        max_bytes = max(65_536, self.limits.max_result_bytes * 16, self._max_str_chars * 4)
+        return _to_json_safe(
+            obj,
+            max_nodes=max_nodes,
+            max_bytes=max_bytes,
+            deadline=self._deadline,
+            on_timeout=self._make_timeout_error,
+        )
+
+    def _estimate_render_chars(self, obj: Any, *, for_repr: bool = False) -> int:
+        budget = self._max_str_chars
+        total = 0
+        stack: list[tuple[Any, int]] = [(obj, 0)]
+        in_path: set[int] = set()
+        steps = 0
+        while stack:
+            cur, depth = stack.pop()
+            steps += 1
+            if (steps & 0xFF) == 0:
+                self.check_cancelled()
+                self.check_timeout()
+            if cur is None or isinstance(cur, (bool, float)):
+                total += 8
+            elif isinstance(cur, int):
+                total += max(2, (cur.bit_length() // 3) + 2)
+            elif isinstance(cur, str):
+                total += len(cur) + (2 if for_repr else 0)
+            elif isinstance(cur, (bytes, bytearray, memoryview)):
+                total += len(cur) * 4 + 3
+            elif isinstance(cur, (list, tuple, set, frozenset, Mapping, collections.deque)):
+                oid = id(cur)
+                if oid in in_path or depth > 64:
+                    total += 6
+                else:
+                    total += 2 + max(0, len(cur) - 1) * 2
+                    if total > budget:
+                        self._check_str_size(total)
+                    if isinstance(cur, Mapping):
+                        for k, v in cur.items():
+                            total += 2
+                            stack.append((v, depth + 1))
+                            stack.append((k, depth + 1))
+                    else:
+                        for item in cur:
+                            stack.append((item, depth + 1))
+            else:
+                total += 32
+            if total > budget:
+                self._check_str_size(total)
+        return total
+
+    def _safe_str(self, obj: Any = "") -> str:
+        if isinstance(obj, str):
+            self._check_str_size(len(obj))
+            return obj
+        self._estimate_render_chars(obj, for_repr=False)
+        return self._checked_str(str(obj))
+
+    def _safe_repr(self, obj: Any) -> str:
+        self._estimate_render_chars(obj, for_repr=True)
+        return self._checked_str(repr(obj))
+
+    def _wrap_callable_step(self, fn: Any) -> Callable[..., Any] | None:
+        if fn is None:
+            return None
+        if isinstance(fn, _SandboxFunction):
+            return fn
+        return lambda *a, **kw: (self._step(), fn(*a, **kw))[1]
+
+    def _step_iter(self, iterable: Iterable[Any]) -> Iterator[Any]:
+        self.check_cancelled()
+        self.check_timeout()
+        if isinstance(iterable, _SandboxGenerator):
+            yield from iterable
+            return
+        for item in iterable:
+            self._step()
+            yield item
+
+    def _safe_contains(self, needle: Any, container: Any) -> bool:
+        if isinstance(container, range):
+            if isinstance(needle, int):
+                return needle in container
+            return any(needle == x for x in self._step_iter(container))
+        if isinstance(container, _SandboxGenerator) or (
+            isinstance(container, Iterator)
+            and not isinstance(container, (list, tuple, set, frozenset, dict, str, bytes, bytearray, collections.deque))
+        ):
+            return any(needle == x for x in self._step_iter(container))
+        return needle in container
+
+    def _safe_percent_format(self, fmt: str | bytes | bytearray, args: Any) -> str | bytes | bytearray:
+        is_bytes = isinstance(fmt, (bytes, bytearray))
+        is_ba = isinstance(fmt, bytearray)
+        raw_fmt: Any = bytes(fmt) if is_ba else fmt
+        check_fn = self._check_bytes_size if is_bytes else self._check_str_size
+        check_fn(len(raw_fmt))
+        rx = _PRINTF_BYTES_SPEC_RE if is_bytes else _PRINTF_STR_SPEC_RE
+        is_map = isinstance(args, Mapping) and not isinstance(args, (list, tuple, str, bytes, bytearray))
+        is_tup = isinstance(args, tuple)
+        seq_args: tuple[Any, ...] = args if is_tup else (args,)
+        seq_idx = 0
+        out_parts: list[Any] = []
+        total_len = 0
+        last_end = 0
+        used_mapping = False
+
+        def _next_seq() -> Any:
+            nonlocal seq_idx
+            if is_map and used_mapping:
+                raise TypeError("format requires a mapping")
+            if seq_idx >= len(seq_args):
+                raise TypeError("not enough arguments for format string")
+            val = seq_args[seq_idx]
+            seq_idx += 1
+            return val
+
+        for m in rx.finditer(raw_fmt):
+            start, end = m.span()
+            if start > last_end:
+                lit = raw_fmt[last_end:start]
+                total_len += len(lit)
+                check_fn(total_len)
+                out_parts.append(lit)
+            last_end = end
+            full = m.group(0)
+            if full in ("%%", b"%%"):
+                piece: Any = b"%" if is_bytes else "%"
+                total_len += 1
+                check_fn(total_len)
+                out_parts.append(piece)
+                continue
+            key_grp, _flags_grp, width_grp, prec_grp, conv_grp = m.groups()
+            for num_grp in (width_grp, prec_grp):
+                if num_grp is not None and num_grp not in ("*", b"*"):
+                    num_val = int(num_grp)
+                    if num_val > _MAX_FORMAT_WIDTH:
+                        raise SandboxError(f"Format specifier width {num_val} exceeds limit ({_MAX_FORMAT_WIDTH})")
+            if key_grp is not None:
+                if not isinstance(args, Mapping):
+                    raise TypeError("format requires a mapping")
+                if width_grp in ("*", b"*") or prec_grp in ("*", b"*"):
+                    raise TypeError("* wants int")
+                used_mapping = True
+                k_inner = key_grp[1:-1]
+                k_lookup = k_inner.decode("latin-1") if is_bytes else k_inner
+                val = args[k_lookup]
+                if not is_bytes and conv_grp in ("s", "r", "a"):
+                    self._estimate_render_chars(val, for_repr=(conv_grp != "s"))
+                piece = full % {k_lookup: val} if not is_bytes else full % {k_inner: val}
+            else:
+                consumed: list[Any] = []
+                if width_grp in ("*", b"*"):
+                    w_val = _next_seq()
+                    if not isinstance(w_val, int) or isinstance(w_val, bool):
+                        raise TypeError("* wants int")
+                    if abs(w_val) > _MAX_FORMAT_WIDTH:
+                        raise SandboxError(f"Format specifier width {w_val} exceeds limit ({_MAX_FORMAT_WIDTH})")
+                    consumed.append(w_val)
+                if prec_grp in ("*", b"*"):
+                    p_val = _next_seq()
+                    if not isinstance(p_val, int) or isinstance(p_val, bool):
+                        raise TypeError("* wants int")
+                    if p_val > _MAX_FORMAT_WIDTH:
+                        raise SandboxError(f"Format specifier precision {p_val} exceeds limit ({_MAX_FORMAT_WIDTH})")
+                    consumed.append(p_val)
+                val = _next_seq()
+                if not is_bytes and conv_grp in ("s", "r", "a"):
+                    self._estimate_render_chars(val, for_repr=(conv_grp != "s"))
+                consumed.append(val)
+                piece = full % tuple(consumed)
+            total_len += len(piece)
+            check_fn(total_len)
+            out_parts.append(piece)
+
+        if last_end < len(raw_fmt):
+            tail = raw_fmt[last_end:]
+            if (b"%" if is_bytes else "%") in tail:
+                # Let Python raise the exact ValueError/TypeError on malformed trailing '%'
+                _ = raw_fmt[:last_end] + tail
+                return raw_fmt % args
+            total_len += len(tail)
+            check_fn(total_len)
+            out_parts.append(tail)
+
+        if not used_mapping and not is_map and seq_idx < len(seq_args):
+            raise TypeError("not all arguments converted during string formatting")
+
+        if is_bytes:
+            joined_b = b"".join(out_parts)
+            return bytearray(joined_b) if is_ba else joined_b
+        return "".join(out_parts)
+
     def _bounded_materialize(self, iterable: Iterable[Any]) -> list[Any]:
-        if isinstance(iterable, (list, tuple, set, dict, range)):
+        if isinstance(iterable, range):
+            self._check_collection_size(_range_len(iterable))
+        elif isinstance(iterable, (list, tuple, set, frozenset, dict, collections.deque)):
             self._check_collection_size(len(iterable))
         items, limit = [], self.limits.max_collection_items
-        for item in iterable:
+        is_sb_gen = isinstance(iterable, _SandboxGenerator)
+        for idx, item in enumerate(iterable):
+            if not is_sb_gen and (idx & 0xFF) == 0:
+                self.check_cancelled()
+                self.check_timeout()
             if len(items) >= limit:
                 raise SandboxError(f"Collection size exceeds max_collection_items ({limit})")
             items.append(item)
@@ -2226,16 +2759,49 @@ class _SandboxEvaluator:
         return "".join(chunks)
 
     def _build_safe_methods(self) -> dict[type, dict[str, Callable[..., Any]]]:
-        def _bounded_replace(check_fn: Callable[[int], None]) -> Callable[..., Any]:
+        def _bounded_replace(expected_types: type | tuple[type, ...], check_fn: Callable[[int], None]) -> Callable[..., Any]:
             def _fn(obj: Any, old: Any, new: Any, count: int = -1) -> Any:
+                if not isinstance(old, expected_types) or not isinstance(new, expected_types):
+                    raise TypeError("replace() arguments must match target sequence type")
+                if isinstance(count, bool) or not isinstance(count, int):
+                    raise TypeError("replace() count must be an integer")
+                check_fn(len(obj))
+                check_fn(len(new))
+                if count == 0:
+                    return obj.replace(old, new, 0)
+                occurrences = (len(obj) + 1) if len(old) == 0 else obj.count(old)
+                if count > 0:
+                    occurrences = min(occurrences, count)
+                projected = len(obj) + occurrences * (len(new) - len(old))
+                if projected > len(obj):
+                    check_fn(projected)
+                self.check_timeout()
                 res = obj.replace(old, new, count)
                 check_fn(len(res))
                 return res
             return _fn
         def _bounded_join(item_types: type | tuple[type, ...], check_fn: Callable[[int], None]) -> Callable[..., Any]:
             def _fn(sep: Any, iterable: Iterable[Any]) -> Any:
-                parts = self._bounded_materialize(iterable)
-                check_fn(sum(len(p) for p in parts if isinstance(p, item_types)) + len(sep) * max(len(parts) - 1, 0))
+                check_fn(len(sep))
+                parts: list[Any] = []
+                total_len = 0
+                limit = self.limits.max_collection_items
+                is_sb_gen = isinstance(iterable, _SandboxGenerator)
+                if isinstance(iterable, range):
+                    self._check_collection_size(_range_len(iterable))
+                elif isinstance(iterable, (list, tuple, set, frozenset, dict, collections.deque)):
+                    self._check_collection_size(len(iterable))
+                for idx, part in enumerate(iterable):
+                    if not is_sb_gen and (idx & 0xFF) == 0:
+                        self.check_cancelled()
+                        self.check_timeout()
+                    if len(parts) >= limit:
+                        raise SandboxError(f"Collection size exceeds max_collection_items ({limit})")
+                    if not isinstance(part, item_types):
+                        raise TypeError(f"sequence item {idx}: expected {item_types}, {type(part).__name__} found")
+                    total_len += len(part) + (len(sep) if parts else 0)
+                    check_fn(total_len)
+                    parts.append(part)
                 return sep.join(parts)
             return _fn
         def _str_expandtabs(s: str, tabsize: int = 8) -> str:
@@ -2306,9 +2872,24 @@ class _SandboxEvaluator:
         bytes_common = {
             "hex": lambda b, *a: (self._check_str_size(len(b) * 2), self._checked_str(b.hex(*a)))[1],
             "decode": _codec_op("decode"),
-            "replace": _bounded_replace(self._check_bytes_size),
-            "join": _bounded_join((bytes, bytearray), self._check_bytes_size),
+            "replace": _bounded_replace((bytes, bytearray, memoryview), self._check_bytes_size),
+            "join": _bounded_join((bytes, bytearray, memoryview), self._check_bytes_size),
         }
+        def _pad_str(method: Callable[..., str]) -> Callable[..., str]:
+            def _fn(s: str, width: Any, *args: Any) -> str:
+                if isinstance(width, bool) or not isinstance(width, int):
+                    raise TypeError("pad width must be an integer")
+                self._check_str_size(max(len(s), width))
+                return self._checked_str(method(s, width, *args))
+            return _fn
+        def _set_iter_op(method: Callable[..., Any]) -> Callable[..., Any]:
+            def _fn(s: set[Any], *others: Iterable[Any]) -> Any:
+                safe_others = tuple(
+                    o if isinstance(o, (set, frozenset, dict)) else self._bounded_materialize(o)
+                    for o in others
+                )
+                return method(s, *safe_others)
+            return _fn
         return {
             str: {
                 **_direct_methods(str, (
@@ -2318,14 +2899,19 @@ class _SandboxEvaluator:
                     "isdecimal", "isspace", "islower", "isupper", "istitle", "isascii", "isprintable",
                     "isidentifier", "removeprefix", "removesuffix",
                 )),
-                "replace": _bounded_replace(self._check_str_size), "join": _bounded_join(str, self._check_str_size),
+                "replace": _bounded_replace(str, self._check_str_size), "join": _bounded_join(str, self._check_str_size),
                 "expandtabs": _str_expandtabs, "encode": _codec_op("encode"),
-                **{p: (lambda s, w, *a, _m=getattr(str, p): (self._check_str_size(max(len(s), int(w))), _m(s, w, *a))[1]) for p in ("zfill", "center", "ljust", "rjust")},
+                **{p: _pad_str(getattr(str, p)) for p in ("zfill", "center", "ljust", "rjust")},
             },
             list: {
                 **_direct_methods(list, ("pop", "remove", "clear", "index", "count", "reverse", "copy")),
                 **_seq_mutators(self._check_collection_size),
-                "sort": lambda lst, *, key=None, reverse=False: (_require_callable(key, "sort key", allow_none=True), lst.sort(key=key, reverse=reverse))[1],
+                "sort": lambda lst, *, key=None, reverse=False: (
+                    _require_callable(key, "sort key", allow_none=True),
+                    self.check_timeout(),
+                    lst.sort(key=self._wrap_callable_step(key), reverse=reverse),
+                    self.check_timeout(),
+                )[2],
             },
             dict: dict_methods,
             collections.Counter: {
@@ -2356,7 +2942,8 @@ class _SandboxEvaluator:
                 "copy": lambda h: _SafeHash(h._hasher.copy(), h._name, self, h._bytes_fed, h._max_bytes),
             },
             set: {
-                **_direct_methods(set, ("remove", "discard", "pop", "clear", "copy", "intersection", "difference", "symmetric_difference", "issubset", "issuperset", "isdisjoint")),
+                **_direct_methods(set, ("remove", "discard", "pop", "clear", "copy")),
+                **{n: _set_iter_op(getattr(set, n)) for n in ("intersection", "difference", "symmetric_difference", "issubset", "issuperset", "isdisjoint")},
                 "add": lambda s, x: (self._check_collection_size(len(s) + 1) if x not in s else None, s.add(x))[1],
                 "update": _set_update,
                 "union": _set_union,
@@ -2374,7 +2961,7 @@ class _SandboxEvaluator:
         def _safe_print(*args: Any, sep: str = " ") -> None:
             if not isinstance(sep, str):
                 raise TypeError("sep must be a str")
-            self._append_log(sep.join(str(a) for a in args))
+            self._append_log(sep.join(self._safe_str(a) for a in args))
 
         def _safe_help(name: Any = None) -> list[str] | str:
             if name is None:
@@ -2447,6 +3034,7 @@ class _SandboxEvaluator:
                 prev_ctx_events = _SANDBOX_CANCEL_EVENTS.get()
                 ctx_tok = _SANDBOX_CANCEL_EVENTS.set((*prev_ctx_events, cancel_event))
                 try:
+                    self._step()
                     return fn(item)
                 except _ParallelCancelledError:
                     raise
@@ -2628,7 +3216,7 @@ class _SandboxEvaluator:
                 if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
                     raise TypeError("json.dumps() max_chars must be a positive int or None")
             _require_callable(default, "json.dumps() default", allow_none=True)
-            dumped = json.dumps(_to_json_safe(obj), indent=indent, sort_keys=bool(sort_keys), ensure_ascii=bool(ensure_ascii), separators=sep_tuple)
+            dumped = json.dumps(self._json_safe_for_eval(obj), indent=indent, sort_keys=bool(sort_keys), ensure_ascii=bool(ensure_ascii), separators=sep_tuple)
             cap = min(max_chars, self._max_str_chars) if max_chars is not None else self._max_str_chars
             if len(dumped) > cap:
                 if max_chars is None:
@@ -2661,15 +3249,23 @@ class _SandboxEvaluator:
                 return cls(*args)
             return _ctor
 
+        def _safe_int(*args: Any, **kwargs: Any) -> int:
+            if args and isinstance(args[0], (str, bytes, bytearray)):
+                self._check_str_size(len(args[0]))
+            res = int(*args, **kwargs)
+            if res.bit_length() > _MAX_INT_BITS:
+                raise SandboxError(f"Integer result exceeds safe bit limit ({_MAX_INT_BITS} bits)")
+            return res
+
         type_builtins: dict[type, _SafeBuiltin] = {
             list: _SafeBuiltin("list", lambda it=(): self._bounded_materialize(it), list),
             dict: _SafeBuiltin("dict", _safe_dict, dict),
             set: _SafeBuiltin("set", lambda it=(): set(self._bounded_materialize(it)), set),
             tuple: _SafeBuiltin("tuple", lambda it=(): tuple(self._bounded_materialize(it)), tuple),
-            str: _SafeBuiltin("str", lambda obj="": self._checked_str(str(obj)), str),
+            str: _SafeBuiltin("str", self._safe_str, str),
             bytes: _SafeBuiltin("bytes", _safe_bytes, bytes),
             bytearray: _SafeBuiltin("bytearray", lambda *a, **kw: bytearray(_safe_bytes(*a, **kw)), bytearray),
-            int: _SafeBuiltin("int", int, int), float: _SafeBuiltin("float", float, float), bool: _SafeBuiltin("bool", bool, bool),
+            int: _SafeBuiltin("int", _safe_int, int), float: _SafeBuiltin("float", float, float), bool: _SafeBuiltin("bool", bool, bool),
             **{cls: _SafeBuiltin(name, _make_exc_ctor(cls), cls) for name, cls in _ALLOWED_EXCEPT_TYPES.items()},
         }
         other_types: dict[str, _SafeType] = {}
@@ -2706,7 +3302,7 @@ class _SandboxEvaluator:
 
         def _safe_filter(fn: Any, iterable: Iterable[Any]) -> _SandboxGenerator:
             _require_callable(fn, "filter() fn", allow_none=True, or_none_msg=True)
-            return _SandboxGenerator(item for item in iterable if (self._step(), bool(item) if fn is None else bool(fn(item)))[1])
+            return _SandboxGenerator(item for item in self._step_iter(iterable) if (bool(item) if fn is None else bool(fn(item))))
 
         def _safe_map(fn: Any, *iterables: Iterable[Any]) -> _SandboxGenerator:
             _require_callable(fn, "map() fn")
@@ -2719,27 +3315,62 @@ class _SandboxEvaluator:
                 raise TypeError("format() argument 2 must be str")
             if format_spec:
                 _validate_format_spec(format_spec)
-                res = format(value if isinstance(value, (int, float, str, bool)) else str(value), format_spec)
+                rendered_val: Any = value if isinstance(value, (int, float, str, bool)) else self._safe_str(value)
+                if isinstance(rendered_val, int) and not isinstance(rendered_val, bool):
+                    self._check_str_size(max(2, rendered_val.bit_length() + 4))
+                elif isinstance(rendered_val, str):
+                    self._check_str_size(len(rendered_val))
+                res = format(rendered_val, format_spec)
             else:
-                res = str(value)
+                res = self._safe_str(value)
             return self._checked_str(res)
+
+        def _safe_sum(iterable: Iterable[Any], start: Any = 0) -> Any:
+            if isinstance(start, (str, bytes, bytearray)):
+                raise TypeError("sum() can't sum strings or bytes [use ''.join(seq) instead]")
+            acc = start
+            for item in self._step_iter(iterable):
+                acc = self._apply_binop(ast.Add(), acc, item)
+            return acc
+
+        def _safe_min_max(fn: Callable[..., Any], label: str) -> Callable[..., Any]:
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                key = kw.get("key")
+                _require_callable(key, f"{label}() key", allow_none=True)
+                call_kw = dict(kw)
+                if key is not None:
+                    call_kw["key"] = self._wrap_callable_step(key)
+                if len(a) == 1:
+                    return fn(self._step_iter(a[0]), **call_kw)
+                for _ in a:
+                    self._step()
+                return fn(*a, **call_kw)
+            return _wrapped
 
         def _safe_re_search(pattern: str, text: str, flags: int = 0) -> dict[str, Any] | None:
             m = self._run_re_match("search", self._compile_re_call("re_search", pattern, text, flags), text)
             return m._to_dict() if m is not None else None
-        direct = (len, sum, enumerate, zip, range, chr, ord, divmod, hex, oct, bin, abs, round, any, all)
+        direct = (len, range, chr, ord, divmod, hex, oct, bin, abs, round)
         extra_builtins: dict[str, Callable[..., Any]] = {
             "__import__": _safe_import, "parallel": _safe_parallel, "help": _safe_help, "dir": _safe_dir,
             "print": _safe_print, "format": _safe_format,
-            "emit": lambda v: self._append_log(v if isinstance(v, str) else json.dumps(_to_json_safe(v), ensure_ascii=False)),
-            "min": lambda *a, **kw: (_require_callable(kw.get("key"), "min() key", allow_none=True), min(*a, **kw))[1],
-            "max": lambda *a, **kw: (_require_callable(kw.get("key"), "max() key", allow_none=True), max(*a, **kw))[1],
-            "sorted": lambda it, *, key=None, reverse=False: (_require_callable(key, "sorted() key", allow_none=True), sorted(self._bounded_materialize(it), key=key, reverse=reverse))[1],
-            "iter": lambda it: it if isinstance(it, _SandboxGenerator) else _SandboxGenerator(iter(it)),
+            "sum": _safe_sum,
+            "any": lambda it: any(self._step_iter(it)),
+            "all": lambda it: all(self._step_iter(it)),
+            "enumerate": lambda it, start=0: _SandboxGenerator(enumerate(self._step_iter(it), start=start)),
+            "zip": lambda *its, strict=False: _SandboxGenerator((self._step(), item)[1] for item in zip(*its, strict=bool(strict))),
+            "emit": lambda v: self._append_log(v if isinstance(v, str) else json.dumps(self._json_safe_for_eval(v), ensure_ascii=False)),
+            "min": _safe_min_max(min, "min"),
+            "max": _safe_min_max(max, "max"),
+            "sorted": lambda it, *, key=None, reverse=False: (
+                _require_callable(key, "sorted() key", allow_none=True),
+                sorted(self._bounded_materialize(it), key=self._wrap_callable_step(key), reverse=reverse),
+            )[1],
+            "iter": lambda it: it if isinstance(it, _SandboxGenerator) else _SandboxGenerator(self._step_iter(it)),
             "next": _safe_next, "reversed": lambda seq: _SandboxGenerator(reversed(self._bounded_materialize(seq))),
             "map": _safe_map, "filter": _safe_filter, "type": _safe_type, "getattr": _safe_getattr,
             "hasattr": lambda obj, name: (False if name.startswith("_") else self._lookup_safe_attr(obj, name) is not _MISSING_DEFAULT) if isinstance(name, str) else (_ for _ in ()).throw(TypeError("attribute name must be string")),
-            "repr": lambda obj: self._checked_str(repr(obj)),
+            "repr": self._safe_repr,
             "isinstance": _safe_isinstance, "bytes_fromhex": _safe_bytes_fromhex, "hex_to_ascii": _safe_hex_to_ascii,
             "re_search": _safe_re_search, "re_findall": _safe_re_findall, "re_sub": _safe_re_sub,
         }
@@ -2882,47 +3513,65 @@ class _SandboxEvaluator:
         })
 
         def _it_checked(fn: Callable[..., Iterator[Any]], label: str, *, allow_none: bool = False) -> Callable[..., _SandboxGenerator]:
-            return lambda pred, it: (_require_callable(pred, label, allow_none=allow_none), _wrap_iter(fn(pred, it)))[1]
+            return lambda pred, it: (
+                _require_callable(pred, label, allow_none=allow_none),
+                _wrap_iter(fn(self._wrap_callable_step(pred), self._step_iter(it))),
+            )[1]
 
         def _it_product(*iterables: Iterable[Any], repeat: int = 1) -> _SandboxGenerator:
-            if not isinstance(repeat, int) or not 0 <= repeat <= 32:
+            if not isinstance(repeat, int) or isinstance(repeat, bool) or not 0 <= repeat <= 32:
                 raise SandboxError("itertools.product() repeat outside allowed range (0..32)")
             return _wrap_iter(itertools.product(*(self._bounded_materialize(it) for it in iterables), repeat=repeat))
 
         it_fns: dict[str, Callable[..., Any]] = {
-            **{n: (lambda *a, _f=getattr(itertools, n), **kw: _wrap_iter(_f(*a, **kw))) for n in ("islice", "chain", "zip_longest", "compress", "pairwise", "count")},
+            "islice": lambda it, *a: _wrap_iter(itertools.islice(self._step_iter(it), *a)),
+            "chain": lambda *its: _wrap_iter(itertools.chain(*(self._step_iter(it) for it in its))),
+            "zip_longest": lambda *its, **kw: _wrap_iter(itertools.zip_longest(*(self._step_iter(it) for it in its), **kw)),
+            "compress": lambda data, sel: _wrap_iter(itertools.compress(self._step_iter(data), self._step_iter(sel))),
+            "pairwise": lambda it: _wrap_iter(itertools.pairwise(self._step_iter(it))),
+            "count": lambda *a, **kw: _wrap_iter(itertools.count(*a, **kw)),
             "repeat": lambda obj, times=None: _wrap_iter(itertools.repeat(obj) if times is None else itertools.repeat(obj, times)),
             **{n: (lambda it, *a, _f=getattr(itertools, n): _wrap_iter(_f(self._bounded_materialize(it), *a))) for n in ("cycle", "permutations", "combinations", "combinations_with_replacement")},
             "takewhile": _it_checked(itertools.takewhile, "takewhile() predicate"),
             "dropwhile": _it_checked(itertools.dropwhile, "dropwhile() predicate"),
             "filterfalse": _it_checked(itertools.filterfalse, "filterfalse() predicate", allow_none=True),
             "starmap": _it_checked(itertools.starmap, "starmap() func"),
-            "groupby": lambda it, key=None: (_require_callable(key, "groupby() key", allow_none=True), _SandboxGenerator((self._step(), (k, _wrap_iter(g)))[1] for k, g in itertools.groupby(it, key=key)))[1],
-            "accumulate": lambda it, func=None, *, initial=None: (_require_callable(func, "accumulate() func", allow_none=True), _wrap_iter(itertools.accumulate(it, initial=initial) if func is None else itertools.accumulate(it, func, initial=initial)))[1],
+            "groupby": lambda it, key=None: (
+                _require_callable(key, "groupby() key", allow_none=True),
+                _SandboxGenerator((self._step(), (k, _wrap_iter(g)))[1] for k, g in itertools.groupby(self._step_iter(it), key=self._wrap_callable_step(key))),
+            )[1],
+            "accumulate": lambda it, func=None, *, initial=None: (
+                _require_callable(func, "accumulate() func", allow_none=True),
+                _wrap_iter(itertools.accumulate(self._step_iter(it), initial=initial) if func is None else itertools.accumulate(self._step_iter(it), self._wrap_callable_step(func), initial=initial)),
+            )[1],
             "product": _it_product,
         }
         if hasattr(itertools, "batched"):
-            it_fns["batched"] = lambda it, n: _wrap_iter(itertools.batched(it, n))
+            def _it_batched(it: Iterable[Any], n: int) -> _SandboxGenerator:
+                if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+                    raise ValueError("batched() n must be an int >= 1")
+                self._check_collection_size(n)
+                return _wrap_iter(itertools.batched(self._step_iter(it), n))
+            it_fns["batched"] = _it_batched
         itertools_ns = _make_ns("itertools", it_fns)
 
         def _safe_reduce(func: Any, iterable: Iterable[Any], *initial: Any) -> Any:
             _require_callable(func, "reduce() func")
             if len(initial) > 1:
                 raise TypeError(f"reduce expected at most 3 arguments, got {2 + len(initial)}")
-            it = iter(iterable)
+            it = self._step_iter(iterable)
             try:
                 acc = initial[0] if initial else next(it)
             except StopIteration as exc:
                 raise TypeError("reduce() of empty iterable with no initial value") from exc
             for item in it:
-                self._step()
                 acc = func(acc, item)
             return acc
 
         functools_ns = _make_ns("functools", {
             "reduce": _safe_reduce,
-            "partial": lambda fn, *pa, **pkw: (_require_callable(fn, "partial() func"), _SafeBuiltin("functools.partial", lambda *a, **kw: fn(*pa, *a, **{**pkw, **kw})))[1],
-            "cmp_to_key": lambda cmp: (_require_callable(cmp, "cmp_to_key() mycmp"), _SafeBuiltin("functools.cmp_to_key", functools.cmp_to_key(cmp)))[1],
+            "partial": lambda fn, *pa, **pkw: (_require_callable(fn, "partial() func"), _SafeBuiltin("functools.partial", lambda *a, **kw: (self._step(), fn(*pa, *a, **{**pkw, **kw}))[1]))[1],
+            "cmp_to_key": lambda cmp: (_require_callable(cmp, "cmp_to_key() mycmp"), _SafeBuiltin("functools.cmp_to_key", functools.cmp_to_key(self._wrap_callable_step(cmp))))[1],
         })
 
         def _make_hash(alg: str, data: Any = b"", *, digest_size: int | None = None, key: bytes | None = None) -> _SafeHash:
@@ -3025,9 +3674,9 @@ class _SandboxEvaluator:
             "heappush": _heap_op(heapq.heappush, grow=1), "heappop": _heap_op(heapq.heappop),
             "heappushpop": _heap_op(heapq.heappushpop), "heapreplace": _heap_op(heapq.heapreplace),
             "heapify": _heap_op(heapq.heapify, grow=0),
-            "nlargest": lambda n, it, key=None: (_require_callable(key, "nlargest() key", allow_none=True), heapq.nlargest(n, self._bounded_materialize(it), key=key))[1],
-            "nsmallest": lambda n, it, key=None: (_require_callable(key, "nsmallest() key", allow_none=True), heapq.nsmallest(n, self._bounded_materialize(it), key=key))[1],
-            "merge": lambda *its, key=None, reverse=False: (_require_callable(key, "heapq.merge() key", allow_none=True), _wrap_iter(heapq.merge(*its, key=key, reverse=reverse)))[1],
+            "nlargest": lambda n, it, key=None: (_require_callable(key, "nlargest() key", allow_none=True), heapq.nlargest(n, self._bounded_materialize(it), key=self._wrap_callable_step(key)))[1],
+            "nsmallest": lambda n, it, key=None: (_require_callable(key, "nsmallest() key", allow_none=True), heapq.nsmallest(n, self._bounded_materialize(it), key=self._wrap_callable_step(key)))[1],
+            "merge": lambda *its, key=None, reverse=False: (_require_callable(key, "heapq.merge() key", allow_none=True), _wrap_iter(heapq.merge(*(self._step_iter(it) for it in its), key=self._wrap_callable_step(key), reverse=reverse)))[1],
         })
 
         def _bisect_op(fn: Callable[..., Any], label: str, *, mutating: bool = False) -> Callable[..., Any]:
@@ -3037,7 +3686,7 @@ class _SandboxEvaluator:
                 _require_callable(key, f"{label}() key", allow_none=True)
                 if mutating:
                     self._check_collection_size(len(a) + 1)
-                return fn(a, x, lo, hi, key=key)
+                return fn(a, x, lo, hi, key=self._wrap_callable_step(key))
             return _wrapped
 
         _br, _ir = _bisect_op(bisect.bisect_right, "bisect_right"), _bisect_op(bisect.insort_right, "insort_right", mutating=True)
@@ -3124,6 +3773,7 @@ class _SandboxEvaluator:
         return module_scope.values.get("result", last_expr_value)
 
     def call_sandbox_function(self, func: _SandboxFunction, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        self._step()
         if (depth := getattr(self._thread_local, "call_depth", 0)) >= _MAX_CALL_DEPTH:
             raise SandboxError(f"Maximum recursion depth ({_MAX_CALL_DEPTH}) exceeded")
         self._thread_local.call_depth = depth + 1
@@ -3420,9 +4070,15 @@ class _SandboxEvaluator:
             left = self._eval_expr(expr.left, scope)
             for op, comp_node in zip(expr.ops, expr.comparators, strict=True):
                 right = self._eval_expr(comp_node, scope)
-                if (fn := _COMPARE_OPS.get(type(op))) is None:
+                if isinstance(op, ast.In):
+                    ok = self._safe_contains(left, right)
+                elif isinstance(op, ast.NotIn):
+                    ok = not self._safe_contains(left, right)
+                elif (fn := _COMPARE_OPS.get(type(op))) is not None:
+                    ok = fn(left, right)
+                else:
                     raise SandboxSecurityError(f"Disallowed comparison operator: {type(op).__name__}")
-                if not fn(left, right):
+                if not ok:
                     return False
                 left = right
             return True
@@ -3542,16 +4198,26 @@ class _SandboxEvaluator:
 
     def _eval_formatted_value(self, node: ast.FormattedValue, scope: _Scope) -> str:
         val = self._eval_expr(node.value, scope)
-        if (conv := {115: str, 114: repr, 97: ascii}.get(node.conversion)) is not None:
-            val = conv(val)
+        if node.conversion == 115:
+            val = self._safe_str(val)
+        elif node.conversion == 114:
+            val = self._safe_repr(val)
+        elif node.conversion == 97:
+            self._estimate_render_chars(val, for_repr=True)
+            val = self._checked_str(ascii(val))
         if node.format_spec is not None:
             spec = self._eval_expr(node.format_spec, scope)
             if not isinstance(spec, str):
                 raise TypeError("format_spec must be a str")
             _validate_format_spec(spec)
-            res = format(val if isinstance(val, (int, float, str, bool)) else str(val), spec)
+            rendered_val: Any = val if isinstance(val, (int, float, str, bool)) else self._safe_str(val)
+            if isinstance(rendered_val, int) and not isinstance(rendered_val, bool):
+                self._check_str_size(max(2, rendered_val.bit_length() + 4))
+            elif isinstance(rendered_val, str):
+                self._check_str_size(len(rendered_val))
+            res = format(rendered_val, spec)
         else:
-            res = str(val)
+            res = self._safe_str(val)
         self._check_str_size(len(res))
         return res
 
@@ -3589,8 +4255,20 @@ class _SandboxEvaluator:
     def _apply_binop(self, op: ast.operator, left: Any, right: Any) -> Any:
         if (simple := _SIMPLE_BINOPS.get(type(op))) is not None:
             return simple(left, right)
+        if isinstance(op, ast.Sub):
+            if isinstance(left, int) and isinstance(right, int):
+                res = left - right
+                if res.bit_length() > _MAX_INT_BITS:
+                    raise SandboxError(f"Integer subtraction result exceeds safe bit limit ({_MAX_INT_BITS} bits)")
+                return res
+            return left - right
         if isinstance(op, ast.Add):
-            if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+            if isinstance(left, int) and isinstance(right, int):
+                res = left + right
+                if res.bit_length() > _MAX_INT_BITS:
+                    raise SandboxError(f"Integer addition result exceeds safe bit limit ({_MAX_INT_BITS} bits)")
+                return res
+            if isinstance(left, (list, tuple, collections.deque)) and isinstance(right, (list, tuple, collections.deque)):
                 self._check_collection_size(len(left) + len(right))
             elif isinstance(left, (bytes, bytearray)) and isinstance(right, (bytes, bytearray)):
                 self._check_bytes_size(len(left) + len(right))
@@ -3598,23 +4276,37 @@ class _SandboxEvaluator:
                 self._check_str_size(len(left) + len(right))
             return left + right
         if isinstance(op, ast.Mult):
+            if isinstance(left, int) and isinstance(right, int):
+                if left != 0 and right != 0 and (left.bit_length() + right.bit_length() - 1) > _MAX_INT_BITS:
+                    raise SandboxError(f"Integer multiplication result exceeds safe bit limit ({_MAX_INT_BITS} bits)")
+                res = left * right
+                if res.bit_length() > _MAX_INT_BITS:
+                    raise SandboxError(f"Integer multiplication result exceeds safe bit limit ({_MAX_INT_BITS} bits)")
+                return res
             seq, n = (left, right) if isinstance(right, int) else ((right, left) if isinstance(left, int) else (None, 0))
             if seq is not None and n > 0:
-                if isinstance(seq, (list, tuple)):
+                if isinstance(seq, (list, tuple, collections.deque)):
                     self._check_collection_size(len(seq) * n)
-                elif isinstance(seq, (str, bytes, bytearray)):
+                elif isinstance(seq, str):
                     self._check_str_size(len(seq) * n)
+                elif isinstance(seq, (bytes, bytearray)):
+                    self._check_str_size(len(seq) * n)
+                    self._check_bytes_size(len(seq) * n)
             return left * right
         if isinstance(op, ast.Mod):
-            res = left % right
-            if isinstance(res, str):
-                self._check_str_size(len(res))
-            return res
+            if isinstance(left, (str, bytes, bytearray)):
+                return self._safe_percent_format(left, right)
+            return left % right
         if isinstance(op, ast.Pow):
             if isinstance(right, (int, float)) and abs(right) > _MAX_POW_EXPONENT:
                 raise SandboxError(f"Exponent {right} exceeds maximum allowed ({_MAX_POW_EXPONENT})")
-            if isinstance(left, int) and isinstance(right, int) and right > 0 and left.bit_length() * right > 65_536:
-                raise SandboxError("Integer exponentiation result exceeds safe bit limit")
+            if isinstance(left, int) and isinstance(right, int) and right > 0:
+                if abs(left) > 1 and (max(1, abs(left).bit_length() - 1) * right) > _MAX_INT_BITS:
+                    raise SandboxError("Integer exponentiation result exceeds safe bit limit")
+                res = left**right
+                if res.bit_length() > _MAX_INT_BITS:
+                    raise SandboxError("Integer exponentiation result exceeds safe bit limit")
+                return res
             return left**right
         if isinstance(op, ast.BitOr):
             if (isinstance(left, dict) and isinstance(right, dict)) or (isinstance(left, set) and isinstance(right, set)):
@@ -3623,8 +4315,13 @@ class _SandboxEvaluator:
         if isinstance(op, ast.LShift):
             if isinstance(right, int) and not 0 <= right <= _MAX_LSHIFT_BITS:
                 raise SandboxError(f"Shift count {right} outside allowed range (0..{_MAX_LSHIFT_BITS})")
-            if isinstance(left, int) and isinstance(right, int) and left.bit_length() + right > 65_536:
-                raise SandboxError("Integer shift result exceeds safe bit limit")
+            if isinstance(left, int) and isinstance(right, int):
+                if left != 0 and left.bit_length() + right > _MAX_INT_BITS:
+                    raise SandboxError("Integer shift result exceeds safe bit limit")
+                res = left << right
+                if res.bit_length() > _MAX_INT_BITS:
+                    raise SandboxError("Integer shift result exceeds safe bit limit")
+                return res
             return left << right
         raise SandboxSecurityError(f"Disallowed binary operator: {type(op).__name__}")
 
@@ -3668,6 +4365,12 @@ def execute_sandbox_script(
         try:
             raw_result = evaluator.execute(tree)
             evaluator.check_timeout()
+            safe_raw = evaluator._json_safe_for_eval(raw_result)
+            evaluator.check_timeout()
+            safe_result, result_truncated, result_total_bytes = _truncate_result_payload(
+                safe_raw, effective_limits.max_result_bytes
+            )
+            evaluator.check_timeout()
         finally:
             evaluator._cancel_event.set()
             _SANDBOX_CANCEL_EVENTS.reset(ev_tok)
@@ -3684,10 +4387,6 @@ def execute_sandbox_script(
                         )
                 except Exception:
                     pass
-
-    safe_result, result_truncated, result_total_bytes = _truncate_result_payload(
-        _to_json_safe(raw_result), effective_limits.max_result_bytes
-    )
     is_truncated = evaluator.truncated or result_truncated
     payload: dict[str, Any] = {
         "ok": True,

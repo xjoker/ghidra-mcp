@@ -1,20 +1,23 @@
 """ELF 头、动态段、注释段、保护措施与零 JVM 种子提取：纯 Python，按需读取，不依赖 JVM。"""
 from __future__ import annotations
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, make_dataclass
 import math
 import re
 import struct
+from time import monotonic
 from typing import Any
 from .formats import _ELF_MACHINES, _ELF_OS_ABIS, _ELF_TYPES
 
 Reader = Callable[[int, int], bytes]
 _MAX_TABLE_BYTES, _MAX_STRING_TABLE_BYTES, _MAX_SYMBOLS, _CHAIN_WORDS_PER_READ = 4 * 1024 * 1024, 32 * 1024 * 1024, 1_000_000, 64 * 1024
 _MAX_NEEDED, _MAX_NOTE_BYTES, _MAX_ENTROPY_BYTES, _ENTROPY_CHUNK = 1024, 64 * 1024, 8 * 1024 * 1024, 1024 * 1024
+_MAX_NOTE_SPANS, _MAX_TOTAL_NOTE_BYTES, _MAX_TOTAL_NOTES = 128, 512 * 1024, 8192
+_MAX_TOTAL_ENTROPY_BYTES = 32 * 1024 * 1024
 _MAX_COMMENT_BYTES, _MAX_INTERP_BYTES, _MAX_MODINFO_BYTES, _MAX_SYMTAB_BYTES, _MAX_DEBUGLINK_BYTES = 8192, 4096, 64 * 1024, 8 * 1024 * 1024, 4096
 _HIGH_ENTROPY, _PACKED_MIN_BYTES, _FEW_IMPORTS, _FEW_IMPORTS_MIN_CODE, _UPX_SCAN_BYTES = 7.2, 4096, 5, 32 * 1024, 8192
 _MAX_EH_FRAME_BYTES, _MAX_SEED_SYMTAB_BYTES = 64 * 1024 * 1024, 32 * 1024 * 1024
+_MAX_EH_FRAME_ENTRIES, _MAX_SEED_SYMBOLS, _DEFAULT_SEED_BUDGET_SECONDS = 500_000, 500_000, 10.0
 
 ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_NOTE, PT_GNU_STACK, PT_GNU_RELRO, PT_GNU_PROPERTY = 1, 2, 3, 4, 0x6474E551, 0x6474E552, 0x6474E553
@@ -224,9 +227,12 @@ def _scan_symtab(layout: Layout) -> SymtabScan:
     return SymtabScan(True, canary, tuple(sorted(fort)), ifuncs)
 
 def _notes(layout: Layout) -> list[tuple[str, int, bytes]]:
-    spans, seen = [], set()
+    spans: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int]] = set()
     def add(off: int, ln: int, al: int) -> None:
-        if ln > 0 and (off, ln) not in seen:
+        if ln > 0 and 0 <= off < layout.size and (off, ln) not in seen:
+            if len(spans) >= _MAX_NOTE_SPANS:
+                raise ElfError("ELF note 段数量超过安全上限")
             seen.add((off, ln))
             spans.append((off, ln, al))
     has_note = has_prop = False
@@ -241,13 +247,21 @@ def _notes(layout: Layout) -> list[tuple[str, int, bytes]]:
         if s.kind == SHT_NOTE and (not has_note or (not has_prop and s.name == ".note.gnu.property")):
             add(s.offset, s.size, s.align)
     found: list[tuple[str, int, bytes]] = []
+    total_read = 0
     for off, ln, sal in spans:
-        data, al, pos = layout.read(off, min(ln, _MAX_NOTE_BYTES, max(0, layout.size - off))), (8 if layout.bits == 64 and sal == 8 else 4), 0
+        to_read = min(ln, _MAX_NOTE_BYTES, max(0, layout.size - off))
+        if total_read + to_read > _MAX_TOTAL_NOTE_BYTES:
+            raise ElfError("ELF note 段累计大小超过安全上限")
+        data = layout.read(off, to_read)
+        total_read += len(data)
+        al, pos = (8 if layout.bits == 64 and sal == 8 else 4), 0
         while pos + 12 <= len(data):
             nsz, dsz, kind = struct.unpack_from(layout.endian + "III", data, pos)
             desc = pos + ((12 + nsz + al - 1) // al) * al
             if nsz > len(data) or dsz > len(data) or desc + dsz > len(data):
                 break
+            if len(found) >= _MAX_TOTAL_NOTES:
+                raise ElfError("ELF note 条目总数超过安全上限")
             found.append((data[pos + 12 : pos + 12 + nsz].split(b"\0")[0].decode("ascii", errors="replace"), kind, data[desc : desc + dsz]))
             pos = desc + ((dsz + al - 1) // al) * al
     return found
@@ -312,16 +326,38 @@ def _kernel_module(layout: Layout) -> dict[str, Any] | None:
             out[key].append(val)
     return out
 
-def _entropy(layout: Layout, offset: int, length: int) -> tuple[float | None, bool]:
+def _entropy(
+    layout: Layout,
+    offset: int,
+    length: int,
+    *,
+    budget: list[int] | None = None,
+    cache: dict[tuple[int, int], tuple[float | None, bool]] | None = None,
+) -> tuple[float | None, bool]:
     if length <= 0 or not 0 <= offset < layout.size:
         return None, False
     length = min(length, layout.size - offset)
-    sampled, rem, counts, pos = length > _MAX_ENTROPY_BYTES, min(length, _MAX_ENTROPY_BYTES), Counter(), offset
+    key = (offset, length)
+    if cache is not None and key in cache:
+        return cache[key]
+    per_cap = _MAX_ENTROPY_BYTES if budget is None else min(_MAX_ENTROPY_BYTES, max(0, budget[0]))
+    if per_cap <= 0:
+        return None, True
+    sampled, rem, counts, pos = length > per_cap, min(length, per_cap), [0] * 256, offset
+    total = 0
     while rem > 0 and (chunk := layout.read(pos, min(_ENTROPY_CHUNK, rem))):
-        counts.update(chunk)
-        pos, rem = pos + len(chunk), rem - len(chunk)
-    total = sum(counts.values())
-    return (None, sampled) if total == 0 else (max(0.0, -sum(n / total * math.log2(n / total) for n in counts.values())), sampled)
+        clen = len(chunk)
+        for bval in range(256):
+            if c := chunk.count(bval):
+                counts[bval] += c
+        total += clen
+        if budget is not None:
+            budget[0] = max(0, budget[0] - clen)
+        pos, rem = pos + clen, rem - clen
+    res = (None, sampled) if total == 0 else (max(0.0, -sum(n / total * math.log2(n / total) for n in counts if n)), sampled)
+    if cache is not None:
+        cache[key] = res
+    return res
 
 def _protections(layout: Layout, syms: DynamicSymbols, *, symtab: SymtabScan, notes: list[tuple[str, int, bytes]], interp: str | None, soname: str | None, rpath: list[str], runpath: list[str], is_go: bool) -> dict[str, Any]:
     stack = next((s for s in layout.segments if s.kind == PT_GNU_STACK), None)
@@ -391,7 +427,32 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
     runpath = [p for v in _dynamic_strings(layout, DT_RUNPATH, strings) for p in v.split(":") if p]
     toolchain = _toolchain(layout, comments, interp, needed, notes, android)
     is_go = toolchain["go_build_id"] is not None or any(s.name in _GO_SECTIONS for s in layout.sections)
-    exec_ent = max((v for s in layout.segments if s.kind == PT_LOAD and s.flags & PF_X and s.filesz >= _PACKED_MIN_BYTES and (v := _entropy(layout, s.offset, s.filesz)[0]) is not None), default=None)
+    entropy_budget = [_MAX_TOTAL_ENTROPY_BYTES]
+    entropy_cache: dict[tuple[int, int], tuple[float | None, bool]] = {}
+    exec_candidates: list[tuple[int, int]] = []
+    seen_exec_spans: set[tuple[int, int]] = set()
+    for s in layout.segments:
+        if s.kind == PT_LOAD and (s.flags & PF_X) and s.filesz >= _PACKED_MIN_BYTES and 0 <= s.offset < layout.size:
+            clamped = min(s.filesz, layout.size - s.offset)
+            if clamped >= _PACKED_MIN_BYTES and (s.offset, clamped) not in seen_exec_spans:
+                seen_exec_spans.add((s.offset, clamped))
+                exec_candidates.append((s.offset, clamped))
+    exec_candidates.sort(key=lambda sp: (sp[0], -sp[1]))
+    exec_ent_vals: list[float] = []
+    covered_end = -1
+    for off, clamped in exec_candidates:
+        sample_end = off + min(clamped, _MAX_ENTROPY_BYTES)
+        unseen_start = max(off, covered_end)
+        if sample_end - unseen_start < _PACKED_MIN_BYTES:
+            continue
+        if entropy_budget[0] <= 0:
+            break
+        ev, _ = _entropy(layout, unseen_start, sample_end - unseen_start, budget=entropy_budget, cache=entropy_cache)
+        if ev is not None:
+            exec_ent_vals.append(ev)
+        if sample_end > covered_end:
+            covered_end = sample_end
+    exec_ent = max(exec_ent_vals, default=None)
     word = layout.bits // 8
     tables = {n: InitTables(layout.dynamic[at], layout.dynamic[st] // word) for n, at, st in (("preinit_array", DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ), ("init_array", DT_INIT_ARRAY, DT_INIT_ARRAYSZ), ("fini_array", DT_FINI_ARRAY, DT_FINI_ARRAYSZ)) if at in layout.dynamic and layout.dynamic.get(st)}
     has_dyn = any(s.kind == PT_DYNAMIC for s in layout.segments)
@@ -402,7 +463,7 @@ def parse_elf(read: Reader, size: int, *, max_sections: int = 200) -> ElfReport:
     linkage = "relocatable" if layout.file_type == ET_REL else ("static" if not has_dyn else ("static-pie" if interp is None and not needed and bool(layout.dynamic.get(DT_FLAGS_1, 0) & DF_1_PIE) else "dynamic"))
     sec_rows = []
     for s in layout.sections[:max_sections]:
-        ev, sampled = (None, False) if s.kind == SHT_NOBITS else _entropy(layout, s.offset, s.size)
+        ev, sampled = (None, False) if s.kind == SHT_NOBITS else _entropy(layout, s.offset, s.size, budget=entropy_budget, cache=entropy_cache)
         row: dict[str, Any] = {"name": s.name, "type": s.kind, "address": f"0x{s.address:x}", "offset": s.offset, "size": s.size, "flags": "".join(ch for b, ch in _SECTION_FLAGS if s.flags & b), "entropy": None if ev is None else round(ev, 3)}
         if sampled:
             row["entropy_sampled"] = True
@@ -462,11 +523,17 @@ def _read_eh_pointer(data: bytes, pos: int, limit: int, enc: int, *, endian: str
     base = {0: 0, _DW_EH_PE_ALIGNED: 0, _DW_EH_PE_FUNCREL: 0, _DW_EH_PE_PCREL: sec_va + fpos, _DW_EH_PE_TEXTREL: txt_va, _DW_EH_PE_DATAREL: dat_va}.get(app)
     return (None, pos) if base is None else (base + val, pos)
 
-def _parse_eh_frame(data: bytes, *, endian: str, ptr_size: int, sec_va: int, txt_va: int, dat_va: int) -> list[tuple[int, int]]:
-    out, cies, pos, total, u32, u64 = [], {}, 0, len(data), endian + "I", endian + "Q"
+def _parse_eh_frame(
+    data: bytes, *, endian: str, ptr_size: int, sec_va: int, txt_va: int, dat_va: int,
+    max_entries: int = _MAX_EH_FRAME_ENTRIES, deadline: float | None = None,
+) -> list[tuple[int, int]]:
+    out, cies, pos, total, u32, u64, records = [], {}, 0, len(data), endian + "I", endian + "Q", 0
     def ptr(cur: int, lim: int, enc: int):
         return _read_eh_pointer(data, cur, lim, enc, endian=endian, ptr_size=ptr_size, sec_va=sec_va, txt_va=txt_va, dat_va=dat_va)
     while pos + 4 <= total and (length := struct.unpack_from(u32, data, pos)[0]):
+        records += 1
+        if records > max_entries or (deadline is not None and (records & 0x3FFF) == 0 and monotonic() > deadline):
+            break
         if length == 0xFFFFFFFF:
             if pos + 12 > total:
                 break
@@ -519,13 +586,21 @@ def rebase_elf_seeds(data: ElfSeedData, target_image_base: int) -> ElfSeedData:
     return ElfSeedData(arch=data.arch, image_base=target_image_base, functions=tuple(rebased))
 
 
-def extract_elf_seeds(read: Reader, size: int, *, image_base: int | None = None) -> ElfSeedData | None:
+def extract_elf_seeds(
+    read: Reader,
+    size: int,
+    *,
+    image_base: int | None = None,
+    max_symbols: int = _MAX_SEED_SYMBOLS,
+    budget_seconds: float = _DEFAULT_SEED_BUDGET_SECONDS,
+) -> ElfSeedData | None:
     try:
         layout = _read_header(read, size)
     except ElfError:
         return None
     if layout.bits != 64:
         return None
+    deadline = monotonic() + max(0.05, float(budget_seconds))
     raw_image_base = min((s.vaddr for s in layout.segments if s.kind == PT_LOAD), default=0)
     tsec = next((s for s in layout.sections if s.name == ".text"), None)
     txt_va = tsec.address if tsec else min((s.vaddr for s in layout.segments if s.kind == PT_LOAD and s.flags & PF_X), default=raw_image_base)
@@ -533,19 +608,54 @@ def extract_elf_seeds(read: Reader, size: int, *, image_base: int | None = None)
     merged: dict[int, list[Any]] = {}
     if (eh := next((s for s in layout.sections if s.name == ".eh_frame" and s.kind != SHT_NOBITS and s.size > 0), None)) and eh.offset < layout.size:
         blob = layout.read(eh.offset, min(eh.size, _MAX_EH_FRAME_BYTES, layout.size - eh.offset))
-        for s0, s1 in _parse_eh_frame(blob, endian=layout.endian, ptr_size=8, sec_va=eh.address, txt_va=txt_va, dat_va=gsec.address if gsec else eh.address):
+        for s0, s1 in _parse_eh_frame(
+            blob, endian=layout.endian, ptr_size=8, sec_va=eh.address, txt_va=txt_va,
+            dat_va=gsec.address if gsec else eh.address, deadline=deadline,
+        ):
             if (ex := merged.get(s0)) is None or (ex[0] is None and s1 is not None):
                 merged[s0] = [s1, "", "elf_eh_frame"]
     sym_st = struct.Struct(layout.endian + "IBBHQQ")
+    strtab_cache: dict[int, bytes] = {}
+    name_cache: dict[tuple[int, int], str] = {}
+    rem_sym_bytes = _MAX_SEED_SYMTAB_BYTES
+    scanned_syms = 0
+    seen_sym_spans: set[tuple[int, int]] = set()
     for kind, src in ((SHT_DYNSYM, "elf_dynsym"), (SHT_SYMTAB, "elf_symtab")):
+        accepted_for_kind = False
         for sec in layout.sections:
+            if accepted_for_kind or scanned_syms >= max_symbols or rem_sym_bytes < 24 or monotonic() > deadline:
+                break
             if sec.kind != kind or sec.size < 24 or sec.offset >= layout.size:
                 continue
-            sdata, sblob = _read_linked_strtab(layout, sec), layout.read(sec.offset, min(sec.size, _MAX_SEED_SYMTAB_BYTES, layout.size - sec.offset))
-            for st_name, st_info, _, st_shndx, st_val, st_sz in sym_st.iter_unpack(sblob[: len(sblob) // 24 * 24]):
+            read_len = min(sec.size, rem_sym_bytes, layout.size - sec.offset) // 24 * 24
+            if read_len < 24:
+                continue
+            accepted_for_kind = True
+            span_key = (sec.offset, read_len)
+            if span_key in seen_sym_spans:
+                continue
+            seen_sym_spans.add(span_key)
+            if sec.link not in strtab_cache:
+                strtab_cache[sec.link] = _read_linked_strtab(layout, sec) if len(strtab_cache) < 4 else b""
+            sdata = strtab_cache[sec.link]
+            sblob = layout.read(sec.offset, read_len)
+            rem_sym_bytes -= len(sblob)
+            max_rows = min(len(sblob) // 24, max_symbols - scanned_syms)
+            for row_idx, (st_name, st_info, _, st_shndx, st_val, st_sz) in enumerate(sym_st.iter_unpack(sblob[: max_rows * 24])):
+                scanned_syms += 1
+                if (row_idx & 0x3FFF) == 0 and row_idx > 0 and monotonic() > deadline:
+                    break
                 if st_shndx == SHN_UNDEF or st_val == 0 or (st_info & 0xF) not in (STT_FUNC, STT_GNU_IFUNC):
                     continue
-                name, end = (_cstring(sdata, st_name) if sdata else ""), (st_val + st_sz if st_sz > 0 else None)
+                if sdata and st_name:
+                    ckey = (sec.link, st_name)
+                    if (name := name_cache.get(ckey)) is None:
+                        name = _cstring(sdata, st_name)
+                        if len(name_cache) < 131_072:
+                            name_cache[ckey] = name
+                else:
+                    name = ""
+                end = st_val + st_sz if st_sz > 0 else None
                 if (ex := merged.get(st_val)) is None:
                     merged[st_val] = [end, name, src]
                 else:

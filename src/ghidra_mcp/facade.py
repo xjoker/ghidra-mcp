@@ -752,21 +752,24 @@ def build_facade_registry(
                     call_kwargs["filename"] = raw_name.strip()
         elif path is not None:
             if "path" in params:
-                call_kwargs.setdefault("path", path)
+                _merge_no_conflict(call_kwargs, "path", path, "workspace")
             elif "paths" in params and not call_kwargs.get("paths"):
                 call_kwargs["paths"] = [path]
             elif "binary_path" in params and program_id is None and file_id is None:
-                call_kwargs.setdefault("binary_path", path)
+                _merge_no_conflict(call_kwargs, "binary_path", path, "workspace")
 
         if canonical == "diff" and program_ids is not None:
             if not isinstance(program_ids, list) or len(program_ids) != 2:
                 raise ToolInputError("workspace(action='diff') 的 program_ids 必须包含 2 个程序 ID")
-            call_kwargs.setdefault("program_id", program_ids[0])
-            call_kwargs.setdefault("compare_program_id", program_ids[1])
+            _merge_no_conflict(call_kwargs, "program_id", program_ids[0], "workspace")
+            _merge_no_conflict(call_kwargs, "compare_program_id", program_ids[1], "workspace")
 
         for k, v in (("program_id", program_id), ("file_id", file_id), ("name", name), ("limit", limit), ("offset", offset)):
-            if v is not None and k in params:
-                call_kwargs.setdefault(k, v)
+            if v is not None:
+                if k in call_kwargs:
+                    _merge_no_conflict(call_kwargs, k, v, "workspace")
+                elif k in params:
+                    call_kwargs[k] = v
 
         _resolve_id_kwargs(call_kwargs)
         result = await runner.run_async(internal_name, call_kwargs)
@@ -1165,7 +1168,7 @@ def build_facade_registry(
                 if dst_k not in call_kwargs and src_v is not None:
                     call_kwargs[dst_k] = src_v
             call_kwargs.pop("align", None)
-        call_kwargs["program_id"] = program_id
+        _merge_no_conflict(call_kwargs, "program_id", program_id, "search")
         if internal_name == "objc_classes":
             if default_objc_kind is not None:
                 call_kwargs.setdefault("kind", default_objc_kind)
@@ -1221,23 +1224,33 @@ def build_facade_registry(
             text = _did_you_mean(action, (*_EDIT_ACTIONS, "help"))
             raise ToolInputError(f"未知 edit action={value!r}{text}；支持：{available}、help")
         kw = _copy_args(args)
+        if "program_id" in kw:
+            _merge_no_conflict(kw, "program_id", program_id, "edit")
         params = _explicit_tool_params(internal_registry, internal_name)
         if "target" in kw and "target" not in params and ("address" in params or not params):
             if (arg_t := kw.pop("target")) is not None:
-                kw.setdefault("address", arg_t)
+                _merge_no_conflict(kw, "address", arg_t, "edit")
         addr_key = "function_address" if "address" not in params and "function_address" in params else "address"
+        if address is not None and target is not None and address != target:
+            raise ToolInputError("edit 参数冲突：顶层 address 与 target 同时传入且值不同，请只在一处提供")
         if address is not None:
-            kw.setdefault(addr_key, address)
+            if "address" in kw and addr_key != "address":
+                _merge_no_conflict(kw, "address", address, "edit")
+            _merge_no_conflict(kw, addr_key, address, "edit")
         if target is not None:
-            kw.setdefault("target" if "target" in params and "address" not in params else addr_key, target)
+            t_key = "target" if "target" in params and "address" not in params else addr_key
+            if "address" in kw and t_key != "address":
+                _merge_no_conflict(kw, "address", target, "edit")
+            _merge_no_conflict(kw, t_key, target, "edit")
         if name is not None:
-            kw.setdefault("name", name)
+            _merge_no_conflict(kw, "name", name, "edit")
         if action == "comment_set":
-            if "text" not in kw and "comment" in kw:
-                kw["text"] = kw.pop("comment")
+            if "comment" in kw:
+                if (arg_c := kw.pop("comment")) is not None:
+                    _merge_no_conflict(kw, "text", arg_c, "edit")
             if kw.get("kind") is None:
                 kw["kind"] = "plate"
-        kw["program_id"] = program_id
+        _merge_no_conflict(kw, "program_id", program_id, "edit")
         _resolve_id_kwargs(kw)
         return await runner.run_async(internal_name, kw)
 

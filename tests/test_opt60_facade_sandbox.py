@@ -106,14 +106,21 @@ def test_facade_edit_parameter_symmetry_and_create_function_alias() -> None:
     )
     assert r3 == {"program_id": "p1", "address": "0x3000", "name": "parse_header"}
 
-    # Explicit args keys take precedence over top-level target/address/name
+    # Conflicting top-level target/address/name vs args keys must raise ToolInputError (F1)
+    with pytest.raises(ToolInputError, match="参数冲突"):
+        asyncio.run(
+            edit_fn(
+                program_id="p1",
+                action="function_rename",
+                address="0x2222",
+                name="ignored_top",
+                args={"address": "0x4000", "name": "explicit_from_args"},
+            )
+        )
     r4 = asyncio.run(
         edit_fn(
             program_id="p1",
             action="function_rename",
-            target="0x1111",
-            address="0x2222",
-            name="ignored_top",
             args={"address": "0x4000", "name": "explicit_from_args"},
         )
     )

@@ -152,6 +152,15 @@ class KeyedLock:
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool: return self._global_lock.acquire(blocking, timeout)
     def release(self) -> None: self._global_lock.release()
 
+@dataclass(slots=True)
+class _InflightUpload:
+    started_at: float
+    deadline: float
+    clock: Callable[[], float]
+    aborted: bool = False
+    cancel_cb: Callable[[], None] | None = None
+
+
 class FileStore:
     """`<root>/<file_id>/{data/<name>,meta.json}`；meta.json 存在才表示文件存在。"""
     def __init__(self, root: Path, *, pending_ttl_seconds: int = 900, max_pending: int = 256) -> None:
@@ -159,7 +168,8 @@ class FileStore:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o755)
         _chmod_best_effort(self.root, 0o755)
         self.store_id: str = self._ensure_store_id()
-        self._inflight, self._lock, self.extract_lock = set(), Lock(), KeyedLock()
+        self._inflight: dict[str, _InflightUpload] = {}
+        self._lock, self.extract_lock = Lock(), KeyedLock()
         self._pending_ttl_seconds, self._max_pending, self._detected = pending_ttl_seconds, max_pending, {}
         self._sweep_stale_pending()
     def _ensure_store_id(self) -> str:
@@ -209,29 +219,62 @@ class FileStore:
         return sid
     def extract_lock_for(self, file_id: str, member: str | None = None) -> AbstractContextManager[None]:
         return self.extract_lock.for_key((file_id, member) if member is not None else file_id)
-    def _sweep_stale_pending(self) -> int:
-        cutoff, alive = time.time() - self._pending_ttl_seconds, 0
-        for d in self.root.iterdir():
+    def _sweep_stale_pending(self, *, now: float | None = None) -> int:
+        now_ts = time.time() if now is None else float(now)
+        cutoff, alive = now_ts - self._pending_ttl_seconds, 0
+        to_remove: list[Path] = []
+        try:
+            entries = list(self.root.iterdir())
+        except FileNotFoundError:
+            return 0
+        for d in entries:
             if d.name.startswith(".deleting-"):
-                shutil.rmtree(d, ignore_errors=True)
+                to_remove.append(d)
                 continue
             if not d.is_dir():
                 continue
-            pending = d / "pending.json"
-            if (d / "meta.json").exists() or not pending.exists():
-                continue
+            cancel_fn: Callable[[], None] | None = None
             with self._lock:
-                if d.name in self._inflight:
+                if not d.is_dir():
+                    continue
+                pending = d / "pending.json"
+                if (d / "meta.json").exists():
+                    continue
+                inf = self._inflight.get(d.name)
+                if inf is not None:
+                    inf_now = now_ts if now is not None else inf.clock()
+                    if inf_now <= inf.deadline:
+                        alive += 1
+                        continue
+                    inf.aborted = True
+                    cancel_fn = inf.cancel_cb
+                    self._inflight.pop(d.name, None)
+                    stale = True
+                else:
+                    if not pending.exists():
+                        continue
+                    try:
+                        st_mtime = pending.stat().st_mtime
+                    except FileNotFoundError:
+                        continue
+                    stale = st_mtime < cutoff
+                if not stale:
                     alive += 1
                     continue
-            try:
-                stale = pending.stat().st_mtime < cutoff
-            except FileNotFoundError:
-                continue
-            if stale:
-                shutil.rmtree(d, ignore_errors=True)
-            else:
-                alive += 1
+                tombstone = self.root / f".deleting-{d.name}-{uuid4().hex}"
+                try:
+                    d.rename(tombstone)
+                except FileNotFoundError:
+                    continue
+                self._detected.pop(d.name, None)
+                to_remove.append(tombstone)
+            if cancel_fn is not None:
+                try:
+                    cancel_fn()
+                except Exception:
+                    pass
+        for tombstone in to_remove:
+            shutil.rmtree(tombstone, ignore_errors=True)
         return alive
     def _directory(self, file_id: str) -> Path: return self.root / parse_file_id(file_id)
     def resolve_file_id(self, file_id: str) -> FileId:
@@ -300,13 +343,18 @@ class FileStore:
         expected_sha256: str | None = None, expected_size: int | None = None,
         deadline: float | None = None, clock: Callable[[], float] = time.time,
     ) -> StoredFile:
+        now = clock()
+        if deadline is not None and now > deadline:
+            raise TicketError("上传票据已在传输过程中过期")
+        eff_deadline = deadline if deadline is not None else (now + self._pending_ttl_seconds)
         directory = self._directory(file_id)
         with self._lock:
             if not directory.is_dir():
                 raise FileNotFoundInStoreError("上传槽位不存在")
             if (directory / "meta.json").exists() or file_id in self._inflight:
                 raise FileConflictError("该上传槽位已被使用")
-            self._inflight.add(file_id)
+            inf = _InflightUpload(started_at=now, deadline=eff_deadline, clock=clock)
+            self._inflight[file_id] = inf
         partial = directory / "blob.partial"
         try:
             name = json.loads((directory / "pending.json").read_text(encoding="utf-8"))["name"]
@@ -316,9 +364,39 @@ class FileStore:
                 def _flush(buf: bytes) -> None:
                     digest.update(buf)
                     stream.write(buf)
-                async for chunk in chunks:
-                    if deadline is not None and clock() > deadline:
+
+                def _check_alive() -> float:
+                    with self._lock:
+                        if inf.aborted or self._inflight.get(file_id) is not inf:
+                            raise TicketError("上传票据已在传输过程中过期")
+                    rem_s = eff_deadline - clock()
+                    if rem_s < 0 or (deadline is not None and clock() > deadline):
                         raise TicketError("上传票据已在传输过程中过期")
+                    return rem_s
+
+                aiter = chunks.__aiter__()
+                while True:
+                    rem = _check_alive()
+                    next_task = asyncio.ensure_future(aiter.__anext__())
+                    with self._lock:
+                        if inf.aborted or self._inflight.get(file_id) is not inf:
+                            next_task.cancel()
+                            raise TicketError("上传票据已在传输过程中过期")
+                        inf.cancel_cb = next_task.cancel
+                    try:
+                        chunk = await asyncio.wait_for(next_task, timeout=max(0.001, rem))
+                    except StopAsyncIteration:
+                        break
+                    except (TimeoutError, asyncio.CancelledError) as exc:
+                        with self._lock:
+                            was_aborted = inf.aborted
+                        if was_aborted or isinstance(exc, TimeoutError) or clock() > eff_deadline:
+                            raise TicketError("上传票据已在传输过程中过期") from exc
+                        raise
+                    finally:
+                        with self._lock:
+                            inf.cancel_cb = None
+                    _check_alive()
                     total += len(chunk)
                     if total > max_bytes:
                         raise UploadTooLargeError(f"上传超过上限 {max_bytes} 字节")
@@ -326,6 +404,7 @@ class FileStore:
                     if len(pending) >= _FLUSH_BYTES:
                         await asyncio.to_thread(_flush, bytes(pending))
                         pending.clear()
+                _check_alive()
                 if pending:
                     await asyncio.to_thread(_flush, bytes(pending))
                 if expected_size is not None and total != expected_size:
@@ -337,6 +416,9 @@ class FileStore:
             finally:
                 await asyncio.to_thread(stream.close)
             stored = StoredFile(FileId(file_id), name, "upload", total, actual, _now_iso(), await asyncio.to_thread(detect_path, partial))
+            with self._lock:
+                if inf.aborted or self._inflight.get(file_id) is not inf or not directory.is_dir():
+                    raise TicketError("上传票据已在传输过程中过期")
             await asyncio.to_thread(self._publish, directory, stored)
             return stored
         except BaseException:
@@ -344,7 +426,8 @@ class FileStore:
             raise
         finally:
             with self._lock:
-                self._inflight.discard(file_id)
+                if self._inflight.get(file_id) is inf:
+                    self._inflight.pop(file_id, None)
     @staticmethod
     def _sync(stream: BinaryIO) -> None:
         stream.flush()

@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, make_dataclass
 import struct
+from time import monotonic
 from typing import Any, Literal
 
 DYLD_CHAINED_PTR_ARM64E, DYLD_CHAINED_PTR_64, DYLD_CHAINED_PTR_64_OFFSET = 1, 2, 6
@@ -19,11 +20,14 @@ _MAX_LOAD_COMMAND_BYTES, MAX_CHAINED_FIXUPS_BYTES = 1024 * 1024, 32 * 1024 * 102
 _MAX_CHAINED_FIXUPS_BYTES = MAX_CHAINED_FIXUPS_BYTES
 METHOD_LIST_IS_SMALL_FLAG, METHOD_LIST_DIRECT_SELECTOR_FLAG, METHOD_LIST_ENTSIZE_MASK = 0x80000000, 0x40000000, 0x0000FFFC
 METHOD_LIST_CLASSIC_ENTSIZE, METHOD_LIST_RELATIVE_ENTSIZE, MAX_METHOD_LIST_COUNT, CLASS_RO_BASE_METHODS_OFFSET_64 = 24, 12, 65536, 0x20
+CATEGORY_INSTANCE_METHODS_OFFSET_64, CATEGORY_CLASS_METHODS_OFFSET_64 = 0x10, 0x18
 _LOW32_MASK, _LOW36_MASK, _LOW43_MASK, _LOW48_MASK, _U64_MASK, _MAX_CSTRING_BYTES = 0xFFFFFFFF, 0xFFFFFFFFF, 0x7FFFFFFFFFF, 0xFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 1024
 _OBJC_CLASS_T_SIZE_64, _OBJC_CLASS_RO_MIN_SIZE_64 = 40, 48
 _OBJC_CATEGORY_T_MIN_SIZE_64, _OBJC_PROTOCOL_T_MIN_SIZE_64 = 40, 56
 _OBJC_FAST_DATA_ALIGN_MASK = 0x7
 _MAX_OBJC_LIST_ENTRIES, _MAX_PROTOCOL_LIST_COUNT = 131072, 4096
+MAX_TOTAL_OBJC_RECORDS, MAX_TOTAL_OBJC_METHODS, MAX_TOTAL_OBJC_PROTOCOL_REFS = 32_768, 131_072, 131_072
+_DEFAULT_OBJC_PARSE_BUDGET_SECONDS = 15.0
 _OBJC_SECTION_KINDS = {
     "__objc_classlist": "classes",
     "__objc_catlist": "categories",
@@ -634,6 +638,10 @@ def parse_objc_metadata(
     section_ranges: dict[str, list[tuple[int, int]]] | None = None,
     own_ranges: Sequence[tuple[int, int]] | None = None,
     resolve_symbol_at: Callable[[int], str | None] | None = None,
+    max_total_records: int = MAX_TOTAL_OBJC_RECORDS,
+    max_total_methods: int = MAX_TOTAL_OBJC_METHODS,
+    max_total_protocol_refs: int = MAX_TOTAL_OBJC_PROTOCOL_REFS,
+    budget_seconds: float = _DEFAULT_OBJC_PARSE_BUDGET_SECONDS,
 ) -> ParsedObjcIndex | None:
     """纯 Python 解析 64 位 Mach-O ObjC2 类、协议、分类与方法索引。"""
     with _lease_mirror_mapping(mirror) as mm:
@@ -646,6 +654,10 @@ def parse_objc_metadata(
             sections=sections,
             own_ranges=own_ranges,
             resolve_symbol_at=resolve_symbol_at,
+            max_total_records=max_total_records,
+            max_total_methods=max_total_methods,
+            max_total_protocol_refs=max_total_protocol_refs,
+            budget_seconds=budget_seconds,
         )
 
 
@@ -659,10 +671,24 @@ def _parse_objc_metadata_core(
     sections: dict[str, list[tuple[int, int]]],
     own_ranges: Sequence[tuple[int, int]] | None = None,
     resolve_symbol_at: Callable[[int], str | None] | None = None,
+    max_total_records: int = MAX_TOTAL_OBJC_RECORDS,
+    max_total_methods: int = MAX_TOTAL_OBJC_METHODS,
+    max_total_protocol_refs: int = MAX_TOTAL_OBJC_PROTOCOL_REFS,
+    budget_seconds: float = _DEFAULT_OBJC_PARSE_BUDGET_SECONDS,
 ) -> ParsedObjcIndex:
     endian = ">" if ctx.big_endian else "<"
     cls_name_cache: dict[int, str | None] = {}
+    cls_ro_cache: dict[int, tuple[int, str, int, int] | None] = {}
     proto_name_cache: dict[int, str | None] = {}
+    method_list_va_cache: dict[int, MethodListParseResult | None] = {}
+    proto_list_va_cache: dict[int, tuple[str, ...] | None] = {}
+    remaining_records = max(0, int(max_total_records))
+    remaining_methods = max(0, int(max_total_methods))
+    remaining_proto_refs = max(0, int(max_total_protocol_refs))
+    deadline = monotonic() + max(0.05, float(budget_seconds))
+
+    def _budget_expired() -> bool:
+        return remaining_records <= 0 or monotonic() >= deadline
 
     def _in_own(va: int) -> bool:
         return own_ranges is None or any(s <= va < e for s, e in own_ranges)
@@ -686,13 +712,38 @@ def _parse_objc_metadata_core(
         return None
 
     def _decode_method_list(raw_ptr: int, slot_va: int) -> tuple[tuple[tuple[str, str, str], ...], MethodListStatus]:
+        nonlocal remaining_methods
         if raw_ptr == 0:
             return (), "empty"
-        parsed = parse_method_list(ctx, raw_ptr, slot_va=slot_va)
-        if parsed.status == "chained_fallback":
-            status: MethodListStatus = "ok" if parsed.decoded_address == raw_ptr else "chained_fallback"
-            return parsed.methods, status
-        return parsed.methods, parsed.status
+        if remaining_methods <= 0:
+            return (), "empty"
+        cands = _cands(ctx, raw_ptr, slot_va)
+        if not cands:
+            return (), "invalid_or_unfixed"
+        empty_fb: MethodListParseResult | None = None
+        parsed: MethodListParseResult | None = None
+        for va in cands:
+            if va in method_list_va_cache:
+                cand_parsed = method_list_va_cache[va]
+            else:
+                cand_parsed = _parse_method_list_at_va(ctx, va)
+                method_list_va_cache[va] = cand_parsed
+            if cand_parsed is None:
+                continue
+            if cand_parsed.status == "chained_fallback":
+                parsed = cand_parsed
+                break
+            empty_fb = empty_fb or cand_parsed
+        if parsed is None:
+            if empty_fb is not None:
+                return empty_fb.methods, empty_fb.status
+            return (), "invalid_or_unfixed"
+        status: MethodListStatus = "ok" if parsed.decoded_address == raw_ptr else "chained_fallback"
+        methods = parsed.methods
+        if len(methods) > remaining_methods:
+            methods = methods[:remaining_methods]
+        remaining_methods -= len(methods)
+        return methods, status
 
     def _read_protocol_name(proto_va: int) -> str | None:
         if proto_va in proto_name_cache:
@@ -709,20 +760,33 @@ def _parse_objc_metadata_core(
         return name
 
     def _read_protocol_list(raw_ptr: int, slot_va: int) -> tuple[str, ...]:
-        if raw_ptr == 0:
+        nonlocal remaining_proto_refs
+        if raw_ptr == 0 or remaining_proto_refs <= 0:
             return ()
         for list_va in _cands(ctx, raw_ptr, slot_va):
+            if list_va in proto_list_va_cache:
+                cached_names = proto_list_va_cache[list_va]
+                if cached_names is None:
+                    continue
+                out_names = cached_names[:remaining_proto_refs]
+                remaining_proto_refs -= len(out_names)
+                return out_names
             if not ctx.contains(list_va, 8):
+                proto_list_va_cache[list_va] = None
                 continue
             count = ctx.read_u64(list_va)
             if count is None or count > _MAX_PROTOCOL_LIST_COUNT:
+                proto_list_va_cache[list_va] = None
                 continue
             if count == 0:
+                proto_list_va_cache[list_va] = ()
                 return ()
             if not ctx.contains(list_va, 8 + count * 8):
+                proto_list_va_cache[list_va] = None
                 continue
             body = ctx.read_bytes(list_va + 8, count * 8)
             if body is None or len(body) < count * 8:
+                proto_list_va_cache[list_va] = None
                 continue
             names: list[str] = []
             for i in range(count):
@@ -733,11 +797,18 @@ def _parse_objc_metadata_core(
                     if (pname := _read_protocol_name(p_va)) is not None:
                         names.append(pname)
                         break
-            return tuple(names)
+            full_tuple = tuple(names)
+            proto_list_va_cache[list_va] = full_tuple
+            out_names = full_tuple[:remaining_proto_refs]
+            remaining_proto_refs -= len(out_names)
+            return out_names
         return ()
 
     def _read_class_ro_at(cls_va: int) -> tuple[int, str, int, int] | None:
         """返回 (ro_va, class_name, base_methods_raw, base_protocols_raw)。"""
+        if cls_va in cls_ro_cache:
+            return cls_ro_cache[cls_va]
+        cls_ro_cache[cls_va] = None
         if not ctx.contains(cls_va, _OBJC_CLASS_T_SIZE_64):
             return None
         data_raw = ctx.read_u64(cls_va + 0x20)
@@ -751,7 +822,9 @@ def _parse_objc_metadata_core(
                 continue
             name_raw, methods_raw, protos_raw = struct.unpack_from(f"{endian}QQQ", ro_buf, 0x18)
             if (name := _resolve_cstr(ctx, name_raw, ro_va + 0x18, _is_plausible_ident)) is not None:
-                return ro_va, name, methods_raw, protos_raw
+                res = (ro_va, name, methods_raw, protos_raw)
+                cls_ro_cache[cls_va] = res
+                return res
         return None
 
     def _read_class_name(cls_va: int) -> str | None:
@@ -809,6 +882,8 @@ def _parse_objc_metadata_core(
     classes: list[dict[str, Any]] = []
     seen_classes: set[int] = set()
     for slot_va, raw_ptr in _iter_section_ptrs("classes"):
+        if _budget_expired():
+            break
         for cls_va in _cands(ctx, raw_ptr, slot_va):
             if cls_va in seen_classes or not _in_own(cls_va):
                 continue
@@ -816,6 +891,7 @@ def _parse_objc_metadata_core(
             if ro is None:
                 continue
             seen_classes.add(cls_va)
+            remaining_records -= 1
             ro_va, cls_name, inst_raw, protos_raw = ro
             cls_name_cache[cls_va] = cls_name
             cls_hdr = ctx.read_bytes(cls_va, 16)
@@ -849,6 +925,8 @@ def _parse_objc_metadata_core(
     protocols: list[dict[str, Any]] = []
     seen_protos: set[int] = set()
     for slot_va, raw_ptr in _iter_section_ptrs("protocols"):
+        if _budget_expired():
+            break
         for proto_va in _cands(ctx, raw_ptr, slot_va):
             if proto_va in seen_protos or not _in_own(proto_va) or not ctx.contains(proto_va, _OBJC_PROTOCOL_T_MIN_SIZE_64):
                 continue
@@ -860,6 +938,7 @@ def _parse_objc_metadata_core(
             if pname is None:
                 continue
             seen_protos.add(proto_va)
+            remaining_records -= 1
             proto_name_cache[proto_va] = pname
             protocols.append({
                 "name": pname,
@@ -875,6 +954,8 @@ def _parse_objc_metadata_core(
     categories: list[dict[str, Any]] = []
     seen_cats: set[int] = set()
     for slot_va, raw_ptr in _iter_section_ptrs("categories"):
+        if _budget_expired():
+            break
         for cat_va in _cands(ctx, raw_ptr, slot_va):
             if cat_va in seen_cats or not _in_own(cat_va) or not ctx.contains(cat_va, _OBJC_CATEGORY_T_MIN_SIZE_64):
                 continue
@@ -886,6 +967,7 @@ def _parse_objc_metadata_core(
             if cname is None:
                 continue
             seen_cats.add(cat_va)
+            remaining_records -= 1
             target_cls = _resolve_class_ref_name(cls_raw, cat_va + 8)
             inst_m, inst_s = _decode_method_list(im_raw, cat_va + 0x10)
             cls_m, cls_s = _decode_method_list(cm_raw, cat_va + 0x18)

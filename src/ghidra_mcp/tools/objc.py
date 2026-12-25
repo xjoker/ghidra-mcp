@@ -1,4 +1,5 @@
 """Objective-C 调用关系：谁发送了某个选择子，以及谁实现了它。"""
+from contextlib import AbstractContextManager, nullcontext
 import inspect
 import re
 import struct
@@ -13,8 +14,8 @@ from ..runtime import ProgramWorkspace
 from ..search_index import has_objc_selector_impls, query_objc_selector_impls, save_objc_selector_impls
 from .binary import (
     _build_chained_fixup_context,
+    _extract_category_methods,
     _extract_class_methods,
-    _extract_method_tuples,
     _load_objc_metadata,
     _require_macho,
     _try_load_mmap_objc_index,
@@ -47,8 +48,15 @@ def _address_from_offset(program: Any, template_addr: Any, offset: int) -> Any:
                 pass
     return add_fn(offset - _address_offset(template_addr)) if callable(add_fn := getattr(template_addr, "add", None)) else template_addr
 
-def _find_block_in_mirror(mirror: Any, block: Any) -> tuple[Any, int, int] | None:
-    mm, blocks = getattr(mirror, "mapping", None), getattr(mirror, "blocks", None)
+def _lease_mirror(mirror: Any) -> AbstractContextManager[Any]:
+    if mirror is None:
+        return nullcontext(None)
+    if callable(lease := getattr(mirror, "lease", None)):
+        return lease()
+    return nullcontext(getattr(mirror, "mapping", None))
+
+def _find_block_in_mirror(mirror: Any, block: Any, *, mm: Any | None = None) -> tuple[Any, int, int] | None:
+    blocks = getattr(mirror, "blocks", None)
     gs, gz = getattr(block, "getStart", None), getattr(block, "getSize", None)
     if mm is None or not blocks or not callable(gs) or not callable(gz) or (bsz := int(gz())) <= 0:
         return None
@@ -61,13 +69,15 @@ def _find_block_in_mirror(mirror: Any, block: Any) -> tuple[Any, int, int] | Non
     return None
 
 def _find_bytes(workspace: ProgramWorkspace, program: Any, block: Any, pattern: bytes, *, mirror: Any | None = None) -> list[Any]:
-    if mirror is not None and (region := _find_block_in_mirror(mirror, block)) is not None:
-        mm, fs, fe = region
-        bstart, found, cur = block.getStart(), [], fs
-        while (pos := mm.find(pattern, cur, fe)) >= 0:
-            found.append(bstart.add(pos - fs))
-            cur = pos + 1
-        return found
+    if mirror is not None:
+        with _lease_mirror(mirror) as mm:
+            if (region := _find_block_in_mirror(mirror, block, mm=mm)) is not None:
+                _, fs, fe = region
+                bstart, found, cur = block.getStart(), [], fs
+                while (pos := mm.find(pattern, cur, fe)) >= 0:
+                    found.append(bstart.add(pos - fs))
+                    cur = pos + 1
+                return found
     from ghidra.util.task import TaskMonitor
     from jpype import JArray, JByte
     memory = program.getMemory()
@@ -81,21 +91,22 @@ def _find_bytes(workspace: ProgramWorkspace, program: Any, block: Any, pattern: 
 def _selector_strings(workspace: ProgramWorkspace, program: Any, selector: str, *, mirror: Any | None = None) -> list[Any]:
     needle, memory, matches = selector.encode() + b"\x00", program.getMemory(), []
     prefixed = b"\x00" + needle
-    for block in _blocks_named(program, "__objc_methname"):
-        if mirror is not None and (region := _find_block_in_mirror(mirror, block)) is not None:
-            mm, fs, fe = region
-            bstart = block.getStart()
-            if fe - fs >= len(needle) and mm[fs : fs + len(needle)] == needle:
-                matches.append(bstart)
-            cur = fs
-            while (pos := mm.find(prefixed, cur, fe)) >= 0:
-                matches.append(bstart.add(pos - fs + 1))
-                cur = pos + 1
-        else:
-            matches.extend(
-                a for a in _find_bytes(workspace, program, block, needle)
-                if a.equals(block.getStart()) or int(memory.getByte(a.subtract(1))) == 0
-            )
+    with _lease_mirror(mirror) as mm:
+        for block in _blocks_named(program, "__objc_methname"):
+            if mm is not None and (region := _find_block_in_mirror(mirror, block, mm=mm)) is not None:
+                _, fs, fe = region
+                bstart = block.getStart()
+                if fe - fs >= len(needle) and mm[fs : fs + len(needle)] == needle:
+                    matches.append(bstart)
+                cur = fs
+                while (pos := mm.find(prefixed, cur, fe)) >= 0:
+                    matches.append(bstart.add(pos - fs + 1))
+                    cur = pos + 1
+            else:
+                matches.extend(
+                    a for a in _find_bytes(workspace, program, block, needle)
+                    if a.equals(block.getStart()) or int(memory.getByte(a.subtract(1))) == 0
+                )
     return matches
 
 def _selref_slots(workspace: ProgramWorkspace, program: Any, strings: list[Any], *, mirror: Any | None = None) -> list[Any]:
@@ -366,8 +377,20 @@ def _build_implementation_index(metadata: Any, *, chained_ctx: objc_chained.Chai
     for cat in metadata.getCategories():
         td = None if (target := cat.getCls()) is None else target.getData()
         owner, cname = "" if td is None else str(td.getName()), str(cat.getName())
-        collect(owner, "instance", _extract_method_tuples(cat.getInstanceMethods()), cname)
-        collect(owner, "class", _extract_method_tuples(cat.getClassMethods()), cname)
+        inst_m = _extract_category_methods(
+            cat, "getInstanceMethods",
+            slot_offset=objc_chained.CATEGORY_INSTANCE_METHODS_OFFSET_64,
+            ptr_attrs=("getInstanceMethodsPointer", "getInstanceMethodsAddress"),
+            chained_ctx=chained_ctx,
+        )[0]
+        cls_m = _extract_category_methods(
+            cat, "getClassMethods",
+            slot_offset=objc_chained.CATEGORY_CLASS_METHODS_OFFSET_64,
+            ptr_attrs=("getClassMethodsPointer", "getClassMethodsAddress"),
+            chained_ctx=chained_ctx,
+        )[0]
+        collect(owner, "instance", inst_m, cname)
+        collect(owner, "class", cls_m, cname)
     return {sel: tuple(items) for sel, items in grouped.items()}
 
 def _to_program_address(api: Any, program: Any, offset: int) -> Any | None:

@@ -9,7 +9,6 @@ from pathlib import Path
 import struct
 import sys
 import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -482,7 +481,6 @@ def test_p0_3_single_flight_background_objc_metadata_survives_foreground_timeout
     calls share the single-flight future and hit the warm cache cleanly.
     """
     build_started = threading.Event()
-    allow_finish = threading.Event()
     build_invocations = {"count": 0}
     seen_monitor_timeouts: list[int | None] = []
 
@@ -518,10 +516,12 @@ def test_p0_3_single_flight_background_objc_metadata_survives_foreground_timeout
             return None
 
     class _SlowObjc2:
-        def __init__(self, _target: Any, _monitor: Any, _log: Any) -> None:
+        def __init__(self, _target: Any, monitor: Any, _log: Any) -> None:
             build_invocations["count"] += 1
             build_started.set()
-            assert allow_finish.wait(timeout=5.0)
+            if build_invocations["count"] == 1:
+                monitor.cancelled = True
+                return
 
         def getClasses(self) -> list[_FakeEntry]:
             return [_FakeEntry()]
@@ -566,30 +566,29 @@ def test_p0_3_single_flight_background_objc_metadata_survives_foreground_timeout
     binary.register_binary_tools(reg, ws)  # type: ignore[arg-type]
     objc_classes = {t.name: t.handler for t in reg.all_tools()}["objc_classes"]
 
-    # Foreground call 1 times out at 0.08s while background build is still in flight
+    # Foreground call 1 cancels synchronously via task_monitor(ceil(effective_timeout)) with zero detached thread
     res1 = objc_classes("p1", include_methods=False, timeout_seconds=0.08)
-    assert build_started.wait(timeout=2.0)
+    assert build_started.is_set()
     assert isinstance(res1, dict)
     assert res1["timed_out"] is True
     assert res1["metadata_init_timed_out"] is True
-    assert res1["background_build_in_progress"] is True
-    assert seen_monitor_timeouts == [binary._OBJC_BACKGROUND_BUILD_TIMEOUT_SECONDS]
+    assert "background_build_in_progress" not in res1
+    assert seen_monitor_timeouts == [1]
+    assert not any(t.name == "objc-meta-build" for t in threading.enumerate())
+    assert "p1" not in ws._objc_metadata_cache
 
-    # Foreground call 2 while still building attaches to the SAME single-flight future
-    res2 = objc_classes("p1", include_methods=False, timeout_seconds=0.06)
-    assert isinstance(res2, dict) and res2["background_build_in_progress"] is True
-    assert build_invocations["count"] == 1
+    # Retry with adequate budget completes synchronously and populates warm cache
+    res2 = objc_classes("p1", include_methods=False, timeout_seconds=1.0)
+    assert isinstance(res2, list)
+    assert [c["name"] for c in res2] == ["WarmCachedClass"]
+    assert seen_monitor_timeouts == [1, 1]
+    assert build_invocations["count"] == 2
 
-    # Let the background build finish, then call 3 hits the warm cache cleanly!
-    allow_finish.set()
-    deadline = time.monotonic() + 2.0
-    while "p1" not in ws._objc_metadata_cache and time.monotonic() < deadline:
-        time.sleep(0.01)
-
+    # Subsequent call hits warm cache without rebuilding
     res3 = objc_classes("p1", include_methods=False, timeout_seconds=1.0)
     assert isinstance(res3, list)
     assert [c["name"] for c in res3] == ["WarmCachedClass"]
-    assert build_invocations["count"] == 1
+    assert build_invocations["count"] == 2
 
 
 # ---------------------------------------------------------------------------

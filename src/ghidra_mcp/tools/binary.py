@@ -1,13 +1,11 @@
 """二进制格式专用只读工具：Mach-O 概要、导入导出表与 Objective-C 元数据。"""
 from collections import Counter
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from functools import partial
 from itertools import islice
 import math
 import sys
-import threading
 from time import monotonic
 from typing import Any, Literal
 import uuid
@@ -22,10 +20,6 @@ from .navigation import ToolInputError
 
 _MAX_LISTED_DYLIBS = _MAX_LISTED_RPATHS = 512
 _OBJC_DEFAULT_TIMEOUT_SECONDS = 20.0
-_OBJC_BACKGROUND_BUILD_TIMEOUT_SECONDS = 300
-_OBJC_WAIT_POLL_SECONDS = 0.05
-_OBJC_META_BUILD_LOCK = threading.Lock()
-_OBJC_META_INFLIGHT: dict[tuple[int, str], Future[Any]] = {}
 _ENCRYPTION_COMMANDS = (macho.LC_ENCRYPTION_INFO, macho.LC_ENCRYPTION_INFO_64)
 _LEGACY_PLATFORMS = {macho.LC_VERSION_MIN_MACOSX: "macOS", macho.LC_VERSION_MIN_IPHONEOS: "iOS", macho.LC_VERSION_MIN_TVOS: "tvOS", macho.LC_VERSION_MIN_WATCHOS: "watchOS"}
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -126,13 +120,29 @@ def _load_objc_metadata(
     timeout_seconds: float | None = None,
     program_id: str | None = None,
 ) -> Any:
+    if (warm := _peek_cached_objc_metadata(workspace, program, program_id)) is not None:
+        return warm
+
+    sb_dl, sb_cancelled = _sandbox_budget_state()
+    if sb_cancelled:
+        raise _ObjcMetadataCancelled(in_progress=False)
+
+    eff_timeout: float | None = float(timeout_seconds) if timeout_seconds is not None and timeout_seconds > 0 else None
+    if sb_dl is not None:
+        rem_sb = sb_dl - monotonic()
+        if rem_sb <= 0:
+            raise _ObjcMetadataCancelled(in_progress=False)
+        eff_timeout = rem_sb if eff_timeout is None else min(eff_timeout, rem_sb)
+
     def _build(target: Any) -> Any:
         from ghidra.app.util.bin.format.objc.objc2 import Objc2TypeMetadata
         from ghidra.app.util.importer import MessageLog
 
+        if _sandbox_budget_state()[1]:
+            raise _ObjcMetadataCancelled(in_progress=False)
         tm_fn = workspace.runtime.pyghidra.task_monitor
-        if timeout_seconds is not None and timeout_seconds > 0:
-            build_timeout = max(_OBJC_BACKGROUND_BUILD_TIMEOUT_SECONDS, int(math.ceil(timeout_seconds)))
+        if eff_timeout is not None and eff_timeout > 0:
+            build_timeout = max(1, int(math.ceil(eff_timeout)))
             try:
                 monitor = tm_fn(build_timeout)
             except TypeError:
@@ -143,62 +153,25 @@ def _load_objc_metadata(
             meta = Objc2TypeMetadata(target, monitor, MessageLog())
         except Exception as exc:
             if _is_cancelled_error(exc) or (callable(is_c := getattr(monitor, "isCancelled", None)) and is_c()):
-                raise _ObjcMetadataCancelled() from exc
+                raise _ObjcMetadataCancelled(in_progress=False) from exc
             raise
+        finally:
+            if callable(cancel_fn := getattr(monitor, "cancel", None)):
+                try:
+                    cancel_fn()
+                except Exception:
+                    pass
         if callable(is_c := getattr(monitor, "isCancelled", None)) and is_c():
             try:
                 if callable(close_fn := getattr(meta, "close", None)):
                     close_fn()
             except Exception:
                 pass
-            raise _ObjcMetadataCancelled()
+            raise _ObjcMetadataCancelled(in_progress=False)
         return meta
 
     cached = getattr(workspace, "cached_objc_metadata", None)
-
-    def _run_cached() -> Any:
-        return cached(program, _build) if callable(cached) else _build(program)
-
-    if timeout_seconds is None or timeout_seconds <= 0:
-        return _run_cached()
-
-    if (warm := _peek_cached_objc_metadata(workspace, program, program_id)) is not None:
-        return warm
-
-    flight_key = (id(workspace), str(program_id) if program_id else f"prog:{id(program)}")
-    with _OBJC_META_BUILD_LOCK:
-        fut = _OBJC_META_INFLIGHT.get(flight_key)
-        if fut is None:
-            fut = Future()
-            _OBJC_META_INFLIGHT[flight_key] = fut
-
-            def _worker(target_fut: Future[Any]) -> None:
-                try:
-                    result = _run_cached()
-                except BaseException as exc:
-                    target_fut.set_exception(exc)
-                else:
-                    target_fut.set_result(result)
-                finally:
-                    with _OBJC_META_BUILD_LOCK:
-                        if _OBJC_META_INFLIGHT.get(flight_key) is target_fut:
-                            _OBJC_META_INFLIGHT.pop(flight_key, None)
-
-            threading.Thread(target=_worker, args=(fut,), name="objc-meta-build", daemon=True).start()
-
-    wait_deadline = monotonic() + float(timeout_seconds)
-    while True:
-        if _sandbox_budget_state()[1]:
-            raise _ObjcMetadataCancelled(in_progress=not fut.done())
-        rem = wait_deadline - monotonic()
-        if rem <= 0:
-            if fut.done():
-                return fut.result()
-            raise _ObjcMetadataCancelled(in_progress=True)
-        try:
-            return fut.result(timeout=min(_OBJC_WAIT_POLL_SECONDS, rem))
-        except FutureTimeoutError:
-            continue
+    return cached(program, _build) if callable(cached) else _build(program)
 
 
 def _has_objc_section_blocks(program: Any) -> bool:
@@ -555,7 +528,7 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
             nonlocal timed_out
             if not pairs or timed_out or (check_first and _is_expired() and not (timed_out := True)):
                 return []
-            ctx = _build_chained_fixup_context(workspace, program_id, api, program) if kind == "classes" and include_methods else None
+            ctx = _build_chained_fixup_context(workspace, program_id, api, program) if kind in {"classes", "categories"} and include_methods else None
             out: list[tuple[int | None, dict[str, object]]] = []
             for pos, (idx, entry) in enumerate(pairs):
                 if (pos > 0 or check_first) and _is_expired():
@@ -858,6 +831,122 @@ def _extract_class_methods(data: Any, chained_ctx: objc_chained.ChainedFixupCont
         return empty_res.methods, empty_res.status
     return ((), "empty") if saw_zero and not suspicious and len(raw_cands) == 1 else ((), "invalid_or_unfixed")
 
+def _decode_chained_method_imps(
+    methods: tuple[tuple[str, str, str], ...],
+    chained_ctx: objc_chained.ChainedFixupContext,
+) -> tuple[tuple[str, str, str], ...] | None:
+    if not methods:
+        return None
+    decoded: list[tuple[str, str, str]] = []
+    changed = False
+    for sel, ih, types in methods:
+        if not sel or sel == "None" or not objc_chained.is_plausible_selector(sel):
+            return None
+        if types and types != "None" and not objc_chained.is_plausible_types(types):
+            return None
+        try:
+            raw_imp = int(ih, 16)
+        except ValueError:
+            return None
+        if raw_imp == 0:
+            decoded.append((sel, "0x0", types))
+            continue
+        if raw_imp < (1 << 48) and chained_ctx.contains_exec(raw_imp):
+            decoded.append((sel, hex(raw_imp), types))
+            continue
+        cands = objc_chained.decode_chained_pointer_candidates(
+            raw_imp,
+            image_base=chained_ctx.image_base,
+            slide=chained_ctx.slide,
+            mapped_ranges=chained_ctx.mapped_ranges,
+            pointer_format=chained_ctx.pointer_format,
+        )
+        fixed_imp = next((va for va in cands if chained_ctx.contains_exec(va)), None)
+        if fixed_imp is None:
+            return None
+        decoded.append((sel, hex(fixed_imp), types))
+        changed = changed or fixed_imp != raw_imp
+    return tuple(decoded) if changed else None
+
+
+def _raw_category_methods_candidates(
+    category: Any,
+    method_list: Any,
+    *,
+    slot_offset: int,
+    ptr_attrs: tuple[str, ...],
+    chained_ctx: objc_chained.ChainedFixupContext,
+) -> list[tuple[int, int | None]]:
+    cands: list[tuple[int, int | None]] = []
+    seen: set[int] = set()
+
+    def _add(raw_ptr: int, slot_va: int | None = None) -> None:
+        if raw_ptr not in seen:
+            seen.add(raw_ptr)
+            cands.append((raw_ptr, slot_va))
+
+    for attr in ("getIndex", "getBase"):
+        try:
+            if (va := _call_opt(category, attr)) is not None and (cat_va := int(va) & 0xFFFFFFFFFFFFFFFF):
+                slot_va = cat_va + slot_offset
+                if chained_ctx.contains(slot_va, 8) and (raw := chained_ctx.read_u64(slot_va)) is not None:
+                    _add(raw, slot_va)
+                    break
+        except Exception:
+            pass
+    for target, attrs, nonzero in ((category, ptr_attrs, False), (method_list, ("getIndex", "getBase"), True)):
+        for attr in (attrs if target is not None else ()):
+            try:
+                if (val := _call_opt(target, attr)) is not None and ((iv := int(val) & 0xFFFFFFFFFFFFFFFF) != 0 or not nonzero):
+                    _add(iv)
+            except Exception:
+                pass
+    return cands
+
+
+def _extract_category_methods(
+    category: Any,
+    getter_name: str,
+    *,
+    slot_offset: int,
+    ptr_attrs: tuple[str, ...],
+    chained_ctx: objc_chained.ChainedFixupContext | None,
+) -> tuple[tuple[tuple[str, str, str], ...], objc_chained.MethodListStatus]:
+    if category is None:
+        return (), "empty"
+    method_list: Any = None
+    try:
+        method_list = _call_opt(category, getter_name)
+        ghidra_methods = _extract_method_tuples(method_list)
+    except Exception:  # noqa: BLE001
+        ghidra_methods = ()
+    suspicious = bool(ghidra_methods) and _methods_look_unfixed(ghidra_methods, chained_ctx)
+    if ghidra_methods and not suspicious:
+        return ghidra_methods, "ok"
+    if chained_ctx is None:
+        return (ghidra_methods, "ok") if ghidra_methods else ((), "empty")
+    raw_cands = _raw_category_methods_candidates(
+        category, method_list, slot_offset=slot_offset, ptr_attrs=ptr_attrs, chained_ctx=chained_ctx,
+    )
+    saw_zero, empty_res = False, None
+    for raw_ptr, slot_va in raw_cands:
+        if raw_ptr == 0:
+            saw_zero = True
+            continue
+        parsed = objc_chained.parse_method_list(chained_ctx, raw_ptr, slot_va=slot_va)
+        if parsed.status == "chained_fallback":
+            return parsed.methods, parsed.status
+        if parsed.status == "empty" and empty_res is None:
+            empty_res = parsed
+    if suspicious and (decoded_imps := _decode_chained_method_imps(ghidra_methods, chained_ctx)) is not None:
+        return decoded_imps, "chained_fallback"
+    if not raw_cands:
+        return (((), "invalid_or_unfixed") if _methods_have_hard_corruption(ghidra_methods) else (ghidra_methods, "ok")) if suspicious else ((), "empty")
+    if empty_res is not None and not suspicious:
+        return empty_res.methods, empty_res.status
+    return ((), "empty") if saw_zero and not suspicious and len(raw_cands) == 1 else ((), "invalid_or_unfixed")
+
+
 def _combine_method_list_status(*statuses: objc_chained.MethodListStatus) -> objc_chained.MethodListStatus:
     return next((s for s in ("invalid_or_unfixed", "chained_fallback", "ok") if s in statuses), "empty")  # type: ignore[return-value]
 
@@ -882,10 +971,25 @@ def _extract_objc_record(kind: str, entry: Any, *, superclass_name: Callable[[An
             **{k: (_extract_method_tuples(getattr(entry, g)()) if include_methods else ()) for k, g in zip(_PROTO_METHOD_KEYS, ("getInstanceMethods", "getClassMethods", "getOptionalInstanceMethods", "getOptionalClassMethods"))},
         }
     td = None if (t := entry.getCls()) is None else t.getData()
+    if include_methods:
+        inst_m, inst_s = _extract_category_methods(
+            entry, "getInstanceMethods",
+            slot_offset=objc_chained.CATEGORY_INSTANCE_METHODS_OFFSET_64,
+            ptr_attrs=("getInstanceMethodsPointer", "getInstanceMethodsAddress"),
+            chained_ctx=chained_ctx,
+        )
+        cls_m, cls_s = _extract_category_methods(
+            entry, "getClassMethods",
+            slot_offset=objc_chained.CATEGORY_CLASS_METHODS_OFFSET_64,
+            ptr_attrs=("getClassMethodsPointer", "getClassMethodsAddress"),
+            chained_ctx=chained_ctx,
+        )
+        status = _combine_method_list_status(inst_s, cls_s)
+    else:
+        inst_m, cls_m, status = (), (), "empty"
     return {
         "name": str(entry.getName()), "class": None if td is None else str(td.getName()), "protocols": tuple(_protocol_names(entry.getProtocols())),
-        "instance_methods": _extract_method_tuples(entry.getInstanceMethods()) if include_methods else (),
-        "class_methods": _extract_method_tuples(entry.getClassMethods()) if include_methods else (), "_methods_loaded": include_methods,
+        "instance_methods": inst_m, "class_methods": cls_m, "method_list_status": status, "_methods_loaded": include_methods,
     }
 
 def _render_objc_record(kind: str, record: dict[str, Any], include_methods: bool, max_methods: int) -> dict[str, object]:

@@ -410,13 +410,28 @@ def register_operation_tools(
 
     def memory_search(
         program_id: str,
-        hex_pattern: str,
+        hex_pattern: str | bytes | bytearray | memoryview | None = None,
         max_results: int = 100,
         start_address: str | None = None,
         align: int | None = None,
         end_address: str | None = None,
+        text: str | None = None,
+        ascii: str | None = None,
     ) -> dict[str, object]:
-        if isinstance(hex_pattern, (bytes, bytearray)):
+        provided_forms = sum(x is not None for x in (hex_pattern, text, ascii))
+        if provided_forms == 0:
+            raise ToolInputError("必须提供 hex_pattern、text 或 ascii 之一")
+        if provided_forms > 1:
+            raise ToolInputError("hex_pattern、text 与 ascii 互斥，请只提供其中一个")
+        if text is not None or ascii is not None:
+            text_arg = text if text is not None else ascii
+            label = "text" if text is not None else "ascii"
+            if not isinstance(text_arg, str):
+                raise ToolInputError(f"{label} 必须是非空 UTF-8 字符串")
+            if not text_arg:
+                raise ToolInputError(f"{label} 不能为空字符串")
+            hex_pattern = text_arg.encode("utf-8").hex()
+        elif isinstance(hex_pattern, (bytes, bytearray)):
             hex_pattern = bytes(hex_pattern).hex()
         elif isinstance(hex_pattern, memoryview):
             hex_pattern = hex_pattern.tobytes().hex()
@@ -750,7 +765,7 @@ def register_operation_tools(
         return {"address": str(resolved), "type": kind, "category": category, "comment": comment}
 
     for name, summary, io, when, fn, kw in (
-        ("memory_search", "在已初始化内存中搜索字节模式（支持精确字节与 ?? 通配符）。", "输入程序会话、hex_pattern、max_results、可选 start_address、end_address 与 align；优先使用 mmap MemoryMirror 快速扫描，返回 matches/hits、bytes_scanned、truncated、next_address（达到 scan_limit 时显式返回 scan_truncated=True、incomplete=True 与 resume_start_address）；只读。", "按机器码、常量或签名定位地址；支持 start_address/end_address 限定范围，大程序截断时用 resume_start_address 续扫。", memory_search, {"contract_version": 2}),
+        ("memory_search", "在已初始化内存中搜索字节模式（支持精确字节、?? 通配符与 text/ascii 字符串自动 UTF-8 编码）。", "输入程序会话、hex_pattern（或互斥的 text/ascii 字符串）、max_results、可选 start_address、end_address 与 align；优先使用 mmap MemoryMirror 快速扫描，返回 matches/hits、bytes_scanned、truncated、next_address（达到 scan_limit 时显式返回 scan_truncated=True、incomplete=True 与 resume_start_address）；只读。", "按机器码、字符串、常量或签名定位地址；支持 start_address/end_address 限定范围，大程序截断时用 resume_start_address 续扫。", memory_search, {"contract_version": 2}),
         ("analysis_start", "为已打开程序启动持久化异步自动分析。", "输入程序会话、profile（turbo/fast/full，默认 fast）与可选 analyzers；快速返回任务状态字段；异步运行。", "补分析、重分析或从 fast 升级到 full 时调用；随后用 analysis_status 轮询。", analysis_start, {"contract_version": 3, "execution_lane": "control"}),
         ("analysis_status", "读取持久化异步分析任务状态。", "输入可选 analysis_job_id 或 program_id；返回安全状态字段、progress 与 log_tail；只读且不进 Ghidra worker。", "program_open(analyze=true) 或 analysis_start 后轮询状态。", analysis_status, {"contract_version": 3, "execution_lane": "control"}),
         ("analysis_cancel", "协作式取消持久化异步分析任务。", "输入 analysis_job_id 与可选 force；返回取消后的任务状态字段。", "不再需要分析或准备关闭程序时调用。", analysis_cancel, {"contract_version": 2, "execution_lane": "control"}),

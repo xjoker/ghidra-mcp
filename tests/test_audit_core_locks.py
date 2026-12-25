@@ -1532,3 +1532,164 @@ def test_med09_projects_volume_script_exit137_and_atomic_restore(tmp_path: Path)
     assert r5.returncode == 0, r5.stderr
     assert (vol_dir / "keep.gpr").read_text(encoding="utf-8") == "original-gpr"
     assert json.loads(state_file.read_text(encoding="utf-8"))["running"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave-2 Live Feedback Fixes: C-2b (run_sync async coroutine bridge) &
+#    C-10c (memory_search text=/ascii= UTF-8 auto-encoding & conflict checks)
+# ---------------------------------------------------------------------------
+
+
+def test_c2b_run_sync_awaits_async_tool_handlers_on_owner_event_loop_without_blocking_caller_loop(
+    transfer: Any, tmp_path: Path
+) -> None:
+    reg = ToolRegistry(max_default_tools=None)
+
+    async def _fake_async_sidecar(action: str, payload: str = "ok") -> dict[str, Any]:
+        await asyncio.sleep(0.01)
+        return {
+            "ok": True,
+            "action": action,
+            "payload": payload,
+            "loop_thread": threading.current_thread().name,
+        }
+
+    def _sync_returning_awaitable(value: int) -> Any:
+        async def _inner() -> dict[str, int]:
+            await asyncio.sleep(0.005)
+            return {"doubled": value * 2}
+
+        return _inner()
+
+    reg.register(
+        ToolDefinition(
+            "async_sidecar",
+            _DESC,
+            _fake_async_sidecar,
+            scope="workspace",
+            execution_lane="control",
+        )
+    )
+    reg.register(
+        ToolDefinition(
+            "awaitable_wrapper",
+            _DESC,
+            _sync_returning_awaitable,
+            scope="workspace",
+            execution_lane="control",
+        )
+    )
+
+    runner = InternalToolRunner(reg)
+
+    # 1. Direct synchronous call from plain Python thread awaits cleanly (never returns raw coroutine).
+    res1 = runner.run_sync("async_sidecar", {"action": "status", "payload": "direct"})
+    assert not asyncio.iscoroutine(res1)
+    assert res1["ok"] is True
+    assert res1["action"] == "status"
+    assert res1["payload"] == "direct"
+    assert "ghidra-mcp-runner-sync-bridge" in res1["loop_thread"]
+
+    # 2. Sync handler returning an awaitable is also awaited cleanly.
+    res_aw = runner.run_sync("awaitable_wrapper", {"value": 21})
+    assert res_aw == {"doubled": 42}
+
+    # 3. Calling runner.run_sync from inside asyncio.to_thread while a caller asyncio loop is active
+    #    (exact ghidra_exec -> ghidra.unidbg_emulate / ghidra.jadx_analyze path!) never blocks the caller loop!
+    sock_dir = tmp_path / "unidbg_c2b_socks"
+    sock_dir.mkdir()
+    unidbg_plugin = UnidbgPlugin(UnidbgPluginConfig(enabled=True, socket_dir=sock_dir))
+    full_reg = build_default_registry(
+        workspace=object(),  # type: ignore[arg-type]
+        analysis_jobs=object(),
+        submit_analysis=lambda _j: None,
+        transfer=transfer,
+        unidbg_plugin=unidbg_plugin,
+    )
+    handlers = {t.name: t.handler for t in full_reg.enabled_tools()}
+    exec_out = asyncio.run(
+        handlers["ghidra_exec"](
+            code="result = ghidra.unidbg_emulate(action='help')"
+        )
+    )
+    assert exec_out["ok"] is True
+    assert isinstance(exec_out["result"], dict)
+    assert exec_out["result"]["tool"] == "unidbg_emulate"
+    assert "unpack" in exec_out["result"]["actions"]
+
+
+def test_c10c_memory_search_accepts_text_and_ascii_and_rejects_missing_or_conflicting_patterns(
+    tmp_path: Path, transfer: Any
+) -> None:
+    from ghidra_mcp.tools.navigation import ToolInputError
+
+    install_dir = _make_fake_install_dir(tmp_path)
+    runtime = GhidraRuntime(install_dir, pyghidra_module=_make_fake_pyghidra())
+    projects = tmp_path / "projects_c10c"
+    inputs = tmp_path / "inputs_c10c"
+    inputs.mkdir()
+    sample = inputs / "strings.elf"
+    sample.write_bytes(b"\x7fELF" + b"S" * 128)
+
+    workspace = ProgramWorkspace(runtime, project_location=projects, input_root=inputs, program_idle_seconds=0)
+    try:
+        pid = workspace.open(sample, analyze=False)
+        api = workspace.get(pid)
+        mem = api.getCurrentProgram().getMemory()
+        mem.setBytes(_FakeAddr(0x2004), "AES_KEY_256".encode("utf-8"))
+        mem.setBytes(_FakeAddr(0x2020), "密钥UTF8".encode("utf-8"))
+        workspace.invalidate_memory_mirror(pid)
+
+        locks = ProgramLocks()
+        jobs = AnalysisJobManager(AnalysisJobJournal(tmp_path / "jobs_c10c.sqlite3"), workspace, locks)
+        reg = ToolRegistry(max_default_tools=None)
+        register_operation_tools(reg, workspace, jobs, lambda _j: None)
+        memory_search = reg.get("memory_search").handler  # type: ignore[union-attr]
+
+        # 1. text= searches UTF-8 bytes (ASCII and multi-byte UTF-8)
+        hit_text = memory_search(pid, text="AES_KEY_256")
+        assert [int(m, 16) for m in hit_text["matches"]] == [0x2004]
+
+        hit_utf8 = memory_search(pid, text="密钥UTF8")
+        assert [int(m, 16) for m in hit_utf8["matches"]] == [0x2020]
+
+        # 2. ascii= alias works identically
+        hit_ascii = memory_search(pid, ascii="AES_KEY")
+        assert [int(m, 16) for m in hit_ascii["matches"]] == [0x2004]
+
+        # 3. Traditional positional/keyword hex_pattern still works unchanged
+        hit_hex = memory_search(pid, "41 45 53 5f ?? 45 59")
+        assert [int(m, 16) for m in hit_hex["matches"]] == [0x2004]
+
+        # 4. Also callable end-to-end inside ghidra_exec via ghidra.memory_search(pid, text=...)
+        full_reg = build_default_registry(workspace, jobs, lambda _j: None, transfer, program_locks=locks)
+        ghidra_exec = {t.name: t.handler for t in full_reg.enabled_tools()}["ghidra_exec"]
+        exec_res = asyncio.run(
+            ghidra_exec(
+                code=f"result = ghidra.memory_search({pid!r}, text='AES_KEY_256')['matches']"
+            )
+        )
+        assert exec_res["ok"] is True
+        assert [int(m, 16) for m in exec_res["result"]] == [0x2004]
+
+        # 5. Missing all of hex_pattern / text / ascii raises ToolInputError
+        with pytest.raises(ToolInputError, match="hex_pattern|text|ascii"):
+            memory_search(pid)
+
+        # 6. Empty text/ascii or non-string raises ToolInputError
+        with pytest.raises(ToolInputError, match="text"):
+            memory_search(pid, text="")
+        with pytest.raises(ToolInputError, match="ascii"):
+            memory_search(pid, ascii="")
+        with pytest.raises(ToolInputError, match="text"):
+            memory_search(pid, text=123)  # type: ignore[arg-type]
+
+        # 7. Conflicting combinations (hex_pattern + text, hex_pattern + ascii, text + ascii) raise ToolInputError
+        with pytest.raises(ToolInputError, match="互斥"):
+            memory_search(pid, hex_pattern="414553", text="AES")
+        with pytest.raises(ToolInputError, match="互斥"):
+            memory_search(pid, hex_pattern="414553", ascii="AES")
+        with pytest.raises(ToolInputError, match="互斥"):
+            memory_search(pid, text="AES", ascii="KEY")
+    finally:
+        workspace.close_all()

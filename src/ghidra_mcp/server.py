@@ -37,6 +37,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from .analysis_jobs import ProgramBusyError
+from ._uds_pool import OwnerEventLoop
 from .audit_log import (
     audit_call_context, audit_http_context, classify_audit_statuses,
     current_audit_context, get_active_audit_logger,
@@ -679,6 +680,37 @@ class InternalToolRunner:
         self._executor, self._control_executor, self._locks = executor, control_executor, program_locks
         self._program_guard, self._observability, self._workspace = program_guard, observability, workspace
         self.circuit_breaker = circuit_breaker or PostUnlockCircuitBreaker()
+        self._async_bridge_lock = Lock()
+        self._async_bridge_loop: OwnerEventLoop | None = None
+
+    def _get_async_bridge_loop(self) -> OwnerEventLoop:
+        if self._async_bridge_loop is not None:
+            return self._async_bridge_loop
+        with self._async_bridge_lock:
+            if self._async_bridge_loop is None:
+                self._async_bridge_loop = OwnerEventLoop(
+                    thread_name="ghidra-mcp-runner-sync-bridge",
+                    label="InternalToolRunner",
+                )
+            return self._async_bridge_loop
+
+    def _await_in_sync_bridge(self, awaitable: Any) -> Any:
+        async def _consume() -> Any:
+            return await awaitable
+
+        coro = _consume()
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        bridge = self._get_async_bridge_loop()
+        if running is not None and running is bridge.current_loop:
+            fallback = OwnerEventLoop(
+                thread_name="ghidra-mcp-runner-sync-reentrant",
+                label="InternalToolRunner-reentrant",
+            )
+            return fallback.run_sync(coro)
+        return bridge.run_sync(coro)
 
     def bind_runtime(self, **kwargs: Any) -> None:
         for param, attr in (
@@ -742,6 +774,16 @@ class InternalToolRunner:
         orchestrates_locks = bool(getattr(tool.handler, "_orchestrates_own_locks", False))
 
         def _invoke_handler(*, use_executor: bool, held_program_id: str | None = None, held_is_read: bool = False) -> Any:
+            if inspect.iscoroutinefunction(tool.handler):
+                async def _coro_entry() -> Any:
+                    tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+                    try:
+                        return await tool.handler(**call_kwargs)
+                    finally:
+                        if tok is not None:
+                            _CURRENT_GHIDRA_EXECUTOR.reset(tok)
+
+                return self._await_in_sync_bridge(_coro_entry())
             if use_executor and self._executor is not None and not self._executor.in_worker_thread():
                 def _worker_entry() -> Any:
                     delegated = (
@@ -752,10 +794,12 @@ class InternalToolRunner:
                     with delegated:
                         return tool.handler(**call_kwargs)
 
-                return self._executor.run_sync(_worker_entry)
+                raw_out = self._executor.run_sync(_worker_entry)
+                return self._await_in_sync_bridge(raw_out) if inspect.isawaitable(raw_out) else raw_out
             tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
             try:
-                return _on_worker(partial(tool.handler, **call_kwargs))()
+                raw_out = _on_worker(partial(tool.handler, **call_kwargs))()
+                return self._await_in_sync_bridge(raw_out) if inspect.isawaitable(raw_out) else raw_out
             finally:
                 if tok is not None:
                     _CURRENT_GHIDRA_EXECUTOR.reset(tok)

@@ -50,6 +50,7 @@ class ParsedObjcIndex:
     source: str = "mmap_objc2"
     impl_by_selector: dict[str, tuple[dict[str, object], ...]] = field(default_factory=dict)
     selectors_by_imp: dict[int, tuple[dict[str, object], ...]] = field(default_factory=dict)
+    timed_out: bool = False
 
     def records_for(self, kind: str) -> tuple[dict[str, Any], ...]:
         if kind == "classes":
@@ -642,6 +643,7 @@ def parse_objc_metadata(
     max_total_methods: int = MAX_TOTAL_OBJC_METHODS,
     max_total_protocol_refs: int = MAX_TOTAL_OBJC_PROTOCOL_REFS,
     budget_seconds: float = _DEFAULT_OBJC_PARSE_BUDGET_SECONDS,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> ParsedObjcIndex | None:
     """纯 Python 解析 64 位 Mach-O ObjC2 类、协议、分类与方法索引。"""
     with _lease_mirror_mapping(mirror) as mm:
@@ -658,6 +660,7 @@ def parse_objc_metadata(
             max_total_methods=max_total_methods,
             max_total_protocol_refs=max_total_protocol_refs,
             budget_seconds=budget_seconds,
+            is_cancelled=is_cancelled,
         )
 
 
@@ -675,6 +678,7 @@ def _parse_objc_metadata_core(
     max_total_methods: int = MAX_TOTAL_OBJC_METHODS,
     max_total_protocol_refs: int = MAX_TOTAL_OBJC_PROTOCOL_REFS,
     budget_seconds: float = _DEFAULT_OBJC_PARSE_BUDGET_SECONDS,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> ParsedObjcIndex:
     endian = ">" if ctx.big_endian else "<"
     cls_name_cache: dict[int, str | None] = {}
@@ -685,10 +689,15 @@ def _parse_objc_metadata_core(
     remaining_records = max(0, int(max_total_records))
     remaining_methods = max(0, int(max_total_methods))
     remaining_proto_refs = max(0, int(max_total_protocol_refs))
-    deadline = monotonic() + max(0.05, float(budget_seconds))
+    deadline = monotonic() + max(0.001, float(budget_seconds))
+    timed_out = False
 
     def _budget_expired() -> bool:
-        return remaining_records <= 0 or monotonic() >= deadline
+        nonlocal timed_out
+        if (is_cancelled is not None and is_cancelled()) or monotonic() >= deadline:
+            timed_out = True
+            return True
+        return remaining_records <= 0
 
     def _in_own(va: int) -> bool:
         return own_ranges is None or any(s <= va < e for s, e in own_ranges)
@@ -992,4 +1001,5 @@ def _parse_objc_metadata_core(
         source="mmap_objc2",
         impl_by_selector={sel: tuple(items) for sel, items in impl_grouped.items()},
         selectors_by_imp={imp: tuple(items) for imp, items in imp_reverse.items()},
+        timed_out=timed_out,
     )

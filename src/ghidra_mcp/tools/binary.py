@@ -187,7 +187,17 @@ def _has_objc_section_blocks(program: Any) -> bool:
     return False
 
 
-def _make_symbol_resolver(api: Any, program: Any) -> Callable[[int], str | None]:
+class _ObjcMmapIndexTimedOut(Exception):
+    """内部哨兵：纯 Python mmap ObjC 索引扫描达到时间预算，禁止写入持久 artifact 缓存。"""
+
+    def __init__(self, partial_index: objc_chained.ParsedObjcIndex) -> None:
+        super().__init__()
+        self.partial_index = partial_index
+
+
+def _make_symbol_resolver(
+    api: Any, program: Any, *, deadline: float | None = None
+) -> Callable[[int], str | None]:
     sym_table = _call_opt(program, "getSymbolTable")
     ref_mgr = _call_opt(program, "getReferenceManager")
     addr_space = _call_opt(_call_opt(program, "getAddressFactory"), "getDefaultAddressSpace")
@@ -207,6 +217,8 @@ def _make_symbol_resolver(api: Any, program: Any) -> Callable[[int], str | None]
 
     def _resolve(va: int) -> str | None:
         if sym_table is None:
+            return None
+        if _sandbox_budget_state()[1] or (deadline is not None and monotonic() >= deadline):
             return None
         addr = _to_addr(va)
         if addr is None:
@@ -238,6 +250,7 @@ def _try_load_mmap_objc_index(
     *,
     own_only: bool = False,
     mirror: Any | None = None,
+    budget_seconds: float | None = None,
 ) -> objc_chained.ParsedObjcIndex | None:
     if (ps := _call_opt(program, "getDefaultPointerSize")) is not None and int(ps) != 8:
         return None
@@ -258,6 +271,20 @@ def _try_load_mmap_objc_index(
         if isinstance(existing, objc_chained.ParsedObjcIndex):
             return existing
 
+    sb_dl, sb_cancelled = _sandbox_budget_state()
+    if sb_cancelled:
+        return None
+    eff_budget = (
+        float(budget_seconds)
+        if budget_seconds is not None and budget_seconds > 0
+        else objc_chained._DEFAULT_OBJC_PARSE_BUDGET_SECONDS
+    )
+    if sb_dl is not None:
+        rem_sb = sb_dl - monotonic()
+        if rem_sb <= 0:
+            return None
+        eff_budget = min(eff_budget, rem_sb)
+
     ctx = _build_chained_fixup_context(workspace, program_id, api, program, mirror=mirror)
     if ctx is None:
         return None
@@ -266,22 +293,36 @@ def _try_load_mmap_objc_index(
         return None
 
     def _build_index() -> objc_chained.ParsedObjcIndex:
+        build_deadline = monotonic() + eff_budget
         own_ranges = _own_image_ranges(program) if own_only else None
+        rem = build_deadline - monotonic()
+        if rem <= 0 or _sandbox_budget_state()[1]:
+            empty_timed_out = objc_chained.ParsedObjcIndex(
+                classes=(), protocols=(), categories=(), timed_out=True
+            )
+            raise _ObjcMmapIndexTimedOut(empty_timed_out)
         parsed = objc_chained.parse_objc_metadata(
             ctx,
             program=program,
             mirror=mirror,
             section_ranges=sections,
             own_ranges=own_ranges,
-            resolve_symbol_at=_make_symbol_resolver(api, program),
+            resolve_symbol_at=_make_symbol_resolver(api, program, deadline=build_deadline),
+            budget_seconds=rem,
+            is_cancelled=lambda: _sandbox_budget_state()[1],
         )
         assert parsed is not None
+        if parsed.timed_out:
+            raise _ObjcMmapIndexTimedOut(parsed)
         return parsed
 
-    if callable(ca := getattr(workspace, "cached_artifact", None)):
-        res = ca(program_id, cache_key, _build_index)
-        return res if isinstance(res, objc_chained.ParsedObjcIndex) else None
-    return _build_index()
+    try:
+        if callable(ca := getattr(workspace, "cached_artifact", None)):
+            res = ca(program_id, cache_key, _build_index)
+            return res if isinstance(res, objc_chained.ParsedObjcIndex) else None
+        return _build_index()
+    except _ObjcMmapIndexTimedOut as exc:
+        return exc.partial_index
 
 
 def _peek_cached_artifact(workspace: Any, program_id: str, key: str) -> Any | None:
@@ -500,13 +541,31 @@ def register_binary_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -
                 elapsed=monotonic() - t0, has_filter=wanted is not None, include_methods=include_methods,
             )
 
-        if (mmap_index := _try_load_mmap_objc_index(workspace, program_id, api, program, own_only=own_only)) is not None:
+        if (
+            mmap_index := _try_load_mmap_objc_index(
+                workspace, program_id, api, program, own_only=own_only, budget_seconds=effective_timeout
+            )
+        ) is not None:
             matched_recs = _page(
                 (rec for rec in mmap_index.records_for(kind) if wanted is None or wanted in str(rec.get("name", "")).lower()),
                 offset=offset,
                 limit=limit,
             )
-            return [_render_objc_record(kind, rec, include_methods, max_methods) for rec in matched_recs]
+            rendered = [_render_objc_record(kind, rec, include_methods, max_methods) for rec in matched_recs]
+            if mmap_index.timed_out:
+                return _objc_timeout_response(
+                    kind,
+                    rendered,
+                    offset=offset,
+                    limit=limit,
+                    scanned_entries=len(mmap_index.records_for(kind)),
+                    timeout_seconds=timeout_seconds,
+                    effective_timeout_seconds=effective_timeout,
+                    elapsed=monotonic() - t0,
+                    has_filter=wanted is not None,
+                    include_methods=include_methods,
+                )
+            return rendered
 
         def _load_meta_budgeted() -> Any:
             try:

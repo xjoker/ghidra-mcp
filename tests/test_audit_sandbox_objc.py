@@ -999,3 +999,258 @@ def test_w7p_h6_h7_ext_archives_read_bounded_cap_and_tar_skipped_member_bomb(
 
     with pytest.raises(ArchiveError, match="超过上限"):
         ext_archives.inspect_archive(tgz_cum_bomb, max_bytes=3000)
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave-2 Follow-ups (#27 edge cases + #28 live telemetry C-5a & C-10d)
+# ---------------------------------------------------------------------------
+
+
+def test_s4_cyclic_container_repr_str_and_bytes_percent_a_r_prealloc() -> None:
+    # #27.1: cyclic containers render cleanly in O(1) without false-positive SandboxError
+    out = execute_sandbox_script(
+        "a = []\n"
+        "a.extend([a, a])\n"
+        "d = {}\n"
+        "d['self'] = d\n"
+        "result = [repr(a), str(a), repr(d), (b'%r' % (a,)).decode('ascii')]",
+        ghidra_api={},
+    )
+    assert out["result"] == [
+        "[[...], [...]]",
+        "[[...], [...]]",
+        "{'self': {...}}",
+        "[[...], [...]]",
+    ]
+
+    # #27.2: bytes % with %a / %r (both positional and mapping) estimates output BEFORE C ascii() alloc
+    dag_setup = (
+        "x = ['a' * 1024] * 16\n"
+        "for _ in range(4):\n"
+        "    x = [x] * 10\n"
+    )
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        with pytest.raises(SandboxError, match="exceeds maximum allowed"):
+            execute_sandbox_script(
+                dag_setup + "result = b'%a' % (x,)",
+                ghidra_api={},
+            )
+        with pytest.raises(SandboxError, match="exceeds maximum allowed"):
+            execute_sandbox_script(
+                dag_setup + "result = b'%(payload)r' % {'payload': x}",
+                ghidra_api={},
+            )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 8 * 1024 * 1024
+
+
+def test_c5a_objc_xrefs_respects_timeout_and_sandbox_deadline_without_cache_poison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ghidra_mcp.search_index import save_objc_selector_impls
+
+    class _Ref:
+        def __init__(self, origin: int) -> None:
+            self._origin = _FakeAddr(origin)
+
+        def getFromAddress(self) -> _FakeAddr:
+            return self._origin
+
+    class _MachOProgram:
+        def getExecutableFormat(self) -> str:
+            return "Mac OS X Mach-O"
+
+        def getDefaultPointerSize(self) -> int:
+            return 8
+
+        def getMemory(self) -> Any:
+            return self
+
+        def getBlocks(self) -> list[Any]:
+            return []
+
+        def getBlock(self, _addr: Any) -> None:
+            return None
+
+        def getListing(self) -> Any:
+            return self
+
+        def getInstructionContaining(self, _addr: Any) -> Any:
+            return object()
+
+        def getReferenceManager(self) -> Any:
+            return self
+
+        def getReferencesTo(self, addr: _FakeAddr) -> list[_Ref]:
+            return [_Ref(0x100002010)] if addr.offset == 0x100005000 else []
+
+        def getFunctionManager(self) -> Any:
+            return None
+
+    prog = _MachOProgram()
+    monkeypatch.setattr(objc, "_selector_strings", lambda _w, _p, _s: [_FakeAddr(0x100006000)])
+    monkeypatch.setattr(objc, "_selref_slots", lambda _w, _p, _s: [_FakeAddr(0x100005000)])
+
+    # 1) Warm SQLite objc_selector_impls skips cold mmap / Objc2TypeMetadata build completely
+    db_path = tmp_path / "warm_objc.sqlite3"
+    save_objc_selector_impls(
+        db_path,
+        {"updateLocation:": ({"class": "LocationTracker", "kind": "instance", "address": "0x100004000"},)},
+    )
+    monkeypatch.setattr(
+        objc,
+        "_try_load_mmap_objc_index",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not build cold mmap index when SQLite warm")),
+    )
+    monkeypatch.setattr(
+        objc,
+        "_load_objc_metadata",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not build Objc2TypeMetadata when SQLite warm")),
+    )
+    warm_ws = SimpleNamespace(
+        get=lambda _pid: SimpleNamespace(getCurrentProgram=lambda: prog),
+        search_index_path=lambda _pid: db_path,
+        search_index_lock=lambda _pid: contextmanager(lambda: (yield))(),
+    )
+    warm_reg = ToolRegistry()
+    objc.register_objc_tools(warm_reg, warm_ws)  # type: ignore[arg-type]
+    warm_xrefs = {t.name: t.handler for t in warm_reg.enabled_tools()}["objc_xrefs"]
+
+    for bad_timeout in (0, -1.0, 301.0, True):
+        with pytest.raises(ToolInputError, match="timeout_seconds"):
+            warm_xrefs("p1", "updateLocation:", timeout_seconds=bad_timeout)  # type: ignore[arg-type]
+
+    warm_res = warm_xrefs("p1", "updateLocation:")
+    assert warm_res["implementations"] == [
+        {"class": "LocationTracker", "kind": "instance", "address": "0x100004000"}
+    ]
+    assert len(warm_res["call_sites"]) == 1
+
+    # 2) Cold objc_xrefs inside sandbox deadline clamps timeout, returns call_sites fast, and never poisons cache
+    monkeypatch.setattr(objc, "_try_load_mmap_objc_index", lambda *_a, **_k: None)
+    observed_timeouts: list[float | None] = []
+    should_timeout = {"value": True}
+
+    class _FakeMeta:
+        def getClasses(self) -> list[Any]:
+            vault = SimpleNamespace(
+                getData=lambda: SimpleNamespace(
+                    getName=lambda: "LocationTracker",
+                    getBaseMethods=lambda: SimpleNamespace(
+                        getMethods=lambda: [
+                            SimpleNamespace(getName=lambda: "updateLocation:", getImplementation=lambda: 0x100004000)
+                        ]
+                    ),
+                ),
+                getISA=lambda: None,
+            )
+            return [vault]
+
+        def getCategories(self) -> list[Any]:
+            return []
+
+        def close(self) -> None:
+            return None
+
+    def _budgeted_meta(_w: Any, _p: Any, *, timeout_seconds: float | None = None, program_id: str | None = None) -> Any:
+        observed_timeouts.append(timeout_seconds)
+        if should_timeout["value"]:
+            raise binary._ObjcMetadataCancelled(in_progress=False)
+        return _FakeMeta()
+
+    monkeypatch.setattr(objc, "_load_objc_metadata", _budgeted_meta)
+    artifacts: dict[tuple[str, str], Any] = {}
+
+    def _cached_artifact(pid: str, key: str, loader: Any) -> Any:
+        if (pid, key) not in artifacts:
+            artifacts[(pid, key)] = loader()
+        return artifacts[(pid, key)]
+
+    cold_ws = SimpleNamespace(
+        get=lambda _pid: SimpleNamespace(getCurrentProgram=lambda: prog),
+        cached_artifact=_cached_artifact,
+    )
+    cold_reg = ToolRegistry()
+    objc.register_objc_tools(cold_reg, cold_ws)  # type: ignore[arg-type]
+    cold_xrefs = {t.name: t.handler for t in cold_reg.enabled_tools()}["objc_xrefs"]
+
+    sb_out = execute_sandbox_script(
+        "result = ghidra.objc_xrefs('p1', 'updateLocation:', timeout_seconds=20.0)",
+        ghidra_api={"objc_xrefs": cold_xrefs},
+        limits=SandboxLimits(timeout_seconds=0.4),
+    )
+    assert observed_timeouts and observed_timeouts[0] is not None and observed_timeouts[0] <= 0.45
+    assert sb_out["result"]["implementations_timed_out"] is True
+    assert len(sb_out["result"]["call_sites"]) == 1
+    assert ("p1", "objc_selector_impls") not in artifacts
+
+    # Subsequent call when metadata completes gets full implementations (cache was NOT poisoned)
+    should_timeout["value"] = False
+    ok_res = cold_xrefs("p1", "updateLocation:", timeout_seconds=5.0)
+    assert "implementations_timed_out" not in ok_res
+    assert ok_res["implementations"] == [
+        {"class": "LocationTracker", "kind": "instance", "address": "0x100004000"}
+    ]
+
+    # 3) _make_symbol_resolver short-circuits JNI calls once deadline expires, and _try_load_mmap_objc_index
+    #    does not poison cached_artifact with a time-truncated ParsedObjcIndex
+    jni_calls = {"count": 0}
+    fake_sym_prog = SimpleNamespace(
+        getSymbolTable=lambda: SimpleNamespace(
+            getPrimarySymbol=lambda _a: (jni_calls.__setitem__("count", jni_calls["count"] + 1) or None)
+        ),
+        getReferenceManager=lambda: None,
+        getAddressFactory=lambda: SimpleNamespace(getDefaultAddressSpace=lambda: SimpleNamespace(getAddress=lambda va: va)),
+    )
+    expired_resolver = binary._make_symbol_resolver(None, fake_sym_prog, deadline=time.monotonic() - 0.01)
+    assert expired_resolver(0x100004000) is None
+    assert jni_calls["count"] == 0
+
+
+def test_c10d_facade_decompile_addresses_alias_and_inspect_call_sites_limit_alias() -> None:
+    # 1) facade.decompile accepts `addresses` for batch & single-shot, and rejects conflicting address vs addresses
+    decomp_calls: list[str] = []
+    internal = ToolRegistry(max_default_tools=None)
+    internal.register(
+        ToolDefinition(
+            name="decompile_function",
+            description="test.\n\n输入输出与副作用：test。\n\n何时使用：test。",
+            handler=lambda program_id, address, max_chars=24000, force=False: (
+                decomp_calls.append(address) or {"program_id": program_id, "address": address, "code": "void f(void) {}"}
+            ),
+        )
+    )
+    public = build_facade_registry(internal, InternalToolRunner(internal))
+    dec = {t.name: t.handler for t in public.enabled_tools()}["decompile"]
+
+    batch = asyncio.run(dec(program_id="p1", addresses=["0x1000", "0x2000"]))
+    assert batch["count"] == 2 and batch["ok_count"] == 2 and batch["error_count"] == 0
+    assert decomp_calls == ["0x1000", "0x2000"]
+
+    same = asyncio.run(dec(program_id="p1", address="0x3000", addresses="0x3000"))
+    assert same["address"] == "0x3000"
+
+    with pytest.raises(ToolInputError, match="参数冲突"):
+        asyncio.run(dec(program_id="p1", address="0x1000", addresses=["0x2000"]))
+
+    # 2) code_sandbox ghidra.inspect_call_sites translates limit / count / max_results -> max_sites
+    captured_max_sites: list[int] = []
+
+    def _inspect_call_sites(program_id: str, callee: str, max_sites: int = 32) -> dict[str, Any]:
+        captured_max_sites.append(max_sites)
+        return {"program_id": program_id, "callee": callee, "max_sites": max_sites}
+
+    sb_res = execute_sandbox_script(
+        "r1 = ghidra.inspect_call_sites('p1', '0x1000', limit=7)\n"
+        "r2 = ghidra.inspect_call_sites('p1', '0x1000', count=5)\n"
+        "r3 = ghidra.inspect_call_sites('p1', '0x1000', max_results=9)\n"
+        "result = [r1['max_sites'], r2['max_sites'], r3['max_sites']]",
+        ghidra_api={"inspect_call_sites": _inspect_call_sites},
+    )
+    assert sb_res["result"] == [7, 5, 9]
+    assert captured_max_sites == [7, 5, 9]
+

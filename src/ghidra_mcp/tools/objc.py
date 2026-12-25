@@ -13,11 +13,13 @@ from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..search_index import has_objc_selector_impls, query_objc_selector_impls, save_objc_selector_impls
 from .binary import (
+    _ObjcMetadataCancelled,
     _build_chained_fixup_context,
     _extract_category_methods,
     _extract_class_methods,
     _load_objc_metadata,
     _require_macho,
+    _sandbox_budget_state,
     _try_load_mmap_objc_index,
 )
 from .listing import _open_xref_cache, _try_get_memory_mirror
@@ -363,18 +365,31 @@ def _call_sites(
                     )
     return _sort_refs(sites), _sort_refs(data_refs)
 
-def _build_implementation_index(metadata: Any, *, chained_ctx: objc_chained.ChainedFixupContext | None = None) -> dict[str, tuple[dict[str, object], ...]]:
+def _build_implementation_index(
+    metadata: Any,
+    *,
+    chained_ctx: objc_chained.ChainedFixupContext | None = None,
+    deadline: float | None = None,
+    is_cancelled: Any | None = None,
+) -> dict[str, tuple[dict[str, object], ...]]:
     grouped: dict[str, list[dict[str, object]]] = {}
+
+    def _check_budget() -> None:
+        if (callable(is_cancelled) and is_cancelled()) or (deadline is not None and monotonic() >= deadline):
+            raise _ObjcMetadataCancelled(in_progress=False)
+
     def collect(owner: str, kind: str, methods: tuple[tuple[str, str, str], ...], cat: str | None = None) -> None:
         for sel, impl_hex, _ in methods:
             grouped.setdefault(sel, []).append({"class": owner, "kind": kind, "address": impl_hex, **({"category": cat} if cat is not None else {})})
 
     for cls in metadata.getClasses():
+        _check_budget()
         if (data := cls.getData()) is not None:
             owner, meta = str(data.getName()), cls.getISA()
             collect(owner, "instance", _extract_class_methods(data, chained_ctx)[0])
             collect(owner, "class", _extract_class_methods(None if meta is None else meta.getData(), chained_ctx)[0])
     for cat in metadata.getCategories():
+        _check_budget()
         td = None if (target := cat.getCls()) is None else target.getData()
         owner, cname = "" if td is None else str(td.getName()), str(cat.getName())
         inst_m = _extract_category_methods(
@@ -465,16 +480,38 @@ def _resolve_selectors_from_imp(
     return resolved
 
 def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
-    def objc_xrefs(program_id: str, selector: str, limit: int = 100) -> dict[str, object]:
+    def objc_xrefs(
+        program_id: str,
+        selector: str,
+        limit: int = 100,
+        timeout_seconds: float = 20.0,
+    ) -> dict[str, object]:
         if not selector or len(selector) > _MAX_SELECTOR_CHARS or "\x00" in selector:
             raise ToolInputError("selector 必须是 1 到 256 个字符的选择子")
         if not 1 <= limit <= 1000:
             raise ToolInputError("limit 必须在 1 到 1000 之间")
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not (0.0 < float(timeout_seconds) <= 300.0):
+            raise ToolInputError("timeout_seconds 必须是 (0, 300] 之间的数值")
+        t0 = monotonic()
+        sb_dl, _ = _sandbox_budget_state()
+        deadline = t0 + float(timeout_seconds)
+        if sb_dl is not None and sb_dl < deadline:
+            deadline = sb_dl
+
+        def _remaining_budget() -> float:
+            return max(0.001, deadline - monotonic())
+
+        def _is_expired() -> bool:
+            return _sandbox_budget_state()[1] or monotonic() >= deadline
+
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         _require_macho(program, "objc_xrefs")
         mirror = _try_get_memory_mirror(workspace, program_id, api, program)
         chained_loaded, chained_ctx = False, None
+        mmap_loaded = False
+        mmap_index: objc_chained.ParsedObjcIndex | None = None
+        impl_timed_out = False
 
         def _get_chained_ctx() -> objc_chained.ChainedFixupContext | None:
             nonlocal chained_loaded, chained_ctx
@@ -483,26 +520,66 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
                 chained_loaded = True
             return chained_ctx
 
-        mmap_index = _try_load_mmap_objc_index(workspace, program_id, api, program, mirror=mirror)
+        def _get_mmap_index() -> objc_chained.ParsedObjcIndex | None:
+            nonlocal mmap_loaded, mmap_index, impl_timed_out
+            if not mmap_loaded:
+                if _is_expired():
+                    impl_timed_out = True
+                    return None
+                mmap_index = _try_load_mmap_objc_index(
+                    workspace,
+                    program_id,
+                    api,
+                    program,
+                    mirror=mirror,
+                    budget_seconds=_remaining_budget(),
+                )
+                mmap_loaded = True
+                if mmap_index is not None and mmap_index.timed_out:
+                    impl_timed_out = True
+            return mmap_index
+
         path_fn, lock_fn = getattr(workspace, "search_index_path", None), getattr(workspace, "search_index_lock", None)
         db_path = path_fn(program_id) if callable(path_fn) else None
 
         impl_index_loaded = False
         impl_index_cache: dict[str, tuple[dict[str, object], ...]] = {}
 
+        def _load_meta_budgeted() -> Any:
+            rem = _remaining_budget()
+            try:
+                return _load_objc_metadata(workspace, program, timeout_seconds=rem, program_id=program_id)
+            except TypeError:
+                try:
+                    return _load_objc_metadata(workspace, program, timeout_seconds=rem)
+                except TypeError:
+                    return _load_objc_metadata(workspace, program)
+
         def _get_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
-            nonlocal impl_index_loaded, impl_index_cache
+            nonlocal impl_index_loaded, impl_index_cache, impl_timed_out
             if impl_index_loaded:
                 return impl_index_cache
-            if mmap_index is not None:
-                impl_index_cache = mmap_index.impl_by_selector
+            mm_idx = _get_mmap_index()
+            if mm_idx is not None:
+                impl_index_cache = mm_idx.impl_by_selector
+                impl_index_loaded = True
+                return impl_index_cache
+            if _is_expired():
+                impl_timed_out = True
                 impl_index_loaded = True
                 return impl_index_cache
 
             def _load_impl_index() -> dict[str, tuple[dict[str, object], ...]]:
-                meta = _load_objc_metadata(workspace, program)
+                if _is_expired():
+                    raise _ObjcMetadataCancelled(in_progress=False)
+                meta = _load_meta_budgeted()
                 try:
-                    grouped = _build_implementation_index(meta, chained_ctx=_get_chained_ctx())
+                    grouped = _build_implementation_index(
+                        meta,
+                        chained_ctx=_get_chained_ctx(),
+                        deadline=deadline,
+                        is_cancelled=lambda: _sandbox_budget_state()[1],
+                    )
                 finally:
                     meta.close()
                 if db_path is not None and callable(lock_fn):
@@ -515,7 +592,15 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
                 return grouped
 
             cached_art = getattr(workspace, "cached_artifact", None)
-            impl_index_cache = cached_art(program_id, "objc_selector_impls", _load_impl_index) if callable(cached_art) else _load_impl_index()
+            try:
+                impl_index_cache = (
+                    cached_art(program_id, "objc_selector_impls", _load_impl_index)
+                    if callable(cached_art)
+                    else _load_impl_index()
+                )
+            except _ObjcMetadataCancelled:
+                impl_timed_out = True
+                impl_index_cache = {}
             impl_index_loaded = True
             return impl_index_cache
 
@@ -525,7 +610,7 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         parsed_imp = _parse_imp_address(selector)
         if parsed_imp is not None:
             resolved_selectors = _resolve_selectors_from_imp(
-                api, program, parsed_imp, mmap_index=mmap_index, load_impl_index=_get_impl_index,
+                api, program, parsed_imp, mmap_index=_get_mmap_index(), load_impl_index=_get_impl_index,
             )
             if resolved_selectors:
                 eff_selector = resolved_selectors[0]
@@ -538,13 +623,18 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
         xref_handle = _open_xref_cache(workspace, program_id)
         try:
             sites, data_refs = _call_sites(
-                program, slots, xref_cache_handle=xref_handle, mirror=mirror, cache_limit=max(limit, 1000),
+                program,
+                slots,
+                xref_cache_handle=xref_handle,
+                mirror=mirror,
+                cache_limit=max(limit, 1000),
+                scan_budget_seconds=min(_MIRROR_SCAN_BUDGET_SECONDS, _remaining_budget()),
             )
         finally:
             if callable(close_fn := getattr(xref_handle, "close", None)):
                 close_fn()
 
-        if mmap_index is not None:
+        if mmap_loaded and mmap_index is not None:
             all_impls = mmap_index.impl_by_selector.get(eff_selector, ())
             impls, impls_trunc = list(all_impls[:limit]), len(all_impls) > limit
         elif db_path is not None and has_objc_selector_impls(db_path):
@@ -562,6 +652,8 @@ def register_objc_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> 
             "data_refs": data_refs[:limit], "data_refs_truncated": len(data_refs) > limit,
             "implementations": impls, "implementations_truncated": impls_trunc,
         }
+        if impl_timed_out:
+            res["implementations_timed_out"] = True
         if resolved_from_imp is not None:
             res["resolved_from_imp"] = resolved_from_imp
             if len(resolved_selectors) > 1:

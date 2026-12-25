@@ -777,9 +777,10 @@ def build_facade_registry(
 
     # 2. decompile
     async def decompile(
-        program_id: str | None = None, address: str | list[str] | None = None, max_chars: int = 24000,
+        program_id: str | None = None, address: str | list[str] | None = None,
+        addresses: str | list[str] | None = None, max_chars: int = 24000,
         focus: str | None = None, triage: bool | None = None, force: bool = False,
-        entry_point: str | None = None, target: str | list[str] | None = None,
+        entry_point: str | list[str] | None = None, target: str | list[str] | None = None,
         targets: list[str] | None = None, max_instructions: int | None = None,
         timeout_seconds: int | None = None, slice_addresses: list[Any] | None = None,
         hot_path_pcs: list[Any] | None = None, auto_synthesize: bool | None = None,
@@ -791,7 +792,7 @@ def build_facade_registry(
                 "summary": "反编译指定函数地址为 C 伪代码（支持单地址或最多 16 个地址批量并发反编译）。",
                 "parameters": {
                     "program_id": "已打开程序的 program_id（必填，仅 action='help' 可省略）",
-                    "address": "函数地址/名称字符串，或最多 16 个地址的列表（别名：target / targets / entry_point）",
+                    "address": "函数地址/名称字符串，或最多 16 个地址的列表（别名：addresses / target / targets / entry_point）",
                     "max_chars": "最大返回字符数（默认 24000）",
                     "focus": "可选分析关注点（超长函数自动分块导航）",
                     "force": "是否强制反编译高混淆函数或尝试只读合成（默认 False）",
@@ -801,11 +802,14 @@ def build_facade_registry(
                     "hot_path_pcs": "可选热点 PC 列表",
                     "auto_synthesize": "可选是否自动只读合成未定义函数",
                 },
-                "usage": "decompile(program_id='<pid>', address='0x1000') 或 decompile(program_id='<pid>', address=['0x1000', '0x2000'])",
+                "usage": "decompile(program_id='<pid>', address='0x1000') 或 decompile(program_id='<pid>', addresses=['0x1000', '0x2000'])",
             }
         if program_id is None or not str(program_id).strip():
             raise ToolInputError("decompile 必须提供 program_id（仅 action='help' 可省略）")
-        eff_address = next((x for x in (address, target, targets, entry_point) if x is not None), None)
+        addr_merged: dict[str, Any] = {}
+        _merge_no_conflict(addr_merged, "address", address, "decompile")
+        _merge_no_conflict(addr_merged, "address", addresses, "decompile")
+        eff_address = next((x for x in (addr_merged.get("address"), target, targets, entry_point) if x is not None), None)
         resolved_pid = _maybe_resolve_program_id(program_id) or program_id
         tparams = _tool_params(internal_registry, "decompile_function")
         has_force = force or "force" in tparams
@@ -840,7 +844,7 @@ def build_facade_registry(
         if isinstance(eff_address, list):
             return await _run_batch(eff_address, tool="decompile", label="address", maximum=16, empty_item_error="空地址", worker=_decompile_one, base_result={"program_id": resolved_pid})
         if eff_address is None or not str(eff_address).strip():
-            raise ToolInputError("decompile 必须提供 address（或别名 target / targets / entry_point）")
+            raise ToolInputError("decompile 必须提供 address（或别名 addresses / target / targets / entry_point）")
         return await _decompile_one(str(eff_address))
 
     # 3. inspect (merges inspect + xrefs + security_scan + conditional triage)

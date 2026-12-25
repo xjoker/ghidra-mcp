@@ -384,8 +384,8 @@ _GHIDRA_KWARG_ALIASES: dict[str, tuple[str, ...]] = {
     "start": ("start_address", "offset"), "end": ("end_address",),
     "target": ("address", "start_address"), "addr": ("address", "start_address"),
     "start_address": ("address",), "address": ("start_address",),
-    "count": ("limit", "max_results", "length"), "max_results": ("limit",),
-    "limit": ("max_results",), "size": ("length",), "num_bytes": ("length",),
+    "count": ("limit", "max_results", "max_sites", "length"), "max_results": ("limit", "max_sites"),
+    "limit": ("max_results", "max_sites"), "size": ("length",), "num_bytes": ("length",),
 }
 _GHIDRA_DIRECT_ALIASES = (
     ("search_memory", "memory_search"), ("decompile", "decompile_function"),
@@ -2473,14 +2473,20 @@ class _SandboxEvaluator:
             on_timeout=self._make_timeout_error,
         )
 
-    def _estimate_render_chars(self, obj: Any, *, for_repr: bool = False) -> int:
-        budget = self._max_str_chars
+    def _estimate_render_chars(
+        self, obj: Any, *, for_repr: bool = False, limit: int | None = None
+    ) -> int:
+        budget = self._max_str_chars if limit is None else limit
+        check_fn = self._check_str_size if limit is None else self._check_bytes_size
         total = 0
         stack: list[tuple[Any, int]] = [(obj, 0)]
         in_path: set[int] = set()
         steps = 0
         while stack:
             cur, depth = stack.pop()
+            if depth == -1:
+                in_path.discard(cur)
+                continue
             steps += 1
             if (steps & 0xFF) == 0:
                 self.check_cancelled()
@@ -2500,7 +2506,9 @@ class _SandboxEvaluator:
                 else:
                     total += 2 + max(0, len(cur) - 1) * 2
                     if total > budget:
-                        self._check_str_size(total)
+                        check_fn(total)
+                    in_path.add(oid)
+                    stack.append((oid, -1))
                     if isinstance(cur, Mapping):
                         for k, v in cur.items():
                             total += 2
@@ -2512,7 +2520,7 @@ class _SandboxEvaluator:
             else:
                 total += 32
             if total > budget:
-                self._check_str_size(total)
+                check_fn(total)
         return total
 
     def _safe_str(self, obj: Any = "") -> str:
@@ -2613,6 +2621,8 @@ class _SandboxEvaluator:
                 val = args[k_lookup]
                 if not is_bytes and conv_grp in ("s", "r", "a"):
                     self._estimate_render_chars(val, for_repr=(conv_grp != "s"))
+                elif is_bytes and conv_grp in (b"r", b"a"):
+                    self._estimate_render_chars(val, for_repr=True, limit=_MAX_MEMORY_READ_BYTES)
                 piece = full % {k_lookup: val} if not is_bytes else full % {k_inner: val}
             else:
                 consumed: list[Any] = []
@@ -2633,6 +2643,8 @@ class _SandboxEvaluator:
                 val = _next_seq()
                 if not is_bytes and conv_grp in ("s", "r", "a"):
                     self._estimate_render_chars(val, for_repr=(conv_grp != "s"))
+                elif is_bytes and conv_grp in (b"r", b"a"):
+                    self._estimate_render_chars(val, for_repr=True, limit=_MAX_MEMORY_READ_BYTES)
                 consumed.append(val)
                 piece = full % tuple(consumed)
             total_len += len(piece)

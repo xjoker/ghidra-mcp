@@ -20,15 +20,13 @@ import threading
 from typing import Any
 import uuid
 
-from .runtime import WorkspaceError
-
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _GLOBAL_LOCK = threading.RLock()
 _DISK_JOURNALS: dict[str, PatchJournal] = {}
 _MEMORY_JOURNALS: dict[int, PatchJournal] = {}
 
 
-class PatchJournalError(WorkspaceError):
+class PatchJournalError(RuntimeError):
     """Raised when a persisted patch journal is unreadable, corrupt, or has an unresolved pending write."""
 
 

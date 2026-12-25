@@ -997,10 +997,10 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if raw is None:
             return None
         if isinstance(raw, bool):
-            raise ToolInputError(f"无效 {label} 地址：{raw}")
+            raise ToolInputError(f"{label} 必须是有效的十六进制地址或非负整数")
         if isinstance(raw, int):
             if raw < 0:
-                raise ToolInputError(f"无效 {label} 地址：{raw}")
+                raise ToolInputError(f"{label} 必须是有效的十六进制地址或非负整数")
             return raw
         text = str(raw).strip()
         if not text:
@@ -1016,9 +1016,9 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         try:
             parsed = arm64_imm.parse_immediate_value(text)
         except (ValueError, TypeError) as exc:
-            raise ToolInputError(f"无效 {label} 地址：{raw}") from exc
+            raise ToolInputError(f"{label} 必须是有效的十六进制地址或非负整数") from exc
         if parsed < 0:
-            raise ToolInputError(f"无效 {label} 地址：{raw}")
+            raise ToolInputError(f"{label} 必须是有效的十六进制地址或非负整数")
         return parsed
 
     def _get_const_prop_index(program_id: str, *, mirror: Any | None = None) -> const_prop.ComputedConstIndex:

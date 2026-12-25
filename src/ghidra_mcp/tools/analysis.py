@@ -2227,7 +2227,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         except ToolInputError as exc:
             if "地址未包含在函数中" in str(exc):
                 raise ToolInputError(
-                    f"{exc}；若目标为未定义函数的裸代码区或内存转储，可改用 "
+                    f"地址未包含在函数中：{address}；若目标为未定义函数的裸代码区或内存转储，可改用 "
                     f"inspect(kind='call_sites', target='{address}', args={{'scope': 'range', 'end_address': ...}}) 扫描区间调用点"
                 ) from None
             raise

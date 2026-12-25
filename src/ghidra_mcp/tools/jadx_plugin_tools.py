@@ -120,8 +120,11 @@ class _ResolvedJadxTarget:
 
 
 def _is_jadx_container(obj: Any) -> bool:
+    base = str(getattr(obj, "name", "") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    dot = base.rfind(".")
+    suffix = base[dot:] if dot > 0 else ""
     return (
-        Path(str(getattr(obj, "name", "") or "").lower()).suffix in _JADX_CONTAINER_EXTS
+        suffix in _JADX_CONTAINER_EXTS
         or str(getattr(getattr(obj, "format", None), "kind", "") or "").lower() in _JADX_CONTAINER_FORMATS
     )
 
@@ -157,7 +160,7 @@ def _format_available_jadx_containers_hint(plugin: JadxPlugin | None, file_store
                         seen_fids.add(fid)
                         cands.append(f"{fid} ({fname}, loaded)")
                     continue
-            label = Path(lp).name if lp else ""
+            label = lp.replace("\\", "/").rsplit("/", 1)[-1] if lp else ""
             if lsha and len(cands) < 6:
                 tag = f"sha256={lsha[:16]}... ({label}, loaded)" if label else f"sha256={lsha[:16]}... (loaded)"
                 if tag not in cands:
@@ -183,11 +186,11 @@ def _walk_to_jadx_container(file_store: Any, stored: Any, *, plugin: JadxPlugin 
         if _is_jadx_container(parent):
             return parent
         current = parent
-    avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
+    available = _format_available_jadx_containers_hint(plugin, file_store)
     raise ToolInputError(
         "目标文件不是 JADX 支持的容器格式（仅支持 .apk、.xapk、.apks、.dex、.jar、.aar、.zip），"
         "且未关联父级 APK 容器；若目标是独立上传的原生库（如 .so），请直接传入父 APK 的 file_id，"
-        f"或通过 workspace(action='open', file_id=..., member=...) 打开 APK 成员，或改用 Ghidra 的 search(kind='jni_natives'){avail_hint}。"
+        f"或通过 workspace(action='open', file_id=..., member=...) 打开 APK 成员，或改用 Ghidra 的 search(kind='jni_natives'){available}。"
     )
 
 
@@ -291,10 +294,10 @@ def _resolve_file_target(
         try:
             source = source_of(resolved_pid)
         except Exception as exc:
-            avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
-            err_msg = f"workspace.source_of({resolved_pid!r}) failed: {type(exc).__name__}: {exc}{avail_hint}"
+            available = _format_available_jadx_containers_hint(plugin, file_store)
+            err_msg = f"workspace.source_of({resolved_pid!r}) failed: {type(exc).__name__}: {exc}{available}"
             if not cleaned_path and not norm_sha:
-                raise ToolInputError(f"无法将 program_id 映射到源 APK（workspace.source_of 解析失败，请确认程序来源于 APK 或改传 file_id{avail_hint}）") from exc
+                raise ToolInputError(f"无法将 program_id 映射到源 APK（workspace.source_of 解析失败，请确认程序来源于 APK 或改传 file_id{available}）") from exc
             source_error = err_msg
         else:
             if isinstance(source, Mapping) and source.get("file_id"):
@@ -1341,8 +1344,8 @@ async def _dispatch_jadx_action(
     if act == "load":
         if not resolved.mount_path:
             if resolved.source_error:
-                avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
-                raise ToolInputError(f"无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path{avail_hint}）")
+                available = _format_available_jadx_containers_hint(plugin, file_store)
+                raise ToolInputError(f"无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path{available}）")
             raise ToolInputError("load 动作必须提供 program_id、file_id 或 path")
         if (eff_mode := str(_first(m, "mode", default="replace")).strip().lower()) not in _LOAD_MODES:
             raise ToolInputError("mode 必须是 replace 或 append")
@@ -1400,8 +1403,8 @@ def build_jadx_sandbox_api(plugin: JadxPlugin, file_store: Any | None = None, wo
             resolved = await asyncio.to_thread(_resolve_file_target, plugin=plugin, file_store=file_store, workspace=workspace, program_id=program_id, file_id=file_id, path=path, sha256=sha256)
             if not resolved.mount_path:
                 if resolved.source_error:
-                    avail_hint = _format_available_jadx_containers_hint(plugin, file_store)
-                    raise ToolInputError(f"jadx.ensure 无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path{avail_hint}）")
+                    available = _format_available_jadx_containers_hint(plugin, file_store)
+                    raise ToolInputError(f"jadx.ensure 无法将 program_id 映射到源 APK（请确认程序来源于 APK 或改传 file_id / path{available}）")
                 raise ToolInputError("jadx.ensure 必须提供 program_id、file_id 或 path")
             ensure_fn = getattr(plugin, "ensure_loaded", None)
             res = await ensure_fn(resolved.mount_path, sha256=resolved.sha256, timeout_seconds=kwargs.get("timeout_seconds")) if callable(ensure_fn) else await plugin.load_file(resolved.mount_path, sha256=resolved.sha256, mode=str(kwargs.get("mode", "replace")), timeout_seconds=kwargs.get("timeout_seconds"))

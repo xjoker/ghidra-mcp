@@ -11,6 +11,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -80,9 +81,29 @@ class Ruleset:
 def _usage(input_tokens: int = 0, output_tokens: int = 0, requests_made: int = 0) -> dict[str, int]:
     return {"input_tokens": input_tokens, "output_tokens": output_tokens, "requests_made": requests_made}
 
-def _score_val(ans: Mapping[str, Any]) -> float | None:
+def _safe_prob(ans: Any, key: str, default: float = 0.0) -> float:
+    if not isinstance(ans, Mapping):
+        return default
+    raw = ans.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
+
+def _score_val(ans: Any) -> float | None:
+    if not isinstance(ans, Mapping):
+        return None
     raw = ans.get("score")
-    return round(float(raw) + 1.0, 4) if isinstance(raw, (int, float)) else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return round(val + 1.0, 4) if math.isfinite(val) else None
 
 _BUILTIN_MOBILE_SECURITY = Ruleset(
     name="mobile_security",
@@ -457,8 +478,10 @@ class ProgramSemanticCache:
             if (val := raw.get(field)) is None:
                 continue
             if field == "confidence":
-                with suppress(TypeError, ValueError):
-                    out[field] = round(float(val), 4)
+                if not isinstance(val, bool):
+                    with suppress(TypeError, ValueError):
+                        if math.isfinite(fval := float(val)):
+                            out[field] = round(fval, 4)
             else:
                 out[field] = bool(val) if field == "is_noise" else str(val)
         return out
@@ -691,22 +714,25 @@ def build_csr_micro_fingerprints(
 
 def _pack_item_chunks(
     items: Sequence[dict[str, Any]], *, max_items_per_chunk: int, max_chars_per_chunk: int = _BATCH_CHUNK_MAX_CHARS
-) -> list[tuple[int, list[dict[str, Any]]]]:
-    chunks, start, total, limit = [], 0, len(items), max(1, max_items_per_chunk)
+) -> list[tuple[int, list[tuple[dict[str, Any], str]]]]:
+    chunks: list[tuple[int, list[tuple[dict[str, Any], str]]]] = []
+    start, total, limit = 0, len(items), max(1, max_items_per_chunk)
     while start < total:
-        batch, chars, idx = [], 0, start
+        batch: list[tuple[dict[str, Any], str]] = []
+        chars, idx = 0, start
         while idx < total and len(batch) < limit:
-            rendered_len = min(2000, len(json.dumps(items[idx], ensure_ascii=False))) + 16
+            rendered = json.dumps(items[idx], ensure_ascii=False)[:2000]
+            rendered_len = len(rendered) + 16
             if batch and chars + rendered_len > max_chars_per_chunk:
                 break
-            batch.append(items[idx])
+            batch.append((items[idx], rendered))
             chars, idx = chars + rendered_len, idx + 1
         chunks.append((start, batch))
         start = idx
     return chunks
 
 def _format_chunk_lines(
-    batch: Sequence[dict[str, Any]], start_i: int, header: str, *, shared_context: str | None = None, focus: str | None = None
+    batch: Sequence[tuple[dict[str, Any], str] | dict[str, Any]], start_i: int, header: str, *, shared_context: str | None = None, focus: str | None = None
 ) -> list[str]:
     lines: list[str] = []
     if shared_context and shared_context.strip():
@@ -714,7 +740,9 @@ def _format_chunk_lines(
     if focus and focus.strip():
         lines.extend((f"Focus: {focus.strip()}", ""))
     lines.append(header)
-    lines.extend(f"[{start_i + i}] {json.dumps(item, ensure_ascii=False)[:2000]}" for i, item in enumerate(batch))
+    for i, entry in enumerate(batch):
+        rendered = entry[1] if isinstance(entry, tuple) else json.dumps(entry, ensure_ascii=False)[:2000]
+        lines.append(f"[{start_i + i}] {rendered}")
     return lines
 
 class TriagePlugin:
@@ -722,7 +750,8 @@ class TriagePlugin:
 
     def __init__(self, config: TriagePluginConfig, *, client: DecisionClient | None = None) -> None:
         self.config = config
-        self._matrix_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._matrix_lock = threading.RLock()
+        self._matrix_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
         self.semantic_cache, self.circuit_breaker = ProgramSemanticCache(), FastEnricherCircuitBreaker()
         self._client = client or (
             DecisionClient(
@@ -741,8 +770,9 @@ class TriagePlugin:
 
     def clear_program(self, program_id: str) -> None:
         self.semantic_cache.clear_program(program_id)
-        for key in [k for k in self._matrix_cache if k[0] == program_id]:
-            self._matrix_cache.pop(key, None)
+        with self._matrix_lock:
+            for key in [k for k in self._matrix_cache if k[0] == program_id]:
+                self._matrix_cache.pop(key, None)
 
     @contextmanager
     def _track_activity(self, action: str, *, target: str = "") -> Iterator[PluginTaskHandle | None]:
@@ -794,9 +824,12 @@ class TriagePlugin:
         )
 
     def cached_matrix_summary(self, program_id: str, ruleset: str = "mobile_security") -> list[str] | None:
-        if (cached := self._matrix_cache.get((program_id, ruleset))) is None:
+        gen = search_index.get_program_generation(program_id)
+        with self._matrix_lock:
+            cached = self._matrix_cache.get((program_id, ruleset, gen))
+        if cached is None:
             return None
-        return [str(r["id"]) for r in cached.get("all_rules", []) if isinstance(r, dict) and float(r.get("probability", 0.0)) >= 0.5]
+        return [str(r["id"]) for r in cached.get("all_rules", []) if isinstance(r, dict) and _safe_prob(r, "probability") >= 0.5]
 
     def program_info_extension(self, program_id: str) -> dict[str, object] | None:
         if not self.enabled:
@@ -805,7 +838,9 @@ class TriagePlugin:
             "enabled": True, "auto_security_scan": self.config.auto_security_scan,
             "tools": ["triage"], "presets": sorted(list_presets()), "semantic_cache": self.semantic_cache.stats(program_id),
         }
-        if (triggered := self.cached_matrix_summary(program_id)) is not None:
+        with self._matrix_lock:
+            triggered = self.cached_matrix_summary(program_id)
+        if triggered is not None:
             ext["cached_behavior_triggered"] = triggered
         else:
             ext["hint"] = (
@@ -894,7 +929,7 @@ class TriagePlugin:
                     row: dict[str, Any] = {
                         "entry_point": str(fn.get("entry_point") or fn.get("address") or ""), "name": str(fn.get("name") or ""),
                         "signature": str(fn.get("signature") or ""), "score": _score_val(ans) or 0.0,
-                        "confidence": round(float(ans.get("confidence", 0.0)), 4),
+                        "confidence": round(_safe_prob(ans, "confidence"), 4),
                     }
                     if fn.get("size"):
                         row["size"] = int(fn["size"])
@@ -923,7 +958,7 @@ class TriagePlugin:
                         for li, orig_pos in s2_map:
                             ans = s2_res.answers.get(f"s2_{li}", {})
                             if (new_s := _score_val(ans)) is not None:
-                                scored[orig_pos].update({"stage1_score": scored[orig_pos]["score"], "score": new_s, "confidence": round(float(ans.get("confidence", scored[orig_pos]["confidence"])), 4), "stage2_refined": True})
+                                scored[orig_pos].update({"stage1_score": scored[orig_pos]["score"], "score": new_s, "confidence": round(_safe_prob(ans, "confidence", scored[orig_pos]["confidence"]), 4), "stage2_refined": True})
                                 s2_count += 1
             top_ranked = sorted((r for r in scored if float(r["score"]) >= min_score), key=lambda x: (x["score"], x["confidence"]), reverse=True)[:top_k]
             if handle is not None:
@@ -966,7 +1001,7 @@ class TriagePlugin:
                 tin, tout, treq = tin + res.input_tokens, tout + res.output_tokens, treq + res.requests_made
                 for i, finding in enumerate(batch):
                     ans = res.answers.get(f"tp_{start + i}", {})
-                    prob, conf = float(ans.get("noul", 0.0)), float(ans.get("confidence", 0.0))
+                    prob, conf = _safe_prob(ans, "noul"), _safe_prob(ans, "confidence")
                     ann = {"finding": finding, "true_positive_prob": round(prob, 4), "confidence": round(conf, 4)}
                     (needs_review if conf < min_confidence else (kept if prob >= min_true_positive_prob else filtered_out)).append(ann)
             if handle is not None:
@@ -1002,8 +1037,12 @@ class TriagePlugin:
         client = self._require_client()
         if not 0.0 <= min_probability <= 1.0:
             raise ToolInputError("min_probability 必须在 0.0 到 1.0 之间")
-        if not custom_rules and (cached := self._matrix_cache.get((program_id, ruleset))) is not None:
-            return self._rethreshold_matrix(cached, min_probability=min_probability)
+        gen = search_index.get_program_generation(program_id)
+        if not custom_rules:
+            with self._matrix_lock:
+                cached = self._matrix_cache.get((program_id, ruleset, gen))
+            if cached is not None:
+                return self._rethreshold_matrix(cached, min_probability=min_probability)
         loaded = load_ruleset(ruleset, extra_dir=self.config.rules_dir)
         rules = list(loaded.rules)
         if custom_rules:
@@ -1019,7 +1058,7 @@ class TriagePlugin:
             raw_rows: list[dict[str, Any]] = []
             for rule in rules:
                 ans = res.answers.get(rule.id, {})
-                raw_prob, conf = float(ans.get("noul", 0.0)), float(ans.get("confidence", 0.0))
+                raw_prob, conf = _safe_prob(ans, "noul"), _safe_prob(ans, "confidence")
                 backed = _rule_has_raw_evidence(rule.id, scan_counts, non_scan_text)
                 eff_prob = raw_prob if backed else min(raw_prob, _UNGATED_PROBABILITY_CAP)
                 row: dict[str, Any] = {"id": rule.id, "category": rule.category, "probability": round(eff_prob, 4), "confidence": round(conf, 4), "evidence_backed": backed}
@@ -1036,9 +1075,20 @@ class TriagePlugin:
             "usage": _usage(res.input_tokens, res.output_tokens, res.requests_made),
         }
         if not custom_rules:
-            if len(self._matrix_cache) >= 64:
-                self._matrix_cache.pop(next(iter(self._matrix_cache)))
-            self._matrix_cache[(program_id, loaded.name)] = payload
+            with self._matrix_lock:
+                if search_index.get_program_generation(program_id) == gen:
+                    for stale_k in [
+                        k for k in self._matrix_cache
+                        if k[0] == program_id and k[1] in {loaded.name, ruleset} and k[2] != gen
+                    ]:
+                        self._matrix_cache.pop(stale_k, None)
+                    while len(self._matrix_cache) >= 64:
+                        self._matrix_cache.pop(next(iter(self._matrix_cache)))
+                    self._matrix_cache[(program_id, loaded.name, gen)] = payload
+                    if ruleset != loaded.name:
+                        while len(self._matrix_cache) >= 64:
+                            self._matrix_cache.pop(next(iter(self._matrix_cache)))
+                        self._matrix_cache[(program_id, ruleset, gen)] = payload
         return payload
 
     @staticmethod
@@ -1047,7 +1097,7 @@ class TriagePlugin:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, int]]]:
         all_rows, triggered, by_category = [], [], {}
         for item in rows:
-            is_hit = bool(item.get("evidence_backed", True)) and float(item["probability"]) >= min_probability
+            is_hit = bool(item.get("evidence_backed", True)) and _safe_prob(item, "probability") >= min_probability
             row = {**item, "triggered": is_hit}
             all_rows.append(row)
             bucket = by_category.setdefault(str(row["category"]), {"total": 0, "triggered": 0})
@@ -1067,7 +1117,7 @@ class TriagePlugin:
         if not program_id or fields is None:
             return
         for row in rows:
-            conf, item = float(row.get("confidence", 0.0)), row.get("item")
+            conf, item = _safe_prob(row, "confidence"), row.get("item")
             if conf < 0.70 or not isinstance(item, Mapping) or (preset_name == "fun_semantic_naming" and not row.get("suggested_name")):
                 continue
             label: dict[str, Any] = {"confidence": conf, **{f: row.get(f) for f in fields}}
@@ -1077,8 +1127,8 @@ class TriagePlugin:
 
     @staticmethod
     def _run_chunks(
-        chunks: Sequence[tuple[int, list[dict[str, Any]]]],
-        worker: Callable[[tuple[int, list[dict[str, Any]]]], tuple[list[dict[str, Any]], int, int, int]],
+        chunks: Sequence[tuple[int, list[tuple[dict[str, Any], str]]]],
+        worker: Callable[[tuple[int, list[tuple[dict[str, Any], str]]]], tuple[list[dict[str, Any]], int, int, int]],
     ) -> tuple[list[dict[str, Any]], dict[str, int]]:
         if len(chunks) == 1:
             results_iter: Sequence[tuple[list[dict[str, Any]], int, int, int]] = (worker(chunks[0]),)
@@ -1113,10 +1163,11 @@ class TriagePlugin:
             heads_per_item, capped = int(spec["heads_per_item"]), items[:_MAX_BATCH_EVAL_ITEMS]
             chunks = _pack_item_chunks(capped, max_items_per_chunk=max(1, MAX_QUESTIONS_PER_REQUEST // heads_per_item))
 
-            def _run_preset_chunk(entry: tuple[int, list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], int, int, int]:
-                start_i, batch = entry
-                lines = _format_chunk_lines(batch, start_i, f"Items to evaluate (preset={preset_name}):", shared_context=shared_context, focus=focus)
-                preset_qs, post = build_preset(preset_name, batch, focus=focus, index_offset=start_i)
+            def _run_preset_chunk(entry: tuple[int, list[tuple[dict[str, Any], str]]]) -> tuple[list[dict[str, Any]], int, int, int]:
+                start_i, packed_batch = entry
+                lines = _format_chunk_lines(packed_batch, start_i, f"Items to evaluate (preset={preset_name}):", shared_context=shared_context, focus=focus)
+                raw_batch = [item for item, _ in packed_batch]
+                preset_qs, post = build_preset(preset_name, raw_batch, focus=focus, index_offset=start_i)
                 res = client.evaluate("\n".join(lines), preset_qs)
                 return post(res.answers), res.input_tokens, res.output_tokens, res.requests_made
 
@@ -1160,17 +1211,19 @@ class TriagePlugin:
                 return make_choice_question(prompt, choices)
             return make_score_question(prompt, eff_rubric)
 
-        def _run_items_chunk(entry: tuple[int, list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], int, int, int]:
-            start_i, batch = entry
-            lines = _format_chunk_lines(batch, start_i, "Items to evaluate:", shared_context=shared_context)
-            batch_qs = {f"item_{start_i + i}": _make_q(f"For item [{start_i + i}]: {q_text}") for i in range(len(batch))}
+        def _run_items_chunk(entry: tuple[int, list[tuple[dict[str, Any], str]]]) -> tuple[list[dict[str, Any]], int, int, int]:
+            start_i, packed_batch = entry
+            lines = _format_chunk_lines(packed_batch, start_i, "Items to evaluate:", shared_context=shared_context)
+            batch_qs = {f"item_{start_i + i}": _make_q(f"For item [{start_i + i}]: {q_text}") for i in range(len(packed_batch))}
             res = client.evaluate("\n".join(lines), batch_qs)
             chunk_rows: list[dict[str, Any]] = []
-            for i, item in enumerate(batch):
-                idx, ans = start_i + i, res.answers.get(f"item_{start_i + i}", {})
-                row: dict[str, Any] = {"index": idx, "item": item, "confidence": round(float(ans.get("confidence", 0.0)), 4)}
+            for i, (item, _) in enumerate(packed_batch):
+                idx = start_i + i
+                raw_ans = res.answers.get(f"item_{idx}")
+                ans = raw_ans if isinstance(raw_ans, Mapping) else {}
+                row: dict[str, Any] = {"index": idx, "item": item, "confidence": round(_safe_prob(ans, "confidence"), 4)}
                 if mode == "noul":
-                    row["probability"] = round(float(ans.get("noul", 0.0)), 4)
+                    row["probability"] = round(_safe_prob(ans, "noul"), 4)
                 elif mode == "choice":
                     row["choice"] = ans.get("choice")
                     if isinstance(ans.get("probabilities"), dict):
@@ -1226,7 +1279,7 @@ class TriagePlugin:
         rows = evaluated.get("results", [])
         high_signal = [
             r for r in rows
-            if float(r.get("is_high_signal", 0.0)) >= 0.5 or float(r.get("audit_priority", 0.0)) >= 3.5
+            if _safe_prob(r, "is_high_signal") >= 0.5 or _safe_prob(r, "audit_priority") >= 3.5
             or r.get("change_nature") in {"security_vuln_fix", "crypto_protocol_change", "anti_tamper_hardening", "new_attack_surface"}
         ]
         return {

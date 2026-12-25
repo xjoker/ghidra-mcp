@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ghidra-triage-mcp"
+version = "0.2.0"
+description = "Unified BYOK stdio/HTTP sidecar MCP proxy combining ghidra-mcp's 6+3 facade with Gemini Decisions API (gemini-decision-1) for high-throughput reverse engineering triage."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27.0",
+    "mcp>=1.8.0,<2.0.0",
+    "pyyaml>=6.0.1",
+    "starlette>=0.40.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+ghidra-triage-mcp = "ghidra_triage_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ghidra_triage_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]

@@ -1,0 +1,63 @@
+name: mobile_security
+description: Default high-signal binary triage checklist for iOS/Android reverse engineering and security review.
+rules:
+  - id: anti_debug_active
+    category: anti_tamper
+    instructions: Does the binary evidence indicate active anti-debugging (such as ptrace PT_DENY_ATTACH, sysctl P_TRACED, getppid, or exception-port debugger checks)?
+  - id: jailbreak_or_root_detection
+    category: anti_tamper
+    instructions: Does the binary evidence indicate jailbreak or root detection (checking Cydia, Frida, Substrate, Magisk, su paths, or fork/sandbox escape probes)?
+  - id: frida_or_hook_detection
+    category: anti_tamper
+    instructions: Does the binary evidence indicate runtime instrumentation or hooking detection (Frida, gum-js-loop, cycript, inline hook checks, or dyld image scanning)?
+  - id: dynamic_code_loading
+    category: execution
+    instructions: Does the binary evidence indicate dynamic code loading or runtime reflection (dlopen, dlsym, DexClassLoader, NSClassFromString, or method swizzling)?
+  - id: custom_crypto_or_obfuscation
+    category: crypto
+    instructions: Does the binary evidence indicate custom cryptography, white-box crypto, request signing, or heavy string/control-flow obfuscation?
+  - id: weak_crypto_primitives
+    category: crypto
+    instructions: Does the binary evidence indicate weak or legacy cryptographic primitives (MD5, SHA1, RC4, DES, 3DES, or ECB mode) used outside benign checksums?
+  - id: hardcoded_secrets_or_keys
+    category: credentials
+    instructions: Does the binary evidence suggest hardcoded API keys, private keys, tokens, or embedded signing secrets?
+  - id: tls_pinning_or_custom_trust
+    category: network
+    instructions: Does the binary evidence indicate custom TLS certificate pinning or custom server trust evaluation logic?
+  - id: tls_verification_bypass
+    category: network
+    instructions: Does the binary evidence indicate potential TLS/SSL certificate verification bypass or insecure cleartext HTTP endpoints?
+  - id: custom_network_protocol
+    category: network
+    instructions: Does the binary evidence indicate a custom binary/RPC network protocol, WebSocket/QUIC framing, or non-standard C2-like transport?
+  - id: device_fingerprinting
+    category: privacy
+    instructions: Does the binary evidence indicate aggressive device fingerprinting (collecting IDFA/IDFV, keychain persistence across reinstalls, sysctl hardware IDs, or sensor/font enumeration)?
+  - id: sensitive_data_collection
+    category: privacy
+    instructions: Does the binary evidence indicate collection of sensitive user data such as contacts, location, clipboard, photos, microphone, or installed app lists?
+  - id: third_party_tracking_sdks
+    category: privacy
+    instructions: Does the binary evidence show embedded third-party analytics, ad attribution, or telemetry SDKs?
+  - id: payment_or_iap_logic
+    category: business_logic
+    instructions: Does the binary evidence contain in-app purchase, StoreKit, receipt validation, wallet, or payment processing logic?
+  - id: auth_or_session_management
+    category: business_logic
+    instructions: Does the binary evidence contain authentication, OAuth/JWT token handling, biometric auth (LocalAuthentication/Keychain), or session refresh logic?
+  - id: native_bridge_or_js_interface
+    category: attack_surface
+    instructions: Does the binary evidence expose WebView JavaScript bridges, custom URL scheme handlers, or universal link deep-link routers?
+  - id: sql_or_local_storage
+    category: storage
+    instructions: Does the binary evidence use SQLite/CoreData/Realm/MMKV or custom encrypted local storage for sensitive state?
+  - id: memory_corruption_primitives
+    category: attack_surface
+    instructions: Does the binary evidence import or use unsafe C memory/string primitives (strcpy, sprintf, gets, memcpy patterns) or custom native parsers?
+  - id: binary_packing_or_encryption
+    category: anti_tamper
+    instructions: Does the binary header or metadata indicate FairPlay encryption, packed sections, or anti-dump protections?
+  - id: debug_or_internal_backdoors
+    category: attack_surface
+    instructions: Does the binary evidence suggest leftover debug menus, test endpoints, staging servers, or feature-flag override backdoors?

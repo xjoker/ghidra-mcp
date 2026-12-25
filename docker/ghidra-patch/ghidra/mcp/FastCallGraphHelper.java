@@ -19,12 +19,17 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.symbol.Reference;
+import ghidra.program.model.symbol.ReferenceIterator;
+import ghidra.program.model.symbol.ReferenceManager;
 import ghidra.util.task.TaskMonitor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -168,6 +173,107 @@ public final class FastCallGraphHelper {
         }
     }
 
+    private static final class CallerCandidate {
+        final Function func;
+        final Address entry;
+        final boolean viaThunk;
+
+        CallerCandidate(Function func, Address entry, boolean viaThunk) {
+            this.func = func;
+            this.entry = entry;
+            this.viaThunk = viaThunk;
+        }
+    }
+
+    private static void seedThunkAddresses(
+            FunctionManager funcMgr,
+            Address[] thunkAddrs,
+            Set<Address> visitedCallers,
+            Deque<QueueItem> callerQueue) {
+        if (thunkAddrs == null) {
+            return;
+        }
+        for (Address tAddr : thunkAddrs) {
+            if (tAddr == null) {
+                continue;
+            }
+            Function thunkFn = funcMgr.getFunctionAt(tAddr);
+            if (thunkFn == null) {
+                thunkFn = funcMgr.getFunctionContaining(tAddr);
+            }
+            if (thunkFn != null && thunkFn.getEntryPoint() != null) {
+                Address tEntry = thunkFn.getEntryPoint();
+                if (visitedCallers.add(tEntry)) {
+                    callerQueue.add(new QueueItem(thunkFn, tEntry, 0, true));
+                }
+            }
+        }
+    }
+
+    private static List<CallerCandidate> collectIncomingCallers(
+            QueueItem curr,
+            FunctionManager funcMgr,
+            ReferenceManager refMgr,
+            int maxNodes,
+            TaskMonitor effMonitor) {
+        Map<String, CallerCandidate> merged = new LinkedHashMap<>();
+        Set<Function> direct = curr.func.getCallingFunctions(effMonitor);
+        if (direct != null) {
+            for (Function caller : direct) {
+                if (caller == null || caller.getEntryPoint() == null) {
+                    continue;
+                }
+                Address entry = caller.getEntryPoint();
+                merged.put(
+                        entry.toString(),
+                        new CallerCandidate(caller, entry, curr.viaThunk));
+            }
+        }
+        if (refMgr != null) {
+            ReferenceIterator refIt = refMgr.getReferencesTo(curr.entry);
+            if (refIt != null) {
+                int cap = Math.max(maxNodes * 4, 256);
+                int seen = 0;
+                while (refIt.hasNext() && seen < cap) {
+                    if ((seen++ & 0x3FF) == 0 && effMonitor.isCancelled()) {
+                        return List.of();
+                    }
+                    Reference ref = refIt.next();
+                    if (ref == null
+                            || ref.getReferenceType() == null
+                            || !ref.getReferenceType().isJump()) {
+                        continue;
+                    }
+                    Address fromAddr = ref.getFromAddress();
+                    if (fromAddr == null) {
+                        continue;
+                    }
+                    Function jumpCaller = funcMgr.getFunctionContaining(fromAddr);
+                    if (jumpCaller == null) {
+                        jumpCaller = funcMgr.getFunctionAt(fromAddr);
+                    }
+                    if (jumpCaller == null || jumpCaller.getEntryPoint() == null) {
+                        continue;
+                    }
+                    Address jumpEntry = jumpCaller.getEntryPoint();
+                    if (jumpEntry.equals(curr.entry)) {
+                        continue;
+                    }
+                    String key = jumpEntry.toString();
+                    if (!merged.containsKey(key)) {
+                        merged.put(key, new CallerCandidate(jumpCaller, jumpEntry, true));
+                    }
+                }
+            }
+        }
+        if (merged.isEmpty()) {
+            return List.of();
+        }
+        List<CallerCandidate> sorted = new ArrayList<>(merged.values());
+        sorted.sort((a, b) -> a.entry.toString().compareTo(b.entry.toString()));
+        return sorted;
+    }
+
     private static List<Function> sortByEntryAddress(Set<Function> funcs) {
         if (funcs == null || funcs.isEmpty()) {
             return List.of();
@@ -288,28 +394,28 @@ public final class FastCallGraphHelper {
         nodes.add(rootRecord);
         emittedNodeAddrs.add(rootEntry);
 
-        // 1. Directional Callers BFS: only expands incoming getCallingFunctions(effMonitor).
+        // 1. Directional Callers BFS: only expands incoming callers & jump/thunk equivalence roots.
         if (includeCallers && maxDepth > 0) {
+            ReferenceManager refMgr = program.getReferenceManager();
             Set<Address> visitedCallers = new HashSet<>();
             Deque<QueueItem> callerQueue = new ArrayDeque<>();
             visitedCallers.add(rootEntry);
             callerQueue.add(new QueueItem(rootFunc, rootEntry, 0, false));
 
-            Address[] thunkAddrs = rootFunc.getFunctionThunkAddresses(true);
-            if (thunkAddrs != null) {
-                for (Address tAddr : thunkAddrs) {
-                    if (tAddr == null || !visitedCallers.add(tAddr)) {
-                        continue;
+            seedThunkAddresses(
+                    funcMgr, rootFunc.getFunctionThunkAddresses(true), visitedCallers, callerQueue);
+            if (rootFunc.isThunk()) {
+                Function thunked = rootFunc.getThunkedFunction(true);
+                if (thunked != null && thunked.getEntryPoint() != null) {
+                    Address thunkedEntry = thunked.getEntryPoint();
+                    if (visitedCallers.add(thunkedEntry)) {
+                        callerQueue.add(new QueueItem(thunked, thunkedEntry, 0, true));
                     }
-                    Function thunkFn = funcMgr.getFunctionAt(tAddr);
-                    if (thunkFn == null) {
-                        thunkFn = funcMgr.getFunctionContaining(tAddr);
-                    }
-                    if (thunkFn != null && thunkFn.getEntryPoint() != null) {
-                        Address tEntry = thunkFn.getEntryPoint();
-                        visitedCallers.add(tEntry);
-                        callerQueue.add(new QueueItem(thunkFn, tEntry, 0, true));
-                    }
+                    seedThunkAddresses(
+                            funcMgr,
+                            thunked.getFunctionThunkAddresses(true),
+                            visitedCallers,
+                            callerQueue);
                 }
             }
 
@@ -322,13 +428,13 @@ public final class FastCallGraphHelper {
                     continue;
                 }
                 String currAddr = curr.entry.toString();
-                List<Function> callers =
-                        sortByEntryAddress(curr.func.getCallingFunctions(effMonitor));
+                List<CallerCandidate> callers =
+                        collectIncomingCallers(curr, funcMgr, refMgr, maxNodes, effMonitor);
                 if (effMonitor.isCancelled()) {
                     return null;
                 }
-                for (Function caller : callers) {
-                    Address callerEntry = caller.getEntryPoint();
+                for (CallerCandidate cand : callers) {
+                    Address callerEntry = cand.entry;
                     if (visitedCallers.contains(callerEntry)) {
                         addEdgeIfNew(
                                 edges,
@@ -346,12 +452,13 @@ public final class FastCallGraphHelper {
                     visitedCallers.add(callerEntry);
                     NodeRecord rec =
                             buildNodeRecord(
-                                    caller, callerEntry, curr.depth + 1, curr.viaThunk);
+                                    cand.func, callerEntry, curr.depth + 1, cand.viaThunk);
                     callerRecords.add(rec);
                     if (emittedNodeAddrs.add(callerEntry)) {
                         nodes.add(rec);
                     }
-                    callerQueue.add(new QueueItem(caller, callerEntry, curr.depth + 1, false));
+                    callerQueue.add(
+                            new QueueItem(cand.func, callerEntry, curr.depth + 1, cand.viaThunk));
                     addEdgeIfNew(
                             edges,
                             seenEdges,

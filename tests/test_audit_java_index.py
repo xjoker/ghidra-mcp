@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -16,6 +18,8 @@ from typing import Any
 import pytest
 
 from ghidra_mcp import ollvm_radar, search_index
+from ghidra_mcp.seed_catalog import SeedCatalog, SeedFunction
+from ghidra_mcp.tools.navigation import ToolInputError
 from ghidra_mcp.memory_cache import (
     BytePattern,
     MappedBlockMeta,
@@ -179,15 +183,20 @@ def test_w2_m3_fast_call_graph_helper_java_directional_bfs_and_null_not_found() 
     assert "curr.func.getCallingFunctions(effMonitor)" in src
     assert "curr.func.getCalledFunctions(effMonitor)" in src
 
-    # Ensure Callers BFS block only calls getCallingFunctions and Callees BFS block only calls getCalledFunctions.
+    # Ensure Callers BFS block + helper only call getCallingFunctions and Callees BFS block only calls getCalledFunctions.
+    incoming_idx = src.index("collectIncomingCallers(")
     callers_idx = src.index("if (includeCallers && maxDepth > 0)")
     callees_idx = src.index("if (includeCallees && maxDepth > 0)")
+    incoming_helper_section = src[incoming_idx:callers_idx]
     callers_section = src[callers_idx:callees_idx]
     callees_section = src[callees_idx:]
-    assert "getCallingFunctions(effMonitor)" in callers_section
+    assert "getCallingFunctions(effMonitor)" in incoming_helper_section
+    assert "getCalledFunctions" not in incoming_helper_section
+    assert "collectIncomingCallers(" in callers_section
     assert "getCalledFunctions" not in callers_section
     assert "getCalledFunctions(effMonitor)" in callees_section
     assert "getCallingFunctions" not in callees_section
+    assert "collectIncomingCallers" not in callees_section
 
 
 def test_w2_m2_m3_call_graph_wires_java_helper_prevents_sibling_leakage_and_falls_back(
@@ -985,3 +994,749 @@ def test_w7p_m13b_emulate_scattered_writes_avoids_per_step_range_recomputation()
 
     with pytest.raises(ValueError, match="timeout_seconds"):
         emulate_function_bounded(0x1000, backend=backend, timeout_seconds=float("nan"))
+
+
+# ---------------------------------------------------------------------------
+# 10. Verifier #21: P0-4 branch-island & sibling-stub callers with live JPype FastCallGraphHelper
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_p0_4_call_graph_branch_island_and_sibling_stub_with_live_jpype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_java, _ = _strip_java_comments_and_literals((MCP_JAVA_DIR / "FastCallGraphHelper.java").read_text("utf-8"))
+    assert "rootFunc.getThunkedFunction(true)" in src_java
+    assert "thunked.getFunctionThunkAddresses(true)" in src_java
+    assert "refMgr.getReferencesTo(curr.entry)" in src_java
+    assert "ref.getReferenceType().isJump()" in src_java
+
+    class _Addr:
+        def __init__(self, off: int, space: str = "ram") -> None:
+            self._off = off
+            self._space = space
+
+        def getOffset(self) -> int:
+            return self._off
+
+        def __int__(self) -> int:
+            return self._off
+
+        def __str__(self) -> str:
+            return f"{self._space}:{self._off:04x}" if self._space != "ram" else f"{self._off:08x}"
+
+    def _mk_fn(
+        name: str,
+        ep: _Addr,
+        *,
+        callers: list[Any] | None = None,
+        is_thunk: bool = False,
+        is_external: bool = False,
+        thunked: Any = None,
+        thunk_addrs: list[Any] | None = None,
+        body_size: int = 32,
+    ) -> Any:
+        return SimpleNamespace(
+            getName=lambda: name,
+            getEntryPoint=lambda: ep,
+            getCallingFunctions=lambda _m=None: list(callers or ()),
+            getCalledFunctions=lambda _m=None: [],
+            isThunk=lambda: is_thunk,
+            isExternal=lambda: is_external,
+            getThunkedFunction=lambda _rec=True: thunked,
+            getFunctionThunkAddresses=lambda _rec=True: list(thunk_addrs or ()),
+            getBody=lambda: SimpleNamespace(getNumAddresses=lambda: body_size),
+            getSymbol=lambda: None,
+        )
+
+    ext_ep = _Addr(0x1252, "EXTERNAL")
+    stub_ep = _Addr(0x1104EA754)
+    island1_ep = _Addr(0x10FA2F5C0)
+    island2_ep = _Addr(0x107DAB0F0)
+    caller_via_islands_ep = _Addr(0x106905554)
+    caller_direct_stub_ep = _Addr(0x11042CA00)
+
+    fn_caller_islands = _mk_fn("FUN_106905554", caller_via_islands_ep)
+    fn_caller_direct = _mk_fn("FUN_11042ca00", caller_direct_stub_ep)
+    fn_ext = _mk_fn("_task_set_exception_ports", ext_ep, is_external=True, thunk_addrs=[stub_ep])
+    fn_stub = _mk_fn(
+        "_task_set_exception_ports",
+        stub_ep,
+        callers=[fn_caller_direct],
+        is_thunk=True,
+        thunked=fn_ext,
+        body_size=12,
+    )
+    fn_island1 = _mk_fn("island_1", island1_ep, callers=[], body_size=4)
+    fn_island2 = _mk_fn("island_2", island2_ep, callers=[fn_caller_islands], body_size=4)
+
+    fn_by_ep = {
+        int(fn.getEntryPoint()): fn
+        for fn in (fn_ext, fn_stub, fn_island1, fn_island2, fn_caller_islands, fn_caller_direct)
+    }
+    ins_by_ep = {
+        int(island1_ep): SimpleNamespace(
+            getMnemonicString=lambda: "b",
+            getFlowType=lambda: SimpleNamespace(isJump=lambda: True, isCall=lambda: False, isConditional=lambda: False, isComputed=lambda: False),
+            getLength=lambda: 4,
+            getFlows=lambda: [stub_ep],
+            getDefaultFlows=lambda: [stub_ep],
+        ),
+        int(island2_ep): SimpleNamespace(
+            getMnemonicString=lambda: "b",
+            getFlowType=lambda: SimpleNamespace(isJump=lambda: True, isCall=lambda: False, isConditional=lambda: False, isComputed=lambda: False),
+            getLength=lambda: 4,
+            getFlows=lambda: [island1_ep],
+            getDefaultFlows=lambda: [island1_ep],
+        ),
+    }
+    jump_rt = SimpleNamespace(isJump=lambda: True, isCall=lambda: False, isFlow=lambda: True, getName=lambda: "UNCONDITIONAL_JUMP")
+    refs_to = {
+        int(stub_ep): [SimpleNamespace(getFromAddress=lambda: island1_ep, getToAddress=lambda: stub_ep, getReferenceType=lambda: jump_rt)],
+        int(island1_ep): [SimpleNamespace(getFromAddress=lambda: island2_ep, getToAddress=lambda: island1_ep, getReferenceType=lambda: jump_rt)],
+    }
+
+    prog = SimpleNamespace(
+        getLanguageID=lambda: "AARCH64:LE:64:v8A",
+        getFunctionManager=lambda: SimpleNamespace(
+            getFunctionAt=lambda a: fn_by_ep.get(int(a)),
+            getFunctionContaining=lambda a: fn_by_ep.get(int(a)),
+        ),
+        getListing=lambda: SimpleNamespace(getInstructionAt=lambda a: ins_by_ep.get(int(a))),
+        getReferenceManager=lambda: SimpleNamespace(
+            getReferencesTo=lambda a: refs_to.get(int(a), []),
+            getReferencesFrom=lambda _a: [],
+        ),
+        getSymbolTable=lambda: SimpleNamespace(
+            getSymbols=lambda name: [SimpleNamespace(getAddress=lambda ep=ep: ep) for ep in (stub_ep, island1_ep, island2_ep)]
+            if name == "_task_set_exception_ports"
+            else [],
+            getGlobalSymbols=lambda _n: [],
+        ),
+        getMemory=lambda: SimpleNamespace(
+            getBlock=lambda a: SimpleNamespace(
+                getName=lambda: "__stubs" if int(a) == int(stub_ep) else "__text",
+                isExecute=lambda: True,
+                isInitialized=lambda: True,
+            )
+        ),
+    )
+    api = SimpleNamespace(
+        getCurrentProgram=lambda: prog,
+        toAddr=lambda val: _Addr(int(str(val).strip().lower().removeprefix("0x"), 16)),
+        getFunctionContaining=lambda a: fn_by_ep.get(int(a)),
+    )
+
+    # Mock live JPype where FastCallGraphHelper ONLY returns direct getCallingFunctions() edges
+    def _direct_only_java_cg(_p: Any, entry: Any, max_d: int, max_n: int, inc_in: bool, inc_out: bool, *_rest: Any) -> str:
+        fn = fn_by_ep[int(entry)]
+        direct = (
+            [
+                {"name": c.getName(), "entry_point": str(c.getEntryPoint()), "depth": 1}
+                for c in fn.getCallingFunctions(None)
+            ][:max_n]
+            if inc_in and max_d > 0
+            else []
+        )
+        return json.dumps(
+            {
+                "root": str(entry),
+                "callers": direct,
+                "callees": [],
+                "callers_truncated": False,
+                "callees_truncated": False,
+            }
+        )
+
+    helper = SimpleNamespace(collectCallGraphJson=_direct_only_java_cg)
+    monkeypatch.setitem(
+        sys.modules,
+        "jpype",
+        SimpleNamespace(
+            isJVMStarted=lambda: True,
+            JClass=lambda name: helper if name == "ghidra.mcp.FastCallGraphHelper" else (_ for _ in ()).throw(RuntimeError(name)),
+        ),
+    )
+
+    reg = ToolRegistry()
+    analysis.register_analysis_tools(reg, SimpleNamespace(get=lambda _pid: api))  # type: ignore[arg-type]
+    cg = {t.name: t.handler for t in reg.enabled_tools()}["call_graph"]
+
+    # Case A: Middle branch island (direct callers = [], no sidecar files) -> discovers both callers!
+    res_island = cg("p1", f"0x{int(island1_ep):x}", direction="callers", depth=3)
+    by_name_island = {c["name"]: c for c in res_island["callers"]}
+    assert "FUN_106905554" in by_name_island and by_name_island["FUN_106905554"]["edge_kind"] == "thunk_jump"
+    assert "FUN_11042ca00" in by_name_island and by_name_island["FUN_11042ca00"]["edge_kind"] == "thunk_jump"
+
+    # Case B: Stub thunk with 1 direct caller (not callers == False!) + branch-island caller -> merges BOTH!
+    res_stub = cg("p1", f"0x{int(stub_ep):x}", direction="callers", depth=3)
+    by_name_stub = {c["name"]: c for c in res_stub["callers"]}
+    assert "FUN_11042ca00" in by_name_stub
+    assert "FUN_106905554" in by_name_stub and by_name_stub["FUN_106905554"]["edge_kind"] == "thunk_jump"
+
+
+# ---------------------------------------------------------------------------
+# 11. Coordinator #24: Live Feedback Fixes C-6a, C-6b, C-6c, C-7b & Real javac Check
+# ---------------------------------------------------------------------------
+
+
+def test_live_c6a_function_get_populates_enclosing_seed_and_function_span() -> None:
+    class _Addr:
+        def __init__(self, off: int) -> None:
+            self._off = off
+
+        def getOffset(self) -> int:
+            return self._off
+
+        def __str__(self) -> str:
+            return f"0x{self._off:x}"
+
+    # Function FUN_4073b4 defined at 0x4073b4, Ghidra body truncated to [0x4073b4, 0x407400],
+    # while eh_frame seed_catalog spans [0x4073b4, 0x410000); also test disjoint body [0x500000, 0x501000]
+    fn_seeded = SimpleNamespace(
+        getName=lambda: "FUN_4073b4",
+        getEntryPoint=lambda: _Addr(0x4073B4),
+        getSignature=lambda: "void FUN_4073b4(void)",
+        isExternal=lambda: False,
+        isThunk=lambda: False,
+        getBody=lambda: SimpleNamespace(getMinAddress=lambda: _Addr(0x4073B4), getMaxAddress=lambda: _Addr(0x407400)),
+    )
+    fn_disjoint = SimpleNamespace(
+        getName=lambda: "FUN_500000",
+        getEntryPoint=lambda: _Addr(0x500000),
+        getSignature=lambda: "void FUN_500000(void)",
+        isExternal=lambda: False,
+        isThunk=lambda: False,
+        getBody=lambda: SimpleNamespace(getMinAddress=lambda: _Addr(0x500000), getMaxAddress=lambda: _Addr(0x501000)),
+    )
+    exec_blk = SimpleNamespace(
+        getName=lambda: ".text",
+        getStart=lambda: _Addr(0x400000),
+        getEnd=lambda: _Addr(0x600000),
+        isInitialized=lambda: True,
+        isExecute=lambda: True,
+        isRead=lambda: True,
+        isWrite=lambda: False,
+    )
+    prog = SimpleNamespace(
+        getMemory=lambda: SimpleNamespace(getBlock=lambda _a: exec_blk, getBlocks=lambda: [exec_blk]),
+        getFunctionManager=lambda: SimpleNamespace(
+            getFunctions=lambda *args: [fn_disjoint, fn_seeded] if len(args) == 2 and int(args[0].getOffset()) >= 0x500000 else ([fn_seeded] if len(args) == 2 else [fn_seeded, fn_disjoint]),
+            getFunctionAt=lambda a: fn_seeded if a.getOffset() == 0x4073B4 else (fn_disjoint if a.getOffset() == 0x500000 else None),
+            getFunctionContaining=lambda _a: None,
+        ),
+    )
+    api = SimpleNamespace(
+        getCurrentProgram=lambda: prog,
+        toAddr=lambda v: _Addr(int(str(v).strip().lower().removeprefix("0x"), 16)),
+        getFunctionContaining=lambda _a: None,
+    )
+    cat = SeedCatalog(
+        format="elf",
+        arch="aarch64",
+        image_base=0x400000,
+        functions=(SeedFunction(0x4073B4, 0x410000, "FUN_4073b4", "elf_eh_frame"),),
+        data_in_code=(),
+        file_size=1024,
+        file_mtime_ns=1,
+    )
+    ws = SimpleNamespace(get=lambda _pid: api, load_seed_catalog=lambda _pid: cat)
+    reg = ToolRegistry()
+    navigation.register_navigation_tools(reg, ws)  # type: ignore[arg-type]
+    fn_get = {t.name: t.handler for t in reg.enabled_tools()}["function_get"]
+
+    # 1. Seeded FDE span lookup on fragmented OLLVM tail 0x40f76c
+    r1 = fn_get("p1", "0x40f76c")
+    assert r1["resolution"] == "unassigned"
+    assert r1["enclosing_seed"] == {
+        "name": "FUN_4073b4",
+        "entry_point": "0x4073b4",
+        "end": "0x410000",
+        "source": "elf_eh_frame",
+        "offset_from_entry": 0x40F76C - 0x4073B4,
+    }
+    assert r1["enclosing_function_span"]["name"] == "FUN_4073b4"
+    assert r1["enclosing_function_span"]["span_source"] == "seed_catalog"
+
+    # 2. Disjoint Ghidra body [minAddress, maxAddress] gap at 0x500800
+    r2 = fn_get("p1", "0x500800")
+    assert r2["resolution"] == "unassigned"
+    assert "enclosing_seed" not in r2
+    assert r2["enclosing_function_span"]["name"] == "FUN_500000"
+    assert r2["enclosing_function_span"]["span_source"] == "ghidra_body_minmax"
+    assert r2["enclosing_function_span"]["offset_from_entry"] == 0x800
+
+
+def test_live_c6b_c6c_c7b_decompile_and_call_graph_enhancements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Addr:
+        def __init__(self, off: int) -> None:
+            self._off = off
+
+        def getOffset(self) -> int:
+            return self._off
+
+        def add(self, delta: int) -> _Addr:
+            return _Addr(self._off + delta)
+
+        def getNewAddress(self, off: int) -> _Addr:
+            return _Addr(off)
+
+        def __str__(self) -> str:
+            return f"0x{self._off:x}"
+
+    class _Insn:
+        def __init__(self, va: int, text: str, *, computed_jump: bool = False, flows: tuple[_Addr, ...] = ()) -> None:
+            self._va = va
+            self._text = text
+            self._mn = text.split()[0]
+            self._cj = computed_jump
+            self._flows = flows
+
+        def getAddress(self) -> _Addr:
+            return _Addr(self._va)
+
+        def getLength(self) -> int:
+            return 4
+
+        def getMnemonicString(self) -> str:
+            return self._mn
+
+        def getFlows(self) -> tuple[_Addr, ...]:
+            return self._flows
+
+        def getFlowType(self) -> Any:
+            return SimpleNamespace(
+                isCall=lambda: False,
+                isConditional=lambda: False,
+                isJump=lambda: self._cj,
+                isComputed=lambda: self._cj,
+            )
+
+        def __str__(self) -> str:
+            return self._text
+
+    # Frameless direct-BL target at 0x103644d5c (no prologue STP/PACIBSP, ends in indirect tail jump `br x16`)
+    bl_target_va = 0x103644D5C
+    unreferenced_va = 0x103646000
+    trunc_fn_va = 0x1019BA778
+    ins_map: dict[int, _Insn] = {
+        bl_target_va: _Insn(bl_target_va, "mov w0, #0x7"),
+        bl_target_va + 4: _Insn(bl_target_va + 4, "br x16"),
+        unreferenced_va: _Insn(unreferenced_va, "mov w0, #0x1"),
+        unreferenced_va + 4: _Insn(unreferenced_va + 4, "br x16"),
+        trunc_fn_va: _Insn(trunc_fn_va, "ldr x16, [x8]"),
+        trunc_fn_va + 4: _Insn(trunc_fn_va + 4, "br x16", computed_jump=True, flows=()),
+    }
+    trunc_fn = SimpleNamespace(
+        getName=lambda: "FUN_1019ba778",
+        getEntryPoint=lambda: _Addr(trunc_fn_va),
+        getBody=lambda: "trunc_body",
+    )
+    exec_blk = SimpleNamespace(
+        getName=lambda: "__text",
+        getStart=lambda: _Addr(0x100000000),
+        getEnd=lambda: _Addr(0x105000000),
+        isInitialized=lambda: True,
+        isExecute=lambda: True,
+        isRead=lambda: True,
+        isWrite=lambda: False,
+    )
+    call_ref = SimpleNamespace(getReferenceType=lambda: SimpleNamespace(isCall=lambda: True))
+    prog = SimpleNamespace(
+        getLanguage=lambda: SimpleNamespace(getProcessor=lambda: "AARCH64"),
+        getMemory=lambda: SimpleNamespace(getBlock=lambda _a: exec_blk),
+        getListing=lambda: SimpleNamespace(
+            getInstructionAt=lambda a: ins_map.get(a.getOffset()),
+            getDefinedDataAt=lambda _a: None,
+            getInstructions=lambda body, _fwd: [ins_map[trunc_fn_va], ins_map[trunc_fn_va + 4]] if body == "trunc_body" else [],
+        ),
+        getFunctionManager=lambda: SimpleNamespace(
+            getFunctionContaining=lambda a: trunc_fn if a.getOffset() == trunc_fn_va else None,
+            getFunctionAt=lambda a: trunc_fn if a.getOffset() == trunc_fn_va else None,
+        ),
+        getReferenceManager=lambda: SimpleNamespace(
+            getReferencesTo=lambda a: [call_ref] if a.getOffset() == bl_target_va else [],
+        ),
+        getSymbolTable=lambda: SimpleNamespace(getPrimarySymbol=lambda _a: None),
+    )
+    api = SimpleNamespace(
+        getCurrentProgram=lambda: prog,
+        toAddr=lambda v: _Addr(int(str(v).strip().lower().removeprefix("0x"), 16)),
+        getFunctionContaining=lambda a: trunc_fn if a.getOffset() == trunc_fn_va else None,
+    )
+
+    class _FakeDecomp:
+        def openProgram(self, _p: Any) -> bool:
+            return True
+
+        def decompileFunction(self, _f: Any, _t: int, _m: Any) -> Any:
+            return SimpleNamespace(
+                decompileCompleted=lambda: True,
+                getDecompiledFunction=lambda: SimpleNamespace(getC=lambda: "undefined8 FUN_1019ba778(void) {\n  return 0;\n}\n"),
+            )
+
+        def dispose(self) -> None:
+            pass
+
+    monkeypatch.setattr(analysis, "_new_decompiler", _FakeDecomp)
+    ws = SimpleNamespace(get=lambda _pid: api, resolve_objc_messages=lambda *_a, **_kw: False)
+    reg = ToolRegistry()
+    analysis.register_analysis_tools(reg, ws)  # type: ignore[arg-type]
+    tools = {t.name: t.handler for t in reg.enabled_tools()}
+
+    # C-6b: Frameless direct-BL target synthesizes read-only with default auto_synthesize=None, force=False!
+    synth = tools["decompile_function"]("p1", hex(bl_target_va))
+    assert synth["decompile_status"] == "synthesized_readonly"
+    assert "0x7" in synth["c"]
+
+    # Unreferenced frameless non-returning address still raises ToolInputError
+    with pytest.raises(ToolInputError, match="地址未包含在函数中"):
+        tools["decompile_function"]("p1", hex(unreferenced_va))
+
+    # C-6c: call_graph on unassigned address includes actionable inspect(kind='call_sites', ..., scope='range') hint!
+    with pytest.raises(ToolInputError) as cg_err:
+        tools["call_graph"]("p1", hex(bl_target_va))
+    assert "地址未包含在函数中" in str(cg_err.value)
+    assert "inspect(kind='call_sites'" in str(cg_err.value)
+    assert "'scope': 'range'" in str(cg_err.value)
+
+    # C-7b: Function with unresolved computed BR and silent `return 0;` gets warning + inline header!
+    dec_trunc = tools["decompile_function"]("p1", hex(trunc_fn_va))
+    assert dec_trunc["warnings"] == ["unresolved_indirect_branch_in_function"]
+    assert dec_trunc["unresolved_indirect_branches"] == [hex(trunc_fn_va + 4)]
+    assert "WARNING: unresolved_indirect_branch_in_function" in dec_trunc["c"]
+
+
+def _find_working_javac() -> str | None:
+    candidates = [
+        "/Library/Java/JavaVirtualMachines/zulu-21.jdk/Contents/Home/bin/javac",
+        shutil.which("javac"),
+    ]
+    for cand in candidates:
+        if not cand or not Path(cand).is_file():
+            continue
+        proc = subprocess.run([cand, "-version"], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            return cand
+    return None
+
+
+def test_javac_typechecks_and_compiles_all_owned_java_patches(tmp_path: Path) -> None:
+    javac = _find_working_javac()
+    if javac is None:
+        pytest.skip("no working JDK javac installed on host")
+
+    stub_dir = tmp_path / "stubs"
+    out_dir = tmp_path / "classes"
+    out_dir.mkdir(parents=True)
+
+    stubs: dict[str, str] = {
+        "ghidra/util/task/TaskMonitor.java": """
+            package ghidra.util.task;
+            public interface TaskMonitor {
+                TaskMonitor DUMMY = new TaskMonitor() { public boolean isCancelled() { return false; } };
+                boolean isCancelled();
+            }
+        """,
+        "ghidra/program/model/address/AddressSpace.java": """
+            package ghidra.program.model.address;
+            public interface AddressSpace { Address getAddress(long offset); }
+        """,
+        "ghidra/program/model/address/AddressFactory.java": """
+            package ghidra.program.model.address;
+            public interface AddressFactory { AddressSpace getDefaultAddressSpace(); }
+        """,
+        "ghidra/program/model/address/Address.java": """
+            package ghidra.program.model.address;
+            public interface Address {
+                long getOffset();
+                Address add(long displacement);
+            }
+        """,
+        "ghidra/program/model/address/AddressRange.java": """
+            package ghidra.program.model.address;
+            public interface AddressRange {
+                Address getMinAddress();
+                long getLength();
+            }
+        """,
+        "ghidra/program/model/address/AddressRangeIterator.java": """
+            package ghidra.program.model.address;
+            import java.util.Iterator;
+            public interface AddressRangeIterator extends Iterator<AddressRange> {}
+        """,
+        "ghidra/program/model/address/AddressSetView.java": """
+            package ghidra.program.model.address;
+            public interface AddressSetView {
+                boolean isEmpty();
+                boolean contains(Address addr);
+                long getNumAddresses();
+                AddressRangeIterator getAddressRanges(boolean forward);
+            }
+        """,
+        "ghidra/program/model/address/AddressSet.java": """
+            package ghidra.program.model.address;
+            public class AddressSet implements AddressSetView {
+                public AddressSet() {}
+                public AddressSet(Address start, Address end) {}
+                public void add(Address start, Address end) {}
+                public boolean isEmpty() { return false; }
+                public boolean contains(Address addr) { return false; }
+                public long getNumAddresses() { return 0L; }
+                public AddressRangeIterator getAddressRanges(boolean forward) { return null; }
+            }
+        """,
+        "ghidra/program/model/lang/Processor.java": """
+            package ghidra.program.model.lang;
+            public interface Processor {}
+        """,
+        "ghidra/program/model/lang/Language.java": """
+            package ghidra.program.model.lang;
+            public interface Language { Processor getProcessor(); }
+        """,
+        "ghidra/program/model/lang/LanguageID.java": """
+            package ghidra.program.model.lang;
+            public interface LanguageID {}
+        """,
+        "ghidra/program/model/mem/MemoryAccessException.java": """
+            package ghidra.program.model.mem;
+            public class MemoryAccessException extends Exception {
+                private static final long serialVersionUID = 1L;
+            }
+        """,
+        "ghidra/program/model/mem/MemoryBlock.java": """
+            package ghidra.program.model.mem;
+            import ghidra.program.model.address.Address;
+            public interface MemoryBlock {
+                String getName();
+                boolean isExecute();
+                boolean isInitialized();
+                long getSize();
+                Address getStart();
+                Address getEnd();
+                boolean contains(Address addr);
+                int getBytes(Address addr, byte[] b) throws MemoryAccessException;
+            }
+        """,
+        "ghidra/program/model/mem/Memory.java": """
+            package ghidra.program.model.mem;
+            import ghidra.program.model.address.Address;
+            public interface Memory {
+                boolean isBigEndian();
+                boolean contains(Address addr);
+                MemoryBlock getBlock(Address addr);
+                MemoryBlock[] getBlocks();
+                int getBytes(Address addr, byte[] dest) throws MemoryAccessException;
+                int getBytes(Address addr, byte[] dest, int destIndex, int size) throws MemoryAccessException;
+            }
+        """,
+        "ghidra/program/model/symbol/FlowType.java": """
+            package ghidra.program.model.symbol;
+            public interface FlowType {
+                boolean isCall();
+                boolean isJump();
+                boolean isUnConditional();
+                boolean isComputed();
+                boolean isTerminal();
+                boolean isFlow();
+            }
+        """,
+        "ghidra/program/model/symbol/Reference.java": """
+            package ghidra.program.model.symbol;
+            import ghidra.program.model.address.Address;
+            public interface Reference {
+                Address getFromAddress();
+                FlowType getReferenceType();
+            }
+        """,
+        "ghidra/program/model/symbol/ReferenceIterator.java": """
+            package ghidra.program.model.symbol;
+            import java.util.Iterator;
+            public interface ReferenceIterator extends Iterator<Reference> {}
+        """,
+        "ghidra/program/model/symbol/ReferenceManager.java": """
+            package ghidra.program.model.symbol;
+            import ghidra.program.model.address.Address;
+            public interface ReferenceManager { ReferenceIterator getReferencesTo(Address addr); }
+        """,
+        "ghidra/program/model/symbol/SourceType.java": """
+            package ghidra.program.model.symbol;
+            public enum SourceType { DEFAULT, USER_DEFINED, IMPORTED, ANALYSIS }
+        """,
+        "ghidra/program/model/symbol/SymbolType.java": """
+            package ghidra.program.model.symbol;
+            public interface SymbolType {}
+        """,
+        "ghidra/program/model/symbol/Symbol.java": """
+            package ghidra.program.model.symbol;
+            import ghidra.program.model.address.Address;
+            public interface Symbol {
+                String getName();
+                Address getAddress();
+                SourceType getSource();
+                SymbolType getSymbolType();
+                boolean isPrimary();
+            }
+        """,
+        "ghidra/program/model/symbol/SymbolIterator.java": """
+            package ghidra.program.model.symbol;
+            import java.util.Iterator;
+            public interface SymbolIterator extends Iterator<Symbol> {}
+        """,
+        "ghidra/program/model/symbol/SymbolTable.java": """
+            package ghidra.program.model.symbol;
+            public interface SymbolTable { SymbolIterator getAllSymbols(boolean includeDynamicSymbols); }
+        """,
+        "ghidra/program/model/data/DataType.java": """
+            package ghidra.program.model.data;
+            public interface DataType { String getName(); }
+        """,
+        "ghidra/program/model/data/AbstractFloatDataType.java": "package ghidra.program.model.data; public abstract class AbstractFloatDataType implements DataType {}",
+        "ghidra/program/model/data/AbstractIntegerDataType.java": "package ghidra.program.model.data; public abstract class AbstractIntegerDataType implements DataType {}",
+        "ghidra/program/model/data/AbstractStringDataType.java": "package ghidra.program.model.data; public abstract class AbstractStringDataType implements DataType {}",
+        "ghidra/program/model/data/DefaultDataType.java": "package ghidra.program.model.data; public class DefaultDataType implements DataType { public String getName() { return \"\"; } }",
+        "ghidra/program/model/data/Enum.java": "package ghidra.program.model.data; public interface Enum extends DataType {}",
+        "ghidra/program/model/data/FunctionDefinition.java": "package ghidra.program.model.data; public interface FunctionDefinition extends DataType {}",
+        "ghidra/program/model/data/Pointer.java": "package ghidra.program.model.data; public interface Pointer extends DataType {}",
+        "ghidra/program/model/data/Structure.java": "package ghidra.program.model.data; public interface Structure extends DataType {}",
+        "ghidra/program/model/data/Undefined.java": "package ghidra.program.model.data; public abstract class Undefined implements DataType {}",
+        "ghidra/program/model/data/Union.java": "package ghidra.program.model.data; public interface Union extends DataType {}",
+        "ghidra/program/model/listing/CommentType.java": "package ghidra.program.model.listing; public enum CommentType { EOL, PLATE }",
+        "ghidra/program/model/listing/FlowOverride.java": "package ghidra.program.model.listing; public enum FlowOverride { NONE, CALL_RETURN }",
+        "ghidra/program/model/listing/CodeUnit.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.address.Address;
+            public interface CodeUnit {
+                Address getAddress();
+                Address getMinAddress();
+                int getLength();
+                String getComment(CommentType commentType);
+                void setComment(CommentType commentType, String comment);
+            }
+        """,
+        "ghidra/program/model/listing/Data.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.data.DataType;
+            public interface Data extends CodeUnit {
+                DataType getDataType();
+                DataType getBaseDataType();
+                boolean hasStringValue();
+                String getDefaultValueRepresentation();
+            }
+        """,
+        "ghidra/program/model/listing/DataIterator.java": """
+            package ghidra.program.model.listing;
+            import java.util.Iterator;
+            public interface DataIterator extends Iterator<Data> {}
+        """,
+        "ghidra/program/model/listing/Instruction.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.address.Address;
+            import ghidra.program.model.symbol.FlowType;
+            public interface Instruction extends CodeUnit {
+                FlowType getFlowType();
+                FlowOverride getFlowOverride();
+                void setFlowOverride(FlowOverride flowOverride);
+                Address[] getFlows();
+                Address getFallThrough();
+                String getMnemonicString();
+            }
+        """,
+        "ghidra/program/model/listing/InstructionIterator.java": """
+            package ghidra.program.model.listing;
+            import java.util.Iterator;
+            public interface InstructionIterator extends Iterator<Instruction> {}
+        """,
+        "ghidra/program/model/listing/Function.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.address.Address;
+            import ghidra.program.model.address.AddressSetView;
+            import ghidra.util.task.TaskMonitor;
+            import java.util.Set;
+            public interface Function {
+                String getName();
+                String getName(boolean includeNamespacePath);
+                Address getEntryPoint();
+                AddressSetView getBody();
+                boolean isExternal();
+                boolean isThunk();
+                boolean isInline();
+                void setInline(boolean isInline);
+                boolean hasNoReturn();
+                void setNoReturn(boolean hasNoReturn);
+                Function getThunkedFunction(boolean recursive);
+                Address[] getFunctionThunkAddresses(boolean recursive);
+                Set<Function> getCallingFunctions(TaskMonitor monitor);
+                Set<Function> getCalledFunctions(TaskMonitor monitor);
+                String getPrototypeString(boolean formalSignature, boolean includeCallingConvention);
+            }
+        """,
+        "ghidra/program/model/listing/FunctionIterator.java": """
+            package ghidra.program.model.listing;
+            import java.util.Iterator;
+            public interface FunctionIterator extends Iterator<Function> {}
+        """,
+        "ghidra/program/model/listing/FunctionManager.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.address.Address;
+            public interface FunctionManager {
+                int getFunctionCount();
+                Function getFunctionAt(Address entryPoint);
+                Function getFunctionContaining(Address addr);
+                FunctionIterator getFunctions(boolean forward);
+                FunctionIterator getFunctions(Address start, boolean forward);
+            }
+        """,
+        "ghidra/program/model/listing/Listing.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.address.Address;
+            import ghidra.program.model.address.AddressSetView;
+            public interface Listing {
+                CodeUnit getCodeUnitAt(Address addr);
+                Instruction getInstructionAt(Address addr);
+                InstructionIterator getInstructions(AddressSetView addrSet, boolean forward);
+                DataIterator getDefinedData(boolean forward);
+                DataIterator getDefinedData(AddressSetView addrSet, boolean forward);
+                String getComment(CommentType commentType, Address addr);
+            }
+        """,
+        "ghidra/program/model/listing/Program.java": """
+            package ghidra.program.model.listing;
+            import ghidra.program.model.address.AddressFactory;
+            import ghidra.program.model.lang.Language;
+            import ghidra.program.model.lang.LanguageID;
+            import ghidra.program.model.mem.Memory;
+            import ghidra.program.model.symbol.ReferenceManager;
+            import ghidra.program.model.symbol.SymbolTable;
+            public interface Program {
+                FunctionManager getFunctionManager();
+                Listing getListing();
+                Memory getMemory();
+                ReferenceManager getReferenceManager();
+                SymbolTable getSymbolTable();
+                AddressFactory getAddressFactory();
+                Language getLanguage();
+                LanguageID getLanguageID();
+            }
+        """,
+    }
+    stub_files: list[str] = []
+    for rel, code in stubs.items():
+        p = stub_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(code.strip() + "\n", encoding="utf-8")
+        stub_files.append(str(p))
+
+    target_files = [str(MCP_JAVA_DIR / name) for name in OWNED_JAVA_FILES]
+    proc = subprocess.run(
+        [javac, "-Xlint:all", "-Werror", "-d", str(out_dir), *stub_files, *target_files],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"javac failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    for name in OWNED_JAVA_FILES:
+        cls_file = out_dir / "ghidra" / "mcp" / name.replace(".java", ".class")
+        assert cls_file.is_file(), f"missing compiled class {cls_file}"
+

@@ -531,6 +531,79 @@ def _extract_java_call_graph_lists(
     return callers, callers_trunc, callees, callees_trunc
 
 
+def _merge_call_graph_neighbors(
+    primary: list[dict[str, object]],
+    secondary: list[dict[str, object]],
+    *,
+    eff_depth: int,
+    limit: int,
+) -> tuple[list[dict[str, object]], bool]:
+    merged_by_ep: dict[str, dict[str, object]] = {}
+    for src in (primary, secondary):
+        for item in src:
+            ep = str(item.get("entry_point") or "")
+            if not ep:
+                continue
+            existing = merged_by_ep.get(ep)
+            if existing is None:
+                merged_by_ep[ep] = dict(item)
+                continue
+            cur_d = int(existing.get("depth", 1))  # type: ignore[arg-type]
+            new_d = int(item.get("depth", 1))  # type: ignore[arg-type]
+            if new_d < cur_d or (new_d == cur_d and existing.get("edge_kind") and not item.get("edge_kind")):
+                merged_by_ep[ep] = dict(item)
+    items = list(merged_by_ep.values())
+    if eff_depth == 1:
+        items.sort(key=lambda r: str(r.get("entry_point", "")))
+    else:
+        items.sort(key=lambda r: (int(r.get("depth", 1)), str(r.get("entry_point", ""))))  # type: ignore[arg-type]
+    return items[:limit], len(items) > limit
+
+
+def _is_confirmed_uncreated_entry(
+    workspace: Any, program: Any, program_id: str, cand_addr: Any
+) -> bool:
+    if cand_addr is None or not _block_exec_ok(program, cand_addr, allow_no_memory=True)[0]:
+        return False
+    cand_va = _addr_int(cand_addr)
+    if cand_va is not None and (catalog := _safe_call(workspace, "load_seed_catalog", program_id)) is not None:
+        if (seed := _safe_call(catalog, "lookup_enclosing", cand_va)) is not None and int(seed.entry) == cand_va:
+            return True
+    if (ref_mgr := _safe_call(program, "getReferenceManager")) is not None:
+        for ref in _safe_list(_safe_call(ref_mgr, "getReferencesTo", cand_addr), 64):
+            rt = _safe_call(ref, "getReferenceType")
+            if rt is not None and bool(_safe_call(rt, "isCall")):
+                return True
+    if (sym_tbl := _safe_call(program, "getSymbolTable")) is not None:
+        sym = _safe_call(sym_tbl, "getPrimarySymbol", cand_addr)
+        if sym is not None and "block_invoke" in str(_safe_call(sym, "getName") or "").lower():
+            return True
+    return False
+
+
+def _find_unresolved_indirect_jumps(program: Any, function: Any) -> list[str]:
+    listing = _safe_call(program, "getListing")
+    body = _safe_call(function, "getBody")
+    if listing is None or body is None:
+        return []
+    raw_iter = _safe_call(listing, "getInstructions", body, True)
+    if raw_iter is None:
+        return []
+    unresolved: list[str] = []
+    seen: set[str] = set()
+    for insn in _safe_list(raw_iter, _SKELETON_MAX_SCAN_INSNS):
+        flow = _safe_call(insn, "getFlowType")
+        if flow is None or not (bool(_safe_call(flow, "isJump")) and bool(_safe_call(flow, "isComputed"))):
+            continue
+        targets = [t for t in (_safe_call(insn, "getFlows") or ()) if t is not None]
+        if not targets:
+            addr_str = str(_safe_call(insn, "getAddress") or "")
+            if addr_str and addr_str not in seen:
+                seen.add(addr_str)
+                unresolved.append(addr_str)
+    return unresolved
+
+
 @contextmanager
 def decompiled(
     program: Any, function: Any, timeout_seconds: int, *,
@@ -1928,10 +2001,13 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             if function is None:
                 if should_synthesize:
                     for cand_addr, cand_hops in ([(trampoline_tail_addr, trampoline_tail_hops)] if trampoline_tail_hops else []) + [(target_addr, None)]:
+                        req_fn_like = strict_auto_synth and not (
+                            exec_ok and _is_confirmed_uncreated_entry(workspace, program, program_id, cand_addr)
+                        )
                         if (synthesized := _synthesize_readonly_function(
                             workspace, api, program, program_id, cand_addr,
                             requested_address=address, max_chars=max_chars, trampoline_hops=cand_hops,
-                            require_function_like=strict_auto_synth,
+                            require_function_like=req_fn_like,
                         )) is not None:
                             return synthesized
                 if force or auto_synthesize is True:
@@ -2082,12 +2158,25 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             return _with_hops(degraded_payload, trampoline_hops)
 
         _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)
+        extra_warnings: dict[str, Any] = {}
+        rendered_text = text
+        if "jumptable" not in text.lower():
+            if unresolved_jumps := _find_unresolved_indirect_jumps(program, function):
+                extra_warnings["warnings"] = ["unresolved_indirect_branch_in_function"]
+                extra_warnings["unresolved_indirect_branches"] = unresolved_jumps
+                warn_hdr = (
+                    "/* WARNING: unresolved_indirect_branch_in_function "
+                    f"({', '.join(unresolved_jumps[:8])}) — indirect branch target was not recovered; "
+                    "pseudocode control flow may be truncated */\n"
+                )
+                if "unresolved_indirect_branch_in_function" not in rendered_text:
+                    rendered_text = warn_hdr + rendered_text
         page = _clip_pseudocode_page(
-            text, offset=offset, max_chars=max_chars,
+            rendered_text, offset=offset, max_chars=max_chars,
             program_id=program_id, address=address,
         )
         return _with_hops(
-            {**identity, **page, "objc_messages_resolved": messages_resolved},
+            {**identity, **page, "objc_messages_resolved": messages_resolved, **extra_warnings},
             trampoline_hops,
         )
 
@@ -2133,7 +2222,15 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             raise ToolInputError("depth 必须在 1 到 5 之间")
 
         api = workspace.get(program_id)
-        function = _function(api, address)
+        try:
+            function = _function(api, address)
+        except ToolInputError as exc:
+            if "地址未包含在函数中" in str(exc):
+                raise ToolInputError(
+                    f"{exc}；若目标为未定义函数的裸代码区或内存转储，可改用 "
+                    f"inspect(kind='call_sites', target='{address}', args={{'scope': 'range', 'end_address': ...}}) 扫描区间调用点"
+                ) from None
+            raise
         program = _safe_call(api, "getCurrentProgram")
         pyghidra_mod = getattr(getattr(workspace, "runtime", None), "pyghidra", None)
         cg_monitor = _safe_call(pyghidra_mod, "task_monitor", 30) if pyghidra_mod is not None else None
@@ -2154,17 +2251,18 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             callers, callers_truncated, callees, callees_truncated = _extract_java_call_graph_lists(
                 java_cg, eff_dir=eff_dir, eff_depth=eff_depth, limit=limit
             )
-            if eff_dir in {"both", "callers"} and not callers:
-                has_sidecar_xrefs = False
-                if (xc := _open_xref_cache(workspace, program_id)) is not None:
-                    has_sidecar_xrefs = True
-                    _safe_call(xc, "close")
-                elif _safe_call(workspace, "get_existing_memory_mirror", program_id) is not None:
-                    has_sidecar_xrefs = True
-                if has_sidecar_xrefs:
-                    callers, callers_truncated = _collect_callers_enhanced(
-                        api, program, workspace, program_id, function, max_depth=eff_depth, limit=limit
-                    )
+            if eff_dir in {"both", "callers"} and (
+                not callers
+                or bool(_safe_call(function, "isExternal"))
+                or _is_island_or_thunk_fn(program, function)
+            ):
+                py_callers, py_trunc = _collect_callers_enhanced(
+                    api, program, workspace, program_id, function, max_depth=eff_depth, limit=limit
+                )
+                callers, overflow = _merge_call_graph_neighbors(
+                    callers, py_callers, eff_depth=eff_depth, limit=limit
+                )
+                callers_truncated = callers_truncated or py_trunc or overflow
         else:
             if eff_dir in {"both", "callers"}:
                 callers, callers_truncated = _collect_callers_enhanced(

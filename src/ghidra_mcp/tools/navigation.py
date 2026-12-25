@@ -963,6 +963,83 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         existing_ready_index(workspace, pid, domain="functions") is not None or _call(workspace, "load_seed_catalog", pid) is not None
     )
 
+    def _lookup_enclosing_unassigned_context(
+        program_id: str, program: Any, api: Any, resolved: Any
+    ) -> dict[str, object]:
+        addr_int = _parse_addr_offset(resolved)
+        if addr_int is None:
+            return {}
+        extra: dict[str, object] = {}
+        seed_entry_int: int | None = None
+        seed_end_int: int | None = None
+        if (catalog := _call(workspace, "load_seed_catalog", program_id)) is not None:
+            if (seed := _call(catalog, "lookup_enclosing", addr_int)) is not None:
+                seed_entry_int = int(seed.entry)
+                raw_end = getattr(seed, "end", None)
+                seed_end_int = int(raw_end) if raw_end is not None else None
+                extra["enclosing_seed"] = {
+                    "name": str(getattr(seed, "name", "") or f"FUN_{seed_entry_int:x}"),
+                    "entry_point": f"0x{seed_entry_int:x}",
+                    "end": f"0x{seed_end_int:x}" if seed_end_int is not None else None,
+                    "source": str(getattr(seed, "source", "") or "seed_catalog"),
+                    "offset_from_entry": addr_int - seed_entry_int,
+                }
+        if (fm := _call(program, "getFunctionManager")) is not None:
+            cand_fn = None
+            if (rev_it := _call(fm, "getFunctions", resolved, False)) is not None:
+                try:
+                    cand_fn = next(islice(rev_it, 1), None)
+                except TypeError:
+                    cand_fn = None
+            elif (fwd_it := _call(fm, "getFunctions", True)) is not None:
+                try:
+                    bounded_fwd = list(islice(fwd_it, 4096))
+                except TypeError:
+                    bounded_fwd = []
+                for item in bounded_fwd:
+                    ep_off = _parse_addr_offset(_call(item, "getEntryPoint"))
+                    if ep_off is not None and ep_off <= addr_int:
+                        cand_fn = item
+                    elif ep_off is not None and ep_off > addr_int:
+                        break
+            if cand_fn is not None:
+                body = _call(cand_fn, "getBody")
+                entry_off = _parse_addr_offset(_call(cand_fn, "getEntryPoint"))
+                min_off = _parse_addr_offset(_call(body, "getMinAddress")) if body is not None else None
+                if min_off is None:
+                    min_off = entry_off
+                max_off = _parse_addr_offset(_call(body, "getMaxAddress")) if body is not None else None
+                if min_off is not None and max_off is not None and min_off <= addr_int <= max_off:
+                    base_off = entry_off if entry_off is not None else min_off
+                    extra["enclosing_function_span"] = {
+                        **_function_json(cand_fn),
+                        "min_address": f"0x{min_off:x}",
+                        "max_address": f"0x{max_off:x}",
+                        "offset_from_entry": addr_int - base_off,
+                        "span_source": "ghidra_body_minmax",
+                    }
+            if "enclosing_function_span" not in extra and seed_entry_int is not None:
+                seed_addr = _call(api, "toAddr", f"0x{seed_entry_int:x}") or _call(api, "toAddr", f"{seed_entry_int:x}")
+                seed_fn = (
+                    (_call(fm, "getFunctionAt", seed_addr) or _call(fm, "getFunctionContaining", seed_addr))
+                    if seed_addr is not None
+                    else None
+                )
+                if seed_fn is not None:
+                    eff_max = (
+                        (seed_end_int - 1)
+                        if (seed_end_int is not None and seed_end_int > seed_entry_int)
+                        else addr_int
+                    )
+                    extra["enclosing_function_span"] = {
+                        **_function_json(seed_fn),
+                        "min_address": f"0x{seed_entry_int:x}",
+                        "max_address": f"0x{eff_max:x}",
+                        "offset_from_entry": addr_int - seed_entry_int,
+                        "span_source": "seed_catalog",
+                    }
+        return extra
+
     def function_get(program_id: str, address: str) -> dict[str, object]:
         api = workspace.get(program_id)
         program = _call(api, "getCurrentProgram")
@@ -987,6 +1064,8 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             }
             if mem_info is not None:
                 payload["memory"] = mem_info
+            if res_kind == "unassigned":
+                payload.update(_lookup_enclosing_unassigned_context(program_id, program, api, resolved))
             return payload
 
         req_off = _parse_addr_offset(resolved)

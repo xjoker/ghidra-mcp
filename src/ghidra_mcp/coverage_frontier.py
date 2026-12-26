@@ -578,6 +578,7 @@ class FrontierEdge:
     downstream_functions: tuple[int, ...] = ()
     env_blocks: tuple[EnvBlockEvent, ...] = ()
     code_hex: str | None = None
+    reachability_truncated: bool = False
 
     @property
     def is_env_blocked(self) -> bool:
@@ -595,6 +596,7 @@ class FrontierEdge:
             "downstream_functions": [format_offset(f) for f in self.downstream_functions],
             "env_blocked": self.is_env_blocked,
             "env_blocks": [e.to_dict() for e in self.env_blocks],
+            "reachability_truncated": self.reachability_truncated,
         }
 
 
@@ -735,6 +737,7 @@ class CoverageFrontierReport:
     env_blocks: tuple[EnvBlockEvent, ...] = ()
     unidbg_telemetry: dict[str, Any] = field(default_factory=dict)
     budget_exhausted: bool = False
+    reachability_truncated: bool = False
     elapsed_ms: float = 0.0
     error: str | None = None
 
@@ -755,6 +758,7 @@ class CoverageFrontierReport:
                 "confirmed_flips": sum(1 for a in self.solve_attempts if a.replay_confirmed),
                 "env_block_count": len(self.env_blocks),
                 "budget_exhausted": self.budget_exhausted,
+                "reachability_truncated": self.reachability_truncated,
                 "elapsed_ms": round(self.elapsed_ms, 2),
             },
             "function_classifications": [
@@ -947,8 +951,8 @@ class _UnhitReachabilityIndex:
         self._bounded_mode = False
         self._truncated = False
         self._decoded_cache: dict[int, tuple[int, ...]] = {0: ()}
-        self._lazy_func_cache: dict[int, tuple[int, ...]] = {}
-        self._lazy_block_cache: dict[int, tuple[int, ...]] = {}
+        self._lazy_func_cache: dict[int, tuple[tuple[int, ...], bool]] = {}
+        self._lazy_block_cache: dict[int, tuple[tuple[int, ...], bool]] = {}
         self._real_unhit_funcs: list[int] = []
         self._real_func_idx: dict[int, int] = {}
         self._func_node_to_scc: dict[int, int] = {}
@@ -1120,10 +1124,11 @@ class _UnhitReachabilityIndex:
             self._decoded_cache[mask] = decoded
         return decoded
 
-    def _bounded_downstream_from_funcs(self, seed_funcs: Iterable[int]) -> tuple[int, ...]:
+    def _bounded_downstream_from_funcs(self, seed_funcs: Iterable[int]) -> tuple[tuple[int, ...], bool]:
         limit = self._max_downstream_per_frontier
         real_found: list[int] = []
         visited: set[int] = set()
+        truncated = False
         queue: deque[int] = deque(sorted(f for f in seed_funcs if f not in self._hit_functions))
         while queue:
             cur = queue.popleft()
@@ -1132,6 +1137,7 @@ class _UnhitReachabilityIndex:
             visited.add(cur)
             if cur in self._static_map.functions:
                 if len(real_found) >= limit:
+                    truncated = True
                     self._truncated = True
                     break
                 real_found.append(cur)
@@ -1139,35 +1145,44 @@ class _UnhitReachabilityIndex:
                 if nxt not in visited and nxt not in self._hit_functions:
                     queue.append(nxt)
         real_found.sort()
-        return tuple(real_found)
+        return tuple(real_found), truncated
 
-    def downstream_from_func(self, fn_off: int) -> tuple[int, ...]:
+    def downstream_from_func_with_truncation(self, fn_off: int) -> tuple[tuple[int, ...], bool]:
         if fn_off in self._hit_functions:
-            return ()
+            return (), False
         if not self._bounded_mode:
             scc_id = self._func_node_to_scc.get(fn_off)
             if scc_id is not None:
-                return self.decode_mask(self._func_scc_masks[scc_id])
-            return _downstream_unhit_functions_from_funcs(
-                self._static_map, (fn_off,), self._hit_functions, self._call_adj
+                return self.decode_mask(self._func_scc_masks[scc_id]), False
+            return (
+                _downstream_unhit_functions_from_funcs(
+                    self._static_map, (fn_off,), self._hit_functions, self._call_adj
+                ),
+                False,
             )
         cached = self._lazy_func_cache.get(fn_off)
         if cached is not None:
             return cached
-        res = self._bounded_downstream_from_funcs((fn_off,))
+        res, truncated = self._bounded_downstream_from_funcs((fn_off,))
         if len(self._lazy_func_cache) < _MAX_LAZY_REACHABILITY_CACHE:
-            self._lazy_func_cache[fn_off] = res
-        return res
+            self._lazy_func_cache[fn_off] = (res, truncated)
+        return res, truncated
 
-    def downstream_from_block(self, start_block: int) -> tuple[int, ...]:
+    def downstream_from_func(self, fn_off: int) -> tuple[int, ...]:
+        return self.downstream_from_func_with_truncation(fn_off)[0]
+
+    def downstream_from_block_with_truncation(self, start_block: int) -> tuple[tuple[int, ...], bool]:
         if start_block in self._hit_blocks:
-            return ()
+            return (), False
         if not self._bounded_mode:
             scc_id = self._block_node_to_scc.get(start_block)
             if scc_id is not None:
-                return self.decode_mask(self._block_scc_masks[scc_id])
-            return _downstream_unhit_functions_from_block(
-                self._static_map, start_block, self._hit_blocks, self._hit_functions, self._call_adj
+                return self.decode_mask(self._block_scc_masks[scc_id]), False
+            return (
+                _downstream_unhit_functions_from_block(
+                    self._static_map, start_block, self._hit_blocks, self._hit_functions, self._call_adj
+                ),
+                False,
             )
         cached = self._lazy_block_cache.get(start_block)
         if cached is not None:
@@ -1176,10 +1191,15 @@ class _UnhitReachabilityIndex:
         seen_blocks: set[int] = set()
         bqueue: deque[int] = deque([start_block])
         block_visit_cap = self._max_downstream_per_frontier * 8
-        while bqueue and len(seen_blocks) < block_visit_cap:
+        block_truncated = False
+        while bqueue:
             boff = bqueue.popleft()
             if boff in seen_blocks or boff in self._hit_blocks:
                 continue
+            if len(seen_blocks) >= block_visit_cap:
+                block_truncated = True
+                self._truncated = True
+                break
             seen_blocks.add(boff)
             blk = self._static_map.blocks.get(boff)
             if blk is None:
@@ -1194,12 +1214,14 @@ class _UnhitReachabilityIndex:
             for succ in blk.successors:
                 if succ not in seen_blocks and succ not in self._hit_blocks:
                     bqueue.append(succ)
-        if bqueue:
-            self._truncated = True
-        res = self._bounded_downstream_from_funcs(seed_funcs)
+        res, func_truncated = self._bounded_downstream_from_funcs(seed_funcs)
+        truncated = block_truncated or func_truncated
         if len(self._lazy_block_cache) < _MAX_LAZY_REACHABILITY_CACHE:
-            self._lazy_block_cache[start_block] = res
-        return res
+            self._lazy_block_cache[start_block] = (res, truncated)
+        return res, truncated
+
+    def downstream_from_block(self, start_block: int) -> tuple[int, ...]:
+        return self.downstream_from_block_with_truncation(start_block)[0]
 
 
 def _downstream_unhit_functions_from_block(
@@ -1333,7 +1355,7 @@ def extract_frontiers(
                 continue
             succ_blk = static_map.blocks.get(succ_off)
             target_fn = succ_blk.function_offset if succ_blk is not None else blk.function_offset
-            downstream = reach_index.downstream_from_block(succ_off)
+            downstream, is_truncated = reach_index.downstream_from_block_with_truncation(succ_off)
             fid = f"branch:{format_offset(blk_off)}->{format_offset(succ_off)}"
             frontiers_by_id[fid] = FrontierEdge(
                 frontier_id=fid,
@@ -1346,12 +1368,13 @@ def extract_frontiers(
                 downstream_functions=downstream,
                 env_blocks=blk_events,
                 code_hex=blk.code_hex,
+                reachability_truncated=is_truncated,
             )
 
         for callee_off in blk.callees:
             if callee_off in hit_functions:
                 continue
-            downstream = reach_index.downstream_from_func(callee_off)
+            downstream, is_truncated = reach_index.downstream_from_func_with_truncation(callee_off)
             fid = f"callsite:{format_offset(blk_off)}->{format_offset(callee_off)}"
             frontiers_by_id[fid] = FrontierEdge(
                 frontier_id=fid,
@@ -1364,6 +1387,7 @@ def extract_frontiers(
                 downstream_functions=downstream,
                 env_blocks=blk_events,
                 code_hex=blk.code_hex,
+                reachability_truncated=is_truncated,
             )
 
     # 2. Coarse function-level callsite frontiers (when fn.callees are not attributed to a block)
@@ -1386,7 +1410,7 @@ def extract_frontiers(
         for callee_off in fn.callees:
             if callee_off in block_callees or callee_off in hit_functions:
                 continue
-            downstream = reach_index.downstream_from_func(callee_off)
+            downstream, is_truncated = reach_index.downstream_from_func_with_truncation(callee_off)
             fid = f"callsite:{format_offset(src_blk_off)}->{format_offset(callee_off)}"
             if fid in frontiers_by_id:
                 continue
@@ -1401,6 +1425,7 @@ def extract_frontiers(
                 downstream_functions=downstream,
                 env_blocks=fn_events,
                 code_hex=rep_block.code_hex if rep_block is not None else None,
+                reachability_truncated=is_truncated,
             )
 
     # Sort deterministically: non-env-blocked first, then more downstream impact, then address order.
@@ -1473,6 +1498,7 @@ def classify_functions(
     dynamic_call_edges: Iterable[tuple[int, int]] = (),
     trigger_witnesses: Mapping[int, dict[str, Any]] | None = None,
     budget_was_exhausted: bool = False,
+    reachability_truncated: bool = False,
 ) -> tuple[dict[int, FunctionClassification], dict[str, int]]:
     """Exhaustively partition every function in ``static_map`` into the 6 states."""
     _, initial_hit_funcs, initial_func_blocks = map_hit_blocks_and_functions(static_map, initial_hit_blocks)
@@ -1496,6 +1522,24 @@ def classify_functions(
     attempts_by_frontier: dict[str, list[SymExecSolveAttempt]] = {}
     for attempt in solve_attempts:
         attempts_by_frontier.setdefault(attempt.frontier_id, []).append(attempt)
+
+    def _frontier_proved_unsat(f: FrontierEdge) -> bool:
+        return (not f.is_env_blocked) and any(
+            a.solver_status == "unsat" for a in attempts_by_frontier.get(f.frontier_id, ())
+        )
+
+    # If any frontier's bounded downstream reachability BFS was truncated and that frontier
+    # was NOT proved unsat, downstream attribution is incomplete: an unhit function could still
+    # be reachable through the truncated frontier, so we MUST NOT emit proved unsat_opaque
+    # (or proved env_blocked when a truncated non-env-blocked frontier remains unproved).
+    has_unproved_truncated_frontier = reachability_truncated or any(
+        f.reachability_truncated and not _frontier_proved_unsat(f)
+        for f in frontiers
+    )
+    has_unproved_truncated_normal_frontier = reachability_truncated or any(
+        f.reachability_truncated and not f.is_env_blocked and not _frontier_proved_unsat(f)
+        for f in frontiers
+    )
 
     # Index frontiers affecting each unhit function
     func_frontiers: dict[int, list[FrontierEdge]] = {}
@@ -1563,7 +1607,11 @@ def classify_functions(
                 [*(ev for f in env_frontiers for ev in f.env_blocks), *direct_env_map.get(fn_off, ())]
             )
 
-            if attributed_env and (not normal_frontiers or normal_unsat):
+            if (
+                attributed_env
+                and not has_unproved_truncated_normal_frontier
+                and (not normal_frontiers or normal_unsat)
+            ):
                 cls_item = FunctionClassification(
                     offset=fn_off,
                     name=fn.name,
@@ -1574,7 +1622,7 @@ def classify_functions(
                     frontier_ids=rel_frontier_ids,
                     reason="downstream_of_env_block",
                 )
-            elif normal_unsat:
+            elif normal_unsat and not has_unproved_truncated_frontier:
                 cls_item = FunctionClassification(
                     offset=fn_off,
                     name=fn.name,
@@ -1586,7 +1634,13 @@ def classify_functions(
                 )
             else:
                 reason = "budget_or_solver_limit_reached"
-                if any(
+                if (normal_unsat and has_unproved_truncated_frontier) or (
+                    attributed_env
+                    and (not normal_frontiers or normal_unsat)
+                    and has_unproved_truncated_normal_frontier
+                ):
+                    reason = "reachability_truncated"
+                elif any(
                     a.replay_attempted and not a.replay_confirmed
                     for f in normal_frontiers
                     for a in attempts_by_frontier.get(f.frontier_id, ())
@@ -2217,13 +2271,14 @@ async def run_coverage_frontier_probe(
     final_hits = initial_hits | confirmed_replay_hits
     dedup_env = _dedup_env_blocks(all_env_blocks)
 
-    def _finalize_graph() -> tuple[list[FrontierEdge], dict[int, FunctionClassification], dict[str, int]]:
+    def _finalize_graph() -> tuple[list[FrontierEdge], dict[int, FunctionClassification], dict[str, int], bool]:
         f_list = extract_frontiers(
             static_map,
             final_hits,
             env_blocks=dedup_env,
             dynamic_call_edges=dyn_edges,
         )
+        reach_truncated = any(f.reachability_truncated for f in f_list)
         cls_map, summary = classify_functions(
             static_map,
             initial_hit_blocks=initial_hits,
@@ -2234,10 +2289,11 @@ async def run_coverage_frontier_probe(
             dynamic_call_edges=dyn_edges,
             trigger_witnesses=trigger_witnesses,
             budget_was_exhausted=budget_exhausted,
+            reachability_truncated=reach_truncated,
         )
-        return f_list, cls_map, summary
+        return f_list, cls_map, summary, reach_truncated
 
-    final_frontiers, classifications, counts = await asyncio.to_thread(_finalize_graph)
+    final_frontiers, classifications, counts, reach_truncated = await asyncio.to_thread(_finalize_graph)
     return CoverageFrontierReport(
         ok=stage1_ok,
         status=stage1_status,
@@ -2251,6 +2307,7 @@ async def run_coverage_frontier_probe(
         env_blocks=dedup_env,
         unidbg_telemetry=telemetry,
         budget_exhausted=budget_exhausted,
+        reachability_truncated=reach_truncated,
         elapsed_ms=(clock() - start_ts) * 1000.0,
         error=stage1_err,
     )

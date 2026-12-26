@@ -13,6 +13,7 @@ from . import __version__
 
 _SSE_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
 _SSE_FIELD_NAMES = frozenset({"data", "event", "id", "retry"})
+_SSE_EXTENSION_FIELD_RE = re.compile(r"^[^\s:\"'{\[\]}\x00-\x1f][^:\"'{\[\]}\x00-\x1f]*$")
 
 DEFAULT_FACADE_TOOLS = frozenset({
     "workspace",
@@ -37,23 +38,57 @@ def _is_notification_frame(frame: dict[str, Any]) -> bool:
     )
 
 
-def _is_sse_stream(text: str) -> bool:
-    """Return True when the first non-empty line is a WHATWG SSE comment or field."""
+def _is_sse_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
 
-    for line in _SSE_LINE_SPLIT_RE.split(text):
-        if not line:
-            continue
-        if line.startswith(":"):
-            return True
-        return line.partition(":")[0] in _SSE_FIELD_NAMES
+
+def _is_json_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+def _is_sse_line(line: str) -> bool:
+    """Return True when a non-empty line is a valid WHATWG §9.2.6 comment or field line."""
+
+    if line.startswith(":"):
+        return True
+    if ":" in line:
+        field = line.split(":", 1)[0]
+        return field in _SSE_FIELD_NAMES or bool(_SSE_EXTENSION_FIELD_RE.match(field))
+    return line in _SSE_FIELD_NAMES
+
+
+def _is_sse_stream(text: str) -> bool:
+    """Return True when the body is a WHATWG §9.2.6 SSE stream (including extension fields)."""
+
+    stripped = text.lstrip()
+    if not stripped or stripped[0] in ("{", "[", '"'):
+        return False
+    non_empty = [line for line in _SSE_LINE_SPLIT_RE.split(text) if line]
+    if not non_empty:
+        return False
+    first = non_empty[0]
+    if _is_sse_line(first):
+        return True
+    if first not in ("true", "false", "null") and any(_is_sse_line(ln) for ln in non_empty[1:]):
+        return True
     return False
 
 
 def _parse_sse_events(text: str) -> list[tuple[str, str]]:
-    """Parse a WHATWG SSE stream into ``(event_type, joined_data)`` frames."""
+    """Parse a WHATWG §9.2.6 SSE stream into ``(event_type, joined_data)`` frames.
 
-    lines = _SSE_LINE_SPLIT_RE.split(text)
-    if text.endswith(("\r\n", "\n", "\r")):
+    Events are dispatched strictly on blank lines; any trailing unterminated event at EOF
+    is discarded per WHATWG HTML Living Standard §9.2.6.
+    """
+
+    body = text[1:] if text.startswith("\ufeff") else text
+    lines = _SSE_LINE_SPLIT_RE.split(body)
+    if body.endswith(("\r\n", "\n", "\r")):
         lines.pop()
 
     events: list[tuple[str, str]] = []
@@ -86,20 +121,25 @@ def _parse_sse_events(text: str) -> list[tuple[str, str]]:
         elif field == "event":
             event_type = value
 
-    _dispatch()
     return events
 
 
 def _parse_rpc_payload(
-    raw_text: str, *, expected_id: int | str | None = None
+    raw_text: str,
+    *,
+    expected_id: int | str | None = None,
+    content_type: str | None = None,
 ) -> dict[str, Any]:
-    """Parse JSON or WHATWG SSE RPC body, skipping notifications and matching request id."""
+    """Parse JSON or WHATWG §9.2.6 SSE RPC body, skipping notifications and matching request id."""
 
     body = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
     if not body.strip():
         raise GhidraMCPClientError("ghidra-mcp 返回了空响应")
 
-    if _is_sse_stream(body):
+    is_sse = _is_sse_content_type(content_type) or (
+        not _is_json_content_type(content_type) and _is_sse_stream(body)
+    )
+    if is_sse:
         null_id_error: dict[str, Any] | None = None
         for event_type, payload_text in _parse_sse_events(body):
             if event_type != "message" or not payload_text.strip():
@@ -257,7 +297,11 @@ class GhidraMCPClient:
                     f"ghidra-mcp initialize 失败（HTTP {resp.status_code}）：{resp.text[:300]}"
                 )
             if resp.text.strip():
-                init_rpc = _parse_rpc_payload(resp.text, expected_id=init_id)
+                init_rpc = _parse_rpc_payload(
+                    resp.text,
+                    expected_id=init_id,
+                    content_type=resp.headers.get("content-type"),
+                )
                 if "error" in init_rpc:
                     raise GhidraMCPClientError(
                         f"ghidra-mcp initialize RPC 错误：{init_rpc['error']}"
@@ -319,7 +363,11 @@ class GhidraMCPClient:
                     f"调用 {label} 失败（HTTP {resp.status_code}）：{resp.text[:300]}"
                 )
             try:
-                return _parse_rpc_payload(resp.text, expected_id=req_id)
+                return _parse_rpc_payload(
+                    resp.text,
+                    expected_id=req_id,
+                    content_type=resp.headers.get("content-type"),
+                )
             except (GhidraMCPClientError, ValueError):
                 if attempt == 0:
                     expired_sid = sid

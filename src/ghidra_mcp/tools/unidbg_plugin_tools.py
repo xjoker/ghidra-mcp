@@ -11,6 +11,7 @@ import math
 import re
 import struct
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1591,6 +1592,17 @@ async def _resolve_program_image_base_async(
                 resolved_pid = str(_call_restorable(res_fn, pid))
             except Exception:
                 pass
+        if active_exec is None and hasattr(workspace, "runtime"):
+            return 0
+        rel = getattr(program_locks, "release_read", None)
+        released = False
+
+        def _release_once() -> None:
+            nonlocal released
+            if not released and callable(rel):
+                released = True
+                rel(resolved_pid)
+
         acquired = False
         try:
             if callable(acq_async := getattr(program_locks, "acquire_read_async", None)):
@@ -1599,14 +1611,51 @@ async def _resolve_program_image_base_async(
             elif callable(acq_sync := getattr(program_locks, "acquire_read", None)):
                 await asyncio.to_thread(acq_sync, resolved_pid)
                 acquired = True
-            if active_exec is not None and callable(getattr(active_exec, "run", None)):
-                return await active_exec.run(_read_live_program_image_base, workspace, pid)
-            return await asyncio.to_thread(_read_live_program_image_base, workspace, pid)
         except Exception:
             return 0
-        finally:
-            if acquired and callable(rel := getattr(program_locks, "release_read", None)):
-                rel(resolved_pid)
+
+        def _guarded_read() -> int:
+            delegated = (
+                program_locks.delegated_turn(resolved_pid, is_read=True)
+                if callable(getattr(program_locks, "delegated_turn", None))
+                else nullcontext()
+            )
+            with delegated:
+                return _read_live_program_image_base(workspace, pid)
+
+        if active_exec is not None and callable(getattr(active_exec, "submit", None)):
+            try:
+                future = active_exec.submit(_guarded_read)
+            except Exception:
+                if acquired:
+                    _release_once()
+                return 0
+            except BaseException:
+                if acquired:
+                    _release_once()
+                raise
+            if acquired:
+                future.add_done_callback(lambda _fut: _release_once())
+            try:
+                return await asyncio.wrap_future(future)
+            except Exception:
+                return 0
+
+        def _guarded_read_and_release() -> int:
+            try:
+                return _guarded_read()
+            finally:
+                if acquired:
+                    _release_once()
+
+        try:
+            if active_exec is not None and callable(getattr(active_exec, "run", None)):
+                return await active_exec.run(_guarded_read_and_release)
+            return await asyncio.to_thread(_guarded_read_and_release)
+        except Exception:
+            if acquired:
+                _release_once()
+            return 0
 
     if active_exec is not None and callable(getattr(active_exec, "run", None)):
         try:

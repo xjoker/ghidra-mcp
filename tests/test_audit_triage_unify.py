@@ -603,6 +603,7 @@ async def _run_sse_keepalive_test() -> None:
         "event: message",
         'data: {"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"result":{"ok":true,"items":[42]}}}}',
         "",
+        "",
     ])
     parsed = _parse_rpc_payload(sse_stream, expected_id=2)
     assert parsed["id"] == 2

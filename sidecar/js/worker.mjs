@@ -71,7 +71,7 @@ export function executeWithHardTimeout(action, payload) {
 
     child.once("message", (r) => finish(r || { kind: "internal_error", data: "empty child reply" }));
     child.once("error", (e) => finish({ kind: "internal_error", data: `worker child spawn error: ${e.message}` }));
-    child.once("exit", (c, s) => finish({ kind: "internal_error", data: `worker child exited unexpectedly (code=${c}, signal=${s})` }));
+    child.once("exit", (c, s) => finish({ kind: "worker_crash", data: `worker child exited unexpectedly (code=${c}, signal=${s})` }));
     try {
       child.send({ action, payload });
     } catch (err) {
@@ -169,6 +169,14 @@ export function createWorkerServer({ useChildProcess = true } = {}) {
       if (outcome.kind === "timeout") {
         log(`hard-killed timed-out action='${parsed.action}' after ${elapsed_ms}ms`);
         return sendErr(res, 200, "timeout", `js_timeout (exceeded ${outcome.data}ms)`, { elapsed_ms });
+      }
+      if (outcome.kind === "worker_crash") {
+        log(`worker child crashed executing action='${parsed.action}': ${outcome.data}`);
+        return sendErr(res, 500, "worker_crash", `js worker child crashed: ${outcome.data}`, {
+          worker_crashed: true,
+          sample_crash: true,
+          elapsed_ms,
+        });
       }
       if (outcome.kind !== "ok") {
         log(`error executing action='${parsed.action}': ${outcome.data}`);

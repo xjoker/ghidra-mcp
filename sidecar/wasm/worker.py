@@ -114,9 +114,9 @@ def _execute_with_hard_timeout(action: str, payload: dict[str, Any]) -> tuple[st
         if parent_conn.poll(wall_limit_s):
             try:
                 kind, data = parent_conn.recv()
-            except EOFError:
+            except (EOFError, OSError):
                 proc.join(timeout=1.0)
-                return "internal_error", f"worker child exited unexpectedly (exitcode={proc.exitcode})"
+                return "worker_crash", f"worker child exited unexpectedly (exitcode={proc.exitcode})"
             proc.join(timeout=1.0)
             return kind, data
         proc.kill()
@@ -244,6 +244,19 @@ class WasmRequestHandler(http.server.BaseHTTPRequestHandler):
                 _error_response(
                     "timeout",
                     f"wasm_timeout (exceeded {data}ms)",
+                    elapsed_ms=elapsed_ms,
+                ),
+            )
+            return
+        if kind == "worker_crash":
+            _log(f"worker child crashed executing action={action!r}: {data}")
+            self._send_json(
+                500,
+                _error_response(
+                    "worker_crash",
+                    f"wasm worker child crashed: {data}",
+                    worker_crashed=True,
+                    sample_crash=True,
                     elapsed_ms=elapsed_ms,
                 ),
             )

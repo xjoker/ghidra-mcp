@@ -487,11 +487,19 @@ def _quarantine_input_key(payload: Mapping[str, Any]) -> str:
 
 
 def _is_worker_crash_payload(payload: Mapping[str, Any]) -> bool:
-    if payload.get("worker_crashed") is True:
+    if payload.get("worker_crashed") is True or payload.get("sample_crash") is True:
         return True
     for key in ("status", "error_type", "error_code", "fault_kind"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip().lower() in _WORKER_CRASH_STATUSES:
+            return True
+    err = payload.get("error")
+    if isinstance(err, str):
+        low_err = err.strip().lower()
+        if (
+            "worker child exited unexpectedly" in low_err
+            or "worker child crashed" in low_err
+        ):
             return True
     return False
 
@@ -1141,6 +1149,24 @@ class BaseUdsWorkerPool:
                     if retries_left > 0:
                         retries_left -= 1
                         continue
+                    break
+                err_body = _safe_json_dict(response)
+                if response.status_code == 500 and _is_worker_crash_payload(err_body):
+                    _LOGGER.warning(
+                        "%s worker %s 子进程因样本异常退出（HTTP 500）: %s",
+                        self.display_name, slot.worker_id, err_body.get("error") or err_body.get("status"),
+                    )
+                    crash_reason = str(
+                        err_body.get("status") or err_body.get("error_type") or "worker_crash"
+                    )
+                    _record_quarantine_crash_once(reason=crash_reason)
+                    with self._lock:
+                        slot.jobs_failed += 1
+                    last_error = self.worker_error_cls(
+                        f"{self.display_name} worker 执行样本时子进程崩溃（HTTP 500）"
+                    )
+                    # Confirmed subprocess/sample crash: record once, do NOT replay onto a second worker,
+                    # and do NOT trip healthy workers' circuit breakers.
                     break
                 self._mark_slot_failure(slot, exclude)
                 _LOGGER.warning("%s worker %s 返回 HTTP %d", self.display_name, slot.worker_id, response.status_code)

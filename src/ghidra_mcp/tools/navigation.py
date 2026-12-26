@@ -99,9 +99,11 @@ def _is_program_busy(workspace: Any, program_id: str) -> bool:
     return any(callable(fn := getattr(workspace, a, None)) and fn(program_id) for a in ("is_analyzing", "is_program_busy"))
 
 def _assert_not_busy_for_fallback(workspace: Any, program_id: str) -> None:
+    from ..server import in_busy_bypass
+
     if callable(ensure_idle := getattr(workspace, "ensure_idle", None)):
         ensure_idle(program_id)
-    if _is_program_busy(workspace, program_id):
+    if in_busy_bypass() or _is_program_busy(workspace, program_id):
         raise ProgramBusyError("program_busy：程序正在分析中，所请求内存范围不在 mmap 镜像内，禁止无锁回退到 Ghidra")
 
 def _sandbox_budget_state() -> tuple[float | None, bool]:
@@ -792,6 +794,10 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
         result: dict[str, object] = {"address": resolved_text, "length": len(data), "hex": data.hex(), **(uninit_meta or {})}
         if resolve_fixups and (start_va := _parse_addr_offset(resolved_text)) is not None:
+            from ..server import in_busy_bypass
+
+            if in_busy_bypass():
+                raise ProgramBusyError("program_busy：resolve_fixups=True 需要访问 Ghidra 程序对象，禁止在免锁通道中执行")
             try:
                 fx_api = workspace.get(program_id)
                 fx_ctx = _chained_fixup_context(workspace, program_id, fx_api, fx_api.getCurrentProgram(), mirror)
@@ -841,15 +847,24 @@ def register_navigation_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         return result
 
     def _memory_read_can_bypass_busy(bound_args: dict[str, Any]) -> bool:
+        if bool(bound_args.get("resolve_fixups", False)):
+            return False
         pid = bound_args.get("program_id")
         if not (isinstance(pid, str) and callable(chk := getattr(workspace, "has_existing_memory_mirror", None)) and bool(chk(pid))):
             return False
         if not callable(get_mir := getattr(workspace, "get_existing_memory_mirror", None)):
-            return True
+            return False
+        if bound_args.get("unit_size", 8) not in {1, 2, 4, 8} or bound_args.get("byte_order", "little") not in {"little", "big"}:
+            return False
         addr, length = bound_args.get("address"), bound_args.get("length", 64)
+        max_len = 4096 if bool(bound_args.get("interpret", False)) else 1_048_576
         return (
-            (mir := get_mir(pid)) is not None and isinstance(addr, str) and isinstance(length, int)
-            and 1 <= length <= 1_048_576 and memory_cache.read_bytes_from_mirror(mir, addr, length) is not None
+            (mir := get_mir(pid)) is not None
+            and isinstance(addr, str)
+            and not isinstance(length, bool)
+            and isinstance(length, int)
+            and 1 <= length <= max_len
+            and memory_cache.read_bytes_from_mirror(mir, addr, length) is not None
         )
 
     memory_read._can_bypass_program_busy = _memory_read_can_bypass_busy  # type: ignore[attr-defined]

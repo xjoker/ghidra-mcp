@@ -10,8 +10,10 @@
 # force-killed (exit code 137 / SIGKILL), backup aborts rather than archiving potentially
 # corrupted databases. When the container was running beforehand, it is started again on
 # exit. restore extracts into a staging directory on the same volume with
-# --no-same-owner --no-same-permissions, swaps atomically, and only restarts the
-# container if the restore succeeded and the container was previously running.
+# --no-same-owner --no-same-permissions, performs a two-phase manifest-tracked cutover
+# (moving existing entries to backup first, then installing staged entries, with
+# phase-aware rollback on failure), and only restarts the container if the restore
+# succeeded and the container was previously running.
 set -eu
 
 usage() {
@@ -59,11 +61,16 @@ restore)
 			mnt=$1
 			arc="/backup/$2"
 			staging="$mnt/.restore_staging_$$"
-			old="$mnt/.restore_backup_$$"
-			rm -rf "$staging" "$old"
-			mkdir -p "$staging" "$old"
+			old="$mnt/.restore_old_$$"
+			state="$mnt/.restore_state_$$"
+			moved_manifest="$state/phase1_moved.list"
+			installed_manifest="$state/phase2_installed.list"
+			rm -rf "$staging" "$old" "$state"
+			mkdir -p "$staging" "$old" "$state"
+			: > "$moved_manifest"
+			: > "$installed_manifest"
 			if ! (tar -tzf "$arc" >/dev/null && tar -C "$staging" -xzf "$arc" --no-same-owner --no-same-permissions); then
-				rm -rf "$staging" "$old"
+				rm -rf "$staging" "$old" "$state"
 				exit 1
 			fi
 			chmod -R u-s,g-s "$staging" 2>/dev/null || true
@@ -71,33 +78,71 @@ restore)
 				chown -R ghidra-mcp:ghidra-mcp "$staging"
 			fi
 			rollback() {
-				for item in "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?*; do
-					[ -e "$item" ] || [ -L "$item" ] || continue
-					[ "$item" = "$staging" ] || [ "$item" = "$old" ] && continue
-					rm -rf "$item"
-				done
-				for prev in "$old"/* "$old"/.[!.]* "$old"/..?*; do
-					[ -e "$prev" ] || [ -L "$prev" ] || continue
-					mv "$prev" "$mnt"/
-				done
-				rm -rf "$staging" "$old"
+				rb_phase=$1
+				rb_err=0
+				if [ "$rb_phase" = "phase2" ] && [ -f "$installed_manifest" ]; then
+					while IFS= read -r installed_name || [ -n "$installed_name" ]; do
+						[ -n "$installed_name" ] || continue
+						target="$mnt/$installed_name"
+						if [ -e "$target" ] || [ -L "$target" ]; then
+							if ! rm -rf "$target"; then
+								echo "rollback error: failed to remove newly installed item $target" >&2
+								rb_err=1
+							fi
+						fi
+					done < "$installed_manifest"
+				fi
+				if [ -f "$moved_manifest" ]; then
+					while IFS= read -r moved_name || [ -n "$moved_name" ]; do
+						[ -n "$moved_name" ] || continue
+						src="$old/$moved_name"
+						dst="$mnt/$moved_name"
+						if [ -e "$src" ] || [ -L "$src" ]; then
+							if [ -e "$dst" ] || [ -L "$dst" ]; then
+								echo "rollback error: destination $dst already exists; keeping backup at $src" >&2
+								rb_err=1
+							elif ! mv "$src" "$dst"; then
+								echo "rollback error: failed to restore $src to $dst" >&2
+								rb_err=1
+							fi
+						fi
+					done < "$moved_manifest"
+				fi
+				if [ "$rb_err" -eq 0 ]; then
+					rm -rf "$staging" "$old" "$state"
+				else
+					echo "rollback incomplete: preserving backup=$old staging=$staging manifests=$state for manual recovery" >&2
+				fi
 			}
+			# Phase 1: move existing volume entries into $old, recording each moved item.
 			for item in "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?*; do
 				[ -e "$item" ] || [ -L "$item" ] || continue
-				[ "$item" = "$staging" ] || [ "$item" = "$old" ] && continue
-				if ! mv "$item" "$old"/; then
-					rollback
+				[ "$item" = "$staging" ] || [ "$item" = "$old" ] || [ "$item" = "$state" ] && continue
+				base=${item##*/}
+				if ! mv "$item" "$old/$base"; then
+					echo "restore error: phase 1 backup failed while moving $base" >&2
+					rollback phase1
 					exit 1
 				fi
+				printf "%s\n" "$base" >> "$moved_manifest"
 			done
+			# Phase 2: install staged archive entries into $mnt, recording each installed item.
 			for next in "$staging"/* "$staging"/.[!.]* "$staging"/..?*; do
 				[ -e "$next" ] || [ -L "$next" ] || continue
-				if ! mv "$next" "$mnt"/; then
-					rollback
+				base=${next##*/}
+				if [ "$mnt/$base" = "$staging" ] || [ "$mnt/$base" = "$old" ] || [ "$mnt/$base" = "$state" ]; then
+					echo "restore error: archive contains reserved restore path $base" >&2
+					rollback phase2
 					exit 1
 				fi
+				if ! mv "$next" "$mnt/$base"; then
+					echo "restore error: phase 2 install failed while moving $base" >&2
+					rollback phase2
+					exit 1
+				fi
+				printf "%s\n" "$base" >> "$installed_manifest"
 			done
-			rm -rf "$staging" "$old"
+			rm -rf "$staging" "$old" "$state"
 		' \
 		sh "$mount" "$name"
 	if [ "$was_running" = "true" ]; then

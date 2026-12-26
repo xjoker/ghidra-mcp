@@ -147,34 +147,83 @@ def _extract_snapshot_python(program_id: str, program: Any, *, max_functions: in
         features.append(FunctionFeature(address, name, canonicalize_name(name), max(0, size), norm_hash, callees, callers, strings, imports, signature))
     return ProgramDiffSnapshot(program_id, tuple(features))
 
+def _resolve_diff_locks_and_executor(workspace: Any, program_locks: Any | None) -> tuple[Any | None, Any | None]:
+    from .server import current_ghidra_executor, current_program_locks
+
+    eff_locks = (
+        program_locks
+        if program_locks is not None
+        else (
+            getattr(workspace, "_program_locks", None)
+            or getattr(workspace, "_eviction_program_locks", None)
+            or current_program_locks()
+        )
+    )
+    eff_executor = current_ghidra_executor() or getattr(workspace, "_tool_executor", None)
+    return eff_locks, eff_executor
+
+
 def extract_snapshot(workspace: Any, program_id: str, *, program_locks: Any | None = None, max_functions: int = MAX_SNAPSHOT_FUNCTIONS) -> ProgramDiffSnapshot:
+    from .server import run_in_ghidra_executor
+
     if not program_id or not str(program_id).strip():
         raise ToolInputError("program_id 不能为空")
-    exporter, tmp_tsv_path, snapshot = None, None, None
-    with suppress(Exception):
-        import jpype
-        if jpype.isJVMStarted():
-            exporter = jpype.JClass("ghidra.mcp.FastDiffSnapshotExporter")
-    lock_ctx = hold_read(program_id) if callable(hold_read := getattr(program_locks, "hold_read", None)) else nullcontext()
+    eff_locks, eff_executor = _resolve_diff_locks_and_executor(workspace, program_locks)
+    reuse_turn = eff_locks is not None and (
+        (callable(has_turn := getattr(eff_locks, "has_current_thread_turn", None)) and bool(has_turn(program_id, is_read=True)))
+        or (callable(can_reuse := getattr(eff_locks, "can_reuse_delegated_turn", None)) and bool(can_reuse(program_id, is_read=True)))
+    )
+    lock_ctx = (
+        nullcontext()
+        if (eff_locks is None or reuse_turn or not callable(hold_read := getattr(eff_locks, "hold_read", None)))
+        else hold_read(program_id)
+    )
+    tmp_tsv_path: Path | None = None
+    snapshot: ProgramDiffSnapshot | None = None
+    guard = getattr(workspace, "_program_guard", None)
     try:
         with lock_ctx:
-            api = workspace.get(program_id)
-            program = gp() if callable(gp := getattr(api, "getCurrentProgram", None)) else api
-            if exporter is not None:
-                try:
-                    import jpype
-                    fd, tmp_name = tempfile.mkstemp(prefix="ghidra-diff-", suffix=".tsv")
-                    os.close(fd)
-                    tmp_tsv_path = Path(tmp_name)
-                    if int(exporter.exportSnapshot(program, jpype.JClass("java.io.File")(str(tmp_tsv_path)), None)) < 0:
-                        tmp_tsv_path.unlink(missing_ok=True)
-                        tmp_tsv_path = None
-                except Exception:
-                    if tmp_tsv_path is not None:
-                        tmp_tsv_path.unlink(missing_ok=True)
-                        tmp_tsv_path = None
-            if tmp_tsv_path is None:
-                snapshot = _extract_snapshot_python(program_id, program, max_functions=max_functions)
+            if callable(guard):
+                guard(program_id)
+
+            def _extract_on_jvm() -> tuple[Path | None, ProgramDiffSnapshot | None]:
+                delegated = (
+                    eff_locks.delegated_turn(program_id, is_read=True)
+                    if (eff_locks is not None and hasattr(eff_locks, "delegated_turn"))
+                    else nullcontext()
+                )
+                with delegated:
+                    exporter = None
+                    with suppress(Exception):
+                        import jpype
+
+                        if jpype.isJVMStarted():
+                            exporter = jpype.JClass("ghidra.mcp.FastDiffSnapshotExporter")
+                    api = workspace.get(program_id)
+                    program = gp() if callable(gp := getattr(api, "getCurrentProgram", None)) else api
+                    local_tsv: Path | None = None
+                    if exporter is not None:
+                        try:
+                            import jpype
+
+                            fd, tmp_name = tempfile.mkstemp(prefix="ghidra-diff-", suffix=".tsv")
+                            os.close(fd)
+                            local_tsv = Path(tmp_name)
+                            if int(exporter.exportSnapshot(program, jpype.JClass("java.io.File")(str(local_tsv)), None)) < 0:
+                                local_tsv.unlink(missing_ok=True)
+                                local_tsv = None
+                        except Exception:
+                            if local_tsv is not None:
+                                local_tsv.unlink(missing_ok=True)
+                                local_tsv = None
+                    if local_tsv is None:
+                        return None, _extract_snapshot_python(program_id, program, max_functions=max_functions)
+                    return local_tsv, None
+
+            if eff_executor is not None and callable(run_sync := getattr(eff_executor, "run_sync", None)):
+                tmp_tsv_path, snapshot = run_sync(_extract_on_jvm)
+            else:
+                tmp_tsv_path, snapshot = run_in_ghidra_executor(_extract_on_jvm)
         if snapshot is None and tmp_tsv_path is not None:
             snapshot = _parse_snapshot_tsv(program_id, tmp_tsv_path)
     finally:
@@ -357,10 +406,19 @@ def diff_programs(workspace: Any, old_program_id: str, new_program_id: str, *, p
         raise ToolInputError("program_id 不能为空")
     if not new_program_id or not str(new_program_id).strip():
         raise ToolInputError("compare_program_id 不能为空")
-    if str(old_program_id).strip() == str(new_program_id).strip():
+    old_clean, new_clean = str(old_program_id).strip(), str(new_program_id).strip()
+    if old_clean == new_clean:
         raise ToolInputError("program_id 与 compare_program_id 不能相同")
+    resolver = getattr(workspace, "resolve_program_id", None)
+    resolved_old = str(resolver(old_clean)) if callable(resolver) else old_clean
+    resolved_new = str(resolver(new_clean)) if callable(resolver) else new_clean
+    if resolved_old == resolved_new:
+        raise ToolInputError("program_id 与 compare_program_id 不能相同")
+    snapshots: dict[str, ProgramDiffSnapshot] = {}
+    for pid in sorted((resolved_old, resolved_new)):
+        snapshots[pid] = extract_snapshot(workspace, pid, program_locks=program_locks, max_functions=max_functions)
     return diff_snapshots(
-        extract_snapshot(workspace, old_program_id, program_locks=program_locks, max_functions=max_functions),
-        extract_snapshot(workspace, new_program_id, program_locks=program_locks, max_functions=max_functions),
+        snapshots[resolved_old],
+        snapshots[resolved_new],
         include_unchanged=include_unchanged, limit=limit, offset=offset,
     )

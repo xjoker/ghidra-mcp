@@ -46,6 +46,8 @@ def register_diff_tools(
             offset=int(offset),
         )
 
+    program_diff._orchestrates_own_locks = True  # type: ignore[attr-defined]
+
     registry.register(
         ToolDefinition(
             name="program_diff",

@@ -1,11 +1,13 @@
 """函数、符号和注释的事务写工具。"""
 
 import base64
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field
 import re
 import threading
 from typing import Any
 import uuid
+import weakref
 
 from ghidra_mcp.tools._address import parse_address as _address
 
@@ -31,8 +33,23 @@ _DEOBF_NOTE_PREFIX = "[deobf] logical CFG edge -> "
 _DEOBF_MAX_RUN_INSNS = 4096
 _MAX_BATCH_FUNCTION_CREATE = 4096
 _DEFERRED_SAVE_LOCK = threading.Lock()
-_DEFERRED_SAVE_TIMERS: dict[tuple[int, str], tuple[threading.Timer, Any, bool]] = {}
 _DEFERRED_SAVE_DEBOUNCE_SECONDS = 0.25
+
+
+@dataclass(slots=True)
+class _PendingDeferredSave:
+    timer: threading.Timer
+    workspace_getter: Any
+    program_id: str
+    preserve_search_index: bool
+    executor: Any | None = None
+    program_locks: Any | None = None
+    cancelled: bool = False
+    done_event: threading.Event = field(default_factory=threading.Event)
+
+
+_DEFERRED_SAVE_TIMERS: dict[tuple[int, str], _PendingDeferredSave] = {}
+_IN_FLIGHT_DEFERRED_SAVES: dict[tuple[int, str], _PendingDeferredSave] = {}
 _REC_COMPUTED_JUMP, _REC_LOGICAL_NOTE, _REC_DISASSEMBLY, _REC_BODY_EXPANSION = (
     "COMPUTED_JUMP", "LOGICAL_NOTE", "DISASSEMBLY", "BODY_EXPANSION",
 )
@@ -118,51 +135,247 @@ def _save_program(workspace: Any, program_id: str, **kwargs: Any) -> None:
         workspace.save(program_id)
 
 
+def _canonical_deferred_pid(workspace: Any, program_id: str) -> str:
+    resolver = getattr(workspace, "resolve_program_id", None)
+    if callable(resolver):
+        try:
+            return str(resolver(program_id, include_restorable=False))
+        except TypeError:
+            try:
+                return str(resolver(program_id))
+            except Exception:
+                return str(program_id)
+        except Exception:
+            return str(program_id)
+    return str(program_id)
+
+
+def _make_workspace_getter(workspace: Any) -> Any:
+    try:
+        ref = weakref.ref(workspace)
+        return ref
+    except TypeError:
+        return lambda: workspace
+
+
+def _capture_save_gate(workspace: Any) -> tuple[Any | None, Any | None]:
+    from ..server import current_ghidra_executor, current_program_locks
+
+    executor = getattr(workspace, "_tool_executor", None) or current_ghidra_executor()
+    locks = (
+        getattr(workspace, "_program_locks", None)
+        or getattr(workspace, "_eviction_program_locks", None)
+        or current_program_locks()
+    )
+    return executor, locks
+
+
+def _execute_managed_save(
+    ws: Any,
+    pid: str,
+    *,
+    preserve_search_index: bool,
+    executor: Any | None,
+    program_locks: Any | None,
+    is_cancelled: Any | None = None,
+) -> bool:
+    from ..server import ExecutorClosedError
+
+    if callable(is_cancelled) and is_cancelled():
+        return False
+    if callable(contains := getattr(ws, "contains", None)) and not contains(pid):
+        return False
+    reuse_turn = program_locks is not None and (
+        (callable(has_turn := getattr(program_locks, "has_current_thread_turn", None)) and bool(has_turn(pid, is_read=False)))
+        or (callable(can_reuse := getattr(program_locks, "can_reuse_delegated_turn", None)) and bool(can_reuse(pid, is_read=False)))
+    )
+    lock_ctx = (
+        nullcontext()
+        if (program_locks is None or reuse_turn or not callable(hold := getattr(program_locks, "hold", None)))
+        else hold(pid)
+    )
+    saved = False
+    with lock_ctx:
+        if callable(is_cancelled) and is_cancelled():
+            return False
+        if callable(contains := getattr(ws, "contains", None)) and not contains(pid):
+            return False
+
+        def _do_save() -> None:
+            nonlocal saved
+            if callable(is_cancelled) and is_cancelled():
+                return
+            if callable(contains_inner := getattr(ws, "contains", None)) and not contains_inner(pid):
+                return
+            delegated = (
+                program_locks.delegated_turn(pid, is_read=False)
+                if (program_locks is not None and not reuse_turn and hasattr(program_locks, "delegated_turn"))
+                else nullcontext()
+            )
+            with delegated:
+                _save_program(ws, pid, preserve_search_index=preserve_search_index, preserve_memory_mirror=True)
+                saved = True
+
+        in_worker = executor is not None and callable(iw := getattr(executor, "in_worker_thread", None)) and bool(iw())
+        if (
+            executor is not None
+            and not in_worker
+            and not getattr(executor, "_closing", False)
+            and callable(run_sync := getattr(executor, "run_sync", None))
+        ):
+            try:
+                run_sync(_do_save)
+            except ExecutorClosedError:
+                return False
+        else:
+            _do_save()
+    return saved
+
+
 def _cancel_deferred_save(workspace: Any, program_id: str) -> bool:
-    key = (id(workspace), program_id)
+    pid = _canonical_deferred_pid(workspace, program_id)
+    key = (id(workspace), pid)
     with _DEFERRED_SAVE_LOCK:
         prev = _DEFERRED_SAVE_TIMERS.pop(key, None)
+        inflight = _IN_FLIGHT_DEFERRED_SAVES.get(key)
+        if prev is not None:
+            prev.cancelled = True
+        if inflight is not None:
+            inflight.cancelled = True
     if prev is not None:
-        prev[0].cancel()
-        return prev[2]
+        prev.timer.cancel()
+        prev.done_event.set()
+        return prev.preserve_search_index
     return True
+
+
+def cancel_deferred_saves(workspace: Any, program_id: str | None = None, *, wait_in_flight: bool = False) -> int:
+    target_pid = _canonical_deferred_pid(workspace, program_id) if program_id is not None else None
+    ws_id = id(workspace)
+    with _DEFERRED_SAVE_LOCK:
+        keys = [k for k in _DEFERRED_SAVE_TIMERS if k[0] == ws_id and (target_pid is None or k[1] == target_pid)]
+        popped = [_DEFERRED_SAVE_TIMERS.pop(k) for k in keys]
+        for entry in popped:
+            entry.cancelled = True
+        inflight = [
+            e for k, e in _IN_FLIGHT_DEFERRED_SAVES.items()
+            if k[0] == ws_id and (target_pid is None or k[1] == target_pid)
+        ]
+        for entry in inflight:
+            entry.cancelled = True
+    for entry in popped:
+        entry.timer.cancel()
+        entry.done_event.set()
+    if wait_in_flight:
+        cur_thread = threading.current_thread()
+        for entry in inflight:
+            if entry.timer is not cur_thread:
+                entry.done_event.wait(timeout=2.0)
+    return len(popped)
 
 
 def _schedule_deferred_save(
     workspace: Any, program_id: str, *, preserve_search_index: bool, delay: float = _DEFERRED_SAVE_DEBOUNCE_SECONDS
 ) -> None:
-    key = (id(workspace), program_id)
+    pid = _canonical_deferred_pid(workspace, program_id)
+    key = (id(workspace), pid)
+    sched_executor, sched_locks = _capture_save_gate(workspace)
+    ws_getter = _make_workspace_getter(workspace)
     with _DEFERRED_SAVE_LOCK:
         prev = _DEFERRED_SAVE_TIMERS.pop(key, None)
-        eff_preserve = (prev[2] if prev is not None else True) and preserve_search_index
+        eff_preserve = (prev.preserve_search_index if prev is not None else True) and preserve_search_index
         if prev is not None:
-            prev[0].cancel()
+            prev.cancelled = True
+            prev.timer.cancel()
+            prev.done_event.set()
+        if (inflight := _IN_FLIGHT_DEFERRED_SAVES.get(key)) is not None:
+            inflight.cancelled = True
+
+        entry_box: list[_PendingDeferredSave] = []
 
         def _flush() -> None:
+            if not entry_box:
+                return
+            entry = entry_box[0]
             with _DEFERRED_SAVE_LOCK:
                 cur = _DEFERRED_SAVE_TIMERS.get(key)
-                if cur is None or cur[0] is not timer:
+                if cur is not entry or entry.cancelled:
+                    entry.done_event.set()
+                    return
+                if entry.executor is not None and getattr(entry.executor, "_closing", False):
+                    # Leave entry pending so workspace.close_all() finalizer flushes it on the JVM worker.
+                    entry.done_event.set()
                     return
                 _DEFERRED_SAVE_TIMERS.pop(key, None)
+                _IN_FLIGHT_DEFERRED_SAVES[key] = entry
             try:
-                _save_program(workspace, program_id, preserve_search_index=eff_preserve, preserve_memory_mirror=True)
+                ws = entry.workspace_getter()
+                if ws is None:
+                    return
+                eff_exec = entry.executor or getattr(ws, "_tool_executor", None)
+                eff_locks = (
+                    entry.program_locks
+                    or getattr(ws, "_program_locks", None)
+                    or getattr(ws, "_eviction_program_locks", None)
+                )
+                _execute_managed_save(
+                    ws,
+                    entry.program_id,
+                    preserve_search_index=entry.preserve_search_index,
+                    executor=eff_exec,
+                    program_locks=eff_locks,
+                    is_cancelled=lambda: entry.cancelled,
+                )
             except Exception:
                 pass
+            finally:
+                with _DEFERRED_SAVE_LOCK:
+                    if _IN_FLIGHT_DEFERRED_SAVES.get(key) is entry:
+                        _IN_FLIGHT_DEFERRED_SAVES.pop(key, None)
+                entry.done_event.set()
 
         timer = threading.Timer(max(0.01, float(delay)), _flush)
         timer.daemon = True
-        _DEFERRED_SAVE_TIMERS[key] = (timer, workspace, eff_preserve)
+        timer.name = f"ghidra-mcp-deferred-save-{pid[:8]}"
+        entry = _PendingDeferredSave(
+            timer=timer,
+            workspace_getter=ws_getter,
+            program_id=pid,
+            preserve_search_index=eff_preserve,
+            executor=sched_executor,
+            program_locks=sched_locks,
+        )
+        entry_box.append(entry)
+        _DEFERRED_SAVE_TIMERS[key] = entry
         timer.start()
 
 
 def flush_deferred_saves(workspace: Any, program_id: str | None = None) -> int:
+    target_pid = _canonical_deferred_pid(workspace, program_id) if program_id is not None else None
+    ws_id = id(workspace)
     with _DEFERRED_SAVE_LOCK:
-        keys = [k for k in _DEFERRED_SAVE_TIMERS if k[0] == id(workspace) and (program_id is None or k[1] == program_id)]
-        items = [(k[1], _DEFERRED_SAVE_TIMERS.pop(k)) for k in keys]
+        keys = [k for k in _DEFERRED_SAVE_TIMERS if k[0] == ws_id and (target_pid is None or k[1] == target_pid)]
+        items = [_DEFERRED_SAVE_TIMERS.pop(k) for k in keys]
+        for entry in items:
+            entry.cancelled = True
     flushed = 0
-    for pid, (timer, ws, eff_preserve) in items:
-        timer.cancel()
-        _save_program(ws, pid, preserve_search_index=eff_preserve, preserve_memory_mirror=True)
+    for entry in items:
+        entry.timer.cancel()
+        entry.done_event.set()
+        ws = entry.workspace_getter() or workspace
+        eff_exec = entry.executor or getattr(ws, "_tool_executor", None)
+        eff_locks = (
+            entry.program_locks
+            or getattr(ws, "_program_locks", None)
+            or getattr(ws, "_eviction_program_locks", None)
+        )
+        _execute_managed_save(
+            ws,
+            entry.program_id,
+            preserve_search_index=entry.preserve_search_index,
+            executor=eff_exec,
+            program_locks=eff_locks,
+        )
         flushed += 1
     return flushed
 
@@ -1347,7 +1560,31 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         journal = get_patch_journal(workspace)
         journal.ensure_no_unresolved_pending(program_id)
         if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
-            return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
+            already_in_db = bool(resolved_patches or resolved_natives)
+            for patch_chk in resolved_patches:
+                blk_chk = memory.getBlock(patch_chk["start_addr"])
+                if blk_chk is None or not _block_flags(blk_chk)[0]:
+                    already_in_db = False
+                    break
+                try:
+                    if _read_memory_bytes(api, memory, patch_chk["start_addr"], len(patch_chk["data"])) != patch_chk["data"]:
+                        already_in_db = False
+                        break
+                except Exception:
+                    already_in_db = False
+                    break
+            if already_in_db:
+                for nat_chk in resolved_natives:
+                    blk_nat = memory.getBlock(nat_chk["fn_addr"])
+                    if blk_nat is None or not all(_block_flags(blk_nat)):
+                        continue
+                    fn_chk = api.getFunctionAt(nat_chk["fn_addr"])
+                    if fn_chk is None or str(fn_chk.getName()) != nat_chk["clean_name"]:
+                        already_in_db = False
+                        break
+            if already_in_db:
+                return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
+            journal.mark_reverted(program_id, str(existing_op["op_id"]))
 
         memory_patches_recorded: list[dict[str, Any]] = []
         renamed_symbols_recorded: list[dict[str, Any]] = []

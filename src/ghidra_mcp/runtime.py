@@ -1066,6 +1066,11 @@ class ProgramWorkspace:
         self._max_open_programs = max(0, limits.max_open_programs if max_open_programs is None else int(max_open_programs))
         self._program_idle_seconds = max(0.0, float(limits.program_idle_seconds if program_idle_seconds is None else program_idle_seconds))
         self._eviction_program_locks, self._is_analysis_active = program_locks, is_analysis_active
+        self._tool_executor: Any | None = None
+        self._control_executor: Any | None = None
+        self._program_locks: ProgramLocks | None = program_locks
+        self._program_guard: Callable[[str], None] | None = None
+        self._program_reaper_lifecycle_lock = threading.Lock()
         self._program_evictions, self._program_reaper_stop, self._program_reaper = 0, threading.Event(), None
         self._decompiler_pool = GlobalDecompilerPool(max_total=limits.decompiler_pool_max, idle_seconds=limits.decompiler_idle_seconds, max_uses=limits.decompiler_max_uses)
         self._decompiler_pool.start_reaper()
@@ -1080,6 +1085,7 @@ class ProgramWorkspace:
         self._objc_pending_programs: set[str] = set()
         self._objc_resolved_entries: dict[str, set[str]] = {}
         self._seed_catalogs: dict[str, Any] = {}
+        self._program_image_bases: dict[str, int | None] = {}
         self._program_analysis_profiles: dict[str, str | None] = {}
         self._materialized_seed_entries: dict[str, set[int]] = {}
         self._objc_build_locks: dict[str, RLock] = {}
@@ -1101,6 +1107,27 @@ class ProgramWorkspace:
 
     def set_eviction_guards(self, *, program_locks: ProgramLocks | None = None, is_analysis_active: Callable[[str], bool] | None = None) -> None:
         self._eviction_program_locks, self._is_analysis_active = program_locks, is_analysis_active
+        if program_locks is not None:
+            self._program_locks = program_locks
+
+    def bind_execution_gate(
+        self,
+        *,
+        executor: Any | None = None,
+        control_executor: Any | None = None,
+        program_locks: ProgramLocks | None = None,
+        program_guard: Callable[[str], None] | None = None,
+    ) -> None:
+        if executor is not None:
+            self._tool_executor = executor
+        if control_executor is not None:
+            self._control_executor = control_executor
+        if program_locks is not None:
+            self._program_locks = program_locks
+            if self._eviction_program_locks is None:
+                self._eviction_program_locks = program_locks
+        if program_guard is not None:
+            self._program_guard = program_guard
 
     def set_file_store(self, file_store: Any | None) -> None:
         self._file_store = file_store
@@ -1125,19 +1152,27 @@ class ProgramWorkspace:
         return removed
 
     def _start_program_reaper(self, *, interval_seconds: float | None = None) -> None:
-        with self._lock:
-            if self._program_reaper is not None and self._program_reaper.is_alive():
-                return
-            self._program_reaper_stop.clear()
+        with self._program_reaper_lifecycle_lock:
+            with self._lock:
+                existing = self._program_reaper
+                existing_stop = self._program_reaper_stop
+            if existing is not None and existing.is_alive():
+                if existing_stop.is_set() and existing is not threading.current_thread():
+                    existing.join(timeout=1.0)
+                if existing.is_alive():
+                    return
+            stop_event = threading.Event()
             interval = min(60.0, max(5.0, self._program_idle_seconds / 4.0)) if interval_seconds is None else max(0.05, float(interval_seconds))
 
-            def _loop() -> None:
+            def _loop(local_stop: threading.Event = stop_event) -> None:
                 try:
                     ensure_context_class_loader()
                 except Exception:
                     pass
                 try:
-                    while not self._program_reaper_stop.wait(interval):
+                    while not local_stop.wait(interval):
+                        if local_stop.is_set():
+                            break
                         try:
                             self.reap_idle_programs()
                         except Exception:
@@ -1148,17 +1183,25 @@ class ProgramWorkspace:
                     except Exception:
                         pass
 
-            self._program_reaper = threading.Thread(target=_loop, name="ghidra-mcp-program-reaper", daemon=True)
-            self._program_reaper.start()
+            reaper = threading.Thread(target=_loop, name="ghidra-mcp-program-reaper", daemon=True)
+            with self._lock:
+                self._program_reaper_stop = stop_event
+                self._program_reaper = reaper
+            reaper.start()
 
     def _stop_program_reaper(self, *, timeout: float = 5.0) -> None:
-        if (stop_event := getattr(self, "_program_reaper_stop", None)) is not None:
-            stop_event.set()
-        with self._lock:
-            reaper = getattr(self, "_program_reaper", None)
-            self._program_reaper = None
-        if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
-            reaper.join(timeout=max(0.0, float(timeout)))
+        lifelock = getattr(self, "_program_reaper_lifecycle_lock", None)
+        with (lifelock if lifelock is not None else self._lock):
+            with self._lock:
+                reaper = getattr(self, "_program_reaper", None)
+                stop_event = getattr(self, "_program_reaper_stop", None)
+            if stop_event is not None:
+                stop_event.set()
+            if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
+                reaper.join(timeout=max(0.0, float(timeout)))
+            with self._lock:
+                if getattr(self, "_program_reaper", None) is reaper and (reaper is None or not reaper.is_alive()):
+                    self._program_reaper = None
 
     def _is_analysis_running(self, program_id: str) -> bool:
         if (check := self._is_analysis_active) is None:
@@ -1310,10 +1353,11 @@ class ProgramWorkspace:
         fat_arch: str | None, source: dict[str, object] | None, name: str,
         *, force_prewarm: bool = False, materialize_mirror: bool = False,
     ) -> tuple[Any | None, bool]:
+        current_program = _program_of(api)
         with self._lock:
             self._programs[program_id] = _ProgramRecord(binary, context, api, project_key, fat_arch, source, name=name)
             self._explicitly_closed.discard(program_id)
-        current_program = _program_of(api)
+            self._program_image_bases[program_id] = _program_image_base_int(current_program)
         should_prewarm = force_prewarm
         if current_program is not None:
             self._refresh_objc_pending_state(program_id, current_program)
@@ -1639,10 +1683,12 @@ class ProgramWorkspace:
 
     def _clear_program_state_locked(self, program_id: str) -> None:
         self._objc_pending_programs.discard(program_id)
-        for tbl in (self._objc_resolved_entries, self._seed_catalogs, self._program_analysis_profiles, self._materialized_seed_entries):
+        for tbl in (self._objc_resolved_entries, self._seed_catalogs, self._program_image_bases, self._program_analysis_profiles, self._materialized_seed_entries):
             tbl.pop(program_id, None)
 
     def close(self, program_id: str, *, evict: bool = False) -> None:
+        from .tools import writes as _writes_mod
+
         resolved_id = self._resolve_open_id(program_id)
         with self._lock:
             try:
@@ -1655,6 +1701,8 @@ class ProgramWorkspace:
                     if evict:
                         return
                     raise WorkspaceError(f"程序会话不存在：{program_id}")
+            _writes_mod.flush_deferred_saves(self, resolved_id)
+            _writes_mod.cancel_deferred_saves(self, resolved_id, wait_in_flight=True)
             self._invoke_prewarm_cancel(resolved_id)
             self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
             if getattr(_program_of(rec.api), "isChanged", lambda: True)():
@@ -1710,7 +1758,7 @@ class ProgramWorkspace:
             self.close(resolved_id)
 
         loc_text, project_name = project_key
-        removed_paths, freed_bytes = [], 0
+        removed_paths, project_failed_paths, freed_bytes = [], [], 0
         with self._project_locks.hold("/".join(project_key)):
             if self._is_analysis_running(resolved_id):
                 raise ToolInputError(f"程序 {program_id} 正在进行自动分析，无法删除；请先调用 analysis_cancel 取消分析并等待终态后再删除")
@@ -1718,14 +1766,30 @@ class ProgramWorkspace:
                 still_open = resolved_id in self._programs or any(i.project_key == project_key for i in self._programs.values())
             if still_open:
                 raise ToolInputError("程序会话仍处于打开状态，请先 program(action='close') 或传 force=True 强制删除")
+            from .tools import writes as _writes_mod
+
+            _writes_mod.cancel_deferred_saves(self, resolved_id, wait_in_flight=True)
             self._invoke_prewarm_cancel(resolved_id)
             self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
             search_index.bump_program_generation(resolved_id)
             if loc_text and loc_text != "None" and _valid_project_name(project_name, allow_dot_prefix=False) and (loc := Path(loc_text)).is_dir():
+                session_name = f"{project_name}.mcp_session.json"
                 exact = {f"{project_name}{s}" for s in (".gpr", ".rep", ".lock", ".lock~", ".mcp_session.json")}
                 prefix = f"{project_name}.mcp_"
-                for entry in sorted(loc.iterdir(), key=lambda p: p.name):
-                    if entry.name.startswith(".") or (entry.name not in exact and not entry.name.startswith(prefix)):
+                candidates = [
+                    e for e in sorted(loc.iterdir(), key=lambda p: p.name)
+                    if not e.name.startswith(".") and (e.name in exact or e.name.startswith(prefix))
+                ]
+                # Delete sidecars/locks first, then .rep/.gpr, and .mcp_session.json last so failed
+                # project deletion keeps the restorable manifest and patch journal recoverable.
+                candidates.sort(
+                    key=lambda p: (
+                        2 if p.name == session_name else (1 if p.name in {f"{project_name}.rep", f"{project_name}.gpr"} else 0),
+                        p.name,
+                    )
+                )
+                for entry in candidates:
+                    if project_failed_paths and entry.name == session_name:
                         continue
                     size = self._measure_path_bytes(entry)
                     try:
@@ -1734,12 +1798,26 @@ class ProgramWorkspace:
                         continue
                     except OSError:
                         _LOGGER.warning("删除程序 %s 的磁盘产物 %s 失败", resolved_id, entry.name, exc_info=True)
+                        project_failed_paths.append(entry.name)
                         continue
                     removed_paths.append(entry.name)
                     freed_bytes += size
-            from .patch_journal import delete_program_journal
+            if project_failed_paths:
+                return {
+                    "ok": False,
+                    "program_id": resolved_id,
+                    "deleted": False,
+                    "partial_failure": True,
+                    "status": "partial_delete_failure",
+                    "error": "删除程序项目文件失败，已保留补丁回滚日志与可恢复现场",
+                    "removed_paths": removed_paths,
+                    "failed_paths": project_failed_paths,
+                    "journal_preserved": True,
+                    "freed_bytes": freed_bytes,
+                }
+            from .patch_journal import delete_program_journal_detailed
 
-            journal_paths, journal_bytes = delete_program_journal(self, resolved_id)
+            journal_paths, journal_bytes, journal_failed_paths = delete_program_journal_detailed(self, resolved_id)
             removed_paths.extend(journal_paths)
             freed_bytes += journal_bytes
             with self._lock:
@@ -1748,6 +1826,19 @@ class ProgramWorkspace:
                 self._search_index_locks.pop(resolved_id, None)
             if record is None:
                 self._invoke_close_hook(resolved_id)
+            if journal_failed_paths:
+                return {
+                    "ok": False,
+                    "program_id": resolved_id,
+                    "deleted": False,
+                    "partial_failure": True,
+                    "status": "partial_delete_failure",
+                    "error": "程序项目文件已删除，但清理补丁日志失败",
+                    "removed_paths": removed_paths,
+                    "failed_paths": journal_failed_paths,
+                    "journal_preserved": True,
+                    "freed_bytes": freed_bytes,
+                }
         return {"program_id": resolved_id, "deleted": True, "removed_paths": removed_paths, "freed_bytes": freed_bytes}
 
     def _refresh_objc_pending_state(self, program_id: str, program: Any) -> None:
@@ -1845,7 +1936,16 @@ class ProgramWorkspace:
         program_id = self._resolve_open_id(program_id)
         self._artifact_cache.clear_prefix(program_id, "decompile:")
         if (decomp_path := self.decompile_cache_path(program_id)) is not None:
-            decompile_cache.invalidate_decompile_cache(decomp_path)
+            try:
+                had_db = (
+                    decomp_path.exists()
+                    or Path(f"{decomp_path}-wal").exists()
+                    or Path(f"{decomp_path}-shm").exists()
+                )
+            except OSError:
+                had_db = True
+            if not decompile_cache.invalidate_decompile_cache(decomp_path) and had_db:
+                decompile_cache.quarantine_decompile_cache(decomp_path)
 
     def memory_mirror_path(self, program_id: str) -> Path | None:
         return self._sidecar_path(program_id, ".mcp_mem.bin")
@@ -1866,10 +1966,16 @@ class ProgramWorkspace:
 
     def _program_image_base_for(self, program_id: str) -> int | None:
         with self._lock:
+            if program_id in self._program_image_bases:
+                return self._program_image_bases[program_id]
             rec = self._programs.get(program_id)
         if rec is None:
             return None
-        return _program_image_base_int(_program_of(rec.api))
+        base = _program_image_base_int(_program_of(rec.api))
+        with self._lock:
+            if program_id in self._programs:
+                self._program_image_bases[program_id] = base
+        return base
 
     def _extract_or_load_seed_catalog(self, program_id: str, binary: Path) -> Any | None:
         if (seed_mod := _import_seed_catalog()) is None:
@@ -1910,10 +2016,21 @@ class ProgramWorkspace:
         return self._cache_seed_catalog(program_id, catalog)
 
     def load_seed_catalog(self, program_id: str) -> Any | None:
+        from .server import in_busy_bypass
+
         program_id = self._resolve_open_id(program_id)
         with self._lock:
             cached, rec = self._seed_catalogs.get(program_id), self._programs.get(program_id)
-        ghidra_base = _program_image_base_int(_program_of(rec.api)) if rec is not None else None
+            has_cached_base = program_id in self._program_image_bases
+            cached_base = self._program_image_bases.get(program_id)
+        if has_cached_base or in_busy_bypass():
+            ghidra_base = cached_base
+        else:
+            ghidra_base = _program_image_base_int(_program_of(rec.api)) if rec is not None else None
+            if rec is not None:
+                with self._lock:
+                    if program_id in self._programs:
+                        self._program_image_bases[program_id] = ghidra_base
         seed_path = self.seed_catalog_path(program_id)
         if cached is not None:
             rebased = _rebase_seed_catalog(cached, ghidra_base)
@@ -2155,7 +2272,11 @@ class ProgramWorkspace:
         self, program_id: str, *, preserve_search_index: bool = False, preserve_memory_mirror: bool = False,
         preserve_decompilers: bool = False, preserve_decompile_cache: bool = False, dispose_decompilers: bool = False,
     ) -> None:
+        from .tools import writes as _writes_mod
+
         program_id = self.resolve_program_id(program_id, include_restorable=True)
+        prev_preserve = _writes_mod._cancel_deferred_save(self, program_id)
+        preserve_search_index = preserve_search_index and prev_preserve
         api = self.get(program_id)
         if dispose_decompilers:
             self._dispose_decompilers(program_id)
@@ -2277,7 +2398,14 @@ class ProgramWorkspace:
             return resolved
 
     def close_all(self) -> None:
+        from .tools import writes as _writes_mod
+
         self._stop_program_reaper()
+        try:
+            _writes_mod.flush_deferred_saves(self)
+        except Exception:
+            _LOGGER.warning("close_all: 刷新延迟保存任务失败", exc_info=True)
+        _writes_mod.cancel_deferred_saves(self, wait_in_flight=True)
         with self._lock:
             program_ids = tuple(self._programs)
         _LOGGER.info("close_all: closing %d open program(s)", len(program_ids))

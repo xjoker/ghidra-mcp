@@ -115,6 +115,8 @@ _PARALLEL_READ_TOOLS = frozenset({
 _EXCLUSIVE_PROGRAM_TOOLS = frozenset({"program_close", "program_delete"})
 _IN_BUSY_BYPASS: contextvars.ContextVar[bool] = contextvars.ContextVar("ghidra_mcp_in_busy_bypass", default=False)
 _CURRENT_GHIDRA_EXECUTOR: contextvars.ContextVar[GhidraToolExecutor | None] = contextvars.ContextVar("ghidra_mcp_current_executor", default=None)
+_CURRENT_PROGRAM_LOCKS: contextvars.ContextVar[ProgramLocks | None] = contextvars.ContextVar("ghidra_mcp_current_program_locks", default=None)
+_CURRENT_CONTROL_EXECUTOR: contextvars.ContextVar[ControlToolExecutor | None] = contextvars.ContextVar("ghidra_mcp_current_control_executor", default=None)
 _CALL_AUDIT_RECORDED: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar("ghidra_mcp_call_audit_recorded", default=None)
 _EXECUTOR_TLS = thread_local()
 _GUARD_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ghidra-mcp-guard")
@@ -469,6 +471,14 @@ def current_ghidra_executor() -> GhidraToolExecutor | None:
     return getattr(_EXECUTOR_TLS, "executor", None) or _CURRENT_GHIDRA_EXECUTOR.get()
 
 
+def current_program_locks() -> ProgramLocks | None:
+    return _CURRENT_PROGRAM_LOCKS.get()
+
+
+def current_control_executor() -> ControlToolExecutor | None:
+    return _CURRENT_CONTROL_EXECUTOR.get()
+
+
 def run_in_ghidra_executor(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     executor = current_ghidra_executor()
     if executor is not None and callable(run_sync := getattr(executor, "run_sync", None)):
@@ -489,7 +499,13 @@ def in_busy_bypass() -> bool:
 
 def _can_bypass_program_busy(tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
     bypass = getattr(tool.handler, "_can_bypass_program_busy", None)
-    return bool(callable(bypass) and bypass(_bind_arguments(tool, args, kwargs, apply_defaults=True)))
+    if not callable(bypass):
+        return False
+    bound = _bind_arguments(tool, args, kwargs, apply_defaults=True)
+    req_write = getattr(tool.handler, "_requires_write_lock", None)
+    if callable(req_write) and req_write(bound):
+        return False
+    return bool(bypass(bound))
 
 
 def _reset_bypass_token(token: contextvars.Token[bool]) -> None:
@@ -514,11 +530,15 @@ async def _run_holding_turn(
     wait_ms, t_run = (monotonic() - t_enter) * 1000.0, monotonic()
 
     def _guarded_call() -> Any:
+        locks_tok = _CURRENT_PROGRAM_LOCKS.set(locks)
         delegated = locks.delegated_turn(program_id, is_read=(mode == "read")) if hasattr(locks, "delegated_turn") else nullcontext()
-        with delegated:
-            if program_guard is not None:
-                program_guard(program_id)
-            return tool.handler(*args, **kwargs)
+        try:
+            with delegated:
+                if program_guard is not None:
+                    program_guard(program_id)
+                return tool.handler(*args, **kwargs)
+        finally:
+            _CURRENT_PROGRAM_LOCKS.reset(locks_tok)
 
     try:
         future = executor.submit(_guarded_call)
@@ -682,6 +702,16 @@ class InternalToolRunner:
         self.circuit_breaker = circuit_breaker or PostUnlockCircuitBreaker()
         self._async_bridge_lock = Lock()
         self._async_bridge_loop: OwnerEventLoop | None = None
+        self._sync_workspace_gate()
+
+    def _sync_workspace_gate(self) -> None:
+        if self._workspace is not None and callable(bind_gate := getattr(self._workspace, "bind_execution_gate", None)):
+            bind_gate(
+                executor=self._executor,
+                control_executor=self._control_executor,
+                program_locks=self._locks,
+                program_guard=self._program_guard,
+            )
 
     def _get_async_bridge_loop(self) -> OwnerEventLoop:
         if self._async_bridge_loop is not None:
@@ -720,6 +750,7 @@ class InternalToolRunner:
         ):
             if (val := kwargs.get(param)) is not None:
                 setattr(self, attr, val)
+        self._sync_workspace_gate()
 
     def _normalize_call_program_id(self, call_kwargs: dict[str, Any]) -> None:
         raw_pid = call_kwargs.get("program_id")
@@ -777,30 +808,50 @@ class InternalToolRunner:
             if inspect.iscoroutinefunction(tool.handler):
                 async def _coro_entry() -> Any:
                     tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+                    ltok = _CURRENT_PROGRAM_LOCKS.set(self._locks) if self._locks is not None else None
+                    ctok = _CURRENT_CONTROL_EXECUTOR.set(self._control_executor) if self._control_executor is not None else None
                     try:
                         return await tool.handler(**call_kwargs)
                     finally:
+                        if ctok is not None:
+                            _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                        if ltok is not None:
+                            _CURRENT_PROGRAM_LOCKS.reset(ltok)
                         if tok is not None:
                             _CURRENT_GHIDRA_EXECUTOR.reset(tok)
 
                 return self._await_in_sync_bridge(_coro_entry())
             if use_executor and self._executor is not None and not self._executor.in_worker_thread():
                 def _worker_entry() -> Any:
+                    ltok = _CURRENT_PROGRAM_LOCKS.set(self._locks) if self._locks is not None else None
+                    ctok = _CURRENT_CONTROL_EXECUTOR.set(self._control_executor) if self._control_executor is not None else None
                     delegated = (
                         self._locks.delegated_turn(held_program_id, is_read=held_is_read)
                         if (held_program_id is not None and self._locks is not None and hasattr(self._locks, "delegated_turn"))
                         else nullcontext()
                     )
-                    with delegated:
-                        return tool.handler(**call_kwargs)
+                    try:
+                        with delegated:
+                            return tool.handler(**call_kwargs)
+                    finally:
+                        if ctok is not None:
+                            _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                        if ltok is not None:
+                            _CURRENT_PROGRAM_LOCKS.reset(ltok)
 
                 raw_out = self._executor.run_sync(_worker_entry)
                 return self._await_in_sync_bridge(raw_out) if inspect.isawaitable(raw_out) else raw_out
             tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+            ltok = _CURRENT_PROGRAM_LOCKS.set(self._locks) if self._locks is not None else None
+            ctok = _CURRENT_CONTROL_EXECUTOR.set(self._control_executor) if self._control_executor is not None else None
             try:
                 raw_out = _on_worker(partial(tool.handler, **call_kwargs))()
                 return self._await_in_sync_bridge(raw_out) if inspect.isawaitable(raw_out) else raw_out
             finally:
+                if ctok is not None:
+                    _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                if ltok is not None:
+                    _CURRENT_PROGRAM_LOCKS.reset(ltok)
                 if tok is not None:
                     _CURRENT_GHIDRA_EXECUTOR.reset(tok)
 
@@ -821,16 +872,22 @@ class InternalToolRunner:
                     if not _can_bypass_program_busy(tool, (), call_kwargs):
                         raise
                     bypass = True
+            ran_bypass = False
             if bypass or _can_bypass_program_busy(tool, (), call_kwargs):
                 record_lock_wait_ms(0.0)
                 write_busy = bypass or (self._locks is not None and self._locks.is_write_held(program_id))
-                result = self._exec_sync_timed(
-                    name,
-                    {"tool": name, "program_id": program_id, "bypassed": True},
-                    lambda: _invoke_handler(use_executor=not write_busy and tool.execution_lane != "control"),
-                    bypass=True,
-                )
-            else:
+                try:
+                    result = self._exec_sync_timed(
+                        name,
+                        {"tool": name, "program_id": program_id, "bypassed": True},
+                        lambda: _invoke_handler(use_executor=not write_busy and tool.execution_lane != "control"),
+                        bypass=True,
+                    )
+                    ran_bypass = True
+                except ProgramBusyError:
+                    if bypass:
+                        raise
+            if not ran_bypass:
                 is_read = _needs_read_lock(tool, (), call_kwargs)
                 lock_mode = "read" if is_read else "write"
                 reuse_delegated = (
@@ -879,18 +936,38 @@ class InternalToolRunner:
 
         async def _thread_run(runner_exec: Any, *, fast: bool = False) -> Any:
             tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+            ltok = _CURRENT_PROGRAM_LOCKS.set(self._locks) if self._locks is not None else None
+            ctok = _CURRENT_CONTROL_EXECUTOR.set(self._control_executor) if self._control_executor is not None else None
             try:
                 if runner_exec is not None:
                     return await (runner_exec.run_fast if (fast and hasattr(runner_exec, "run_fast")) else runner_exec.run)(tool.handler, **call_kwargs)
                 fn = partial(tool.handler, **call_kwargs)
                 return await _run_off_default_pool(self._control_executor, fn if fast else _on_worker(fn))
             finally:
+                if ctok is not None:
+                    _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                if ltok is not None:
+                    _CURRENT_PROGRAM_LOCKS.reset(ltok)
+                if tok is not None:
+                    _CURRENT_GHIDRA_EXECUTOR.reset(tok)
+
+        async def _coro_run() -> Any:
+            tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
+            ltok = _CURRENT_PROGRAM_LOCKS.set(self._locks) if self._locks is not None else None
+            ctok = _CURRENT_CONTROL_EXECUTOR.set(self._control_executor) if self._control_executor is not None else None
+            try:
+                return await tool.handler(**call_kwargs)
+            finally:
+                if ctok is not None:
+                    _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                if ltok is not None:
+                    _CURRENT_PROGRAM_LOCKS.reset(ltok)
                 if tok is not None:
                     _CURRENT_GHIDRA_EXECUTOR.reset(tok)
 
         lane_attrs = {"tool": name, "scope": tool.scope, "lane": tool.execution_lane}
         if inspect.iscoroutinefunction(tool.handler):
-            result = await self._exec_async_timed(name, lane_attrs, lambda: tool.handler(**call_kwargs))
+            result = await self._exec_async_timed(name, lane_attrs, _coro_run)
         elif tool.execution_lane == "control":
             result = await self._exec_async_timed(name, lane_attrs, lambda: _thread_run(self._control_executor, fast=name in _FAST_CONTROL_TOOLS))
         elif tool.scope == "workspace":
@@ -905,20 +982,27 @@ class InternalToolRunner:
                     if not _can_bypass_program_busy(tool, (), call_kwargs):
                         raise
                     busy_bypass = True
+            ran_bypass = False
             if busy_bypass:
                 result = await self._exec_async_timed(name, {"tool": name, "program_id": program_id, "bypassed": True}, lambda: _thread_run(self._control_executor), bypass=True)
+                ran_bypass = True
             elif _can_bypass_program_busy(tool, (), call_kwargs):
                 runner_exec: Any = (self._control_executor or self._executor) if (self._locks is not None and self._locks.is_write_held(program_id)) else (self._executor or self._control_executor)
-                result = await self._exec_async_timed(name, {"tool": name, "program_id": program_id, "bypassed": True}, lambda: _thread_run(runner_exec), bypass=True)
-            elif self._executor is not None and self._locks is not None:
-                record_sub_tool(name)
-                result, _, wait_ms, run_ms = await _run_holding_turn(self._executor, self._locks, program_id, guard, tool, (), call_kwargs)
-                record_lock_wait_ms(wait_ms)
-                record_core_ms(run_ms)
-                record_sub_tool_ms(name, run_ms)
-            else:
-                delegated_to_sync = True
-                result = await _run_off_default_pool(self._control_executor, partial(self.run_sync, name, call_kwargs, post_unlock_enricher=None))
+                try:
+                    result = await self._exec_async_timed(name, {"tool": name, "program_id": program_id, "bypassed": True}, lambda: _thread_run(runner_exec), bypass=True)
+                    ran_bypass = True
+                except ProgramBusyError:
+                    ran_bypass = False
+            if not ran_bypass:
+                if self._executor is not None and self._locks is not None:
+                    record_sub_tool(name)
+                    result, _, wait_ms, run_ms = await _run_holding_turn(self._executor, self._locks, program_id, guard, tool, (), call_kwargs)
+                    record_lock_wait_ms(wait_ms)
+                    record_core_ms(run_ms)
+                    record_sub_tool_ms(name, run_ms)
+                else:
+                    delegated_to_sync = True
+                    result = await _run_off_default_pool(self._control_executor, partial(self.run_sync, name, call_kwargs, post_unlock_enricher=None))
 
         if enricher is not None:
             t_e = monotonic()
@@ -1087,36 +1171,73 @@ def _async_handler(
     locks: ProgramLocks, program_guard: Callable[[str], None] | None, host_paths: tuple[str, ...] = (),
     telemetry: ToolTelemetry | None = None, circuit_breaker: PostUnlockCircuitBreaker | None = None,
     observability: ObservabilityManager | None = None, streak_tracker: _SessionStreakTracker | None = None,
-    feedback_store: FeedbackStore | None = None,
+    feedback_store: FeedbackStore | None = None, workspace: Any | None = None,
 ) -> Any:
     recorder, breaker = telemetry or ToolTelemetry(None), circuit_breaker or PostUnlockCircuitBreaker()
 
     async def _run_bypass(runner_exec: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, str, float, float]:
         t0, token = monotonic(), _IN_BUSY_BYPASS.set(True)
+        tok = _CURRENT_GHIDRA_EXECUTOR.set(executor)
+        ltok = _CURRENT_PROGRAM_LOCKS.set(locks)
+        ctok = _CURRENT_CONTROL_EXECUTOR.set(control_executor)
         try:
             res = await runner_exec.run(tool.handler, *args, **kwargs)
         finally:
+            _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+            _CURRENT_PROGRAM_LOCKS.reset(ltok)
+            _CURRENT_GHIDRA_EXECUTOR.reset(tok)
             _reset_bypass_token(token)
         return res, "read", 0.0, (monotonic() - t0) * 1000.0
 
     async def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, str, float, float]:
         if inspect.iscoroutinefunction(tool.handler):
             t0 = monotonic()
-            return await tool.handler(*args, **kwargs), ("control" if tool.execution_lane == "control" else "workspace"), 0.0, (monotonic() - t0) * 1000.0
+            tok = _CURRENT_GHIDRA_EXECUTOR.set(executor)
+            ltok = _CURRENT_PROGRAM_LOCKS.set(locks)
+            ctok = _CURRENT_CONTROL_EXECUTOR.set(control_executor)
+            try:
+                return await tool.handler(*args, **kwargs), ("control" if tool.execution_lane == "control" else "workspace"), 0.0, (monotonic() - t0) * 1000.0
+            finally:
+                _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                _CURRENT_PROGRAM_LOCKS.reset(ltok)
+                _CURRENT_GHIDRA_EXECUTOR.reset(tok)
         if tool.execution_lane == "control":
             t0 = monotonic()
-            fn = control_executor.run_fast if (tool.name in _FAST_CONTROL_TOOLS and hasattr(control_executor, "run_fast")) else control_executor.run
-            return await fn(tool.handler, *args, **kwargs), "control", 0.0, (monotonic() - t0) * 1000.0
+            tok = _CURRENT_GHIDRA_EXECUTOR.set(executor)
+            ltok = _CURRENT_PROGRAM_LOCKS.set(locks)
+            ctok = _CURRENT_CONTROL_EXECUTOR.set(control_executor)
+            try:
+                fn = control_executor.run_fast if (tool.name in _FAST_CONTROL_TOOLS and hasattr(control_executor, "run_fast")) else control_executor.run
+                return await fn(tool.handler, *args, **kwargs), "control", 0.0, (monotonic() - t0) * 1000.0
+            finally:
+                _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                _CURRENT_PROGRAM_LOCKS.reset(ltok)
+                _CURRENT_GHIDRA_EXECUTOR.reset(tok)
         if tool.scope == "workspace":
             t0 = monotonic()
             if getattr(tool.handler, "_orchestrates_own_locks", False):
                 tok = _CURRENT_GHIDRA_EXECUTOR.set(executor)
+                ltok = _CURRENT_PROGRAM_LOCKS.set(locks)
+                ctok = _CURRENT_CONTROL_EXECUTOR.set(control_executor)
                 try:
                     return await control_executor.run(tool.handler, *args, **kwargs), "workspace", 0.0, (monotonic() - t0) * 1000.0
                 finally:
+                    _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                    _CURRENT_PROGRAM_LOCKS.reset(ltok)
                     _CURRENT_GHIDRA_EXECUTOR.reset(tok)
-            return await executor.run(tool.handler, *args, **kwargs), "workspace", 0.0, (monotonic() - t0) * 1000.0
-        program_id = _program_id_argument(tool, args, kwargs)
+            ltok = _CURRENT_PROGRAM_LOCKS.set(locks)
+            ctok = _CURRENT_CONTROL_EXECUTOR.set(control_executor)
+            try:
+                return await executor.run(tool.handler, *args, **kwargs), "workspace", 0.0, (monotonic() - t0) * 1000.0
+            finally:
+                _CURRENT_CONTROL_EXECUTOR.reset(ctok)
+                _CURRENT_PROGRAM_LOCKS.reset(ltok)
+        raw_program_id = _program_id_argument(tool, args, kwargs)
+        resolver = getattr(workspace, "resolve_program_id", None) if workspace is not None else None
+        if callable(resolver) and raw_program_id.strip():
+            program_id = str(await _run_off_default_pool(control_executor, resolver, raw_program_id.strip()))
+        else:
+            program_id = raw_program_id
         if program_guard is not None:
             try:
                 await _run_off_default_pool(control_executor, program_guard, program_id)
@@ -1125,7 +1246,10 @@ def _async_handler(
                     return await _run_bypass(control_executor, args, kwargs)
                 raise
         if _can_bypass_program_busy(tool, args, kwargs):
-            return await _run_bypass(control_executor if locks.is_write_held(program_id) else executor, args, kwargs)
+            try:
+                return await _run_bypass(control_executor if locks.is_write_held(program_id) else executor, args, kwargs)
+            except ProgramBusyError:
+                pass
         return await _run_holding_turn(executor, locks, program_id, program_guard, tool, args, kwargs)
 
     @wraps(tool.handler)
@@ -1678,9 +1802,11 @@ def create_mcp_app(
         raise ValueError("传入 program_guard 时必须同时传入 program_locks，使分析任务与程序级工具共用同一组回合")
     executor, controls, locks, known_paths = tool_executor or GhidraToolExecutor(), control_executor or ControlToolExecutor(), program_locks or ProgramLocks(), _host_path_forms(host_paths)
     internal_runner = getattr(registry, "internal_runner", None)
+    bound_workspace: Any | None = None
     if isinstance(internal_runner, InternalToolRunner):
         internal_runner.bind_runtime(executor=executor, control_executor=controls, program_locks=locks, program_guard=program_guard, observability=observability)
         breaker = internal_runner.circuit_breaker
+        bound_workspace = getattr(internal_runner, "_workspace", None)
     else:
         breaker = PostUnlockCircuitBreaker()
     streak_tracker = _SessionStreakTracker(triage_enabled=triage_enabled)
@@ -1689,7 +1815,7 @@ def create_mcp_app(
             _async_handler(
                 tool, executor, controls, locks, program_guard, known_paths, telemetry=telemetry,
                 circuit_breaker=breaker, observability=observability, streak_tracker=streak_tracker,
-                feedback_store=feedback_store,
+                feedback_store=feedback_store, workspace=bound_workspace,
             )
         )
 

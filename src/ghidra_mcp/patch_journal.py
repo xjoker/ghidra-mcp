@@ -133,28 +133,81 @@ class PatchJournal:
             raise PatchJournalError(
                 f"补丁日志顶层结构无效（期望 JSON 对象），已保留隔离副本并拒绝覆盖：program_id={program_id}"
             )
-        if "operations" in raw:
+
+        def _fail_corrupt(reason: str) -> None:
+            self._quarantine_copy(path)
+            raise PatchJournalError(f"{reason}，已保留隔离副本并拒绝覆盖：program_id={program_id}")
+
+        def _validate_record(rec: Any, expected_op_id: str | None = None) -> tuple[str, dict[str, Any]]:
+            if not isinstance(rec, dict):
+                _fail_corrupt("补丁日志操作记录项无效")
+            assert isinstance(rec, dict)
+            op_id = rec.get("op_id")
+            if not isinstance(op_id, str) or not op_id.strip():
+                _fail_corrupt("补丁日志操作记录缺少有效的 op_id")
+            assert isinstance(op_id, str)
+            if expected_op_id is not None and op_id != expected_op_id:
+                _fail_corrupt("补丁日志操作记录 op_id 与索引键不一致")
+            action = rec.get("action")
+            plan_hash = rec.get("plan_hash")
+            if not isinstance(action, str) or not action.strip() or not isinstance(plan_hash, str) or not plan_hash.strip():
+                _fail_corrupt("补丁日志操作记录缺少有效的 action 或 plan_hash")
+            status = rec.get("status")
+            if status is not None and status not in {"pending", "applied", "reverted"}:
+                _fail_corrupt("补丁日志操作记录 status 字段无效")
+            reverted = rec.get("reverted")
+            if reverted is not None and not isinstance(reverted, bool):
+                _fail_corrupt("补丁日志操作记录 reverted 字段无效")
+            for list_field in ("added_refs", "memory_patches", "renamed_symbols"):
+                val = rec.get(list_field)
+                if val is not None and (not isinstance(val, list) or not all(isinstance(item, dict) for item in val)):
+                    _fail_corrupt(f"补丁日志操作记录 {list_field} 字段结构无效")
+            return op_id, dict(rec)
+
+        is_versioned_envelope = any(k in raw for k in ("version", "operations", "program_id"))
+        if is_versioned_envelope:
+            if "version" in raw:
+                ver = raw.get("version")
+                if isinstance(ver, bool) or not isinstance(ver, int) or ver != 1:
+                    _fail_corrupt("补丁日志 version 字段不受支持或格式无效")
+            unknown_keys = set(raw) - {"version", "program_id", "operations"}
+            if unknown_keys:
+                _fail_corrupt("补丁日志包含未知的顶层字段")
+            if "program_id" in raw:
+                raw_pid = raw.get("program_id")
+                if not isinstance(raw_pid, str) or not raw_pid.strip() or raw_pid != program_id:
+                    _fail_corrupt("补丁日志 program_id 与目标程序不匹配")
+            if "operations" not in raw:
+                _fail_corrupt("版本化补丁日志缺少 operations 字段")
             records = raw.get("operations")
-            if not isinstance(records, dict):
-                self._quarantine_copy(path)
-                raise PatchJournalError(
-                    f"补丁日志 operations 字段结构无效，已保留隔离副本并拒绝覆盖：program_id={program_id}"
-                )
             parsed: dict[str, dict[str, Any]] = {}
-            for k, v in records.items():
-                if not isinstance(v, dict):
-                    self._quarantine_copy(path)
-                    raise PatchJournalError(
-                        f"补丁日志操作记录项无效，已保留隔离副本并拒绝覆盖：program_id={program_id}"
-                    )
-                parsed[str(k)] = dict(v)
-            return parsed
-        # Support flat dict keyed directly by op_id if present.
-        return {
-            str(k): dict(v)
-            for k, v in raw.items()
-            if isinstance(v, dict) and "op_id" in v
-        }
+            if isinstance(records, dict):
+                for k, v in records.items():
+                    key_str = str(k)
+                    if not key_str.strip():
+                        _fail_corrupt("补丁日志操作记录键为空")
+                    _, clean_rec = _validate_record(v, expected_op_id=key_str)
+                    parsed[key_str] = clean_rec
+                return parsed
+            if isinstance(records, list):
+                for item in records:
+                    op_id, clean_rec = _validate_record(item)
+                    if op_id in parsed:
+                        _fail_corrupt("补丁日志 operations 列表包含重复的 op_id")
+                    parsed[op_id] = clean_rec
+                return parsed
+            _fail_corrupt("补丁日志 operations 字段结构无效")
+
+        # Legacy unversioned flat dict keyed directly by op_id: validate every entry strictly
+        # so malformed objects never silently filter down to {}.
+        flat_parsed: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            key_str = str(k)
+            if not key_str.strip():
+                _fail_corrupt("补丁日志操作记录键为空")
+            _, clean_rec = _validate_record(v, expected_op_id=key_str)
+            flat_parsed[key_str] = clean_rec
+        return flat_parsed
 
     def _save_locked(self, program_id: str, records: dict[str, dict[str, Any]]) -> None:
         path = self._file_path(program_id)
@@ -348,27 +401,46 @@ class PatchJournal:
                 for rec in records.values()
             )
 
+    def delete_program_detailed(self, program_id: str) -> tuple[list[str], int, list[str]]:
+        """Remove all journal and quarantine files for ``program_id``, reporting any failed deletions."""
+
+        removed: list[str] = []
+        failed: list[str] = []
+        freed = 0
+        with self._lock:
+            path = self._file_path(program_id)
+            if path is None or self._dir is None or not self._dir.is_dir():
+                self._memory.pop(program_id, None)
+                return removed, freed, failed
+            targets = [path, *sorted(self._dir.glob(f"{path.name}.corrupt.*"), key=lambda p: p.name)]
+            for cand in targets:
+                rel_name = f"patch_journals/{cand.name}"
+                try:
+                    exists = cand.is_symlink() or cand.exists()
+                except OSError:
+                    failed.append(rel_name)
+                    continue
+                if not exists:
+                    continue
+                try:
+                    size = 0 if cand.is_symlink() else cand.stat().st_size
+                except OSError:
+                    size = 0
+                try:
+                    cand.unlink(missing_ok=True)
+                except OSError:
+                    failed.append(rel_name)
+                    continue
+                removed.append(rel_name)
+                freed += size
+            if not failed:
+                self._memory.pop(program_id, None)
+        return removed, freed, failed
+
     def delete_program(self, program_id: str) -> tuple[list[str], int]:
         """Remove all journal and quarantine files for ``program_id`` (called on program deletion)."""
 
-        removed: list[str] = []
-        freed = 0
-        with self._lock:
-            self._memory.pop(program_id, None)
-            path = self._file_path(program_id)
-            if path is None or self._dir is None or not self._dir.is_dir():
-                return removed, freed
-            targets = [path, *sorted(self._dir.glob(f"{path.name}.corrupt.*"), key=lambda p: p.name)]
-            for cand in targets:
-                try:
-                    if not cand.exists() and not cand.is_symlink():
-                        continue
-                    size = 0 if cand.is_symlink() else cand.stat().st_size
-                    cand.unlink(missing_ok=True)
-                except OSError:
-                    continue
-                removed.append(f"patch_journals/{cand.name}")
-                freed += size
+        removed, freed, _ = self.delete_program_detailed(program_id)
         return removed, freed
 
 
@@ -407,3 +479,9 @@ def delete_program_journal(workspace: Any | None, program_id: str) -> tuple[list
     """Delete persisted and in-memory patch journal state for ``program_id``."""
 
     return get_patch_journal(workspace).delete_program(program_id)
+
+
+def delete_program_journal_detailed(workspace: Any | None, program_id: str) -> tuple[list[str], int, list[str]]:
+    """Delete persisted and in-memory patch journal state for ``program_id``, reporting failed paths."""
+
+    return get_patch_journal(workspace).delete_program_detailed(program_id)

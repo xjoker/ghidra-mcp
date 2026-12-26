@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import Any
 
 from .. import memory_cache
@@ -199,26 +200,204 @@ def _detect_arch_from_workspace(
     return None
 
 
+def _resolve_symexec_gate(
+    workspace: Any | None,
+    *,
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
+) -> tuple[Any | None, Any | None, Callable[[str], None] | None, Any | None]:
+    from ..server import current_control_executor, current_ghidra_executor, current_program_locks
+
+    eff_exec = executor or current_ghidra_executor() or (getattr(workspace, "_tool_executor", None) if workspace is not None else None)
+    eff_locks = (
+        program_locks
+        or current_program_locks()
+        or (getattr(workspace, "_program_locks", None) if workspace is not None else None)
+        or (getattr(workspace, "_eviction_program_locks", None) if workspace is not None else None)
+    )
+    eff_guard = program_guard or (getattr(workspace, "_program_guard", None) if workspace is not None else None)
+    eff_ctrl = current_control_executor() or (getattr(workspace, "_control_executor", None) if workspace is not None else None)
+    return eff_exec, eff_locks, eff_guard, eff_ctrl
+
+
+def _resolve_canonical_pid(workspace: Any, pid: str) -> str:
+    resolver = getattr(workspace, "resolve_program_id", None)
+    return str(resolver(pid)) if callable(resolver) else pid
+
+
 def _read_program_bytes_and_arch(
-    workspace: Any | None, program_id: str, address: str, length: int, *, max_length: int = _MAX_CODE_LENGTH, need_arch: bool = True
+    workspace: Any | None,
+    program_id: str,
+    address: str,
+    length: int,
+    *,
+    max_length: int = _MAX_CODE_LENGTH,
+    need_arch: bool = True,
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str | None]:
     if workspace is None:
         raise ToolInputError("当前未绑定 Ghidra workspace，无法按 program_id 自动读取字节；请直接传入 code_hex 与 arch")
-    pid, addr_str = validate_str(program_id, non_empty=True), validate_str(address, non_empty=True)
+    raw_pid, addr_str = validate_str(program_id, non_empty=True), validate_str(address, non_empty=True)
     validate_positive_int(length, minimum=1, maximum=max_length)
-    addr_int, resolved_addr = _parse_int_address(addr_str), None
+    pid = _resolve_canonical_pid(workspace, raw_pid)
+    addr_int = _parse_int_address(addr_str)
     mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
     mirror = mirror_fn(pid) if callable(mirror_fn) else None
     mirrored = memory_cache.read_bytes_from_mirror(mirror, addr_str, length) if mirror is not None else None
-    if mirrored is not None:
-        resolved_text, data = mirrored
-    else:
+    has_jvm_get = callable(getattr(workspace, "get", None))
+    if mirrored is not None and not need_arch:
+        return mirrored[0], mirrored[1].hex(), None
+    if mirrored is not None and need_arch and not has_jvm_get:
+        detected_info = _detect_arch_from_workspace(workspace, pid, resolved_addr=None, address_int=addr_int)
+        return mirrored[0], mirrored[1].hex(), detected_info
+
+    eff_exec, eff_locks, eff_guard, _ = _resolve_symexec_gate(
+        workspace, executor=executor, program_locks=program_locks, program_guard=program_guard
+    )
+    if callable(eff_guard):
+        eff_guard(pid)
+    if mirrored is None:
         _assert_not_busy_for_fallback(workspace, pid)
-        api = workspace.get(pid)
-        resolved_addr = _address(api, addr_str)
-        resolved_text, data = str(resolved_addr), unsigned_bytes(api.getBytes(resolved_addr, length))
-    detected = _detect_arch_from_workspace(workspace, pid, resolved_addr=resolved_addr, address_int=addr_int) if need_arch else None
-    return resolved_text, data.hex(), detected
+
+    reuse_turn = eff_locks is not None and (
+        (callable(has_turn := getattr(eff_locks, "has_current_thread_turn", None)) and bool(has_turn(pid, is_read=True)))
+        or (callable(can_reuse := getattr(eff_locks, "can_reuse_delegated_turn", None)) and bool(can_reuse(pid, is_read=True)))
+    )
+    lock_ctx = (
+        nullcontext()
+        if (eff_locks is None or reuse_turn or not callable(hold_read := getattr(eff_locks, "hold_read", None)))
+        else hold_read(pid)
+    )
+    with lock_ctx:
+        if callable(eff_guard):
+            eff_guard(pid)
+
+        def _jvm_fetch() -> tuple[str, str, str | None]:
+            delegated = (
+                eff_locks.delegated_turn(pid, is_read=True)
+                if (eff_locks is not None and not reuse_turn and hasattr(eff_locks, "delegated_turn"))
+                else nullcontext()
+            )
+            with delegated:
+                resolved_addr = None
+                if mirrored is not None:
+                    res_text, raw_data = mirrored
+                    if need_arch and has_jvm_get:
+                        try:
+                            resolved_addr = _address(workspace.get(pid), addr_str)
+                        except Exception:
+                            resolved_addr = None
+                else:
+                    _assert_not_busy_for_fallback(workspace, pid)
+                    api = workspace.get(pid)
+                    resolved_addr = _address(api, addr_str)
+                    res_text, raw_data = str(resolved_addr), unsigned_bytes(api.getBytes(resolved_addr, length))
+                det = _detect_arch_from_workspace(workspace, pid, resolved_addr=resolved_addr, address_int=addr_int) if need_arch else None
+                return res_text, raw_data.hex(), det
+
+        if eff_exec is not None and callable(run_sync := getattr(eff_exec, "run_sync", None)):
+            return run_sync(_jvm_fetch)
+        return _jvm_fetch()
+
+
+async def _read_program_bytes_and_arch_async(
+    workspace: Any | None,
+    program_id: str,
+    address: str,
+    length: int,
+    *,
+    max_length: int = _MAX_CODE_LENGTH,
+    need_arch: bool = True,
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
+) -> tuple[str, str, str | None]:
+    from ..server import _on_worker, _run_off_default_pool
+
+    if workspace is None:
+        raise ToolInputError("当前未绑定 Ghidra workspace，无法按 program_id 自动读取字节；请直接传入 code_hex 与 arch")
+    raw_pid, addr_str = validate_str(program_id, non_empty=True), validate_str(address, non_empty=True)
+    validate_positive_int(length, minimum=1, maximum=max_length)
+    eff_exec, eff_locks, eff_guard, eff_ctrl = _resolve_symexec_gate(
+        workspace, executor=executor, program_locks=program_locks, program_guard=program_guard
+    )
+    if callable(resolver := getattr(workspace, "resolve_program_id", None)):
+        pid = str(await _run_off_default_pool(eff_ctrl, resolver, raw_pid))
+    else:
+        pid = raw_pid
+    addr_int = _parse_int_address(addr_str)
+    mirror_fn = getattr(workspace, "get_existing_memory_mirror", None)
+    mirror = await _run_off_default_pool(eff_ctrl, mirror_fn, pid) if callable(mirror_fn) else None
+    mirrored = (
+        await _run_off_default_pool(eff_ctrl, memory_cache.read_bytes_from_mirror, mirror, addr_str, length)
+        if mirror is not None
+        else None
+    )
+    has_jvm_get = callable(getattr(workspace, "get", None))
+    if mirrored is not None and not need_arch:
+        return mirrored[0], mirrored[1].hex(), None
+    if mirrored is not None and need_arch and not has_jvm_get:
+        detected_info = await _run_off_default_pool(
+            eff_ctrl, lambda: _detect_arch_from_workspace(workspace, pid, resolved_addr=None, address_int=addr_int)
+        )
+        return mirrored[0], mirrored[1].hex(), detected_info
+
+    if callable(eff_guard):
+        await _run_off_default_pool(eff_ctrl, eff_guard, pid)
+    if mirrored is None:
+        await _run_off_default_pool(eff_ctrl, _assert_not_busy_for_fallback, workspace, pid)
+
+    def _jvm_fetch() -> tuple[str, str, str | None]:
+        delegated = (
+            eff_locks.delegated_turn(pid, is_read=True)
+            if (eff_locks is not None and hasattr(eff_locks, "delegated_turn"))
+            else nullcontext()
+        )
+        with delegated:
+            if callable(eff_guard):
+                eff_guard(pid)
+            resolved_addr = None
+            if mirrored is not None:
+                res_text, raw_data = mirrored
+                if need_arch and has_jvm_get:
+                    try:
+                        resolved_addr = _address(workspace.get(pid), addr_str)
+                    except Exception:
+                        resolved_addr = None
+            else:
+                _assert_not_busy_for_fallback(workspace, pid)
+                api = workspace.get(pid)
+                resolved_addr = _address(api, addr_str)
+                res_text, raw_data = str(resolved_addr), unsigned_bytes(api.getBytes(resolved_addr, length))
+            det = _detect_arch_from_workspace(workspace, pid, resolved_addr=resolved_addr, address_int=addr_int) if need_arch else None
+            return res_text, raw_data.hex(), det
+
+    if eff_locks is not None and callable(acq := getattr(eff_locks, "acquire_read_async", None)) and callable(rel := getattr(eff_locks, "release_read", None)):
+        await acq(pid)
+        try:
+            if eff_exec is not None and callable(run_async_exec := getattr(eff_exec, "run", None)):
+                return await run_async_exec(_jvm_fetch)
+            if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
+                return await asyncio.wrap_future(sub(_jvm_fetch))
+            return await _run_off_default_pool(eff_ctrl, _on_worker(_jvm_fetch))
+        finally:
+            rel(pid)
+
+    def _sync_fallback() -> tuple[str, str, str | None]:
+        lock_ctx = (
+            hold_read(pid)
+            if (eff_locks is not None and callable(hold_read := getattr(eff_locks, "hold_read", None)))
+            else nullcontext()
+        )
+        with lock_ctx:
+            if eff_exec is not None and callable(run_sync := getattr(eff_exec, "run_sync", None)):
+                return run_sync(_jvm_fetch)
+            return _on_worker(_jvm_fetch)()
+
+    return await _run_off_default_pool(eff_ctrl, _sync_fallback)
 
 
 def _normalize_base_addr(raw: str | int | None) -> str | None:
@@ -248,15 +427,31 @@ def _validate_bitwidth(raw: Any) -> int:
     return raw
 
 
-def _resolve_code_and_arch(
-    *, workspace: Any | None, program_id: str | None, address: str | None, length: int | None, merged: Mapping[str, Any]
+async def _resolve_code_and_arch_async(
+    *,
+    workspace: Any | None,
+    program_id: str | None,
+    address: str | None,
+    length: int | None,
+    merged: Mapping[str, Any],
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str | None, bool]:
     raw_code_hex, raw_arch, raw_base = merged.get("code_hex"), merged.get("arch"), merged.get("base_addr")
     if raw_code_hex is not None:
         return validate_hex_string(raw_code_hex, max_bytes=_MAX_EXPLICIT_CODE_HEX_BYTES), _normalize_arch(raw_arch), _normalize_base_addr(raw_base), False
     if program_id and address:
-        resolved_text, code_hex, detected_arch = _read_program_bytes_and_arch(
-            workspace, program_id, address, _DEFAULT_CODE_LENGTH if length is None else length, max_length=_MAX_CODE_LENGTH, need_arch=(raw_arch is None)
+        resolved_text, code_hex, detected_arch = await _read_program_bytes_and_arch_async(
+            workspace,
+            program_id,
+            address,
+            _DEFAULT_CODE_LENGTH if length is None else length,
+            max_length=_MAX_CODE_LENGTH,
+            need_arch=(raw_arch is None),
+            executor=executor,
+            program_locks=program_locks,
+            program_guard=program_guard,
         )
         arch = _normalize_arch(raw_arch) if raw_arch is not None else detected_arch
         if arch is None:
@@ -379,6 +574,9 @@ async def _dispatch_symexec_action(
     length: int | None = None,
     timeout_seconds: float | None = None,
     args: Mapping[str, Any] | None = None,
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """统一分发 `sym_analyze` 与 `sym.*` 沙箱动作。"""
     clean_action, merged = validate_action_and_args(action, args, allowed=_SYMEXEC_ACTIONS)
@@ -396,7 +594,16 @@ async def _dispatch_symexec_action(
         return await dispatch_plugin_status(plugin, timeout_seconds=eff_timeout, default_timeout=DEFAULT_HEALTH_TIMEOUT_SECONDS, flatten_stats=False)
 
     async def _resolve_code() -> tuple[str, str, str | None, bool]:
-        return await asyncio.to_thread(_resolve_code_and_arch, workspace=workspace, program_id=eff_program_id, address=eff_address, length=eff_length, merged=merged)
+        return await _resolve_code_and_arch_async(
+            workspace=workspace,
+            program_id=eff_program_id,
+            address=eff_address,
+            length=eff_length,
+            merged=merged,
+            executor=executor,
+            program_locks=program_locks,
+            program_guard=program_guard,
+        )
 
     if clean_action == "simplify_mba":
         payload: dict[str, Any] = {"expr": validate_str(merged.get("expr"), non_empty=True), "bitwidth": _validate_bitwidth(merged.get("bitwidth"))}
@@ -456,7 +663,17 @@ async def _dispatch_symexec_action(
         elif merged.get("table_address") is not None:
             if not eff_program_id or merged.get("table_size") is None:
                 raise ToolInputError("使用 args.table_address 自动读取跳转表时必须提供 program_id 与 args.table_size")
-            resolved_taddr, table_hex, _ = await asyncio.to_thread(_read_program_bytes_and_arch, workspace, eff_program_id, str(merged["table_address"]), merged["table_size"], max_length=_MAX_TABLE_SIZE, need_arch=False)
+            resolved_taddr, table_hex, _ = await _read_program_bytes_and_arch_async(
+                workspace,
+                eff_program_id,
+                str(merged["table_address"]),
+                merged["table_size"],
+                max_length=_MAX_TABLE_SIZE,
+                need_arch=False,
+                executor=executor,
+                program_locks=program_locks,
+                program_guard=program_guard,
+            )
             payload.update({"table_hex": table_hex, "table_base": _normalize_base_addr(merged["table_base"] if merged.get("table_base") is not None else resolved_taddr)})
         elif merged.get("table_base") is not None:
             payload["table_base"] = _normalize_base_addr(merged["table_base"])
@@ -506,19 +723,38 @@ _SYM_SANDBOX_METHODS: dict[str, Any] = {
 }
 
 
-def build_sym_sandbox_api(plugin: SymExecPlugin, workspace: Any | None = None) -> dict[str, Callable[..., Any]]:
+def build_sym_sandbox_api(
+    plugin: SymExecPlugin,
+    workspace: Any | None = None,
+    *,
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
+) -> dict[str, Callable[..., Any]]:
     """构造供 `ghidra_exec` 沙箱直接暴露的只读同步 `sym.*` 方法字典（运行于 SymExec 专属事件循环）。"""
     return build_sandbox_api(
         run_on_loop=run_coro_on_symexec_loop,
         dispatcher=_dispatch_symexec_action,
-        fixed_kwargs={"plugin": plugin, "workspace": workspace},
+        fixed_kwargs={
+            "plugin": plugin,
+            "workspace": workspace,
+            "executor": executor,
+            "program_locks": program_locks,
+            "program_guard": program_guard,
+        },
         top_level_keys=frozenset({"program_id", "address", "length", "timeout_seconds"}),
         method_specs=_SYM_SANDBOX_METHODS,
     )
 
 
 def register_symexec_plugin_tools(
-    registry: ToolRegistry, *, plugin: SymExecPlugin, workspace: Any | None = None
+    registry: ToolRegistry,
+    *,
+    plugin: SymExecPlugin,
+    workspace: Any | None = None,
+    executor: Any | None = None,
+    program_locks: Any | None = None,
+    program_guard: Callable[[str], None] | None = None,
 ) -> None:
     """将可选 `sym_analyze` 工具注册到 group='symexec'（仅显式启用时挂载）。"""
 
@@ -534,6 +770,7 @@ def register_symexec_plugin_tools(
             plugin=plugin, workspace=workspace, action=action,
             program_id=program_id, address=address, length=length,
             timeout_seconds=timeout_seconds, args=args,
+            executor=executor, program_locks=program_locks, program_guard=program_guard,
         )
 
     register_plugin_tool(

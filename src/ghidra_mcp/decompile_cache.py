@@ -27,6 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 _MAX_THREAD_CONNS = 4
 _MAX_INITIALIZED_DBS = 4096
 _NONE_MAX_INSTRUCTIONS = -1
+_CACHE_SCHEMA_VERSION = 2
 
 _ENTRIES_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS entries (
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS entries (
     payload BLOB NOT NULL,
     codec TEXT NOT NULL,
     updated_at REAL NOT NULL,
+    epoch INT NOT NULL DEFAULT 0,
     PRIMARY KEY (entry_point, max_instructions, objc_resolved)
 )
 """
@@ -55,6 +57,55 @@ _INITIALIZED_DBS_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[tuple[int, int]] = set()
 _DISK_BUDGETS_LOCK = threading.Lock()
 _DISK_BUDGETS: dict[str, weakref.ReferenceType[Any]] = {}
+_EPOCH_STATE_LOCK = threading.Lock()
+_UNTRUSTED_PATHS: set[str] = set()
+_MIN_TRUSTED_EPOCHS: dict[str, int] = {}
+
+
+def _canonical_path_key(db_path: Path) -> str:
+    try:
+        return str(db_path.resolve())
+    except OSError:
+        return os.path.abspath(str(db_path))
+
+
+def _is_marked_untrusted(canon_key: str) -> bool:
+    with _EPOCH_STATE_LOCK:
+        return canon_key in _UNTRUSTED_PATHS
+
+
+def _get_min_trusted_epoch(canon_key: str) -> int:
+    with _EPOCH_STATE_LOCK:
+        return _MIN_TRUSTED_EPOCHS.get(canon_key, 0)
+
+
+def _observe_trusted_epoch(canon_key: str, epoch: int) -> None:
+    if epoch <= 0:
+        return
+    with _EPOCH_STATE_LOCK:
+        prev = _MIN_TRUSTED_EPOCHS.get(canon_key, 0)
+        if epoch > prev:
+            _MIN_TRUSTED_EPOCHS[canon_key] = epoch
+
+
+def _bump_min_trusted_epoch(canon_key: str, floor: int = 0) -> int:
+    with _EPOCH_STATE_LOCK:
+        nxt = max(1, _MIN_TRUSTED_EPOCHS.get(canon_key, 0) + 1, floor)
+        _MIN_TRUSTED_EPOCHS[canon_key] = nxt
+        return nxt
+
+
+def _mark_untrusted(canon_key: str) -> None:
+    with _EPOCH_STATE_LOCK:
+        _UNTRUSTED_PATHS.add(canon_key)
+        _MIN_TRUSTED_EPOCHS[canon_key] = max(1, _MIN_TRUSTED_EPOCHS.get(canon_key, 0) + 1)
+
+
+def _clear_untrusted(canon_key: str, committed_epoch: int) -> None:
+    with _EPOCH_STATE_LOCK:
+        _UNTRUSTED_PATHS.discard(canon_key)
+        if committed_epoch > _MIN_TRUSTED_EPOCHS.get(canon_key, 0):
+            _MIN_TRUSTED_EPOCHS[canon_key] = committed_epoch
 
 
 def register_disk_cache_budget(root_dir: Path | None, budget: Any | None) -> None:
@@ -211,20 +262,68 @@ def _get_connection(db_path: Path, *, create: bool) -> sqlite3.Connection | None
     return conn
 
 
-def _read_meta_state(conn: sqlite3.Connection) -> tuple[int | None, int, int]:
-    """返回 `(last_generation, epoch, invalidated)`；旧版无 `meta` 表时安全返回默认值。"""
+def _evict_thread_connection(db_path: Path) -> None:
+    conns: OrderedDict[str, tuple[tuple[int, int], sqlite3.Connection]] | None = getattr(
+        _THREAD_LOCAL, "conns", None
+    )
+    if not conns:
+        return
+    cached = conns.pop(str(db_path), None)
+    if cached is not None:
+        with _INITIALIZED_DBS_LOCK:
+            _INITIALIZED_DBS.discard(cached[0])
+        _close_quietly(cached[1])
+
+
+def _entries_has_epoch_column(conn: sqlite3.Connection) -> bool:
+    try:
+        cols = conn.execute("PRAGMA table_info(entries)").fetchall()
+    except sqlite3.OperationalError:
+        return False
+    return any(len(c) >= 2 and str(c[1]) == "epoch" for c in cols)
+
+
+def _read_full_meta_state(conn: sqlite3.Connection) -> tuple[int | None, int | None, int, int]:
+    """返回 `(schema_version, last_generation, epoch, invalidated)`；旧版无 `meta` 表时安全返回默认值。"""
 
     try:
         rows = conn.execute(
-            "SELECT key, int_value FROM meta WHERE key IN ('last_generation', 'epoch', 'invalidated')"
+            "SELECT key, int_value FROM meta WHERE key IN ('schema_version', 'last_generation', 'epoch', 'invalidated')"
         ).fetchall()
     except sqlite3.OperationalError:
-        return None, 0, 0
+        return None, None, 0, 0
     mapping: dict[str, int] = {}
     for k, val in rows:
         if isinstance(k, str) and isinstance(val, int) and not isinstance(val, bool):
             mapping[k] = val
-    return mapping.get("last_generation"), mapping.get("epoch", 0), mapping.get("invalidated", 0)
+    return (
+        mapping.get("schema_version"),
+        mapping.get("last_generation"),
+        mapping.get("epoch", 0),
+        mapping.get("invalidated", 0),
+    )
+
+
+def _read_meta_state(conn: sqlite3.Connection) -> tuple[int | None, int, int]:
+    """返回 `(last_generation, epoch, invalidated)`；旧版无 `meta` 表时安全返回默认值。"""
+
+    _, last_gen, epoch, invalidated = _read_full_meta_state(conn)
+    return last_gen, epoch, invalidated
+
+
+def _is_trusted_meta(
+    schema_version: int | None,
+    last_gen: int | None,
+    epoch: int,
+    *,
+    min_trusted_epoch: int = 0,
+) -> bool:
+    return (
+        schema_version == _CACHE_SCHEMA_VERSION
+        and last_gen is not None
+        and last_gen >= 0
+        and epoch >= max(1, min_trusted_epoch)
+    )
 
 
 def _compress(c_text: str) -> tuple[bytes, str]:
@@ -254,52 +353,135 @@ def _decompress(payload: bytes, codec: str) -> str | None:
     return None
 
 
+def quarantine_decompile_cache(db_path: Path | None) -> bool:
+    """将失效失败或不可信的磁盘反编译缓存标记为不可信并尝试隔离/删除底层 SQLite 文件。"""
+
+    if db_path is None:
+        return False
+    canon_key = _canonical_path_key(db_path)
+    _mark_untrusted(canon_key)
+    _evict_thread_connection(db_path)
+    try:
+        st = db_path.stat()
+        with _INITIALIZED_DBS_LOCK:
+            _INITIALIZED_DBS.discard((st.st_dev, st.st_ino))
+    except OSError:
+        pass
+    unlinked_all = True
+    for sfx in ("", "-wal", "-shm"):
+        cand = Path(f"{db_path}{sfx}")
+        try:
+            if not cand.exists() and not cand.is_symlink():
+                continue
+            cand.unlink(missing_ok=True)
+        except OSError:
+            try:
+                quarantined = cand.with_name(f".{cand.name}.quarantine.{os.getpid()}.{time.time_ns()}")
+                os.replace(cand, quarantined)
+                try:
+                    quarantined.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            except OSError:
+                unlinked_all = False
+    return unlinked_all
+
+
 def invalidate_decompile_cache(db_path: Path | None) -> bool:
     """清空指定程序的磁盘反编译缓存并递进持久化 epoch（防止跨进程重启返回陈旧伪代码）。"""
 
     if db_path is None:
         return False
+    canon_key = _canonical_path_key(db_path)
     try:
-        if not db_path.is_file():
-            return False
+        file_exists = db_path.is_file()
+    except OSError:
+        _mark_untrusted(canon_key)
+        return False
+    if not file_exists:
+        if Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists():
+            quarantine_decompile_cache(db_path)
+        else:
+            _bump_min_trusted_epoch(canon_key)
+        return False
+    target_epoch = _bump_min_trusted_epoch(canon_key)
+    try:
         path_key = str(db_path)
         with _write_lock_for(path_key):
             conn = _get_connection(db_path, create=True)
             if conn is None:
+                _mark_untrusted(canon_key)
                 return False
-            _, epoch, _ = _read_meta_state(conn)
-            conn.execute("DELETE FROM entries")
+            schema_ver, _, epoch, _ = _read_full_meta_state(conn)
+            new_epoch = max(1, epoch + 1, target_epoch)
+            if schema_ver != _CACHE_SCHEMA_VERSION or not _entries_has_epoch_column(conn):
+                conn.execute("DROP TABLE IF EXISTS entries")
+                conn.execute(_ENTRIES_SCHEMA_SQL)
+            else:
+                conn.execute("DELETE FROM entries")
+            conn.execute(_META_SCHEMA_SQL)
             conn.executemany(
                 "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
-                (("epoch", epoch + 1), ("invalidated", 1)),
+                (
+                    ("schema_version", _CACHE_SCHEMA_VERSION),
+                    ("epoch", new_epoch),
+                    ("invalidated", 1),
+                ),
             )
             conn.commit()
+        _clear_untrusted(canon_key, new_epoch)
         return True
     except Exception:
+        _mark_untrusted(canon_key)
+        _evict_thread_connection(db_path)
         _LOGGER.debug("失效磁盘反编译缓存失败 (%s)", db_path, exc_info=True)
         return False
 
 
-def _purge_on_generation_regression(db_path: Path, incoming_gen: int) -> None:
-    """当进程重启导致内存中 `generation` 回退（小于磁盘记录代次）或存在未清理失效标记时清空陈旧缓存。"""
+def _purge_stale_or_untrusted_db(db_path: Path, incoming_gen: int | None) -> None:
+    """清空旧版无可信元数据、已标记失效或代次回退的陈旧反编译缓存。"""
 
     path_key = str(db_path)
+    canon_key = _canonical_path_key(db_path)
     with _write_lock_for(path_key):
         conn = _get_connection(db_path, create=True)
         if conn is None:
             return
-        last_gen, epoch, invalidated = _read_meta_state(conn)
-        if invalidated or (last_gen is not None and incoming_gen < last_gen):
+        schema_ver, last_gen, epoch, invalidated = _read_full_meta_state(conn)
+        min_epoch = _get_min_trusted_epoch(canon_key)
+        trusted = _is_trusted_meta(schema_ver, last_gen, epoch, min_trusted_epoch=min_epoch)
+        needs_purge = (
+            (not trusted)
+            or bool(invalidated)
+            or (incoming_gen is None)
+            or (last_gen is not None and incoming_gen < last_gen)
+        )
+        if not needs_purge:
+            return
+        new_epoch = max(1, epoch + 1, min_epoch)
+        if schema_ver != _CACHE_SCHEMA_VERSION or not _entries_has_epoch_column(conn):
+            conn.execute("DROP TABLE IF EXISTS entries")
+            conn.execute(_ENTRIES_SCHEMA_SQL)
+        else:
             conn.execute("DELETE FROM entries")
-            conn.executemany(
-                "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
-                (
-                    ("epoch", epoch + 1),
-                    ("last_generation", incoming_gen),
-                    ("invalidated", 0),
-                ),
+        conn.execute(_META_SCHEMA_SQL)
+        if incoming_gen is not None and trusted:
+            meta_rows: tuple[tuple[str, int], ...] = (
+                ("schema_version", _CACHE_SCHEMA_VERSION),
+                ("epoch", new_epoch),
+                ("last_generation", incoming_gen),
+                ("invalidated", 0),
             )
-            conn.commit()
+        else:
+            conn.execute("DELETE FROM meta WHERE key = 'last_generation'")
+            meta_rows = (
+                ("schema_version", _CACHE_SCHEMA_VERSION),
+                ("epoch", new_epoch),
+                ("invalidated", 1),
+            )
+        conn.executemany("INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)", meta_rows)
+        conn.commit()
+        _observe_trusted_epoch(canon_key, new_epoch)
 
 
 def get_cached_decompile(
@@ -311,22 +493,31 @@ def get_cached_decompile(
     generation: int,
     disk_budget: Any | None = None,
 ) -> str | None:
-    """从磁盘缓存读取反编译 C 文本；不存在、代次不匹配或发生任何错误时返回 None。"""
+    """从磁盘缓存读取反编译 C 文本；不存在、无受信元数据、epoch/代次不匹配或出错时返回 None。"""
 
     if not _is_valid_generation(generation):
         return None
     req_gen = int(generation)
+    canon_key = _canonical_path_key(db_path)
+    if _is_marked_untrusted(canon_key):
+        return None
     try:
         conn = _get_connection(db_path, create=False)
         if conn is None:
             return None
-        last_gen, _, invalidated = _read_meta_state(conn)
-        if invalidated or (last_gen is not None and req_gen < last_gen):
-            _purge_on_generation_regression(db_path, req_gen)
+        schema_ver, last_gen, meta_epoch, invalidated = _read_full_meta_state(conn)
+        min_epoch = _get_min_trusted_epoch(canon_key)
+        trusted = _is_trusted_meta(schema_ver, last_gen, meta_epoch, min_trusted_epoch=min_epoch)
+        if not trusted or invalidated or (last_gen is not None and req_gen < last_gen):
+            try:
+                _purge_stale_or_untrusted_db(db_path, req_gen if trusted else None)
+            except Exception:
+                _mark_untrusted(canon_key)
             return None
+        _observe_trusted_epoch(canon_key, meta_epoch)
         row = conn.execute(
             """
-            SELECT generation, payload, codec
+            SELECT generation, epoch, payload, codec
             FROM entries
             WHERE entry_point = ? AND max_instructions = ? AND objc_resolved = ?
             """,
@@ -336,15 +527,20 @@ def get_cached_decompile(
                 1 if objc_resolved else 0,
             ),
         ).fetchone()
-        if row is None:
+        if row is None or len(row) != 4:
             return None
-        stored_gen, payload, codec = row
+        stored_gen, stored_epoch, payload, codec = row
         if not (isinstance(stored_gen, int) and not isinstance(stored_gen, bool)):
             return None
-        if stored_gen > req_gen:
-            _purge_on_generation_regression(db_path, req_gen)
+        if not (isinstance(stored_epoch, int) and not isinstance(stored_epoch, bool)):
             return None
-        if stored_gen != req_gen:
+        if stored_gen > req_gen:
+            try:
+                _purge_stale_or_untrusted_db(db_path, req_gen)
+            except Exception:
+                _mark_untrusted(canon_key)
+            return None
+        if stored_gen != req_gen or stored_epoch != meta_epoch or stored_epoch < max(1, min_epoch):
             return None
         if not isinstance(payload, (bytes, bytearray, memoryview)) or not isinstance(codec, str):
             return None
@@ -372,6 +568,7 @@ def put_cached_decompile(
     if not _is_valid_generation(generation):
         return
     req_gen = int(generation)
+    canon_key = _canonical_path_key(db_path)
     try:
         payload, codec = _compress(c_text)
         path_key = str(db_path)
@@ -379,12 +576,29 @@ def put_cached_decompile(
             conn = _get_connection(db_path, create=True)
             if conn is None:
                 return
-            last_gen, epoch, invalidated = _read_meta_state(conn)
-            if invalidated or (last_gen is not None and req_gen < last_gen):
+            schema_ver, last_gen, meta_epoch, invalidated = _read_full_meta_state(conn)
+            was_untrusted = _is_marked_untrusted(canon_key)
+            min_epoch = _get_min_trusted_epoch(canon_key)
+            has_epoch_col = _entries_has_epoch_column(conn)
+            trusted = (
+                (not was_untrusted)
+                and has_epoch_col
+                and _is_trusted_meta(schema_ver, last_gen, meta_epoch, min_trusted_epoch=min_epoch)
+            )
+            if schema_ver != _CACHE_SCHEMA_VERSION or not has_epoch_col:
+                conn.execute("DROP TABLE IF EXISTS entries")
+                conn.execute(_ENTRIES_SCHEMA_SQL)
+                write_epoch = max(1, meta_epoch + 1, min_epoch)
+            elif (not trusted) or invalidated or (last_gen is not None and req_gen < last_gen):
                 conn.execute("DELETE FROM entries")
-                epoch += 1
-            elif last_gen is None or req_gen > last_gen:
-                conn.execute("DELETE FROM entries WHERE generation < ?", (req_gen,))
+                write_epoch = max(1, meta_epoch + 1, min_epoch)
+            else:
+                write_epoch = max(1, meta_epoch, min_epoch)
+                if last_gen is None or req_gen > last_gen:
+                    conn.execute(
+                        "DELETE FROM entries WHERE generation < ? OR epoch != ?",
+                        (req_gen, write_epoch),
+                    )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO entries (
@@ -394,8 +608,9 @@ def put_cached_decompile(
                     generation,
                     payload,
                     codec,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    updated_at,
+                    epoch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(entry_point),
@@ -405,17 +620,20 @@ def put_cached_decompile(
                     sqlite3.Binary(payload),
                     codec,
                     time.time(),
+                    write_epoch,
                 ),
             )
             conn.executemany(
                 "INSERT OR REPLACE INTO meta (key, int_value) VALUES (?, ?)",
                 (
-                    ("epoch", epoch),
+                    ("schema_version", _CACHE_SCHEMA_VERSION),
+                    ("epoch", write_epoch),
                     ("last_generation", req_gen),
                     ("invalidated", 0),
                 ),
             )
             conn.commit()
+        _clear_untrusted(canon_key, write_epoch)
         _touch_disk_budget(db_path, disk_budget)
     except Exception:
         _LOGGER.debug("写入磁盘反编译缓存失败 (%s)", db_path, exc_info=True)

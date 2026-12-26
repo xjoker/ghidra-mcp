@@ -191,6 +191,18 @@ class ProgramLocks:
             f"Deadlock prevented: worker thread holds delegated read lock on program {program_id!r} and cannot upgrade to write lock"
         )
 
+    def has_current_thread_turn(self, program_id: str, *, is_read: bool) -> bool:
+        reads, writes, delegated = self._thread_lock_state()
+        if writes.get(program_id, 0) > 0 or delegated.get(program_id) == "write":
+            return True
+        if reads.get(program_id, 0) > 0 or delegated.get(program_id) == "read":
+            if is_read:
+                return True
+            raise LockDeadlockError(
+                f"Deadlock prevented: current thread holds read lock on program {program_id!r} and cannot upgrade to write lock"
+            )
+        return False
+
     @contextmanager
     def delegated_turn(self, program_id: str, *, is_read: bool) -> Iterator[None]:
         """在已持有跨线程锁回合的工作线程上标记当前线程所有权，防止重入自死锁并拦截读升写。"""

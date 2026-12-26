@@ -298,7 +298,7 @@ def _search_mirror_bounded(
                 cursor = found + 1
             scanned += win_len
             if win_end < eff_size:
-                resume = max(offset + 1, win_end - (pat_len - 1)) if win_end > offset else win_end
+                resume = max(offset, win_end - max(0, pat_len - 1)) if win_end > offset else win_end
                 return _search_result(
                     results,
                     bytes_scanned=scanned,
@@ -578,7 +578,7 @@ def register_operation_tools(
                     cur = found + 1
                 scanned += wlen
                 if wend < eff_size:
-                    resume = max(off + 1, wend - (pat_len - 1)) if wend > off else wend
+                    resume = max(off, wend - max(0, pat_len - 1)) if wend > off else wend
                     return _finish(scanned, True, "scan_limit", str(bstart.add(resume)))
                 if scanned >= scan_limit and next_blk is not None:
                     return _finish(scanned, True, "scan_limit", str(next_blk))
@@ -595,7 +595,7 @@ def register_operation_tools(
             init_off, carry = off, b""
             while off < eff_size:
                 if scanned >= scan_limit:
-                    resume = max(init_off + 1, off - (pat_len - 1)) if off > init_off else off
+                    resume = max(init_off, off - max(0, pat_len - 1)) if off > init_off else off
                     return _finish(scanned, True, "scan_limit", str(bstart.add(resume)))
                 length = min(chunk_size, eff_size - off, scan_limit - scanned)
                 data = carry + unsigned_bytes(api.getBytes(bstart.add(off), length))

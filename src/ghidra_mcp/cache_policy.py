@@ -101,34 +101,54 @@ class GlobalDecompilerPool:
         self._by_key: dict[tuple[str, int | None], list[int]] = {}
         self._use_counts: dict[int, int] = {}
         self._hits = self._misses = self._evictions = self._recycled = 0
-        self._stop_event, self._reaper = threading.Event(), None
+        self._lifecycle_lock = threading.Lock()
+        self._stop_event: threading.Event = threading.Event()
+        self._reaper: threading.Thread | None = None
     def start_reaper(self, *, interval_seconds: float = 30.0) -> None:
-        with self._lock:
-            if self._reaper is not None and self._reaper.is_alive():
-                return
-            self._stop_event.clear()
-            def _loop() -> None:
+        eff_interval = max(0.005, float(interval_seconds))
+        with self._lifecycle_lock:
+            with self._lock:
+                existing = self._reaper
+                existing_stop = self._stop_event
+            if existing is not None and existing.is_alive():
+                if existing_stop.is_set() and existing is not threading.current_thread():
+                    existing.join(timeout=1.0)
+                if existing.is_alive():
+                    return
+            stop_event = threading.Event()
+            def _loop(local_stop: threading.Event = stop_event) -> None:
                 try:
                     from .runtime import ensure_context_class_loader
                     ensure_context_class_loader()
                 except Exception:
                     pass
                 try:
-                    while not self._stop_event.wait(interval_seconds):
+                    while not local_stop.wait(eff_interval):
+                        if local_stop.is_set():
+                            break
                         self.reap_expired()
+                        if local_stop.is_set():
+                            break
                 finally:
                     with suppress(Exception):
                         from .runtime import _detach_current_thread_from_jvm
                         _detach_current_thread_from_jvm()
-            self._reaper = threading.Thread(target=_loop, name="ghidra-mcp-decompiler-reaper", daemon=True)
-            self._reaper.start()
+            reaper = threading.Thread(target=_loop, name="ghidra-mcp-decompiler-reaper", daemon=True)
+            with self._lock:
+                self._stop_event = stop_event
+                self._reaper = reaper
+            reaper.start()
     def stop_reaper(self, *, timeout: float = 5.0) -> None:
-        self._stop_event.set()
-        with self._lock:
-            reaper = self._reaper
-            self._reaper = None
-        if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
-            reaper.join(timeout=max(0.0, float(timeout)))
+        with self._lifecycle_lock:
+            with self._lock:
+                reaper = self._reaper
+                stop_event = self._stop_event
+            stop_event.set()
+            if reaper is not None and reaper.is_alive() and reaper is not threading.current_thread():
+                reaper.join(timeout=max(0.0, float(timeout)))
+            with self._lock:
+                if self._reaper is reaper and (reaper is None or not reaper.is_alive()):
+                    self._reaper = None
     def _safe_dispose(self, instances: Iterable[Any]) -> None:
         for decompiler in instances:
             try:

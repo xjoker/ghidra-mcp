@@ -6,6 +6,7 @@ import base64
 import binascii
 import ctypes
 import hashlib
+import importlib
 import importlib.metadata
 import json
 import math
@@ -1069,7 +1070,7 @@ def _instantiate_module(
             else:
                 mem_obj = wt.Memory(store, imp_ty)
             imported_memory = imported_memory or mem_obj
-            linker.define(store, mod_name, field_name, mem_obj)
+            _define_memory_import(linker, store, mod_name, field_name, mem_obj)
         elif isinstance(imp_ty, wt.GlobalType) and (has_exp or auto_stub):
             gv = _coerce_for_valtype(exp_val, imp_ty.content, k_dot) if has_exp else _ZERO_VALS.get(str(imp_ty.content).strip().lower())
             linker.define(store, mod_name, field_name, wt.Global(store, imp_ty, gv))
@@ -1117,9 +1118,93 @@ def _is_shared_memory(memory: Any) -> bool:
     return shared_cls is not None and isinstance(memory, shared_cls)
 
 
+def _shared_memory_ffi_modules() -> list[Any]:
+    wt = wasmtime
+    if wt is None:
+        return []
+    mods: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add(obj: Any) -> None:
+        if obj is not None and id(obj) not in seen_ids:
+            seen_ids.add(id(obj))
+            mods.append(obj)
+
+    for attr in ("_ffi", "ffi", "_bindings"):
+        _add(getattr(wt, attr, None))
+    if getattr(wt, "__name__", None) == "wasmtime":
+        for mod_name in ("wasmtime._ffi", "wasmtime._bindings"):
+            try:
+                _add(importlib.import_module(mod_name))
+            except Exception:
+                continue
+    return mods
+
+
+def _build_shared_memory_extern(memory: Any) -> Any:
+    ptr_fn = getattr(memory, "ptr", None)
+    if not callable(ptr_fn):
+        return None
+    for ffi in _shared_memory_ffi_modules():
+        union_cls = getattr(ffi, "wasmtime_extern_union", None)
+        extern_cls = getattr(ffi, "wasmtime_extern_t", None)
+        kind = getattr(ffi, "WASMTIME_EXTERN_SHAREDMEMORY", None)
+        if union_cls is not None and extern_cls is not None and kind is not None:
+            union = union_cls(sharedmemory=ptr_fn())
+            return extern_cls(kind, union)
+    return None
+
+
+def _define_memory_import(linker: Any, store: Any, mod_name: str, field_name: str, mem_obj: Any) -> None:
+    try:
+        linker.define(store, mod_name, field_name, mem_obj)
+    except (TypeError, ctypes.ArgumentError):
+        if not _is_shared_memory(mem_obj):
+            raise
+        # Work around upstream wasmtime-py SharedMemory._as_extern() double-pointer FFI bug
+        # (ctypes.pointer(self.ptr()) instead of self.ptr(); bytecodealliance/wasmtime-py#318).
+        if _build_shared_memory_extern(mem_obj) is None:
+            raise
+        try:
+            mem_obj._as_extern = lambda _m=mem_obj: _build_shared_memory_extern(_m)
+        except AttributeError:
+            orig_as_extern = getattr(type(mem_obj), "_as_extern", None)
+
+            def _patched_as_extern(self: Any) -> Any:
+                orig_exc: Exception | None = None
+                if callable(orig_as_extern):
+                    try:
+                        return orig_as_extern(self)
+                    except (TypeError, ctypes.ArgumentError) as exc:
+                        orig_exc = exc
+                ext = _build_shared_memory_extern(self)
+                if ext is not None:
+                    return ext
+                if orig_exc is not None:
+                    raise orig_exc
+                raise TypeError("SharedMemory._as_extern() single-pointer FFI fallback unavailable")
+
+            type(mem_obj)._as_extern = _patched_as_extern
+        linker.define(store, mod_name, field_name, mem_obj)
+
+
 def _memory_size_pages(memory: Any, store: Any) -> int:
     if _is_shared_memory(memory):
-        return int(memory.size())
+        try:
+            return int(memory.size())
+        except (ctypes.ArgumentError, TypeError):
+            # Work around upstream wasmtime-py SharedMemory.size() double-pointer FFI bug
+            # (ctypes.byref(self.ptr()) instead of self.ptr(); bytecodealliance/wasmtime-py#318).
+            ptr_fn = getattr(memory, "ptr", None)
+            if callable(ptr_fn):
+                for ffi in _shared_memory_ffi_modules():
+                    size_fn = getattr(ffi, "wasmtime_sharedmemory_size", None)
+                    if callable(size_fn):
+                        try:
+                            return int(size_fn(ptr_fn()))
+                        except (ctypes.ArgumentError, TypeError):
+                            pass
+            return int(memory.data_len()) // WASM_PAGE_SIZE
     return int(memory.size(store))
 
 

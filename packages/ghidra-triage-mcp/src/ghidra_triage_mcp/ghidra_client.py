@@ -98,9 +98,7 @@ def _parse_sse_events(text: str) -> list[tuple[str, str]]:
     def _dispatch() -> None:
         nonlocal event_type, data_lines
         if data_lines:
-            payload = "\n".join(data_lines)
-            if payload:
-                events.append((event_type or "message", payload))
+            events.append((event_type or "message", "\n".join(data_lines)))
             data_lines = []
         event_type = ""
 

@@ -1,5 +1,5 @@
-# Pin below 51.0.0: wasmtime 51.0.0 has a double-pointer ctypes FFI mismatch in
-# wasmtime/_sharedmemory.py (size()/_as_extern()) against _bindings.py, causing
-# ArgumentError/TypeError on shared-memory imports and dumps.
-wasmtime>=28.0.0,<51.0.0
-
+# Pin below 49.0.0 to exclude wasmtime 50.0.0/51.0.0, which have a double-pointer
+# ctypes FFI mismatch in wasmtime/_sharedmemory.py (size()/_as_extern()) against
+# _bindings.py (bytecodealliance/wasmtime-py#318). sidecar/wasm/engine.py also
+# guards both call sites with single-pointer FFI / data_len() fallbacks.
+wasmtime>=28.0.0,<49.0.0

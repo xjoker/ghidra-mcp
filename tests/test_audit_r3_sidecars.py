@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import email.message
 import importlib.util
 import io
@@ -645,6 +646,72 @@ def test_n4_exact_astra_counterexample_4097_unknown_path_plus_short_unsat_path()
     assert cls_env[target_off].reason == "reachability_truncated"
 
 
+def test_n4_direct_classify_functions_consistent_when_all_frontiers_unsat_and_truncated() -> None:
+    """Direct classify_functions() must match run_coverage_frontier_probe() even when all frontiers are unsat."""
+    smap, entry_off, long_base, short_gate_off, target_off = _build_astra_n4_graph(chain_len=4_097)
+    frontiers = extract_frontiers(smap, [entry_off])
+    by_target = {f.target_function: f for f in frontiers}
+    assert by_target[long_base].reachability_truncated is True
+    assert by_target[short_gate_off].reachability_truncated is False
+
+    both_unsat = [
+        SymExecSolveAttempt(
+            frontier_id=f.frontier_id,
+            source_block=f.source_block,
+            branch_offset=f.branch_offset,
+            target_offset=f.target_offset,
+            target_function=f.target_function,
+            method="solve_path",
+            solver_status="unsat",
+            elapsed_ms=2.0,
+        )
+        for f in frontiers
+    ]
+
+    cls_direct, counts_direct = classify_functions(
+        smap,
+        initial_hit_blocks=[entry_off],
+        frontiers=frontiers,
+        solve_attempts=both_unsat,
+    )
+    cls_explicit, counts_explicit = classify_functions(
+        smap,
+        initial_hit_blocks=[entry_off],
+        frontiers=frontiers,
+        solve_attempts=both_unsat,
+        reachability_truncated=True,
+    )
+
+    assert counts_direct == counts_explicit
+    assert counts_direct[FunctionCoverageState.UNSAT_OPAQUE.value] == 0
+    assert cls_direct[target_off].state == FunctionCoverageState.BUDGET_EXHAUSTED
+    assert cls_direct[target_off].reason == "reachability_truncated"
+    assert cls_direct[target_off].state == cls_explicit[target_off].state
+    assert cls_direct[target_off].reason == cls_explicit[target_off].reason
+
+    # Confirm end-to-end probe agrees identically when both frontiers return UNSAT
+    def fake_unidbg(_spec: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "status": "ok", "hit_block_offsets": [f"0x{entry_off:x}"], "env_blocks": []}
+
+    def fake_symexec(_method: str, _payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        return {"ok": True, "verdict": "UNSAT"}
+
+    report = asyncio.run(
+        run_coverage_frontier_probe(
+            unidbg_runner=fake_unidbg,
+            base_spec={"arch": "arm64", "entry": f"0x{entry_off:x}"},
+            static_map=smap,
+            symexec_runner=fake_symexec,
+            config=CoverageProbeConfig(max_frontier_solves=8, solve_timeout_ms=1000, total_budget_ms=10000),
+        )
+    )
+    assert report.reachability_truncated is True
+    assert report.summary_counts == counts_direct
+    assert report.summary_counts[FunctionCoverageState.UNSAT_OPAQUE.value] == 0
+    assert report.classifications[target_off].state == FunctionCoverageState.BUDGET_EXHAUSTED
+    assert report.classifications[target_off].reason == "reachability_truncated"
+
+
 # ---------------------------------------------------------------------------
 # 3. H2: unidbg_plugin_tools Future add_done_callback read-lock release
 # ---------------------------------------------------------------------------
@@ -738,13 +805,15 @@ def test_h2_unidbg_resolve_image_base_cancel_holds_read_lock_until_jvm_read_fini
 
 
 # ---------------------------------------------------------------------------
-# 4. H10: sidecar/wasm/requirements.txt pinned away from broken wasmtime 51.0.0
+# 4. H10: sidecar/wasm/requirements.txt pins away from buggy wasmtime 50/51
+#         and sidecar/wasm/engine.py works around SharedMemory double-pointer FFI
 # ---------------------------------------------------------------------------
 
 
 def test_h10_wasm_requirements_pins_away_from_broken_wasmtime_51() -> None:
     req_path = _REPO_ROOT / "sidecar/wasm/requirements.txt"
     raw = req_path.read_text(encoding="utf-8")
+    assert raw.endswith("\n") and not raw.endswith("\n\n"), "requirements.txt must not have a trailing blank line"
     req_lines = [
         ln.strip()
         for ln in raw.splitlines()
@@ -753,11 +822,210 @@ def test_h10_wasm_requirements_pins_away_from_broken_wasmtime_51() -> None:
     assert len(req_lines) == 1
     req = Requirement(req_lines[0])
     assert req.name.lower() == "wasmtime"
+    assert Version("50.0.0") not in req.specifier
+    assert Version("50.1.0") not in req.specifier
     assert Version("51.0.0") not in req.specifier
     assert Version("51.1.0") not in req.specifier
     assert Version("28.0.0") in req.specifier
-    assert Version("50.0.0") in req.specifier
-    assert "51.0.0" in raw
+    assert "50.0.0" in raw and "51.0.0" in raw
+
+
+def test_h10_wasm_engine_works_around_double_pointer_shared_memory_ffi_bug() -> None:
+    """Reproduce exact wasmtime-py 50/51 SharedMemory double-pointer ctypes FFI bug and verify engine.py handles it."""
+    engine_mod = _load_module_from_path("r4_wasm_engine_sharedmem", _REPO_ROOT / "sidecar/wasm/engine.py")
+
+    class _WasmtimeSharedMemoryT(ctypes.Structure):
+        _fields_ = [("pages", ctypes.c_uint64)]
+
+    _SharedMemPtr = ctypes.POINTER(_WasmtimeSharedMemoryT)
+    _WASMTIME_EXTERN_SHAREDMEMORY = 4
+
+    class _WasmtimeExternUnion(ctypes.Union):
+        _fields_ = [("sharedmemory", _SharedMemPtr)]
+
+    class _WasmtimeExternT(ctypes.Structure):
+        _fields_ = [("kind", ctypes.c_uint8), ("of", _WasmtimeExternUnion)]
+
+    def _ffi_sharedmemory_size(ptr_arg: Any) -> int:
+        # Enforce strict single-pointer ctypes argument check just like wasmtime/_bindings.py
+        if not isinstance(ptr_arg, _SharedMemPtr):
+            raise ctypes.ArgumentError(f"expected {_SharedMemPtr}, got {type(ptr_arg)}")
+        return int(ptr_arg.contents.pages)
+
+    fake_ffi = SimpleNamespace(
+        wasmtime_sharedmemory_t=_WasmtimeSharedMemoryT,
+        wasmtime_extern_union=_WasmtimeExternUnion,
+        wasmtime_extern_t=_WasmtimeExternT,
+        WASMTIME_EXTERN_SHAREDMEMORY=_WASMTIME_EXTERN_SHAREDMEMORY,
+        wasmtime_sharedmemory_size=_ffi_sharedmemory_size,
+    )
+
+    class _Buggy50And51SharedMemory:
+        """Exact replica of upstream wasmtime 50.0.0/51.0.0 SharedMemory double-pointer bug."""
+
+        def __init__(self, _engine: Any, _ty: Any) -> None:
+            self._pages = 1
+            self._struct = _WasmtimeSharedMemoryT(pages=1)
+            self._ptr = ctypes.pointer(self._struct)
+            self._buf = (ctypes.c_ubyte * (self._pages * 65_536))()
+
+        def ptr(self) -> Any:
+            return self._ptr
+
+        def size(self) -> int:
+            # Upstream bug: ctypes.byref(self.ptr()) passes LP_LP_... -> ArgumentError
+            return fake_ffi.wasmtime_sharedmemory_size(ctypes.byref(self.ptr()))
+
+        def _as_extern(self) -> Any:
+            # Upstream bug: ctypes.pointer(self.ptr()) passes LP_LP_... -> TypeError
+            union = fake_ffi.wasmtime_extern_union(sharedmemory=ctypes.pointer(self.ptr()))
+            return fake_ffi.wasmtime_extern_t(fake_ffi.WASMTIME_EXTERN_SHAREDMEMORY, union)
+
+        def data_len(self) -> int:
+            return self._pages * 65_536
+
+        def grow(self, delta: int) -> int:
+            prev = self._pages
+            new_pages = prev + delta
+            new_buf = (ctypes.c_ubyte * (new_pages * 65_536))()
+            ctypes.memmove(new_buf, self._buf, prev * 65_536)
+            self._buf = new_buf
+            self._pages = new_pages
+            self._struct.pages = new_pages
+            return prev
+
+        def data_ptr(self) -> Any:
+            return ctypes.cast(self._buf, ctypes.POINTER(ctypes.c_ubyte))
+
+    # Sanity-check our replica genuinely reproduces BOTH upstream errors!
+    probe = _Buggy50And51SharedMemory(None, None)
+    with pytest.raises(ctypes.ArgumentError):
+        probe.size()
+    with pytest.raises(TypeError):
+        probe._as_extern()
+
+    class _FakeFuncType:
+        def __init__(self, params: list[str], results: list[str]) -> None:
+            self.params = params
+            self.results = results
+
+    class _FakeFunc:
+        def __init__(self, fn: Any, params: list[str], results: list[str]) -> None:
+            self._fn = fn
+            self._type = _FakeFuncType(params, results)
+
+        def type(self, _store: Any) -> _FakeFuncType:
+            return self._type
+
+        def __call__(self, store: Any, *args: Any) -> Any:
+            return self._fn(store, *args)
+
+    class _FakeStore:
+        def __init__(self, _engine: Any) -> None:
+            self._fuel = 0
+
+        def set_fuel(self, fuel: int) -> None:
+            self._fuel = fuel
+
+        def get_fuel(self) -> int:
+            return self._fuel
+
+    class _FakeMemoryType:
+        is_shared = True
+
+    class _FakeImport:
+        module = "env"
+        name = "memory"
+        type = _FakeMemoryType()
+
+    class _FakeModule:
+        def __init__(self, _engine: Any, _data: bytes) -> None:
+            self.imports = [_FakeImport()]
+
+    class _FakeInstance:
+        def __init__(self, shared_mem: _Buggy50And51SharedMemory) -> None:
+            def _write_tag(_store: Any, ptr: int) -> int:
+                ctypes.memmove(ctypes.cast(shared_mem.data_ptr(), ctypes.c_void_p).value + ptr, b"\xde\xad\xbe\xef", 4)
+                return 4
+
+            self._exports = {"memory": shared_mem, "write_tag": _FakeFunc(_write_tag, ["i32"], ["i32"])}
+
+        def exports(self, _store: Any) -> dict[str, Any]:
+            return self._exports
+
+    class _FakeLinker:
+        def __init__(self, _engine: Any) -> None:
+            self._defined: dict[tuple[str, str], Any] = {}
+
+        def define(self, _store: Any, mod: str, name: str, item: Any) -> None:
+            # Real wasmtime.Linker.define invokes item._as_extern()
+            extern = item._as_extern()
+            assert isinstance(extern, _WasmtimeExternT)
+            assert extern.kind == _WASMTIME_EXTERN_SHAREDMEMORY
+            assert ctypes.cast(extern.of.sharedmemory, ctypes.c_void_p).value == ctypes.cast(
+                item.ptr(), ctypes.c_void_p
+            ).value
+            self._defined[(mod, name)] = item
+
+        def instantiate(self, _store: Any, _module: Any) -> _FakeInstance:
+            return _FakeInstance(self._defined[("env", "memory")])
+
+    fake_wt = SimpleNamespace(
+        _ffi=fake_ffi,
+        Config=lambda: SimpleNamespace(consume_fuel=False),
+        Engine=lambda cfg: ("engine", cfg),
+        Module=_FakeModule,
+        Store=_FakeStore,
+        Linker=_FakeLinker,
+        Memory=type("RegularMemory", (), {}),
+        SharedMemory=_Buggy50And51SharedMemory,
+        MemoryType=_FakeMemoryType,
+        FuncType=_FakeFuncType,
+        Func=_FakeFunc,
+        GlobalType=type("GlobalType", (), {}),
+        TableType=type("TableType", (), {}),
+        Trap=type("FakeTrap", (Exception,), {}),
+    )
+
+    orig_wt = engine_mod.wasmtime
+    try:
+        engine_mod.wasmtime = fake_wt
+
+        # 1. action_call succeeds despite buggy SharedMemory._as_extern()
+        call_res = engine_mod.action_call(
+            {
+                "wasm_base64": MINIMAL_WASM_B64,
+                "export": "write_tag",
+                "memory_writes": [{"offset": 65_536 + 8, "hex": "aabbccdd"}],
+                "args": [{"type": "out_buf", "size": 4}],
+                "read_memory": [{"offset": 65_536 + 8, "size": 4}],
+            }
+        )
+        assert call_res["ok"] is True, call_res
+        assert call_res["ret"] == 4
+        assert call_res["read_memory"][0]["hex"] == "aabbccdd"
+        assert call_res["out_buffers"][0]["hex"] == "deadbeef"
+
+        # 2. action_memory_dump succeeds despite buggy SharedMemory.size() (via single-pointer FFI)
+        dump_res = engine_mod.action_memory_dump({"wasm_base64": MINIMAL_WASM_B64, "offset": 0, "size": 8})
+        assert dump_res["ok"] is True, dump_res
+        assert dump_res["memory_pages"] == 1
+        assert dump_res["memory_bytes"] == 65_536
+        assert dump_res["hex"] == "00" * 8
+
+        # 3. action_memory_dump ALSO falls back to data_len() // WASM_PAGE_SIZE when FFI size fn is absent
+        fake_ffi_no_size = SimpleNamespace(
+            wasmtime_extern_union=_WasmtimeExternUnion,
+            wasmtime_extern_t=_WasmtimeExternT,
+            WASMTIME_EXTERN_SHAREDMEMORY=_WASMTIME_EXTERN_SHAREDMEMORY,
+        )
+        fake_wt._ffi = fake_ffi_no_size
+        dump_fallback = engine_mod.action_memory_dump({"wasm_base64": MINIMAL_WASM_B64, "offset": 0, "size": 4})
+        assert dump_fallback["ok"] is True, dump_fallback
+        assert dump_fallback["memory_pages"] == 1
+        assert dump_fallback["memory_bytes"] == 65_536
+    finally:
+        engine_mod.wasmtime = orig_wt
 
 
 # ---------------------------------------------------------------------------
@@ -810,6 +1078,24 @@ def test_m13_whatwg_sse_extension_field_first_and_no_eof_dispatch() -> None:
     # Terminated with blank line DOES dispatch
     terminated_rpc = 'data: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}\n\n'
     assert _parse_rpc_payload(terminated_rpc, expected_id=7)["result"] == {"ok": True}
+
+    # 3. WHATWG §9.2.6: Valid empty-string `data:` event MUST be dispatched by _parse_sse_events
+    #    while _parse_rpc_payload skips empty/whitespace event payloads cleanly.
+    assert _parse_sse_events("data:\n\n") == [("message", "")]
+    assert _parse_sse_events("data: \n\n") == [("message", "")]
+    assert _parse_sse_events("data\n\n") == [("message", "")]
+    assert _parse_sse_events("data:\r\n\r\n") == [("message", "")]
+    assert _parse_sse_events("data:\r\r") == [("message", "")]
+    assert _parse_sse_events("event: empty\ndata:\n\n") == [("empty", "")]
+    assert _parse_sse_events("data:\ndata:\n\n") == [("message", "\n")]
+    assert _parse_sse_events("event: only-type\n\n") == []
+    assert _parse_sse_events(": comment\n\n") == []
+    assert _parse_sse_events("data:\n") == []  # Unterminated at EOF still discarded
+
+    with pytest.raises(GhidraMCPClientError, match="未找到匹配的 JSON-RPC 响应帧"):
+        _parse_rpc_payload("data:\n\n", expected_id=7)
+    empty_then_valid = 'data:\n\ndata:\ndata:\n\ndata: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}\n\n'
+    assert _parse_rpc_payload(empty_then_valid, expected_id=7)["result"] == {"ok": True}
 
     # Regular JSON & non-object JSON remain unaffected
     assert _is_sse_stream('{"jsonrpc":"2.0","id":1,"result":{}}') is False

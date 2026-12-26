@@ -1523,22 +1523,12 @@ def classify_functions(
     for attempt in solve_attempts:
         attempts_by_frontier.setdefault(attempt.frontier_id, []).append(attempt)
 
-    def _frontier_proved_unsat(f: FrontierEdge) -> bool:
-        return (not f.is_env_blocked) and any(
-            a.solver_status == "unsat" for a in attempts_by_frontier.get(f.frontier_id, ())
-        )
-
-    # If any frontier's bounded downstream reachability BFS was truncated and that frontier
-    # was NOT proved unsat, downstream attribution is incomplete: an unhit function could still
-    # be reachable through the truncated frontier, so we MUST NOT emit proved unsat_opaque
-    # (or proved env_blocked when a truncated non-env-blocked frontier remains unproved).
+    # If any frontier's bounded downstream reachability BFS was truncated (or the caller
+    # explicitly reported reachability_truncated=True), downstream attribution is incomplete:
+    # keep direct classify_functions() callers strictly consistent with run_coverage_frontier_probe()
+    # by never classifying functions as proved unsat_opaque or proved env_blocked.
     has_unproved_truncated_frontier = reachability_truncated or any(
-        f.reachability_truncated and not _frontier_proved_unsat(f)
-        for f in frontiers
-    )
-    has_unproved_truncated_normal_frontier = reachability_truncated or any(
-        f.reachability_truncated and not f.is_env_blocked and not _frontier_proved_unsat(f)
-        for f in frontiers
+        f.reachability_truncated for f in frontiers
     )
 
     # Index frontiers affecting each unhit function
@@ -1609,7 +1599,7 @@ def classify_functions(
 
             if (
                 attributed_env
-                and not has_unproved_truncated_normal_frontier
+                and not has_unproved_truncated_frontier
                 and (not normal_frontiers or normal_unsat)
             ):
                 cls_item = FunctionClassification(
@@ -1634,10 +1624,8 @@ def classify_functions(
                 )
             else:
                 reason = "budget_or_solver_limit_reached"
-                if (normal_unsat and has_unproved_truncated_frontier) or (
-                    attributed_env
-                    and (not normal_frontiers or normal_unsat)
-                    and has_unproved_truncated_normal_frontier
+                if has_unproved_truncated_frontier and (
+                    normal_unsat or (attributed_env and not normal_frontiers)
                 ):
                     reason = "reachability_truncated"
                 elif any(

@@ -822,22 +822,21 @@ def test_wave2_c3c_clean_guest_sample_fault_never_quarantines_and_failed_always_
             assert isinstance(res.get("error"), str) and res["error"].strip()
         assert plugin.quarantine.active_count() == 0
 
-        # 2. backend=auto where dynarmic aborts on unmapped_read and unicorn2 returns clean HTTP-200 sample_fault
-        #    must ALSO not quarantine the sample!
+        # 2. Genuine dynarmic EOF worker crash followed by unicorn2 sample_fault still records the
+        #    worker crash strike per OPT-69 P0-1 (never hide real worker JVM crashes) and populates error!
         mode["kind"] = "dynarmic_eof_then_guest_fault"
-        for _ in range(4):
-            res_fb = asyncio.run(
-                plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "0x1000"}, sha256=sample_sha)
-            )
-            assert res_fb["ok"] is False
-            assert res_fb["status"] == "sample_fault"
-            assert res_fb["degraded"] is True
-            assert isinstance(res_fb.get("error"), str) and res_fb["error"].strip()
-        assert plugin.quarantine.active_count() == 0
+        res_fb = asyncio.run(
+            plugin.execute_job({"action": "call", "target": "/files/a.so", "entry": "0x1000"}, sha256=sample_sha)
+        )
+        assert res_fb["ok"] is False
+        assert res_fb["status"] == "sample_fault"
+        assert res_fb["degraded"] is True
+        assert isinstance(res_fb.get("error"), str) and res_fb["error"].strip()
+        assert plugin.quarantine.active_count() == 0  # 1 strike < threshold 2
 
-        # 3. Genuine worker segfaults DO quarantine after 2 strikes, and quarantined verdict populates error!
+        # 3. Second genuine worker crash (segfault) crosses threshold=2 and quarantined verdict populates error!
         mode["kind"] = "real_crash"
-        for _ in range(2):
+        for _ in range(1):
             asyncio.run(
                 plugin.execute_job({"action": "unpack", "target": "/files/a.so", "backend": "unicorn2"}, sha256=sample_sha)
             )

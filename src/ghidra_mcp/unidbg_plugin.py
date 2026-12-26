@@ -866,7 +866,7 @@ class UnidbgPlugin:
             is_infra = _is_infra_fault_response(result)
             res_status = str(result.get("status") or "").strip().lower()
             is_clean_guest_fault = (result.get("ok") is False) and (res_status in _CLEAN_GUEST_FAULT_STATUSES) and not is_infra
-            if pending_dynarmic_crash_reason is not None and not is_clean_guest_fault:
+            if pending_dynarmic_crash_reason is not None:
                 _record_crash_once(pending_dynarmic_crash_reason)
             if not is_infra and not used_fb and not is_clean_guest_fault and result.get("ok") is not False:
                 self.quarantine.record_success(norm_sha)

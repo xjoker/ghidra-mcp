@@ -801,7 +801,10 @@ def _analyze_switch_block(
                     reg_consts.pop(dst, None)
                     reg_from_slot.pop(dst, None)
                 elif mn == "MOVK":
-                    reg_consts[dst] = _eval_movk(reg_consts.get(dst, 0), imm, shift, mask)
+                    if dst in reg_consts:
+                        reg_consts[dst] = _eval_movk(reg_consts[dst], imm, shift, mask)
+                    else:
+                        reg_consts.pop(dst, None)
                 else:
                     reg_consts[dst] = ((~(imm << shift)) if mn == "MOVN" else (imm << shift)) & mask
                     reg_from_slot.pop(dst, None)
@@ -863,6 +866,7 @@ def _display_reg_name(canon_reg: str, blocks: Sequence[BasicBlockNode]) -> str:
 def _eval_block_local(
     block: BasicBlockNode, state_reg: str | None, state_slot: str | None,
     zero_write_bss_guards: set[int], adj: dict[int, list[int]], *, arch: str = "arm64",
+    guard_max_widths: dict[int, int] | None = None,
 ) -> _BlockEvalResult:
     """Evaluate local constants, CSEL/CMOV 2-path state, and BCF guards in ``block``."""
     insns = [_coerce_instruction(raw) for raw in block.instructions]
@@ -899,17 +903,22 @@ def _eval_block_local(
             if src_r is not None and src_r in reg_defs:
                 res.state_write_indices.update(reg_defs[src_r])
 
-    def _find_guard(text: str) -> int | None:
+    def _guard_allows_width(gaddr: int, span_end_offset: int) -> bool:
+        if guard_max_widths is None or gaddr not in guard_max_widths:
+            return True
+        return span_end_offset <= guard_max_widths[gaddr]
+
+    def _find_guard(text: str, load_bytes: int = 4) -> int | None:
         if not zero_write_bss_guards:
             return None
         for m in _HEX_RE.finditer(text):
             try:
-                if (v := int(m.group(1), 0)) in zero_write_bss_guards:
+                if (v := int(m.group(1), 0)) in zero_write_bss_guards and _guard_allows_width(v, load_bytes):
                     return v
             except ValueError:
                 pass
         for m in _DAT_ADDR_RE.finditer(text):
-            if (v := int(m.group(1), 16)) in zero_write_bss_guards:
+            if (v := int(m.group(1), 16)) in zero_write_bss_guards and _guard_allows_width(v, load_bytes):
                 return v
         return None
 
@@ -949,12 +958,17 @@ def _eval_block_local(
             if idx_reg is None:
                 if br in reg_addr and off is not None:
                     eff = reg_addr[br] + off
-                    if eff in zero_write_bss_guards:
+                    if eff in zero_write_bss_guards and _guard_allows_width(eff, load_bytes):
                         gh = eff
-                    elif load_bytes <= 4 and (aligned := eff & ~3) in zero_write_bss_guards and eff + load_bytes <= aligned + 4:
+                    elif (
+                        load_bytes <= 4
+                        and (aligned := eff & ~3) in zero_write_bss_guards
+                        and eff + load_bytes <= aligned + 4
+                        and _guard_allows_width(aligned, (eff - aligned) + load_bytes)
+                    ):
                         gh = aligned
                 if gh is None and (br is None or br in reg_addr):
-                    gh = _find_guard(ops[1]) or _find_guard(insn.display_text())
+                    gh = _find_guard(ops[1], load_bytes) or _find_guard(insn.display_text(), load_bytes)
             _kill(dst)
             if gh is not None:
                 reg_vals[dst], reg_guard[dst] = 0, gh
@@ -992,7 +1006,8 @@ def _eval_block_local(
             if (dst := _canon_reg(ops[0], arch=arch)) is None:
                 continue
             if _is_mem_operand(ops[1]):
-                gh = _find_guard(ops[1]) or _find_guard(insn.display_text())
+                mov_load_bytes = 8 if _insn_operand_is_64bit(insn, 0, ops[0]) else 4
+                gh = _find_guard(ops[1], mov_load_bytes) or _find_guard(insn.display_text(), mov_load_bytes)
                 _kill(dst)
                 if gh is not None:
                     reg_vals[dst], reg_guard[dst] = 0, gh
@@ -1372,19 +1387,25 @@ def _step_block_sym_state(
         if mn in ("MOVW", "MOVT", "MOVN", "MOVK") and len(ops) >= 2:
             if (dst := _canon_reg(ops[0], arch=arch)) is not None:
                 imm, cur = _parse_int(ops[1]), state.reg_vals.get(dst)
-                base_cur = cur if isinstance(cur, int) else 0
                 if imm is None:
-                    val = None
+                    val: int | _CondState | None = None
                 elif mn == "MOVW":
                     val = imm & 0xFFFF
                 elif mn == "MOVT":
-                    val = ((base_cur & 0xFFFF) | ((imm & 0xFFFF) << 16)) & _MASK32
+                    val = _apply_unary_to_val(
+                        cur, lambda v, im=imm: ((v & 0xFFFF) | ((im & 0xFFFF) << 16)) & _MASK32
+                    )
                 else:
                     mask, sh = (_MASK64 if _is_64bit_reg(ops[0]) else _MASK32), _parse_shift(ops, 2)
                     if sh is None:
                         state.kill(dst, mark_killed=True, reason="unresolved_shift_expression")
                         continue
-                    val = (~(imm << sh)) & mask if mn == "MOVN" else _eval_movk(base_cur, imm, sh, mask)
+                    if mn == "MOVN":
+                        val = (~(imm << sh)) & mask
+                    else:
+                        val = _apply_unary_to_val(cur, lambda v, im=imm, s=sh, m=mask: _eval_movk(v, im, s, m))
+                if isinstance(val, _CondState) and val.true_val is None and val.false_val is None:
+                    val = None
                 state.set_field(dst, state.reg_vals, val)
             continue
         if mn in ("MOVZ", "MOV") and len(ops) >= 2:
@@ -1667,22 +1688,9 @@ def _compute_must_live_entry_facts(
         st = _SymBlockState.empty()
         st.reg_addr.update(in_addr.get(b, {}))
         st.reg_vals.update(in_vals.get(b, {}))
-        # Partial-width updates (MOVK/MOVT) on an unknown register must not synthesize a full constant
-        unknown_partial_regs: set[str] = set()
-        known_before = set(st.reg_vals)
-        for raw in block_map[b].instructions:
-            insn = _coerce_instruction(raw)
-            mn_u = insn.mnemonic.upper()
-            ops_u = _split_operands(insn.operands)
-            if mn_u in ("MOVK", "MOVT") and ops_u and (d_reg := _canon_reg(ops_u[0], arch=arch)) is not None:
-                if d_reg not in known_before:
-                    unknown_partial_regs.add(d_reg)
-            elif ops_u and mn_u in ("MOVZ", "MOV", "MOVN", "MOVW") and (d_reg := _canon_reg(ops_u[0], arch=arch)) is not None:
-                known_before.add(d_reg)
-                unknown_partial_regs.discard(d_reg)
         _step_block_sym_state(block_map[b], st, arch=arch)
         oa = dict(st.reg_addr)
-        ov = {k: v for k, v in st.reg_vals.items() if isinstance(v, int) and k not in unknown_partial_regs}
+        ov = {k: v for k, v in st.reg_vals.items() if isinstance(v, int)}
         visited.add(b)
         if first_visit or out_addr.get(b) != oa or out_vals.get(b) != ov:
             out_addr[b], out_vals[b] = oa, ov
@@ -2295,6 +2303,8 @@ def _filter_unwritten_bss_guards(
                     elif mn == "MOVK":
                         if dst in reg_const:
                             reg_const[dst] = _eval_movk(reg_const[dst], imm or 0, sh, mask)
+                        else:
+                            reg_const.pop(dst, None)
                     elif mn == "MOVN":
                         reg_const[dst] = (~((imm or 0) << sh)) & mask
                     else:
@@ -2347,7 +2357,19 @@ def strip_ollvm_cfg(
     chained_fixup_slots: set[int] | frozenset[int] | None = None,
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only)."""
-    raw_guards = set(zero_write_bss_guards) if zero_write_bss_guards is not None else set()
+    raw_guards: set[int] = set()
+    guard_max_widths: dict[int, int] = {}
+    for g in zero_write_bss_guards or ():
+        if not getattr(g, "proved_zero_write", True):
+            continue
+        raw_addr = getattr(g, "address", g)
+        if not getattr(raw_addr, "proved_zero_write", True):
+            continue
+        addr_int = int(raw_addr)
+        raw_guards.add(addr_int)
+        if isinstance(pw := getattr(raw_addr, "proved_max_width", None), int) and pw > 0:
+            prev_pw = guard_max_widths.get(addr_int)
+            guard_max_widths[addr_int] = pw if prev_pw is None else min(prev_pw, pw)
     if not blocks:
         return StrippedCfgResult(None, (), (), None, {}, (), (), 0, 0, 0, 1.0, "flowchart TD")
 
@@ -2410,7 +2432,15 @@ def strip_ollvm_cfg(
         return min(enc, key=lambda d: len(d.scc_set)) if enc else primary
 
     eval_by_addr = {
-        a: _eval_block_local(block_map[a], bd.state_reg if bd else None, bd.state_slot if bd else None, guards, listing_adj, arch=arch)
+        a: _eval_block_local(
+            block_map[a],
+            bd.state_reg if bd else None,
+            bd.state_slot if bd else None,
+            guards,
+            listing_adj,
+            arch=arch,
+            guard_max_widths=guard_max_widths or None,
+        )
         for a in ordered_addrs if a not in skeleton for bd in [_disp_for(a)]
     }
     glue_map: dict[int, tuple[_DispatcherCtx, int]] = {}

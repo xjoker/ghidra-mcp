@@ -60,7 +60,7 @@ restore)
 			set -eu
 			mnt=$1
 			arc="/backup/$2"
-			for prev_old in "$mnt"/.restore_old_* "$mnt"/.restore_old.*; do
+			for prev_old in "$mnt"/.restore_old*; do
 				if [ -e "$prev_old" ] || [ -L "$prev_old" ]; then
 					echo "restore refused: found preserved rollback directory $prev_old from a previous failed restore; resolve manually before retrying" >&2
 					exit 1
@@ -146,6 +146,14 @@ restore)
 				[ -e "$item" ] || [ -L "$item" ] || continue
 				[ "$item" = "$staging" ] || [ "$item" = "$old" ] || [ "$item" = "$state" ] && continue
 				base=${item##*/}
+				case $base in
+				.restore_old*)
+					echo "restore refused: found preserved rollback directory $item from a previous failed restore; resolve manually before retrying" >&2
+					cutover_phase="rolling_back"
+					rollback phase1
+					exit 1
+					;;
+				esac
 				if ! printf "%s\0" "$base" >> "$moved_manifest"; then
 					echo "restore error: phase 1 manifest write failed before moving $base" >&2
 					cutover_phase="rolling_back"
@@ -166,7 +174,7 @@ restore)
 				[ -e "$next" ] || [ -L "$next" ] || continue
 				base=${next##*/}
 				case $base in
-				.restore_staging_*|.restore_staging.*|.restore_old_*|.restore_old.*|.restore_state_*|.restore_state.*)
+				.restore_staging*|.restore_old*|.restore_state*)
 					echo "restore error: archive contains reserved restore path $base" >&2
 					cutover_phase="rolling_back"
 					rollback phase2

@@ -90,6 +90,17 @@ def _validate_patch_items(
                 return
             if len(decoded) != size:
                 on_invalid("补丁日志操作记录 memory_patches original_b64 解码长度与 size 不一致")
+            raw_patched_b64 = item.get("patched_b64")
+            if raw_patched_b64 is not None:
+                if not isinstance(raw_patched_b64, str) or not raw_patched_b64.strip():
+                    on_invalid("补丁日志操作记录 memory_patches 包含无效的 patched_b64")
+                try:
+                    decoded_patched = base64.b64decode(raw_patched_b64.strip(), validate=True)
+                except (binascii.Error, ValueError):
+                    on_invalid("补丁日志操作记录 memory_patches patched_b64 Base64 解码失败")
+                    return
+                if len(decoded_patched) != size:
+                    on_invalid("补丁日志操作记录 memory_patches patched_b64 解码长度与 size 不一致")
 
     if renamed_symbols is not None:
         if not isinstance(renamed_symbols, list) or not all(isinstance(item, dict) for item in renamed_symbols):
@@ -237,6 +248,14 @@ class PatchJournal:
                 _fail_corrupt("补丁日志操作记录 reverted 字段无效")
             if (status == "reverted" and reverted is False) or (reverted is True and status in {"pending", "applied"}):
                 _fail_corrupt("补丁日志操作记录 status 与 reverted 状态冲突")
+            inst_id = rec.get("program_instance_id")
+            if inst_id is not None and (not isinstance(inst_id, str) or not inst_id.strip()):
+                _fail_corrupt("补丁日志操作记录 program_instance_id 字段无效")
+            raw_pid_field = rec.get("program_id")
+            if raw_pid_field is not None and (
+                not isinstance(raw_pid_field, str) or not raw_pid_field.strip() or raw_pid_field != program_id
+            ):
+                _fail_corrupt("补丁日志操作记录 program_id 与目标程序不匹配")
             _validate_patch_items(
                 added_refs=rec.get("added_refs"),
                 memory_patches=rec.get("memory_patches"),
@@ -278,26 +297,47 @@ class PatchJournal:
             _fail_corrupt("补丁日志 operations 字段结构无效")
 
         # Legacy unversioned flat dict keyed directly by op_id: validate every entry strictly
-        # so malformed objects never silently filter down to {}.
+        # so malformed objects never silently filter down to {}, and normalize omitted v1 fields
+        # (such as status / reverted / program_id) before any subsequent v1 envelope save.
         flat_parsed: dict[str, dict[str, Any]] = {}
         for k, v in raw.items():
             key_str = str(k)
             if not key_str.strip():
                 _fail_corrupt("补丁日志操作记录键为空")
             _, clean_rec = _validate_record(v, expected_op_id=key_str)
+            norm_reverted = bool(clean_rec.get("reverted", clean_rec.get("status") == "reverted"))
+            clean_rec["reverted"] = norm_reverted
+            if clean_rec.get("status") is None:
+                clean_rec["status"] = "reverted" if norm_reverted else "applied"
+            clean_rec.setdefault("program_id", program_id)
+            if clean_rec.get("added_refs") is None:
+                clean_rec["added_refs"] = []
+            if clean_rec.get("memory_patches") is None:
+                clean_rec["memory_patches"] = []
+            if clean_rec.get("renamed_symbols") is None:
+                clean_rec["renamed_symbols"] = []
             flat_parsed[key_str] = clean_rec
         return flat_parsed
 
     def _save_locked(self, program_id: str, records: dict[str, dict[str, Any]]) -> None:
+        normalized_records: dict[str, dict[str, Any]] = {}
+        for op_key, rec in records.items():
+            item = dict(rec)
+            norm_reverted = bool(item.get("reverted", item.get("status") == "reverted"))
+            item["reverted"] = norm_reverted
+            if item.get("status") is None:
+                item["status"] = "reverted" if norm_reverted else "applied"
+            item.setdefault("program_id", program_id)
+            normalized_records[op_key] = item
         path = self._file_path(program_id)
         if path is None:
-            self._memory[program_id] = records
+            self._memory[program_id] = normalized_records
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
             "program_id": program_id,
-            "operations": records,
+            "operations": normalized_records,
         }
         serialized = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
         tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -327,11 +367,16 @@ class PatchJournal:
         renamed_symbols: list[dict[str, Any]] | None = None,
         op_id: str | None = None,
         status: str = "applied",
+        program_instance_id: str | None = None,
     ) -> dict[str, Any]:
         """Persist a patch operation (``pending`` or ``applied``) and return the stored record."""
 
         if status not in {"pending", "applied"}:
             raise ValueError(f"Unsupported patch operation status: {status!r}")
+        if program_instance_id is not None and (
+            not isinstance(program_instance_id, str) or not program_instance_id.strip()
+        ):
+            raise ValueError("program_instance_id must be a non-empty string when provided")
         norm_refs = [dict(item) for item in (added_refs or [])]
         norm_patches = [dict(item) for item in (memory_patches or [])]
         norm_symbols = [dict(item) for item in (renamed_symbols or [])]
@@ -348,6 +393,7 @@ class PatchJournal:
         resolved_op_id = op_id or uuid.uuid4().hex
         record: dict[str, Any] = {
             "op_id": resolved_op_id,
+            "program_id": program_id,
             "action": str(action),
             "plan_hash": str(plan_hash),
             "status": status,
@@ -359,6 +405,8 @@ class PatchJournal:
             "renamed_symbols": norm_symbols,
             "reverted": False,
         }
+        if program_instance_id is not None:
+            record["program_instance_id"] = program_instance_id.strip()
         with self._lock:
             records = self._load_locked(program_id)
             records[resolved_op_id] = record
@@ -448,7 +496,11 @@ class PatchJournal:
         return items
 
     def find_applied_by_plan_hash(
-        self, program_id: str, plan_hash: str
+        self,
+        program_id: str,
+        plan_hash: str,
+        *,
+        program_instance_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return an active (non-reverted, applied) operation matching ``plan_hash``, if any."""
 
@@ -463,6 +515,11 @@ class PatchJournal:
                     rec.get("plan_hash") == plan_hash
                     and not rec.get("reverted", False)
                     and rec.get("status", "applied") == "applied"
+                    and (
+                        program_instance_id is None
+                        or rec.get("program_instance_id") is None
+                        or rec.get("program_instance_id") == program_instance_id
+                    )
                 )
             ]
         if not matches:

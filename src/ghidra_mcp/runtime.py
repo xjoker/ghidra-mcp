@@ -22,6 +22,7 @@ from time import monotonic
 from types import ModuleType
 from typing import Any, Callable, Iterable, Iterator
 from uuid import uuid4
+import weakref
 
 from . import analyzers, decompile_cache, dyld, memory_cache, observability, search_index, swift_demangler
 from .analyzers import AnalysisPlan
@@ -998,6 +999,57 @@ def _content_project_name(content_sha256: str, import_identity: str = "") -> str
     return content_sha256[:24] if not import_identity else f"{content_sha256[:24]}-{sha256(import_identity.encode('utf-8')).hexdigest()[:8]}"
 
 
+_PROGRAM_INSTANCE_LOCK = threading.RLock()
+_PROGRAM_INSTANCE_WEAK: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+
+
+def _ensure_program_instance_id(program: Any, *, write_in_tx: bool = False) -> str:
+    """Return a stable concrete-instance UUID for ``program``, persisting into Ghidra options when in a tx."""
+    if program is None:
+        return "unknown"
+    with _PROGRAM_INSTANCE_LOCK:
+        opts = None
+        if callable(get_opts := getattr(program, "getOptions", None)):
+            try:
+                opts = get_opts("ghidra-mcp")
+            except Exception:
+                opts = None
+        persisted: str | None = None
+        if opts is not None and callable(get_str := getattr(opts, "getString", None)):
+            try:
+                raw_val = get_str("program_instance_id", None)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    persisted = raw_val.strip()
+            except Exception:
+                persisted = None
+        attr_val = getattr(program, "_ghidra_mcp_instance_id", None)
+        existing = persisted or (attr_val.strip() if isinstance(attr_val, str) and attr_val.strip() else None)
+        if existing is None:
+            try:
+                existing = _PROGRAM_INSTANCE_WEAK.get(program)
+            except TypeError:
+                existing = None
+        resolved = existing or uuid4().hex
+        try:
+            setattr(program, "_ghidra_mcp_instance_id", resolved)
+        except Exception:
+            try:
+                _PROGRAM_INSTANCE_WEAK[program] = resolved
+            except TypeError:
+                pass
+        if (
+            write_in_tx
+            and persisted != resolved
+            and opts is not None
+            and callable(set_str := getattr(opts, "setString", None))
+        ):
+            try:
+                set_str("program_instance_id", resolved)
+            except Exception:
+                pass
+        return resolved
+
+
 def _check_dyld(binary: Path, requested: ImportOptions | None) -> None:
     image = None if requested is None else requested.dyld_image
     if not dyld.is_dyld_cache(binary):
@@ -1354,6 +1406,8 @@ class ProgramWorkspace:
         *, force_prewarm: bool = False, materialize_mirror: bool = False,
     ) -> tuple[Any | None, bool]:
         current_program = _program_of(api)
+        if current_program is not None:
+            _ensure_program_instance_id(current_program)
         with self._lock:
             self._programs[program_id] = _ProgramRecord(binary, context, api, project_key, fat_arch, source, name=name)
             self._explicitly_closed.discard(program_id)
@@ -1702,10 +1756,19 @@ class ProgramWorkspace:
                         return
                     raise WorkspaceError(f"程序会话不存在：{program_id}")
             _writes_mod.flush_deferred_saves(self, resolved_id)
+            is_dirty = bool(getattr(_program_of(rec.api), "isChanged", lambda: True)())
+            if is_dirty:
+                self.invalidate_decompile_cache(resolved_id)
+            preserve_idx = _writes_mod._cancel_deferred_save(self, resolved_id)
             _writes_mod.cancel_deferred_saves(self, resolved_id, wait_in_flight=True)
+            if is_dirty:
+                for key in ("strings_index", "symbols_index", "functions_index", "memory_blocks_bytes"):
+                    self._artifact_cache.pop_key((resolved_id, key))
+                if not preserve_idx:
+                    self.invalidate_search_index(resolved_id)
             self._invoke_prewarm_cancel(resolved_id)
             self._invalidate_objc_caches(resolved_id, refresh_objc_state=False)
-            if getattr(_program_of(rec.api), "isChanged", lambda: True)():
+            if is_dirty:
                 self.runtime.save(rec.api)
             with self._lock:
                 del self._programs[resolved_id]
@@ -2407,11 +2470,6 @@ class ProgramWorkspace:
         from .tools import writes as _writes_mod
 
         self._stop_program_reaper()
-        try:
-            _writes_mod.flush_deferred_saves(self)
-        except Exception:
-            _LOGGER.warning("close_all: 刷新延迟保存任务失败", exc_info=True)
-        _writes_mod.cancel_deferred_saves(self, wait_in_flight=True)
         with self._lock:
             program_ids = tuple(self._programs)
         _LOGGER.info("close_all: closing %d open program(s)", len(program_ids))
@@ -2420,7 +2478,10 @@ class ProgramWorkspace:
             try:
                 self.close(pid)
             except BaseException as error:
+                _writes_mod.stop_deferred_save_timers(self, pid, wait_in_flight=True)
                 failures.append(error)
+        if not failures:
+            _writes_mod.cancel_deferred_saves(self, wait_in_flight=True)
         if (pool := getattr(self, "_decompiler_pool", None)) is not None:
             pool.dispose_all()
         _LOGGER.info("close_all: finished, %d closed, %d failed", len(program_ids) - len(failures), len(failures))

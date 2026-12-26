@@ -57,6 +57,24 @@ _GUARD_FIELDS = (
 )
 
 
+class _UnverifiedGuardInt(int):
+    """Address int whose reader widths could not all be proved from a code-mapped MemoryMirror."""
+
+    proved_zero_write: bool = False
+
+
+class _ProvedGuardInt(int):
+    """Address int whose zero-write invariant was proved across all readers with bounded width."""
+
+    proved_zero_write: bool = True
+    proved_max_width: int
+
+    def __new__(cls, value: int, proved_max_width: int) -> _ProvedGuardInt:
+        obj = super().__new__(cls, value)
+        obj.proved_max_width = int(proved_max_width)
+        return obj
+
+
 @dataclass(frozen=True, slots=True)
 class BssGuardCandidate:
     """Zero-write ``.bss`` / zero-initialized global guard referenced as a BCF predicate."""
@@ -67,10 +85,11 @@ class BssGuardCandidate:
     write_count: int = 0
     reader_functions: tuple[int, ...] = ()
     sample_readers: tuple[int, ...] = ()
+    proved_zero_write: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "address": f"0x{self.address:x}", "address_int": self.address,
+            "address": f"0x{self.address:x}", "address_int": int(self.address),
             "block_name": self.block_name, "read_count": self.read_count, "write_count": self.write_count,
             "reader_function_count": len(self.reader_functions),
             "reader_functions": [f"0x{a:x}" for a in self.reader_functions],
@@ -86,6 +105,10 @@ class BssGuardReport:
     func_to_guards: dict[int, tuple[int, ...]]
     bss_ranges: tuple[tuple[int, int, str], ...]
     scanned_targets: int
+
+    @property
+    def proved_guards(self) -> tuple[BssGuardCandidate, ...]:
+        return tuple(g for g in self.guards if g.proved_zero_write)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -550,7 +573,7 @@ def _read_u32_in_mirror(
 def _is_zero_span_in_mirror(
     addr: int, width: int, block_index: list[tuple[int, int, int]], block_starts: list[int], mm: mmap.mmap | memoryview
 ) -> bool:
-    eff_w = max(4, int(width))
+    eff_w = max(1, int(width))
     idx = bisect.bisect_right(block_starts, addr) - 1
     if idx < 0:
         return False
@@ -713,7 +736,9 @@ def find_zero_write_bss_guards(
                 if e_end - e_start < min_reads:
                     continue
                 read_count, has_write, unknown_read_width, sample_readers, reader_funcs = 0, False, False, [], set()
-                read_width = max(1, min(4, end - target_addr))
+                all_readers_proved = mm is not None
+                max_decoded_rw = 0
+                heuristic_rw = 4
                 for pos in range(e_start, e_end):
                     packed = int(to_edges[pos])
                     kind = (packed >> 56) & 0xFF
@@ -726,30 +751,45 @@ def find_zero_write_bss_guards(
                         if (from_addr & 3) != 0:
                             unknown_read_width = True
                             break
-                        if mm is not None:
+                        if mm is None:
+                            all_readers_proved = False
+                        else:
                             ins_r = _read_u32_in_mirror(from_addr, block_index, block_starts, mm)
                             if ins_r is not None:
                                 rw = _decode_arm64_mem_access_width(ins_r)
                                 if rw is not None:
-                                    if rw > read_width:
-                                        read_width = min(rw, max(1, end - target_addr))
-                                elif (
-                                    (ins_r & 0x0A000000) == 0x08000000
-                                    or (ins_r & 0x9E000000) == 0x84000000
-                                    or ins_r == 0
-                                    or verify_zero
-                                ):
+                                    if target_addr + rw > end:
+                                        unknown_read_width = True
+                                        break
+                                    if rw > max_decoded_rw:
+                                        max_decoded_rw = rw
+                                else:
+                                    all_readers_proved = False
+                                    if (
+                                        (ins_r & 0x0A000000) == 0x08000000
+                                        or (ins_r & 0x9E000000) == 0x84000000
+                                        or ins_r == 0
+                                        or verify_zero
+                                    ):
+                                        unknown_read_width = True
+                                        break
+                                    heuristic_rw = max(heuristic_rw, end - target_addr)
+                            else:
+                                all_readers_proved = False
+                                if has_code_in_mirror or not verify_zero:
                                     unknown_read_width = True
                                     break
-                                else:
-                                    read_width = max(1, end - target_addr)
-                            elif has_code_in_mirror:
-                                unknown_read_width = True
-                                break
                         if len(sample_readers) < max_sample_readers:
                             sample_readers.append(from_addr)
                         if intervals and (fn := _resolve_enclosing_function(from_addr, func_starts, intervals)) is not None:
                             reader_funcs.add(fn)
+                if all_readers_proved and max_decoded_rw > 0:
+                    read_width = max_decoded_rw
+                else:
+                    all_readers_proved = False
+                    if target_addr + 4 > end:
+                        unknown_read_width = True
+                    read_width = max(max_decoded_rw, heuristic_rw)
                 if not has_write and not unknown_read_width and mut_starts:
                     ov_idx = bisect.bisect_right(mut_starts, target_addr + read_width - 1)
                     if ov_idx > 0 and mut_ends[ov_idx - 1] > target_addr:
@@ -758,10 +798,25 @@ def find_zero_write_bss_guards(
                     continue
                 if verify_zero and (mm is None or not _is_zero_span_in_mirror(target_addr, read_width, block_index, block_starts, mm)):
                     continue
+                cand_addr: int = (
+                    _ProvedGuardInt(target_addr, read_width)
+                    if all_readers_proved
+                    else _UnverifiedGuardInt(target_addr)
+                )
                 sorted_funcs = tuple(sorted(reader_funcs))
                 for fn in sorted_funcs:
-                    func_map_sets.setdefault(fn, set()).add(target_addr)
-                guards.append(BssGuardCandidate(target_addr, block_name, read_count, 0, sorted_funcs, tuple(sample_readers)))
+                    func_map_sets.setdefault(fn, set()).add(cand_addr)
+                guards.append(
+                    BssGuardCandidate(
+                        cand_addr,
+                        block_name,
+                        read_count,
+                        0,
+                        sorted_funcs,
+                        tuple(sample_readers),
+                        proved_zero_write=all_readers_proved,
+                    )
+                )
 
     guards.sort(key=lambda g: (-g.read_count, g.address))
     return BssGuardReport(tuple(guards), {fn: tuple(sorted(gs)) for fn, gs in func_map_sets.items()}, plain_ranges, scanned_targets)

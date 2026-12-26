@@ -2358,9 +2358,11 @@ def strip_ollvm_cfg(
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only)."""
     raw_guards: set[int] = set()
+    proved_guards: set[int] = set()
     disqualified_guards: set[int] = set()
     guard_max_widths: dict[int, int] = {}
     for g in zero_write_bss_guards or ():
+        is_explicitly_proved = False
         if isinstance(g, dict):
             raw_addr = g.get("address_int", g.get("address"))
             if isinstance(raw_addr, bool) or raw_addr is None:
@@ -2372,6 +2374,7 @@ def strip_ollvm_cfg(
             if g.get("proved_zero_write") is not True or not getattr(raw_addr, "proved_zero_write", True):
                 disqualified_guards.add(addr_int)
                 continue
+            is_explicitly_proved = True
             pw = g.get("proved_max_width")
             if pw is None:
                 pw = getattr(raw_addr, "proved_max_width", None)
@@ -2383,13 +2386,20 @@ def strip_ollvm_cfg(
             if not getattr(g, "proved_zero_write", True) or not getattr(raw_addr, "proved_zero_write", True):
                 disqualified_guards.add(addr_int)
                 continue
+            is_explicitly_proved = (
+                getattr(g, "proved_zero_write", None) is True
+                or getattr(raw_addr, "proved_zero_write", None) is True
+            )
             pw = getattr(raw_addr, "proved_max_width", None)
         raw_guards.add(addr_int)
+        if is_explicitly_proved:
+            proved_guards.add(addr_int)
         eff_pw = pw if (isinstance(pw, int) and not isinstance(pw, bool) and pw > 0) else 4
         prev_pw = guard_max_widths.get(addr_int)
         guard_max_widths[addr_int] = eff_pw if prev_pw is None else min(prev_pw, eff_pw)
     if disqualified_guards:
         raw_guards.difference_update(disqualified_guards)
+        proved_guards.difference_update(disqualified_guards)
         for dq in disqualified_guards:
             guard_max_widths.pop(dq, None)
     if not blocks:
@@ -2497,11 +2507,23 @@ def strip_ollvm_cfg(
         for b in [block_map[a]] for kept, stripped in [_strip_state_instructions(b, eval_by_addr[a], skeleton, adj)]
     ]
 
-    def _emit_state(src: int, disp: _DispatcherCtx, sv: int | None, *, is_cond: bool, cond: str | None = None, bcf: bool = False) -> Edge:
+    def _bcf_evidence(guard_addr: int | None) -> str:
+        return "proved_complete" if (guard_addr is not None and guard_addr in proved_guards) else "inferred"
+
+    def _emit_state(
+        src: int,
+        disp: _DispatcherCtx,
+        sv: int | None,
+        *,
+        is_cond: bool,
+        cond: str | None = None,
+        bcf: bool = False,
+        evidence: str = "proved_complete",
+    ) -> Edge:
         mask = disp.state_mask
         if sv is not None and (m := sv & mask) in disp.state_map:
             disp.recovered_edges += 1
-            return Edge(src, disp.state_map[m], "bcf_pruned" if bcf else ("conditional" if is_cond else "resolved"), cond, m, "zero_write_bss_guard" if bcf else None, "static_cff", "proved_complete")
+            return Edge(src, disp.state_map[m], "bcf_pruned" if bcf else ("conditional" if is_cond else "resolved"), cond, m, "zero_write_bss_guard" if bcf else None, "static_cff", evidence)
         return Edge(src, None, "unknown", cond, (sv & mask) if sv is not None else None, "unmapped_state_constant" if sv is not None else "unresolved_dynamic_state", "static_cff", "unresolved")
 
     def _follow_glue(dst: int, *, bump: bool = False) -> int:
@@ -2518,9 +2540,10 @@ def strip_ollvm_cfg(
         blk, ev, succs = block_map[addr], eval_by_addr[addr], listing_adj[addr]
         if ev.bcf_live_dst is not None and ev.bcf_dead_dst is not None:
             reason = f"zero_write_bss_guard:0x{ev.bcf_guard_addr:x}" if ev.bcf_guard_addr is not None else "zero_write_bss_guard"
+            bcf_ev = _bcf_evidence(ev.bcf_guard_addr)
             recovered_edges.extend([
-                Edge(addr, _follow_glue(ev.bcf_live_dst, bump=True), "resolved", None, None, "bcf_folded", "ghidra_listing", "proved_complete"),
-                Edge(addr, _follow_glue(ev.bcf_dead_dst), "bcf_pruned", ev.bcf_dead_cond, None, reason, "ghidra_listing", "proved_complete"),
+                Edge(addr, _follow_glue(ev.bcf_live_dst, bump=True), "resolved", None, None, "bcf_folded", "ghidra_listing", bcf_ev),
+                Edge(addr, _follow_glue(ev.bcf_dead_dst), "bcf_pruned", ev.bcf_dead_cond, None, reason, "ghidra_listing", bcf_ev),
             ])
         elif succs and all(s in skeleton for s in succs) and disp_ctxs:
             td, sv = skel_to_disp[succs[0]], ev.state_value
@@ -2528,7 +2551,11 @@ def strip_ollvm_cfg(
                 if ev.bcf_cond_result is not None:
                     lv, dv = (sv.true_val, sv.false_val) if ev.bcf_cond_result else (sv.false_val, sv.true_val)
                     dc = _negate_cond(sv.condition) if ev.bcf_cond_result else sv.condition
-                    recovered_edges.extend([_emit_state(addr, td, lv, is_cond=False), _emit_state(addr, td, dv, is_cond=True, cond=dc, bcf=True)])
+                    bcf_ev = _bcf_evidence(ev.bcf_guard_addr)
+                    recovered_edges.extend([
+                        _emit_state(addr, td, lv, is_cond=False, evidence=bcf_ev),
+                        _emit_state(addr, td, dv, is_cond=True, cond=dc, bcf=True, evidence=bcf_ev),
+                    ])
                 else:
                     recovered_edges.extend([_emit_state(addr, td, sv.true_val, is_cond=True, cond=sv.condition), _emit_state(addr, td, sv.false_val, is_cond=True, cond=_negate_cond(sv.condition))])
             elif isinstance(sv, int):

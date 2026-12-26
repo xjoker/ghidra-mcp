@@ -890,6 +890,15 @@ def test_h4_revert_patch_enforces_reverse_order_on_overlaps_and_strict_live_byte
         assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
         assert journal.get_operation(pid, op_a2)["reverted"] is False  # type: ignore[index]
 
+        # Applying and reverting a later op C on top of the manual edit MUST NOT allow reverting A2 to overwrite 1122!
+        op_c2 = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "3344"}])["op_id"]
+        assert revert_patch(program_id=pid, op_id=op_c2)["ok"] is True
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
+        with pytest.raises(PatchJournalError):
+            revert_patch(program_id=pid, op_id=op_a2)
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
+        assert journal.get_operation(pid, op_a2)["reverted"] is False  # type: ignore[index]
+
         # Also test partial 1-byte overlap out-of-order refusal (4-byte A3 at 0x2000..0x2004, 2-byte B3 at 0x2001..0x2003)
         mem.setBytes(_FakeAddr(0x2000), bytes.fromhex("aabbccdd"))
         op_a3 = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "10203040"}])["op_id"]
@@ -1214,12 +1223,18 @@ def test_h7_missing_partial_and_4byte_range_mirrors_never_prune_wide_reader_guar
                         f"{label}:{blk_label}:scan_program_ollvm.address_int",
                     )
                     _assert_not_pruned(blk_cfg, scan_json["bss_guards"], f"{label}:{blk_label}:scan_json.bss_guards")
-                # Even raw JSON-round-tripped plain ints never prune 64-bit LDR X!
+                # Even raw JSON-round-tripped plain ints never prune 64-bit LDR X,
+                # AND on 32-bit LDR W a bare plain int that lost proof metadata NEVER produces proved_complete!
+                bare_json_ints = {d["address_int"] for d in rep_json["guards"]}
                 _assert_not_pruned(
                     bcf_blocks,
-                    {d["address_int"] for d in rep_json["guards"]},
+                    bare_json_ints,
                     f"{label}:ldr_x:rep_json.address_int",
                 )
+                stripped_bare_32 = strip_ollvm_cfg(bcf_blocks_32, zero_write_bss_guards=bare_json_ints)
+                assert not any(
+                    e.evidence == "proved_complete" for e in stripped_bare_32.recovered_edges
+                ), f"{label}:ldr_w:bare_json_int emitted proved_complete!"
 
             # Raw code buffer passed directly to scan_program_ollvm decodes the 17th LDR X and rejects 0x200000 outright!
             raw_scan = ollvm_radar.scan_program_ollvm(

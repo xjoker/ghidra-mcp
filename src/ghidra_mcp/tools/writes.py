@@ -1986,7 +1986,6 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
             target_byte_spans.append((start_off, start_off + raw_size))
             parsed_patches.append((resolved_patch_addr, start_off, raw_size, orig_bytes, patched_bytes))
 
-        later_reverted_ops: list[dict[str, Any]] = []
         if target_byte_spans:
             ordered_ops = journal.list_operations(program_id, include_reverted=True)
             ordered_ops.sort(
@@ -2036,17 +2035,8 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                             raise ToolInputError(
                                 "存在后续未回滚的重叠补丁记录，请先按逆序回滚较新的重叠补丁后再回滚当前操作"
                             )
-                elif is_reverted and op_instance_id is not None and item_inst_id == cur_instance_id:
-                    later_reverted_ops.append(item_op)
             if not seen_target:
                 raise PatchJournalError(f"补丁日志状态不一致，未能定位待回滚操作顺序：program_id={program_id}")
-            later_reverted_ops.sort(
-                key=lambda r: (
-                    str(r.get("reverted_at") or ""),
-                    -int(r.get("generation_before", 0) or 0),
-                    -int(r.get("generation_after", 0) or 0),
-                )
-            )
 
         validated_memory_patches: list[tuple[Any, bytes]] = []
         for resolved_patch_addr, start_off, raw_size, orig_bytes, patched_bytes in parsed_patches:
@@ -2056,44 +2046,8 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                     raise PatchJournalError(
                         f"目标内存段当前未初始化或不存在，与补丁写入后状态不匹配，拒绝回滚：program_id={program_id}"
                     )
-                expected_live = patched_bytes
-                if later_reverted_ops:
-                    exp_buf = bytearray(patched_bytes)
-                    slice_end = start_off + raw_size
-                    for rev_op in later_reverted_ops:
-                        for rmp in reversed(rev_op.get("memory_patches") or ()):
-                            if not isinstance(rmp, dict):
-                                continue
-                            rmp_addr_raw, rmp_size, rmp_orig_b64 = (
-                                rmp.get("address"),
-                                rmp.get("size"),
-                                rmp.get("original_b64"),
-                            )
-                            if (
-                                not isinstance(rmp_addr_raw, str)
-                                or not rmp_addr_raw.strip()
-                                or isinstance(rmp_size, bool)
-                                or not isinstance(rmp_size, int)
-                                or rmp_size <= 0
-                                or not isinstance(rmp_orig_b64, str)
-                                or not rmp_orig_b64.strip()
-                            ):
-                                continue
-                            rmp_off = _address_offset(_address(api, rmp_addr_raw.strip()))
-                            if rmp_off is None:
-                                continue
-                            ov_lo, ov_hi = max(start_off, rmp_off), min(slice_end, rmp_off + rmp_size)
-                            if ov_lo >= ov_hi:
-                                continue
-                            with suppress(Exception):
-                                rmp_orig = base64.b64decode(rmp_orig_b64.strip(), validate=True)
-                                if len(rmp_orig) == rmp_size:
-                                    exp_buf[ov_lo - start_off : ov_hi - start_off] = rmp_orig[
-                                        ov_lo - rmp_off : ov_hi - rmp_off
-                                    ]
-                    expected_live = bytes(exp_buf)
                 live_bytes = _read_memory_bytes(api, memory, resolved_patch_addr, raw_size)
-                if live_bytes != expected_live and not (op.get("status") == "pending" and live_bytes == orig_bytes):
+                if live_bytes != patched_bytes and not (op.get("status") == "pending" and live_bytes == orig_bytes):
                     raise PatchJournalError(
                         f"当前内存字节与补丁写入后的期望字节不匹配，拒绝回滚以免覆盖无关数据：program_id={program_id}"
                     )

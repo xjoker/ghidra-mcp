@@ -214,8 +214,9 @@ class SymExecUnixServer(socketserver.UnixStreamServer):
         if sock_path.exists() or sock_path.is_socket():
             sock_path.unlink(missing_ok=True)
         super().server_bind()
-        # Allow ghidra-mcp (UID 10001) to connect to the shared UDS volume
-        os.chmod(sock_path, 0o666)
+        # Allow ghidra-mcp (UID 10001 / shared GID) to connect via shared UDS volume
+        # without exposing world-writable (S_IWOTH) permissions rejected by _uds_pool.
+        os.chmod(sock_path, 0o660)
 
 
 def resolve_socket_path() -> Path:

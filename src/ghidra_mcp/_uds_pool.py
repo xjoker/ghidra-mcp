@@ -8,6 +8,8 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 import concurrent.futures
 import contextvars
 from dataclasses import dataclass, field
+import hashlib
+import json
 import logging
 import math
 import os
@@ -49,6 +51,17 @@ _CRASH_TRANSPORT_ERRORS = (
 )
 _TRANSPORT_ERRORS = (*_CONN_ERRORS, *_CRASH_TRANSPORT_ERRORS, OSError)
 _WORKER_CRASH_STATUSES = frozenset({"crash", "segfault", "sigsegv", "worker_crash", "oom"})
+_WORKER_TIMEOUT_STATUSES = frozenset({"timeout", "timed_out"})
+_CONTENT_FINGERPRINT_FIELDS = (
+    "code_hex",
+    "wasm_base64",
+    "js_base64",
+    "code",
+    "expr",
+    "trace",
+    "constraints",
+    "table_hex",
+)
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -454,6 +467,22 @@ def _quarantine_input_key(payload: Mapping[str, Any]) -> str:
         val = payload.get(field_name)
         if isinstance(val, str) and val.strip():
             return os.path.normpath(val.strip())
+    fp_parts: dict[str, Any] = {}
+    for field_name in _CONTENT_FINGERPRINT_FIELDS:
+        val = payload.get(field_name)
+        if isinstance(val, str):
+            norm = "".join(val.split()).lower() if field_name in ("code_hex", "table_hex") else val.strip()
+            if norm:
+                fp_parts[field_name] = norm
+        elif isinstance(val, (list, tuple, dict)) and val:
+            fp_parts[field_name] = val
+    if fp_parts:
+        for ctx_field in ("arch", "bitwidth"):
+            ctx_val = payload.get(ctx_field)
+            if ctx_val not in (None, ""):
+                fp_parts[ctx_field] = ctx_val.strip().lower() if isinstance(ctx_val, str) else ctx_val
+        raw = json.dumps(fp_parts, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        return f"content_sha256:{hashlib.sha256(raw).hexdigest()}"
     return ""
 
 
@@ -463,6 +492,16 @@ def _is_worker_crash_payload(payload: Mapping[str, Any]) -> bool:
     for key in ("status", "error_type", "error_code", "fault_kind"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip().lower() in _WORKER_CRASH_STATUSES:
+            return True
+    return False
+
+
+def _is_worker_timeout_payload(payload: Mapping[str, Any]) -> bool:
+    if payload.get("ok") is not False:
+        return False
+    for key in ("status", "verdict", "error_type", "error_code", "reason"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip().lower() in _WORKER_TIMEOUT_STATUSES:
             return True
     return False
 
@@ -1066,8 +1105,7 @@ class BaseUdsWorkerPool:
                 elapsed_ms = (self._clock() - started) * 1000.0
                 self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=True)
                 reason = f"{self.plugin_name}_timeout"
-                if input_key:
-                    _record_quarantine_crash_once(reason=reason)
+                _record_quarantine_crash_once(reason=reason)
                 return {
                     "ok": False, "status": "timeout", "error": reason, "action": clean_action,
                     "worker_id": slot.worker_id, "reason": reason,
@@ -1086,11 +1124,10 @@ class BaseUdsWorkerPool:
                 self._mark_slot_failure(slot, exclude)
                 _LOGGER.warning("%s worker %s 连接/传输失败: %s", self.display_name, slot.worker_id, exc)
                 last_error = self.worker_error_cls(f"{self.display_name} worker 传输失败：{type(exc).__name__}")
-                if retries_left > 0 and not input_key:
+                if retries_left > 0:
                     retries_left -= 1
                     continue
-                if input_key:
-                    _record_quarantine_crash_once(reason=type(exc).__name__)
+                _record_quarantine_crash_once(reason=type(exc).__name__)
                 break
             finally:
                 with self._lock:
@@ -1108,13 +1145,10 @@ class BaseUdsWorkerPool:
                 self._mark_slot_failure(slot, exclude)
                 _LOGGER.warning("%s worker %s 返回 HTTP %d", self.display_name, slot.worker_id, response.status_code)
                 last_error = self.worker_error_cls(f"{self.display_name} worker 返回服务端错误 HTTP {response.status_code}")
-                if input_key:
-                    # Record crash immediately and do not burn a second worker on a crashing sample
-                    _record_quarantine_crash_once(reason=f"http_{response.status_code}")
-                    break
                 if retries_left > 0:
                     retries_left -= 1
                     continue
+                _record_quarantine_crash_once(reason=f"http_{response.status_code}")
                 break
 
             slot.breaker.record_success()
@@ -1146,6 +1180,8 @@ class BaseUdsWorkerPool:
                 _record_quarantine_crash_once(
                     reason=str(result.get("status") or result.get("error_type") or "worker_crash")
                 )
+            elif _is_worker_timeout_payload(result):
+                _record_quarantine_crash_once(reason=f"{self.plugin_name}_timeout")
             self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=is_failed)
             return result
 

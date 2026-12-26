@@ -1488,26 +1488,137 @@ def _record_evidence_and_compact_overlay(result: dict[str, Any], *, evidence_key
         result["relocation_overlay"] = {"evidence_run_id": run.run_id, "count": ov_cnt, "truncated": ov_trunc, "sample_slots": slots[:5], "note": _OVERLAY_HANDLE_NOTE}
 
 
-def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
+def _parse_image_base_value(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw if raw > 0 else 0
+    if hasattr(raw, "getOffset") and callable(raw.getOffset):
+        try:
+            v = int(raw.getOffset())
+            return v if v > 0 else 0
+        except Exception:
+            return 0
+    if isinstance(raw, str) and (text := raw.strip()):
+        try:
+            v = int(text, 16)
+            return v if v > 0 else 0
+        except ValueError:
+            try:
+                v = int(text, 0)
+                return v if v > 0 else 0
+            except ValueError:
+                return 0
+    return 0
+
+
+def _lookup_cached_program_image_base(workspace: Any, program_id: str | None) -> int:
+    """Read cached/metadata image_base without touching live JVM getCurrentProgram()."""
     if not program_id or workspace is None or not (pid := str(program_id).strip()):
         return 0
-    if not callable(cfn := getattr(workspace, "contains", None)) or cfn(pid):
+    try:
+        src, meta = _lookup_program_source(workspace, pid)
+        for mapping in (meta, src):
+            if isinstance(mapping, Mapping):
+                for key in ("image_base", "ghidra_image_base"):
+                    if (v := _parse_image_base_value(mapping.get(key))) > 0:
+                        return v
+    except Exception:
+        pass
+    for attr in ("cached_image_base", "image_base_of"):
+        if callable(fn := getattr(workspace, attr, None)):
+            try:
+                if (v := _parse_image_base_value(fn(pid))) > 0:
+                    return v
+            except Exception:
+                pass
+    return 0
+
+
+def _read_live_program_image_base(workspace: Any, program_id: str) -> int:
+    if not callable(cfn := getattr(workspace, "contains", None)) or cfn(program_id):
         for attr in ("get", "get_program", "program_for", "resolve_program"):
             if callable(fn := getattr(workspace, attr, None)):
                 try:
-                    rec = fn(pid)
+                    rec = fn(program_id)
                     prog = rec.getCurrentProgram() if rec is not None and callable(getattr(rec, "getCurrentProgram", None)) else getattr(rec, "program", rec)
-                    if prog is not None and hasattr(prog, "getImageBase") and (b := prog.getImageBase()) is not None and hasattr(b, "getOffset") and (v := int(b.getOffset())) > 0:
+                    if prog is not None and hasattr(prog, "getImageBase") and (v := _parse_image_base_value(prog.getImageBase())) > 0:
                         return v
                 except Exception:
                     pass
-    try:
-        _, meta = _lookup_program_source(workspace, pid)
-        if isinstance(meta, Mapping) and meta.get("image_base") is not None and (v := int(str(meta["image_base"]).strip(), 16)) > 0:
-            return v
-    except Exception:
-        pass
     return 0
+
+
+def _lookup_program_image_base(workspace: Any, program_id: str | None) -> int:
+    return _lookup_cached_program_image_base(workspace, program_id)
+
+
+async def _resolve_program_image_base_async(
+    workspace: Any,
+    program_id: str | None,
+    *,
+    runner: Any | None = None,
+    program_locks: Any | None = None,
+) -> int:
+    """Resolve a program's Ghidra image_base safely without direct unlocked JVM calls on the control lane."""
+    if not program_id or workspace is None or not (pid := str(program_id).strip()):
+        return 0
+    if (cached := _lookup_cached_program_image_base(workspace, pid)) > 0:
+        return cached
+    if runner is not None:
+        try:
+            if callable(run_async := getattr(runner, "run_async", None)):
+                info = await run_async("program_info", {"program_id": pid})
+            elif callable(run_sync := getattr(runner, "run_sync", None)):
+                info = await asyncio.to_thread(run_sync, "program_info", {"program_id": pid})
+            else:
+                info = None
+            if isinstance(info, Mapping):
+                for key in ("image_base", "ghidra_image_base"):
+                    if (v := _parse_image_base_value(info.get(key))) > 0:
+                        return v
+        except Exception:
+            pass
+        return 0
+
+    from ..server import current_ghidra_executor
+
+    active_exec = current_ghidra_executor()
+    if program_locks is not None:
+        resolved_pid = pid
+        if callable(res_fn := getattr(workspace, "resolve_program_id", None)):
+            try:
+                resolved_pid = str(_call_restorable(res_fn, pid))
+            except Exception:
+                pass
+        acquired = False
+        try:
+            if callable(acq_async := getattr(program_locks, "acquire_read_async", None)):
+                await acq_async(resolved_pid)
+                acquired = True
+            elif callable(acq_sync := getattr(program_locks, "acquire_read", None)):
+                await asyncio.to_thread(acq_sync, resolved_pid)
+                acquired = True
+            if active_exec is not None and callable(getattr(active_exec, "run", None)):
+                return await active_exec.run(_read_live_program_image_base, workspace, pid)
+            return await asyncio.to_thread(_read_live_program_image_base, workspace, pid)
+        except Exception:
+            return 0
+        finally:
+            if acquired and callable(rel := getattr(program_locks, "release_read", None)):
+                rel(resolved_pid)
+
+    if active_exec is not None and callable(getattr(active_exec, "run", None)):
+        try:
+            return await active_exec.run(_read_live_program_image_base, workspace, pid)
+        except Exception:
+            return 0
+
+    # Never invoke live JVM ProgramWorkspace.getCurrentProgram().getImageBase()
+    # directly on the control lane outside lock/executor.
+    if hasattr(workspace, "runtime"):
+        return 0
+    return _read_live_program_image_base(workspace, pid)
 
 
 def _normalize_coverage_probe_options(
@@ -1685,7 +1796,8 @@ def _sync_timeout_limits(timeout_seconds: Any, base_lim: dict[str, Any]) -> floa
 async def _dispatch_unidbg_action(
     *, plugin: UnidbgPlugin, workspace: Any, file_store: Any | None, program_open: Callable[..., Any] | None,
     action: str, args: dict[str, Any] | None = None, symexec_plugin: Any | None = None,
-    symexec_runner: Callable[..., Any] | None = None, **kw: Any,
+    symexec_runner: Callable[..., Any] | None = None, runner: Any | None = None,
+    program_locks: Any | None = None, **kw: Any,
 ) -> dict[str, Any]:
     act = str(action or "").strip().lower()
     if act not in _UNIDBG_ACTIONS:
@@ -1752,8 +1864,14 @@ async def _dispatch_unidbg_action(
 
     norm_as = _normalize_address_space(extra.get("address_space"))
     pid = kw.get("program_id") or (str(extra["program_id"]).strip() if extra.get("program_id") else None)
-    img_base = _parse_nonneg_int(extra["ghidra_image_base"], label="ghidra_image_base", is_address=True) if extra.get("ghidra_image_base") is not None else ((b if (b := _lookup_program_image_base(workspace, pid)) > 0 else None) if pid else None)
-    for label in ("capture_dirty", "trace_include_init"):
+    if extra.get("ghidra_image_base") is not None:
+        img_base: int | None = _parse_nonneg_int(extra["ghidra_image_base"], label="ghidra_image_base", is_address=True)
+    elif pid:
+        b = await _resolve_program_image_base_async(workspace, pid, runner=runner, program_locks=program_locks)
+        img_base = b if b > 0 else None
+    else:
+        img_base = None
+    for label in ("capture_dirty", "trace_include_init", "is_static"):
         if (bv := extra.get(label)) is not None and not isinstance(bv, bool):
             raise ToolInputError(f"{label} 必须为布尔值")
     norm_rm = _normalize_read_memory(extra.get("read_memory"))
@@ -1865,7 +1983,7 @@ async def _dispatch_unidbg_action(
             available = ", ".join(sorted(_SUPPORTED_BACKENDS))
             raise ToolInputError(f"不支持的 backend，可选：{available}")
         spec["backend"] = nb
-    for pk in ("address", "size", "module", "jni_class", "jni_method"):
+    for pk in ("address", "size", "module", "jni_class", "jni_method", "is_static"):
         if extra.get(pk) is not None:
             spec[pk] = extra[pk]
     spec.update(copy.deepcopy(emu_opts))
@@ -2001,12 +2119,14 @@ async def _dispatch_unidbg_action(
 def build_emu_sandbox_api(
     plugin: UnidbgPlugin, workspace: Any, *, file_store: Any | None = None,
     program_open: Callable[..., Any] | None = None, symexec_plugin: Any | None = None,
+    runner: Any | None = None, program_locks: Any | None = None,
 ) -> dict[str, Callable[..., Any]]:
     def _call(action: str, **kwargs: Any) -> dict[str, Any]:
         return _run_coro_sync(
             _dispatch_unidbg_action(
                 plugin=plugin, workspace=workspace, file_store=file_store,
-                program_open=program_open, symexec_plugin=symexec_plugin, action=action, **kwargs,
+                program_open=program_open, symexec_plugin=symexec_plugin,
+                runner=runner, program_locks=program_locks, action=action, **kwargs,
             ),
             plugin=plugin,
         )
@@ -2046,7 +2166,7 @@ def register_unidbg_plugin_tools(
     internal_registry: ToolRegistry | None = None, runner: Any | None = None,
     symexec_plugin: Any | None = None,
 ) -> None:
-    _ = (program_locks, internal_registry, runner)
+    _ = internal_registry
 
     async def unidbg_emulate(
         action: str, target: str | None = None, file_id: str | None = None, program_id: str | None = None,
@@ -2061,12 +2181,12 @@ def register_unidbg_plugin_tools(
         read_memory: list[dict[str, Any]] | None = None, trace_include_init: bool | None = None,
         max_trace_entries: int | None = None, dump_address: str | int | None = None,
         dump_size: int | None = None, address_space: str | None = None,
-        auto_map: bool | None = None, args: dict[str, Any] | None = None,
+        auto_map: bool | None = None, is_static: bool | None = None, args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _dispatch_unidbg_action(
             plugin=unidbg_plugin, workspace=workspace, file_store=file_store, program_open=program_open,
-            symexec_plugin=symexec_plugin,
-            **{k: v for k, v in locals().items() if k not in {"unidbg_plugin", "workspace", "file_store", "program_open", "symexec_plugin"}},
+            symexec_plugin=symexec_plugin, runner=runner, program_locks=program_locks,
+            **{k: v for k, v in locals().items() if k not in {"unidbg_plugin", "workspace", "file_store", "program_open", "symexec_plugin", "runner", "program_locks"}},
         )
 
     registry.register(ToolDefinition(

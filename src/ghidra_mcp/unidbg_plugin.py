@@ -535,6 +535,9 @@ class UnidbgPlugin:
             if isinstance(body, dict) and body.get("busy") is True:
                 return False
             return True
+        except asyncio.CancelledError:
+            self._evict_slot_client(slot)
+            raise
         except Exception:
             self._evict_slot_client(slot)
             return False
@@ -567,17 +570,22 @@ class UnidbgPlugin:
                             break
             if suspect is not None:
                 rem = max(0.1, deadline - time.monotonic())
-                if await self._probe_slot_idle(suspect, rem):
+                probe_ok = False
+                try:
+                    probe_ok = await self._probe_slot_idle(suspect, rem)
+                finally:
+                    if not probe_ok:
+                        with self._lock:
+                            suspect.busy = False
+                            suspect.last_probe_healthy = False
+                            suspect.needs_health_probe = True
+                            suspect.cooldown_until = self._clock() + min(0.5, max(0.05, self._timeout_cooldown_seconds))
+                if probe_ok:
                     with self._lock:
                         suspect.needs_health_probe = False
                         suspect.last_probe_healthy = True
                         suspect.cooldown_until = 0.0
                     return suspect
-                with self._lock:
-                    suspect.busy = False
-                    suspect.last_probe_healthy = False
-                    suspect.needs_health_probe = True
-                    suspect.cooldown_until = self._clock() + min(0.5, max(0.05, self._timeout_cooldown_seconds))
             if time.monotonic() >= deadline:
                 raise UnidbgUnavailableError("当前无可用 unidbg worker（全部忙碌、断路器熔断或未发现 *.sock）")
             await asyncio.sleep(0.02)
@@ -736,7 +744,6 @@ class UnidbgPlugin:
         can_fb, used_fb, cur_payload, attempt = requested_or_auto_dynarmic(payload), False, dict(payload), 0
         recorded_job_crash: dict[str, Any] | None = None
         has_recorded_job_crash = False
-        pending_dynarmic_crash_reason: str | None = None
         def _ms() -> float: return (self._clock() - started) * 1000.0
         def _record_crash_once(reason: str) -> dict[str, Any] | None:
             nonlocal recorded_job_crash, has_recorded_job_crash
@@ -796,13 +803,13 @@ class UnidbgPlugin:
                 self._evict_slot_client(slot)
                 if can_fb and not used_fb:
                     _audit_unidbg_job(cur_payload, attempt_wall_start, exc=exc, worker_id=slot.worker_id)
-                    pending_dynarmic_crash_reason = type(exc).__name__
+                    _record_crash_once(type(exc).__name__)
                     _fallback(slot.worker_id, exc)
                     continue
                 self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)
                 exclude.add(slot.worker_id)
                 _LOGGER.warning("unidbg worker %s 执行中途断连/崩溃: %s", slot.worker_id, exc)
-                crash = _record_crash_once(pending_dynarmic_crash_reason or type(exc).__name__)
+                crash = _record_crash_once(type(exc).__name__)
                 self._record_job_metrics(elapsed_ms=_ms(), failed=True)
                 if crash and crash.get("quarantined") and (verdict := self.quarantine.check(norm_sha)) is not None:
                     return _ensure_nonempty_error_when_failed(verdict)
@@ -853,10 +860,10 @@ class UnidbgPlugin:
                 crash_reason = str(result.get("status") or result.get("error_type") or "worker_crash")
                 if can_fb and not used_fb:
                     _audit_unidbg_job(cur_payload, attempt_wall_start, result={**result, "ok": False}, worker_id=slot.worker_id)
-                    pending_dynarmic_crash_reason = crash_reason
+                    _record_crash_once(crash_reason)
                     _fallback(slot.worker_id, result.get("status") or result.get("error_type"))
                     continue
-                crash = _record_crash_once(pending_dynarmic_crash_reason or crash_reason)
+                crash = _record_crash_once(crash_reason)
                 self._record_job_metrics(elapsed_ms=ms, failed=True)
                 if crash is not None:
                     result["quarantine_status"] = crash
@@ -866,16 +873,12 @@ class UnidbgPlugin:
             is_infra = _is_infra_fault_response(result)
             res_status = str(result.get("status") or "").strip().lower()
             is_clean_guest_fault = (result.get("ok") is False) and (res_status in _CLEAN_GUEST_FAULT_STATUSES) and not is_infra
-            if pending_dynarmic_crash_reason is not None:
-                _record_crash_once(pending_dynarmic_crash_reason)
             if not is_infra and not used_fb and not is_clean_guest_fault and result.get("ok") is not False:
                 self.quarantine.record_success(norm_sha)
             is_fault = _is_sample_fault_response(result)
             self._record_job_metrics(elapsed_ms=ms, failed=(is_fault or is_infra))
             result.setdefault("ok", not (is_fault or is_infra))
             return _ensure_nonempty_error_when_failed(result)
-        if pending_dynarmic_crash_reason is not None:
-            _record_crash_once(pending_dynarmic_crash_reason)
         self._record_job_metrics(elapsed_ms=_ms(), failed=True)
         raise last_error if last_error is not None else UnidbgUnavailableError("当前无可用 unidbg worker")
     async def health_check(self, *, timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS, file_store: Any = None) -> dict[str, Any]:

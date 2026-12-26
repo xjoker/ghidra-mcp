@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ctypes
 import hashlib
 import importlib.metadata
 import json
@@ -1110,15 +1111,77 @@ def _instantiate_module(
     return {"ok": True, "store": store, "instance": instance, "exports": exports, "memory": memory, "init_fuel_consumed": max(0, init_max_fuel - store.get_fuel()), "missing_counts": missing_counts}
 
 
+def _is_shared_memory(memory: Any) -> bool:
+    wt = wasmtime
+    shared_cls = getattr(wt, "SharedMemory", None) if wt is not None else None
+    return shared_cls is not None and isinstance(memory, shared_cls)
+
+
+def _memory_size_pages(memory: Any, store: Any) -> int:
+    if _is_shared_memory(memory):
+        return int(memory.size())
+    return int(memory.size(store))
+
+
+def _memory_data_len(memory: Any, store: Any) -> int:
+    if _is_shared_memory(memory):
+        return int(memory.data_len())
+    return int(memory.data_len(store))
+
+
+def _memory_grow(memory: Any, store: Any, delta: int) -> int:
+    if _is_shared_memory(memory):
+        return int(memory.grow(delta))
+    return int(memory.grow(store, delta))
+
+
+def _memory_read(memory: Any, store: Any, start: int, stop: int) -> bytes:
+    if stop <= start:
+        return b""
+    if _is_shared_memory(memory):
+        mem_len = int(memory.data_len())
+        if start < 0 or stop > mem_len:
+            raise WasmInputError(f"shared memory read range [{start}, {stop}) out of bounds (size={mem_len})")
+        if hasattr(memory, "read"):
+            return bytes(memory.read(start, stop))
+        ptr = memory.data_ptr()
+        base_addr = ctypes.cast(ptr, ctypes.c_void_p).value if ptr is not None else None
+        if not base_addr:
+            raise WasmInputError("shared memory data_ptr() returned null pointer")
+        return ctypes.string_at(base_addr + start, stop - start)
+    return bytes(memory.read(store, start, stop))
+
+
+def _memory_write(memory: Any, store: Any, data: bytes | bytearray, start: int) -> None:
+    if not data:
+        return
+    if _is_shared_memory(memory):
+        mem_len = int(memory.data_len())
+        if start < 0 or start + len(data) > mem_len:
+            raise WasmInputError(
+                f"shared memory write range [{start}, {start + len(data)}) out of bounds (size={mem_len})"
+            )
+        if hasattr(memory, "write"):
+            memory.write(data, start)
+            return
+        ptr = memory.data_ptr()
+        base_addr = ctypes.cast(ptr, ctypes.c_void_p).value if ptr is not None else None
+        if not base_addr:
+            raise WasmInputError("shared memory data_ptr() returned null pointer")
+        ctypes.memmove(base_addr + start, bytes(data), len(data))
+        return
+    memory.write(store, data, start)
+
+
 def _ensure_memory_capacity(memory: Any, store: Any, required_end: int) -> None:
-    cur_len = memory.data_len(store)
+    cur_len = _memory_data_len(memory, store)
     if required_end <= cur_len:
         return
     if required_end > DEFAULT_STORE_MAX_MEMORY_BYTES:
         raise WasmInputError(f"memory access end ({required_end}) exceeds memory limit ({DEFAULT_STORE_MAX_MEMORY_BYTES})")
     pages = (required_end - cur_len + WASM_PAGE_SIZE - 1) // WASM_PAGE_SIZE
     try:
-        memory.grow(store, pages)
+        _memory_grow(memory, store, pages)
     except Exception as exc:
         raise WasmInputError(f"memory access out of bounds (end={required_end}, size={cur_len}) and memory.grow({pages}) failed: {exc}") from exc
 
@@ -1127,9 +1190,9 @@ def _allocate_bump_region(memory: Any, store: Any, total_size: int, meta: dict[s
     if total_size <= 0:
         return 0
     try:
-        return memory.grow(store, (total_size + WASM_PAGE_SIZE - 1) // WASM_PAGE_SIZE) * WASM_PAGE_SIZE
+        return _memory_grow(memory, store, (total_size + WASM_PAGE_SIZE - 1) // WASM_PAGE_SIZE) * WASM_PAGE_SIZE
     except Exception:
-        cur_len = memory.data_len(store)
+        cur_len = _memory_data_len(memory, store)
         highest = max(16, max((int(s["offset"]) + int(s["size"]) for s in meta.get("data_segments", []) if s.get("offset") is not None), default=16))
         base = (highest + 15) & ~15
         if base + total_size <= cur_len:
@@ -1172,7 +1235,7 @@ def _apply_memory_writes(memory: Any, store: Any, writes: Any) -> None:
             raise WasmInputError(f"memory_writes[{idx}] exceeds {MAX_MEMORY_READ_BYTES} bytes")
         _ensure_memory_capacity(memory, store, offset + len(raw))
         if raw:
-            memory.write(store, raw, offset)
+            _memory_write(memory, store, raw, offset)
 
 
 def _prepare_call_args(raw_args: Any, param_types: list[Any], memory: Any, store: Any, meta: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
@@ -1216,7 +1279,7 @@ def _prepare_call_args(raw_args: Any, param_types: list[Any], memory: Any, store
             ptr = bump_cursor
             bump_cursor += (max(1, len(buf)) + 15) & ~15
         if buf:
-            memory.write(store, buf, ptr)
+            _memory_write(memory, store, buf, ptr)
         buf_map[i] = (ptr, arg, buf, is_out)
 
     wasm_args, alloc_records = [], []
@@ -1242,7 +1305,7 @@ def _read_memory_specs(memory: Any, store: Any, specs: Any) -> list[dict[str, An
         raise WasmInputError("'read_memory' must be a list")
     if memory is None:
         raise WasmInputError("'read_memory' specified, but module has no accessible linear memory")
-    mem_len, results = memory.data_len(store), []
+    mem_len, results = _memory_data_len(memory, store), []
     for idx, spec in enumerate(specs):
         if not isinstance(spec, dict):
             raise WasmInputError(f"read_memory[{idx}] must be an object")
@@ -1250,7 +1313,7 @@ def _read_memory_specs(memory: Any, store: Any, specs: Any) -> list[dict[str, An
         size = _parse_int(spec.get("size", spec.get("length")), f"read_memory[{idx}].size")
         if offset < 0 or size < 0 or size > MAX_MEMORY_READ_BYTES or offset + size > mem_len:
             raise WasmInputError(f"read_memory[{idx}] range [{offset}, {offset + size}) invalid for memory size ({mem_len})")
-        raw = bytes(memory.read(store, offset, offset + size))
+        raw = _memory_read(memory, store, offset, offset + size)
         results.append({"offset": offset, "offset_hex": hex(offset), "size": size, **_bytes_summary(raw)})
     return results
 
@@ -1328,11 +1391,11 @@ def _execute_single_call(
     ret_val, ret_hex = _format_return_value(raw_ret, list(fn_type.results))
     out_buffers: list[dict[str, Any]] = []
     if memory is not None:
-        mem_len = memory.data_len(store)
+        mem_len = _memory_data_len(memory, store)
         for rec in alloc_records:
             entry: dict[str, Any] = {k: rec[k] for k in ("arg_index", "type", "name", "ptr", "ptr_hex", "size")}
             if rec["ptr"] + rec["size"] <= mem_len:
-                entry.update(_bytes_summary(bytes(memory.read(store, rec["ptr"], rec["ptr"] + rec["size"]))))
+                entry.update(_bytes_summary(_memory_read(memory, store, rec["ptr"], rec["ptr"] + rec["size"])))
             out_buffers.append(entry)
 
     return _call_result(
@@ -1359,16 +1422,18 @@ def _prepare_runtime(payload: dict[str, Any], *, require_export: bool = False) -
         raise WasmInputError("'import_stubs' must be an object mapping 'module.name' -> value")
     cfg = wasmtime.Config()
     cfg.consume_fuel = True
+    cfg_type = type(cfg)
     for attr in (
         "cranelift_nan_canonicalization",
         "wasm_relaxed_simd_deterministic",
         "wasm_threads",
         "shared_memory",
     ):
-        if hasattr(cfg, attr):
+        # wasmtime.Config exposes write-only properties (fget=None) where hasattr(cfg, attr) is False.
+        if getattr(cfg_type, attr, None) is not None or attr in getattr(cfg, "__dict__", ()):
             try:
                 setattr(cfg, attr, True)
-            except Exception:
+            except (AttributeError, TypeError):
                 pass
     engine = wasmtime.Engine(cfg)
     try:
@@ -1438,21 +1503,21 @@ def action_memory_dump(payload: dict[str, Any]) -> dict[str, Any]:
     common = {"init_fuel_consumed": inst["init_fuel_consumed"], "missing_imports": _format_missing_imports(inst["missing_counts"])}
     if memory is None:
         return _make_response(True, "ok", None, memory_pages=0, memory_bytes=0, **common, offset=0, offset_hex="0x0", size=0, hex="", sha256=_sha256_hex(b""), segments=[])
-    mem_pages, mem_bytes = int(memory.size(store)), int(memory.data_len(store))
+    mem_pages, mem_bytes = _memory_size_pages(memory, store), _memory_data_len(memory, store)
     if any(payload.get(k) is not None for k in ("offset", "size", "length")):
         offset = _parse_int(payload.get("offset", 0), "offset")
         size = _parse_int(payload.get("size", payload.get("length", min(DEFAULT_MEMORY_DUMP_BYTES, max(0, mem_bytes - offset)))), "size")
         if offset < 0 or size < 0 or size > MAX_MEMORY_READ_BYTES or offset + size > mem_bytes:
             raise WasmInputError(f"requested dump range [{offset}, {offset + size}) invalid for memory size ({mem_bytes})")
-        raw = bytes(memory.read(store, offset, offset + size))
+        raw = _memory_read(memory, store, offset, offset + size)
         return _make_response(True, "ok", None, memory_pages=mem_pages, memory_bytes=mem_bytes, **common, offset=offset, offset_hex=hex(offset), size=len(raw), **_bytes_summary(raw))
     seg_dumps = []
     for seg in ctx["meta"].get("data_segments", []):
         seg_off, seg_sz = seg.get("offset"), int(seg.get("size", 0))
         if seg.get("mode") == "active" and seg_off is not None and 0 <= seg_off and seg_off + seg_sz <= mem_bytes:
-            seg_raw = bytes(memory.read(store, seg_off, seg_off + min(seg_sz, MAX_MEMORY_READ_BYTES)))
+            seg_raw = _memory_read(memory, store, seg_off, seg_off + min(seg_sz, MAX_MEMORY_READ_BYTES))
             seg_dumps.append({"segment_index": seg["segment_index"], "offset": seg_off, "offset_hex": hex(seg_off), "size": len(seg_raw), **_bytes_summary(seg_raw)})
-    head_raw = bytes(memory.read(store, 0, min(DEFAULT_MEMORY_DUMP_BYTES, mem_bytes)))
+    head_raw = _memory_read(memory, store, 0, min(DEFAULT_MEMORY_DUMP_BYTES, mem_bytes))
     return _make_response(True, "ok", None, memory_pages=mem_pages, memory_bytes=mem_bytes, **common, offset=0, offset_hex="0x0", size=len(head_raw), **_bytes_summary(head_raw), segments=seg_dumps)
 
 _ACTION_HANDLERS = {

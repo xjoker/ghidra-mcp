@@ -2919,11 +2919,14 @@ public class UniversalHarness {
 
     private static final class AddressResolution {
         final long va, alternateVa;
-        final String resolvedSpace, error;
+        final String resolvedSpace, alternateSpace, error;
         final boolean inModuleRegions, ambiguous;
         AddressResolution(long va, String resolvedSpace, boolean inModuleRegions, boolean ambiguous, long alternateVa, String error) {
+            this(va, resolvedSpace, inModuleRegions, ambiguous, alternateVa, null, error);
+        }
+        AddressResolution(long va, String resolvedSpace, boolean inModuleRegions, boolean ambiguous, long alternateVa, String alternateSpace, String error) {
             this.va = va; this.resolvedSpace = resolvedSpace; this.inModuleRegions = inModuleRegions;
-            this.ambiguous = ambiguous; this.alternateVa = alternateVa; this.error = error;
+            this.ambiguous = ambiguous; this.alternateVa = alternateVa; this.alternateSpace = alternateSpace; this.error = error;
         }
     }
 
@@ -2952,9 +2955,9 @@ public class UniversalHarness {
         }
         if (offsetValid && ghidraValid && offsetVa != ghidraVa) {
             if (explicitGhidraBase) {
-                return new AddressResolution(ghidraVa, "ghidra_va", true, true, offsetVa, null);
+                return new AddressResolution(ghidraVa, "ghidra_va", true, true, offsetVa, "offset", null);
             }
-            return new AddressResolution(offsetVa, "offset", true, true, ghidraVa, null);
+            return new AddressResolution(offsetVa, "offset", true, true, ghidraVa, "ghidra_va", null);
         }
         if (ghidraValid) return new AddressResolution(ghidraVa, "ghidra_va", true, false, 0L, null);
         if (offsetValid) return new AddressResolution(offsetVa, "offset", true, false, 0L, null);
@@ -3796,7 +3799,14 @@ public class UniversalHarness {
                     long altVa = isArm32 ? (addrRes.alternateVa & ~1L) : addrRes.alternateVa;
                     if (isMappedInModuleRegions(altVa, module)) {
                         DecodeRegOutcome alt = decodeIndirectBranchRegDetailed(backend, altVa, rawRequested, isArm32);
-                        if (alt.reg != null) { hookVa = altVa; resolvedSpace = "ghidra_va"; resolvedReg = alt.reg; rejectReason = null; }
+                        if (alt.reg != null) {
+                            hookVa = altVa;
+                            resolvedSpace = addrRes.alternateSpace != null
+                                    ? addrRes.alternateSpace
+                                    : ("ghidra_va".equals(addrRes.resolvedSpace) ? "offset" : "ghidra_va");
+                            resolvedReg = alt.reg;
+                            rejectReason = null;
+                        }
                     }
                 }
             }

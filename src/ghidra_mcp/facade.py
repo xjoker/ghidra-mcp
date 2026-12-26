@@ -145,7 +145,7 @@ _EMULATE_ARG_KEYS = (
     "dump_address", "dump_size", "read_memory", "capture_dirty", "br_offsets", "br_regs", "max_hits_per_site",
     "setup_calls", "stop_on_setup_error", "pre_state", "memory_writes", "native_hooks", "address", "size",
     "batch_args", "backend", "thumb", "deterministic_env", "fold_trace", "dump_relocated_data", "inline_overlay",
-    "code_hex", "trace_mode", "trace_include_init", "max_trace_entries", "address_space",
+    "code_hex", "trace_mode", "trace_include_init", "max_trace_entries", "address_space", "is_static",
 )
 _JADX_ARG_KEYS = (
     "path", "sha256", "query", "kind", "scope", "class_name", "method_name", "method_signature",
@@ -1411,6 +1411,8 @@ def build_facade_registry(
                 "file_store": resolved_store,
                 "program_open": lambda **kw: runner.run_sync("program_open", kw),
                 "symexec_plugin": symexec_plugin if symexec_on else None,
+                "runner": runner,
+                "program_locks": getattr(runner, "_locks", None),
             },
         )
         jadx_api = _load_sandbox_api(jadx_plugin, "ghidra_mcp.tools.jadx_plugin_tools", "build_jadx_sandbox_api", optional_kw={"file_store": resolved_store, "workspace": workspace})
@@ -1522,7 +1524,7 @@ def build_facade_registry(
         async def analyze(
             engine: str, action: str = "help", program_id: str | None = None, file_id: str | None = None,
             target: str | None = None, address: str | None = None, code: str | None = None,
-            timeout_seconds: float | None = None, args: dict[str, Any] | None = None,
+            query: str | None = None, timeout_seconds: float | None = None, args: dict[str, Any] | None = None,
         ) -> Any:
             raw_eng = str(engine or "").strip().lower()
             if raw_eng == "help":
@@ -1540,6 +1542,8 @@ def build_facade_registry(
                 raise ToolInputError(f"未知或未启用的 analyze engine={value!r}{text}；当前可用：{available}、help")
 
             extra = _copy_args(args)
+            if query is not None:
+                _merge_no_conflict(extra, "query", query, "analyze")
             if canonical_eng == "jadx":
                 call_kwargs: dict[str, Any] = {
                     "action": action, "program_id": program_id, "file_id": file_id, "timeout_seconds": timeout_seconds,
@@ -1566,7 +1570,7 @@ def build_facade_registry(
                 call_kwargs = {
                     "action": action, "file_id": file_id, "program_id": program_id, "timeout_seconds": timeout_seconds,
                 }
-                for key in ("wasm_base64", "export", "function"):
+                for key in ("wasm_base64", "export", "function", "query"):
                     if key in extra:
                         call_kwargs[key] = extra.pop(key)
                 if target is not None:
@@ -1583,7 +1587,7 @@ def build_facade_registry(
                     module_name="ghidra_mcp.tools.wasm_plugin_tools", dispatcher_name="_dispatch_wasm_action",
                     call_kwargs=call_kwargs, pack_args=True,
                     extra_ctx={"file_store": _resolve_file_store(), "workspace": workspace},
-                    fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_keys=("file_id", "program_id", "wasm_base64", "export", "function"),
+                    fallback_actions=_WASM_FALLBACK_ACTIONS, fallback_keys=("file_id", "program_id", "wasm_base64", "export", "function", "query"),
                     fallback_tool="analyze", fallback_plugin_label="wasm_plugin",
                 )
 
@@ -1644,7 +1648,7 @@ def build_facade_registry(
             handler=analyze, annotations=analyze_ann,
             description=(
                 f"可选专项分析侧车统一入口（严格锁外执行；当前启用引擎：{eng_list}）。\n\n"
-                f"输入输出与副作用：输入 engine（{eng_list}/help）、action（默认 'help'）、可选 program_id/file_id/target/address/code/timeout_seconds 与 args；"
+                f"输入输出与副作用：输入 engine（{eng_list}/help）、action（默认 'help'）、可选 program_id/file_id/target/address/code/query/timeout_seconds 与 args；"
                 f"支持引擎：{eng_details}；{'load 会加载/切换目标侧车缓存，其余只读。' if (jadx_on or dotnet_on) else '纯只读，不修改程序。'}\n\n"
                 f"何时使用：需要调用已启用的专项引擎（{eng_list}）进行静态反编译、反混淆或有界求解/执行时调用；传 engine='help' 查可用引擎，传 action='help' 查该引擎动作清单。"
             ),
@@ -1670,6 +1674,7 @@ def build_facade_registry(
             inline_overlay: dict[str, Any] | list[Any] | None = None, code_hex: str | None = None,
             trace_mode: str | None = None, trace_include_init: bool | None = None,
             max_trace_entries: int | None = None, address_space: str | None = None,
+            is_static: bool | None = None,
             args: dict[str, Any] | None = None,
         ) -> Any:
             loc = dict(locals())
@@ -1685,6 +1690,8 @@ def build_facade_registry(
                     "file_store": _resolve_file_store(),
                     "program_open": lambda **kw: runner.run_async("program_open", kw),
                     "symexec_plugin": symexec_plugin if symexec_on else None,
+                    "runner": runner,
+                    "program_locks": getattr(runner, "_locks", None),
                 },
             )
 

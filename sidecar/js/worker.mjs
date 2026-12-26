@@ -193,7 +193,7 @@ export async function startServer(socketPath, options = {}) {
     server.once("error", reject);
     server.listen(sockPath, () => { server.off("error", reject); resolve(); });
   });
-  try { fs.chmodSync(sockPath, 0o666); } catch {}
+  try { fs.chmodSync(sockPath, 0o660); } catch {}
   const close = async () => {
     for (const child of activeChildren) killSafe(child);
     activeChildren.clear();

@@ -49,6 +49,10 @@ DEFAULT_TOTAL_BUDGET_MS = 20_000
 MIN_TOTAL_BUDGET_MS = 500
 MAX_TOTAL_BUDGET_MS = 120_000
 
+DEFAULT_MAX_REACHABILITY_BITSET_FUNCS = 4_096
+DEFAULT_MAX_DOWNSTREAM_PER_FRONTIER = 1_024
+_MAX_LAZY_REACHABILITY_CACHE = 2_048
+
 SUPPORTED_SNAPSHOT_MODES = frozenset({"auto", "full_mem_snapshot", "register_stack_reset", "none"})
 SUPPORTED_SYMEXEC_MODES = frozenset({"auto", "flip_branch", "solve_path", "off"})
 
@@ -889,20 +893,37 @@ def _tarjan_scc_reverse_topo(
 
 
 class _UnhitReachabilityIndex:
-    """Single-pass SCC condensation + reverse-topological bitmask memoization for unhit reachability."""
+    """Bounded unhit-function reachability index with dual small-bitset / large-lazy-BFS modes.
+
+    Complexity & memory bounds:
+    - When the reachable unhit subgraph contains at most ``max_bitset_funcs`` (default 4,096)
+      real unhit functions and SCCs, runs single-pass Tarjan SCC condensation with
+      reverse-topological bitmask propagation in O((V_reach + E_reach) * U_reach / w) time and
+      O(S * U_reach / 8) bitset memory (capped at ~2 MiB for default bounds).
+    - When the reachable unhit subgraph exceeds ``max_bitset_funcs``, avoids Θ(U²) bitset
+      allocation completely by switching to bounded lazy BFS per queried frontier capped at
+      ``max_downstream_per_frontier`` (default 1,024) with bounded memoization.
+    """
 
     __slots__ = (
         "_block_nbrs",
         "_block_node_to_scc",
         "_block_scc_masks",
+        "_bounded_mode",
+        "_call_adj",
         "_decoded_cache",
         "_func_node_to_scc",
         "_func_scc_masks",
         "_hit_blocks",
         "_hit_functions",
-        "_real_func_bit",
+        "_lazy_block_cache",
+        "_lazy_func_cache",
+        "_max_bitset_funcs",
+        "_max_downstream_per_frontier",
+        "_real_func_idx",
         "_real_unhit_funcs",
         "_static_map",
+        "_truncated",
     )
 
     def __init__(
@@ -913,44 +934,28 @@ class _UnhitReachabilityIndex:
         call_adj: Mapping[int, set[int]],
         *,
         branch_seed_blocks: Iterable[int] = (),
+        func_seed_nodes: Iterable[int] | None = None,
+        max_bitset_funcs: int = DEFAULT_MAX_REACHABILITY_BITSET_FUNCS,
+        max_downstream_per_frontier: int = DEFAULT_MAX_DOWNSTREAM_PER_FRONTIER,
     ) -> None:
         self._static_map = static_map
         self._hit_blocks = hit_blocks
         self._hit_functions = hit_functions
-        self._real_unhit_funcs: list[int] = [
-            fn_off for fn_off in sorted(static_map.functions) if fn_off not in hit_functions
-        ]
-        self._real_func_bit: dict[int, int] = {
-            fn_off: (1 << idx) for idx, fn_off in enumerate(self._real_unhit_funcs)
-        }
+        self._call_adj = call_adj
+        self._max_bitset_funcs = max(1, int(max_bitset_funcs))
+        self._max_downstream_per_frontier = max(1, int(max_downstream_per_frontier))
+        self._bounded_mode = False
+        self._truncated = False
         self._decoded_cache: dict[int, tuple[int, ...]] = {0: ()}
-
-        func_nodes: set[int] = set(self._real_unhit_funcs)
-        func_nbrs: dict[int, tuple[int, ...]] = {}
-        for src, dsts in call_adj.items():
-            if src in hit_functions:
-                continue
-            func_nodes.add(src)
-            unhit_dsts = tuple(d for d in dsts if d not in hit_functions)
-            if unhit_dsts:
-                func_nbrs[src] = unhit_dsts
-                func_nodes.update(unhit_dsts)
-
-        self._func_node_to_scc, func_sccs = _tarjan_scc_reverse_topo(
-            func_nodes,
-            lambda u: func_nbrs.get(u, ()),
-        )
-        func_scc_masks = [0] * len(func_sccs)
-        for scc_id, comp in enumerate(func_sccs):
-            mask = 0
-            for u in comp:
-                mask |= self._real_func_bit.get(u, 0)
-                for w in func_nbrs.get(u, ()):
-                    child_scc = self._func_node_to_scc[w]
-                    if child_scc != scc_id:
-                        mask |= func_scc_masks[child_scc]
-            func_scc_masks[scc_id] = mask
-        self._func_scc_masks = func_scc_masks
+        self._lazy_func_cache: dict[int, tuple[int, ...]] = {}
+        self._lazy_block_cache: dict[int, tuple[int, ...]] = {}
+        self._real_unhit_funcs: list[int] = []
+        self._real_func_idx: dict[int, int] = {}
+        self._func_node_to_scc: dict[int, int] = {}
+        self._func_scc_masks: list[int] = []
+        self._block_nbrs: dict[int, tuple[int, ...]] = {}
+        self._block_node_to_scc: dict[int, int] = {}
+        self._block_scc_masks: list[int] = []
 
         block_nbrs: dict[int, tuple[int, ...]] = {}
 
@@ -969,6 +974,88 @@ class _UnhitReachabilityIndex:
         seeds = [b for b in branch_seed_blocks if b not in hit_blocks]
         self._block_nbrs = block_nbrs
         self._block_node_to_scc, block_sccs = _tarjan_scc_reverse_topo(seeds, _get_block_nbrs)
+
+        # Collect only unhit function seeds actually relevant to frontier queries.
+        seed_funcs: list[int] = []
+        seen_seed_funcs: set[int] = set()
+
+        def _add_func_seed(fn_off: int) -> None:
+            if fn_off not in hit_functions and fn_off not in seen_seed_funcs:
+                seen_seed_funcs.add(fn_off)
+                seed_funcs.append(fn_off)
+
+        if func_seed_nodes is None:
+            for fn_off in static_map.functions:
+                _add_func_seed(fn_off)
+                if len(seed_funcs) > self._max_bitset_funcs:
+                    self._bounded_mode = True
+                    return
+        else:
+            for fn_off in func_seed_nodes:
+                _add_func_seed(fn_off)
+
+        for comp in block_sccs:
+            for boff in comp:
+                blk = static_map.blocks.get(boff)
+                if blk is None:
+                    fn = static_map.find_function_containing(boff)
+                    if fn is not None:
+                        _add_func_seed(fn.offset)
+                else:
+                    _add_func_seed(blk.function_offset)
+                    for callee in blk.callees:
+                        _add_func_seed(callee)
+
+        # Bounded discovery over call_adj from seed_funcs before committing to bitset condensation.
+        discovered_nodes: set[int] = set()
+        reachable_real_funcs: set[int] = set()
+        func_nbrs: dict[int, tuple[int, ...]] = {}
+        queue: deque[int] = deque(seed_funcs)
+        while queue:
+            u = queue.popleft()
+            if u in discovered_nodes or u in hit_functions:
+                continue
+            discovered_nodes.add(u)
+            if u in static_map.functions:
+                reachable_real_funcs.add(u)
+                if len(reachable_real_funcs) > self._max_bitset_funcs:
+                    self._bounded_mode = True
+                    return
+            raw_dsts = call_adj.get(u)
+            if raw_dsts:
+                unhit_dsts = tuple(d for d in raw_dsts if d not in hit_functions)
+                if unhit_dsts:
+                    func_nbrs[u] = unhit_dsts
+                    for d in unhit_dsts:
+                        if d not in discovered_nodes:
+                            queue.append(d)
+
+        self._real_unhit_funcs = sorted(reachable_real_funcs)
+        self._real_func_idx = {fn_off: idx for idx, fn_off in enumerate(self._real_unhit_funcs)}
+
+        func_node_to_scc, func_sccs = _tarjan_scc_reverse_topo(
+            seed_funcs,
+            lambda u: func_nbrs.get(u, ()),
+        )
+        if len(func_sccs) > self._max_bitset_funcs or len(block_sccs) > self._max_bitset_funcs:
+            self._bounded_mode = True
+            return
+
+        self._func_node_to_scc = func_node_to_scc
+        func_scc_masks = [0] * len(func_sccs)
+        for scc_id, comp in enumerate(func_sccs):
+            mask = 0
+            for u in comp:
+                idx = self._real_func_idx.get(u)
+                if idx is not None:
+                    mask |= 1 << idx
+                for w in func_nbrs.get(u, ()):
+                    child_scc = func_node_to_scc[w]
+                    if child_scc != scc_id:
+                        mask |= func_scc_masks[child_scc]
+            func_scc_masks[scc_id] = mask
+        self._func_scc_masks = func_scc_masks
+
         block_scc_masks = [0] * len(block_sccs)
         for scc_id, comp in enumerate(block_sccs):
             mask = 0
@@ -991,13 +1078,22 @@ class _UnhitReachabilityIndex:
             block_scc_masks[scc_id] = mask
         self._block_scc_masks = block_scc_masks
 
+    @property
+    def bounded_mode(self) -> bool:
+        return self._bounded_mode
+
+    @property
+    def truncated(self) -> bool:
+        return self._truncated
+
     def func_mask(self, fn_off: int) -> int:
-        if fn_off in self._hit_functions:
+        if self._bounded_mode or fn_off in self._hit_functions:
             return 0
         scc_id = self._func_node_to_scc.get(fn_off)
         if scc_id is not None:
             return self._func_scc_masks[scc_id]
-        return self._real_func_bit.get(fn_off, 0)
+        idx = self._real_func_idx.get(fn_off)
+        return (1 << idx) if idx is not None else 0
 
     def decode_mask(self, mask: int) -> tuple[int, ...]:
         cached = self._decoded_cache.get(mask)
@@ -1020,21 +1116,90 @@ class _UnhitReachabilityIndex:
                 if byte_val
                 for bit in _BYTE_BITS[byte_val]
             )
-        self._decoded_cache[mask] = decoded
+        if len(self._decoded_cache) < _MAX_LAZY_REACHABILITY_CACHE:
+            self._decoded_cache[mask] = decoded
         return decoded
 
+    def _bounded_downstream_from_funcs(self, seed_funcs: Iterable[int]) -> tuple[int, ...]:
+        limit = self._max_downstream_per_frontier
+        real_found: list[int] = []
+        visited: set[int] = set()
+        queue: deque[int] = deque(sorted(f for f in seed_funcs if f not in self._hit_functions))
+        while queue:
+            cur = queue.popleft()
+            if cur in visited or cur in self._hit_functions:
+                continue
+            visited.add(cur)
+            if cur in self._static_map.functions:
+                if len(real_found) >= limit:
+                    self._truncated = True
+                    break
+                real_found.append(cur)
+            for nxt in sorted(self._call_adj.get(cur, ())):
+                if nxt not in visited and nxt not in self._hit_functions:
+                    queue.append(nxt)
+        real_found.sort()
+        return tuple(real_found)
+
     def downstream_from_func(self, fn_off: int) -> tuple[int, ...]:
-        return self.decode_mask(self.func_mask(fn_off))
+        if fn_off in self._hit_functions:
+            return ()
+        if not self._bounded_mode:
+            scc_id = self._func_node_to_scc.get(fn_off)
+            if scc_id is not None:
+                return self.decode_mask(self._func_scc_masks[scc_id])
+            return _downstream_unhit_functions_from_funcs(
+                self._static_map, (fn_off,), self._hit_functions, self._call_adj
+            )
+        cached = self._lazy_func_cache.get(fn_off)
+        if cached is not None:
+            return cached
+        res = self._bounded_downstream_from_funcs((fn_off,))
+        if len(self._lazy_func_cache) < _MAX_LAZY_REACHABILITY_CACHE:
+            self._lazy_func_cache[fn_off] = res
+        return res
 
     def downstream_from_block(self, start_block: int) -> tuple[int, ...]:
         if start_block in self._hit_blocks:
             return ()
-        scc_id = self._block_node_to_scc.get(start_block)
-        if scc_id is not None:
-            return self.decode_mask(self._block_scc_masks[scc_id])
-        return _downstream_unhit_functions_from_block(
-            self._static_map, start_block, self._hit_blocks, self._hit_functions, {}
-        )
+        if not self._bounded_mode:
+            scc_id = self._block_node_to_scc.get(start_block)
+            if scc_id is not None:
+                return self.decode_mask(self._block_scc_masks[scc_id])
+            return _downstream_unhit_functions_from_block(
+                self._static_map, start_block, self._hit_blocks, self._hit_functions, self._call_adj
+            )
+        cached = self._lazy_block_cache.get(start_block)
+        if cached is not None:
+            return cached
+        seed_funcs: set[int] = set()
+        seen_blocks: set[int] = set()
+        bqueue: deque[int] = deque([start_block])
+        block_visit_cap = self._max_downstream_per_frontier * 8
+        while bqueue and len(seen_blocks) < block_visit_cap:
+            boff = bqueue.popleft()
+            if boff in seen_blocks or boff in self._hit_blocks:
+                continue
+            seen_blocks.add(boff)
+            blk = self._static_map.blocks.get(boff)
+            if blk is None:
+                if (fn := self._static_map.find_function_containing(boff)) is not None and fn.offset not in self._hit_functions:
+                    seed_funcs.add(fn.offset)
+                continue
+            if blk.function_offset not in self._hit_functions:
+                seed_funcs.add(blk.function_offset)
+            for callee in blk.callees:
+                if callee not in self._hit_functions:
+                    seed_funcs.add(callee)
+            for succ in blk.successors:
+                if succ not in seen_blocks and succ not in self._hit_blocks:
+                    bqueue.append(succ)
+        if bqueue:
+            self._truncated = True
+        res = self._bounded_downstream_from_funcs(seed_funcs)
+        if len(self._lazy_block_cache) < _MAX_LAZY_REACHABILITY_CACHE:
+            self._lazy_block_cache[start_block] = res
+        return res
 
 
 def _downstream_unhit_functions_from_block(
@@ -1127,12 +1292,22 @@ def extract_frontiers(
 
     sorted_hit_blocks = sorted(hit_blocks)
     branch_seeds: list[int] = []
+    func_seeds: list[int] = []
     for blk_off in sorted_hit_blocks:
         blk = static_map.blocks.get(blk_off)
         if blk is not None:
             for succ_off in blk.successors:
                 if succ_off not in hit_blocks:
                     branch_seeds.append(succ_off)
+            for callee_off in blk.callees:
+                if callee_off not in hit_functions:
+                    func_seeds.append(callee_off)
+    for fn_off in sorted(hit_functions):
+        fn = static_map.functions.get(fn_off)
+        if fn is not None:
+            for callee_off in fn.callees:
+                if callee_off not in hit_functions:
+                    func_seeds.append(callee_off)
 
     reach_index = _UnhitReachabilityIndex(
         static_map,
@@ -1140,6 +1315,7 @@ def extract_frontiers(
         hit_functions,
         call_adj,
         branch_seed_blocks=branch_seeds,
+        func_seed_nodes=func_seeds,
     )
 
     frontiers_by_id: dict[str, FrontierEdge] = {}
@@ -1272,7 +1448,13 @@ def propagate_env_blocks(
             continue
         unhit_env_sites.append((fn.offset, ev))
     if unhit_env_sites:
-        reach_idx = _UnhitReachabilityIndex(static_map, set(), hit_functions, call_adj)
+        reach_idx = _UnhitReachabilityIndex(
+            static_map,
+            set(),
+            hit_functions,
+            call_adj,
+            func_seed_nodes=[fn_seed for fn_seed, _ in unhit_env_sites],
+        )
         for fn_seed, ev in unhit_env_sites:
             for fn_off in reach_idx.downstream_from_func(fn_seed):
                 blocked.setdefault(fn_off, []).append(ev)

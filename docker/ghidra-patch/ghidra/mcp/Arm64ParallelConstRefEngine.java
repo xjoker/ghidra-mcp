@@ -172,8 +172,34 @@ public final class Arm64ParallelConstRefEngine {
 		}
 
 		void addUncertainWriteSpan(long from, long spanStart, long spanEnd) {
-			if (Long.compareUnsigned(spanEnd, spanStart) <= 0) {
+			long lo = spanStart & ADDR_MASK;
+			long hi = (Long.compareUnsigned(spanEnd, ADDR_MASK) > 0)
+				? (ADDR_MASK + 1L)
+				: (spanEnd & ADDR_MASK);
+			if (Long.compareUnsigned(hi, lo) <= 0) {
 				return;
+			}
+			long maskedFrom = from & ADDR_MASK;
+			if (uncertainSize > 0) {
+				int last = uncertainSize - 1;
+				if (Long.compareUnsigned(lo, uncertainEnds[last]) <= 0
+					&& Long.compareUnsigned(hi, uncertainStarts[last]) >= 0) {
+					if (Long.compareUnsigned(lo, uncertainStarts[last]) < 0) {
+						uncertainStarts[last] = lo;
+					}
+					if (Long.compareUnsigned(hi, uncertainEnds[last]) > 0) {
+						uncertainEnds[last] = hi;
+					}
+					if (Long.compareUnsigned(maskedFrom, uncertainFroms[last]) < 0) {
+						uncertainFroms[last] = maskedFrom;
+					}
+					return;
+				}
+			}
+			if (uncertainSize == uncertainFroms.length && uncertainSize >= 64) {
+				uncertainSize = coalesceUncertainSpans(
+					uncertainFroms, uncertainStarts, uncertainEnds, uncertainSize
+				);
 			}
 			if (uncertainSize == uncertainFroms.length) {
 				int nextCap = Math.max(8, uncertainFroms.length * 2);
@@ -181,9 +207,9 @@ public final class Arm64ParallelConstRefEngine {
 				uncertainStarts = Arrays.copyOf(uncertainStarts, nextCap);
 				uncertainEnds = Arrays.copyOf(uncertainEnds, nextCap);
 			}
-			uncertainFroms[uncertainSize] = from & ADDR_MASK;
-			uncertainStarts[uncertainSize] = spanStart;
-			uncertainEnds[uncertainSize] = spanEnd;
+			uncertainFroms[uncertainSize] = maskedFrom;
+			uncertainStarts[uncertainSize] = lo;
+			uncertainEnds[uncertainSize] = hi;
 			uncertainSize++;
 		}
 	}
@@ -435,7 +461,11 @@ public final class Arm64ParallelConstRefEngine {
 			return new long[] { 0L, 0L };
 		}
 
-		propagateUncertainIndexedWrites(chunks);
+		propagateUncertainIndexedWrites(chunks, monitor);
+
+		if (monitor != null && monitor.isCancelled()) {
+			return new long[] { 0L, 0L };
+		}
 
 		int totalRaw = 0;
 		for (EdgeChunk chunk : chunks) {
@@ -1387,7 +1417,125 @@ public final class Arm64ParallelConstRefEngine {
 		}
 	}
 
-	private static void propagateUncertainIndexedWrites(List<EdgeChunk> chunks) {
+	private static int compareSpanOrder(int a, int b, long[] starts, long[] froms) {
+		int c = Long.compareUnsigned(starts[a], starts[b]);
+		return (c != 0) ? c : Long.compareUnsigned(froms[a], froms[b]);
+	}
+
+	private static void siftDownSpanOrder(
+		int[] order, int root, int end, long[] starts, long[] froms
+	) {
+		int cur = root;
+		while (true) {
+			int left = (cur << 1) + 1;
+			if (left >= end) {
+				break;
+			}
+			int largest = cur;
+			if (compareSpanOrder(order[left], order[largest], starts, froms) > 0) {
+				largest = left;
+			}
+			int right = left + 1;
+			if (right < end && compareSpanOrder(order[right], order[largest], starts, froms) > 0) {
+				largest = right;
+			}
+			if (largest == cur) {
+				break;
+			}
+			int tmp = order[cur];
+			order[cur] = order[largest];
+			order[largest] = tmp;
+			cur = largest;
+		}
+	}
+
+	private static int coalesceUncertainSpans(
+		long[] froms, long[] starts, long[] ends, int count
+	) {
+		if (count <= 0) {
+			return 0;
+		}
+		int valid = 0;
+		for (int i = 0; i < count; i++) {
+			long lo = starts[i] & ADDR_MASK;
+			long hi = (Long.compareUnsigned(ends[i], ADDR_MASK) > 0)
+				? (ADDR_MASK + 1L)
+				: (ends[i] & ADDR_MASK);
+			if (Long.compareUnsigned(hi, lo) <= 0) {
+				continue;
+			}
+			froms[valid] = froms[i] & ADDR_MASK;
+			starts[valid] = lo;
+			ends[valid] = hi;
+			valid++;
+		}
+		if (valid <= 1) {
+			return valid;
+		}
+		int[] order = new int[valid];
+		for (int i = 0; i < valid; i++) {
+			order[i] = i;
+		}
+		for (int i = (valid >>> 1) - 1; i >= 0; i--) {
+			siftDownSpanOrder(order, i, valid, starts, froms);
+		}
+		for (int end = valid - 1; end > 0; end--) {
+			int tmp = order[0];
+			order[0] = order[end];
+			order[end] = tmp;
+			siftDownSpanOrder(order, 0, end, starts, froms);
+		}
+
+		long[] mergedFroms = new long[valid];
+		long[] mergedStarts = new long[valid];
+		long[] mergedEnds = new long[valid];
+		int first = order[0];
+		long curFrom = froms[first];
+		long curStart = starts[first];
+		long curEnd = ends[first];
+		int out = 0;
+		for (int i = 1; i < valid; i++) {
+			int idx = order[i];
+			long f = froms[idx];
+			long s = starts[idx];
+			long e = ends[idx];
+			if (Long.compareUnsigned(s, curEnd) <= 0) {
+				if (Long.compareUnsigned(e, curEnd) > 0) {
+					curEnd = e;
+				}
+				if (Long.compareUnsigned(f, curFrom) < 0) {
+					curFrom = f;
+				}
+			}
+			else {
+				mergedFroms[out] = curFrom;
+				mergedStarts[out] = curStart;
+				mergedEnds[out] = curEnd;
+				out++;
+				curFrom = f;
+				curStart = s;
+				curEnd = e;
+			}
+		}
+		mergedFroms[out] = curFrom;
+		mergedStarts[out] = curStart;
+		mergedEnds[out] = curEnd;
+		out++;
+
+		System.arraycopy(mergedFroms, 0, froms, 0, out);
+		System.arraycopy(mergedStarts, 0, starts, 0, out);
+		System.arraycopy(mergedEnds, 0, ends, 0, out);
+		return out;
+	}
+
+	static void propagateUncertainIndexedWrites(List<EdgeChunk> chunks) {
+		propagateUncertainIndexedWrites(chunks, null);
+	}
+
+	static void propagateUncertainIndexedWrites(List<EdgeChunk> chunks, TaskMonitor monitor) {
+		if (monitor != null && monitor.isCancelled()) {
+			return;
+		}
 		int spanCount = 0;
 		for (EdgeChunk chunk : chunks) {
 			spanCount += chunk.uncertainSize;
@@ -1407,11 +1555,25 @@ public final class Arm64ParallelConstRefEngine {
 				cur++;
 			}
 		}
+		int mergedCount = coalesceUncertainSpans(spanFroms, spanStarts, spanEnds, spanCount);
+		if (mergedCount == 0 || (monitor != null && monitor.isCancelled())) {
+			return;
+		}
+		long minSpanLo = spanStarts[0];
+		long maxSpanHi = spanEnds[mergedCount - 1];
+
 		int readCount = 0;
 		for (EdgeChunk chunk : chunks) {
+			if (monitor != null && monitor.isCancelled()) {
+				return;
+			}
 			for (int i = 0; i < chunk.size; i++) {
 				if (chunk.kinds[i] == KIND_READ) {
-					readCount++;
+					long to = chunk.tos[i];
+					if (Long.compareUnsigned(to, minSpanLo) >= 0
+						&& Long.compareUnsigned(to, maxSpanHi) < 0) {
+						readCount++;
+					}
 				}
 			}
 		}
@@ -1423,31 +1585,40 @@ public final class Arm64ParallelConstRefEngine {
 		for (EdgeChunk chunk : chunks) {
 			for (int i = 0; i < chunk.size; i++) {
 				if (chunk.kinds[i] == KIND_READ) {
-					readTargets[rPos++] = chunk.tos[i];
+					long to = chunk.tos[i];
+					if (Long.compareUnsigned(to, minSpanLo) >= 0
+						&& Long.compareUnsigned(to, maxSpanHi) < 0) {
+						readTargets[rPos++] = to ^ Long.MIN_VALUE;
+					}
 				}
 			}
 		}
-		for (int i = 0; i < readTargets.length; i++) {
-			readTargets[i] ^= Long.MIN_VALUE;
+		if (monitor != null && monitor.isCancelled()) {
+			return;
 		}
-		Arrays.sort(readTargets);
+		Arrays.sort(readTargets, 0, rPos);
 		int uniq = 0;
-		for (int i = 0; i < readTargets.length; i++) {
+		for (int i = 0; i < rPos; i++) {
 			long v = readTargets[i] ^ Long.MIN_VALUE;
 			if (uniq == 0 || v != readTargets[uniq - 1]) {
 				readTargets[uniq++] = v;
 			}
 		}
-		long[] uniqueReadTargets = (uniq == readTargets.length) ? readTargets : Arrays.copyOf(readTargets, uniq);
 		EdgeChunk synthetic = new EdgeChunk();
-		for (int s = 0; s < spanCount; s++) {
-			long lo = spanStarts[s] & ADDR_MASK;
-			long hi = spanEnds[s] & ADDR_MASK;
-			long from = spanFroms[s];
-			int idx = findFirstAtOrAfter(uniqueReadTargets, lo);
-			while (idx < uniqueReadTargets.length && Long.compareUnsigned(uniqueReadTargets[idx], hi) < 0) {
-				synthetic.add(from, uniqueReadTargets[idx], KIND_WRITE);
-				idx++;
+		int spanIdx = 0;
+		for (int r = 0; r < uniq; r++) {
+			if ((r & 0x3FFF) == 0 && monitor != null && monitor.isCancelled()) {
+				return;
+			}
+			long target = readTargets[r];
+			while (spanIdx < mergedCount && Long.compareUnsigned(spanEnds[spanIdx], target) <= 0) {
+				spanIdx++;
+			}
+			if (spanIdx >= mergedCount) {
+				break;
+			}
+			if (Long.compareUnsigned(target, spanStarts[spanIdx]) >= 0) {
+				synthetic.add(spanFroms[spanIdx], target, KIND_WRITE);
 			}
 		}
 		if (synthetic.size > 0) {

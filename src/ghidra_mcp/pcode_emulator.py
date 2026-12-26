@@ -374,12 +374,12 @@ class GhidraEmulatorBackend:
         self._stack_end = self._stack_base + self._stack_size
         self._default_space = program.getAddressFactory().getDefaultAddressSpace()
         self._manual_writes: list[tuple[int, int]] = []
-        self._dirty_cache_key: tuple[int, int, bool, int, int] | None = None
+        self._dirty_cache_key: tuple[Any, ...] | None = None
         self._dirty_cache_bytes = 0
-        self._seen_tracked_list_len = 0
-        self._seen_manual_len = 0
+        self._prev_tracked_tuples: tuple[tuple[int, int], ...] = ()
+        self._prev_manual_tuples: tuple[tuple[int, int], ...] = ()
         self._manual_only_tracker: _DirtyByteTracker | None = None
-        self._seen_manual_only_len = 0
+        self._prev_manual_only_tuples: tuple[tuple[int, int], ...] = ()
         self._incremental_tracker: _DirtyByteTracker | None = None
         self._incremental_cfg: tuple[int, int, bool] | None = None
         self._disposed = False
@@ -496,29 +496,32 @@ class GhidraEmulatorBackend:
         if self._manual_only_tracker is None or self._incremental_cfg != cfg:
             self._incremental_cfg = cfg
             self._manual_only_tracker = _DirtyByteTracker(stack_base, stack_end, include_stack)
-            self._seen_manual_only_len = 0
+            self._prev_manual_only_tuples = ()
             self._incremental_tracker = None
-            self._seen_manual_len = 0
-            self._seen_tracked_list_len = 0
-        cur_len = len(self._manual_writes)
-        if cur_len < self._seen_manual_only_len:
-            self._manual_only_tracker.reset_from_ranges(self._manual_writes)
-            self._seen_manual_only_len = cur_len
-        elif cur_len > self._seen_manual_only_len:
-            for s, ln in self._manual_writes[self._seen_manual_only_len : cur_len]:
+            self._prev_manual_tuples = ()
+            self._prev_tracked_tuples = ()
+        cur_tuple = tuple(self._manual_writes)
+        prev_tuple = self._prev_manual_only_tuples
+        prev_len = len(prev_tuple)
+        cur_len = len(cur_tuple)
+        if cur_tuple == prev_tuple:
+            pass
+        elif cur_len > prev_len and (prev_len == 0 or cur_tuple[:prev_len] == prev_tuple):
+            for s, ln in cur_tuple[prev_len:]:
                 self._manual_only_tracker.add_range(s, ln)
-            self._seen_manual_only_len = cur_len
+            self._prev_manual_only_tuples = cur_tuple
+        else:
+            self._manual_only_tracker.reset_from_ranges(cur_tuple)
+            self._prev_manual_only_tuples = cur_tuple
         return self._manual_only_tracker
 
     def get_dirty_byte_count(self, stack_base: int, stack_end: int, include_stack: bool) -> int:
         addr_set = _opt_call(self._helper, "getTrackedMemoryWriteSet")
         if addr_set is not None and callable(get_num := getattr(addr_set, "getNumAddresses", None)):
             num_addrs = int(get_num())
-            cache_key = (stack_base, stack_end, include_stack, num_addrs, len(self._manual_writes))
-            if cache_key == self._dirty_cache_key:
-                return self._dirty_cache_bytes
             manual_tracker = self._sync_manual_only_tracker(stack_base, stack_end, include_stack)
             manual_bytes = manual_tracker.total_bytes
+            manual_intervals = tuple(manual_tracker.intervals()) if manual_bytes > 0 else ()
             intersect_fn = getattr(addr_set, "intersectRange", None)
             tracked_dirty: int | None = None
             if include_stack or stack_end <= stack_base:
@@ -530,6 +533,9 @@ class GhidraEmulatorBackend:
                         tracked_dirty = max(0, num_addrs - int(s_num()))
                 except Exception:
                     tracked_dirty = None
+            cache_key = (stack_base, stack_end, include_stack, num_addrs, tracked_dirty, manual_intervals)
+            if cache_key == self._dirty_cache_key and tracked_dirty is not None:
+                return self._dirty_cache_bytes
             if tracked_dirty is not None:
                 if manual_bytes == 0:
                     self._dirty_cache_key, self._dirty_cache_bytes = cache_key, tracked_dirty
@@ -537,7 +543,7 @@ class GhidraEmulatorBackend:
                 if callable(intersect_fn):
                     overlap = 0
                     overlap_ok = True
-                    for ms, me in manual_tracker.intervals():
+                    for ms, me in manual_intervals:
                         try:
                             ov_set = intersect_fn(self._to_addr(ms), self._to_addr(me - 1))
                             if ov_set is None or not callable(o_num := getattr(ov_set, "getNumAddresses", None)):
@@ -561,19 +567,30 @@ class GhidraEmulatorBackend:
             if self._incremental_tracker is None or self._incremental_cfg != cfg:
                 self._incremental_cfg = cfg
                 self._incremental_tracker = _DirtyByteTracker(stack_base, stack_end, include_stack)
-                self._seen_manual_len = 0
-                self._seen_tracked_list_len = 0
+                self._prev_manual_tuples = ()
+                self._prev_tracked_tuples = ()
                 self._manual_only_tracker = None
-                self._seen_manual_only_len = 0
-            for s, ln in self._manual_writes[self._seen_manual_len :]:
-                self._incremental_tracker.add_range(s, ln)
-            self._seen_manual_len = len(self._manual_writes)
+                self._prev_manual_only_tuples = ()
+            cur_manual = tuple(self._manual_writes)
             default_name = str(self._default_space.getName())
-            for rng in tracked_list[self._seen_tracked_list_len :]:
+            cur_tracked_items: list[tuple[int, int]] = []
+            for rng in tracked_list:
                 ma = rng.getMinAddress()
                 if (sp := ma.getAddressSpace()) is None or str(sp.getName()) == default_name:
-                    self._incremental_tracker.add_range(int(ma.getOffset()), int(rng.getLength()))
-            self._seen_tracked_list_len = len(tracked_list)
+                    cur_tracked_items.append((int(ma.getOffset()), int(rng.getLength())))
+            cur_tracked = tuple(cur_tracked_items)
+            pm_len, pt_len = len(self._prev_manual_tuples), len(self._prev_tracked_tuples)
+            manual_append_only = len(cur_manual) >= pm_len and (pm_len == 0 or cur_manual[:pm_len] == self._prev_manual_tuples)
+            tracked_append_only = len(cur_tracked) >= pt_len and (pt_len == 0 or cur_tracked[:pt_len] == self._prev_tracked_tuples)
+            if manual_append_only and tracked_append_only:
+                for s, ln in cur_manual[pm_len:]:
+                    self._incremental_tracker.add_range(s, ln)
+                for s, ln in cur_tracked[pt_len:]:
+                    self._incremental_tracker.add_range(s, ln)
+            else:
+                self._incremental_tracker.reset_from_ranges((*cur_manual, *cur_tracked))
+            self._prev_manual_tuples = cur_manual
+            self._prev_tracked_tuples = cur_tracked
             return self._incremental_tracker.total_bytes
 
         return sum(n for _, n in _filtered_written_ranges(self, stack_base, stack_end, include_stack) if n > 0)
@@ -671,17 +688,13 @@ def emulate_function_bounded(
         append_log = getattr(backend, "_written_ranges", None) if not has_dirty_count_fn else None
         use_append_list = isinstance(append_log, list)
         dirty_tracker = _DirtyByteTracker(eff_stack_base, eff_stack_end, include_stack)
-        seen_log_len = 0
-        last_log_head: tuple[int, int] | None = None
-        last_log_tail: tuple[int, int] | None = None
+        prev_ranges: tuple[tuple[int, int], ...] = ()
         if not has_dirty_count_fn:
             init_ranges = append_log if use_append_list and append_log is not None else backend.get_written_ranges()
             if init_ranges:
-                for s, ln in init_ranges:
+                prev_ranges = tuple(init_ranges)
+                for s, ln in prev_ranges:
                     dirty_tracker.add_range(s, ln)
-                seen_log_len = len(init_ranges)
-                last_log_head = init_ranges[0]
-                last_log_tail = init_ranges[seen_log_len - 1]
 
         while True:
             pc = backend.get_pc()
@@ -711,35 +724,18 @@ def emulate_function_bounded(
                     cur_dirty = int(dirty_count_fn(eff_stack_base, eff_stack_end, include_stack))  # type: ignore[misc]
                 else:
                     cur_ranges = append_log if use_append_list and append_log is not None else backend.get_written_ranges()
-                    cur_len = len(cur_ranges)
-                    if cur_len == 0:
-                        if seen_log_len > 0:
-                            dirty_tracker.reset_from_ranges(())
-                            seen_log_len = 0
-                            last_log_head = last_log_tail = None
-                    elif (
-                        cur_len == seen_log_len
-                        and cur_ranges[0] == last_log_head
-                        and cur_ranges[cur_len - 1] == last_log_tail
-                    ):
+                    cur_tuple = tuple(cur_ranges)
+                    prev_len = len(prev_ranges)
+                    cur_len = len(cur_tuple)
+                    if cur_tuple == prev_ranges:
                         pass
-                    elif (
-                        cur_len > seen_log_len
-                        and (
-                            seen_log_len == 0
-                            or (cur_ranges[0] == last_log_head and cur_ranges[seen_log_len - 1] == last_log_tail)
-                        )
-                    ):
-                        for s, ln in cur_ranges[seen_log_len:cur_len]:
+                    elif cur_len > prev_len and (prev_len == 0 or cur_tuple[:prev_len] == prev_ranges):
+                        for s, ln in cur_tuple[prev_len:]:
                             dirty_tracker.add_range(s, ln)
-                        seen_log_len = cur_len
-                        last_log_head = cur_ranges[0]
-                        last_log_tail = cur_ranges[cur_len - 1]
+                        prev_ranges = cur_tuple
                     else:
-                        dirty_tracker.reset_from_ranges(cur_ranges)
-                        seen_log_len = cur_len
-                        last_log_head = cur_ranges[0]
-                        last_log_tail = cur_ranges[cur_len - 1]
+                        dirty_tracker.reset_from_ranges(cur_tuple)
+                        prev_ranges = cur_tuple
                     cur_dirty = dirty_tracker.total_bytes
                 if cur_dirty > capped_dirty:
                     stop_reason = StopReason.DIRTY_LIMIT

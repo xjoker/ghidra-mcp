@@ -13,10 +13,10 @@ import threading
 import time
 from typing import Any
 
-from .. import arm64_imm, micro_decompile, observability, ollvm_radar, search_index
+from .. import arm64_imm, micro_decompile, observability, ollvm_radar, search_index, seed_catalog as _seed_catalog_mod
 from ..decompile_cache import decompile_cache_path, get_cached_decompile, put_cached_decompile
 from ..registry import ToolDefinition, ToolRegistry
-from ..runtime import ProgramWorkspace, _parse_addr_int
+from ..runtime import ProgramWorkspace, _parse_addr_int, _rebase_seed_catalog
 from ._address import parse_address as _address
 from .listing import (
     _extract_exec_ranges_from_program,
@@ -584,7 +584,11 @@ def _is_confirmed_uncreated_entry(
 
 
 def _find_unresolved_indirect_jumps(
-    program: Any, function: Any, *, deadline: float | None = None
+    program: Any,
+    function: Any,
+    *,
+    deadline: float | None = None,
+    truncated_out: list[bool] | None = None,
 ) -> list[str]:
     listing = _safe_call(program, "getListing")
     body = _safe_call(function, "getBody")
@@ -599,8 +603,15 @@ def _find_unresolved_indirect_jumps(
         iterator = iter(raw_iter)
     except TypeError:
         return []
-    for idx, insn in enumerate(islice(iterator, _INDIRECT_JUMP_WARN_MAX_SCAN_INSNS)):
-        if deadline is not None and idx > 0 and (idx & 0xFFF) == 0 and time.monotonic() >= deadline:
+    max_scan = max(1, int(_INDIRECT_JUMP_WARN_MAX_SCAN_INSNS))
+    for idx, insn in enumerate(iterator):
+        if idx >= max_scan:
+            if truncated_out is not None:
+                truncated_out.append(True)
+            break
+        if deadline is not None and (idx & 0x3FF) == 0 and time.monotonic() >= deadline:
+            if truncated_out is not None:
+                truncated_out.append(True)
             break
         flow = _safe_call(insn, "getFlowType")
         if flow is None or not (bool(_safe_call(flow, "isJump")) and bool(_safe_call(flow, "isComputed"))):
@@ -1918,7 +1929,74 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         except Exception:
             resolved = None
         explicitly_closed = getattr(workspace, "_explicitly_closed", ()) or ()
-        return isinstance(resolved, str) and resolved not in explicitly_closed
+        if not isinstance(resolved, str) or resolved in explicitly_closed:
+            return False
+        if callable(find_manifest := getattr(workspace, "_find_restorable_manifest", None)):
+            try:
+                return find_manifest(resolved) is not None
+            except Exception:
+                return False
+        return True
+
+    def _pure_python_needs_seed_materialization(pid: str, addr: str | None) -> bool:
+        """Inspect pure-Python workspace/seed-catalog state without touching JVM objects."""
+        if (
+            not isinstance(workspace, ProgramWorkspace)
+            or type(workspace).needs_seed_materialization is not ProgramWorkspace.needs_seed_materialization
+            or "needs_seed_materialization" in getattr(workspace, "__dict__", {})
+        ):
+            return bool(_safe_call(workspace, "needs_seed_materialization", pid, addr))
+
+        try:
+            open_id = workspace._resolve_open_id(pid)
+        except Exception:
+            return False
+        with workspace._lock:
+            rec = workspace._programs.get(open_id)
+            if rec is None:
+                return False
+            profile = workspace._program_analysis_profiles.get(open_id)
+            materialized = frozenset(workspace._materialized_seed_entries.get(open_id, ()))
+            cached_catalog = workspace._seed_catalogs.get(open_id)
+            has_cached_base = open_id in workspace._program_image_bases
+            ghidra_base = workspace._program_image_bases.get(open_id)
+            project_key = rec.project_key
+        if profile == "full":
+            return False
+
+        catalog = cached_catalog
+        if catalog is None:
+            seed_path = workspace.seed_catalog_path(open_id)
+            cands = [seed_path] if seed_path is not None else []
+            if project_key[0] and project_key[0] != "None":
+                alt = _seed_catalog_mod.seed_catalog_path(Path(project_key[0]) / f"{project_key[1]}.rep")
+                if alt not in cands:
+                    cands.append(alt)
+            for path in cands:
+                if path.is_file():
+                    try:
+                        loaded = _seed_catalog_mod.load_seed_catalog(path)
+                    except Exception:
+                        loaded = None
+                    if loaded is not None:
+                        workspace._cache_seed_catalog(open_id, loaded, path)
+                        catalog = loaded
+                        break
+        if catalog is None:
+            return False
+        catalog = _rebase_seed_catalog(catalog, ghidra_base)
+        if addr is None:
+            return True
+        addr_int = _parse_addr_int(addr)
+        if addr_int is None:
+            return False
+        seed = _safe_call(catalog, "lookup_enclosing", addr_int)
+        if seed is not None:
+            return int(seed.entry) not in materialized
+        if not has_cached_base:
+            funcs = getattr(catalog, "functions", ()) or ()
+            return any(int(f.entry) not in materialized for f in funcs)
+        return False
 
     def _is_read_lock_held(*pids: str) -> bool:
         lock_sources: list[Any] = [
@@ -1985,7 +2063,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             not want_micro_slice
             and auto_synthesize is not True
             and (
-                bool(_safe_call(workspace, "needs_seed_materialization", program_id, address))
+                _pure_python_needs_seed_materialization(program_id, address)
                 or _is_restorable_unopened_program(program_id)
             )
         )
@@ -2232,8 +2310,13 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)
         extra_warnings: dict[str, Any] = {}
         rendered_text = text
-        if unresolved_jumps := _find_unresolved_indirect_jumps(program, function, deadline=deadline):
-            extra_warnings["warnings"] = ["unresolved_indirect_branch_in_function"]
+        ibr_scan_trunc: list[bool] = []
+        unresolved_jumps = _find_unresolved_indirect_jumps(
+            program, function, deadline=deadline, truncated_out=ibr_scan_trunc
+        )
+        warn_codes: list[str] = []
+        if unresolved_jumps:
+            warn_codes.append("unresolved_indirect_branch_in_function")
             extra_warnings["unresolved_indirect_branches"] = unresolved_jumps
             warn_hdr = (
                 "/* WARNING: unresolved_indirect_branch_in_function "
@@ -2242,6 +2325,11 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
             )
             if "unresolved_indirect_branch_in_function" not in rendered_text:
                 rendered_text = warn_hdr + rendered_text
+        if ibr_scan_trunc:
+            warn_codes.append("indirect_branch_scan_truncated")
+            extra_warnings["indirect_branch_scan_truncated"] = True
+        if warn_codes:
+            extra_warnings["warnings"] = warn_codes
         page = _clip_pseudocode_page(
             rendered_text, offset=offset, max_chars=max_chars,
             program_id=program_id, address=address,
@@ -2257,7 +2345,7 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if not isinstance(program_id := bound_args.get("program_id"), str):
             return False
         address = bound_args.get("address")
-        if bool(_safe_call(workspace, "needs_seed_materialization", program_id, address if isinstance(address, str) else None)):
+        if _pure_python_needs_seed_materialization(program_id, address if isinstance(address, str) else None):
             return True
         return _is_restorable_unopened_program(program_id)
 

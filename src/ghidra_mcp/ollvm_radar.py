@@ -654,10 +654,17 @@ def find_zero_write_bss_guards(
     scanned_targets, seen_targets = 0, set()
 
     with (mirror.lease() if mirror is not None else nullcontext(None)) as mm:
+        has_code_in_mirror = bool(
+            mm is not None
+            and any(
+                not any(ns <= b_start and b_end <= ne for ns, ne, _, _ in norm_ranges)
+                for b_start, b_end, _ in block_index
+            )
+        )
         raw_mut_spans: list[tuple[int, int]] = []
         seen_mut_keys: set[int] = set()
         for start, end, _, _ in norm_ranges:
-            lo_probe = max(0, start - 16) & ADDR_MASK
+            lo_probe = max(0, start - 64) & ADDR_MASK
             hi_probe = end & ADDR_MASK
             for idx in range(bisect.bisect_left(to_keys, lo_probe), bisect.bisect_left(to_keys, hi_probe)):
                 w_addr = int(to_keys[idx])
@@ -672,11 +679,18 @@ def find_zero_write_bss_guards(
                     kind = (packed >> 56) & 0xFF
                     if kind == KIND_WRITE:
                         decoded_w = None
-                        if mm is not None and not (packed & 3):
+                        unaligned_w = (packed & 3) != 0
+                        ins_w = None
+                        if mm is not None and not unaligned_w:
                             ins_w = _read_u32_in_mirror(packed & ADDR_MASK, block_index, block_starts, mm)
                             if ins_w is not None:
                                 decoded_w = _decode_arm64_mem_access_width(ins_w)
-                        eff_w = decoded_w if decoded_w is not None else (min(4, w_addr & -w_addr) if w_addr else 4)
+                        if decoded_w is not None:
+                            eff_w = decoded_w
+                        elif mm is not None and (unaligned_w or ins_w is not None or has_code_in_mirror):
+                            eff_w = 64
+                        else:
+                            eff_w = min(4, w_addr & -w_addr) if w_addr else 4
                         if eff_w > max_write_w:
                             max_write_w = eff_w
                     elif kind == KIND_DATA:
@@ -698,7 +712,7 @@ def find_zero_write_bss_guards(
                 e_start, e_end = int(to_rowptr[idx]), int(to_rowptr[idx + 1])
                 if e_end - e_start < min_reads:
                     continue
-                read_count, has_write, sample_readers, reader_funcs = 0, False, [], set()
+                read_count, has_write, unknown_read_width, sample_readers, reader_funcs = 0, False, False, [], set()
                 read_width = max(1, min(4, end - target_addr))
                 for pos in range(e_start, e_end):
                     packed = int(to_edges[pos])
@@ -709,19 +723,38 @@ def find_zero_write_bss_guards(
                     if kind == KIND_READ:
                         read_count += 1
                         from_addr = packed & ADDR_MASK
-                        if mm is not None and len(sample_readers) < max_sample_readers and not (from_addr & 3):
+                        if (from_addr & 3) != 0:
+                            unknown_read_width = True
+                            break
+                        if mm is not None:
                             ins_r = _read_u32_in_mirror(from_addr, block_index, block_starts, mm)
-                            if ins_r is not None and (rw := _decode_arm64_mem_access_width(ins_r)) is not None and rw > read_width:
-                                read_width = min(rw, max(1, end - target_addr))
+                            if ins_r is not None:
+                                rw = _decode_arm64_mem_access_width(ins_r)
+                                if rw is not None:
+                                    if rw > read_width:
+                                        read_width = min(rw, max(1, end - target_addr))
+                                elif (
+                                    (ins_r & 0x0A000000) == 0x08000000
+                                    or (ins_r & 0x9E000000) == 0x84000000
+                                    or ins_r == 0
+                                    or verify_zero
+                                ):
+                                    unknown_read_width = True
+                                    break
+                                else:
+                                    read_width = max(1, end - target_addr)
+                            elif has_code_in_mirror:
+                                unknown_read_width = True
+                                break
                         if len(sample_readers) < max_sample_readers:
                             sample_readers.append(from_addr)
                         if intervals and (fn := _resolve_enclosing_function(from_addr, func_starts, intervals)) is not None:
                             reader_funcs.add(fn)
-                if not has_write and mut_starts:
+                if not has_write and not unknown_read_width and mut_starts:
                     ov_idx = bisect.bisect_right(mut_starts, target_addr + read_width - 1)
                     if ov_idx > 0 and mut_ends[ov_idx - 1] > target_addr:
                         has_write = True
-                if has_write or read_count < min_reads:
+                if has_write or unknown_read_width or read_count < min_reads:
                     continue
                 if verify_zero and (mm is None or not _is_zero_span_in_mirror(target_addr, read_width, block_index, block_starts, mm)):
                     continue

@@ -1060,8 +1060,8 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             listing_obj: Any,
             resolved_target: Any,
             is_unwind_fn: Callable[[Any], bool],
-        ) -> tuple[list[dict[str, object]], list[dict[str, object]], bool]:
-            scan_cap = max(limit * 8, _REF_PRE_SORT_SCAN_CAP)
+        ) -> tuple[list[dict[str, object]], list[dict[str, object]], bool, bool]:
+            scan_cap = max(1, int(_REF_PRE_SORT_SCAN_CAP))
             code_refs: list[dict[str, object]] = []
             unwind_refs: list[dict[str, object]] = []
             raw_seen = 0
@@ -1079,7 +1079,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     code_refs.append(_reference_json(ref, d, listing_obj))
                     raw_seen += 1
                     if len(code_refs) > limit:
-                        return code_refs[:limit], [], True
+                        return code_refs[:limit], [], True, False
                 else:
                     raw_seen += 1
                     if len(unwind_refs) <= limit:
@@ -1091,7 +1091,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         hit_scan_cap = True
                     break
             was_trunc = hit_scan_cap or dropped_unwind or (len(code_refs) + len(unwind_refs) > limit)
-            return code_refs, unwind_refs, was_trunc
+            return code_refs, unwind_refs, was_trunc, hit_scan_cap
 
         if addresses is not None:
             if isinstance(addresses, (str, bytes)) or not isinstance(addresses, (list, tuple)):
@@ -1166,15 +1166,21 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             xref_cache_obj = _open_xref_cache(workspace, program_id)
             xref_cache_failed = False
             xref_query_cap = max((limit + 1) * 4, 256)
+            batch_hit_scan_cap = False
+            batch_hit_result_limit = False
             try:
                 by_addr = {}
                 total_refs = 0
                 for req_str, off in parsed_items:
                     resolved_item = _address(api, req_str)
                     res_str = str(resolved_item)
-                    code_refs, unwind_refs, item_trunc = _collect_prioritized_manager_refs(
+                    code_refs, unwind_refs, item_trunc, item_cap_hit = _collect_prioritized_manager_refs(
                         manager, listing, resolved_item, is_unwind_addr
                     )
+                    if item_cap_hit:
+                        batch_hit_scan_cap = True
+                    if item_trunc and not item_cap_hit:
+                        batch_hit_result_limit = True
                     seen_pairs = {(str(it["from"]), str(it["to"])) for it in chain(code_refs, unwind_refs)}
                     if xref_cache_obj is not None and len(code_refs) < limit:
                         try:
@@ -1195,12 +1201,14 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                                     if not is_unwind_addr(f_t):
                                         if len(code_refs) >= limit:
                                             item_trunc = True
+                                            batch_hit_result_limit = True
                                             break
                                         seen_pairs.add((f_t, t_t))
                                         code_refs.append(cand_entry)
                                     else:
                                         if len(code_refs) + len(unwind_refs) >= limit:
                                             item_trunc = True
+                                            batch_hit_result_limit = True
                                         else:
                                             seen_pairs.add((f_t, t_t))
                                             unwind_refs.append(cand_entry)
@@ -1213,21 +1221,27 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         if not is_unwind_addr(f_t):
                             if len(code_refs) >= limit:
                                 item_trunc = True
+                                batch_hit_result_limit = True
                                 break
                             seen_pairs.add((f_t, res_str))
                             code_refs.append({**entry, "to": res_str})
                         else:
                             if len(code_refs) + len(unwind_refs) >= limit:
                                 item_trunc = True
+                                batch_hit_result_limit = True
                             else:
                                 seen_pairs.add((f_t, res_str))
                                 unwind_refs.append({**entry, "to": res_str})
                     item_refs = enrich_blocks(code_refs + unwind_refs)
                     if len(item_refs) > limit:
                         item_trunc = True
+                        batch_hit_result_limit = True
                         item_refs = item_refs[:limit]
                     total_refs += len(item_refs)
-                    by_addr[req_str] = {"references": item_refs, "count": len(item_refs), "truncated": item_trunc}
+                    item_payload: dict[str, object] = {"references": item_refs, "count": len(item_refs), "truncated": item_trunc}
+                    if item_cap_hit:
+                        item_payload["reference_scan_cap_reached"] = True
+                    by_addr[req_str] = item_payload
             finally:
                 if xref_cache_obj is not None:
                     _safe_call(xref_cache_obj, "close")
@@ -1242,7 +1256,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 batch_reasons.append("auto_mirror_scan_timed_out")
             elif isinstance(scan_meta, dict) and scan_meta.get("complete") is False:
                 batch_reasons.append("scan_incomplete")
-            if any(bool(v.get("truncated")) for v in by_addr.values()):
+            if batch_hit_scan_cap:
+                batch_reasons.append("reference_scan_cap_reached")
+            if batch_hit_result_limit or (any(bool(v.get("truncated")) for v in by_addr.values()) and not batch_hit_scan_cap):
                 batch_reasons.append("result_limit_reached")
             if (
                 (xref_cache_failed or (xref_cache_obj is None and _is_xref_cache_building(workspace, program_id)))
@@ -1263,17 +1279,17 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         manager, listing = program.getReferenceManager(), program.getListing()
         enrich_blocks = _make_from_block_enricher(program, api)
         is_unwind_single: Callable[[Any], bool] = getattr(enrich_blocks, "is_unwind", lambda _a: False)
-        code_found, unwind_found, truncated = _collect_prioritized_manager_refs(
+        code_found, unwind_found, truncated, hit_scan_cap = _collect_prioritized_manager_refs(
             manager, listing, resolved, is_unwind_single
         )
+        hit_result_limit = truncated and not hit_scan_cap
         non_unwind_count = len(code_found)
-        found = code_found + unwind_found
         scan = None
-        existing_pairs = {(str(item["from"]), str(item["to"])) for item in found}
-        existing_triples = {(str(item["from"]), str(item["to"]), str(item.get("type", ""))) for item in found}
+        existing_pairs = {(str(item["from"]), str(item["to"])) for item in chain(code_found, unwind_found)}
+        existing_triples = {(str(item["from"]), str(item["to"]), str(item.get("type", ""))) for item in chain(code_found, unwind_found)}
 
         def _merge_refs(entries: Iterable[dict[str, object]], *, by_type: bool = False) -> bool:
-            nonlocal truncated, non_unwind_count
+            nonlocal truncated, hit_result_limit, non_unwind_count
             for entry in entries:
                 pair = (str(entry["from"]), str(entry["to"]))
                 rtype = str(entry.get("type", ""))
@@ -1291,18 +1307,20 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 if not is_unwind_single(pair[0]):
                     if non_unwind_count >= limit:
                         truncated = True
+                        hit_result_limit = True
                         return True
                     non_unwind_count += 1
                     existing_pairs.add(pair)
                     existing_triples.add(triple)
-                    found.append(entry)
+                    code_found.append(entry)
                 else:
-                    if len(found) >= limit:
+                    if len(code_found) + len(unwind_found) >= limit:
                         truncated = True
+                        hit_result_limit = True
                         continue
                     existing_pairs.add(pair)
                     existing_triples.add(triple)
-                    found.append(entry)
+                    unwind_found.append(entry)
             return False
 
         xref_cache_used = False
@@ -1385,6 +1403,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 for idx in range(candidate_count):
                     if non_unwind_count >= limit:
                         truncated = True
+                        hit_result_limit = True
                         break
                     cand = start.add(idx * alignment)
                     scanned += 1
@@ -1403,13 +1422,16 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     pair = (str(cand), resolved_str)
                     if pair not in existing_pairs:
                         existing_pairs.add(pair)
-                        if not is_unwind_single(pair[0]):
-                            non_unwind_count += 1
-                        found.append({
+                        cand_ref: dict[str, object] = {
                             "from": pair[0], "to": pair[1], "type": str(ins.getFlowType()), "operand_index": -1,
                             "primary": False, "direction": "to", "provenance": "pseudo_disassembly",
                             "source": "PSEUDO_DISASSEMBLY", "confidence": "inferred",
-                        })
+                        }
+                        if not is_unwind_single(pair[0]):
+                            non_unwind_count += 1
+                            code_found.append(cand_ref)
+                        else:
+                            unwind_found.append(cand_ref)
                 scan = {
                     "start": str(start), "end": str(end), "instruction_alignment": alignment,
                     "candidate_addresses": candidate_count, "scanned_addresses": scanned,
@@ -1419,10 +1441,11 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         auto_mirror_scan_used = False
         if scan_start is None and scan_end is None and direction in {"to", "both"} and fallback_scan != "never":
-            to_refs = [item for item in found if item.get("direction") == "to" and not is_unwind_single(item.get("from"))]
+            to_refs = [item for item in code_found if item.get("direction") == "to"]
             has_call_to_ref = any(str(r.get("type", "")).endswith("CALL") for r in to_refs)
             should_auto = (
                 fallback_scan == "always"
+                or hit_scan_cap
                 or not to_refs
                 or (not has_call_to_ref and _is_executable_target(api, program, resolved))
                 or _is_target_unassigned(api, program, listing, resolved)
@@ -1441,9 +1464,11 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         truncated = True
                     scan = auto_scan_meta
 
+        found = code_found + unwind_found
         enriched_found = enrich_blocks(found)
         if len(enriched_found) > limit:
             truncated = True
+            hit_result_limit = True
             enriched_found = enriched_found[:limit]
 
         coverage_mode = (
@@ -1460,7 +1485,9 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             incomplete_reasons.append("auto_mirror_scan_timed_out")
         elif isinstance(scan, dict) and scan.get("complete") is False:
             incomplete_reasons.append("scan_incomplete")
-        if truncated:
+        if hit_scan_cap:
+            incomplete_reasons.append("reference_scan_cap_reached")
+        if hit_result_limit or (truncated and not hit_scan_cap and not (isinstance(scan, dict) and scan.get("timed_out"))):
             incomplete_reasons.append("result_limit_reached")
         if (
             (xref_cache_failed or (not xref_cache_used and _is_xref_cache_building(workspace, program_id)))
@@ -1473,6 +1500,8 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             "coverage_model": _STATIC_LISTING_CAVEAT, "notes": notes,
             "incomplete": bool(incomplete_reasons), "incomplete_reasons": incomplete_reasons, "truncated": truncated,
         }
+        if hit_scan_cap:
+            result["reference_scan_cap_reached"] = True
         if direction in {"to", "both"} and not found:
             state = _safe_call(workspace, "analysis_state", program_id)
             profile = state.get("analysis_profile") if isinstance(state, dict) else None

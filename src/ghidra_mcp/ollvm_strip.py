@@ -1551,13 +1551,18 @@ def _collect_backward_paths(
         if len(paths) >= max_paths:
             truncated = True
             return
-        nxt = [] if len(rev) - 1 >= max_hops else [p for p in preds.get(rev[-1], ()) if p not in rev]
-        if not nxt:
+        unvisited = [p for p in preds.get(rev[-1], ()) if p not in rev]
+        if len(rev) - 1 >= max_hops:
+            if unvisited:
+                truncated = True
             paths.append(list(reversed(rev)))
             return
-        for idx, p in enumerate(nxt):
+        if not unvisited:
+            paths.append(list(reversed(rev)))
+            return
+        for idx, p in enumerate(unvisited):
             if len(paths) >= max_paths:
-                if idx < len(nxt):
+                if idx < len(unvisited):
                     truncated = True
                 break
             rev.append(p)
@@ -1566,6 +1571,127 @@ def _collect_backward_paths(
 
     _dfs([target_addr])
     return paths or [[target_addr]], truncated
+
+
+def _compute_must_live_entry_facts(
+    block_map: dict[int, BasicBlockNode],
+    preds: dict[int, list[int]],
+    entry_addr: int,
+    *,
+    arch: str = "arm64",
+) -> tuple[dict[int, dict[str, int]], dict[int, dict[str, int]]]:
+    """Sound forward meet-over-all-paths fixed point for dominating block-entry reg_addr/reg_vals.
+
+    Never injects unverified entry registers across blocks where a register may have been
+    reassigned, clobbered on a branch, or modified along a loop back-edge.
+    """
+    if entry_addr not in block_map:
+        return {}, {}
+    succs: dict[int, list[int]] = defaultdict(list)
+    for dst, ps in preds.items():
+        if dst in block_map:
+            for src in ps:
+                if src in block_map:
+                    succs[src].append(dst)
+
+    forward_reachable: set[int] = {entry_addr}
+    reach_stack: list[int] = [entry_addr]
+    while reach_stack:
+        cur_b = reach_stack.pop()
+        for nxt_b in succs.get(cur_b, ()):
+            if nxt_b not in forward_reachable:
+                forward_reachable.add(nxt_b)
+                reach_stack.append(nxt_b)
+
+    in_addr: dict[int, dict[str, int]] = {entry_addr: {}}
+    in_vals: dict[int, dict[str, int]] = {entry_addr: {}}
+    out_addr: dict[int, dict[str, int]] = {}
+    out_vals: dict[int, dict[str, int]] = {}
+    bot_addr: dict[int, set[str]] = defaultdict(set)
+    bot_vals: dict[int, set[str]] = defaultdict(set)
+    visited: set[int] = set()
+    queue: list[int] = [entry_addr]
+    in_queue: set[int] = {entry_addr}
+
+    def _meet_map(
+        b: int,
+        r_preds: list[int],
+        out_map: dict[int, dict[str, int]],
+        cur_in: dict[str, int],
+        bot: set[str],
+    ) -> tuple[dict[str, int], bool]:
+        if not r_preds:
+            return {}, bool(cur_in)
+        first = out_map[r_preds[0]]
+        cand_keys = (set(first) | set(cur_in)) - bot
+        changed = False
+        new_in: dict[str, int] = {}
+        for k in cand_keys:
+            if k not in first:
+                bot.add(k)
+                if k in cur_in:
+                    changed = True
+                continue
+            v = first[k]
+            if any(out_map[p].get(k) != v or k not in out_map[p] for p in r_preds[1:]):
+                bot.add(k)
+                if k in cur_in:
+                    changed = True
+                continue
+            if k in cur_in and cur_in[k] != v:
+                bot.add(k)
+                changed = True
+                continue
+            new_in[k] = v
+            if cur_in.get(k) != v:
+                changed = True
+        return new_in, changed
+
+    while queue:
+        b = queue.pop(0)
+        in_queue.discard(b)
+        first_visit = b not in visited
+        if b != entry_addr:
+            r_preds = [p for p in preds.get(b, ()) if p in visited]
+            has_unreached_root = any(p not in forward_reachable for p in preds.get(b, ()))
+            if not r_preds or has_unreached_root:
+                na, ca = {}, bool(in_addr.get(b))
+                nv, cv = {}, bool(in_vals.get(b))
+            else:
+                na, ca = _meet_map(b, r_preds, out_addr, in_addr.get(b, {}), bot_addr[b])
+                nv, cv = _meet_map(b, r_preds, out_vals, in_vals.get(b, {}), bot_vals[b])
+            if not first_visit and not ca and not cv:
+                continue
+            in_addr[b], in_vals[b] = na, nv
+
+        st = _SymBlockState.empty()
+        st.reg_addr.update(in_addr.get(b, {}))
+        st.reg_vals.update(in_vals.get(b, {}))
+        # Partial-width updates (MOVK/MOVT) on an unknown register must not synthesize a full constant
+        unknown_partial_regs: set[str] = set()
+        known_before = set(st.reg_vals)
+        for raw in block_map[b].instructions:
+            insn = _coerce_instruction(raw)
+            mn_u = insn.mnemonic.upper()
+            ops_u = _split_operands(insn.operands)
+            if mn_u in ("MOVK", "MOVT") and ops_u and (d_reg := _canon_reg(ops_u[0], arch=arch)) is not None:
+                if d_reg not in known_before:
+                    unknown_partial_regs.add(d_reg)
+            elif ops_u and mn_u in ("MOVZ", "MOV", "MOVN", "MOVW") and (d_reg := _canon_reg(ops_u[0], arch=arch)) is not None:
+                known_before.add(d_reg)
+                unknown_partial_regs.discard(d_reg)
+        _step_block_sym_state(block_map[b], st, arch=arch)
+        oa = dict(st.reg_addr)
+        ov = {k: v for k, v in st.reg_vals.items() if isinstance(v, int) and k not in unknown_partial_regs}
+        visited.add(b)
+        if first_visit or out_addr.get(b) != oa or out_vals.get(b) != ov:
+            out_addr[b], out_vals[b] = oa, ov
+            for s in succs.get(b, ()):
+                if s != entry_addr and s not in in_queue:
+                    in_queue.add(s)
+                    queue.append(s)
+
+    return in_addr, in_vals
 
 
 def _try_decode_chained_fixup_target(
@@ -1718,14 +1844,9 @@ def _analyze_indirect_branches(
             return t in block_map or al in block_map or any(lo <= al < hi for lo, hi in ranges)
         return (t & 3) == 0 and (t in block_map or any(lo <= t < hi for lo, hi in ranges))
 
-    csaved = _CALLEE_SAVED.get(arch, frozenset())
-    entry_ab: dict[str, int] = {}
-    entry_co: dict[str, int] = {}
-    if entry_addr in block_map:
-        st0 = _SymBlockState.empty()
-        _step_block_sym_state(block_map[entry_addr], st0, arch=arch)
-        entry_ab = {k: v for k, v in st0.reg_addr.items() if k in csaved}
-        entry_co = {k: v for k, v in st0.reg_vals.items() if k in csaved and isinstance(v, int)}
+    must_in_addr, must_in_vals = _compute_must_live_entry_facts(
+        block_map, preds, entry_addr, arch=arch
+    )
 
     sites: list[IndirectBranchSite] = []
     ibr_edges: dict[int, list[Edge]] = defaultdict(list)
@@ -1739,8 +1860,10 @@ def _analyze_indirect_branches(
         for path in backward_paths:
             st = _SymBlockState.empty()
             if path[0] != entry_addr and blk.address != entry_addr:
-                st.reg_addr.update(entry_ab)
-                st.reg_vals.update(entry_co)
+                if (dom_ab := must_in_addr.get(path[0])) is not None:
+                    st.reg_addr.update(dom_ab)
+                if (dom_co := must_in_vals.get(path[0])) is not None:
+                    st.reg_vals.update(dom_co)
             for pa in path[:-1]:
                 if pa in block_map:
                     _step_block_sym_state(block_map[pa], st, arch=arch)
@@ -2073,18 +2196,25 @@ def _filter_unwritten_bss_guards(
                     reg_addr[dst] = reg_addr[lr] + (rimm << sh)
                 else:
                     reg_addr.pop(dst, None)
-            elif mn in _LOAD_MNEMONICS and len(ops) >= 2 and mn != "LDP":
-                br, idx_reg, off, _ = _parse_indexed_mem_operand(ops[1], arch=arch)
-                lw = _LDR_SIZE_SIGN.get(mn.split(".", 1)[0], (8, False) if _is_64bit_reg(ops[0]) else (4, False))[0]
+            elif mn in _LOAD_MNEMONICS and len(ops) >= 2:
+                is_ldp = mn == "LDP" and len(ops) >= 3
+                mem_tok = ops[2] if is_ldp else ops[1]
+                br, idx_reg, off, _ = _parse_indexed_mem_operand(mem_tok, arch=arch)
+                lw = (
+                    (16 if _is_64bit_reg(ops[0]) else 8)
+                    if is_ldp
+                    else _LDR_SIZE_SIGN.get(mn.split(".", 1)[0], (8, False) if _is_64bit_reg(ops[0]) else (4, False))[0]
+                )
                 if idx_reg is None:
                     cand = (reg_addr[br] + off) if (br in reg_addr and off is not None) else None
                     if cand in guard_widths and lw > guard_widths[cand]:
                         guard_widths[cand] = lw
-                    for lit in _extract_literal_addrs(ops[1]) + _extract_literal_addrs(insn.display_text()):
+                    for lit in _extract_literal_addrs(mem_tok) + _extract_literal_addrs(insn.display_text()):
                         if lit in guard_widths and lw > guard_widths[lit]:
                             guard_widths[lit] = lw
-                if (dst := _canon_reg(ops[0], arch=arch)) is not None:
-                    reg_addr.pop(dst, None)
+                for dst_tok in (ops[:2] if is_ldp else ops[:1]):
+                    if (dst := _canon_reg(dst_tok, arch=arch)) is not None:
+                        reg_addr.pop(dst, None)
             elif mn in _CALL_MNEMONICS:
                 for rk in caller_saved:
                     reg_addr.pop(rk, None)

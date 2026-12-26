@@ -535,14 +535,83 @@ def _resolve_enclosing_function(addr: int, func_starts: list[int], intervals: li
     return entry if entry <= addr < end else None
 
 
-def _is_zero_u32_in_mirror(
+def _read_u32_in_mirror(
     addr: int, block_index: list[tuple[int, int, int]], block_starts: list[int], mm: mmap.mmap | memoryview
+) -> int | None:
+    idx = bisect.bisect_right(block_starts, addr) - 1
+    if idx < 0:
+        return None
+    b_start, b_end, file_off = block_index[idx]
+    if not (b_start <= addr and addr + 4 <= b_end):
+        return None
+    return int(struct.unpack_from("<I", mm, file_off + (addr - b_start))[0])
+
+
+def _is_zero_span_in_mirror(
+    addr: int, width: int, block_index: list[tuple[int, int, int]], block_starts: list[int], mm: mmap.mmap | memoryview
 ) -> bool:
+    eff_w = max(4, int(width))
     idx = bisect.bisect_right(block_starts, addr) - 1
     if idx < 0:
         return False
     b_start, b_end, file_off = block_index[idx]
-    return b_start <= addr and addr + 4 <= b_end and struct.unpack_from("<I", mm, file_off + (addr - b_start))[0] == 0
+    if not (b_start <= addr and addr + eff_w <= b_end):
+        return False
+    pos = file_off + (addr - b_start)
+    return all(b == 0 for b in mm[pos : pos + eff_w])
+
+
+def _is_zero_u32_in_mirror(
+    addr: int, block_index: list[tuple[int, int, int]], block_starts: list[int], mm: mmap.mmap | memoryview
+) -> bool:
+    return _is_zero_span_in_mirror(addr, 4, block_index, block_starts, mm)
+
+
+def _decode_arm64_mem_access_width(word: int) -> int | None:
+    w = word & 0xFFFFFFFF
+    if (w & 0x3B000000) == 0x39000000 or (w & 0x3B200000) == 0x38000000 or (w & 0x3B200C00) == 0x38200800:
+        size, v, opc = (w >> 30) & 3, (w >> 26) & 1, (w >> 22) & 3
+        if v == 0 and size == 3 and opc == 2:
+            return None
+        return 16 if (v == 1 and size == 0 and (opc & 2) != 0) else (1 << size)
+    if (w & 0x3A000000) == 0x28000000:
+        opc, v, is_load = (w >> 30) & 3, (w >> 26) & 1, ((w >> 22) & 1) != 0
+        if opc == 3:
+            return None
+        if v == 0 and opc == 1 and not is_load:
+            return 8
+        shift = (2 + opc) if v == 1 else (2 if opc == 0 else (2 if is_load else 4) if opc == 1 else 3)
+        return 1 << shift
+    if (w & 0x3F200C00) in (0x19000000, 0x38200000):
+        return 1 << ((w >> 30) & 3)
+    if (w & 0x3F000000) == 0x08000000:
+        size, o2, o1 = (w >> 30) & 3, (w >> 23) & 1, (w >> 21) & 1
+        is_casp = ((w >> 31) & 1) == 0 and o2 == 0 and o1 == 1
+        return (4 << (size & 1)) if is_casp else (1 << size)
+    if (w & 0x3B000000) == 0x18000000:
+        size, v = (w >> 30) & 3, (w >> 26) & 1
+        if v == 0 and size == 3:
+            return None
+        return (4 << size) if v == 1 else (8 if size == 1 else 4)
+    if (w & 0xFF200400) == 0xF8200400:
+        return 8
+    return None
+
+
+def _coalesce_half_open_spans(spans: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    if not spans:
+        return [], []
+    spans.sort()
+    starts: list[int] = [spans[0][0]]
+    ends: list[int] = [spans[0][1]]
+    for lo, hi in spans[1:]:
+        if lo <= ends[-1]:
+            if hi > ends[-1]:
+                ends[-1] = hi
+        else:
+            starts.append(lo)
+            ends.append(hi)
+    return starts, ends
 
 
 def _build_mirror_block_index(mirror: MemoryMirror) -> tuple[list[tuple[int, int, int]], list[int]]:
@@ -579,13 +648,46 @@ def find_zero_write_bss_guards(
     intervals = extract_function_intervals(functions) if functions is not None else []
     func_starts = [iv[0] for iv in intervals]
     to_keys, to_rowptr, to_edges = xref_cache._to_keys, xref_cache._to_rowptr, xref_cache._to_edges
-    needs_mirror = mirror is not None and any(v for _, _, _, v in norm_ranges)
-    block_index, block_starts = _build_mirror_block_index(mirror) if (needs_mirror and mirror is not None) else ([], [])
+    block_index, block_starts = _build_mirror_block_index(mirror) if mirror is not None else ([], [])
     guards: list[BssGuardCandidate] = []
     func_map_sets: dict[int, set[int]] = {}
     scanned_targets, seen_targets = 0, set()
 
-    with (mirror.lease() if (needs_mirror and mirror is not None) else nullcontext(None)) as mm:
+    with (mirror.lease() if mirror is not None else nullcontext(None)) as mm:
+        raw_mut_spans: list[tuple[int, int]] = []
+        seen_mut_keys: set[int] = set()
+        for start, end, _, _ in norm_ranges:
+            lo_probe = max(0, start - 16) & ADDR_MASK
+            hi_probe = end & ADDR_MASK
+            for idx in range(bisect.bisect_left(to_keys, lo_probe), bisect.bisect_left(to_keys, hi_probe)):
+                w_addr = int(to_keys[idx])
+                if w_addr in seen_mut_keys:
+                    continue
+                seen_mut_keys.add(w_addr)
+                e_start, e_end = int(to_rowptr[idx]), int(to_rowptr[idx + 1])
+                max_write_w = 0
+                has_data_escape = False
+                for pos in range(e_start, e_end):
+                    packed = int(to_edges[pos])
+                    kind = (packed >> 56) & 0xFF
+                    if kind == KIND_WRITE:
+                        decoded_w = None
+                        if mm is not None and not (packed & 3):
+                            ins_w = _read_u32_in_mirror(packed & ADDR_MASK, block_index, block_starts, mm)
+                            if ins_w is not None:
+                                decoded_w = _decode_arm64_mem_access_width(ins_w)
+                        eff_w = decoded_w if decoded_w is not None else (min(4, w_addr & -w_addr) if w_addr else 4)
+                        if eff_w > max_write_w:
+                            max_write_w = eff_w
+                    elif kind == KIND_DATA:
+                        has_data_escape = True
+                if max_write_w > 0:
+                    raw_mut_spans.append((w_addr, w_addr + max_write_w))
+                elif has_data_escape:
+                    raw_mut_spans.append((w_addr, w_addr + 1))
+
+        mut_starts, mut_ends = _coalesce_half_open_spans(raw_mut_spans)
+
         for start, end, block_name, verify_zero in norm_ranges:
             for idx in range(bisect.bisect_left(to_keys, start & ADDR_MASK), bisect.bisect_left(to_keys, end & ADDR_MASK)):
                 target_addr = int(to_keys[idx])
@@ -597,6 +699,7 @@ def find_zero_write_bss_guards(
                 if e_end - e_start < min_reads:
                     continue
                 read_count, has_write, sample_readers, reader_funcs = 0, False, [], set()
+                read_width = max(1, min(4, end - target_addr))
                 for pos in range(e_start, e_end):
                     packed = int(to_edges[pos])
                     kind = (packed >> 56) & 0xFF
@@ -606,13 +709,21 @@ def find_zero_write_bss_guards(
                     if kind == KIND_READ:
                         read_count += 1
                         from_addr = packed & ADDR_MASK
+                        if mm is not None and len(sample_readers) < max_sample_readers and not (from_addr & 3):
+                            ins_r = _read_u32_in_mirror(from_addr, block_index, block_starts, mm)
+                            if ins_r is not None and (rw := _decode_arm64_mem_access_width(ins_r)) is not None and rw > read_width:
+                                read_width = min(rw, max(1, end - target_addr))
                         if len(sample_readers) < max_sample_readers:
                             sample_readers.append(from_addr)
                         if intervals and (fn := _resolve_enclosing_function(from_addr, func_starts, intervals)) is not None:
                             reader_funcs.add(fn)
+                if not has_write and mut_starts:
+                    ov_idx = bisect.bisect_right(mut_starts, target_addr + read_width - 1)
+                    if ov_idx > 0 and mut_ends[ov_idx - 1] > target_addr:
+                        has_write = True
                 if has_write or read_count < min_reads:
                     continue
-                if verify_zero and (mm is None or not _is_zero_u32_in_mirror(target_addr, block_index, block_starts, mm)):
+                if verify_zero and (mm is None or not _is_zero_span_in_mirror(target_addr, read_width, block_index, block_starts, mm)):
                     continue
                 sorted_funcs = tuple(sorted(reader_funcs))
                 for fn in sorted_funcs:

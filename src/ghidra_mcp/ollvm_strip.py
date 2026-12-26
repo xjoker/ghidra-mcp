@@ -42,6 +42,13 @@ _LOAD_MNEMONICS = frozenset(
     {"LDR", "LDRB", "LDRH", "LDRSW", "LDRSB", "LDRSH", "LDUR", "LDP", "LDAR", "LDAXR", "LDR.W", "LDRB.W", "LDRH.W"}
 )
 _STORE_MNEMONICS = frozenset({"STR", "STRB", "STRH", "STUR", "STP", "STLR", "STXR", "STR.W"})
+_ALL_STORE_MNEMONICS = _STORE_MNEMONICS | frozenset(
+    {
+        "STNP", "STGP", "STLUR", "STLXR", "STXP", "STLXP", "STTR", "STTRB", "STTRH",
+        "STRB.W", "STRH.W", "STADD", "STADDB", "STADDH", "STCLR", "STEOR", "STSET",
+        "SWP", "SWPB", "SWPH", "CAS", "CASB", "CASH", "CASP",
+    }
+)
 _RMW_DST_MNEMONICS = frozenset({"MOVK", "BFI", "BFXIL", "BFM", "INS"})
 _NON_WRITE_MNEMONICS = _UNCOND_BRANCH_MNEMONICS | _RET_MNEMONICS | _STORE_MNEMONICS | _CMP_MNEMONICS | _FLAG_SETTING_MNEMONICS | frozenset({"CBZ", "CBNZ", "TBZ", "TBNZ"})
 _STACK_BASES = frozenset({"sp", "x29", "fp", "rbp", "rsp", "ebp", "esp"})
@@ -936,8 +943,18 @@ def _eval_block_local(
                 continue
             if (dst := _canon_reg(ops[0], arch=arch)) is None:
                 continue
-            br, _, off, _ = _parse_indexed_mem_operand(ops[1])
-            gh = (eff if (br in reg_addr and (eff := reg_addr[br] + (off or 0)) in zero_write_bss_guards) else None) or _find_guard(ops[1]) or _find_guard(insn.display_text())
+            br, idx_reg, off, _ = _parse_indexed_mem_operand(ops[1], arch=arch)
+            load_bytes = _LDR_SIZE_SIGN.get(mn.split(".", 1)[0], (8, False) if _is_64bit_reg(ops[0]) else (4, False))[0]
+            gh: int | None = None
+            if idx_reg is None:
+                if br in reg_addr and off is not None:
+                    eff = reg_addr[br] + off
+                    if eff in zero_write_bss_guards:
+                        gh = eff
+                    elif load_bytes <= 4 and (aligned := eff & ~3) in zero_write_bss_guards and eff + load_bytes <= aligned + 4:
+                        gh = aligned
+                if gh is None and (br is None or br in reg_addr):
+                    gh = _find_guard(ops[1]) or _find_guard(insn.display_text())
             _kill(dst)
             if gh is not None:
                 reg_vals[dst], reg_guard[dst] = 0, gh
@@ -1523,25 +1540,32 @@ def _step_block_sym_state(
     return events
 
 
-def _collect_backward_paths(target_addr: int, preds: dict[int, list[int]], *, max_hops: int = 5, max_paths: int = 16) -> list[list[int]]:
+def _collect_backward_paths(
+    target_addr: int, preds: dict[int, list[int]], *, max_hops: int = 5, max_paths: int = 16
+) -> tuple[list[list[int]], bool]:
     paths: list[list[int]] = []
+    truncated = False
 
     def _dfs(rev: list[int]) -> None:
+        nonlocal truncated
         if len(paths) >= max_paths:
+            truncated = True
             return
         nxt = [] if len(rev) - 1 >= max_hops else [p for p in preds.get(rev[-1], ()) if p not in rev]
         if not nxt:
             paths.append(list(reversed(rev)))
             return
-        for p in nxt:
+        for idx, p in enumerate(nxt):
             if len(paths) >= max_paths:
+                if idx < len(nxt):
+                    truncated = True
                 break
             rev.append(p)
             _dfs(rev)
             rev.pop()
 
     _dfs([target_addr])
-    return paths or [[target_addr]]
+    return paths or [[target_addr]], truncated
 
 
 def _try_decode_chained_fixup_target(
@@ -1568,33 +1592,70 @@ def _try_decode_chained_fixup_target(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _TableLoadResolution:
+    entries: list[tuple[int, int, str | None]]
+    used_fixup: bool
+    complete: bool
+    missing_arms: list[tuple[str | None, str]]
+
+
 def _resolve_table_load_targets(
     tload: _TableLoadExpr, memory_reader: Callable[[int, int], bytes | None] | None, is_valid_target: Callable[[int], bool], *,
     max_entries: int = 64, valid_ranges: Sequence[tuple[int, int]] = (), image_base: int | None = None,
     chained_fixup_slots: set[int] | frozenset[int] | None = None,
-) -> tuple[list[tuple[int, int, str | None]], bool]:
+) -> _TableLoadResolution:
     if memory_reader is None:
-        return [], False
-    limit, explicit = max(1, min(int(max_entries), 64)), True
+        return _TableLoadResolution([], False, False, [(None, "no_memory_reader")])
+    limit = max(1, min(int(max_entries), 64))
+    explicit = True
+    complete = True
+    missing_arms: list[tuple[str | None, str]] = []
     if isinstance(tload.index_expr, int):
         cand_offs: list[tuple[int, str | None]] = [(tload.index_expr << tload.index_shift, None)]
     elif isinstance(tload.index_expr, _CondState):
-        cand_offs = [
-            (v << tload.index_shift, c)
-            for v, c in ((tload.index_expr.true_val, tload.index_expr.condition), (tload.index_expr.false_val, _negate_cond(tload.index_expr.condition)))
-            if v is not None
-        ]
+        cand_offs = []
+        for v, c in (
+            (tload.index_expr.true_val, tload.index_expr.condition),
+            (tload.index_expr.false_val, _negate_cond(tload.index_expr.condition)),
+        ):
+            if v is None:
+                complete = False
+                missing_arms.append((c, "unresolved_branch_index"))
+            else:
+                cand_offs.append((v << tload.index_shift, c))
     else:
         explicit = False
+        complete = False
         stride = (1 << tload.index_shift) if tload.index_shift > 0 else tload.entry_size
-        cand_offs = [(i * stride, None) for i in range(limit)]
+        cand_offs = [(i * stride, None) for i in range(limit + 1)]
 
-    results, used_fixup, bad_streak = [], False, 0
-    for off, cond in cand_offs[:limit]:
+    if explicit and len(cand_offs) > limit:
+        complete = False
+        missing_arms.append((None, "table_scan_truncated"))
+
+    results: list[tuple[int, int, str | None]] = []
+    used_fixup, bad_streak = False, 0
+    terminated_unbounded = False
+    scan_slice = cand_offs[:limit] if explicit else cand_offs
+    for idx_cand, (off, cond) in enumerate(scan_slice):
+        if not explicit and idx_cand >= limit:
+            # Check whether entry `limit` is ALSO a valid target -> table scan truncated by max_entries!
+            probe_addr = (tload.table_base + off) & _MASK64
+            probe_raw = memory_reader(probe_addr, tload.entry_size)
+            if probe_raw is not None and len(probe_raw) == tload.entry_size:
+                pev = int.from_bytes(probe_raw, "little", signed=tload.signed)
+                if not (tload.op in ("tbb", "tbh") and pev == 0) and is_valid_target(_apply_table_arithmetic(pev, tload.magic, tload.op)):
+                    missing_arms.append((None, "table_scan_truncated"))
+            break
         slot_addr = (tload.table_base + off) & _MASK64
         raw = memory_reader(slot_addr, tload.entry_size)
         if raw is None or len(raw) != tload.entry_size:
-            if not explicit and results:
+            if explicit:
+                complete = False
+                missing_arms.append((cond, "table_entry_read_failed"))
+            elif results:
+                terminated_unbounded = True
                 break
             continue
         slot_predecoded = bool(chained_fixup_slots and slot_addr in chained_fixup_slots)
@@ -1621,11 +1682,17 @@ def _resolve_table_load_targets(
         if valid:
             results.append((target, off, cond))
             bad_streak = 0
-        elif not explicit:
+        elif explicit:
+            complete = False
+            missing_arms.append((cond, "invalid_table_target"))
+        else:
             bad_streak += 1
             if (results and bad_streak >= 2) or (not results and bad_streak >= 4):
+                terminated_unbounded = True
                 break
-    return results, used_fixup
+    if not explicit and not results and not terminated_unbounded and not missing_arms:
+        missing_arms.append((None, "no_valid_targets_in_table"))
+    return _TableLoadResolution(results, used_fixup, complete, missing_arms)
 
 
 def _analyze_indirect_branches(
@@ -1666,7 +1733,10 @@ def _analyze_indirect_branches(
     for blk in cand_blocks:
         ev_by_br: dict[int, list[_ObservedBranchEvent]] = defaultdict(list)
         br_order: list[int] = []
-        for path in _collect_backward_paths(blk.address, preds, max_hops=max_hops, max_paths=max_paths):
+        backward_paths, paths_truncated = _collect_backward_paths(
+            blk.address, preds, max_hops=max_hops, max_paths=max_paths
+        )
+        for path in backward_paths:
             st = _SymBlockState.empty()
             if path[0] != entry_addr and blk.address != entry_addr:
                 st.reg_addr.update(entry_ab)
@@ -1682,26 +1752,43 @@ def _analyze_indirect_branches(
         for br_addr in br_order:
             obs_list = ev_by_br[br_addr]
             all_pairs, seen_p, chosen_tl, any_adv, any_conc, any_fixup, reasons = [], set(), None, False, False, False, []
+            unknown_arms: list[tuple[str | None, str]] = []
+            all_paths_complete = not paths_truncated and bool(obs_list)
+            if paths_truncated:
+                unknown_arms.append((None, "backward_path_scan_truncated"))
             for ev in obs_list:
                 if ev.tload is not None:
                     chosen_tl = chosen_tl or ev.tload
                     if memory_reader is None:
+                        all_paths_complete = False
                         reasons.append("no_memory_reader")
+                        unknown_arms.append((None, "no_memory_reader"))
                         continue
-                    pairs, used_f = _resolve_table_load_targets(
+                    tres = _resolve_table_load_targets(
                         ev.tload, memory_reader, _is_valid,
                         max_entries=max_table_entries, valid_ranges=ranges,
                         image_base=image_base, chained_fixup_slots=chained_fixup_slots,
                     )
+                    pairs = tres.entries
+                    if not tres.complete:
+                        all_paths_complete = False
+                        unknown_arms.extend(tres.missing_arms)
+                    if len(pairs) > 16:
+                        all_paths_complete = False
+                        unknown_arms.append((None, "table_scan_truncated"))
                     if pairs:
-                        any_fixup = any_fixup or used_f
-                        any_adv, any_conc = (any_adv or ev.tload.index_expr is None), (any_conc or ev.tload.index_expr is not None)
+                        any_fixup = any_fixup or tres.used_fixup
+                        any_adv = any_adv or (ev.tload.index_expr is None) or (not tres.complete) or (len(pairs) > 16)
+                        any_conc = any_conc or (ev.tload.index_expr is not None and tres.complete and len(pairs) <= 16)
                         for p in pairs[:16]:
                             if p not in seen_p:
                                 seen_p.add(p)
                                 all_pairs.append(p)
                     else:
+                        all_paths_complete = False
                         reasons.append("no_valid_targets_in_table")
+                        if not tres.missing_arms:
+                            unknown_arms.append((None, "no_valid_targets_in_table"))
                 elif ev.direct_target is not None:
                     if _is_valid(ev.direct_target):
                         any_conc = True
@@ -1709,9 +1796,14 @@ def _analyze_indirect_branches(
                             seen_p.add(p)
                             all_pairs.append(p)
                     else:
+                        all_paths_complete = False
                         reasons.append("invalid_direct_target")
-                elif ev.unresolved_reason is not None:
-                    reasons.append(ev.unresolved_reason)
+                        unknown_arms.append((None, "invalid_direct_target"))
+                else:
+                    all_paths_complete = False
+                    r = ev.unresolved_reason or "unknown_target_register"
+                    reasons.append(r)
+                    unknown_arms.append((None, r))
 
             targets, offsets = tuple(dict.fromkeys(t for t, _, _ in all_pairs)), tuple(dict.fromkeys(o for _, o, _ in all_pairs))
             eff_table_base = chosen_tl.table_base if chosen_tl else None
@@ -1725,10 +1817,14 @@ def _analyze_indirect_branches(
                 not any(lo <= ((t & ~1) if is_arm32 else t) < hi for lo, hi in explicit_exec_ranges)
                 for t in targets
             )
-            s_adv = bool((any_adv and not any_conc) or (bool(targets) and (unresolved_table or outside_exec)))
+            s_adv = bool(
+                (bool(targets) and not all_paths_complete)
+                or (any_adv and not any_conc)
+                or (bool(targets) and (unresolved_table or outside_exec))
+            )
             s_reason = None if targets else (reasons[0] if reasons else "unknown_target_register")
             is_downgraded = bool(
-                s_adv or any_adv or any_fixup or unresolved_table or outside_blocks or outside_exec
+                (not all_paths_complete) or s_adv or any_adv or any_fixup or unresolved_table or outside_blocks or outside_exec
             )
             site_status = "unresolved" if not targets else ("partial" if is_downgraded else "proved_complete")
             sites.append(IndirectBranchSite(
@@ -1738,7 +1834,7 @@ def _analyze_indirect_branches(
                 targets, offsets, s_adv, s_reason, any_fixup, status=site_status,
             ))
             ev_lbl = "inferred" if is_downgraded else "proved_complete"
-            if len(all_pairs) == 1:
+            if len(all_pairs) == 1 and not unknown_arms:
                 t, _, c = all_pairs[0]
                 ibr_edges[blk.address].append(Edge(blk.address, t, "conditional" if c is not None else "resolved", c, None, "indirect_jump_table", "static_indirect_table", ev_lbl))
             elif all_pairs:
@@ -1748,6 +1844,11 @@ def _analyze_indirect_branches(
                     if (t, lbl) not in seen_e:
                         seen_e.add((t, lbl))
                         ibr_edges[blk.address].append(Edge(blk.address, t, "conditional", lbl, None, "indirect_jump_table", "static_indirect_table", ev_lbl))
+                seen_unk: set[tuple[str | None, str]] = set()
+                for u_cond, u_reason in unknown_arms:
+                    if (u_cond, u_reason) not in seen_unk:
+                        seen_unk.add((u_cond, u_reason))
+                        ibr_edges[blk.address].append(Edge(blk.address, None, "unknown", u_cond, None, u_reason, "static_indirect_table", "unresolved"))
             else:
                 ibr_edges[blk.address].append(Edge(blk.address, None, "unknown", None, None, s_reason, "static_indirect_table", "unresolved"))
     return sites, dict(ibr_edges)
@@ -1896,6 +1997,219 @@ def _discover_dispatcher_in_scc(
     return _DispatcherCtx(dispatcher, comp_set, pre_disps, disp_blocks, state_reg, state_slot, slot_disp, var_disp, var_canon, bw, storage, raw_targets, {})
 
 
+def _store_access_width(mn: str, ops: list[str]) -> int:
+    up = mn.split(".", 1)[0].upper()
+    if up.endswith("B"):
+        return 1
+    if up.endswith("H"):
+        return 2
+    if up == "STGP":
+        return 16
+    if up in ("STP", "STNP"):
+        return 16 if (ops and _is_64bit_reg(ops[0])) else 8
+    if up in ("STXP", "STLXP", "CASP"):
+        return 16 if (len(ops) >= 2 and _is_64bit_reg(ops[1])) else 8
+    if up in ("MOV", "MOVZ"):
+        low0 = ops[0].lower() if ops else ""
+        if "byte ptr" in low0:
+            return 1
+        if "word ptr" in low0 and "dword ptr" not in low0 and "qword ptr" not in low0:
+            return 2
+        if "qword ptr" in low0 or (len(ops) >= 2 and _is_64bit_reg(ops[1])):
+            return 8
+        return 4
+    reg_idx = 1 if up in ("STXR", "STLXR") and len(ops) >= 3 else 0
+    return 8 if (len(ops) > reg_idx and _is_64bit_reg(ops[reg_idx])) else 4
+
+
+def _extract_literal_addrs(text: str) -> list[int]:
+    addrs: list[int] = []
+    for m in _HEX_RE.finditer(text):
+        try:
+            v = int(m.group(1), 0)
+            if v >= 0x1000 and v not in addrs:
+                addrs.append(v)
+        except ValueError:
+            pass
+    for m in _DAT_ADDR_RE.finditer(text):
+        v = int(m.group(1), 16)
+        if v not in addrs:
+            addrs.append(v)
+    return addrs
+
+
+def _filter_unwritten_bss_guards(
+    blocks: Sequence[BasicBlockNode], guards: set[int], *, arch: str = "arm64"
+) -> set[int]:
+    if not guards:
+        return set()
+    remaining = set(guards)
+    guard_widths: dict[int, int] = {g: 4 for g in remaining}
+    caller_saved = _CALLER_SAVED.get(arch, _CALLER_SAVED["arm64"])
+    arg_regs = (
+        frozenset(f"r{i}" for i in range(8))
+        if arch == "arm64"
+        else (
+            frozenset(f"r{i}" for i in range(4))
+            if arch == "arm32"
+            else frozenset({"rdi", "rsi", "rdx", "rcx", "x86_r8", "x86_r9"})
+        )
+    )
+
+    # Pass 1: record widest load span per guard across the function
+    for blk in blocks:
+        reg_addr: dict[str, int] = {}
+        for raw in blk.instructions:
+            insn = _coerce_instruction(raw)
+            mn, ops = insn.mnemonic.upper(), _insn_operands(insn)
+            if mn in ("ADRP", "ADR") and len(ops) >= 2 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                if (addr := _parse_addr_token(ops[1])) is not None:
+                    reg_addr[dst] = addr
+                else:
+                    reg_addr.pop(dst, None)
+            elif mn == "ADD" and len(ops) >= 3 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                lr, rimm, sh = _canon_reg(ops[1], arch=arch), _parse_int(ops[2]), _parse_shift(ops, 3)
+                if lr in reg_addr and rimm is not None and sh is not None:
+                    reg_addr[dst] = reg_addr[lr] + (rimm << sh)
+                else:
+                    reg_addr.pop(dst, None)
+            elif mn in _LOAD_MNEMONICS and len(ops) >= 2 and mn != "LDP":
+                br, idx_reg, off, _ = _parse_indexed_mem_operand(ops[1], arch=arch)
+                lw = _LDR_SIZE_SIGN.get(mn.split(".", 1)[0], (8, False) if _is_64bit_reg(ops[0]) else (4, False))[0]
+                if idx_reg is None:
+                    cand = (reg_addr[br] + off) if (br in reg_addr and off is not None) else None
+                    if cand in guard_widths and lw > guard_widths[cand]:
+                        guard_widths[cand] = lw
+                    for lit in _extract_literal_addrs(ops[1]) + _extract_literal_addrs(insn.display_text()):
+                        if lit in guard_widths and lw > guard_widths[lit]:
+                            guard_widths[lit] = lw
+                if (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                    reg_addr.pop(dst, None)
+            elif mn in _CALL_MNEMONICS:
+                for rk in caller_saved:
+                    reg_addr.pop(rk, None)
+            elif ops and mn not in _NON_WRITE_MNEMONICS and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                reg_addr.pop(dst, None)
+
+    def _prune_span(w_lo: int, w_hi: int) -> None:
+        for g in [g for g in remaining if max(g, w_lo) < min(g + guard_widths.get(g, 4), w_hi)]:
+            remaining.discard(g)
+
+    # Pass 2: disqualify any guard overlapped by a store, escaped to a call, or under uncertain indexed global store
+    for blk in blocks:
+        reg_addr = {}
+        reg_const: dict[str, int] = {}
+        for raw in blk.instructions:
+            if not remaining:
+                return set()
+            insn = _coerce_instruction(raw)
+            mn, ops = insn.mnemonic.upper(), _insn_operands(insn)
+            if mn in _PAC_MNEMONICS or mn in _NOP_MNEMONICS:
+                continue
+            if mn in ("ADRP", "ADR") and len(ops) >= 2 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                reg_const.pop(dst, None)
+                if (addr := _parse_addr_token(ops[1])) is not None:
+                    reg_addr[dst] = addr
+                else:
+                    reg_addr.pop(dst, None)
+                continue
+            if mn in ("MOVW", "MOVT") and len(ops) >= 2 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                reg_addr.pop(dst, None)
+                imm = _parse_int(ops[1])
+                if imm is None:
+                    reg_const.pop(dst, None)
+                elif mn == "MOVW":
+                    reg_const[dst] = imm & 0xFFFF
+                elif dst in reg_const:
+                    reg_const[dst] = (reg_const[dst] & 0xFFFF) | ((imm & 0xFFFF) << 16)
+                else:
+                    reg_const.pop(dst, None)
+                continue
+            is_x86_mem_store = mn in ("MOV", "MOVZ") and len(ops) >= 2 and _is_mem_operand(ops[0])
+            is_arm_store = mn in _ALL_STORE_MNEMONICS and len(ops) >= 2
+            if is_x86_mem_store or is_arm_store:
+                mem_idx = 0 if is_x86_mem_store else (len(ops) - 1)
+                mem_op = ops[mem_idx]
+                if _insn_operand_stack_slot(insn, mem_idx, mem_op)[0] is not None:
+                    continue
+                sw = _store_access_width(mn, ops)
+                br, idx_reg, off, shift = _parse_indexed_mem_operand(mem_op, arch=arch)
+                if br is not None and br in reg_addr:
+                    if idx_reg is None and off is not None:
+                        eff = reg_addr[br] + off
+                        _prune_span(eff, eff + sw)
+                    elif idx_reg is not None and shift is not None and (idx_reg == "zr" or idx_reg in reg_const):
+                        idx_v = 0 if idx_reg == "zr" else reg_const[idx_reg]
+                        eff = reg_addr[br] + (idx_v << shift)
+                        _prune_span(eff, eff + sw)
+                    else:
+                        return set()
+                else:
+                    exp_addrs = _extract_literal_addrs(mem_op) or _extract_literal_addrs(insn.display_text())
+                    if exp_addrs:
+                        if idx_reg is not None:
+                            return set()
+                        for ea in exp_addrs:
+                            _prune_span(ea, ea + sw)
+                    elif idx_reg is not None and br not in _STACK_BASES:
+                        return set()
+                continue
+            if mn in ("MOVZ", "MOV", "MOVN", "MOVK") and len(ops) >= 2 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                mask = _MASK64 if _insn_operand_is_64bit(insn, 0, ops[0]) else _MASK32
+                imm = _insn_operand_scalar(insn, 1, ops[1])
+                if imm is not None or _is_zero_reg(ops[1]):
+                    reg_addr.pop(dst, None)
+                    sh = 0 if imm is None else _parse_shift(ops, 2)
+                    if sh is None:
+                        reg_const.pop(dst, None)
+                    elif mn == "MOVK":
+                        if dst in reg_const:
+                            reg_const[dst] = _eval_movk(reg_const[dst], imm or 0, sh, mask)
+                    elif mn == "MOVN":
+                        reg_const[dst] = (~((imm or 0) << sh)) & mask
+                    else:
+                        reg_const[dst] = 0 if imm is None else (((imm or 0) << sh) & mask)
+                elif mn in ("MOV", "MOVZ") and (src := _canon_reg(ops[1], arch=arch)) is not None:
+                    if src in reg_addr:
+                        reg_addr[dst] = reg_addr[src]
+                    else:
+                        reg_addr.pop(dst, None)
+                    if src in reg_const:
+                        reg_const[dst] = reg_const[src] & mask
+                    else:
+                        reg_const.pop(dst, None)
+                else:
+                    reg_addr.pop(dst, None)
+                    reg_const.pop(dst, None)
+                continue
+            if mn == "ADD" and len(ops) >= 3 and (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                lr, rr, rimm, sh = _canon_reg(ops[1], arch=arch), _canon_reg(ops[2], arch=arch), _parse_int(ops[2]), _parse_shift(ops, 3)
+                if sh is not None and lr in reg_addr and rimm is not None:
+                    reg_addr[dst] = reg_addr[lr] + (rimm << sh)
+                    reg_const.pop(dst, None)
+                elif sh is not None and lr in reg_addr and rr in reg_const:
+                    reg_addr[dst] = reg_addr[lr] + (reg_const[rr] << sh)
+                    reg_const.pop(dst, None)
+                else:
+                    reg_addr.pop(dst, None)
+                    reg_const.pop(dst, None)
+                continue
+            if mn in _CALL_MNEMONICS:
+                for ar in arg_regs:
+                    if ar in reg_addr:
+                        ea = reg_addr[ar]
+                        _prune_span(ea, ea + 8)
+                for rk in caller_saved:
+                    reg_addr.pop(rk, None)
+                    reg_const.pop(rk, None)
+                continue
+            if ops and mn not in _NON_WRITE_MNEMONICS and _extract_cond_branch(mn) is None:
+                if (dst := _canon_reg(ops[0], arch=arch)) is not None:
+                    reg_addr.pop(dst, None)
+                    reg_const.pop(dst, None)
+    return remaining
+
+
 def strip_ollvm_cfg(
     blocks: Sequence[BasicBlockNode], *, zero_write_bss_guards: set[int] | Iterable[int] | None = None,
     memory: Any = None, valid_target_ranges: Sequence[tuple[int, int]] | None = None,
@@ -1903,12 +2217,13 @@ def strip_ollvm_cfg(
     chained_fixup_slots: set[int] | frozenset[int] | None = None,
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only)."""
-    guards = set(zero_write_bss_guards) if zero_write_bss_guards is not None else set()
+    raw_guards = set(zero_write_bss_guards) if zero_write_bss_guards is not None else set()
     if not blocks:
         return StrippedCfgResult(None, (), (), None, {}, (), (), 0, 0, 0, 1.0, "flowchart TD")
 
     block_map = {b.address: b for b in blocks}
     ordered_addrs, arch = sorted(block_map), _detect_arch(blocks)
+    guards = _filter_unwritten_bss_guards(blocks, raw_guards, arch=arch)
     listing_adj = {b.address: [s for s in b.successors if s in block_map] for b in blocks}
     adj = {a: list(s) for a, s in listing_adj.items()}
     preds: dict[int, list[int]] = defaultdict(list)
@@ -2051,11 +2366,12 @@ def strip_ollvm_cfg(
                 else:
                     recovered_edges.append(Edge(addr, None, "unknown", ec, None, "unresolved_skeleton_target", "static_cff", "unresolved"))
 
-    ekeys = {(e.src, e.dst) for e in recovered_edges}
+    ekeys = {(e.src, e.dst, e.condition if e.dst is None else None) for e in recovered_edges}
     for rb in real_blocks:
         for e in ibr_edges.get(rb.address, ()):
-            if (e.src, e.dst) not in ekeys:
-                ekeys.add((e.src, e.dst))
+            ek = (e.src, e.dst, e.condition if e.dst is None else None)
+            if ek not in ekeys:
+                ekeys.add(ek)
                 recovered_edges.append(e)
 
     has_cff, has_ibr, has_bcf = dispatcher is not None, bool(indirect_sites), any(e.status == "bcf_pruned" for e in recovered_edges)

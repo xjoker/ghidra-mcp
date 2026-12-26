@@ -862,7 +862,7 @@ public final class Arm64ObjcParallelResolver {
 			return;
 		}
 		// 3. MRS / SYSL reading system register into Xt
-		if ((w & 0xFFD00000) == 0xD5300000) {
+		if ((w & 0xFFF00000) == 0xD5300000 || (w & 0xFFF80000) == 0xD5280000) {
 			invalidateReg(regState, regSel, w & 0x1F);
 			return;
 		}
@@ -874,7 +874,7 @@ public final class Arm64ObjcParallelResolver {
 			}
 			return;
 		}
-		if ((w & 0xBFE09C00) == 0x0E003C00 || (w & 0xBFE09C00) == 0x0E002C00) {
+		if ((w & 0xBFE0FC00) == 0x0E003C00 || (w & 0xBFE0FC00) == 0x0E002C00) {
 			invalidateReg(regState, regSel, w & 0x1F);
 			return;
 		}

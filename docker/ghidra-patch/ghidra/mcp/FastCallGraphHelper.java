@@ -210,13 +210,24 @@ public final class FastCallGraphHelper {
         }
     }
 
-    private static List<CallerCandidate> collectIncomingCallers(
+    private static final class IncomingCallersResult {
+        final List<CallerCandidate> callers;
+        final boolean truncated;
+
+        IncomingCallersResult(List<CallerCandidate> callers, boolean truncated) {
+            this.callers = callers;
+            this.truncated = truncated;
+        }
+    }
+
+    private static IncomingCallersResult collectIncomingCallers(
             QueueItem curr,
             FunctionManager funcMgr,
             ReferenceManager refMgr,
             int maxNodes,
             TaskMonitor effMonitor) {
         Map<String, CallerCandidate> merged = new LinkedHashMap<>();
+        boolean refScanTruncated = false;
         Set<Function> direct = curr.func.getCallingFunctions(effMonitor);
         if (direct != null) {
             for (Function caller : direct) {
@@ -236,7 +247,7 @@ public final class FastCallGraphHelper {
                 int seen = 0;
                 while (refIt.hasNext() && seen < cap) {
                     if ((seen++ & 0x3FF) == 0 && effMonitor.isCancelled()) {
-                        return List.of();
+                        return new IncomingCallersResult(List.of(), false);
                     }
                     Reference ref = refIt.next();
                     if (ref == null
@@ -264,14 +275,17 @@ public final class FastCallGraphHelper {
                         merged.put(key, new CallerCandidate(jumpCaller, jumpEntry, true));
                     }
                 }
+                if (refIt.hasNext()) {
+                    refScanTruncated = true;
+                }
             }
         }
         if (merged.isEmpty()) {
-            return List.of();
+            return new IncomingCallersResult(List.of(), refScanTruncated);
         }
         List<CallerCandidate> sorted = new ArrayList<>(merged.values());
         sorted.sort((a, b) -> a.entry.toString().compareTo(b.entry.toString()));
-        return sorted;
+        return new IncomingCallersResult(sorted, refScanTruncated);
     }
 
     private static List<Function> sortByEntryAddress(Set<Function> funcs) {
@@ -428,12 +442,15 @@ public final class FastCallGraphHelper {
                     continue;
                 }
                 String currAddr = curr.entry.toString();
-                List<CallerCandidate> callers =
+                IncomingCallersResult incoming =
                         collectIncomingCallers(curr, funcMgr, refMgr, maxNodes, effMonitor);
                 if (effMonitor.isCancelled()) {
                     return null;
                 }
-                for (CallerCandidate cand : callers) {
+                if (incoming.truncated) {
+                    callersTruncated = true;
+                }
+                for (CallerCandidate cand : incoming.callers) {
                     Address callerEntry = cand.entry;
                     if (visitedCallers.contains(callerEntry)) {
                         addEdgeIfNew(

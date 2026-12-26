@@ -63,6 +63,7 @@ public final class Arm64ParallelConstRefEngine {
 
 	public static final int FLAG_AARCH64_COMPLETE = 1 << 0;
 	public static final int FLAG_HAS_INDIRECT_SLOTS = 1 << 1;
+	public static final int FLAG_HAS_INDEXED_WRITES = 1 << 2;
 
 	public static final byte KIND_DATA = 1;
 	public static final byte KIND_READ = 2;
@@ -83,6 +84,7 @@ public final class Arm64ParallelConstRefEngine {
 	private static final byte REG_INVALID = 0;
 	private static final byte REG_PAGE = 1;
 	private static final byte REG_ADDR = 2;
+	private static final byte REG_CONST = 3;
 
 	private static final Set<String> POINTER_SLOT_BLOCKS = Set.of(
 		// Mach-O pointer-slot sections
@@ -150,6 +152,11 @@ public final class Arm64ParallelConstRefEngine {
 		byte[] kinds = new byte[1024];
 		int size = 0;
 		boolean hasIndirectSlots = false;
+		boolean hasIndexedWrites = false;
+		long[] uncertainFroms = new long[0];
+		long[] uncertainStarts = new long[0];
+		long[] uncertainEnds = new long[0];
+		int uncertainSize = 0;
 
 		void add(long from, long to, byte kind) {
 			if (size == froms.length) {
@@ -162,6 +169,22 @@ public final class Arm64ParallelConstRefEngine {
 			tos[size] = to & ADDR_MASK;
 			kinds[size] = kind;
 			size++;
+		}
+
+		void addUncertainWriteSpan(long from, long spanStart, long spanEnd) {
+			if (Long.compareUnsigned(spanEnd, spanStart) <= 0) {
+				return;
+			}
+			if (uncertainSize == uncertainFroms.length) {
+				int nextCap = Math.max(8, uncertainFroms.length * 2);
+				uncertainFroms = Arrays.copyOf(uncertainFroms, nextCap);
+				uncertainStarts = Arrays.copyOf(uncertainStarts, nextCap);
+				uncertainEnds = Arrays.copyOf(uncertainEnds, nextCap);
+			}
+			uncertainFroms[uncertainSize] = from & ADDR_MASK;
+			uncertainStarts[uncertainSize] = spanStart;
+			uncertainEnds[uncertainSize] = spanEnd;
+			uncertainSize++;
 		}
 	}
 
@@ -299,6 +322,7 @@ public final class Arm64ParallelConstRefEngine {
 		List<ScanSlice> slices = buildSlices(execBlocks);
 		List<EdgeChunk> chunks = new ArrayList<>();
 		boolean hasIndirectSlots = false;
+		boolean hasIndexedWrites = false;
 
 		if (!slices.isEmpty()) {
 			try (FileChannel channel = FileChannel.open(binPath, StandardOpenOption.READ)) {
@@ -330,7 +354,10 @@ public final class Arm64ParallelConstRefEngine {
 						if (chunk.hasIndirectSlots) {
 							hasIndirectSlots = true;
 						}
-						if (chunk.size > 0) {
+						if (chunk.hasIndexedWrites) {
+							hasIndexedWrites = true;
+						}
+						if (chunk.size > 0 || chunk.uncertainSize > 0) {
 							chunks.add(chunk);
 						}
 					}
@@ -368,7 +395,10 @@ public final class Arm64ParallelConstRefEngine {
 										blockIsPtrSlot,
 										monitor
 									);
-									if (chunk.hasIndirectSlots || chunk.size > 0) {
+									if (chunk.hasIndirectSlots
+										|| chunk.hasIndexedWrites
+										|| chunk.size > 0
+										|| chunk.uncertainSize > 0) {
 										workerChunks.add(chunk);
 									}
 								}
@@ -385,7 +415,10 @@ public final class Arm64ParallelConstRefEngine {
 								if (chunk.hasIndirectSlots) {
 									hasIndirectSlots = true;
 								}
-								if (chunk.size > 0) {
+								if (chunk.hasIndexedWrites) {
+									hasIndexedWrites = true;
+								}
+								if (chunk.size > 0 || chunk.uncertainSize > 0) {
 									chunks.add(chunk);
 								}
 							}
@@ -401,6 +434,8 @@ public final class Arm64ParallelConstRefEngine {
 		if (monitor != null && monitor.isCancelled()) {
 			return new long[] { 0L, 0L };
 		}
+
+		propagateUncertainIndexedWrites(chunks);
 
 		int totalRaw = 0;
 		for (EdgeChunk chunk : chunks) {
@@ -432,7 +467,9 @@ public final class Arm64ParallelConstRefEngine {
 			return new long[] { 0L, 0L };
 		}
 
-		int flags = FLAG_AARCH64_COMPLETE | (hasIndirectSlots ? FLAG_HAS_INDIRECT_SLOTS : 0);
+		int flags = FLAG_AARCH64_COMPLETE
+			| (hasIndirectSlots ? FLAG_HAS_INDIRECT_SLOTS : 0)
+			| (hasIndexedWrites ? FLAG_HAS_INDEXED_WRITES : 0);
 		writeCsrAtomic(outPath, flags, toCsr, fromCsr);
 
 		return new long[] { toCsr.keys.length, toCsr.edges.length };
@@ -704,7 +741,7 @@ public final class Arm64ParallelConstRefEngine {
 				if ((w & 0xFF800000) == 0x91000000) {
 					int rd = w & 0x1F;
 					int rn = (w >>> 5) & 0x1F;
-					if (rn != 31 && regState[rn] != REG_INVALID) {
+					if (rn != 31 && hasTrackedAddr(regState[rn])) {
 						long imm = (w >>> 10) & 0xFFFL;
 						if ((w & 0x00400000) != 0) {
 							imm <<= 12;
@@ -734,7 +771,53 @@ public final class Arm64ParallelConstRefEngine {
 						}
 					}
 					else if (rd != 31) {
-						regState[rd] = REG_INVALID;
+						if (rn != 31 && regState[rn] == REG_CONST) {
+							long imm = (w >>> 10) & 0xFFFL;
+							if ((w & 0x00400000) != 0) {
+								imm <<= 12;
+							}
+							regVal[rd] = regVal[rn] + imm;
+							regState[rd] = REG_CONST;
+						}
+						else {
+							regState[rd] = REG_INVALID;
+						}
+					}
+					continue;
+				}
+
+				// 3b. Move Wide Immediate: MOVN / MOVZ / MOVK (tracks constant offsets for indexed stores)
+				if ((w & 0x1F800000) == 0x12800000) {
+					int rd = w & 0x1F;
+					if (rd != 31) {
+						int sf = (w >>> 31) & 0x1;
+						int opc = (w >>> 29) & 0x3;
+						int hw = (w >>> 21) & 0x3;
+						if (opc == 1 || (sf == 0 && hw >= 2)) {
+							regState[rd] = REG_INVALID;
+						}
+						else {
+							long imm16 = (w >>> 5) & 0xFFFFL;
+							int shift = hw * 16;
+							if (opc == 2) {
+								long val = imm16 << shift;
+								regVal[rd] = (sf == 0) ? (val & 0xFFFFFFFFL) : val;
+								regState[rd] = REG_CONST;
+							}
+							else if (opc == 0) {
+								long val = ~(imm16 << shift);
+								regVal[rd] = (sf == 0) ? (val & 0xFFFFFFFFL) : val;
+								regState[rd] = REG_CONST;
+							}
+							else if (regState[rd] == REG_CONST) {
+								long base = (sf == 0) ? (regVal[rd] & 0xFFFFFFFFL) : regVal[rd];
+								long val = (base & ~(0xFFFFL << shift)) | (imm16 << shift);
+								regVal[rd] = (sf == 0) ? (val & 0xFFFFFFFFL) : val;
+							}
+							else {
+								regState[rd] = REG_INVALID;
+							}
+						}
 					}
 					continue;
 				}
@@ -752,20 +835,29 @@ public final class Arm64ParallelConstRefEngine {
 						int rt = w & 0x1F;
 						boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
 
-						if (rn != 31 && regState[rn] != REG_INVALID && emit) {
-							emitTargetEdge(
-								out,
-								pc,
-								regVal[rn] + offset,
-								isStore ? KIND_WRITE : KIND_READ,
-								!isStore,
-								ptrSlotReader,
-								fileSize,
-								blockStarts,
-								blockEnds,
-								blockFileOffsets,
-								blockIsPtrSlot
-							);
+						if (rn != 31 && hasTrackedAddr(regState[rn]) && emit) {
+							long target = regVal[rn] + offset;
+							if (isStore) {
+								emitWriteSpan(
+									out, pc, target, scale, ptrSlotReader, fileSize,
+									blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+								);
+							}
+							else {
+								emitTargetEdge(
+									out,
+									pc,
+									target,
+									KIND_READ,
+									true,
+									ptrSlotReader,
+									fileSize,
+									blockStarts,
+									blockEnds,
+									blockFileOffsets,
+									blockIsPtrSlot
+								);
+							}
 						}
 						if (!isStore && v == 0 && rt != 31) {
 							regState[rt] = REG_INVALID;
@@ -790,17 +882,26 @@ public final class Arm64ParallelConstRefEngine {
 						int rt = w & 0x1F;
 						int rt2 = (w >>> 10) & 0x1F;
 
-						if (rn != 31 && regState[rn] != REG_INVALID) {
+						if (rn != 31 && hasTrackedAddr(regState[rn])) {
 							long memAddr = (mode == 1) ? regVal[rn] : (regVal[rn] + offset);
 							if (emit) {
-								byte kind = isLoad ? KIND_READ : KIND_WRITE;
-								emitTargetEdge(
-									out, pc, memAddr, kind, isLoad, ptrSlotReader, fileSize,
-									blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-								);
-								if (!isStgp) {
+								if (isLoad) {
 									emitTargetEdge(
-										out, pc, memAddr + elemBytes, kind, isLoad, ptrSlotReader,
+										out, pc, memAddr, KIND_READ, true, ptrSlotReader, fileSize,
+										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+									emitTargetEdge(
+										out, pc, memAddr + elemBytes, KIND_READ, true, ptrSlotReader,
+										fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+								}
+								else {
+									emitWriteSpan(
+										out, pc, memAddr, elemBytes, ptrSlotReader, fileSize,
+										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+									emitWriteSpan(
+										out, pc, memAddr + elemBytes, elemBytes, ptrSlotReader,
 										fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
 									);
 								}
@@ -824,17 +925,26 @@ public final class Arm64ParallelConstRefEngine {
 
 				// 4c. STLUR / LDAPUR (Armv8.4 unscaled store-release / load-acquire)
 				if ((w & 0x3F200C00) == 0x19000000) {
+					int size = (w >>> 30) & 0x3;
 					int opc = (w >>> 22) & 0x3;
 					int rn = (w >>> 5) & 0x1F;
 					int rt = w & 0x1F;
 					long simm9 = (((long) ((w >>> 12) & 0x1FF)) << 55) >> 55;
 					boolean isStore = (opc == 0);
-					if (rn != 31 && regState[rn] != REG_INVALID && emit) {
-						emitTargetEdge(
-							out, pc, regVal[rn] + simm9, isStore ? KIND_WRITE : KIND_READ,
-							!isStore, ptrSlotReader, fileSize,
-							blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-						);
+					if (rn != 31 && hasTrackedAddr(regState[rn]) && emit) {
+						long target = regVal[rn] + simm9;
+						if (isStore) {
+							emitWriteSpan(
+								out, pc, target, 1L << size, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+							);
+						}
+						else {
+							emitTargetEdge(
+								out, pc, target, KIND_READ, true, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+							);
+						}
 					}
 					if (!isStore && rt != 31) {
 						regState[rt] = REG_INVALID;
@@ -851,17 +961,25 @@ public final class Arm64ParallelConstRefEngine {
 					boolean isPrefetch = (v == 0 && size == 3 && opc == 2 && op2 == 0);
 					if (!isPrefetch) {
 						boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+						int accessBytes = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
 						long simm9 = (((long) ((w >>> 12) & 0x1FF)) << 55) >> 55;
 						int rn = (w >>> 5) & 0x1F;
 						int rt = w & 0x1F;
-						if (rn != 31 && regState[rn] != REG_INVALID) {
+						if (rn != 31 && hasTrackedAddr(regState[rn])) {
 							long memAddr = (op2 == 1) ? regVal[rn] : (regVal[rn] + simm9);
 							if (emit) {
-								emitTargetEdge(
-									out, pc, memAddr, isStore ? KIND_WRITE : KIND_READ,
-									!isStore, ptrSlotReader, fileSize,
-									blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-								);
+								if (isStore) {
+									emitWriteSpan(
+										out, pc, memAddr, accessBytes, ptrSlotReader, fileSize,
+										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+								}
+								else {
+									emitTargetEdge(
+										out, pc, memAddr, KIND_READ, true, ptrSlotReader, fileSize,
+										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+									);
+								}
 							}
 							if (op2 == 1 || op2 == 3) {
 								regVal[rn] = regVal[rn] + simm9;
@@ -877,15 +995,23 @@ public final class Arm64ParallelConstRefEngine {
 
 				// 4e. LSE Atomics (STADD/LDADD/STCLR/STEOR/STSET/SWP/etc.) & LDAPR
 				if ((w & 0x3F200C00) == 0x38200000) {
+					int size = (w >>> 30) & 0x3;
 					int rn = (w >>> 5) & 0x1F;
 					int rt = w & 0x1F;
 					boolean isLdapr = (w & 0x3FFFFC00) == 0x38BFC000;
-					if (rn != 31 && regState[rn] != REG_INVALID && emit) {
-						emitTargetEdge(
-							out, pc, regVal[rn], isLdapr ? KIND_READ : KIND_WRITE,
-							isLdapr, ptrSlotReader, fileSize,
-							blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-						);
+					if (rn != 31 && hasTrackedAddr(regState[rn]) && emit) {
+						if (isLdapr) {
+							emitTargetEdge(
+								out, pc, regVal[rn], KIND_READ, true, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+							);
+						}
+						else {
+							emitWriteSpan(
+								out, pc, regVal[rn], 1L << size, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+							);
+						}
 					}
 					if (rt != 31) {
 						regState[rt] = REG_INVALID;
@@ -902,23 +1028,78 @@ public final class Arm64ParallelConstRefEngine {
 						boolean isPrefetch = (v == 0 && size == 3 && opc == 2);
 						if (!isPrefetch) {
 							boolean isStore = (v == 0) ? (opc == 0) : ((opc & 1) == 0);
+							int accessBytes = (v == 1 && size == 0 && (opc & 2) != 0) ? 16 : (1 << size);
 							int rn = (w >>> 5) & 0x1F;
 							int rm = (w >>> 16) & 0x1F;
 							int rt = w & 0x1F;
 							int option = (w >>> 13) & 0x7;
+							int sBit = (w >>> 12) & 0x1;
+							int shift = (sBit == 1)
+								? ((v == 1 && size == 0 && (opc & 2) != 0) ? 4 : size)
+								: 0;
 							if (emit) {
 								byte kind = isStore ? KIND_WRITE : KIND_READ;
-								if (rn != 31 && regState[rn] != REG_INVALID) {
-									emitTargetEdge(
-										out, pc, regVal[rn], kind, false, ptrSlotReader, fileSize,
-										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-									);
+								boolean rnAddr = rn != 31 && hasTrackedAddr(regState[rn]);
+								boolean rmConst = (rm == 31) || (regState[rm] == REG_CONST);
+								boolean rmAddr = (option == 3) && rm != 31 && hasTrackedAddr(regState[rm]);
+								boolean rnConst = (rn != 31) && (regState[rn] == REG_CONST);
+								if (rnAddr && rmConst && isValidRegExtendOption(option)) {
+									long idxOff = evalRegisterOffset(rm == 31 ? 0L : regVal[rm], option, shift);
+									long eff = regVal[rn] + idxOff;
+									if (isStore) {
+										emitWriteSpan(
+											out, pc, eff, accessBytes, ptrSlotReader, fileSize,
+											blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+										);
+									}
+									else {
+										emitTargetEdge(
+											out, pc, eff, KIND_READ, true, ptrSlotReader, fileSize,
+											blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+										);
+									}
 								}
-								if (option == 3 && rm != 31 && regState[rm] != REG_INVALID) {
-									emitTargetEdge(
-										out, pc, regVal[rm], kind, false, ptrSlotReader, fileSize,
-										blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-									);
+								else if (rmAddr && rnConst && shift == 0) {
+									long eff = regVal[rm] + regVal[rn];
+									if (isStore) {
+										emitWriteSpan(
+											out, pc, eff, accessBytes, ptrSlotReader, fileSize,
+											blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+										);
+									}
+									else {
+										emitTargetEdge(
+											out, pc, eff, KIND_READ, true, ptrSlotReader, fileSize,
+											blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+										);
+									}
+								}
+								else {
+									if (rnAddr) {
+										emitTargetEdge(
+											out, pc, regVal[rn], kind, false, ptrSlotReader, fileSize,
+											blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+										);
+										if (isStore) {
+											recordUncertainIndexedWrite(
+												out, pc, regVal[rn], regState[rn], blockStarts, blockEnds
+											);
+										}
+									}
+									if (rmAddr) {
+										emitTargetEdge(
+											out, pc, regVal[rm], kind, false, ptrSlotReader, fileSize,
+											blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+										);
+										if (isStore) {
+											recordUncertainIndexedWrite(
+												out, pc, regVal[rm], regState[rm], blockStarts, blockEnds
+											);
+										}
+									}
+									if (isStore && rn != 31) {
+										out.hasIndexedWrites = true;
+									}
 								}
 							}
 							if (!isStore && v == 0 && rt != 31) {
@@ -932,7 +1113,7 @@ public final class Arm64ParallelConstRefEngine {
 						boolean wb = ((w >>> 11) & 0x1) != 0;
 						long raw10 = (((w >>> 22) & 0x1) << 9) | ((w >>> 12) & 0x1FF);
 						long offset = ((raw10 << 54) >> 54) << 3;
-						if (rn != 31 && regState[rn] != REG_INVALID) {
+						if (rn != 31 && hasTrackedAddr(regState[rn])) {
 							long target = regVal[rn] + offset;
 							if (emit) {
 								emitTargetEdge(
@@ -967,19 +1148,32 @@ public final class Arm64ParallelConstRefEngine {
 					boolean isWrite = isCas || isCasp || (lBit == 0);
 					boolean isPair = isCasp || (!isCas && o1 == 1);
 
-					if (rn != 31 && regState[rn] != REG_INVALID && emit) {
+					if (rn != 31 && hasTrackedAddr(regState[rn]) && emit) {
 						long baseAddr = regVal[rn];
-						byte kind = isWrite ? KIND_WRITE : KIND_READ;
-						emitTargetEdge(
-							out, pc, baseAddr, kind, !isWrite, ptrSlotReader, fileSize,
-							blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
-						);
-						if (isPair) {
-							long elemBytes = isCasp ? (4L << (size & 1)) : (1L << size);
-							emitTargetEdge(
-								out, pc, baseAddr + elemBytes, kind, !isWrite, ptrSlotReader,
-								fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+						long elemBytes = isCasp ? (4L << (size & 1)) : (1L << size);
+						if (isWrite) {
+							emitWriteSpan(
+								out, pc, baseAddr, elemBytes, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
 							);
+							if (isPair) {
+								emitWriteSpan(
+									out, pc, baseAddr + elemBytes, elemBytes, ptrSlotReader,
+									fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+								);
+							}
+						}
+						else {
+							emitTargetEdge(
+								out, pc, baseAddr, KIND_READ, true, ptrSlotReader, fileSize,
+								blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+							);
+							if (isPair) {
+								emitTargetEdge(
+									out, pc, baseAddr + elemBytes, KIND_READ, true, ptrSlotReader,
+									fileSize, blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+								);
+							}
 						}
 					}
 					if (isCas) {
@@ -1075,14 +1269,23 @@ public final class Arm64ParallelConstRefEngine {
 					continue;
 				}
 
-				// 8. MOV Xd, Xm (ORR Xd, XZR, Xm)
-				if ((w & 0xFFE0FFE0) == 0xAA0003E0) {
+				// 8. MOV Xd, Xm / MOV Wd, Wm (ORR Xd/Wd, XZR/WZR, Xm/Wm)
+				if ((w & 0x7FE0FFE0) == 0x2A0003E0) {
 					int rd = w & 0x1F;
 					int rm = (w >>> 16) & 0x1F;
+					boolean sf64 = ((w >>> 31) & 0x1) != 0;
 					if (rd != 31) {
-						if (rm != 31 && regState[rm] != REG_INVALID) {
+						if (rm == 31) {
+							regVal[rd] = 0L;
+							regState[rd] = REG_CONST;
+						}
+						else if (sf64 && regState[rm] != REG_INVALID) {
 							regVal[rd] = regVal[rm];
 							regState[rd] = regState[rm];
+						}
+						else if (!sf64 && regState[rm] == REG_CONST) {
+							regVal[rd] = regVal[rm] & 0xFFFFFFFFL;
+							regState[rd] = REG_CONST;
 						}
 						else {
 							regState[rd] = REG_INVALID;
@@ -1106,6 +1309,150 @@ public final class Arm64ParallelConstRefEngine {
 		}
 
 		return out;
+	}
+
+	private static boolean hasTrackedAddr(byte state) {
+		return state == REG_PAGE || state == REG_ADDR;
+	}
+
+	private static boolean isValidRegExtendOption(int option) {
+		return option == 2 || option == 3 || option == 6 || option == 7;
+	}
+
+	private static long evalRegisterOffset(long rmVal, int option, int shift) {
+		return switch (option) {
+			case 2 -> (rmVal & 0xFFFFFFFFL) << shift; // UXTW
+			case 3, 7 -> rmVal << shift;              // LSL / UXTX / SXTX
+			case 6 -> ((long) (int) rmVal) << shift;  // SXTW
+			default -> 0L;
+		};
+	}
+
+	private static void emitWriteSpan(
+		EdgeChunk out,
+		long pc,
+		long target,
+		long accessBytes,
+		PointerSlotReader ptrSlotReader,
+		long fileSize,
+		long[] blockStarts,
+		long[] blockEnds,
+		long[] blockFileOffsets,
+		boolean[] blockIsPtrSlot
+	) {
+		emitTargetEdge(
+			out, pc, target, KIND_WRITE, false, ptrSlotReader, fileSize,
+			blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+		);
+		long effBytes = Math.max(1L, accessBytes);
+		long firstAligned = target & ~3L;
+		long lastAligned = (target + effBytes - 1L) & ~3L;
+		for (long slot = firstAligned; Long.compareUnsigned(slot, lastAligned) <= 0; slot += 4L) {
+			if (slot != target) {
+				emitTargetEdge(
+					out, pc, slot, KIND_WRITE, false, ptrSlotReader, fileSize,
+					blockStarts, blockEnds, blockFileOffsets, blockIsPtrSlot
+				);
+			}
+			if (slot == lastAligned) {
+				break;
+			}
+		}
+	}
+
+	private static void recordUncertainIndexedWrite(
+		EdgeChunk out,
+		long pc,
+		long baseAddr,
+		byte baseState,
+		long[] blockStarts,
+		long[] blockEnds
+	) {
+		int blkIdx = isAddressInBlocks(baseAddr, blockStarts, blockEnds);
+		if (blkIdx >= 0) {
+			out.addUncertainWriteSpan(pc, blockStarts[blkIdx], blockEnds[blkIdx]);
+		}
+		if (baseState == REG_PAGE) {
+			long pageStart = baseAddr & ~0xFFFL;
+			long pageEnd = pageStart + 0x1000L;
+			int firstIdx = findFirstAtOrAfter(blockEnds, pageStart + 1L);
+			for (int i = Math.max(0, firstIdx); i < blockStarts.length; i++) {
+				if (Long.compareUnsigned(blockStarts[i], pageEnd) >= 0) {
+					break;
+				}
+				if (i != blkIdx && Long.compareUnsigned(blockEnds[i], pageStart) > 0) {
+					out.addUncertainWriteSpan(pc, blockStarts[i], blockEnds[i]);
+				}
+			}
+		}
+	}
+
+	private static void propagateUncertainIndexedWrites(List<EdgeChunk> chunks) {
+		int spanCount = 0;
+		for (EdgeChunk chunk : chunks) {
+			spanCount += chunk.uncertainSize;
+		}
+		if (spanCount == 0) {
+			return;
+		}
+		long[] spanFroms = new long[spanCount];
+		long[] spanStarts = new long[spanCount];
+		long[] spanEnds = new long[spanCount];
+		int cur = 0;
+		for (EdgeChunk chunk : chunks) {
+			for (int i = 0; i < chunk.uncertainSize; i++) {
+				spanFroms[cur] = chunk.uncertainFroms[i];
+				spanStarts[cur] = chunk.uncertainStarts[i];
+				spanEnds[cur] = chunk.uncertainEnds[i];
+				cur++;
+			}
+		}
+		int readCount = 0;
+		for (EdgeChunk chunk : chunks) {
+			for (int i = 0; i < chunk.size; i++) {
+				if (chunk.kinds[i] == KIND_READ) {
+					readCount++;
+				}
+			}
+		}
+		if (readCount == 0) {
+			return;
+		}
+		long[] readTargets = new long[readCount];
+		int rPos = 0;
+		for (EdgeChunk chunk : chunks) {
+			for (int i = 0; i < chunk.size; i++) {
+				if (chunk.kinds[i] == KIND_READ) {
+					readTargets[rPos++] = chunk.tos[i];
+				}
+			}
+		}
+		for (int i = 0; i < readTargets.length; i++) {
+			readTargets[i] ^= Long.MIN_VALUE;
+		}
+		Arrays.sort(readTargets);
+		int uniq = 0;
+		for (int i = 0; i < readTargets.length; i++) {
+			long v = readTargets[i] ^ Long.MIN_VALUE;
+			if (uniq == 0 || v != readTargets[uniq - 1]) {
+				readTargets[uniq++] = v;
+			}
+		}
+		long[] uniqueReadTargets = (uniq == readTargets.length) ? readTargets : Arrays.copyOf(readTargets, uniq);
+		EdgeChunk synthetic = new EdgeChunk();
+		for (int s = 0; s < spanCount; s++) {
+			long lo = spanStarts[s] & ADDR_MASK;
+			long hi = spanEnds[s] & ADDR_MASK;
+			long from = spanFroms[s];
+			int idx = findFirstAtOrAfter(uniqueReadTargets, lo);
+			while (idx < uniqueReadTargets.length && Long.compareUnsigned(uniqueReadTargets[idx], hi) < 0) {
+				synthetic.add(from, uniqueReadTargets[idx], KIND_WRITE);
+				idx++;
+			}
+		}
+		if (synthetic.size > 0) {
+			chunks.add(synthetic);
+		}
 	}
 
 	private static void emitTargetEdge(
@@ -1158,7 +1505,7 @@ public final class Arm64ParallelConstRefEngine {
 			return (w & 0x1FE00000) != 0x1A400000;
 		}
 		// MRS / SYSL reading system register into Xt
-		if ((w & 0xFFD00000) == 0xD5300000) {
+		if ((w & 0xFFF00000) == 0xD5300000 || (w & 0xFFF80000) == 0xD5280000) {
 			return true;
 		}
 		// Scalar FP -> GPR conversions/FMOV
@@ -1167,7 +1514,7 @@ public final class Arm64ParallelConstRefEngine {
 			return op == 0 || op == 1 || op == 4 || op == 5 || (op == 6 && (((w >>> 19) & 0x3) <= 1));
 		}
 		// SIMD UMOV / SMOV element -> GPR
-		return (w & 0xBFE09C00) == 0x0E003C00 || (w & 0xBFE09C00) == 0x0E002C00;
+		return (w & 0xBFE0FC00) == 0x0E003C00 || (w & 0xBFE0FC00) == 0x0E002C00;
 	}
 
 	private static void maybeEmitPointerSlot(

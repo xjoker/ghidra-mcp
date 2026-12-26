@@ -33,6 +33,7 @@ _MMAP_X86_SCAN_MAX_BYTES = 16 * 1024 * 1024
 _AUTO_MIRROR_SCAN_BUDGET_SECONDS = 3.0
 _BATCH_MULTI_REF_BUDGET_SECONDS = 5.0
 _MAX_BATCH_REFERENCE_ADDRESSES = 128
+_REF_PRE_SORT_SCAN_CAP = 4096
 _AUTO_X86_CHUNK_BYTES = 1024 * 1024
 _STRINGS_COLD_SCAN_DEFAULT_SECONDS = 15.0
 _IMMEDIATE_ZERO_HITS_HINT = (
@@ -245,6 +246,7 @@ def _make_from_block_enricher(program: Any, api: Any = None) -> Callable[[list[d
             refs.sort(key=lambda r: 1 if r.get("is_unwind_metadata") is True else 0)
         return refs
 
+    _enrich.is_unwind = lambda from_val: _lookup(from_val)[1]  # type: ignore[attr-defined]
     return _enrich
 
 
@@ -1053,6 +1055,44 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         if address is None and addresses is None:
             raise ToolInputError("必须提供 address 或 addresses")
 
+        def _collect_prioritized_manager_refs(
+            manager_obj: Any,
+            listing_obj: Any,
+            resolved_target: Any,
+            is_unwind_fn: Callable[[Any], bool],
+        ) -> tuple[list[dict[str, object]], list[dict[str, object]], bool]:
+            scan_cap = max(limit * 8, _REF_PRE_SORT_SCAN_CAP)
+            code_refs: list[dict[str, object]] = []
+            unwind_refs: list[dict[str, object]] = []
+            raw_seen = 0
+            dropped_unwind = False
+            hit_scan_cap = False
+            ref_stream = (
+                (d, ref)
+                for d, m in (("from", "getReferencesFrom"), ("to", "getReferencesTo"))
+                if direction in {d, "both"}
+                for ref in getattr(manager_obj, m)(resolved_target)
+            )
+            for d, ref in ref_stream:
+                from_addr = _safe_call(ref, "getFromAddress")
+                if not is_unwind_fn(from_addr):
+                    code_refs.append(_reference_json(ref, d, listing_obj))
+                    raw_seen += 1
+                    if len(code_refs) > limit:
+                        return code_refs[:limit], [], True
+                else:
+                    raw_seen += 1
+                    if len(unwind_refs) <= limit:
+                        unwind_refs.append(_reference_json(ref, d, listing_obj))
+                    else:
+                        dropped_unwind = True
+                if raw_seen >= scan_cap:
+                    if next(ref_stream, None) is not None:
+                        hit_scan_cap = True
+                    break
+            was_trunc = hit_scan_cap or dropped_unwind or (len(code_refs) + len(unwind_refs) > limit)
+            return code_refs, unwind_refs, was_trunc
+
         if addresses is not None:
             if isinstance(addresses, (str, bytes)) or not isinstance(addresses, (list, tuple)):
                 raise ToolInputError("addresses 必须是地址列表")
@@ -1111,6 +1151,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             program = api.getCurrentProgram()
             manager, listing = program.getReferenceManager(), program.getListing()
             enrich_blocks = _make_from_block_enricher(program, api)
+            is_unwind_addr: Callable[[Any], bool] = getattr(enrich_blocks, "is_unwind", lambda _a: False)
             lang = _language_id(program)
             mirror = _try_get_memory_mirror(workspace, program_id, api, program)
             multi_map: dict[int, list[dict[str, object]]] = {}
@@ -1124,53 +1165,67 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
             xref_cache_obj = _open_xref_cache(workspace, program_id)
             xref_cache_failed = False
+            xref_query_cap = max((limit + 1) * 4, 256)
             try:
                 by_addr = {}
                 total_refs = 0
                 for req_str, off in parsed_items:
                     resolved_item = _address(api, req_str)
                     res_str = str(resolved_item)
-                    item_refs = list(islice((
-                        _reference_json(ref, d, listing)
-                        for d, m in (("from", "getReferencesFrom"), ("to", "getReferencesTo"))
-                        if direction in {d, "both"}
-                        for ref in getattr(manager, m)(resolved_item)
-                    ), limit + 1))
-                    item_trunc = len(item_refs) > limit
-                    item_refs = item_refs[:limit]
-                    seen_pairs = {(str(it["from"]), str(it["to"])) for it in item_refs}
-                    if xref_cache_obj is not None:
+                    code_refs, unwind_refs, item_trunc = _collect_prioritized_manager_refs(
+                        manager, listing, resolved_item, is_unwind_addr
+                    )
+                    seen_pairs = {(str(it["from"]), str(it["to"])) for it in chain(code_refs, unwind_refs)}
+                    if xref_cache_obj is not None and len(code_refs) < limit:
                         try:
                             for entry_dir, method, attr in (("from", "query_from", "to_addr"), ("to", "query_to", "from_addr")):
                                 if direction not in {entry_dir, "both"}:
                                     continue
-                                for edge in getattr(xref_cache_obj, method)(off, limit=limit + 1):
+                                for edge in getattr(xref_cache_obj, method)(off, limit=xref_query_cap):
                                     other_addr, kind_str = _edge_parts(edge, attr)
                                     other_str = _format_address_like(resolved_item, other_addr)
                                     f_t, t_t = (res_str, other_str) if entry_dir == "from" else (other_str, res_str)
                                     if (f_t, t_t) in seen_pairs:
                                         continue
-                                    if len(item_refs) >= limit:
-                                        item_trunc = True
-                                        break
-                                    seen_pairs.add((f_t, t_t))
-                                    item_refs.append({
+                                    cand_entry: dict[str, object] = {
                                         "from": f_t, "to": t_t, "type": kind_str, "operand_index": -1,
                                         "primary": False, "direction": entry_dir, "provenance": "xref_cache",
                                         "source": "XREF_CACHE", "confidence": "inferred",
-                                    })
+                                    }
+                                    if not is_unwind_addr(f_t):
+                                        if len(code_refs) >= limit:
+                                            item_trunc = True
+                                            break
+                                        seen_pairs.add((f_t, t_t))
+                                        code_refs.append(cand_entry)
+                                    else:
+                                        if len(code_refs) + len(unwind_refs) >= limit:
+                                            item_trunc = True
+                                        else:
+                                            seen_pairs.add((f_t, t_t))
+                                            unwind_refs.append(cand_entry)
                         except Exception:
                             xref_cache_failed = True
                     for entry in multi_map.get(off, ()):
                         f_t = str(entry["from"])
                         if (f_t, res_str) in seen_pairs:
                             continue
-                        if len(item_refs) >= limit:
-                            item_trunc = True
-                            break
-                        seen_pairs.add((f_t, res_str))
-                        item_refs.append({**entry, "to": res_str})
-                    enrich_blocks(item_refs)
+                        if not is_unwind_addr(f_t):
+                            if len(code_refs) >= limit:
+                                item_trunc = True
+                                break
+                            seen_pairs.add((f_t, res_str))
+                            code_refs.append({**entry, "to": res_str})
+                        else:
+                            if len(code_refs) + len(unwind_refs) >= limit:
+                                item_trunc = True
+                            else:
+                                seen_pairs.add((f_t, res_str))
+                                unwind_refs.append({**entry, "to": res_str})
+                    item_refs = enrich_blocks(code_refs + unwind_refs)
+                    if len(item_refs) > limit:
+                        item_trunc = True
+                        item_refs = item_refs[:limit]
                     total_refs += len(item_refs)
                     by_addr[req_str] = {"references": item_refs, "count": len(item_refs), "truncated": item_trunc}
             finally:
@@ -1207,18 +1262,18 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         resolved_str, program = str(resolved), api.getCurrentProgram()
         manager, listing = program.getReferenceManager(), program.getListing()
         enrich_blocks = _make_from_block_enricher(program, api)
-        found = list(islice((
-            _reference_json(ref, d, listing)
-            for d, m in (("from", "getReferencesFrom"), ("to", "getReferencesTo"))
-            if direction in {d, "both"}
-            for ref in getattr(manager, m)(resolved)
-        ), limit + 1))
-        truncated, found, scan = len(found) > limit, found[:limit], None
+        is_unwind_single: Callable[[Any], bool] = getattr(enrich_blocks, "is_unwind", lambda _a: False)
+        code_found, unwind_found, truncated = _collect_prioritized_manager_refs(
+            manager, listing, resolved, is_unwind_single
+        )
+        non_unwind_count = len(code_found)
+        found = code_found + unwind_found
+        scan = None
         existing_pairs = {(str(item["from"]), str(item["to"])) for item in found}
         existing_triples = {(str(item["from"]), str(item["to"]), str(item.get("type", ""))) for item in found}
 
         def _merge_refs(entries: Iterable[dict[str, object]], *, by_type: bool = False) -> bool:
-            nonlocal truncated
+            nonlocal truncated, non_unwind_count
             for entry in entries:
                 pair = (str(entry["from"]), str(entry["to"]))
                 rtype = str(entry.get("type", ""))
@@ -1233,12 +1288,21 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                         continue
                 elif pair in existing_pairs:
                     continue
-                if len(found) >= limit:
-                    truncated = True
-                    return True
-                existing_pairs.add(pair)
-                existing_triples.add(triple)
-                found.append(entry)
+                if not is_unwind_single(pair[0]):
+                    if non_unwind_count >= limit:
+                        truncated = True
+                        return True
+                    non_unwind_count += 1
+                    existing_pairs.add(pair)
+                    existing_triples.add(triple)
+                    found.append(entry)
+                else:
+                    if len(found) >= limit:
+                        truncated = True
+                        continue
+                    existing_pairs.add(pair)
+                    existing_triples.add(triple)
+                    found.append(entry)
             return False
 
         xref_cache_used = False
@@ -1248,10 +1312,11 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 xref_cache_used = True
                 resolved_offset = int(resolved.getOffset())
                 csr_entries: list[dict[str, object]] = []
+                xref_single_cap = max((limit + 1) * 4, 256)
                 for entry_dir, method, attr in (("from", "query_from", "to_addr"), ("to", "query_to", "from_addr")):
                     if direction not in {entry_dir, "both"}:
                         continue
-                    for edge in getattr(cache, method)(resolved_offset, limit=limit + 1):
+                    for edge in getattr(cache, method)(resolved_offset, limit=xref_single_cap):
                         other_addr, kind_str = _edge_parts(edge, attr)
                         other_str = _format_address_like(resolved, other_addr)
                         f_t, t_t = (resolved_str, other_str) if entry_dir == "from" else (other_str, resolved_str)
@@ -1303,7 +1368,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
             if mmap_matches is None and candidate_count > _PSEUDO_SCAN_MAX_CANDIDATES:
                 raise ToolInputError("扫描范围最多包含 65536 个对齐地址（闭区间，scan_end - scan_start <= 65535 * 指令对齐字节数）；更大范围请分块查询")
             if mmap_matches is not None:
-                scan_truncated = len(found) >= limit
+                scan_truncated = non_unwind_count >= limit
                 if scan_truncated:
                     truncated = True
                 elif _merge_refs({**item, "to": resolved_str} for item in mmap_matches):
@@ -1318,7 +1383,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                 pseudo = _new_pseudo_disassembler(program)
                 decoded = failures = scanned = 0
                 for idx in range(candidate_count):
-                    if len(found) >= limit:
+                    if non_unwind_count >= limit:
                         truncated = True
                         break
                     cand = start.add(idx * alignment)
@@ -1338,13 +1403,13 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     pair = (str(cand), resolved_str)
                     if pair not in existing_pairs:
                         existing_pairs.add(pair)
+                        if not is_unwind_single(pair[0]):
+                            non_unwind_count += 1
                         found.append({
                             "from": pair[0], "to": pair[1], "type": str(ins.getFlowType()), "operand_index": -1,
                             "primary": False, "direction": "to", "provenance": "pseudo_disassembly",
                             "source": "PSEUDO_DISASSEMBLY", "confidence": "inferred",
                         })
-                if len(found) > limit:
-                    truncated, found = True, found[:limit]
                 scan = {
                     "start": str(start), "end": str(end), "instruction_alignment": alignment,
                     "candidate_addresses": candidate_count, "scanned_addresses": scanned,
@@ -1354,7 +1419,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
 
         auto_mirror_scan_used = False
         if scan_start is None and scan_end is None and direction in {"to", "both"} and fallback_scan != "never":
-            to_refs = [item for item in found if item.get("direction") == "to"]
+            to_refs = [item for item in found if item.get("direction") == "to" and not is_unwind_single(item.get("from"))]
             has_call_to_ref = any(str(r.get("type", "")).endswith("CALL") for r in to_refs)
             should_auto = (
                 fallback_scan == "always"
@@ -1375,6 +1440,11 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
                     if auto_scan_meta.get("timed_out"):
                         truncated = True
                     scan = auto_scan_meta
+
+        enriched_found = enrich_blocks(found)
+        if len(enriched_found) > limit:
+            truncated = True
+            enriched_found = enriched_found[:limit]
 
         coverage_mode = (
             "auto_mirror_scan" if auto_mirror_scan_used
@@ -1398,7 +1468,7 @@ def register_listing_tools(registry: ToolRegistry, workspace: ProgramWorkspace) 
         ):
             incomplete_reasons.append("xref_cache_unavailable")
         result: dict[str, object] = {
-            "requested_address": resolved_str, "references": enrich_blocks(found),
+            "requested_address": resolved_str, "references": enriched_found,
             "coverage": {"mode": coverage_mode, "scan": scan},
             "coverage_model": _STATIC_LISTING_CAVEAT, "notes": notes,
             "incomplete": bool(incomplete_reasons), "incomplete_reasons": incomplete_reasons, "truncated": truncated,

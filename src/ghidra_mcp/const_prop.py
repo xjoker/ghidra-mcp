@@ -19,7 +19,6 @@ from .memory_cache import MemoryMirror, _lease_mapping
 MAX_CHAIN_LEN = 64
 DEFAULT_SCAN_BUDGET_SECONDS = 15.0
 _CHECK_WORDS = 0x4000  # 16,384 ARM64 words = 64 KiB per deadline/cancel check
-_CHUNK_WORDS = 0x10000  # 65,536 ARM64 words = 256 KiB per branch-target window
 DEFAULT_HASH_ALGORITHMS: tuple[str, ...] = ("java_hashcode", "fnv1a_32", "murmur3_32", "crc32")
 _ALGO_ALIASES: dict[str, str] = {"java_hashcode": "java_string_hashcode"}
 _UNPACK_U32 = struct.Struct("<I").unpack_from
@@ -242,32 +241,11 @@ def _scan_arm64_buffer(
     else:
         words = [_UNPACK_U32(buf, off)[0] for off in range(0, aligned_len, 4)]
     try:
-        total_words = len(words)
-        if total_words <= _CHUNK_WORDS:
-            return _scan_arm64_words(
-                words, base_address=base_address,
-                detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
-                eff_deadline=eff_deadline, scan_status=scan_status,
-            )
-        results: list[ComputedConstHit] = []
-        for w_off in range(0, total_words, _CHUNK_WORDS):
-            if eff_deadline is not None and w_off > 0 and _should_abort_scan(eff_deadline):
-                if scan_status is not None:
-                    scan_status["timed_out"] = True
-                break
-            sub_words = words[w_off : min(total_words, w_off + _CHUNK_WORDS)]
-            try:
-                results.extend(_scan_arm64_words(
-                    sub_words, base_address=base_address + w_off * 4,
-                    detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
-                    eff_deadline=eff_deadline, scan_status=scan_status,
-                ))
-            finally:
-                if isinstance(sub_words, memoryview):
-                    sub_words.release()
-            if scan_status is not None and scan_status.get("timed_out"):
-                break
-        return results
+        return _scan_arm64_words(
+            words, base_address=base_address,
+            detect_branch_targets=detect_branch_targets, block_boundaries=block_boundaries,
+            eff_deadline=eff_deadline, scan_status=scan_status,
+        )
     finally:
         if isinstance(words, memoryview):
             words.release()

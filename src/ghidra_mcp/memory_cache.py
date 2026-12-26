@@ -165,7 +165,32 @@ def compile_hex_pattern(hex_pattern: str) -> BytePattern:
     return BytePattern(len(tokens), None, anchor, best_start, checks, mask_checks)
 
 
-def find_byte_pattern(
+def _iter_exact_matches(
+    buf: bytes | mmap.mmap,
+    needle: bytes,
+    start: int,
+    end: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
+) -> Iterator[int]:
+    cur = start
+    checks = 0
+    while cur < end:
+        if (checks & 0x3F) == 0 and (
+            (cancel_event is not None and cancel_event.is_set())
+            or (deadline is not None and monotonic() >= deadline)
+        ):
+            return
+        checks += 1
+        pos = buf.find(needle, cur, end)
+        if pos < 0:
+            return
+        yield pos
+        cur = pos + 1
+
+
+def iter_byte_pattern_matches(
     buf: bytes | mmap.mmap,
     compiled: BytePattern,
     start: int,
@@ -173,15 +198,23 @@ def find_byte_pattern(
     *,
     cancel_event: threading.Event | None = None,
     deadline: float | None = None,
-) -> int:
+) -> Iterator[int]:
     if compiled.exact is not None:
-        return buf.find(compiled.exact, start, end)
+        yield from _iter_exact_matches(
+            buf, compiled.exact, start, end, cancel_event=cancel_event, deadline=deadline
+        )
+        return
     if end - start < compiled.length:
-        return -1
-    anchor, aoff, checks, mask_checks = compiled.anchor, compiled.anchor_offset, compiled.checks, compiled.mask_checks
+        return
+    anchor, aoff, checks, mask_checks = (
+        compiled.anchor,
+        compiled.anchor_offset,
+        compiled.checks,
+        compiled.mask_checks,
+    )
     if not anchor:
         if not mask_checks:
-            return -1
+            return
         limit = end - compiled.length + 1
         piv_off, piv_lut = (
             (compiled.nibble_pivot_offset, compiled.nibble_pivot_lut)
@@ -196,12 +229,19 @@ def find_byte_pattern(
             if (cancel_event is not None and cancel_event.is_set()) or (
                 deadline is not None and monotonic() >= deadline
             ):
-                return -1
+                return
             chunk_limit = min(limit, cur + _NIBBLE_SCAN_CHUNK_BYTES)
             tr = buf[cur + piv_off : chunk_limit + piv_off].translate(piv_lut)
             idx = tr.find(1)
             false_hits = 0
+            hit_checks = 0
             while idx >= 0:
+                hit_checks += 1
+                if (hit_checks & 0x3FF) == 0 and (
+                    (cancel_event is not None and cancel_event.is_set())
+                    or (deadline is not None and monotonic() >= deadline)
+                ):
+                    return
                 base = cur + idx
                 matched = True
                 for off, msk, val in other_checks:
@@ -209,31 +249,74 @@ def find_byte_pattern(
                         matched = False
                         break
                 if matched:
-                    return base
+                    yield base
+                    idx = tr.find(1, idx + 1)
+                    continue
                 false_hits += 1
                 if false_hits > _NIBBLE_DENSE_HIT_FALLBACK and base + 1 < chunk_limit:
                     if rx is None:
                         rx = _compile_nibble_regex(mask_checks)
-                    m = rx.search(buf, (base + 1) + first_off, chunk_limit - 1 + first_off + span_len)
-                    if m is not None:
-                        return m.start() - first_off
+                    rx_pos = (base + 1) + first_off
+                    rx_end = chunk_limit - 1 + first_off + span_len
+                    while rx_pos + span_len <= rx_end:
+                        m = rx.search(buf, rx_pos, rx_end)
+                        if m is None:
+                            break
+                        hit_base = m.start() - first_off
+                        yield hit_base
+                        if (cancel_event is not None and cancel_event.is_set()) or (
+                            deadline is not None and monotonic() >= deadline
+                        ):
+                            return
+                        rx_pos = (hit_base + 1) + first_off
                     break
                 idx = tr.find(1, idx + 1)
-        return -1
+        return
     s, e = start + aoff, end - compiled.length + aoff + len(anchor)
+    anchor_checks = 0
     if not mask_checks:
         while (apos := buf.find(anchor, s, e)) >= 0:
+            anchor_checks += 1
+            if (anchor_checks & 0x3FF) == 0 and (
+                (cancel_event is not None and cancel_event.is_set())
+                or (deadline is not None and monotonic() >= deadline)
+            ):
+                return
             base = apos - aoff
             if all(buf[base + off] == exp for off, exp in checks):
-                return base
+                yield base
             s = apos + 1
-        return -1
+        return
     while (apos := buf.find(anchor, s, e)) >= 0:
+        anchor_checks += 1
+        if (anchor_checks & 0x3FF) == 0 and (
+            (cancel_event is not None and cancel_event.is_set())
+            or (deadline is not None and monotonic() >= deadline)
+        ):
+            return
         base = apos - aoff
-        if all(buf[base + off] == exp for off, exp in checks) and all((buf[base + off] & msk) == val for off, msk, val in mask_checks):
-            return base
+        if all(buf[base + off] == exp for off, exp in checks) and all(
+            (buf[base + off] & msk) == val for off, msk, val in mask_checks
+        ):
+            yield base
         s = apos + 1
-    return -1
+
+
+def find_byte_pattern(
+    buf: bytes | mmap.mmap,
+    compiled: BytePattern,
+    start: int,
+    end: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
+) -> int:
+    return next(
+        iter_byte_pattern_matches(
+            buf, compiled, start, end, cancel_event=cancel_event, deadline=deadline
+        ),
+        -1,
+    )
 
 class MemoryMirror:
     """单个程序的只读 mmap 内存镜像句柄（带读者租约引用计数）。"""
@@ -497,20 +580,26 @@ def search_bytes_in_mirror(
                 return _res(scanned, True, "scan_limit", _format_hex_address(blk_start + offset, meta.start_text))
             win_len, base_off, cursor = min(size - offset, rem), meta.file_offset, offset
             win_end = offset + win_len
-            while (
-                found_file := (
-                    mm.find(exact_pat, base_off + cursor, base_off + win_end)
-                    if exact_pat is not None
-                    else find_byte_pattern(
-                        mm,
-                        compiled_pat,  # type: ignore[arg-type]
-                        base_off + cursor,
-                        base_off + win_end,
-                        cancel_event=cancel_event,
-                        deadline=deadline,
-                    )
+            match_iter = (
+                _iter_exact_matches(
+                    mm,
+                    exact_pat,
+                    base_off + cursor,
+                    base_off + win_end,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
                 )
-            ) >= 0:
+                if exact_pat is not None
+                else iter_byte_pattern_matches(
+                    mm,
+                    compiled_pat,  # type: ignore[arg-type]
+                    base_off + cursor,
+                    base_off + win_end,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                )
+            )
+            for found_file in match_iter:
                 found = found_file - base_off
                 results.append(_format_hex_address(blk_start + found, meta.start_text))
                 if len(results) >= max_results:

@@ -985,6 +985,11 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
 
     _const_prop_fallback_cache: dict[tuple[int, str, int], const_prop.ComputedConstIndex] = {}
 
+    class _TimedOutConstPropIndex(Exception):
+        def __init__(self, idx: const_prop.ComputedConstIndex) -> None:
+            super().__init__("const_prop scan timed out")
+            self.idx = idx
+
     def _validate_const_prop_value(value: Any) -> int:
         if isinstance(value, bool):
             raise ToolInputError(f"无效常量值：{value}")
@@ -1036,20 +1041,21 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             return const_prop.ComputedConstIndex(hits, timed_out=bool(status.get("timed_out")))
 
         if callable(ca := getattr(workspace, "cached_artifact", None)):
-            probe_status: dict[str, object] = {}
-
+            # Never permanently cache ANY timed-out index (sandbox or non-sandbox budget)
+            # inside workspace.cached_artifact.
             def _loader() -> const_prop.ComputedConstIndex:
-                hits = const_prop.scan_arm64_computed_constants(eff_mirror, scan_status=probe_status)
-                return const_prop.ComputedConstIndex(hits, timed_out=bool(probe_status.get("timed_out")))
+                built_idx = _build()
+                if built_idx.timed_out:
+                    raise _TimedOutConstPropIndex(built_idx)
+                return built_idx
 
-            # Avoid permanently caching a deadline-truncated index inside workspace.cached_artifact.
-            sb_dl, sb_cancelled = const_prop._sandbox_budget_state()
-            if sb_cancelled or sb_dl is not None:
-                built_sb = _build()
-                if built_sb.timed_out:
-                    return built_sb
-                return ca(program_id, cache_key, lambda: built_sb)
-            idx = ca(program_id, cache_key, _loader)
+            try:
+                idx = ca(program_id, cache_key, _loader)
+            except _TimedOutConstPropIndex as exc:
+                return exc.idx
+            if getattr(idx, "timed_out", False):
+                rebuilt = _build()
+                return rebuilt
             return idx
 
         built = _build()
@@ -1084,6 +1090,7 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
         if start_int is not None and end_int is not None and end_int < start_int:
             raise ToolInputError("end_address 不得小于 start_address")
 
+        unscanned_reason: str | None = None
         if start_int is not None or end_int is not None:
             eff_mirror = _get_memory_mirror(workspace, program_id)
             status: dict[str, object] = {}
@@ -1104,6 +1111,11 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
                 index = const_prop.ComputedConstIndex(scoped_hits, timed_out=bool(status.get("timed_out")))
             else:
                 index = const_prop.ComputedConstIndex(())
+                unscanned_reason = (
+                    "single_sided_bound_without_memory_mirror"
+                    if (start_int is None or end_int is None)
+                    else "range_exceeds_16mib_without_memory_mirror"
+                )
         else:
             index = _get_const_prop_index(program_id)
 
@@ -1112,6 +1124,10 @@ def register_inspection_tools(registry: ToolRegistry, workspace: ProgramWorkspac
             result["start_address"] = f"0x{start_int:x}"
         if end_int is not None:
             result["end_address"] = f"0x{end_int:x}"
+        if unscanned_reason is not None:
+            result["incomplete"] = True
+            result["partial"] = True
+            result["unscanned_reason"] = unscanned_reason
         if getattr(index, "timed_out", False):
             result["partial"] = True
             result["timed_out"] = True

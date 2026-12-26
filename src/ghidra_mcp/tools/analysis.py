@@ -38,6 +38,7 @@ _DECOMPILE_FALLBACK_HINT = (
 )
 
 _SKELETON_MAX_SCAN_INSNS, _SKELETON_MAX_CALLS, _SKELETON_MAX_STRINGS = 20_000, 80, 40
+_INDIRECT_JUMP_WARN_MAX_SCAN_INSNS = 250_000
 _SKELETON_MAX_GLOBALS, _SKELETON_MAX_CONSTANTS, _SKELETON_STRING_MAX_CHARS = 40, 20, 120
 _HORIZON_MAX_SYMBOL_PROBES, _HORIZON_MAX_FUNCTION_PROBES, _HORIZON_MAX_PSEUDO_FAILURES = 512, 64, 16
 _SYNTH_MAX_BYTES, _SYNTH_MAX_INSNS, _TRAMPOLINE_MAX_HOPS = 4096, 512, 3
@@ -581,7 +582,9 @@ def _is_confirmed_uncreated_entry(
     return False
 
 
-def _find_unresolved_indirect_jumps(program: Any, function: Any) -> list[str]:
+def _find_unresolved_indirect_jumps(
+    program: Any, function: Any, *, deadline: float | None = None
+) -> list[str]:
     listing = _safe_call(program, "getListing")
     body = _safe_call(function, "getBody")
     if listing is None or body is None:
@@ -591,7 +594,13 @@ def _find_unresolved_indirect_jumps(program: Any, function: Any) -> list[str]:
         return []
     unresolved: list[str] = []
     seen: set[str] = set()
-    for insn in _safe_list(raw_iter, _SKELETON_MAX_SCAN_INSNS):
+    try:
+        iterator = iter(raw_iter)
+    except TypeError:
+        return []
+    for idx, insn in enumerate(islice(iterator, _INDIRECT_JUMP_WARN_MAX_SCAN_INSNS)):
+        if deadline is not None and idx > 0 and (idx & 0xFFF) == 0 and time.monotonic() >= deadline:
+            break
         flow = _safe_call(insn, "getFlowType")
         if flow is None or not (bool(_safe_call(flow, "isJump")) and bool(_safe_call(flow, "isComputed"))):
             continue
@@ -1895,6 +1904,37 @@ def _clip_pseudocode_page(
 
 
 def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace) -> None:
+    def _is_restorable_unopened_program(pid: str) -> bool:
+        if not callable(getattr(workspace, "contains", None)) or bool(_safe_call(workspace, "contains", pid)):
+            return False
+        res_fn = getattr(workspace, "resolve_program_id", None)
+        if not callable(res_fn):
+            return False
+        try:
+            resolved = res_fn(pid, include_restorable=True)
+        except TypeError:
+            resolved = _safe_call(workspace, "resolve_program_id", pid, True)
+        except Exception:
+            resolved = None
+        explicitly_closed = getattr(workspace, "_explicitly_closed", ()) or ()
+        return isinstance(resolved, str) and resolved not in explicitly_closed
+
+    def _is_read_lock_held(*pids: str) -> bool:
+        locks = getattr(workspace, "locks", None) or getattr(workspace, "_locks", None)
+        tls_fn = getattr(locks, "_thread_lock_state", None)
+        if not callable(tls_fn):
+            return False
+        try:
+            reads, writes, delegated = tls_fn()
+        except Exception:
+            return False
+        for pid in pids:
+            if not pid:
+                continue
+            if writes.get(pid, 0) == 0 and (reads.get(pid, 0) > 0 or delegated.get(pid) == "read"):
+                return True
+        return False
+
     def decompile_function(
         program_id: str,
         address: str,
@@ -1922,6 +1962,14 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         should_synthesize = True if auto_synthesize is None else bool(auto_synthesize)
         strict_auto_synth = auto_synthesize is None and not force
         deadline = time.monotonic() + float(timeout_seconds)
+        write_lock_eligible_before_get = (
+            not want_micro_slice
+            and auto_synthesize is not True
+            and (
+                bool(_safe_call(workspace, "needs_seed_materialization", program_id, address))
+                or _is_restorable_unopened_program(program_id)
+            )
+        )
         api = workspace.get(program_id)
         program, target_addr = api.getCurrentProgram(), _address(api, address)
         function = api.getFunctionContaining(target_addr)
@@ -1974,10 +2022,15 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                 addr_int = _addr_int(target_addr)
             exec_ok, _ = _block_exec_ok(program, target_addr, allow_no_memory=True)
             seed_readonly_blocked = False
+            resolved_pid = str(_safe_call(workspace, "resolve_program_id", program_id) or program_id)
+            can_materialize_in_turn = write_lock_eligible_before_get and not _is_read_lock_held(program_id, resolved_pid)
             if exec_ok and addr_int is not None and callable(materialize_fn := getattr(workspace, "materialize_seed_function", None)) and auto_synthesize is not True:
                 if callable(seed_checker := getattr(workspace, "needs_seed_materialization", None)):
                     if bool(seed_checker(program_id, address)):
-                        function = materialize_fn(program_id, addr_int)
+                        if can_materialize_in_turn:
+                            function = materialize_fn(program_id, addr_int)
+                        elif not force:
+                            seed_readonly_blocked = True
                     elif not force:
                         catalog = _safe_call(workspace, "load_seed_catalog", program_id)
                         seed = catalog.lookup_enclosing(addr_int) if catalog is not None else None
@@ -1996,8 +2049,8 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
                             )
                             if seed_exec_ok and not already_materialized:
                                 seed_readonly_blocked = True
-                else:
-                    function = materialize_fn(program_id, addr_int)
+                elif not force:
+                    seed_readonly_blocked = True
             if function is None:
                 if should_synthesize:
                     for cand_addr, cand_hops in ([(trampoline_tail_addr, trampoline_tail_hops)] if trampoline_tail_hops else []) + [(target_addr, None)]:
@@ -2160,17 +2213,16 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         _neg_cache_evict(workspace, program_id, identity["entry_point"], gen)
         extra_warnings: dict[str, Any] = {}
         rendered_text = text
-        if "jumptable" not in text.lower():
-            if unresolved_jumps := _find_unresolved_indirect_jumps(program, function):
-                extra_warnings["warnings"] = ["unresolved_indirect_branch_in_function"]
-                extra_warnings["unresolved_indirect_branches"] = unresolved_jumps
-                warn_hdr = (
-                    "/* WARNING: unresolved_indirect_branch_in_function "
-                    f"({', '.join(unresolved_jumps[:8])}) — indirect branch target was not recovered; "
-                    "pseudocode control flow may be truncated */\n"
-                )
-                if "unresolved_indirect_branch_in_function" not in rendered_text:
-                    rendered_text = warn_hdr + rendered_text
+        if unresolved_jumps := _find_unresolved_indirect_jumps(program, function, deadline=deadline):
+            extra_warnings["warnings"] = ["unresolved_indirect_branch_in_function"]
+            extra_warnings["unresolved_indirect_branches"] = unresolved_jumps
+            warn_hdr = (
+                "/* WARNING: unresolved_indirect_branch_in_function "
+                f"({', '.join(unresolved_jumps[:8])}) — indirect branch target was not recovered; "
+                "pseudocode control flow may be truncated */\n"
+            )
+            if "unresolved_indirect_branch_in_function" not in rendered_text:
+                rendered_text = warn_hdr + rendered_text
         page = _clip_pseudocode_page(
             rendered_text, offset=offset, max_chars=max_chars,
             program_id=program_id, address=address,
@@ -2186,7 +2238,9 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         if not isinstance(program_id := bound_args.get("program_id"), str):
             return False
         address = bound_args.get("address")
-        return bool(_safe_call(workspace, "needs_seed_materialization", program_id, address if isinstance(address, str) else None))
+        if bool(_safe_call(workspace, "needs_seed_materialization", program_id, address if isinstance(address, str) else None)):
+            return True
+        return _is_restorable_unopened_program(program_id)
 
     decompile_function._requires_write_lock = _decompile_requires_write_lock  # type: ignore[attr-defined]
 

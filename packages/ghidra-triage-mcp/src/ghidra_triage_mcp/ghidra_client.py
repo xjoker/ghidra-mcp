@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import httpx
 
 from . import __version__
+
+_SSE_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+_SSE_FIELD_NAMES = frozenset({"data", "event", "id", "retry"})
 
 DEFAULT_FACADE_TOOLS = frozenset({
     "workspace",
@@ -33,22 +37,72 @@ def _is_notification_frame(frame: dict[str, Any]) -> bool:
     )
 
 
+def _is_sse_stream(text: str) -> bool:
+    """Return True when the first non-empty line is a WHATWG SSE comment or field."""
+
+    for line in _SSE_LINE_SPLIT_RE.split(text):
+        if not line:
+            continue
+        if line.startswith(":"):
+            return True
+        return line.partition(":")[0] in _SSE_FIELD_NAMES
+    return False
+
+
+def _parse_sse_events(text: str) -> list[tuple[str, str]]:
+    """Parse a WHATWG SSE stream into ``(event_type, joined_data)`` frames."""
+
+    lines = _SSE_LINE_SPLIT_RE.split(text)
+    if text.endswith(("\r\n", "\n", "\r")):
+        lines.pop()
+
+    events: list[tuple[str, str]] = []
+    event_type = ""
+    data_lines: list[str] = []
+
+    def _dispatch() -> None:
+        nonlocal event_type, data_lines
+        if data_lines:
+            payload = "\n".join(data_lines)
+            if payload:
+                events.append((event_type or "message", payload))
+            data_lines = []
+        event_type = ""
+
+    for line in lines:
+        if line == "":
+            _dispatch()
+            continue
+        if line.startswith(":"):
+            continue
+        if ":" in line:
+            field, value = line.split(":", 1)
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            field, value = line, ""
+        if field == "data":
+            data_lines.append(value)
+        elif field == "event":
+            event_type = value
+
+    _dispatch()
+    return events
+
+
 def _parse_rpc_payload(
     raw_text: str, *, expected_id: int | str | None = None
 ) -> dict[str, Any]:
-    """Parse JSON or SSE RPC body, skipping keepalive notifications and matching request id."""
+    """Parse JSON or WHATWG SSE RPC body, skipping notifications and matching request id."""
 
-    text = raw_text.strip()
-    if not text:
+    body = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
+    if not body.strip():
         raise GhidraMCPClientError("ghidra-mcp 返回了空响应")
 
-    sse_data_lines = [
-        line[5:].lstrip() for line in text.splitlines() if line.startswith("data:")
-    ]
-    if sse_data_lines:
+    if _is_sse_stream(body):
         null_id_error: dict[str, Any] | None = None
-        for payload_text in sse_data_lines:
-            if not payload_text:
+        for event_type, payload_text in _parse_sse_events(body):
+            if event_type != "message" or not payload_text.strip():
                 continue
             frame = json.loads(payload_text)
             if not isinstance(frame, dict) or _is_notification_frame(frame):
@@ -65,7 +119,7 @@ def _parse_rpc_payload(
             f"ghidra-mcp SSE 流中未找到匹配的 JSON-RPC 响应帧（id={expected_id!r}）"
         )
 
-    parsed = json.loads(text)
+    parsed = json.loads(body.strip())
     if not isinstance(parsed, dict):
         raise GhidraMCPClientError("ghidra-mcp 返回了非对象 JSON-RPC 响应")
     if "result" not in parsed and "error" not in parsed:

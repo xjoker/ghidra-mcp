@@ -716,19 +716,20 @@ def _pack_item_chunks(
     items: Sequence[dict[str, Any]], *, max_items_per_chunk: int, max_chars_per_chunk: int = _BATCH_CHUNK_MAX_CHARS
 ) -> list[tuple[int, list[tuple[dict[str, Any], str]]]]:
     chunks: list[tuple[int, list[tuple[dict[str, Any], str]]]] = []
-    start, total, limit = 0, len(items), max(1, max_items_per_chunk)
-    while start < total:
-        batch: list[tuple[dict[str, Any], str]] = []
-        chars, idx = 0, start
-        while idx < total and len(batch) < limit:
-            rendered = json.dumps(items[idx], ensure_ascii=False)[:2000]
-            rendered_len = len(rendered) + 16
-            if batch and chars + rendered_len > max_chars_per_chunk:
-                break
-            batch.append((items[idx], rendered))
-            chars, idx = chars + rendered_len, idx + 1
+    limit = max(1, max_items_per_chunk)
+    batch: list[tuple[dict[str, Any], str]] = []
+    start, chars = 0, 0
+    for idx, item in enumerate(items):
+        rendered = json.dumps(item, ensure_ascii=False)[:2000]
+        rendered_len = len(rendered) + 16
+        if batch and (len(batch) >= limit or chars + rendered_len > max_chars_per_chunk):
+            chunks.append((start, batch))
+            batch = []
+            start, chars = idx, 0
+        batch.append((item, rendered))
+        chars += rendered_len
+    if batch:
         chunks.append((start, batch))
-        start = idx
     return chunks
 
 def _format_chunk_lines(

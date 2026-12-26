@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any
 
@@ -27,15 +29,15 @@ class Ruleset:
     rules: tuple[MatrixRule, ...]
 
 
-def _builtin_rules_dir() -> Path:
-    return Path(__file__).resolve().parents[2] / "rules"
+def _builtin_rules_dir() -> Traversable:
+    return resources.files("ghidra_triage_mcp").joinpath("rules")
 
 
-def _parse_ruleset_file(path: Path) -> Ruleset:
+def _parse_ruleset_file(path: Traversable) -> Ruleset:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise RulesetError(f"规则文件必须是 YAML 映射：{path.name}")
-    name = str(raw.get("name") or path.stem).strip()
+    name = str(raw.get("name") or Path(path.name).stem).strip()
     description = str(raw.get("description") or "").strip()
     raw_rules = raw.get("rules")
     if not isinstance(raw_rules, list) or not raw_rules:
@@ -57,16 +59,20 @@ def _parse_ruleset_file(path: Path) -> Ruleset:
     return Ruleset(name=name, description=description, rules=tuple(rules))
 
 
-def list_rulesets(extra_dir: Path | None = None) -> dict[str, Path]:
-    found: dict[str, Path] = {}
-    search_dirs = [_builtin_rules_dir()]
-    if extra_dir is not None and extra_dir.is_dir():
-        search_dirs.append(extra_dir)
+def list_rulesets(extra_dir: Path | None = None) -> dict[str, Traversable]:
+    found: dict[str, Traversable] = {}
+    search_dirs: list[Traversable] = [_builtin_rules_dir()]
+    if extra_dir is not None:
+        resolved_extra = Path(extra_dir)
+        if resolved_extra.is_dir():
+            search_dirs.append(resolved_extra)
     for directory in search_dirs:
         if not directory.is_dir():
             continue
-        for file in sorted(directory.glob("*.yaml")):
-            found[file.stem] = file
+        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+        for entry in entries:
+            if entry.is_file() and entry.name.endswith(".yaml"):
+                found[Path(entry.name).stem] = entry
     return found
 
 

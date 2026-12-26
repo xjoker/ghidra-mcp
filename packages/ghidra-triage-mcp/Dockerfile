@@ -11,9 +11,9 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-COPY rules ./rules
 
 RUN pip install --no-cache-dir . \
+    && rm -rf /app/src /app/pyproject.toml /app/README.md \
     && useradd -m -u 10001 triage-mcp \
     && chown -R triage-mcp:triage-mcp /app
 

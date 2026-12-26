@@ -1,4 +1,4 @@
-"""Opt-70 unit tests for P0-3 (objc_classes mmap + single-flight, objc_xrefs ARM64 mirror/stub/IMP)
+"""Opt-70 unit tests for P0-3 (objc_classes mmap + sync metadata fallback, objc_xrefs ARM64 mirror/stub/IMP)
 and Astra P1-2 (inspect_call_sites function boundary scoping & independent truncation flags).
 """
 
@@ -469,16 +469,16 @@ def test_p0_3_objc_classes_pure_python_mmap_classic_relative_and_chained(
 
 
 # ---------------------------------------------------------------------------
-# 2. P0-3: Single-flight non-cancelling background Objc2TypeMetadata fallback
+# 2. P0-3: Synchronous foreground-timeout cancellation on Objc2TypeMetadata fallback
 # ---------------------------------------------------------------------------
 
 
-def test_p0_3_single_flight_background_objc_metadata_survives_foreground_timeout(
+def test_p0_3_objc_metadata_fallback_cancels_synchronously_on_foreground_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When falling back to Java Objc2TypeMetadata, a short foreground wait returns
-    background_build_in_progress=True WITHOUT cancelling the JVM build; concurrent & retry
-    calls share the single-flight future and hit the warm cache cleanly.
+    """When falling back to Java Objc2TypeMetadata, a foreground timeout cancels
+    synchronously via task_monitor without spawning detached background threads or
+    caching partial state; a subsequent retry with adequate budget populates the warm cache.
     """
     build_started = threading.Event()
     build_invocations = {"count": 0}

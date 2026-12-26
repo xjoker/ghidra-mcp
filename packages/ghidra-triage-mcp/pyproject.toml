@@ -28,6 +28,14 @@ ghidra-triage-mcp = "ghidra_triage_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ghidra_triage_mcp"]
+artifacts = ["src/ghidra_triage_mcp/rules/*.yaml"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "pyproject.toml",
+    "README.md",
+    "src/ghidra_triage_mcp/**",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

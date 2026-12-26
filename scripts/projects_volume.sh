@@ -60,7 +60,7 @@ restore)
 			set -eu
 			mnt=$1
 			arc="/backup/$2"
-			for prev_old in "$mnt"/.restore_old*; do
+			for prev_old in "$mnt"/.restore_old* "$mnt"/.restore_staging* "$mnt"/.restore_state*; do
 				if [ -e "$prev_old" ] || [ -L "$prev_old" ]; then
 					echo "restore refused: found preserved rollback directory $prev_old from a previous failed restore; resolve manually before retrying" >&2
 					exit 1
@@ -147,7 +147,7 @@ restore)
 				[ "$item" = "$staging" ] || [ "$item" = "$old" ] || [ "$item" = "$state" ] && continue
 				base=${item##*/}
 				case $base in
-				.restore_old*)
+				.restore_staging*|.restore_old*|.restore_state*)
 					echo "restore refused: found preserved rollback directory $item from a previous failed restore; resolve manually before retrying" >&2
 					cutover_phase="rolling_back"
 					rollback phase1

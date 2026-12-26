@@ -1,20 +1,25 @@
-"""Round-4 surgical behavioral regression tests closing gpt-6.3-astra Round-3 findings:
-- B2: scripts/projects_volume.sh refuses restore on ANY pre-existing .restore_old* entry
-  (including .restore_old and .restore_old-backup, not just .restore_old_* / .restore_old.*)
-  and rejects reserved .restore_old* / .restore_staging* / .restore_state* archive entries.
+"""Round-4/5 surgical behavioral regression tests closing gpt-6.3-astra Round-3 & Round-4 findings:
+- B2: scripts/projects_volume.sh refuses restore on ANY pre-existing .restore_old*,
+  .restore_staging*, or .restore_state* entry (including .restore_old, .restore_old-backup,
+  .restore_staging_tmp, and .restore_state-manual) and rejects reserved .restore_old* /
+  .restore_staging* / .restore_state* archive entries.
 - H3: ProgramWorkspace.close() / close_all() enforce decompile-cache invalidation + .untrusted
   quarantine protection before runtime.save() so a failed deferred save can NEVER bypass cache
   protection on shutdown/close, while keeping the program dirty and retryable once disk recovers.
 - H4:
   * PatchJournal normalizes legacy unversioned records (omitting status) before saving into the
     v1 envelope so migrated journals reload cleanly on mark_applied / list / revert.
-  * Patch operations bind to the concrete ProgramDB instance and post-patch bytes, so revert_patch
-    refuses cross-instance rollback instead of overwriting unrelated bytes (e.g. 1122 -> aabb).
+  * Legacy migrated records lacking BOTH program_instance_id and patched_b64 refuse blind automatic
+    revert so replacing the ProgramDB cannot silently overwrite 1122 with aabb.
+  * revert_patch enforces strict reverse-order rollback for overlapping byte patches (refusing
+    out-of-order revert of an older patch while a newer overlapping patch is active) and verifies
+    live bytes strictly match patched_b64 (never widening with reverted operations' bytes).
 - H6: ARM64 MOVK/MOVT on an unknown register never substitutes 0 in _step_block_sym_state,
   preventing MOV X20, X9 from propagating a fabricated table base or false proved_complete.
-- H7: find_zero_write_bss_guards + strip_ollvm_cfg reject cross-range reads (no clamping to
-  end - target_addr), partial/data-only mirrors with unmapped reader instructions, and missing
-  mirrors (mirror=None) from zero-write proved_complete BCF pruning.
+- H7: find_zero_write_bss_guards, report.to_dict(), scan_program_ollvm(), and strip_ollvm_cfg
+  preserve proof & width bounds across g.address, report.to_dict()["guards"][i]["address_int"],
+  and scan_program_ollvm()["bss_guards"][i]["address_int"], never triggering bcf_pruned +
+  proved_complete without a code-proving mirror.
 """
 
 from __future__ import annotations
@@ -43,6 +48,7 @@ from ghidra_mcp.registry import ToolRegistry
 from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace, WorkspaceError
 from ghidra_mcp.server import ControlToolExecutor, GhidraToolExecutor, InternalToolRunner
 from ghidra_mcp.tools import writes as writes_mod
+from ghidra_mcp.tools.navigation import ToolInputError
 from ghidra_mcp.tools.writes import register_write_tools
 from ghidra_mcp.xref_cache import KIND_READ, KIND_WRITE, XrefCache, write_xref_cache
 
@@ -487,7 +493,16 @@ def _build_archive(tmp_path: Path, entries: dict[str, bytes], name: str = "resto
 
 @pytest.mark.parametrize(
     "legacy_backup_name",
-    [".restore_old", ".restore_old-backup", ".restore_old_1", ".restore_old.prevA1"],
+    [
+        ".restore_old",
+        ".restore_old-backup",
+        ".restore_old_1",
+        ".restore_old.prevA1",
+        ".restore_staging",
+        ".restore_staging_tmp",
+        ".restore_state",
+        ".restore_state-manual",
+    ],
 )
 def test_b2_refuses_all_restore_old_variants_without_deleting_preserved_backup(
     tmp_path: Path, legacy_backup_name: str
@@ -704,7 +719,7 @@ def test_h3_failed_deferred_save_blocks_close_save_and_stays_retryable_until_cac
 def test_h4_legacy_unversioned_journal_migrates_cleanly_and_reloads_after_append(
     tmp_path: Path,
 ) -> None:
-    fake_pyghidra, _ = _make_fake_pyghidra()
+    fake_pyghidra, programs_by_key = _make_fake_pyghidra()
     runtime = GhidraRuntime(_make_fake_install_dir(tmp_path), pyghidra_module=fake_pyghidra)
     projects = tmp_path / "projects_h4_mig"
     workspace = ProgramWorkspace(
@@ -718,6 +733,7 @@ def test_h4_legacy_unversioned_journal_migrates_cleanly_and_reloads_after_append
 
     try:
         pid = workspace.open(binary, analyze=False)
+        proj_key = workspace._programs[pid].project_key
         api = workspace.get(pid)
         # Simulate state after a legacy unversioned op_legacy already patched 0x2000: aabb -> ccdd
         api.getCurrentProgram().getMemory().setBytes(_FakeAddr(0x2000), bytes.fromhex("ccdd"))
@@ -726,7 +742,8 @@ def test_h4_legacy_unversioned_journal_migrates_cleanly_and_reloads_after_append
         jdir = projects / "patch_journals"
         jdir.mkdir(parents=True, exist_ok=True)
         jfile = jdir / f"{pid}.json"
-        # Legacy flat unversioned format: NO version, NO program_id envelope, NO status field!
+        # Legacy flat unversioned format: NO version, NO program_id envelope, NO status field,
+        # NO program_instance_id, and NO patched_b64!
         legacy_payload = {
             "op_legacy_applied": {
                 "op_id": "op_legacy_applied",
@@ -780,11 +797,109 @@ def test_h4_legacy_unversioned_journal_migrates_cleanly_and_reloads_after_append
         ops = fresh_journal.list_operations(pid, include_reverted=True)
         assert {o["op_id"] for o in ops} == {"op_legacy_reverted", "op_legacy_applied", new_op_id}
 
-        # Both new op and migrated legacy op revert cleanly!
+        # New v1 op (with program_instance_id + patched_b64) reverts cleanly!
         assert revert_patch(program_id=pid, op_id=new_op_id)["ok"] is True
         assert api.getBytes(_FakeAddr(0x2004), 2) == bytes.fromhex("1122")
-        assert revert_patch(program_id=pid, op_id="op_legacy_applied")["ok"] is True
+
+        # Legacy migrated record lacking BOTH program_instance_id and patched_b64 MUST refuse blind
+        # automatic revert (both in-place and after replacing ProgramDB with 1122 at 0x2000)!
+        with pytest.raises(PatchJournalError) as legacy_exc:
+            revert_patch(program_id=pid, op_id="op_legacy_applied")
+        assert _ABSOLUTE_PATH_FRAGMENT.search(str(legacy_exc.value)) is None
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("ccdd")
+
+        workspace.close(pid)
+        replaced_prog = _FakeProgram(binary.name)
+        replaced_prog.getMemory().setBytes(_FakeAddr(0x2000), bytes.fromhex("1122"))
+        programs_by_key[proj_key] = replaced_prog
+        workspace.restore_program(pid)
+
+        with pytest.raises(PatchJournalError) as replaced_exc:
+            revert_patch(program_id=pid, op_id="op_legacy_applied")
+        assert _ABSOLUTE_PATH_FRAGMENT.search(str(replaced_exc.value)) is None
+        assert workspace.get(pid).getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
+        assert get_patch_journal(workspace).get_operation(pid, "op_legacy_applied")["reverted"] is False  # type: ignore[index]
+    finally:
+        workspace.close_all()
+
+
+def test_h4_revert_patch_enforces_reverse_order_on_overlaps_and_strict_live_bytes(
+    tmp_path: Path,
+) -> None:
+    fake_pyghidra, _ = _make_fake_pyghidra()
+    runtime = GhidraRuntime(_make_fake_install_dir(tmp_path), pyghidra_module=fake_pyghidra)
+    projects = tmp_path / "projects_h4_order"
+    workspace = ProgramWorkspace(
+        runtime,
+        project_location=projects,
+        input_root=tmp_path,
+        program_idle_seconds=0,
+    )
+    binary = tmp_path / "order_revert.elf"
+    binary.write_bytes(b"\x7fELF" + b"O" * 64)
+
+    try:
+        pid = workspace.open(binary, analyze=False)
+        api = workspace.get(pid)
+        mem = api.getCurrentProgram().getMemory()
+        mem.setBytes(_FakeAddr(0x2000), bytes.fromhex("aabb"))
+        mem.setBytes(_FakeAddr(0x2008), bytes.fromhex("ccdd"))
+
+        reg = ToolRegistry(max_default_tools=None)
+        register_write_tools(reg, workspace)
+        apply_unpack = reg.get("apply_unpack").handler  # type: ignore[union-attr]
+        revert_patch = reg.get("revert_patch").handler  # type: ignore[union-attr]
+        journal = get_patch_journal(workspace)
+
+        # --- Astra R4 Counterexample 1: Apply A (aabb -> deef), Apply B (deef -> 1122), try out-of-order revert A ---
+        op_a = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "deef"}])["op_id"]
+        op_b = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "1122"}])["op_id"]
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
+
+        with pytest.raises(ToolInputError) as ooo_exc:
+            revert_patch(program_id=pid, op_id=op_a)
+        assert _ABSOLUTE_PATH_FRAGMENT.search(str(ooo_exc.value)) is None
+        assert "重叠补丁" in str(ooo_exc.value)
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
+        assert journal.get_operation(pid, op_a)["reverted"] is False  # type: ignore[index]
+        assert journal.get_operation(pid, op_b)["reverted"] is False  # type: ignore[index]
+
+        # Non-overlapping patch C at 0x2008 does NOT block reverting B->A or vice versa
+        op_c = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2008", "data_hex": "3344"}])["op_id"]
+
+        # Proper reverse-order revert B (1122 -> deef), then revert A (deef -> aabb) succeeds cleanly!
+        assert revert_patch(program_id=pid, op_id=op_b)["ok"] is True
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("deef")
+        assert revert_patch(program_id=pid, op_id=op_a)["ok"] is True
         assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("aabb")
+        assert revert_patch(program_id=pid, op_id=op_c)["ok"] is True
+        assert api.getBytes(_FakeAddr(0x2008), 2) == bytes.fromhex("ccdd")
+
+        # --- Astra R4 Counterexample 2: Apply A2 (aabb -> deef), Apply B2 (deef -> 1122),
+        #     revert B2 normally (1122 -> deef), manually modify to 1122, then try revert A2 -> REFUSED! ---
+        op_a2 = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "deef"}])["op_id"]
+        op_b2 = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "1122"}])["op_id"]
+        assert revert_patch(program_id=pid, op_id=op_b2)["ok"] is True
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("deef")
+
+        # Manual modification after B2 was reverted
+        mem.setBytes(_FakeAddr(0x2000), bytes.fromhex("1122"))
+        with pytest.raises(PatchJournalError) as manual_exc:
+            revert_patch(program_id=pid, op_id=op_a2)
+        assert _ABSOLUTE_PATH_FRAGMENT.search(str(manual_exc.value)) is None
+        assert api.getBytes(_FakeAddr(0x2000), 2) == bytes.fromhex("1122")
+        assert journal.get_operation(pid, op_a2)["reverted"] is False  # type: ignore[index]
+
+        # Also test partial 1-byte overlap out-of-order refusal (4-byte A3 at 0x2000..0x2004, 2-byte B3 at 0x2001..0x2003)
+        mem.setBytes(_FakeAddr(0x2000), bytes.fromhex("aabbccdd"))
+        op_a3 = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2000", "data_hex": "10203040"}])["op_id"]
+        op_b3 = apply_unpack(program_id=pid, dirty_regions=[{"vaddr": "0x2001", "data_hex": "2030"}])["op_id"]
+        # Even though live bytes (10203040) match A3's patched_b64, B3 is active and overlaps 0x2001..0x2003!
+        with pytest.raises(ToolInputError):
+            revert_patch(program_id=pid, op_id=op_a3)
+        assert revert_patch(program_id=pid, op_id=op_b3)["ok"] is True
+        assert revert_patch(program_id=pid, op_id=op_a3)["ok"] is True
+        assert api.getBytes(_FakeAddr(0x2000), 4) == bytes.fromhex("aabbccdd")
     finally:
         workspace.close_all()
 
@@ -1024,6 +1139,31 @@ def test_h7_missing_partial_and_4byte_range_mirrors_never_prune_wide_reader_guar
         BasicBlockNode(address=0x3200, end_address=0x3204, successors=(), instructions=(_ins(0x3200, "RET"),)),
     ]
 
+    bcf_blocks_32 = [
+        BasicBlockNode(
+            address=0x3000,
+            end_address=0x3014,
+            successors=(0x3100, 0x3200),
+            instructions=(
+                _ins(0x3000, "ADRP", "x8, #0x200000"),
+                _ins(0x3004, "LDR", "w8, [x8, #0x0]"),
+                _ins(0x3008, "CMP", "w8, #0"),
+                _ins(0x300C, "B.EQ", "0x3100"),
+                _ins(0x3010, "B", "0x3200"),
+            ),
+        ),
+        BasicBlockNode(address=0x3100, end_address=0x3104, successors=(), instructions=(_ins(0x3100, "RET"),)),
+        BasicBlockNode(address=0x3200, end_address=0x3204, successors=(), instructions=(_ins(0x3200, "RET"),)),
+    ]
+    fn_intervals = [(base_pc, base_pc + len(code_bytes), "reader_fn")]
+
+    def _assert_not_pruned(blocks_cfg: list[BasicBlockNode], guards_arg: Any, ctx: str) -> None:
+        stripped = strip_ollvm_cfg(blocks_cfg, zero_write_bss_guards=guards_arg)
+        out_edges = [e for e in stripped.recovered_edges if e.src == 0x3000]
+        assert {e.dst for e in out_edges} == {0x3100, 0x3200}, f"{ctx} dropped live branch!"
+        assert not any(e.status == "bcf_pruned" for e in stripped.recovered_edges), ctx
+        assert not any(e.evidence == "proved_complete" for e in stripped.recovered_edges), ctx
+
     try:
         with XrefCache(xrf_path) as cache:
             cases: list[tuple[str, MemoryMirror | None, list[tuple[int, int, str]]]] = [
@@ -1036,22 +1176,66 @@ def test_h7_missing_partial_and_4byte_range_mirrors_never_prune_wide_reader_guar
                 report = ollvm_radar.find_zero_write_bss_guards(
                     cache,
                     bss_ranges=bss_ranges,
+                    functions=fn_intervals,
                     mirror=mir,
                     min_reads=5,
                 )
                 assert report.proved_guards == (), f"{label} falsely proved zero-write guard!"
                 if mir is not None:
                     assert report.guards == (), f"{label} failed to reject unsafe candidate!"
-                # Feed report.guards.address directly into strip_ollvm_cfg (mirroring tools/inspection.py:1254)
-                guard_addrs = {g.address for g in report.guards}
-                stripped = strip_ollvm_cfg(bcf_blocks, zero_write_bss_guards=guard_addrs)
-                out_edges = [e for e in stripped.recovered_edges if e.src == 0x3000]
-                assert {e.dst for e in out_edges} == {0x3100, 0x3200}, f"{label} dropped live branch!"
-                assert not any(e.status == "bcf_pruned" for e in stripped.recovered_edges), label
-                assert not any(e.evidence == "proved_complete" for e in stripped.recovered_edges), label
+
+                rep_dict = report.to_dict()
+                rep_json = json.loads(json.dumps(rep_dict))
+                scan_res = ollvm_radar.scan_program_ollvm(
+                    mir if mir is not None else b"",
+                    fn_intervals,
+                    base_address=base_pc,
+                    xref_cache=cache,
+                    bss_ranges=bss_ranges,
+                    min_bss_reads=5,
+                    min_score=0,
+                )
+                scan_json = json.loads(json.dumps(scan_res))
+
+                # ALL passing paths (g.address, report.to_dict()["address_int"], scan_program_ollvm()["address_int"],
+                # and JSON-deserialized guard dicts) MUST preserve both branches on BOTH 64-bit and 32-bit loads!
+                for blk_label, blk_cfg in (("ldr_x", bcf_blocks), ("ldr_w", bcf_blocks_32)):
+                    _assert_not_pruned(blk_cfg, {g.address for g in report.guards}, f"{label}:{blk_label}:g.address")
+                    _assert_not_pruned(blk_cfg, report.guards, f"{label}:{blk_label}:report.guards")
+                    _assert_not_pruned(
+                        blk_cfg,
+                        {d["address_int"] for d in rep_dict["guards"]},
+                        f"{label}:{blk_label}:report.to_dict().address_int",
+                    )
+                    _assert_not_pruned(blk_cfg, rep_json["guards"], f"{label}:{blk_label}:report.json.guards")
+                    _assert_not_pruned(
+                        blk_cfg,
+                        {d["address_int"] for d in scan_res["bss_guards"]},
+                        f"{label}:{blk_label}:scan_program_ollvm.address_int",
+                    )
+                    _assert_not_pruned(blk_cfg, scan_json["bss_guards"], f"{label}:{blk_label}:scan_json.bss_guards")
+                # Even raw JSON-round-tripped plain ints never prune 64-bit LDR X!
+                _assert_not_pruned(
+                    bcf_blocks,
+                    {d["address_int"] for d in rep_json["guards"]},
+                    f"{label}:ldr_x:rep_json.address_int",
+                )
+
+            # Raw code buffer passed directly to scan_program_ollvm decodes the 17th LDR X and rejects 0x200000 outright!
+            raw_scan = ollvm_radar.scan_program_ollvm(
+                code_bytes,
+                fn_intervals,
+                base_address=base_pc,
+                xref_cache=cache,
+                bss_ranges=[(guard_va, guard_va + 0x1000, ".bss")],
+                min_bss_reads=5,
+                min_score=0,
+            )
+            assert raw_scan["bss_guards"] == []
 
             # Also test verify_zero=True (.data memory_blocks) with data-only partial mirror:
-            # unmapped reader instructions MUST NOT produce proved_guards or proved_complete pruning!
+            # unmapped reader instructions MUST NOT produce proved_guards or proved_complete pruning
+            # across g.address, report.to_dict()["address_int"], OR scan_program_ollvm()["address_int"]!
             data_blocks = [_FakeBlock(".data", guard_va, b"\x00" * 0x1000, execute=False)]
             data_rep = ollvm_radar.find_zero_write_bss_guards(
                 cache,
@@ -1060,13 +1244,99 @@ def test_h7_missing_partial_and_4byte_range_mirrors_never_prune_wide_reader_guar
                 min_reads=5,
             )
             assert data_rep.proved_guards == ()
-            stripped_data = strip_ollvm_cfg(
-                bcf_blocks,
-                zero_write_bss_guards={g.address for g in data_rep.guards},
+            data_dict = data_rep.to_dict()
+            data_scan = ollvm_radar.scan_program_ollvm(
+                data_only_mirror,
+                fn_intervals,
+                xref_cache=cache,
+                memory_blocks=data_blocks,
+                min_bss_reads=5,
+                min_score=0,
             )
-            assert {e.dst for e in stripped_data.recovered_edges if e.src == 0x3000} == {0x3100, 0x3200}
-            assert not any(e.status == "bcf_pruned" for e in stripped_data.recovered_edges)
-            assert not any(e.evidence == "proved_complete" for e in stripped_data.recovered_edges)
+            for blk_cfg in (bcf_blocks, bcf_blocks_32):
+                _assert_not_pruned(blk_cfg, {g.address for g in data_rep.guards}, "data_only:g.address")
+                _assert_not_pruned(
+                    blk_cfg,
+                    {d["address_int"] for d in data_dict["guards"]},
+                    "data_only:to_dict.address_int",
+                )
+                _assert_not_pruned(
+                    blk_cfg,
+                    {d["address_int"] for d in data_scan["bss_guards"]},
+                    "data_only:scan.address_int",
+                )
+
+        # Width-bound preservation check: a proved 4-byte guard (6x LDR W at +0x40, STRB at +0x44)
+        # preserves proved_max_width=4 through report.to_dict()["address_int"] and scan_program_ollvm()
+        # so 4-byte LDR W prunes while 8-byte LDR X does NOT!
+        w4_va = guard_va + 0x40
+        w4_insns = [_ldr_uoff(0, 8, 0x40, size=2) for _ in range(6)] + [_str_uoff(1, 8, 0x44, size=0)]
+        w4_edges = [(base_pc + i * 4, w4_va, KIND_READ) for i in range(6)] + [
+            (base_pc + 6 * 4, w4_va + 4, KIND_WRITE)
+        ]
+        w4_code = struct.pack(f"<{len(w4_insns)}I", *w4_insns)
+        w4_mirror = _make_mirror(
+            tmp_path,
+            "h7_w4_proved",
+            [(base_pc, w4_code, "ram"), (guard_va, b"\x00" * 0x1000, "ram")],
+        )
+        w4_xrf = tmp_path / "h7_w4.mcp_xrefs.bin"
+        write_xref_cache(w4_xrf, w4_edges)
+        try:
+            with XrefCache(w4_xrf) as w4_cache:
+                w4_rep = ollvm_radar.find_zero_write_bss_guards(
+                    w4_cache,
+                    bss_ranges=[(guard_va, guard_va + 0x1000, ".bss")],
+                    mirror=w4_mirror,
+                    min_reads=5,
+                )
+                assert len(w4_rep.proved_guards) == 1
+                w4_dict_addr = w4_rep.to_dict()["guards"][0]["address_int"]
+                w4_scan_addr = ollvm_radar.scan_program_ollvm(
+                    w4_mirror,
+                    [(base_pc, base_pc + len(w4_code), "w4_fn")],
+                    xref_cache=w4_cache,
+                    bss_ranges=[(guard_va, guard_va + 0x1000, ".bss")],
+                    min_bss_reads=5,
+                    min_score=0,
+                )["bss_guards"][0]["address_int"]
+
+                w4_blk_32 = [
+                    BasicBlockNode(
+                        address=0x3000,
+                        end_address=0x3014,
+                        successors=(0x3100, 0x3200),
+                        instructions=(
+                            _ins(0x3000, "ADRP", "x8, #0x200000"),
+                            _ins(0x3004, "LDR", "w8, [x8, #0x40]"),
+                            _ins(0x3008, "CMP", "w8, #0"),
+                            _ins(0x300C, "B.EQ", "0x3100"),
+                            _ins(0x3010, "B", "0x3200"),
+                        ),
+                    ),
+                    *bcf_blocks[1:],
+                ]
+                w4_blk_64 = [
+                    BasicBlockNode(
+                        address=0x3000,
+                        end_address=0x3014,
+                        successors=(0x3100, 0x3200),
+                        instructions=(
+                            _ins(0x3000, "ADRP", "x8, #0x200000"),
+                            _ins(0x3004, "LDR", "x8, [x8, #0x40]"),
+                            _ins(0x3008, "CMP", "x8, #0"),
+                            _ins(0x300C, "B.EQ", "0x3100"),
+                            _ins(0x3010, "B", "0x3200"),
+                        ),
+                    ),
+                    *bcf_blocks[1:],
+                ]
+                for passed_addr in (w4_dict_addr, w4_scan_addr):
+                    res32 = strip_ollvm_cfg(w4_blk_32, zero_write_bss_guards={passed_addr})
+                    assert any(e.status == "bcf_pruned" for e in res32.recovered_edges)
+                    _assert_not_pruned(w4_blk_64, {passed_addr}, "w4_proved_max_width_blocks_64bit_load")
+        finally:
+            w4_mirror.close()
     finally:
         full_mirror.close()
         data_only_mirror.close()

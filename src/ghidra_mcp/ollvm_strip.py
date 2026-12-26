@@ -2358,18 +2358,40 @@ def strip_ollvm_cfg(
 ) -> StrippedCfgResult:
     """Strip OLLVM CFF/BCF skeleton blocks and reconstruct the real CFG (read-only)."""
     raw_guards: set[int] = set()
+    disqualified_guards: set[int] = set()
     guard_max_widths: dict[int, int] = {}
     for g in zero_write_bss_guards or ():
-        if not getattr(g, "proved_zero_write", True):
-            continue
-        raw_addr = getattr(g, "address", g)
-        if not getattr(raw_addr, "proved_zero_write", True):
-            continue
-        addr_int = int(raw_addr)
+        if isinstance(g, dict):
+            raw_addr = g.get("address_int", g.get("address"))
+            if isinstance(raw_addr, bool) or raw_addr is None:
+                continue
+            try:
+                addr_int = int(raw_addr, 0) if isinstance(raw_addr, str) else int(raw_addr)
+            except (TypeError, ValueError):
+                continue
+            if g.get("proved_zero_write") is not True or not getattr(raw_addr, "proved_zero_write", True):
+                disqualified_guards.add(addr_int)
+                continue
+            pw = g.get("proved_max_width")
+            if pw is None:
+                pw = getattr(raw_addr, "proved_max_width", None)
+        else:
+            raw_addr = getattr(g, "address", g)
+            if isinstance(raw_addr, bool) or not isinstance(raw_addr, int):
+                continue
+            addr_int = int(raw_addr)
+            if not getattr(g, "proved_zero_write", True) or not getattr(raw_addr, "proved_zero_write", True):
+                disqualified_guards.add(addr_int)
+                continue
+            pw = getattr(raw_addr, "proved_max_width", None)
         raw_guards.add(addr_int)
-        if isinstance(pw := getattr(raw_addr, "proved_max_width", None), int) and pw > 0:
-            prev_pw = guard_max_widths.get(addr_int)
-            guard_max_widths[addr_int] = pw if prev_pw is None else min(prev_pw, pw)
+        eff_pw = pw if (isinstance(pw, int) and not isinstance(pw, bool) and pw > 0) else 4
+        prev_pw = guard_max_widths.get(addr_int)
+        guard_max_widths[addr_int] = eff_pw if prev_pw is None else min(prev_pw, eff_pw)
+    if disqualified_guards:
+        raw_guards.difference_update(disqualified_guards)
+        for dq in disqualified_guards:
+            guard_max_widths.pop(dq, None)
     if not blocks:
         return StrippedCfgResult(None, (), (), None, {}, (), (), 0, 0, 0, 1.0, "flowchart TD")
 

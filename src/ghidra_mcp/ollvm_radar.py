@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 from collections.abc import Iterable, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import inspect
 import logging
@@ -87,10 +87,25 @@ class BssGuardCandidate:
     sample_readers: tuple[int, ...] = ()
     proved_zero_write: bool = True
 
+    def _typed_address(self) -> int:
+        if not self.proved_zero_write:
+            return self.address if isinstance(self.address, _UnverifiedGuardInt) else _UnverifiedGuardInt(int(self.address))
+        if isinstance(self.address, _ProvedGuardInt):
+            return self.address
+        return _ProvedGuardInt(int(self.address), 4)
+
     def to_dict(self) -> dict[str, Any]:
+        typed_addr = self._typed_address()
+        max_w = getattr(typed_addr, "proved_max_width", None)
         return {
-            "address": f"0x{self.address:x}", "address_int": int(self.address),
+            "address": f"0x{int(self.address):x}", "address_int": typed_addr,
             "block_name": self.block_name, "read_count": self.read_count, "write_count": self.write_count,
+            "proved_zero_write": bool(self.proved_zero_write),
+            "proved_max_width": (
+                int(max_w)
+                if (self.proved_zero_write and isinstance(max_w, int) and not isinstance(max_w, bool) and max_w > 0)
+                else None
+            ),
             "reader_function_count": len(self.reader_functions),
             "reader_functions": [f"0x{a:x}" for a in self.reader_functions],
             "sample_readers": [f"0x{a:x}" for a in self.sample_readers],
@@ -647,6 +662,15 @@ def _build_mirror_block_index(mirror: MemoryMirror) -> tuple[list[tuple[int, int
     return blocks, [b[0] for b in blocks]
 
 
+@contextmanager
+def _raw_code_lease(buf: bytes | bytearray | memoryview | mmap.mmap):
+    mv = memoryview(buf)
+    try:
+        yield mv if len(mv) > 0 else None
+    finally:
+        mv.release()
+
+
 def find_zero_write_bss_guards(
     xref_cache: XrefCache | None,
     *,
@@ -654,6 +678,7 @@ def find_zero_write_bss_guards(
     memory_blocks: Iterable[Any] | None = None,
     functions: Any = None,
     mirror: MemoryMirror | None = None,
+    raw_code: tuple[bytes | bytearray | memoryview | mmap.mmap, int] | None = None,
     min_reads: int = 5,
     include_zero_data: bool = True,
     max_sample_readers: int = 16,
@@ -671,12 +696,21 @@ def find_zero_write_bss_guards(
     intervals = extract_function_intervals(functions) if functions is not None else []
     func_starts = [iv[0] for iv in intervals]
     to_keys, to_rowptr, to_edges = xref_cache._to_keys, xref_cache._to_rowptr, xref_cache._to_edges
-    block_index, block_starts = _build_mirror_block_index(mirror) if mirror is not None else ([], [])
+    if mirror is not None:
+        block_index, block_starts = _build_mirror_block_index(mirror)
+        lease_ctx: Any = mirror.lease()
+    elif raw_code is not None and len(raw_code[0]) > 0:
+        raw_base = int(raw_code[1])
+        block_index, block_starts = [(raw_base, raw_base + len(raw_code[0]), 0)], [raw_base]
+        lease_ctx = _raw_code_lease(raw_code[0])
+    else:
+        block_index, block_starts = [], []
+        lease_ctx = nullcontext(None)
     guards: list[BssGuardCandidate] = []
     func_map_sets: dict[int, set[int]] = {}
     scanned_targets, seen_targets = 0, set()
 
-    with (mirror.lease() if mirror is not None else nullcontext(None)) as mm:
+    with lease_ctx as mm:
         has_code_in_mirror = bool(
             mm is not None
             and any(
@@ -1420,9 +1454,12 @@ def scan_program_ollvm(
         eff_arch = _detect_arch_from_functions(functions)
     specs = _extract_function_specs(functions)
     intervals = [(s.entry, s.end, s.name) for s in specs]
+    is_mirror = isinstance(source, MemoryMirror)
     bss_report = find_zero_write_bss_guards(
         xref_cache, bss_ranges=bss_ranges, memory_blocks=memory_blocks,
-        functions=intervals, mirror=source if isinstance(source, MemoryMirror) else None, min_reads=min_bss_reads,
+        functions=intervals, mirror=source if is_mirror else None,
+        raw_code=None if is_mirror else (source, base_address),
+        min_reads=min_bss_reads,
     )
     all_findings = scan_arm64_ollvm_functions(
         source, specs, base_address=base_address, bss_guard_map=bss_report.func_to_guards,

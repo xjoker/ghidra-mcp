@@ -266,14 +266,9 @@ def _search_mirror_bounded(
             win_len = min(eff_size - offset, rem)
             win_end = offset + win_len
             base_off = meta.file_offset
-            cursor = offset
-            while (
-                found_file := (
-                    mm.find(compiled.exact, base_off + cursor, base_off + win_end)
-                    if compiled.exact is not None
-                    else memory_cache.find_byte_pattern(mm, compiled, base_off + cursor, base_off + win_end)
-                )
-            ) >= 0:
+            for found_file in memory_cache.iter_byte_pattern_matches(
+                mm, compiled, base_off + offset, base_off + win_end
+            ):
                 found = found_file - base_off
                 hit_val = blk_start + found
                 if _matches_alignment(hit_val, align):
@@ -295,7 +290,6 @@ def _search_mirror_bounded(
                             total_bytes=total_bytes,
                             next_address=nxt,
                         )
-                cursor = found + 1
             scanned += win_len
             if win_end < eff_size:
                 resume = max(offset, win_end - max(0, pat_len - 1)) if win_end > offset else win_end
@@ -334,7 +328,7 @@ def _search_mirror_aligned(
     mirror: Any, compiled: memory_cache.BytePattern, *,
     start_address: str | None, end_address: str | None = None, max_results: int, scan_limit: int, align: int | None,
 ) -> dict[str, object] | None:
-    if end_address is not None:
+    if end_address is not None or (align is not None and align > 1):
         return _search_mirror_bounded(
             mirror,
             compiled,
@@ -344,45 +338,12 @@ def _search_mirror_aligned(
             scan_limit=scan_limit,
             align=align,
         )
-    if align is None or align <= 1:
-        return memory_cache.search_bytes_in_mirror(mirror, compiled, start_address=start_address, max_results=max_results, scan_limit=scan_limit)
-    aligned: list[str] = []
-    scanned, total_bytes, cur = 0, int(getattr(mirror, "total_bytes", 0)), start_address
-    while scanned < scan_limit and len(aligned) < max_results:
-        batch = memory_cache.search_bytes_in_mirror(
-            mirror, compiled, start_address=cur,
-            max_results=min(1000, max(max_results - len(aligned), 256)), scan_limit=scan_limit - scanned,
-        )
-        if batch is None:
-            return None
-        scanned += int(batch.get("bytes_scanned", 0))
-        total_bytes = int(batch.get("total_bytes", total_bytes))
-        raw = batch.get("matches")
-        mlist = [str(m) for m in raw] if isinstance(raw, list) else []
-        raw_next = batch.get("next_address")
-        next_cur = str(raw_next) if raw_next is not None else None
-        for idx, addr_text in enumerate(mlist):
-            if _matches_alignment(addr_text, align):
-                aligned.append(addr_text)
-                if len(aligned) >= max_results:
-                    if idx + 1 < len(mlist):
-                        ao = _parse_addr_offset(addr_text)
-                        na: str | None = memory_cache._format_hex_address(ao + 1, addr_text) if ao is not None else mlist[idx + 1]
-                    else:
-                        na = next_cur
-                    return _search_result(
-                        aligned, bytes_scanned=min(scanned, scan_limit), truncated=na is not None,
-                        truncated_reason="max_results" if na is not None else None, scan_limit=scan_limit, total_bytes=total_bytes, next_address=na,
-                    )
-        if not batch.get("truncated") or next_cur is None:
-            return _search_result(aligned, bytes_scanned=min(scanned, scan_limit), truncated=False, truncated_reason=None, scan_limit=scan_limit, total_bytes=total_bytes, next_address=None)
-        if batch.get("truncated_reason") == "scan_limit" or scanned >= scan_limit or next_cur == cur:
-            return _search_result(aligned, bytes_scanned=min(scanned, scan_limit), truncated=True, truncated_reason="scan_limit", scan_limit=scan_limit, total_bytes=total_bytes, next_address=next_cur)
-        cur = next_cur
-    return _search_result(aligned, bytes_scanned=min(scanned, scan_limit), truncated=False, truncated_reason=None, scan_limit=scan_limit, total_bytes=total_bytes, next_address=None)
+    return memory_cache.search_bytes_in_mirror(
+        mirror, compiled, start_address=start_address, max_results=max_results, scan_limit=scan_limit
+    )
 
-def _find_in_buf(buf: bytes, compiled: memory_cache.BytePattern, start: int, end: int) -> int:
-    return buf.find(compiled.exact, start, end) if compiled.exact is not None else memory_cache.find_byte_pattern(buf, compiled, start, end)
+def _iter_in_buf(buf: bytes, compiled: memory_cache.BytePattern, start: int, end: int) -> Any:
+    return memory_cache.iter_byte_pattern_matches(buf, compiled, start, end)
 
 def _block_scan_bounds(start_addr: Any, end_addr: Any, block_start: Any, block_end: Any, size: int) -> tuple[int, int] | None:
     if start_addr is not None and _compare_address(start_addr, block_end) > 0:
@@ -567,15 +528,14 @@ def register_operation_tools(
                 if (rem := scan_limit - scanned) <= 0:
                     return _finish(scanned, True, "scan_limit", str(bstart.add(off)))
                 wlen = min(eff_size - off, rem)
-                wend, cur = off + wlen, off
+                wend = off + wlen
                 next_blk = active_cached[idx + 1][0].add(active_cached[idx + 1][1]) if idx + 1 < len(active_cached) else None
-                while (found := _find_in_buf(data, compiled, cur, wend)) >= 0:
+                for found in _iter_in_buf(data, compiled, off, wend):
                     ha = bstart.add(found)
                     if _matches_alignment(ha, align):
                         results.append(str(ha))
                         if len(results) >= max_results:
                             return _max_reply(bstart, next_blk, eff_size, found, scanned + min(wlen, max(0, found + 1 - off)))
-                    cur = found + 1
                 scanned += wlen
                 if wend < eff_size:
                     resume = max(off, wend - max(0, pat_len - 1)) if wend > off else wend
@@ -599,15 +559,13 @@ def register_operation_tools(
                     return _finish(scanned, True, "scan_limit", str(bstart.add(resume)))
                 length = min(chunk_size, eff_size - off, scan_limit - scanned)
                 data = carry + unsigned_bytes(api.getBytes(bstart.add(off), length))
-                cur = 0
-                while (found := _find_in_buf(data, compiled, cur, len(data))) >= 0:
+                for found in _iter_in_buf(data, compiled, 0, len(data)):
                     abs_pos = off - len(carry) + found
                     ha = bstart.add(abs_pos)
                     if _matches_alignment(ha, align):
                         results.append(str(ha))
                         if len(results) >= max_results:
                             return _max_reply(bstart, next_blk, eff_size, abs_pos, scanned + min(length, max(0, abs_pos + 1 - off)))
-                    cur = found + 1
                 carry = data[-(pat_len - 1) :] if pat_len > 1 else b""
                 off += length
                 scanned += length
@@ -721,7 +679,21 @@ def register_operation_tools(
             if callable(idx_fn := getattr(workspace, "search_index_path", None)):
                 idx_path = idx_fn(program_id)
                 if isinstance(idx_path, Path):
-                    decompile_cache.invalidate_decompile_cache(decompile_cache.decompile_cache_path(idx_path))
+                    decomp_path = decompile_cache.decompile_cache_path(idx_path)
+                    try:
+                        had_db = (
+                            decomp_path.exists()
+                            or decomp_path.is_symlink()
+                            or Path(f"{decomp_path}-wal").exists()
+                            or Path(f"{decomp_path}-shm").exists()
+                        )
+                    except OSError:
+                        had_db = True
+                    if not decompile_cache.invalidate_decompile_cache(decomp_path) and had_db:
+                        if not decompile_cache.quarantine_decompile_cache(decomp_path):
+                            raise RuntimeError(
+                                f"无法失效或隔离程序的磁盘反编译缓存：{program_id}"
+                            )
 
         with program_transaction(program, "Apply data type", persist=_persist_data_type):
             data = program.getListing().createData(resolved, value)

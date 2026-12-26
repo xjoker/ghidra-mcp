@@ -69,6 +69,54 @@ def _canonical_path_key(db_path: Path) -> str:
         return os.path.abspath(str(db_path))
 
 
+def _untrusted_marker_path(db_path: Path) -> Path:
+    return Path(f"{db_path}.untrusted")
+
+
+def _has_persistent_untrusted_marker(db_path: Path) -> bool:
+    marker = _untrusted_marker_path(db_path)
+    try:
+        return marker.exists() or marker.is_symlink()
+    except OSError:
+        return True
+
+
+def _persist_untrusted_marker(db_path: Path) -> bool:
+    marker = _untrusted_marker_path(db_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(marker), flags, 0o600)
+        try:
+            os.write(fd, f"untrusted:{time.time_ns()}\n".encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        try:
+            dfd = os.open(str(marker.parent), dir_flags)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+        return _has_persistent_untrusted_marker(db_path)
+    except OSError:
+        return False
+
+
+def _remove_untrusted_marker(db_path: Path) -> bool:
+    marker = _untrusted_marker_path(db_path)
+    try:
+        if not marker.exists() and not marker.is_symlink():
+            return True
+        marker.unlink(missing_ok=True)
+        return not (marker.exists() or marker.is_symlink())
+    except OSError:
+        return False
+
+
 def _is_marked_untrusted(canon_key: str) -> bool:
     with _EPOCH_STATE_LOCK:
         return canon_key in _UNTRUSTED_PATHS
@@ -354,7 +402,7 @@ def _decompress(payload: bytes, codec: str) -> str | None:
 
 
 def quarantine_decompile_cache(db_path: Path | None) -> bool:
-    """将失效失败或不可信的磁盘反编译缓存标记为不可信并尝试隔离/删除底层 SQLite 文件。"""
+    """将失效失败或不可信的磁盘反编译缓存标记为不可信并尝试隔离/删除底层 SQLite 文件（或持久化 .untrusted 标记）。"""
 
     if db_path is None:
         return False
@@ -384,7 +432,10 @@ def quarantine_decompile_cache(db_path: Path | None) -> bool:
                     pass
             except OSError:
                 unlinked_all = False
-    return unlinked_all
+    if unlinked_all:
+        _remove_untrusted_marker(db_path)
+        return True
+    return _persist_untrusted_marker(db_path)
 
 
 def invalidate_decompile_cache(db_path: Path | None) -> bool:
@@ -397,11 +448,17 @@ def invalidate_decompile_cache(db_path: Path | None) -> bool:
         file_exists = db_path.is_file()
     except OSError:
         _mark_untrusted(canon_key)
+        _persist_untrusted_marker(db_path)
         return False
     if not file_exists:
-        if Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists():
+        try:
+            has_wal_or_shm = Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists()
+        except OSError:
+            has_wal_or_shm = True
+        if has_wal_or_shm:
             quarantine_decompile_cache(db_path)
         else:
+            _remove_untrusted_marker(db_path)
             _bump_min_trusted_epoch(canon_key)
         return False
     target_epoch = _bump_min_trusted_epoch(canon_key)
@@ -411,6 +468,7 @@ def invalidate_decompile_cache(db_path: Path | None) -> bool:
             conn = _get_connection(db_path, create=True)
             if conn is None:
                 _mark_untrusted(canon_key)
+                _persist_untrusted_marker(db_path)
                 return False
             schema_ver, _, epoch, _ = _read_full_meta_state(conn)
             new_epoch = max(1, epoch + 1, target_epoch)
@@ -429,11 +487,15 @@ def invalidate_decompile_cache(db_path: Path | None) -> bool:
                 ),
             )
             conn.commit()
+        if not _remove_untrusted_marker(db_path):
+            _mark_untrusted(canon_key)
+            return False
         _clear_untrusted(canon_key, new_epoch)
         return True
     except Exception:
         _mark_untrusted(canon_key)
         _evict_thread_connection(db_path)
+        _persist_untrusted_marker(db_path)
         _LOGGER.debug("失效磁盘反编译缓存失败 (%s)", db_path, exc_info=True)
         return False
 
@@ -499,7 +561,8 @@ def get_cached_decompile(
         return None
     req_gen = int(generation)
     canon_key = _canonical_path_key(db_path)
-    if _is_marked_untrusted(canon_key):
+    if _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path):
+        _mark_untrusted(canon_key)
         return None
     try:
         conn = _get_connection(db_path, create=False)
@@ -577,7 +640,7 @@ def put_cached_decompile(
             if conn is None:
                 return
             schema_ver, last_gen, meta_epoch, invalidated = _read_full_meta_state(conn)
-            was_untrusted = _is_marked_untrusted(canon_key)
+            was_untrusted = _is_marked_untrusted(canon_key) or _has_persistent_untrusted_marker(db_path)
             min_epoch = _get_min_trusted_epoch(canon_key)
             has_epoch_col = _entries_has_epoch_column(conn)
             trusted = (
@@ -633,7 +696,8 @@ def put_cached_decompile(
                 ),
             )
             conn.commit()
-        _clear_untrusted(canon_key, write_epoch)
+        if _remove_untrusted_marker(db_path):
+            _clear_untrusted(canon_key, write_epoch)
         _touch_disk_budget(db_path, disk_budget)
     except Exception:
         _LOGGER.debug("写入磁盘反编译缓存失败 (%s)", db_path, exc_info=True)

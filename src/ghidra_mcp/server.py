@@ -343,6 +343,10 @@ class GhidraToolExecutor:
     def in_worker_thread(self) -> bool:
         return getattr(_EXECUTOR_TLS, "executor", None) is self
 
+    @property
+    def is_closing(self) -> bool:
+        return self._closing
+
     def _wrap_worker_call(self, call: Callable[[], Any]) -> Callable[[], Any]:
         def run() -> Any:
             prev = getattr(_EXECUTOR_TLS, "executor", None)
@@ -432,8 +436,11 @@ class ControlToolExecutor:
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         return await asyncio.wrap_future(self._executor.submit(contextvars.copy_context().run, _on_worker(partial(function, *args, **kwargs))))
 
+    def submit_fast(self, function: Any, *args: Any, **kwargs: Any) -> Future[Any]:
+        return self._fast_executor.submit(contextvars.copy_context().run, partial(function, *args, **kwargs))
+
     async def run_fast(self, function: Any, *args: Any, **kwargs: Any) -> Any:
-        return await asyncio.wrap_future(self._fast_executor.submit(contextvars.copy_context().run, partial(function, *args, **kwargs)))
+        return await asyncio.wrap_future(self.submit_fast(function, *args, **kwargs))
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True)
@@ -486,11 +493,16 @@ def run_in_ghidra_executor(function: Callable[..., Any], *args: Any, **kwargs: A
     return _on_worker(partial(function, *args, **kwargs))()
 
 
+def _submit_off_default_pool(control_executor: ControlToolExecutor | None, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+    if control_executor is not None and callable(sub_fast := getattr(control_executor, "submit_fast", None)):
+        return sub_fast(function, *args, **kwargs)
+    return _GUARD_EXECUTOR.submit(contextvars.copy_context().run, partial(function, *args, **kwargs))
+
+
 async def _run_off_default_pool(control_executor: ControlToolExecutor | None, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     if control_executor is not None and hasattr(control_executor, "run_fast"):
         return await control_executor.run_fast(function, *args, **kwargs)
-    fut = _GUARD_EXECUTOR.submit(contextvars.copy_context().run, partial(function, *args, **kwargs))
-    return await asyncio.wrap_future(fut)
+    return await asyncio.wrap_future(_submit_off_default_pool(None, function, *args, **kwargs))
 
 
 def in_busy_bypass() -> bool:

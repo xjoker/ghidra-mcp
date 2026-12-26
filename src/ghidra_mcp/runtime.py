@@ -1774,22 +1774,24 @@ class ProgramWorkspace:
             search_index.bump_program_generation(resolved_id)
             if loc_text and loc_text != "None" and _valid_project_name(project_name, allow_dot_prefix=False) and (loc := Path(loc_text)).is_dir():
                 session_name = f"{project_name}.mcp_session.json"
+                gpr_name = f"{project_name}.gpr"
+                rep_name = f"{project_name}.rep"
                 exact = {f"{project_name}{s}" for s in (".gpr", ".rep", ".lock", ".lock~", ".mcp_session.json")}
                 prefix = f"{project_name}.mcp_"
                 candidates = [
                     e for e in sorted(loc.iterdir(), key=lambda p: p.name)
                     if not e.name.startswith(".") and (e.name in exact or e.name.startswith(prefix))
                 ]
-                # Delete sidecars/locks first, then .rep/.gpr, and .mcp_session.json last so failed
-                # project deletion keeps the restorable manifest and patch journal recoverable.
+                # Delete sidecars/locks first, then .rep, then .gpr, and .mcp_session.json last so if
+                # .rep deletion fails, .gpr + manifest + patch journal stay intact and directly restorable.
                 candidates.sort(
                     key=lambda p: (
-                        2 if p.name == session_name else (1 if p.name in {f"{project_name}.rep", f"{project_name}.gpr"} else 0),
+                        3 if p.name == session_name else (2 if p.name == gpr_name else (1 if p.name == rep_name else 0)),
                         p.name,
                     )
                 )
                 for entry in candidates:
-                    if project_failed_paths and entry.name == session_name:
+                    if project_failed_paths and entry.name in {gpr_name, session_name}:
                         continue
                     size = self._measure_path_bytes(entry)
                     try:
@@ -1939,13 +1941,17 @@ class ProgramWorkspace:
             try:
                 had_db = (
                     decomp_path.exists()
+                    or decomp_path.is_symlink()
                     or Path(f"{decomp_path}-wal").exists()
                     or Path(f"{decomp_path}-shm").exists()
                 )
             except OSError:
                 had_db = True
             if not decompile_cache.invalidate_decompile_cache(decomp_path) and had_db:
-                decompile_cache.quarantine_decompile_cache(decomp_path)
+                if not decompile_cache.quarantine_decompile_cache(decomp_path):
+                    raise WorkspaceError(
+                        "无法失效或隔离程序的磁盘反编译缓存，拒绝继续提交可能导致陈旧缓存重新生效的保存"
+                    )
 
     def memory_mirror_path(self, program_id: str) -> Path | None:
         return self._sidecar_path(program_id, ".mcp_mem.bin")

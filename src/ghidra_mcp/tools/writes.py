@@ -13,7 +13,7 @@ from ghidra_mcp.tools._address import parse_address as _address
 
 from .. import evidence_store as _evidence_store
 from .. import search_index
-from ..patch_journal import PatchJournal, get_patch_journal
+from ..patch_journal import PatchJournal, PatchJournalError, get_patch_journal
 from ..registry import ToolDefinition, ToolRegistry
 from ..runtime import ProgramWorkspace
 from ..transaction import program_transaction
@@ -45,6 +45,7 @@ class _PendingDeferredSave:
     executor: Any | None = None
     program_locks: Any | None = None
     cancelled: bool = False
+    started_on_worker: bool = False
     done_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -170,6 +171,12 @@ def _capture_save_gate(workspace: Any) -> tuple[Any | None, Any | None]:
     return executor, locks
 
 
+def _is_executor_closing(executor: Any | None) -> bool:
+    if executor is None:
+        return False
+    return bool(getattr(executor, "is_closing", False) or getattr(executor, "_closing", False))
+
+
 def _execute_managed_save(
     ws: Any,
     pid: str,
@@ -178,12 +185,16 @@ def _execute_managed_save(
     executor: Any | None,
     program_locks: Any | None,
     is_cancelled: Any | None = None,
+    on_worker_start: Any | None = None,
 ) -> bool:
     from ..server import ExecutorClosedError
 
     if callable(is_cancelled) and is_cancelled():
         return False
     if callable(contains := getattr(ws, "contains", None)) and not contains(pid):
+        return False
+    in_worker_outer = executor is not None and callable(iwo := getattr(executor, "in_worker_thread", None)) and bool(iwo())
+    if executor is not None and not in_worker_outer and _is_executor_closing(executor):
         return False
     reuse_turn = program_locks is not None and (
         (callable(has_turn := getattr(program_locks, "has_current_thread_turn", None)) and bool(has_turn(pid, is_read=False)))
@@ -207,6 +218,8 @@ def _execute_managed_save(
                 return
             if callable(contains_inner := getattr(ws, "contains", None)) and not contains_inner(pid):
                 return
+            if callable(on_worker_start):
+                on_worker_start()
             delegated = (
                 program_locks.delegated_turn(pid, is_read=False)
                 if (program_locks is not None and not reuse_turn and hasattr(program_locks, "delegated_turn"))
@@ -216,17 +229,25 @@ def _execute_managed_save(
                 _save_program(ws, pid, preserve_search_index=preserve_search_index, preserve_memory_mirror=True)
                 saved = True
 
-        in_worker = executor is not None and callable(iw := getattr(executor, "in_worker_thread", None)) and bool(iw())
-        if (
-            executor is not None
-            and not in_worker
-            and not getattr(executor, "_closing", False)
-            and callable(run_sync := getattr(executor, "run_sync", None))
-        ):
-            try:
-                run_sync(_do_save)
-            except ExecutorClosedError:
-                return False
+        if executor is not None:
+            in_worker = callable(iw := getattr(executor, "in_worker_thread", None)) and bool(iw())
+            if in_worker:
+                _do_save()
+            else:
+                if _is_executor_closing(executor):
+                    return False
+                if callable(run_sync := getattr(executor, "run_sync", None)):
+                    try:
+                        run_sync(_do_save)
+                    except (ExecutorClosedError, RuntimeError):
+                        return False
+                elif callable(submit_fn := getattr(executor, "submit", None)):
+                    try:
+                        submit_fn(_do_save).result()
+                    except (ExecutorClosedError, RuntimeError):
+                        return False
+                else:
+                    return False
         else:
             _do_save()
     return saved
@@ -302,36 +323,51 @@ def _schedule_deferred_save(
                 if cur is not entry or entry.cancelled:
                     entry.done_event.set()
                     return
-                if entry.executor is not None and getattr(entry.executor, "_closing", False):
+                if _is_executor_closing(entry.executor):
                     # Leave entry pending so workspace.close_all() finalizer flushes it on the JVM worker.
                     entry.done_event.set()
                     return
                 _DEFERRED_SAVE_TIMERS.pop(key, None)
                 _IN_FLIGHT_DEFERRED_SAVES[key] = entry
+            requeue_for_shutdown = False
             try:
                 ws = entry.workspace_getter()
                 if ws is None:
                     return
                 eff_exec = entry.executor or getattr(ws, "_tool_executor", None)
+                if _is_executor_closing(eff_exec):
+                    requeue_for_shutdown = True
+                    return
                 eff_locks = (
                     entry.program_locks
                     or getattr(ws, "_program_locks", None)
                     or getattr(ws, "_eviction_program_locks", None)
                 )
-                _execute_managed_save(
+                saved_ok = _execute_managed_save(
                     ws,
                     entry.program_id,
                     preserve_search_index=entry.preserve_search_index,
                     executor=eff_exec,
                     program_locks=eff_locks,
                     is_cancelled=lambda: entry.cancelled,
+                    on_worker_start=lambda: setattr(entry, "started_on_worker", True),
                 )
+                if not saved_ok and not entry.cancelled and not entry.started_on_worker and _is_executor_closing(eff_exec):
+                    requeue_for_shutdown = True
             except Exception:
                 pass
             finally:
                 with _DEFERRED_SAVE_LOCK:
                     if _IN_FLIGHT_DEFERRED_SAVES.get(key) is entry:
                         _IN_FLIGHT_DEFERRED_SAVES.pop(key, None)
+                    if requeue_for_shutdown and not entry.cancelled and not entry.started_on_worker:
+                        existing_pending = _DEFERRED_SAVE_TIMERS.get(key)
+                        if existing_pending is None:
+                            _DEFERRED_SAVE_TIMERS[key] = entry
+                        else:
+                            existing_pending.preserve_search_index = (
+                                existing_pending.preserve_search_index and entry.preserve_search_index
+                            )
                 entry.done_event.set()
 
         timer = threading.Timer(max(0.01, float(delay)), _flush)
@@ -353,15 +389,34 @@ def _schedule_deferred_save(
 def flush_deferred_saves(workspace: Any, program_id: str | None = None) -> int:
     target_pid = _canonical_deferred_pid(workspace, program_id) if program_id is not None else None
     ws_id = id(workspace)
+    merged_by_pid: dict[str, _PendingDeferredSave] = {}
+    timers_to_cancel: list[_PendingDeferredSave] = []
     with _DEFERRED_SAVE_LOCK:
         keys = [k for k in _DEFERRED_SAVE_TIMERS if k[0] == ws_id and (target_pid is None or k[1] == target_pid)]
-        items = [_DEFERRED_SAVE_TIMERS.pop(k) for k in keys]
-        for entry in items:
+        for k in keys:
+            entry = _DEFERRED_SAVE_TIMERS.pop(k)
             entry.cancelled = True
-    flushed = 0
-    for entry in items:
+            timers_to_cancel.append(entry)
+            merged_by_pid[entry.program_id] = entry
+        inflight_keys = [
+            k for k, e in _IN_FLIGHT_DEFERRED_SAVES.items()
+            if k[0] == ws_id and (target_pid is None or k[1] == target_pid) and not e.started_on_worker
+        ]
+        for k in inflight_keys:
+            inflight_entry = _IN_FLIGHT_DEFERRED_SAVES.pop(k)
+            inflight_entry.cancelled = True
+            prev_entry = merged_by_pid.get(inflight_entry.program_id)
+            if prev_entry is None:
+                merged_by_pid[inflight_entry.program_id] = inflight_entry
+            else:
+                prev_entry.preserve_search_index = (
+                    prev_entry.preserve_search_index and inflight_entry.preserve_search_index
+                )
+    for entry in timers_to_cancel:
         entry.timer.cancel()
         entry.done_event.set()
+    flushed = 0
+    for entry in merged_by_pid.values():
         ws = entry.workspace_getter() or workspace
         eff_exec = entry.executor or getattr(ws, "_tool_executor", None)
         eff_locks = (
@@ -767,6 +822,45 @@ def _validate_function_create_target(program: Any, resolved: Any, address: str, 
         if eff_align > 1 and (offset := _address_offset(resolved)) is not None and offset % eff_align != 0:
             reason = f"需要 {eff_align} 字节对齐，当前偏移 0x{offset:x}"
             raise ToolInputError(f"地址未按指令对齐（{reason}），不能创建函数：{address}")
+
+
+def _compute_final_patch_slices(resolved_patches: list[dict[str, Any]]) -> list[bytes]:
+    if not resolved_patches:
+        return []
+    indexed = sorted(
+        ((int(p["target_va"]), int(p["target_va"]) + len(p["data"]), idx) for idx, p in enumerate(resolved_patches)),
+        key=lambda t: (t[0], t[1], t[2]),
+    )
+    groups: list[tuple[int, int, list[int]]] = []
+    cur_s, cur_e, cur_idxs = indexed[0][0], indexed[0][1], [indexed[0][2]]
+    for s, e, idx in indexed[1:]:
+        if s < cur_e:
+            if e > cur_e:
+                cur_e = e
+            cur_idxs.append(idx)
+        else:
+            groups.append((cur_s, cur_e, cur_idxs))
+            cur_s, cur_e, cur_idxs = s, e, [idx]
+    groups.append((cur_s, cur_e, cur_idxs))
+
+    expected_slices: list[bytes] = [b""] * len(resolved_patches)
+    for seg_s, seg_e, idxs in groups:
+        if len(idxs) == 1:
+            only = idxs[0]
+            expected_slices[only] = resolved_patches[only]["data"]
+            continue
+        idxs.sort()
+        buf = bytearray(seg_e - seg_s)
+        for idx in idxs:
+            p = resolved_patches[idx]
+            rel = int(p["target_va"]) - seg_s
+            data = p["data"]
+            buf[rel : rel + len(data)] = data
+        for idx in idxs:
+            p = resolved_patches[idx]
+            rel = int(p["target_va"]) - seg_s
+            expected_slices[idx] = bytes(buf[rel : rel + len(p["data"])])
+    return expected_slices
 
 
 def _ref_matches_dst(existing: Any, dst_str: str, dst_off: int | None) -> bool:
@@ -1345,10 +1439,65 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
 
         journal = get_patch_journal(workspace)
         journal.ensure_no_unresolved_pending(program_id)
-        if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
-            return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
-
         computed_jump, user_source = _computed_jump_ref_type(), _user_defined_source()
+        ref_mgr, listing = program.getReferenceManager(), program.getListing()
+        get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
+        if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
+            deobf_in_db = bool(physical_entries or logical_entries)
+            if deobf_in_db and physical_entries:
+                if not callable(get_refs_from):
+                    deobf_in_db = False
+                else:
+                    for entry in physical_entries:
+                        src_addr, dst_addr = entry["src"], entry["dst"]
+                        dst_str, dst_off = str(dst_addr), _address_offset(dst_addr)
+                        has_ref = any(
+                            _ref_matches_dst(ex, dst_str, dst_off)
+                            and ((rt := _call(ex, "getReferenceType")) == computed_jump or "COMPUTED_JUMP" in str(rt or ""))
+                            for ex in (get_refs_from(src_addr) or ())
+                        )
+                        if not has_ref:
+                            deobf_in_db = False
+                            break
+            if deobf_in_db and disassemble_targets and can_verify and callable(getattr(api, "disassemble", None)):
+                for prev_rec in existing_op.get("added_refs") or ():
+                    if isinstance(prev_rec, dict) and prev_rec.get("ref_type") == _REC_DISASSEMBLY:
+                        if _call(listing, "getInstructionAt", _address(api, str(prev_rec["from_addr"]))) is None:
+                            deobf_in_db = False
+                            break
+            if deobf_in_db and expand_body and physical_entries:
+                for prev_rec in existing_op.get("added_refs") or ():
+                    if isinstance(prev_rec, dict) and prev_rec.get("ref_type") == _REC_BODY_EXPANSION:
+                        owner_chk = api.getFunctionAt(_address(api, str(prev_rec["from_addr"])))
+                        body_chk = _call(owner_chk, "getBody")
+                        for rng in prev_rec.get("added_ranges") or ():
+                            if isinstance(rng, dict) and rng.get("start") is not None:
+                                if not _call(body_chk, "contains", _address(api, str(rng["start"])), default=False):
+                                    deobf_in_db = False
+                                    break
+                        if not deobf_in_db:
+                            break
+            if deobf_in_db and annotate_logical_edges and logical_entries and callable(getattr(listing, "setComment", None)):
+                eol_chk = _comment_type("eol")
+                has_get_comment = callable(getattr(listing, "getComment", None))
+                mock_comments = getattr(listing, "comments", None)
+                by_src_chk: dict[str, tuple[Any, list[str]]] = {}
+                for entry in logical_entries:
+                    by_src_chk.setdefault(str(entry["src"]), (entry["src"], []))[1].append(str(entry["dst"]))
+                for _src_k, (src_a, tgts) in sorted(by_src_chk.items()):
+                    expected_note = note_prefix + ", ".join(tgts)
+                    if has_get_comment:
+                        cur_comment = _get_comment_text(listing, src_a, eol_chk)
+                    elif isinstance(mock_comments, dict) and (src_off := _address_offset(src_a)) is not None:
+                        cur_comment = mock_comments.get((src_off, str(eol_chk)))
+                    else:
+                        cur_comment = None
+                    if not cur_comment or expected_note not in str(cur_comment).split("\n"):
+                        deobf_in_db = False
+                        break
+            if deobf_in_db:
+                return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
+
         records: list[dict[str, Any]] = []
         skipped_refs = notes_written = 0
         disassembled: list[str] = []
@@ -1376,8 +1525,6 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                 raise
             _invalidate(program_id, mirror=False)
 
-        ref_mgr, listing = program.getReferenceManager(), program.getListing()
-        get_refs_from = getattr(ref_mgr, "getReferencesFrom", None)
         with program_transaction(program, "Apply deobfuscation", persist=_persist_deobf):
             with _suppress_program_events(program):
                 for entry in physical_entries:
@@ -1561,30 +1708,33 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         journal.ensure_no_unresolved_pending(program_id)
         if (existing_op := journal.find_applied_by_plan_hash(program_id, plan_hash)) is not None:
             already_in_db = bool(resolved_patches or resolved_natives)
-            for patch_chk in resolved_patches:
+            final_patch_slices = _compute_final_patch_slices(resolved_patches)
+            for patch_chk, expected_bytes in zip(resolved_patches, final_patch_slices, strict=True):
                 blk_chk = memory.getBlock(patch_chk["start_addr"])
                 if blk_chk is None or not _block_flags(blk_chk)[0]:
                     already_in_db = False
                     break
                 try:
-                    if _read_memory_bytes(api, memory, patch_chk["start_addr"], len(patch_chk["data"])) != patch_chk["data"]:
+                    if _read_memory_bytes(api, memory, patch_chk["start_addr"], len(expected_bytes)) != expected_bytes:
                         already_in_db = False
                         break
                 except Exception:
                     already_in_db = False
                     break
             if already_in_db:
+                final_natives: dict[str, tuple[Any, str]] = {}
                 for nat_chk in resolved_natives:
                     blk_nat = memory.getBlock(nat_chk["fn_addr"])
                     if blk_nat is None or not all(_block_flags(blk_nat)):
                         continue
-                    fn_chk = api.getFunctionAt(nat_chk["fn_addr"])
-                    if fn_chk is None or str(fn_chk.getName()) != nat_chk["clean_name"]:
+                    final_natives[str(nat_chk["fn_addr"])] = (nat_chk["fn_addr"], nat_chk["clean_name"])
+                for fn_addr_chk, expected_name in final_natives.values():
+                    fn_chk = api.getFunctionAt(fn_addr_chk)
+                    if fn_chk is None or str(fn_chk.getName()) != expected_name:
                         already_in_db = False
                         break
             if already_in_db:
                 return {"ok": True, "status": "noop_already_applied", "op_id": existing_op["op_id"], "plan_hash": plan_hash, "generation": current_generation}
-            journal.mark_reverted(program_id, str(existing_op["op_id"]))
 
         memory_patches_recorded: list[dict[str, Any]] = []
         renamed_symbols_recorded: list[dict[str, Any]] = []
@@ -1660,12 +1810,41 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
         journal = get_patch_journal(workspace)
         if (op := journal.get_operation(program_id, clean_op_id)) is None:
             raise ToolInputError("未找到对应的补丁日志记录，请确认 op_id 是否正确")
-        if op.get("reverted"):
+        if op.get("reverted") or op.get("status") == "reverted":
             raise ToolInputError("该补丁记录已回滚，无需重复回滚")
 
         api = workspace.get(program_id)
         program = api.getCurrentProgram()
         memory, listing, ref_mgr, user_source = program.getMemory(), program.getListing(), program.getReferenceManager(), _user_defined_source()
+        validated_memory_patches: list[tuple[Any, bytes]] = []
+        for patch_rec in reversed(op.get("memory_patches") or []):
+            if not isinstance(patch_rec, dict):
+                raise PatchJournalError(f"补丁日志操作记录 memory_patches 结构损坏：program_id={program_id}")
+            raw_addr = patch_rec.get("address")
+            raw_size = patch_rec.get("size")
+            raw_b64 = patch_rec.get("original_b64")
+            if (
+                not isinstance(raw_addr, str)
+                or not raw_addr.strip()
+                or isinstance(raw_size, bool)
+                or not isinstance(raw_size, int)
+                or raw_size <= 0
+                or not isinstance(raw_b64, str)
+                or not raw_b64.strip()
+            ):
+                raise PatchJournalError(f"补丁日志操作记录 memory_patches 字段缺失或无效：program_id={program_id}")
+            try:
+                orig_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+            except Exception as exc:
+                raise PatchJournalError(
+                    f"补丁日志操作记录 original_b64 解码失败：program_id={program_id}"
+                ) from exc
+            if len(orig_bytes) != raw_size:
+                raise PatchJournalError(
+                    f"补丁日志操作记录 original_b64 解码长度与 size 不一致：program_id={program_id}"
+                )
+            validated_memory_patches.append((_address(api, raw_addr.strip()), orig_bytes))
+
         reverted_refs = restored_bytes = reverted_symbols = reverted_notes = restored_bodies = cleared_disassembly = 0
 
         def _persist_revert() -> None:
@@ -1694,9 +1873,7 @@ def register_write_tools(registry: ToolRegistry, workspace: ProgramWorkspace) ->
                                 reverted_refs += 1
                                 break
 
-                for patch_rec in reversed(op.get("memory_patches") or []):
-                    orig_bytes = base64.b64decode(str(patch_rec["original_b64"]))
-                    start_addr = _address(api, str(patch_rec["address"]))
+                for start_addr, orig_bytes in validated_memory_patches:
                     _clear_code_units_range(listing, start_addr, start_addr.add(len(orig_bytes) - 1))
                     memory.setBytes(start_addr, orig_bytes)
                     restored_bytes += len(orig_bytes)

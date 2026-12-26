@@ -8,6 +8,8 @@ unit test mocks).
 
 from __future__ import annotations
 
+import base64
+import binascii
 from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
@@ -21,6 +23,8 @@ from typing import Any
 import uuid
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_HEX_OFFSET_RE = re.compile(r"^(?:0[xX])?[0-9A-Fa-f]+$")
+_SPACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GLOBAL_LOCK = threading.RLock()
 _DISK_JOURNALS: dict[str, PatchJournal] = {}
 _MEMORY_JOURNALS: dict[int, PatchJournal] = {}
@@ -33,6 +37,75 @@ class PatchJournalError(RuntimeError):
 def _sanitize_program_id(program_id: str) -> str:
     cleaned = _SAFE_ID_RE.sub("_", str(program_id).strip())
     return cleaned or "unknown"
+
+
+def _is_valid_journal_address(raw: Any) -> bool:
+    if not isinstance(raw, str) or not (cleaned := raw.strip()):
+        return False
+    for sep in ("::", ":"):
+        if sep in cleaned:
+            space, _, offset = cleaned.rpartition(sep)
+            if not space or not _SPACE_NAME_RE.fullmatch(space):
+                return False
+            cleaned = offset
+            break
+    return bool(cleaned and _HEX_OFFSET_RE.fullmatch(cleaned))
+
+
+def _validate_patch_items(
+    *,
+    added_refs: Any,
+    memory_patches: Any,
+    renamed_symbols: Any,
+    on_invalid: Any,
+) -> None:
+    if added_refs is not None:
+        if not isinstance(added_refs, list) or not all(isinstance(item, dict) for item in added_refs):
+            on_invalid("补丁日志操作记录 added_refs 字段结构无效")
+        for item in added_refs:
+            if not _is_valid_journal_address(item.get("from_addr")) or not _is_valid_journal_address(item.get("to_addr")):
+                on_invalid("补丁日志操作记录 added_refs 包含无效的源地址或目标地址")
+            if item.get("end_addr") is not None and not _is_valid_journal_address(item.get("end_addr")):
+                on_invalid("补丁日志操作记录 added_refs 包含无效的 end_addr")
+            ref_type = item.get("ref_type")
+            if ref_type is not None and (not isinstance(ref_type, str) or not ref_type.strip()):
+                on_invalid("补丁日志操作记录 added_refs 包含无效的 ref_type")
+
+    if memory_patches is not None:
+        if not isinstance(memory_patches, list) or not all(isinstance(item, dict) for item in memory_patches):
+            on_invalid("补丁日志操作记录 memory_patches 字段结构无效")
+        for item in memory_patches:
+            if not _is_valid_journal_address(item.get("address")):
+                on_invalid("补丁日志操作记录 memory_patches 包含无效的 address")
+            size = item.get("size")
+            if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+                on_invalid("补丁日志操作记录 memory_patches 包含无效的 size")
+            raw_b64 = item.get("original_b64")
+            if not isinstance(raw_b64, str) or not raw_b64.strip():
+                on_invalid("补丁日志操作记录 memory_patches 缺少有效的 original_b64")
+            try:
+                decoded = base64.b64decode(raw_b64.strip(), validate=True)
+            except (binascii.Error, ValueError):
+                on_invalid("补丁日志操作记录 memory_patches original_b64 Base64 解码失败")
+                return
+            if len(decoded) != size:
+                on_invalid("补丁日志操作记录 memory_patches original_b64 解码长度与 size 不一致")
+
+    if renamed_symbols is not None:
+        if not isinstance(renamed_symbols, list) or not all(isinstance(item, dict) for item in renamed_symbols):
+            on_invalid("补丁日志操作记录 renamed_symbols 字段结构无效")
+        for item in renamed_symbols:
+            if not _is_valid_journal_address(item.get("address")):
+                on_invalid("补丁日志操作记录 renamed_symbols 包含无效的 address")
+            new_name = item.get("new_name")
+            if not isinstance(new_name, str) or not new_name.strip():
+                on_invalid("补丁日志操作记录 renamed_symbols 缺少有效的 new_name")
+            old_name = item.get("old_name")
+            if old_name is not None and not isinstance(old_name, str):
+                on_invalid("补丁日志操作记录 renamed_symbols old_name 类型无效")
+            created_fn = item.get("created_function")
+            if created_fn is not None and not isinstance(created_fn, bool):
+                on_invalid("补丁日志操作记录 renamed_symbols created_function 类型无效")
 
 
 def resolve_journal_dir(workspace: Any | None) -> Path | None:
@@ -138,7 +211,9 @@ class PatchJournal:
             self._quarantine_copy(path)
             raise PatchJournalError(f"{reason}，已保留隔离副本并拒绝覆盖：program_id={program_id}")
 
-        def _validate_record(rec: Any, expected_op_id: str | None = None) -> tuple[str, dict[str, Any]]:
+        def _validate_record(
+            rec: Any, expected_op_id: str | None = None, *, require_status: bool = False
+        ) -> tuple[str, dict[str, Any]]:
             if not isinstance(rec, dict):
                 _fail_corrupt("补丁日志操作记录项无效")
             assert isinstance(rec, dict)
@@ -153,30 +228,34 @@ class PatchJournal:
             if not isinstance(action, str) or not action.strip() or not isinstance(plan_hash, str) or not plan_hash.strip():
                 _fail_corrupt("补丁日志操作记录缺少有效的 action 或 plan_hash")
             status = rec.get("status")
+            if require_status and status is None:
+                _fail_corrupt("版本化补丁日志操作记录缺少必填的 status 字段")
             if status is not None and status not in {"pending", "applied", "reverted"}:
                 _fail_corrupt("补丁日志操作记录 status 字段无效")
             reverted = rec.get("reverted")
             if reverted is not None and not isinstance(reverted, bool):
                 _fail_corrupt("补丁日志操作记录 reverted 字段无效")
-            for list_field in ("added_refs", "memory_patches", "renamed_symbols"):
-                val = rec.get(list_field)
-                if val is not None and (not isinstance(val, list) or not all(isinstance(item, dict) for item in val)):
-                    _fail_corrupt(f"补丁日志操作记录 {list_field} 字段结构无效")
+            if (status == "reverted" and reverted is False) or (reverted is True and status in {"pending", "applied"}):
+                _fail_corrupt("补丁日志操作记录 status 与 reverted 状态冲突")
+            _validate_patch_items(
+                added_refs=rec.get("added_refs"),
+                memory_patches=rec.get("memory_patches"),
+                renamed_symbols=rec.get("renamed_symbols"),
+                on_invalid=_fail_corrupt,
+            )
             return op_id, dict(rec)
 
         is_versioned_envelope = any(k in raw for k in ("version", "operations", "program_id"))
         if is_versioned_envelope:
-            if "version" in raw:
-                ver = raw.get("version")
-                if isinstance(ver, bool) or not isinstance(ver, int) or ver != 1:
-                    _fail_corrupt("补丁日志 version 字段不受支持或格式无效")
+            ver = raw.get("version")
+            if "version" not in raw or isinstance(ver, bool) or not isinstance(ver, int) or ver != 1:
+                _fail_corrupt("补丁日志 version 字段缺失、不受支持或格式无效")
             unknown_keys = set(raw) - {"version", "program_id", "operations"}
             if unknown_keys:
                 _fail_corrupt("补丁日志包含未知的顶层字段")
-            if "program_id" in raw:
-                raw_pid = raw.get("program_id")
-                if not isinstance(raw_pid, str) or not raw_pid.strip() or raw_pid != program_id:
-                    _fail_corrupt("补丁日志 program_id 与目标程序不匹配")
+            raw_pid = raw.get("program_id")
+            if "program_id" not in raw or not isinstance(raw_pid, str) or not raw_pid.strip() or raw_pid != program_id:
+                _fail_corrupt("版本化补丁日志缺少有效的 program_id 或与目标程序不匹配")
             if "operations" not in raw:
                 _fail_corrupt("版本化补丁日志缺少 operations 字段")
             records = raw.get("operations")
@@ -186,12 +265,12 @@ class PatchJournal:
                     key_str = str(k)
                     if not key_str.strip():
                         _fail_corrupt("补丁日志操作记录键为空")
-                    _, clean_rec = _validate_record(v, expected_op_id=key_str)
+                    _, clean_rec = _validate_record(v, expected_op_id=key_str, require_status=True)
                     parsed[key_str] = clean_rec
                 return parsed
             if isinstance(records, list):
                 for item in records:
-                    op_id, clean_rec = _validate_record(item)
+                    op_id, clean_rec = _validate_record(item, require_status=True)
                     if op_id in parsed:
                         _fail_corrupt("补丁日志 operations 列表包含重复的 op_id")
                     parsed[op_id] = clean_rec
@@ -253,6 +332,19 @@ class PatchJournal:
 
         if status not in {"pending", "applied"}:
             raise ValueError(f"Unsupported patch operation status: {status!r}")
+        norm_refs = [dict(item) for item in (added_refs or [])]
+        norm_patches = [dict(item) for item in (memory_patches or [])]
+        norm_symbols = [dict(item) for item in (renamed_symbols or [])]
+
+        def _raise_invalid(reason: str) -> None:
+            raise PatchJournalError(f"{reason}：program_id={program_id}")
+
+        _validate_patch_items(
+            added_refs=norm_refs,
+            memory_patches=norm_patches,
+            renamed_symbols=norm_symbols,
+            on_invalid=_raise_invalid,
+        )
         resolved_op_id = op_id or uuid.uuid4().hex
         record: dict[str, Any] = {
             "op_id": resolved_op_id,
@@ -262,9 +354,9 @@ class PatchJournal:
             "created_at": _utc_now_iso(),
             "generation_before": int(generation_before),
             "generation_after": int(generation_after),
-            "added_refs": [dict(item) for item in (added_refs or [])],
-            "memory_patches": [dict(item) for item in (memory_patches or [])],
-            "renamed_symbols": [dict(item) for item in (renamed_symbols or [])],
+            "added_refs": norm_refs,
+            "memory_patches": norm_patches,
+            "renamed_symbols": norm_symbols,
             "reverted": False,
         }
         with self._lock:
@@ -364,14 +456,24 @@ class PatchJournal:
             return None
         with self._lock:
             records = self._load_locked(program_id)
-            for rec in records.values():
+            matches = [
+                dict(rec)
+                for rec in records.values()
                 if (
                     rec.get("plan_hash") == plan_hash
                     and not rec.get("reverted", False)
                     and rec.get("status", "applied") == "applied"
-                ):
-                    return dict(rec)
-        return None
+                )
+            ]
+        if not matches:
+            return None
+        matches.sort(
+            key=lambda r: (
+                str(r.get("applied_at") or r.get("created_at") or ""),
+                str(r.get("op_id") or ""),
+            )
+        )
+        return matches[-1]
 
     def mark_reverted(self, program_id: str, op_id: str) -> dict[str, Any] | None:
         """Mark ``op_id`` as reverted and persist the updated journal."""

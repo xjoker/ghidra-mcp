@@ -315,7 +315,7 @@ async def _read_program_bytes_and_arch_async(
     program_locks: Any | None = None,
     program_guard: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str | None]:
-    from ..server import _on_worker, _run_off_default_pool
+    from ..server import _on_worker, _run_off_default_pool, _submit_off_default_pool
 
     if workspace is None:
         raise ToolInputError("当前未绑定 Ghidra workspace，无法按 program_id 自动读取字节；请直接传入 code_hex 与 arch")
@@ -377,14 +377,29 @@ async def _read_program_bytes_and_arch_async(
 
     if eff_locks is not None and callable(acq := getattr(eff_locks, "acquire_read_async", None)) and callable(rel := getattr(eff_locks, "release_read", None)):
         await acq(pid)
+        if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
+            try:
+                future = sub(_jvm_fetch)
+            except BaseException:
+                rel(pid)
+                raise
+            future.add_done_callback(lambda _f: rel(pid))
+            return await asyncio.wrap_future(future)
+        if eff_exec is not None and callable(run_async_exec := getattr(eff_exec, "run", None)):
+            try:
+                exec_task = asyncio.ensure_future(run_async_exec(_jvm_fetch))
+            except BaseException:
+                rel(pid)
+                raise
+            exec_task.add_done_callback(lambda _t: rel(pid))
+            return await asyncio.shield(exec_task)
         try:
-            if eff_exec is not None and callable(run_async_exec := getattr(eff_exec, "run", None)):
-                return await run_async_exec(_jvm_fetch)
-            if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
-                return await asyncio.wrap_future(sub(_jvm_fetch))
-            return await _run_off_default_pool(eff_ctrl, _on_worker(_jvm_fetch))
-        finally:
+            fallback_future = _submit_off_default_pool(eff_ctrl, _on_worker(_jvm_fetch))
+        except BaseException:
             rel(pid)
+            raise
+        fallback_future.add_done_callback(lambda _f: rel(pid))
+        return await asyncio.wrap_future(fallback_future)
 
     def _sync_fallback() -> tuple[str, str, str | None]:
         lock_ctx = (

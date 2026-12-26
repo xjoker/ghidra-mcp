@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -1920,19 +1921,37 @@ def register_analysis_tools(registry: ToolRegistry, workspace: ProgramWorkspace)
         return isinstance(resolved, str) and resolved not in explicitly_closed
 
     def _is_read_lock_held(*pids: str) -> bool:
-        locks = getattr(workspace, "locks", None) or getattr(workspace, "_locks", None)
-        tls_fn = getattr(locks, "_thread_lock_state", None)
-        if not callable(tls_fn):
-            return False
-        try:
-            reads, writes, delegated = tls_fn()
-        except Exception:
-            return False
-        for pid in pids:
-            if not pid:
+        lock_sources: list[Any] = [
+            getattr(workspace, "_eviction_program_locks", None),
+            getattr(workspace, "_program_locks", None),
+            getattr(workspace, "program_locks", None),
+            getattr(workspace, "locks", None),
+            getattr(workspace, "_locks", None),
+        ]
+        if (srv_mod := sys.modules.get("ghidra_mcp.server")) is not None and callable(
+            cur_locks_fn := getattr(srv_mod, "current_program_locks", None)
+        ):
+            try:
+                lock_sources.append(cur_locks_fn())
+            except Exception:
+                pass
+        seen_ids: set[int] = set()
+        for locks in lock_sources:
+            if locks is None or id(locks) in seen_ids:
                 continue
-            if writes.get(pid, 0) == 0 and (reads.get(pid, 0) > 0 or delegated.get(pid) == "read"):
-                return True
+            seen_ids.add(id(locks))
+            tls_fn = getattr(locks, "_thread_lock_state", None)
+            if not callable(tls_fn):
+                continue
+            try:
+                reads, writes, delegated = tls_fn()
+            except Exception:
+                continue
+            for pid in pids:
+                if not pid:
+                    continue
+                if writes.get(pid, 0) == 0 and (reads.get(pid, 0) > 0 or delegated.get(pid) == "read"):
+                    return True
         return False
 
     def decompile_function(

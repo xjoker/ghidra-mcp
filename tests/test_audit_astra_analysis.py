@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from ghidra_mcp import const_prop, memory_cache, ollvm_radar
+from ghidra_mcp import const_prop, memory_cache, ollvm_radar, runtime as runtime_mod
 from ghidra_mcp.concurrency import ProgramLocks
 from ghidra_mcp.memory_cache import MappedBlockMeta, MemoryMirror, compile_hex_pattern, search_bytes_in_mirror
 from ghidra_mcp.ollvm_strip import BasicBlockNode, InstructionNode, strip_ollvm_cfg
@@ -25,6 +26,7 @@ from ghidra_mcp.pcode_emulator import (
     emulate_function_bounded,
 )
 from ghidra_mcp.registry import ToolRegistry
+from ghidra_mcp.runtime import GhidraRuntime, ProgramWorkspace
 from ghidra_mcp.seed_catalog import SeedCatalog, SeedFunction, save_seed_catalog
 from ghidra_mcp.tools import analysis, inspection, listing
 from ghidra_mcp.tools.navigation import ToolInputError
@@ -1103,7 +1105,7 @@ def test_h8_h7_and_fast_call_graph_compile_and_execute_real_java_sequences(tmp_p
 
 
 def test_h2_decompile_auto_recovery_requests_write_lock_and_never_materializes_under_read_lock(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     locks = ProgramLocks(default_sync_timeout=1.0)
     catalog_obj = SeedCatalog(
@@ -1115,102 +1117,198 @@ def test_h2_decompile_auto_recovery_requests_write_lock_and_never_materializes_u
         file_size=4096,
         file_mtime_ns=0,
     )
-    save_seed_catalog(catalog_obj, tmp_path / "p1.mcp_seeds.json")
 
-    class _Addr:
-        def __init__(self, off: int) -> None:
-            self._off = off
+    install_dir = tmp_path / "ghidra_install"
+    props = install_dir / "Ghidra" / "application.properties"
+    props.parent.mkdir(parents=True, exist_ok=True)
+    props.write_text("application.version=12.2\n", encoding="utf-8")
 
-        def getOffset(self) -> int:
-            return self._off
+    project_dir = tmp_path / "projects"
+    binary = tmp_path / "sample.bin"
+    binary.write_bytes(b"\x7fELF" + b"\x00" * 60)
 
-        def getNewAddress(self, off: int) -> _Addr:
-            return _Addr(off)
+    class _FakeFnObj:
+        def __init__(self, name: str, ep: str) -> None:
+            self._name, self._ep = name, ep
 
-        def __str__(self) -> str:
-            return f"0x{self._off:x}"
+        def getName(self) -> str:
+            return self._name
 
-    class _Block:
-        def isExecute(self) -> bool:
-            return True
+        def getEntryPoint(self) -> str:
+            return self._ep
 
-        def isInitialized(self) -> bool:
-            return True
-
-    class _Mem:
-        def getBlock(self, _addr: Any) -> _Block:
-            return _Block()
-
-    class _Prog:
-        def getMemory(self) -> _Mem:
-            return _Mem()
-
-        def getListing(self) -> None:
-            return None
-
-    class _Api:
+    class _FakeFnMgr:
         def __init__(self) -> None:
-            self._prog = _Prog()
+            self.functions: dict[str, _FakeFnObj] = {}
 
-        def getCurrentProgram(self) -> _Prog:
+        def getFunctionContaining(self, addr: Any) -> _FakeFnObj | None:
+            s = str(addr)
+            if s in self.functions:
+                return self.functions[s]
+            try:
+                va = int(s, 16)
+            except ValueError:
+                return None
+            return self.functions.get("0x401000") if 0x401000 <= va < 0x401040 else None
+
+        def getFunctionAt(self, addr: Any) -> _FakeFnObj | None:
+            return self.functions.get(str(addr))
+
+    class _FakeProg:
+        def __init__(self) -> None:
+            self.fm = _FakeFnMgr()
+            self.transactions: list[str] = []
+
+        def getFunctionManager(self) -> _FakeFnMgr:
+            return self.fm
+
+        def getListing(self) -> Any:
+            return SimpleNamespace(getDefinedDataContaining=lambda _a: None, getInstructions=lambda *_a: iter(()))
+
+        def getMemory(self) -> Any:
+            blk = SimpleNamespace(isExecute=lambda: True, isInitialized=lambda: True)
+            return SimpleNamespace(getBlock=lambda _a: blk, getBlocks=lambda: [blk])
+
+        def getOptions(self, _name: str) -> Any:
+            return SimpleNamespace(getString=lambda k, d=None: "fast" if k == "analysis_profile" else d)
+
+        def startTransaction(self, desc: str) -> int:
+            self.transactions.append(desc)
+            return len(self.transactions)
+
+        def endTransaction(self, _tx: int, _commit: bool) -> None:
+            pass
+
+        def save(self, _c: str, _m: Any) -> None:
+            pass
+
+    class _FakeApi:
+        def __init__(self, prog: _FakeProg) -> None:
+            self._prog = prog
+
+        def getCurrentProgram(self) -> _FakeProg:
             return self._prog
 
-        def toAddr(self, s: str) -> _Addr:
-            return _Addr(int(str(s), 16))
+        def toAddr(self, val: Any) -> str:
+            v = int(val) if isinstance(val, int) else int(str(val), 16)
+            return f"0x{v:x}"
 
-        def getFunctionContaining(self, _a: Any) -> None:
-            return None
+        def getMemoryBlock(self, _addr: Any) -> Any:
+            return SimpleNamespace(isExecute=lambda: True, isInitialized=lambda: True)
 
-    class _RestorableWorkspace:
-        def __init__(self) -> None:
-            self.locks = locks
-            self.is_open = False
-            self._explicitly_closed: set[str] = set()
-            self._materialized_seed_entries: dict[str, set[int]] = {}
-            self.materialize_calls = 0
-            self._api = _Api()
+        def getFunctionContaining(self, addr: Any) -> _FakeFnObj | None:
+            return self._prog.fm.getFunctionContaining(addr)
 
-        def contains(self, pid: str) -> bool:
-            return self.is_open and pid == "p1"
+    class _FakePyGhidra:
+        def __init__(self, prog: _FakeProg) -> None:
+            self._prog = prog
 
-        def resolve_program_id(self, pid: str, include_restorable: bool = False) -> str:
-            if pid == "p1" and (self.is_open or include_restorable):
-                return "p1"
-            raise RuntimeError("not found")
+        def start(self, *, install_dir: Path) -> Path:
+            return install_dir
 
-        def load_seed_catalog(self, _pid: str) -> SeedCatalog:
-            return catalog_obj
+        def task_monitor(self) -> object:
+            return object()
 
-        def needs_seed_materialization(self, pid: str, _address: str | None = None) -> bool:
-            # Mirrors real ProgramWorkspace: raises/returns False when evicted (not open yet),
-            # returns True AFTER auto-reopen!
-            if not self.is_open or pid != "p1":
-                raise RuntimeError("not currently open")
+        @contextmanager
+        def _program_context_factory(self, _binary_path: Path | None = None, **kwargs: Any) -> Any:
+            loc = kwargs.get("project_location")
+            pname = kwargs.get("project_name")
+            if loc is not None and pname is not None:
+                pdir = Path(loc)
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / f"{pname}.gpr").write_text("", encoding="utf-8")
+                (pdir / f"{pname}.rep").mkdir(parents=True, exist_ok=True)
+            yield _FakeApi(self._prog)
+
+        @contextmanager
+        def _existing_project_context_factory(self, **_kwargs: Any) -> Any:
+            yield _FakeApi(self._prog)
+
+    fake_prog = _FakeProg()
+    materialize_calls = 0
+
+    def _fake_materialize(prog: _FakeProg, entry_addr: str) -> _FakeFnObj:
+        nonlocal materialize_calls
+        materialize_calls += 1
+        fn = _FakeFnObj("seed_fn", str(entry_addr))
+        prog.fm.functions[str(entry_addr)] = fn
+        return fn
+
+    class _FakeDecompiler:
+        def openProgram(self, _p: object) -> bool:
             return True
 
-        def get(self, pid: str) -> _Api:
-            assert pid == "p1"
-            self.is_open = True  # Simulates _try_auto_reopen!
-            return self._api
+        def decompileFunction(self, *_a: object) -> Any:
+            return SimpleNamespace(
+                decompileCompleted=lambda: True,
+                getDecompiledFunction=lambda: SimpleNamespace(getC=lambda: "int seed_fn(void) { return 7; }"),
+            )
 
-        def materialize_seed_function(self, _pid: str, _addr_int: int) -> Any:
-            self.materialize_calls += 1
-            raise AssertionError("materialize_seed_function MUST NOT run inside a read lock")
+        def getLastMessage(self) -> str:
+            return ""
 
-    ws = _RestorableWorkspace()
+        def dispose(self) -> None:
+            pass
+
+    monkeypatch.setattr(runtime_mod, "_run_materialize_commands", _fake_materialize)
+    monkeypatch.setattr(analysis, "_new_decompiler", _FakeDecompiler)
+
+    # Real ProgramWorkspace stores ProgramLocks on self._eviction_program_locks (NOT self.locks)!
+    workspace = ProgramWorkspace(
+        GhidraRuntime(install_dir=install_dir, pyghidra_module=_FakePyGhidra(fake_prog)),
+        project_location=project_dir,
+        input_root=tmp_path,
+        program_locks=locks,
+    )
+    assert getattr(workspace, "_eviction_program_locks") is locks
+    assert not hasattr(workspace, "locks")
+
     reg = ToolRegistry()
-    analysis.register_analysis_tools(reg, ws)  # type: ignore[arg-type]
+    analysis.register_analysis_tools(reg, workspace)
     decomp = {t.name: t.handler for t in reg.enabled_tools()}["decompile_function"]
     req_write = getattr(decomp, "_requires_write_lock")
 
-    # 1) Before auto-reopen (ws.is_open is False), _requires_write_lock MUST return True!
-    assert req_write({"program_id": "p1", "address": "0x401010"}) is True
+    try:
+        pid = workspace.open_program(binary, analyze=False).program_id
+        # Persist seed catalog into the real project .rep directory
+        with workspace._lock:
+            rec = workspace._programs[pid]
+            rep_dir = Path(rec.project_key[0]) / f"{rec.project_key[1]}.rep"
+        save_seed_catalog(catalog_obj, rep_dir / ".mcp_seeds.json")
 
-    # 2) Defense-in-depth: if invoked while holding a read lock, auto-reopen MUST NOT materialize!
-    with locks.hold_read("p1"):
-        with pytest.raises(ToolInputError, match="只读并发锁"):
-            decomp("p1", "0x401010", auto_synthesize=False)
-    assert ws.materialize_calls == 0
+        # Simulate real idle/LRU eviction (workspace.close(pid, evict=True))
+        workspace.close(pid, evict=True)
+        assert workspace.contains(pid) is False
+        assert workspace.resolve_program_id(pid, include_restorable=True) == pid
+
+        # 1) Before auto-reopen, _requires_write_lock MUST return True!
+        assert req_write({"program_id": pid, "address": "0x401010"}) is True
+
+        # 2) Under a real ProgramLocks read lock (both hold_read and delegated_turn(is_read=True)),
+        #    auto-reopen MUST NOT materialize or start any ProgramDB transaction!
+        with locks.hold_read(pid):
+            with pytest.raises(ToolInputError, match="只读并发锁"):
+                decomp(pid, "0x401010", auto_synthesize=False)
+        assert materialize_calls == 0
+        assert fake_prog.transactions == []
+
+        # Evict again and verify worker-thread delegated read turn is also blocked
+        workspace.close(pid, evict=True)
+        assert workspace.contains(pid) is False
+        with locks.delegated_turn(pid, is_read=True):
+            with pytest.raises(ToolInputError, match="只读并发锁"):
+                decomp(pid, "0x401010", auto_synthesize=False)
+        assert materialize_calls == 0
+        assert fake_prog.transactions == []
+
+        # 3) Evict once more and call under a real write lock -> auto-reopens, materializes cleanly, and decompiles!
+        workspace.close(pid, evict=True)
+        with locks.hold(pid):
+            out = decomp(pid, "0x401010", resolve_objc=False)
+        assert materialize_calls == 1
+        assert "return 7;" in out["c"]
+    finally:
+        workspace.close_all()
 
 
 def test_medium_decompile_indirect_branch_warning_ignores_jumptable_text_and_scans_past_20k(

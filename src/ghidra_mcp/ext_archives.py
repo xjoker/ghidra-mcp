@@ -280,7 +280,7 @@ def _parse_ar_entries(stream: BinaryIO) -> list[tuple[str, int, int]]:
     out: list[tuple[str, int, int]] = []
     while hdr := stream.read(60):
         if len(out) >= MAX_ARCHIVE_MEMBERS:
-            raise ArchiveError(f"deb/ar 成员数量超过上限 {MAX_ARCHIVE_MEMBERS}")
+            raise ArchiveError("deb/ar 成员数量超过上限")
         if len(hdr) < 60 or hdr[58:60] != b"`\n":
             raise ArchiveError("deb/ar 成员头损坏")
         try:

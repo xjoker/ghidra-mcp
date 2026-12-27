@@ -97,9 +97,7 @@ def open_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo | str) -> Any:
 
     member = archive.getinfo(info) if isinstance(info, str) else info
     if member.compress_type not in _ALLOWED_COMPRESS_TYPES:
-        raise ArchiveError(
-            f"不支持的压缩方式（{member.compress_type}）：{member.filename}"
-        )
+        raise ArchiveError("不支持的压缩方式")
     return archive.open(member)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import nullcontext
 import difflib
 import importlib
 import inspect
@@ -523,7 +524,74 @@ def build_facade_registry(
             if "count" not in params and "limit" in params:
                 call_kwargs.setdefault("limit", call_kwargs.pop("count"))
 
-    def _resolve_yara_target_path(program_id: str, store: Any | None) -> Path | None:
+    _YARA_RULES_MAX_BYTES = 1024 * 1024
+
+    async def _run_workspace_read_async(pid: str, fn: Callable[[], Any]) -> Any:
+        from .server import current_ghidra_executor, current_program_locks
+
+        eff_locks = (
+            getattr(workspace, "_program_locks", None)
+            or getattr(workspace, "_eviction_program_locks", None)
+            or getattr(runner, "_locks", None)
+            or current_program_locks()
+        )
+        eff_exec = (
+            getattr(workspace, "_tool_executor", None)
+            or getattr(runner, "_executor", None)
+            or current_ghidra_executor()
+        )
+
+        def _guarded() -> Any:
+            delegated = (
+                eff_locks.delegated_turn(pid, is_read=True)
+                if (eff_locks is not None and hasattr(eff_locks, "delegated_turn"))
+                else nullcontext()
+            )
+            with delegated:
+                return fn()
+
+        if eff_locks is not None and callable(acq := getattr(eff_locks, "acquire_read_async", None)) and callable(rel := getattr(eff_locks, "release_read", None)):
+            await acq(pid)
+            if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
+                try:
+                    future = sub(_guarded)
+                except BaseException:
+                    rel(pid)
+                    raise
+                future.add_done_callback(lambda _f: rel(pid))
+                return await asyncio.wrap_future(future)
+            try:
+                return await asyncio.to_thread(_guarded)
+            finally:
+                rel(pid)
+        if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
+            return await asyncio.wrap_future(sub(_guarded))
+        return await asyncio.to_thread(_guarded)
+
+    def _is_path_within_allowed_roots(candidate: Path, store: Any | None) -> bool:
+        try:
+            resolved_cand = candidate.resolve()
+        except OSError:
+            return False
+        has_root_config = (store is not None and hasattr(store, "root")) or (
+            workspace is not None and hasattr(workspace, "input_root")
+        )
+        roots: list[Path] = []
+        if store is not None and (store_root := getattr(store, "root", None)) is not None:
+            try:
+                roots.append(Path(store_root).resolve())
+            except OSError:
+                pass
+        if workspace is not None and (in_root := getattr(workspace, "input_root", None)) is not None:
+            try:
+                roots.append(Path(in_root).resolve())
+            except OSError:
+                pass
+        if not roots:
+            return not has_root_config
+        return any(resolved_cand.is_relative_to(r) for r in roots)
+
+    async def _resolve_yara_target_path(program_id: str, store: Any | None) -> Path | None:
         if workspace is None:
             return None
         if callable(source_of := getattr(workspace, "source_of", None)) and store is not None:
@@ -535,26 +603,98 @@ def build_facade_registry(
             except Exception:
                 pass
         if callable(get_fn := getattr(workspace, "get", None)):
+            def _read_exec_path() -> str | None:
+                exec_path = get_fn(program_id).getCurrentProgram().getExecutablePath()
+                return str(exec_path) if exec_path else None
+
             try:
-                if (exec_path := get_fn(program_id).getCurrentProgram().getExecutablePath()) and (p := Path(str(exec_path))).is_file():
-                    return p
+                exec_path_str = await _run_workspace_read_async(program_id, _read_exec_path)
+                if exec_path_str:
+                    cand = Path(exec_path_str).resolve()
+                    if cand.is_file() and _is_path_within_allowed_roots(cand, store):
+                        return cand
             except Exception:
                 pass
         return None
 
-    def _enrich_immediate_payload(result: Any, pid: str | None) -> Any:
+    def _enrich_immediate_payload_sync(result: Any, pid: str | None) -> Any:
         if not isinstance(result, dict) or not pid or workspace is None or not isinstance(result.get("matches"), list) or not result["matches"]:
             return result
         enriched = enrich_immediate_search_result(result, workspace, pid)
         needs_api = any(isinstance(i, dict) and (i.get("function") is None or i.get("entry_point") is None) for i in enriched.get("matches", []))
         if needs_api and not any(callable(getattr(workspace, a, None)) and getattr(workspace, a)(pid) for a in ("is_analyzing", "is_program_busy")):
             if callable(get_fn := getattr(workspace, "get", None)):
+                from .server import current_ghidra_executor, current_program_locks
+
+                eff_locks = (
+                    getattr(workspace, "_program_locks", None)
+                    or getattr(workspace, "_eviction_program_locks", None)
+                    or getattr(runner, "_locks", None)
+                    or current_program_locks()
+                )
+                eff_exec = (
+                    getattr(workspace, "_tool_executor", None)
+                    or getattr(runner, "_executor", None)
+                    or current_ghidra_executor()
+                )
+                reuse_read = eff_locks is not None and (
+                    (callable(has_turn := getattr(eff_locks, "has_current_thread_turn", None)) and bool(has_turn(pid, is_read=True)))
+                    or (callable(can_reuse := getattr(eff_locks, "can_reuse_delegated_turn", None)) and bool(can_reuse(pid, is_read=True)))
+                )
+                lock_ctx = (
+                    nullcontext()
+                    if (eff_locks is None or reuse_read or not callable(hold_read := getattr(eff_locks, "hold_read", None)))
+                    else hold_read(pid)
+                )
+
+                def _enrich_with_api() -> Any:
+                    delegated = (
+                        eff_locks.delegated_turn(pid, is_read=True)
+                        if (eff_locks is not None and not reuse_read and hasattr(eff_locks, "delegated_turn"))
+                        else nullcontext()
+                    )
+                    with delegated:
+                        if any(callable(getattr(workspace, a, None)) and getattr(workspace, a)(pid) for a in ("is_analyzing", "is_program_busy")):
+                            return enriched
+                        api = get_fn(pid)
+                        if api is None:
+                            return enriched
+                        return enrich_immediate_search_result(enriched, workspace, pid, api=api)
+
                 try:
-                    api = get_fn(pid)
+                    with lock_ctx:
+                        if eff_exec is not None and not (callable(iw := getattr(eff_exec, "in_worker_thread", None)) and iw()):
+                            if callable(run_sync := getattr(eff_exec, "run_sync", None)):
+                                enriched = run_sync(_enrich_with_api)
+                            elif callable(sub := getattr(eff_exec, "submit", None)):
+                                enriched = sub(_enrich_with_api).result()
+                            else:
+                                enriched = _enrich_with_api()
+                        else:
+                            enriched = _enrich_with_api()
                 except Exception:
-                    api = None
-                if api is not None:
-                    enriched = enrich_immediate_search_result(enriched, workspace, pid, api=api)
+                    pass
+        return enriched
+
+    async def _enrich_immediate_payload(result: Any, pid: str | None) -> Any:
+        if not isinstance(result, dict) or not pid or workspace is None or not isinstance(result.get("matches"), list) or not result["matches"]:
+            return result
+        enriched = enrich_immediate_search_result(result, workspace, pid)
+        needs_api = any(isinstance(i, dict) and (i.get("function") is None or i.get("entry_point") is None) for i in enriched.get("matches", []))
+        if needs_api and not any(callable(getattr(workspace, a, None)) and getattr(workspace, a)(pid) for a in ("is_analyzing", "is_program_busy")):
+            if callable(get_fn := getattr(workspace, "get", None)):
+                def _enrich_with_api() -> Any:
+                    if any(callable(getattr(workspace, a, None)) and getattr(workspace, a)(pid) for a in ("is_analyzing", "is_program_busy")):
+                        return enriched
+                    api = get_fn(pid)
+                    if api is None:
+                        return enriched
+                    return enrich_immediate_search_result(enriched, workspace, pid, api=api)
+
+                try:
+                    enriched = await _run_workspace_read_async(pid, _enrich_with_api)
+                except Exception:
+                    pass
         return enriched
 
     async def _dispatch_plugin_tool(
@@ -912,10 +1052,23 @@ def build_facade_registry(
                 if rules_text is None and yara_file_id is not None:
                     if store is None:
                         raise ToolInputError("当前会话不支持通过 yara_file_id 读取规则，请直接传入 yara_rules")
-                    rules_text = store.blob_path(_maybe_resolve_file_id(yara_file_id) or yara_file_id).read_text(encoding="utf-8")
+                    rules_path = Path(store.blob_path(_maybe_resolve_file_id(yara_file_id) or yara_file_id))
+
+                    def _read_yara_rules(p: Path) -> str:
+                        size = p.stat().st_size
+                        if size > _YARA_RULES_MAX_BYTES:
+                            raise ToolInputError(f"YARA 规则文件过大（超过 {_YARA_RULES_MAX_BYTES} 字节上限）")
+                        return p.read_text(encoding="utf-8")
+
+                    try:
+                        rules_text = await asyncio.to_thread(_read_yara_rules, rules_path)
+                    except ToolInputError:
+                        raise
+                    except (UnicodeDecodeError, OSError) as exc:
+                        raise ToolInputError("无法读取 YARA 规则文件（非有效 UTF-8 文本或文件不可读）") from exc
                 if not rules_text:
                     raise ToolInputError("engine='yara' 必须提供 yara_rules 或 yara_file_id")
-                if (src_path := _resolve_yara_target_path(resolved_pid, store)) is None:
+                if (src_path := await _resolve_yara_target_path(resolved_pid, store)) is None:
                     raise ToolInputError("当前程序未保留磁盘源文件，无法运行 yara 扫描")
                 try:
                     return await asyncio.to_thread(yara_engine.scan_path_with_yara, src_path, rules_text, max_matches=max(1, min(int(eff_limit), 500)))
@@ -1019,9 +1172,21 @@ def build_facade_registry(
                 raise ToolInputError("inspect(kind='binary') 必须提供 program_id")
             resolved_pid = _maybe_resolve_program_id(program_id) or program_id
             fmt = ""
-            if workspace is not None:
+            if internal_registry.get("program_info") is not None:
                 try:
-                    fmt = str(workspace.get(resolved_pid).getCurrentProgram().getExecutableFormat() or "").lower()
+                    pinfo = await runner.run_async("program_info", {"program_id": resolved_pid})
+                    if isinstance(pinfo, Mapping):
+                        fmt = str(pinfo.get("executable_format") or pinfo.get("format") or "").lower()
+                except Exception:
+                    fmt = ""
+            elif workspace is not None:
+                try:
+                    fmt = str(
+                        await _run_workspace_read_async(
+                            resolved_pid,
+                            lambda: workspace.get(resolved_pid).getCurrentProgram().getExecutableFormat() or "",
+                        )
+                    ).lower()
                 except Exception:
                     fmt = ""
             if "portable executable" in fmt or fmt == "pe":
@@ -1199,7 +1364,7 @@ def build_facade_registry(
         del focus
         result = await runner.run_async(internal_name, call_kwargs)
         if internal_name in {"memory_search_immediate", "memory_search_constant"}:
-            return _enrich_immediate_payload(result, call_kwargs.get("program_id"))
+            return await _enrich_immediate_payload(result, call_kwargs.get("program_id"))
         if internal_name == "memory_search" and mem_offset > 0 and isinstance(result, dict) and isinstance(all_m := result.get("matches"), list):
             eff_limit = int(call_kwargs["max_results"]) - mem_offset
             next_start = all_m[mem_offset + eff_limit] if len(all_m) > mem_offset + eff_limit else result.get("next_address")
@@ -1282,7 +1447,7 @@ def build_facade_registry(
                 call_kw = dict(sig.bind(*args, **kw).arguments) if args else dict(kw)
                 _resolve_id_kwargs(call_kw)
                 res = runner.run_sync(tool_name, call_kw)
-                return _enrich_immediate_payload(res, call_kw.get("program_id")) if tool_name == "memory_search_immediate" else res
+                return _enrich_immediate_payload_sync(res, call_kw.get("program_id")) if tool_name == "memory_search_immediate" else res
 
             _proxy.__name__ = tool_name
             return _proxy

@@ -1,4 +1,5 @@
 """程序会话生命周期工具。"""
+from contextlib import nullcontext, suppress
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Callable, Literal
@@ -6,10 +7,11 @@ from typing import Any, Callable, Literal
 from mcp.types import ToolAnnotations
 
 from .. import analyzers, archives, dyld, ipa
+from ..analysis_jobs import AnalysisJobBusyError, ProgramBusyError
 from ..files import FileStoreError, FileTransfer, StoredFile, parse_file_id
 from ..macho import MachoError, read_fat_slices, select_slice
 from ..registry import ToolDefinition, ToolRegistry
-from ..runtime import RAW_BINARY_LOADER, ImportOptions, ProgramWorkspace
+from ..runtime import RAW_BINARY_LOADER, ImportOptions, ProgramWorkspace, WorkspaceError
 from .navigation import ToolInputError
 
 _HEX_ADDRESS = re.compile(r"(?:0x)?([0-9a-f]{1,16})")
@@ -211,24 +213,57 @@ def register_program_tools(
                     f"profile={active_profile}），无法满足请求的 analysis_profile={analysis_profile}；请先用 analysis_status 等待完成，或用 analysis_cancel 取消后再发起新分析"
                 )
             return {**result, "analysis_job_id": active["analysis_job_id"], "status": active["status"], "analysis_profile": active_profile}
-        recorded = workspace.analysis_state(program_id)["analysis_profile"]
-        if analyzers.covers(recorded, analysis_profile):
-            return {**result, "analysis_job_id": None, "status": "already_analyzed", "analysis_profile": recorded}
-        api = gfn(program_id) if callable(gfn := getattr(workspace, "get", None)) else None
-        cp = gp() if api is not None and callable(gp := getattr(api, "getCurrentProgram", None)) else None
-        traits = analyzers.detect_program_traits(cp) if cp is not None else None
-        known: list[str] | None = None
-        if callable(nf := getattr(workspace, "analyzer_names", None)):
-            try:
-                known = list(nf(program_id)) or None
-            except Exception:
-                known = None
+        from ..server import current_program_locks
+
+        locks = (
+            getattr(workspace, "_program_locks", None)
+            or getattr(workspace, "_eviction_program_locks", None)
+            or current_program_locks()
+        )
+        reuse_read = locks is not None and (
+            (callable(has_turn := getattr(locks, "has_current_thread_turn", None)) and bool(has_turn(program_id, is_read=True)))
+            or (callable(can_reuse := getattr(locks, "can_reuse_delegated_turn", None)) and bool(can_reuse(program_id, is_read=True)))
+        )
+        read_ctx = (
+            nullcontext()
+            if (locks is None or reuse_read or not callable(hold_read := getattr(locks, "hold_read", None)))
+            else hold_read(program_id)
+        )
+        with read_ctx:
+            if callable(cfn := getattr(workspace, "contains", None)) and not cfn(program_id):
+                raise WorkspaceError(f"程序会话不存在：{program_id}")
+            recorded = workspace.analysis_state(program_id)["analysis_profile"]
+            if analyzers.covers(recorded, analysis_profile):
+                return {**result, "analysis_job_id": None, "status": "already_analyzed", "analysis_profile": recorded}
+            api = gfn(program_id) if callable(gfn := getattr(workspace, "get", None)) else None
+            cp = gp() if api is not None and callable(gp := getattr(api, "getCurrentProgram", None)) else None
+            traits = analyzers.detect_program_traits(cp) if cp is not None else None
+            known: list[str] | None = None
+            if callable(nf := getattr(workspace, "analyzer_names", None)):
+                try:
+                    known = list(nf(program_id)) or None
+                except Exception:
+                    known = None
         plan = analyzers.plan_for_profile(analysis_profile, None, known, traits=traits)
         try:
             job = analysis_jobs.create_and_submit(program_id, submit_analysis, plan)
+        except AnalysisJobBusyError:
+            if (winner := analysis_jobs.active_job_for(program_id)) is not None:
+                winner_profile = winner.get("profile")
+                if winner_profile is not None and not analyzers.covers(str(winner_profile), analysis_profile):
+                    raise ToolInputError(
+                        f"程序 {program_id} 已有正在进行的分析任务（analysis_job_id={winner['analysis_job_id']}，状态 {winner['status']}，"
+                        f"profile={winner_profile}），无法满足请求的 analysis_profile={analysis_profile}；请先用 analysis_status 等待完成，或用 analysis_cancel 取消后再发起新分析"
+                    ) from None
+                return {**result, "analysis_job_id": winner["analysis_job_id"], "status": winner["status"], "analysis_profile": winner_profile}
+            raise
         except BaseException:
             if not opened.reused:
-                workspace.close(program_id)
+                reserve_ctx = analysis_jobs.reserve_close(program_id) if callable(getattr(analysis_jobs, "reserve_close", None)) else nullcontext()
+                close_lock_ctx = locks.hold(program_id, timeout=0) if (locks is not None and callable(getattr(locks, "hold", None))) else nullcontext()
+                with suppress(ProgramBusyError, WorkspaceError, TimeoutError):
+                    with reserve_ctx, close_lock_ctx:
+                        workspace.close(program_id)
             raise
         return {**result, "analysis_job_id": str(job["analysis_job_id"]), "status": str(job["status"]), "analysis_profile": plan.label}
 

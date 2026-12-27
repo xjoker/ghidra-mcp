@@ -168,8 +168,8 @@ class MCPService:
                  self.dotnet_plugin, self.wasm_plugin, self.js_plugin),
                 self.storage_lock,
             )
-            stack.callback(self.control_executor.shutdown)
             stack.callback(self.tool_executor.close, self.workspace.close_all)
+            stack.callback(self.control_executor.shutdown)
             if self.prewarm is not None:
                 stack.callback(self.prewarm.shutdown)
             stack.callback(self.analysis_executor.close)
@@ -219,7 +219,7 @@ def create_service(
     tool_exec = GhidraToolExecutor(max_workers=settings.tool_workers, name="ghidra-mcp-tool")
     analysis_exec = GhidraToolExecutor(max_workers=settings.analysis_workers, name="ghidra-mcp-analysis")
     control_exec, program_locks = ControlToolExecutor(), ProgramLocks()
-    prewarm = PreWarmCoordinator(max_workers=hw.prewarm_workers, program_locks=program_locks)
+    prewarm = PreWarmCoordinator(max_workers=max(2, hw.prewarm_workers), program_locks=program_locks)
     def _schedule_prewarm(program_id: str) -> None:
         def _warm_mem(ev: threading.Event) -> object:
             if ev.is_set() or not workspace.contains(program_id):
@@ -236,7 +236,13 @@ def create_service(
             for dom in ("functions", "symbols", "strings"):
                 if ev.is_set() or not workspace.contains(program_id):
                     break
-                out[dom] = search_index.ensure_search_index(workspace, program_id, domain=dom, cancel_event=ev, read_lock_factory=lambda: program_locks.hold_read(program_id))
+                for attempt in range(2):
+                    try:
+                        out[dom] = search_index.ensure_search_index(workspace, program_id, domain=dom, cancel_event=ev, read_lock_factory=lambda: program_locks.hold_read(program_id))
+                        break
+                    except search_index.IndexBuildCancelled:
+                        if attempt >= 1 or ev.is_set() or not workspace.contains(program_id):
+                            raise
             return out
         prewarm.schedule(program_id, [("memory_mirror", _warm_mem)], hold_read_lock=True)
         prewarm.schedule(program_id, [("index:all", _warm_idx)], hold_read_lock=False)

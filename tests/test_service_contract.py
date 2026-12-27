@@ -118,9 +118,9 @@ def test_service_shutdown_cancels_jobs_before_closing_workspace_and_executor() -
         ("app", "streamable-http"),
         "request_shutdown",
         "analysis_close",
+        "control_shutdown",
         "tool_close",
         "close_all",
-        "control_shutdown",
         "lock_release",
     ]
 

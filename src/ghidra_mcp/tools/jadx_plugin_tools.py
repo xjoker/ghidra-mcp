@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import inspect
 import os
@@ -427,9 +427,10 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
     by_class_method: dict[tuple[str, str], dict[str, Any]] = {}
     by_class_method_sig: dict[tuple[str, str, str], dict[str, Any]] = {}
     by_method_sig: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    errors: list[str] = []
     program = workspace.get(program_id).getCurrentProgram()
 
-    with suppress(Exception):
+    try:
         from .android import _natives_report, _run_scan_jni
 
         report = _natives_report(program, _run_scan_jni(program, workspace=workspace, program_id=program_id), 1000, None)
@@ -459,8 +460,10 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
                     by_class_method.setdefault((cls_name, m_name), dyn_rec)
                     if sig:
                         by_class_method_sig.setdefault((cls_name, m_name, sig), dyn_rec)
+    except Exception as exc:
+        errors.append(f"scan_jni: {type(exc).__name__}: {exc}")
 
-    with suppress(Exception):
+    try:
         get_comment = getattr(program.getListing(), "getComment", None)
         for fn in program.getFunctionManager().getFunctions(True):
             fn_name, entry = str(fn.getName() or ""), fn.getEntryPoint()
@@ -479,8 +482,10 @@ def _extract_ghidra_jni_index(workspace: Any, program_id: str) -> dict[str, Any]
                     by_class_method[(cls_norm, m_name)] = rec_c
                     if sig_norm:
                         by_class_method_sig[(cls_norm, m_name, sig_norm)] = rec_c
+    except Exception as exc:
+        errors.append(f"function_scan: {type(exc).__name__}: {exc}")
 
-    return {"by_symbol": by_symbol, "by_class_method": by_class_method, "by_class_method_sig": by_class_method_sig, "by_method_sig": {k: recs[0] for k, recs in by_method_sig.items() if len(recs) == 1}}
+    return {"by_symbol": by_symbol, "by_class_method": by_class_method, "by_class_method_sig": by_class_method_sig, "by_method_sig": {k: recs[0] for k, recs in by_method_sig.items() if len(recs) == 1}, "errors": errors}
 
 
 def _extract_native_methods_from_surface(surface: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -518,12 +523,66 @@ async def _dispatch_jni_bridge(req: Callable[..., Any], m: Mapping[str, Any], re
             item for item in java_natives
             if item["class_name"] == pkg_prefix or item["class_name"].startswith(pkg_prefix + ".")
         ]
-    idx: dict[str, Any] = {"by_symbol": {}, "by_class_method": {}, "by_class_method_sig": {}, "by_method_sig": {}}
+    idx: dict[str, Any] = {"by_symbol": {}, "by_class_method": {}, "by_class_method_sig": {}, "by_method_sig": {}, "errors": []}
+    ghidra_index_errors: list[str] = []
     if resolved.program_id and workspace is not None:
-        with suppress(Exception):
-            contains_fn = getattr(workspace, "contains", None)
-            if not callable(contains_fn) or bool(contains_fn(resolved.program_id)):
-                idx = await asyncio.to_thread(_extract_ghidra_jni_index, workspace, resolved.program_id)
+        from ..server import current_ghidra_executor, current_program_locks
+
+        pid = resolved.program_id
+        eff_locks = (
+            getattr(workspace, "_program_locks", None)
+            or getattr(workspace, "_eviction_program_locks", None)
+            or current_program_locks()
+        )
+        eff_exec = getattr(workspace, "_tool_executor", None) or current_ghidra_executor()
+
+        def _extract_guarded() -> dict[str, Any]:
+            delegated = (
+                eff_locks.delegated_turn(pid, is_read=True)
+                if (eff_locks is not None and hasattr(eff_locks, "delegated_turn"))
+                else nullcontext()
+            )
+            with delegated:
+                contains_fn = getattr(workspace, "contains", None)
+                if callable(contains_fn) and not bool(contains_fn(pid)):
+                    return {"by_symbol": {}, "by_class_method": {}, "by_class_method_sig": {}, "by_method_sig": {}, "errors": []}
+                return _extract_ghidra_jni_index(workspace, pid)
+
+        try:
+            if eff_locks is not None and callable(acq := getattr(eff_locks, "acquire_read_async", None)) and callable(rel := getattr(eff_locks, "release_read", None)):
+                await acq(pid)
+                if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
+                    try:
+                        future = sub(_extract_guarded)
+                    except BaseException:
+                        rel(pid)
+                        raise
+                    future.add_done_callback(lambda _f: rel(pid))
+                    idx = await asyncio.wrap_future(future)
+                elif eff_exec is not None and callable(run_async_exec := getattr(eff_exec, "run", None)):
+                    try:
+                        exec_task = asyncio.ensure_future(run_async_exec(_extract_guarded))
+                    except BaseException:
+                        rel(pid)
+                        raise
+                    exec_task.add_done_callback(lambda _t: rel(pid))
+                    idx = await asyncio.shield(exec_task)
+                else:
+                    try:
+                        idx = await asyncio.to_thread(_extract_guarded)
+                    finally:
+                        rel(pid)
+            else:
+                contains_fn = getattr(workspace, "contains", None)
+                if not callable(contains_fn) or bool(contains_fn(pid)):
+                    if eff_exec is not None and callable(sub := getattr(eff_exec, "submit", None)):
+                        idx = await asyncio.wrap_future(sub(_extract_guarded))
+                    else:
+                        idx = await asyncio.to_thread(_extract_guarded)
+            if isinstance(idx_errs := idx.get("errors"), list):
+                ghidra_index_errors.extend(str(e) for e in idx_errs if e)
+        except Exception as exc:
+            ghidra_index_errors.append(f"{type(exc).__name__}: {exc}")
 
     def _match(item: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
         cls_name, m_name, item_sig, cands = item["class_name"], item["method_name"], item["signature"], item["jni_candidates"]
@@ -565,6 +624,7 @@ async def _dispatch_jni_bridge(req: Callable[..., Any], m: Mapping[str, Any], re
         "loaded_libraries": libs, "load_libraries": libs,
         "resolved_bridges": resolved_bridges[:eff_limit], "unresolved_java_natives": unresolved[:eff_limit],
         "summary": {"java_natives_total": len(java_natives), "resolved_count": len(resolved_bridges), "unresolved_count": len(unresolved)},
+        **({"ghidra_index_errors": ghidra_index_errors} if ghidra_index_errors else {}),
     }
     if unresolved:
         out["next_hint"] = "存在未在静态符号中解析的 Java native 方法（可能通过 JNI_OnLoad 动态 RegisterNatives 注册）；建议调用 emulate(action='unpack', program_id=...) 获取动态 registered_natives 后，再用 edit(action='apply_unpack', ...) 写回 Ghidra。"

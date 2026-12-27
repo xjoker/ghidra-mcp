@@ -102,6 +102,7 @@ _HOST_PATH_SPAN = re.compile(
     rf"|(?<![A-Za-z0-9_.])~[A-Za-z0-9_.-]*[/\\]{_PATH_TAIL}"
 )
 _FAST_CONTROL_TOOLS = frozenset({"analysis_status", "file_list", "file_upload_create", "file_download_create"})
+_CANCEL_CONTROL_TOOLS = frozenset({"analysis_cancel"})
 _PARALLEL_READ_TOOLS = frozenset({
     "analyzers_list", "artifact_falsify", "bookmarks_list", "call_graph", "comments_list",
     "const_prop_search", "control_flow_graph", "data_get", "data_list", "data_type_get",
@@ -426,12 +427,14 @@ def _default_enricher_workers(cpus: int | None = None) -> int:
 class ControlToolExecutor:
     """隔离短控制操作；纯 Python 快速通道使用独立线程池且不触碰 JVM。"""
 
-    def __init__(self, *, max_workers: int | None = None, fast_workers: int | None = None) -> None:
+    def __init__(self, *, max_workers: int | None = None, fast_workers: int | None = None, cancel_workers: int = 2) -> None:
         d_max, d_fast = _default_control_workers()
         self.max_workers = d_max if max_workers is None else max(1, int(max_workers))
         self.fast_workers = d_fast if fast_workers is None else max(1, int(fast_workers))
+        self.cancel_workers = max(1, int(cancel_workers))
         self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="ghidra-mcp-control")
         self._fast_executor = ThreadPoolExecutor(max_workers=self.fast_workers, thread_name_prefix="ghidra-mcp-control-fast")
+        self._cancel_executor = ThreadPoolExecutor(max_workers=self.cancel_workers, thread_name_prefix="ghidra-mcp-control-cancel")
 
     async def run(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         return await asyncio.wrap_future(self._executor.submit(contextvars.copy_context().run, _on_worker(partial(function, *args, **kwargs))))
@@ -442,9 +445,13 @@ class ControlToolExecutor:
     async def run_fast(self, function: Any, *args: Any, **kwargs: Any) -> Any:
         return await asyncio.wrap_future(self.submit_fast(function, *args, **kwargs))
 
+    async def run_cancel(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.wrap_future(self._cancel_executor.submit(contextvars.copy_context().run, _on_worker(partial(function, *args, **kwargs))))
+
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True)
         self._fast_executor.shutdown(wait=True)
+        self._cancel_executor.shutdown(wait=True)
 
 
 def _program_id_argument(tool: ToolDefinition, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str:
@@ -751,7 +758,10 @@ class InternalToolRunner:
                 thread_name="ghidra-mcp-runner-sync-reentrant",
                 label="InternalToolRunner-reentrant",
             )
-            return fallback.run_sync(coro)
+            try:
+                return fallback.run_sync(coro)
+            finally:
+                fallback.close()
         return bridge.run_sync(coro)
 
     def bind_runtime(self, **kwargs: Any) -> None:
@@ -942,16 +952,19 @@ class InternalToolRunner:
     async def run_async(self, name: str, kwargs: dict[str, Any] | None = None, *, post_unlock_enricher: Callable[[Any], Any] | None = None) -> Any:
         tool, call_kwargs = self._resolve_tool(name), dict(kwargs or {})
         _validate_handler_kwargs(tool, call_kwargs)
-        self._normalize_call_program_id(call_kwargs)
+        if isinstance(call_kwargs.get("program_id"), str) and call_kwargs["program_id"].strip() and self._workspace is not None:
+            await _run_off_default_pool(self._control_executor, self._normalize_call_program_id, call_kwargs)
         enricher, delegated_to_sync = post_unlock_enricher or tool.post_unlock_enricher, False
         orchestrates_locks = bool(getattr(tool.handler, "_orchestrates_own_locks", False))
 
-        async def _thread_run(runner_exec: Any, *, fast: bool = False) -> Any:
+        async def _thread_run(runner_exec: Any, *, fast: bool = False, cancel_lane: bool = False) -> Any:
             tok = _CURRENT_GHIDRA_EXECUTOR.set(self._executor) if self._executor is not None else None
             ltok = _CURRENT_PROGRAM_LOCKS.set(self._locks) if self._locks is not None else None
             ctok = _CURRENT_CONTROL_EXECUTOR.set(self._control_executor) if self._control_executor is not None else None
             try:
                 if runner_exec is not None:
+                    if cancel_lane and hasattr(runner_exec, "run_cancel"):
+                        return await runner_exec.run_cancel(tool.handler, **call_kwargs)
                     return await (runner_exec.run_fast if (fast and hasattr(runner_exec, "run_fast")) else runner_exec.run)(tool.handler, **call_kwargs)
                 fn = partial(tool.handler, **call_kwargs)
                 return await _run_off_default_pool(self._control_executor, fn if fast else _on_worker(fn))
@@ -981,7 +994,14 @@ class InternalToolRunner:
         if inspect.iscoroutinefunction(tool.handler):
             result = await self._exec_async_timed(name, lane_attrs, _coro_run)
         elif tool.execution_lane == "control":
-            result = await self._exec_async_timed(name, lane_attrs, lambda: _thread_run(self._control_executor, fast=name in _FAST_CONTROL_TOOLS))
+            result = await self._exec_async_timed(
+                name, lane_attrs,
+                lambda: _thread_run(
+                    self._control_executor,
+                    fast=name in _FAST_CONTROL_TOOLS,
+                    cancel_lane=name in _CANCEL_CONTROL_TOOLS,
+                ),
+            )
         elif tool.scope == "workspace":
             ws_exec = self._control_executor if orchestrates_locks else self._executor
             result = await self._exec_async_timed(name, lane_attrs, lambda: _thread_run(ws_exec))
@@ -1219,7 +1239,12 @@ def _async_handler(
             ltok = _CURRENT_PROGRAM_LOCKS.set(locks)
             ctok = _CURRENT_CONTROL_EXECUTOR.set(control_executor)
             try:
-                fn = control_executor.run_fast if (tool.name in _FAST_CONTROL_TOOLS and hasattr(control_executor, "run_fast")) else control_executor.run
+                if tool.name in _CANCEL_CONTROL_TOOLS and hasattr(control_executor, "run_cancel"):
+                    fn = control_executor.run_cancel
+                elif tool.name in _FAST_CONTROL_TOOLS and hasattr(control_executor, "run_fast"):
+                    fn = control_executor.run_fast
+                else:
+                    fn = control_executor.run
                 return await fn(tool.handler, *args, **kwargs), "control", 0.0, (monotonic() - t0) * 1000.0
             finally:
                 _CURRENT_CONTROL_EXECUTOR.reset(ctok)

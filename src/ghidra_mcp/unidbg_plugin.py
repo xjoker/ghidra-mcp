@@ -689,36 +689,46 @@ class UnidbgPlugin:
             return await self._run_audited(payload, norm_sha, eff_timeout, result_transform)
         if (cached := self._cache_get(cache_key)) is not None:
             return cached
-        loop, leader = asyncio.get_running_loop(), False
+        loop = asyncio.get_running_loop()
+
+        async def _run_shared() -> dict[str, Any]:
+            try:
+                result = await self._run_audited(payload, norm_sha, eff_timeout, result_transform)
+            except BaseException:
+                raise
+            else:
+                if result.get("ok") is True and not result.get("quarantined"):
+                    self._cache_put(cache_key, result)
+                return result
+            finally:
+                with self._lock:
+                    cur = self._inflight.get(cache_key)
+                    if cur is not None and cur[0] is task:
+                        self._inflight.pop(cache_key, None)
+
         with self._lock:
             if (e := self._result_cache.get(cache_key)) is not None and self._clock() < e.expires_at:
                 self._result_cache.move_to_end(cache_key)
                 return copy.deepcopy(e.value)
             ex = self._inflight.get(cache_key)
-            if ex is not None and not ex.done() and ex.get_loop() is loop:
-                wait_future = ex
+            if ex is not None and not ex[0].done() and ex[0].get_loop() is loop:
+                task = ex[0]
+                ex[1] += 1
+                entry = ex
             else:
-                wait_future, leader = self._inflight.setdefault(cache_key, loop.create_future()), True
-                self._inflight[cache_key] = wait_future
-        if not leader:
-            return copy.deepcopy(await asyncio.shield(wait_future))
+                task = loop.create_task(_run_shared())
+                entry = [task, 1]
+                self._inflight[cache_key] = entry
         try:
-            result = await self._run_audited(payload, norm_sha, eff_timeout, result_transform)
-        except BaseException as exc:
-            if not wait_future.done():
-                wait_future.set_exception(exc)
-                wait_future.exception()
-            raise
-        else:
-            if result.get("ok") is True and not result.get("quarantined"):
-                self._cache_put(cache_key, result)
-            if not wait_future.done():
-                wait_future.set_result(result)
-            return copy.deepcopy(result)
+            return copy.deepcopy(await asyncio.shield(task))
         finally:
+            should_cancel = False
             with self._lock:
-                if self._inflight.get(cache_key) is wait_future:
-                    self._inflight.pop(cache_key, None)
+                entry[1] -= 1
+                if entry[1] <= 0 and not task.done():
+                    should_cancel = True
+            if should_cancel:
+                task.cancel()
     async def _execute_job_uncached(self, payload: dict[str, Any], *, norm_sha: str | None, eff_timeout: float, last_worker_ref: list[str] | None = None) -> dict[str, Any]:
         tracker = get_plugin_activity_tracker()
         action = str(payload.get("action") or "job").strip() or "job"
@@ -762,7 +772,7 @@ class UnidbgPlugin:
                     try:
                         slot = await self._acquire_worker(exclude=exclude, wait_seconds=0.05)
                     except UnidbgUnavailableError:
-                        slot = await self._acquire_worker(exclude=set(), wait_seconds=min(1.0, self.config.queue_wait_seconds))
+                        slot = await self._acquire_worker(exclude=set(), wait_seconds=self.config.queue_wait_seconds)
                 else:
                     slot = await self._acquire_worker(exclude=exclude, wait_seconds=self.config.queue_wait_seconds if attempt == 0 else 0.05)
             except UnidbgUnavailableError:
@@ -802,8 +812,10 @@ class UnidbgPlugin:
             except _CRASH_ERRORS as exc:
                 self._evict_slot_client(slot)
                 if can_fb and not used_fb:
+                    self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=False)
                     _audit_unidbg_job(cur_payload, attempt_wall_start, exc=exc, worker_id=slot.worker_id)
                     _record_crash_once(type(exc).__name__)
+                    last_error = UnidbgWorkerError(f"unidbg worker 执行中途崩溃或断连：{type(exc).__name__}", worker_id=slot.worker_id)
                     _fallback(slot.worker_id, exc)
                     continue
                 self._mark_slot_faulted(slot, cooldown_seconds=0.0, record_breaker=True)

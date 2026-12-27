@@ -95,7 +95,8 @@ class PreWarmCoordinator:
                 return False
             for task_name, fn in tasks:
                 key = (program_id, task_name)
-                if key in self._active:
+                existing = self._active.get(key)
+                if existing is not None and not existing[1].is_set():
                     self._deduplicated += 1
                     continue
                 cancel_event = threading.Event()
@@ -148,39 +149,44 @@ class PreWarmCoordinator:
             else None
         )
         lock_ctx = hold_read(program_id) if callable(hold_read) else nullcontext()
-        with lock_ctx:
-            if cancel_event.is_set() or self._shutdown:
-                self._finish_cancelled(key, cancel_event)
-                return
-            _ensure_jvm_context_class_loader()
-            started = monotonic()
-            succeeded = False
-            try:
+        started: float | None = None
+        succeeded = False
+        cancelled_before_run = False
+        try:
+            with lock_ctx:
+                if cancel_event.is_set() or self._shutdown:
+                    cancelled_before_run = True
+                    return
+                _ensure_jvm_context_class_loader()
+                started = monotonic()
                 if accepts_cancel:
                     fn(cancel_event)
                 else:
                     fn()
                 succeeded = True
-            except Exception:
-                _LOGGER.warning(
-                    "后台预热任务失败：program_id=%s task=%s",
-                    program_id,
-                    task_name,
-                    exc_info=True,
-                )
-            finally:
-                elapsed_ms = round((monotonic() - started) * 1000.0, 2)
-                with self._lock:
-                    entry = self._active.get(key)
-                    if entry is not None and entry[1] is cancel_event:
-                        self._active.pop(key, None)
-                    if succeeded:
-                        if cancel_event.is_set() or self._shutdown:
-                            self._cancelled += 1
-                        else:
-                            self._completed += 1
+        except Exception:
+            _LOGGER.warning(
+                "后台预热任务失败：program_id=%s task=%s",
+                program_id,
+                task_name,
+                exc_info=True,
+            )
+        finally:
+            elapsed_ms = round((monotonic() - started) * 1000.0, 2) if started is not None else None
+            with self._lock:
+                entry = self._active.get(key)
+                if entry is not None and entry[1] is cancel_event:
+                    self._active.pop(key, None)
+                if cancelled_before_run:
+                    self._cancelled += 1
+                elif succeeded:
+                    if cancel_event.is_set() or self._shutdown:
+                        self._cancelled += 1
                     else:
-                        self._failed += 1
+                        self._completed += 1
+                else:
+                    self._failed += 1
+                if elapsed_ms is not None:
                     self._last_durations_ms[task_name] = elapsed_ms
 
     def cancel(self, program_id: str) -> None:

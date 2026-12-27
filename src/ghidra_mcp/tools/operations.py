@@ -1,4 +1,5 @@
 """搜索、分析和分类写入工具。"""
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -230,23 +231,40 @@ def _search_mirror_bounded(
             raise ToolInputError("start_address 与 end_address 必须位于同一地址空间")
         if start_val is not None and end_val is not None and start_val > end_val:
             raise ToolInputError("start_address 不得大于 end_address")
-        want_space = start_space or end_space
-
         range_blocks: list[tuple[int, int, int, Any]] = []
-        for blk in mirror.blocks:
-            if want_space and memory_cache._effective_space(blk) != want_space:
-                continue
-            if (s_val := memory_cache._parse_hex_address(blk.start_text)) is None:
-                return None
-            b_end = s_val + blk.size - 1
-            if start_val is not None and start_val > b_end:
-                continue
-            if end_val is not None and end_val < s_val:
-                continue
-            off_start = max(0, start_val - s_val) if start_val is not None else 0
-            eff_size = min(blk.size, (end_val - s_val) + 1) if end_val is not None else blk.size
-            if off_start < eff_size:
-                range_blocks.append((s_val, off_start, eff_size, blk))
+        if end_val is not None:
+            want_space = start_space or end_space
+            for blk in mirror.blocks:
+                if want_space and memory_cache._effective_space(blk) != want_space:
+                    continue
+                if (s_val := memory_cache._parse_hex_address(blk.start_text)) is None:
+                    return None
+                b_end = s_val + blk.size - 1
+                if start_val is not None and start_val > b_end:
+                    continue
+                if end_val < s_val:
+                    continue
+                off_start = max(0, start_val - s_val) if start_val is not None else 0
+                eff_size = min(blk.size, (end_val - s_val) + 1)
+                if off_start < eff_size:
+                    range_blocks.append((s_val, off_start, eff_size, blk))
+        else:
+            started = start_val is None
+            for blk in mirror.blocks:
+                if (s_val := memory_cache._parse_hex_address(blk.start_text)) is None:
+                    return None
+                if not started:
+                    if start_space and memory_cache._effective_space(blk) != start_space:
+                        continue
+                    b_end = s_val + blk.size - 1
+                    if start_val is not None and start_val > b_end:
+                        continue
+                    started = True
+                    off_start = max(0, start_val - s_val) if start_val is not None else 0
+                else:
+                    off_start = 0
+                if off_start < blk.size:
+                    range_blocks.append((s_val, off_start, blk.size, blk))
 
         results: list[str] = []
         scanned = 0
@@ -583,24 +601,65 @@ def register_operation_tools(
     def analysis_start(
         program_id: str, profile: Literal["turbo", "fast", "full"] = "fast", analyzers: dict[str, bool] | None = None
     ) -> dict[str, str | None]:
+        from ..server import current_ghidra_executor, current_program_locks
+
         traits = None
-        cfn, gfn = getattr(workspace, "contains", None), getattr(workspace, "get", None)
-        if callable(gfn) and (not callable(cfn) or cfn(program_id)):
-            try:
-                api = gfn(program_id)
-                cp = gp() if callable(gp := getattr(api, "getCurrentProgram", None)) else None
-                if cp is not None:
-                    traits = profiles.detect_program_traits(cp)
-            except Exception:
-                traits = None
         known: list[str] | None = None
-        if analyzers:
-            known = workspace.analyzer_names(program_id)
-        elif callable(nf := getattr(workspace, "analyzer_names", None)):
-            try:
-                known = list(nf(program_id)) or None
-            except Exception:
-                known = None
+        has_active = getattr(analysis_jobs, "has_active_for", None)
+        if not (callable(has_active) and has_active(program_id)):
+            locks = (
+                getattr(workspace, "_program_locks", None)
+                or getattr(workspace, "_eviction_program_locks", None)
+                or current_program_locks()
+            )
+            executor = getattr(workspace, "_tool_executor", None) or current_ghidra_executor()
+            reuse_read = locks is not None and (
+                (callable(has_turn := getattr(locks, "has_current_thread_turn", None)) and bool(has_turn(program_id, is_read=True)))
+                or (callable(can_reuse := getattr(locks, "can_reuse_delegated_turn", None)) and bool(can_reuse(program_id, is_read=True)))
+            )
+            lock_ctx = (
+                nullcontext()
+                if (locks is None or reuse_read or not callable(hold_read := getattr(locks, "hold_read", None)))
+                else hold_read(program_id)
+            )
+
+            def _preflight() -> tuple[Any, list[str] | None]:
+                delegated = (
+                    locks.delegated_turn(program_id, is_read=True)
+                    if (locks is not None and not reuse_read and hasattr(locks, "delegated_turn"))
+                    else nullcontext()
+                )
+                with delegated:
+                    local_traits = None
+                    cfn, gfn = getattr(workspace, "contains", None), getattr(workspace, "get", None)
+                    if callable(gfn) and (not callable(cfn) or cfn(program_id)):
+                        try:
+                            api = gfn(program_id)
+                            cp = gp() if callable(gp := getattr(api, "getCurrentProgram", None)) else None
+                            if cp is not None:
+                                local_traits = profiles.detect_program_traits(cp)
+                        except Exception:
+                            local_traits = None
+                    local_known: list[str] | None = None
+                    if analyzers:
+                        local_known = workspace.analyzer_names(program_id)
+                    elif callable(nf := getattr(workspace, "analyzer_names", None)):
+                        try:
+                            local_known = list(nf(program_id)) or None
+                        except Exception:
+                            local_known = None
+                    return local_traits, local_known
+
+            with lock_ctx:
+                if executor is not None and not (callable(iw := getattr(executor, "in_worker_thread", None)) and iw()):
+                    if callable(run_sync := getattr(executor, "run_sync", None)):
+                        traits, known = run_sync(_preflight)
+                    elif callable(sub := getattr(executor, "submit", None)):
+                        traits, known = sub(_preflight).result()
+                    else:
+                        traits, known = _preflight()
+                else:
+                    traits, known = _preflight()
         try:
             plan = profiles.plan_for_profile(profile, analyzers, known, traits=traits)
         except profiles.AnalyzerSelectionError as error:
@@ -672,7 +731,7 @@ def register_operation_tools(
         def _persist_data_type() -> None:
             _save_with_options(
                 program_id,
-                preserve_search_index=True,
+                preserve_search_index=False,
                 preserve_memory_mirror=True,
                 preserve_decompile_cache=False,
             )

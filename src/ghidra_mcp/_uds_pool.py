@@ -44,7 +44,7 @@ _LATENCY_RING_SIZE = 256
 _T = TypeVar("_T")
 _UNSET: Any = object()
 _CONN_ERRORS = (
-    httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+    httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.WriteTimeout,
 )
 _CRASH_TRANSPORT_ERRORS = (
     httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError,
@@ -602,6 +602,15 @@ async def _safe_aclose_client(client: httpx.AsyncClient) -> None:
         _LOGGER.debug("异步关闭旧 HTTP 客户端失败", exc_info=True)
 
 
+_PENDING_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_close_task(loop: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> None:
+    task = loop.create_task(_safe_aclose_client(client))
+    _PENDING_CLOSE_TASKS.add(task)
+    task.add_done_callback(_PENDING_CLOSE_TASKS.discard)
+
+
 def schedule_close_async_client(
     client: httpx.AsyncClient | None,
     client_loop: asyncio.AbstractEventLoop | None,
@@ -615,7 +624,7 @@ def schedule_close_async_client(
     running = current_loop if current_loop is not None else _running_loop()
     if client_loop is not None and not client_loop.is_closed() and client_loop.is_running():
         if running is client_loop:
-            client_loop.create_task(_safe_aclose_client(client))
+            _track_close_task(client_loop, client)
             return
         try:
             asyncio.run_coroutine_threadsafe(_safe_aclose_client(client), client_loop)
@@ -623,7 +632,7 @@ def schedule_close_async_client(
         except Exception:
             pass
     if running is not None and not running.is_closed() and running.is_running():
-        running.create_task(_safe_aclose_client(client))
+        _track_close_task(running, client)
         return
     if fallback_owner is not None:
         owner = fallback_owner.current_loop
@@ -733,7 +742,31 @@ class OwnerEventLoop:
         return await asyncio.wrap_future(self._submit_with_context(coro, owner))
 
     def run_sync(self, coro: Coroutine[Any, Any, _T], *, timeout: float | None = None) -> _T:
-        return self._submit_with_context(coro, self.get_loop()).result(timeout=timeout)
+        owner = self.get_loop()
+        if _running_loop() is owner:
+            coro.close()
+            raise RuntimeError(f"{self._label}: run_sync cannot be called from its own event-loop thread")
+        return self._submit_with_context(coro, owner).result(timeout=timeout)
+
+    def close(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is not None and not loop.is_closed():
+            if loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except RuntimeError:
+                    pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if loop is not None and not loop.is_closed() and not loop.is_running():
+            try:
+                loop.close()
+            except Exception:
+                pass
 
 
 @dataclass(slots=True)
@@ -1103,13 +1136,29 @@ class BaseUdsWorkerPool:
                     break
                 raise
             attempt += 1
-            tracker.update_worker(task_id, slot.worker_id)
-            audit_meta["worker_id"] = slot.worker_id
-
+            req_started = self._clock()
+            worker_hard_secs = max(0.0, float(request_body.get("timeout_ms") or 0) / 1000.0) + WORKER_HARD_TIMEOUT_GRACE_SECONDS
+            total_deadline = (
+                float(req_timeout.read)
+                if req_timeout.read is not None
+                else max(eff_timeout + CLIENT_READ_TIMEOUT_MARGIN_SECONDS, worker_hard_secs + 1.0)
+            )
             try:
-                response = await self._get_client(slot).post("/run", json=request_body, timeout=req_timeout)
-            except httpx.ReadTimeout:
+                tracker.update_worker(task_id, slot.worker_id)
+                audit_meta["worker_id"] = slot.worker_id
+                async with asyncio.timeout(total_deadline):
+                    response = await self._get_client(slot).post("/run", json=request_body, timeout=req_timeout)
+            except asyncio.CancelledError:
                 self._evict_slot_client(slot)
+                remaining_drain = max(0.0, worker_hard_secs - (self._clock() - req_started)) + 0.5
+                with self._lock:
+                    slot.quarantine_until = max(slot.quarantine_until, self._clock() + remaining_drain)
+                raise
+            except (httpx.ReadTimeout, TimeoutError):
+                self._evict_slot_client(slot)
+                remaining_drain = max(0.5, worker_hard_secs - (self._clock() - req_started) + 0.5)
+                with self._lock:
+                    slot.quarantine_until = max(slot.quarantine_until, self._clock() + remaining_drain)
                 elapsed_ms = (self._clock() - started) * 1000.0
                 self._record_job_metrics(slot, elapsed_ms=elapsed_ms, failed=True)
                 reason = f"{self.plugin_name}_timeout"
@@ -1127,7 +1176,7 @@ class BaseUdsWorkerPool:
                 last_error = self.worker_error_cls(f"{self.display_name} worker 传输失败：{type(exc).__name__}")
                 # Do NOT retry a confirmed mid-execution worker crash on a second worker!
                 break
-            except _TRANSPORT_ERRORS as exc:
+            except (*_TRANSPORT_ERRORS, httpx.TransportError) as exc:
                 self._evict_slot_client(slot)
                 self._mark_slot_failure(slot, exclude)
                 _LOGGER.warning("%s worker %s 连接/传输失败: %s", self.display_name, slot.worker_id, exc)

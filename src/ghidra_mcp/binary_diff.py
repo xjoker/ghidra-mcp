@@ -182,6 +182,8 @@ def extract_snapshot(workspace: Any, program_id: str, *, program_locks: Any | No
     snapshot: ProgramDiffSnapshot | None = None
     guard = getattr(workspace, "_program_guard", None)
     try:
+        if callable(guard):
+            guard(program_id)
         with lock_ctx:
             if callable(guard):
                 guard(program_id)

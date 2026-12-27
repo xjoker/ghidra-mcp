@@ -407,13 +407,21 @@ class AnalysisJobManager:
     def list_status(self, program_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         return [self._attach_live_progress(dict(it)) for it in self.journal.list_jobs(program_id=program_id, limit=limit)]
     @staticmethod
-    def _signal_cancel(monitor: Any, worker_thread: Any) -> None:
+    def _clear_jvm_thread_interrupt() -> None:
+        with suppress(Exception):
+            import jpype  # type: ignore[import-not-found]
+            if jpype.isJVMStarted():
+                jpype.JClass("java.lang.Thread").interrupted()
+
+    def _signal_cancel_for_job(self, job_id: str, monitor: Any, worker_thread: Any) -> None:
         if monitor is not None:
             with suppress(Exception):
                 monitor.cancel()
-        if callable(interrupt := getattr(worker_thread, "interrupt", None)):
-            with suppress(Exception):
-                interrupt()
+        if worker_thread is not None and callable(interrupt := getattr(worker_thread, "interrupt", None)):
+            with self._lock:
+                if self._worker_threads.get(job_id) is worker_thread:
+                    with suppress(Exception):
+                        interrupt()
 
     def cancel(self, job_id: str, *, force: bool = False, reason: str = CLIENT_CANCEL_REASON) -> dict[str, str | None]:
         while True:
@@ -434,12 +442,12 @@ class AnalysisJobManager:
                     self._forget_if_terminal(job_id, res)
                     return res
             elif status == "cancelling":
-                self._signal_cancel(monitor, wt)
+                self._signal_cancel_for_job(job_id, monitor, wt)
                 return job
             elif status == "running":
                 res = self.journal.try_transition(job_id, {"running"}, "cancelling", cancel_reason=eff_reason)
                 if res["status"] == "cancelling":
-                    self._signal_cancel(monitor, wt)
+                    self._signal_cancel_for_job(job_id, monitor, wt)
                     return res
                 if res["status"] in TERMINAL_STATUSES:
                     self._forget_if_terminal(job_id, res)
@@ -527,6 +535,10 @@ class AnalysisJobManager:
                 with self._lock:
                     if self._samplers.get(job_id) is sampler:
                         self._samplers.pop(job_id, None)
+                with suppress(Exception):
+                    import jpype  # type: ignore[import-not-found]
+                    if jpype.isJVMStarted() and jpype.isThreadAttachedToJVM():
+                        jpype.detachThreadFromJVM()
         thread = Thread(target=_watch, name=f"ghidra-stall-watchdog-{job_id[:8]}", daemon=True)
         thread.start()
         return thread
@@ -603,8 +615,10 @@ class AnalysisJobManager:
             with suppress(Exception):
                 import jpype  # type: ignore[import-not-found]
                 if jpype.isJVMStarted():
+                    thread_cls = jpype.JClass("java.lang.Thread")
+                    thread_cls.interrupted()
                     with self._lock:
-                        self._worker_threads[job_id] = jpype.JClass("java.lang.Thread").currentThread()
+                        self._worker_threads[job_id] = thread_cls.currentThread()
             preserve_idx = plan is not None and plan.only == BASIC_CONSTANT_REFERENCE_ANALYZER
             program = self.workspace.get(program_id).getCurrentProgram()
             if preserve_idx:
@@ -616,6 +630,7 @@ class AnalysisJobManager:
                             self._monitors.pop(job_id, None)
                 if fast_log is not None:
                     self._stop_watchdogs(job_id, stall_stop, watchdog)
+                    self._clear_jvm_thread_interrupt()
                     with self._lock:
                         self._top_stage_timings_locked(job_id, monotonic(), finalize=True)
                     with self._finalize(job_id, requested):
@@ -647,6 +662,7 @@ class AnalysisJobManager:
                         )
                     finally:
                         monitor = self._stop_watchdogs(job_id, stall_stop, watchdog)
+                        self._clear_jvm_thread_interrupt()
                         final_msg = ""
                         if monitor is not None:
                             with suppress(Exception):

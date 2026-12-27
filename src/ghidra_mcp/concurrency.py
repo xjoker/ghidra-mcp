@@ -208,6 +208,10 @@ class ProgramLocks:
         """在已持有跨线程锁回合的工作线程上标记当前线程所有权，防止重入自死锁并拦截读升写。"""
         _, _, delegated = self._thread_lock_state()
         prev = delegated.get(program_id)
+        if prev == "read" and not is_read:
+            raise LockDeadlockError(
+                f"Deadlock prevented: worker thread holds delegated read lock on program {program_id!r} and cannot upgrade to write lock"
+            )
         eff_mode = "write" if (prev == "write" or not is_read) else "read"
         delegated[program_id] = eff_mode
         try:
@@ -230,7 +234,21 @@ class ProgramLocks:
         try:
             await future
         except asyncio.CancelledError:
-            if future.done() and not future.cancelled():
+            wakes: list[Callable[[], None]] = []
+            removed = False
+            with self._mutex:
+                slot = self._slots.get(program_id)
+                q = None if slot is None else (slot.read_waiters if is_read else slot.write_waiters)
+                if q is not None and hand_over in q:
+                    q.remove(hand_over)
+                    removed = True
+                    if not is_read and slot is not None and not slot.writer and not slot.write_waiters and slot.read_waiters:
+                        wakes = self._wake_all_readers(slot)
+                    elif slot is not None and not slot.writer and slot.readers == 0 and not slot.read_waiters and not slot.write_waiters:
+                        del self._slots[program_id]
+            for wake in wakes:
+                wake()
+            if not removed and future.done() and not future.cancelled():
                 rel(program_id)
             raise
     async def acquire_async(self, program_id: str) -> None: await self._acquire_async(program_id, is_read=False)

@@ -515,6 +515,8 @@ def test_abrupt_socket_drop_quarantines_poison_sample(uds_dir: Path) -> None:
     sock_dir = uds_dir
 
     def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any] | None]:
+        if method == "GET" and path == "/health":
+            return 200, {"status": "ok"}
         return 0, None  # 立即断连模拟 worker SIGSEGV 猝死
 
     async def _run() -> None:
@@ -882,6 +884,8 @@ def test_dynarmic_crash_fallback_to_unicorn2_without_quarantine_or_double_count(
     seen_backends: list[str | None] = []
 
     def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any] | None]:
+        if method == "GET" and path == "/health":
+            return 200, {"status": "ok"}
         assert isinstance(body, dict)
         backend = body.get("backend")
         seen_backends.append(backend)
@@ -931,7 +935,7 @@ def test_dynarmic_crash_fallback_to_unicorn2_without_quarantine_or_double_count(
             stats = plugin.stats()
             assert stats["quarantined_samples"] == 1
             assert stats["workers_open_breaker"] == 0
-            assert stats["workers_healthy"] == 2
+            assert stats["workers_healthy"] == 1
             assert stats["total_jobs"] == 1
             assert stats["failed_jobs"] == 1
         finally:
@@ -1784,6 +1788,8 @@ def test_backend_fallback_sets_top_level_degraded_true(uds_dir: Path) -> None:
     calls: list[dict[str, Any]] = []
 
     def _handler(method: str, path: str, body: dict[str, Any] | None) -> tuple[int, dict[str, Any] | None]:
+        if method == "GET" and path == "/health":
+            return 200, {"status": "ok"}
         assert isinstance(body, dict)
         calls.append(body)
         backend = str(body.get("backend") or "dynarmic")
